@@ -110,6 +110,52 @@ priv const SDL_MOUSE_BUTTON_EVENT_SIZE_CHECK: () = if SDL_MouseButtonEvent.size(
 priv const SDL_MOUSE_BUTTON_EVENT_ALIGN_CHECK: () = if SDL_MouseButtonEvent.align() == 8 {} else {
     panic("`SDL_MouseButtonEvent` must have alignment 8, as in the C header")
 }
+struct SDL_MouseWheelEvent : C, Copy, Clone {
+    kind: u32,
+    reserved: u32,
+    timestamp: u64,
+    window_id: u32,
+    which: u32,
+    x: f32,
+    y: f32,
+    direction: u32,
+    mouse_x: f32,
+    mouse_y: f32,
+}
+priv const SDL_MOUSE_WHEEL_EVENT_SIZE_CHECK: () = if SDL_MouseWheelEvent.size() == 48 {} else {
+    panic("`SDL_MouseWheelEvent` must have size 48, as in the C header")
+}
+priv const SDL_MOUSE_WHEEL_EVENT_ALIGN_CHECK: () = if SDL_MouseWheelEvent.align() == 8 {} else {
+    panic("`SDL_MouseWheelEvent` must have alignment 8, as in the C header")
+}
+struct SDL_TextInputEvent : C, Copy, Clone {
+    kind: u32,
+    reserved: u32,
+    timestamp: u64,
+    window_id: u32,
+    text: CPtr<CChar>,
+}
+priv const SDL_TEXT_INPUT_EVENT_SIZE_CHECK: () = if SDL_TextInputEvent.size() == 32 {} else {
+    panic("`SDL_TextInputEvent` must have size 32, as in the C header")
+}
+priv const SDL_TEXT_INPUT_EVENT_ALIGN_CHECK: () = if SDL_TextInputEvent.align() == 8 {} else {
+    panic("`SDL_TextInputEvent` must have alignment 8, as in the C header")
+}
+struct SDL_TextEditingEvent : C, Copy, Clone {
+    kind: u32,
+    reserved: u32,
+    timestamp: u64,
+    window_id: u32,
+    text: CPtr<CChar>,
+    start: i32,
+    length: i32,
+}
+priv const SDL_TEXT_EDITING_EVENT_SIZE_CHECK: () = if SDL_TextEditingEvent.size() == 40 {} else {
+    panic("`SDL_TextEditingEvent` must have size 40, as in the C header")
+}
+priv const SDL_TEXT_EDITING_EVENT_ALIGN_CHECK: () = if SDL_TextEditingEvent.align() == 8 {} else {
+    panic("`SDL_TextEditingEvent` must have alignment 8, as in the C header")
+}
 struct SDL_UserEvent : C, Copy, Clone {
     kind: u32,
     reserved: u32,
@@ -131,6 +177,9 @@ union SDL_Event : C {
     key: SDL_KeyboardEvent,
     motion: SDL_MouseMotionEvent,
     button: SDL_MouseButtonEvent,
+    wheel: SDL_MouseWheelEvent,
+    text: SDL_TextInputEvent,
+    edit: SDL_TextEditingEvent,
     user: SDL_UserEvent,
     padding: [u8; 128],
 }
@@ -152,6 +201,10 @@ c {
     fn SDL_GetWindowID(window: CPtr<SDL_Window>): u32
     fn SDL_GetWindowSize(window: CPtr<SDL_Window>, w: CPtr<i32>, h: CPtr<i32>): u8
     fn SDL_DestroyWindow(window: CPtr<SDL_Window>)
+    fn SDL_StartTextInput(window: CPtr<SDL_Window>): u8
+    fn SDL_StopTextInput(window: CPtr<SDL_Window>): u8
+    fn SDL_TextInputActive(window: CPtr<SDL_Window>): u8
+    fn SDL_SetTextInputArea(window: CPtr<SDL_Window>, area: CPtr<SDL_Rect>, cursor: i32): u8
     fn SDL_CreateRenderer(window: CPtr<SDL_Window>, name: CPtr<CChar>): CPtr<SDL_Renderer>
     fn SDL_DestroyRenderer(renderer: CPtr<SDL_Renderer>)
     fn SDL_SetRenderDrawColor(renderer: CPtr<SDL_Renderer>, r: u8, g: u8, b: u8, a: u8): u8

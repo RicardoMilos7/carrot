@@ -60,7 +60,11 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
   [`Session.with_vulkan_surface`](/api/glfw/index.html) with a window opened using `ClientApi.None`.
   It keeps the window open and destroys the surface when your callback returns.
   Create the Vulkan instance with GLFW's required extensions and clean up your
-  swapchains before leaving the callback.
+  swapchains before leaving the callback. SDL3 applications can start text
+  input on a focused field, set its IME candidate area, and consume typed
+  text, composition, wheel, focus, and drawable-size events. In raylib,
+  poll button transitions and wheel motion after each frame; you can close
+  and recreate the window without discarding CPU images or audio.
 
 - [`box2d`](/api/box2d/index.html) owns a physics world and validates body,
   shape, and joint handles. Shapes can filter collision categories or report

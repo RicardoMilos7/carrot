@@ -26,8 +26,11 @@ conversion, or the `world_to_screen` and `screen_to_world` 2D camera helpers.
 On Linux, ordinary window creation checks that the X11 display is reachable
 before entering upstream raylib initialization. Custom raylib platform builds
 can explicitly use the unsafe native window entry point after provisioning their
-display and context. The package also provides keyboard polling, cursor and
-gamepad state, frame timing, OpenGL rendering, and native sound playback. Load only
+display and context. Query keyboard, mouse, and gamepad buttons for
+held, pressed, or released state. Wheel motion retains horizontal and
+vertical components, and a disconnected gamepad returns None. Input is
+sampled after raylib's frame event poll. The session also provides
+frame timing, OpenGL rendering, and native sound playback. Load only
 trusted local image, font, model and sound data. PNG export can overwrite
 the explicit destination.
 
@@ -42,5 +45,7 @@ Run `carrot test packages/raylib`, then
 The C program `tests/write_reference.c` checks native layout, verifies the
 camera round-trip, and produces the golden image when compiled and linked
 against upstream raylib. For graphical testing, run the three-frame
-`examples/hidden.ct` under a desktop or Linux Xvfb. It exercises draw
-scopes and texture lifetime, but does not check physical audio output.
+`examples/hidden.ct` under a desktop or Linux Xvfb. It checks neutral
+input, closes and reopens a window while keeping CPU images alive, and
+draws again after a stale-texture error. It passes with Xvfb and Mesa
+llvmpipe; physical input, GPU and audio output remain separate checks.

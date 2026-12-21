@@ -1,11 +1,13 @@
 use std.testing.Gen
 
 use cbor
+use csv
 use json
 use msgpack
 use toml
+use yaml
 
-priv struct Metadata : Serialize, Deserialize, Eq, Debug {
+priv struct Metadata : Serialize, Deserialize, Clone, Eq, Debug {
     title: String,
     enabled: bool,
 }
@@ -62,6 +64,14 @@ priv fn check_text(value: &Record): Result<()> {
     let decoded = toml.from_str<Record>(source.as_str())?
     verify(decoded == *value, "TOML round trip")?
     verify(toml.to_string(&decoded)? == source, "stable TOML encoding")?
+    let yaml_text = yaml.to_string(value)?
+    let yaml_value = yaml.from_str<Record>(yaml_text.as_str())?
+    verify(yaml_value == *value, "YAML round trip")?
+    verify(yaml.to_string(&yaml_value)? == yaml_text, "stable YAML encoding")?
+    // CSV is flat: check the metadata row separately from its nested list.
+    let rows = List.from([value.meta.clone()])
+    let csv_text = csv.to_string(&rows)?
+    verify(csv.from_str<Metadata>(csv_text.as_str())? == rows, "CSV round trip")?
     Result.Ok(())
 }
 
@@ -105,7 +115,7 @@ test "all formats round-trip the committed structured seeds" {
     check_seed(empty[0..0])?
 }
 
-test "handwritten equivalent JSON and TOML documents preserve signed data and Unicode" {
+test "handwritten JSON TOML YAML and CSV fixtures preserve signed data and Unicode" {
     let expected = Record {
         meta: Metadata { title: "café 🥕\nsecond line".to_string(), enabled: true },
         values: List.from([i64.MIN, -1, 0, 256, i64.MAX]),
@@ -114,6 +124,8 @@ test "handwritten equivalent JSON and TOML documents preserve signed data and Un
     let toml_text: str = embed("fixtures/equivalent.toml")
     assert_eq(json.from_str<Record>(json_text)?, expected)?
     assert_eq(toml.from_str<Record>(toml_text)?, expected)?
+    assert_eq(yaml.from_str<Record>(embed("fixtures/equivalent.yaml"))?, expected)?
+    assert_eq(csv.from_str<Metadata>(embed("fixtures/quoted-metadata.csv"))?, List.from([expected.meta]))?
 }
 
 fn main() {}

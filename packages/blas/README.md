@@ -2,7 +2,8 @@
 
 A native LP64 dense linear algebra package. Open an installed CBLAS library
 with `Blas.open()`. It tries OpenBLAS on Linux and Windows, with a fallback
-to system CBLAS on Linux; on macOS it loads Accelerate. You can also use an
+to system CBLAS on Linux; on macOS it loads Accelerate. Linux can load a
+separately installed LAPACKE alongside either CBLAS provider. You can also use an
 explicit absolute path to a trusted LP64 library. The package does not fetch
 or vendor an optimized library, and it refuses ILP64 OpenBLAS when identifiable.
 
@@ -56,7 +57,12 @@ fn product(): Result<()> {
   setter requires that no other operation or thread-setting call is active.
 
 Run `carrot test packages/blas` for bounds and arithmetic tests, including
-real LAPACKE tests that explicitly skip when the provider is unavailable, and
+real LAPACKE tests that explicitly skip when the provider is unavailable.
+The suite checks both precisions against committed NumPy/SciPy oracles;
+`carrot test packages/blas oracle` selects those fixtures.
+Run `python3 tests/check_blas.py` from the repository root to verify
+that the tests ran against a native provider instead of skipping. See
+[`spec/blas.md`](../../spec/blas.md) for tolerances and regeneration. Run
 `carrot run packages/blas/examples/smoke.ct` for a native CBLAS-required run.
 The checked-in raw ABI subset was generated with `carrot bindgen
 packages/blas/bindings/blas_lp64.h --out packages/blas/src/raw.ct` and formatted

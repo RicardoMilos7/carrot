@@ -38,6 +38,27 @@ typedef struct SDL_MouseButtonEvent {
     uint8_t clicks, padding;
     float x,y;
 } SDL_MouseButtonEvent;
+typedef struct SDL_MouseWheelEvent {
+    uint32_t kind, reserved;
+    uint64_t timestamp;
+    uint32_t window_id, which;
+    float x,y;
+    uint32_t direction;
+    float mouse_x,mouse_y;
+} SDL_MouseWheelEvent;
+typedef struct SDL_TextInputEvent {
+    uint32_t kind, reserved;
+    uint64_t timestamp;
+    uint32_t window_id;
+    const char *text;
+} SDL_TextInputEvent;
+typedef struct SDL_TextEditingEvent {
+    uint32_t kind, reserved;
+    uint64_t timestamp;
+    uint32_t window_id;
+    const char *text;
+    int32_t start, length;
+} SDL_TextEditingEvent;
 typedef struct SDL_UserEvent {
     uint32_t kind, reserved;
     uint64_t timestamp;
@@ -51,6 +72,9 @@ typedef union SDL_Event {
     SDL_KeyboardEvent key;
     SDL_MouseMotionEvent motion;
     SDL_MouseButtonEvent button;
+    SDL_MouseWheelEvent wheel;
+    SDL_TextInputEvent text;
+    SDL_TextEditingEvent edit;
     SDL_UserEvent user;
     uint8_t padding[128];
 } SDL_Event;
@@ -64,6 +88,10 @@ SDL_Window *SDL_CreateWindow(const char *title, int w, int h, uint64_t flags);
 uint32_t SDL_GetWindowID(SDL_Window *window);
 bool SDL_GetWindowSize(SDL_Window *window, int *w, int *h);
 void SDL_DestroyWindow(SDL_Window *window);
+bool SDL_StartTextInput(SDL_Window *window);
+bool SDL_StopTextInput(SDL_Window *window);
+bool SDL_TextInputActive(SDL_Window *window);
+bool SDL_SetTextInputArea(SDL_Window *window, const SDL_Rect *area, int cursor);
 SDL_Renderer *SDL_CreateRenderer(SDL_Window *window, const char *name);
 void SDL_DestroyRenderer(SDL_Renderer *renderer);
 bool SDL_SetRenderDrawColor(SDL_Renderer *renderer, uint8_t r, uint8_t g, uint8_t b, uint8_t a);

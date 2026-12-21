@@ -10,9 +10,10 @@ The [package guide](../packages/blas/README.md) shows normal usage.
 `Blas.open()` loads a trusted native library at runtime. It looks for
 `libopenblas.so.0` on Linux, `libopenblas.dll` on Windows, or the system
 Accelerate framework on macOS. Without OpenBLAS, Linux tries
-`libblas.so.3` and an optional `liblapacke.so.3`. Accelerate is a CBLAS
-provider; use a separate LP64 provider for LAPACKE when the selected library
-does not export those symbols. There is no provider download, native build,
+`libblas.so.3`. When the Linux provider does not include LAPACKE, the
+loader also tries `liblapacke.so.3`, including when the CBLAS library is
+OpenBLAS. Accelerate supplies CBLAS; use a separate LP64 provider for
+LAPACKE on macOS when needed. There is no provider download, native build,
 or implicit link dependency.
 
 `unsafe Blas.open_path(cblas, lapacke: Option<str>)` accepts absolute paths
@@ -140,8 +141,22 @@ bounds, typed shape/range mismatches, and compile-time rejection of
 owner resizing, conflicting aliases, and storing borrowed windows. Native
 GEMM and Cholesky cases check sub-window output and padding, typed
 shape errors before a write, and a non-positive-definite borrowed input.
-A committed independent NumPy/SciPy oracle for every routine and an
-all-vendor native CI matrix are not covered by the evidence here.
+The [independent NumPy/SciPy fixtures](../packages/blas/src/oracle_tests.ct)
+exercise each of the 12 CBLAS and 12 LAPACKE-backed operations in both
+precisions against committed golden values. The checks use a mixed
+absolute/relative tolerance of `2e-12` for `f64` or `5e-5` for `f32`,
+scaled by `max(1, abs(expected))`. To require native passes in both
+build modes instead of accepting optional-driver skips, run
+`python3 tests/check_blas.py --carrot target/ci/carrot`; use
+`--cblas /absolute/path --lapacke /absolute/path` for explicit trusted
+providers, or `--cblas-only` for a CBLAS-only provider such as
+Accelerate. The general eigenvalue check ignores
+vendor-dependent ordering; the existing SVD reconstruction test
+independently tests the vectors. The
+[generator](../packages/blas/bindings/make_oracles.py) needs NumPy 2.3.5,
+SciPy 1.17.0, and a Carrot formatter; running the checked-in tests
+requires no Python. A full multi-vendor native CI matrix is still
+separate from these tests.
 
 [The GEMM harness](../benches/blas/gemm.ct) benchmarks identical
 deterministic row-major `f64` inputs using `math.DynMatrix.times` and

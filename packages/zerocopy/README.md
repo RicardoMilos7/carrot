@@ -23,6 +23,15 @@ destination, and may leave a partially written new file on error. Use
 `clone_file_with_kernel(..., false)` to avoid native filesystem work on the
 calling thread.
 
+For macOS, `clone_file_allowing_metadata` opts into copy-on-write
+[`fclonefileat`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2)
+on compatible filesystems. It validates the opened file and asks the kernel
+to create the destination without replacing an existing entry. Unlike the
+data-only API, this path can carry source permissions, extended attributes,
+and other native metadata; it does not request source ownership or ACL
+preservation. When cloning is unsupported or the paths span filesystems,
+only the file contents are copied. Other native errors are not hidden.
+
 On Linux, `Pipe.new()` creates independent nonblocking read and write handles.
 Their standard Read/Write operations use reactor readiness. `splice` moves
 data between pipes; `tee` duplicates it without consuming the input.

@@ -646,6 +646,12 @@ jobs:
       - name: Check the proxy package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_proxy
+      - name: Check native Linux BLAS and LAPACKE oracles
+        if: matrix.part == 'tools-pkg-native'
+        run: |
+          bash .github/scripts/retry.sh sudo apt-get update
+          bash .github/scripts/retry.sh sudo apt-get install -y --no-install-recommends libopenblas0-pthread liblapacke
+          python tests/check_blas.py --carrot target/ci/carrot
       # The `graphics` official package (issue #619; spec/graphics.md): paths, fills, strokes, gradients, rasterizer, SVG renderer.
       - name: Check the graphics package
         if: matrix.part == 'tools-pkg-native'

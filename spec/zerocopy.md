@@ -25,6 +25,13 @@ and socket paths from portable buffered transport.
   The source must be a stable regular file. Only file content is copied.
   The destination is created exclusively, so an existing path is never
   replaced. A failure during copying may leave a partial new file.
+  On macOS, `clone_file_allowing_metadata` opts into fclonefileat on an
+  opened descriptor verified to be a regular file. The native operation
+  does not replace existing entries. It can copy permissions and extended
+  attributes but does not request source ownership or ACL preservation.
+  Only unsupported-operation and cross-volume errors take the data-only
+  fallback; other native errors propagate. `clone_file` on macOS remains
+  data-only and intentionally does not choose fclonefileat.
 - **ZC5. Pipes.** Linux owns separate close-on-exec read/write handles.
   Ordinary reads and writes wait through reactor readiness. A closed
   reader produces an error without terminating the process. One-shot
@@ -34,12 +41,14 @@ and socket paths from portable buffered transport.
   short progress. Filesystem work can still block. On other targets the
   pipe constructor rejects with Unsupported; no buffered tee can preserve
   its non-consuming semantics.
-- **ZC6. Not shipped.** Native macOS/Windows socket transfers and filesystem
-  clones remain follow-ups.
+- **ZC6. Not shipped.** Native macOS/Windows socket transfers, native
+  data-only macOS clones, and Windows filesystem clones remain follow-ups.
 
 Verification: `carrot test packages/zerocopy` and the release variant cover
 byte-exact offset copies, forced fallback, EOF, cursor preservation, loopback
 transfer, EPIPE without process termination, clone independence after a
 write to the new file, refusing to replace an existing destination,
-pipe duplication and consumption, and a file–pipe–TCP contact-free loop
-through 127.0.0.1 and back to a file.
+pipe duplication and consumption, and a file–pipe–TCP loop through
+127.0.0.1. Tests inject native clone errors to exercise real fallback and
+the no-replacement policy. macOS tests additionally check a dangling
+destination symlink and metadata behavior where the filesystem supports it.

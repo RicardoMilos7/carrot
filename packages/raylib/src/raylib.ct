@@ -50,6 +50,35 @@ type Vector4 = raw.Vector4
 /// ```
 type Rectangle = raw.Rectangle
 
+/// A button sampled for the last completed event poll.
+///
+/// ```
+/// use raylib.ButtonState
+/// let neutral = ButtonState { down: false, pressed: false, released: false }
+/// assert(!neutral.down)
+/// ```
+struct ButtonState : Copy, Clone, Debug {
+    down: bool,
+    pressed: bool,
+    released: bool,
+}
+
+/// A named mouse button from raylib’s native numbering.
+///
+/// ```
+/// use raylib.MouseButton
+/// assert(MouseButton.Left != MouseButton.Right)
+/// ```
+enum MouseButton : Copy, Clone, Debug, Eq {
+    Left,
+    Right,
+    Middle,
+    Side,
+    Extra,
+    Forward,
+    Back,
+}
+
 /// A camera transform for 2D coordinates.
 ///
 /// ```
@@ -110,6 +139,15 @@ priv struct Api {
     get_frame_time: c fn(): f32,
     set_config_flags: c fn(u32),
     is_key_down: c fn(i32): u8,
+    is_key_pressed: c fn(i32): u8,
+    is_key_released: c fn(i32): u8,
+    is_mouse_down: c fn(i32): u8,
+    is_mouse_pressed: c fn(i32): u8,
+    is_mouse_released: c fn(i32): u8,
+    mouse_wheel: c fn(): raw.Vector2,
+    is_gamepad_down: c fn(i32, i32): u8,
+    is_gamepad_pressed: c fn(i32, i32): u8,
+    is_gamepad_released: c fn(i32, i32): u8,
     is_gamepad_available: c fn(i32): u8,
     get_gamepad_axis_movement: c fn(i32, i32): f32,
     get_mouse_position: c fn(): raw.Vector2,
@@ -163,6 +201,15 @@ Api {
             get_frame_time: lib.symbol("GetFrameTime").map_err(library_error)? as c fn(): f32,
             set_config_flags: lib.symbol("SetConfigFlags").map_err(library_error)? as c fn(u32),
             is_key_down: lib.symbol("IsKeyDown").map_err(library_error)? as c fn(i32): u8,
+            is_key_pressed: lib.symbol("IsKeyPressed").map_err(library_error)? as c fn(i32): u8,
+            is_key_released: lib.symbol("IsKeyReleased").map_err(library_error)? as c fn(i32): u8,
+            is_mouse_down: lib.symbol("IsMouseButtonDown").map_err(library_error)? as c fn(i32): u8,
+            is_mouse_pressed: lib.symbol("IsMouseButtonPressed").map_err(library_error)? as c fn(i32): u8,
+            is_mouse_released: lib.symbol("IsMouseButtonReleased").map_err(library_error)? as c fn(i32): u8,
+            mouse_wheel: lib.symbol("GetMouseWheelMoveV").map_err(library_error)? as c fn(): raw.Vector2,
+            is_gamepad_down: lib.symbol("IsGamepadButtonDown").map_err(library_error)? as c fn(i32, i32): u8,
+            is_gamepad_pressed: lib.symbol("IsGamepadButtonPressed").map_err(library_error)? as c fn(i32, i32): u8,
+            is_gamepad_released: lib.symbol("IsGamepadButtonReleased").map_err(library_error)? as c fn(i32, i32): u8,
             is_gamepad_available: lib.symbol("IsGamepadAvailable").map_err(library_error)? as c fn(i32): u8,
             get_gamepad_axis_movement: lib.symbol("GetGamepadAxisMovement").map_err(library_error)? as c fn(
                 i32,
@@ -684,6 +731,39 @@ Session {
         Result.Ok(())
     }
 
+    /// Close the current window after releasing all of its textures, fonts
+    /// and models. CPU images and audio stay alive, and the same session
+    /// can open another window. Old GPU resource IDs are invalid.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session}
+    /// fn reset_window(ray: &mut Session): Result<(), RayError> {
+    ///     ray.close_window()?
+    ///     ray.open_window(320, 200, "New window")
+    /// }
+    /// ```
+    fn close_window(&mut self): Result<(), RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        unsafe { self.release_window() }
+        Result.Ok(())
+    }
+
+    priv unsafe fn release_window(&mut self) {
+        while let Option.Some(model) = self.models.pop() {
+            (self.api.unload_model)(model.raw)
+        }
+        while let Option.Some(font) = self.fonts.pop() {
+            (self.api.unload_font)(font.raw)
+        }
+        while let Option.Some(texture) = self.textures.pop() {
+            (self.api.unload_texture)(texture.raw)
+        }
+        (self.api.close_window)()
+        self.window = false
+    }
+
     /// Set the render-loop frames-per-second target, or zero to disable it.
     ///
     /// ```
@@ -751,6 +831,71 @@ Session {
         unsafe { Result.Ok((self.api.is_key_down)(key) != 0) }
     }
 
+    /// Sample whether a key is held or changed since the previous frame.
+    ///
+    /// ```
+    /// use raylib.{ButtonState, RayError, Session}
+    /// fn jump(ray: &Session): Result<ButtonState, RayError> {
+    ///     ray.key_state(32)
+    /// }
+    /// ```
+    fn key_state(&self, key: i32): Result<ButtonState, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        if key < 0 || key >= 512 {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe { Result.Ok(ButtonState {
+                down: (self.api.is_key_down)(key) != 0,
+                pressed: (self.api.is_key_pressed)(key) != 0,
+                released: (self.api.is_key_released)(key) != 0,
+            }) }
+    }
+
+    /// Sample held, pressed, and released state for a named mouse button.
+    ///
+    /// ```
+    /// use raylib.{ButtonState, MouseButton, RayError, Session}
+    /// fn click(ray: &Session): Result<ButtonState, RayError> {
+    ///     ray.mouse_button(MouseButton.Left)
+    /// }
+    /// ```
+    fn mouse_button(&self, button: MouseButton): Result<ButtonState, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        let code = match button {
+            MouseButton.Left => 0,
+            MouseButton.Right => 1,
+            MouseButton.Middle => 2,
+            MouseButton.Side => 3,
+            MouseButton.Extra => 4,
+            MouseButton.Forward => 5,
+            MouseButton.Back => 6,
+        }
+        unsafe { Result.Ok(ButtonState {
+                down: (self.api.is_mouse_down)(code) != 0,
+                pressed: (self.api.is_mouse_pressed)(code) != 0,
+                released: (self.api.is_mouse_released)(code) != 0,
+            }) }
+    }
+
+    /// Read horizontal and vertical wheel motion from the previous event poll.
+    ///
+    /// ```
+    /// use raylib.{RayError, Session, Vector2}
+    /// fn scroll(ray: &Session): Result<Vector2, RayError> {
+    ///     ray.mouse_wheel()
+    /// }
+    /// ```
+    fn mouse_wheel(&self): Result<Vector2, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        unsafe { Result.Ok((self.api.mouse_wheel)()) }
+    }
+
     /// Read current cursor position in window coordinates.
     ///
     /// ```
@@ -786,6 +931,35 @@ Session {
                 return Result.Ok(Option.None)
             }
             Result.Ok(Option.Some((self.api.get_gamepad_axis_movement)(pad, axis)))
+        }
+    }
+
+    /// Sample a raylib gamepad button code (1–17), or return None for an
+    /// absent controller. Unlike keyboard state, missing hardware is distinct
+    /// from a released button.
+    ///
+    /// ```
+    /// use raylib.{ButtonState, RayError, Session}
+    /// fn dpad_up(ray: &Session): Result<Option<ButtonState>, RayError> {
+    ///     ray.gamepad_button(0, 1)
+    /// }
+    /// ```
+    fn gamepad_button(&self, pad: i32, button: i32): Result<Option<ButtonState>, RayError> {
+        if !self.window {
+            return Result.Err(RayError.Window)
+        }
+        if pad < 0 || pad >= 4 || button < 1 || button > 17 {
+            return Result.Err(RayError.InvalidArgument)
+        }
+        unsafe {
+            if (self.api.is_gamepad_available)(pad) == 0 {
+                return Result.Ok(Option.None)
+            }
+            Result.Ok(Option.Some(ButtonState {
+                    down: (self.api.is_gamepad_down)(pad, button) != 0,
+                    pressed: (self.api.is_gamepad_pressed)(pad, button) != 0,
+                    released: (self.api.is_gamepad_released)(pad, button) != 0,
+                }))
         }
     }
 
@@ -1024,17 +1198,8 @@ Session : Drop {
             if self.audio {
                 (self.api.close_audio_device)()
             }
-            for model in self.models.iter() {
-                (self.api.unload_model)(model.raw)
-            }
-            for font in self.fonts.iter() {
-                (self.api.unload_font)(font.raw)
-            }
-            for texture in self.textures.iter() {
-                (self.api.unload_texture)(texture.raw)
-            }
             if self.window {
-                (self.api.close_window)()
+                self.release_window()
             }
             for image in self.images.iter() {
                 (self.api.unload_image)(image.raw)

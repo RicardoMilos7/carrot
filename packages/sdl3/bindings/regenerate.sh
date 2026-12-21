@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 raw = Path(sys.argv[1])
 raw.write_text(re.sub(
-    r"^(struct SDL_(?:WindowEvent|KeyboardEvent|MouseMotionEvent|MouseButtonEvent|UserEvent): C, Copy) \{",
+    r"^(struct SDL_(?:WindowEvent|KeyboardEvent|MouseMotionEvent|MouseButtonEvent|MouseWheelEvent|TextInputEvent|TextEditingEvent|UserEvent): C, Copy) \{",
     r"\1, Clone {", raw.read_text(), flags=re.M,
 ))
 PY

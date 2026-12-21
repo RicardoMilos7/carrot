@@ -13,6 +13,15 @@ priv use raw
 /// ```
 type FRect = raw.SDL_FRect
 
+/// An integer rectangle in window coordinates, e.g. for IME candidate positioning.
+///
+/// ```
+/// use sdl3.Rect
+/// let field = Rect { x: 8, y: 8, w: 240, h: 24 }
+/// assert_eq(field.h, 24)
+/// ```
+type Rect = raw.SDL_Rect
+
 priv static mut ACTIVE: bool = false
 priv static mut NEXT_TOKEN: u64 = 1
 
@@ -131,25 +140,31 @@ Config {
     }
 }
 
-/// A sampled event with detached numeric values or a preserved native event tag.
+/// A sampled event with detached numeric or owned text values.
+/// Unhandled tags, including oversized text, are preserved as Other.
 ///
 /// ```
 /// use sdl3
 /// let _event = sdl3.Event.Wake(73)
 /// ```
-enum Event : Copy, Clone, Debug {
+enum Event : Clone, Debug {
     Quit,
     Wake(i32),
     WindowClose(u32),
     Resized(u32, i32, i32),
+    PixelSize(u32, i32, i32),
+    Focus { window: u32, focused: bool },
+    Text { window: u32, text: String },
+    Composition { window: u32, text: String, start: i32, length: i32 },
     Key { window: u32, scancode: u32, key: u32, modifiers: u16, pressed: bool, repeat: bool },
     Pointer { window: u32, x: f32, y: f32, dx: f32, dy: f32 },
     MouseButton { window: u32, button: u8, pressed: bool, clicks: u8, x: f32, y: f32 },
+    Wheel { window: u32, dx: f32, dy: f32, pointer_x: f32, pointer_y: f32 },
     Other(u32),
 }
 
-/// A bounded, allocation-free drain of the SDL queue. The borrow prevents
-/// mutating the session until the iterator is no longer in use.
+/// A bounded drain of the SDL queue. Numeric events do not allocate; text
+/// events copy their temporary SDL payload. The iterator borrows the session.
 ///
 /// ```
 /// use sdl3.{Event, Events, Session}
@@ -202,6 +217,10 @@ priv struct Api {
     get_window_id: c fn(CPtr<raw.SDL_Window>): u32,
     get_window_size: c fn(CPtr<raw.SDL_Window>, CPtr<i32>, CPtr<i32>): u8,
     destroy_window: c fn(CPtr<raw.SDL_Window>),
+    start_text_input: c fn(CPtr<raw.SDL_Window>): u8,
+    stop_text_input: c fn(CPtr<raw.SDL_Window>): u8,
+    text_input_active: c fn(CPtr<raw.SDL_Window>): u8,
+    set_text_input_area: c fn(CPtr<raw.SDL_Window>, CPtr<raw.SDL_Rect>, i32): u8,
     create_renderer: c fn(CPtr<raw.SDL_Window>, CPtr<CChar>): CPtr<raw.SDL_Renderer>,
     destroy_renderer: c fn(CPtr<raw.SDL_Renderer>),
     set_render_draw_color: c fn(CPtr<raw.SDL_Renderer>, u8, u8, u8, u8): u8,
@@ -256,6 +275,18 @@ Api {
                 CPtr<i32>,
             ): u8,
             destroy_window: lib.symbol("SDL_DestroyWindow").map_err(library_error)? as c fn(CPtr<raw.SDL_Window>),
+            start_text_input: lib.symbol("SDL_StartTextInput").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Window>,
+            ): u8,
+            stop_text_input: lib.symbol("SDL_StopTextInput").map_err(library_error)? as c fn(CPtr<raw.SDL_Window>): u8,
+            text_input_active: lib.symbol("SDL_TextInputActive").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Window>,
+            ): u8,
+            set_text_input_area: lib.symbol("SDL_SetTextInputArea").map_err(library_error)? as c fn(
+                CPtr<raw.SDL_Window>,
+                CPtr<raw.SDL_Rect>,
+                i32,
+            ): u8,
             create_renderer: lib.symbol("SDL_CreateRenderer").map_err(library_error)? as c fn(
                 CPtr<raw.SDL_Window>,
                 CPtr<CChar>,
@@ -389,6 +420,26 @@ priv struct AudioRecord {
     stream: CPtr<raw.SDL_AudioStream>,
     input_frame: usize,
     output_frame: usize,
+}
+
+// SDL owns these temporary UTF-8 bytes only until another event is polled.
+priv unsafe fn copy_event_text(source: CPtr<CChar>): Option<String> {
+    if source.is_null() {
+        return Option.None
+    }
+    let bytes = source as CPtr<u8>
+    let mut length: usize = 0
+    while length <= 65536 && *(bytes + length) != 0 {
+        length += 1
+    }
+    if length > 65536 {
+        return Option.None
+    }
+    let mut copy = List<u8>.with_capacity(length)
+    for i in 0..length {
+        copy.push(*(bytes + i))
+    }
+    Option.Some(String.from_utf8_lossy(copy.as_slice()))
 }
 
 priv fn dimensions(width: i32, height: i32): bool {
@@ -613,6 +664,67 @@ Session {
             (self.api.destroy_window)(entry.window)
         }
         Result.Ok(())
+    }
+
+    /// Enable native text input and IME events for this window. Call when a
+    /// text field takes focus; some platforms may open a software keyboard.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn edit(s: &mut Session, window: WindowId): Result<(), SdlError> {
+    ///     s.start_text_input(window)
+    /// }
+    /// ```
+    fn start_text_input(&mut self, id: WindowId): Result<(), SdlError> {
+        let i = self.locate_window(id)?
+        unsafe { self.api.check((self.api.start_text_input)(self.windows[i].window)) }
+    }
+
+    /// Stop text/IME input when the field loses focus.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn end(s: &mut Session, window: WindowId): Result<(), SdlError> {
+    ///     s.stop_text_input(window)
+    /// }
+    /// ```
+    fn stop_text_input(&mut self, id: WindowId): Result<(), SdlError> {
+        let i = self.locate_window(id)?
+        unsafe { self.api.check((self.api.stop_text_input)(self.windows[i].window)) }
+    }
+
+    /// Whether this window is accepting text and IME input.
+    ///
+    /// ```
+    /// use sdl3.{SdlError, Session, WindowId}
+    /// fn active(s: &Session, window: WindowId): Result<bool, SdlError> {
+    ///     s.text_input_active(window)
+    /// }
+    /// ```
+    fn text_input_active(&self, id: WindowId): Result<bool, SdlError> {
+        let i = self.locate_window(id)?
+        unsafe { Result.Ok((self.api.text_input_active)(self.windows[i].window) != 0) }
+    }
+
+    /// Set the anchor rectangle and horizontal caret offset in window
+    /// coordinates so the OS can position candidate UI near the field.
+    ///
+    /// ```
+    /// use sdl3.{Rect, SdlError, Session, WindowId}
+    /// fn place(s: &mut Session, window: WindowId): Result<(), SdlError> {
+    ///     s.set_text_input_area(window, Rect { x: 8, y: 4, w: 240, h: 18 }, cursor: 15)
+    /// }
+    /// ```
+    fn set_text_input_area(&mut self, id: WindowId, area: Rect, cursor: i32 = 0): Result<(), SdlError> {
+        if area.w < 0 || area.h < 0 || cursor < 0 || cursor > area.w {
+            return Result.Err(SdlError.InvalidArgument)
+        }
+        let i = self.locate_window(id)?
+        unsafe {
+            self.api.check(
+                (self.api.set_text_input_area)(self.windows[i].window, (&area) as CPtr<raw.SDL_Rect>, cursor),
+            )
+        }
     }
 
     /// Attach a 2D renderer to the specified window.
@@ -936,8 +1048,8 @@ Session {
         }
     }
 
-    /// Borrow the session and drain at most `limit` events without allocating.
-    /// Create a new iterator to poll again after the queue empties.
+    /// Borrow the session and drain at most `limit` events. Numeric events
+    /// do not allocate. Create a new iterator to poll again after it empties.
     ///
     /// ```
     /// use sdl3.{Event, Session}
@@ -978,7 +1090,28 @@ Session {
                         let info = item.window
                         Event.Resized(info.window_id, info.data1, info.data2)
                     }
+                    0x207 => {
+                        let info = item.window
+                        Event.PixelSize(info.window_id, info.data1, info.data2)
+                    }
+                    0x20e | 0x20f => Event.Focus { window: item.window.window_id, focused: kind == 0x20e },
                     0x210 => Event.WindowClose(item.window.window_id),
+                    0x302 => {
+                        let info = item.edit
+                        if let Option.Some(text) = copy_event_text(info.text) {
+                            Event.Composition { window: info.window_id, text, start: info.start, length: info.length }
+                        } else {
+                            Event.Other(kind)
+                        }
+                    }
+                    0x303 => {
+                        let info = item.text
+                        if let Option.Some(text) = copy_event_text(info.text) {
+                            Event.Text { window: info.window_id, text }
+                        } else {
+                            Event.Other(kind)
+                        }
+                    }
                     0x300 | 0x301 => {
                         let info = item.key
                         Event.Key {
@@ -1003,6 +1136,17 @@ Session {
                             clicks: info.clicks,
                             x: info.x,
                             y: info.y,
+                        }
+                    }
+                    0x403 => {
+                        let info = item.wheel
+                        let sign: f32 = if info.direction == 1 { -1.0 } else { 1.0 }
+                        Event.Wheel {
+                            window: info.window_id,
+                            dx: sign * info.x,
+                            dy: sign * info.y,
+                            pointer_x: info.mouse_x,
+                            pointer_y: info.mouse_y,
                         }
                     }
                     _ => Event.Other(kind),
@@ -1262,5 +1406,12 @@ test "SDL 3.2 event and audio layouts" {
     assert_eq(raw.SDL_Event.size(), 128)?
     assert_eq(raw.SDL_Event.align(), 8)?
     assert_eq(raw.SDL_AudioSpec.size(), 12)?
+    assert_eq(raw.SDL_MouseWheelEvent.size(), 48)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[7].offset, 32)?
+    assert_eq(raw.SDL_MouseWheelEvent.fields[9].offset, 40)?
+    assert_eq(raw.SDL_TextInputEvent.size(), 32)?
+    assert_eq(raw.SDL_TextInputEvent.fields[4].offset, 24)?
+    assert_eq(raw.SDL_TextEditingEvent.size(), 40)?
+    assert_eq(raw.SDL_TextEditingEvent.fields[5].offset, 32)?
     unsafe { assert(Session.open_path("relative").is_err())? }
 }

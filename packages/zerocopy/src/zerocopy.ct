@@ -184,6 +184,82 @@ c {
     priv fn ioctl(fd: i32, command: usize, ...): i32
 }
 
+// Relevant fields from Darwin sys/attr.h. Asking for only ATTR_CMN_OBJTYPE
+// keeps the response two uint32s, independent of the platform stat layout.
+priv struct DarwinAttrList : C {
+    bitmap_count: u16,
+    reserved: u16,
+    common: u32,
+    volume: u32,
+    directory: u32,
+    file: u32,
+    fork: u32,
+}
+
+c {
+    priv fn fgetattrlist(
+        fd: i32,
+        attrs: CPtr<DarwinAttrList>,
+        output: CPtr<u32>,
+        size: usize,
+        flags: usize,
+    ): i32
+    priv fn fclonefileat(fd: i32, dirfd: i32, dest: CPtr<CChar>, flags: u32): i32
+    priv fn __error(): CPtr<i32>
+}
+
+priv fn darwin_clone_unsupported(code: i32): bool {
+    code == 18 || code == 45 || code == 78 || code == 102
+}
+
+priv fn darwin_clone_result(code: i32, size: u64, dest: str): Result<Option<Transfer>, IoError> {
+    if code == 0 {
+        return Result.Ok(Option.Some(Transfer { bytes: size, zero_copy: size > 0 }))
+    }
+    if darwin_clone_unsupported(code) {
+        return Result.Ok(Option.None)
+    }
+    Result.Err(IoError.Write { path: dest.to_string(), kind: __io_kind(code), os_code: Option.Some(code) })
+}
+
+priv fn darwin_clone_open_file(input: &File, source: str, dest: str, size: u64): Result<Option<Transfer>, IoError> {
+    if os != Os.MacOs {
+        return Result.Ok(Option.None)
+    }
+    let input_fd = input.as_raw_fd() as i32
+    let requested = DarwinAttrList {
+        bitmap_count: 5,
+        reserved: 0,
+        common: 8,
+        volume: 0,
+        directory: 0,
+        file: 0,
+        fork: 0,
+    }
+    let mut buffer: [u32; 2] = [0; 2]
+    // fclonefileat accepts more than regular files, so confirm the object
+    // kind on the same descriptor that the clone will actually consume.
+    let checked = unsafe {
+        fgetattrlist(input_fd, (&requested) as CPtr<DarwinAttrList>, (&mut buffer[0]) as CPtr<u32>, 8, 0)
+    }
+    if checked != 0 {
+        let code = unsafe { *__error() }
+        if darwin_clone_unsupported(code) {
+            return Result.Ok(Option.None)
+        }
+        return Result.Err(IoError.Read { path: source.to_string(), kind: __io_kind(code), os_code: Option.Some(code) })
+    }
+    if buffer[0] != 8 || buffer[1] != 1 {
+        return Result.Err(IoError.InvalidInput)
+    }
+    let target = CString.from(dest)
+    // AT_FDCWD, CLONE_NOFOLLOW and CLONE_NOOWNERCOPY. The kernel creates
+    // the absent name atomically; it never replaces the existing entry.
+    let status = unsafe { fclonefileat(input_fd, -2, target.as_ptr(), 3) }
+    let code = if status == 0 { 0 } else { unsafe { *__error() } }
+    darwin_clone_result(code, size, dest)
+}
+
 /// Clone a regular file into a fresh destination. Linux tries a copy-on-write
 /// clone first; a filesystem that declines it and other hosts use a bounded
 /// buffered copy. The source must not change during the call. This copies
@@ -216,6 +292,37 @@ fn clone_file(source: str, dest: str): Result<Transfer, IoError> {
 /// }
 /// ```
 fn clone_file_with_kernel(source: str, dest: str, kernel: bool): Result<Transfer, IoError> {
+    clone_file_impl(source, dest, kernel, |_, _, _, _| Result.Ok(Option.None))
+}
+
+/// Clone into a fresh destination, allowing the macOS clone operation to
+/// preserve native metadata such as permissions and extended attributes.
+/// It does not request source ownership or ACL preservation. If cloning is
+/// unavailable or the paths span filesystems, the data-only copy is used.
+/// Other errors are returned unchanged; an existing name is never replaced.
+/// Choose `clone_file` if carrying native metadata is not acceptable.
+///
+/// ```
+/// # use zerocopy
+/// # use tempfile
+/// let temp = tempfile.TempDir.new().unwrap()
+/// let source = temp.join("original")
+/// let destination = temp.join("new")
+/// write_file(source.as_str(), "radish").unwrap()
+/// let copy = zerocopy.clone_file_allowing_metadata(source.as_str(), destination.as_str()).unwrap()
+/// assert_eq(copy.bytes, 6)
+/// assert_eq(read_to_string(destination.as_str()).unwrap().as_str(), "radish")
+/// ```
+fn clone_file_allowing_metadata(source: str, dest: str): Result<Transfer, IoError> {
+    clone_file_impl(source, dest, true, darwin_clone_open_file)
+}
+
+priv fn clone_file_impl<F: FnOnce(&File, str, str, u64): Result<Option<Transfer>, IoError>>(
+    source: str,
+    dest: str,
+    kernel: bool,
+    native: F,
+): Result<Transfer, IoError> {
     if source.is_empty() || dest.is_empty() || source.contains("\0") || dest.contains("\0") {
         return Result.Err(IoError.InvalidInput)
     }
@@ -225,6 +332,9 @@ fn clone_file_with_kernel(source: str, dest: str, kernel: bool): Result<Transfer
     }
     validate_range(0, before.size)?
     let mut input = File.open(source)?
+    if let Option.Some(cloned) = native(&input, source, dest, before.size)? {
+        return Result.Ok(cloned)
+    }
     let mut options = std.fs.OpenOptions.new()
     options.create_new(true)
     options.write(true)
@@ -926,5 +1036,101 @@ test "Linux splice preserves file offsets and crosses a loopback socket" {
         assert_eq(out.seek(SeekFrom.Current(0))?, 6)?
         out.close()?
         assert_eq(read_to_string(dest.as_str())?.as_str(), ".234..")?
+    }
+}
+
+test "clone policy falls back on Darwin capability and cross-volume errors only" {
+    let dir = tempfile.TempDir.new()?
+    let input = dir.join("input")
+    let fallback = dir.join("new")
+    let not_created = dir.join("not-created")
+    write_file(input.as_str(), "carrot")?
+    assert(darwin_clone_result(18, 6, fallback.as_str())?.is_none())?
+    assert(darwin_clone_result(78, 6, fallback.as_str())?.is_none())?
+    assert(darwin_clone_result(102, 6, fallback.as_str())?.is_none())?
+    let copied = clone_file_impl(input.as_str(), fallback.as_str(), false, |_, _, path, size| {
+        darwin_clone_result(45, size, path)
+    })?
+    assert_eq(copied, Transfer { bytes: 6, zero_copy: false })?
+    assert_eq(read_to_string(fallback.as_str())?.as_str(), "carrot")?
+    let rejected = clone_file_impl(input.as_str(), not_created.as_str(), false, |_, _, path, size| {
+        darwin_clone_result(13, size, path)
+    })
+    assert_eq(rejected.err().unwrap().os_code(), Option.Some(13))?
+    assert(!std.fs.exists(not_created.as_str()))?
+    let existing = clone_file_impl(input.as_str(), fallback.as_str(), false, |_, _, path, size| {
+        darwin_clone_result(17, size, path)
+    })
+    assert_eq(existing.err().unwrap().os_code(), Option.Some(17))?
+    assert_eq(read_to_string(fallback.as_str())?.as_str(), "carrot")?
+}
+
+test "metadata opt-in never replaces an existing destination" {
+    let dir = tempfile.TempDir.new()?
+    let input = dir.join("input")
+    let output = dir.join("output")
+    let empty = dir.join("empty")
+    write_file(input.as_str(), "carrot")?
+    assert_eq(clone_file_allowing_metadata(input.as_str(), output.as_str())?.bytes, 6)?
+    assert_eq(read_to_string(output.as_str())?.as_str(), "carrot")?
+    assert(
+        clone_file_allowing_metadata(input.as_str(), output.as_str()).err().unwrap().kind() ==
+            IoErrorKind.AlreadyExists,
+    )?
+    assert_eq(read_to_string(output.as_str())?.as_str(), "carrot")?
+    assert(clone_file_allowing_metadata(dir.path(), empty.as_str()).err().unwrap().kind() == IoErrorKind.InvalidInput)?
+    assert(!std.fs.exists(empty.as_str()))?
+}
+
+c {
+    priv fn fsetxattr(fd: i32, name: CPtr<CChar>, data: CPtr<u8>, size: usize, position: u32, flags: i32): i32
+    priv fn fgetxattr(fd: i32, name: CPtr<CChar>, out: CPtr<u8>, size: usize, position: u32, flags: i32): isize
+    priv fn symlink(target: CPtr<CChar>, name: CPtr<CChar>): i32
+}
+
+test "Darwin clone keeps native metadata opt in and never follows a destination symlink" {
+    if os == Os.MacOs {
+        let dir = tempfile.TempDir.new()?
+        let input = dir.join("input")
+        let copied = dir.join("data")
+        let clone = dir.join("clone")
+        let alias = dir.join("symlink")
+        let missing = dir.join("missing")
+        let mut origin = File.create(input.as_str())?
+        origin.write_all("cloned".as_bytes())?
+        let name = CString.from("com.carrot.zerocopy-fixture")
+        let marker: [u8; 1] = [42]
+        let origin_fd = origin.as_raw_fd() as i32
+        let status = unsafe { fsetxattr(origin_fd, name.as_ptr(), (&marker[0]) as CPtr<u8>, 1, 0, 0) }
+        let no_xattrs = status != 0 && darwin_clone_unsupported(unsafe { *__error() })
+        assert(status == 0 || no_xattrs)?
+        origin.close()?
+
+        assert_eq(clone_file(input.as_str(), copied.as_str())?.bytes, 6)?
+        let result = clone_file_allowing_metadata(input.as_str(), clone.as_str())?
+        assert_eq(result.bytes, 6)?
+        if !no_xattrs {
+            let plain_file = File.open(copied.as_str())?
+            let clone_file = File.open(clone.as_str())?
+            let data_fd = plain_file.as_raw_fd() as i32
+            let clone_fd = clone_file.as_raw_fd() as i32
+            let mut observed: [u8; 1] = [0]
+            assert_eq(unsafe { fgetxattr(data_fd, name.as_ptr(), (&mut observed[0]) as CPtr<u8>, 1, 0, 0) }, -1)?
+            let found = unsafe { fgetxattr(clone_fd, name.as_ptr(), (&mut observed[0]) as CPtr<u8>, 1, 0, 0) }
+            if result.zero_copy {
+                assert_eq(found, 1)?
+                assert_eq(observed[0], 42)?
+            } else {
+                assert_eq(found, -1)?
+            }
+        }
+
+        let target = CString.from(missing.as_str())
+        let alias_name = CString.from(alias.as_str())
+        assert_eq(unsafe { symlink(target.as_ptr(), alias_name.as_ptr()) }, 0)?
+        assert(clone_file_allowing_metadata(input.as_str(), alias.as_str()).is_err())?
+        assert(std.fs.metadata(alias.as_str())?.is_symlink())?
+        assert(!std.fs.exists(missing.as_str()))?
+        assert_eq(read_to_string(input.as_str())?.as_str(), "cloned")?
     }
 }
