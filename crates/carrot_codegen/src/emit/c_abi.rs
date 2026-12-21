@@ -415,7 +415,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             };
             let values: Vec<_> = (index..index + n).map(|i| export.get_nth_param(i as u32).unwrap()).collect();
             if let Some(v) = self.c_unpack(&b, &values, ty, mode)? {
-                args.push(v.into());
+                args.push(self.carrot_arg_with_builders(&b, &b, v)?);
             }
             index += n;
         }

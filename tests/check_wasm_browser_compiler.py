@@ -149,7 +149,8 @@ def program_matrix(carrot, node, profile, cwd, env):
                 run([node, "--", loader, artifact, *case.args], cwd=cwd, env=env), case.expected)
         modules.append(artifact)
     for name, stdout in (("target_facts", b"32-bit browser target\n"),
-                         ("dead_native_branch", b"native browser branch omitted\n")):
+                         ("dead_native_branch", b"native browser branch omitted\n"),
+                         ("aggregate_abi", b"drop direct\ndrop closure\ndrop any\naggregate value ABI passed\n")):
         source = FIXTURES / f"{name}.ct"
         artifact = cwd / f"{name}.wasm"
         build(carrot, Case(source, source), profile, artifact, TARGET, cwd, env)

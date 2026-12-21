@@ -35,7 +35,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             // closure's own parameters.
             let mut params: Vec<BasicMetadataTypeEnum<'ctx>> = vec![ptr.into(), self.cx.bool_type().into()];
             for p in &clos.sig.params {
-                if let Some(t) = self.llvm_ty(p) {
+                if let Some(t) = self.carrot_param_type(p, false) {
                     params.push(t.into());
                 }
             }
@@ -133,9 +133,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             self.entry_builder.build_store(flag, one).map_err(llvm_err)?;
             self.flags.push((moved.clone(), flag));
         }
-        for local in &clos.func.locals {
+        for (i, local) in clos.func.locals.iter().enumerate() {
             let slot = match self.llvm_ty(&local.ty) {
-                Some(t) if !local.by_ref => Some(self.entry_builder.build_alloca(t, &local.name).map_err(llvm_err)?),
+                Some(t)
+                    if !local.by_ref
+                        && !(self.indirect_carrot_param(t) && clos.func.params.contains(&tir::LocalId(i))) =>
+                {
+                    Some(self.alloca(t, &local.name)?)
+                }
                 _ => None,
             };
             self.slots.push(slot);
@@ -166,12 +171,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         // The explicit parameters follow the record and the flag.
         let mut arg_index = 2;
         for p in &clos.func.params {
-            if self.llvm_ty(&clos.func.locals[p.0].ty).is_none() {
-                continue;
-            }
+            let Some(t) = self.llvm_ty(&clos.func.locals[p.0].ty) else { continue };
             let arg = value.get_nth_param(arg_index).expect("parameter count matches the signature");
             arg_index += 1;
-            if let Some(slot) = self.slots[p.0] {
+            if self.indirect_carrot_param(t) {
+                self.slots[p.0] = Some(arg.into_pointer_value());
+            } else if let Some(slot) = self.slots[p.0] {
                 self.builder.build_store(slot, arg).map_err(llvm_err)?;
             }
         }
@@ -300,7 +305,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         for a in args {
             let v = self.expr_mode(a, Mode::Move)?;
             if self.llvm_ty(&a.ty).is_some() {
-                values.push(self.need(v, &a.ty).into());
+                values.push(self.carrot_arg(self.need(v, &a.ty))?);
             }
         }
         self.call_closure_with(value, closure_ty, kind, &values)
@@ -323,7 +328,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let ptr_ty = self.cx.ptr_type(AddressSpace::default());
         let mut params: Vec<BasicMetadataTypeEnum<'ctx>> = vec![ptr_ty.into(), self.cx.bool_type().into()];
         for p in &sig.params {
-            if let Some(t) = self.llvm_ty(p) {
+            if let Some(t) = self.carrot_param_type(p, false) {
                 params.push(t.into());
             }
         }

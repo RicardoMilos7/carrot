@@ -26,6 +26,14 @@ runs application code before the host has initialized the module.
 The loader resolves the module relative to itself by default and may
 accept an explicitly provided path, bytes, or precompiled module.
 
+For Carrot-to-Carrot calls on this target, a large by-value aggregate
+argument occupies one Wasm scalar parameter: the address of a private
+slot for the moved or copied value. Small aggregates can still pass
+directly. The indirect representation does not borrow the caller's
+original value or change which function drops an owned value. It is
+private to the browser target and does not change `js fn`, C, WASI, or
+native calling conventions (#2005).
+
 ## Runtime and interoperation
 
 WB3. The freestanding runtime supports ordinary values, strings,
@@ -36,6 +44,14 @@ linear memory; the host checks bounds and refreshes views when memory
 grows. Ordinary successful termination and a panic or WebAssembly trap
 are distinguishable. An OS-provided signal handler, native unwinder,
 or native stack trace is not part of this target.
+
+Large by-value aggregates in private Carrot calls can use caller-provided
+storage in linear memory instead of expanding into a Wasm parameter per
+field. The callee still receives a value: mutating it does not mutate a
+copied caller value, and moving an owned value transfers its normal drop
+responsibility. This is a private compiler ABI, not a way to pass a
+JavaScript array or object into a Carrot export. The JavaScript and C
+interfaces do not change.
 
 WB4. Applications pass an explicit registry of host functions into the
 loader rather than exposing JavaScript globals to the guest. The

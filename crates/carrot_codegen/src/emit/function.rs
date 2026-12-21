@@ -3,7 +3,6 @@
 use super::{Codegen, GenResult, Glue, Mode, llvm_err, undef};
 use crate::LibraryCode;
 use carrot_tir::{self as tir, LocalKind, Ty};
-use inkwell::AddressSpace;
 use inkwell::basic_block::BasicBlock;
 use inkwell::module::Linkage;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
@@ -31,13 +30,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let unused = self.module.add_function("carrot.unused", self.cx.void_type().fn_type(&[], false), None);
         self.functions = vec![unused; program.functions.len()];
         for (i, f) in program.functions.made() {
-            let ptr_ty = self.cx.ptr_type(AddressSpace::default());
             let params: Vec<BasicMetadataTypeEnum> = f
                 .params
                 .iter()
                 .filter_map(|p| {
                     let local = &f.locals[p.0];
-                    if local.by_ref { Some(ptr_ty.into()) } else { self.llvm_ty(&local.ty) }
+                    self.carrot_param_type(&local.ty, local.by_ref)
                 })
                 .map(|t| t.into())
                 .collect();
@@ -294,9 +292,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             self.entry_builder.build_store(flag, one).map_err(llvm_err)?;
             self.flags.push((moved.clone(), flag));
         }
-        for local in &f.locals {
+        for (i, local) in f.locals.iter().enumerate() {
             let slot = match self.llvm_ty(&local.ty) {
-                Some(t) if !local.by_ref => Some(self.entry_builder.build_alloca(t, &local.name).map_err(llvm_err)?),
+                Some(t) if !local.by_ref && !(self.indirect_carrot_param(t) && f.params.contains(&tir::LocalId(i))) => {
+                    Some(self.alloca(t, &local.name)?)
+                }
                 _ => None,
             };
             self.slots.push(slot);
@@ -307,9 +307,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let arg = value.get_nth_param(arg_index).expect("parameter count matches the signature");
                 self.slots[p.0] = Some(arg.into_pointer_value());
                 arg_index += 1;
-            } else if let Some(slot) = self.slots[p.0] {
+            } else if let Some(t) = self.llvm_ty(&f.locals[p.0].ty) {
                 let arg = value.get_nth_param(arg_index).expect("parameter count matches the signature");
-                self.builder.build_store(slot, arg).map_err(llvm_err)?;
+                if self.indirect_carrot_param(t) {
+                    self.slots[p.0] = Some(arg.into_pointer_value());
+                } else if let Some(slot) = self.slots[p.0] {
+                    self.builder.build_store(slot, arg).map_err(llvm_err)?;
+                }
                 arg_index += 1;
             }
         }

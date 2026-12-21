@@ -225,6 +225,11 @@ async function exercise({app, root, snapshots}, expected) {
     const end = named(root, "Scroll end");
     assert(scroll && end, "Scrollable items missing from semantics");
     assert(scroll.contains(end), "Browser semantics lost the retained parent/child hierarchy");
+    const expectedRows = ["Scroll start", ...Array.from({length: 30}, (_, i) => `Scroll line ${i + 2}`), "Scroll end"];
+    const actualRows = semanticNodes(scroll).map(node => node.getAttribute("aria-label") ?? node.textContent)
+        .filter(name => name.startsWith("Scroll "));
+    assert(actualRows.length === expectedRows.length && actualRows.every((name, i) => name === expectedRows[i]),
+        "Wide column lost or reordered its 32 children: " + actualRows.join(", "));
     const box = app.canvas.getBoundingClientRect();
     const outside = new WheelEvent("wheel", {bubbles: true, cancelable: true, deltaY: 72,
         clientX: box.left + 1, clientY: box.top + 1});
@@ -238,6 +243,13 @@ async function exercise({app, root, snapshots}, expected) {
     await until("wheel-induced retained scroll offset", () => {
         const y = Number(named(root, "Scroll end")?.dataset.radishBounds.split(",")[1]);
         return Number.isFinite(y) && y < oldY;
+    });
+    app.canvas.dispatchEvent(new WheelEvent("wheel", {bubbles: true, cancelable: true, deltaY: 2048,
+        deltaMode: 0, ...point(app.canvas, scroll)}));
+    await until("32nd child scrolled into the viewport", () => {
+        const [, y, , height] = named(root, "Scroll end").dataset.radishBounds.split(",").map(Number);
+        const [, scrollY, , scrollHeight] = scroll.dataset.radishBounds.split(",").map(Number);
+        return y >= scrollY && y + height <= scrollY + scrollHeight + 1;
     });
 
     const canvas = app.canvas;

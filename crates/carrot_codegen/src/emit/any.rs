@@ -179,8 +179,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             let m = if p.own { Mode::Move } else { Mode::Use };
             let v = self.expr_mode(a, m)?;
-            if let Some(t) = self.llvm_ty(&p.ty) {
-                evaluated[i] = Some((t.into(), self.need(v, &p.ty).into()));
+            if let Some(t) = self.carrot_param_type(&p.ty, false) {
+                evaluated[i] = Some((t.into(), self.carrot_arg(self.need(v, &p.ty))?));
             }
         }
         let mut fn_params: Vec<BasicMetadataTypeEnum<'ctx>> = vec![ptr_ty.into()];

@@ -169,7 +169,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if self.llvm_ty(&callee.locals[p.0].ty).is_none() {
             return Ok(None);
         }
-        Ok(Some(self.need(v, &callee.locals[p.0].ty).into()))
+        Ok(Some(self.carrot_arg(self.need(v, &callee.locals[p.0].ty))?))
     }
 
     /// Calls `f` with its evaluated arguments, in parameter order; a parameter without a value takes none.
