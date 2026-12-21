@@ -801,6 +801,29 @@ test "kernel sendfile transfers an offset range without changing the source curs
     assert_eq(source.seek(SeekFrom.Current(0))?, 2)?
 }
 
+test "Windows TransmitFile completes a small send before the peer reads" {
+    if os == Os.Windows {
+        let dir = tempfile.TempDir.new()?
+        let path = dir.join("source")
+        write_file(path.as_str(), "0123456789")?
+        let mut source = File.open(path.as_str())?
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let mut outgoing = TcpStream.connect(address.as_str())?
+        let (mut incoming, _) = listener.accept()?
+        let timeout = Option.Some(Duration.from_secs(1))
+
+        // A four-byte write fits in the socket even if the peer has not called read.
+        let actual = send_file_kernel(&mut outgoing, &mut source, 6, 8, timeout)?
+        assert_eq(actual, Transfer { bytes: 4, zero_copy: true })?
+        incoming.set_read_timeout(timeout)
+        let mut data = List<u8>.new()
+        incoming.read_exact(&mut data, 4)?
+        assert_eq(data.to_text()?.as_str(), "6789")?
+        assert_eq(source.seek(SeekFrom.Current(0))?, 0)?
+    }
+}
+
 test "kernel sendfile reports a closed write side instead of raising SIGPIPE" {
     if os == Os.Linux || os == Os.MacOs {
         let directory = tempfile.TempDir.new()?
