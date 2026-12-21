@@ -701,9 +701,13 @@ jobs:
         if: matrix.part == 'tools-pkg-native'
         timeout-minutes: 10
         run: python tests/check_miniaudio.py --sanitize address-leak
-      - name: Check recorded USB descriptors and supported synthetic libusb transport
+      - name: Check USB descriptors, synthetic transport, and available virtual gadget
         if: matrix.part == 'tools-pkg-native'
         timeout-minutes: 8
+        env:
+          # This hosted VM is disposable. The check never loads modules and
+          # skips explicitly when the preprovisioned virtual device is absent.
+          CARROT_TEST_USB_EMULATOR: "1"
         run: python tests/check_usb.py
       # Headless UI tests avoid depending on a display server or GPU driver (issues #271 and #682).
       - name: Check the headless UI package
@@ -959,6 +963,64 @@ jobs:
           target/carrot_test_driver --release --repeat 20 s2_shared/stress s2_shared/shared_count_stress
           target/carrot_test_driver --release --repeat 20 s3_parallel/stress s3_parallel/nested
           target/carrot_test_driver --release --repeat 20 s2_io/stress
+
+  # This is the standard hosted ARM64 VM, the same label as the native Linux
+  # ARM64 release build. Do not start a billable runner if the repo goes private.
+  linux-arm64-native:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache ARM64 cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Install native LLVM 23
+        run: bash .github/scripts/install-arm-llvm.sh
+
+      - name: Build native Carrot (pinned toolchain)
+        run: |
+          rustup toolchain install
+          cargo build --locked --profile ci -p carrot_driver
+
+      - name: Check native ARM CPU capabilities and topology
+        run: |
+          python3 tests/check_cpu.py --carrot target/ci/carrot \
+            --expect-platform Linux --expect-arch aarch64 --require-topology
+          python3 tests/check_cpu.py --carrot target/ci/carrot --release \
+            --expect-platform Linux --expect-arch aarch64 --require-topology \
+            --write-arm-hwcap "$RUNNER_TEMP/carrot-arm-hwcap.json"
+          target/ci/carrot test --offline --lib -j1 packages/cpu
+          target/ci/carrot test --offline --lib -j1 --release packages/cpu
+
+      - name: Record verified ARM auxiliary-vector evidence
+        run: |
+          {
+            printf '### Native Linux ARM64 CPU evidence\n\n```json\n'
+            cat "$RUNNER_TEMP/carrot-arm-hwcap.json"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check native ARM affinity and NUMA topology
+        run: |
+          python3 tests/check_affinity.py --carrot target/ci/carrot \
+            --expect-platform Linux --expect-arch aarch64 \
+            --require linux-hard-affinity --require linux-numa-topology
 
   # macOS on arm64: proves the host-triple target, the C libc calls, and LLVM-C linking on Apple's
   # toolchain (issues #16, #17, #18). Homebrew's LLVM is keg-only, so point inkwell at its prefix and

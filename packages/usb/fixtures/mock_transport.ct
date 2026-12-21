@@ -4,12 +4,16 @@ use std.dylib.Library
 use usb
 
 fn main(): Result<()> {
+    task.set_workers(1)
     let args = env.args()
     assert_eq(args.len(), 2)
     let ctx = unsafe { usb.Context.open_library(args[1].as_str()) }?
     let devices = ctx.devices()?
     assert_eq(devices.len(), 1)
     assert_eq((devices[0].bus, devices[0].address, devices[0].descriptor.vendor_id), (1, 2, 0xcafe))
+    let selected = devices[0]
+    let route = ctx.port_path(selected)?
+    assert_eq(route.ports().to_list(), List.from([3 as u8, 5]))
     let mut handle = ctx.open_by_ids(0xcafe, 0xf00d)?
     assert_eq(handle.device_descriptor(20)?, devices[0].descriptor)
     let config = handle.configuration_descriptor(0, 20)?
@@ -31,14 +35,38 @@ fn main(): Result<()> {
     drop(handle)
 
     let lib = Library.open(args[1].as_str())?
+    let opens = unsafe { lib.symbol("mock_opens")? as c fn(): i32 }
+    let set_route_mode = unsafe { lib.symbol("mock_route_mode")? as c fn(i32) }
+    let before_open = unsafe { opens() }
+    unsafe { set_route_mode(1) }
+    let context = unsafe { usb.Context.open_library(args[1].as_str()) }?
+    assert_eq(context.port_path(selected)?.ports().to_list(), List.from([3 as u8, 6]))
+    assert(context.open_device_at(selected, route).err().unwrap() == usb.UsbError.NotFound)
+    unsafe { set_route_mode(2) }
+    let context = unsafe { usb.Context.open_library(args[1].as_str()) }?
+    assert(context.open_worker_at(selected, route).err().unwrap() == usb.UsbError.Unsupported)
+    let context = unsafe { usb.Context.open_library(args[1].as_str()) }?
+    unsafe { set_route_mode(3) }
+    assert(context.port_path(selected).err().unwrap() == usb.UsbError.Overflow)
+    unsafe { set_route_mode(4) }
+    assert(context.port_path(selected).err().unwrap() == usb.UsbError.BadDescriptor)
+    unsafe { set_route_mode(5) }
+    assert_eq(context.port_path(selected)?.ports().to_list(), List.from([1 as u8, 2, 3, 4, 5, 6, 7]))
+    unsafe { set_route_mode(6) }
+    assert_eq(context.port_path(selected)?.ports().len(), 0)
+    drop(context)
+    assert_eq(unsafe { opens() }, before_open)
+    unsafe { set_route_mode(2) }
+    let context = unsafe { usb.Context.open_library(args[1].as_str()) }?
+    drop(context.open_device(selected)?)
+    assert_eq(unsafe { opens() }, before_open + 1)
+    unsafe { set_route_mode(0) }
     let pause = unsafe { lib.symbol("mock_pause_open")? as c fn() }
     unsafe { pause() }
     let library_path = args[1].clone()
     let context = unsafe { usb.Context.open_library(args[1].as_str()) }?
-    let selected = devices[0]
-    task.set_workers(1)
     let reply = task.spawn(|| {
-        let mut active = context.open_worker(selected).unwrap()
+        let mut active = context.open_worker_at(selected, route).unwrap()
         let desc = active.device_descriptor(20).unwrap()
         assert_eq(desc, selected.descriptor)
         assert_eq(active.configuration_descriptor(0, 20).unwrap().value, 1)

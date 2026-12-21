@@ -12,6 +12,7 @@ priv use usb.{
     IsoBatch,
     IsoRead,
     MAX_TRANSFER,
+    PortPath,
     UsbError,
     open_by_ids,
     validate_endpoint,
@@ -587,6 +588,19 @@ Context {
     /// ```
     fn open_worker(self, selected: Device): Result<Worker, UsbError> {
         Worker.launch(|| self.open_device(selected))
+    }
+
+    /// Open on the worker with an exact port route, parking the calling
+    /// task. A missing or changed route never falls back to address alone.
+    ///
+    /// ```
+    /// # use usb
+    /// fn run(context: usb.Context, selected: usb.Device, route: usb.PortPath): Result<usb.Worker, usb.UsbError> {
+    ///     context.open_worker_at(selected, route)
+    /// }
+    /// ```
+    fn open_worker_at(self, selected: Device, route: PortPath): Result<Worker, UsbError> {
+        Worker.launch(|| self.open_device_at(selected, route))
     }
 }
 

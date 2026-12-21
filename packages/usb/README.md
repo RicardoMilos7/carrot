@@ -20,6 +20,14 @@ standard header. Use `string_languages` to discover advertised LANGIDs
 and `string_descriptor` to decode a localized UTF-16LE string. These descriptor
 reads do not claim interfaces or select a configuration.
 
+Use `Context.port_path(device)` to copy the root-port route without opening
+the device. Pass that route to `Context.open_device_at` or
+`Context.open_worker_at` to require both the descriptor snapshot and the
+exact route to match before native open. Older libraries that do not
+export the route API return Unsupported for these operations; the ordinary
+open methods are unaffected. A port route identifies a location, not a
+specific peripheral.
+
 ### From tasks
 
 Direct `DeviceHandle` methods wait on the calling thread. Use `usb.Worker.open`
@@ -104,14 +112,18 @@ access to the virtual USB device node, then run:
     CARROT_TEST_USB_EMULATOR=1 python3 tests/check_usb.py --carrot /path/to/carrot --emulator-only --require-emulator
 
 The check selects exactly one virtual `0525:a4a0` Gadget Zero from the kernel's
-bound `dummy_hcd` sysfs topology, not from VID:PID alone. It verifies
+bound `dummy_hcd` sysfs topology, not from VID:PID alone. It checks the
+complete canonical path and requires libusb to report the same route before
+opening the device. It verifies
 descriptors, the source/sink control write and read-back, and bulk loopback
 on the loopback configuration. It attempts to restore the initial
 configuration, never detaches a driver, and never starts or provisions
 the emulator. Use an isolated, unshared fixture so no other client issues
 control requests or claims the loopback interface during the exchange.
 
-The ordinary verification command reports a skip unless explicitly enabled;
+The disposable Linux CI runner enables this check and reports a skip when
+the virtual gadget is absent. The local verification command reports a skip
+unless explicitly enabled;
 `--require-emulator` turns absent provisioning into a failure. A configured
 fixture's build, permission, descriptor or transfer error fails the check.
 `python3 tests/test_usb_emulator_gate.py` tests selection without touching USB.

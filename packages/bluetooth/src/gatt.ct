@@ -1,0 +1,750 @@
+//! Task-parking GATT discovery and owned values across the three central providers.
+priv use std.channel.TryRecv
+priv use std.target.{Os, os}
+priv use std.task
+priv use std.thread.spawn
+priv use std.time.Duration
+
+priv use bluetooth.{Uuid, uuid16}
+priv use bluez.{BluetoothError, Bluez, Object, valid_path}
+priv use corebluetooth.{CoreBluetooth, CoreBluetoothAttribute, CoreBluetoothConnection}
+priv use discovery.PeripheralId
+priv use winrt.{WinrtAttribute, WinrtDevice, device_worker}
+
+priv const MAX_VALUE_BYTES: usize = 512
+
+/// The kind of a discovered GATT attribute.
+///
+/// ```carrot
+/// use bluetooth.GattKind
+/// assert(GattKind.Service != GattKind.Characteristic)
+/// ```
+enum GattKind : Copy, Clone, Eq {
+    Service,
+    Characteristic,
+    Descriptor,
+}
+
+/// Whether to await the peripheral's ATT response to a characteristic write.
+/// A command does not prove that the peripheral received the value.
+///
+/// ```carrot
+/// use bluetooth.GattWriteMode
+/// assert(GattWriteMode.Request != GattWriteMode.Command)
+/// ```
+enum GattWriteMode : Copy, Eq {
+    Request,
+    Command,
+}
+
+priv enum NativeAttribute : Clone {
+    Bluez(String),
+    CoreBluetooth(CoreBluetoothAttribute),
+    Winrt { service: u16, characteristic: u16, descriptor: u16 },
+}
+
+/// Owned metadata from discovery, with a connection-local native identity.
+/// Duplicate UUIDs are allowed; keep the exact discovery result, not just its UUID.
+///
+/// ```carrot
+/// use bluetooth.{GattAttribute, Uuid}
+/// fn identifier(attribute: &GattAttribute): Uuid {
+///     attribute.uuid()
+/// }
+/// ```
+struct GattAttribute : Clone {
+    priv uuid: Uuid,
+    priv kind_tag: GattKind,
+    priv session: Uuid,
+    priv native: NativeAttribute,
+}
+
+GattAttribute {
+    /// Returns the UUID without using it as a handle.
+    ///
+    /// ```carrot
+    /// use bluetooth.{GattAttribute, Uuid}
+    /// fn identifier(attribute: &GattAttribute): Uuid {
+    ///     attribute.uuid()
+    /// }
+    /// ```
+    fn uuid(&self): Uuid {
+        self.uuid
+    }
+
+    /// Returns the attribute kind needed by subsequent connection methods.
+    ///
+    /// ```carrot
+    /// use bluetooth.{GattAttribute, GattKind}
+    /// fn is_service(attribute: &GattAttribute): bool {
+    ///     attribute.kind() == GattKind.Service
+    /// }
+    /// ```
+    fn kind(&self): GattKind {
+        self.kind_tag
+    }
+}
+
+priv enum GattOperation {
+    Services,
+    Characteristics(NativeAttribute),
+    Descriptors(NativeAttribute),
+    ReadCharacteristic(NativeAttribute),
+    ReadDescriptor(NativeAttribute),
+    WriteCharacteristic { target: NativeAttribute, bytes: List<u8>, request: bool },
+    WriteDescriptor { target: NativeAttribute, bytes: List<u8> },
+}
+
+priv enum GattResult {
+    Attributes(List<GattAttribute>),
+    Bytes(List<u8>),
+    Acknowledged,
+}
+
+priv struct Request {
+    operation: GattOperation,
+    response: Channel<Result<GattResult, BluetoothError>>,
+}
+
+priv struct Worker {
+    owner: Uuid,
+    requests: Channel<Request>,
+    ready: Channel<Result<(), BluetoothError>>,
+}
+
+priv fn closed_gatt(): BluetoothError {
+    BluetoothError.NativeUnavailable("the GATT session has ended".to_string())
+}
+
+priv fn serve<F: FnMut(&GattOperation): Result<GattResult, BluetoothError>>(worker: &Worker, handle: F) {
+    // The ready channel has one producer and room for exactly one result.
+    let _ = worker.ready.try_send(Result.Ok(()))
+    worker.ready.close()
+    let mut handle = handle
+    while let Option.Some(request) = worker.requests.recv() {
+        let reply = handle(&request.operation)
+        let _ = request.response.try_send(reply)
+        request.response.close()
+    }
+}
+
+priv fn linux_link_live(central: &Bluez, path: str): Result<(), BluetoothError> {
+    for device in central.devices()?.into_iter() {
+        if device.path.as_str() == path {
+            if device.connected == Option.Some(true) && device.services_resolved == Option.Some(true) {
+                return Result.Ok(())
+            }
+            break
+        }
+    }
+    Result.Err(
+        BluetoothError.NativeUnavailable(
+            "BlueZ peer is not connected with resolved services; connect explicitly using Bluez, then retry".to_string(),
+        ),
+    )
+}
+
+priv fn bluez_items(owner: Uuid, kind: GattKind, values: List<Object>): Result<GattResult, BluetoothError> {
+    let mut items = List<GattAttribute>.with_capacity(values.len())
+    for item in values.into_iter() {
+        if !valid_path(item.path.as_str()) {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        let uuid = item.uuid.ok_or(BluetoothError.InvalidReply)?
+        items.push(GattAttribute { uuid, kind_tag: kind, session: owner, native: NativeAttribute.Bluez(item.path) })
+    }
+    Result.Ok(GattResult.Attributes(items))
+}
+
+priv fn limit_value(bytes: List<u8>): Result<GattResult, BluetoothError> {
+    if bytes.len() > MAX_VALUE_BYTES {
+        return Result.Err(BluetoothError.Limit)
+    }
+    Result.Ok(GattResult.Bytes(bytes))
+}
+
+priv fn bluez_gatt(central: &Bluez, device: str, owner: Uuid, op: &GattOperation): Result<GattResult, BluetoothError> {
+    match *op {
+        GattOperation.Services => bluez_items(owner, GattKind.Service, central.services(device)?),
+        GattOperation.Characteristics(NativeAttribute.Bluez(path)) => bluez_items(
+            owner,
+            GattKind.Characteristic,
+            central.characteristics(path.as_str())?,
+        ),
+        GattOperation.Descriptors(NativeAttribute.Bluez(path)) => bluez_items(
+            owner,
+            GattKind.Descriptor,
+            central.descriptors(path.as_str())?,
+        ),
+        GattOperation.ReadCharacteristic(NativeAttribute.Bluez(path)) => limit_value(
+            central.read_characteristic(path.as_str())?,
+        ),
+        GattOperation.ReadDescriptor(NativeAttribute.Bluez(path)) => limit_value(
+            central.read_descriptor(path.as_str())?,
+        ),
+        GattOperation.WriteCharacteristic { target: NativeAttribute.Bluez(path), bytes, request } => {
+            central.write_characteristic(path.as_str(), bytes.as_slice(), request)?
+            Result.Ok(GattResult.Acknowledged)
+        }
+        GattOperation.WriteDescriptor { target: NativeAttribute.Bluez(path), bytes } => {
+            central.write_descriptor(path.as_str(), bytes.as_slice())?
+            Result.Ok(GattResult.Acknowledged)
+        }
+        _ => Result.Err(BluetoothError.InvalidInput),
+    }
+}
+
+priv fn apple_items(owner: Uuid, kind: GattKind, values: List<CoreBluetoothAttribute>): GattResult {
+    let mut items = List<GattAttribute>.with_capacity(values.len())
+    for attr in values.into_iter() {
+        items.push(
+            GattAttribute {
+                uuid: attr.uuid,
+                kind_tag: kind,
+                session: owner,
+                native: NativeAttribute.CoreBluetooth(attr),
+            },
+        )
+    }
+    GattResult.Attributes(items)
+}
+
+priv fn apple_gatt(connection: &mut CoreBluetoothConnection, owner: Uuid, op: &GattOperation): Result<
+    GattResult,
+    BluetoothError,
+> {
+    match *op {
+        GattOperation.Services => Result.Ok(apple_items(owner, GattKind.Service, connection.services()?)),
+        GattOperation.Characteristics(NativeAttribute.CoreBluetooth(attr)) => Result.Ok(
+            apple_items(owner, GattKind.Characteristic, connection.characteristics(&attr)?),
+        ),
+        GattOperation.Descriptors(NativeAttribute.CoreBluetooth(attr)) => Result.Ok(
+            apple_items(owner, GattKind.Descriptor, connection.descriptors(&attr)?),
+        ),
+        GattOperation.ReadCharacteristic(NativeAttribute.CoreBluetooth(attr)) => limit_value(
+            connection.read_characteristic(&attr)?,
+        ),
+        GattOperation.ReadDescriptor(NativeAttribute.CoreBluetooth(attr)) => limit_value(
+            connection.read_descriptor(&attr)?,
+        ),
+        GattOperation.WriteCharacteristic { target: NativeAttribute.CoreBluetooth(attr), bytes, request } => {
+            connection.write_characteristic(&attr, bytes.as_slice(), request)?
+            Result.Ok(GattResult.Acknowledged)
+        }
+        GattOperation.WriteDescriptor { target: NativeAttribute.CoreBluetooth(attr), bytes } => {
+            connection.write_descriptor(&attr, bytes.as_slice())?
+            Result.Ok(GattResult.Acknowledged)
+        }
+        _ => Result.Err(BluetoothError.InvalidInput),
+    }
+}
+
+priv fn windows_items(
+    owner: Uuid,
+    kind: GattKind,
+    values: List<WinrtAttribute>,
+    service: u16,
+    characteristic: u16,
+): GattResult {
+    let mut items = List<GattAttribute>.with_capacity(values.len())
+    for attr in values.into_iter() {
+        let native = match kind {
+            GattKind.Service => NativeAttribute.Winrt { service: attr.handle, characteristic: 0, descriptor: 0 },
+            GattKind.Characteristic => NativeAttribute.Winrt { service, characteristic: attr.handle, descriptor: 0 },
+            GattKind.Descriptor => NativeAttribute.Winrt { service, characteristic, descriptor: attr.handle },
+        }
+        items.push(GattAttribute { uuid: attr.uuid, kind_tag: kind, session: owner, native })
+    }
+    GattResult.Attributes(items)
+}
+
+priv fn windows_gatt(connection: &WinrtDevice, owner: Uuid, op: &GattOperation): Result<GattResult, BluetoothError> {
+    match *op {
+        GattOperation.Services => Result.Ok(windows_items(owner, GattKind.Service, connection.services()?, 0, 0)),
+        GattOperation.Characteristics(NativeAttribute.Winrt { service, characteristic: _, descriptor: _ }) => Result.Ok(
+            windows_items(owner, GattKind.Characteristic, connection.characteristics(service)?, service, 0),
+        ),
+        GattOperation.Descriptors(NativeAttribute.Winrt { service, characteristic, descriptor: _ }) => Result.Ok(
+            windows_items(
+                owner,
+                GattKind.Descriptor,
+                connection.descriptors(service, characteristic)?,
+                service,
+                characteristic,
+            ),
+        ),
+        GattOperation.ReadCharacteristic(
+            NativeAttribute.Winrt { service, characteristic, descriptor: _ },
+        ) => limit_value(
+            connection.read_characteristic(service, characteristic)?,
+        ),
+        GattOperation.ReadDescriptor(NativeAttribute.Winrt { service, characteristic, descriptor }) => limit_value(
+            connection.read_descriptor(service, characteristic, descriptor)?,
+        ),
+        GattOperation.WriteCharacteristic {
+            target: NativeAttribute.Winrt { service, characteristic, descriptor: _ },
+            bytes,
+            request,
+        } => {
+            // The Windows API takes "without response", not "with response".
+            connection.write_characteristic(service, characteristic, bytes.as_slice(), !request)?
+            Result.Ok(GattResult.Acknowledged)
+        }
+        GattOperation.WriteDescriptor {
+            target: NativeAttribute.Winrt { service, characteristic, descriptor },
+            bytes,
+        } => {
+            connection.write_descriptor(service, characteristic, descriptor, bytes.as_slice())?
+            Result.Ok(GattResult.Acknowledged)
+        }
+        _ => Result.Err(BluetoothError.InvalidInput),
+    }
+}
+
+priv fn run_gatt(
+    id: PeripheralId,
+    timeout_ms: u32,
+    library: Option<String>,
+    worker: &Worker,
+): Result<(), BluetoothError> {
+    match id {
+        PeripheralId.Bluez(path) => {
+            if os != Os.Linux {
+                return Result.Err(BluetoothError.Unsupported)
+            }
+            let central = if let Option.Some(lib) = library {
+                unsafe { Bluez.open_library(lib.as_str(), timeout_ms)? }
+            } else {
+                Bluez.open(timeout_ms)?
+            }
+            linux_link_live(&central, path.as_str())?
+            serve(worker, |op| bluez_gatt(&central, path.as_str(), worker.owner, op))
+            // The local D-Bus client drops here. Device1.Disconnect would
+            // tear down the system-wide link and is deliberately not called.
+            Result.Ok(())
+        }
+        PeripheralId.CoreBluetooth(id) => {
+            if os != Os.MacOs {
+                return Result.Err(BluetoothError.Unsupported)
+            }
+            let mut connection = CoreBluetooth.connect(id, timeout_ms, 16)?
+            serve(worker, |op| apple_gatt(&mut connection, worker.owner, op))
+            connection.close()
+        }
+        PeripheralId.Winrt(address) => {
+            if os != Os.Windows {
+                return Result.Err(BluetoothError.Unsupported)
+            }
+            // This thread is the MTA: no native COM object crosses a channel.
+            device_worker(address, timeout_ms, |device: &WinrtDevice|: Result<(), BluetoothError> {
+                serve(worker, |op| windows_gatt(device, worker.owner, op))
+                Result.Ok(())
+            })
+        }
+    }
+}
+
+priv fn valid_gatt_request(host: Os, id: &PeripheralId, timeout_ms: u32): Result<(), BluetoothError> {
+    if host != Os.Linux && host != Os.Windows && host != Os.MacOs {
+        return Result.Err(BluetoothError.Unsupported)
+    }
+    let valid = match *id {
+        PeripheralId.Bluez(path) => host == Os.Linux && valid_path(path.as_str()),
+        PeripheralId.CoreBluetooth(id) => host == Os.MacOs && id != Uuid.nil(),
+        PeripheralId.Winrt(address) => host == Os.Windows && address.valid(),
+    }
+    if valid && timeout_ms > 0 && timeout_ms <= 30000 {
+        return Result.Ok(())
+    }
+    Result.Err(BluetoothError.InvalidInput)
+}
+
+priv fn open_gatt(id: PeripheralId, timeout_ms: u32, library: Option<String>): Result<GattConnection, BluetoothError> {
+    valid_gatt_request(os, &id, timeout_ms)?
+    let owner = Uuid.v4()
+    let requests = Channel<Request>.bounded(1)
+    let ready = Channel<Result<(), BluetoothError>>.bounded(1)
+    let done = Channel<Result<(), BluetoothError>>.bounded(1)
+    let worker = Worker { owner, requests: requests.clone(), ready: ready.clone() }
+    let stopped = done.clone()
+    let _ = spawn(|| {
+        let result = run_gatt(id, timeout_ms, library, &worker)
+        let _ = worker.ready.try_send(result.clone())
+        worker.ready.close()
+        worker.requests.close()
+        let _ = stopped.try_send(result)
+        stopped.close()
+    })
+    (ready.recv() orelse Result.Err(BluetoothError.InvalidReply))?
+    Result.Ok(GattConnection { owner, requests, done })
+}
+
+/// An owned, serialized GATT client. Native work stays on its originating
+/// thread; waiting for a command parks the Carrot task.
+///
+/// ```carrot
+/// use bluetooth.{BluetoothError, GattConnection, PeripheralId}
+/// fn open_first(id: PeripheralId): Result<GattConnection, BluetoothError> {
+///     GattConnection.open(id, 5000)
+/// }
+/// ```
+struct GattConnection {
+    priv owner: Uuid,
+    priv requests: Channel<Request>,
+    priv done: Channel<Result<(), BluetoothError>>,
+}
+
+GattConnection : Drop {
+    fn drop(&mut self) {
+        self.requests.close()
+    }
+}
+
+GattConnection {
+    /// Use the exact identifier returned by `Scan`. On Windows and macOS
+    /// this opens a client session. On Linux it adopts a BlueZ peer that is
+    /// already connected with resolved services; no implicit BlueZ connect
+    /// or device-wide disconnect is issued. Timeout: 1–30,000 milliseconds.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattConnection, PeripheralId}
+    /// fn open(id: PeripheralId): Result<GattConnection, BluetoothError> {
+    ///     GattConnection.open(id, 5000)
+    /// }
+    /// ```
+    fn open(id: PeripheralId, timeout_ms: u32): Result<GattConnection, BluetoothError> {
+        open_gatt(id, timeout_ms, Option.None)
+    }
+
+    /// The caller vouches for the ABI and trust of the alternate sd-bus library.
+    /// Use a preconnected BlueZ peer; only Linux supports this constructor.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattConnection}
+    /// fn open(library: str, path: str): Result<GattConnection, BluetoothError> {
+    ///     unsafe { GattConnection.open_bluez_library(library, path, 1000) }
+    /// }
+    /// ```
+    unsafe fn open_bluez_library(library: str, path: str, timeout_ms: u32): Result<GattConnection, BluetoothError> {
+        if os != Os.Linux {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        open_gatt(PeripheralId.Bluez(path.to_string()), timeout_ms, Option.Some(library.to_string()))
+    }
+
+    priv fn request(&mut self, operation: GattOperation): Result<GattResult, BluetoothError> {
+        let response = Channel<Result<GattResult, BluetoothError>>.bounded(1)
+        self.requests.send(Request { operation, response: response.clone() }).map_err(|_| closed_gatt())?
+        loop {
+            match response.recv_timeout(Duration.from_millis(20)) {
+                TryRecv.Value(result) => return result,
+                TryRecv.Closed => return Result.Err(BluetoothError.InvalidReply),
+                TryRecv.Empty => {
+                    if self.requests.is_closed() {
+                        return Result.Err(closed_gatt())
+                    }
+                }
+            }
+        }
+    }
+
+    priv fn target(&self, attr: &GattAttribute, kind: GattKind): Result<NativeAttribute, BluetoothError> {
+        if attr.session != self.owner || attr.kind_tag != kind {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        Result.Ok(attr.native.clone())
+    }
+
+    priv fn attributes(&mut self, operation: GattOperation): Result<List<GattAttribute>, BluetoothError> {
+        match self.request(operation)? {
+            GattResult.Attributes(items) => Result.Ok(items),
+            _ => Result.Err(BluetoothError.InvalidReply),
+        }
+    }
+
+    priv fn bytes(&mut self, operation: GattOperation): Result<List<u8>, BluetoothError> {
+        match self.request(operation)? {
+            GattResult.Bytes(value) => Result.Ok(value),
+            _ => Result.Err(BluetoothError.InvalidReply),
+        }
+    }
+
+    priv fn write(&mut self, operation: GattOperation): Result<(), BluetoothError> {
+        match self.request(operation)? {
+            GattResult.Acknowledged => Result.Ok(()),
+            _ => Result.Err(BluetoothError.InvalidReply),
+        }
+    }
+
+    /// Discover services for this session, retaining duplicate UUIDs.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattAttribute, GattConnection}
+    /// fn services(link: &mut GattConnection): Result<List<GattAttribute>, BluetoothError> {
+    ///     link.services()
+    /// }
+    /// ```
+    fn services(&mut self): Result<List<GattAttribute>, BluetoothError> {
+        self.attributes(GattOperation.Services)
+    }
+
+    /// Discover the characteristics belonging to this exact service.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattAttribute, GattConnection}
+    /// fn characteristics(link: &mut GattConnection, service: &GattAttribute): Result<
+    ///     List<GattAttribute>,
+    ///     BluetoothError,
+    /// > {
+    ///     link.characteristics(service)
+    /// }
+    /// ```
+    fn characteristics(&mut self, service: &GattAttribute): Result<List<GattAttribute>, BluetoothError> {
+        let target = self.target(service, GattKind.Service)?
+        self.attributes(GattOperation.Characteristics(target))
+    }
+
+    /// Discover the descriptors belonging to this exact characteristic.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattAttribute, GattConnection}
+    /// fn descriptors(link: &mut GattConnection, characteristic: &GattAttribute): Result<
+    ///     List<GattAttribute>,
+    ///     BluetoothError,
+    /// > {
+    ///     link.descriptors(characteristic)
+    /// }
+    /// ```
+    fn descriptors(&mut self, characteristic: &GattAttribute): Result<List<GattAttribute>, BluetoothError> {
+        let target = self.target(characteristic, GattKind.Characteristic)?
+        self.attributes(GattOperation.Descriptors(target))
+    }
+
+    /// Read up to 512 bytes from the selected characteristic.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattAttribute, GattConnection}
+    /// fn read(link: &mut GattConnection, characteristic: &GattAttribute): Result<List<u8>, BluetoothError> {
+    ///     link.read_characteristic(characteristic)
+    /// }
+    /// ```
+    fn read_characteristic(&mut self, characteristic: &GattAttribute): Result<List<u8>, BluetoothError> {
+        let target = self.target(characteristic, GattKind.Characteristic)?
+        self.bytes(GattOperation.ReadCharacteristic(target))
+    }
+
+    /// Read an owned descriptor value. Apple text is UTF-8; standard
+    /// 16-bit Apple descriptor numbers are little endian.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattAttribute, GattConnection}
+    /// fn read(link: &mut GattConnection, descriptor: &GattAttribute): Result<List<u8>, BluetoothError> {
+    ///     link.read_descriptor(descriptor)
+    /// }
+    /// ```
+    fn read_descriptor(&mut self, descriptor: &GattAttribute): Result<List<u8>, BluetoothError> {
+        let target = self.target(descriptor, GattKind.Descriptor)?
+        self.bytes(GattOperation.ReadDescriptor(target))
+    }
+
+    /// Write up to 512 bytes in the selected ATT mode. An error is never
+    /// retried in the other mode.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattAttribute, GattConnection, GattWriteMode}
+    /// fn write(link: &mut GattConnection, characteristic: &GattAttribute): Result<(), BluetoothError> {
+    ///     link.write_characteristic(characteristic, "on".as_bytes(), GattWriteMode.Request)
+    /// }
+    /// ```
+    fn write_characteristic(&mut self, characteristic: &GattAttribute, bytes: [u8], mode: GattWriteMode): Result<
+        (),
+        BluetoothError,
+    > {
+        let target = self.target(characteristic, GattKind.Characteristic)?
+        if bytes.len() > MAX_VALUE_BYTES {
+            return Result.Err(BluetoothError.Limit)
+        }
+        self.write(
+            GattOperation.WriteCharacteristic {
+                target,
+                bytes: bytes.to_list(),
+                request: mode == GattWriteMode.Request,
+            },
+        )
+    }
+
+    /// Write a regular descriptor. Client configuration (CCCD) is deliberately
+    /// excluded; use the provider's notification API for that descriptor.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattAttribute, GattConnection}
+    /// fn write(link: &mut GattConnection, descriptor: &GattAttribute): Result<(), BluetoothError> {
+    ///     link.write_descriptor(descriptor, "label".as_bytes())
+    /// }
+    /// ```
+    fn write_descriptor(&mut self, descriptor: &GattAttribute, bytes: [u8]): Result<(), BluetoothError> {
+        let target = self.target(descriptor, GattKind.Descriptor)?
+        if descriptor.uuid == uuid16(0x2902) {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        if bytes.len() > MAX_VALUE_BYTES {
+            return Result.Err(BluetoothError.Limit)
+        }
+        self.write(GattOperation.WriteDescriptor { target, bytes: bytes.to_list() })
+    }
+
+    /// Release local resources and wait for the worker. On BlueZ this does
+    /// not disconnect the physical device. Drop also requests local cleanup
+    /// but does not wait for it.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, GattConnection}
+    /// fn close(link: GattConnection): Result<(), BluetoothError> {
+    ///     link.close()
+    /// }
+    /// ```
+    fn close(self): Result<(), BluetoothError> {
+        self.requests.close()
+        self.done.recv() orelse Result.Err(BluetoothError.InvalidReply)
+    }
+}
+
+test "portable GATT metadata never uses UUID as the native handle" {
+    let owner = Uuid.v4()
+    let duplicate = uuid16(0x180f)
+    let values = List.from([
+        WinrtAttribute { handle: 10, uuid: duplicate, properties: 0 },
+        WinrtAttribute { handle: 21, uuid: duplicate, properties: 0 },
+    ])
+    if let GattResult.Attributes(items) = windows_items(owner, GattKind.Service, values, 0, 0) {
+        assert_eq(items.len(), 2)?
+        assert_eq(items[0].uuid(), items[1].uuid())?
+        assert_eq(items[0].session, owner)?
+        assert(
+            if let NativeAttribute.Winrt { service: 10, characteristic: 0, descriptor: 0 } = items[0].native {
+                true
+            } else {
+                false
+            },
+        )?
+        assert(
+            if let NativeAttribute.Winrt { service: 21, characteristic: 0, descriptor: 0 } = items[1].native {
+                true
+            } else {
+                false
+            },
+        )?
+    } else {
+        assert(false)?
+    }
+}
+
+test "portable GATT waits park one task and locally close the worker" {
+    task.set_workers(1)
+    let owner = Uuid.v4()
+    let requests = Channel<Request>.bounded(1)
+    let ready = Channel<Result<(), BluetoothError>>.bounded(1)
+    let done = Channel<Result<(), BluetoothError>>.bounded(1)
+    let gate = Channel<()>.bounded(1)
+    let worker_gate = gate.clone()
+    let entered = Channel<()>.bounded(1)
+    let worker_entered = entered.clone()
+    let worker = Worker { owner, requests: requests.clone(), ready: ready.clone() }
+    let stopped = done.clone()
+    let writes = Channel<bool>.bounded(2)
+    let modes = writes.clone()
+    let background = spawn(|| {
+        serve(&worker, |op: &GattOperation|: Result<GattResult, BluetoothError> {
+            match *op {
+                GattOperation.Services => {
+                    // The request and unrelated task run on one scheduler worker.
+                    // A blocking request would never release the native test gate.
+                    let _ = worker_entered.try_send(())
+                    if let TryRecv.Value(_) = worker_gate.recv_timeout(Duration.from_secs(5)) {
+                        return Result.Ok(
+                            windows_items(
+                                owner,
+                                GattKind.Service,
+                                List.from([WinrtAttribute { handle: 14, uuid: uuid16(0x180f), properties: 0 }]),
+                                0,
+                                0,
+                            ),
+                        )
+                    }
+                    Result.Err(BluetoothError.InvalidReply)
+                }
+                GattOperation.Characteristics(
+                    NativeAttribute.Winrt {
+                        service: 14,
+                        characteristic: 0,
+                        descriptor: 0,
+                    },
+                ) => Result.Ok(
+                    windows_items(
+                        owner,
+                        GattKind.Characteristic,
+                        List.from([WinrtAttribute { handle: 19, uuid: uuid16(0x2a19), properties: 0 }]),
+                        14,
+                        0,
+                    ),
+                ),
+                GattOperation.ReadCharacteristic(
+                    NativeAttribute.Winrt {
+                        service: 14,
+                        characteristic: 19,
+                        descriptor: 0,
+                    },
+                ) => Result.Ok(GattResult.Bytes(List.from([0x19 as u8, 0xff]))),
+                GattOperation.WriteCharacteristic {
+                    target: NativeAttribute.Winrt { service: 14, characteristic: 19, descriptor: 0 },
+                    bytes,
+                    request,
+                } => {
+                    if bytes.len() != 2 || bytes[0] != 111 || bytes[1] != 110 {
+                        return Result.Err(BluetoothError.InvalidInput)
+                    }
+                    let _ = modes.try_send(request)
+                    Result.Ok(GattResult.Acknowledged)
+                }
+                _ => Result.Err(BluetoothError.InvalidInput),
+            }
+        })
+        let _ = stopped.try_send(Result.Ok(()))
+        stopped.close()
+    })
+    let _ = ready.recv().unwrap()
+    let gate_task = gate.clone()
+    let read = task.spawn(||: Result<(), BluetoothError> {
+        let mut connection = GattConnection { owner, requests, done }
+        let services = connection.services()?
+        let characteristics = connection.characteristics(&services[0])?
+        let foreign = GattAttribute {
+            uuid: characteristics[0].uuid(),
+            kind_tag: GattKind.Characteristic,
+            session: Uuid.nil(),
+            native: characteristics[0].native.clone(),
+        }
+        if connection.read_characteristic(&foreign).err() != Option.Some(BluetoothError.InvalidInput) {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        if connection.read_descriptor(&characteristics[0]).err() != Option.Some(BluetoothError.InvalidInput) {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        if connection.read_characteristic(&characteristics[0])? != List.from([0x19 as u8, 0xff]) {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        connection.write_characteristic(&characteristics[0], "on".as_bytes(), GattWriteMode.Command)?
+        connection.write_characteristic(&characteristics[0], "on".as_bytes(), GattWriteMode.Request)?
+        connection.close()
+    })
+    let nudge = task.spawn(|| {
+        if let TryRecv.Value(_) = entered.recv_timeout(Duration.from_secs(5)) {
+            let _ = gate_task.try_send(())
+        }
+    })
+    nudge.join()
+    read.join()?
+    background.join()
+    assert(if let TryRecv.Value(false) = writes.try_recv() { true } else { false })?
+    assert(if let TryRecv.Value(true) = writes.try_recv() { true } else { false })?
+}

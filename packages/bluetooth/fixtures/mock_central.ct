@@ -43,6 +43,11 @@ fn main(): Result<()> {
     assert_eq(chosen.len(), 1)
     assert_eq(chosen[0].path, devices[0].path)
     source.start_scan_with(adapters[0].path.as_str(), &selected)?
+    let unattached = unsafe {
+        bluetooth.GattConnection.open_bluez_library(args[1].as_str(), devices[0].path.as_str(), 1000)
+    }
+    assert(if let Result.Err(bluetooth.BluetoothError.NativeUnavailable(_)) = unattached { true } else { false })
+    assert_eq(source.devices()?[0].connected, Option.Some(false))
     source.connect(devices[0].path.as_str())?
     let connected = source.devices()?
     assert_eq(connected[0].connected, Option.Some(true))
@@ -74,6 +79,47 @@ fn main(): Result<()> {
     source.write_characteristic(characteristic, "abc".as_bytes(), false)?
     assert_eq(source.read_descriptor(descriptors[0].path.as_str())?, bytes)
     source.write_descriptor(descriptors[0].path.as_str(), "abc".as_bytes())?
+    let session_library = args[1].clone()
+    let peer = devices[0].path.clone()
+    task
+        .spawn(||: Result<(), bluetooth.BluetoothError> {
+            let mut session = unsafe {
+                bluetooth.GattConnection.open_bluez_library(
+                    session_library.as_str(),
+                    peer.as_str(),
+                    1000,
+                )
+            }?
+            let services = session.services()?
+            assert_eq(services.len(), 1)
+            assert(services[0].uuid() == bluetooth.uuid16(0x180f))
+            let characteristics = session.characteristics(&services[0])?
+            assert_eq(characteristics.len(), 1)
+            let item = &characteristics[0]
+            assert(item.uuid() == bluetooth.uuid16(0x2a19))
+            assert_eq(session.read_characteristic(item)?.as_slice()[2], 255)
+            session.write_characteristic(item, "abc".as_bytes(), bluetooth.GattWriteMode.Request)?
+            session.write_characteristic(item, "abc".as_bytes(), bluetooth.GattWriteMode.Command)?
+            let descriptors = session.descriptors(item)?
+            assert_eq(descriptors.len(), 1)
+            assert(descriptors[0].uuid() == bluetooth.uuid16(0x2901))
+            assert_eq(session.read_descriptor(&descriptors[0])?.len(), 3)
+            session.write_descriptor(&descriptors[0], "abc".as_bytes())?
+            session.close()?
+            let mut new_session = unsafe {
+                bluetooth.GattConnection.open_bluez_library(
+                    session_library.as_str(),
+                    peer.as_str(),
+                    1000,
+                )
+            }?
+            assert(new_session.read_characteristic(item).err() == Option.Some(bluetooth.BluetoothError.InvalidInput))
+            drop(new_session)
+            Result.Ok(())
+        })
+        .join()?
+    assert_eq(source.devices()?[0].connected, Option.Some(true))
+    assert_eq(source.devices()?[0].services_resolved, Option.Some(true))
     let invalid = unsafe { bluetooth.Bluez.notifications_library(args[1].as_str(), characteristic, 1000, 0) }
     assert(invalid.is_err())
     let stream = unsafe { bluetooth.Bluez.notifications_library(args[1].as_str(), characteristic, 1000, 4) }?

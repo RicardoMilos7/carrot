@@ -55,7 +55,15 @@ def find_gadget(sysfs=Path("/sys")):
             raise ValueError(f"incomplete Gadget Zero metadata for {entry.name}: {why}") from why
         if name != "Gadget Zero":
             continue
-        if not (1 <= bus <= 255 and 1 <= address <= 127 and parts[1] == f"usb{bus}"):
+        bus_text, _, route = entry.name.partition("-")
+        route_parts = route.split(".")
+        ancestry = tuple(f"{bus}-" + ".".join(route_parts[:i + 1])
+                         for i in range(len(route_parts)))
+        if not (1 <= bus <= 255 and 1 <= address <= 127 and bus_text == str(bus)
+                and len(route_parts) <= 7
+                and all(part == str(int(part)) and 1 <= int(part) <= 255
+                        for part in route_parts)
+                and parts[1] == f"usb{bus}" and parts[2:] == ancestry):
             raise ValueError(f"inconsistent Gadget Zero bus/address for {entry.name}")
         candidates.append(Gadget(parts[0], entry.name, bus, address))
     if not candidates:

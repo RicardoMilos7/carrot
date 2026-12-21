@@ -109,7 +109,8 @@ processor's part ID is not misreported as a machine-wide value.
 For an acceptance run with an explicit OS and ABI, pass `--expect-platform`
 and `--expect-arch`; the script also checks that the produced executable reports
 the matching target. Add `--require-topology` to require an independent
-physical-count source (Linux sysfs, macOS sysctl, or Windows CIM). For example,
+physical-count source (Linux sysfs, macOS sysctl, or Windows CIM). Add
+`--release` to build and execute the optimized probe. For example,
 on a native Linux ARM64 runner:
 
 ```sh
@@ -122,6 +123,13 @@ The optional file contains the raw words returned by the AArch64 verification
 process after its native checks pass. No raw addressing or environment
 data from the auxiliary vector is included, and an existing capture is
 never overwritten.
+
+The public-repository CI job `linux-arm64-native` builds Carrot and runs the
+strict CPU host check and package tests on an Ubuntu ARM64 VM in both build
+profiles. Its release probe's HWCAP JSON is recorded in the job summary.
+The same runner requires positive Linux thread-affinity and NUMA-topology
+signals from the affinity suite. A one-node guest does not verify physical
+multi-node placement; consult the native job logs for host-policy skips.
 
 For a dispatch microbenchmark, build `tests/cpu/dispatch.ct` in release using
 the same compiler against each checkout's `CARROT_PACKAGES`. Time the built

@@ -11,7 +11,7 @@ BlueZ central.
 - **BTLE2. UUIDs.** A 16- or 32-bit hexadecimal Assigned Number expands into the
   Bluetooth base UUID. Full forms use the official UUID package. Multi-byte
   advertising values use little-endian wire order.
-- **BTLE3. Linux central.** Only explicit `Bluez.open` opens a system bus
+- **BTLE3. Linux central.** Only explicit client operations open a system bus
   connection. The runtime-bound libsystemd backend targets `org.bluez` and
   validates canonical object paths under `/org/bluez`. Discovery requests
   select the LE transport; discovery, connection, and writes are explicit
@@ -80,3 +80,20 @@ BlueZ central.
   Reports keep the native peer identifier and owned advertisement data,
   with absent fields left unknown. Adapter-local scan connection events are
   BlueZ-only; other providers emit these on active GATT connections.
+
+
+- **BTLE12. Portable GATT client.** `GattConnection.open` uses the selected
+  `PeripheralId`. WinRT creates and releases the client on one MTA; CoreBluetooth
+  uses its serialized owned connection. On BlueZ it adopts an already-connected
+  peer with resolved services and releases only its local client; the portable
+  open, close, and drop never call BlueZ Device1.Connect or Disconnect.
+  Applications that explicitly need either device-wide action use `Bluez`.
+  Discovery and read/write commands are serialized and waits park the task.
+  Attribute handles carry the local session and kind and preserve native
+  identity, including duplicate UUIDs. Values are owned and at most 512 bytes.
+  Characteristic writes distinguish request from command; portable descriptor
+  writes exclude the client configuration descriptor. Notifications, MTU, and
+  link events remain provider-specific. Normal tests verify the request queue
+  under a single worker, exact write modes, and rejection of foreign attributes.
+  The private BlueZ fixture also checks data transfer and that local release
+  leaves the peer connected.

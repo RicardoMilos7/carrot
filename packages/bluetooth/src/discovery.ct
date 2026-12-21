@@ -85,8 +85,8 @@ priv enum ScanProvider {
     Winrt(WinrtScan),
 }
 
-/// A bounded, task-parking scan from a selected local adapter. Open the
-/// provider-specific connection using the report's `PeripheralId`.
+/// A bounded, task-parking scan from a selected local adapter. Open a
+/// `GattConnection` or a provider-specific session using the report's `PeripheralId`.
 ///
 /// ```carrot
 /// use bluetooth.{AdapterInfo, BluetoothError, Scan, ScanFilter}

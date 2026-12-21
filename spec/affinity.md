@@ -158,6 +158,11 @@ python3 tests/check_affinity.py --carrot /absolute/path/to/carrot \
   --require linux-numa-interleave-policy --require linux-numa-release
 ```
 
+The standard Linux ARM64 CI VM requires hard pinning and an independent
+NUMA topology snapshot in both profiles. Its logs distinguish those
+requirements from optional NUMA allocation and residency checks, which
+may still skip when the runner exposes one node or restricts its policy.
+
 On Windows pick the expected native ABI and require `windows-hard-affinity`,
 `windows-process-groups`, `windows-cpu-sets`, and `windows-numa-stripes` to
 exercise the native APIs. The optional `windows-multi-group-membership`

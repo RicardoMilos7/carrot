@@ -54,7 +54,9 @@ python3 tests/check_cpu.py --carrot /absolute/path/to/carrot
 The host check compares detected identity, flags and topology against its OS
 and checks that an ARM64 target rejects unguarded x86 instructions. For an
 acceptance run pin `--expect-platform` and `--expect-arch`, and use
-`--require-topology` to require independent physical counts. On native ARM64
+`--require-topology` to require independent physical counts. Pass `--release`
+to check an optimized executable as well. On native ARM64
 Linux, `--write-arm-hwcap PATH` records the exact capability words after the
 checks pass. The bundled AWS generation fixture instead replays the subset
-covered by AWS's measured HWCAP table.
+covered by AWS's measured HWCAP table. The `linux-arm64-native` CI job runs
+both probe profiles and records the real release-probe words in the job summary.

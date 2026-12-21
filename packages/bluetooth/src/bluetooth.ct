@@ -14,6 +14,7 @@ use corebluetooth.{
     CoreBluetoothWriteLimits,
 }
 use discovery.{PeripheralId, Scan, ScanEvent, ScanReport}
+use gatt.{GattAttribute, GattConnection, GattKind, GattWriteMode}
 use winrt.{
     WinrtAddress,
     WinrtAddressType,

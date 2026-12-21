@@ -9,6 +9,7 @@ use worker.{IsoReadRequest, IsoWriteRequest, Worker}
 priv use drivers.{DriverApi, driver_api}
 
 priv const MAX_TRANSFER: usize = 1048576
+priv const MAX_PORT_DEPTH: usize = 7
 
 /// An unavailable backend, malformed descriptor, or transfer failure.
 ///
@@ -310,6 +311,70 @@ fn parse_string_descriptor(data: [u8]): Result<String, UsbError> {
     Result.Ok(out)
 }
 
+/// A bounded chain of one-based downstream port numbers, starting at
+/// the bus root. An empty path has no downstream ports; it never
+/// acts as a wildcard.
+///
+/// ```
+/// # use usb
+/// let ports: [u8; 2] = [3, 5]
+/// let path = usb.PortPath.new(ports[0..2]).unwrap()
+/// assert_eq(path.ports().to_list(), List.from(ports))
+/// ```
+struct PortPath : Copy, Clone, Eq {
+    priv count: u8,
+    priv chain: [u8; 7],
+}
+
+PortPath {
+    /// Validate and copy at most seven downstream port numbers.
+    ///
+    /// ```
+    /// # use usb
+    /// let ports: [u8; 1] = [0]
+    /// assert(usb.PortPath.new(ports[0..1]).is_err())
+    /// ```
+    fn new(ports: [u8]): Result<PortPath, UsbError> {
+        if ports.len() > MAX_PORT_DEPTH {
+            return Result.Err(UsbError.InvalidParameter)
+        }
+        let mut result = PortPath { count: ports.len() as u8, chain: [0; 7] }
+        for i in 0..ports.len() {
+            if ports[i] == 0 {
+                return Result.Err(UsbError.InvalidParameter)
+            }
+            result.chain[i] = ports[i]
+        }
+        Result.Ok(result)
+    }
+
+    /// Borrow the active downstream port numbers, without padding.
+    ///
+    /// ```
+    /// # use usb
+    /// fn first(path: &usb.PortPath): Option<u8> {
+    ///     let ports = path.ports()
+    ///     if ports.len() == 0 { Option.None } else { Option.Some(ports[0]) }
+    /// }
+    /// ```
+    fn ports(&self): [u8] {
+        self.chain[0..self.count as usize]
+    }
+}
+
+PortPath : Debug {
+    fn debug(&self, out: &mut Formatter) {
+        out.write_str("PortPath([")
+        for i in 0..self.count as usize {
+            if i != 0 {
+                out.write_str(", ")
+            }
+            out.write_str(format("{}", self.chain[i]).as_str())
+        }
+        out.write_str("])")
+    }
+}
+
 /// An owned device snapshot and bus location.
 ///
 /// ```
@@ -344,6 +409,7 @@ Device {
 
 priv type DeviceListPtr = CPtr<CPtr<CVoid>>
 priv type TransferFn = c fn(CPtr<CVoid>, u8, CPtr<u8>, i32, CPtr<i32>, u32): i32
+priv type PortsFn = c fn(CPtr<CVoid>, CPtr<u8>, i32): i32
 
 priv struct Symbols : Copy {
     init: c fn(CPtr<CPtr<CVoid>>): i32,
@@ -460,6 +526,7 @@ struct Context {
     priv symbols: Symbols,
     priv iso: Option<IsoApi>,
     priv drivers: Option<DriverApi>,
+    priv ports: Option<PortsFn>,
     priv pointer: CPtr<CVoid>,
 }
 
@@ -524,7 +591,8 @@ Context {
             }
             let iso = iso_api(&library)
             let drivers = driver_api(&library)
-            Result.Ok(Context { library, symbols, iso, drivers, pointer })
+            let ports = symbol(&library, "libusb_get_port_numbers").ok().map(|address| address as PortsFn)
+            Result.Ok(Context { library, symbols, iso, drivers, ports, pointer })
         }
     }
 
@@ -576,6 +644,50 @@ Context {
         Result.Ok(out)
     }
 
+    priv unsafe fn matches_snapshot(&self, native: CPtr<CVoid>, expected: Device): Result<bool, UsbError> {
+        Result.Ok(
+            (self.symbols.bus)(native) == expected.bus
+                && (self.symbols.address)(native) == expected.address
+                && native_descriptor(self.symbols.descriptor, native)? == expected.descriptor,
+        )
+    }
+
+    priv unsafe fn native_port_path(&self, native: CPtr<CVoid>): Result<PortPath, UsbError> {
+        let read = self.ports.ok_or(UsbError.Unsupported)?
+        let mut chain: [u8; 7] = [0; 7]
+        let count = read(native, (&mut chain[0]) as CPtr<u8>, MAX_PORT_DEPTH as i32)
+        if count < 0 {
+            return Result.Err(reported(count))
+        }
+        if count > MAX_PORT_DEPTH as i32 {
+            return Result.Err(UsbError.Overflow)
+        }
+        PortPath.new(chain[0..count as usize]).map_err(|_| UsbError.BadDescriptor)
+    }
+
+    /// Query the route to a still-matching snapshot without opening the
+    /// device. An older library without the route API returns Unsupported.
+    /// The route identifies a port location, not the physical device.
+    ///
+    /// ```
+    /// # use usb
+    /// fn route(context: &usb.Context, device: usb.Device): Result<usb.PortPath, usb.UsbError> {
+    ///     context.port_path(device)
+    /// }
+    /// ```
+    fn port_path(&self, expected: Device): Result<PortPath, UsbError> {
+        let list = self.list()?
+        for index in 0..list.count {
+            unsafe {
+                let native = *(list.pointer + index)
+                if self.matches_snapshot(native, expected)? {
+                    return self.native_port_path(native)
+                }
+            }
+        }
+        Result.Err(UsbError.NotFound)
+    }
+
     /// Open the first snapshot matching vendor and product IDs.
     ///
     /// ```
@@ -603,13 +715,35 @@ Context {
     /// }
     /// ```
     fn open_device(self, expected: Device): Result<DeviceHandle, UsbError> {
+        self.open_matching(expected, Option.None)
+    }
+
+    /// Open a snapshot only if its bus, address, descriptor, and root-port
+    /// route all still agree. A route mismatch returns NotFound before
+    /// calling libusb_open; unavailable route data does not silently fall
+    /// back to an address-only open.
+    ///
+    /// ```
+    /// # use usb
+    /// fn reopen(context: usb.Context, device: usb.Device, route: usb.PortPath): Result<usb.DeviceHandle, usb.UsbError> {
+    ///     context.open_device_at(device, route)
+    /// }
+    /// ```
+    fn open_device_at(self, expected: Device, route: PortPath): Result<DeviceHandle, UsbError> {
+        self.open_matching(expected, Option.Some(route))
+    }
+
+    priv fn open_matching(self, expected: Device, route: Option<PortPath>): Result<DeviceHandle, UsbError> {
         let list = self.list()?
         for index in 0..list.count {
             unsafe {
                 let native = *(list.pointer + index)
-                if (self.symbols.bus)(native) == expected.bus
-                    && (self.symbols.address)(native) == expected.address
-                    && self.snapshot(native)?.descriptor == expected.descriptor {
+                if self.matches_snapshot(native, expected)? {
+                    if let Option.Some(required_path) = route {
+                        if self.native_port_path(native)? != required_path {
+                            continue
+                        }
+                    }
                     let mut handle = CPtr<CVoid>.null()
                     let status = (self.symbols.open)(native, (&mut handle) as CPtr<CPtr<CVoid>>)
                     if status < 0 {

@@ -20,6 +20,11 @@ emulation or a class driver.
   active interface claims before it closes. Mutating configuration and reset
   require no active claims; changing
   an alternate setting requires the interface to be claimed.
+  Libusb may also report the route from the bus root as at most seven
+  downstream port numbers. `Context.open_device_at` and
+  `Context.open_worker_at` require that exact route as well as a matching
+  snapshot; if the route API is unavailable, they report Unsupported instead
+  of weakening the match. A route is still a location, not device identity.
 - **USB4. Transfers.** Control, bulk, and interrupt operations are bounded
   and require a nonzero timeout. Read/write directions and endpoint IDs are
   validated. Transfer buffers remain alive during the synchronous call and
@@ -77,7 +82,10 @@ document the capture provenance. On Linux and macOS the same gate runs the
 synthetic native transport, events, overflow, terminal errors, and lifetime
 checks. The isochronous ownership and in-flight cancellation fixture runs
 under the checking allocator in both profiles. There is no physical USB enumeration or transfer in the default gate.
-A separately provisioned Linux runner can opt in to the dummy_hcd/g_zero
-control and bulk fixture with `CARROT_TEST_USB_EMULATOR=1`; use
-`--require-emulator` to make missing provisioning fail. The runner neither
-loads modules nor operates on physical devices.
+The disposable Linux CI runner checks for a preprovisioned dummy_hcd/g_zero
+control and bulk fixture and skips if it is absent. A similarly provisioned
+local runner can opt in with `CARROT_TEST_USB_EMULATOR=1`; use
+`--require-emulator` to make missing provisioning fail. The fixture
+requires the kernel's bound virtual topology and libusb's reported port
+route to agree. The runner neither loads modules nor operates on physical
+devices.

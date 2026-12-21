@@ -243,6 +243,7 @@ def main():
                         help="fail if the test is not running in this processor ABI")
     parser.add_argument("--require-topology", action="store_true",
                         help="fail if an independent native online/physical count is unavailable")
+    parser.add_argument("--release", action="store_true", help="build the native probe in release mode")
     parser.add_argument("--write-arm-hwcap", type=Path,
                         help="write raw, verified Linux AArch64 HWCAP words to a new JSON file")
     args = parser.parse_args()
@@ -264,7 +265,9 @@ def main():
         env = os.environ | {
             "CARROT_PACKAGES": str(ROOT / "packages"), "CARROT_TARGET_DIR": str(Path(directory) / "target"),
         }
-        built = run([carrot, "build", "--offline", ROOT / "tests/cpu/probe.ct", "-o", probe], env, checked=False)
+        profile = ["--release"] if args.release else []
+        built = run([carrot, "build", "--offline", *profile, ROOT / "tests/cpu/probe.ct", "-o", probe],
+                    env, checked=False)
         assert built.returncode == 0, built.stderr
         report, features = parse_report(run([probe], env).stdout)
         expected_target = {"Linux": "unknown-linux-gnu", "Darwin": "apple-darwin", "Windows": "pc-windows-msvc"}.get(system)
@@ -297,7 +300,7 @@ def main():
         )
         assert portable.returncode == 0, portable.stderr
         if is_x86:
-            native = run([carrot, "run", "--offline", source], env, checked=False)
+            native = run([carrot, "run", "--offline", *profile, source], env, checked=False)
             assert native.returncode == 0, native.stderr
     if args.write_arm_hwcap is not None:
         assert capture is not None
@@ -308,7 +311,9 @@ def main():
         with args.write_arm_hwcap.open("x", encoding="utf-8") as file:
             json.dump(record, file, indent=2, sort_keys=True)
             file.write("\n")
-    print(f"CPU {system}/{arch}: {len(features)} features verified; topology: {topology}; off-target intrinsics refused")
+    profile_name = "release" if args.release else "debug"
+    print(f"CPU {system}/{arch} ({profile_name}): {len(features)} features verified; "
+          f"topology: {topology}; off-target intrinsics refused")
 
 
 if __name__ == "__main__":

@@ -40,6 +40,47 @@ identifier. BlueZ can emit link transitions in the scan stream; WinRT and
 CoreBluetooth emit link transitions on their connection sessions instead.
 A report may reflect coalesced OS data, not a unique over-the-air packet.
 
+## Use an owned GATT session
+
+Pass a scan report's `PeripheralId` to `GattConnection.open`. Windows and
+macOS open a native client session on their worker. Linux adopts a BlueZ
+peer whose `Connected` and `ServicesResolved` properties are already true:
+give the application the choice to call `Bluez.connect` explicitly when
+the OS does not already have a link. BlueZ may choose the bearer on
+dual-mode hardware; the portable API never chooses it for the caller.
+Closing or dropping the portable client never calls BlueZ device-wide
+`Disconnect`. This does not start pairing on any platform.
+
+Each request parks its calling task while the backend runs. Keep the
+exact attributes returned by discovery: two services with the same UUID
+can be different instances, and attributes cannot be reused on another
+session. Reopen and rediscover after a link loss. Characteristic and
+descriptor values are bounded to 512 bytes. ATT *request* and *command*
+write modes do not substitute for each other. Use the provider-specific
+APIs for notifications, link events, and MTU/write-limit queries.
+
+```carrot
+use bluetooth.{BluetoothError, GattConnection, PeripheralId, uuid16}
+
+fn battery_level(id: PeripheralId): Result<Option<u8>, BluetoothError> {
+    let mut link = GattConnection.open(id, 5000)?
+    for service in link.services()?.into_iter() {
+        if service.uuid() != uuid16(0x180f) {
+            continue
+        }
+        for item in link.characteristics(&service)?.into_iter() {
+            if item.uuid() == uuid16(0x2a19) {
+                let bytes = link.read_characteristic(&item)?
+                link.close()?
+                return Result.Ok(if bytes.len() == 1 { Option.Some(bytes[0]) } else { Option.None })
+            }
+        }
+    }
+    link.close()?
+    Result.Ok(Option.None)
+}
+```
+
 ## Linux BlueZ
 
 Use `bluetooth.adapters(timeout_ms)` for worker-backed adapter state. The Linux

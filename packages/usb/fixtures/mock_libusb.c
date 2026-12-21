@@ -17,6 +17,7 @@ struct descriptor {
 };
 static int context, device, handle, claimed;
 static atomic_int issued, open_gate, open_entered, transfer_entered;
+static atomic_int route_mode, opens;
 struct iso_packet { uint32_t length, actual; int status; };
 struct iso_transfer {
     void *dev;
@@ -74,6 +75,8 @@ void mock_pause_open(void) {
     atomic_store(&open_gate, 1);
 }
 int mock_open_entered(void) { return atomic_load(&open_entered); }
+int mock_opens(void) { return atomic_load(&opens); }
+void mock_route_mode(int mode) { atomic_store(&route_mode, mode); }
 void mock_allow_open(void) { atomic_store(&open_gate, 0); }
 static void *devices[] = {&device, 0};
 
@@ -102,9 +105,22 @@ int libusb_get_device_descriptor(void *dev, struct descriptor *desc) {
 uint8_t libusb_get_bus_number(void *dev) { if (removing) abort(); return dev == &device ? 1 : 0; }
 uint8_t libusb_get_device_address(void *dev) { return dev == &device ? 2 : 0; }
 int libusb_get_device_speed(void *dev) { return dev == &device ? 3 : 0; }
+int libusb_get_port_numbers(void *dev, uint8_t *ports, int capacity) {
+    if (dev != &device || !ports || capacity != 7) abort();
+    switch (atomic_load(&route_mode)) {
+        case 1: ports[0] = 3; ports[1] = 6; return 2;
+        case 2: return -12;
+        case 3: return 8;
+        case 4: ports[0] = 0; return 1;
+        case 5: memcpy(ports, (uint8_t[]){1,2,3,4,5,6,7}, 7); return 7;
+        case 6: return 0;
+        default: ports[0] = 3; ports[1] = 5; return 2;
+    }
+}
 int libusb_open(void *dev, void **out) {
     if (dev != &device) return -4;
     struct timespec delay = {0, 1000000L};
+    atomic_fetch_add(&opens, 1);
     atomic_store(&open_entered, 1);
     for (unsigned i = 0; i < 500 && atomic_load(&open_gate); i++) nanosleep(&delay, 0);
     if (atomic_load(&open_gate)) return -7;
