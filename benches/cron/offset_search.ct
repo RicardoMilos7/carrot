@@ -1,0 +1,22 @@
+//! Measure a deliberately dense schedule in an hour skipped by a DST transition.
+use std.time.Instant
+
+use cron.Cron
+use datetime.TimeZone
+
+fn main(): Result<()> {
+    let spring = TimeZone.from_posix("Eastern", "EST5EDT,M3.2.0,M11.1.0")?
+    let scheduled = Cron.parse("* * 2 * * *")?
+    let after: i64 = 1710046800
+    let expected: i64 = 1710136800
+    assert_eq(scheduled.next_after(after, &spring)?, expected)
+    let start = Instant.now()
+    let mut checksum: i64 = 0
+    for _ in 0..1000 {
+        checksum += black_box(scheduled.next_after(black_box(after), &spring)?)
+    }
+    let elapsed = start.elapsed().as_nanos()
+    assert_eq(checksum, expected * 1000)
+    println("1000 searches: {elapsed} ns; checksum: {checksum}")
+    Result.Ok(())
+}

@@ -18,8 +18,14 @@ the compiler's internal `burdin_json` crate.
   Set deadlines and authenticate or authorize peers in the application.
 - Message bodies are bounded to 1 MiB, framing headers to 4 KiB, and the
   client to 1,024 pending calls. Framing errors terminate the stream; do
-  not reuse a reader after them. Batch messages are not supported in this
-  version.
+  not reuse a reader after them.
+- Use `encode_batch` and `parse_batch_response` for batches of 1–64 messages.
+  Server dispatch skips notifications, includes individual invalid-entry
+  errors, and never emits an empty response array. It processes entries
+  sequentially. `Client.accept_batch` matches all replies without clearing
+  pending IDs if any is unknown or repeated. Batches do not make handlers
+  transactional, and valid requests can run before an oversized reply is
+  detected.
 
 Run the exact JSON-RPC 2.0 example fixtures, one-byte reads, malformed headers,
 correlation tests, and a real loopback client/server round trip with:

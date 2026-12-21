@@ -125,8 +125,9 @@ terminal interfaces, see [graphics, audio, and windows](/packages/graphics-and-m
 
 ## Schedule jobs and test stateful applications
 
-- [`cron`](/api/cron/index.html) parses civil-time schedules, resolves daylight-saving transitions using an
-  explicit time zone, and exposes deadlines to the application. The application controls waiting and shutdown.
+- [`cron`](/api/cron/index.html) parses civil-time schedules and exposes UTC deadlines using an explicit time
+  zone. Gaps are skipped; repeated wall times fire at each corresponding instant, even for brief custom TZif
+  changes. Each search is bounded to 3,662 days. The application controls waiting and shutdown.
 - [`state_machine`](/api/state_machine/index.html) validates typed transition tables and emits deterministic DOT
   for inspection. You can also use an exhaustive match as your transition function.
 - [`test_support`](/api/test_support/index.html) compares a stateful reference model to your implementation,

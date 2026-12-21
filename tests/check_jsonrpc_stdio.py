@@ -31,12 +31,19 @@ def verify(server):
     query = {"jsonrpc": "2.0", "method": "echo", "params": {"message": "Hello 🥕"}, "id": "request-1"}
     notify = {"jsonrpc": "2.0", "method": "echo", "params": [12]}
     unknown = {"jsonrpc": "2.0", "method": "missing", "id": 2}
-    request_bytes = b"".join(map(frame, (query, notify, unknown)))
+    batch_query = dict(query, id="batch-1")
+    batch = [batch_query, notify, 123, unknown]
+    request_bytes = b"".join(map(frame, (query, notify, unknown, batch, [notify])))
     result = subprocess.run([server], input=request_bytes, capture_output=True, timeout=15, check=True)
     assert not result.stderr, result.stderr
     assert list(frames(result.stdout)) == [
         {"jsonrpc": "2.0", "result": query["params"], "id": "request-1"},
         {"jsonrpc": "2.0", "error": {"code": -32601, "message": "Method not found"}, "id": 2},
+        [
+            {"jsonrpc": "2.0", "result": query["params"], "id": "batch-1"},
+            {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid Request"}, "id": None},
+            {"jsonrpc": "2.0", "error": {"code": -32601, "message": "Method not found"}, "id": 2},
+        ],
     ], result.stdout
 
     # Incomplete input must return a framing error, not wait again after EOF.
@@ -61,7 +68,7 @@ def main():
                 cwd=ROOT, env=env, timeout=180, check=True,
             )
             verify(str(target))
-            print(f"JSON-RPC stdio ({profile}): Unicode, notification silence, errors, and EOF passed")
+            print(f"JSON-RPC stdio ({profile}): Unicode, mixed batches, notification silence, errors, and EOF passed")
 
 
 if __name__ == "__main__":

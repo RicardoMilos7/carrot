@@ -380,3 +380,17 @@ test "compile-time checked strftime and strptime" {
 
     assert(z.format_with("%Y-%Q").is_err())?
 }
+
+test "offset spans end at exact POSIX transitions and civil year boundaries" {
+    let zone = TimeZone.from_posix("Eastern", "EST5EDT,M3.2.0,M11.1.0")?
+    let start: i64 = 1710054000
+    let end: i64 = 1730613600
+    assert_eq(zone.offset_span(start - 1, start + 1), Option.Some((-18000, start)))?
+    assert_eq(zone.offset_span(start, end + 1), Option.Some((-14400, end)))?
+    assert_eq(zone.offset_span(end, end + 1), Option.Some((-18000, end + 1)))?
+    let year_boundary: i64 = 18000
+    assert_eq(zone.offset_span(year_boundary - 1, year_boundary + 1), Option.Some((-18000, year_boundary)))?
+    assert_eq(zone.offset_span(year_boundary, year_boundary + 1), Option.Some((-18000, year_boundary + 1)))?
+    assert_eq(zone.offset_span(1, 0), Option.None)?
+    assert_eq(TimeZone.utc().offset_span(i64.MIN, i64.MAX), Option.Some((0, i64.MAX)))?
+}

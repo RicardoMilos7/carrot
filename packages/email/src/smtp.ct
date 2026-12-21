@@ -744,3 +744,19 @@ test "SMTP parses multiline replies and dot-stuffs actual leading periods" {
     write_data(&mut sink, ".first\r\n..second\r\nthird").unwrap()
     assert_eq(String.from_utf8(sink.into_inner()).unwrap().as_str(), "..first\r\n...second\r\nthird\r\n.\r\n")?
 }
+
+test "SMTP uses validated literals in EHLO and envelope without forwarding address comments" {
+    let mut server = TestServer.start().unwrap()
+    let mut client = Smtp.connect_loopback(server.port, "[IPv6:2001:db8::1]").unwrap()
+    let sender = Mailbox.parse("Ana (private-note) <ana @ [192.0.2.1]>").unwrap()
+    let mut mail = Message.new(sender, "Loopback", "fixture").unwrap()
+    mail.add_to(Mailbox.parse("review (private-note) @ [IPv6:2001:db8::2]").unwrap()).unwrap()
+    client.send(&mail, OffsetDateTime.from_unix_timestamp(0, 0).unwrap()).unwrap()
+    client.quit().unwrap()
+
+    let messages = server.finish().unwrap()
+    assert_eq(messages.len(), 1)?
+    assert_eq(messages[0].sender.as_str(), "<ana@[192.0.2.1]>")?
+    assert_eq(messages[0].recipients[0].as_str(), "<review@[IPv6:2001:db8::2]>")?
+    assert(!messages[0].wire.contains("private-note"))?
+}

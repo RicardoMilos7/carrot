@@ -110,10 +110,33 @@ fn main(): Result<()> {
 }
 ```
 
+For several independent calls, use `encode_batch` and send the array in one frame. A batch can include
+calls and notifications; only calls and invalid entries appear in its response. Use
+`parse_batch_response` and `Client.accept_batch` to match all returned IDs before clearing any pending
+calls. Batches have a 64-entry limit and do not give application handlers transaction semantics.
+
+```carrot
+use jsonrpc.{Client, encode_batch, parse_batch_response}
+
+fn main(): Result<()> {
+    let mut client = Client.new()
+    let requests = List.from([client.call("status", Option.None)?, client.notify("refresh", Option.None)?])
+    let payload = encode_batch(requests.as_slice())?
+    assert(payload.as_str().starts_with("["))
+    let replies = parse_batch_response(r#"[{"jsonrpc":"2.0","result":"ready","id":"1"}]"#)?
+    let methods = client.accept_batch(replies.as_slice())?
+    assert_eq(methods[0].as_str(), "status")
+    Result.Ok(())
+}
+```
+
+
 ## Compose and submit email
 
 [`email`](/api/email/index.html) builds MIME messages with plain text, HTML, attachments and inline
 content IDs. Bcc recipients belong to the SMTP envelope and never appear in the rendered headers.
+A single mailbox can include a quoted display name, nested comments, or an IPv4/IPv6 domain literal.
+Comments are not sent in either the envelope or generated headers.
 Use verified implicit TLS or mandatory STARTTLS for production. The fixture in this example never relays
 messages, so it is safe to run locally without credentials.
 
@@ -124,7 +147,7 @@ use email.{Mailbox, Message, Smtp, TestServer}
 fn main(): Result<()> {
     let mut server = TestServer.start()?
     let mut smtp = Smtp.connect_loopback(server.port, "app.example")?
-    let sender = Mailbox.parse("Ana <ana@example.test>")?
+    let sender = Mailbox.parse("Ana (ops) <ana @ example.test>")?
     let mut message = Message.new(sender, "Daily summary", "The report is ready.")?
     message.add_to(Mailbox.parse("review@example.test")?)?
     smtp.send(&message, OffsetDateTime.from_unix_timestamp(0, 0)?)?
@@ -132,6 +155,7 @@ fn main(): Result<()> {
     let captured = server.finish()?
     assert_eq(captured.len(), 1)
     assert(captured[0].wire.contains("Subject: Daily summary"))
+    assert_eq(captured[0].sender.as_str(), "<ana@example.test>")
     Result.Ok(())
 }
 ```

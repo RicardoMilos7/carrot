@@ -40,6 +40,12 @@ const INTERNAL_ERROR: i64 = -32603
 /// assert_eq(jsonrpc.MAX_FRAME, 1048576)
 /// ```
 const MAX_FRAME: usize = 1048576
+/// Maximum request or response entries accepted in one batch.
+/// ```
+/// # use jsonrpc
+/// assert_eq(jsonrpc.MAX_BATCH, 64)
+/// ```
+const MAX_BATCH: usize = 64
 priv const MAX_HEADER: usize = 4096
 priv const MAX_PENDING: usize = 1024
 
@@ -186,7 +192,10 @@ fn parse_request(source: str): Result<Request, Error> {
 /// ```
 fn parse_response(source: str): Result<Response, Error> {
     let doc = document(source)?
-    let root = doc.root()
+    response_from(doc.root())
+}
+
+priv fn response_from(root: &Value): Result<Response, Error> {
     if !version_ok(root) || root.get("method").is_some() {
         return Result.Err(Error.InvalidMessage)
     }
@@ -357,7 +366,7 @@ interface Handler {
 }
 
 /// Dispatches one message. Valid notifications never produce a response.
-/// Batch requests are intentionally unsupported in this initial version.
+/// Use dispatch_document for a request or a batch in one transport message.
 /// ```
 /// # use jsonrpc
 /// # use json.Value
@@ -376,7 +385,11 @@ fn dispatch<H: Handler>(handler: &mut H, src: str): Option<Response> {
         Result.Err(Error.TooLarge) => return failure(INVALID_REQUEST, "Invalid Request"),
         Result.Err(_) => return failure(PARSE_ERROR, "Parse error"),
     }
-    let request = match request_from(doc.root()) {
+    dispatch_value(handler, doc.root())
+}
+
+priv fn dispatch_value<H: Handler>(handler: &mut H, value: &Value): Option<Response> {
+    let request = match request_from(value) {
         Result.Ok(request) => request,
         Result.Err(_) => return failure(INVALID_REQUEST, "Invalid Request"),
     }
@@ -384,6 +397,123 @@ fn dispatch<H: Handler>(handler: &mut H, src: str): Option<Response> {
     match request.id {
         Option.Some(id) => Option.Some(Response { id, outcome }),
         Option.None => Option.None,
+    }
+}
+
+priv fn push_batch_text(out: &mut String, text: str, separator: bool): Result<(), Error> {
+    let extra: usize = if separator { 2 } else { 1 } // reserve the closing bracket
+    if text.len() + extra > MAX_FRAME - out.len() {
+        return Result.Err(Error.TooLarge)
+    }
+    if separator {
+        out.push(',')
+    }
+    out.push_str(text)
+    Result.Ok(())
+}
+
+/// Encodes 1 to 64 calls or notifications into one bounded JSON message.
+/// Requests obtained from a Client are already pending; cancel any abandoned
+/// calls if encoding or sending the batch fails.
+/// ```
+/// # use jsonrpc
+/// let client = jsonrpc.Client.new()
+/// let requests = List.from([client.notify("ping", Option.None).unwrap()])
+/// assert_eq(jsonrpc.encode_batch(requests.as_slice()).unwrap().as_str(), r#"[{"jsonrpc":"2.0","method":"ping"}]"#)
+/// ```
+fn encode_batch(requests: [Request]): Result<String, Error> {
+    check_batch_len(requests.len())?
+    let mut out = "[".to_string()
+    for i in 0..requests.len() {
+        let text = requests[i].encode()?
+        push_batch_text(&mut out, text.as_str(), i != 0)?
+    }
+    out.push(']')
+    Result.Ok(out)
+}
+
+/// Validates each reply in a JSON response array without mutating a client.
+/// For top-level replies to malformed batches, use the single-response parser.
+/// ```
+/// # use jsonrpc
+/// let replies = jsonrpc.parse_batch_response(r#"[{"jsonrpc":"2.0","result":true,"id":"one"}]"#).unwrap()
+/// assert_eq(replies[0].id, jsonrpc.Id.Text("one".to_string()))
+/// ```
+fn parse_batch_response(source: str): Result<List<Response>, Error> {
+    let doc = document(source)?
+    let entries = doc.root().as_array() orelse return Result.Err(Error.InvalidMessage)
+    check_batch_len(entries.len())?
+    let mut replies = List<Response>.with_capacity(entries.len())
+    for entry in entries.iter() {
+        let reply = response_from(&entry)?
+        replies.push(reply)
+    }
+    Result.Ok(replies)
+}
+
+/// Dispatches one JSON-RPC call, notification, or batch and returns its
+/// serialized reply. Malformed entries produce error responses; valid
+/// notifications do not occupy a response slot. Processing is sequential.
+/// A batch over 64 entries is rejected before any handler is called.
+/// ```
+/// # use jsonrpc
+/// # use json.Value
+/// struct NoMethods {}
+/// NoMethods : jsonrpc.Handler {
+///     fn call(&mut self, method: str, params: Option<Value>): Result<Value, jsonrpc.RpcError> {
+///         Result.Err(jsonrpc.RpcError.new(jsonrpc.METHOD_NOT_FOUND, "Method not found"))
+///     }
+/// }
+/// let mut handler = NoMethods {}
+/// assert(jsonrpc.dispatch_document(&mut handler, r#"[{"jsonrpc":"2.0","method":"quiet"}]"#).unwrap().is_none())
+/// ```
+fn dispatch_document<H: Handler>(handler: &mut H, src: str): Result<Option<String>, Error> {
+    let doc = match document(src) {
+        Result.Ok(doc) => doc,
+        Result.Err(Error.TooLarge) => return Result.Err(Error.TooLarge),
+        Result.Err(_) => return encode_reply(failure(PARSE_ERROR, "Parse error")),
+    }
+    let entries = match doc.root().as_array() {
+        Option.Some(entries) => entries,
+        Option.None => return encode_reply(dispatch_value(handler, doc.root())),
+    }
+    if entries.is_empty() {
+        return encode_reply(failure(INVALID_REQUEST, "Invalid Request"))
+    }
+    check_batch_len(entries.len())?
+    let mut out = "[".to_string()
+    let mut have_reply = false
+    for value in entries.iter() {
+        if let Option.Some(reply) = dispatch_value(handler, &value) {
+            let text = reply.encode()?
+            push_batch_text(&mut out, text.as_str(), have_reply)?
+            have_reply = true
+        }
+    }
+    if !have_reply {
+        return Result.Ok(Option.None)
+    }
+    out.push(']')
+    Result.Ok(Option.Some(out))
+}
+
+priv fn check_batch_len(count: usize): Result<(), Error> {
+    if count == 0 {
+        Result.Err(Error.InvalidMessage)
+    } else if count > MAX_BATCH {
+        Result.Err(Error.TooLarge)
+    } else {
+        Result.Ok(())
+    }
+}
+
+priv fn encode_reply(reply: Option<Response>): Result<Option<String>, Error> {
+    match reply {
+        Option.Some(value) => {
+            let text = value.encode()?
+            Result.Ok(Option.Some(text))
+        }
+        Option.None => Result.Ok(Option.None),
     }
 }
 
@@ -451,6 +581,36 @@ Client {
             Id.Text(key) => Result.Ok(self.pending.remove(&key) orelse return Result.Err(Error.UnknownId)),
             _ => Result.Err(Error.UnknownId),
         }
+    }
+
+    /// Accepts all replies or none of them, returning original method names
+    /// in reply order. An unknown ID or a duplicate leaves every call pending.
+    /// ```
+    /// # use jsonrpc
+    /// # use json
+    /// let mut client = jsonrpc.Client.new()
+    /// let request = client.call("status", Option.None).unwrap()
+    /// let responses = List.from([jsonrpc.Response { id: request.id.unwrap(), outcome: Result.Ok(json.Value.Null) }])
+    /// assert_eq(client.accept_batch(responses.as_slice()).unwrap()[0].as_str(), "status")
+    /// ```
+    fn accept_batch(&mut self, responses: [Response]): Result<List<String>, Error> {
+        check_batch_len(responses.len())?
+        let mut keys = List<String>.with_capacity(responses.len())
+        for response in responses {
+            if let Id.Text(key) = response.id {
+                if self.pending.get(&key).is_none() || keys.as_slice().contains(&key) {
+                    return Result.Err(Error.UnknownId)
+                }
+                keys.push(key.clone())
+            } else {
+                return Result.Err(Error.UnknownId)
+            }
+        }
+        let mut methods = List<String>.with_capacity(keys.len())
+        for key in keys.iter() {
+            methods.push(self.pending.remove(&key) orelse return Result.Err(Error.UnknownId))
+        }
+        Result.Ok(methods)
     }
 
     /// Removes an unsent or abandoned request without involving the peer.
@@ -651,8 +811,7 @@ fn serve<R: Read, W: Write, H: Handler>(reader: &mut FramedReader<R>, writer: &m
     Error,
 > {
     while let Option.Some(payload) = reader.next()? {
-        if let Option.Some(response) = dispatch(handler, payload.as_str()) {
-            let text = response.encode()?
+        if let Option.Some(text) = dispatch_document(handler, payload.as_str())? {
             write_frame(writer, text.as_str())?
         }
     }
@@ -675,8 +834,7 @@ fn serve<R: Read, W: Write, H: Handler>(reader: &mut FramedReader<R>, writer: &m
 /// ```
 fn serve_stream<S: Read + Write, H: Handler>(stream: &mut S, handler: &mut H): Result<(), Error> {
     while let Option.Some(payload) = read_frame(stream)? {
-        if let Option.Some(response) = dispatch(handler, payload.as_str()) {
-            let text = response.encode()?
+        if let Option.Some(text) = dispatch_document(handler, payload.as_str())? {
             write_frame(stream, text.as_str())?
         }
     }
@@ -799,4 +957,63 @@ test "in-process client and server exchange framed calls over loopback" {
     assert_eq(reply.outcome.unwrap().as_number().unwrap().as_i64().unwrap(), 19)?
     stream.shutdown_write().unwrap()
     assert_eq(worker.join(), 1)?
+}
+
+test "batch dispatch preserves exact spec errors, notification silence and invalid entries" {
+    let mut handler = Arithmetic { count: 0 }
+    let body = r#"[{"jsonrpc":"2.0","method":"subtract","params":[42,23],"id":1},{"jsonrpc":"2.0","method":"notify"},17,{"jsonrpc":"2.0","method":"foobar","id":"u"}]"#
+    let wanted = r#"[{"jsonrpc":"2.0","result":19,"id":1},{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null},{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":"u"}]"#
+    assert_eq(dispatch_document(&mut handler, body).unwrap().unwrap().as_str(), wanted)?
+    assert_eq(handler.count, 3)?
+    assert_eq(parse_batch_response(wanted).unwrap().len(), 3)?
+    assert_eq(
+        dispatch_document(&mut handler, "[]").unwrap().unwrap().as_str(),
+        r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null}"#,
+    )?
+    assert_eq(
+        dispatch_document(&mut handler, "[1,").unwrap().unwrap().as_str(),
+        r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}"#,
+    )?
+    assert(dispatch_document(&mut handler, r#"[{"jsonrpc":"2.0","method":"notify"}]"#).unwrap().is_none())?
+    assert_eq(handler.count, 4)?
+    assert(parse_batch_response("[]").is_err())?
+    assert(parse_batch_response("[null]").is_err())?
+
+    let mut many = "[".to_string()
+    for i in 0..MAX_BATCH + 1 {
+        if i != 0 {
+            many.push(',')
+        }
+        many.push_str(r#"{"jsonrpc":"2.0","method":"notify"}"#)
+    }
+    many.push(']')
+    assert_eq(dispatch_document(&mut handler, many.as_str()).unwrap_err(), Error.TooLarge)?
+    assert_eq(handler.count, 4)?
+}
+
+test "batch client correlates out-of-order replies without partially accepting bad batches" {
+    let mut client = Client.new()
+    let first = client.call("first", Option.None).unwrap()
+    let second = client.call("second", Option.None).unwrap()
+    let requests = List.from([first, second])
+    assert_eq(
+        encode_batch(requests.as_slice()).unwrap().as_str(),
+        r#"[{"jsonrpc":"2.0","method":"first","id":"1"},{"jsonrpc":"2.0","method":"second","id":"2"}]"#,
+    )?
+    let duplicates = parse_batch_response(
+        r#"[{"jsonrpc":"2.0","result":0,"id":"1"},{"jsonrpc":"2.0","result":0,"id":"1"}]"#,
+    ).unwrap()
+    assert_eq(client.accept_batch(duplicates.as_slice()).unwrap_err(), Error.UnknownId)?
+    let unknown = parse_batch_response(
+        r#"[{"jsonrpc":"2.0","result":0,"id":"1"},{"jsonrpc":"2.0","result":0,"id":"3"}]"#,
+    ).unwrap()
+    assert_eq(client.accept_batch(unknown.as_slice()).unwrap_err(), Error.UnknownId)?
+    assert_eq(client.pending_count(), 2)?
+    let replies = parse_batch_response(
+        r#"[{"jsonrpc":"2.0","result":0,"id":"2"},{"jsonrpc":"2.0","result":0,"id":"1"}]"#,
+    ).unwrap()
+    let methods = client.accept_batch(replies.as_slice()).unwrap()
+    assert_eq(methods[0].as_str(), "second")?
+    assert_eq(methods[1].as_str(), "first")?
+    assert_eq(client.pending_count(), 0)?
 }

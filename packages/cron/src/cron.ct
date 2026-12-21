@@ -18,6 +18,7 @@ error enum CronError : Clone, Eq, Debug {
 }
 
 priv const DAY: i64 = 86400
+priv const SEARCH_SECONDS: i64 = 3662 * DAY
 priv const MIN_TIME: i64 = -62135596800
 priv const MAX_TIME: i64 = 253402300799
 
@@ -135,13 +136,12 @@ priv fn parse_field(s: str, label: str, lo: u8, hi: u8): Result<u64, CronError> 
     Result.Ok(bits)
 }
 
-priv fn day_floor(second: i64): i64 {
-    let rem = second % DAY
-    if rem < 0 {
-        (second - rem) / DAY - 1
-    } else {
-        (second - rem) / DAY
+priv fn next_enabled(mask: u64, first: u8): Option<u8> {
+    let remaining = mask >> first as u64
+    if remaining == 0 {
+        return Option.None
     }
+    Option.Some(first + remaining.trailing_zeros() as u8)
 }
 
 Cron {
@@ -176,9 +176,6 @@ Cron {
     }
 
     priv fn date_matches(&self, date: Date): bool {
-        if !includes(self.months, date.month) {
-            return false
-        }
         let dom = includes(self.days, date.day)
         let dow = includes(self.weekdays, date.weekday().number_from_sunday())
         if self.every_day || self.every_weekday {
@@ -194,29 +191,46 @@ Cron {
         }
         let from = start.max(0)
         let first_hour = (from / 3600) as u8
-        for hour in first_hour..24 {
-            if !includes(self.hours, hour) {
-                continue
-            }
-            let first_minute = if hour == first_hour { ((from / 60) % 60) as u8 } else { 0 }
-            for minute in first_minute..60 {
-                if !includes(self.minutes, minute) {
-                    continue
-                }
+        let mut next_hour = first_hour
+        while let Option.Some(hour) = next_enabled(self.hours, next_hour) {
+            let mut next_minute = if hour == first_hour { ((from / 60) % 60) as u8 } else { 0 }
+            while let Option.Some(minute) = next_enabled(self.minutes, next_minute) {
                 let base = hour as i64 * 3600 + minute as i64 * 60
-                let first_second = (from - base).max(0) as u8
-                for second in first_second..60 {
-                    if includes(self.seconds, second) {
-                        return Option.Some(base + second as i64)
-                    }
+                if let Option.Some(second) = next_enabled(self.seconds, (from - base).max(0) as u8) {
+                    return Option.Some(base + second as i64)
                 }
+                next_minute = minute + 1
             }
+            next_hour = hour + 1
         }
         Option.None
     }
 
+    priv fn local_run(&self, start: i64, end: i64): Result<Option<i64>, CronError> {
+        let mut day = start.div_euclid(DAY)
+        let last = (end - 1).div_euclid(DAY)
+        while day <= last {
+            let date = Date.from_unix_days(day).map_err(|_| CronError.Range)?
+            if !includes(self.months, date.month) {
+                day += (date.days_in_month() - date.day) as i64 + 1
+                continue
+            }
+            if self.date_matches(date) {
+                let midnight = day * DAY
+                if let Option.Some(clock) = self.clock_at_or_after(start - midnight) {
+                    if midnight + clock < end {
+                        return Result.Ok(Option.Some(midnight + clock))
+                    }
+                }
+            }
+            day += 1
+        }
+        Result.Ok(Option.None)
+    }
+
     /// The first matching Unix second strictly after `after`. DST gaps are
     /// skipped. A repeated local time fires once at each matching UTC instant.
+    /// Search stops after 3,662 days, or at the last second of year 9999 UTC.
     ///
     /// ```carrot
     /// use cron.Cron
@@ -228,53 +242,19 @@ Cron {
         if after < MIN_TIME || after >= MAX_TIME {
             return Result.Err(CronError.Range)
         }
-        let first = day_floor(after) - 1
-        let mut best: Option<i64> = Option.None
-        for day in first..first + 3663 {
-            let midnight = day * DAY
-            if best.is_some_and(|candidate| midnight - DAY > candidate) || midnight > MAX_TIME + DAY {
-                break
+        let mut start = after + 1
+        let end = (start + SEARCH_SECONDS).min(MAX_TIME + 1)
+        // Each span is already in UTC order and has a constant civil offset.
+        // Search only the civil times represented by this span; a forward-gapped
+        // clock interval is never visited, and repeated times are searched twice.
+        while let Option.Some((seconds_east, past_end)) = zone.offset_span(start, end) {
+            let offset = seconds_east as i64
+            if let Option.Some(local) = self.local_run(start + offset, past_end + offset)? {
+                return Result.Ok(local - offset)
             }
-            let date = Date.from_unix_days(day).map_err(|_| CronError.Range)?
-            if !self.date_matches(date) {
-                continue
-            }
-            // Candidate UTC instants are civil seconds minus a zone offset.
-            // Sample both sides of the search day, then verify every candidate
-            // against its actual UTC offset. That admits both sides of a fold
-            // and rejects local seconds inside a spring-forward gap.
-            let offsets = [
-                zone.offset_at(midnight - DAY).offset_secs,
-                zone.offset_at(midnight - 43200).offset_secs,
-                zone.offset_at(midnight).offset_secs,
-                zone.offset_at(midnight + 43200).offset_secs,
-                zone.offset_at(midnight + DAY).offset_secs,
-                zone.offset_at(midnight + DAY + 43200).offset_secs,
-            ]
-            for k in 0..offsets.len() {
-                let offset = offsets[k] as i64
-                let mut repeated = false
-                for earlier in 0..k {
-                    repeated = repeated || offsets[earlier] == offsets[k]
-                }
-                if repeated {
-                    continue
-                }
-                let mut from = after + offset - midnight + 1
-                while let Option.Some(clock) = self.clock_at_or_after(from) {
-                    let utc = midnight + clock - offset
-                    if utc > MAX_TIME || best.is_some_and(|candidate| utc >= candidate) {
-                        break
-                    }
-                    if zone.offset_at(utc).offset_secs as i64 == offset {
-                        best = Option.Some(utc)
-                        break
-                    }
-                    from = clock + 1
-                }
-            }
+            start = past_end
         }
-        best.ok_or(CronError.NoOccurrence)
+        Result.Err(CronError.NoOccurrence)
     }
 
     /// Collect up to 4096 strictly increasing run times.
@@ -409,4 +389,45 @@ test "day restrictions are ORed and the scheduler spawns only on a due deadline"
     assert(schedule.spawn_due(4, || panic("ran early"))?.is_none())?
     schedule.spawn_due(5, || {}).unwrap().unwrap().join()
     assert_eq(schedule.deadline(), 10)?
+}
+
+test "eighty-second TZif interval contributes its first repeated occurrence" {
+    let source: [u8] = embed("fixtures/brief-cycle.tzif")
+    let zone = TimeZone.from_tzif("Short offset change", source)?
+    let early: i64 = 5400
+    let late: i64 = 9000
+    let between: i64 = 5480
+    assert_eq(zone.offset_span(5399, 10000), Option.Some((0, early)))?
+    assert_eq(zone.offset_span(early, 10000), Option.Some((3600, between)))?
+    assert_eq(zone.offset_span(between, 10000), Option.Some((0, 10000)))?
+    let repeated = Cron.parse("30 2 * * *")?
+    assert_eq(repeated.next_n(0, &zone, 2)?, List.from([early, late]))?
+    assert_eq(repeated.next_after(early, &zone)?, late)?
+    let ordinary = Cron.parse("0 2 * * *")?
+    assert_eq(ordinary.next_after(0, &zone)?, 7200)?
+    let every_second = Cron.parse("* * * * * *")?
+    assert_eq(every_second.next_n(5398, &zone, 4)?, List.from([5399, 5400, 5401, 5402]))?
+}
+
+test "sparse leap day searches through the Gregorian century exception" {
+    let utc = TimeZone.utc()
+    let leap = Cron.parse("0 0 29 FEB *")?
+    let in_2096 = Date.new(2096, 2, 29)?.to_unix_days() * DAY
+    let in_2104 = Date.new(2104, 2, 29)?.to_unix_days() * DAY
+    assert_eq(leap.next_after(in_2096 - 1, &utc)?, in_2096)?
+    assert_eq(leap.next_after(in_2096, &utc)?, in_2104)?
+    let impossible = Cron.parse("0 0 31 FEB *")?
+    assert_eq(impossible.next_after(0, &utc).err(), Option.Some(CronError.NoOccurrence))?
+}
+
+test "range endpoints, negative timestamps and empty result requests" {
+    let utc = TimeZone.utc()
+    let each = Cron.parse("* * * * * *")?
+    assert_eq(each.next_after(-2, &utc)?, -1)?
+    assert_eq(each.next_after(MIN_TIME, &utc)?, MIN_TIME + 1)?
+    assert_eq(each.next_after(MAX_TIME - 1, &utc)?, MAX_TIME)?
+    assert_eq(each.next_after(MAX_TIME, &utc).err(), Option.Some(CronError.Range))?
+    assert_eq(each.next_after(MIN_TIME - 1, &utc).err(), Option.Some(CronError.Range))?
+    assert(each.next_n(0, &utc, 0)?.is_empty())?
+    assert_eq(each.next_n(0, &utc, 4097).err(), Option.Some(CronError.Range))?
 }

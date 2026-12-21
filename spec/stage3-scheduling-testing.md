@@ -8,7 +8,17 @@
   field in control. Otherwise day-of-month and weekday combine with OR.
 - **CR2.** Search compares Unix seconds strictly after the input. Civil time
   uses the supplied zone. A missing local time is skipped and a repeated
-  local time yields both matching UTC instants. Search is bounded.
+  local time yields every matching UTC instant. Search walks constant-offset UTC
+  spans (including TZif changes shorter than ordinary sampling intervals) and
+  considers only the civil times represented by each span. Month masks skip
+  disallowed months. Each search covers at most 3,662 days and ends no later
+  than 9999-12-31T23:59:59Z; collecting results is bounded to 4,096 per call.
+- **CR4.** `TimeZone.offset_span(start, end)` returns a seconds-east-of-UTC offset
+  and the exclusive end of a nonempty prefix of `[start, end)` on which the
+  offset is constant. Empty or reversed ranges return none. Explicit TZif
+  transitions are located by binary search; POSIX rules also allow a span to
+  end at a standard-time civil-year boundary. Advancing to the returned end
+  visits every represented civil time without polling sample timestamps.
 - **CR3.** A scheduled job is clock-driven; polling early is inert, and a
   late poll coalesces missed times into a single due deadline. Spawning
   returns a join handle; the caller owns the clock, waits and tasks.

@@ -5,10 +5,14 @@ server. A successful `send` means acceptance by the configured SMTP peer,
 not delivery. Retrying after a connection failure is an application decision;
 the peer may already have accepted the message.
 
-- `Mailbox.parse` accepts modern single RFC 5322 mailboxes, quoted local
-  parts and display names, plus UTF-8 locals when the peer supports SMTPUTF8.
-  It does not interpret mail lists, address groups, obsolete source routes,
-  comments, or convert Unicode domain names to ASCII IDNA.
+- `Mailbox.parse` accepts modern single RFC 5322 mailboxes, including
+  multiple quoted display-name words, nested comments, and SMTP IPv4/IPv6
+  address literals. Quoted and UTF-8 local parts are supported; sending
+  UTF-8 locals requires SMTPUTF8. Comment text is not copied into the envelope
+  or headers. Lists, groups, obsolete source routes, raw folded lines, and
+  automatic Unicode-to-IDNA domain conversion are not supported. See RFC
+  [5322 §3.4](https://www.rfc-editor.org/rfc/rfc5322.html#section-3.4) and
+  [5321 §4.1.3](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.1.3).
 - `Message.new` starts with plain text and a subject. Add HTML, binary files,
   or inline content IDs using typed methods, then call `encode` for MIME
   text or `Smtp.send` for SMTP. The envelope contains Bcc recipients, but
