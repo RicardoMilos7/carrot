@@ -71,7 +71,7 @@ The suite checks both precisions against committed NumPy/SciPy oracles;
 `carrot test packages/blas oracle` selects those fixtures.
 Run `python3 tests/check_blas.py` from the repository root to verify
 that the tests ran against a native provider instead of skipping. See
-[`spec/blas.md`](../../spec/blas.md) for tolerances and regeneration. Run
+`spec/blas.md` in the repository for tolerances and regeneration. Run
 `carrot run packages/blas/examples/smoke.ct` for a native CBLAS-required run.
 The checked-in raw ABI subset was generated with `carrot bindgen
 packages/blas/bindings/blas_lp64.h --out packages/blas/src/raw.ct` and formatted
