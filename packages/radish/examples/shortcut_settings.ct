@@ -3,6 +3,8 @@
 //! press the new shortcut in the recorder, and choose Save; a conflict is
 //! explained and nothing changes. The menu labels follow every change, and the
 //! settings are saved as text. Nothing here registers OS-wide shortcuts.
+use std.target.{Os, os}
+
 use radish.{
     App,
     Driver,
@@ -18,7 +20,6 @@ use radish.{
     Modifiers,
     RunOptions,
     button,
-    column,
     column_of,
     row,
     text,
@@ -197,10 +198,23 @@ Settings : App<Msg> {
     }
 }
 
-fn mods(ctrl: bool): Modifiers {
-    let mut out = Modifiers.none()
-    out.ctrl = ctrl
-    out
+// The primary modifier when `primary` is true: Cmd on macOS, Ctrl elsewhere, as
+// `KeyStroke.primary` binds it.
+fn mods(primary: bool): Modifiers {
+    if primary {
+        KeyStroke.primary('k').modifiers
+    } else {
+        Modifiers.none()
+    }
+}
+
+// A menu label with the platform's name for the primary modifier.
+fn shown(label: str): String {
+    if os == Os.MacOs {
+        label.replace("Ctrl+", "Cmd+")
+    } else {
+        label.to_string()
+    }
 }
 
 // A key and, when it types, its character, as a platform sends them.
@@ -225,9 +239,9 @@ fn record(ui: &mut Driver<Settings, Msg>, id: u32, strokes: [(char, bool); 2]) {
 
 test "a two-stroke shortcut is remapped, kept in the menu and saved" {
     let mut ui = Driver<Settings, Msg>.new(Settings.new(""), 560.0, 420.0)
-    assert_eq(ui.program.model.menu_labels()[0].as_str(), "Save all (Ctrl+K S)")?
+    assert_eq(ui.program.model.menu_labels()[0], shown("Save all (Ctrl+K S)"))?
     record(&mut ui, SAVE_ALL, [('j', true), ('s', false)])
-    assert_eq(ui.program.model.menu_labels()[0].as_str(), "Save all (Ctrl+J S)")?
+    assert_eq(ui.program.model.menu_labels()[0], shown("Save all (Ctrl+J S)"))?
     assert(ui.program.model.problem.is_empty())?
     assert(ui.focus("note"))?
     strike(&mut ui, 'j', true)
@@ -236,7 +250,7 @@ test "a two-stroke shortcut is remapped, kept in the menu and saved" {
     assert(ui.program.model.note.is_empty())?
     // A restart reads the saved settings.
     let again = Settings.new(ui.program.model.saved.as_str())
-    assert_eq(again.menu_labels()[0].as_str(), "Save all (Ctrl+J S)")?
+    assert_eq(again.menu_labels()[0], shown("Save all (Ctrl+J S)"))?
 }
 
 test "a conflicting shortcut is explained and changes nothing" {
@@ -244,7 +258,7 @@ test "a conflicting shortcut is explained and changes nothing" {
     let before = ui.program.model.saved.clone()
     record(&mut ui, FIND, [('k', true), ('k', true)])
     record(&mut ui, FIND, [('j', true), ('k', true)])
-    // Control+K alone would hide Save all's first stroke.
+    // The primary modifier and K alone would hide Save all's first stroke.
     let row = ui.find_key("command-2").unwrap()
     let change = ui.find_key_in(row, "change").unwrap()
     assert(ui.click_id(change))?
@@ -254,7 +268,7 @@ test "a conflicting shortcut is explained and changes nothing" {
     assert(ui.program.model.problem.as_str().starts_with("Not saved:"))?
     assert(ui.find_key("recorder").is_some())?
     assert(ui.click("cancel"))?
-    assert_eq(ui.program.model.menu_labels()[1].as_str(), "Find (Ctrl+J Ctrl+K)")?
+    assert_eq(ui.program.model.menu_labels()[1], shown("Find (Ctrl+J Ctrl+K)"))?
     assert(before != ui.program.model.saved)?
 }
 
