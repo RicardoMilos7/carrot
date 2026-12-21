@@ -40,7 +40,7 @@ included yet (#1346).
 Run `carrot test packages/bluetooth` for portable decoding and API examples.
 Use `python3 tests/check_bluetooth.py --carrot carrot` for the host probe;
 add `--release` for that profile. On Linux, add `--require-private-bus` to
-require the synthetic BlueZ service on an isolated loopback bus. By default,
+require the synthetic BlueZ service on an private Unix bus. By default,
 the validator never uses the system bus or a radio. Linux developers can
 explicitly set `CARROT_TEST_BLUETOOTH` to a test peripheral's six-octet address
 to scan for and read that device's Battery Level, if available. The private

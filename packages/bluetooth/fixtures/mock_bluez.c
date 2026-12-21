@@ -13,7 +13,6 @@ extern int sd_bus_new(sd_bus **);
 extern int sd_bus_set_address(sd_bus *, const char *);
 extern int sd_bus_set_bus_client(sd_bus *, int);
 extern int sd_bus_start(sd_bus *);
-extern int sd_bus_set_anonymous(sd_bus *, int);
 extern int sd_bus_request_name(sd_bus *, const char *, uint64_t);
 extern int sd_bus_add_fallback(sd_bus *, sd_bus_slot **, const char *, message_fn, void *);
 extern int sd_bus_process(sd_bus *, sd_bus_message **);
@@ -245,14 +244,13 @@ static int callback(sd_bus_message *request, void *userdata, sd_bus_error *error
 }
 
 int main(void) {
-    /* Never use the real bus. The harness must supply a private loopback address. */
-    const char *address = getenv("DBUS_SYSTEM_BUS_ADDRESS");
-    if (!address || strncmp(address, "tcp:host=127.0.0.1,", 19)) return 4;
+    /* Never use the real bus. The harness must supply a private filesystem socket. */
+    const char *address = getenv("CARROT_TEST_BLUEZ_BUS");
+    if (!address || strncmp(address, "unix:path=", sizeof("unix:path=") - 1)) return 4;
     sd_bus *bus = NULL;
     must(sd_bus_new(&bus));
     must(sd_bus_set_address(bus, address));
     must(sd_bus_set_bus_client(bus, 1));
-    must(sd_bus_set_anonymous(bus, 1));
     must(sd_bus_start(bus));
     must(sd_bus_request_name(bus, "org.bluez", 0));
     must(sd_bus_add_fallback(bus, NULL, "/", callback, bus));

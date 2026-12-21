@@ -1,4 +1,4 @@
-//! Run only under check_mock.sh's private loopback bus.
+//! Run only under check_mock.sh's private Unix bus.
 use std.channel.TryRecv
 
 use bluetooth
