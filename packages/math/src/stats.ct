@@ -1,6 +1,7 @@
 // Statistics over a slice of `f64` (spec/math.md, MA5). A statistic with no values, or with too few, is `None`.
 
 use num.approx_eq
+priv use signal.CompensatedSum
 
 /// The sum of the values, added left to right. Zero for no values.
 ///
@@ -199,7 +200,32 @@ fn covariance(xs: [f64], ys: [f64]): Option<f64> {
     Option.Some(total / (xs.len() as f64))
 }
 
-/// The Pearson correlation coefficient. `None` when either side has zero variance, or when there are no values.
+// A finite shifted range can be scaled into [-1, 1] without overflowing
+// the subtraction. Shift toward zero for same-sign inputs to preserve their
+// smallest differences. Opposite signs could span more than f64.MAX; use
+// zero as the origin for that case.
+priv fn correlation_scale(xs: [f64]): (f64, f64) {
+    let mut low = xs[0]
+    let mut high = low
+    for value in xs {
+        if !value.is_finite() {
+            return (0.0, f64.NAN)
+        }
+        low = low.min(value)
+        high = high.max(value)
+    }
+    if low >= 0.0 {
+        (low, high - low)
+    } else if high <= 0.0 {
+        (high, high - low)
+    } else {
+        (0.0, (-low).max(high))
+    }
+}
+
+/// The Pearson correlation coefficient, computed with separate scales for the two inputs.
+/// Returns `None` if either side is empty or finite and constant; otherwise a nonfinite input
+/// yields `Some(NaN)`. Panics when the input lengths differ.
 ///
 /// ```
 /// # use math
@@ -207,23 +233,57 @@ fn covariance(xs: [f64], ys: [f64]): Option<f64> {
 /// let ys = List.from([2.0, 4.0, 6.0])
 /// assert(math.approx_eq(math.correlation(xs.as_slice(), ys.as_slice()).unwrap(), 1.0, 0.000000001, 0.0))
 /// ```
+///
+/// ```
+/// # use math
+/// let large = List.from([-1.0e200, 0.0, 1.0e200])
+/// let small = List.from([1.0e-200, 0.0, -1.0e-200])
+/// assert(math.approx_eq(math.correlation(large.as_slice(), small.as_slice()).unwrap(), -1.0, 0.0, 0.000000001))
+/// ```
 fn correlation(xs: [f64], ys: [f64]): Option<f64> {
     if xs.len() != ys.len() {
         panic("correlation: the slices differ in length")
     }
-    let cov = covariance(xs, ys)
-    let vx = variance(xs)
-    let vy = variance(ys)
-    match (cov, vx, vy) {
-        (Option.Some(c), Option.Some(a), Option.Some(b)) => {
-            if a == 0.0 || b == 0.0 {
-                Option.None
-            } else {
-                Option.Some(c / (a.sqrt() * b.sqrt()))
-            }
-        }
-        _ => Option.None,
+    if xs.len() == 0 {
+        return Option.None
     }
+    let (x_origin, x_scale) = correlation_scale(xs)
+    let (y_origin, y_scale) = correlation_scale(ys)
+    if x_scale == 0.0 || y_scale == 0.0 {
+        return Option.None
+    }
+    if x_scale.is_nan() || y_scale.is_nan() {
+        return Option.Some(f64.NAN)
+    }
+    let mut x_sum = CompensatedSum.new()
+    let mut y_sum = CompensatedSum.new()
+    for x in xs {
+        x_sum.push((x - x_origin) / x_scale)
+    }
+    for y in ys {
+        y_sum.push((y - y_origin) / y_scale)
+    }
+    let count = xs.len() as f64
+    let x_mean = x_sum.total() / count
+    let y_mean = y_sum.total() / count
+
+    let mut xx = CompensatedSum.new()
+    let mut yy = CompensatedSum.new()
+    let mut xy = CompensatedSum.new()
+    let mut i: usize = 0
+    while i < xs.len() {
+        let x = (xs[i] - x_origin) / x_scale - x_mean
+        let y = (ys[i] - y_origin) / y_scale - y_mean
+        xx.push(x * x)
+        yy.push(y * y)
+        xy.push(x * y)
+        i += 1
+    }
+    // Inputs with positive ranges each have at least two values separated
+    // by one normalized unit, so neither norm is zero. Clamp only rounding
+    // overshoot, not invalid input, which was handled above.
+    let coefficient = xy.total() / (xx.total().sqrt() * yy.total().sqrt())
+    Option.Some(coefficient.clamp(-1.0, 1.0))
 }
 
 // Tests (issue #941). The expected values come from Python's `statistics` module and, for `quantile`, NumPy's linear
@@ -281,4 +341,49 @@ test "covariance and correlation" {
     assert(approx_eq(correlation(xs.as_slice(), ys.as_slice()).unwrap(), 1.0, 0.0, 0.000000000001))?
     assert(approx_eq(correlation(xs.as_slice(), down.as_slice()).unwrap(), -1.0, 0.0, 0.000000000001))?
     assert_eq(correlation(xs.as_slice(), flat.as_slice()), Option.None)?
+}
+
+test "correlation does not overflow or underflow on finite pairs" {
+    let large = List.from([-f64.MAX, 0.0, f64.MAX])
+    let unit = f64.from_bits(1)
+    let tiny = List.from([unit, 2.0 * unit, 3.0 * unit])
+    let reversed = List.from([3.0 * unit, 2.0 * unit, unit])
+    assert(approx_eq(correlation(large.as_slice(), large.as_slice()).unwrap(), 1.0, 0.0, 0.000000000000002))?
+    assert(approx_eq(correlation(tiny.as_slice(), tiny.as_slice()).unwrap(), 1.0, 0.0, 0.000000000000002))?
+    assert(approx_eq(correlation(large.as_slice(), reversed.as_slice()).unwrap(), -1.0, 0.0, 0.000000000000002))?
+}
+
+test "correlation retains small differences at a large offset" {
+    // All four x values differ by integer steps of one ULP near 2**996.
+    let x = List.from([
+        f64.from_bits(0x7e30000000000000),
+        f64.from_bits(0x7e30000000000001),
+        f64.from_bits(0x7e30000000000003),
+        f64.from_bits(0x7e30000000000007),
+    ])
+    let y = List.from([1.0, 8.0, 2.0, 6.0])
+    // Python Decimal (100 digits): 9.25 / sqrt(28.75 * 32.75).
+    let expected = 0.30145129651172960503
+    assert(approx_eq(correlation(x.as_slice(), y.as_slice()).unwrap(), expected, 0.0, 0.000000000000002))?
+    assert(approx_eq(correlation(y.as_slice(), x.as_slice()).unwrap(), expected, 0.0, 0.000000000000002))?
+}
+
+test "correlation distinguishes missing answers from nonfinite observations" {
+    let empty = List<f64>.new()
+    let flat = List.from([f64.MAX, f64.MAX])
+    let finite = List.from([1.0, 4.0])
+    let nonfinite = List.from([0.0, f64.INFINITY])
+    let nan = List.from([f64.NAN, 1.0])
+    assert(correlation(empty.as_slice(), empty.as_slice()).is_none())?
+    assert(correlation(flat.as_slice(), finite.as_slice()).is_none())?
+    assert(correlation(flat.as_slice(), nonfinite.as_slice()).is_none())?
+    assert(correlation(finite.as_slice(), nonfinite.as_slice()).unwrap().is_nan())?
+    assert(correlation(nan.as_slice(), finite.as_slice()).unwrap().is_nan())?
+}
+
+#[should_panic("correlation: the slices differ in length")]
+test "correlation does not truncate mismatched inputs" {
+    let xs = List.from([1.0, 2.0])
+    let ys = List.from([3.0])
+    let _ = correlation(xs.as_slice(), ys.as_slice())
 }

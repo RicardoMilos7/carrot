@@ -144,7 +144,8 @@ Treat SMTP acceptance as acceptance by the configured relay, not final delivery.
 retained messages, last will, acknowledgements and MQTT 5 aliases and user properties. Give a client a
 TCP stream, verified TLS stream, or binary `ws://` transport, then call `poll()` to drive events.
 A caller-supplied transport opener can reconnect using bounded backoff and replay in-flight work.
-Session bookkeeping lives in memory; replay after a fresh session may redeliver application messages.
+Use a session checkpoint to resume in-flight messages and subscriptions after a restart.
+Replay after a fresh session may redeliver application messages.
 The WebSocket layer does not currently provide `wss://`.
 
 The following builds a typed publication and shows where to pass it once a transport is connected:
@@ -163,6 +164,30 @@ fn main(): Result<()> {
     packet.properties.add_user("unit", "C")?
     assert(!client.connected())
     assert(send_measurement(&mut client, packet).is_err())
+    Result.Ok(())
+}
+```
+
+
+### Resume MQTT work after a restart
+
+Store the checkpoint in a private, atomically replaced file or application database. Pass the same
+broker scope, protocol and client ID when restoring it, then connect to the same broker/account.
+A checkpoint can contain private payloads; it is not encrypted or authenticated. Use a nonzero MQTT 5
+session expiry if the broker should retain its session. Checkpoint writes and broker acknowledgements
+are separate, so handle application work idempotently if the process can crash.
+
+```carrot
+use mqtt.{Client, ConnectOptions, Version}
+
+fn main(): Result<()> {
+    let mut options = ConnectOptions.new(Version.V5, "greenhouse")
+    options.clean_start = false
+    options.session_expiry = 120
+    let client = Client<Cursor>.new(options.clone())
+    let saved = client.session_snapshot("greenhouse-broker/east")?
+    let restored = Client<Cursor>.from_session(options, "greenhouse-broker/east", saved.as_slice())?
+    assert(!restored.connected())
     Result.Ok(())
 }
 ```

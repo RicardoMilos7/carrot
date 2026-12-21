@@ -26,6 +26,11 @@ The standard library already has the scalar float functions (`sqrt`, `powi`, `ln
   `mul_vector`, `scale`, `+`, `-`, `det`, `inverse`, `solve`, and `trace`.
 - **`DynMatrix`**: a heap-backed matrix whose shape is known only when the program runs, with the same operations.
 
+Pearson `correlation` scales each series independently, so a valid coefficient
+does not depend on either series having a representable unscaled variance.
+It returns `None` for empty or finite constant input; otherwise nonfinite
+observations give `Some(NaN)`.
+
 A slice is passed as a range of an array or a list, such as `values[0..values.len()]` or `list.as_slice()`. An array
 literal is not a slice, so bind it to a name first.
 

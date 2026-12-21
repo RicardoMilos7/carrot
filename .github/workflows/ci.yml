@@ -658,6 +658,10 @@ jobs:
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_audio
+      - name: Check USB transport and hotplug with a synthetic libusb
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 3
+        run: bash packages/usb/fixtures/check_mock.sh target/ci/carrot
       # Headless UI tests avoid depending on a display server or GPU driver (issues #271 and #682).
       - name: Check the headless UI package
         if: matrix.part == 'tools-pkg-native'
@@ -1453,6 +1457,10 @@ jobs:
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_audio
+      - name: Check USB transport and hotplug with a synthetic libusb
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 3
+        run: bash packages/usb/fixtures/check_mock.sh target/ci/carrot
       # Headless UI tests avoid depending on a display server or GPU driver (issues #271 and #682).
       - name: Check the headless UI package
         if: matrix.part == 'tools-pkg-native'

@@ -34,3 +34,11 @@ void glfwMakeContextCurrent(GLFWwindow *window);
 void glfwSwapBuffers(GLFWwindow *window);
 int glfwVulkanSupported(void);
 const char **glfwGetRequiredInstanceExtensions(unsigned int *count);
+// Supported native targets use Vulkan's 64-bit pointer handle ABI.
+typedef void (*GLFWvkproc)(void);
+typedef struct VkInstance_T *VkInstance;
+typedef struct VkSurfaceKHR_T *VkSurfaceKHR;
+typedef struct VkAllocationCallbacks VkAllocationCallbacks;
+GLFWvkproc glfwGetInstanceProcAddress(VkInstance instance, const char *procname);
+int glfwCreateWindowSurface(VkInstance instance, GLFWwindow *window,
+                            const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);

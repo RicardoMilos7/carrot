@@ -25,9 +25,20 @@ Use a verified TCP/TLS stream where confidentiality is required.
   opener and bounded exponential backoff. A reconnect keeps in-flight
   IDs for a resumed broker session, or reestablishes subscriptions and
   republishes pending messages if the broker lost the session. That
-  fresh-session policy can redeliver an application message. State is
-  held in memory; no state file, broker discovery, or authentication
-  exchange runs automatically.
+  fresh-session policy can redeliver an application message. Use
+  `session_snapshot(scope)` and `Client.from_session(options, scope, bytes)`
+  to persist that state across process restarts. Store the bytes atomically
+  in an application-owned private location; the package does not open files,
+  discover brokers or negotiate authentication automatically.
+- A checkpoint contains protocol version, client ID, the application’s broker
+  scope, acknowledged subscriptions, outgoing in-flight work, and incoming
+  QoS 2 records waiting for PUBREL. It excludes negotiated connection state,
+  topic-alias mappings and sockets. Use the same endpoint/account and
+  `clean_start = false` on restore. MQTT 5 needs a nonzero session expiry to
+  retain broker state across reconnects. Limit checkpoints to private trusted
+  storage: they contain message contents and carry no authentication.
+  Save after changing pending state; this is not a transaction with the broker
+  or your application, so a crash between checkpoints may lose or repeat work.
 - Packets, topic aliases, properties, and pending work are bounded.
   A protocol error terminates the transport instead of resynchronizing
   untrusted bytes.

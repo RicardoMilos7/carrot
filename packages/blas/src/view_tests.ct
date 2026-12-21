@@ -1,0 +1,96 @@
+//! Borrow, ranges, and logical windows independent of any installed provider.
+
+priv use std.testing.should_not_compile
+
+priv use blas.{BlasError, Layout, Matrix, MatrixView, MatrixViewMut, Order}
+
+test "matrix windows respect bounds, padding, offsets, and adjacent columns" {
+    let source = [99, 1, 2, 91, 3, 4, 92]
+    let shape = Layout.new(2, 2, 3, Order.RowMajor)?
+    let view = MatrixView<i32>.from_slice(shape, source[0..source.len()], 1)?
+    assert_eq(view.get(1, 1), Option.Some(4))?
+    let column = view.submatrix(0, 1, 2, 1)?
+    assert_eq(column.get(0, 0), Option.Some(2))?
+    assert_eq(column.get(1, 0), Option.Some(4))?
+    assert_eq(column.get(0, 1), Option.None)?
+    assert_eq(column.layout().leading_dimension(), 3)?
+    assert_eq(column.storage().to_list(), List.from([2, 91, 3, 4]))?
+    assert_eq(view.submatrix(2, 2, 0, 0)?.storage().len(), 0)?
+    assert(
+        match view.submatrix(0, 1, 1, usize.MAX) {
+            Result.Err(BlasError.Shape(_)) => true,
+            _ => false,
+        },
+    )?
+    assert(
+        match MatrixView<i32>.from_slice(shape, source[0..source.len()], usize.MAX) {
+            Result.Err(BlasError.Range) => true,
+            _ => false,
+        },
+    )?
+    assert(
+        match MatrixView<i32>.from_slice(shape, source[0..source.len()], 3) {
+            Result.Err(BlasError.Range) => true,
+            _ => false,
+        },
+    )?
+}
+
+test "matrix mutable windows release their owner and preserve column-major padding" {
+    let mut buffer = List.from([99, 1, 2, 91, 3, 4, 92])
+    let shape = Layout.new(2, 2, 3, Order.ColumnMajor)?
+    let mut edit = MatrixViewMut<i32>.from_list(shape, &mut buffer, 1)?
+    let mut selected = edit.submatrix(1, 0, 1, 2)?
+    assert_eq(selected.get(0, 1), Option.Some(4))?
+    assert(!selected.set(1, 0, 103))?
+    assert(selected.set(0, 1, 102))?
+    let read = selected.as_read()
+    assert_eq(read.layout().order(), Order.ColumnMajor)?
+    assert_eq(read.get(0, 1), Option.Some(102))?
+    assert_eq(buffer, List.from([99, 1, 2, 91, 3, 102, 92]))?
+    let same_shape = Matrix.from_list(shape, List.from([1, 2, 91, 3, 102]))?
+    let read = same_shape.view()
+    assert_eq(read.get(1, 1), Option.Some(102))?
+    assert(
+        match MatrixViewMut<i32>.from_list(shape, &mut buffer, usize.MAX) {
+            Result.Err(BlasError.Range) => true,
+            _ => false,
+        },
+    )?
+}
+
+#[should_not_compile(code: "E0111")]
+test "matrix mutable windows prevent resizing the owner" {
+    let mut buffer = List.from([1, 2])
+    let shape = Layout.compact(2, 1).unwrap()
+    let mut view = MatrixViewMut<i32>.from_list(shape, &mut buffer).unwrap()
+    buffer.push(3)
+    let _ = view.set(1, 0, 4)
+}
+
+#[should_not_compile(code: "E0111")]
+test "an immutable matrix subview prevents overwriting its cells" {
+    let mut matrix = Matrix.from_list(Layout.compact(1, 2).unwrap(), List.from([1, 2])).unwrap()
+    let base = matrix.view()
+    let subview = base.submatrix(0, 1, 1, 1).unwrap()
+    let _ = matrix.set(0, 1, 4)
+    assert_eq(subview.get(0, 0), Option.Some(2))
+}
+
+#[should_not_compile(code: "E0111")]
+test "a mutable matrix subview prevents aliasing via its parent" {
+    let mut matrix = Matrix.from_list(Layout.compact(1, 2).unwrap(), List.from([1, 2])).unwrap()
+    let mut base = matrix.view_mut()
+    let mut subview = base.submatrix(0, 1, 1, 1).unwrap()
+    let _ = base.set(0, 1, 4)
+    let _ = subview.set(0, 0, 5)
+}
+
+#[should_not_compile(code: "E0120")]
+test "matrix views cannot escape into a collection" {
+    let mut buffer = List.from([1, 2])
+    let shape = Layout.compact(2, 1).unwrap()
+    let view = MatrixViewMut<i32>.from_list(shape, &mut buffer).unwrap()
+    let mut stored = List<MatrixViewMut<i32>>.new()
+    stored.push(view)
+}

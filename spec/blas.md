@@ -52,8 +52,18 @@ GEMV still apply β to nonempty output when the inner dimension is zero.
 `from_math` and `to_math` copy `math.DynMatrix` logical elements. The
 conversion to `math` writes compact row-major storage, regardless of the
 source layout. Vectors are already represented by contiguous slices or
-lists. Borrowed strided matrix views and complex types are outside the
-implemented surface.
+lists. `MatrixView<T>` borrows a slice and `MatrixViewMut<T>` exclusively
+borrows a List, optionally starting at a physical element offset. A
+window must fit its backing span, using checked arithmetic before any
+slice or native pointer is taken. `submatrix` checks the requested
+logical rectangle and retains the parent stride and order without
+allocation; a zero-sized rectangle does not need a data pointer. Views
+borrow their original owner (the [second-class rules](memory-rules.md#8-second-class-types-sc)),
+so the owner cannot be reallocated or accessed through a conflicting
+alias. Only the logical cells of a mutable window can be written. An
+immutable `storage` view includes the physical span between those cells,
+including padding or other columns outside a logical submatrix.
+Complex types are outside the implemented surface.
 
 ## BL3. CBLAS operations
 
@@ -123,9 +133,11 @@ orders and padded storage; [LAPACKE tests](../packages/blas/src/lapack_tests.ct)
 cover known answers, factor reuse, reconstructed SVDs, and native errors.
 The LAPACKE checks report skips when the needed provider is absent.
 Run with actual native libraries installed for numerical evidence.
-Borrowed views, a committed independent NumPy/SciPy oracle for every
-routine, and an all-vendor native CI matrix are not covered by the
-evidence here.
+[Window tests](../packages/blas/src/view_tests.ct) cover offset, stride,
+bounds, typed shape/range mismatches, and compile-time rejection of
+owner resizing, conflicting aliases, and storing borrowed windows.
+A committed independent NumPy/SciPy oracle for every routine and an
+all-vendor native CI matrix are not covered by the evidence here.
 
 [The GEMM harness](../benches/blas/gemm.ct) benchmarks identical
 deterministic row-major `f64` inputs using `math.DynMatrix.times` and

@@ -1,6 +1,7 @@
 //! USB descriptor parsing and owned, synchronous libusb 1.0 handles.
 priv use std.dylib.Library
 priv use std.target.{Os, os}
+use hotplug.{HotplugEvent, HotplugOptions, HotplugWatcher}
 use worker.Worker
 
 priv const MAX_TRANSFER: usize = 1048576
@@ -360,6 +361,32 @@ priv unsafe fn load_symbols(lib: &Library): Result<Symbols, UsbError> {
     })
 }
 
+priv type DescriptorFn = c fn(CPtr<CVoid>, CPtr<DeviceDescriptor>): i32
+
+priv unsafe fn native_descriptor(read: DescriptorFn, native: CPtr<CVoid>): Result<DeviceDescriptor, UsbError> {
+    let mut descriptor = DeviceDescriptor {
+        length: 0,
+        kind: 0,
+        usb_version: 0,
+        class_code: 0,
+        subclass: 0,
+        protocol: 0,
+        max_packet_zero: 0,
+        vendor_id: 0,
+        product_id: 0,
+        device_version: 0,
+        manufacturer_index: 0,
+        product_index: 0,
+        serial_index: 0,
+        configurations: 0,
+    }
+    let status = read(native, (&mut descriptor) as CPtr<DeviceDescriptor>)
+    if status < 0 {
+        return Result.Err(reported(status))
+    }
+    Result.Ok(descriptor)
+}
+
 priv struct DeviceList {
     pointer: DeviceListPtr,
     count: usize,
@@ -469,26 +496,7 @@ Context {
     }
 
     priv unsafe fn snapshot(&self, native: CPtr<CVoid>): Result<Device, UsbError> {
-        let mut descriptor = DeviceDescriptor {
-            length: 0,
-            kind: 0,
-            usb_version: 0,
-            class_code: 0,
-            subclass: 0,
-            protocol: 0,
-            max_packet_zero: 0,
-            vendor_id: 0,
-            product_id: 0,
-            device_version: 0,
-            manufacturer_index: 0,
-            product_index: 0,
-            serial_index: 0,
-            configurations: 0,
-        }
-        let status = (self.symbols.descriptor)(native, (&mut descriptor) as CPtr<DeviceDescriptor>)
-        if status < 0 {
-            return Result.Err(reported(status))
-        }
+        let descriptor = native_descriptor(self.symbols.descriptor, native)?
         Result.Ok(
             Device {
                 bus: (self.symbols.bus)(native),

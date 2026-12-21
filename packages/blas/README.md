@@ -46,8 +46,10 @@ fn product(): Result<()> {
 - Singular pivots, non-positive-definite leading minors, invalid arguments,
   convergence failure and native workspace allocation failure are distinct
   errors. Accelerate loads for CBLAS; LAPACKE requires a vendor library
-  exporting the corresponding symbols. Borrowed matrix views are not
-  included yet.
+  exporting the corresponding symbols.
+- `MatrixView<T>` borrows a slice. `MatrixViewMut<T>` borrows a List
+  exclusively. Both support checked, strided submatrices without copies
+  and retain the owner's stride.
 - OpenBLAS exposes a process-wide thread setting. Consider setting one BLAS
   thread per concurrent Carrot task to avoid oversubscription. The unsafe
   setter requires that no other operation or thread-setting call is active.

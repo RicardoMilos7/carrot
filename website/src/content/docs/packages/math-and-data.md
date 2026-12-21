@@ -23,6 +23,25 @@ fn main() {
 }
 ```
 
+## Compare how two series move together
+
+Pearson correlation measures how closely two series move in the same or
+opposite direction. `math.correlation` scales each series separately, so a
+large difference in the units or magnitudes doesn't cause the calculation to
+overflow. Empty or finite constant series have no coefficient; nonfinite
+observations otherwise produce NaN.
+
+```carrot
+use math
+
+fn main() {
+    let high = List.from([-1.0e200, 0.0, 1.0e200])
+    let low = List.from([1.0e-200, 0.0, -1.0e-200])
+    let r = math.correlation(high.as_slice(), low.as_slice()).unwrap()
+    assert(math.approx_eq(r, -1.0, 0.0, 1.0e-12))
+}
+```
+
 ## Choose a package
 
 - [`bignum`](/api/bignum/index.html) — use arbitrarily large integers, exact rational numbers, or decimal
@@ -47,6 +66,28 @@ fn main() {
 - [`dataframe`](/api/dataframe/index.html) — select, filter, group, and join typed nullable columns.
 - [`blas`](/api/blas/index.html) — use an installed BLAS/LAPACK backend for supported dense operations.
   Consult the API and package README for backend-specific support.
+
+## Borrow a dense matrix window
+
+`blas.MatrixView` reads an array or List slice without copying its elements.
+`MatrixViewMut` exclusively borrows a List and writes to it in place. A window
+can begin at a physical element offset; `submatrix` selects a checked logical
+rectangle without changing the owner’s stride. These types also work without
+an installed BLAS library when you only need to read or edit matrix cells.
+
+```carrot
+use blas.{Layout, MatrixViewMut, Order}
+
+fn main(): Result<()> {
+    let mut cells = List.from([1, 2, 99, 3, 4])
+    let layout = Layout.new(2, 2, 3, Order.RowMajor)?
+    let mut matrix = MatrixViewMut<i32>.from_list(layout, &mut cells)?
+    let mut column = matrix.submatrix(0, 1, 2, 1)?
+    assert(column.set(1, 0, 8))
+    assert_eq(cells, List.from([1, 2, 99, 3, 8]))
+    Result.Ok(())
+}
+```
 
 Use the [benchmarking guide](/packages/benchmarks/) to compare an optimization with a representative input, rather than
 assuming a different numeric type or data structure will make the whole program faster.

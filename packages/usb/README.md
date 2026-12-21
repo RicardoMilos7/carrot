@@ -16,13 +16,26 @@ from UTF-16LE. Direct methods are synchronous. Move a handle into
 `usb.Worker` to park Carrot tasks on a dedicated native transfer worker.
 Each request owns its bytes and a separate reply channel; dropping the
 worker closes the queue without freeing an active transfer. Explicit
-`close()` waits for release. Hotplug and isochronous I/O remain follow-ups.
+`close()` waits for release. Isochronous I/O and automatic kernel-driver
+detachment remain follow-ups.
 
-Linux fixture commands, with a synthetic libusb that never touches a device:
+`Context.watch_hotplug(options)` consumes a dedicated libusb context and
+returns a stream of arrival/removal notifications on Linux and macOS,
+when the installed libusb advertises the capability. Windows returns
+Unsupported. `HotplugOptions` filters by vendor/product ID and can include
+already attached devices. `next()` parks tasks, and events contain an owned
+device descriptor, not a handle or stable device identity. A burst can
+overflow the bounded queue; `RescanRequired` signals the caller to refresh
+using `usb.devices()`. Initial notifications can be duplicated when the
+backend is asked to include existing devices. Call `close()` to wait for
+callback deregistration and context release.
+
+Run the fixture with a synthetic libusb that never touches a device:
 
     carrot test packages/usb
-    cc -std=c11 -Wall -Wextra -Werror -fPIC -shared packages/usb/fixtures/mock_libusb.c -o /tmp/mock_libusb.so
-    carrot run packages/usb/fixtures/mock_transport.ct -- /tmp/mock_libusb.so
+    packages/usb/fixtures/check_mock.sh carrot
 
-The native mock also gates a transfer on a second task with only one task
-worker, demonstrating that the first task parks while the mock is waiting.
+The mock exercises transport and hotplug from a single task worker. It also
+checks capability/registration errors, overflow recovery, ordered error
+delivery, explicit shutdown and drop, and context lifetime. Hardware
+discovery and real unplug behavior need platform-specific verification.

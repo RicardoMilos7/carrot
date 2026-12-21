@@ -56,7 +56,11 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
   charts. It does not need a display or raster backend.
 - [`glfw`](/api/glfw/index.html), [`sdl3`](/api/sdl3/index.html), and [`raylib`](/api/raylib/index.html)
   wrap native libraries with explicit resource ownership. Install a supported version, and distinguish a headless
-  fixture from testing a real window, input device, or GPU.
+  fixture from testing a real window, input device, or GPU. In GLFW, use
+  [`Session.with_vulkan_surface`](/api/glfw/index.html) with a window opened using `ClientApi.None`.
+  It keeps the window open and destroys the surface when your callback returns.
+  Create the Vulkan instance with GLFW's required extensions and clean up your
+  swapchains before leaving the callback.
 
 - [`box2d`](/api/box2d/index.html) owns a physics world and validates body, fixture, and joint handles.
 - [`miniaudio`](/api/miniaudio/index.html) provides a native bridge for bounded decoding and playback.

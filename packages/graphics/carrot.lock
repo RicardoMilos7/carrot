@@ -25,7 +25,7 @@ dependencies = ["compress"]
 name = "math"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:dcf2a175fb44d7e61afcb72a12de7dd67f5baf2999d7fc08897cf5f7fc7b642d"
+checksum = "sha256:bdde3097334e32ca78c7f8e10e41a75035600a1752d67fb43f74feeb2748a7fc"
 dependencies = []
 
 [[package]]

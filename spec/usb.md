@@ -27,8 +27,19 @@ emulation or a class driver.
   native buffers remain owned by the worker through completion. Explicit
   close waits until the handle is released. Worker transfers require a
   timeout of 1–60,000 milliseconds.
-- **USB6. Not shipped.** Hotplug, isochronous I/O and automatic kernel-driver
+- **USB6. Hotplug.** `Context.watch_hotplug` consumes a dedicated context
+  on Linux and macOS, given a libusb backend that advertises hotplug
+  support. Windows and backends without the capability or symbols return
+  Unsupported. Native callbacks copy descriptors only; no native pointer
+  is exported. A 64-event channel transports events to tasks. Overflow
+  or a callback descriptor-read error requires re-enumerating and is
+  signaled by RescanRequired. Including attached devices can yield initial
+  duplicates. Queued notifications precede an event-loop error. Explicit
+  close waits for deregistration and context release; drop requests
+  shutdown and lets the native thread perform cleanup.
+- **USB7. Not shipped.** Isochronous I/O and automatic kernel-driver
   detachment are follow-ups. The verification fixture contacts no device.
 
 Verification: `carrot test packages/usb` covers binary formats and malformed
-values. See `packages/usb/README.md` for the synthetic native transport test.
+values. `packages/usb/fixtures/check_mock.sh carrot` runs the synthetic native
+transport, events, overflow, terminal errors, and lifetime checks.

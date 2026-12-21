@@ -3,6 +3,7 @@ use lapack.{Eigenvalues, Lu, Svd}
 use matrix
 use matrix.{BlasError, Layout, Matrix, Order, Transpose, from_math, to_math}
 use raw
+use view.{MatrixView, MatrixViewMut}
 priv use std.dylib.{Library, LibraryError}
 priv use std.target.{Os, os}
 

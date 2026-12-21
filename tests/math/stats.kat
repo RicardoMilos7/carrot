@@ -106,3 +106,6 @@ covariance_flat|covariance|1.0,2.0,3.0|5.0,5.0,5.0|-|0.0
 correlation_flat|correlation|1.0,2.0,3.0|5.0,5.0,5.0|-|none
 covariance_empty|covariance|-|-|-|none
 correlation_empty|correlation|-|-|-|none
+correlation_large_small|correlation|-1e200,0.0,1e200|1e-200,0.0,-1e-200|-|-1.0
+correlation_large_scatter|correlation|0.0,1e200,3e200,7e200|1.0,8.0,2.0,6.0|-|0.30145129651172960503
+correlation_tiny_scatter|correlation|0.0,1e-200,3e-200,7e-200|1.0,8.0,2.0,6.0|-|0.30145129651172960503

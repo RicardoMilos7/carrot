@@ -90,6 +90,10 @@ error enum GlfwError : Debug {
     InvalidArgument "invalid size, input code or title",
     Native(i32, String) "GLFW {0}: {1}",
     Limit "GLFW resource limit reached",
+    SurfaceActive "this GLFW window has an active Vulkan surface",
+    VulkanWindow "a Vulkan surface requires a window created with ClientApi.None",
+    VulkanUnavailable "the active platform, loader, or instance does not provide Vulkan presentation",
+    Vulkan(i32, String) "Vulkan {0}: {1}",
 }
 
 priv fn library_error(failure: LibraryError): GlfwError {
@@ -121,6 +125,13 @@ priv struct Api {
     swap: c fn(CPtr<raw.GLFWwindow>),
     vulkan_supported: c fn(): i32,
     vulkan_extensions: c fn(CPtr<u32>): CPtr<CPtr<CChar>>,
+    vulkan_proc: c fn(raw.VkInstance, CPtr<CChar>): raw.GLFWvkproc,
+    vulkan_surface: c fn(
+        raw.VkInstance,
+        CPtr<raw.GLFWwindow>,
+        CPtr<raw.VkAllocationCallbacks>,
+        CPtr<raw.VkSurfaceKHR>,
+    ): i32,
 }
 
 Api {
@@ -181,6 +192,16 @@ Api {
             vulkan_extensions: lib.symbol("glfwGetRequiredInstanceExtensions").map_err(library_error)? as c fn(
                 CPtr<u32>,
             ): CPtr<CPtr<CChar>>,
+            vulkan_proc: lib.symbol("glfwGetInstanceProcAddress").map_err(library_error)? as c fn(
+                raw.VkInstance,
+                CPtr<CChar>,
+            ): raw.GLFWvkproc,
+            vulkan_surface: lib.symbol("glfwCreateWindowSurface").map_err(library_error)? as c fn(
+                raw.VkInstance,
+                CPtr<raw.GLFWwindow>,
+                CPtr<raw.VkAllocationCallbacks>,
+                CPtr<raw.VkSurfaceKHR>,
+            ): i32,
         })
     }
 
@@ -213,6 +234,46 @@ Api {
 priv struct WindowRecord {
     id: WindowId,
     pointer: CPtr<raw.GLFWwindow>,
+    client: ClientApi,
+    surface_active: bool,
+}
+
+priv type DestroySurface = c fn(raw.VkInstance, raw.VkSurfaceKHR, CPtr<raw.VkAllocationCallbacks>)
+
+/// An owned Vulkan surface lent by `Session.with_vulkan_surface`. It is
+/// destroyed before the callback scope ends and before the window can close.
+///
+/// ```
+/// use glfw.VulkanSurface
+/// fn valid(surface: &VulkanSurface): bool {
+///     unsafe { !surface.raw_handle().is_null() }
+/// }
+/// ```
+struct VulkanSurface {
+    priv instance: raw.VkInstance,
+    priv handle: raw.VkSurfaceKHR,
+    priv destroy: DestroySurface,
+}
+
+VulkanSurface {
+    /// Borrow the native VkSurfaceKHR for an external Vulkan command.
+    /// The caller must not store, destroy, or use this handle after the scope.
+    ///
+    /// ```
+    /// use glfw.VulkanSurface
+    /// unsafe fn assert_live(surface: &VulkanSurface) {
+    ///     assert(!surface.raw_handle().is_null())
+    /// }
+    /// ```
+    unsafe fn raw_handle(&self): CPtr<CVoid> {
+        self.handle as CPtr<CVoid>
+    }
+}
+
+VulkanSurface : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.destroy)(self.instance, self.handle, CPtr.null()) }
+    }
 }
 
 /// Session and live window ownership are confined to the desktop main thread.
@@ -318,7 +379,7 @@ Session {
             }
             let id = WindowId { token: NEXT_WINDOW }
             NEXT_WINDOW += 1
-            self.windows.push(WindowRecord { id, pointer })
+            self.windows.push(WindowRecord { id, pointer, client, surface_active: false })
             Result.Ok(id)
         }
     }
@@ -342,6 +403,9 @@ Session {
     /// ```
     fn close_window(&mut self, id: WindowId): Result<(), GlfwError> {
         let i = self.locate(id)?
+        if self.windows[i].surface_active {
+            return Result.Err(GlfwError.SurfaceActive)
+        }
         let window = self.windows.remove(i)
         unsafe {
             let _ = self.api.take_error()
@@ -562,6 +626,91 @@ Session {
             (self.api.swap)(window)
             self.api.result()
         }
+    }
+
+    /// Lend a Vulkan surface to a synchronous callback. The window remains
+    /// open, and calling close_window or opening another surface on it returns
+    /// SurfaceActive while it is borrowed. Both callback success and an explicit
+    /// error destroy the surface with vkDestroySurfaceKHR before returning.
+    ///
+    /// The caller must supply a live VkInstance with vulkan_extensions enabled
+    /// and keep its loader and instance alive until this method returns. Dispose of
+    /// all swapchains and other surface uses before returning. Do not retain or
+    /// destroy the raw surface yourself. Use ClientApi.None for this window.
+    ///
+    /// ```
+    /// use glfw.{GlfwError, Session, WindowId}
+    /// unsafe fn validate_surface(g: &mut Session, window: WindowId, instance: CPtr<CVoid>): Result<(), GlfwError> {
+    ///     g.with_vulkan_surface(window, instance, |session, surface| {
+    ///         unsafe { assert(!surface.raw_handle().is_null()) }
+    ///         session.poll()
+    ///     })
+    /// }
+    /// ```
+    unsafe fn with_vulkan_surface<F: FnOnce(&mut Session, &VulkanSurface): Result<(), GlfwError>>(
+        &mut self,
+        id: WindowId,
+        instance: CPtr<CVoid>,
+        callback: F,
+    ): Result<(), GlfwError> {
+        let i = self.locate(id)?
+        if self.windows[i].surface_active {
+            return Result.Err(GlfwError.SurfaceActive)
+        }
+        if self.windows[i].client != ClientApi.None {
+            return Result.Err(GlfwError.VulkanWindow)
+        }
+        if instance.is_null() {
+            return Result.Err(GlfwError.InvalidArgument)
+        }
+
+        let surface = self.create_surface(self.windows[i].pointer, instance as raw.VkInstance)?
+        self.windows[i].surface_active = true
+        let result = callback(self, &surface)
+        drop(surface)
+        // The callback may have closed a different window, moving this record.
+        let current = self.locate(id)?
+        self.windows[current].surface_active = false
+        result
+    }
+
+    priv unsafe fn create_surface(
+        &self,
+        pointer: CPtr<raw.GLFWwindow>,
+        instance: raw.VkInstance,
+    ): Result<VulkanSurface, GlfwError> {
+        let _ = self.api.take_error()
+        if (self.api.vulkan_supported)() == 0 {
+            return Result.Err(GlfwError.VulkanUnavailable)
+        }
+        let mut extension_count: u32 = 0
+        if (self.api.vulkan_extensions)((&mut extension_count) as CPtr<u32>).is_null() || extension_count == 0 {
+            return Result.Err(GlfwError.VulkanUnavailable)
+        }
+        let name = CString.from("vkDestroySurfaceKHR")
+        let destroy = (self.api.vulkan_proc)(instance, name.as_ptr()) as CPtr<CVoid>
+        if destroy.is_null() {
+            return Result.Err(GlfwError.VulkanUnavailable)
+        }
+        let mut handle: raw.VkSurfaceKHR = CPtr.null()
+        let status = (self.api.vulkan_surface)(
+            instance,
+            pointer,
+            CPtr.null(),
+            (&mut handle) as CPtr<raw.VkSurfaceKHR>,
+        )
+        if status != 0 {
+            let text = if let Option.Some(GlfwError.Native(_, explanation)) = self.api.take_error() {
+                explanation
+            } else {
+                "glfwCreateWindowSurface failed".to_string()
+            }
+            return Result.Err(GlfwError.Vulkan(status, text))
+        }
+        if handle.is_null() {
+            return Result.Err(GlfwError.Vulkan(0, "native surface is null".to_string()))
+        }
+        Result.Ok(VulkanSurface { instance, handle, destroy: destroy as DestroySurface })
     }
 
     /// Copy the instance-extension names required by GLFW.

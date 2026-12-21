@@ -27,6 +27,7 @@ priv use wire.{
 priv const MAX_PENDING: usize = 64
 priv const MAX_ALIASES: u16 = 256
 priv const MAX_PENDING_BYTES: usize = 4194304
+priv const MAX_SESSION: usize = 16777216
 
 /// A publish topic, payload, QoS, retain flag and MQTT 5 properties.
 /// ```
@@ -388,6 +389,75 @@ priv fn ack(p: &mut Parse, packet_type: u8, version: Version, sub: bool): Result
     Result.Ok(Ack { id, reason, properties })
 }
 
+// Connection-scoped aliases, negotiated limits, and sockets do not survive a snapshot.
+priv fn snapshot_count(p: &mut Parse): Result<usize, MqttError> {
+    let count = p.u8()? as usize
+    if count > MAX_PENDING {
+        return Result.Err(MqttError.Limit)
+    }
+    Result.Ok(count)
+}
+
+priv fn snapshot_cap(size: usize): Result<(), MqttError> {
+    if size > MAX_SESSION {
+        Result.Err(MqttError.Limit)
+    } else {
+        Result.Ok(())
+    }
+}
+
+priv fn write_snapshot_publish(out: &mut List<u8>, item: &Publish): Result<(), MqttError> {
+    put_text(out, item.topic.as_str())?
+    out.push(item.qos.bits() | (if item.retain { 4 } else { 0 }) | (if item.duplicate { 8 } else { 0 }))
+    if item.properties.user.len() > MAX_PENDING || item.payload.len() > MAX_PACKET {
+        return Result.Err(MqttError.Limit)
+    }
+    out.push(item.properties.user.len() as u8)
+    for pair in item.properties.user.iter() {
+        put_text(out, pair.0.as_str())?
+        put_text(out, pair.1.as_str())?
+        snapshot_cap(out.len())?
+    }
+    put_var(out, item.payload.len())?
+    out.extend_from_slice(item.payload.as_slice())
+    snapshot_cap(out.len())
+}
+
+priv fn read_snapshot_publish(p: &mut Parse, version: Version): Result<Publish, MqttError> {
+    let name = p.text()?
+    topic(name.as_str())?
+    let flags = p.u8()?
+    let qos = Qos.from_bits(flags & 3)?
+    if flags > 15 || qos == Qos.AtMostOnce {
+        return Result.Err(MqttError.Malformed)
+    }
+    let count = snapshot_count(p)?
+    if version == Version.V311 && count != 0 {
+        return Result.Err(MqttError.Malformed)
+    }
+    let mut properties = Properties.new()
+    for _ in 0..count {
+        let key = p.text()?
+        let value = p.text()?
+        properties.user.push((key, value))
+    }
+    let size = p.var()?
+    if size > MAX_PACKET {
+        return Result.Err(MqttError.Limit)
+    }
+    let payload = p.bytes(size)?
+    Result.Ok(
+        Publish {
+            topic: name,
+            payload,
+            qos,
+            retain: flags & 4 != 0,
+            duplicate: flags & 8 != 0,
+            properties,
+        },
+    )
+}
+
 Client<S> where S: Read + Write {
     /// Creates client state without opening a socket.
     /// ```
@@ -410,6 +480,172 @@ Client<S> where S: Read + Write {
             peer: Properties.new(),
             ping_outstanding: false,
         }
+    }
+
+    /// Returns a versioned checkpoint of pending messages and subscriptions.
+    /// The caller stores the bytes; they may contain private payloads, and are
+    /// neither authenticated nor encrypted. Use a distinct, stable broker scope
+    /// for each endpoint and account, and write atomically after state changes.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.Client
+    /// let client = Client<Cursor>.new(mqtt.ConnectOptions.new(mqtt.Version.V5, "sensor"))
+    /// let snapshot = client.session_snapshot("meter-broker/sensors").unwrap()
+    /// assert(snapshot.len() > 0)
+    /// ```
+    fn session_snapshot(&self, broker_scope: str): Result<List<u8>, MqttError> {
+        if broker_scope.len() == 0 || broker_scope.len() > 256 || self.options.client_id.len() == 0 {
+            return Result.Err(MqttError.State)
+        }
+        let mut out: List<u8> = List.from([67, 77, 81, 1])
+        out.push(if self.options.version == Version.V5 { 5 } else { 4 })
+        put_text(&mut out, broker_scope)?
+        put_text(&mut out, self.options.client_id.as_str())?
+        put_u16(&mut out, self.next_id)
+        out.push(self.pending.len() as u8)
+        for pending in self.pending.iter() {
+            put_u16(&mut out, pending.id)
+            match pending.item {
+                Outbound.Publish(item, rel) => {
+                    out.push(if rel { 2 } else { 1 })
+                    write_snapshot_publish(&mut out, &item)?
+                }
+                Outbound.Subscribe(sub) => {
+                    out.push(3)
+                    put_text(&mut out, sub.filter.as_str())?
+                    out.push(sub.qos.bits())
+                }
+                Outbound.Unsubscribe(name) => {
+                    out.push(4)
+                    put_text(&mut out, name.as_str())?
+                }
+            }
+            snapshot_cap(out.len())?
+        }
+        out.push(self.incoming.len() as u8)
+        for incoming in self.incoming.iter() {
+            put_u16(&mut out, incoming.id)
+            write_snapshot_publish(&mut out, &incoming.item)?
+        }
+        out.push(self.subscriptions.len() as u8)
+        for sub in self.subscriptions.iter() {
+            put_text(&mut out, sub.filter.as_str())?
+            out.push(sub.qos.bits())
+            snapshot_cap(out.len())?
+        }
+        snapshot_cap(out.len())?
+        Result.Ok(out)
+    }
+
+    /// Reopens an offline checkpoint under the same protocol, client ID and
+    /// broker scope. The supplied options must set clean_start to false, then
+    /// the caller supplies a stream. Restore does not make delivery crash-atomic.
+    /// ```
+    /// # use mqtt
+    /// # use mqtt.Client
+    /// let mut options = mqtt.ConnectOptions.new(mqtt.Version.V5, "sensor")
+    /// options.clean_start = false
+    /// let client = Client<Cursor>.new(options.clone())
+    /// let snapshot = client.session_snapshot("meter-broker/sensors").unwrap()
+    /// let resumed = Client<Cursor>.from_session(options, "meter-broker/sensors", snapshot.as_slice()).unwrap()
+    /// assert(!resumed.connected())
+    /// ```
+    fn from_session(options: ConnectOptions, broker_scope: str, snapshot: [u8]): Result<Client<S>, MqttError> {
+        if snapshot.len() > MAX_SESSION {
+            return Result.Err(MqttError.Limit)
+        }
+        if options.clean_start || broker_scope.len() == 0 || broker_scope.len() > 256 || options.client_id.len() == 0 {
+            return Result.Err(MqttError.State)
+        }
+        let mut p = Parse.new(snapshot.to_list())
+        if p.u8()? != 67 || p.u8()? != 77 || p.u8()? != 81 || p.u8()? != 1 {
+            return Result.Err(MqttError.Malformed)
+        }
+        let version = options.version
+        let actual_protocol = p.u8()?
+        let expected_protocol: u8 = if version == Version.V5 { 5 } else { 4 }
+        let actual_scope = p.text()?
+        let actual_client_id = p.text()?
+        if actual_protocol != expected_protocol
+            || actual_scope.as_str() != broker_scope
+            || actual_client_id != options.client_id {
+            return Result.Err(MqttError.State)
+        }
+        let mut client = Client<S>.new(options)
+        client.next_id = p.u16()?
+        let count = snapshot_count(&mut p)?
+        let mut outbound_payload: usize = 0
+        for _ in 0..count {
+            let id = p.u16()?
+            if id == 0 || client.pending_index(id).is_some() {
+                return Result.Err(MqttError.Malformed)
+            }
+            let kind = p.u8()?
+            let item = match kind {
+                1 | 2 => {
+                    let item = read_snapshot_publish(&mut p, version)?
+                    if kind == 2 && item.qos != Qos.ExactlyOnce {
+                        return Result.Err(MqttError.Malformed)
+                    }
+                    outbound_payload += item.payload.len()
+                    if outbound_payload > MAX_PENDING_BYTES {
+                        return Result.Err(MqttError.Limit)
+                    }
+                    Outbound.Publish(item, kind == 2)
+                }
+                3 => {
+                    let name = p.text()?
+                    filter(name.as_str())?
+                    let qos = Qos.from_bits(p.u8()?)?
+                    Outbound.Subscribe(Subscription { filter: name, qos })
+                }
+                4 => {
+                    let name = p.text()?
+                    filter(name.as_str())?
+                    Outbound.Unsubscribe(name)
+                }
+                _ => return Result.Err(MqttError.Malformed),
+            }
+            client.pending.push(Pending { id, item })
+        }
+        let incoming_count = snapshot_count(&mut p)?
+        let mut inbound_payload: usize = 0
+        for _ in 0..incoming_count {
+            let id = p.u16()?
+            if id == 0 {
+                return Result.Err(MqttError.Malformed)
+            }
+            for incoming in client.incoming.iter() {
+                if incoming.id == id {
+                    return Result.Err(MqttError.Malformed)
+                }
+            }
+            let item = read_snapshot_publish(&mut p, version)?
+            if item.qos != Qos.ExactlyOnce {
+                return Result.Err(MqttError.Malformed)
+            }
+            inbound_payload += item.payload.len()
+            if inbound_payload > MAX_PENDING_BYTES {
+                return Result.Err(MqttError.Limit)
+            }
+            client.incoming.push(Incoming { id, item })
+        }
+        let subscription_count = snapshot_count(&mut p)?
+        for _ in 0..subscription_count {
+            let name = p.text()?
+            filter(name.as_str())?
+            for sub in client.subscriptions.iter() {
+                if sub.filter == name {
+                    return Result.Err(MqttError.Malformed)
+                }
+            }
+            let qos = Qos.from_bits(p.u8()?)?
+            client.subscriptions.push(Subscription { filter: name, qos })
+        }
+        if p.left() != 0 {
+            return Result.Err(MqttError.Malformed)
+        }
+        Result.Ok(client)
     }
 
     /// Reports whether the client owns a live session transport.
@@ -1428,4 +1664,107 @@ test "MQTT framing rejects noncanonical lengths, overlong fields and invalid top
     assert(Publish.new("bad/#", "data".as_bytes()).is_err())?
     let mut invalid_ack = Parse.new(numbers([0, 1, 1]))
     assert(ack(&mut invalid_ack, 7, Version.V5, false).is_err())?
+}
+
+test "MQTT checkpoint resumes both halves of QoS 2 after recreating the client" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        let mut first = test_stream(&listener)
+        assert_eq(check_header(&mut first, 16)[7] & 2, 0)
+        send_packet(&mut first, 32, numbers([0, 0]).as_slice()).unwrap()
+        let mut outbound = Parse.new(check_header(&mut first, 52))
+        assert_eq(outbound.text().unwrap().as_str(), "out")
+        let outgoing_id = outbound.u16().unwrap()
+        send_packet(&mut first, 80, id_body(outgoing_id).as_slice()).unwrap()
+        assert_eq(check_header(&mut first, 98), id_body(outgoing_id))
+        let mut inbound = Publish.new("in", numbers([0, 226, 1]).as_slice(), Qos.ExactlyOnce).unwrap()
+        inbound.retain = true
+        let inbound_id: u16 = 21
+        let (header, bytes) = publish_packet(&inbound, Version.V311, 0, inbound_id, false).unwrap()
+        send_packet(&mut first, header, bytes.as_slice()).unwrap()
+        assert_eq(check_header(&mut first, 80), id_body(inbound_id))
+        drop(first)
+
+        let mut second = test_stream(&listener)
+        assert_eq(check_header(&mut second, 16)[7] & 2, 0)
+        send_packet(&mut second, 32, numbers([1, 0]).as_slice()).unwrap()
+        assert_eq(check_header(&mut second, 98), id_body(outgoing_id))
+        send_packet(&mut second, 112, id_body(outgoing_id).as_slice()).unwrap()
+        send_packet(&mut second, 98, id_body(inbound_id).as_slice()).unwrap()
+        assert_eq(check_header(&mut second, 112), id_body(inbound_id))
+        let _ = check_header(&mut second, 224)
+    })
+    let mut options = ConnectOptions.new(Version.V311, "restart-qos2")
+    options.clean_start = false
+    let mut client = Client<TcpStream>.new(options.clone())
+    client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap()
+    let item = Publish.new("out", "original".as_bytes(), Qos.ExactlyOnce).unwrap()
+    let sent = client.publish(item).unwrap().unwrap()
+    let _ = client.poll().unwrap()
+    let _ = client.poll().unwrap()
+    let snapshot = client.session_snapshot("loopback/account").unwrap()
+    drop(client)
+
+    let mut resumed = Client<TcpStream>.from_session(options, "loopback/account", snapshot.as_slice()).unwrap()
+    assert(!resumed.connected())?
+    assert(resumed.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap().session_present)?
+    assert(
+        match resumed.poll().unwrap() {
+            Event.Published(ack) => ack.id == sent,
+            _ => false,
+        },
+    )?
+    let event = resumed.poll().unwrap()
+    if let Event.Message(message) = event {
+        assert_eq(message.topic.as_str(), "in")?
+        assert_eq(message.payload, numbers([0, 226, 1]))?
+        assert(message.retain)?
+    } else {
+        assert(false)?
+    }
+    resumed.disconnect().unwrap()
+    worker.join()
+}
+
+test "MQTT checkpoint validates identity, version, truncation, duplicate IDs and connection aliases" {
+    let mut options = ConnectOptions.new(Version.V5, "restart-format")
+    options.clean_start = false
+    options.session_expiry = 120
+    let mut client = Client<Cursor>.new(options.clone())
+    let mut item = Publish.new("measurements/temp", numbers([226, 0, 55]).as_slice(), Qos.ExactlyOnce).unwrap()
+    item.properties.topic_alias = Option.Some(1)
+    item.properties.add_user("units", "°C").unwrap()
+    client.pending.push(Pending { id: 11, item: Outbound.Publish(item.clone(), true) })
+    client.incoming.push(Incoming { id: 11, item })
+    client.subscriptions.push(Subscription { filter: "measurements/#".to_string(), qos: Qos.AtLeastOnce })
+    client.pending.push(Pending { id: 12, item: Outbound.Unsubscribe("obsolete/+".to_string()) })
+    client.next_id = 12
+
+    let snapshot = client.session_snapshot("endpoint/auth").unwrap()
+    for n in 0..snapshot.len() {
+        assert(Client<Cursor>.from_session(options.clone(), "endpoint/auth", snapshot.as_slice()[0..n]).is_err())?
+    }
+    let mut trailing = snapshot.clone()
+    trailing.push(0)
+    assert(Client<Cursor>.from_session(options.clone(), "endpoint/auth", trailing.as_slice()).is_err())?
+    assert(Client<Cursor>.from_session(options.clone(), "another-endpoint/auth", snapshot.as_slice()).is_err())?
+    let mut wrong = options.clone()
+    wrong.version = Version.V311
+    assert(Client<Cursor>.from_session(wrong, "endpoint/auth", snapshot.as_slice()).is_err())?
+    let mut wrong = options.clone()
+    wrong.client_id = "another-client".to_string()
+    assert(Client<Cursor>.from_session(wrong, "endpoint/auth", snapshot.as_slice()).is_err())?
+    let mut wrong = options.clone()
+    wrong.clean_start = true
+    assert(Client<Cursor>.from_session(wrong, "endpoint/auth", snapshot.as_slice()).is_err())?
+
+    let mut restored = Client<Cursor>.from_session(options.clone(), "endpoint/auth", snapshot.as_slice()).unwrap()
+    assert_eq(restored.session_snapshot("endpoint/auth").unwrap(), snapshot)?
+    assert_eq(restored.next_packet_id().unwrap(), 13)?
+    assert(restored.incoming[0].item.properties.topic_alias.is_none())?
+    assert_eq(restored.incoming[0].item.properties.user[0].1.as_str(), "°C")?
+    restored.pending.push(Pending { id: 11, item: Outbound.Unsubscribe("obsolete/+".to_string()) })
+    let invalid = restored.session_snapshot("endpoint/auth").unwrap()
+    assert(Client<Cursor>.from_session(options, "endpoint/auth", invalid.as_slice()).is_err())?
 }

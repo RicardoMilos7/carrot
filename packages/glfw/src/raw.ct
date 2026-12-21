@@ -27,6 +27,12 @@ priv const GLFWGAMEPADSTATE_ALIGN_CHECK: () = if GLFWgamepadstate.align() == 4 {
     panic("`GLFWgamepadstate` must have alignment 4, as in the C header")
 }
 type GLFWerrorfun = c fn(i32, CPtr<CChar>): ()
+type GLFWvkproc = c fn(): ()
+struct VkInstance_T : C {}
+type VkInstance = CPtr<VkInstance_T>
+struct VkSurfaceKHR_T : C {}
+type VkSurfaceKHR = CPtr<VkSurfaceKHR_T>
+struct VkAllocationCallbacks : C {}
 c {
     fn glfwGetVersion(major: CPtr<i32>, minor: CPtr<i32>, revision: CPtr<i32>)
     fn glfwGetError(description: CPtr<CPtr<CChar>>): i32
@@ -59,4 +65,11 @@ c {
     fn glfwSwapBuffers(window: CPtr<GLFWwindow>)
     fn glfwVulkanSupported(): i32
     fn glfwGetRequiredInstanceExtensions(count: CPtr<u32>): CPtr<CPtr<CChar>>
+    fn glfwGetInstanceProcAddress(instance: VkInstance, procname: CPtr<CChar>): GLFWvkproc
+    fn glfwCreateWindowSurface(
+        instance: VkInstance,
+        window: CPtr<GLFWwindow>,
+        allocator: CPtr<VkAllocationCallbacks>,
+        surface: CPtr<VkSurfaceKHR>,
+    ): i32
 }
