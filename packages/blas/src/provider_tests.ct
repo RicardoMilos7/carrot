@@ -4,7 +4,7 @@
 
 priv use std.testing.pass_env
 
-priv use blas.{Blas, BlasError, Provider}
+priv use blas.{Blas, BlasError, LapackBackend, Provider}
 
 priv fn open_fixture_provider(): Result<Blas, BlasError> {
     let selected = env.get("CARROT_TEST_BLAS_PROVIDER") orelse "auto".to_string()
@@ -68,6 +68,21 @@ test "native BLAS IAMAX obeys the selected provider ABI and first-index ties" {
     assert_eq(blas.iamax_f32(narrow[0..0])?, Option.None)?
     assert_eq(blas.iamax(values[0..4])?, Option.Some(1))?
     assert_eq(blas.iamax_f32(narrow[0..4])?, Option.Some(1))?
+}
+
+#[
+    pass_env("LD_LIBRARY_PATH"),
+    pass_env("OPENBLAS_NUM_THREADS"),
+    pass_env("CARROT_TEST_BLAS_PROVIDER"),
+    pass_env("CARROT_TEST_BLAS_FEATURE_DEFAULT"),
+    pass_env("CARROT_TEST_BLAS_CBLAS"),
+    pass_env("CARROT_TEST_BLAS_LAPACKE"),
+]
+test "native BLAS reports the complete LAPACK provider without running a calculation" {
+    let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
+    let backend = blas.lapack_backend() orelse return skip("full LP64 LAPACK is unavailable")
+    let expected = if blas.needs_accelerate_lapack() { LapackBackend.Accelerate } else { LapackBackend.Lapacke }
+    assert_eq(backend, expected)?
 }
 
 #[

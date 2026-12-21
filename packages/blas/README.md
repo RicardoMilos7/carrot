@@ -18,6 +18,11 @@ library, which is the intended route for a DLL outside Windows System32
 or an OpenBLAS installation in a nonstandard prefix. The package does not fetch
 or vendor an optimized library, and it refuses ILP64 OpenBLAS when identifiable.
 
+Use `blas.lapack_backend()` at startup to check whether the loaded provider
+exports every LAPACK routine used by this package. It reports LAPACKE or
+native Accelerate, or `None` if only a subset is available. You can still
+use CBLAS or individual LAPACK operations with a partial provider.
+
 ```carrot
 use blas.{Blas, Layout, Matrix, Transpose}
 

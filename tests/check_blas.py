@@ -24,6 +24,7 @@ CBLAS = {
     "native GEMM writes into a fixed stack array window without moving it",
 }
 LAPACK = {
+    "native BLAS reports the complete LAPACK provider without running a calculation",
     "NumPy SciPy LAPACK oracle f32",
     "NumPy SciPy LAPACK oracle f64",
     "native LAPACK thin SVD reconstructs tall and wide matrices",

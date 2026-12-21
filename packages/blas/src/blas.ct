@@ -140,6 +140,21 @@ enum Provider : Copy, Clone, Eq, Debug {
     System,
 }
 
+/// Native interface that supplies every LAPACK routine used by this package.
+///
+/// ```carrot
+/// use blas.{Blas, LapackBackend}
+/// let blas = Blas.open() orelse return
+/// if let Option.Some(LapackBackend.Accelerate) = blas.lapack_backend() {
+///     // Use the system framework without a separate LAPACKE library.
+///     println("Accelerate LAPACK")
+/// }
+/// ```
+enum LapackBackend : Copy, Clone, Eq, Debug {
+    Lapacke,
+    Accelerate,
+}
+
 priv fn openblas_library(): Result<Library, LibraryError> {
     if os == Os.MacOs {
         // Homebrew's OpenBLAS formula is intentionally keg-only.
@@ -329,6 +344,47 @@ Blas {
         } else {
             self.library.symbol(name).map_err(load_error)
         }
+    }
+
+    /// Identify full LP64 LAPACK availability without running a calculation.
+    /// A CBLAS-only or partial provider returns None. Individual operations
+    /// can still work on a partial provider. Call once at startup if needed;
+    /// this checks exports, not the numerical behavior of a custom library.
+    ///
+    /// ```carrot
+    /// use blas.Blas
+    /// let blas = Blas.open() orelse return
+    /// if blas.lapack_backend().is_none() {
+    ///     println("Full LAPACK support is not installed")
+    /// }
+    /// ```
+    fn lapack_backend(&self): Option<LapackBackend> {
+        let accelerate = self.needs_accelerate_lapack()
+        for precision in ["s", "d"] {
+            for operation in [
+                "gesv",
+                "getrf",
+                "getrs",
+                "getri",
+                "potrf",
+                "potrs",
+                "geqrf",
+                "gels",
+                "syev",
+                "geev",
+                "gesdd",
+            ] {
+                let symbol = if accelerate {
+                    format("{precision}{operation}$NEWLAPACK")
+                } else {
+                    format("LAPACKE_{precision}{operation}")
+                }
+                if unsafe { self.lapack_symbol(symbol.as_str()).is_err() } {
+                    return Option.None
+                }
+            }
+        }
+        Option.Some(if accelerate { LapackBackend.Accelerate } else { LapackBackend.Lapacke })
     }
 
     /// Reports the current process-wide OpenBLAS thread count. Other vendors
