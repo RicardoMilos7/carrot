@@ -326,6 +326,22 @@ struct Device : Copy, Clone, Eq, Debug {
     descriptor: DeviceDescriptor,
 }
 
+Device {
+    /// Open this snapshot through the system libusb backend. Its bus,
+    /// address, and device descriptor must still match. Re-enumerate after
+    /// unplugging; this does not authenticate physical device identity.
+    ///
+    /// ```
+    /// # use usb
+    /// fn open_selected(selected: usb.Device): Result<usb.DeviceHandle, usb.UsbError> {
+    ///     selected.open()
+    /// }
+    /// ```
+    fn open(self): Result<DeviceHandle, UsbError> {
+        Context.open()?.open_device(self)
+    }
+}
+
 priv type DeviceListPtr = CPtr<CPtr<CVoid>>
 priv type TransferFn = c fn(CPtr<CVoid>, u8, CPtr<u8>, i32, CPtr<i32>, u32): i32
 
@@ -612,8 +628,7 @@ Context {
     }
 }
 
-/// Take an owned snapshot with the system libusb backend.
-/// List snapshots using the system libusb backend.
+/// Take owned snapshots using the system libusb backend.
 ///
 /// ```
 /// # use usb
@@ -627,7 +642,6 @@ fn devices(): Result<List<Device>, UsbError> {
 }
 
 /// Open the first matching VID/PID on the system libusb backend.
-/// Open the first matching VID/PID on the system backend.
 ///
 /// ```
 /// # use usb
@@ -814,8 +828,18 @@ DeviceHandle {
         }
         let mut bytes = List<u8>.with_capacity(data.len())
         bytes.extend_from_slice(data)
+        self.control_out_owned(setup, bytes, timeout_ms)
+    }
+
+    // A worker request already owns its copy; don't copy it again here.
+    priv fn control_out_owned(&mut self, setup: Control, bytes: List<u8>, timeout_ms: u32): Result<usize, UsbError> {
+        let mut bytes = bytes
+        let len = bytes.len()
+        if timeout_ms == 0 || len > u16.MAX as usize {
+            return Result.Err(UsbError.InvalidParameter)
+        }
         unsafe {
-            let p = if bytes.is_empty() { CPtr<u8>.null() } else { (&mut bytes[0]) as CPtr<u8> }
+            let p = if len == 0 { CPtr<u8>.null() } else { (&mut bytes[0]) as CPtr<u8> }
             let n = (self.context.symbols.control)(
                 self.handle,
                 setup.request_type & 127,
@@ -823,10 +847,10 @@ DeviceHandle {
                 setup.value,
                 setup.index,
                 p,
-                data.len() as u16,
+                len as u16,
                 timeout_ms,
             )
-            count_result(n, data.len())
+            count_result(n, len)
         }
     }
 
@@ -895,13 +919,22 @@ DeviceHandle {
         usize,
         UsbError,
     > {
-        validate_endpoint(endpoint)?
-        if endpoint & 128 != 0 || data.is_empty() || data.len() > MAX_TRANSFER || timeout_ms == 0 {
-            return Result.Err(UsbError.InvalidParameter)
-        }
+        validate_write_endpoint(endpoint, data.len(), timeout_ms)?
         let mut bytes = List<u8>.with_capacity(data.len())
         bytes.extend_from_slice(data)
-        unsafe { self.transfer(interrupt, endpoint, (&mut bytes[0]) as CPtr<u8>, data.len(), timeout_ms) }
+        self.write_endpoint_owned(interrupt, endpoint, bytes, timeout_ms)
+    }
+
+    // Libusb's synchronous write ABI takes a mutable buffer. Keep ownership
+    // even for writes so neither FFI nor an abandoned task can reach a view.
+    priv fn write_endpoint_owned(&mut self, interrupt: bool, endpoint: u8, bytes: List<u8>, timeout_ms: u32): Result<
+        usize,
+        UsbError,
+    > {
+        let mut bytes = bytes
+        let len = bytes.len()
+        validate_write_endpoint(endpoint, len, timeout_ms)?
+        unsafe { self.transfer(interrupt, endpoint, (&mut bytes[0]) as CPtr<u8>, len, timeout_ms) }
     }
 
     priv unsafe fn transfer(
@@ -1013,6 +1046,14 @@ struct Control : Copy, Clone {
 
 priv fn validate_endpoint(endpoint: u8): Result<(), UsbError> {
     if endpoint & 15 == 0 || endpoint & 112 != 0 {
+        return Result.Err(UsbError.InvalidParameter)
+    }
+    Result.Ok(())
+}
+
+priv fn validate_write_endpoint(endpoint: u8, length: usize, timeout_ms: u32): Result<(), UsbError> {
+    validate_endpoint(endpoint)?
+    if endpoint & 128 != 0 || length == 0 || length > MAX_TRANSFER || timeout_ms == 0 {
         return Result.Err(UsbError.InvalidParameter)
     }
     Result.Ok(())

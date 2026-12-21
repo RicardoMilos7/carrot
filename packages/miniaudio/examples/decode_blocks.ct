@@ -1,12 +1,47 @@
 use std.env.args
 use std.fs
 
-use miniaudio.{Audio, AudioError}
+use miniaudio.{Audio, AudioError, Pcm}
+
+fn check_partitions(audio: &Audio): Result<()> {
+    let pcm = Pcm.generate(48000, 2, 6101, |frame, channel| {
+        (((frame + (channel as usize) * 7) % 31) as f32 - 15.0) / 16.0
+    })?
+    let encoded = audio.encode_wav(&pcm)?
+    let rates: [u32; 3] = [22050, 44100, 96000]
+    let chunks: [usize; 3] = [1, 257, 1024]
+    for rate in rates[0..3] {
+        let reference = audio.decode(encoded.as_slice(), rate, 1, 13000)?
+        let mut decoder = audio.decoder(encoded.as_slice(), rate, 1)?
+        for chunk in chunks[0..3] {
+            let mut output = List<f32>.new()
+            output.resize(chunk, 0.0)
+            let mut cursor: usize = 0
+            loop {
+                let got = decoder.read_into(&mut output)?
+                if got == 0 {
+                    break
+                }
+                assert(cursor + got <= reference.frames())
+                // Include blocks larger than the native converter's scratch
+                // buffer, and verify resampler history survives every split.
+                for i in 0..got {
+                    assert_eq(output[i], reference.samples()[cursor + i])
+                }
+                cursor = cursor + got
+            }
+            assert_eq(cursor, reference.frames())
+            decoder.rewind()?
+        }
+    }
+    Result.Ok(())
+}
 
 fn main(): Result<()> {
     let argv = args()
     assert_eq(argv.len(), 4)
     let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+    check_partitions(&audio)?
     let wav = fs.read(argv[2].as_str())?
     let flac = fs.read(argv[3].as_str())?
     let reference = audio.decode(wav.as_slice(), 44100, 2, 32)?

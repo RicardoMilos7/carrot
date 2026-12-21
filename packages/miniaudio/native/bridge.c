@@ -145,7 +145,6 @@ CMA_EXPORT int32_t cma_decode_f32(const void *source, size_t source_size, uint32
 struct cma_decoder {
     ma_decoder native;
     uint32_t channels;
-    uint8_t bytes[];
 };
 
 CMA_EXPORT int32_t cma_decoder_open(const void *source, size_t source_size, uint32_t channels, uint32_t rate,
@@ -159,10 +158,11 @@ CMA_EXPORT int32_t cma_decoder_open(const void *source, size_t source_size, uint
     // buffer can invalidate the reader; just one owned bridge allocation.
     cma_decoder *decoder = malloc(sizeof(*decoder) + source_size);
     if (!decoder) return MA_OUT_OF_MEMORY;
-    memcpy(decoder->bytes, source, source_size);
+    void *bytes = decoder + 1;
+    memcpy(bytes, source, source_size);
     decoder->channels = channels;
     ma_decoder_config config = ma_decoder_config_init(ma_format_f32, channels, rate);
-    const ma_result result = ma_decoder_init_memory(decoder->bytes, source_size, &config, &decoder->native);
+    const ma_result result = ma_decoder_init_memory(bytes, source_size, &config, &decoder->native);
     if (result != MA_SUCCESS) {
         free(decoder);
         return result;

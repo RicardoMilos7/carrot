@@ -16,7 +16,7 @@ struct descriptor {
     uint8_t manufacturer, product_index, serial, configs;
 };
 static int context, device, handle, claimed;
-static atomic_int issued;
+static atomic_int issued, open_gate, open_entered, transfer_entered;
 struct iso_packet { uint32_t length, actual; int status; };
 struct iso_transfer {
     void *dev;
@@ -67,7 +67,14 @@ void mock_hotplug_release(void) { atomic_store(&hotplug_gate, 1); }
 int mock_hotplug_closed(void) { return atomic_load(&hotplug_closes); }
 int mock_hotplug_entered(void) { return atomic_load(&hotplug_enters); }
 
+int mock_transfer_entered(void) { return atomic_load(&transfer_entered); }
 void mock_allow_transfer(void) { atomic_store(&issued, 1); }
+void mock_pause_open(void) {
+    atomic_store(&open_entered, 0);
+    atomic_store(&open_gate, 1);
+}
+int mock_open_entered(void) { return atomic_load(&open_entered); }
+void mock_allow_open(void) { atomic_store(&open_gate, 0); }
 static void *devices[] = {&device, 0};
 
 static int driver_capable, driver_attached, driver_detached, driver_retry, driver_restorations;
@@ -95,7 +102,15 @@ int libusb_get_device_descriptor(void *dev, struct descriptor *desc) {
 uint8_t libusb_get_bus_number(void *dev) { if (removing) abort(); return dev == &device ? 1 : 0; }
 uint8_t libusb_get_device_address(void *dev) { return dev == &device ? 2 : 0; }
 int libusb_get_device_speed(void *dev) { return dev == &device ? 3 : 0; }
-int libusb_open(void *dev, void **out) { if (dev != &device) return -4; *out = &handle; return 0; }
+int libusb_open(void *dev, void **out) {
+    if (dev != &device) return -4;
+    struct timespec delay = {0, 1000000L};
+    atomic_store(&open_entered, 1);
+    for (unsigned i = 0; i < 500 && atomic_load(&open_gate); i++) nanosleep(&delay, 0);
+    if (atomic_load(&open_gate)) return -7;
+    *out = &handle;
+    return 0;
+}
 void libusb_close(void *h) { (void)h; if (iso_active || driver_detached || claimed) abort(); }
 int libusb_claim_interface(void *h, int iface) { if (h != &handle || iface != 0) return -5; if (driver_attached) return -6; claimed = 1; return 0; }
 int libusb_release_interface(void *h, int iface) { if (h != &handle || iface != 0 || !claimed) return -5; claimed = 0; return 0; }
@@ -105,6 +120,12 @@ int libusb_reset_device(void *h) { return h == &handle ? 0 : -4; }
 int libusb_clear_halt(void *h, uint8_t ep) { return h == &handle && (ep & 15) == 1 ? 0 : -2; }
 int libusb_control_transfer(void *h, uint8_t type, uint8_t req, uint16_t value, uint16_t idx, uint8_t *out, uint16_t len, uint32_t timeout) {
     if (h != &handle || timeout == 0) return -2;
+    if (req == 0x51 && type == 0x40) {
+        if (len == 0 && out == NULL) return 0;
+        if (len != 4 || memcmp(out, "ping", 4) != 0) return -2;
+        out[0] = 0;
+        return 3;
+    }
     if (req != 6 || type != 0x80) return -9;
     if (value == 0x0100 && idx == 0 && len == 18) {
         const uint8_t raw[] = {18, 1, 0, 2, 0, 0, 0, 64, 0xfe, 0xca,
@@ -131,6 +152,7 @@ int libusb_control_transfer(void *h, uint8_t type, uint8_t req, uint16_t value, 
 int libusb_bulk_transfer(void *h, uint8_t ep, uint8_t *data, int len, int *actual, uint32_t timeout) {
     if (h != &handle || !claimed || timeout == 0 || len < 1) return -2;
     if ((ep & 15) == 3) {
+        atomic_store(&transfer_entered, 1);
         struct timespec delay = {0, 1000000L};
         for (uint32_t i = 0; i < timeout && !atomic_load(&issued); i++) nanosleep(&delay, 0);
         if (!atomic_load(&issued)) return -7;

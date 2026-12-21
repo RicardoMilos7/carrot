@@ -35,9 +35,16 @@ is not currently available on the WebAssembly targets.
 ## CPU2. Identity
 
 CPUID vendor and brand, and base/extended family and model plus stepping,
-identify x86 CPUs across the native operating systems. Linux ARM implementer
-and part values are parsed when present, as numbers rather than guessed
-vendor descriptions. Darwin's machdep vendor and brand selectors and
+identify x86 CPUs across the native operating systems. Linux Arm64 uses
+numeric implementer and part values from the kernel's
+[per-CPU report](https://github.com/torvalds/linux/blob/master/arch/arm64/kernel/cpuinfo.c).
+`CpuInfo.arm_cores` reports up to 8,192 indexed logical CPUs in ascending ID
+order. IDs can be sparse; a duplicate or invalid index rejects the identity
+snapshot. A missing, repeated or malformed field is `None`. Each
+report-wide Arm field is present only if all indexed CPUs agree on its value.
+An unindexed report may supply a summary but does not invent an indexed CPU.
+Other platforms return an empty `arm_cores` list. These identities are not
+instruction capabilities; Linux Arm64 dispatch reads the ELF capability words. Darwin's machdep vendor and brand selectors and
 Windows' read-only hardware-description vendor and brand are used when present;
 the latter are bounded, decoded UTF-16 strings, not dispatch flags or ARM
 part numbers. Other identity fields remain unknown unless explicitly
@@ -95,7 +102,9 @@ native architecture. Separate target checks prove portable source/object
 generation, not execution on foreign CPUs. The public Apple M1 Pro sysctl
 and AWS Graviton3 CPU-information fixtures replay actual OS reports, not
 raw ARM register dumps or native execution in this run. Linux AArch64 also
-compares reported implementer and part IDs against the host when available.
+compares the ordered per-CPU identities and shared implementer/part fields
+against the host. A synthetic mixed-core fixture verifies that a first
+processor's part ID is not misreported as a machine-wide value.
 
 For an acceptance run with an explicit OS and ABI, pass `--expect-platform`
 and `--expect-arch`; the script also checks that the produced executable reports

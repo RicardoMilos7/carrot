@@ -1,7 +1,7 @@
 //! Synthetic kernel-driver operations; no OS driver state is changed.
 use std.dylib.Library
 
-use usb.{Context, DeviceHandle, UsbError}
+use usb.{Context, DeviceHandle, UsbError, Worker}
 
 fn device(path: str): DeviceHandle {
     unsafe { Context.open_library(path) }.unwrap().open_by_ids(0xcafe, 0xf00d).unwrap()
@@ -63,5 +63,20 @@ fn main() {
     releasing.claim(0).unwrap()
     drop(releasing)
     assert_eq(unsafe { restored() }, 1)
+    unsafe { reset(1) }
+    let mut worker = Worker.start(device(path))
+    assert(worker.kernel_driver_active(0).unwrap())
+    assert(worker.detach_kernel_driver(0).unwrap())
+    assert(!worker.detach_kernel_driver(0).unwrap())
+    worker.claim(0).unwrap()
+    assert(worker.reattach_kernel_driver(0).err().unwrap() == UsbError.Busy)
+    worker.release(0).unwrap()
+    assert(worker.reattach_kernel_driver(0).unwrap())
+    assert(!worker.reattach_kernel_driver(0).unwrap())
+    assert_eq(unsafe { restored() }, 1)
+    assert(worker.detach_kernel_driver(0).unwrap())
+    worker.claim(0).unwrap()
+    worker.close()
+    assert_eq(unsafe { restored() }, 2)
     println("mock USB kernel-driver detach, retry, and release-before-restore passed")
 }

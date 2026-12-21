@@ -7,19 +7,46 @@ requirement. USB permissions and drivers are still managed by the host OS.
 `Context.open_library` is unsafe because the caller vouches for the ABI and
 trust of a non-system library.
 
-Device snapshots own their data. Opening a device consumes its context, and
-a device handle releases claimed interfaces before closing. Synchronous
+Device snapshots own their data. Open a selected snapshot with `Device.open()`
+or pass it to `Context.open_device()` to reuse a context. The bus, address and
+header must still match. Re-enumerate after unplugging; a snapshot does not
+establish a physical device's identity. The handle owns its context and
+releases claimed interfaces before closing. Synchronous
 control, bulk, and interrupt transfers require an explicit nonzero timeout;
 they own their buffers until the call returns. Configuration descriptors
 can be parsed from bounded raw bytes or retrieved with
 `DeviceHandle.configuration_descriptor`; `device_descriptor` reads the
 standard header. Use `string_languages` to discover advertised LANGIDs
 and `string_descriptor` to decode a localized UTF-16LE string. These descriptor
-reads do not claim interfaces or select a configuration. Direct methods are synchronous. Move a handle into
-`usb.Worker` to park Carrot tasks on a dedicated native transfer worker.
-Each request owns its bytes and a separate reply channel; dropping the
-worker closes the queue without freeing an active transfer. Explicit
-`close()` waits for release.
+reads do not claim interfaces or select a configuration.
+
+### From tasks
+
+Direct `DeviceHandle` methods wait on the calling thread. Use `usb.Worker.open`
+with a selected snapshot, `Worker.open_by_ids` for the first matching VID/PID,
+or `Context.open_worker` to consume an existing context. Opening, descriptor
+reads, configuration, interface management, and transfers then run on the
+same dedicated native thread; only the calling task waits. `Worker.start` can
+also take ownership of an already-open handle. Each request owns its bytes
+and a separate reply channel. Dropping the worker closes the queue without
+freeing an active transfer. Explicit `close()` waits for release.
+
+```carrot
+use usb
+
+fn read_status(selected: usb.Device): Result<List<u8>, usb.UsbError> {
+    let mut device = usb.Worker.open(selected)?
+    // These example numbers describe a known interface and bulk endpoint.
+    device.configure(1)?
+    device.claim(0)?
+    let data = device.bulk_read(0x81, 64, 250)
+    device.close()
+    data
+}
+```
+
+Call `configuration_descriptor` first if you need to inspect a device's
+configuration or endpoints. No worker operation auto-detaches a driver.
 
 On Linux, `DeviceHandle.kernel_driver_active` queries driver state and
 `detach_kernel_driver` explicitly detaches an interface's host driver
@@ -89,9 +116,12 @@ The ordinary verification command reports a skip unless explicitly enabled;
 fixture's build, permission, descriptor or transfer error fails the check.
 `python3 tests/test_usb_emulator_gate.py` tests selection without touching USB.
 
-The mock exercises transport and hotplug from a single task worker. It also
-checks the isochronous ABI, read/write and per-packet results, cancellation
-and transfer ownership, and Linux kernel-driver restore order. It also
+The mock holds native open and bulk calls until a second task releases them
+on a one-worker scheduler. It also checks hotplug, typed descriptor and driver
+operations, the isochronous ABI, per-packet results, and cancellation and
+transfer ownership. The isochronous lifecycle runs with Carrot's checking
+allocator; the mock separately counts native cancellation and deallocation
+and checks Linux kernel-driver restore order. It also
 checks hotplug capability/registration
 errors, overflow recovery, ordered error
 delivery, explicit shutdown and drop, and context lifetime. Hardware

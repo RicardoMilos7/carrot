@@ -28,24 +28,83 @@ fn main(): Result<()> {
     assert(handle.bulk_read(0x82, 8, 20).err().unwrap() == usb.UsbError.Stall)
     handle.release(0)?
     handle.reset()?
+    drop(handle)
+
+    let lib = Library.open(args[1].as_str())?
+    let pause = unsafe { lib.symbol("mock_pause_open")? as c fn() }
+    unsafe { pause() }
     let library_path = args[1].clone()
+    let context = unsafe { usb.Context.open_library(args[1].as_str()) }?
+    let selected = devices[0]
     task.set_workers(1)
-    let worker = usb.Worker.start(handle)
     let reply = task.spawn(|| {
-        let mut active = worker
+        let mut active = context.open_worker(selected).unwrap()
+        let desc = active.device_descriptor(20).unwrap()
+        assert_eq(desc, selected.descriptor)
+        assert_eq(active.configuration_descriptor(0, 20).unwrap().value, 1)
+        assert(active.configuration_descriptor(1, 20).err().unwrap() == usb.UsbError.BadDescriptor)
+        let languages = active.string_languages(20).unwrap()
+        assert_eq((languages.len(), languages[0], languages[1]), (2, 0x0409, 0x0411))
+        assert_eq(active.string_descriptor(3, languages[0], 20).unwrap().as_str(), "Z")
+        assert(active.device_descriptor(0).err().unwrap() == usb.UsbError.InvalidParameter)
+        assert(active.configuration_descriptor(0, 60001).err().unwrap() == usb.UsbError.InvalidParameter)
+        assert(active.alternate(0, 1).err().unwrap() == usb.UsbError.NotFound)
+        active.configure(1).unwrap()
         active.claim(0).unwrap()
-        let data = active.read(false, 0x83, 4, 500).unwrap()
-        assert_eq(data[0], 0x42)
+        assert(active.configure(1).err().unwrap() == usb.UsbError.Busy)
+        assert(active.reset().err().unwrap() == usb.UsbError.Busy)
+        active.alternate(0, 1).unwrap()
+        active.clear_halt(0x81).unwrap()
+        assert(active.clear_halt(0xff).err().unwrap() == usb.UsbError.InvalidParameter)
+        assert_eq(active.bulk_read(0x83, 4, 500).unwrap()[0], 0x42)
+        assert_eq(active.interrupt_read(0x81, 4, 20).unwrap()[0], 0x42)
+        assert_eq(active.bulk_write(0x01, "x".as_bytes(), 20).unwrap(), 1)
+        assert_eq(active.interrupt_write(0x01, "x".as_bytes(), 20).unwrap(), 1)
+        assert(active.bulk_write(0x81, "x".as_bytes(), 20).err().unwrap() == usb.UsbError.InvalidParameter)
+        assert(active.interrupt_read(0x82, 8, 20).err().unwrap() == usb.UsbError.Stall)
+        let setup = usb.Control { request_type: 0x40, request: 0x51, value: 0, index: 0 }
+        let data = String.from("ping")
+        assert_eq(active.control_out(setup, data.as_bytes(), 20).unwrap(), 3)
+        assert_eq(data.as_str(), "ping")
+        assert_eq(active.control_out(setup, "".as_bytes(), 20).unwrap(), 0)
+        active.release(0).unwrap()
+        active.reset().unwrap()
         active.close()
     })
     let signal = task.spawn(|| {
-        time.sleep(time.Duration.from_millis(10))
         let library = Library.open(library_path.as_str()).unwrap()
-        let allow = unsafe { library.symbol("mock_allow_transfer").unwrap() as c fn() }
-        unsafe { allow() }
+        let entered = unsafe { library.symbol("mock_open_entered").unwrap() as c fn(): i32 }
+        let allow_open = unsafe { library.symbol("mock_allow_open").unwrap() as c fn() }
+        let allow_transfer = unsafe { library.symbol("mock_allow_transfer").unwrap() as c fn() }
+        for _ in 0..100 {
+            if unsafe { entered() } != 0 {
+                break
+            }
+            time.sleep(time.Duration.from_millis(2))
+        }
+        assert_eq(unsafe { entered() }, 1)
+        unsafe { allow_open() }
+        let transferring = unsafe { library.symbol("mock_transfer_entered").unwrap() as c fn(): i32 }
+        for _ in 0..100 {
+            if unsafe { transferring() } != 0 {
+                break
+            }
+            time.sleep(time.Duration.from_millis(2))
+        }
+        assert_eq(unsafe { transferring() }, 1)
+        unsafe { allow_transfer() }
     })
     signal.join()
     reply.join()
+
+    // An open refusal must not return a worker or leave its context live.
+    let exited = unsafe { lib.symbol("mock_hotplug_closed")? as c fn(): i32 }
+    let before = unsafe { exited() }
+    let context = unsafe { usb.Context.open_library(args[1].as_str()) }?
+    let mut stale = selected
+    stale.address = 99
+    assert(context.open_worker(stale).err().unwrap() == usb.UsbError.NotFound)
+    assert_eq(unsafe { exited() }, before + 1)
     println("mock USB transport and single-worker task parking passed")
     Result.Ok(())
 }

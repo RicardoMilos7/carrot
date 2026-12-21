@@ -17,8 +17,11 @@ Core classes are OS-local, not comparable across machines. Missing identity fiel
   CPUID bits and operating-system register support in XCR0. Linux intersects
   the native result with the common kernel flags when present.
 - **Linux AArch64:** decodes the process's ELF HWCAP/HWCAP2 bits, and reports
-  ARM implementer and part from the kernel where available. Linux topology
-  comes from `/sys/devices/system/cpu`.
+  Arm implementer and part IDs from the kernel where available.
+  `info().arm_cores` lists individual logical CPUs, so heterogeneous
+  machines retain each reported identity. The report-wide fields remain
+  absent when the cores disagree. Linux topology comes from
+  `/sys/devices/system/cpu`.
 - **macOS AArch64:** uses optional `hw.optional.arm.FEAT_*` selectors and the
   OS-reported brand. CRC32 uses Apple's documented selector; equivalent
   legacy aliases are consulted only when the modern selector is absent.

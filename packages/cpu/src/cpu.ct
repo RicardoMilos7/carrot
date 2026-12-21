@@ -2,6 +2,8 @@
 priv use std.target.{Arch, Os, arch, os}
 priv use std.thread
 
+use arm_identity_linux.ArmCoreIdentity
+priv use arm_identity_linux.linux_arm_identities
 priv use identity_windows.windows_identity
 
 use topology.{CacheInfo, CacheKind, CoreClass, Topology}
@@ -69,6 +71,9 @@ struct CpuInfo {
     stepping: Option<u32>,
     arm_implementer: Option<u32>,
     arm_part: Option<u32>,
+    /// Per-logical-CPU identities on Linux Arm64, in ascending ID order.
+    /// Empty when the OS does not expose a compatible indexed report.
+    arm_cores: List<ArmCoreIdentity>,
     topology: Topology,
     features: List<Feature>,
 }
@@ -119,6 +124,7 @@ priv fn empty_info(architecture: Arch, count: usize): CpuInfo {
         stepping: Option.None,
         arm_implementer: Option.None,
         arm_part: Option.None,
+        arm_cores: List.new(),
         topology: Topology.empty(),
         features,
     }
@@ -170,7 +176,7 @@ priv fn flag_feature(token: str): Option<Feature> {
     Option.Some(feature)
 }
 
-priv fn parse_linux(text: str, architecture: Arch, count: usize): CpuInfo {
+priv fn parse_linux(text: str, architecture: Arch, count: usize, identity: bool = true): CpuInfo {
     let mut result = empty_info(architecture, count)
     let mut shared = List<Feature>.new()
     let mut found = false
@@ -204,19 +210,6 @@ priv fn parse_linux(text: str, architecture: Arch, count: usize): CpuInfo {
                         result.stepping = u32.parse(value).ok()
                     }
                 }
-                "CPU implementer" => {
-                    if result.arm_implementer.is_none() {
-                        result.arm_implementer = kernel_hex(value)
-                    }
-                    if result.vendor.is_none() {
-                        result.vendor = Option.Some(value.to_string())
-                    }
-                }
-                "CPU part" => {
-                    if result.arm_part.is_none() {
-                        result.arm_part = kernel_hex(value)
-                    }
-                }
                 "flags" | "Features" => {
                     let mut common = List<Feature>.new()
                     for token in value.split_whitespace() {
@@ -234,27 +227,17 @@ priv fn parse_linux(text: str, architecture: Arch, count: usize): CpuInfo {
     for feature in shared {
         push_feature(&mut result.features, feature, true)
     }
-    result
-}
-
-priv fn kernel_hex(value: str): Option<u32> {
-    if !value.starts_with("0x") || value.len() < 3 || value.len() > 10 {
-        return Option.None
-    }
-    let mut result: u32 = 0
-    for byte in value.as_bytes()[2..value.len()] {
-        let digit = if byte >= 48 && byte <= 57 {
-            byte - 48
-        } else if byte >= 97 && byte <= 102 {
-            byte - 87
-        } else if byte >= 65 && byte <= 70 {
-            byte - 55
-        } else {
-            return Option.None
+    if architecture == Arch.Aarch64 && identity {
+        if let Option.Some((implementer, part, cores)) = linux_arm_identities(text) {
+            result.arm_implementer = implementer
+            result.arm_part = part
+            result.arm_cores = cores
+            if result.vendor.is_none() {
+                result.vendor = implementer.map(|id| format("0x{id:02x}"))
+            }
         }
-        result = result * 16 + (digit as u32)
     }
-    Option.Some(result)
+    result
 }
 
 priv fn linux_arm(features: &mut List<Feature>) {
@@ -367,7 +350,7 @@ priv fn detect(with_topology: bool): CpuInfo {
     if os == Os.Linux {
         let mut kernel_flags_known = false
         if let Result.Ok(text) = read_to_string("/proc/cpuinfo") {
-            out = parse_linux(text.as_str(), arch, count)
+            out = parse_linux(text.as_str(), arch, count, identity: with_topology)
             for line in text.as_str().split_char('\n') {
                 if let Option.Some(index) = line.find(':') {
                     if line[0..index].trim() == "flags" {
@@ -576,7 +559,7 @@ test "ARM CPU implementer and part parse hex without inferring identity" {
     assert_eq(cpu.arm_implementer, Option.Some(0x41))?
     assert_eq(cpu.arm_part, Option.Some(0xd0c))?
     assert(cpu.has(Feature.Lse))?
-    assert(kernel_hex("0x100000000").is_none())?
+    assert(cpu.arm_cores.is_empty())?
 }
 
 test "host reports its architecture baseline and logical count" {
@@ -675,6 +658,9 @@ test "AWS Graviton3 cpuinfo sample preserves the reported Arm implementer and pa
     let captured = parse_linux(source, Arch.Aarch64, 1)
     assert_eq(captured.arm_implementer, Option.Some(0x41))?
     assert_eq(captured.arm_part, Option.Some(0xd40))?
+    assert_eq(captured.arm_cores, List.from([
+            ArmCoreIdentity { logical_cpu: 0, implementer: Option.Some(0x41), part: Option.Some(0xd40) },
+        ]))?
     assert(captured.brand.is_none())?
     // This is a replay of textual kernel observations, not the process's
     // ELF HWCAP words. Native dispatch continues to require getauxval.

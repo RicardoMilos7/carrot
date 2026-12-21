@@ -13,10 +13,13 @@ unsafe fn wait_count(current: c fn(): i32, expected: i32) {
     panic("mock event not delivered")
 }
 
-fn main() {
+test "native USB isochronous transfer lifetime" {
+    let path = env.get("CARROT_USB_MOCK_LIBRARY").unwrap()
+    exercise(path.as_str())
+}
+
+fn exercise(path: str) {
     task.set_workers(1)
-    let args = env.args()
-    let path = args[1].as_str()
     let library = Library.open(path).unwrap()
     let reset = unsafe { library.symbol("mock_iso_reset").unwrap() as c fn(i32) }
     let frees = unsafe { library.symbol("mock_iso_frees").unwrap() as c fn(): i32 }

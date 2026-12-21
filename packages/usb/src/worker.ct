@@ -2,13 +2,26 @@
 priv use std.thread.Thread
 
 priv use isochronous.{iso_size, iso_write_size}
-priv use usb.{Control, DeviceHandle, IsoBatch, IsoRead, UsbError, validate_endpoint}
+priv use usb.{
+    Configuration,
+    Context,
+    Control,
+    Device,
+    DeviceDescriptor,
+    DeviceHandle,
+    IsoBatch,
+    IsoRead,
+    MAX_TRANSFER,
+    UsbError,
+    open_by_ids,
+    validate_endpoint,
+    validate_write_endpoint,
+}
 
 priv const WORK_TIMEOUT_MAX_MS: u32 = 60000
 
-// libusb permits moving a context/handle to a different OS thread (the
-// Library and all symbols live inside the unique DeviceHandle). Operations
-// and Drop on that handle remain exclusive; no Sync assertion is made.
+// Libusb supports moving a uniquely owned handle (including its context and
+// library) to a different OS thread. Commands and Drop stay exclusive.
 unsafe DeviceHandle : Send {}
 
 priv enum Request {
@@ -18,8 +31,27 @@ priv enum Request {
     Write(bool, u8, List<u8>, u32),
     IsoRead(u8, List<u16>, u32),
     IsoWrite(u8, List<u16>, List<u8>, u32),
+    Manage(Management),
+    Describe(DescriptorQuery, u32),
+}
+
+priv enum Management {
+    Configure(u8),
     Claim(u8),
     Release(u8),
+    Alternate(u8, u8),
+    ClearHalt(u8),
+    Reset,
+    DriverActive(u8),
+    DetachDriver(u8),
+    ReattachDriver(u8),
+}
+
+priv enum DescriptorQuery {
+    Device,
+    Configuration(u8),
+    Languages,
+    StringAt(u8, u16),
 }
 
 priv struct Job {
@@ -33,6 +65,11 @@ priv enum Reply {
     Count(usize),
     IsoRead(IsoRead),
     IsoWritten(IsoBatch),
+    DriverState(bool),
+    Device(DeviceDescriptor),
+    Configuration(Configuration),
+    Languages(List<u16>),
+    Text(String),
 }
 
 priv fn work(
@@ -44,20 +81,15 @@ priv fn work(
     match request {
         Request.ControlIn(setup, n, timeout) => Result.Ok(Reply.Bytes(port.control_in(setup, n, timeout)?)),
         Request.ControlOut(setup, data, timeout) => Result.Ok(
-            Reply.Count(port.control_out(setup, data.as_slice(), timeout)?),
+            Reply.Count(port.control_out_owned(setup, data, timeout)?),
         ),
         Request.Read(interrupt, ep, n, timeout) => {
             let input = if interrupt { port.interrupt_read(ep, n, timeout)? } else { port.bulk_read(ep, n, timeout)? }
             Result.Ok(Reply.Bytes(input))
         }
-        Request.Write(interrupt, ep, data, timeout) => {
-            let count = if interrupt {
-                port.interrupt_write(ep, data.as_slice(), timeout)?
-            } else {
-                port.bulk_write(ep, data.as_slice(), timeout)?
-            }
-            Result.Ok(Reply.Count(count))
-        }
+        Request.Write(interrupt, ep, data, timeout) => Result.Ok(
+            Reply.Count(port.write_endpoint_owned(interrupt, ep, data, timeout)?),
+        ),
         Request.IsoRead(ep, sizes, timeout) => {
             let result = port.iso_read_until(ep, sizes.as_slice(), timeout, ||
                 commands.is_closed() || reply.is_closed())?
@@ -73,15 +105,33 @@ priv fn work(
             )?
             Result.Ok(Reply.IsoWritten(result))
         }
-        Request.Claim(iface) => {
-            port.claim(iface)?
-            Result.Ok(Reply.Unit)
-        }
-        Request.Release(iface) => {
-            port.release(iface)?
-            Result.Ok(Reply.Unit)
+        Request.Manage(action) => manage(port, action),
+        Request.Describe(query, timeout) => match query {
+            DescriptorQuery.Device => Result.Ok(Reply.Device(port.device_descriptor(timeout)?)),
+            DescriptorQuery.Configuration(index) => Result.Ok(
+                Reply.Configuration(port.configuration_descriptor(index, timeout)?),
+            ),
+            DescriptorQuery.Languages => Result.Ok(Reply.Languages(port.string_languages(timeout)?)),
+            DescriptorQuery.StringAt(index, language) => Result.Ok(
+                Reply.Text(port.string_descriptor(index, language, timeout)?),
+            ),
         }
     }
+}
+
+priv fn manage(port: &mut DeviceHandle, action: Management): Result<Reply, UsbError> {
+    match action {
+        Management.Configure(value) => port.configure(value)?,
+        Management.Claim(iface) => port.claim(iface)?,
+        Management.Release(iface) => port.release(iface)?,
+        Management.Alternate(iface, value) => port.alternate(iface, value)?,
+        Management.ClearHalt(endpoint) => port.clear_halt(endpoint)?,
+        Management.Reset => port.reset()?,
+        Management.DriverActive(iface) => return Result.Ok(Reply.DriverState(port.kernel_driver_active(iface)?)),
+        Management.DetachDriver(iface) => return Result.Ok(Reply.DriverState(port.detach_kernel_driver(iface)?)),
+        Management.ReattachDriver(iface) => return Result.Ok(Reply.DriverState(port.reattach_kernel_driver(iface)?)),
+    }
+    Result.Ok(Reply.Unit)
 }
 
 priv fn checked_timeout(timeout: u32): Result<(), UsbError> {
@@ -128,21 +178,76 @@ Worker {
     /// }
     /// ```
     fn start(handle: DeviceHandle): Worker {
+        Worker.spawn(|commands| serve(handle, &commands))
+    }
+
+    /// Open this snapshot on the worker, parking the calling task during
+    /// enumeration and `libusb_open`. See `Device.open` for snapshot limits.
+    ///
+    /// ```
+    /// # use usb
+    /// fn run(selected: usb.Device): Result<()> {
+    ///     let worker = usb.Worker.open(selected)?
+    ///     worker.close()
+    ///     Result.Ok(())
+    /// }
+    /// ```
+    fn open(selected: Device): Result<Worker, UsbError> {
+        Worker.launch(|| selected.open())
+    }
+
+    /// Open the first matching VID/PID on the worker, without blocking
+    /// a task thread during native enumeration and open.
+    ///
+    /// ```
+    /// # use usb
+    /// fn open_selected(): Result<usb.Worker, usb.UsbError> {
+    ///     usb.Worker.open_by_ids(0x1234, 0x5678)
+    /// }
+    /// ```
+    fn open_by_ids(vendor: u16, product: u16): Result<Worker, UsbError> {
+        Worker.launch(|| open_by_ids(vendor, product))
+    }
+
+    priv fn spawn<F: FnOnce(Channel<Job>): () + Send>(run: F): Worker {
         let commands = Channel<Job>.bounded(1)
         let done = Channel<()>.bounded(1)
         let receiver = commands.clone()
         let completion = done.clone()
         let native = thread.spawn(|| {
-            let mut handle = handle
-            while let Option.Some(job) = receiver.recv() {
-                let result = work(&mut handle, job.request, &receiver, &job.reply)
-                let _ = job.reply.send(result)
-                job.reply.close()
-            }
-            drop(handle)
+            run(receiver)
             completion.close()
         })
         Worker { commands, done, native: Option.Some(native) }
+    }
+
+    priv fn launch<F: FnOnce(): Result<DeviceHandle, UsbError> + Send>(open: F): Result<Worker, UsbError> {
+        let opened = Channel<Result<(), UsbError>>.bounded(1)
+        let startup = opened.clone()
+        let worker = Worker.spawn(|commands| {
+            match open() {
+                Result.Ok(handle) => {
+                    let _ = startup.send(Result.Ok(()))
+                    startup.close()
+                    serve(handle, &commands)
+                }
+                Result.Err(err) => {
+                    let _ = startup.send(Result.Err(err))
+                    startup.close()
+                }
+            }
+        })
+        match opened.recv() {
+            Option.Some(Result.Ok(())) => Result.Ok(worker),
+            Option.Some(Result.Err(err)) => {
+                worker.close()
+                Result.Err(err)
+            }
+            Option.None => {
+                worker.close()
+                Result.Err(UsbError.Disconnected)
+            }
+        }
     }
 
     /// Close the worker and wait until its device is released. Active
@@ -175,6 +280,25 @@ Worker {
         receive_reply(&reply)
     }
 
+    priv fn manage(&mut self, action: Management): Result<(), UsbError> {
+        match self.call(Request.Manage(action))? {
+            Reply.Unit => Result.Ok(()),
+            _ => Result.Err(UsbError.System(-99)),
+        }
+    }
+
+    /// Select a configuration, before claiming interfaces or detaching drivers.
+    ///
+    /// ```
+    /// # use usb
+    /// fn select(worker: &mut usb.Worker): Result<(), usb.UsbError> {
+    ///     worker.configure(1)
+    /// }
+    /// ```
+    fn configure(&mut self, value: u8): Result<(), UsbError> {
+        self.manage(Management.Configure(value))
+    }
+
     /// Claim one interface on the worker-owned handle.
     ///
     /// ```
@@ -184,8 +308,7 @@ Worker {
     /// }
     /// ```
     fn claim(&mut self, iface: u8): Result<(), UsbError> {
-        let _ = self.call(Request.Claim(iface))?
-        Result.Ok(())
+        self.manage(Management.Claim(iface))
     }
 
     /// Release a previous claim.
@@ -197,8 +320,155 @@ Worker {
     /// }
     /// ```
     fn release(&mut self, iface: u8): Result<(), UsbError> {
-        let _ = self.call(Request.Release(iface))?
-        Result.Ok(())
+        self.manage(Management.Release(iface))
+    }
+
+    /// Select an alternate setting for an already claimed interface.
+    ///
+    /// ```
+    /// # use usb
+    /// fn select(worker: &mut usb.Worker): Result<(), usb.UsbError> {
+    ///     worker.alternate(0, 1)
+    /// }
+    /// ```
+    fn alternate(&mut self, iface: u8, value: u8): Result<(), UsbError> {
+        self.manage(Management.Alternate(iface, value))
+    }
+
+    /// Clear an endpoint halt without blocking a task thread.
+    ///
+    /// ```
+    /// # use usb
+    /// fn clear(worker: &mut usb.Worker): Result<(), usb.UsbError> {
+    ///     worker.clear_halt(0x81)
+    /// }
+    /// ```
+    fn clear_halt(&mut self, endpoint: u8): Result<(), UsbError> {
+        validate_endpoint(endpoint)?
+        self.manage(Management.ClearHalt(endpoint))
+    }
+
+    /// Reset only after releasing claims and restoring detached drivers.
+    ///
+    /// ```
+    /// # use usb
+    /// fn reset(worker: &mut usb.Worker): Result<(), usb.UsbError> {
+    ///     worker.reset()
+    /// }
+    /// ```
+    fn reset(&mut self): Result<(), UsbError> {
+        self.manage(Management.Reset)
+    }
+
+    /// Query the Linux kernel driver's active state for an interface.
+    ///
+    /// ```
+    /// # use usb
+    /// fn active(worker: &mut usb.Worker): Result<bool, usb.UsbError> {
+    ///     worker.kernel_driver_active(0)
+    /// }
+    /// ```
+    fn kernel_driver_active(&mut self, iface: u8): Result<bool, UsbError> {
+        self.driver_state(Management.DriverActive(iface))
+    }
+
+    priv fn driver_state(&mut self, action: Management): Result<bool, UsbError> {
+        match self.call(Request.Manage(action))? {
+            Reply.DriverState(active) => Result.Ok(active),
+            _ => Result.Err(UsbError.System(-99)),
+        }
+    }
+
+    /// Explicitly detach a Linux kernel driver before claiming the interface.
+    /// Returns false if no detach was needed. The worker remembers and
+    /// restores only drivers it detached.
+    ///
+    /// ```
+    /// # use usb
+    /// fn detach(worker: &mut usb.Worker): Result<bool, usb.UsbError> {
+    ///     worker.detach_kernel_driver(0)
+    /// }
+    /// ```
+    fn detach_kernel_driver(&mut self, iface: u8): Result<bool, UsbError> {
+        self.driver_state(Management.DetachDriver(iface))
+    }
+
+    /// Restore a Linux kernel driver after releasing the claim. Returns
+    /// false if there was no owned detach to restore.
+    ///
+    /// ```
+    /// # use usb
+    /// fn restore(worker: &mut usb.Worker): Result<bool, usb.UsbError> {
+    ///     worker.reattach_kernel_driver(0)
+    /// }
+    /// ```
+    fn reattach_kernel_driver(&mut self, iface: u8): Result<bool, UsbError> {
+        self.driver_state(Management.ReattachDriver(iface))
+    }
+
+    priv fn describe(&mut self, query: DescriptorQuery, timeout_ms: u32): Result<Reply, UsbError> {
+        checked_timeout(timeout_ms)?
+        self.call(Request.Describe(query, timeout_ms))
+    }
+
+    /// Read the standard device descriptor on the native worker.
+    ///
+    /// ```
+    /// # use usb
+    /// fn descriptor(worker: &mut usb.Worker): Result<usb.DeviceDescriptor, usb.UsbError> {
+    ///     worker.device_descriptor(100)
+    /// }
+    /// ```
+    fn device_descriptor(&mut self, timeout_ms: u32): Result<DeviceDescriptor, UsbError> {
+        match self.describe(DescriptorQuery.Device, timeout_ms)? {
+            Reply.Device(value) => Result.Ok(value),
+            _ => Result.Err(UsbError.System(-99)),
+        }
+    }
+
+    /// Read a configuration tree by descriptor index, not configuration value.
+    ///
+    /// ```
+    /// # use usb
+    /// fn descriptor(worker: &mut usb.Worker): Result<usb.Configuration, usb.UsbError> {
+    ///     worker.configuration_descriptor(0, 100)
+    /// }
+    /// ```
+    fn configuration_descriptor(&mut self, index: u8, timeout_ms: u32): Result<Configuration, UsbError> {
+        match self.describe(DescriptorQuery.Configuration(index), timeout_ms)? {
+            Reply.Configuration(value) => Result.Ok(value),
+            _ => Result.Err(UsbError.System(-99)),
+        }
+    }
+
+    /// Read the supported language IDs in wire order.
+    ///
+    /// ```
+    /// # use usb
+    /// fn languages(worker: &mut usb.Worker): Result<List<u16>, usb.UsbError> {
+    ///     worker.string_languages(100)
+    /// }
+    /// ```
+    fn string_languages(&mut self, timeout_ms: u32): Result<List<u16>, UsbError> {
+        match self.describe(DescriptorQuery.Languages, timeout_ms)? {
+            Reply.Languages(value) => Result.Ok(value),
+            _ => Result.Err(UsbError.System(-99)),
+        }
+    }
+
+    /// Read and decode one localized string as owned UTF-8 text.
+    ///
+    /// ```
+    /// # use usb
+    /// fn serial(worker: &mut usb.Worker, descriptor: usb.DeviceDescriptor): Result<String, usb.UsbError> {
+    ///     worker.string_descriptor(descriptor.serial_index, 0x0409, 100)
+    /// }
+    /// ```
+    fn string_descriptor(&mut self, index: u8, language: u16, timeout_ms: u32): Result<String, UsbError> {
+        match self.describe(DescriptorQuery.StringAt(index, language), timeout_ms)? {
+            Reply.Text(value) => Result.Ok(value),
+            _ => Result.Err(UsbError.System(-99)),
+        }
     }
 
     /// Queue control IN and await an owned result.
@@ -251,9 +521,83 @@ Worker {
     /// ```
     fn write(&mut self, interrupt: bool, endpoint: u8, data: [u8], timeout_ms: u32): Result<usize, UsbError> {
         checked_timeout(timeout_ms)?
-        let owned = copy(data, 1048576)?
+        validate_write_endpoint(endpoint, data.len(), timeout_ms)?
+        let owned = copy(data, MAX_TRANSFER)?
         count(self.call(Request.Write(interrupt, endpoint, owned, timeout_ms))?)
     }
+
+    /// Read a bounded prefix from a bulk IN endpoint on the worker.
+    ///
+    /// ```
+    /// # use usb
+    /// fn read(worker: &mut usb.Worker): Result<List<u8>, usb.UsbError> {
+    ///     worker.bulk_read(0x81, 64, 100)
+    /// }
+    /// ```
+    fn bulk_read(&mut self, endpoint: u8, length: usize, timeout_ms: u32): Result<List<u8>, UsbError> {
+        self.read(false, endpoint, length, timeout_ms)
+    }
+
+    /// Write to a bulk OUT endpoint on the worker.
+    ///
+    /// ```
+    /// # use usb
+    /// fn write(worker: &mut usb.Worker): Result<usize, usb.UsbError> {
+    ///     worker.bulk_write(0x01, "x".as_bytes(), 100)
+    /// }
+    /// ```
+    fn bulk_write(&mut self, endpoint: u8, data: [u8], timeout_ms: u32): Result<usize, UsbError> {
+        self.write(false, endpoint, data, timeout_ms)
+    }
+
+    /// Read a bounded prefix from an interrupt IN endpoint on the worker.
+    ///
+    /// ```
+    /// # use usb
+    /// fn read(worker: &mut usb.Worker): Result<List<u8>, usb.UsbError> {
+    ///     worker.interrupt_read(0x81, 8, 100)
+    /// }
+    /// ```
+    fn interrupt_read(&mut self, endpoint: u8, length: usize, timeout_ms: u32): Result<List<u8>, UsbError> {
+        self.read(true, endpoint, length, timeout_ms)
+    }
+
+    /// Write to an interrupt OUT endpoint on the worker.
+    ///
+    /// ```
+    /// # use usb
+    /// fn write(worker: &mut usb.Worker): Result<usize, usb.UsbError> {
+    ///     worker.interrupt_write(0x01, "x".as_bytes(), 100)
+    /// }
+    /// ```
+    fn interrupt_write(&mut self, endpoint: u8, data: [u8], timeout_ms: u32): Result<usize, UsbError> {
+        self.write(true, endpoint, data, timeout_ms)
+    }
+}
+
+Context {
+    /// Consume this context to open a selected device on a task-parking worker.
+    /// This keeps an explicitly selected backend instead of loading another.
+    ///
+    /// ```
+    /// # use usb
+    /// fn run(context: usb.Context, selected: usb.Device): Result<usb.Worker, usb.UsbError> {
+    ///     context.open_worker(selected)
+    /// }
+    /// ```
+    fn open_worker(self, selected: Device): Result<Worker, UsbError> {
+        Worker.launch(|| self.open_device(selected))
+    }
+}
+
+priv fn serve(handle: DeviceHandle, commands: &Channel<Job>) {
+    let mut handle = handle
+    while let Option.Some(job) = commands.recv() {
+        let result = work(&mut handle, job.request, commands, &job.reply)
+        let _ = job.reply.send(result)
+        job.reply.close()
+    }
+    drop(handle)
 }
 
 priv fn bytes(reply: Reply): Result<List<u8>, UsbError> {

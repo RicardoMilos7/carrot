@@ -1,0 +1,141 @@
+//! Separate Linux Arm core identities; kernel capability words drive dispatch.
+
+/// The numeric MIDR identity reported for one Linux Arm64 logical CPU.
+///
+/// ```
+/// use cpu
+/// for core in cpu.info().arm_cores {
+///     let _ = core.implementer
+/// }
+/// ```
+struct ArmCoreIdentity : Copy, Clone, Eq, Debug {
+    /// Kernel logical CPU ID, which can be sparse.
+    logical_cpu: u32,
+    /// MIDR implementer ID, when present and valid.
+    implementer: Option<u32>,
+    /// MIDR part number, meaningful together with its implementer ID.
+    part: Option<u32>,
+}
+
+priv const ARM_CPU_LIMIT: usize = 8192
+
+priv struct ReportedField {
+    value: Option<u32>,
+    seen: bool,
+}
+
+ReportedField {
+    priv fn empty(): ReportedField {
+        ReportedField { value: Option.None, seen: false }
+    }
+
+    priv fn observe(&mut self, text: str, max: u32) {
+        // The kernel emits one value per processor and field. Ambiguous
+        // repeated or malformed observations never become an identity.
+        self.value = if self.seen { Option.None } else { kernel_hex(text).filter(|value| *value <= max) }
+        self.seen = true
+    }
+}
+
+priv fn kernel_hex(text: str): Option<u32> {
+    if !text.starts_with("0x") || text.len() < 3 || text.len() > 10 {
+        return Option.None
+    }
+    let mut result: u32 = 0
+    for byte in text.as_bytes()[2..text.len()] {
+        let digit = if byte >= 48 && byte <= 57 {
+            byte - 48
+        } else if byte >= 97 && byte <= 102 {
+            byte - 87
+        } else if byte >= 65 && byte <= 70 {
+            byte - 55
+        } else {
+            return Option.None
+        }
+        result = result * 16 + (digit as u32)
+    }
+    Option.Some(result)
+}
+
+priv fn linux_arm_identities(text: str): Option<(Option<u32>, Option<u32>, List<ArmCoreIdentity>)> {
+    let mut cores = List<ArmCoreIdentity>.new()
+    let mut current: Option<u32> = Option.None
+    let mut implementer = ReportedField.empty()
+    let mut part = ReportedField.empty()
+    for line in text.split_char('\n') {
+        if let Option.Some(delimiter) = line.find(':') {
+            let key = line[0..delimiter].trim()
+            let value = line[delimiter + 1..line.len()].trim()
+            if key == "processor" {
+                if let Option.Some(logical_cpu) = current {
+                    cores.push(ArmCoreIdentity { logical_cpu, implementer: implementer.value, part: part.value })
+                }
+                // Bound the snapshot like the Linux topology walk.
+                let id = u32.parse(value).ok()?
+                if id as usize >= ARM_CPU_LIMIT || cores.len() == ARM_CPU_LIMIT {
+                    return Option.None
+                }
+                current = Option.Some(id)
+                implementer = ReportedField.empty()
+                part = ReportedField.empty()
+            } else if key == "CPU implementer" {
+                implementer.observe(value, 0xff)
+            } else if key == "CPU part" {
+                part.observe(value, 0xfff)
+            }
+        }
+    }
+    if let Option.Some(logical_cpu) = current {
+        cores.push(ArmCoreIdentity { logical_cpu, implementer: implementer.value, part: part.value })
+    } else {
+        // A report without any processor index can still contain an
+        // overall identity. Do not invent a CPU index for that record.
+        return Option.Some((implementer.value, part.value, cores))
+    }
+    cores.sort_by(|a, b| a.logical_cpu.cmp(&b.logical_cpu))
+    let mut common_implementer = cores[0].implementer
+    let mut common_part = cores[0].part
+    for i in 1..cores.len() {
+        if cores[i - 1].logical_cpu == cores[i].logical_cpu {
+            return Option.None
+        }
+        if cores[i].implementer != common_implementer {
+            common_implementer = Option.None
+        }
+        if cores[i].part != common_part {
+            common_part = Option.None
+        }
+    }
+    Option.Some((common_implementer, common_part, cores))
+}
+
+test "Linux Arm identity keeps sparse heterogeneous cores instead of reporting one part" {
+    let mixed = "processor: 12\nCPU implementer: 0x41\nCPU part: 0xd08\n\n"
+    let text = format("{mixed}processor: 3\nCPU implementer: 0x41\nCPU part: 0xd03\n")
+    let (implementer, part, cores) = linux_arm_identities(text.as_str()).unwrap()
+    assert_eq(implementer, Option.Some(0x41))?
+    assert_eq(part, Option.None)?
+    assert_eq(cores, List.from([
+            ArmCoreIdentity { logical_cpu: 3, implementer: Option.Some(0x41), part: Option.Some(0xd03) },
+            ArmCoreIdentity { logical_cpu: 12, implementer: Option.Some(0x41), part: Option.Some(0xd08) },
+        ]))?
+    let homogeneous = "processor: 3\nCPU implementer: 0x41\nCPU part: 0xd03\nprocessor: 12\nCPU implementer: 0x41\nCPU part: 0xd03\n"
+    let (implementer, part, cores) = linux_arm_identities(homogeneous).unwrap()
+    assert_eq(implementer, Option.Some(0x41))?
+    assert_eq(part, Option.Some(0xd03))?
+    assert_eq(cores.len(), 2)?
+}
+
+test "Linux Arm identities preserve missing fields and reject duplicate or oversized IDs" {
+    let invalid = "processor: 0\nCPU implementer: 0x141\nCPU part: 0xd03\nCPU part: 0xd08\nprocessor: 22\n"
+    let (implementer, part, cores) = linux_arm_identities(invalid).unwrap()
+    assert(implementer.is_none() && part.is_none())?
+    assert_eq(cores, List.from([
+            ArmCoreIdentity { logical_cpu: 0, implementer: Option.None, part: Option.None },
+            ArmCoreIdentity { logical_cpu: 22, implementer: Option.None, part: Option.None },
+        ]))?
+    assert(linux_arm_identities("processor: 4\nprocessor: 4\n").is_none())?
+    assert(linux_arm_identities("processor: 8192\n").is_none())?
+    assert(linux_arm_identities("processor: 4x\n").is_none())?
+    assert(kernel_hex("0x100000000").is_none())?
+}

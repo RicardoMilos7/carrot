@@ -14,8 +14,11 @@ emulation or a class driver.
   snapshot carries its bus/address/speed and owned descriptor fields, not a
   borrowed libusb pointer.
 - **USB3. Ownership.** A device open revalidates its snapshot. The handle
-  owns its libusb context; it releases active interface claims before it
-  closes. Mutating configuration and reset require no active claims; changing
+  owns its libusb context; `Device.open` opens a snapshot through the system
+  backend without requiring a caller-managed context. A matching snapshot
+  does not authenticate physical identity across reconnects. A handle releases
+  active interface claims before it closes. Mutating configuration and reset
+  require no active claims; changing
   an alternate setting requires the interface to be claimed.
 - **USB4. Transfers.** Control, bulk, and interrupt operations are bounded
   and require a nonzero timeout. Read/write directions and endpoint IDs are
@@ -23,8 +26,13 @@ emulation or a class driver.
   only the reported prefix is returned. Native error results are not retried
   automatically.
 - **USB5. Task parking.** A `Worker` owns the handle on a dedicated native
-  thread and parks Carrot tasks on bounded channels. Every command owns its
-  request and reply channel; an abandoned reply cannot be consumed by a
+  thread and parks Carrot tasks on bounded channels during open, configuration,
+  interface management, descriptor reads and transfers. `Worker.open` opens a
+  selected snapshot, `Worker.open_by_ids` opens the first matching VID/PID,
+  `Context.open_worker` consumes an existing context, and `Worker.start`
+  receives an already open handle. Failed opens fully release the owned
+  context. The direct `DeviceHandle` APIs still wait on the current thread.
+  Every command owns its request and reply channel; an abandoned reply cannot be consumed by a
   later request. Dropping the worker closes the command queue. Outstanding
   native buffers remain owned by the worker through completion. Explicit
   close waits until the handle is released. Worker transfers require a
@@ -67,7 +75,8 @@ portable parser suite in debug and release, including recorded keyboard, flash
 storage and composite audio configurations. The [fixture sources](../packages/usb/src/descriptor_fixtures/README.md)
 document the capture provenance. On Linux and macOS the same gate runs the
 synthetic native transport, events, overflow, terminal errors, and lifetime
-checks. There is no physical USB enumeration or transfer in the default gate.
+checks. The isochronous ownership and in-flight cancellation fixture runs
+under the checking allocator in both profiles. There is no physical USB enumeration or transfer in the default gate.
 A separately provisioned Linux runner can opt in to the dummy_hcd/g_zero
 control and bulk fixture with `CARROT_TEST_USB_EMULATOR=1`; use
 `--require-emulator` to make missing provisioning fail. The runner neither

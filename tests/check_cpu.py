@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import tempfile
 
@@ -42,13 +43,17 @@ def run(argv, env, *, checked=True):
 
 
 def parse_report(text):
-    report = {}
+    report = {"arm_cores": {}}
     features = set()
     for line in text.splitlines():
         key, value = line.split("=", 1)
         if key == "feature":
             assert value not in features, value
             features.add(value)
+        elif key == "arm_core":
+            logical, implementer, part = map(int, value.split(","))
+            assert logical not in report["arm_cores"], logical
+            report["arm_cores"][logical] = (implementer, part)
         else:
             report[key] = value
     for key in ("logical", "online", "physical", "family", "model", "stepping", "arm_implementer", "arm_part"):
@@ -101,10 +106,23 @@ def verify_linux(report, features, is_x86, require_topology):
             "implementer": hex(report["arm_implementer"]),
             "part": hex(report["arm_part"]), "features": sorted(features),
         }
-        for label, field in (("CPU implementer", "arm_implementer"), ("CPU part", "arm_part")):
-            value = next((value.strip() for key, value in pairs if key.strip() == label), None)
-            if value is not None and value.startswith("0x"):
-                assert report[field] == int(value, 16), (field, report[field], value)
+        # The kernel emits one blank-line-terminated block per online
+        # CPU, with logical IDs not necessarily consecutive.
+        expected = {}
+        for block in re.split(r"\n\s*\n", cpu.strip()):
+            values = dict((key.strip(), value.strip()) for key, value in
+                          (line.split(":", 1) for line in block.splitlines() if ":" in line))
+            if "processor" in values:
+                cpu_id = int(values["processor"])
+                assert cpu_id not in expected, cpu_id
+                expected[cpu_id] = tuple(int(values.get(key, "-1"), 16)
+                                         for key in ("CPU implementer", "CPU part"))
+        assert list(report["arm_cores"].items()) == sorted(expected.items()), (report["arm_cores"], expected)
+        if expected:
+            for i, field in enumerate(("arm_implementer", "arm_part")):
+                all_values = {core[i] for core in expected.values()}
+                shared = next(iter(all_values)) if len(all_values) == 1 and -1 not in all_values else 0
+                assert report[field] == shared, (field, report[field], shared, expected)
     base = Path("/sys/devices/system/cpu")
     online = base / "online"
     has_online = online.is_file()
