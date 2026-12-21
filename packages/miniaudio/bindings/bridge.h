@@ -10,6 +10,7 @@
 #define CMA_EXPORT
 #endif
 typedef struct cma_player cma_player;
+typedef struct cma_capture cma_capture;
 CMA_EXPORT int32_t cma_abi(void);
 CMA_EXPORT const char *cma_error(int32_t status);
 CMA_EXPORT int32_t cma_decode_f32(const void *source, size_t source_size, uint32_t channels, uint32_t rate,
@@ -22,4 +23,10 @@ CMA_EXPORT int32_t cma_play_f32(const float *pcm, uint64_t frames, uint32_t chan
                                uint8_t null_backend, cma_player **output);
 CMA_EXPORT uint64_t cma_frames_played(const cma_player *player);
 CMA_EXPORT void cma_player_close(cma_player *player);
+CMA_EXPORT int32_t cma_capture_start(uint32_t capacity_frames, uint32_t channels, uint32_t rate,
+                                     uint8_t null_backend, cma_capture **output);
+CMA_EXPORT int32_t cma_capture_read(cma_capture *capture, float *output, uint32_t capacity_frames,
+                                    uint32_t *read_frames);
+CMA_EXPORT uint64_t cma_capture_dropped(const cma_capture *capture);
+CMA_EXPORT void cma_capture_close(cma_capture *capture);
 #endif

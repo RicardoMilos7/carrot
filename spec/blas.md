@@ -79,7 +79,9 @@ dense matrices.
 
 Transpose flags are logical and do not allocate. Matrix operands in
 GEMM, SYRK, and TRSM must agree in storage order. SYRK updates only its
-selected triangle. TRSV and TRSM take the specified triangle and diagonal
+selected triangle. `gemm_view` and `gemm_view_f32` accept borrowed inputs
+and a mutable output window with the same checks; the owned GEMM methods
+use that same checked implementation. TRSV and TRSM take the specified triangle and diagonal
 convention; nonsingularity is the caller's numerical responsibility for
 these BLAS routines.
 
@@ -95,7 +97,7 @@ mechanism.
 | GESV | Square linear solve; overwrites A with packed LU and B with solutions. |
 | GETRF / GETRS | Consuming LU factorization of square or rectangular A with partial row pivoting; the private factor data holds checked one-based pivots. A square factor may be reused for A X = B or Aᵀ X = B. |
 | GETRI / determinant | Consumes square LU to compute an inverse; determinant consumes A and uses pivot parity and U's diagonal. Exact singularity returns zero for determinant, and empty determinant is one. |
-| POTRF / POTRS | Factors the requested triangle of symmetric positive-definite A; reuse using that triangle to solve and overwrite B. |
+| POTRF / POTRS | Factors the requested triangle of symmetric positive-definite A; reuse using that triangle to solve and overwrite B. The two view entry points (and their `_f32` counterparts) use the same path for borrowed strided inputs and outputs. |
 | GEQRF | Overwrites A with R and packed Householder data and returns `min(m,n)` coefficients. |
 | GELS | Solves full-rank least squares or a minimum-norm system. B allocates `max(m,n)` rows; the first n rows hold the solution for A X = B, or the first m for Aᵀ X = B. |
 | SYEV | Returns ascending symmetric eigenvalues; optionally overwrites A with matching column eigenvectors. |
@@ -135,7 +137,9 @@ The LAPACKE checks report skips when the needed provider is absent.
 Run with actual native libraries installed for numerical evidence.
 [Window tests](../packages/blas/src/view_tests.ct) cover offset, stride,
 bounds, typed shape/range mismatches, and compile-time rejection of
-owner resizing, conflicting aliases, and storing borrowed windows.
+owner resizing, conflicting aliases, and storing borrowed windows. Native
+GEMM and Cholesky cases check sub-window output and padding, typed
+shape errors before a write, and a non-positive-definite borrowed input.
 A committed independent NumPy/SciPy oracle for every routine and an
 all-vendor native CI matrix are not covered by the evidence here.
 

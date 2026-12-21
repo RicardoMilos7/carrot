@@ -62,6 +62,11 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
   Create the Vulkan instance with GLFW's required extensions and clean up your
   swapchains before leaving the callback.
 
-- [`box2d`](/api/box2d/index.html) owns a physics world and validates body, fixture, and joint handles.
-- [`miniaudio`](/api/miniaudio/index.html) provides a native bridge for bounded decoding and playback.
-  It is distinct from Carrot's built-in [audio package](/packages/audio/) and requires building the bridge.
+- [`box2d`](/api/box2d/index.html) owns a physics world and validates body,
+  shape, and joint handles. Shapes can filter collision categories or report
+  sensor overlaps without producing a collision response.
+- [`miniaudio`](/api/miniaudio/index.html) provides a native bridge for bounded
+  audio codecs, playback, and input capture. Use the Null backend for silent
+  tests. Read into a reusable buffer and check the dropped-frame counter
+  if your app must detect capture gaps. This package is distinct from
+  Carrot's [audio package](/packages/audio/) and requires building the bridge.

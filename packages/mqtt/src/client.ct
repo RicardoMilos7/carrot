@@ -747,10 +747,23 @@ Client<S> where S: Read + Write {
         Result.Ok(())
     }
 
+    priv fn validate_publish_capabilities(&self, item: &Publish): Result<(), MqttError> {
+        let max_qos = self.peer.max_qos.unwrap_or(Qos.ExactlyOnce)
+        if item.qos.bits() > max_qos.bits() || (item.retain && !self.peer.retain_available.unwrap_or(true)) {
+            return Result.Err(MqttError.State)
+        }
+        Result.Ok(())
+    }
+
     priv fn replay(&mut self, session_present: bool): Result<(), MqttError> {
         let mut publish_count: usize = 0
+        // Check the whole backlog before writing anything. A new broker
+        // connection can negotiate stricter publish capabilities.
         for item in self.pending.iter() {
-            if let Outbound.Publish(_, _) = item.item {
+            if let Outbound.Publish(publish, rel) = item.item {
+                if !session_present || !rel {
+                    self.validate_publish_capabilities(&publish)?
+                }
                 publish_count += 1
             }
         }
@@ -871,10 +884,7 @@ Client<S> where S: Read + Write {
         if !self.connected() {
             return Result.Err(MqttError.State)
         }
-        let max_qos = self.peer.max_qos.unwrap_or(Qos.ExactlyOnce)
-        if item.qos.bits() > max_qos.bits() || (item.retain && !self.peer.retain_available.unwrap_or(true)) {
-            return Result.Err(MqttError.State)
-        }
+        self.validate_publish_capabilities(&item)?
         if item.qos == Qos.AtMostOnce {
             let (header, body) = publish_packet(
                 &item,
@@ -1767,4 +1777,90 @@ test "MQTT checkpoint validates identity, version, truncation, duplicate IDs and
     restored.pending.push(Pending { id: 11, item: Outbound.Unsubscribe("obsolete/+".to_string()) })
     let invalid = restored.session_snapshot("endpoint/auth").unwrap()
     assert(Client<Cursor>.from_session(options, "endpoint/auth", invalid.as_slice()).is_err())?
+}
+
+test "MQTT restored fresh broker session republishes pending messages and restores subscriptions" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        let mut stream = test_stream(&listener)
+        assert_eq(check_header(&mut stream, 16)[7] & 2, 0)
+        send_packet(&mut stream, 32, numbers([0, 0]).as_slice()).unwrap()
+        // The lost outgoing QoS 2 exchange restarts with a non-DUP PUBLISH,
+        // not PUBREL, and the agreed subscription is issued again.
+        let mut publish = Parse.new(check_header(&mut stream, 52))
+        assert_eq(publish.text().unwrap().as_str(), "out")
+        assert_eq(publish.u16().unwrap(), 11)
+        let mut sub = Parse.new(check_header(&mut stream, 130))
+        let new_id = sub.u16().unwrap()
+        assert(new_id != 11)
+        assert_eq(sub.text().unwrap().as_str(), "saved/#")
+        assert_eq(sub.u8().unwrap(), 1)
+        let mut reply = id_body(new_id)
+        reply.push(1)
+        send_packet(&mut stream, 144, reply.as_slice()).unwrap()
+        // An old inbound QoS 2 exchange is not delivered in a new session.
+        send_packet(&mut stream, 98, id_body(21).as_slice()).unwrap()
+        assert_eq(check_header(&mut stream, 112), id_body(21))
+        let _ = check_header(&mut stream, 224)
+    })
+    let mut options = ConnectOptions.new(Version.V311, "fresh")
+    options.clean_start = false
+    let mut offline = Client<Cursor>.new(options.clone())
+    let outbound = Publish.new("out", "original".as_bytes(), Qos.ExactlyOnce).unwrap()
+    offline.pending.push(Pending { id: 11, item: Outbound.Publish(outbound, true) })
+    let incoming = Publish.new("stale", "old".as_bytes(), Qos.ExactlyOnce).unwrap()
+    offline.incoming.push(Incoming { id: 21, item: incoming })
+    offline.subscriptions.push(Subscription { filter: "saved/#".to_string(), qos: Qos.AtLeastOnce })
+    let snapshot = offline.session_snapshot("loopback").unwrap()
+
+    let mut client = Client<TcpStream>.from_session(options, "loopback", snapshot.as_slice()).unwrap()
+    assert(!client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap().session_present)?
+    assert(
+        match client.poll().unwrap() {
+            Event.Subscribed(ack) => ack.reason == 1,
+            _ => false,
+        },
+    )?
+    assert(
+        match client.poll().unwrap() {
+            Event.Progress => true,
+            _ => false,
+        },
+    )?
+    client.disconnect().unwrap()
+    worker.join()
+}
+
+test "MQTT restored replay validates changed peer capabilities before transmitting any queued packets" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let worker = spawn(|| {
+        let mut stream = test_stream(&listener)
+        assert_eq(check_header(&mut stream, 16)[6], 5)
+        // The fresh session only accepts QoS 0 or 1.
+        send_packet(&mut stream, 32, numbers([0, 0, 2, 36, 1]).as_slice()).unwrap()
+        let mut received = List<u8>.new()
+        assert_eq(stream.read(&mut received, 64).unwrap(), 0)
+    })
+    let mut options = ConnectOptions.new(Version.V5, "limited")
+    options.clean_start = false
+    options.session_expiry = 120
+    let mut offline = Client<Cursor>.new(options.clone())
+    let queued = Publish.new("ordinary", "first".as_bytes(), Qos.AtLeastOnce).unwrap()
+    let unavailable = Publish.new("high", "second".as_bytes(), Qos.ExactlyOnce).unwrap()
+    offline.pending.push(Pending { id: 1, item: Outbound.Publish(queued, false) })
+    offline.pending.push(Pending { id: 2, item: Outbound.Publish(unavailable, false) })
+    let snapshot = offline.session_snapshot("loopback").unwrap()
+    let mut client = Client<TcpStream>.from_session(options, "loopback", snapshot.as_slice()).unwrap()
+    let stream = tcp(address.as_str(), Duration.from_millis(1500)).unwrap()
+    assert(
+        match client.connect(stream) {
+            Result.Err(MqttError.State) => true,
+            _ => false,
+        },
+    )?
+    assert(!client.connected())?
+    assert_eq(client.session_snapshot("loopback").unwrap(), snapshot)?
+    worker.join()
 }

@@ -74,6 +74,10 @@ fn main() {
 can begin at a physical element offset; `submatrix` selects a checked logical
 rectangle without changing the owner’s stride. These types also work without
 an installed BLAS library when you only need to read or edit matrix cells.
+With an LP64 provider installed, `gemm_view` multiplies borrowed matrices
+and writes into a caller-owned output window. `potrf_view` and `potrs_view`
+offer the same zero-copy interface for Cholesky factorization and solves
+when the provider exports LAPACKE. Append `_f32` for single precision.
 
 ```carrot
 use blas.{Layout, MatrixViewMut, Order}

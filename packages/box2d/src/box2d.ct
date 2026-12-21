@@ -109,6 +109,62 @@ Material {
     }
 }
 
+/// Collision masks and sensor notification mode used when attaching a shape.
+/// A sensor detects overlaps but does not produce a collision response.
+///
+/// ```
+/// use box2d.ShapeOptions
+/// assert(ShapeOptions.new(sensor: true).sensor_events)
+/// ```
+struct ShapeOptions : Copy, Clone, Debug {
+    category: u64,
+    mask: u64,
+    group: i32,
+    sensor: bool,
+    sensor_events: bool,
+}
+
+ShapeOptions {
+    /// Set which categories can interact. A nonzero group overrides category
+    /// masks for shapes in the same group (positive collides, negative rejects).
+    /// Both participants need sensor_events to produce overlap notifications.
+    /// Sensor shapes always opt in themselves.
+    ///
+    /// ```
+    /// use box2d.ShapeOptions
+    /// let trigger = ShapeOptions.new(category: 2, mask: 4, sensor: true)
+    /// assert_eq(trigger.mask, 4)
+    /// assert(trigger.sensor_events)
+    /// ```
+    fn new(
+        category: u64 = 1,
+        mask: u64 = u64.MAX,
+        group: i32 = 0,
+        sensor: bool = false,
+        sensor_events: bool = false,
+    ): ShapeOptions {
+        ShapeOptions { category, mask, group, sensor, sensor_events: sensor || sensor_events }
+    }
+}
+
+/// A sensor overlap from the latest step. The first handle is the sensor,
+/// the second is the shape touching it.
+///
+/// ```
+/// use box2d.SensorEvent
+/// fn begins(event: SensorEvent): bool {
+///     if let SensorEvent.Enter(_, _) = event {
+///         true
+///     } else {
+///         false
+///     }
+/// }
+/// ```
+enum SensorEvent : Copy, Clone {
+    Enter(ShapeId, ShapeId),
+    Exit(ShapeId, ShapeId),
+}
+
 /// A copied closest-ray intersection and typed shape ID.
 ///
 /// ```
@@ -171,10 +227,13 @@ priv struct Api {
     destroy_world: c fn(raw.b2WorldId),
     world_step: c fn(raw.b2WorldId, f32, i32),
     world_get_contact_events: c fn(raw.b2WorldId): raw.b2ContactEvents,
+    world_get_sensor_events: c fn(raw.b2WorldId): raw.b2SensorEvents,
     world_cast_ray_closest: c fn(raw.b2WorldId, raw.b2Vec2, raw.b2Vec2, raw.b2QueryFilter): raw.b2RayResult,
     create_body: c fn(raw.b2WorldId, CPtr<raw.b2BodyDef>): raw.b2BodyId,
     destroy_body: c fn(raw.b2BodyId),
     body_get_position: c fn(raw.b2BodyId): raw.b2Vec2,
+    body_get_rotation: c fn(raw.b2BodyId): raw.b2Rot,
+    body_set_transform: c fn(raw.b2BodyId, raw.b2Vec2, raw.b2Rot),
     body_get_linear_velocity: c fn(raw.b2BodyId): raw.b2Vec2,
     body_set_linear_velocity: c fn(raw.b2BodyId, raw.b2Vec2),
     create_circle_shape: c fn(raw.b2BodyId, CPtr<raw.b2ShapeDef>, CPtr<raw.b2Circle>): raw.b2ShapeId,
@@ -206,6 +265,9 @@ Api {
             world_get_contact_events: lib.symbol("b2World_GetContactEvents").map_err(library_error)? as c fn(
                 raw.b2WorldId,
             ): raw.b2ContactEvents,
+            world_get_sensor_events: lib.symbol("b2World_GetSensorEvents").map_err(library_error)? as c fn(
+                raw.b2WorldId,
+            ): raw.b2SensorEvents,
             world_cast_ray_closest: lib.symbol("b2World_CastRayClosest").map_err(library_error)? as c fn(
                 raw.b2WorldId,
                 raw.b2Vec2,
@@ -220,6 +282,14 @@ Api {
             body_get_position: lib.symbol("b2Body_GetPosition").map_err(library_error)? as c fn(
                 raw.b2BodyId,
             ): raw.b2Vec2,
+            body_get_rotation: lib.symbol("b2Body_GetRotation").map_err(library_error)? as c fn(
+                raw.b2BodyId,
+            ): raw.b2Rot,
+            body_set_transform: lib.symbol("b2Body_SetTransform").map_err(library_error)? as c fn(
+                raw.b2BodyId,
+                raw.b2Vec2,
+                raw.b2Rot,
+            ),
             body_get_linear_velocity: lib.symbol("b2Body_GetLinearVelocity").map_err(library_error)? as c fn(
                 raw.b2BodyId,
             ): raw.b2Vec2,
@@ -246,12 +316,17 @@ Api {
         })
     }
 
-    priv unsafe fn shape_def(&self, material: Material): raw.b2ShapeDef {
+    priv unsafe fn shape_def(&self, material: Material, options: ShapeOptions): raw.b2ShapeDef {
         let mut def = (self.default_shape_def)()
-        def.density = material.density
+        def.density = if options.sensor { 0.0 } else { material.density }
         def.material.friction = material.friction
         def.material.restitution = material.restitution
-        def.enableContactEvents = if material.contact_events { 1 } else { 0 }
+        def.filter.categoryBits = options.category
+        def.filter.maskBits = options.mask
+        def.filter.groupIndex = options.group
+        def.isSensor = if options.sensor { 1 } else { 0 }
+        def.enableContactEvents = if material.contact_events && !options.sensor { 1 } else { 0 }
+        def.enableSensorEvents = if options.sensor_events || options.sensor { 1 } else { 0 }
         def
     }
 }
@@ -265,6 +340,10 @@ priv struct ShapeRecord {
     body: BodyId,
     native: raw.b2ShapeId,
 }
+priv fn shape_key(id: raw.b2ShapeId): u64 {
+    (id.index1 as u32 as u64) | ((id.world0 as u64) << 32) | ((id.generation as u64) << 48)
+}
+
 priv struct JointRecord {
     id: JointId,
     a: BodyId,
@@ -295,6 +374,7 @@ struct World {
     priv world: raw.b2WorldId,
     priv bodies: List<BodyRecord>,
     priv shapes: List<ShapeRecord>,
+    priv shape_lookup: Map<u64, ShapeId>,
     priv joints: List<JointRecord>,
 }
 
@@ -346,7 +426,15 @@ World {
         if world.index1 == 0 {
             return Result.Err(BoxError.Native)
         }
-        Result.Ok(World { library, api, world, bodies: List.new(), shapes: List.new(), joints: List.new() })
+        Result.Ok(World {
+            library,
+            api,
+            world,
+            bodies: List.new(),
+            shapes: List.new(),
+            shape_lookup: Map.new(),
+            joints: List.new(),
+        })
     }
 
     /// Allocate a static, kinematic or dynamic body with an initial position.
@@ -403,6 +491,27 @@ World {
         unsafe { Result.Ok((self.api.body_get_position)(body)) }
     }
 
+    /// Immediately move a body without changing its rotation or velocity.
+    /// Use set_velocity for integrated motion; teleporting bypasses the path.
+    ///
+    /// ```
+    /// use box2d.{BodyId, BoxError, World, vec}
+    /// fn spawn(w: &mut World, body: BodyId): Result<(), BoxError> {
+    ///     w.set_position(body, vec(0.0, 4.0))
+    /// }
+    /// ```
+    fn set_position(&mut self, id: BodyId, position: Vec2): Result<(), BoxError> {
+        if !valid_vec(position) {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        let body = self.bodies[self.body_index(id)?].native
+        unsafe {
+            let rotation = (self.api.body_get_rotation)(body)
+            (self.api.body_set_transform)(body, position, rotation)
+        }
+        Result.Ok(())
+    }
+
     /// Copy the current linear velocity.
     ///
     /// ```
@@ -451,7 +560,9 @@ World {
         while at > 0 {
             at -= 1
             if self.shapes[at].body == id {
-                let _ = self.shapes.remove(at)
+                let entry = self.shapes.remove(at)
+                let key = shape_key(entry.native)
+                let _ = self.shape_lookup.remove(&key)
             }
         }
         at = self.joints.len()
@@ -474,10 +585,14 @@ World {
     ///     w.box_shape(body, 0.5, 0.5)
     /// }
     /// ```
-    fn box_shape(&mut self, id: BodyId, half_width: f32, half_height: f32, material: Material = Material.new()): Result<
-        ShapeId,
-        BoxError,
-    > {
+    fn box_shape(
+        &mut self,
+        id: BodyId,
+        half_width: f32,
+        half_height: f32,
+        material: Material = Material.new(),
+        options: ShapeOptions = ShapeOptions.new(),
+    ): Result<ShapeId, BoxError> {
         if !(half_width >= 0.001 && half_width <= 10000.0 && half_height >= 0.001 && half_height <= 10000.0)
             || !material.valid() {
             return Result.Err(BoxError.InvalidArgument)
@@ -486,7 +601,7 @@ World {
         unsafe {
             let shape = ShapeId { token: token(self.shapes.len())? }
             let polygon = (self.api.make_box)(half_width, half_height)
-            let def = self.api.shape_def(material)
+            let def = self.api.shape_def(material, options)
             let native = (self.api.create_polygon_shape)(
                 body,
                 (&def) as CPtr<raw.b2ShapeDef>,
@@ -496,6 +611,7 @@ World {
                 return Result.Err(BoxError.Native)
             }
             self.shapes.push(ShapeRecord { id: shape, body: id, native })
+            self.shape_lookup.insert(shape_key(native), shape)
             Result.Ok(shape)
         }
     }
@@ -515,6 +631,7 @@ World {
         radius: f32,
         center: Vec2 = vec(0.0, 0.0),
         material: Material = Material.new(),
+        options: ShapeOptions = ShapeOptions.new(),
     ): Result<ShapeId, BoxError> {
         if !(radius >= 0.001 && radius <= 10000.0) || !valid_vec(center) || !material.valid() {
             return Result.Err(BoxError.InvalidArgument)
@@ -523,7 +640,7 @@ World {
         unsafe {
             let shape = ShapeId { token: token(self.shapes.len())? }
             let circle = raw.b2Circle { center, radius }
-            let def = self.api.shape_def(material)
+            let def = self.api.shape_def(material, options)
             let native = (self.api.create_circle_shape)(
                 body,
                 (&def) as CPtr<raw.b2ShapeDef>,
@@ -533,19 +650,18 @@ World {
                 return Result.Err(BoxError.Native)
             }
             self.shapes.push(ShapeRecord { id: shape, body: id, native })
+            self.shape_lookup.insert(shape_key(native), shape)
             Result.Ok(shape)
         }
     }
 
-    priv fn shape_for(&self, raw: raw.b2ShapeId): Option<ShapeId> {
-        for entry in self.shapes.iter() {
-            if entry.native.index1 == raw.index1
-                && entry.native.generation == raw.generation
-                && entry.native.world0 == raw.world0 {
-                return Option.Some(entry.id)
-            }
+    priv fn shape_for(&self, native: raw.b2ShapeId): Option<ShapeId> {
+        let key = shape_key(native)
+        if let Option.Some(id) = self.shape_lookup.get(&key) {
+            Option.Some(*id)
+        } else {
+            Option.None
         }
-        Option.None
     }
 
     /// Destroy the shape and let Box2D update body mass.
@@ -561,6 +677,8 @@ World {
         for i in 0..self.shapes.len() {
             if self.shapes[i].id == id {
                 let entry = self.shapes.remove(i)
+                let key = shape_key(entry.native)
+                let _ = self.shape_lookup.remove(&key)
                 unsafe { (self.api.destroy_shape)(entry.native, 1) }
                 return Result.Ok(())
             }
@@ -705,6 +823,46 @@ World {
         }
         Result.Ok(values)
     }
+
+    /// Copy enter/exit notifications for live shapes from the latest step.
+    /// A removed shape cannot be referenced by a new event.
+    ///
+    /// ```
+    /// use box2d.{BoxError, SensorEvent, World}
+    /// fn overlaps(world: &World): Result<List<SensorEvent>, BoxError> {
+    ///     world.sensor_events()
+    /// }
+    /// ```
+    fn sensor_events(&self): Result<List<SensorEvent>, BoxError> {
+        let mut values = List<SensorEvent>.new()
+        unsafe {
+            let events = (self.api.world_get_sensor_events)(self.world)
+            if events.beginCount < 0 || events.endCount < 0 || events.beginCount > 32768 || events.endCount > 32768 {
+                return Result.Err(BoxError.Limit)
+            }
+            if (events.beginCount != 0 && events.beginEvents.is_null())
+                || (events.endCount != 0 && events.endEvents.is_null()) {
+                return Result.Err(BoxError.Native)
+            }
+            for i in 0..events.beginCount as usize {
+                let item = *(events.beginEvents + i)
+                if let Option.Some(sensor) = self.shape_for(item.sensorShapeId) {
+                    if let Option.Some(visitor) = self.shape_for(item.visitorShapeId) {
+                        values.push(SensorEvent.Enter(sensor, visitor))
+                    }
+                }
+            }
+            for i in 0..events.endCount as usize {
+                let item = *(events.endEvents + i)
+                if let Option.Some(sensor) = self.shape_for(item.sensorShapeId) {
+                    if let Option.Some(visitor) = self.shape_for(item.visitorShapeId) {
+                        values.push(SensorEvent.Exit(sensor, visitor))
+                    }
+                }
+            }
+        }
+        Result.Ok(values)
+    }
 }
 
 World : Drop {
@@ -725,6 +883,9 @@ test "Box2D v3.1 native layout invariants" {
     assert_eq(raw.b2DistanceJointDef.size(), 96)?
     assert_eq(raw.b2RayResult.size(), 40)?
     assert_eq(raw.b2ContactEvents.size(), 40)?
+    assert_eq(raw.b2SensorEvents.size(), 24)?
+    assert_eq(raw.b2SensorEvents.fields[2].offset, 16)?
+    assert_eq(raw.b2SensorBeginTouchEvent.size(), 16)?
     assert_eq(raw.b2Vec2.fields[1].offset, 4)?
     assert_eq(raw.b2ShapeId.fields[2].offset, 6)?
     assert_eq(raw.b2WorldDef.fields[12].offset, 56)?

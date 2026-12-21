@@ -1,8 +1,8 @@
 //! Borrow, ranges, and logical windows independent of any installed provider.
 
-priv use std.testing.should_not_compile
+priv use std.testing.{pass_env, should_not_compile}
 
-priv use blas.{BlasError, Layout, Matrix, MatrixView, MatrixViewMut, Order}
+priv use blas.{Blas, BlasError, Layout, Matrix, MatrixView, MatrixViewMut, Order, Transpose, Triangle}
 
 test "matrix windows respect bounds, padding, offsets, and adjacent columns" {
     let source = [99, 1, 2, 91, 3, 4, 92]
@@ -93,4 +93,122 @@ test "matrix views cannot escape into a collection" {
     let view = MatrixViewMut<i32>.from_list(shape, &mut buffer).unwrap()
     let mut stored = List<MatrixViewMut<i32>>.new()
     stored.push(view)
+}
+
+#[pass_env("LD_LIBRARY_PATH")]
+test "native GEMM writes only borrowed row-major or column-major cells" {
+    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let row = Layout.new(2, 2, 3, Order.RowMajor)?
+    let a_data: [f64; 7] = [99.0, 2.0, 1.0, 91.0, 0.0, 3.0, 92.0]
+    let b_data: [f64; 7] = [89.0, 1.0, 2.0, 81.0, 3.0, 4.0, 82.0]
+    let a = MatrixView<f64>.from_slice(row, a_data[1..7])?
+    let b = MatrixView<f64>.from_slice(row, b_data[0..7], 1)?
+    let mut buffer = List.from([88.0, 0.0, 0.0, 87.0, 86.0, 0.0, 0.0, 85.0])
+    let output_shape = Layout.new(2, 2, 4, Order.RowMajor)?
+    let mut out = MatrixViewMut<f64>.from_list(output_shape, &mut buffer, 1)?
+    blas.gemm_view(1.0, &a, Transpose.Yes, &b, Transpose.No, 0.0, &mut out)?
+    assert_eq(buffer, List.from([88.0, 2.0, 4.0, 87.0, 86.0, 10.0, 14.0, 85.0]))?
+
+    let col = Layout.new(2, 2, 3, Order.ColumnMajor)?
+    let a_data: [f32; 7] = [99.0, 2.0, 0.0, 91.0, 1.0, 3.0, 92.0]
+    let b_data: [f32; 7] = [89.0, 1.0, 3.0, 81.0, 2.0, 4.0, 82.0]
+    let a = MatrixView<f32>.from_slice(col, a_data[1..7])?
+    let b = MatrixView<f32>.from_slice(col, b_data[0..7], 1)?
+    let mut buffer: List<f32> = List.from([88.0, 0.0, 0.0, 87.0, 86.0, 0.0, 0.0, 85.0])
+    let output_shape = Layout.new(2, 2, 4, Order.ColumnMajor)?
+    let mut out = MatrixViewMut<f32>.from_list(output_shape, &mut buffer, 1)?
+    blas.gemm_view_f32(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut out)?
+    assert_eq(buffer, List.from([88.0 as f32, 5.0, 9.0, 87.0, 86.0, 8.0, 12.0, 85.0]))?
+}
+
+#[pass_env("LD_LIBRARY_PATH")]
+test "GEMM rejects mixed orders and incompatible shapes before touching a window" {
+    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    let mut buffer = List.from([99.0, 7.0, 8.0, 98.0])
+    let mut out = MatrixViewMut<f64>.from_list(Layout.compact(2, 1)?, &mut buffer, 1)?
+    let left = [1.0, 2.0, 3.0, 4.0]
+    let row = MatrixView<f64>.from_slice(Layout.compact(2, 2)?, left[0..4])?
+    let col = MatrixView<f64>.from_slice(Layout.compact(2, 2, Order.ColumnMajor)?, left[0..4])?
+    let right = [1.0, 1.0]
+    let rhs = MatrixView<f64>.from_slice(Layout.compact(2, 1)?, right[0..2])?
+    assert(
+        match blas.gemm_view(1.0, &col, Transpose.No, &rhs, Transpose.No, 0.0, &mut out) {
+            Result.Err(BlasError.Shape(_)) => true,
+            _ => false,
+        },
+    )?
+    assert(
+        match blas.gemm_view(1.0, &row, Transpose.No, &rhs, Transpose.Yes, 0.0, &mut out) {
+            Result.Err(BlasError.Shape(_)) => true,
+            _ => false,
+        },
+    )?
+    assert_eq(buffer, List.from([99.0, 7.0, 8.0, 98.0]))?
+    let empty: [f64; 0] = []
+    let a = MatrixView<f64>.from_slice(Layout.compact(2, 0)?, empty[0..0])?
+    let b = MatrixView<f64>.from_slice(Layout.compact(0, 1)?, empty[0..0])?
+    let mut out = MatrixViewMut<f64>.from_list(Layout.compact(2, 1)?, &mut buffer, 1)?
+    blas.gemm_view(1.0, &a, Transpose.No, &b, Transpose.No, 2.0, &mut out)?
+    assert_eq(buffer, List.from([99.0, 14.0, 16.0, 98.0]))?
+}
+
+#[pass_env("LD_LIBRARY_PATH")]
+test "native borrowed Cholesky solves preserve factors and offset buffers" {
+    let blas = Blas.open() orelse return skip("LP64 CBLAS is unavailable")
+    if unsafe { blas.lapack_symbol("LAPACKE_dpotrf").is_err() } {
+        return skip("LP64 LAPACKE is unavailable")
+    }
+
+    let row = Layout.new(2, 2, 3, Order.RowMajor)?
+    let mut cells = List.from([90.0, 4.0, 2.0, 91.0, 2.0, 3.0, 92.0])
+    let mut core = MatrixViewMut<f64>.from_list(row, &mut cells, 1)?
+    blas.potrf_view(Triangle.Lower, &mut core)?
+    let factor = core.as_read()
+    let mut values = List.from([80.0, 8.0, 81.0, 8.0, 82.0])
+    let mut out = MatrixViewMut<f64>.from_list(Layout.new(2, 1, 2, Order.RowMajor)?, &mut values, 1)?
+    blas.potrs_view(Triangle.Lower, &factor, &mut out)?
+    assert((out.get(0, 0).unwrap() - 1.0).abs() < 1e-10)?
+    assert((out.get(1, 0).unwrap() - 2.0).abs() < 1e-10)?
+    let mut wrong_data = List.from([8.0, 8.0])
+    let mut wrong = MatrixViewMut<f64>.from_list(Layout.compact(2, 1, Order.ColumnMajor)?, &mut wrong_data)?
+    assert(
+        match blas.potrs_view(Triangle.Lower, &factor, &mut wrong) {
+            Result.Err(BlasError.Shape(_)) => true,
+            _ => false,
+        },
+    )?
+    assert_eq(wrong_data, List.from([8.0, 8.0]))?
+    assert_eq(values[0], 80.0)?
+    assert_eq(values[2], 81.0)?
+    assert_eq(values[4], 82.0)?
+    assert_eq(cells[0], 90.0)?
+    assert_eq(cells[3], 91.0)?
+    assert_eq(cells[6], 92.0)?
+    assert_eq(cells[2], 2.0)? // opposite triangle
+
+    let col = Layout.new(2, 2, 3, Order.ColumnMajor)?
+    let mut cells: List<f32> = List.from([90.0, 4.0, 2.0, 91.0, 2.0, 3.0, 92.0])
+    let mut core = MatrixViewMut<f32>.from_list(col, &mut cells, 1)?
+    blas.potrf_view_f32(Triangle.Upper, &mut core)?
+    let factor = core.as_read()
+    let mut values: List<f32> = List.from([80.0, 8.0, 8.0, 82.0])
+    let mut out = MatrixViewMut<f32>.from_list(Layout.compact(2, 1, Order.ColumnMajor)?, &mut values, 1)?
+    blas.potrs_view_f32(Triangle.Upper, &factor, &mut out)?
+    assert((out.get(0, 0).unwrap() - 1.0).abs() < 1e-5)?
+    assert((out.get(1, 0).unwrap() - 2.0).abs() < 1e-5)?
+    assert_eq(values[0], 80.0 as f32)?
+    assert_eq(values[3], 82.0 as f32)?
+    assert_eq(cells[3], 91.0 as f32)?
+
+    let mut nonpositive: List<f32> = List.from([90.0, 1.0, 0.0, 91.0, 0.0, -1.0, 92.0])
+    let mut view = MatrixViewMut<f32>.from_list(col, &mut nonpositive, 1)?
+    assert(
+        match blas.potrf_view_f32(Triangle.Upper, &mut view) {
+            Result.Err(BlasError.NotPositiveDefinite(2)) => true,
+            _ => false,
+        },
+    )?
+    assert_eq(nonpositive[0], 90.0 as f32)?
+    assert_eq(nonpositive[3], 91.0 as f32)?
+    assert_eq(nonpositive[6], 92.0 as f32)?
 }

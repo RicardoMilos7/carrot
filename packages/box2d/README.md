@@ -4,8 +4,10 @@ A native, deterministic stepping API with typed world-scoped bodies,
 box/circle shapes and distance joints. Each `World` owns its native world
 and all of its children. Removing a body invalidates its shape and joint
 handles; the binding rejects old and foreign handles before native calls.
-Use `ray` to get an owned closest hit and `contacts` to copy begin/end
-notifications from the latest step.
+Use `ray` for the closest hit, `contacts` for collisions, and
+`sensor_events` for enter/exit notifications without collision response.
+`ShapeOptions` sets category masks and same-group collision overrides.
+Enable sensor notifications on both the trigger and the visitor.
 
 ```carrot
 use box2d.{BodyType, World, vec}
@@ -48,3 +50,13 @@ checks that the library’s native allocation counter returns to baseline after
 both worlds drop. Linux AddressSanitizer and UndefinedBehaviorSanitizer ran
 with an instrumented upstream library. LeakSanitizer itself and native
 macOS/Windows execution remain unverified.
+
+To verify sensor enter/exit, filtering, and reused IDs on the same library:
+
+```sh
+carrot run packages/box2d/examples/sensors.ct -- /path/to/box2d
+```
+
+The example opts visitor shapes into sensor events explicitly, transfers
+bodies into and out of the trigger, and checks that only matching shapes
+produce overlap notifications.

@@ -2,6 +2,7 @@
 
 priv use blas.{Blas, Triangle}
 priv use matrix.{BlasError, Layout, Matrix, Transpose}
+priv use view.{MatrixView, MatrixViewMut}
 
 /// Owned, packed L/U factors with their validated, one-based row interchanges.
 /// Use the same factorization to solve more than one system, or consume it to compute an inverse.
@@ -302,6 +303,42 @@ Blas {
     /// assert((rhs.get(1, 0).unwrap() - 2.0).abs() < 1e-10)
     /// ```
     fn potrs(&self, triangle: Triangle, factor: &Matrix<f64>, b: &mut Matrix<f64>): Result<(), BlasError> {
+        let factor_view = factor.view()
+        let mut rhs_view = b.view_mut()
+        self.potrs_view(triangle, &factor_view, &mut rhs_view)
+    }
+
+    /// Solves A X = B from a borrowed Cholesky factor, overwriting only the
+    /// logical cells of the borrowed `f64` right-hand side. Reuse the same triangle
+    /// as in factorization, with matching storage orders.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let mut cells: List<f64> = List.from([90.0, 4.0, 2.0, 91.0, 2.0, 3.0, 92.0])
+    /// let mut window = MatrixViewMut<f64>.from_list(shape, &mut cells, 1).unwrap()
+    /// let _ = match blas.potrf_view(Triangle.Lower, &mut window) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let factor = window.as_read()
+    /// let mut rhs: List<f64> = List.from([8.0, 93.0, 8.0])
+    /// let mut output = MatrixViewMut<f64>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut rhs).unwrap()
+    /// let _ = match blas.potrs_view(Triangle.Lower, &factor, &mut output) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((output.get(1, 0).unwrap() - 2.0).abs() < 1e-10)
+    /// assert_eq(rhs[1], 93.0 as f64)
+    /// ```
+    fn potrs_view(&self, triangle: Triangle, factor: &MatrixView<f64>, b: &mut MatrixViewMut<f64>): Result<
+        (),
+        BlasError,
+    > {
         let la = factor.layout()
         let lb = b.layout()
         rhs_layout("potrs", la, lb)?
@@ -504,6 +541,42 @@ Blas {
     /// assert((rhs.get(1, 0).unwrap() - 2.0).abs() < 1e-5)
     /// ```
     fn potrs_f32(&self, triangle: Triangle, factor: &Matrix<f32>, b: &mut Matrix<f32>): Result<(), BlasError> {
+        let factor_view = factor.view()
+        let mut rhs_view = b.view_mut()
+        self.potrs_view_f32(triangle, &factor_view, &mut rhs_view)
+    }
+
+    /// Solves A X = B from a borrowed Cholesky factor, overwriting only the
+    /// logical cells of the borrowed `f32` right-hand side. Reuse the same triangle
+    /// as in factorization, with matching storage orders.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let mut cells: List<f32> = List.from([90.0, 4.0, 2.0, 91.0, 2.0, 3.0, 92.0])
+    /// let mut window = MatrixViewMut<f32>.from_list(shape, &mut cells, 1).unwrap()
+    /// let _ = match blas.potrf_view_f32(Triangle.Lower, &mut window) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// let factor = window.as_read()
+    /// let mut rhs: List<f32> = List.from([8.0, 93.0, 8.0])
+    /// let mut output = MatrixViewMut<f32>.from_list(Layout.new(2, 1, 2, Order.RowMajor).unwrap(), &mut rhs).unwrap()
+    /// let _ = match blas.potrs_view_f32(Triangle.Lower, &factor, &mut output) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((output.get(1, 0).unwrap() - 2.0).abs() < 1e-5)
+    /// assert_eq(rhs[1], 93.0 as f32)
+    /// ```
+    fn potrs_view_f32(&self, triangle: Triangle, factor: &MatrixView<f32>, b: &mut MatrixViewMut<f32>): Result<
+        (),
+        BlasError,
+    > {
         let la = factor.layout()
         let lb = b.layout()
         rhs_layout("potrs", la, lb)?

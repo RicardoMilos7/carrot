@@ -588,6 +588,40 @@ Blas {
         beta: f64,
         out: &mut Matrix<f64>,
     ): Result<(), BlasError> {
+        let av = a.view()
+        let bv = b.view()
+        let mut cv = out.view_mut()
+        self.gemm_view(alpha, &av, ta, &bv, tb, beta, &mut cv)
+    }
+
+    /// Computes GEMM on borrowed `f64` windows, without copying inputs or output.
+    /// All windows need equal storage orders and conforming logical shapes.
+    /// Only the logical output cells are overwritten.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, MatrixViewMut, Order, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let inputs: [f64; 7] = [99.0, 2.0, 1.0, 98.0, 0.0, 3.0, 97.0]
+    /// let a = MatrixView<f64>.from_slice(shape, inputs[0..7], 1).unwrap()
+    /// let identity: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
+    /// let b = MatrixView<f64>.from_slice(Layout.compact(2, 2).unwrap(), identity[0..4]).unwrap()
+    /// let mut values: List<f64> = List.from([90.0, 0.0, 0.0, 91.0, 0.0, 0.0, 92.0])
+    /// let mut output = MatrixViewMut<f64>.from_list(shape, &mut values, 1).unwrap()
+    /// blas.gemm_view(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut output).unwrap()
+    /// assert_eq(values, List.from([90.0 as f64, 2.0, 1.0, 91.0, 0.0, 3.0, 92.0]))
+    /// ```
+    fn gemm_view(
+        &self,
+        alpha: f64,
+        a: &MatrixView<f64>,
+        ta: Transpose,
+        b: &MatrixView<f64>,
+        tb: Transpose,
+        beta: f64,
+        out: &mut MatrixViewMut<f64>,
+    ): Result<(), BlasError> {
         let la = a.layout()
         let lb = b.layout()
         let lc = out.layout()
@@ -871,6 +905,30 @@ Blas {
     /// assert((a.get(1, 1).unwrap() - 2.0.sqrt()).abs() < 1e-10)
     /// ```
     fn potrf(&self, triangle: Triangle, a: &mut Matrix<f64>): Result<(), BlasError> {
+        let mut window = a.view_mut()
+        self.potrf_view(triangle, &mut window)
+    }
+
+    /// Factors a borrowed `f64` matrix in place. Only the selected triangle
+    /// is used; the parent buffer's offset and padding do not change. Requires
+    /// a trusted LP64 LAPACKE provider for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let mut cells: List<f64> = List.from([90.0, 4.0, 2.0, 91.0, 2.0, 3.0, 92.0])
+    /// let mut window = MatrixViewMut<f64>.from_list(shape, &mut cells, 1).unwrap()
+    /// let _ = match blas.potrf_view(Triangle.Lower, &mut window) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((window.get(1, 0).unwrap() - 1.0).abs() < 1e-10)
+    /// assert_eq(cells[3], 91.0 as f64)
+    /// ```
+    fn potrf_view(&self, triangle: Triangle, a: &mut MatrixViewMut<f64>): Result<(), BlasError> {
         let la = a.layout()
         let n = la.rows()
         if n != la.cols() {
@@ -1232,6 +1290,40 @@ Blas {
         beta: f32,
         out: &mut Matrix<f32>,
     ): Result<(), BlasError> {
+        let av = a.view()
+        let bv = b.view()
+        let mut cv = out.view_mut()
+        self.gemm_view_f32(alpha, &av, ta, &bv, tb, beta, &mut cv)
+    }
+
+    /// Computes GEMM on borrowed `f32` windows, without copying inputs or output.
+    /// All windows need equal storage orders and conforming logical shapes.
+    /// Only the logical output cells are overwritten.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, Layout, MatrixView, MatrixViewMut, Order, Transpose}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let inputs: [f32; 7] = [99.0, 2.0, 1.0, 98.0, 0.0, 3.0, 97.0]
+    /// let a = MatrixView<f32>.from_slice(shape, inputs[0..7], 1).unwrap()
+    /// let identity: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+    /// let b = MatrixView<f32>.from_slice(Layout.compact(2, 2).unwrap(), identity[0..4]).unwrap()
+    /// let mut values: List<f32> = List.from([90.0, 0.0, 0.0, 91.0, 0.0, 0.0, 92.0])
+    /// let mut output = MatrixViewMut<f32>.from_list(shape, &mut values, 1).unwrap()
+    /// blas.gemm_view_f32(1.0, &a, Transpose.No, &b, Transpose.No, 0.0, &mut output).unwrap()
+    /// assert_eq(values, List.from([90.0 as f32, 2.0, 1.0, 91.0, 0.0, 3.0, 92.0]))
+    /// ```
+    fn gemm_view_f32(
+        &self,
+        alpha: f32,
+        a: &MatrixView<f32>,
+        ta: Transpose,
+        b: &MatrixView<f32>,
+        tb: Transpose,
+        beta: f32,
+        out: &mut MatrixViewMut<f32>,
+    ): Result<(), BlasError> {
         let la = a.layout()
         let lb = b.layout()
         let lc = out.layout()
@@ -1515,6 +1607,30 @@ Blas {
     /// assert((a.get(1, 1).unwrap() - 1.41421356).abs() < 1e-5)
     /// ```
     fn potrf_f32(&self, triangle: Triangle, a: &mut Matrix<f32>): Result<(), BlasError> {
+        let mut window = a.view_mut()
+        self.potrf_view_f32(triangle, &mut window)
+    }
+
+    /// Factors a borrowed `f32` matrix in place. Only the selected triangle
+    /// is used; the parent buffer's offset and padding do not change. Requires
+    /// a trusted LP64 LAPACKE provider for nonempty input.
+    ///
+    /// ```carrot
+    /// use blas.{Blas, BlasError, Layout, MatrixViewMut, Order, Triangle}
+    ///
+    /// let blas = Blas.open() orelse return
+    /// let shape = Layout.new(2, 2, 3, Order.RowMajor).unwrap()
+    /// let mut cells: List<f32> = List.from([90.0, 4.0, 2.0, 91.0, 2.0, 3.0, 92.0])
+    /// let mut window = MatrixViewMut<f32>.from_list(shape, &mut cells, 1).unwrap()
+    /// let _ = match blas.potrf_view_f32(Triangle.Lower, &mut window) {
+    ///     Result.Ok(value) => value,
+    ///     Result.Err(BlasError.Library(_)) => return, // A LAPACKE provider is optional.
+    ///     Result.Err(err) => panic("{err}"),
+    /// }
+    /// assert((window.get(1, 0).unwrap() - 1.0).abs() < 1e-5)
+    /// assert_eq(cells[3], 91.0 as f32)
+    /// ```
+    fn potrf_view_f32(&self, triangle: Triangle, a: &mut MatrixViewMut<f32>): Result<(), BlasError> {
         let la = a.layout()
         let n = la.rows()
         if n != la.cols() {

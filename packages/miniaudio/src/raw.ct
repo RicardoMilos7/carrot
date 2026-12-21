@@ -3,6 +3,7 @@
 // bindgen: the macro `CMA_EXPORT` at bridge.h:8 was skipped: its value is not a constant expression Carrot can evaluate
 
 struct cma_player : C {}
+struct cma_capture : C {}
 c {
     fn cma_abi(): i32
     fn cma_error(status: i32): CPtr<CChar>
@@ -43,4 +44,19 @@ c {
     ): i32
     fn cma_frames_played(player: CPtr<cma_player>): u64
     fn cma_player_close(player: CPtr<cma_player>)
+    fn cma_capture_start(
+        capacity_frames: u32,
+        channels: u32,
+        rate: u32,
+        null_backend: u8,
+        output: CPtr<CPtr<cma_capture>>,
+    ): i32
+    fn cma_capture_read(
+        capture: CPtr<cma_capture>,
+        output: CPtr<f32>,
+        capacity_frames: u32,
+        read_frames: CPtr<u32>,
+    ): i32
+    fn cma_capture_dropped(capture: CPtr<cma_capture>): u64
+    fn cma_capture_close(capture: CPtr<cma_capture>)
 }

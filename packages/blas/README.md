@@ -49,7 +49,8 @@ fn product(): Result<()> {
   exporting the corresponding symbols.
 - `MatrixView<T>` borrows a slice. `MatrixViewMut<T>` borrows a List
   exclusively. Both support checked, strided submatrices without copies
-  and retain the owner's stride.
+  and retain the owner's stride. Use `gemm_view`, `potrf_view`, and
+  `potrs_view` (or their `_f32` forms) to compute on those windows directly.
 - OpenBLAS exposes a process-wide thread setting. Consider setting one BLAS
   thread per concurrent Carrot task to avoid oversubscription. The unsafe
   setter requires that no other operation or thread-setting call is active.

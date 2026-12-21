@@ -263,3 +263,120 @@ CMA_EXPORT void cma_player_close(cma_player *player) {
     free(player->pcm);
     free(player);
 }
+
+struct cma_capture {
+    ma_context context;
+    ma_device device;
+    ma_pcm_rb ring;
+    unsigned channels;
+    _Atomic uint64_t dropped;
+};
+
+static void cma_capture_write(cma_capture *capture, const float *input, ma_uint32 frames) {
+    ma_uint32 wrote = 0;
+    // The acquired span stops at the physical end of the ring. At most two
+    // spans cover its tail and head, even if the consumer drains concurrently.
+    if (input) {
+        for (unsigned span = 0; span < 2 && wrote < frames; ++span) {
+            ma_uint32 count = frames - wrote;
+            void *output = NULL;
+            if (ma_pcm_rb_acquire_write(&capture->ring, &count, &output) != MA_SUCCESS || count == 0) break;
+            memcpy(output, input + (size_t)wrote * capture->channels,
+                   (size_t)count * capture->channels * sizeof(float));
+            if (ma_pcm_rb_commit_write(&capture->ring, count) != MA_SUCCESS) break;
+            wrote += count;
+        }
+    }
+    if (wrote != frames) {
+        atomic_fetch_add_explicit(&capture->dropped, frames - wrote, memory_order_relaxed);
+    }
+}
+
+static void cma_capture_buffer(ma_device *device, void *output, const void *input, ma_uint32 frames) {
+    (void)output;
+    cma_capture_write(device->pUserData, input, frames);
+}
+
+CMA_EXPORT int32_t cma_capture_start(uint32_t capacity_frames, uint32_t channels, uint32_t rate,
+                                     uint8_t null_backend, cma_capture **output) {
+    if (!output) return MA_INVALID_ARGS;
+    *output = NULL;
+    if (!cma_format_ok(channels, rate) || capacity_frames == 0 || capacity_frames > CMA_LIMIT / channels) {
+        return MA_INVALID_ARGS;
+    }
+
+    cma_capture *capture = calloc(1, sizeof(*capture));
+    if (!capture) return MA_OUT_OF_MEMORY;
+    capture->channels = channels;
+    atomic_init(&capture->dropped, 0);
+    if (!atomic_is_lock_free(&capture->dropped)) {
+        free(capture);
+        return MA_NOT_IMPLEMENTED;
+    }
+    ma_result result = ma_pcm_rb_init(ma_format_f32, channels, capacity_frames, NULL, NULL, &capture->ring);
+    if (result != MA_SUCCESS) goto free_capture;
+    ma_backend backend = ma_backend_null;
+    result = ma_context_init(null_backend ? &backend : NULL, null_backend ? 1 : 0, NULL, &capture->context);
+    if (result != MA_SUCCESS) goto close_ring;
+    if (!null_backend && capture->context.backend == ma_backend_null) {
+        result = MA_NO_BACKEND;
+        goto close_context;
+    }
+    ma_device_config config = ma_device_config_init(ma_device_type_capture);
+    config.capture.format = ma_format_f32;
+    config.capture.channels = channels;
+    config.sampleRate = rate;
+    config.pUserData = capture;
+    config.dataCallback = cma_capture_buffer;
+    result = ma_device_init(&capture->context, &config, &capture->device);
+    if (result != MA_SUCCESS) goto close_context;
+    result = ma_device_start(&capture->device);
+    if (result != MA_SUCCESS) goto close_device;
+    *output = capture;
+    return MA_SUCCESS;
+
+close_device:
+    ma_device_uninit(&capture->device);
+close_context:
+    ma_context_uninit(&capture->context);
+close_ring:
+    ma_pcm_rb_uninit(&capture->ring);
+free_capture:
+    free(capture);
+    return result;
+}
+
+CMA_EXPORT int32_t cma_capture_read(cma_capture *capture, float *output, uint32_t capacity_frames,
+                                    uint32_t *read_frames) {
+    if (!capture || !read_frames || (capacity_frames && !output) || capacity_frames > CMA_LIMIT / capture->channels) {
+        return MA_INVALID_ARGS;
+    }
+    *read_frames = 0;
+    ma_uint32 available = ma_pcm_rb_available_read(&capture->ring);
+    if (capacity_frames > available) capacity_frames = available;
+    while (*read_frames < capacity_frames) {
+        ma_uint32 count = capacity_frames - *read_frames;
+        void *input = NULL;
+        ma_result result = ma_pcm_rb_acquire_read(&capture->ring, &count, &input);
+        if (result != MA_SUCCESS) return result;
+        if (count == 0) break;
+        memcpy(output + (size_t)*read_frames * capture->channels, input,
+               (size_t)count * capture->channels * sizeof(float));
+        result = ma_pcm_rb_commit_read(&capture->ring, count);
+        if (result != MA_SUCCESS) return result;
+        *read_frames += count;
+    }
+    return MA_SUCCESS;
+}
+
+CMA_EXPORT uint64_t cma_capture_dropped(const cma_capture *capture) {
+    return capture ? atomic_load_explicit(&capture->dropped, memory_order_relaxed) : 0;
+}
+
+CMA_EXPORT void cma_capture_close(cma_capture *capture) {
+    if (!capture) return;
+    ma_device_uninit(&capture->device); // Joins callback use before freeing the ring.
+    ma_context_uninit(&capture->context);
+    ma_pcm_rb_uninit(&capture->ring);
+    free(capture);
+}

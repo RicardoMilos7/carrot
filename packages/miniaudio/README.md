@@ -1,8 +1,9 @@
 # miniaudio 0.11.23
 
 Memory WAV/FLAC decoding, IEEE float WAV and optional lossless PCM16 FLAC
-encoding, and fixed-buffer audio playback. You can decode and encode without initializing an audio device.
-The optional null playback backend is silent and does not require a card.
+encoding, fixed-buffer playback, and bounded audio capture. File codecs do
+not require a device. The Null backend plays and records silence without
+accessing an audio card.
 
 ```carrot
 use miniaudio.{Audio, Backend, Pcm}
@@ -20,7 +21,14 @@ The explicit bridge in `native/bridge.c` keeps device and decoder structs
 out of the package ABI. It owns a private PCM copy and the realtime callback
 only copies samples or fills silence and updates a lock-free counter. Use
 `Pcm.generate` to fill that fixed buffer with a Carrot closure before opening
-the device. The native audio thread never calls Carrot.
+the device. The native audio thread never calls Carrot. `Audio.capture` explicitly
+opens an input device and copies interleaved frames into a fixed-capacity
+queue. Use `Capture.read_into` with a pre-sized buffer to avoid allocating
+on repeated reads. If the consumer falls behind, the newest excess frames
+are discarded and counted by `dropped_frames`. Dropping `Capture` stops
+the device before releasing the queue and shared library. Physical input
+requires an authorized device; the examples only open the Null backend.
+
 Dropping `Playback` stops the device and joins callback use before freeing
 the context and its samples. Decode output is bounded and not returned
 partially on error. MP3 support is disabled. Upstream miniaudio handles FLAC
@@ -41,6 +49,19 @@ carrot run packages/miniaudio/examples/headless.ct -- /tmp/libcarrot_miniaudio.s
 
 The example requires the native bridge and tests decoded sample equality,
 bounded output rejection, exact WAV round-trip and null-device playback.
+For capture conformance, use:
+
+```sh
+carrot run packages/miniaudio/examples/capture_null.ct -- /tmp/libcarrot_miniaudio.so
+cc -std=gnu11 -O2 -pthread -I/path/to/miniaudio \
+  packages/miniaudio/tests/capture_ring.c -ldl -lm -o /tmp/miniaudio-ring
+/tmp/miniaudio-ring
+```
+
+The C fixture checks wrap, stereo order, bounds, and overflow without a
+device. The Carrot example checks silent Null capture and `Drop` on Linux.
+Existing ABI-1 bridges still support their original codecs and playback;
+rebuild the bridge to enable capture.
 
 To enable FLAC encoding, install the development headers and library for
 libFLAC from a trusted source, then add `-DCMA_WITH_FLAC_ENCODER` and

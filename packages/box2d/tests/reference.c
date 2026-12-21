@@ -19,6 +19,9 @@ _Static_assert(sizeof(b2RayResult) == 40, "ray result");
 _Static_assert(offsetof(b2RayResult, hit) == 36, "ray hits");
 _Static_assert(sizeof(b2ContactEvents) == 40, "contact events");
 _Static_assert(offsetof(b2ContactEvents, beginCount) == 24, "contact begin count");
+_Static_assert(sizeof(b2SensorEvents) == 24, "sensor events");
+_Static_assert(offsetof(b2SensorEvents, beginCount) == 16, "sensor begin count");
+_Static_assert(sizeof(b2SensorBeginTouchEvent) == 16, "sensor begin event");
 int main(void) {
     int baseline = b2GetByteCount();
     b2WorldDef world_def = b2DefaultWorldDef();

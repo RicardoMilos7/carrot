@@ -1,4 +1,4 @@
-//! Bounded memory codecs and fixed-buffer device playback through miniaudio.
+//! Bounded memory codecs, fixed-buffer playback and streaming capture through miniaudio.
 priv use std.dylib.{Library, LibraryError}
 priv use std.target.{Os, os}
 
@@ -15,7 +15,7 @@ error enum AudioError : Debug {
     Native(i32, String) "miniaudio {0}: {1}",
 }
 
-/// Which device to open. Null is silent and works without physical hardware.
+/// Which device to open. Null is silent for playback and capture and needs no hardware.
 ///
 /// ```
 /// use miniaudio.Backend
@@ -360,6 +360,55 @@ Audio {
         Result.Ok(bytes)
     }
 
+    /// Open the default input device or explicitly select silent Null input.
+    /// The bounded queue keeps older frames in order and counts newer frames
+    /// it cannot enqueue. Close the stream by dropping its sole owner.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, Backend}
+    /// if let Result.Ok(audio) = Audio.open() {
+    ///     assert(audio.capture(48000, 2, 0, Backend.Null).is_err())
+    /// }
+    /// ```
+    fn capture(&self, rate: u32, channels: u32, capacity_frames: usize, backend: Backend = Backend.Default): Result<
+        Capture,
+        AudioError,
+    > {
+        if !valid_format(channels, rate) || capacity_frames == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if capacity_frames > MAX / channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        unsafe {
+            let native = self.native.get()
+            let library = &native.library
+            let start = library.symbol("cma_capture_start").map_err(library_error)? as c fn(
+                u32,
+                u32,
+                u32,
+                u8,
+                CPtr<CPtr<raw.cma_capture>>,
+            ): i32
+            let read_native = library.symbol("cma_capture_read").map_err(library_error)? as CaptureRead
+            let dropped = library.symbol("cma_capture_dropped").map_err(library_error)? as CaptureDropped
+            let close = library.symbol("cma_capture_close").map_err(library_error)? as CaptureClose
+            let mut handle = CPtr<raw.cma_capture>.null()
+            let status = start(
+                capacity_frames as u32,
+                channels,
+                rate,
+                if backend == Backend.Null { 1 } else { 0 },
+                (&mut handle) as CPtr<CPtr<raw.cma_capture>>,
+            )
+            native.check(status)?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null capture handle".to_string()))
+            }
+            Result.Ok(Capture { native: self.native.clone(), handle, rate, channels, read_native, dropped, close })
+        }
+    }
+
     /// Start playback from a private fixed buffer. The native callback copies
     /// samples or fills silence without calling Carrot or allocating.
     ///
@@ -430,6 +479,107 @@ Playback {
 Playback : Drop {
     fn drop(&mut self) {
         unsafe { (self.native.get().close)(self.handle) }
+    }
+}
+
+priv type CaptureRead = c fn(CPtr<raw.cma_capture>, CPtr<f32>, u32, CPtr<u32>): i32
+priv type CaptureDropped = c fn(CPtr<raw.cma_capture>): u64
+priv type CaptureClose = c fn(CPtr<raw.cma_capture>)
+
+/// An owned capture device and bounded interleaved queue. Read from one
+/// caller thread. Dropping it stops the callback and releases the input.
+///
+/// ```
+/// use miniaudio.{AudioError, Capture}
+/// fn poll(capture: &mut Capture, output: &mut List<f32>): Result<usize, AudioError> {
+///     capture.read_into(output)
+/// }
+/// ```
+struct Capture {
+    priv native: Shared<Native>,
+    priv handle: CPtr<raw.cma_capture>,
+    priv rate: u32,
+    priv channels: u32,
+    priv read_native: CaptureRead,
+    priv dropped: CaptureDropped,
+    priv close: CaptureClose,
+}
+
+Capture {
+    /// Read up to max_frames without waiting. An empty PCM means no frames
+    /// are currently available. Reuse read_into's buffer to avoid allocation.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, Capture, Pcm}
+    /// fn chunk(capture: &mut Capture): Result<Pcm, AudioError> {
+    ///     capture.read(128)
+    /// }
+    /// ```
+    fn read(&mut self, max_frames: usize): Result<Pcm, AudioError> {
+        if max_frames > MAX / self.channels as usize {
+            return Result.Err(AudioError.Limit)
+        }
+        let mut output = List<f32>.new()
+        output.resize(max_frames * self.channels as usize, 0.0)
+        let count = self.read_into(&mut output)?
+        output.truncate(count * self.channels as usize)
+        Pcm.new(self.rate, self.channels, output)
+    }
+
+    /// Copy interleaved samples into a pre-sized buffer without allocating
+    /// or waiting. Return the number of frames written; the tail is unchanged.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, Capture}
+    /// fn stereo(capture: &mut Capture): Result<usize, AudioError> {
+    ///     let mut output = List<f32>.new()
+    ///     output.resize(64 * 2, 0.0)
+    ///     capture.read_into(&mut output)
+    /// }
+    /// ```
+    fn read_into(&mut self, output: &mut List<f32>): Result<usize, AudioError> {
+        if output.len() % self.channels as usize != 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if output.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        if output.is_empty() {
+            return Result.Ok(0)
+        }
+        let capacity = output.len() / self.channels as usize
+        let mut count: u32 = 0
+        unsafe {
+            let status = (self.read_native)(
+                self.handle,
+                (&mut output[0]) as CPtr<f32>,
+                capacity as u32,
+                (&mut count) as CPtr<u32>,
+            )
+            self.native.get().check(status)?
+        }
+        if count as usize > capacity {
+            return Result.Err(AudioError.Limit)
+        }
+        Result.Ok(count as usize)
+    }
+
+    /// Count input frames discarded because the queue had no room.
+    ///
+    /// ```
+    /// use miniaudio.Capture
+    /// fn frames_lost(capture: &Capture): u64 {
+    ///     capture.dropped_frames()
+    /// }
+    /// ```
+    fn dropped_frames(&self): u64 {
+        unsafe { (self.dropped)(self.handle) }
+    }
+}
+
+Capture : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.close)(self.handle) }
     }
 }
 

@@ -27,7 +27,7 @@ dependencies = []
 name = "datetime"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0129223e23262e8af05bc9bac0173013eca68b9a92f36575591ccac3c8bf85a0"
+checksum = "sha256:2cfbe6f8fe69a3af3d9c08a8230d94f52a9f2e3271e6042fa550f4141bc40ce8"
 dependencies = []
 
 [[package]]

@@ -25,7 +25,9 @@ Use a verified TCP/TLS stream where confidentiality is required.
   opener and bounded exponential backoff. A reconnect keeps in-flight
   IDs for a resumed broker session, or reestablishes subscriptions and
   republishes pending messages if the broker lost the session. That
-  fresh-session policy can redeliver an application message. Use
+  fresh-session policy can redeliver an application message. If the broker
+  now disallows a queued message's QoS or retain flag, replay fails rather
+  than silently downgrading it or writing part of the publish backlog. Use
   `session_snapshot(scope)` and `Client.from_session(options, scope, bytes)`
   to persist that state across process restarts. Store the bytes atomically
   in an application-owned private location; the package does not open files,

@@ -1,0 +1,62 @@
+use std.env.args
+
+use box2d.{BodyType, SensorEvent, ShapeOptions, World, vec}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    let mut world = unsafe { World.open_path(argv[1].as_str(), vec(0.0, 0.0))? }
+    let area = world.body(BodyType.Static, vec(0.0, 0.0))?
+    let sensor = world.box_shape(area, 1.0, 1.0, options: ShapeOptions.new(category: 2, mask: 4, sensor: true))?
+    let player = world.body(BodyType.Dynamic, vec(-4.0, 0.0))?
+    let visitor = world.circle_shape(
+        player,
+        0.25,
+        options: ShapeOptions.new(category: 4, mask: 2, sensor_events: true),
+    )?
+    let excluded = world.body(BodyType.Dynamic, vec(-4.0, 2.0))?
+    let _filtered = world.circle_shape(
+        excluded,
+        0.25,
+        options: ShapeOptions.new(category: 8, mask: 2, sensor_events: true),
+    )?
+    let passive = world.body(BodyType.Dynamic, vec(-4.0, -2.0))?
+    let _passive_shape = world.circle_shape(passive, 0.25, options: ShapeOptions.new(category: 4, mask: 2))?
+
+    world.step(1.0 / 60.0)?
+    assert(world.sensor_events()?.is_empty())
+    world.set_position(player, vec(-0.5, 0.0))?
+    world.set_position(excluded, vec(0.0, 0.5))?
+    world.set_position(passive, vec(0.0, -0.5))?
+    world.step(1.0 / 60.0)?
+    let enter = world.sensor_events()?
+    assert_eq(enter.len(), 1)
+    assert(if let SensorEvent.Enter(a, b) = enter[0] { a == sensor && b == visitor } else { false })
+    assert(world.contacts()?.is_empty())
+    assert_eq(world.body_position(player)?.x, -0.5 as f32)
+
+    world.set_velocity(player, vec(2.0, 0.0))?
+    world.set_position(player, vec(4.0, 0.0))?
+    assert_eq(world.velocity(player)?.x, 2.0 as f32)
+    world.step(1.0 / 60.0)?
+    let exit = world.sensor_events()?
+    assert_eq(exit.len(), 1)
+    assert(if let SensorEvent.Exit(a, b) = exit[0] { a == sensor && b == visitor } else { false })
+    world.remove_body(player)?
+    assert(world.set_position(player, vec(0.0, 0.0)).is_err())
+    assert(world.remove_shape(visitor).is_err())
+
+    let next = world.body(BodyType.Dynamic, vec(-0.25, 0.0))?
+    let replacement = world.circle_shape(
+        next,
+        0.25,
+        options: ShapeOptions.new(category: 4, mask: 2, sensor_events: true),
+    )?
+    assert(replacement != visitor)
+    world.step(1.0 / 60.0)?
+    let enter_again = world.sensor_events()?
+    assert_eq(enter_again.len(), 1)
+    assert(if let SensorEvent.Enter(a, b) = enter_again[0] { a == sensor && b == replacement } else { false })
+    println("Box2D sensors: overlap enter, exit, filter, and stale handle checks")
+    Result.Ok(())
+}
