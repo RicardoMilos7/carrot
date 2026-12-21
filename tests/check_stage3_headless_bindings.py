@@ -14,9 +14,9 @@ from check_stage3_bindings import ROOT, executable, run
 
 # CMake's runtime/link manifest follows this order.
 PROVIDERS = (
-    ("sdl3", "sdl", "SDL3-shared"),
-    ("box2d", "box2d", "box2d"),
-    ("glfw", "glfw", "glfw"),
+    ("sdl3", "sdl"),
+    ("box2d", "box2d"),
+    ("glfw", "glfw"),
 )
 ARCHITECTURES = {"x86_64": "x64", "aarch64": "ARM64"}
 
@@ -43,7 +43,7 @@ def main():
     arch = args.expect_arch or {"amd64": "x86_64", "arm64": "aarch64"}.get(host, host)
     if system not in ("Linux", "Darwin", "Windows") or arch not in ARCHITECTURES:
         parser.error(f"unsupported native OS or architecture: {system} {arch}")
-    for _, source, _ in PROVIDERS:
+    for _, source in PROVIDERS:
         if not (args.sdk_root / source / "CMakeLists.txt").is_file():
             raise ValueError(f"expected CMake source in {args.sdk_root / source}")
     with tempfile.TemporaryDirectory(prefix="carrot-bind-") as directory:
@@ -54,13 +54,12 @@ def main():
         target_args = ("-A", ARCHITECTURES[arch]) if system == "Windows" else ()
         run(["cmake", "-S", ROOT / "tests/stage3_bindings/providers", "-B", build,
              "-DCMAKE_BUILD_TYPE=Release", f"-DSTAGE3_SDK_ROOT={args.sdk_root}", *target_args], cwd=work)
-        targets = [target for _, _, target in PROVIDERS]
-        run(["cmake", "--build", build, "--config", "Release", "--target", *targets, "--parallel", "2"],
-            cwd=work, timeout=600)
+        run(["cmake", "--build", build, "--config", "Release",
+             "--target", "carrot_stage3_providers", "--parallel", "2"], cwd=work, timeout=600)
         paths = provider_files(build / "providers-Release.txt", build)
         verify = [sys.executable, ROOT / "tests/check_stage3_bindings.py", "--carrot", args.carrot,
                   "--expect-arch", arch, "--expect-platform", system, "--require-runtime"]
-        for (name, source, _), library, linker in zip(PROVIDERS, paths[::2], paths[1::2]):
+        for (name, source), library, linker in zip(PROVIDERS, paths[::2], paths[1::2]):
             verify += ["--sdk", f"{name}={args.sdk_root / source / 'include'}",
                        "--library", f"{name}={library}"]
             if os.name == "nt":

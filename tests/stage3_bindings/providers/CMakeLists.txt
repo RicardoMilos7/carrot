@@ -30,6 +30,12 @@ add_subdirectory("${STAGE3_SDK_ROOT}/sdl" sdl EXCLUDE_FROM_ALL)
 add_subdirectory("${STAGE3_SDK_ROOT}/box2d" box2d EXCLUDE_FROM_ALL)
 add_subdirectory("${STAGE3_SDK_ROOT}/glfw" glfw EXCLUDE_FROM_ALL)
 
+# Build a top-level project, not the SDKs' subdirectory projects by bare name.
+# The Visual Studio generator can otherwise hand MSBuild a .vcxproj path
+# relative to the build root, where none of those SDK projects exists.
+add_custom_target(carrot_stage3_providers)
+add_dependencies(carrot_stage3_providers SDL3-shared box2d glfw)
+
 # Use CMake's paths rather than searching by filename or falling back to
 # system providers. On Windows the link file is a separate import library.
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/providers-$<CONFIG>.txt"
