@@ -467,13 +467,30 @@ priv fn valid_text(input: str): bool {
     !input.is_empty() && input.len() <= 4096 && !input.contains("\0")
 }
 
+priv fn valid_render_span(origin: f32, size: f32): bool {
+    // All whole pixels through 2^24 are representable in f32. Keep both
+    // edges inside that range for software and hardware renderers.
+    let boundary: f32 = 16777216.0
+    if !(origin >= -boundary && origin <= boundary && size >= 0.0) {
+        return false
+    }
+    if origin >= 0.0 {
+        span_contained(origin, size, boundary)
+    } else {
+        (size as f64) <= (boundary as f64) - (origin as f64)
+    }
+}
+
 priv fn valid_rect(rect: &raw.SDL_FRect): bool {
-    rect.x.is_finite()
-        && rect.y.is_finite()
-        && rect.w.is_finite()
-        && rect.h.is_finite()
-        && rect.w >= 0.0
-        && rect.h >= 0.0
+    valid_render_span(rect.x, rect.w) && valid_render_span(rect.y, rect.h)
+}
+
+priv fn span_contained(origin: f32, extent: f32, limit: f32): bool {
+    // Subtract the larger term from the limit. Adding a tiny positive
+    // extent to an origin exactly on the far edge can round to that edge.
+    let larger = (if origin > extent { origin } else { extent }) as f64
+    let smaller = (if origin > extent { extent } else { origin }) as f64
+    smaller <= (limit as f64) - larger
 }
 
 priv unsafe fn token(): Result<u64, SdlError> {
@@ -794,7 +811,8 @@ Session {
         }
     }
 
-    /// Draw a solid rectangle in logical renderer coordinates.
+    /// Draw a solid rectangle in logical renderer coordinates. Both edges
+    /// on each axis must be within ±16,777,216 pixels.
     ///
     /// ```
     /// use sdl3.{Color, FRect, SdlError, Session, WindowId}
@@ -1030,7 +1048,8 @@ Session {
         Result.Err(SdlError.InvalidHandle)
     }
 
-    /// Draw a texture within the specified destination rectangle.
+    /// Draw a texture within the specified destination rectangle. Both
+    /// edges on each axis must be within ±16,777,216 logical pixels.
     ///
     /// ```
     /// use sdl3.{FRect, SdlError, Session, TextureId}
@@ -1058,7 +1077,8 @@ Session {
 
     /// Draw a source rectangle in texture pixels to a destination rectangle
     /// in renderer coordinates. A source rectangle outside its texture is
-    /// rejected instead of being clipped.
+    /// rejected instead of being clipped. Destination edges follow the same
+    /// coordinate bounds as `draw_texture`.
     ///
     /// ```
     /// use sdl3.{FRect, SdlError, Session, TextureId}
@@ -1079,9 +1099,7 @@ Session {
         }
         let at = self.locate_texture(id)?
         let entry = &self.textures[at]
-        // Use f64 for the sum so a small extent beyond an edge is not rounded away.
-        if (source.x as f64) + (source.w as f64) > entry.width as f64
-            || (source.y as f64) + (source.h as f64) > entry.height as f64 {
+        if !span_contained(source.x, source.w, entry.width) || !span_contained(source.y, source.h, entry.height) {
             return Result.Err(SdlError.InvalidArgument)
         }
         unsafe {

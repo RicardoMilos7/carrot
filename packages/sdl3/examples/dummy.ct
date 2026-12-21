@@ -56,6 +56,14 @@ fn main(): Result<()> {
     let dest = FRect { x: 6.0, y: 1.0, w: 2.0, h: 3.0 }
     assert(sdl.draw_texture_region(texture, FRect { x: 3.0, y: 0.0, w: 2.0, h: 3.0 }, dest).is_err())
     assert(sdl.draw_texture_region(texture, FRect { x: f32.NAN, y: 0.0, w: 2.0, h: 3.0 }, dest).is_err())
+    let tiny_oob = FRect { x: 4.0, y: 0.0, w: 0.00000000000000000001, h: 1.0 }
+    let huge_dest = FRect { x: f32.MAX, y: 0.0, w: f32.MAX, h: 1.0 }
+    match sdl.draw_texture_region(texture, tiny_oob, dest) {
+        Result.Err(SdlError.InvalidArgument) => {}
+        _ => panic("a positive source extent beyond the texture must be rejected"),
+    }
+    assert(sdl.draw_texture(texture, huge_dest).is_err())
+    assert(sdl.draw_rect(w, huge_dest, color).is_err())
     assert(sdl.capture_region(w, Rect { x: i32.MAX, y: 0, w: 1, h: 1 }).is_err())
     sdl.draw_texture_region(texture, tile, dest)?
     let captured = sdl.capture_region(w, output)?

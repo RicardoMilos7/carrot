@@ -6,8 +6,9 @@ to system CBLAS on Linux; on macOS it loads Accelerate. Linux can load a
 separately installed LAPACKE alongside either CBLAS provider. On macOS,
 an explicitly selected OpenBLAS can use the separate Homebrew LAPACK keg
 for LAPACKE if needed. On macOS with the modern Accelerate LAPACK
-interface, the system framework can also run GESV, POTRF and POTRS
-without another library.
+interface, the system framework can run GESV, reusable LU (GETRF /
+GETRS), inverse and determinant, and Cholesky (POTRF / POTRS) without
+another library.
 Choose an installed backend with
 `Blas.open_with(Provider.OpenBlas)`, `Provider.Accelerate`, or
 `Provider.System`. An explicit choice never substitutes another CBLAS
@@ -47,7 +48,7 @@ fn product(): Result<()> {
   targets OpenBLAS/Netlib's `size_t` ABI.
 - With [LAPACKE](https://www.netlib.org/lapack/lapacke.html) or the
   supported Accelerate LAPACK subset, GESV solves and POTRF factors
-  in place at both precisions. With LAPACKE, GETRF returns
+  in place at both precisions. GETRF returns
   an owned LU with read-only factors and checked one-based row pivots.
   `pivot(i)` reads one validated swap; `pivots()` returns an independent copy.
   Reuse it with GETRS for ordinary or transposed solves or consume it with
@@ -73,7 +74,8 @@ fn product(): Result<()> {
   LAPACKE routines accept windows directly via `_view` / `_view_f32`
   methods, for example `gemm_view`, `gesv_view`, and `gesdd_view`.
   `inverse_view` and `determinant_view` (and their `_f32` forms) operate on
-  a square window without copying the matrix in Carrot. Inversion replaces
+  a square window. A column-major window is not copied in Carrot;
+  the Accelerate adapter packs row-major LU operands. Inversion replaces
   the logical cells with the inverse; determinant replaces them with LU
   factors. Native errors may leave partial factors, but padding is not part
   of either operation. The owned LU API remains useful for reuse.
@@ -89,7 +91,7 @@ Run `python3 tests/check_blas.py --provider openblas --feature-default`
 from the repository root to require native OpenBLAS and LAPACKE in
 both profiles, including strided views and thread controls. On macOS,
 `--provider accelerate --feature-default` independently
-tests Apple CBLAS and its native GESV/POTRF/POTRS subset. Neither pinned check accepts a fallback
+tests Apple CBLAS and its native solve, LU, inverse and Cholesky subset. Neither pinned check accepts a fallback
 or skipped case. For a trusted Windows DLL outside System32,
 `--provider openblas --cblas C:/absolute/path/libopenblas.dll` verifies
 that exact file instead of the default lookup. See

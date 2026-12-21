@@ -1,11 +1,19 @@
 //! Native vendor checks. A host without LAPACKE reports a skip rather than a passing arithmetic test.
 
 priv use blas.{Blas, BlasError, Layout, Matrix, Order, Transpose, Triangle}
-priv use provider_tests.optional_fixture_provider
+priv use provider_tests.{fixture_lapack_available, optional_fixture_provider}
 
 priv fn open_lapack(name: str): Option<Blas> {
     let candidate = optional_fixture_provider() orelse return Option.None
     if unsafe { candidate.lapack_symbol(name).is_err() } {
+        return Option.None
+    }
+    Option.Some(candidate)
+}
+
+priv fn open_shared_lapack(standard: str, accelerate: str): Option<Blas> {
+    let candidate = optional_fixture_provider() orelse return Option.None
+    if !fixture_lapack_available(&candidate, standard, accelerate) {
         return Option.None
     }
     Option.Some(candidate)
@@ -19,8 +27,10 @@ priv fn open_lapack(name: str): Option<Blas> {
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "native LAPACKE pivoted LU solves both orientations and preserves padding" {
-    let blas = open_lapack("LAPACKE_dgetrf") orelse return skip("LP64 LAPACKE is unavailable")
+test "native LAPACK pivoted LU solves both orientations and preserves padding" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgetrf", "dgetrf$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
     let layout = Layout.new(2, 2, 3, Order.RowMajor)?
     let a = Matrix.from_list(layout, List.from([0.0, 2.0, 91.0, 1.0, 3.0]))?
     let lu = blas.getrf(a)?
@@ -50,6 +60,21 @@ test "native LAPACKE pivoted LU solves both orientations and preserves padding" 
             _ => false,
         },
     )?
+    for order in [Order.RowMajor, Order.ColumnMajor] {
+        // This tall, nonsymmetric factor needs min(m, n) pivots, not m.
+        let mut tall = Matrix<f64>.filled(Layout.new(3, 2, 4, order)?, 97.0)?
+        assert(tall.set(0, 0, 0.0) && tall.set(0, 1, 2.0))?
+        assert(tall.set(1, 0, 1.0) && tall.set(1, 1, 3.0))?
+        assert(tall.set(2, 0, 2.0) && tall.set(2, 1, 1.0))?
+        let tall_lu = blas.getrf(tall)?
+        assert_eq(tall_lu.pivots(), List.from([3, 2]))?
+        let factors = tall_lu.factors()
+        assert_eq(factors.get(0, 0), Option.Some(2.0 as f64))?
+        assert_eq(factors.get(1, 0), Option.Some(0.5 as f64))?
+        assert_eq(factors.get(1, 1), Option.Some(2.5 as f64))?
+        assert((factors.get(2, 1).unwrap() - 0.8).abs() < 1e-12)?
+        assert_eq(factors.copy_storage()[3], 97.0 as f64)?
+    }
     let empty = Matrix.filled(Layout.compact(0, 0)?, 0.0)?
     let empty_lu = blas.getrf(empty)?
     let mut empty_rhs = Matrix.filled(Layout.compact(0, 1)?, 0.0)?
@@ -64,8 +89,10 @@ test "native LAPACKE pivoted LU solves both orientations and preserves padding" 
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "native LAPACKE f32 LU with column padding and Cholesky reuse" {
-    let blas = open_lapack("LAPACKE_sgetrs") orelse return skip("LP64 LAPACKE is unavailable")
+test "native LAPACK f32 LU with column padding and Cholesky reuse" {
+    let blas =
+        open_shared_lapack("LAPACKE_sgetrs", "sgetrs$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
     let shape = Layout.new(2, 2, 3, Order.ColumnMajor)?
     let packed = Matrix<f32>.from_list(shape, List.from([0.0, 1.0, 77.0, 2.0, 3.0]))?
     let lu = blas.getrf_f32(packed)?
@@ -120,8 +147,10 @@ test "native LAPACKE QR returns checked Householder storage" {
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "native LAPACKE inverse and determinant handle pivots and singular inputs" {
-    let blas = open_lapack("LAPACKE_dgetri") orelse return skip("LP64 LAPACKE is unavailable")
+test "native LAPACK inverse and determinant handle pivots and singular inputs" {
+    let blas =
+        open_shared_lapack("LAPACKE_dgetri", "dgetri$NEWLAPACK")
+        orelse return skip("required LP64 LAPACK routines unavailable")
     let shape = Layout.new(2, 2, 3, Order.RowMajor)?
     let a = Matrix.from_list(shape, List.from([0.0, 2.0, 99.0, 1.0, 3.0]))?
     assert_eq(blas.determinant(a.clone())?, -2.0)?

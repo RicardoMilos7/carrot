@@ -205,7 +205,7 @@ Blas {
     /// without refactoring. Both square and rectangular A are accepted.
     /// Double-precision: Factors A into a row permutation and packed L/U factors with partial pivoting.
     /// Consumes square or rectangular A; an exactly zero pivot reports its one-based index.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -235,15 +235,26 @@ Blas {
         }
         pivot_rows.resize(count, 0)
         unsafe {
-            let native = self.lapack_symbol("LAPACKE_dgetrf")? as c fn(i32, i32, i32, CPtr<f64>, i32, CPtr<i32>): i32
-            let info = native(
-                la.order().code(),
-                la.rows() as i32,
-                la.cols() as i32,
-                factors.pointer_mut(),
-                la.leading_dimension() as i32,
-                (&mut pivot_rows[0]) as CPtr<i32>,
-            )
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_getrf("dgetrf$NEWLAPACK", factors, &mut pivot_rows)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_dgetrf")? as c fn(
+                    i32,
+                    i32,
+                    i32,
+                    CPtr<f64>,
+                    i32,
+                    CPtr<i32>,
+                ): i32
+                native(
+                    la.order().code(),
+                    la.rows() as i32,
+                    la.cols() as i32,
+                    factors.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut pivot_rows[0]) as CPtr<i32>,
+                )
+            }
             singular_status(info)?
         }
         check_pivots(la.rows(), pivot_rows.as_slice())?
@@ -253,7 +264,7 @@ Blas {
     /// Solves A X = B (or Aᵀ X = B) from a square LU, overwriting B.
     /// Double-precision: Solves A X = B or Aᵀ X = B from square LU factors without refactoring.
     /// B has the same row count and storage order and is overwritten with the solution columns.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, Transpose}
@@ -280,7 +291,7 @@ Blas {
 
     /// `f64`: Reuses an owned LU factor to solve into a borrowed right-hand-side
     /// window. The shape and storage order must match the square factor.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, MatrixViewMut, Order, Transpose}
@@ -309,6 +320,10 @@ Blas {
         let n = la.rows()
         if n == 0 || lb.cols() == 0 {
             return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            let factor = lu.factors.view()
+            return status(self.accelerate_getrs("dgetrs$NEWLAPACK", op, &factor, lu.pivot_rows.as_slice(), b)?)
         }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_dgetrs")? as c fn(
@@ -505,7 +520,7 @@ Blas {
     /// without refactoring. Both square and rectangular A are accepted.
     /// Single-precision: Factors A into a row permutation and packed L/U factors with partial pivoting.
     /// Consumes square or rectangular A; an exactly zero pivot reports its one-based index.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -535,15 +550,26 @@ Blas {
         }
         pivot_rows.resize(count, 0)
         unsafe {
-            let native = self.lapack_symbol("LAPACKE_sgetrf")? as c fn(i32, i32, i32, CPtr<f32>, i32, CPtr<i32>): i32
-            let info = native(
-                la.order().code(),
-                la.rows() as i32,
-                la.cols() as i32,
-                factors.pointer_mut(),
-                la.leading_dimension() as i32,
-                (&mut pivot_rows[0]) as CPtr<i32>,
-            )
+            let info = if self.needs_accelerate_lapack() {
+                self.accelerate_getrf("sgetrf$NEWLAPACK", factors, &mut pivot_rows)?
+            } else {
+                let native = self.lapack_symbol("LAPACKE_sgetrf")? as c fn(
+                    i32,
+                    i32,
+                    i32,
+                    CPtr<f32>,
+                    i32,
+                    CPtr<i32>,
+                ): i32
+                native(
+                    la.order().code(),
+                    la.rows() as i32,
+                    la.cols() as i32,
+                    factors.pointer_mut(),
+                    la.leading_dimension() as i32,
+                    (&mut pivot_rows[0]) as CPtr<i32>,
+                )
+            }
             singular_status(info)?
         }
         check_pivots(la.rows(), pivot_rows.as_slice())?
@@ -553,7 +579,7 @@ Blas {
     /// Solves A X = B (or Aᵀ X = B) from a square LU, overwriting B.
     /// Single-precision: Solves A X = B or Aᵀ X = B from square LU factors without refactoring.
     /// B has the same row count and storage order and is overwritten with the solution columns.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, Transpose}
@@ -580,7 +606,7 @@ Blas {
 
     /// `f32`: Reuses an owned LU factor to solve into a borrowed right-hand-side
     /// window. The shape and storage order must match the square factor.
-    /// Requires LAPACKE for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix, MatrixViewMut, Order, Transpose}
@@ -609,6 +635,10 @@ Blas {
         let n = la.rows()
         if n == 0 || lb.cols() == 0 {
             return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            let factor = lu.factors.view()
+            return status(self.accelerate_getrs("sgetrs$NEWLAPACK", op, &factor, lu.pivot_rows.as_slice(), b)?)
         }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_sgetrs")? as c fn(
@@ -803,7 +833,7 @@ Blas {
     /// Computes the inverse of A from its square LU, reusing the factor storage.
     /// Double-precision: Inverts A from its square LU, reusing the factor storage. Consumes the
     /// factorization; prefer solving with `getrs` when you only need A⁻¹ B.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -829,6 +859,18 @@ Blas {
         if n == 0 {
             return Result.Ok(a)
         }
+        if self.needs_accelerate_lapack() {
+            singular_status(
+                self.accelerate_invert_owned(
+                    "dgetri$NEWLAPACK",
+                    &mut a,
+                    lu.pivot_rows.as_slice(),
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(a)
+        }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_dgetri")? as c fn(i32, i32, CPtr<f64>, i32, CPtr<i32>): i32
             singular_status(
@@ -848,7 +890,7 @@ Blas {
     /// Exactly singular inputs return zero; an empty determinant is one.
     /// Double-precision: Computes the determinant of square A from pivot parity and U's diagonal.
     /// Consumes A. Exactly singular inputs return zero; the empty determinant is one.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -869,8 +911,8 @@ Blas {
     }
 
     /// Inverts a square f64 window in place with GETRF and GETRI.
-    /// No owned matrix copy is made by Carrot; the LAPACKE provider can
-    /// allocate its own workspace. On a native error, the logical cells
+    /// Column-major storage avoids a matrix copy. The native implementation
+    /// uses workspace; Accelerate packs row-major operands. On a native error, the logical cells
     /// may contain partial factors. Shape and symbol checks precede writes.
     /// Prefer solving a system when the inverse itself is not needed.
     ///
@@ -892,6 +934,19 @@ Blas {
         let n = square("inverse_view", layout)?
         if n == 0 {
             return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            let _ = unsafe { self.lapack_symbol("dgetri$NEWLAPACK")? }
+            let pivots = self.factor_window_f64(a)?
+            return singular_status(
+                self.accelerate_getri(
+                    "dgetri$NEWLAPACK",
+                    a,
+                    pivots.as_slice(),
+                    0.0 as f64,
+                    |size: f64|: f64 { size as f64 },
+                )?,
+            )
         }
         unsafe {
             // Resolve GETRI first so a missing inverse routine cannot leave
@@ -1291,7 +1346,7 @@ Blas {
     /// Computes the inverse of A from its square LU, reusing the factor storage.
     /// Single-precision: Inverts A from its square LU, reusing the factor storage. Consumes the
     /// factorization; prefer solving with `getrs` when you only need A⁻¹ B.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -1317,6 +1372,18 @@ Blas {
         if n == 0 {
             return Result.Ok(a)
         }
+        if self.needs_accelerate_lapack() {
+            singular_status(
+                self.accelerate_invert_owned(
+                    "sgetri$NEWLAPACK",
+                    &mut a,
+                    lu.pivot_rows.as_slice(),
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )?
+            return Result.Ok(a)
+        }
         unsafe {
             let native = self.lapack_symbol("LAPACKE_sgetri")? as c fn(i32, i32, CPtr<f32>, i32, CPtr<i32>): i32
             singular_status(
@@ -1336,7 +1403,7 @@ Blas {
     /// Exactly singular inputs return zero; an empty determinant is one.
     /// Single-precision: Computes the determinant of square A from pivot parity and U's diagonal.
     /// Consumes A. Exactly singular inputs return zero; the empty determinant is one.
-    /// Requires a native LP64 LAPACKE provider for nonempty input.
+    /// Requires LP64 LAPACKE or the matching Accelerate LAPACK routine for nonempty input.
     ///
     /// ```carrot
     /// use blas.{Blas, BlasError, Layout, Matrix}
@@ -1357,8 +1424,8 @@ Blas {
     }
 
     /// Inverts a square f32 window in place with GETRF and GETRI.
-    /// No owned matrix copy is made by Carrot; the LAPACKE provider can
-    /// allocate its own workspace. On a native error, the logical cells
+    /// Column-major storage avoids a matrix copy. The native implementation
+    /// uses workspace; Accelerate packs row-major operands. On a native error, the logical cells
     /// may contain partial factors. Shape and symbol checks precede writes.
     /// Prefer solving a system when the inverse itself is not needed.
     ///
@@ -1380,6 +1447,19 @@ Blas {
         let n = square("inverse_view", layout)?
         if n == 0 {
             return Result.Ok(())
+        }
+        if self.needs_accelerate_lapack() {
+            let _ = unsafe { self.lapack_symbol("sgetri$NEWLAPACK")? }
+            let pivots = self.factor_window_f32(a)?
+            return singular_status(
+                self.accelerate_getri(
+                    "sgetri$NEWLAPACK",
+                    a,
+                    pivots.as_slice(),
+                    0.0 as f32,
+                    |size: f32|: f64 { size as f64 },
+                )?,
+            )
         }
         unsafe {
             // Resolve GETRI first so a missing inverse routine cannot leave

@@ -1,6 +1,6 @@
 //! Adapts the documented Accelerate LP64 LAPACK C signatures to checked windows.
 priv use blas.{Blas, Triangle}
-priv use matrix.{BlasError, Layout, Matrix, Order}
+priv use matrix.{BlasError, Layout, Matrix, Order, Transpose}
 priv use view.{MatrixView, MatrixViewMut}
 
 // The checked LAPACKE API counts the layout as argument one, unlike the
@@ -25,6 +25,11 @@ priv fn physical_triangle(triangle: Triangle, layout: Layout): CChar {
 }
 
 priv fn pack_columns<T: Copy>(source: &MatrixViewMut<T>): Result<Matrix<T>, BlasError> {
+    let read = source.as_read()
+    pack_read_columns(&read)
+}
+
+priv fn pack_read_columns<T: Copy>(source: &MatrixView<T>): Result<Matrix<T>, BlasError> {
     let layout = source.layout()
     let packed = Layout.compact(layout.rows(), layout.cols(), Order.ColumnMajor)?
     let mut work = Matrix<T>.filled(packed, source.get(0, 0).unwrap())?
@@ -113,6 +118,170 @@ Blas {
         Result.Ok(accelerate_info(info))
     }
 
+    priv fn accelerate_getrf<T: Copy>(
+        &self,
+        name: str,
+        a: &mut MatrixViewMut<T>,
+        pivots: &mut List<i32>,
+    ): Result<i32, BlasError> {
+        let layout = a.layout()
+        let m = layout.rows() as i32
+        let n = layout.cols() as i32
+        let mut info: i32 = 0
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            if layout.order() == Order.ColumnMajor {
+                let lda = layout.leading_dimension() as i32
+                native(
+                    (&m) as CPtr<i32>,
+                    (&n) as CPtr<i32>,
+                    a.pointer_mut(),
+                    (&lda) as CPtr<i32>,
+                    (&mut pivots[0]) as CPtr<i32>,
+                    (&mut info) as CPtr<i32>,
+                )
+            } else {
+                let mut packed = pack_columns(&*a)?
+                native(
+                    (&m) as CPtr<i32>,
+                    (&n) as CPtr<i32>,
+                    packed.pointer_mut(),
+                    (&m) as CPtr<i32>,
+                    (&mut pivots[0]) as CPtr<i32>,
+                    (&mut info) as CPtr<i32>,
+                )
+                if info >= 0 {
+                    unpack_columns(&packed, a)
+                }
+            }
+        }
+        Result.Ok(accelerate_info(info))
+    }
+
+    priv fn accelerate_getrs<T: Copy>(
+        &self,
+        name: str,
+        op: Transpose,
+        factor: &MatrixView<T>,
+        pivots: [i32],
+        b: &mut MatrixViewMut<T>,
+    ): Result<i32, BlasError> {
+        let la = factor.layout()
+        let lb = b.layout()
+        let trans = if op == Transpose.No { 78 as CChar } else { 84 as CChar } // N or T
+        let n = la.rows() as i32
+        let nrhs = lb.cols() as i32
+        let mut info: i32 = 0
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<CChar>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            if la.order() == Order.ColumnMajor {
+                let lda = la.leading_dimension() as i32
+                let ldb = lb.leading_dimension() as i32
+                native(
+                    (&trans) as CPtr<CChar>,
+                    (&n) as CPtr<i32>,
+                    (&nrhs) as CPtr<i32>,
+                    factor.pointer(),
+                    (&lda) as CPtr<i32>,
+                    (&pivots[0]) as CPtr<i32>,
+                    b.pointer_mut(),
+                    (&ldb) as CPtr<i32>,
+                    (&mut info) as CPtr<i32>,
+                )
+            } else {
+                let packed_a = pack_read_columns(factor)?
+                let mut packed_b = pack_columns(&*b)?
+                native(
+                    (&trans) as CPtr<CChar>,
+                    (&n) as CPtr<i32>,
+                    (&nrhs) as CPtr<i32>,
+                    packed_a.pointer(),
+                    (&n) as CPtr<i32>,
+                    (&pivots[0]) as CPtr<i32>,
+                    packed_b.pointer_mut(),
+                    (&n) as CPtr<i32>,
+                    (&mut info) as CPtr<i32>,
+                )
+                if info == 0 {
+                    unpack_columns(&packed_b, b)
+                }
+            }
+        }
+        Result.Ok(accelerate_info(info))
+    }
+
+    priv fn accelerate_invert_owned<T: Copy>(
+        &self,
+        name: str,
+        a: &mut Matrix<T>,
+        pivots: [i32],
+        zero: T,
+        real: Fn(T): f64,
+    ): Result<i32, BlasError> {
+        let mut view = a.view_mut()
+        self.accelerate_getri(name, &mut view, pivots, zero, real)
+    }
+
+    priv fn accelerate_getri<T: Copy>(
+        &self,
+        name: str,
+        a: &mut MatrixViewMut<T>,
+        pivots: [i32],
+        zero: T,
+        real: Fn(T): f64,
+    ): Result<i32, BlasError> {
+        let layout = a.layout()
+        let n = layout.rows() as i32
+        unsafe {
+            let native = self.lapack_symbol(name)? as c fn(
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+                CPtr<T>,
+                CPtr<i32>,
+                CPtr<i32>,
+            )
+            let pivot = (&pivots[0]) as CPtr<i32>
+            let info = if layout.order() == Order.ColumnMajor {
+                accelerate_inverse_native(
+                    native,
+                    n,
+                    a.pointer_mut(),
+                    layout.leading_dimension() as i32,
+                    pivot,
+                    zero,
+                    real,
+                )?
+            } else {
+                let mut packed = pack_columns(&*a)?
+                let info = accelerate_inverse_native(native, n, packed.pointer_mut(), n, pivot, zero, real)?
+                if info >= 0 {
+                    unpack_columns(&packed, a)
+                }
+                info
+            }
+            Result.Ok(accelerate_info(info))
+        }
+    }
+
     priv fn accelerate_potrf<T: Copy>(
         &self,
         name: str,
@@ -194,4 +363,68 @@ Blas {
         }
         Result.Ok(accelerate_info(info))
     }
+}
+
+priv fn workspace_length(recommendation: f64, minimum: i32, element_size: usize): Result<i32, BlasError> {
+    let count = recommendation.ceil()
+    if !(count >= minimum as f64 && count <= i32.MAX as f64)
+        || count > (isize.MAX as usize / element_size.max(1)) as f64 {
+        return Result.Err(BlasError.Workspace)
+    }
+    Result.Ok(count as i32)
+}
+
+test "Accelerate work queries reject invalid allocation lengths" {
+    assert_eq(workspace_length(4.0, 3, 8)?, 4)?
+    assert_eq(workspace_length(3.125, 3, 4)?, 4)?
+    for bad in [-1.0, 0.0, 1.0, f64.NAN, f64.INFINITY, 2147483648.0] {
+        assert(
+            match workspace_length(bad, 2, 8) {
+                Result.Err(BlasError.Workspace) => true,
+                _ => false,
+            },
+        )?
+    }
+    assert(workspace_length(2.0, 2, isize.MAX as usize).is_err())?
+}
+
+// The documented LAPACK workspace query writes one scalar, leaving the
+// factor untouched. Reject an unrepresentable result before allocation.
+priv unsafe fn accelerate_inverse_native<T: Copy>(
+    native: c fn(CPtr<i32>, CPtr<T>, CPtr<i32>, CPtr<i32>, CPtr<T>, CPtr<i32>, CPtr<i32>),
+    n: i32,
+    a: CPtr<T>,
+    lda: i32,
+    pivots: CPtr<i32>,
+    zero: T,
+    real: Fn(T): f64,
+): Result<i32, BlasError> {
+    let mut info: i32 = 0
+    let mut query = zero
+    let request: i32 = -1
+    native(
+        (&n) as CPtr<i32>,
+        a,
+        (&lda) as CPtr<i32>,
+        pivots,
+        (&mut query) as CPtr<T>,
+        (&request) as CPtr<i32>,
+        (&mut info) as CPtr<i32>,
+    )
+    if info != 0 {
+        return Result.Ok(info)
+    }
+    let count = workspace_length(real(query), n, T.size())?
+    let mut work = List<T>.new()
+    work.resize(count as usize, zero)
+    native(
+        (&n) as CPtr<i32>,
+        a,
+        (&lda) as CPtr<i32>,
+        pivots,
+        (&mut work[0]) as CPtr<T>,
+        (&count) as CPtr<i32>,
+        (&mut info) as CPtr<i32>,
+    )
+    Result.Ok(info)
 }

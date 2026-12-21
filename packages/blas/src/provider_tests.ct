@@ -35,6 +35,11 @@ priv fn open_fixture_provider(): Result<Blas, BlasError> {
     Result.Ok(blas)
 }
 
+priv fn fixture_lapack_available(blas: &Blas, standard: str, accelerate: str): bool {
+    let name = if blas.needs_accelerate_lapack() { accelerate } else { standard }
+    unsafe { blas.lapack_symbol(name).is_ok() }
+}
+
 priv fn optional_fixture_provider(): Option<Blas> {
     match open_fixture_provider() {
         Result.Ok(blas) => Option.Some(blas),

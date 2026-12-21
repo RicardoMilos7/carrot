@@ -18,7 +18,7 @@ priv use blas.{
     to_fixed_math,
     vector_as_slice,
 }
-priv use provider_tests.optional_fixture_provider
+priv use provider_tests.{fixture_lapack_available, optional_fixture_provider}
 
 priv fn close(actual: f64, expected: f64) {
     assert((actual - expected).abs() <= 2e-12 * expected.abs().max(1.0))
@@ -124,10 +124,10 @@ test "native CBLAS agrees with portable math vector and matrix arithmetic" {
     pass_env("CARROT_TEST_BLAS_CBLAS"),
     pass_env("CARROT_TEST_BLAS_LAPACKE"),
 ]
-test "native LAPACKE agrees with portable math solves inverse and determinant" {
+test "native LAPACK agrees with portable math solves inverse and determinant" {
     let blas = optional_fixture_provider() orelse return skip("LP64 CBLAS is unavailable")
-    if unsafe { blas.lapack_symbol("LAPACKE_dgetrf").is_err() } {
-        return skip("LP64 LAPACKE is unavailable")
+    if !fixture_lapack_available(&blas, "LAPACKE_dgetrf", "dgetrf$NEWLAPACK") {
+        return skip("required LP64 LAPACK routines unavailable")
     }
     let a = FixedMatrix<2, 2>.from_array([0.0, 2.0, 1.0, 3.0])
     let b = FixedMatrix<2, 2>.from_array([4.0, 2.0, 7.0, 5.0])
