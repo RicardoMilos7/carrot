@@ -63,12 +63,14 @@ select it as the I/O backend.
   single-shot accept owns its listener and returns it regardless of outcome,
   together with a nonblocking, close-on-exec stream on success. The numeric
   result does not convey ownership. Drop drains published accepts and closes
-  any unclaimed stream. A
+  any unclaimed stream. An IPv4 TCP connect owns its socket and native
+  endpoint until completion, closing the socket on failure and returning
+  a nonblocking, close-on-exec stream only on success. A
   relative kernel timeout and a timer linked to the preceding private
   SQE both own their timespec through completion or drain. Failed link
   staging leaves the previous request unchanged. A kernel timeout CQE
   is separate from the caller's reactor wait deadline.
-- **UR9. Not shipped.** Open/close/stat, connect,
+- **UR9. Not shipped.** Open/close/stat,
   raw submission, SQPOLL, and benchmarking remain separate.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds

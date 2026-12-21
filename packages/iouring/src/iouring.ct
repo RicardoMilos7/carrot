@@ -123,6 +123,14 @@ priv struct UserMsgHdr : C {
     flags: i32,
 }
 
+// sockaddr_in with ports and address bytes explicitly in network order.
+priv struct LinuxSockAddrV4 : C {
+    family: u16,
+    port: [u8; 2],
+    address: [u8; 4],
+    zero: [u8; 8],
+}
+
 priv struct ProbeItem : C, Copy {
     opcode: u8,
     reserved: u8,
@@ -142,6 +150,7 @@ priv struct Probe : C {
 priv const ABI_CHECK: () = if Setup.size() == 120
     && Sqe.size() == 64
     && Cqe.size() == 16
+    && LinuxSockAddrV4.size() == 16
     && (os != Os.Linux || UserMsgHdr.size() == 56)
     && ProbeItem.size() == 8 {} else {
     panic("io_uring UAPI structure size mismatch")
@@ -155,6 +164,7 @@ c {
     priv fn mmap(address: CPtr<u8>, size: usize, protect: i32, flags: i32, fd: i32, offset: i64): CPtr<u8>
     priv fn munmap(address: CPtr<u8>, size: usize): i32
     priv fn eventfd(start: u32, flags: i32): i32
+    priv fn socket(domain: i32, kind: i32, protocol: i32): i32
     priv fn read(fd: i32, buf: CPtr<u8>, len: usize): isize
 }
 
@@ -164,7 +174,7 @@ priv struct Descriptor {
 
 Descriptor : Drop {
     fn drop(&mut self) {
-        if os == Os.Linux {
+        if os == Os.Linux && self.value >= 0 {
             let _ = unsafe { close(self.value) }
         }
     }
@@ -311,6 +321,11 @@ priv struct Payload {
     bytes: List<u8>,
 }
 
+priv struct ConnectRequest {
+    socket: Descriptor,
+    address: Heap<LinuxSockAddrV4>,
+}
+
 priv struct VectoredPayload {
     reading: bool,
     length: usize,
@@ -343,6 +358,7 @@ struct Ring {
     priv files: Map<u64, File>,
     priv streams: Map<u64, TcpStream>,
     priv accepting: Map<u64, TcpListener>,
+    priv connecting: Map<u64, ConnectRequest>,
     priv timers: Map<u64, Heap<KernelTimespec>>,
     priv payloads: Map<u64, Payload>,
     priv vectored: Map<u64, VectoredPayload>,
@@ -481,6 +497,7 @@ Ring {
             files: Map.new(),
             streams: Map.new(),
             accepting: Map.new(),
+            connecting: Map.new(),
             timers: Map.new(),
             payloads: Map.new(),
             vectored: Map.new(),
@@ -938,6 +955,44 @@ Ring {
         Result.Ok(())
     }
 
+    /// Queue a connection to a numeric IPv4 endpoint. The socket and the
+    /// address stay owned by the ring until the operation completes.
+    /// On success the completion carries a nonblocking, close-on-exec
+    /// TCP stream; on error or cancellation the socket is closed.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn dial(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.connect_tcp(503, net.SocketAddr.new(127, 0, 0, 1, 9090))
+    /// }
+    /// ```
+    fn connect_tcp(&mut self, key: u64, endpoint: net.SocketAddr): Result<(), RingError> {
+        if os == Os.Linux {
+            // AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP.
+            let value = unsafe { socket(2, 1 | 0x80800, 6) }
+            if value < 0 {
+                return Result.Err(RingError.Kernel(errno()))
+            }
+            let owner = Descriptor { value }
+            let (a, b, c_octet, d) = endpoint.octets()
+            let port = endpoint.port()
+            let address = Heap.new(LinuxSockAddrV4 {
+                family: 2,
+                port: [(port >> 8) as u8, port as u8],
+                address: [a, b, c_octet, d],
+                zero: [0; 8],
+            })
+            let native = unsafe { (&*address) as CPtr<LinuxSockAddrV4> as usize as u64 }
+            let mut sqe = submission(key, 16, value, 0, native, 0)
+            sqe.offset = LinuxSockAddrV4.size() as u64
+            self.queue_sqe(sqe)?
+            let _ = self.connecting.insert(key, ConnectRequest { socket: owner, address })
+            Result.Ok(())
+        } else {
+            Result.Err(RingError.Unsupported)
+        }
+    }
+
     /// Queue a TCP send with owned data and stream. Completion returns both;
     /// a short successful send reports its exact byte count. Linux receives
     /// MSG_NOSIGNAL so closing a peer cannot terminate the process.
@@ -1164,6 +1219,22 @@ Ring {
                     let _ = unsafe { close(value.result) }
                     return Result.Err(RingError.BadLayout)
                 }
+            }
+        } else if let Option.Some(request) = self.connecting.remove(&value.data) {
+            let mut connection = request
+            if value.result == 0 {
+                let owner = unsafe { TcpStream.adopt_linux_connected(connection.socket.value as i64) }
+                match owner {
+                    Result.Ok(connected) => {
+                        connection.socket.value = -1
+                        Option.Some(connected)
+                    }
+                    Result.Err(_) => return Result.Err(RingError.BadLayout),
+                }
+            } else if value.result < 0 {
+                Option.None
+            } else {
+                return Result.Err(RingError.BadLayout)
             }
         } else {
             self.streams.remove(&value.data)
@@ -1687,6 +1758,7 @@ Ring {
             || !self.fixed_active.is_empty()
             || !self.timers.is_empty()
             || !self.accepting.is_empty()
+            || !self.connecting.is_empty()
     }
 
     priv fn discard_unpublished(&mut self) {
@@ -1705,6 +1777,7 @@ Ring {
             let _ = self.files.remove(&key)
             let _ = self.streams.remove(&key)
             let _ = self.accepting.remove(&key)
+            let _ = self.connecting.remove(&key)
             let _ = self.timers.remove(&key)
             let _ = self.polls.remove(&key)
             if let Option.Some(target) = self.cancellation_targets.remove(&key) {
@@ -1730,6 +1803,11 @@ Ring {
             }
         }
         for (key, _) in self.timers.iter() {
+            if !requested.contains(key) && !self.cancelling.contains(key) {
+                return Option.Some(*key)
+            }
+        }
+        for (key, _) in self.connecting.iter() {
             if !requested.contains(key) && !self.cancelling.contains(key) {
                 return Option.Some(*key)
             }
@@ -1938,6 +2016,7 @@ priv fn test_ring(): Ring {
         files: Map.new(),
         streams: Map.new(),
         accepting: Map.new(),
+        connecting: Map.new(),
         timers: Map.new(),
         payloads: Map.new(),
         vectored: Map.new(),
@@ -2662,5 +2741,95 @@ test "live Linux io_uring SENDMSG and RECVMSG return owned segments" {
             "abcde".as_bytes()[0..read as usize].to_list(),
         )?
         assert_eq(ring.payload_bytes, 0)?
+    }
+}
+
+c {
+    priv fn connect(fd: i32, address: CPtr<LinuxSockAddrV4>, length: u32): i32
+}
+
+test "io_uring CONNECT encodes a real IPv4 socket address and hands its owner back once" {
+    if os == Os.Linux {
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let endpoint = listener.local_addr()?
+        let mut ring = test_ring()
+        ring.connect_tcp(211, endpoint)?
+        let entry = unsafe { *(ring.entries.pointer as CPtr<Sqe>) }
+        assert_eq((entry.opcode, entry.offset, entry.length), (16, 16, 0))?
+        assert(unsafe { fcntl(entry.fd, 1) & 1 != 0 })? // FD_CLOEXEC
+        assert(unsafe { fcntl(entry.fd, 3) & 0x800 != 0 })? // O_NONBLOCK
+        let result = unsafe { connect(entry.fd, entry.address as usize as CPtr<LinuxSockAddrV4>, entry.offset as u32) }
+        assert(result == 0 || errno() == 115)? // EINPROGRESS
+        let _ = wait_ready(listener.as_raw_fd(), Interest.Readable, Option.Some(Duration.from_secs(1)))?
+        let (mut server, _) = listener.accept()?
+        complete_mock(&ring, 0, 211, 0)
+        let connected = ring.pop()?.unwrap()
+        let mut client = connected.stream.unwrap()
+        assert_eq(client.as_raw_fd(), entry.fd as i64)?
+        assert_eq(client.peer_addr()?, endpoint)?
+        client.write_all("x".as_bytes())?
+        let mut bytes = List<u8>.new()
+        server.read(&mut bytes, 1)?
+        assert_eq(bytes.to_text()?.as_str(), "x")?
+        drop(client)
+        assert_eq(unsafe { fcntl(entry.fd, 1) }, -1)?
+    }
+}
+
+test "failed, invalid or discarded io_uring CONNECT closes the unpublished socket owner" {
+    if os == Os.Linux {
+        let endpoint = net.SocketAddr.new(127, 0, 0, 1, 1)
+        let mut ring = test_ring()
+        ring.connect_tcp(212, endpoint)?
+        let entry = unsafe { *(ring.entries.pointer as CPtr<Sqe>) }
+        complete_mock(&ring, 0, 212, -111)
+        let refused = ring.pop()?.unwrap()
+        assert_eq(refused.result, -111)?
+        assert(refused.stream.is_none())?
+        assert_eq(unsafe { fcntl(entry.fd, 1) }, -1)?
+        ring.connect_tcp(213, endpoint)?
+        let invalid = unsafe { *((ring.entries.pointer as CPtr<Sqe>) + 1) }
+        complete_mock(&ring, 1, 213, 1)
+        assert(ring.pop().err() == Option.Some(RingError.BadLayout))?
+        assert_eq(unsafe { fcntl(invalid.fd, 1) }, -1)?
+        let mut staged = test_ring()
+        staged.connect_tcp(214, endpoint)?
+        let unpublished = unsafe { *(staged.entries.pointer as CPtr<Sqe>) }
+        drop(staged)
+        assert_eq(unsafe { fcntl(unpublished.fd, 1) }, -1)?
+    }
+}
+
+test "live Linux io_uring CONNECT and ACCEPT establish owned nonblocking streams" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring TCP connect: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(16 as u8)) || !supported.contains(&(13 as u8)) {
+            println("SKIP live io_uring TCP connect: kernel opcodes missing")
+            return Result.Ok(())
+        }
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let endpoint = listener.local_addr()?
+        ring.accept_tcp(215, listener)?
+        ring.connect_tcp(216, endpoint)?
+        let deadline = Option.Some(Duration.from_secs(1))
+        let first = ring.wait_timeout(deadline)?
+        let second = ring.wait_timeout(deadline)?
+        let (accepted, connected) = if first.user_data == 215 { (first, second) } else { (second, first) }
+        assert_eq(connected.io_result()?, 0)?
+        let mut client = connected.stream.unwrap()
+        let mut server = accepted.stream.unwrap()
+        assert_eq(client.peer_addr()?, endpoint)?
+        client.write_all("z".as_bytes())?
+        let mut bytes = List<u8>.new()
+        server.read(&mut bytes, 1)?
+        assert_eq(bytes.to_text()?.as_str(), "z")?
     }
 }

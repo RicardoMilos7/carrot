@@ -26,11 +26,12 @@ machines. Missing identity fields or selectors remain `Option.None`.
   for topology. Windows optionally reads processor vendor and brand from
   its hardware registry when CPUID does not supply them. ARM implementer/
   part and instruction features without a documented OS selector are not guessed.
-- **WebAssembly:** only the target baseline, with no native topology.
+- **WebAssembly:** not currently supported by this native package.
 
-Unreported optional capabilities are conservatively absent. Keep a snapshot
-for repeated queries; standalone `has` and `features` refresh feature detection
-without enumerating cache topology.
+Unreported optional capabilities are conservatively absent. Standalone `has`
+and `features` share a process-wide capability snapshot; the first native call
+that needs it detects features without walking cache topology. `info()` still
+reads a fresh host snapshot when you need current topology or identity.
 
 `carrot test --offline packages/cpu` exercises the running host, deterministic
 Linux sysfs, Darwin sysctl and Win64 records, a real AMD x86 CPUID dump, and

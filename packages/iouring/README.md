@@ -76,3 +76,9 @@ Dropping a ring before collecting a successful accept closes that newly
 accepted connection. The loopback ownership tests also run on hosts
 that restrict `io_uring_setup`; the live queue fixture reports a skip
 in that case.
+
+Use `connect_tcp` with a numeric IPv4 `net.SocketAddr` to queue a Linux
+connection. The ring owns the socket and its endpoint bytes. A successful
+completion returns the stream, and an error, cancellation or drop closes it.
+The synchronous loopback fixture exercises the same socket address before
+simulating the completion when the host blocks the native ring.

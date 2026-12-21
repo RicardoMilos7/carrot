@@ -404,6 +404,122 @@ priv fn detect(with_topology: bool): CpuInfo {
     out
 }
 
+// Only plain data is stored globally. The runtime initialization lock guards
+// both words; it is never held across discovery, allocation, or a yield.
+priv static mut FEATURE_MASK: u64 = 0
+priv static mut FEATURES_PROBING: bool = false
+priv const FEATURES_READY: u64 = 1 << 63
+
+priv const FEATURE_ORDER: [Feature; 33] = [
+    Feature.Sse2,
+    Feature.Sse3,
+    Feature.Ssse3,
+    Feature.Sse41,
+    Feature.Sse42,
+    Feature.Popcnt,
+    Feature.Avx,
+    Feature.Avx2,
+    Feature.Fma,
+    Feature.Bmi1,
+    Feature.Bmi2,
+    Feature.Avx512F,
+    Feature.Avx512Bw,
+    Feature.Avx512Dq,
+    Feature.Avx512Vl,
+    Feature.Avx512Vnni,
+    Feature.Aes,
+    Feature.Pclmulqdq,
+    Feature.Sha,
+    Feature.Rdrand,
+    Feature.Rdseed,
+    Feature.Neon,
+    Feature.Pmull,
+    Feature.Sha1,
+    Feature.Sha2,
+    Feature.Sha3,
+    Feature.Sha512,
+    Feature.Crc32,
+    Feature.Lse,
+    Feature.DotProduct,
+    Feature.Fp16,
+    Feature.Sve,
+    Feature.Sve2,
+]
+
+priv fn feature_bit(feature: Feature): u64 {
+    let index: u32 = match feature {
+        Feature.Sse2 => 0,
+        Feature.Sse3 => 1,
+        Feature.Ssse3 => 2,
+        Feature.Sse41 => 3,
+        Feature.Sse42 => 4,
+        Feature.Popcnt => 5,
+        Feature.Avx => 6,
+        Feature.Avx2 => 7,
+        Feature.Fma => 8,
+        Feature.Bmi1 => 9,
+        Feature.Bmi2 => 10,
+        Feature.Avx512F => 11,
+        Feature.Avx512Bw => 12,
+        Feature.Avx512Dq => 13,
+        Feature.Avx512Vl => 14,
+        Feature.Avx512Vnni => 15,
+        Feature.Aes => 16,
+        Feature.Pclmulqdq => 17,
+        Feature.Sha => 18,
+        Feature.Rdrand => 19,
+        Feature.Rdseed => 20,
+        Feature.Neon => 21,
+        Feature.Pmull => 22,
+        Feature.Sha1 => 23,
+        Feature.Sha2 => 24,
+        Feature.Sha3 => 25,
+        Feature.Sha512 => 26,
+        Feature.Crc32 => 27,
+        Feature.Lse => 28,
+        Feature.DotProduct => 29,
+        Feature.Fp16 => 30,
+        Feature.Sve => 31,
+        Feature.Sve2 => 32,
+    }
+    (1 as u64) << index
+}
+
+priv fn cached_features(): u64 {
+    if os == Os.Wasi || os == Os.Browser {
+        return 0
+    }
+    loop {
+        unsafe { __spin_lock() }
+        let mask = unsafe { FEATURE_MASK }
+        if mask & FEATURES_READY != 0 {
+            unsafe { __spin_unlock() }
+            return mask
+        }
+        let probing = unsafe { FEATURES_PROBING }
+        if probing {
+            unsafe { __spin_unlock() }
+            thread.yield_now()
+        } else {
+            unsafe {
+                FEATURES_PROBING = true
+                __spin_unlock()
+            }
+            let discovered = detect(false)
+            let mut ready = FEATURES_READY
+            for feature in discovered.features.as_slice() {
+                ready |= feature_bit(feature)
+            }
+            unsafe {
+                __spin_lock()
+                FEATURE_MASK = ready
+                __spin_unlock()
+            }
+            return ready
+        }
+    }
+}
+
 /// Return whether native discovery can confirm a feature is usable.
 ///
 /// ```
@@ -411,7 +527,7 @@ priv fn detect(with_topology: bool): CpuInfo {
 /// if cpu.compiled_with(cpu.Feature.Neon) { assert(cpu.has(cpu.Feature.Neon)) }
 /// ```
 fn has(feature: Feature): bool {
-    detect(false).has(feature)
+    compiled_with(feature) || cached_features() & feature_bit(feature) != 0
 }
 
 /// List the features this package can confirm for the host.
@@ -422,7 +538,14 @@ fn has(feature: Feature): bool {
 /// if cpu.compiled_with(cpu.Feature.Sse2) { assert(flags.contains(&cpu.Feature.Sse2)) }
 /// ```
 fn features(): List<Feature> {
-    detect(false).features
+    let available = cached_features()
+    let mut flags = List<Feature>.new()
+    for feature in FEATURE_ORDER {
+        if compiled_with(feature) || available & feature_bit(feature) != 0 {
+            flags.push(feature)
+        }
+    }
+    flags
 }
 
 test "Linux cpuinfo flags intersect across CPUs and do not match substrings" {
@@ -473,4 +596,24 @@ test "synthetic AArch64 HWCAP words guard mixed FP16 and SVE2 announcements" {
     assert(optional.contains(&Feature.Sha3))?
     assert(optional.contains(&Feature.Sha512))?
     assert(!optional.contains(&Feature.Fp16))?
+}
+
+test "feature cache covers every flag and independent thread queries agree" {
+    let mut all: u64 = 0
+    for feature in FEATURE_ORDER {
+        let bit = feature_bit(feature)
+        assert(all & bit == 0)?
+        all |= bit
+    }
+    assert_eq(all.count_ones(), 33)?
+    if os == Os.Linux || os == Os.MacOs || os == Os.Windows {
+        let first = thread.spawn(|| features())
+        let second = thread.spawn(|| features())
+        let flags = first.join()
+        assert_eq(flags, second.join())?
+        assert(!flags.is_empty())?
+        for feature in FEATURE_ORDER {
+            assert_eq(has(feature), flags.contains(&feature))?
+        }
+    }
 }

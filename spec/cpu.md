@@ -8,9 +8,11 @@ instruction is safe on every later host.
 
 `compiled_with` reports SSE2 for x86-64 and NEON for AArch64: target
 baselines, not interchangeable with OS observations. `info().has` queries
-a snapshot without repeating detection. `features()` and `has()` refresh
-capability flags without probing cache topology. There is no shared global
-feature cache: keep a snapshot when doing repeated dispatch.
+a snapshot without repeating detection. `features()` and `has()` share a
+process-wide capability mask that is discovered once without probing cache
+topology. `info()` snapshots the current host state independently. Concurrent
+callers cannot see an incomplete mask, and `features()` returns an independent
+list, not a mutable view of that cache. The compiled baseline needs no probe.
 
 Native x86 discovery uses `__cpuid(leaf, subleaf): (u32, u32, u32, u32)`
 in EAX, EBX, ECX, EDX order. It reads optional leaves only when advertised.
@@ -25,8 +27,8 @@ native capabilities with the kernel's common CPU flag set when available.
 
 Linux AArch64 decodes AT_HWCAP and AT_HWCAP2; Darwin ARM64 uses available
 sysctl capability selectors. Windows ARM64 calls IsProcessorFeaturePresent.
-All report a feature absent if there is no confirmation. WebAssembly does
-not reach host sysfs or native FFI.
+All report a feature absent if there is no confirmation. This native package
+is not currently available on the WebAssembly targets.
 
 ## CPU2. Identity
 
@@ -75,3 +77,10 @@ The test can run on Linux, macOS and Windows on either native architecture.
 Separate target checks prove portable source/object generation, not execution
 on foreign CPUs. No Intel, Apple ARM, or Graviton register dump is treated as
 verified by the AMD fixture.
+
+For a dispatch microbenchmark, build `tests/cpu/dispatch.ct` in release using
+the same compiler against each checkout's `CARROT_PACKAGES`. Time the built
+executables rather than invoking the compiler for each run. On the Linux x86-64
+runner, seven alternating process launches with 200 AVX2 queries per process
+returned identical results; median elapsed time including process startup was
+34.1 ms without caching and 1.53 ms with caching.

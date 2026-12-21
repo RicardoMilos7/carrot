@@ -28,8 +28,8 @@ priv fn os_xsave(ecx: u32): bool {
 }
 
 priv fn capture_x86(): X86Registers {
-    let mut regs = empty_x86()
     if arch == Arch.X86_64 {
+        let mut regs = empty_x86()
         regs.basic = __cpuid(0, 0)
         if regs.basic.0 >= 1 {
             regs.signature = __cpuid(1, 0)
@@ -46,8 +46,9 @@ priv fn capture_x86(): X86Registers {
         if extended.0 >= 0x80000004 {
             regs.brand = [__cpuid(0x80000002, 0), __cpuid(0x80000003, 0), __cpuid(0x80000004, 0)]
         }
+        return regs
     }
-    regs
+    empty_x86()
 }
 
 priv fn put_word(out: &mut List<u8>, value: u32) {
