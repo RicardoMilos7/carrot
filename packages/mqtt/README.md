@@ -12,7 +12,10 @@ and neither path allows insecure verification or plaintext fallback.
 
 - Configure through the public fields of `ConnectOptions`: protocol
   version, clean start, keep alive, MQTT 5 expiry and topic alias limits,
-  property pairs, and optional last will.
+  property pairs, and optional last will. An empty ID on a clean MQTT 5
+  connection requests an assigned ID from a supporting broker. Read it
+  using `client.client_id()`; reconnects reuse it, and applications must
+  save it alongside checkpoints that survive a process restart.
 - `publish`, `subscribe`, `unsubscribe`, `ping` initiate operations;
   `poll` drives replies and inbound messages. Distinguish broker reason
   codes from transport failures. The caller schedules pings alongside

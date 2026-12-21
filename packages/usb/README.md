@@ -13,7 +13,8 @@ control, bulk, and interrupt transfers require an explicit nonzero timeout;
 they own their buffers until the call returns. Configuration descriptors
 can be parsed from bounded raw bytes or retrieved with
 `DeviceHandle.configuration_descriptor`; `device_descriptor` reads the
-standard header and `string_descriptor` decodes UTF-16LE. These descriptor
+standard header. Use `string_languages` to discover advertised LANGIDs
+and `string_descriptor` to decode a localized UTF-16LE string. These descriptor
 reads do not claim interfaces or select a configuration. Direct methods are synchronous. Move a handle into
 `usb.Worker` to park Carrot tasks on a dedicated native transfer worker.
 Each request owns its bytes and a separate reply channel; dropping the

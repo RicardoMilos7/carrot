@@ -119,6 +119,11 @@ int libusb_control_transfer(void *h, uint8_t type, uint8_t req, uint16_t value, 
         if (value == 0x0201 && len > 9) out[5] = 2;
         return len;
     }
+    if (value == 0x0300 && idx == 0 && len == 255) {
+        const uint8_t languages[] = {6, 3, 0x09, 0x04, 0x11, 0x04};
+        memcpy(out, languages, sizeof(languages));
+        return sizeof(languages);
+    }
     if ((value >> 8) != 3 || idx != 0x0409 || len < 4) return -9;
     out[0] = 4; out[1] = 3; out[2] = 'Z'; out[3] = 0;
     return 4;

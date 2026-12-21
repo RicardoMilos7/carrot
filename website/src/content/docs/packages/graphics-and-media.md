@@ -82,7 +82,10 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
   distance joint, a hinged pivot, or a slide along a local axis. Hinges and
   slides can have motors and limits; `joint_motion` returns radians or linear
   distance according to the joint type. Use `QueryFilter` with `World.ray` to
-  select visible collision layers without adding native callbacks.
+  select visible collision layers without adding native callbacks. For an impact
+  sound or effect, enable hit events on a shape and read the last step's
+  `contact_hits`: each hit gives both shapes, a world-space point, the contact
+  normal, and the approach speed.
 - [`miniaudio`](/api/miniaudio/index.html) provides a native bridge for bounded
   audio codecs, PCM resampling and filtering, playback, and input capture.
   For continuous playback, prefill a fixed queue with `Audio.stream_prefilled`

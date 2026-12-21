@@ -20,7 +20,9 @@ fn main(): Result<()> {
     handle.claim(0)?
     handle.alternate(0, 1)?
     handle.clear_halt(0x81)?
-    assert_eq(handle.string_descriptor(3, 0x0409, 20)?.as_str(), "Z")
+    let languages = handle.string_languages(20)?
+    assert_eq((languages.len(), languages[0], languages[1]), (2, 0x0409, 0x0411))
+    assert_eq(handle.string_descriptor(3, languages[0], 20)?.as_str(), "Z")
     assert_eq(handle.bulk_read(0x81, 8, 20)?[0], 0x42)
     assert_eq(handle.interrupt_write(1, "X".as_bytes(), 20)?, 1)
     assert(handle.bulk_read(0x82, 8, 20).err().unwrap() == usb.UsbError.Stall)

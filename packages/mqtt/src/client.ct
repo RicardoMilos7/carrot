@@ -81,6 +81,7 @@ Publish {
 /// ```
 struct ConnectOptions : Clone {
     version: Version,
+    /// An empty ID requests broker assignment on an initial MQTT 5 clean start.
     client_id: String,
     clean_start: bool,
     keep_alive: u16,
@@ -317,7 +318,7 @@ priv fn append_props(out: &mut List<u8>, props: &List<u8>): Result<(), MqttError
 }
 
 priv fn handshake_packet(opts: &ConnectOptions, clean: bool): Result<List<u8>, MqttError> {
-    if opts.client_id.len() == 0 || opts.topic_alias_maximum > MAX_ALIASES {
+    if (opts.client_id.len() == 0 && (opts.version != Version.V5 || !clean)) || opts.topic_alias_maximum > MAX_ALIASES {
         return Result.Err(MqttError.Malformed)
     }
     if opts.will_delay.is_some() && (opts.version != Version.V5 || opts.last_will.is_none()) {
@@ -844,6 +845,20 @@ Client<S> where S: Read + Write {
         self.stream.is_some()
     }
 
+    /// Returns the configured or assigned client ID. An empty value means
+    /// that broker assignment was requested but has not succeeded yet.
+    /// Save this value with checkpoints that need to survive a process restart.
+    /// ```
+    /// # use mqtt.{Client, ConnectOptions, Version}
+    /// let client = Client<Cursor>.new(ConnectOptions.new(Version.V5, "listener"))
+    /// assert_eq(client.client_id(), "listener")
+    /// let assigned = Client<Cursor>.new(ConnectOptions.new(Version.V5, ""))
+    /// assert_eq(assigned.client_id(), "")
+    /// ```
+    fn client_id(&self): str {
+        self.options.client_id.as_str()
+    }
+
     /// Exchanges CONNECT/CONNACK and installs the supplied stream.
     /// ```
     /// # use mqtt
@@ -878,6 +893,13 @@ Client<S> where S: Read + Write {
         send_packet(&mut stream, 16, body.as_slice())?
         let received = read_packet(&mut stream)?
         let ack = connack(received, self.options.version, clean)?
+        if self.options.client_id.len() == 0 {
+            self.options.client_id =
+                ack.properties.assigned_client_id.clone() orelse return Result.Err(MqttError.Malformed)
+        } else if ack.properties.assigned_client_id.is_some() {
+            // A CONNACK cannot substitute a different identity for an existing session.
+            return Result.Err(MqttError.Malformed)
+        }
         self.stream = Option.Some(stream)
         self.ever_connected = true
         self.peer = ack.properties.clone()
@@ -2380,4 +2402,114 @@ test "MQTT 5 rejects unsupported subscription controls before queuing or sending
     assert_eq(client.next_id, 0)?
     options.identifier = Option.None
     assert_eq(client.subscribe_with("test", options).unwrap(), 1)?
+}
+
+test "MQTT 5 retains the broker-assigned identity for live and checkpoint reconnect" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let broker = spawn(|| {
+        for step in 0..3 {
+            let mut socket = test_stream(&listener)
+            let mut options = Parse.new(check_header(&mut socket, 16))
+            assert_eq(options.text().unwrap().as_str(), "MQTT")
+            assert_eq(options.u8().unwrap(), 5)
+            assert_eq(options.u8().unwrap() & 2, if step == 0 { 2 } else { 0 })
+            assert_eq(options.u16().unwrap(), 30)
+            let properties_length = options.var().unwrap()
+            options.skip(properties_length).unwrap()
+            assert_eq(options.text().unwrap().as_str(), if step == 0 { "" } else { "node-7" })
+            assert_eq(options.left(), 0)
+            if step == 0 {
+                send_packet(
+                    &mut socket,
+                    32,
+                    numbers([0, 0, 9, 18, 0, 6, 110, 111, 100, 101, 45, 55]).as_slice(),
+                ).unwrap()
+            } else {
+                send_packet(&mut socket, 32, numbers([1, 0, 0]).as_slice()).unwrap()
+            }
+            let mut publish = Parse.new(check_header(&mut socket, if step == 0 { 50 } else { 58 }))
+            assert_eq(publish.text().unwrap().as_str(), "device/ready")
+            assert_eq(publish.u16().unwrap(), 1)
+            assert_eq(publish.var().unwrap(), 0)
+            assert_eq(publish.u8().unwrap(), 49)
+            if step == 2 {
+                send_packet(&mut socket, 64, id_body(1).as_slice()).unwrap()
+                let _ = check_header(&mut socket, 224)
+            }
+        }
+    })
+    let mut options = ConnectOptions.new(Version.V5, "")
+    options.session_expiry = 120
+    let mut client = Client<TcpStream>.new(options.clone())
+    assert(client.session_snapshot("meter").is_err())?
+    let ack = client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap()
+    assert(!ack.session_present)?
+    assert_eq(ack.properties.assigned_client_id, Option.Some("node-7".to_string()))?
+    assert_eq(client.client_id(), "node-7")?
+    let publication = Publish.new("device/ready", "1".as_bytes(), Qos.AtLeastOnce).unwrap()
+    assert_eq(client.publish(publication).unwrap(), Option.Some(1))?
+    let resumed = client.reconnect(|| tcp(address.as_str(), Duration.from_millis(1500)), 1, 0).unwrap()
+    assert(resumed.session_present)?
+    let checkpoint = client.session_snapshot("meter").unwrap()
+    options.clean_start = false
+    assert(Client<TcpStream>.from_session(options.clone(), "meter", checkpoint.as_slice()).is_err())?
+    options.client_id = client.client_id().to_string()
+    drop(client)
+    let mut client = Client<TcpStream>.from_session(options, "meter", checkpoint.as_slice()).unwrap()
+    assert(client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()).unwrap().session_present)?
+    assert(
+        match client.poll().unwrap() {
+            Event.Published(ack) => ack.reason == 0 && ack.id == 1,
+            _ => false,
+        },
+    )?
+    client.disconnect().unwrap()
+    broker.join()
+}
+
+test "MQTT validates broker identity assignment without adopting any failed association" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let broker = spawn(|| {
+        for step in 0..4 {
+            let mut socket = test_stream(&listener)
+            let _ = check_header(&mut socket, 16)
+            let body = match step {
+                0 => numbers([0, 0, 0]), // no assignment
+                1 => numbers([0, 0, 3, 18, 0, 0]), // empty assignment
+                2 => numbers([0, 133, 0]), // broker disallows assignment
+                _ => numbers([0, 0, 4, 18, 0, 1, 120]), // unsolicited reassignment
+            }
+            send_packet(&mut socket, 32, body.as_slice()).unwrap()
+        }
+    })
+    let mut opts = ConnectOptions.new(Version.V5, "")
+    assert(handshake_packet(&opts, false).is_err())?
+    opts.version = Version.V311
+    assert(handshake_packet(&opts, true).is_err())?
+    opts.version = Version.V5
+    let mut client = Client<TcpStream>.new(opts)
+    for step in 0..3 {
+        let reply = client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap())
+        assert(
+            match reply {
+                Result.Err(MqttError.Malformed) => step < 2,
+                Result.Err(MqttError.Rejected(133)) => step == 2,
+                _ => false,
+            },
+        )?
+        assert(!client.connected())?
+        assert_eq(client.client_id(), "")?
+    }
+    let mut client = Client<TcpStream>.new(ConnectOptions.new(Version.V5, "explicit"))
+    assert(
+        match client.connect(tcp(address.as_str(), Duration.from_millis(1500)).unwrap()) {
+            Result.Err(MqttError.Malformed) => true,
+            _ => false,
+        },
+    )?
+    assert_eq(client.client_id(), "explicit")?
+    assert(!client.connected())?
+    broker.join()
 }

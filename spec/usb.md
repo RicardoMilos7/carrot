@@ -8,7 +8,9 @@ emulation or a class driver.
   library is unsafe because the caller vouches for its trust and ABI.
 - **USB2. Descriptors.** Portable parsers bound their reads to the declared
   lengths, validate configuration/interface/endpoint structure, and decode
-  USB strings as UTF-16LE. Unknown class descriptors are skipped. A device
+  USB strings as UTF-16LE. String descriptor zero instead yields the
+  advertised 16-bit language IDs in wire order. Unknown class descriptors
+  are skipped. A device
   snapshot carries its bus/address/speed and owned descriptor fields, not a
   borrowed libusb pointer.
 - **USB3. Ownership.** A device open revalidates its snapshot. The handle

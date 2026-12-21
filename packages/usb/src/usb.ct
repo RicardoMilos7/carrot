@@ -247,6 +247,36 @@ fn parse_configuration(data: [u8]): Result<Configuration, UsbError> {
     Result.Ok(result)
 }
 
+/// Decode the LANGID table from USB string descriptor zero. Preserve the
+/// advertised order; these 16-bit identifiers are not Unicode code points.
+///
+/// ```
+/// # use usb
+/// let raw: [u8; 6] = [6, 3, 0x09, 0x04, 0x11, 0x04]
+/// let languages = usb.parse_string_languages(raw[0..6]).unwrap()
+/// assert_eq(languages[1], 0x0411)
+/// ```
+fn parse_string_languages(data: [u8]): Result<List<u16>, UsbError> {
+    let end = string_descriptor_end(data)?
+    if end < 4 {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    let mut languages = List<u16>.with_capacity((end - 2) / 2)
+    let mut at: usize = 2
+    while at < end {
+        languages.push(word(data, at))
+        at += 2
+    }
+    Result.Ok(languages)
+}
+
+priv fn string_descriptor_end(data: [u8]): Result<usize, UsbError> {
+    if data.len() < 2 || data[1] != 3 || data[0] < 2 || data[0] % 2 != 0 || data[0] as usize > data.len() {
+        return Result.Err(UsbError.BadDescriptor)
+    }
+    Result.Ok(data[0] as usize)
+}
+
 /// Decode one USB string descriptor, replacing malformed UTF-16 surrogate
 /// pairs with U+FFFD. The language ID descriptor at index 0 is not a string.
 ///
@@ -256,10 +286,7 @@ fn parse_configuration(data: [u8]): Result<Configuration, UsbError> {
 /// assert_eq(usb.parse_string_descriptor(raw[0..4]).unwrap().as_str(), "A")
 /// ```
 fn parse_string_descriptor(data: [u8]): Result<String, UsbError> {
-    if data.len() < 2 || data[1] != 3 || data[0] < 2 || data[0] % 2 != 0 || data[0] as usize > data.len() {
-        return Result.Err(UsbError.BadDescriptor)
-    }
-    let end = data[0] as usize
+    let end = string_descriptor_end(data)?
     let mut index: usize = 2
     let mut out = String.new()
     while index < end {
@@ -936,7 +963,23 @@ DeviceHandle {
         parse_configuration(bytes.as_slice())
     }
 
-    /// Read and decode an indexed string descriptor.
+    /// Enumerate the LANGIDs the device advertises for its string descriptors.
+    /// This uses a device-recipient read, without selecting a configuration.
+    ///
+    /// ```
+    /// # use usb
+    /// fn use_it(device: &mut usb.DeviceHandle): Result<List<u16>, usb.UsbError> {
+    ///     device.string_languages(100)
+    /// }
+    /// ```
+    fn string_languages(&mut self, timeout_ms: u32): Result<List<u16>, UsbError> {
+        let setup = Control { request_type: 0, request: 6, value: 0x0300, index: 0 }
+        let bytes = self.control_in(setup, 255, timeout_ms)?
+        parse_string_languages(bytes.as_slice())
+    }
+
+    /// Read and decode an indexed string descriptor. Use `string_languages`
+    /// to select an advertised language rather than assuming a locale.
     ///
     /// ```
     /// # use usb
@@ -1095,4 +1138,15 @@ test "recorded USB composite audio preserves the complete 16-bit length and alte
     for prefix in 0..raw.len() {
         assert(parse_configuration(raw[0..prefix]).err() == Option.Some(UsbError.BadDescriptor))?
     }
+}
+
+test "USB language table keeps declared little-endian IDs in order" {
+    let languages: [u8; 7] = [6, 3, 0x09, 0x04, 0x11, 0x04, 0xff]
+    let parsed = parse_string_languages(languages[0..7])?
+    assert_eq((parsed.len(), parsed[0], parsed[1]), (2, 0x0409, 0x0411))?
+    assert_eq(parse_string_languages(languages[0..5]).err(), Option.Some(UsbError.BadDescriptor))?
+    let empty: [u8; 2] = [2, 3]
+    assert_eq(parse_string_languages(empty[0..2]).err(), Option.Some(UsbError.BadDescriptor))?
+    let wrong_kind: [u8; 4] = [4, 2, 0x09, 0x04]
+    assert_eq(parse_string_languages(wrong_kind[0..4]).err(), Option.Some(UsbError.BadDescriptor))?
 }

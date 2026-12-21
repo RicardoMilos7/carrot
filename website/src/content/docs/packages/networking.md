@@ -329,6 +329,10 @@ fn main(): Result<()> {
 
 Store the checkpoint in a private, atomically replaced file or application database. Pass the same
 broker scope, protocol and client ID when restoring it, then connect to the same broker/account.
+A clean MQTT 5 connection can request a broker-assigned ID with `ConnectOptions.new(Version.V5, "")`.
+Once the connection succeeds, save the assigned value from `client.client_id()` alongside the checkpoint
+and use that nonempty ID when restoring. Automatic reconnects reuse the ID without needing another assignment.
+The broker can decline the assignment; explicit IDs remain supported in both MQTT versions.
 A checkpoint can contain private payloads; it is not encrypted or authenticated. Use a nonzero MQTT 5
 session expiry if the broker should retain its session. Checkpoint writes and broker acknowledgements
 are separate, so handle application work idempotently if the process can crash.

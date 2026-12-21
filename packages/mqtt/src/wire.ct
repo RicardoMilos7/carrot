@@ -103,6 +103,8 @@ struct Properties : Clone, Eq, Debug {
     max_packet_size: Option<u32>,
     retain_available: Option<bool>,
     server_keep_alive: Option<u16>,
+    /// MQTT 5 identifier the broker assigned during the initial CONNECT.
+    assigned_client_id: Option<String>,
     wildcard_subscriptions_available: Option<bool>,
     subscription_ids_available: Option<bool>,
     shared_subscriptions_available: Option<bool>,
@@ -131,6 +133,7 @@ Properties {
             max_packet_size: Option.None,
             retain_available: Option.None,
             server_keep_alive: Option.None,
+            assigned_client_id: Option.None,
             wildcard_subscriptions_available: Option.None,
             subscription_ids_available: Option.None,
             shared_subscriptions_available: Option.None,
@@ -505,7 +508,11 @@ priv fn read_properties(p: &mut Parse, packet_type: u8): Result<Properties, Mqtt
             }
             17 if packet_type == 2 || packet_type == 14 => p.skip(4)?,
             18 if packet_type == 2 => {
-                let _ = p.text()?
+                let id = p.text()?
+                if id.len() == 0 {
+                    return Result.Err(MqttError.Malformed)
+                }
+                out.assigned_client_id = Option.Some(id)
             }
             19 if packet_type == 2 => out.server_keep_alive = Option.Some(p.u16()?),
             21 if packet_type == 2 => {

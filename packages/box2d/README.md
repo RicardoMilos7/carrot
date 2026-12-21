@@ -6,6 +6,7 @@ and all of its children. Removing a body invalidates its shape and joint
 handles; the binding rejects old and foreign handles before native calls.
 Use `ray` for the closest hit, `contacts` for collisions, and
 `sensor_events` for enter/exit notifications without collision response.
+Use `contact_hits` for impacts with a point, normal, and approach speed.
 `ShapeOptions` sets category masks and same-group collision overrides.
 Enable sensor notifications on both the trigger and the visitor.
 
@@ -88,3 +89,24 @@ carrot run packages/box2d/examples/joints.ct -- "$BOX2D_LIB" joints.actual.txt
 
 The example also checks foreign and stale IDs, invalid options, joint slot
 reuse, and the native allocation counter after all worlds drop.
+
+## Contact impacts
+
+Enable reports with `world.enable_hit_events(shape)` on at least one of the
+colliding shapes. Sensors never produce impacts. The usual minimum speed is
+1 m/s; `world.set_hit_threshold` changes it for future steps.
+`world.contact_hits()` copies impacts from the latest step without draining
+it. Read after stepping and before removing shapes if you need every hit.
+Both handles identify the pair; the normal points from `shape_a` toward
+`shape_b`, and `approach_speed` is positive.
+
+```sh
+cc -std=c17 -I "$BOX2D_INCLUDE" packages/box2d/tests/contact_hits_reference.c "$BOX2D_LIB" -lm -o contact_hits_reference
+# Run with the Box2D library on the loader's search path.
+./contact_hits_reference > contact_hits.actual.txt
+carrot run packages/box2d/examples/contact_hits.ct -- "$BOX2D_LIB" contact_hits.actual.txt
+# Or use packages/box2d/tests/contact_hits.txt, captured with Box2D v3.1.1 on Linux x86_64.
+```
+
+The example also checks suppression by speed, opt-out and sensors, stale
+and foreign handles, non-draining reads, and native allocation balance.

@@ -315,6 +315,24 @@ enum Contact : Copy, Clone {
     End(ShapeId, ShapeId),
 }
 
+/// A copied impact from the last simulation step.
+/// The normal points from shape A toward shape B. The positive approach
+/// speed is along that normal and is normally measured in meters per second.
+///
+/// ```
+/// use box2d.ContactHit
+/// fn above_speed(hit: &ContactHit, threshold: f32): bool {
+///     hit.approach_speed > threshold
+/// }
+/// ```
+struct ContactHit : Copy {
+    shape_a: ShapeId,
+    shape_b: ShapeId,
+    point: Vec2,
+    normal: Vec2,
+    approach_speed: f32,
+}
+
 /// Construct a world-coordinate vector.
 ///
 /// ```
@@ -334,6 +352,8 @@ priv fn library_error(failure: LibraryError): BoxError {
 }
 
 priv struct Api {
+    world_set_hit_threshold: c fn(raw.b2WorldId, f32),
+    shape_enable_hit_events: c fn(raw.b2ShapeId, u8),
     prismatic_translation: c fn(raw.b2JointId): f32,
     revolute_angle: c fn(raw.b2JointId): f32,
     distance_length: c fn(raw.b2JointId): f32,
@@ -370,6 +390,14 @@ priv struct Api {
 Api {
     priv unsafe fn load(lib: &Library): Result<Api, BoxError> {
         Result.Ok(Api {
+            world_set_hit_threshold: lib.symbol("b2World_SetHitEventThreshold").map_err(library_error)? as c fn(
+                raw.b2WorldId,
+                f32,
+            ),
+            shape_enable_hit_events: lib.symbol("b2Shape_EnableHitEvents").map_err(library_error)? as c fn(
+                raw.b2ShapeId,
+                u8,
+            ),
             prismatic_translation: lib.symbol("b2PrismaticJoint_GetTranslation").map_err(library_error)? as c fn(
                 raw.b2JointId,
             ): f32,
@@ -813,6 +841,26 @@ World {
         }
     }
 
+    /// Toggle impact notifications for one live shape. One participant is
+    /// enough to opt in. Sensors never produce impacts. This does not change
+    /// begin/end notifications or discard impacts already reported this step.
+    ///
+    /// ```
+    /// use box2d.{BoxError, ShapeId, World}
+    /// fn track_impacts(w: &mut World, player: ShapeId): Result<(), BoxError> {
+    ///     w.enable_hit_events(player)
+    /// }
+    /// ```
+    fn enable_hit_events(&mut self, id: ShapeId, enabled: bool = true): Result<(), BoxError> {
+        for entry in self.shapes.iter() {
+            if entry.id == id {
+                unsafe { (self.api.shape_enable_hit_events)(entry.native, if enabled { 1 } else { 0 }) }
+                return Result.Ok(())
+            }
+        }
+        Result.Err(BoxError.InvalidHandle)
+    }
+
     /// Destroy the shape and let Box2D update body mass.
     ///
     /// ```
@@ -1125,6 +1173,65 @@ World {
         Result.Ok(values)
     }
 
+    /// Set the minimum approach speed for future impact events. By default
+    /// Box2D reports impacts strictly above 1 meter per second. Zero accepts
+    /// positive speeds, and negative or nonfinite thresholds are rejected.
+    ///
+    /// ```
+    /// use box2d.{BoxError, World}
+    /// fn tune(w: &mut World): Result<(), BoxError> {
+    ///     w.set_hit_threshold(3.0)
+    /// }
+    /// ```
+    fn set_hit_threshold(&mut self, speed: f32): Result<(), BoxError> {
+        if !speed.is_finite() || speed < 0.0 {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        unsafe { (self.api.world_set_hit_threshold)(self.world, speed) }
+        Result.Ok(())
+    }
+
+    /// Copy impacts from the latest step. This call does not drain the
+    /// events. A subsequent step replaces them, and hits referring to removed
+    /// shapes are omitted. An earlier returned list remains owned by you.
+    ///
+    /// ```
+    /// use box2d.{BoxError, ContactHit, World}
+    /// fn impacts(w: &World): Result<List<ContactHit>, BoxError> {
+    ///     w.contact_hits()
+    /// }
+    /// ```
+    fn contact_hits(&self): Result<List<ContactHit>, BoxError> {
+        unsafe {
+            let events = (self.api.world_get_contact_events)(self.world)
+            if events.hitCount < 0 || events.hitCount > 32768 {
+                return Result.Err(BoxError.Limit)
+            }
+            if events.hitCount == 0 {
+                return Result.Ok(List.new())
+            }
+            if events.hitEvents.is_null() {
+                return Result.Err(BoxError.Native)
+            }
+            let mut hits = List<ContactHit>.with_capacity(events.hitCount as usize)
+            for i in 0..events.hitCount as usize {
+                let item = *(events.hitEvents + i)
+                if let Option.Some(a) = self.shape_for(item.shapeIdA) {
+                    if let Option.Some(b) = self.shape_for(item.shapeIdB) {
+                        hits.push(ContactHit {
+                            shape_a: a,
+                            shape_b: b,
+                            point: item.point,
+                            normal: item.normal,
+                            approach_speed: item.approachSpeed,
+                        })
+                    }
+                }
+            }
+            Result.Ok(hits)
+        }
+    }
+
     /// Copy enter/exit notifications for live shapes from the latest step.
     /// A removed shape cannot be referenced by a new event.
     ///
@@ -1323,6 +1430,13 @@ test "Box2D v3.1 native layout invariants" {
     assert_eq(raw.b2RayResult.fields[4].offset, 28)?
     assert_eq(raw.b2RayResult.fields[5].offset, 32)?
     assert_eq(raw.b2RayResult.fields[6].offset, 36)?
+    assert_eq(raw.b2ContactHitEvent.size(), 36)?
+    assert_eq(raw.b2ContactHitEvent.align(), 4)?
+    assert_eq(raw.b2ContactHitEvent.fields[0].offset, 0)?
+    assert_eq(raw.b2ContactHitEvent.fields[1].offset, 8)?
+    assert_eq(raw.b2ContactHitEvent.fields[2].offset, 16)?
+    assert_eq(raw.b2ContactHitEvent.fields[3].offset, 24)?
+    assert_eq(raw.b2ContactHitEvent.fields[4].offset, 32)?
     assert_eq(raw.b2ContactEvents.size(), 40)?
     assert_eq(raw.b2ContactEvents.align(), 8)?
     assert_eq(raw.b2ContactEvents.fields[0].offset, 0)?
