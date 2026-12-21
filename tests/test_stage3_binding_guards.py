@@ -1,14 +1,25 @@
 #!/usr/bin/env python3
 """Host and sanitizer controls for the native binding acceptance runner."""
 
+from contextlib import redirect_stderr, redirect_stdout
 import ctypes
 import errno
+from io import StringIO
 from pathlib import Path
+from subprocess import CompletedProcess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from check_stage3_bindings import assert_native_darwin, assert_native_windows, pe_machine, runtime_env, sanitizer_settings
+from check_stage3_bindings import (
+    assert_native_darwin,
+    assert_native_windows,
+    c_link,
+    pe_machine,
+    run_raylib_softpipe,
+    runtime_env,
+    sanitizer_settings,
+)
 from check_stage3_headless_bindings import provider_files
 
 
@@ -131,6 +142,46 @@ class SdlProviderGuard(unittest.TestCase):
             self.assertEqual(unrelated["SDL_DYNAMIC_API"], "external")
         self.assertEqual(inherited["SDL_VIDEO_DRIVER"], "DISPLAY")
 
+
+class NativeLinkGuard(unittest.TestCase):
+    def test_msvc_types_only_the_c_source_and_passes_import_library_to_linker(self):
+        work = Path("native workspace")
+        cc = work / "Visual Studio" / "cl.exe"
+        sdk = work / "pinned SDK"
+        source = work / "reference fixture.c"
+        library = sdk / "box2d import.lib"
+        output = work / "reference oracle.exe"
+        with patch("check_stage3_bindings.run") as run:
+            c_link(cc, True, ["/W4"], source, sdk, library, output, work)
+        run.assert_called_once_with(
+            [cc, "/nologo", "/std:c17", "/I", sdk, "/W4", "/UNDEBUG",
+             f"/Tc{source}", f"/Fe:{output}", "/link", library],
+            cwd=work,
+        )
+
+
+class RaylibRendererGuard(unittest.TestCase):
+    def run_with_output(self, renderers, status=0, stderr=""):
+        argv = [Path("raylib-window-reference")]
+        log = "".join(f"INFO:     > Renderer: {renderer}\n" for renderer in renderers)
+        completed = CompletedProcess(argv, status, log, stderr)
+        with patch("check_stage3_bindings.run", return_value=completed) as run:
+            run_raylib_softpipe(argv, cwd=Path("."), env={}, contexts=2)
+        run.assert_called_once_with(argv, cwd=Path("."), env={}, capture=True, check=False)
+
+    def test_exact_software_renderer_required_for_each_context(self):
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            self.run_with_output(["softpipe", "softpipe"])
+            for renderers in ([], ["softpipe"], ["softpipe", "llvmpipe (LLVM)"]):
+                with self.subTest(renderers=renderers), self.assertRaisesRegex(ValueError, "expected 2 softpipe"):
+                    self.run_with_output(renderers)
+
+    def test_real_upstream_leak_output_still_fails_with_expected_renderer(self):
+        report = "LeakSanitizer: detected memory leaks\n"
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors:
+            with self.assertRaisesRegex(ValueError, "failed with status 23"):
+                self.run_with_output(["softpipe", "softpipe"], 23, report)
+        self.assertIn(report, errors.getvalue())
 
 class SanitizerGuard(unittest.TestCase):
     def test_undefined_behavior_is_fatal_with_or_without_leak_detection(self):

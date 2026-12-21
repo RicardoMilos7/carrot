@@ -107,12 +107,12 @@ if ! command -v xvfb-run >/dev/null || [[ ! -f $mesa_dri ]]; then
     exit 1
 fi
 
-# Xvfb owns this display. Mesa renders in software; exercises need no physical
-# GPU, gamepad, audio device, or desktop session.
+# Xvfb owns this display. The harness selects and verifies Mesa softpipe; no
+# physical GPU, gamepad, audio device, or desktop session is needed.
 for profile in debug release; do
     mode=()
     if [[ $profile == release ]]; then mode=(--release); fi
-    echo "Raylib software GL and headless image lifetimes ($profile)"
+    echo "Raylib softpipe GL and headless image lifetimes ($profile)"
     if ! xvfb-run -a python3 tests/check_stage3_bindings.py "${common[@]}" "${raylib[@]}" \
         --raylib-display --raylib-mesa-dri "$mesa_dri" "${mode[@]}"; then
         echo "Raylib software display lifetimes failed ($profile)." >&2

@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.22)
 project(carrot_stage3_headless_providers LANGUAGES C CXX)
 
+# Cocoa sources are compiled in more than one child project. Initialize
+# Objective-C at the root so all targets have its generator rules.
+if(APPLE)
+    enable_language(OBJC)
+endif()
+
 # Compile only the pinned runtime libraries, without fetching dependencies or
 # building upstream examples, tests, or any display-dependent fixtures.
 set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)

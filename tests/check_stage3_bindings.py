@@ -172,8 +172,10 @@ def verify_sdk(name, include, arch, system, cc, msvc, cflags, work):
 
 def c_link(cc, msvc, cflags, source, include, library, output, work):
     if msvc:
-        flags = ["/nologo", "/TC", "/std:c17", "/I", include, *cflags, "/UNDEBUG",
-                 source, library, f"/Fe:{output}"]
+        # /TC would classify the import library as C source. Type only the
+        # fixture itself and pass the pinned .lib directly to the linker.
+        flags = ["/nologo", "/std:c17", "/I", include, *cflags, "/UNDEBUG",
+                 f"/Tc{source}", f"/Fe:{output}", "/link", library]
     else:
         flags = ["-std=c17", "-I", include, *cflags, "-UNDEBUG", source, library]
         if os.name != "nt":
@@ -232,10 +234,28 @@ def raylib_mesa_env(cc, cflags, driver, work, env):
         preload += ":" + env["LD_PRELOAD"]
     return env | {
         "LD_PRELOAD": preload,
-        "LIBGL_ALWAYS_SOFTWARE": "1",
+        "LIBGL_ALWAYS_SOFTWARE": "true",
+        # Use Mesa's non-LLVM software pipeline for the strict leak check.
+        "GALLIUM_DRIVER": "softpipe",
         "LIBGL_DRIVERS_PATH": str(driver.parent),
         "CARROT_TEST_MESA_DRI": str(driver),
     }
+
+
+def run_raylib_softpipe(argv, *, cwd, env, contexts):
+    result = run(argv, cwd=cwd, env=env, capture=True, check=False)
+    # Keep both the renderer evidence and any complete upstream LSan report
+    # in the CI log, even if the native C control fails before the wrapper.
+    print(result.stdout, end="", flush=True)
+    print(result.stderr, end="", file=sys.stderr, flush=True)
+    if result.returncode:
+        raise ValueError(f"{Path(argv[0]).name} failed with status {result.returncode}")
+    renderers = []
+    for line in result.stdout.splitlines():
+        if line.startswith("INFO:") and line[5:].lstrip().startswith("> Renderer:"):
+            renderers.append(line.split("Renderer:", 1)[1].strip())
+    if renderers != ["softpipe"] * contexts:
+        raise ValueError(f"{Path(argv[0]).name} expected {contexts} softpipe contexts, got {renderers!r}")
 
 
 def destructor_provider(cc, cflags, tag, library, include, work):
@@ -263,16 +283,19 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
     package = ROOT / "packages" / name
     profile = ["--release"] if args.release else []
 
-    def fixture(example, *fixture_args, audit=None, expected_output=None, run_env=None):
+    def fixture(example, *fixture_args, audit=None, expected_output=None, run_env=None, softpipe_contexts=None):
         provider = library
         if args.audit_destructors and audit is not None:
             provider = destructor_provider(cc, args.cflag, audit, library, include, work)
         binary = work / (name + "-" + example + EXE)
         run([carrot, "build", "--offline", "-j1", *profile, *flags,
              package / "examples" / (example + ".ct"), "-o", binary], cwd=work, env=process_env)
-        result = run([binary, provider, *fixture_args], cwd=work,
-                     env=process_env if run_env is None else run_env,
-                     capture=expected_output is not None)
+        argv = [binary, provider, *fixture_args]
+        child_env = process_env if run_env is None else run_env
+        if softpipe_contexts is not None:
+            run_raylib_softpipe(argv, cwd=work, env=child_env, contexts=softpipe_contexts)
+            return
+        result = run(argv, cwd=work, env=child_env, capture=expected_output is not None)
         if expected_output is not None:
             print(result.stdout, end="")
             if result.stderr:
@@ -307,9 +330,11 @@ def verify_runtime(name, include, library, link_lib, cc, msvc, args, carrot, wor
                 oracle = work / "raylib-window-reference"
                 c_link(sanitizer_cc, False, [*args.cflag, "-g", "-fsanitize=leak"],
                        package / "tests/window_reference.c", include, link_lib, oracle, work)
-                run([oracle], cwd=work, env=display_env)
-            fixture("hidden", audit="RAYLIB_WINDOW", run_env=display_env)
-            fixture("scene", package / "tests/triangle.obj", run_env=display_env)
+                run_raylib_softpipe([oracle], cwd=work, env=display_env, contexts=2)
+            fixture("hidden", audit="RAYLIB_WINDOW", run_env=display_env,
+                    softpipe_contexts=2 if args.raylib_mesa_dri else None)
+            fixture("scene", package / "tests/triangle.obj", run_env=display_env,
+                    softpipe_contexts=1 if args.raylib_mesa_dri else None)
         else:
             print("NOT RUN raylib window/texture ownership: supply --raylib-display on an authorized display.")
     elif name == "sdl3":
@@ -349,7 +374,7 @@ def main():
     parser.add_argument("--raylib-display", action="store_true",
                         help="also run hidden raylib window/texture checks on your preconfigured display")
     parser.add_argument("--raylib-mesa-dri", type=Path, metavar="SWRAST_DRI_SO",
-                        help="pin the given Mesa software driver for Linux raylib display leak checks")
+                        help="pin the given Mesa DRI module and require softpipe for Linux raylib display leak checks")
     parser.add_argument("--audit-destructors", action="store_true",
                         help="count actual native releases on Linux; Box2D checks its own allocation counter")
     parser.add_argument("--require-runtime", action="store_true",
