@@ -31,7 +31,13 @@ sums of squares. A uniform histogram includes its upper edge in the last
 bin. Complex FFTs use an unscaled forward transform and a 1/n-scaled
 inverse. Radix 2 handles powers of two, factors 2/3/5/7 are decomposed, and
 Bluestein handles other lengths. A real transform returns only the
-nonredundant bins. Convolution zero pads rather than wrapping. The
+nonredundant bins with exact-zero imaginary DC and even Nyquist components.
+`inverse_real_fft` takes those bins and the original length (1 through 2^20),
+requires exactly floor(n/2)+1 finite bins, ignores the finite imaginary parts
+of the self-conjugate endpoints, and restores n real samples with 1/n scaling.
+Its embedded NumPy fixture compares the same bins at lengths 6 and 7,
+including a nonzero imaginary part in the highest bin. Convolution zero
+pads rather than wrapping. The
 absolute-tolerance fixtures are not a relative error guarantee near zero.
 
 ## D3N3. Geometry, graphs and indexes (#1303, #1304)

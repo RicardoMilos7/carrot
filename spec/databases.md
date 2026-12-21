@@ -254,9 +254,11 @@ Stage 3, issue #603. Lives inside the existing `db` package (`use db`), layered 
   only; MySQL returns `DbError.Unsupported`), conflict-ignore syntax (`INSERT OR IGNORE`, `INSERT IGNORE`,
   `ON CONFLICT DO NOTHING`), offset-without-limit rendering, and migrations-table DDL. `Select`, `Insert`, `Update`,
   and `Delete` compile to a `BuiltQuery { sql, params }` using bound parameters exclusively: values are never spliced
-  into SQL text. `Expr` builds composable `WHERE`/`HAVING` predicates (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `Like`,
+  into SQL text. `Expr` builds composable `JOIN ... ON`/`WHERE`/`HAVING` predicates (`Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `Like`,
   `IsNull`, `IsNotNull`, `In`, `NotIn`, `Between`, `EqCol`, `And`, `Or`, `Not`); an empty `In` renders as `1 = 0` and
-  an empty `NotIn` as `1 = 1`.
+  an empty `NotIn` as `1 = 1`. `Select.alias` and `Select.join_on` can alias the base or joined
+  relation for self-joins. Aliases are single quoted identifiers, not qualified names; an empty alias
+  omits `AS`. `JOIN ... ON` predicates bind parameters in written join order before later clauses.
 - **QB2.** `FromValue` decodes a `Value` into `Value`, `bool`, `i8`/`i16`/`i32`/`i64`/`isize`,
   `u8`/`u16`/`u32`/`u64`/`usize`, `f32`/`f64`, `String`, `List<u8>`, and `Option<T>`, reporting `DbError.Type` on
   mismatch or integer overflow. `FromRow` is a derivable interface (`spec/reflection.md`) that decodes each struct field

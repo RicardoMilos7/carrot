@@ -1,4 +1,4 @@
-//! Bounded memory codecs, fixed-buffer playback and streaming capture through miniaudio.
+//! Bounded memory codecs, playback and streaming capture through miniaudio.
 priv use std.dylib.{Library, LibraryError}
 priv use std.target.{Os, os}
 
@@ -534,6 +534,96 @@ Audio {
         Pcm.new(pcm.rate, pcm.channels, output)
     }
 
+    /// Open an owned output stream with an empty, bounded queue. To queue
+    /// audio before starting the device, use `stream_prefilled` instead.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn silent_stream(audio: &Audio): Result<PlaybackStream, AudioError> {
+    ///     audio.stream(48000, 2, 2048, Backend.Null)
+    /// }
+    /// ```
+    fn stream(
+        &self,
+        rate: u32,
+        channels: u32,
+        capacity_frames: usize,
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        let empty: [f32; 0] = []
+        self.stream_prefilled(rate, channels, capacity_frames, empty[0..0], backend)
+    }
+
+    /// Copy the initial interleaved frames into the queue before starting the
+    /// device. Use `write` on the owner thread to keep the queue filled.
+    ///
+    /// ```
+    /// use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+    /// fn silent_stream(audio: &Audio, initial: [f32]): Result<PlaybackStream, AudioError> {
+    ///     audio.stream_prefilled(48000, 2, 2048, initial, Backend.Null)
+    /// }
+    /// ```
+    fn stream_prefilled(
+        &self,
+        rate: u32,
+        channels: u32,
+        capacity_frames: usize,
+        initial: [f32],
+        backend: Backend = Backend.Default,
+    ): Result<PlaybackStream, AudioError> {
+        if !valid_format(channels, rate) || capacity_frames == 0 {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        let channel_count = channels as usize
+        if capacity_frames > MAX / channel_count || initial.len() > capacity_frames * channel_count {
+            return Result.Err(AudioError.Limit)
+        }
+        if initial.len() % channel_count != 0 || !finite_samples(initial) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        unsafe {
+            let native = self.native.get()
+            let library = &native.library
+            let start = library.symbol("cma_stream_start").map_err(library_error)? as c fn(
+                u32,
+                u32,
+                u32,
+                u8,
+                CPtr<f32>,
+                u32,
+                CPtr<CPtr<raw.cma_stream>>,
+            ): i32
+            let write_native = library.symbol("cma_stream_write").map_err(library_error)? as StreamWrite
+            let queued = library.symbol("cma_stream_queued").map_err(library_error)? as StreamQueued
+            let underrun = library.symbol("cma_stream_underrun").map_err(library_error)? as StreamUnderrun
+            let close = library.symbol("cma_stream_close").map_err(library_error)? as StreamClose
+            let mut handle = CPtr<raw.cma_stream>.null()
+            let input = if initial.is_empty() { CPtr<f32>.null() } else { (&initial[0]) as CPtr<f32> }
+            let status = start(
+                capacity_frames as u32,
+                channels,
+                rate,
+                if backend == Backend.Null { 1 } else { 0 },
+                input,
+                (initial.len() / channel_count) as u32,
+                (&mut handle) as CPtr<CPtr<raw.cma_stream>>,
+            )
+            native.check(status)?
+            if handle.is_null() {
+                return Result.Err(AudioError.Native(-1, "null streaming playback handle".to_string()))
+            }
+            Result.Ok(PlaybackStream {
+                native: self.native.clone(),
+                handle,
+                channels,
+                write_native,
+                queued,
+                underrun,
+                close,
+            })
+        }
+    }
+
     /// Start playback from a private fixed buffer. The native callback copies
     /// samples or fills silence without calling Carrot or allocating.
     ///
@@ -604,6 +694,112 @@ Playback {
 Playback : Drop {
     fn drop(&mut self) {
         unsafe { (self.native.get().close)(self.handle) }
+    }
+}
+
+priv type StreamWrite = c fn(CPtr<raw.cma_stream>, CPtr<f32>, u32, CPtr<u32>): i32
+priv type StreamQueued = c fn(CPtr<raw.cma_stream>): u32
+priv type StreamUnderrun = c fn(CPtr<raw.cma_stream>): u64
+priv type StreamClose = c fn(CPtr<raw.cma_stream>)
+
+priv fn finite_samples(samples: [f32]): bool {
+    for sample in samples {
+        if !sample.is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+/// Owns a running output device and its preallocated PCM queue. The native
+/// callback reads only that queue and fills any missing frames with silence.
+/// Dropping the stream stops playback and discards queued samples.
+///
+/// ```
+/// use miniaudio.PlaybackStream
+/// fn out_of_audio(stream: &PlaybackStream): bool {
+///     stream.queued_frames() == 0
+/// }
+/// ```
+struct PlaybackStream {
+    priv native: Shared<Native>,
+    priv handle: CPtr<raw.cma_stream>,
+    priv channels: u32,
+    priv write_native: StreamWrite,
+    priv queued: StreamQueued,
+    priv underrun: StreamUnderrun,
+    priv close: StreamClose,
+}
+
+PlaybackStream {
+    /// Copy the accepted prefix of complete interleaved frames into the queue.
+    /// Never waits for room. If the count is smaller than the input frame count,
+    /// keep the unaccepted tail and retry it later.
+    ///
+    /// ```
+    /// use miniaudio.{AudioError, PlaybackStream}
+    /// fn write_stereo(stream: &mut PlaybackStream): Result<usize, AudioError> {
+    ///     let samples = [0.0 as f32, 0.25, 0.5, 0.75]
+    ///     stream.write(samples[0..4])
+    /// }
+    /// ```
+    fn write(&mut self, samples: [f32]): Result<usize, AudioError> {
+        if samples.len() > MAX {
+            return Result.Err(AudioError.Limit)
+        }
+        let channel_count = self.channels as usize
+        if samples.len() % channel_count != 0 || !finite_samples(samples) {
+            return Result.Err(AudioError.InvalidArgument)
+        }
+        if samples.is_empty() {
+            return Result.Ok(0)
+        }
+        let frames = samples.len() / channel_count
+        let mut written: u32 = 0
+        unsafe {
+            let status = (self.write_native)(
+                self.handle,
+                (&samples[0]) as CPtr<f32>,
+                frames as u32,
+                (&mut written) as CPtr<u32>,
+            )
+            self.native.get().check(status)?
+        }
+        if written as usize > frames {
+            return Result.Err(AudioError.Limit)
+        }
+        Result.Ok(written as usize)
+    }
+
+    /// Snapshot of frames still available to the native callback. It may
+    /// decrease immediately and does not measure hardware presentation.
+    ///
+    /// ```
+    /// use miniaudio.PlaybackStream
+    /// fn needs_refill(stream: &PlaybackStream): bool {
+    ///     stream.queued_frames() < 512
+    /// }
+    /// ```
+    fn queued_frames(&self): usize {
+        unsafe { (self.queued)(self.handle) as usize }
+    }
+
+    /// Count of device frames replaced with silence when the queue ran dry.
+    ///
+    /// ```
+    /// use miniaudio.PlaybackStream
+    /// fn missed_audio(stream: &PlaybackStream): bool {
+    ///     stream.underrun_frames() > 0
+    /// }
+    /// ```
+    fn underrun_frames(&self): u64 {
+        unsafe { (self.underrun)(self.handle) }
+    }
+}
+
+PlaybackStream : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.close)(self.handle) }
     }
 }
 

@@ -12,6 +12,7 @@ use signal.{
     convolution,
     fft,
     histogram,
+    inverse_real_fft,
     linear_fit,
     real_fft,
     window,

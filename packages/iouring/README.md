@@ -8,7 +8,11 @@ probing. A task may wait on the ring or an explicitly registered eventfd
 using standard reactor readiness. Registered file tables can be updated while
 idle. Use `register_empty_files` to reserve a table up front, then
 `update_files` to populate individual slots. Vacant slots cannot be used
-for I/O. NOP and fsync never hand the kernel an application-memory pointer.
+for I/O. On supporting kernels, `open_path_registered` and
+`open_at_registered` open directly into a vacant slot instead of allocating
+a process descriptor. A successful completion reports zero with no
+`Completion.file`; use the slot you supplied for subsequent I/O.
+NOP and fsync never hand the kernel an application-memory pointer.
 
 Non-Linux hosts return `Unsupported`. The benchmark below needs a native
 Linux ring; it exits with an explicit skip if setup is denied.

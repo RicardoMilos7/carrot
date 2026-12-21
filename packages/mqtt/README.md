@@ -22,6 +22,13 @@ and neither path allows insecure verification or plaintext fallback.
   delivery within a live process. Set `Publish.retain` for retained publishes.
   MQTT 5 inbound topic aliases resolve per connection; outbound aliases
   are validated against the peer and replays send full topic names.
+- MQTT 5 publishers and Wills can carry a payload format, message expiry,
+  content type, response topic and opaque correlation bytes. For request/reply,
+  subscribe to the response topic first, then include it and a correlation ID
+  on the request. The responder publishes to that topic and echoes the ID.
+  The client exposes incoming metadata and any broker-provided subscription IDs.
+  When a Will is configured, set `ConnectOptions.will_delay` to delay broker
+  publication after an unexpected disconnect.
 - `poll_with_reconnect` retries transport failures using a caller-supplied
   opener and bounded exponential backoff. A reconnect keeps in-flight
   IDs for a resumed broker session, or reestablishes subscriptions and
@@ -36,7 +43,8 @@ and neither path allows insecure verification or plaintext fallback.
 - A checkpoint contains protocol version, client ID, the application’s broker
   scope, acknowledged subscriptions, outgoing in-flight work, and incoming
   QoS 2 records waiting for PUBREL. It excludes negotiated connection state,
-  topic-alias mappings and sockets. Use the same endpoint/account and
+  topic-alias mappings and sockets. It preserves application metadata and
+  can read legacy version-1 checkpoints. Use the same endpoint/account and
   `clean_start = false` on restore. MQTT 5 needs a nonzero session expiry to
   retain broker state across reconnects. Limit checkpoints to private trusted
   storage: they contain message contents and carry no authentication.

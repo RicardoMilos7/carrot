@@ -83,6 +83,32 @@ fn main(): Result<()> {
 }
 ```
 
+### Join with more than a column equality
+
+Use `join_on` for several matching conditions or a bound filter. Put the filter in
+`ON` rather than `WHERE` when a left join should keep unmatched rows. Use
+`alias` on the base table and `alias:` on the join to refer to the same table twice.
+
+```carrot
+use db.{Dialect, Expr, JoinKind, Value, select}
+
+fn main(): Result<()> {
+    let on = Expr.and(
+        Expr.eq_col("e.manager_id", "m.id"),
+        Expr.eq("m.active", Value.Bool(true)),
+    )
+    let query = select("employees")
+        .alias("e")
+        .column("e.id")
+        .column_as("m.name", "manager")
+        .join_on(JoinKind.Left, "employees", on, alias: "m")
+        .where_gt("e.id", Value.Int(100))
+        .build(Dialect.Postgres)?
+    assert_eq(query.params, [Value.Bool(true), Value.Int(100)].to_list())
+    Result.Ok(())
+}
+```
+
 ## Schema migrations
 
 Use `load_migrations`, `Migrator`, and `run_migrate_cli` in `db` to manage versioned `<version>_<name>.up.sql` and

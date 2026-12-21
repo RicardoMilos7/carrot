@@ -1,7 +1,7 @@
 # miniaudio 0.11.23
 
 Memory WAV/FLAC decoding, IEEE float WAV and optional lossless PCM16 FLAC
-encoding, fixed-buffer playback, and bounded audio capture. File codecs do
+encoding, fixed-buffer and streaming playback, and bounded audio capture. File codecs do
 not require a device. The Null backend plays and records silence without
 accessing an audio card.
 
@@ -33,6 +33,31 @@ Dropping `Playback` stops the device and joins callback use before freeing
 the context and its samples. Decode output is bounded and not returned
 partially on error. MP3 support is disabled. Upstream miniaudio handles FLAC
 decoding, and the optional libFLAC bridge adds in-memory PCM16 encoding.
+
+## Stream playback without a realtime Carrot closure
+
+Use `Audio.stream` for an empty queue or `Audio.stream_prefilled` to queue an
+initial block before startup. Generate or decode interleaved samples on your
+own thread, then call `PlaybackStream.write` to enqueue them. It returns a
+frame count without waiting for space; keep the unaccepted tail for the next
+write. Use `queued_frames` as a refill hint and `underrun_frames` to detect
+gaps. The callback never calls app code: it copies up to two spans from the
+fixed ring and writes silence for any missing frames. Dropping the stream
+stops the device and discards buffered frames.
+
+```carrot
+use miniaudio.{Audio, AudioError, Backend, PlaybackStream}
+
+fn new_stream(audio: &Audio, initial: [f32]): Result<PlaybackStream, AudioError> {
+    audio.stream_prefilled(48000, 2, 2048, initial, Backend.Null)
+}
+```
+
+With a built bridge, run `carrot run packages/miniaudio/examples/stream_null.ct -- /tmp/libcarrot_miniaudio.so`
+for a real Null-device refill/underrun smoke test. The deterministic native
+ring test additionally verifies sample order and wraparound without a device.
+Older ABI-1 bridges still work for their original APIs; rebuild for streaming
+playback.
 
 ## Convert and filter PCM
 

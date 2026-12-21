@@ -1,0 +1,35 @@
+use std.env.args
+use std.time
+
+use miniaudio.{Audio, Backend}
+
+fn main(): Result<()> {
+    let argv = args()
+    assert_eq(argv.len(), 2)
+    let audio = unsafe { Audio.open_path(argv[1].as_str())? }
+    let initial = [0.125 as f32, -0.125, 0.25, -0.25]
+    assert(audio.stream(48000, 2, 0, Backend.Null).is_err())
+    assert(audio.stream(48000, 2, usize.MAX, Backend.Null).is_err())
+    assert(audio.stream_prefilled(48000, 2, 1, initial[0..4], Backend.Null).is_err())
+    assert(audio.stream_prefilled(48000, 2, 32, initial[0..1], Backend.Null).is_err())
+    let nonfinite = [f32.NAN, f32.INFINITY]
+    assert(audio.stream_prefilled(48000, 2, 32, nonfinite[0..2], Backend.Null).is_err())
+    let mut stream = audio.stream_prefilled(48000, 2, 512, initial[0..4], Backend.Null)?
+    drop(audio)
+    let empty: [f32; 0] = []
+    assert_eq(stream.write(empty[0..0])?, 0)
+    assert(stream.write(initial[0..1]).is_err())
+    assert(stream.write(nonfinite[0..2]).is_err())
+    for _ in 0..100 {
+        if stream.underrun_frames() > 0 {
+            break
+        }
+        time.sleep(Duration.from_millis(5))
+    }
+    assert(stream.underrun_frames() > 0)
+    assert_eq(stream.queued_frames(), 0)
+    assert_eq(stream.write(initial[0..4])?, 2)
+    drop(stream)
+    println("miniaudio Null streaming playback: refill, underrun and teardown")
+    Result.Ok(())
+}

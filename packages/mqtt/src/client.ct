@@ -12,7 +12,9 @@ priv use wire.{
     Qos,
     Version,
     filter,
+    has_publish_metadata,
     put_binary,
+    put_publish_metadata,
     put_text,
     put_u16,
     put_u32,
@@ -85,6 +87,9 @@ struct ConnectOptions : Clone {
     session_expiry: u32,
     topic_alias_maximum: u16,
     last_will: Option<Publish>,
+    /// MQTT 5 seconds to delay publishing the Will after unexpected disconnect.
+    /// The broker may publish sooner if the session expires first.
+    will_delay: Option<u32>,
     properties: Properties,
 }
 
@@ -105,6 +110,7 @@ ConnectOptions {
             session_expiry: 0,
             topic_alias_maximum: 0,
             last_will: Option.None,
+            will_delay: Option.None,
             properties: Properties.new(),
         }
     }
@@ -219,6 +225,9 @@ priv fn handshake_packet(opts: &ConnectOptions, clean: bool): Result<List<u8>, M
     if opts.client_id.len() == 0 || opts.topic_alias_maximum > MAX_ALIASES {
         return Result.Err(MqttError.Malformed)
     }
+    if opts.will_delay.is_some() && (opts.version != Version.V5 || opts.last_will.is_none()) {
+        return Result.Err(MqttError.State)
+    }
     let mut body = List<u8>.new()
     put_text(&mut body, "MQTT")?
     body.push(if opts.version == Version.V5 { 5 } else { 4 })
@@ -253,8 +262,18 @@ priv fn handshake_packet(opts: &ConnectOptions, clean: bool): Result<List<u8>, M
         topic(will.topic.as_str())?
         if opts.version == Version.V5 {
             let mut props = List<u8>.new()
-            put_user(&mut props, &will.properties)?
+            if let Option.Some(delay) = opts.will_delay {
+                props.push(24)
+                put_u32(&mut props, delay)
+            }
+            if will.properties.topic_alias.is_some() {
+                return Result.Err(MqttError.State)
+            }
+            validate_publish_payload(&will)?
+            put_publish_metadata(&mut props, &will.properties, false)?
             append_props(&mut body, &props)?
+        } else if will.properties.topic_alias.is_some() || has_publish_metadata(&will.properties) {
+            return Result.Err(MqttError.State)
         }
         put_text(&mut body, will.topic.as_str())?
         put_binary(&mut body, will.payload.as_slice())?
@@ -289,6 +308,13 @@ priv fn id_body(id: u16): List<u8> {
     body
 }
 
+priv fn validate_publish_payload(item: &Publish): Result<(), MqttError> {
+    if item.properties.payload_utf8.unwrap_or(false) {
+        let _ = str.from_utf8(item.payload.as_slice()).map_err(|_| MqttError.Malformed)?
+    }
+    Result.Ok(())
+}
+
 priv fn publish_packet(item: &Publish, version: Version, peer_alias: u16, id: u16, duplicate: bool): Result<
     (u8, List<u8>),
     MqttError,
@@ -311,9 +337,10 @@ priv fn publish_packet(item: &Publish, version: Version, peer_alias: u16, id: u1
             props.push(35)
             put_u16(&mut props, alias)
         }
-        put_user(&mut props, &item.properties)?
+        validate_publish_payload(item)?
+        put_publish_metadata(&mut props, &item.properties, false)?
         append_props(&mut body, &props)?
-    } else if item.properties.topic_alias.is_some() || item.properties.user.len() > 0 {
+    } else if item.properties.topic_alias.is_some() || has_publish_metadata(&item.properties) {
         return Result.Err(MqttError.State)
     }
     body.extend_from_slice(item.payload.as_slice())
@@ -406,24 +433,27 @@ priv fn snapshot_cap(size: usize): Result<(), MqttError> {
     }
 }
 
-priv fn write_snapshot_publish(out: &mut List<u8>, item: &Publish): Result<(), MqttError> {
+priv fn write_snapshot_publish(out: &mut List<u8>, item: &Publish, inbound: bool): Result<(), MqttError> {
     put_text(out, item.topic.as_str())?
     out.push(item.qos.bits() | (if item.retain { 4 } else { 0 }) | (if item.duplicate { 8 } else { 0 }))
-    if item.properties.user.len() > MAX_PENDING || item.payload.len() > MAX_PACKET {
+    if item.payload.len() > MAX_PACKET {
         return Result.Err(MqttError.Limit)
     }
-    out.push(item.properties.user.len() as u8)
-    for pair in item.properties.user.iter() {
-        put_text(out, pair.0.as_str())?
-        put_text(out, pair.1.as_str())?
-        snapshot_cap(out.len())?
-    }
+    let mut metadata = List<u8>.new()
+    put_publish_metadata(&mut metadata, &item.properties, inbound)?
+    append_props(out, &metadata)?
+    snapshot_cap(out.len())?
     put_var(out, item.payload.len())?
     out.extend_from_slice(item.payload.as_slice())
     snapshot_cap(out.len())
 }
 
-priv fn read_snapshot_publish(p: &mut Parse, version: Version): Result<Publish, MqttError> {
+priv fn read_snapshot_publish(
+    p: &mut Parse,
+    version: Version,
+    schema: u8,
+    inbound: bool,
+): Result<Publish, MqttError> {
     let name = p.text()?
     topic(name.as_str())?
     let flags = p.u8()?
@@ -431,15 +461,21 @@ priv fn read_snapshot_publish(p: &mut Parse, version: Version): Result<Publish, 
     if flags > 15 || qos == Qos.AtMostOnce {
         return Result.Err(MqttError.Malformed)
     }
-    let count = snapshot_count(p)?
-    if version == Version.V311 && count != 0 {
-        return Result.Err(MqttError.Malformed)
-    }
     let mut properties = Properties.new()
-    for _ in 0..count {
-        let key = p.text()?
-        let value = p.text()?
-        properties.user.push((key, value))
+    if schema == 1 {
+        let count = snapshot_count(p)?
+        for _ in 0..count {
+            let key = p.text()?
+            let value = p.text()?
+            properties.user.push((key, value))
+        }
+    } else {
+        properties = read_properties(p, 3)?
+    }
+    if properties.topic_alias.is_some()
+        || (!inbound && !properties.subscription_ids.is_empty())
+        || (version == Version.V311 && has_publish_metadata(&properties)) {
+        return Result.Err(MqttError.Malformed)
     }
     let size = p.var()?
     if size > MAX_PACKET {
@@ -497,7 +533,7 @@ Client<S> where S: Read + Write {
         if broker_scope.len() == 0 || broker_scope.len() > 256 || self.options.client_id.len() == 0 {
             return Result.Err(MqttError.State)
         }
-        let mut out: List<u8> = List.from([67, 77, 81, 1])
+        let mut out: List<u8> = List.from([67, 77, 81, 2])
         out.push(if self.options.version == Version.V5 { 5 } else { 4 })
         put_text(&mut out, broker_scope)?
         put_text(&mut out, self.options.client_id.as_str())?
@@ -508,7 +544,7 @@ Client<S> where S: Read + Write {
             match pending.item {
                 Outbound.Publish(item, rel) => {
                     out.push(if rel { 2 } else { 1 })
-                    write_snapshot_publish(&mut out, &item)?
+                    write_snapshot_publish(&mut out, &item, false)?
                 }
                 Outbound.Subscribe(sub) => {
                     out.push(3)
@@ -525,7 +561,7 @@ Client<S> where S: Read + Write {
         out.push(self.incoming.len() as u8)
         for incoming in self.incoming.iter() {
             put_u16(&mut out, incoming.id)
-            write_snapshot_publish(&mut out, &incoming.item)?
+            write_snapshot_publish(&mut out, &incoming.item, true)?
         }
         out.push(self.subscriptions.len() as u8)
         for sub in self.subscriptions.iter() {
@@ -558,7 +594,11 @@ Client<S> where S: Read + Write {
             return Result.Err(MqttError.State)
         }
         let mut p = Parse.new(snapshot.to_list())
-        if p.u8()? != 67 || p.u8()? != 77 || p.u8()? != 81 || p.u8()? != 1 {
+        if p.u8()? != 67 || p.u8()? != 77 || p.u8()? != 81 {
+            return Result.Err(MqttError.Malformed)
+        }
+        let schema = p.u8()?
+        if schema != 1 && schema != 2 {
             return Result.Err(MqttError.Malformed)
         }
         let version = options.version
@@ -583,7 +623,7 @@ Client<S> where S: Read + Write {
             let kind = p.u8()?
             let item = match kind {
                 1 | 2 => {
-                    let item = read_snapshot_publish(&mut p, version)?
+                    let item = read_snapshot_publish(&mut p, version, schema, false)?
                     if kind == 2 && item.qos != Qos.ExactlyOnce {
                         return Result.Err(MqttError.Malformed)
                     }
@@ -620,7 +660,7 @@ Client<S> where S: Read + Write {
                     return Result.Err(MqttError.Malformed)
                 }
             }
-            let item = read_snapshot_publish(&mut p, version)?
+            let item = read_snapshot_publish(&mut p, version, schema, true)?
             if item.qos != Qos.ExactlyOnce {
                 return Result.Err(MqttError.Malformed)
             }
@@ -1863,4 +1903,213 @@ test "MQTT restored replay validates changed peer capabilities before transmitti
     assert(!client.connected())?
     assert_eq(client.session_snapshot("loopback").unwrap(), snapshot)?
     worker.join()
+}
+
+test "MQTT 5 encodes request response metadata and Will delay on the wire" {
+    let mut message = Publish.new("req", "ok".as_bytes(), Qos.AtLeastOnce).unwrap()
+    message.properties.payload_utf8 = Option.Some(true)
+    message.properties.message_expiry = Option.Some(60)
+    message.properties.content_type = Option.Some("text/plain".to_string())
+    message.properties.response_topic = Option.Some("r".to_string())
+    message.properties.correlation_data = Option.Some(numbers([0, 255]))
+    let (header, bytes) = publish_packet(&message, Version.V5, 0, 7, false).unwrap()
+    assert_eq(header, 50)?
+    assert_eq(bytes, numbers([
+            0,
+            3,
+            114,
+            101,
+            113,
+            0,
+            7,
+            29,
+            1,
+            1,
+            2,
+            0,
+            0,
+            0,
+            60,
+            3,
+            0,
+            10,
+            116,
+            101,
+            120,
+            116,
+            47,
+            112,
+            108,
+            97,
+            105,
+            110,
+            8,
+            0,
+            1,
+            114,
+            9,
+            0,
+            2,
+            0,
+            255,
+            111,
+            107,
+        ]))?
+    assert(publish_packet(&message, Version.V311, 0, 7, false).is_err())?
+
+    let mut opts = ConnectOptions.new(Version.V5, "wil")
+    opts.will_delay = Option.Some(10)
+    assert(handshake_packet(&opts, true).is_err())?
+    opts.last_will = Option.Some(message.clone())
+    let connect = handshake_packet(&opts, true).unwrap()
+    // The CONNECT variable header has 8 property bytes, followed by the client ID.
+    assert_eq(connect.as_slice()[24..30].to_list(), numbers([34, 24, 0, 0, 0, 10]))?
+    opts.version = Version.V311
+    assert(handshake_packet(&opts, true).is_err())?
+    opts.will_delay = Option.None
+    assert(handshake_packet(&opts, true).is_err())?
+
+    message.properties.response_topic = Option.Some("reply/#".to_string())
+    assert(publish_packet(&message, Version.V5, 0, 7, false).is_err())?
+    message.properties.response_topic = Option.None
+    message.payload = numbers([255])
+    assert(publish_packet(&message, Version.V5, 0, 7, false).is_err())?
+    message.properties.payload_utf8 = Option.Some(false)
+    assert(publish_packet(&message, Version.V5, 0, 7, false).is_ok())?
+    message.properties.subscription_ids.push(1)
+    assert(publish_packet(&message, Version.V5, 0, 7, false).is_err())?
+}
+
+test "MQTT 5 delivers broker metadata and preserves it when restoring queued QoS 2" {
+    // Hand-authored broker PUBLISH body: concrete topic, ID, six property
+    // kinds, two subscription IDs (including a two-byte integer), and payload.
+    let bytes = numbers([
+        0,
+        1,
+        116,
+        0,
+        7,
+        26,
+        1,
+        0,
+        2,
+        255,
+        255,
+        255,
+        255,
+        3,
+        0,
+        2,
+        120,
+        121,
+        8,
+        0,
+        1,
+        114,
+        9,
+        0,
+        2,
+        0,
+        255,
+        11,
+        1,
+        11,
+        129,
+        1,
+        97,
+    ])
+    let mut client = Client<Cursor>.new(ConnectOptions.new(Version.V5, "mqtt5"))
+    client.options.clean_start = false
+    client.stream = Option.Some(Cursor.empty())
+    assert(
+        match client.receive_publish(4, bytes).unwrap() {
+            Event.Progress => true,
+            _ => false,
+        },
+    )?
+    let mut pending = Publish.new("request", "go".as_bytes(), Qos.AtLeastOnce).unwrap()
+    pending.properties.message_expiry = Option.Some(0)
+    pending.properties.response_topic = Option.Some("reply".to_string())
+    pending.properties.correlation_data = Option.Some(List<u8>.new())
+    client.pending.push(Pending { id: 8, item: Outbound.Publish(pending, false) })
+    let snapshot = client.session_snapshot("broker").unwrap()
+    let mut restored = Client<Cursor>.from_session(client.options.clone(), "broker", snapshot.as_slice()).unwrap()
+    assert_eq(restored.session_snapshot("broker").unwrap(), snapshot)?
+    if let Outbound.Publish(item, _) = restored.pending[0].item.clone() {
+        assert_eq(item.properties.message_expiry, Option.Some(0))?
+        assert_eq(item.properties.response_topic, Option.Some("reply".to_string()))?
+        assert_eq(item.properties.correlation_data, Option.Some(List<u8>.new()))?
+    } else {
+        assert(false)?
+    }
+    restored.stream = Option.Some(Cursor.empty())
+    let body = id_body(7)
+    if let Event.Message(item) = restored.handle(Packet { header: 98, body }).unwrap() {
+        assert_eq(item.properties.payload_utf8, Option.Some(false))?
+        assert_eq(item.properties.message_expiry, Option.Some(u32.MAX))?
+        assert_eq(item.properties.content_type, Option.Some("xy".to_string()))?
+        assert_eq(item.properties.response_topic, Option.Some("r".to_string()))?
+        assert_eq(item.properties.correlation_data, Option.Some(numbers([0, 255])))?
+        assert_eq(item.properties.subscription_ids, List.from([1 as usize, 129 as usize]))?
+        assert_eq(item.payload, numbers([97]))?
+    } else {
+        assert(false)?
+    }
+}
+
+test "MQTT accepts checkpoint v1, and rejects invalid application property values" {
+    // Old checkpoint with client ID `c`, scope `b`, pending QoS 1 topic `t`,
+    // one legacy user property ("k", "v"), and empty payload.
+    let old = numbers([
+        67,
+        77,
+        81,
+        1,
+        5,
+        0,
+        1,
+        98,
+        0,
+        1,
+        99,
+        0,
+        1,
+        1,
+        0,
+        1,
+        1,
+        0,
+        1,
+        116,
+        1,
+        1,
+        0,
+        1,
+        107,
+        0,
+        1,
+        118,
+        0,
+        0,
+        0,
+    ])
+    let mut options = ConnectOptions.new(Version.V5, "c")
+    options.clean_start = false
+    let restored = Client<Cursor>.from_session(options, "b", old.as_slice()).unwrap()
+    if let Outbound.Publish(item, _) = restored.pending[0].item.clone() {
+        assert_eq(item.properties.user[0].1.as_str(), "v")?
+        assert(item.properties.correlation_data.is_none())?
+    } else {
+        assert(false)?
+    }
+    assert_eq(restored.session_snapshot("b").unwrap()[3], 2)?
+
+    let mut invalid = Parse.new(numbers([2, 1, 2]))
+    assert(read_properties(&mut invalid, 3).is_err())?
+    let mut invalid = Parse.new(numbers([2, 11, 0]))
+    assert(read_properties(&mut invalid, 3).is_err())?
+    let mut invalid = Parse.new(numbers([4, 1, 0, 1, 1]))
+    assert(read_properties(&mut invalid, 3).is_err())?
+    let mut invalid = Parse.new(numbers([4, 9, 0, 2, 0, 255]))
+    assert(read_properties(&mut invalid, 3).is_err())?
 }

@@ -447,6 +447,7 @@ priv struct PathRequest {
     path: CString,
     directory: Option<Descriptor>,
     retained: usize,
+    file_slot: Option<usize>,
 }
 
 /// Optional Linux ring setup parameters. Single-issuer mode requires a
@@ -530,6 +531,7 @@ struct Ring {
     priv streams: Map<u64, TcpStream>,
     priv accepting: Map<u64, TcpListener>,
     priv opening: Map<u64, PathRequest>,
+    priv opening_slots: Set<usize>,
     priv stating: Map<u64, StatRequest>,
     priv connecting: Map<u64, ConnectRequest>,
     priv timers: Map<u64, Heap<KernelTimespec>>,
@@ -700,6 +702,7 @@ Ring {
             streams: Map.new(),
             accepting: Map.new(),
             opening: Map.new(),
+            opening_slots: Set.new(),
             stating: Map.new(),
             connecting: Map.new(),
             timers: Map.new(),
@@ -1033,7 +1036,7 @@ Ring {
     /// }
     /// ```
     fn open_path(&mut self, key: u64, path: str, mode: OpenMode): Result<(), RingError> {
-        self.queue_open(key, path, mode, Option.None)
+        self.queue_open(key, path, mode, Option.None, Option.None)
     }
 
     /// Queue OPENAT relative to a directory's owned descriptor. The ring
@@ -1048,11 +1051,59 @@ Ring {
     /// }
     /// ```
     fn open_at(&mut self, key: u64, directory: &File, relative: str, mode: OpenMode): Result<(), RingError> {
-        self.queue_open(key, relative, mode, Option.Some(directory.as_raw_fd() as i32))
+        self.queue_open(key, relative, mode, Option.Some(directory.as_raw_fd() as i32), Option.None)
     }
 
-    priv fn queue_open(&mut self, key: u64, path: str, mode: OpenMode, directory: Option<i32>): Result<(), RingError> {
-        let request = self.make_path(path, directory, 0)?
+    /// Open directly into a vacant registered slot. Successful completion
+    /// reports zero; the file then belongs to the ring, not to `Completion.file`.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn open(ring: &mut iouring.Ring): Result<(), iouring.RingError> {
+    ///     ring.open_path_registered(431, 0, "notes.txt", iouring.OpenMode.ReadOnly)
+    /// }
+    /// ```
+    fn open_path_registered(&mut self, key: u64, index: usize, path: str, mode: OpenMode): Result<(), RingError> {
+        self.queue_open(key, path, mode, Option.None, Option.Some(index))
+    }
+
+    /// The directory-relative form of `open_path_registered`. A directory
+    /// descriptor is retained until completion; relative paths are not confined.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn open(ring: &mut iouring.Ring, directory: &File): Result<(), iouring.RingError> {
+    ///     ring.open_at_registered(432, 0, &*directory, "notes.txt", iouring.OpenMode.ReadOnly)
+    /// }
+    /// ```
+    fn open_at_registered(&mut self, key: u64, index: usize, directory: &File, relative: str, mode: OpenMode): Result<
+        (),
+        RingError,
+    > {
+        self.queue_open(key, relative, mode, Option.Some(directory.as_raw_fd() as i32), Option.Some(index))
+    }
+
+    priv fn queue_open(
+        &mut self,
+        key: u64,
+        path: str,
+        mode: OpenMode,
+        directory: Option<i32>,
+        file_slot: Option<usize>,
+    ): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if let Option.Some(index) = file_slot {
+            if index >= self.registered || !self.closed_files.contains(&index) {
+                return Result.Err(RingError.BadSize)
+            }
+            if self.opening_slots.contains(&index) {
+                return Result.Err(RingError.QueueFull)
+            }
+        }
+        let mut request = self.make_path(path, directory, 0)?
+        request.file_slot = file_slot
         let fd = path_directory(&request)
         let flags: u32 = match mode {
             OpenMode.ReadOnly => 0,
@@ -1060,10 +1111,17 @@ Ring {
             OpenMode.CreateNew => 2 | 0x40 | 0x80,
         }
         let address = unsafe { request.path.as_ptr() as usize as u64 }
-        let mut sqe = submission(key, 18, fd, 0, address, flags | 0x80000)
+        // The kernel rejects O_CLOEXEC for a ring-private descriptor;
+        // it does not install a process descriptor in this case.
+        let open_flags = if file_slot.is_some() { flags } else { flags | 0x80000 }
+        let mut sqe = submission(key, 18, fd, 0, address, open_flags)
         sqe.length = if mode == OpenMode.CreateNew { 0o600 } else { 0 }
+        sqe.file_index = file_slot.map(|index| (index + 1) as i32).unwrap_or(0)
         self.queue_sqe(sqe)?
         self.payload_bytes += request.retained
+        if let Option.Some(index) = file_slot {
+            let _ = self.opening_slots.insert(index)
+        }
         let _ = self.opening.insert(key, request)
         Result.Ok(())
     }
@@ -1139,7 +1197,7 @@ Ring {
                 }
                 Option.None => Option.None,
             }
-            Result.Ok(PathRequest { path: CString.from(path), directory: owned, retained })
+            Result.Ok(PathRequest { path: CString.from(path), directory: owned, retained, file_slot: Option.None })
         } else {
             Result.Err(RingError.Unsupported)
         }
@@ -1147,6 +1205,9 @@ Ring {
 
     priv fn take_open(&mut self, key: u64): Option<PathRequest> {
         if let Option.Some(request) = self.opening.remove(&key) {
+            if let Option.Some(index) = request.file_slot {
+                self.opening_slots.remove(&index)
+            }
             self.payload_bytes -= request.retained
             return Option.Some(request)
         }
@@ -1851,8 +1912,15 @@ Ring {
         } else {
             self.streams.remove(&value.data)
         }
-        let file = if let Option.Some(request) = self.take_open(value.data) {
-            if value.result >= 0 {
+        let file: Option<File> = if let Option.Some(request) = self.take_open(value.data) {
+            if let Option.Some(index) = request.file_slot {
+                if value.result == 0 {
+                    let _ = self.closed_files.remove(&index)
+                } else if value.result > 0 {
+                    return Result.Err(RingError.BadLayout)
+                }
+                Option.None
+            } else if value.result >= 0 {
                 // OPENAT requests always get an exclusive close-on-exec
                 // descriptor. A CQE never creates a second File owner.
                 let label = unsafe { CStr.to_string(request.path.as_ptr()) }
@@ -2929,6 +2997,7 @@ priv fn test_ring(): Ring {
         streams: Map.new(),
         accepting: Map.new(),
         opening: Map.new(),
+        opening_slots: Set.new(),
         stating: Map.new(),
         connecting: Map.new(),
         timers: Map.new(),
@@ -4462,6 +4531,68 @@ test "live Linux io_uring idle table can reserve empty slots and fill one withou
         assert(ring.fsync_registered(312, 2).err() == Option.Some(RingError.BadSize))?
         ring.fsync_registered(311, 1)?
         assert_eq(ring.wait_timeout(Option.Some(Duration.from_secs(1)))?.io_result()?, 0)?
+        ring.unregister_files()?
+    }
+}
+
+test "io_uring direct OPENAT reserves a vacant slot and never adopts the completion as a process descriptor" {
+    if os == Os.Linux {
+        let mut ring = test_ring()
+        ring.record_file_table(2, true)
+        ring.open_path_registered(320, 0, "first", OpenMode.ReadOnly)?
+        assert(
+            ring.open_path_registered(321, 0, "racing", OpenMode.ReadOnly).err() == Option.Some(RingError.QueueFull),
+        )?
+        assert(ring.fsync_registered(321, 0).err() == Option.Some(RingError.BadSize))?
+        let sqe = unsafe { *(ring.entries.pointer as CPtr<Sqe>) }
+        assert_eq(sqe.file_index, 1)?
+        // The SQE open flags must not include O_CLOEXEC.
+        assert_eq(sqe.op_flags & 0x80000, 0)?
+        complete_mock(&ring, 0, 320, -2)
+        assert_eq(ring.pop()?.unwrap().result, -2)?
+        assert(!ring.opening_slots.contains(&0))?
+        assert(ring.closed_files.contains(&0))?
+        ring.open_path_registered(321, 0, "first", OpenMode.ReadOnly)?
+        complete_mock(&ring, 1, 321, 0)
+        let done = ring.pop()?.unwrap()
+        assert(done.file.is_none())?
+        assert(!ring.closed_files.contains(&0))?
+        assert(ring.closed_files.contains(&1))?
+        assert(
+            ring.open_path_registered(322, 0, "occupied", OpenMode.ReadOnly).err() == Option.Some(RingError.BadSize),
+        )?
+    }
+}
+
+test "live Linux io_uring opens a file directly into a sparse registered slot" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(value) => value,
+            Result.Err(RingError.Unsupported | RingError.Blocked) => {
+                println("SKIP live io_uring direct OPENAT: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(why) => return Result.Err(why),
+        }
+        let temp = tempfile.TempDir.new()?
+        let path = temp.join("direct")
+        let mut output = File.create(path.as_str())?
+        output.write_all("direct".as_bytes())?
+        output.close()?
+        let directory = File.open(temp.path())?
+        ring.register_empty_files(2)?
+        ring.open_at_registered(323, 1, &directory, "direct", OpenMode.ReadOnly)?
+        let deadline = Option.Some(Duration.from_secs(1))
+        let done = ring.wait_timeout(deadline)?
+        if done.result == -22 || done.result == -95 {
+            println("SKIP live io_uring direct OPENAT: kernel does not support direct descriptors")
+            return Result.Ok(())
+        }
+        assert_eq(done.io_result()?, 0)?
+        assert(done.file.is_none())?
+        ring.read_at_registered(324, 1, 0, 6)?
+        let bytes = ring.wait_timeout(deadline)?.buffer.unwrap()
+        assert_eq(bytes.to_text().unwrap().as_str(), "direct")?
         ring.unregister_files()?
     }
 }

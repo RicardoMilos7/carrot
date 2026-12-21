@@ -114,7 +114,12 @@ nonfinite inputs and a constant independent variable.
 
 `fft` is an unscaled forward transform, with a 1/n-scaled inverse. It
 combines radix 2 with mixed radices 2/3/5/7 and Bluestein for the remaining
-factors. `real_fft` returns the floor(n/2)+1 nonredundant bins.
+factors. `real_fft` returns the floor(n/2)+1 nonredundant bins with real-only
+DC and (at even lengths) Nyquist. After inspecting or editing the bins,
+`inverse_real_fft(bins, n)` reconstructs n real samples. Use the original
+length n rather than deriving it from the bin count: a length-6 and
+length-7 signal both produce four bins. The inverse rejects nonfinite
+components and ignores the finite imaginary parts of real-only bins.
 `convolution` is linear (zero padded, no wrap), and `window` builds
 symmetric rectangular, Hann, Hamming and Blackman sample weights.
 

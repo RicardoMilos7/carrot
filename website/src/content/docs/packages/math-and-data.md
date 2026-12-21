@@ -44,6 +44,26 @@ fn main() {
 }
 ```
 
+## Transform a real signal and reconstruct it
+
+`math.real_fft` keeps only the nonredundant frequency bins of a real
+signal. Pass those bins and the original sample count to
+`math.inverse_real_fft`. The sample count matters even if you don't change
+the bins: six and seven samples both produce four bins, but only the
+six-sample signal has a Nyquist bin. DC and Nyquist are real-only;
+other bins may have real and imaginary parts.
+
+```carrot
+use math
+
+fn main() {
+    let signal = [1.0, -2.0, 3.0]
+    let bins = math.real_fft(signal[0..3]).unwrap()
+    let restored = math.inverse_real_fft(bins.as_slice(), 3).unwrap()
+    assert((restored[1] + 2.0).abs() < 1e-12)
+}
+```
+
 ## Convert units without losing their dimensions
 
 `units` converts length, duration, and mass between their named SI scales.

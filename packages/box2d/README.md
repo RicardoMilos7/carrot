@@ -1,7 +1,7 @@
 # Box2D 3.1
 
 A native, deterministic stepping API with typed world-scoped bodies,
-box/circle shapes and distance joints. Each `World` owns its native world
+box/circle shapes and distance, hinge, and slide joints. Each `World` owns its native world
 and all of its children. Removing a body invalidates its shape and joint
 handles; the binding rejects old and foreign handles before native calls.
 Use `ray` for the closest hit, `contacts` for collisions, and
@@ -34,7 +34,7 @@ worker and permits simultaneous worlds on that thread.
 
 The private raw ABI declarations are a checked-in bindgen snapshot of
 upstream `include/box2d/box2d.h` with `--include-header box2d/`. Native
-callbacks and other joint and shape types are not wrapped by this layer.
+callbacks and additional joint and shape types are not wrapped by this layer.
 
 Test layout with `carrot test packages/box2d`. Native verification:
 
@@ -65,3 +65,26 @@ For a layout-only check against an installed compatible C SDK, compile
 `cc -std=c17 -fsyntax-only packages/box2d/tests/reference.c` with the SDK's
 include directory. The corresponding Carrot test checks the same sizes,
 alignments, and field offsets for all covered types.
+
+## Joints and ray filters
+
+Use `connect_hinge` for a rotating anchor or `connect_slide` for a piston
+constrained to an axis in the first body's local coordinates. Optional
+`JointLimits` and `JointMotor` settings use radians and torque for hinges, or
+meters and force for slides. `joint_motion` returns a typed measurement; a
+removed body invalidates every attached joint. `QueryFilter` controls which
+categories a closest-hit ray accepts and which category the ray presents to
+shapes. Each side must accept the other.
+
+Compare the motor positions and ray-hit fractions with the C SDK fixture:
+
+```sh
+cc -std=c17 -I "$BOX2D_INCLUDE" packages/box2d/tests/joints_reference.c "$BOX2D_LIB" -lm -o joints_reference
+# Run with the Box2D library on the loader's search path.
+./joints_reference > joints.actual.txt
+carrot run packages/box2d/examples/joints.ct -- "$BOX2D_LIB" joints.actual.txt
+# Or use packages/box2d/tests/joints.txt, captured with Box2D v3.1.1 on Linux x86_64.
+```
+
+The example also checks foreign and stale IDs, invalid options, joint slot
+reuse, and the native allocation counter after all worlds drop.

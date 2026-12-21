@@ -515,7 +515,53 @@ fn real_fft(values: [f64]): Option<List<Complex>> {
     }
     let mut result = fft(complex.as_slice())?
     result.truncate(n / 2 + 1)
+    // Self-conjugate bins have no imaginary component. Floating-point mixed
+    // butterflies and chirps can otherwise leave small imaginary roundoff.
+    result[0].im = 0.0
+    if n % 2 == 0 {
+        result[n / 2].im = 0.0
+    }
     Option.Some(result)
+}
+
+/// Reconstructs a length-`length` real signal from `real_fft` bins, scaled by 1/length.
+/// Supply the original length: even and odd lengths can share a bin count.
+/// The finite imaginary parts of DC and even Nyquist are ignored; all other
+/// bins are reflected by conjugate symmetry. Returns None for an unsupported
+/// length, the wrong bin count, or any nonfinite bin component.
+///
+/// ```
+/// use math
+/// let samples = [1.0, -2.0, 3.0]
+/// let bins = math.real_fft(samples[0..3]).unwrap()
+/// let restored = math.inverse_real_fft(bins.as_slice(), 3).unwrap()
+/// assert((restored[1] + 2.0).abs() < 1e-12)
+/// ```
+fn inverse_real_fft(bins: [Complex], length: usize): Option<List<f64>> {
+    if length == 0 || length > MAX_FFT || bins.len() != length / 2 + 1 {
+        return Option.None
+    }
+    let mut conjugates = List<Complex>.with_capacity(length)
+    for k in 0..bins.len() {
+        let bin = bins[k]
+        if !bin.re.is_finite() || !bin.im.is_finite() {
+            return Option.None
+        }
+        let self_conjugate = k == 0 || (length % 2 == 0 && k == length / 2)
+        conjugates.push(if self_conjugate { Complex.new(bin.re, 0.0) } else { bin.conjugate() })
+    }
+    // A forward transform of the conjugate is enough: only its real part
+    // survives, so no second pass to conjugate the result is necessary.
+    for k in bins.len()..length {
+        conjugates.push(bins[length - k])
+    }
+    let values = forward(conjugates.as_slice())
+    let factor = 1.0 / (length as f64)
+    let mut samples = List<f64>.with_capacity(length)
+    for value in values.iter() {
+        samples.push(value.re * factor)
+    }
+    Option.Some(samples)
 }
 
 /// FFT-based linear convolution, without circular wrap. Empty inputs yield an empty result.
@@ -678,4 +724,68 @@ test "reference real DFT, linear convolution and symmetric Hann coefficients" {
     assert((hann[1] - 0.5).abs() < 1e-12)?
     assert((hann[2] - 1.0).abs() < 1e-12)?
     assert(hann[4].abs() < 1e-12)?
+}
+
+test "inverse real FFT agrees with NumPy for equal bin counts and different parity" {
+    // NumPy 2.3.5: numpy.fft.irfft([4+3j, 2-3j, -1+4j, 5+2j], n=n).
+    // Only the even transform treats the highest supplied bin as Nyquist.
+    let bins = [Complex.new(4.0, 3.0), Complex.new(2.0, -3.0), Complex.new(-1.0, 4.0), Complex.new(5.0, 2.0)]
+    let even = [
+        1.8333333333333333,
+        0.044658198738520463,
+        3.3540592754970229,
+        -1.1666666666666665,
+        -0.6873926088303568,
+        0.62200846792814612,
+    ]
+    let odd = [
+        2.2857142857142856,
+        -0.98780813754189578,
+        3.3706736192100633,
+        0.26888260440457235,
+        -1.1477581515160828,
+        -0.18588732819094464,
+        0.39618310792000205,
+    ]
+    let actual_even = inverse_real_fft(bins[0..4], 6).unwrap()
+    let actual_odd = inverse_real_fft(bins[0..4], 7).unwrap()
+    for i in 0 as usize..6 {
+        assert((actual_even[i] - even[i]).abs() < 1e-12)?
+    }
+    for i in 0 as usize..7 {
+        assert((actual_odd[i] - odd[i]).abs() < 1e-12)?
+    }
+}
+
+test "real FFT and inverse round trip singleton, radix two, mixed radix and prime lengths" {
+    for n in [1 as usize, 2, 4, 6, 8, 11, 15, 25, 77] {
+        let mut original = List<f64>.with_capacity(n)
+        for i in 0..n {
+            original.push(((i % 5) as f64) - 0.125 * (i as f64))
+        }
+        let bins = real_fft(original.as_slice()).unwrap()
+        assert_eq(bins[0].im, 0.0)?
+        if n % 2 == 0 {
+            assert_eq(bins[n / 2].im, 0.0)?
+        }
+        let actual = inverse_real_fft(bins.as_slice(), n).unwrap()
+        assert_eq(actual.len(), n)?
+        for i in 0..n {
+            assert((actual[i] - original[i]).abs() < 1e-12)?
+        }
+    }
+}
+
+test "inverse real FFT rejects invalid lengths, bin counts and nonfinite endpoints" {
+    let dc = [Complex.new(2.5, 0.0)]
+    assert(inverse_real_fft(dc[0..1], 0).is_none())?
+    assert(inverse_real_fft(dc[0..1], MAX_FFT + 1).is_none())?
+    assert(inverse_real_fft(dc[0..1], 2).is_none())?
+    assert(inverse_real_fft(dc[0..0], 1).is_none())?
+    let nan_dc = [Complex.new(0.0, f64.NAN)]
+    assert(inverse_real_fft(nan_dc[0..1], 1).is_none())?
+    let infinite_nyquist = [Complex.new(0.0, 0.0), Complex.new(0.0, f64.INFINITY)]
+    assert(inverse_real_fft(infinite_nyquist[0..2], 2).is_none())?
+    let infinite_real = [Complex.new(f64.INFINITY, 0.0)]
+    assert(inverse_real_fft(infinite_real[0..1], 1).is_none())?
 }

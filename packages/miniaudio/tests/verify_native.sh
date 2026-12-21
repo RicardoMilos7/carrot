@@ -50,6 +50,9 @@ export CARROT_JOBS="${CARROT_JOBS:-1}"
 "$compiler" -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -I"$header_dir" \
     packages/miniaudio/tests/capture_ring.c "${platform[@]}" -o "$scratch/capture-ring"
 "$scratch/capture-ring"
+"$compiler" -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -I"$header_dir" \
+    packages/miniaudio/tests/stream_ring.c "${platform[@]}" -o "$scratch/stream-ring"
+"$scratch/stream-ring"
 fixture_paths=("$root/packages/miniaudio/tests/fixture.wav" "$root/packages/miniaudio/tests/fixture.flac")
 require_exact_teardown() {
     printf '%s\n' 'miniaudio native teardown: every decoder, device and context closed exactly once' | cmp - "$scratch/actual"
@@ -69,6 +72,8 @@ for profile in debug release; do
     "$carrot" run --offline "${mode[@]}" packages/miniaudio/tests/layout_probe > "$scratch/carrot"
     diff -u "$scratch/expected" "$scratch/carrot"
     run_teardown "$scratch/libminiaudio-lifetimes.$suffix" "${mode[@]}"
+    "$carrot" run --offline "${mode[@]}" packages/miniaudio/examples/stream_null.ct -- \
+        "$scratch/libminiaudio-lifetimes.$suffix"
     printf 'miniaudio native %s: %s config layout entries; exact Null teardown passed\n' \
         "$profile" "$(wc -l < "$scratch/expected" | tr -d '[:space:]')"
 done

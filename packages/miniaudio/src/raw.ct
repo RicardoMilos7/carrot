@@ -4,6 +4,7 @@
 
 struct cma_player : C {}
 struct cma_capture : C {}
+struct cma_stream : C {}
 c {
     fn cma_abi(): i32
     fn cma_error(status: i32): CPtr<CChar>
@@ -81,4 +82,17 @@ c {
     ): i32
     fn cma_capture_dropped(capture: CPtr<cma_capture>): u64
     fn cma_capture_close(capture: CPtr<cma_capture>)
+    fn cma_stream_start(
+        capacity_frames: u32,
+        channels: u32,
+        rate: u32,
+        null_backend: u8,
+        initial: CPtr<f32>,
+        initial_frames: u32,
+        output: CPtr<CPtr<cma_stream>>,
+    ): i32
+    fn cma_stream_write(stream: CPtr<cma_stream>, samples: CPtr<f32>, frames: u32, written_frames: CPtr<u32>): i32
+    fn cma_stream_queued(stream: CPtr<cma_stream>): u32
+    fn cma_stream_underrun(stream: CPtr<cma_stream>): u64
+    fn cma_stream_close(stream: CPtr<cma_stream>)
 }

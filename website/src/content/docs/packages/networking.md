@@ -215,6 +215,39 @@ fn main(): Result<()> {
 ```
 
 
+### Reply to an MQTT 5 request
+
+Subscribe to a reply topic before publishing your request. Set `response_topic` to tell the subscriber
+where to respond and set `correlation_data` to match a reply to the request. These are application
+conventions: the MQTT client exposes the fields, but does not publish a reply or match it automatically.
+Choose an identifier that is unique across your in-flight requests. Inbound deliveries also expose any
+subscription identifiers included by the broker.
+
+```carrot
+use mqtt.{MqttError, Publish, Qos}
+
+fn reading_request(id: [u8]): Result<Publish, MqttError> {
+    let mut request = Publish.new("greenhouse/read", "temperature".as_bytes(), Qos.AtLeastOnce)?
+    request.properties.payload_utf8 = Option.Some(true)
+    request.properties.message_expiry = Option.Some(30)
+    request.properties.content_type = Option.Some("text/plain".to_string())
+    request.properties.response_topic = Option.Some("greenhouse/replies/controller".to_string())
+    request.properties.correlation_data = Option.Some(id.to_list())
+    Result.Ok(request)
+}
+
+fn main(): Result<()> {
+    let request = reading_request("reading-42".as_bytes())?
+    assert_eq(request.properties.message_expiry, Option.Some(30))?
+    Result.Ok(())
+}
+```
+
+The same metadata can describe the Last Will. Set `ConnectOptions.will_delay` in seconds if the broker
+should wait after unexpected disconnect before publishing it; session expiry can cause an earlier
+publication. These fields are MQTT 5 only. Message expiry on the wire is a relative lifetime
+handled by the broker, not a local deadline on queued client messages.
+
 ### Connect to a secure WebSocket broker
 
 Pass the broker URL and your trust configuration. The URL host is the peer identity used by TLS.

@@ -75,6 +75,124 @@ struct JointId : Copy, Clone, Eq, Debug {
     priv token: u64,
 }
 
+/// Position of a live joint in the units of its constraint.
+///
+/// ```
+/// use box2d.JointMotion
+/// let motion = JointMotion.HingeAngle(0.5)
+/// if let JointMotion.HingeAngle(radians) = motion {
+///     assert_eq(radians, 0.5 as f32)
+/// }
+/// ```
+enum JointMotion : Copy, Clone, Debug {
+    Distance(f32),
+    HingeAngle(f32),
+    SlideTranslation(f32),
+}
+
+/// Optional inclusive joint limits (hinge radians or slide meters).
+///
+/// ```
+/// use box2d.JointLimits
+/// let limits = JointLimits { lower: -0.5, upper: 0.5 }
+/// assert(limits.lower < limits.upper)
+/// ```
+struct JointLimits : Copy, Clone, Debug {
+    lower: f32,
+    upper: f32,
+}
+
+JointLimits {
+    priv fn valid(&self, bound: f32): bool {
+        self.lower >= -bound && self.upper <= bound && self.lower <= self.upper
+    }
+}
+
+/// A signed motor speed and nonnegative maximum torque (hinge) or force (slide).
+///
+/// ```
+/// use box2d.JointMotor
+/// let motor = JointMotor { speed: -2.0, max_effort: 100.0 }
+/// assert(motor.speed < 0.0)
+/// ```
+struct JointMotor : Copy, Clone, Debug {
+    speed: f32,
+    max_effort: f32,
+}
+
+JointMotor {
+    priv fn valid(&self): bool {
+        self.speed.abs() <= 10000.0 && self.max_effort >= 0.0 && self.max_effort <= 1000000.0
+    }
+}
+
+/// Hinge/slide limits, motor, and collision behavior for connected bodies.
+///
+/// ```
+/// use box2d.JointOptions
+/// assert(!JointOptions.new().collide_connected)
+/// ```
+struct JointOptions : Copy, Clone, Debug {
+    limits: Option<JointLimits>,
+    motor: Option<JointMotor>,
+    collide_connected: bool,
+}
+
+JointOptions {
+    /// An unconstrained, unpowered joint by default.
+    ///
+    /// ```
+    /// use box2d.JointOptions
+    /// let options = JointOptions.new(collide_connected: true)
+    /// assert(options.collide_connected)
+    /// ```
+    fn new(
+        limits: Option<JointLimits> = Option.None,
+        motor: Option<JointMotor> = Option.None,
+        collide_connected: bool = false,
+    ): JointOptions {
+        JointOptions { limits, motor, collide_connected }
+    }
+
+    priv fn valid(&self, limit_bound: f32): bool {
+        if let Option.Some(limits) = self.limits {
+            if !limits.valid(limit_bound) {
+                return false
+            }
+        }
+        if let Option.Some(motor) = self.motor {
+            if !motor.valid() {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// A query's category bits and mask. Both the query and the shape must accept
+/// one another's category bits. Unlike shape filters, queries have no groups.
+///
+/// ```
+/// use box2d.QueryFilter
+/// assert_eq(QueryFilter.new(mask: 4).mask, 4)
+/// ```
+struct QueryFilter : Copy, Clone, Debug {
+    category: u64,
+    mask: u64,
+}
+
+QueryFilter {
+    /// Default to category 1 and accept all shape categories.
+    ///
+    /// ```
+    /// use box2d.QueryFilter
+    /// assert_eq(QueryFilter.new().category, 1)
+    /// ```
+    fn new(category: u64 = 1, mask: u64 = u64.MAX): QueryFilter {
+        QueryFilter { category, mask }
+    }
+}
+
 /// A shape’s density, friction, restitution and contact notification setting.
 ///
 /// ```
@@ -216,11 +334,17 @@ priv fn library_error(failure: LibraryError): BoxError {
 }
 
 priv struct Api {
+    prismatic_translation: c fn(raw.b2JointId): f32,
+    revolute_angle: c fn(raw.b2JointId): f32,
+    distance_length: c fn(raw.b2JointId): f32,
+    create_prismatic_joint: c fn(raw.b2WorldId, CPtr<raw.b2PrismaticJointDef>): raw.b2JointId,
+    create_revolute_joint: c fn(raw.b2WorldId, CPtr<raw.b2RevoluteJointDef>): raw.b2JointId,
+    default_prismatic_joint_def: c fn(): raw.b2PrismaticJointDef,
+    default_revolute_joint_def: c fn(): raw.b2RevoluteJointDef,
     get_version: c fn(): raw.b2Version,
     make_box: c fn(f32, f32): raw.b2Polygon,
     default_world_def: c fn(): raw.b2WorldDef,
     default_body_def: c fn(): raw.b2BodyDef,
-    default_query_filter: c fn(): raw.b2QueryFilter,
     default_shape_def: c fn(): raw.b2ShapeDef,
     default_distance_joint_def: c fn(): raw.b2DistanceJointDef,
     create_world: c fn(CPtr<raw.b2WorldDef>): raw.b2WorldId,
@@ -246,13 +370,31 @@ priv struct Api {
 Api {
     priv unsafe fn load(lib: &Library): Result<Api, BoxError> {
         Result.Ok(Api {
+            prismatic_translation: lib.symbol("b2PrismaticJoint_GetTranslation").map_err(library_error)? as c fn(
+                raw.b2JointId,
+            ): f32,
+            revolute_angle: lib.symbol("b2RevoluteJoint_GetAngle").map_err(library_error)? as c fn(raw.b2JointId): f32,
+            distance_length: lib.symbol("b2DistanceJoint_GetCurrentLength").map_err(library_error)? as c fn(
+                raw.b2JointId,
+            ): f32,
+            create_prismatic_joint: lib.symbol("b2CreatePrismaticJoint").map_err(library_error)? as c fn(
+                raw.b2WorldId,
+                CPtr<raw.b2PrismaticJointDef>,
+            ): raw.b2JointId,
+            create_revolute_joint: lib.symbol("b2CreateRevoluteJoint").map_err(library_error)? as c fn(
+                raw.b2WorldId,
+                CPtr<raw.b2RevoluteJointDef>,
+            ): raw.b2JointId,
+            default_prismatic_joint_def: lib
+                .symbol("b2DefaultPrismaticJointDef")
+                .map_err(library_error)? as c fn(): raw.b2PrismaticJointDef,
+            default_revolute_joint_def: lib
+                .symbol("b2DefaultRevoluteJointDef")
+                .map_err(library_error)? as c fn(): raw.b2RevoluteJointDef,
             get_version: lib.symbol("b2GetVersion").map_err(library_error)? as c fn(): raw.b2Version,
             make_box: lib.symbol("b2MakeBox").map_err(library_error)? as c fn(f32, f32): raw.b2Polygon,
             default_world_def: lib.symbol("b2DefaultWorldDef").map_err(library_error)? as c fn(): raw.b2WorldDef,
             default_body_def: lib.symbol("b2DefaultBodyDef").map_err(library_error)? as c fn(): raw.b2BodyDef,
-            default_query_filter: lib
-                .symbol("b2DefaultQueryFilter")
-                .map_err(library_error)? as c fn(): raw.b2QueryFilter,
             default_shape_def: lib.symbol("b2DefaultShapeDef").map_err(library_error)? as c fn(): raw.b2ShapeDef,
             default_distance_joint_def: lib
                 .symbol("b2DefaultDistanceJointDef")
@@ -344,10 +486,17 @@ priv fn shape_key(id: raw.b2ShapeId): u64 {
     (id.index1 as u32 as u64) | ((id.world0 as u64) << 32) | ((id.generation as u64) << 48)
 }
 
+priv enum JointKind : Copy {
+    Distance,
+    Hinge,
+    Slide,
+}
+
 priv struct JointRecord {
     id: JointId,
     a: BodyId,
     b: BodyId,
+    kind: JointKind,
     native: raw.b2JointId,
 }
 
@@ -711,12 +860,159 @@ World {
             if native.index1 == 0 {
                 return Result.Err(BoxError.Native)
             }
-            self.joints.push(JointRecord { id, a, b, native })
+            self.joints.push(JointRecord { id, a, b, kind: JointKind.Distance, native })
             Result.Ok(id)
         }
     }
 
-    /// Destroy a live distance joint.
+    /// Join two bodies at their local anchors, allowing rotation (radians).
+    /// The reference angle is body B's angle minus body A's angle at zero.
+    ///
+    /// ```
+    /// use box2d.{BodyId, BoxError, JointId, JointLimits, JointOptions, World, vec}
+    /// fn hinge(w: &mut World, a: BodyId, b: BodyId): Result<JointId, BoxError> {
+    ///     let limits = JointLimits { lower: -0.5, upper: 0.5 }
+    ///     w.connect_hinge(a, b, anchor_a: vec(1.0, 0.0), options: JointOptions.new(limits: Option.Some(limits)))
+    /// }
+    /// ```
+    fn connect_hinge(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        anchor_a: Vec2 = vec(0.0, 0.0),
+        anchor_b: Vec2 = vec(0.0, 0.0),
+        reference_angle: f32 = 0.0,
+        options: JointOptions = JointOptions.new(),
+    ): Result<JointId, BoxError> {
+        // Box2D asserts that angular limits lie inside ±0.99π.
+        if a == b
+            || !valid_vec(anchor_a)
+            || !valid_vec(anchor_b)
+            || !(reference_angle.abs() <= f32.PI)
+            || !options.valid(0.99 * f32.PI) {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        let first = self.bodies[self.body_index(a)?].native
+        let second = self.bodies[self.body_index(b)?].native
+        unsafe {
+            let id = JointId { token: token(self.joints.len())? }
+            let mut def = (self.api.default_revolute_joint_def)()
+            def.bodyIdA = first
+            def.bodyIdB = second
+            def.localAnchorA = anchor_a
+            def.localAnchorB = anchor_b
+            def.referenceAngle = reference_angle
+            def.collideConnected = if options.collide_connected { 1 } else { 0 }
+            if let Option.Some(limits) = options.limits {
+                def.enableLimit = 1
+                def.lowerAngle = limits.lower
+                def.upperAngle = limits.upper
+            }
+            if let Option.Some(motor) = options.motor {
+                def.enableMotor = 1
+                def.motorSpeed = motor.speed
+                def.maxMotorTorque = motor.max_effort
+            }
+            let native = (self.api.create_revolute_joint)(self.world, (&def) as CPtr<raw.b2RevoluteJointDef>)
+            if native.index1 == 0 {
+                return Result.Err(BoxError.Native)
+            }
+            self.joints.push(JointRecord { id, a, b, kind: JointKind.Hinge, native })
+            Result.Ok(id)
+        }
+    }
+
+    /// Join two bodies so they can slide along the axis in body A's local
+    /// coordinates. Box2D normalizes the axis. Travel is measured in meters
+    /// from coincident anchors; rotation is fixed by the reference angle.
+    ///
+    /// ```
+    /// use box2d.{BodyId, BoxError, JointId, JointMotor, JointOptions, World, vec}
+    /// fn slide(w: &mut World, a: BodyId, b: BodyId): Result<JointId, BoxError> {
+    ///     let motor = JointMotor { speed: 1.0, max_effort: 100.0 }
+    ///     w.connect_slide(a, b, vec(1.0, 0.0), options: JointOptions.new(motor: Option.Some(motor)))
+    /// }
+    /// ```
+    fn connect_slide(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        axis_a: Vec2,
+        anchor_a: Vec2 = vec(0.0, 0.0),
+        anchor_b: Vec2 = vec(0.0, 0.0),
+        reference_angle: f32 = 0.0,
+        options: JointOptions = JointOptions.new(),
+    ): Result<JointId, BoxError> {
+        // Degenerate axes normalize to zero in Box2D and cannot constrain motion.
+        if a == b
+            || !valid_vec(axis_a)
+            || !valid_vec(anchor_a)
+            || !valid_vec(anchor_b)
+            || !(axis_a.x.abs() >= 0.000001 || axis_a.y.abs() >= 0.000001)
+            || !(reference_angle.abs() <= f32.PI)
+            || !options.valid(10000.0) {
+            return Result.Err(BoxError.InvalidArgument)
+        }
+        let first = self.bodies[self.body_index(a)?].native
+        let second = self.bodies[self.body_index(b)?].native
+        unsafe {
+            let id = JointId { token: token(self.joints.len())? }
+            let mut def = (self.api.default_prismatic_joint_def)()
+            def.bodyIdA = first
+            def.bodyIdB = second
+            def.localAnchorA = anchor_a
+            def.localAnchorB = anchor_b
+            def.localAxisA = axis_a
+            def.referenceAngle = reference_angle
+            def.collideConnected = if options.collide_connected { 1 } else { 0 }
+            if let Option.Some(limits) = options.limits {
+                def.enableLimit = 1
+                def.lowerTranslation = limits.lower
+                def.upperTranslation = limits.upper
+            }
+            if let Option.Some(motor) = options.motor {
+                def.enableMotor = 1
+                def.motorSpeed = motor.speed
+                def.maxMotorForce = motor.max_effort
+            }
+            let native = (self.api.create_prismatic_joint)(self.world, (&def) as CPtr<raw.b2PrismaticJointDef>)
+            if native.index1 == 0 {
+                return Result.Err(BoxError.Native)
+            }
+            self.joints.push(JointRecord { id, a, b, kind: JointKind.Slide, native })
+            Result.Ok(id)
+        }
+    }
+
+    /// Read the current distance, angle, or translation of a live joint.
+    ///
+    /// ```
+    /// use box2d.{BoxError, JointId, JointMotion, World}
+    /// fn read(w: &World, joint: JointId): Result<JointMotion, BoxError> {
+    ///     w.joint_motion(joint)
+    /// }
+    /// ```
+    fn joint_motion(&self, id: JointId): Result<JointMotion, BoxError> {
+        for joint in self.joints.iter() {
+            if joint.id == id {
+                // Only invoke the native query for this record's actual type.
+                return unsafe {
+                    Result.Ok(
+                        match joint.kind {
+                            JointKind.Distance => JointMotion.Distance((self.api.distance_length)(joint.native)),
+                            JointKind.Hinge => JointMotion.HingeAngle((self.api.revolute_angle)(joint.native)),
+                            JointKind.Slide => JointMotion.SlideTranslation(
+                                (self.api.prismatic_translation)(joint.native),
+                            ),
+                        },
+                    )
+                }
+            }
+        }
+        Result.Err(BoxError.InvalidHandle)
+    }
+
+    /// Destroy a live joint of any supported kind.
     ///
     /// ```
     /// use box2d
@@ -754,20 +1050,25 @@ World {
         Result.Ok(())
     }
 
-    /// Return a copied closest hit along a finite ray segment.
+    /// Return a copied closest hit along a finite ray segment, optionally filtered.
     ///
     /// ```
     /// use box2d
     /// use box2d.{BoxError, Hit, World}
     /// fn example(w: &World): Result<Option<Hit>, BoxError> {
-    ///     w.ray(box2d.vec(0.0, 2.0), box2d.vec(0.0, -3.0))
+    ///     w.ray(box2d.vec(0.0, 2.0), box2d.vec(0.0, -3.0), filter: box2d.QueryFilter.new(mask: 4))
     /// }
     /// ```
-    fn ray(&self, origin: Vec2, translation: Vec2): Result<Option<Hit>, BoxError> {
+    fn ray(
+        &self,
+        origin: Vec2,
+        translation: Vec2,
+        filter: QueryFilter = QueryFilter.new(),
+    ): Result<Option<Hit>, BoxError> {
         if !valid_vec(origin) || !valid_vec(translation) {
             return Result.Err(BoxError.InvalidArgument)
         }
-        if translation.x == 0.0 && translation.y == 0.0 {
+        if (translation.x == 0.0 && translation.y == 0.0) || filter.category == 0 || filter.mask == 0 {
             return Result.Ok(Option.None)
         }
         unsafe {
@@ -775,7 +1076,7 @@ World {
                 self.world,
                 origin,
                 translation,
-                (self.api.default_query_filter)(),
+                raw.b2QueryFilter { categoryBits: filter.category, maskBits: filter.mask },
             )
             if hit.hit == 0 {
                 return Result.Ok(Option.None)
@@ -967,6 +1268,52 @@ test "Box2D v3.1 native layout invariants" {
     assert_eq(raw.b2DistanceJointDef.fields[14].offset, 72)?
     assert_eq(raw.b2DistanceJointDef.fields[15].offset, 80)?
     assert_eq(raw.b2DistanceJointDef.fields[16].offset, 88)?
+    assert_eq(raw.b2QueryFilter.size(), 16)?
+    assert_eq(raw.b2QueryFilter.align(), 8)?
+    assert_eq(raw.b2QueryFilter.fields[0].offset, 0)?
+    assert_eq(raw.b2QueryFilter.fields[1].offset, 8)?
+    assert_eq(raw.b2RevoluteJointDef.size(), 104)?
+    assert_eq(raw.b2RevoluteJointDef.align(), 8)?
+    assert_eq(raw.b2RevoluteJointDef.fields[0].offset, 0)?
+    assert_eq(raw.b2RevoluteJointDef.fields[1].offset, 8)?
+    assert_eq(raw.b2RevoluteJointDef.fields[2].offset, 16)?
+    assert_eq(raw.b2RevoluteJointDef.fields[3].offset, 24)?
+    assert_eq(raw.b2RevoluteJointDef.fields[4].offset, 32)?
+    assert_eq(raw.b2RevoluteJointDef.fields[5].offset, 36)?
+    assert_eq(raw.b2RevoluteJointDef.fields[6].offset, 40)?
+    assert_eq(raw.b2RevoluteJointDef.fields[7].offset, 44)?
+    assert_eq(raw.b2RevoluteJointDef.fields[8].offset, 48)?
+    assert_eq(raw.b2RevoluteJointDef.fields[9].offset, 52)?
+    assert_eq(raw.b2RevoluteJointDef.fields[10].offset, 56)?
+    assert_eq(raw.b2RevoluteJointDef.fields[11].offset, 60)?
+    assert_eq(raw.b2RevoluteJointDef.fields[12].offset, 64)?
+    assert_eq(raw.b2RevoluteJointDef.fields[13].offset, 68)?
+    assert_eq(raw.b2RevoluteJointDef.fields[14].offset, 72)?
+    assert_eq(raw.b2RevoluteJointDef.fields[15].offset, 76)?
+    assert_eq(raw.b2RevoluteJointDef.fields[16].offset, 80)?
+    assert_eq(raw.b2RevoluteJointDef.fields[17].offset, 88)?
+    assert_eq(raw.b2RevoluteJointDef.fields[18].offset, 96)?
+    assert_eq(raw.b2PrismaticJointDef.size(), 104)?
+    assert_eq(raw.b2PrismaticJointDef.align(), 8)?
+    assert_eq(raw.b2PrismaticJointDef.fields[0].offset, 0)?
+    assert_eq(raw.b2PrismaticJointDef.fields[1].offset, 8)?
+    assert_eq(raw.b2PrismaticJointDef.fields[2].offset, 16)?
+    assert_eq(raw.b2PrismaticJointDef.fields[3].offset, 24)?
+    assert_eq(raw.b2PrismaticJointDef.fields[4].offset, 32)?
+    assert_eq(raw.b2PrismaticJointDef.fields[5].offset, 40)?
+    assert_eq(raw.b2PrismaticJointDef.fields[6].offset, 44)?
+    assert_eq(raw.b2PrismaticJointDef.fields[7].offset, 48)?
+    assert_eq(raw.b2PrismaticJointDef.fields[8].offset, 52)?
+    assert_eq(raw.b2PrismaticJointDef.fields[9].offset, 56)?
+    assert_eq(raw.b2PrismaticJointDef.fields[10].offset, 60)?
+    assert_eq(raw.b2PrismaticJointDef.fields[11].offset, 64)?
+    assert_eq(raw.b2PrismaticJointDef.fields[12].offset, 68)?
+    assert_eq(raw.b2PrismaticJointDef.fields[13].offset, 72)?
+    assert_eq(raw.b2PrismaticJointDef.fields[14].offset, 76)?
+    assert_eq(raw.b2PrismaticJointDef.fields[15].offset, 80)?
+    assert_eq(raw.b2PrismaticJointDef.fields[16].offset, 84)?
+    assert_eq(raw.b2PrismaticJointDef.fields[17].offset, 88)?
+    assert_eq(raw.b2PrismaticJointDef.fields[18].offset, 96)?
     assert_eq(raw.b2RayResult.size(), 40)?
     assert_eq(raw.b2RayResult.align(), 4)?
     assert_eq(raw.b2RayResult.fields[0].offset, 0)?

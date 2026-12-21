@@ -75,13 +75,25 @@ Qos {
     }
 }
 
-/// Supported MQTT 5 topic-alias, peer-capability and diagnostic properties.
+/// MQTT 5 message metadata, topic aliases, peer capabilities and diagnostics.
 /// ```
 /// # use mqtt
 /// let props = mqtt.Properties.new()
 /// assert(props.reason.is_none())
 /// ```
 struct Properties : Clone, Eq, Debug {
+    /// True advertises well-formed UTF-8 payload bytes; false advertises binary.
+    payload_utf8: Option<bool>,
+    /// Broker-managed message lifetime in seconds. None has no expiry.
+    message_expiry: Option<u32>,
+    /// Application content type, for example "application/json".
+    content_type: Option<String>,
+    /// Concrete topic on which a request expects the response.
+    response_topic: Option<String>,
+    /// Opaque binary request/response identifier, also valid when empty.
+    correlation_data: Option<List<u8>>,
+    /// Broker-supplied identifiers on received publications; not sent by clients.
+    subscription_ids: List<usize>,
     topic_alias: Option<u16>,
     topic_alias_maximum: Option<u16>,
     user: List<(String, String)>,
@@ -101,6 +113,12 @@ Properties {
     /// ```
     fn new(): Properties {
         Properties {
+            payload_utf8: Option.None,
+            message_expiry: Option.None,
+            content_type: Option.None,
+            response_topic: Option.None,
+            correlation_data: Option.None,
+            subscription_ids: List<usize>.new(),
             topic_alias: Option.None,
             topic_alias_maximum: Option.None,
             user: List<(String, String)>.new(),
@@ -292,6 +310,12 @@ Parse {
         Result.Ok(((hi as u16) << 8) | lo as u16)
     }
 
+    fn u32(&mut self): Result<u32, MqttError> {
+        let hi = self.u16()? as u32
+        let lo = self.u16()? as u32
+        Result.Ok((hi << 16) | lo)
+    }
+
     fn var(&mut self): Result<usize, MqttError> {
         let mut result: usize = 0
         for i in (0 as usize)..4 {
@@ -337,6 +361,9 @@ Parse {
 }
 
 priv fn put_user(out: &mut List<u8>, p: &Properties): Result<(), MqttError> {
+    if p.user.len() > 64 {
+        return Result.Err(MqttError.Limit)
+    }
     for pair in p.user.iter() {
         out.push(38)
         put_text(out, pair.0.as_str())?
@@ -346,6 +373,57 @@ priv fn put_user(out: &mut List<u8>, p: &Properties): Result<(), MqttError> {
         }
     }
     Result.Ok(())
+}
+
+priv fn has_publish_metadata(p: &Properties): bool {
+    p.payload_utf8.is_some()
+        || p.message_expiry.is_some()
+        || p.content_type.is_some()
+        || p.response_topic.is_some()
+        || p.correlation_data.is_some()
+        || !p.subscription_ids.is_empty()
+        || !p.user.is_empty()
+}
+
+// PUBLISH and Will share these application fields. Subscription identifiers
+// may only be emitted when storing a server-to-client message in a checkpoint.
+priv fn put_publish_metadata(
+    out: &mut List<u8>,
+    p: &Properties,
+    inbound_checkpoint: bool,
+): Result<(), MqttError> {
+    if let Option.Some(utf8) = p.payload_utf8 {
+        out.push(1)
+        out.push(if utf8 { 1 } else { 0 })
+    }
+    if let Option.Some(expiry) = p.message_expiry {
+        out.push(2)
+        put_u32(out, expiry)
+    }
+    if let Option.Some(content_type) = p.content_type {
+        out.push(3)
+        put_text(out, content_type.as_str())?
+    }
+    if let Option.Some(response_topic) = p.response_topic {
+        topic(response_topic.as_str())?
+        out.push(8)
+        put_text(out, response_topic.as_str())?
+    }
+    if let Option.Some(data) = p.correlation_data {
+        out.push(9)
+        put_binary(out, data.as_slice())?
+    }
+    if !inbound_checkpoint && !p.subscription_ids.is_empty() {
+        return Result.Err(MqttError.State)
+    }
+    for id in p.subscription_ids.iter() {
+        if id == 0 {
+            return Result.Err(MqttError.Malformed)
+        }
+        out.push(11)
+        put_var(out, id)?
+    }
+    put_user(out, p)
 }
 
 priv fn read_properties(p: &mut Parse, packet_type: u8): Result<Properties, MqttError> {
@@ -390,25 +468,26 @@ priv fn read_properties(p: &mut Parse, packet_type: u8): Result<Properties, Mqtt
             }
             31 if packet_type != 3 => out.reason = Option.Some(p.text()?),
             1 if packet_type == 3 => {
-                if p.u8()? > 1 {
+                let value = p.u8()?
+                if value > 1 {
                     return Result.Err(MqttError.Malformed)
                 }
+                out.payload_utf8 = Option.Some(value == 1)
             }
-            2 if packet_type == 3 => p.skip(4)?,
-            3 if packet_type == 3 => {
-                let _ = p.text()?
-            }
+            2 if packet_type == 3 => out.message_expiry = Option.Some(p.u32()?),
+            3 if packet_type == 3 => out.content_type = Option.Some(p.text()?),
             8 if packet_type == 3 => {
                 let reply = p.text()?
                 topic(reply.as_str())?
+                out.response_topic = Option.Some(reply)
             }
-            9 if packet_type == 3 => {
-                let _ = p.binary()?
-            }
+            9 if packet_type == 3 => out.correlation_data = Option.Some(p.binary()?),
             11 if packet_type == 3 => {
-                if p.var()? == 0 {
+                let id = p.var()?
+                if id == 0 {
                     return Result.Err(MqttError.Malformed)
                 }
+                out.subscription_ids.push(id)
             }
             17 if packet_type == 2 || packet_type == 14 => p.skip(4)?,
             18 if packet_type == 2 => {

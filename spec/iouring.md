@@ -83,6 +83,9 @@ select it as the I/O backend.
   File on success, including teardown when not collected by the caller.
   Exclusive create never truncates and limits the initial mode to owner
   read/write. Directory-relative resolution is not path confinement.
+  A direct open instead reserves a vacant registered slot, fills it on a
+  successful CQE, and leaves it vacant on failure. The completion contains
+  no process descriptor. Already occupied or reserved slots are rejected.
 - **UR10. Metadata.** STATX owns the same path and directory resources
   and a full kernel-layout output buffer until its CQE. A request can
   choose not to follow a final symbolic link. Metadata exposes fields

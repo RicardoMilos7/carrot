@@ -11,6 +11,7 @@
 #endif
 typedef struct cma_player cma_player;
 typedef struct cma_capture cma_capture;
+typedef struct cma_stream cma_stream;
 CMA_EXPORT int32_t cma_abi(void);
 CMA_EXPORT const char *cma_error(int32_t status);
 CMA_EXPORT const char *cma_error_name(int32_t status);
@@ -35,4 +36,13 @@ CMA_EXPORT int32_t cma_capture_read(cma_capture *capture, float *output, uint32_
                                     uint32_t *read_frames);
 CMA_EXPORT uint64_t cma_capture_dropped(const cma_capture *capture);
 CMA_EXPORT void cma_capture_close(cma_capture *capture);
+/* One caller owns the stream and produces complete interleaved frames. */
+CMA_EXPORT int32_t cma_stream_start(uint32_t capacity_frames, uint32_t channels, uint32_t rate,
+                                    uint8_t null_backend, const float *initial, uint32_t initial_frames,
+                                    cma_stream **output);
+CMA_EXPORT int32_t cma_stream_write(cma_stream *stream, const float *samples, uint32_t frames,
+                                    uint32_t *written_frames);
+CMA_EXPORT uint32_t cma_stream_queued(cma_stream *stream);
+CMA_EXPORT uint64_t cma_stream_underrun(const cma_stream *stream);
+CMA_EXPORT void cma_stream_close(cma_stream *stream);
 #endif

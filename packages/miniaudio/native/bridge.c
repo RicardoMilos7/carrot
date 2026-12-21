@@ -520,3 +520,138 @@ CMA_EXPORT void cma_capture_close(cma_capture *capture) {
     ma_pcm_rb_uninit(&capture->ring);
     free(capture);
 }
+
+struct cma_stream {
+    ma_context context;
+    ma_device device;
+    ma_pcm_rb ring;
+    unsigned channels;
+    _Atomic uint64_t underrun;
+};
+
+CMA_EXPORT int32_t cma_stream_write(cma_stream *stream, const float *samples, uint32_t frames,
+                                    uint32_t *written_frames) {
+    if (!written_frames) return MA_INVALID_ARGS;
+    *written_frames = 0;
+    if (!stream || (frames && !samples) || frames > CMA_LIMIT / stream->channels) return MA_INVALID_ARGS;
+    ma_uint32 space = ma_pcm_rb_available_write(&stream->ring);
+    if (frames > space) frames = space;
+
+    // Take no more than the free space sampled on entry. Only the producer
+    // moves the write cursor, so its physical tail and head cover this write.
+    for (unsigned span = 0; span < 2 && *written_frames < frames; ++span) {
+        ma_uint32 count = frames - *written_frames;
+        void *dest = NULL;
+        ma_result result = ma_pcm_rb_acquire_write(&stream->ring, &count, &dest);
+        if (result != MA_SUCCESS) return result;
+        if (count == 0) break;
+        memcpy(dest, samples + (size_t)*written_frames * stream->channels,
+               (size_t)count * stream->channels * sizeof(float));
+        result = ma_pcm_rb_commit_write(&stream->ring, count);
+        if (result != MA_SUCCESS) return result;
+        *written_frames += count;
+    }
+    return MA_SUCCESS;
+}
+
+static void cma_stream_render(cma_stream *stream, float *output, ma_uint32 frames) {
+    ma_uint32 copied = 0;
+    ma_uint32 count_available = ma_pcm_rb_available_read(&stream->ring);
+    if (count_available > frames) count_available = frames;
+    for (unsigned span = 0; span < 2 && copied < count_available; ++span) {
+        ma_uint32 count = count_available - copied;
+        void *src = NULL;
+        if (ma_pcm_rb_acquire_read(&stream->ring, &count, &src) != MA_SUCCESS || count == 0) break;
+        memcpy(output + (size_t)copied * stream->channels, src,
+               (size_t)count * stream->channels * sizeof(float));
+        if (ma_pcm_rb_commit_read(&stream->ring, count) != MA_SUCCESS) break;
+        copied += count;
+    }
+    if (copied < frames) {
+        memset(output + (size_t)copied * stream->channels, 0,
+               (size_t)(frames - copied) * stream->channels * sizeof(float));
+        atomic_fetch_add_explicit(&stream->underrun, frames - copied, memory_order_relaxed);
+    }
+}
+
+static void cma_stream_callback(ma_device *device, void *output, const void *input, ma_uint32 frames) {
+    (void)input;
+    cma_stream_render(device->pUserData, output, frames);
+}
+
+CMA_EXPORT int32_t cma_stream_start(uint32_t capacity_frames, uint32_t channels, uint32_t rate,
+                                    uint8_t null_backend, const float *initial, uint32_t initial_frames,
+                                    cma_stream **output) {
+    if (!output) return MA_INVALID_ARGS;
+    *output = NULL;
+    if (!cma_format_ok(channels, rate) || capacity_frames == 0 || capacity_frames > CMA_LIMIT / channels ||
+        initial_frames > capacity_frames || (initial_frames && !initial)) return MA_INVALID_ARGS;
+
+    cma_stream *stream = calloc(1, sizeof(*stream));
+    if (!stream) return MA_OUT_OF_MEMORY;
+    stream->channels = channels;
+    atomic_init(&stream->underrun, 0);
+    if (!atomic_is_lock_free(&stream->underrun)) {
+        free(stream);
+        return MA_NOT_IMPLEMENTED;
+    }
+    ma_result result = ma_pcm_rb_init(ma_format_f32, channels, capacity_frames, NULL, NULL, &stream->ring);
+    if (result != MA_SUCCESS) goto free_stream;
+    if (initial_frames != 0) {
+        uint32_t written = 0;
+        result = cma_stream_write(stream, initial, initial_frames, &written);
+        if (result != MA_SUCCESS) goto close_ring;
+        if (written != initial_frames) {
+            result = MA_ERROR;
+            goto close_ring;
+        }
+    }
+
+    ma_backend backend = ma_backend_null;
+    result = ma_context_init(null_backend ? &backend : NULL, null_backend ? 1 : 0, NULL, &stream->context);
+    if (result != MA_SUCCESS) goto close_ring;
+    if (!null_backend && stream->context.backend == ma_backend_null) {
+        result = MA_NO_BACKEND;
+        goto close_context;
+    }
+    ma_device_config config = ma_device_config_init(ma_device_type_playback);
+    config.playback.format = ma_format_f32;
+    config.playback.channels = channels;
+    config.sampleRate = rate;
+    // The callback overwrites every output sample, including the silent tail.
+    config.noPreSilencedOutputBuffer = MA_TRUE;
+    config.pUserData = stream;
+    config.dataCallback = cma_stream_callback;
+    result = ma_device_init(&stream->context, &config, &stream->device);
+    if (result != MA_SUCCESS) goto close_context;
+    result = ma_device_start(&stream->device);
+    if (result != MA_SUCCESS) goto close_device;
+    *output = stream;
+    return MA_SUCCESS;
+
+close_device:
+    ma_device_uninit(&stream->device);
+close_context:
+    ma_context_uninit(&stream->context);
+close_ring:
+    ma_pcm_rb_uninit(&stream->ring);
+free_stream:
+    free(stream);
+    return result;
+}
+
+CMA_EXPORT uint32_t cma_stream_queued(cma_stream *stream) {
+    return stream ? ma_pcm_rb_available_read(&stream->ring) : 0;
+}
+
+CMA_EXPORT uint64_t cma_stream_underrun(const cma_stream *stream) {
+    return stream ? atomic_load_explicit(&stream->underrun, memory_order_relaxed) : 0;
+}
+
+CMA_EXPORT void cma_stream_close(cma_stream *stream) {
+    if (!stream) return;
+    ma_device_uninit(&stream->device);
+    ma_context_uninit(&stream->context);
+    ma_pcm_rb_uninit(&stream->ring);
+    free(stream);
+}

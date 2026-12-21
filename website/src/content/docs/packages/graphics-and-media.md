@@ -69,9 +69,16 @@ For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowi
 
 - [`box2d`](/api/box2d/index.html) owns a physics world and validates body,
   shape, and joint handles. Shapes can filter collision categories or report
-  sensor overlaps without producing a collision response.
+  sensor overlaps without producing a collision response. Connect bodies with a
+  distance joint, a hinged pivot, or a slide along a local axis. Hinges and
+  slides can have motors and limits; `joint_motion` returns radians or linear
+  distance according to the joint type. Use `QueryFilter` with `World.ray` to
+  select visible collision layers without adding native callbacks.
 - [`miniaudio`](/api/miniaudio/index.html) provides a native bridge for bounded
   audio codecs, PCM resampling and filtering, playback, and input capture.
+  For continuous playback, prefill a fixed queue with `Audio.stream_prefilled`
+  and refill it with `PlaybackStream.write`. Keep any frames it cannot accept
+  yet; if it runs dry, playback fills with silence and counts underruns.
   Use the Null backend for silent
   tests. Read into a reusable buffer and check the dropped-frame counter
   if your app must detect capture gaps. This package is distinct from

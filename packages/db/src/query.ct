@@ -137,7 +137,7 @@ enum JoinKind : Copy, Clone, Debug, Eq {
     Right,
 }
 
-/// A structured boolean expression for `WHERE` and `HAVING`. Values are always bound as parameters, never concatenated
+/// A structured boolean expression for `JOIN ... ON`, `WHERE`, and `HAVING`. Values are always bound as parameters, never concatenated
 /// into the SQL text.
 ///
 /// ```
@@ -510,8 +510,21 @@ priv enum SelectItem : Clone, Debug {
 priv struct JoinClause : Clone, Debug {
     kind: JoinKind,
     table: String,
-    left_col: String,
-    right_col: String,
+    alias: String,
+    on: Expr,
+}
+
+priv fn render_relation(table: str, alias: str, dialect: Dialect, out: &mut String): Result<(), DbError> {
+    out.push_str(dialect.quote_ident(table)?.as_str())
+    if !alias.is_empty() {
+        // An alias names a single relation, unlike a schema-qualified table name.
+        if alias.contains(".") {
+            return Result.Err(DbError.Param("relation alias must be a single identifier".to_string()))
+        }
+        out.push_str(" AS ")
+        out.push_str(dialect.quote_ident(alias)?.as_str())
+    }
+    Result.Ok(())
 }
 
 priv struct OrderItem : Clone, Debug {
@@ -538,6 +551,7 @@ priv struct OrderItem : Clone, Debug {
 /// ```
 struct Select : Clone, Debug {
     priv table: String,
+    priv alias_name: String,
     priv distinct_flag: bool,
     priv items: List<SelectItem>,
     priv joins: List<JoinClause>,
@@ -591,6 +605,7 @@ Select {
     fn from(table: str): Select {
         Select {
             table: table.to_string(),
+            alias_name: String.new(),
             distinct_flag: false,
             items: List<SelectItem>.new(),
             joins: List<JoinClause>.new(),
@@ -601,6 +616,19 @@ Select {
             limit_val: Option.None,
             offset_val: Option.None,
         }
+    }
+
+    /// Assigns an explicit single-identifier alias to the base table. An empty alias clears it.
+    ///
+    /// ```
+    /// # use db.Dialect
+    /// let query = db.select("people").alias("p").column("p.id").build(Dialect.Sqlite).unwrap()
+    /// assert_eq(query.sql.as_str(), "SELECT \"p\".\"id\" FROM \"people\" AS \"p\"")
+    /// ```
+    fn alias(self, name: str): Select {
+        let mut s = self
+        s.alias_name = name.to_string()
+        s
     }
 
     /// Adds `DISTINCT` to the query.
@@ -686,13 +714,23 @@ Select {
     /// assert(q.sql.contains("INNER JOIN"))
     /// ```
     fn join(self, kind: JoinKind, table: str, left_col: str, right_col: str): Select {
+        self.join_on(kind, table, Expr.eq_col(left_col, right_col))
+    }
+
+    /// Joins with a structured ON predicate and an optional relation alias.
+    /// ON parameters are bound in join order, before WHERE, HAVING, LIMIT, and OFFSET.
+    ///
+    /// ```
+    /// # use db.{Dialect, Expr, JoinKind, Value}
+    /// let on = Expr.and(Expr.eq_col("e.manager_id", "m.id"), Expr.eq("m.active", Value.Bool(true)))
+    /// let q = db.select("employees").alias("e").join_on(JoinKind.Left, "employees", on, alias: "m")
+    ///     .where_gt("e.id", Value.Int(5)).build(Dialect.Postgres).unwrap()
+    /// assert(q.sql.contains("AS \"m\" ON (\"e\".\"manager_id\" = \"m\".\"id\" AND \"m\".\"active\" = $1)"))
+    /// assert_eq(q.params, [Value.Bool(true), Value.Int(5)].to_list())
+    /// ```
+    fn join_on(self, kind: JoinKind, table: str, on: Expr, alias: str = ""): Select {
         let mut s = self
-        s.joins.push(JoinClause {
-            kind: kind,
-            table: table.to_string(),
-            left_col: left_col.to_string(),
-            right_col: right_col.to_string(),
-        })
+        s.joins.push(JoinClause { kind, table: table.to_string(), alias: alias.to_string(), on })
         s
     }
 
@@ -999,7 +1037,7 @@ Select {
             }
         }
         out.push_str(" FROM ")
-        out.push_str(dialect.quote_ident(self.table.as_str())?.as_str())
+        render_relation(self.table.as_str(), self.alias_name.as_str(), dialect, &mut out)?
         for j in self.joins.iter() {
             let kw = match j.kind {
                 JoinKind.Inner => " INNER JOIN ",
@@ -1007,11 +1045,9 @@ Select {
                 JoinKind.Right => " RIGHT JOIN ",
             }
             out.push_str(kw)
-            out.push_str(dialect.quote_ident(j.table.as_str())?.as_str())
+            render_relation(j.table.as_str(), j.alias.as_str(), dialect, &mut out)?
             out.push_str(" ON ")
-            out.push_str(dialect.quote_ident(j.left_col.as_str())?.as_str())
-            out.push_str(" = ")
-            out.push_str(dialect.quote_ident(j.right_col.as_str())?.as_str())
+            render_expr(&j.on, dialect, &mut out, &mut params)?
         }
         render_where(&self.wheres, dialect, &mut out, &mut params)?
         if !self.groups.is_empty() {

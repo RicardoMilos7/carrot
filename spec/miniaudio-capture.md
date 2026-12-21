@@ -1,4 +1,4 @@
-# Miniaudio device capture (#1298)
+# Miniaudio device streaming (#1298)
 
 `Audio.capture` opens an interleaved float input stream and owns its
 miniaudio device, context, and single-producer/single-consumer PCM ring.
@@ -26,6 +26,29 @@ The deterministic C fixture checks order and overflow at wraparound.
 The Null device fixture checks the real callback, nonblocking reads,
 bounds, and teardown without hardware. Physical input and native
 macOS/Windows capture are separate verification.
+
+## Streaming playback
+
+`Audio.stream` starts with an empty output queue; `Audio.stream_prefilled`
+copies a validated initial block before device startup. They use the same
+sample rate, channel count, and capacity bounds as capture. The default
+backend refuses to fall back silently to Null. Input is finite interleaved
+float PCM in complete frames.
+
+The stream has one producer, its owner. `PlaybackStream.write` validates the
+input, copies the frame prefix that fits, and returns that count without
+waiting or allocating on the success path. The caller retains any unaccepted
+tail. The native consumer copies up to two spans from the fixed queue per
+callback and zeroes any missing output frames, counting the underrun with a
+lock-free atomic. No user code runs in the callback. Queue depth is a snapshot,
+not a hardware presentation counter. Drop joins the device before freeing its
+queue and releases the retained bridge. Old bridge builds report missing
+symbols for streaming playback without affecting existing methods.
+
+The deterministic C fixture checks partial and empty writes, wrapping, stereo
+sample order, silence, buffer bounds, and refill after an underrun. The Carrot
+Null example checks validation, real callbacks, and stream ownership. The
+instrumented lifetime example also includes a failed stream start.
 
 ## Device-free PCM processing
 
