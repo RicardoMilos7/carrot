@@ -154,33 +154,36 @@ fn copy_range_with_kernel(
         }
     }
     let mut sent: u64 = 0
-    if os == Os.Linux && kernel {
-        let in_fd = source.as_raw_fd() as i32
-        let out_fd = dest.as_raw_fd() as i32
-        while sent < length {
-            let mut in_position = (source_offset + sent) as i64
-            let mut out_position = (dest_offset + sent) as i64
-            let amount = (length - sent).min(1 << 30) as usize
-            let count = unsafe {
-                copy_file_range(
-                    in_fd,
-                    (&mut in_position) as CPtr<i64>,
-                    out_fd,
-                    (&mut out_position) as CPtr<i64>,
-                    amount,
-                    0,
-                )
+    // Fold the target separately before lowering the blocking FFI thunk.
+    if os == Os.Linux {
+        if kernel {
+            let in_fd = source.as_raw_fd() as i32
+            let out_fd = dest.as_raw_fd() as i32
+            while sent < length {
+                let mut in_position = (source_offset + sent) as i64
+                let mut out_position = (dest_offset + sent) as i64
+                let amount = (length - sent).min(1 << 30) as usize
+                let count = unsafe {
+                    copy_file_range(
+                        in_fd,
+                        (&mut in_position) as CPtr<i64>,
+                        out_fd,
+                        (&mut out_position) as CPtr<i64>,
+                        amount,
+                        0,
+                    )
+                }
+                if count > 0 {
+                    sent += count as u64
+                } else if count == 0 && sent > 0 {
+                    return Result.Ok(Transfer { bytes: sent, zero_copy: true })
+                } else {
+                    break
+                }
             }
-            if count > 0 {
-                sent += count as u64
-            } else if count == 0 && sent > 0 {
+            if sent == length {
                 return Result.Ok(Transfer { bytes: sent, zero_copy: true })
-            } else {
-                break
             }
-        }
-        if sent == length {
-            return Result.Ok(Transfer { bytes: sent, zero_copy: true })
         }
     }
     let copied = copy_remaining(source, source_offset + sent, dest, dest_offset + sent, length - sent)?
@@ -348,12 +351,14 @@ priv fn clone_file_impl<F: FnOnce(&File, str, str, u64): Result<Option<Transfer>
     options.create_new(true)
     options.write(true)
     let mut output = options.open(dest)?
-    if os == Os.Linux && kernel && before.size > 0 {
-        let src_fd = input.as_raw_fd() as i32
-        let dst_fd = output.as_raw_fd() as i32
-        if unsafe { ioctl(dst_fd, 0x40049409, src_fd) } == 0 {
-            output.close()?
-            return Result.Ok(Transfer { bytes: before.size, zero_copy: true })
+    if os == Os.Linux {
+        if kernel && before.size > 0 {
+            let src_fd = input.as_raw_fd() as i32
+            let dst_fd = output.as_raw_fd() as i32
+            if unsafe { ioctl(dst_fd, 0x40049409, src_fd) } == 0 {
+                output.close()?
+                return Result.Ok(Transfer { bytes: before.size, zero_copy: true })
+            }
         }
     }
     if os == Os.Windows {
@@ -448,47 +453,57 @@ MaskGuard : Drop {
 }
 
 priv fn linux_send_one(output: i32, input: i32, offset: u64, length: usize): Result<usize, i32> {
-    linux_no_sigpipe(|| {
-        let mut cursor = offset as i64
-        unsafe { sendfile(output, input, (&mut cursor) as CPtr<i64>, length) }
-    })
+    if os == Os.Linux {
+        linux_no_sigpipe(|| {
+            let mut cursor = offset as i64
+            unsafe { sendfile(output, input, (&mut cursor) as CPtr<i64>, length) }
+        })
+    } else {
+        Result.Err(95)
+    }
 }
 
 priv fn linux_no_sigpipe<F: FnMut(): isize>(f: F): Result<usize, i32> {
-    // The syscall runs synchronously on the thread whose mask is held. Do
-    // not park a task between applying the mask and calling the native API.
-    let mut call = f
-    let mut pipe = LinuxSignals { words: [0; 16] }
-    let mut pending = LinuxSignals { words: [0; 16] }
-    let mut previous = LinuxSignals { words: [0; 16] }
-    if unsafe { sigemptyset((&mut pipe) as CPtr<LinuxSignals>) } != 0
-        || unsafe { sigaddset((&mut pipe) as CPtr<LinuxSignals>, 13) } != 0
-        || unsafe { pthread_sigmask(0, (&mut pipe) as CPtr<LinuxSignals>, (&mut previous) as CPtr<LinuxSignals>) } !=
-            0 {
-        return Result.Err(95)
-    }
-    let _guard = MaskGuard { previous }
-    if unsafe { sigpending((&mut pending) as CPtr<LinuxSignals>) } != 0 {
-        return Result.Err(95)
-    }
-    let already = unsafe { sigismember((&mut pending) as CPtr<LinuxSignals>, 13) } != 0
-    let n = call()
-    if n >= 0 {
-        return Result.Ok(n as usize)
-    }
-    let code = unsafe { *__errno_location() }
-    if code == 32 && !already {
-        let mut zero = LinuxTimespec { seconds: 0, nanos: 0 }
-        loop {
-            let result = unsafe {
-                sigtimedwait((&mut pipe) as CPtr<LinuxSignals>, CPtr.null(), (&mut zero) as CPtr<LinuxTimespec>)
-            }
-            if result >= 0 || unsafe { *__errno_location() } != 4 {
-                break
+    if os == Os.Linux {
+        // The syscall runs synchronously on the thread whose mask is held. Do
+        // not park a task between applying the mask and calling the native API.
+        let mut call = f
+        let mut pipe = LinuxSignals { words: [0; 16] }
+        let mut pending = LinuxSignals { words: [0; 16] }
+        let mut previous = LinuxSignals { words: [0; 16] }
+        if unsafe { sigemptyset((&mut pipe) as CPtr<LinuxSignals>) } != 0
+            || unsafe { sigaddset((&mut pipe) as CPtr<LinuxSignals>, 13) } != 0
+            || unsafe {
+                pthread_sigmask(0, (&mut pipe) as CPtr<LinuxSignals>, (&mut previous) as CPtr<LinuxSignals>)
+            } !=
+                0 {
+            return Result.Err(95)
+        }
+        let _guard = MaskGuard { previous }
+        if unsafe { sigpending((&mut pending) as CPtr<LinuxSignals>) } != 0 {
+            return Result.Err(95)
+        }
+        let already = unsafe { sigismember((&mut pending) as CPtr<LinuxSignals>, 13) } != 0
+        let n = call()
+        if n >= 0 {
+            return Result.Ok(n as usize)
+        }
+        let code = unsafe { *__errno_location() }
+        if code == 32 && !already {
+            let mut zero = LinuxTimespec { seconds: 0, nanos: 0 }
+            loop {
+                let result = unsafe {
+                    sigtimedwait((&mut pipe) as CPtr<LinuxSignals>, CPtr.null(), (&mut zero) as CPtr<LinuxTimespec>)
+                }
+                if result >= 0 || unsafe { *__errno_location() } != 4 {
+                    break
+                }
             }
         }
+        Result.Err(code)
+    } else {
+        Result.Err(95)
     }
-    Result.Err(code)
 }
 
 priv struct NativeSend : Copy, Clone, Eq, Debug {
@@ -624,9 +639,6 @@ fn send_file_kernel(
         }
         return send_file(socket, file, offset, length)
     }
-    if os != Os.Linux && os != Os.MacOs {
-        return send_file(socket, file, offset, length)
-    }
     if os == Os.MacOs {
         if let Option.Some(api) = open_darwin_send() {
             darwin_no_sigpipe(socket.as_raw_fd() as i32)?
@@ -636,7 +648,10 @@ fn send_file_kernel(
         }
         return send_file(socket, file, offset, length)
     }
-    send_file_native(socket, file, offset, length, timeout, linux_file_send)
+    if os == Os.Linux {
+        return send_file_native(socket, file, offset, length, timeout, linux_file_send)
+    }
+    send_file(socket, file, offset, length)
 }
 
 priv fn send_file_native<F: FnMut(i32, i32, u64, usize): NativeSend>(
@@ -930,14 +945,15 @@ Pipe {
     /// assert_eq(result.is_ok(), target.os == Os.Linux)
     /// ```
     fn new(): Result<Pipe, IoError> {
-        if os != Os.Linux {
-            return Result.Err(unsupported_pipe())
+        if os == Os.Linux {
+            let mut raw: [i32; 2] = [-1; 2]
+            if unsafe { pipe2((&mut raw[0]) as CPtr<i32>, 0x80000 | 0x800) } != 0 {
+                return Result.Err(pipe_error(unsafe { *__errno_location() }, false))
+            }
+            Result.Ok(Pipe { reader: PipeReader { fd: raw[0] }, writer: PipeWriter { fd: raw[1] } })
+        } else {
+            Result.Err(unsupported_pipe())
         }
-        let mut raw: [i32; 2] = [-1; 2]
-        if unsafe { pipe2((&mut raw[0]) as CPtr<i32>, 0x80000 | 0x800) } != 0 {
-            return Result.Err(pipe_error(unsafe { *__errno_location() }, false))
-        }
-        Result.Ok(Pipe { reader: PipeReader { fd: raw[0] }, writer: PipeWriter { fd: raw[1] } })
     }
 }
 
@@ -967,25 +983,26 @@ PipeReader : Read {
     /// }
     /// ```
     fn read(&mut self, buf: &mut List<u8>, max: usize): Result<usize, IoError> {
-        if os != Os.Linux {
-            return Result.Err(unsupported_pipe())
-        }
-        if max == 0 {
-            return Result.Ok(0)
-        }
-        let mut chunk: [u8; 4096] = [0; 4096]
-        loop {
-            let n = unsafe { read(self.fd, (&mut chunk[0]) as CPtr<u8>, max.min(chunk.len())) }
-            if n >= 0 {
-                buf.extend_from_slice(chunk[0..n as usize])
-                return Result.Ok(n as usize)
+        if os == Os.Linux {
+            if max == 0 {
+                return Result.Ok(0)
             }
-            let code = unsafe { *__errno_location() }
-            if code == 11 {
-                let _ = wait_ready(self.fd as i64, Interest.Readable, Option.None)?
-            } else if code != 4 {
-                return Result.Err(pipe_error(code, false))
+            let mut chunk: [u8; 4096] = [0; 4096]
+            loop {
+                let n = unsafe { read(self.fd, (&mut chunk[0]) as CPtr<u8>, max.min(chunk.len())) }
+                if n >= 0 {
+                    buf.extend_from_slice(chunk[0..n as usize])
+                    return Result.Ok(n as usize)
+                }
+                let code = unsafe { *__errno_location() }
+                if code == 11 {
+                    let _ = wait_ready(self.fd as i64, Interest.Readable, Option.None)?
+                } else if code != 4 {
+                    return Result.Err(pipe_error(code, false))
+                }
             }
+        } else {
+            Result.Err(unsupported_pipe())
         }
     }
 }
@@ -1001,22 +1018,23 @@ PipeWriter : Write {
     /// }
     /// ```
     fn write(&mut self, bytes: [u8]): Result<usize, IoError> {
-        if os != Os.Linux {
-            return Result.Err(unsupported_pipe())
-        }
-        if bytes.is_empty() {
-            return Result.Ok(0)
-        }
-        let fd = self.fd
-        loop {
-            match linux_no_sigpipe(|| unsafe { write(fd, (&bytes[0]) as CPtr<u8>, bytes.len()) }) {
-                Result.Ok(n) => return Result.Ok(n),
-                Result.Err(11) => {
-                    let _ = wait_ready(fd as i64, Interest.Writable, Option.None)?
-                }
-                Result.Err(4) => {}
-                Result.Err(code) => return Result.Err(pipe_error(code, true)),
+        if os == Os.Linux {
+            if bytes.is_empty() {
+                return Result.Ok(0)
             }
+            let fd = self.fd
+            loop {
+                match linux_no_sigpipe(|| unsafe { write(fd, (&bytes[0]) as CPtr<u8>, bytes.len()) }) {
+                    Result.Ok(n) => return Result.Ok(n),
+                    Result.Err(11) => {
+                        let _ = wait_ready(fd as i64, Interest.Writable, Option.None)?
+                    }
+                    Result.Err(4) => {}
+                    Result.Err(code) => return Result.Err(pipe_error(code, true)),
+                }
+            }
+        } else {
+            Result.Err(unsupported_pipe())
         }
     }
 
@@ -1054,12 +1072,13 @@ priv fn moved(result: Result<usize, i32>): Result<Transfer, IoError> {
 /// }
 /// ```
 fn splice(from: &mut PipeReader, to: &mut PipeWriter, count: usize): Result<Transfer, IoError> {
-    if os != Os.Linux {
-        return Result.Err(unsupported_pipe())
+    if os == Os.Linux {
+        let input = from.fd
+        let output = to.fd
+        moved(linux_no_sigpipe(|| unsafe { native_splice(input, CPtr.null(), output, CPtr.null(), count, 2) }))
+    } else {
+        Result.Err(unsupported_pipe())
     }
-    let input = from.fd
-    let output = to.fd
-    moved(linux_no_sigpipe(|| unsafe { native_splice(input, CPtr.null(), output, CPtr.null(), count, 2) }))
 }
 
 /// Duplicate up to `count` bytes into another Linux pipe without consuming
@@ -1076,12 +1095,13 @@ fn splice(from: &mut PipeReader, to: &mut PipeWriter, count: usize): Result<Tran
 /// }
 /// ```
 fn tee(from: &mut PipeReader, to: &mut PipeWriter, count: usize): Result<Transfer, IoError> {
-    if os != Os.Linux {
-        return Result.Err(unsupported_pipe())
+    if os == Os.Linux {
+        let input = from.fd
+        let output = to.fd
+        moved(linux_no_sigpipe(|| unsafe { native_tee(input, output, count, 2) }))
+    } else {
+        Result.Err(unsupported_pipe())
     }
-    let input = from.fd
-    let output = to.fd
-    moved(linux_no_sigpipe(|| unsafe { native_tee(input, output, count, 2) }))
 }
 
 test "pipe tee duplicates without consuming; splice moves the data" {
@@ -1130,16 +1150,17 @@ test "pipe EOF and EPIPE preserve the process" {
 /// }
 /// ```
 fn splice_from_file(from: &mut File, offset: u64, to: &mut PipeWriter, count: usize): Result<Transfer, IoError> {
-    if os != Os.Linux {
-        return Result.Err(unsupported_pipe())
+    if os == Os.Linux {
+        validate_range(offset, count as u64)?
+        let input = from.as_raw_fd() as i32
+        let output = to.fd
+        moved(linux_no_sigpipe(|| {
+                let mut cursor = offset as i64
+                unsafe { native_splice(input, (&mut cursor) as CPtr<i64>, output, CPtr.null(), count, 2) }
+            }))
+    } else {
+        Result.Err(unsupported_pipe())
     }
-    validate_range(offset, count as u64)?
-    let input = from.as_raw_fd() as i32
-    let output = to.fd
-    moved(linux_no_sigpipe(|| {
-            let mut cursor = offset as i64
-            unsafe { native_splice(input, (&mut cursor) as CPtr<i64>, output, CPtr.null(), count, 2) }
-        }))
 }
 
 /// Transfer pipe data into a regular file at an explicit offset. The
@@ -1153,16 +1174,17 @@ fn splice_from_file(from: &mut File, offset: u64, to: &mut PipeWriter, count: us
 /// }
 /// ```
 fn splice_to_file(from: &mut PipeReader, to: &mut File, offset: u64, count: usize): Result<Transfer, IoError> {
-    if os != Os.Linux {
-        return Result.Err(unsupported_pipe())
+    if os == Os.Linux {
+        validate_range(offset, count as u64)?
+        let input = from.fd
+        let output = to.as_raw_fd() as i32
+        moved(linux_no_sigpipe(|| {
+                let mut cursor = offset as i64
+                unsafe { native_splice(input, CPtr.null(), output, (&mut cursor) as CPtr<i64>, count, 2) }
+            }))
+    } else {
+        Result.Err(unsupported_pipe())
     }
-    validate_range(offset, count as u64)?
-    let input = from.fd
-    let output = to.as_raw_fd() as i32
-    moved(linux_no_sigpipe(|| {
-            let mut cursor = offset as i64
-            unsafe { native_splice(input, CPtr.null(), output, (&mut cursor) as CPtr<i64>, count, 2) }
-        }))
 }
 
 /// Transfer bytes from a TCP stream into a Linux pipe without buffering in
@@ -1175,12 +1197,13 @@ fn splice_to_file(from: &mut PipeReader, to: &mut File, offset: u64, count: usiz
 /// }
 /// ```
 fn splice_from_socket(from: &mut TcpStream, to: &mut PipeWriter, count: usize): Result<Transfer, IoError> {
-    if os != Os.Linux {
-        return Result.Err(unsupported_pipe())
+    if os == Os.Linux {
+        let input = from.as_raw_fd() as i32
+        let output = to.fd
+        moved(linux_no_sigpipe(|| unsafe { native_splice(input, CPtr.null(), output, CPtr.null(), count, 2) }))
+    } else {
+        Result.Err(unsupported_pipe())
     }
-    let input = from.as_raw_fd() as i32
-    let output = to.fd
-    moved(linux_no_sigpipe(|| unsafe { native_splice(input, CPtr.null(), output, CPtr.null(), count, 2) }))
 }
 
 /// Transfer bytes from a Linux pipe into a TCP stream without buffering in
@@ -1193,12 +1216,13 @@ fn splice_from_socket(from: &mut TcpStream, to: &mut PipeWriter, count: usize): 
 /// }
 /// ```
 fn splice_to_socket(from: &mut PipeReader, to: &mut TcpStream, count: usize): Result<Transfer, IoError> {
-    if os != Os.Linux {
-        return Result.Err(unsupported_pipe())
+    if os == Os.Linux {
+        let input = from.fd
+        let output = to.as_raw_fd() as i32
+        moved(linux_no_sigpipe(|| unsafe { native_splice(input, CPtr.null(), output, CPtr.null(), count, 2) }))
+    } else {
+        Result.Err(unsupported_pipe())
     }
-    let input = from.fd
-    let output = to.as_raw_fd() as i32
-    moved(linux_no_sigpipe(|| unsafe { native_splice(input, CPtr.null(), output, CPtr.null(), count, 2) }))
 }
 
 test "Linux splice preserves file offsets and crosses a loopback socket" {

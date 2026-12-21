@@ -1,17 +1,19 @@
-//! The read-only default BLE adapter probe on 64-bit Windows WinRT.
-//! ABI order is from Microsoft's Windows metadata; no user radio access
-//! request, scanning, or GATT calls are performed by this adapter probe.
+//! 64-bit Windows BLE central. WinRT ABI order comes from Microsoft's Windows
+//! metadata (windows-rs Windows/Devices/Bluetooth and Storage/Streams).
+//! Session objects never leave the dedicated MTA. Only owned Carrot values cross
+//! the task boundary; OS callbacks are separately reference-counted.
 priv use std.dylib.Library
 priv use std.target.{Os, os}
 priv use std.thread.spawn
 priv use std.time.{Duration, Instant, sleep}
 
 priv use adapters.{AdapterInfo, AdapterState}
+priv use bluetooth.Uuid
 priv use bluez.BluetoothError
 
 priv type Raw = CPtr<CVoid>
 
-priv struct Guid : C {
+priv struct Guid : C, Copy {
     d1: u32,
     d2: u16,
     d3: u16,
@@ -32,6 +34,61 @@ priv const IID_ASYNC_INFO: Guid = Guid {
     d2: 0,
     d3: 0,
     d4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46],
+}
+
+priv const IID_DEVICE_STATICS: Guid = Guid {
+    d1: 0xc8cf1a19,
+    d2: 0xf0b6,
+    d3: 0x4bf0,
+    d4: [0x86, 0x89, 0x41, 0x30, 0x3d, 0xe2, 0xd9, 0xf4],
+}
+priv const IID_DEVICE_STATICS2: Guid = Guid {
+    d1: 0x5f12c06b,
+    d2: 0x3bac,
+    d3: 0x43e8,
+    d4: [0xad, 0x16, 0x56, 0x32, 0x71, 0xbd, 0x41, 0xc2],
+}
+priv const IID_DEVICE3: Guid = Guid {
+    d1: 0xaee9e493,
+    d2: 0x44ac,
+    d3: 0x40dc,
+    d4: [0xaf, 0x33, 0xb2, 0xc1, 0x3c, 0x01, 0xca, 0x46],
+}
+priv const IID_SERVICE3: Guid = Guid {
+    d1: 0xb293a950,
+    d2: 0x0c53,
+    d3: 0x437c,
+    d4: [0xa9, 0xb3, 0x5c, 0x32, 0x10, 0xc6, 0xe5, 0x69],
+}
+priv const IID_CHARACTERISTIC3: Guid = Guid {
+    d1: 0x3f3c663e,
+    d2: 0x93d4,
+    d3: 0x406b,
+    d4: [0xb8, 0x17, 0xdb, 0x81, 0xf8, 0xed, 0x53, 0xb3],
+}
+priv const IID_DESCRIPTOR2: Guid = Guid {
+    d1: 0x8f563d39,
+    d2: 0xd630,
+    d3: 0x406c,
+    d4: [0xba, 0x11, 0x10, 0xcd, 0xd1, 0x6b, 0x0e, 0x5e],
+}
+priv const IID_BUFFER_FACTORY: Guid = Guid {
+    d1: 0x71af914d,
+    d2: 0xc10f,
+    d3: 0x484b,
+    d4: [0xbc, 0x50, 0x14, 0xbc, 0x62, 0x3b, 0x3a, 0x27],
+}
+priv const IID_BUFFER_BYTES: Guid = Guid {
+    d1: 0x905a0fef,
+    d2: 0xbc53,
+    d3: 0x11df,
+    d4: [0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda],
+}
+priv const IID_CLOSABLE: Guid = Guid {
+    d1: 0x30d5a829,
+    d2: 0x7fa4,
+    d3: 0x4026,
+    d4: [0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e],
 }
 
 priv const DENIED: u32 = 0x80070005
@@ -109,8 +166,7 @@ priv fn checked_hresult(status: i32, action: str): Result<(), BluetoothError> {
     Result.Err(BluetoothError.NativeUnavailable(format("{} failed (HRESULT {:08X})", action, status as u32)))
 }
 
-priv unsafe fn activate(api: WinRt): Result<Com, BluetoothError> {
-    let name = "Windows.Devices.Bluetooth.BluetoothAdapter"
+priv unsafe fn class_name(api: WinRt, name: str): Result<WinString, BluetoothError> {
     let mut wide = List<u16>.with_capacity(name.len() + 1)
     for byte in name.as_bytes() {
         wide.push(byte as u16)
@@ -121,17 +177,36 @@ priv unsafe fn activate(api: WinRt): Result<Com, BluetoothError> {
         (api.make_string)((&wide[0]) as CPtr<u16>, name.len() as u32, (&mut string) as CPtr<Raw>),
         "WinRT class name",
     )?
-    let class = WinString { value: string, dispose: api.delete_string }
-    let id = IID_ADAPTER_STATICS
+    Result.Ok(WinString { value: string, dispose: api.delete_string })
+}
+
+priv unsafe fn factory(api: WinRt, name: str, id: Guid): Result<Com, BluetoothError> {
+    let class = class_name(api, name)?
     let mut out = Raw.null()
     checked_hresult(
         (api.get_factory)(class.value, (&id) as CPtr<Guid>, (&mut out) as CPtr<Raw>),
         "WinRT Bluetooth activation",
     )?
-    if out.is_null() {
+    owned_com(out)
+}
+
+priv unsafe fn owned_com(value: Raw): Result<Com, BluetoothError> {
+    if value.is_null() {
         return Result.Err(BluetoothError.InvalidReply)
     }
-    Result.Ok(Com { value: out })
+    Result.Ok(Com { value })
+}
+
+priv unsafe fn as_interface(object: Raw, id: Guid): Result<Com, BluetoothError> {
+    let query = method(object, 0) as c fn(Raw, CPtr<Guid>, CPtr<Raw>): i32
+    let mut out = Raw.null()
+    checked_hresult(query(object, (&id) as CPtr<Guid>, (&mut out) as CPtr<Raw>), "WinRT interface")?
+    owned_com(out)
+}
+
+priv unsafe fn new_apartment(api: WinRt): Result<Apartment, BluetoothError> {
+    checked_hresult((api.init)(1), "WinRT multithreaded apartment")?
+    Result.Ok(Apartment { uninit: api.uninit })
 }
 
 priv unsafe fn start_call(object: &Com, slot: usize, name: str): Result<Com, BluetoothError> {
@@ -209,10 +284,9 @@ priv fn mac_address(value: u64): String {
 }
 
 priv unsafe fn query_windows(api: WinRt, timeout_ms: u32): Result<Option<AdapterInfo>, BluetoothError> {
-    checked_hresult((api.init)(1), "WinRT multithreaded apartment")?
-    let _apartment = Apartment { uninit: api.uninit }
+    let _apartment = new_apartment(api)?
     let deadline = Instant.now().checked_add(Duration.from_millis(timeout_ms as u64)).unwrap()
-    let factory = activate(api)?
+    let factory = factory(api, "Windows.Devices.Bluetooth.BluetoothAdapter", IID_ADAPTER_STATICS)?
     let adapter = await_call(&start_call(&factory, 8, "default Bluetooth adapter")?, deadline)?
     if adapter.value.is_null() {
         return Result.Ok(Option.None)
@@ -294,4 +368,605 @@ fn winrt_default_adapter(timeout_ms: u32): Result<Option<AdapterInfo>, Bluetooth
 test "WinRT GUID layout and hardware address formatting" {
     assert_eq(Guid.size(), 16)?
     assert_eq(mac_address(0x0001a20b00ff).as_str(), "00:01:A2:0B:00:FF")?
+}
+
+/// The type of a Windows BLE device address. Pass the reported address type
+/// for devices with a random address (a displayed MAC alone is ambiguous).
+///
+/// ```carrot
+/// use bluetooth.WinrtAddressType
+/// assert(WinrtAddressType.Public != WinrtAddressType.Random)
+/// ```
+enum WinrtAddressType : Copy, Clone, Eq, Debug {
+    Unknown,
+    Public,
+    Random,
+}
+
+/// A 48-bit Bluetooth address observed by a Windows scan.
+///
+/// ```carrot
+/// use bluetooth.{WinrtAddress, WinrtAddressType}
+/// let found = WinrtAddress { value: 0x011223344556, kind: WinrtAddressType.Random }
+/// assert_eq(found.text().as_str(), "01:12:23:34:45:56")
+/// ```
+struct WinrtAddress : Copy, Clone, Eq, Debug {
+    value: u64,
+    kind: WinrtAddressType,
+}
+
+WinrtAddress {
+    /// Format a six-octet address in conventional hexadecimal notation.
+    ///
+    /// ```carrot
+    /// use bluetooth.{WinrtAddress, WinrtAddressType}
+    /// let found = WinrtAddress { value: 1, kind: WinrtAddressType.Public }
+    /// assert_eq(found.text().as_str(), "00:00:00:00:00:01")
+    /// ```
+    fn text(&self): String {
+        mac_address(self.value)
+    }
+
+    priv fn valid(&self): bool {
+        self.value > 0 && self.value <= 0xffffffffffff
+    }
+}
+
+/// One discovered GATT attribute. Handles are scoped to this device/session,
+/// not stable identifiers across reconnection. Duplicate UUIDs are allowed.
+/// For characteristics, `properties` contains the WinRT GATT property bits.
+///
+/// ```carrot
+/// use bluetooth.{WinrtAttribute, uuid16}
+/// let item = WinrtAttribute { handle: 1, uuid: uuid16(0x180f), properties: 0 }
+/// assert_eq(item.handle, 1)
+/// ```
+struct WinrtAttribute : Copy, Clone, Eq, Debug {
+    handle: u16,
+    uuid: Uuid,
+    properties: u32,
+}
+
+/// A worker-scoped Windows GATT device. Use `WinrtDevice.with_device`; COM
+/// pointers stay on the worker and are never exposed to application code.
+///
+/// ```carrot
+/// use bluetooth.{BluetoothError, WinrtAddress, WinrtAttribute, WinrtDevice}
+/// fn inspect(address: WinrtAddress): Result<List<WinrtAttribute>, BluetoothError> {
+///     WinrtDevice.with_device(address, 5000, |device| device.services())
+/// }
+/// ```
+struct WinrtDevice {
+    priv api: WinRt,
+    priv device: Closable,
+    priv cached_services: List<Closable>,
+    priv timeout_ms: u32,
+}
+
+priv struct Closable {
+    object: Com,
+}
+
+Closable : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            if let Result.Ok(closer) = as_interface(self.object.value, IID_CLOSABLE) {
+                let call = method(closer.value, 6) as c fn(Raw): i32
+                let _ = call(closer.value)
+            }
+        }
+    }
+}
+
+priv fn timeout_valid(timeout_ms: u32): bool {
+    timeout_ms > 0 && timeout_ms <= 60000
+}
+
+priv fn expires(timeout_ms: u32): Instant {
+    Instant.now().checked_add(Duration.from_millis(timeout_ms as u64)).unwrap()
+}
+
+priv unsafe fn get_i32(object: Raw, slot: usize, action: str): Result<i32, BluetoothError> {
+    let get = method(object, slot) as c fn(Raw, CPtr<i32>): i32
+    let mut out: i32 = 0
+    checked_hresult(get(object, (&mut out) as CPtr<i32>), action)?
+    Result.Ok(out)
+}
+
+priv unsafe fn get_u32(object: Raw, slot: usize, action: str): Result<u32, BluetoothError> {
+    let get = method(object, slot) as c fn(Raw, CPtr<u32>): i32
+    let mut out: u32 = 0
+    checked_hresult(get(object, (&mut out) as CPtr<u32>), action)?
+    Result.Ok(out)
+}
+
+priv unsafe fn get_u16(object: Raw, slot: usize, action: str): Result<u16, BluetoothError> {
+    let get = method(object, slot) as c fn(Raw, CPtr<u16>): i32
+    let mut out: u16 = 0
+    checked_hresult(get(object, (&mut out) as CPtr<u16>), action)?
+    Result.Ok(out)
+}
+
+priv unsafe fn get_object(object: Raw, slot: usize, action: str): Result<Com, BluetoothError> {
+    let get = method(object, slot) as c fn(Raw, CPtr<Raw>): i32
+    let mut out = Raw.null()
+    checked_hresult(get(object, (&mut out) as CPtr<Raw>), action)?
+    owned_com(out)
+}
+
+priv unsafe fn enum_call(object: Raw, slot: usize, value: i32, action: str): Result<Com, BluetoothError> {
+    let get = method(object, slot) as c fn(Raw, i32, CPtr<Raw>): i32
+    let mut out = Raw.null()
+    checked_hresult(get(object, value, (&mut out) as CPtr<Raw>), action)?
+    owned_com(out)
+}
+
+priv unsafe fn connect_device(api: WinRt, address: WinrtAddress, deadline: Instant): Result<Closable, BluetoothError> {
+    let name = "Windows.Devices.Bluetooth.BluetoothLEDevice"
+    let mut out = Raw.null()
+    if address.kind == WinrtAddressType.Unknown {
+        let statics = factory(api, name, IID_DEVICE_STATICS)?
+        let call = method(statics.value, 7) as c fn(Raw, u64, CPtr<Raw>): i32
+        checked_hresult(call(statics.value, address.value, (&mut out) as CPtr<Raw>), "WinRT BLE device")?
+    } else {
+        let statics = factory(api, name, IID_DEVICE_STATICS2)?
+        let call = method(statics.value, 12) as c fn(Raw, u64, i32, CPtr<Raw>): i32
+        let kind: i32 = if address.kind == WinrtAddressType.Public { 0 } else { 1 }
+        checked_hresult(call(statics.value, address.value, kind, (&mut out) as CPtr<Raw>), "WinRT BLE device")?
+    }
+    let device = await_call(&owned_com(out)?, deadline)?
+    if device.value.is_null() {
+        return Result.Err(
+            BluetoothError.NativeUnavailable(
+                "Windows could not resolve the device address; scan for it first".to_string(),
+            ),
+        )
+    }
+    Result.Ok(Closable { object: device })
+}
+
+priv fn guid_uuid(guid: Guid): Uuid {
+    let mut lower: u64 = 0
+    for octet in guid.d4 {
+        lower = (lower << 8) | octet as u64
+    }
+    Uuid.from_u64_pair((guid.d1 as u64) << 32 | (guid.d2 as u64) << 16 | guid.d3 as u64, lower)
+}
+
+priv unsafe fn attribute(object: Raw, uuid_slot: usize, property_slot: usize): Result<WinrtAttribute, BluetoothError> {
+    let get = method(object, uuid_slot) as c fn(Raw, CPtr<Guid>): i32
+    let mut guid = Guid { d1: 0, d2: 0, d3: 0, d4: [0; 8] }
+    checked_hresult(get(object, (&mut guid) as CPtr<Guid>), "Windows GATT UUID")?
+    let handle = get_u16(object, uuid_slot + 1, "Windows GATT attribute handle")?
+    if handle == 0 {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let properties = if property_slot == 0 {
+        0 as u32
+    } else {
+        get_u32(object, property_slot, "Windows GATT properties")?
+    }
+    Result.Ok(WinrtAttribute { handle, uuid: guid_uuid(guid), properties })
+}
+
+priv unsafe fn vector_size(vector: &Com, size_slot: usize): Result<u32, BluetoothError> {
+    let size = get_u32(vector.value, size_slot, "Windows collection size")?
+    if size > 1024 {
+        return Result.Err(BluetoothError.Limit)
+    }
+    Result.Ok(size)
+}
+
+priv unsafe fn vector_at(vector: &Com, index: u32): Result<Com, BluetoothError> {
+    let get = method(vector.value, 6) as c fn(Raw, u32, CPtr<Raw>): i32
+    let mut out = Raw.null()
+    checked_hresult(get(vector.value, index, (&mut out) as CPtr<Raw>), "Windows collection element")?
+    owned_com(out)
+}
+
+priv fn gatt_status(code: i32): Result<(), BluetoothError> {
+    match code {
+        0 => Result.Ok(()),
+        1 => Result.Err(BluetoothError.NativeUnavailable("Windows GATT device is unreachable".to_string())),
+        2 => Result.Err(BluetoothError.NativeUnavailable("Windows GATT peer reported a protocol error".to_string())),
+        3 => Result.Err(BluetoothError.AccessDenied("Windows GATT operation".to_string())),
+        _ => Result.Err(BluetoothError.InvalidReply),
+    }
+}
+
+priv unsafe fn check_gatt(status: &Com): Result<(), BluetoothError> {
+    gatt_status(get_i32(status.value, 6, "Windows GATT result status")?)
+}
+
+priv unsafe fn discover_services(device: &Com, deadline: Instant): Result<List<Closable>, BluetoothError> {
+    let extended = as_interface(device.value, IID_DEVICE3)?
+    // Uncached service discovery triggers the physical link attempt on Windows.
+    let op = enum_call(extended.value, 9, 1, "Windows GATT services")?
+    let result = await_call(&op, deadline)?
+    if result.value.is_null() {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    check_gatt(&result)?
+    let view = get_object(result.value, 8, "Windows GATT service collection")?
+    let size = vector_size(&view, 7)?
+    let mut values = List<Closable>.with_capacity(size as usize)
+    for index in 0..size {
+        values.push(Closable { object: vector_at(&view, index)? })
+    }
+    Result.Ok(values)
+}
+
+priv unsafe fn get_gatt_vector(
+    object: Raw,
+    iface: Guid,
+    slot: usize,
+    deadline: Instant,
+    action: str,
+): Result<Com, BluetoothError> {
+    let applicable = as_interface(object, iface)?
+    // The device and its services are already open; Windows may reuse its cache.
+    let op = enum_call(applicable.value, slot, 0, action)?
+    let results = await_call(&op, deadline)?
+    if results.value.is_null() {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    check_gatt(&results)?
+    get_object(results.value, 8, action)
+}
+
+priv unsafe fn vector_attributes(vector: &Com, uuid_slot: usize, property_slot: usize): Result<
+    List<WinrtAttribute>,
+    BluetoothError,
+> {
+    let size = vector_size(vector, 7)?
+    let mut values = List<WinrtAttribute>.with_capacity(size as usize)
+    for index in 0..size {
+        let raw = vector_at(vector, index)?
+        values.push(attribute(raw.value, uuid_slot, property_slot)?)
+    }
+    Result.Ok(values)
+}
+
+priv unsafe fn vector_handle(vector: &Com, slot: usize, handle: u16): Result<Com, BluetoothError> {
+    for index in 0..vector_size(vector, 7)? {
+        let raw = vector_at(vector, index)?
+        if get_u16(raw.value, slot, "Windows GATT attribute handle")? == handle {
+            return Result.Ok(raw)
+        }
+    }
+    Result.Err(BluetoothError.InvalidInput)
+}
+
+priv unsafe fn bytes_pointer(buffer: &Com): Result<CPtr<u8>, BluetoothError> {
+    // IBufferByteAccess is IUnknown-based, not IInspectable-based.
+    let access = as_interface(buffer.value, IID_BUFFER_BYTES)?
+    let get = method(access.value, 3) as c fn(Raw, CPtr<CPtr<u8>>): i32
+    let mut bytes = CPtr<u8>.null()
+    checked_hresult(get(access.value, (&mut bytes) as CPtr<CPtr<u8>>), "Windows IBuffer bytes")?
+    Result.Ok(bytes)
+}
+
+priv unsafe fn read_bytes(buffer: &Com, maximum: u32): Result<List<u8>, BluetoothError> {
+    let count = get_u32(buffer.value, 7, "Windows IBuffer length")?
+    if count > maximum {
+        return Result.Err(BluetoothError.Limit)
+    }
+    let mut value = List<u8>.with_capacity(count as usize)
+    if count != 0 {
+        let source = bytes_pointer(buffer)?
+        if source.is_null() {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        for index in 0..count {
+            value.push(*(source + index as usize))
+        }
+    }
+    Result.Ok(value)
+}
+
+priv unsafe fn read_gatt(target: &Com, slot: usize, deadline: Instant): Result<List<u8>, BluetoothError> {
+    let op = enum_call(target.value, slot, 1, "Windows uncached GATT read")?
+    let result = await_call(&op, deadline)?
+    if result.value.is_null() {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    check_gatt(&result)?
+    read_bytes(&get_object(result.value, 7, "Windows GATT read value")?, 512)
+}
+
+priv unsafe fn write_buffer(api: WinRt, bytes: [u8]): Result<Com, BluetoothError> {
+    if bytes.len() > 512 {
+        return Result.Err(BluetoothError.Limit)
+    }
+    let factory = factory(api, "Windows.Storage.Streams.Buffer", IID_BUFFER_FACTORY)?
+    let create = method(factory.value, 6) as c fn(Raw, u32, CPtr<Raw>): i32
+    let mut out = Raw.null()
+    checked_hresult(
+        create(factory.value, bytes.len().max(1) as u32, (&mut out) as CPtr<Raw>),
+        "Windows IBuffer allocation",
+    )?
+    let buffer = owned_com(out)?
+    if !bytes.is_empty() {
+        let dest = bytes_pointer(&buffer)?
+        if dest.is_null() {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        for index in 0..bytes.len() {
+            *(dest + index) = bytes[index]
+        }
+    }
+    let length = method(buffer.value, 8) as c fn(Raw, u32): i32
+    checked_hresult(length(buffer.value, bytes.len() as u32), "Windows IBuffer write length")?
+    Result.Ok(buffer)
+}
+
+priv unsafe fn write_gatt(
+    api: WinRt,
+    target: &Com,
+    bytes: [u8],
+    without_response: Option<bool>,
+    deadline: Instant,
+): Result<(), BluetoothError> {
+    let buffer = write_buffer(api, bytes)?
+    let mut out = Raw.null()
+    if let Option.Some(command) = without_response {
+        let writer = as_interface(target.value, IID_CHARACTERISTIC3)?
+        let write = method(writer.value, 11) as c fn(Raw, Raw, i32, CPtr<Raw>): i32
+        checked_hresult(
+            write(writer.value, buffer.value, if command { 1 } else { 0 }, (&mut out) as CPtr<Raw>),
+            "Windows GATT write characteristic",
+        )?
+    } else {
+        let writer = as_interface(target.value, IID_DESCRIPTOR2)?
+        let write = method(writer.value, 6) as c fn(Raw, Raw, CPtr<Raw>): i32
+        checked_hresult(write(writer.value, buffer.value, (&mut out) as CPtr<Raw>), "Windows GATT write descriptor")?
+    }
+    let result = await_call(&owned_com(out)?, deadline)?
+    if result.value.is_null() {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    check_gatt(&result)
+}
+
+priv fn device_worker<T: Send, F: FnOnce(&WinrtDevice): Result<T, BluetoothError> + Send>(
+    address: WinrtAddress,
+    timeout_ms: u32,
+    work: F,
+): Result<T, BluetoothError> {
+    let lib = Library.open_system("combase.dll").map_err(|why| BluetoothError.NativeUnavailable(format("{why}")))?
+    let api = unsafe { load_winrt(&lib) }?
+    let _apartment = unsafe { new_apartment(api) }?
+    let deadline = expires(timeout_ms)
+    let device = unsafe { connect_device(api, address, deadline) }?
+    let cached_services = unsafe { discover_services(&device.object, deadline) }?
+    let connection = WinrtDevice { api, device, cached_services, timeout_ms }
+    work(&connection)
+}
+
+WinrtDevice : Drop {
+    fn drop(&mut self) {
+        // Close all this client's GATT services before closing the device.
+        self.cached_services.clear()
+    }
+}
+
+WinrtDevice {
+    /// Open an explicitly selected Windows device and discover services before
+    /// calling `work` on a dedicated MTA. Only the result can leave the worker.
+    /// Returning releases this client's services and device; Windows may keep
+    /// the physical link open if another client uses it.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtAddress, WinrtAttribute, WinrtDevice}
+    /// fn inspect(address: WinrtAddress): Result<List<WinrtAttribute>, BluetoothError> {
+    ///     WinrtDevice.with_device(address, 5000, |device| device.services())
+    /// }
+    /// ```
+    fn with_device<T: Send, F: FnOnce(&WinrtDevice): Result<T, BluetoothError> + Send>(
+        address: WinrtAddress,
+        timeout_ms: u32,
+        work: F,
+    ): Result<T, BluetoothError> {
+        if os != Os.Windows {
+            return Result.Err(BluetoothError.Unsupported)
+        }
+        if !address.valid() || !timeout_valid(timeout_ms) {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        let output = Channel<Result<T, BluetoothError>>.bounded(1)
+        let done = output.clone()
+        let worker = spawn(|| {
+            let _ = done.try_send(device_worker(address, timeout_ms, work))
+            done.close()
+        })
+        let value = output.recv() orelse Result.Err(BluetoothError.InvalidReply)
+        worker.join()
+        value
+    }
+
+    /// Snapshot the connection status reported by WinRT.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtDevice}
+    /// fn status(device: &WinrtDevice): Result<bool, BluetoothError> {
+    ///     device.connected()
+    /// }
+    /// ```
+    fn connected(&self): Result<bool, BluetoothError> {
+        match unsafe { get_i32(self.device.object.value, 9, "Windows BLE link status") }? {
+            0 => Result.Ok(false),
+            1 => Result.Ok(true),
+            _ => Result.Err(BluetoothError.InvalidReply),
+        }
+    }
+
+    /// Get the negotiated GATT PDU size (ATT MTU), if the OS exposes a session.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtDevice}
+    /// fn mtu(device: &WinrtDevice): Result<Option<u16>, BluetoothError> {
+    ///     device.mtu()
+    /// }
+    /// ```
+    fn mtu(&self): Result<Option<u16>, BluetoothError> {
+        if self.cached_services.is_empty() {
+            return Result.Ok(Option.None)
+        }
+        unsafe {
+            let svc = as_interface(self.cached_services[0].object.value, IID_SERVICE3)?
+            let session = get_object(svc.value, 7, "Windows GATT session")?
+            let size = get_u16(session.value, 10, "Windows GATT PDU size")?
+            Result.Ok(if size == 0 { Option.None } else { Option.Some(size) })
+        }
+    }
+
+    /// Get owned service metadata; use each handle within this session only.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtAttribute, WinrtDevice}
+    /// fn services(device: &WinrtDevice): Result<List<WinrtAttribute>, BluetoothError> {
+    ///     device.services()
+    /// }
+    /// ```
+    fn services(&self): Result<List<WinrtAttribute>, BluetoothError> {
+        let mut items = List<WinrtAttribute>.with_capacity(self.cached_services.len())
+        for service in self.cached_services.iter() {
+            items.push(unsafe { attribute(service.object.value, 9, 0) }?)
+        }
+        Result.Ok(items)
+    }
+
+    priv unsafe fn character_vector(&self, handle: u16, deadline: Instant): Result<Com, BluetoothError> {
+        for service in self.cached_services.iter() {
+            if get_u16(service.object.value, 10, "Windows GATT service handle")? == handle {
+                return get_gatt_vector(service.object.value, IID_SERVICE3, 12, deadline, "Windows GATT characteristics")
+            }
+        }
+        Result.Err(BluetoothError.InvalidInput)
+    }
+
+    priv unsafe fn character(&self, service: u16, handle: u16, deadline: Instant): Result<Com, BluetoothError> {
+        vector_handle(&self.character_vector(service, deadline)?, 12, handle)
+    }
+
+    priv unsafe fn descriptor_vector(&self, service: u16, characteristic: u16, deadline: Instant): Result<
+        Com,
+        BluetoothError,
+    > {
+        let handle = self.character(service, characteristic, deadline)?
+        get_gatt_vector(handle.value, IID_CHARACTERISTIC3, 7, deadline, "Windows GATT descriptors")
+    }
+
+    /// Discover characteristics of one service.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtAttribute, WinrtDevice}
+    /// fn in_service(device: &WinrtDevice, service: u16): Result<List<WinrtAttribute>, BluetoothError> {
+    ///     device.characteristics(service)
+    /// }
+    /// ```
+    fn characteristics(&self, service: u16): Result<List<WinrtAttribute>, BluetoothError> {
+        unsafe { vector_attributes(&self.character_vector(service, expires(self.timeout_ms))?, 11, 7) }
+    }
+
+    /// Discover descriptors on a specific service and characteristic.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtAttribute, WinrtDevice}
+    /// fn in_character(device: &WinrtDevice, service: u16, char_handle: u16): Result<
+    ///     List<WinrtAttribute>,
+    ///     BluetoothError,
+    /// > {
+    ///     device.descriptors(service, char_handle)
+    /// }
+    /// ```
+    fn descriptors(&self, service: u16, characteristic: u16): Result<List<WinrtAttribute>, BluetoothError> {
+        unsafe { vector_attributes(&self.descriptor_vector(service, characteristic, expires(self.timeout_ms))?, 8, 0) }
+    }
+
+    /// Read at most 512 bytes from a characteristic, bypassing the Windows cache.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtDevice}
+    /// fn read(device: &WinrtDevice, service: u16, char_handle: u16): Result<List<u8>, BluetoothError> {
+    ///     device.read_characteristic(service, char_handle)
+    /// }
+    /// ```
+    fn read_characteristic(&self, service: u16, characteristic: u16): Result<List<u8>, BluetoothError> {
+        let deadline = expires(self.timeout_ms)
+        unsafe { read_gatt(&self.character(service, characteristic, deadline)?, 15, deadline) }
+    }
+
+    /// Write one characteristic value. False requests an ATT response; true
+    /// sends a command. An OS failure does not retry in the other mode.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtDevice}
+    /// fn write(device: &WinrtDevice, service: u16, char_handle: u16): Result<(), BluetoothError> {
+    ///     device.write_characteristic(service, char_handle, [1 as u8], false)
+    /// }
+    /// ```
+    fn write_characteristic(&self, service: u16, characteristic: u16, bytes: [u8], without_response: bool): Result<
+        (),
+        BluetoothError,
+    > {
+        let deadline = expires(self.timeout_ms)
+        unsafe {
+            write_gatt(
+                self.api,
+                &self.character(service, characteristic, deadline)?,
+                bytes,
+                Option.Some(without_response),
+                deadline,
+            )
+        }
+    }
+
+    /// Read at most 512 bytes from a descriptor, bypassing the Windows cache.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtDevice}
+    /// fn read(device: &WinrtDevice, s: u16, c: u16, d: u16): Result<List<u8>, BluetoothError> {
+    ///     device.read_descriptor(s, c, d)
+    /// }
+    /// ```
+    fn read_descriptor(&self, service: u16, characteristic: u16, descriptor: u16): Result<List<u8>, BluetoothError> {
+        let deadline = expires(self.timeout_ms)
+        unsafe {
+            let vector = self.descriptor_vector(service, characteristic, deadline)?
+            read_gatt(&vector_handle(&vector, 9, descriptor)?, 11, deadline)
+        }
+    }
+
+    /// Write a descriptor value. Subscription setup belongs to the event API.
+    ///
+    /// ```carrot
+    /// use bluetooth.{BluetoothError, WinrtDevice}
+    /// fn write(device: &WinrtDevice, s: u16, c: u16, d: u16): Result<(), BluetoothError> {
+    ///     device.write_descriptor(s, c, d, [1 as u8])
+    /// }
+    /// ```
+    fn write_descriptor(&self, service: u16, characteristic: u16, descriptor: u16, bytes: [u8]): Result<
+        (),
+        BluetoothError,
+    > {
+        let deadline = expires(self.timeout_ms)
+        unsafe {
+            let vector = self.descriptor_vector(service, characteristic, deadline)?
+            write_gatt(self.api, &vector_handle(&vector, 9, descriptor)?, bytes, Option.None, deadline)
+        }
+    }
+}
+
+test "WinRT GATT address, GUID, and result translations" {
+    let random = WinrtAddress { value: 0x00f1a2b3c4d5, kind: WinrtAddressType.Random }
+    assert(random.valid())?
+    assert_eq(random.text().as_str(), "00:F1:A2:B3:C4:D5")?
+    let invalid = WinrtAddress { value: 0x1000000000000, kind: WinrtAddressType.Public }
+    assert(!invalid.valid())?
+    let battery = Guid { d1: 0x180f, d2: 0, d3: 0x1000, d4: [0x80, 0, 0, 0x80, 0x5f, 0x9b, 0x34, 0xfb] }
+    assert_eq(guid_uuid(battery), bluetooth.uuid16(0x180f))?
+    assert(gatt_status(0).is_ok())?
+    assert_eq(gatt_status(3).err(), Option.Some(BluetoothError.AccessDenied("Windows GATT operation".to_string())))?
+    assert_eq(gatt_status(4).err(), Option.Some(BluetoothError.InvalidReply))?
 }

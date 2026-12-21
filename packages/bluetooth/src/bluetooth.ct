@@ -3,6 +3,7 @@ use uuid.Uuid
 
 use adapters.{AdapterInfo, AdapterState, adapters}
 use bluez.{BluetoothError, Bluez, DeviceEvent, DeviceStream, NotificationStream, Object, ScanFilter}
+use winrt.{WinrtAddress, WinrtAddressType, WinrtAttribute, WinrtDevice}
 
 /// A malformed advertising field or unsupported payload size.
 ///
