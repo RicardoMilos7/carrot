@@ -23,7 +23,12 @@
 
 - **TS1.** Model checks feed the same generated command to two separately
   owned states. A mismatch returns its replay seed, prefix and both
-  outputs; requests exceeding 4096 steps are rejected.
+  outputs; requests exceeding 4096 steps are rejected. Trace replay uses the
+  provided commands, not a generator. Reduction tries removing chunks from a
+  known failing trace and keeps a candidate only if its first mismatch has
+  the same expected and observed values. Each attempt starts from cloned
+  application states. An exhausted budget returns the best equivalent trace
+  seen so far, not a claim of minimality.
 - **TS2.** Structured JSON snapshot preparation rejects invalid or duplicate
   fields and bounds depth and node count. It replaces the full value at
   matching keys recursively, preserving number tokens and source key order.

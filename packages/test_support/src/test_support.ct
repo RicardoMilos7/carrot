@@ -27,6 +27,7 @@ struct ModelFailure<C, O> {
 /// ```
 error enum ModelError : Copy, Clone, Debug {
     TooManySteps "a model run supports up to 4096 steps",
+    ReplayLimit "a model reduction supports up to 4096 replay attempts",
 }
 
 /// Run a stateful property using independent model and subject state.
@@ -74,6 +75,151 @@ fn check_model<M, S, C, O: Eq, G: FnMut(&mut Gen): C, A: FnMut(&mut M, &C): O, B
         }
     }
     Result.Ok(Option.None)
+}
+
+/// Re-run a captured command sequence against fresh initial states, stopping
+/// at the first mismatch. No generator or external persistence is required.
+///
+/// ```carrot
+/// use test_support.replay_model
+/// let commands = [2, 4]
+/// let failure = replay_model(11, commands[0..2], 0, 0,
+///     |s: &mut i32, c: &i32| { *s += *c; *s },
+///     |s: &mut i32, c: &i32| { *s += *c; *s + 1 }).unwrap().unwrap()
+/// assert_eq((failure.seed, failure.trace.len()), (11, 1))
+/// ```
+fn replay_model<M, S, C: Clone, O: Eq, A: Fn(&mut M, &C): O, B: Fn(&mut S, &C): O>(
+    seed: u64,
+    commands: [C],
+    model: M,
+    subject: S,
+    model_step: A,
+    subject_step: B,
+): Result<Option<ModelFailure<C, O>>, ModelError> {
+    if commands.len() > 4096 {
+        return Result.Err(ModelError.TooManySteps)
+    }
+    Result.Ok(replay<M, S, C, O, A, B>(seed, commands, model, subject, &model_step, &subject_step))
+}
+
+priv fn replay<M, S, C: Clone, O: Eq, A: Fn(&mut M, &C): O, B: Fn(&mut S, &C): O>(
+    seed: u64,
+    commands: [C],
+    model: M,
+    subject: S,
+    model_step: &A,
+    subject_step: &B,
+): Option<ModelFailure<C, O>> {
+    let mut m = model
+    let mut s = subject
+    let mut end: usize = 0
+    for input in commands {
+        end += 1
+        let expected = model_step(&mut m, &input)
+        let observed = subject_step(&mut s, &input)
+        if expected != observed {
+            let mut trace = List<C>.with_capacity(end)
+            for i in 0..end {
+                trace.push(commands[i].clone())
+            }
+            return Option.Some(ModelFailure { seed, trace, expected, observed })
+        }
+    }
+    Option.None
+}
+
+/// The reduced failing prefix and its replay cost. When the budget was
+/// exhausted the prefix still reproduces, but might shrink further.
+///
+/// ```carrot
+/// use test_support.{reduce_model, ModelReduction}
+/// let steps = [0, 9]
+/// let reduced: ModelReduction<i32, i32> = reduce_model(1, steps[0..2], 16, 0, 0,
+///     |_: &mut i32, c: &i32| *c, |_: &mut i32, c: &i32| if *c == 9 { 8 } else { *c }
+/// ).unwrap().unwrap()
+/// assert_eq(reduced.failure.trace.len(), 1)
+/// ```
+struct ModelReduction<C, O> {
+    failure: ModelFailure<C, O>,
+    replays: usize,
+    exhausted: bool,
+}
+
+/// Remove chunks from a replayable failing prefix. Each candidate starts
+/// from cloned initial states and must produce the exact original pair of
+/// mismatched values. Stateful callbacks must be deterministic and should
+/// not mutate external state. A passing input returns None.
+///
+/// ```carrot
+/// use test_support.reduce_model
+/// let steps = [0, 9]
+/// let reduced = reduce_model(1, steps[0..2], 16, 0, 0,
+///     |_: &mut i32, c: &i32| *c, |_: &mut i32, c: &i32| if *c == 9 { 8 } else { *c }
+/// ).unwrap().unwrap()
+/// assert_eq(reduced.failure.trace[0], 9)
+/// ```
+fn reduce_model<M: Clone, S: Clone, C: Clone, O: Eq, A: Fn(&mut M, &C): O, B: Fn(&mut S, &C): O>(
+    seed: u64,
+    commands: [C],
+    budget: usize,
+    model: M,
+    subject: S,
+    model_step: A,
+    subject_step: B,
+): Result<Option<ModelReduction<C, O>>, ModelError> {
+    if commands.len() > 4096 {
+        return Result.Err(ModelError.TooManySteps)
+    }
+    if budget > 4096 {
+        return Result.Err(ModelError.ReplayLimit)
+    }
+    let initial =
+        replay<M, S, C, O, A, B>(seed, commands, model.clone(), subject.clone(), &model_step, &subject_step)
+        orelse return Result.Ok(Option.None)
+    let mut failure = initial
+    let mut width = (failure.trace.len() + 1) / 2
+    let mut replays: usize = 0
+    while width > 0 && failure.trace.len() > 1 {
+        let n = failure.trace.len()
+        let mut start: usize = 0
+        let mut changed = false
+        while start < n {
+            let end = (start + width).min(n)
+            if end - start == n {
+                break
+            }
+            if replays == budget {
+                return Result.Ok(Option.Some(ModelReduction { failure, replays, exhausted: true }))
+            }
+            let mut candidate = List<C>.with_capacity(n - (end - start))
+            for i in (0 as usize)..n {
+                if i < start || i >= end {
+                    candidate.push(failure.trace[i].clone())
+                }
+            }
+            replays += 1
+            if let Option.Some(result) = replay<M, S, C, O, A, B>(
+                seed,
+                candidate.as_slice(),
+                model.clone(),
+                subject.clone(),
+                &model_step,
+                &subject_step,
+            ) {
+                if result.expected == failure.expected && result.observed == failure.observed {
+                    failure = result
+                    width = width.min((failure.trace.len() + 1) / 2)
+                    changed = true
+                    break
+                }
+            }
+            start = end
+        }
+        if !changed {
+            width /= 2
+        }
+    }
+    Result.Ok(Option.Some(ModelReduction { failure, replays, exhausted: false }))
 }
 
 /// The input either could not be serialized or was not bounded valid JSON.
@@ -218,4 +364,52 @@ test "structured snapshots remove nested secrets and preserve stable data and nu
     let yaml_text = snapshot_yaml(&7)?
     assert_eq(yaml.from_str<i32>(yaml_text.as_str()).unwrap(), 7)?
     assert(redact_json(r#"{"token":1,"token":2}"#, keys[0..1]).is_err())?
+}
+
+test "reduction retains prerequisites and the original mismatch" {
+    let commands = [0, 2, 0, 4, 9, 0]
+    let reduced = reduce_model(
+        200,
+        commands[0..6],
+        32,
+        0,
+        0,
+        |s: &mut i32, c: &i32| {
+            if *c != 9 {
+                *s += *c
+            }
+            *s
+        },
+        |s: &mut i32, c: &i32| {
+            if *c != 9 {
+                *s += *c
+            }
+            if *c == 9 {
+                *s - 1
+            } else {
+                *s
+            }
+        },
+    )?.unwrap()
+    assert(!reduced.exhausted)?
+    assert_eq((reduced.failure.expected, reduced.failure.observed), (6, 5))?
+    assert_eq(reduced.failure.trace.len(), 3)?
+    assert_eq((reduced.failure.trace[0], reduced.failure.trace[1], reduced.failure.trace[2]), (2, 4, 9))?
+}
+
+test "model reduction is bounded and returns the original trace when budget is zero" {
+    let commands = [0, 1]
+    let reduced = reduce_model(
+        6,
+        commands[0..2],
+        0,
+        0,
+        0,
+        |_: &mut i32, c: &i32| *c,
+        |_: &mut i32, _: &i32| 0,
+    )?.unwrap()
+    assert(reduced.exhausted)?
+    assert_eq((reduced.replays, reduced.failure.trace.len()), (0, 2))?
+    let matched = replay_model(6, commands[0..2], 0, 0, |_: &mut i32, c: &i32| *c, |_: &mut i32, c: &i32| *c)?
+    assert(matched.is_none())?
 }
