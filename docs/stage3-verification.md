@@ -70,6 +70,9 @@ storage device you depend on.
 The draft proposes closing issues whose scoped behavior and acceptance
 fixtures are present, subject to normal CI and review before merge. A
 package can be usable without meeting every requirement of its issue.
+Native macOS CI supports Apple silicon. Linked results from earlier Intel
+macOS experiments are historical evidence, not ongoing platform support.
+
 The draft lists all 33 in-scope issues to close on merge. The HTTP web
 framework and its descendants remain excluded. Optional hardware checks
 under [desktop and device follow-up](#not-covered-by-portable-checks)
