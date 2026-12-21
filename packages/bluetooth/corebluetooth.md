@@ -54,9 +54,9 @@ are optional when not supplied by the operating system. There is no
 Bluetooth Classic, peripheral mode, pairing UI, or automatic fallback.
 
 Start creates a dedicated native worker and a CoreBluetooth serial dispatch
-queue. Native callbacks enqueue retained immutable advertisement
-dictionaries; the worker copies these into owned Carrot values before
-delivery. Both queues are bounded; overflow terminates the scan with
+queue. Native callbacks retain immutable advertisement records in a fixed
+ring and signal a waiting worker. The worker copies records into owned Carrot
+values before delivery. Both queues are bounded; overflow terminates the scan with
 `BluetoothError.Limit`. Waits on `recv` and `recv_timeout` park Carrot tasks.
 Closing the stream or dropping the handle requests stop; `stop` also waits
 for the cleanup result. The callback context is revoked on the serial queue
@@ -109,7 +109,8 @@ fn battery(peripheral: Uuid): Result<Option<u8>, BluetoothError> {
 
 Discovery, reads, and writes are serialized on the OS delegate queue; callers
 wait for a private result channel, not on their task worker. Native delegates
-correlate each completion with its operation and attribute. Late responses after
+correlate each completion with its operation and attribute and wake the worker
+through a dispatch semaphore. Late responses after
 a timeout cannot satisfy another operation: the connection is canceled and
 must be reopened. Database invalidation also requires rediscovery in a new
 session. Write-without-response waits until CoreBluetooth accepts new data;
@@ -126,7 +127,9 @@ descriptor read accepts raw bytes, converts Apple strings to UTF-8, and
 translates known 16-bit numeric values to little endian. Unrecognized value
 representations are reported as unsupported rather than being guessed.
 ATT permission and encryption-related failures are reported as access denied.
-The library does not request authorization or start a pairing flow.
+The library does not request authorization or start a pairing flow itself.
+Apple controls the behavior when an already authorized host accesses a
+peripheral that requires a bond.
 
 The fixture `fixtures/live_corebluetooth_gatt.ct` takes the same app's
 CoreBluetooth peripheral UUID as its command-line argument, enumerates

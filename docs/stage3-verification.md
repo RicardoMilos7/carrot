@@ -43,6 +43,28 @@ it reports a failure if an oracle test does not run.
   [the benchmark notes](compiler-performance-ctlib.md) measure the write
   phase and its peak memory, not total build time.
 
+## Native verification handoff
+
+Build or install the compiler from the same commit, then set
+`CARROT_PACKAGES` as shown above. Record the OS, compiler SHA, and whether each
+live case actually ran. Use a disposable test peripheral, never an input or
+storage device you depend on.
+
+- **Linux io_uring:** run `python3 tests/check_iouring.py --carrot /path/to/carrot`
+  on a Linux kernel where io_uring is already allowed. The program identifies
+  skips per operation; a policy skip is not a pass. The read benchmark only
+  prints timing rows after all samples completed.
+- **Bluetooth:** follow [Windows WinRT](../packages/bluetooth/winrt.md) or
+  [macOS CoreBluetooth](../packages/bluetooth/corebluetooth.md) for native scan,
+  GATT, and callback tests. The default fixture never starts pairing. Use the
+  Mac app’s own peripheral UUID, not the address used on Linux or Windows.
+- **USB and serial:** use the explicitly selected test peripheral documented in
+  the [USB guide](../packages/usb/README.md), or a loopback/virtual port pair
+  from the [serial guide](../packages/serial/README.md).
+- **Native numeric libraries:** run `python3 tests/check_blas.py --carrot /path/to/carrot`
+  with a locally installed LP64 CBLAS/LAPACKE pair, or its documented
+  Accelerate-only mode, and report which provider actually ran.
+
 ## Subissue map
 
 This map records where each in-scope issue is covered. It is not a claim that

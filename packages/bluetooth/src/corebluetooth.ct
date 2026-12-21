@@ -305,7 +305,9 @@ priv struct CentralContext : C {
     queue: Handle,
     delegate: Handle,
     manager: Handle,
-    events: Handle,
+    events: [Handle; MAX_SCAN_EVENTS],
+    event_next: usize,
+    event_count: usize,
     keys: ScanKeys,
     state: isize,
     scanning: i32,
@@ -320,6 +322,9 @@ priv struct CentralContext : C {
     reply_value: Handle,
     reply_error: Handle,
     terminal: i32,
+    wake: Handle,
+    signal: c fn(Handle): isize,
+    wake_armed: i32,
 }
 
 priv struct ScanKeys : C, Copy {
@@ -489,9 +494,20 @@ priv unsafe fn delegate_context(delegate: Handle): CPtr<CentralContext> {
     *slot as CPtr<CentralContext>
 }
 
-priv c fn central_state(_delegate: Handle, _sel: Handle, _manager: Handle) {
-    // CoreBluetooth requires this callback. The command queue snapshots the
-    // state, so callbacks never modify a value read outside dispatch_sync_f.
+priv unsafe fn wake_central(ctx: CPtr<CentralContext>) {
+    if (*ctx).wake_armed != 0 {
+        (*ctx).wake_armed = 0
+        let _ = ((*ctx).signal)((*ctx).wake)
+    }
+}
+
+priv c fn central_state(delegate: Handle, _sel: Handle, _manager: Handle) {
+    unsafe {
+        let ctx = delegate_context(delegate)
+        if !ctx.is_null() {
+            wake_central(ctx)
+        }
+    }
 }
 
 priv c fn central_advertisement(
@@ -508,8 +524,9 @@ priv c fn central_advertisement(
             return
         }
         let objc = objc_for(ctx)
-        if uint(objc, (*ctx).events, "count") >= MAX_SCAN_EVENTS {
+        if (*ctx).event_count >= MAX_SCAN_EVENTS {
             (*ctx).overflow = 1
+            wake_central(ctx)
             return
         }
         let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
@@ -520,7 +537,7 @@ priv c fn central_advertisement(
         let record = [identifier, ad, rssi]
         let item = ns_array(objc, record[0..3])
         if !item.is_null() {
-            perform_with(objc, (*ctx).events, "addObject:", item)
+            push_native_event(ctx, item)
         }
         drop(pool)
     }
@@ -628,12 +645,10 @@ priv c fn initialize_central(raw: Handle) {
         let objc = objc_for(ctx)
         let pool = get(objc, class(objc, "NSAutoreleasePool"), "new")
         let delegate = new_delegate(objc)
-        let events = get(objc, class(objc, "NSMutableArray"), "new")
         let attributes = get(objc, class(objc, "NSMutableArray"), "new")
         (*ctx).attributes = attributes
         (*ctx).delegate = delegate
-        (*ctx).events = events
-        if !delegate.is_null() && !events.is_null() && !attributes.is_null() && !pool.is_null() {
+        if !delegate.is_null() && !attributes.is_null() && !pool.is_null() {
             set_context(delegate, raw)
             let initialize = objc.send as c fn(Handle, Handle, Handle, Handle, Handle): Handle
             let allocation = get(objc, class(objc, "CBCentralManager"), "alloc")
@@ -679,7 +694,9 @@ priv c fn close_central(raw: Handle) {
         perform(objc, (*ctx).reply_error, "release")
         perform_with(objc, (*ctx).manager, "setDelegate:", Handle.null())
         perform(objc, (*ctx).manager, "release")
-        perform(objc, (*ctx).events, "release")
+        while (*ctx).event_count != 0 {
+            perform(objc, pop_native_event(ctx), "release")
+        }
         perform(objc, (*ctx).delegate, "release")
         perform(objc, pool, "drain")
     }
@@ -698,6 +715,9 @@ priv struct NativeCentral {
     queue: Handle,
     sync: c fn(Handle, Handle, c fn(Handle)),
     release: c fn(Handle),
+    wake: Handle,
+    wait: c fn(Handle, u64): isize,
+    time_after: c fn(u64, i64): u64,
     priv objc_library: Library,
     priv framework: Library,
     priv dispatch: Library,
@@ -708,6 +728,7 @@ NativeCentral : Drop {
         unsafe {
             (self.sync)(self.queue, self.context as Handle, close_central)
             (self.release)(self.queue)
+            (self.release)(self.wake)
             free(self.context as Handle)
         }
     }
@@ -735,7 +756,13 @@ priv unsafe fn scan_keys(framework: &Library): Result<ScanKeys, BluetoothError> 
     })
 }
 
-priv unsafe fn make_context(objc: Objc, queue: Handle, keys: ScanKeys): CentralContext {
+priv unsafe fn make_context(
+    objc: Objc,
+    queue: Handle,
+    keys: ScanKeys,
+    wake: Handle,
+    signal: c fn(Handle): isize,
+): CentralContext {
     CentralContext {
         objc_class: objc.class,
         objc_sel: objc.sel,
@@ -743,7 +770,9 @@ priv unsafe fn make_context(objc: Objc, queue: Handle, keys: ScanKeys): CentralC
         queue,
         delegate: Handle.null(),
         manager: Handle.null(),
-        events: Handle.null(),
+        events: [Handle.null(); MAX_SCAN_EVENTS],
+        event_next: 0,
+        event_count: 0,
         keys,
         state: 0,
         scanning: 0,
@@ -758,6 +787,9 @@ priv unsafe fn make_context(objc: Objc, queue: Handle, keys: ScanKeys): CentralC
         reply_value: Handle.null(),
         reply_error: Handle.null(),
         terminal: 0,
+        wake,
+        signal,
+        wake_armed: 0,
     }
 }
 
@@ -787,18 +819,39 @@ priv unsafe fn open_central(timeout: Duration): Result<NativeCentral, BluetoothE
     let create = symbol(&dispatch, "dispatch_queue_create")? as c fn(CPtr<CChar>, Handle): Handle
     let sync = symbol(&dispatch, "dispatch_sync_f")? as c fn(Handle, Handle, c fn(Handle))
     let release = symbol(&dispatch, "dispatch_release")? as c fn(Handle)
+    let sem_create = symbol(&dispatch, "dispatch_semaphore_create")? as c fn(isize): Handle
+    let signal = symbol(&dispatch, "dispatch_semaphore_signal")? as c fn(Handle): isize
+    let wait = symbol(&dispatch, "dispatch_semaphore_wait")? as c fn(Handle, u64): isize
+    let time_after = symbol(&dispatch, "dispatch_time")? as c fn(u64, i64): u64
     let label = CString.from("org.carrot.bluetooth.central")
     let queue = create(label.as_ptr(), Handle.null())
     if queue.is_null() {
         return Result.Err(unavailable("could not create the CoreBluetooth central dispatch queue"))
     }
-    let ctx = calloc(1, CentralContext.size()) as CPtr<CentralContext>
-    if ctx.is_null() {
+    let wake = sem_create(0)
+    if wake.is_null() {
         release(queue)
         return Result.Err(BluetoothError.Limit)
     }
-    *ctx = make_context(objc, queue, keys)
-    let central = NativeCentral { context: ctx, queue, sync, release, objc_library, framework, dispatch }
+    let ctx = calloc(1, CentralContext.size()) as CPtr<CentralContext>
+    if ctx.is_null() {
+        release(wake)
+        release(queue)
+        return Result.Err(BluetoothError.Limit)
+    }
+    *ctx = make_context(objc, queue, keys, wake, signal)
+    let central = NativeCentral {
+        context: ctx,
+        queue,
+        sync,
+        release,
+        wake,
+        wait,
+        time_after,
+        objc_library,
+        framework,
+        dispatch,
+    }
     sync(queue, ctx as Handle, initialize_central)
     if (*ctx).manager.is_null() {
         return Result.Err(unavailable("could not initialize a CoreBluetooth central manager"))
@@ -816,10 +869,11 @@ priv unsafe fn open_central(timeout: Duration): Result<NativeCentral, BluetoothE
             0 | 1 => {}
             _ => return Result.Err(BluetoothError.InvalidReply),
         }
-        if start.elapsed() >= timeout {
+        let elapsed = start.elapsed()
+        if elapsed >= timeout {
             return Result.Err(unavailable("timed out waiting for the CoreBluetooth adapter"))
         }
-        sleep(Duration.from_millis(10))
+        wait_central(&central, WAIT_STATE, timeout - elapsed)
     }
 }
 
@@ -827,6 +881,53 @@ priv fn native_state(central: &NativeCentral): isize {
     unsafe {
         (central.sync)(central.queue, central.context as Handle, check_central_state)
         (*central.context).state
+    }
+}
+
+priv const WAIT_STATE: i32 = 1
+priv const WAIT_SCAN: i32 = 2
+priv const WAIT_GATT: i32 = 3
+
+priv struct NativeWait : C {
+    ctx: CPtr<CentralContext>,
+    reason: i32,
+    armed: i32,
+}
+
+priv c fn arm_central(raw: Handle) {
+    unsafe {
+        let request = raw as CPtr<NativeWait>
+        let ctx = (*request).ctx
+        let objc = objc_for(ctx)
+        let state = sint(objc, (*ctx).manager, "state")
+        let manager_ready = state != 0 && state != 1
+        let changed = state != 5 || (*ctx).overflow != 0 || (*ctx).terminal != 0
+        let has_events = (*ctx).event_count != 0
+        let gatt_ready = (*ctx).reply_status != 0 && (*ctx).reply_status != NATIVE_BUSY
+        let can_write =
+            (*ctx).reply_status == NATIVE_BUSY && native_bool(objc, (*ctx).peripheral, "canSendWriteWithoutResponse")
+        let ready = if (*request).reason == WAIT_STATE {
+            manager_ready
+        } else if (*request).reason == WAIT_SCAN {
+            has_events || changed
+        } else {
+            has_events || changed || gatt_ready || can_write
+        }
+        (*request).armed = if ready { 0 } else { 1 }
+        (*ctx).wake_armed = (*request).armed
+    }
+}
+
+priv unsafe fn wait_central(central: &NativeCentral, reason: i32, maximum: Duration) {
+    // A previous iteration may have timed out just before a callback. Drain
+    // that credit first and arm in the queue, where the newest state and the
+    // signal are observed in one order. At most one wake credit is posted.
+    let _ = (central.wait)(central.wake, 0)
+    let mut request = NativeWait { ctx: central.context, reason, armed: 0 }
+    (central.sync)(central.queue, (&mut request) as Handle, arm_central)
+    if request.armed != 0 {
+        let interval = maximum.as_nanos().min(20000000) as i64
+        let _ = (central.wait)(central.wake, (central.time_after)(0, interval))
     }
 }
 
@@ -936,20 +1037,39 @@ priv c fn begin_scan(raw: Handle) {
     }
 }
 
+// A retained native record has exactly one owner in the ring. Pop transfers
+// that reference to the worker in O(1); manager teardown drains the remainder.
+priv unsafe fn push_native_event(ctx: CPtr<CentralContext>, value: Handle) {
+    if value.is_null() {
+        return
+    }
+    if (*ctx).event_count >= MAX_SCAN_EVENTS {
+        (*ctx).overflow = 1
+        wake_central(ctx)
+        return
+    }
+    let slot = ((*ctx).event_next + (*ctx).event_count) % MAX_SCAN_EVENTS
+    (*ctx).events[slot] = get(objc_for(ctx), value, "retain")
+    (*ctx).event_count += 1
+    wake_central(ctx)
+}
+
+priv unsafe fn pop_native_event(ctx: CPtr<CentralContext>): Handle {
+    if (*ctx).event_count == 0 {
+        return Handle.null()
+    }
+    let slot = (*ctx).event_next
+    let value = (*ctx).events[slot]
+    (*ctx).events[slot] = Handle.null()
+    (*ctx).event_next = (slot + 1) % MAX_SCAN_EVENTS
+    (*ctx).event_count -= 1
+    value
+}
+
 priv c fn take_scan_result(raw: Handle) {
     unsafe {
         let ctx = raw as CPtr<CentralContext>
-        let objc = objc_for(ctx)
-        (*ctx).output = Handle.null()
-        if (*ctx).overflow != 0 {
-            return
-        }
-        if uint(objc, (*ctx).events, "count") != 0 {
-            let record = index(objc, (*ctx).events, 0)
-            (*ctx).output = get(objc, record, "retain")
-            let remove = objc.send as c fn(Handle, Handle, usize)
-            remove((*ctx).events, selector(objc, "removeObjectAtIndex:"), 0)
-        }
+        (*ctx).output = if (*ctx).overflow != 0 { Handle.null() } else { pop_native_event(ctx) }
     }
 }
 
@@ -1045,7 +1165,7 @@ priv unsafe fn run_central_scan(
         (central.sync)(central.queue, ctx as Handle, take_scan_result)
         let result = (*ctx).output
         if result.is_null() {
-            sleep(Duration.from_millis(10))
+            wait_central(&central, WAIT_SCAN, Duration.from_millis(20))
         } else {
             let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
             let retained = scoped(objc, result, "release")
@@ -1275,6 +1395,7 @@ priv unsafe fn publish_gatt(ctx: CPtr<CentralContext>, value: Handle, failure: H
     (*ctx).reply_value = get(objc, value, "retain")
     (*ctx).reply_error = get(objc, failure, "retain")
     (*ctx).reply_status = if failure.is_null() { NATIVE_OK } else { NATIVE_ERROR }
+    wake_central(ctx)
 }
 
 priv c fn did_connect(delegate: Handle, _sel: Handle, _manager: Handle, peripheral: Handle) {
@@ -1292,6 +1413,7 @@ priv c fn failed_connect(delegate: Handle, _sel: Handle, _manager: Handle, perip
         if !ctx.is_null() && (*ctx).operation == CONNECT && (*ctx).reply_status == 0 {
             if failure.is_null() {
                 (*ctx).reply_status = NATIVE_UNAVAILABLE
+                wake_central(ctx)
             } else {
                 publish_gatt(ctx, Handle.null(), failure)
             }
@@ -1304,6 +1426,7 @@ priv c fn did_disconnect(delegate: Handle, _sel: Handle, _manager: Handle, perip
         let ctx = callback_target(delegate, peripheral)
         if !ctx.is_null() {
             (*ctx).terminal = 1
+            wake_central(ctx)
             if (*ctx).operation == DISCONNECT && (*ctx).reply_status == 0 {
                 publish_gatt(ctx, Handle.null(), failure)
             } else if (*ctx).reply_status == 0 {
@@ -1320,6 +1443,7 @@ priv c fn changed_services(delegate: Handle, _sel: Handle, peripheral: Handle, _
             // Reconnection creates fresh attribute tokens. Do not retry
             // writes or accept a stale response against a refreshed GATT DB.
             (*ctx).terminal = 1
+            wake_central(ctx)
             if (*ctx).reply_status == 0 {
                 (*ctx).reply_status = NATIVE_DISCONNECTED
             }
@@ -1334,12 +1458,14 @@ priv unsafe fn registered_attributes(ctx: CPtr<CentralContext>, source: Handle, 
     let mut next = uint(objc, table, "count")
     if count > MAX_ATTRIBUTES || next > MAX_ATTRIBUTES {
         (*ctx).reply_status = NATIVE_LIMIT
+        wake_central(ctx)
         return
     }
     let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
     let batch = get(objc, class(objc, "NSMutableArray"), "array")
     if batch.is_null() {
         (*ctx).reply_status = NATIVE_UNAVAILABLE
+        wake_central(ctx)
         return
     }
     for i in 0..count {
@@ -1349,6 +1475,7 @@ priv unsafe fn registered_attributes(ctx: CPtr<CentralContext>, source: Handle, 
         if token >= next {
             if next >= MAX_ATTRIBUTES {
                 (*ctx).reply_status = NATIVE_LIMIT
+                wake_central(ctx)
                 return
             }
             perform_with(objc, table, "addObject:", item)
@@ -1358,6 +1485,7 @@ priv unsafe fn registered_attributes(ctx: CPtr<CentralContext>, source: Handle, 
         let uuid = get(objc, item, "UUID")
         if uuid.is_null() {
             (*ctx).reply_status = NATIVE_ERROR
+            wake_central(ctx)
             return
         }
         let properties = if kind == CHARACTERISTICS { uint(objc, item, "properties") } else { 0 }
@@ -1455,10 +1583,12 @@ priv c fn got_characteristic(
         }
         if !failure.is_null() {
             (*ctx).terminal = 1
+            wake_central(ctx)
             return
         }
-        if uint(objc, (*ctx).events, "count") >= MAX_SCAN_EVENTS {
+        if (*ctx).event_count >= MAX_SCAN_EVENTS {
             (*ctx).overflow = 1
+            wake_central(ctx)
             return
         }
         let identity = objc.send as c fn(Handle, Handle, Handle): usize
@@ -1469,7 +1599,7 @@ priv c fn got_characteristic(
         }
         let pool = scoped(objc, get(objc, class(objc, "NSAutoreleasePool"), "new"), "drain")
         let fields = [value_number(objc, attribute), value]
-        perform_with(objc, (*ctx).events, "addObject:", ns_array(objc, fields[0..2]))
+        push_native_event(ctx, ns_array(objc, fields[0..2]))
         drop(pool)
     }
 }
@@ -1518,6 +1648,15 @@ priv c fn changed_notification(
         let ctx = matching_callback(delegate, peripheral, characteristic, SET_NOTIFY)
         if !ctx.is_null() {
             publish_gatt(ctx, Handle.null(), failure)
+        }
+    }
+}
+
+priv c fn ready_to_write(delegate: Handle, _sel: Handle, peripheral: Handle) {
+    unsafe {
+        let ctx = callback_target(delegate, peripheral)
+        if !ctx.is_null() {
+            wake_central(ctx)
         }
     }
 }
@@ -1595,6 +1734,13 @@ priv unsafe fn configure_gatt(objc: Objc, delegate: Handle): bool {
             "peripheral:didUpdateNotificationStateForCharacteristic:error:",
             changed_notification as Handle,
             "v@:@@@",
+        )
+        && add_selector(
+            objc,
+            delegate,
+            "peripheralIsReadyToSendWriteWithoutResponse:",
+            ready_to_write as Handle,
+            "v@:@",
         )
 }
 
@@ -1892,7 +2038,7 @@ priv struct GattWorker {
     session: Uuid,
     deadline: Duration,
     event_output: Channel<CoreBluetoothEvent>,
-    attributes: List<CoreBluetoothAttribute>,
+    attributes: Map<usize, CoreBluetoothAttribute>,
 }
 
 priv unsafe fn flush_gatt_events(worker: &GattWorker): Result<(), BluetoothError> {
@@ -1915,17 +2061,10 @@ priv unsafe fn flush_gatt_events(worker: &GattWorker): Result<(), BluetoothError
         }
         let retained = scoped(objc, raw, "release")
         let token = uint(objc, index(objc, raw, 0), "unsignedIntegerValue")
-        let mut candidate: Option<CoreBluetoothAttribute> = Option.None
-        for attribute in worker.attributes.iter() {
-            if attribute.token == token {
-                candidate = Option.Some(attribute)
-                break
-            }
-        }
-        let attribute = candidate orelse { return Result.Err(BluetoothError.InvalidReply) }
+        let attribute = worker.attributes.get(&token) orelse { return Result.Err(BluetoothError.InvalidReply) }
         let data = ns_data(objc, index(objc, raw, 1), MAX_GATT_BYTES)?
         drop(retained)
-        match worker.event_output.try_send(CoreBluetoothEvent.Value { attribute, data }) {
+        match worker.event_output.try_send(CoreBluetoothEvent.Value { attribute: *attribute, data }) {
             TrySend.Sent => {}
             TrySend.Full(_) => return Result.Err(BluetoothError.Limit),
             TrySend.Closed(_) => return Result.Err(unavailable("the CoreBluetooth connection was closed")),
@@ -1964,10 +2103,8 @@ priv unsafe fn gatt_value(worker: &mut GattWorker, mode: i32, value: Handle, tok
         return Result.Ok(GattReply.Bytes(ns_data(objc, value, MAX_GATT_BYTES)?))
     }
     if mode == READ_DESCRIPTOR {
-        for attr in worker.attributes.iter() {
-            if attr.token == token {
-                return Result.Ok(GattReply.Bytes(descriptor_bytes(objc, value, attr.uuid)?))
-            }
+        if let Option.Some(attr) = worker.attributes.get(&token) {
+            return Result.Ok(GattReply.Bytes(descriptor_bytes(objc, value, attr.uuid)?))
         }
         return Result.Err(BluetoothError.InvalidInput)
     }
@@ -1998,9 +2135,7 @@ priv unsafe fn gatt_value(worker: &mut GattWorker, mode: i32, value: Handle, tok
             properties: uint(objc, index(objc, item, 2), "unsignedIntegerValue") as u32,
             primary: uint(objc, index(objc, item, 3), "unsignedIntegerValue") != 0,
         }
-        if !worker.attributes.iter().any(|other| other.token == attribute.token) {
-            worker.attributes.push(attribute)
-        }
+        let _ = worker.attributes.insert(attribute.token, attribute)
         result.push(attribute)
     }
     Result.Ok(GattReply.Attributes(result))
@@ -2075,7 +2210,8 @@ priv unsafe fn exchange_gatt(
             *must_end = true
             return Result.Err(native_failure(objc, NATIVE_DISCONNECTED, Handle.null()))
         }
-        if start.elapsed() >= worker.deadline {
+        let elapsed = start.elapsed()
+        if elapsed >= worker.deadline {
             *must_end = true
             return Result.Err(native_failure(objc, NATIVE_TIMEOUT, Handle.null()))
         }
@@ -2083,7 +2219,7 @@ priv unsafe fn exchange_gatt(
             *must_end = true
             return Result.Err(why)
         }
-        sleep(Duration.from_millis(10))
+        wait_central(&worker.central, WAIT_GATT, worker.deadline - elapsed)
         if status == NATIVE_BUSY {
             // The previous no-response write was not sent. Retry only the
             // readiness check, never a request handed to CoreBluetooth.
@@ -2122,7 +2258,7 @@ priv unsafe fn connection_worker(
         session: Uuid.v4(),
         deadline: timeout,
         event_output: (*output).clone(),
-        attributes: List.new(),
+        attributes: Map.new(),
     }
     let mut is_terminal = false
     let initial = command_for(CONNECT, 0, Option.Some(id), List.new(), false)
@@ -2601,6 +2737,17 @@ test "CoreBluetooth GATT metadata cannot be reused on another connection" {
     )?
 }
 
+priv struct CheckWake {
+    native: Handle,
+    release: c fn(Handle),
+}
+
+CheckWake : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.native) }
+    }
+}
+
 test "CoreBluetooth delegate completion and retirement need no radio or permission" {
     if os != Os.MacOs {
         return Result.Ok(())
@@ -2611,6 +2758,14 @@ test "CoreBluetooth delegate completion and retirement need no radio or permissi
         // used solely for pointer equality in the delegate callback.
         let objc_library = load("/usr/lib/libobjc.A.dylib")?
         let framework = load("/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth")?
+        let dispatch = load("/usr/lib/system/libdispatch.dylib")?
+        let create = symbol(&dispatch, "dispatch_semaphore_create")? as c fn(isize): Handle
+        let wait = symbol(&dispatch, "dispatch_semaphore_wait")? as c fn(Handle, u64): isize
+        let signal = symbol(&dispatch, "dispatch_semaphore_signal")? as c fn(Handle): isize
+        let release = symbol(&dispatch, "dispatch_release")? as c fn(Handle)
+        let native_wake = create(0)
+        assert(!native_wake.is_null())?
+        let wake = CheckWake { native: native_wake, release }
         let objc = Objc {
             class: symbol(&objc_library, "objc_getClass")? as c fn(CPtr<CChar>): Handle,
             sel: symbol(&objc_library, "sel_registerName")? as c fn(CPtr<CChar>): Handle,
@@ -2622,7 +2777,7 @@ test "CoreBluetooth delegate completion and retirement need no radio or permissi
         let object = new_delegate(objc)
         assert(!object.is_null())?
         let delegate = scoped(objc, object, "release")
-        let mut ctx = make_context(objc, Handle.null(), scan_keys(&framework)?)
+        let mut ctx = make_context(objc, Handle.null(), scan_keys(&framework)?, native_wake, signal)
         ctx.peripheral = object
         let fake = (&mut ctx) as Handle
         set_context(object, fake)
@@ -2631,16 +2786,36 @@ test "CoreBluetooth delegate completion and retirement need no radio or permissi
         did_connect(object, Handle.null(), Handle.null(), object)
         assert_eq(ctx.reply_status, 0)?
         ctx.operation = CONNECT
+        ctx.wake_armed = 1
         did_connect(object, Handle.null(), Handle.null(), Handle.null())
         assert_eq(ctx.reply_status, 0)?
         did_connect(object, Handle.null(), Handle.null(), object)
         assert_eq(ctx.reply_status, NATIVE_OK)?
+        assert_eq(wait(native_wake, 0), 0)?
+        assert(wait(native_wake, 0) != 0)?
         ctx.reply_status = 0
         set_context(object, Handle.null())
         assert(delegate_context(object).is_null())?
         did_connect(object, Handle.null(), Handle.null(), object)
         assert_eq(ctx.reply_status, 0)?
+        let placeholder = get(objc, class(objc, "NSNull"), "null")
+        // Exercise O(1) wrapping, retained capacity, and lifetime with no
+        // manager, adapter, or radio. The over-limit record is not retained.
+        ctx.event_next = MAX_SCAN_EVENTS - 1
+        for _i in 0..MAX_SCAN_EVENTS {
+            push_native_event((&mut ctx) as CPtr<CentralContext>, placeholder)
+        }
+        push_native_event((&mut ctx) as CPtr<CentralContext>, placeholder)
+        assert_eq(ctx.overflow, 1)?
+        assert_eq(ctx.event_count, MAX_SCAN_EVENTS)?
+        for _i in 0..MAX_SCAN_EVENTS {
+            let item = pop_native_event((&mut ctx) as CPtr<CentralContext>)
+            assert(item == placeholder)?
+            perform(objc, item, "release")
+        }
+        assert(pop_native_event((&mut ctx) as CPtr<CentralContext>).is_null())?
         drop(delegate)
         drop(pool)
+        drop(wake)
     }
 }

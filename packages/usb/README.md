@@ -58,8 +58,7 @@ synthetic libusb transport, without enumerating or opening physical devices:
 
     python3 tests/check_usb.py --carrot /path/to/carrot
 
-The [capture notes](src/descriptor_fixtures/README.md) identify all the
-source data. Windows runs the portable parser suite; the synthetic dynamic
+`packages/usb/src/descriptor_fixtures/README.md` lists the original captures. Windows runs the portable parser suite; the synthetic dynamic
 library builds on Linux and macOS. To opt in to a hardware smoke test,
 set `CARROT_TEST_USB` to an explicit four-digit hexadecimal `VID:PID` and
 connect only one matching test peripheral. The test reads the device and

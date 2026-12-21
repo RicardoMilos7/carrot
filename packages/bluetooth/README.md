@@ -47,11 +47,11 @@ bus does not emulate a Bluetooth controller.
 
 ## Native Windows and macOS central
 
-- [Windows WinRT](winrt.md): scan for advertisements, open an explicitly
+- **Windows WinRT** (see `packages/bluetooth/winrt.md`): scan for advertisements, open an explicitly
   selected address, discover services, read and write characteristics and
   descriptors, and receive value and connection events. The worker-owned
   session queries the OS-reported MTU.
-- [macOS CoreBluetooth](corebluetooth.md): use the OS-issued peripheral
+- **macOS CoreBluetooth** (see `packages/bluetooth/corebluetooth.md`): use the OS-issued peripheral
   identifier, not a MAC address. The scan and GATT sessions run callbacks on
   a dedicated dispatch queue and expose bounded, task-parking event streams.
   Read/write and notifications require an already authorized host, and the
