@@ -1,6 +1,6 @@
 //! Single-issuer Linux io_uring using the kernel UAPI, without liburing.
 priv use std.fs.File
-priv use std.net.TcpStream
+priv use std.net.{TcpListener, TcpStream}
 priv use std.reactor.{Interest, wait_ready}
 priv use std.target.{Os, os}
 priv use std.time.{Duration, Instant}
@@ -223,8 +223,10 @@ struct Completion {
     flags: u32,
     /// An owned file submitted with fsync or file I/O, returned after completion.
     file: Option<File>,
-    /// The TCP stream owned by a send or receive request.
+    /// The TCP stream used by send/recv, or a new connection from an accept.
     stream: Option<TcpStream>,
+    /// An accept request returns its original listener here.
+    listener: Option<TcpListener>,
     /// Owned data returned from a file request. Reads expose only the
     /// reported prefix; writes return the original unchanged buffer.
     buffer: Option<List<u8>>,
@@ -233,11 +235,12 @@ struct Completion {
 }
 
 Completion {
-    /// Translate a result word into a byte count or standard I/O error.
+    /// Translate a result word into an operation-specific value or I/O error.
+    /// For accept, take the owned stream rather than using its raw result fd.
     ///
     /// ```
     /// # use iouring
-    /// let done = iouring.Completion { user_data: 7, result: 3, flags: 0, file: Option.None, stream: Option.None, buffer: Option.None, fixed_slot: Option.None }
+    /// let done = iouring.Completion { user_data: 7, result: 3, flags: 0, file: Option.None, stream: Option.None, listener: Option.None, buffer: Option.None, fixed_slot: Option.None }
     /// assert_eq(done.io_result().unwrap(), 3)
     /// ```
     fn io_result(&self): Result<i32, IoError> {
@@ -308,6 +311,7 @@ struct Ring {
     priv keys: Set<u64>,
     priv files: Map<u64, File>,
     priv streams: Map<u64, TcpStream>,
+    priv accepting: Map<u64, TcpListener>,
     priv timers: Map<u64, Heap<KernelTimespec>>,
     priv payloads: Map<u64, Payload>,
     priv payload_bytes: usize,
@@ -444,6 +448,7 @@ Ring {
             keys: Set.new(),
             files: Map.new(),
             streams: Map.new(),
+            accepting: Map.new(),
             timers: Map.new(),
             payloads: Map.new(),
             payload_bytes: 0,
@@ -704,6 +709,28 @@ Ring {
         Result.Ok(())
     }
 
+    /// Queue a single TCP accept with an owned listener. Completion
+    /// returns the listener, and on success a nonblocking, close-on-exec
+    /// stream. Releasing a ring with a pending accept drains it so no
+    /// newly installed socket descriptor is lost.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn accept(ring: &mut iouring.Ring, listener: net.TcpListener) {
+    ///     let _ = ring.accept_tcp(499, listener)
+    /// }
+    /// ```
+    fn accept_tcp(&mut self, key: u64, listener: TcpListener): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        // SOCK_NONBLOCK | SOCK_CLOEXEC, and both address pointers null.
+        let sqe = submission(key, 13, listener.as_raw_fd() as i32, 0, 0, 0x80000 | 0x800)
+        self.queue_sqe(sqe)?
+        let _ = self.accepting.insert(key, listener)
+        Result.Ok(())
+    }
+
     /// Queue a TCP send with owned data and stream. Completion returns both;
     /// a short successful send reports its exact byte count. Linux receives
     /// MSG_NOSIGNAL so closing a peer cannot terminate the process.
@@ -902,12 +929,27 @@ Ring {
             }
             Option.None => Option.None,
         }
+        let listener = self.accepting.remove(&value.data)
+        let stream = if listener.is_some() && value.result >= 0 {
+            // Only our TCP accept SQE can reach here. The kernel-created
+            // descriptor is nonblocking, close-on-exec and not yet owned.
+            match unsafe { TcpStream.adopt_linux_connected(value.result as i64) } {
+                Result.Ok(connected) => Option.Some(connected),
+                Result.Err(_) => {
+                    let _ = unsafe { close(value.result) }
+                    return Result.Err(RingError.BadLayout)
+                }
+            }
+        } else {
+            self.streams.remove(&value.data)
+        }
         Result.Ok(Option.Some(Completion {
                 user_data: value.data,
                 result: value.result,
                 flags: value.flags,
                 file: self.files.remove(&value.data),
-                stream: self.streams.remove(&value.data),
+                stream,
+                listener,
                 buffer,
                 fixed_slot,
             }))
@@ -1395,9 +1437,9 @@ Ring : Drop {
     fn drop(&mut self) {
         if os == Os.Linux && self.buffers_pending() {
             if self.drain_payloads().is_err() {
-                // A failed teardown cannot return: doing so would let the
-                // allocator reuse memory still reachable from the kernel.
-                panic("io_uring teardown failed with an outstanding user buffer")
+                // Returning could free a kernel-owned buffer or orphan a
+                // descriptor being installed by a successful accept.
+                panic("io_uring teardown failed with outstanding owned resources")
             }
         }
         if os == Os.Linux && !self.fixed_buffers.is_empty() && self.fd.value >= 0 {
@@ -1410,7 +1452,10 @@ Ring : Drop {
 
 Ring {
     priv fn buffers_pending(&self): bool {
-        !self.payloads.is_empty() || !self.fixed_active.is_empty() || !self.timers.is_empty()
+        !self.payloads.is_empty()
+            || !self.fixed_active.is_empty()
+            || !self.timers.is_empty()
+            || !self.accepting.is_empty()
     }
 
     priv fn discard_unpublished(&mut self) {
@@ -1427,6 +1472,7 @@ Ring {
             let _ = self.take_fixed(key)
             let _ = self.files.remove(&key)
             let _ = self.streams.remove(&key)
+            let _ = self.accepting.remove(&key)
             let _ = self.timers.remove(&key)
             let _ = self.polls.remove(&key)
             if let Option.Some(target) = self.cancellation_targets.remove(&key) {
@@ -1447,6 +1493,11 @@ Ring {
             }
         }
         for (key, _) in self.timers.iter() {
+            if !requested.contains(key) && !self.cancelling.contains(key) {
+                return Option.Some(*key)
+            }
+        }
+        for (key, _) in self.accepting.iter() {
             if !requested.contains(key) && !self.cancelling.contains(key) {
                 return Option.Some(*key)
             }
@@ -1645,6 +1696,7 @@ priv fn test_ring(): Ring {
         keys: Set.new(),
         files: Map.new(),
         streams: Map.new(),
+        accepting: Map.new(),
         timers: Map.new(),
         payloads: Map.new(),
         payload_bytes: 0,
@@ -2053,5 +2105,97 @@ test "live Linux io_uring TCP payload and kernel timeout" {
         let timer = ring.wait_timeout(timer_wait)?
         assert_eq(timer.user_data, 162)?
         assert(timer.io_result().err().unwrap().kind() == IoErrorKind.TimedOut)?
+    }
+}
+
+c {
+    priv fn accept4(fd: i32, address: CPtr<CVoid>, length: CPtr<u32>, flags: i32): i32
+}
+
+test "io_uring accepts a real TCP descriptor and transfers its owner once" {
+    if os == Os.Linux {
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let listener_fd = listener.as_raw_fd() as i32
+        let mut client = TcpStream.connect(address.as_str())?
+        let mut ring = test_ring()
+        ring.accept_tcp(172, listener)?
+        unsafe {
+            let sqe = *(ring.entries.pointer as CPtr<Sqe>)
+            assert_eq((sqe.opcode, sqe.fd, sqe.op_flags), (13, listener_fd, 0x80800))?
+            assert_eq((sqe.address, sqe.offset), (0, 0))?
+        }
+        let _ = wait_ready(listener_fd as i64, Interest.Readable, Option.Some(Duration.from_secs(1)))?
+        let fd = unsafe { accept4(listener_fd, CPtr.null(), CPtr.null(), 0x80800) }
+        assert(fd >= 0)?
+        assert(unsafe { fcntl(fd, 3) } & 0x800 != 0)?
+        assert(unsafe { fcntl(fd, 1) } & 1 != 0)?
+        complete_mock(&ring, 0, 172, fd)
+        let result = ring.pop()?.unwrap()
+        assert_eq(result.listener.unwrap().as_raw_fd(), listener_fd as i64)?
+        let mut owned = result.stream.unwrap()
+        assert_eq(owned.as_raw_fd(), fd as i64)?
+        client.write_all("ok".as_bytes())?
+        let mut received = List<u8>.new()
+        owned.read_exact(&mut received, 2)?
+        assert_eq(received.to_text()?.as_str(), "ok")?
+        owned.close()?
+        assert_eq(unsafe { fcntl(fd, 1) }, -1)?
+    }
+}
+
+test "dropping a ring closes an already installed accept descriptor" {
+    if os == Os.Linux {
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        let fd = listener.as_raw_fd() as i32
+        let _client = TcpStream.connect(address.as_str())?
+        let mut ring = test_ring()
+        ring.accept_tcp(180, listener)?
+        let _ = wait_ready(fd as i64, Interest.Readable, Option.Some(Duration.from_secs(1)))?
+        let accepted = unsafe { accept4(fd, CPtr.null(), CPtr.null(), 0x80800) }
+        assert(accepted >= 0)?
+        unsafe {
+            __atomic_store_u32(word(ring.sq.pointer, ring.settings.sq.tail), 1)
+            __atomic_store_u32(word(ring.sq.pointer, ring.settings.sq.head), 1)
+        }
+        complete_mock(&ring, 0, 180, accepted)
+        drop(ring)
+        assert_eq(unsafe { fcntl(accepted, 1) }, -1)?
+        assert_eq(unsafe { fcntl(fd, 1) }, -1)?
+    }
+}
+
+test "live Linux io_uring TCP accept returns a nonblocking connected owner" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring TCP accept: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(13 as u8)) {
+            println("SKIP live io_uring TCP accept: kernel opcode missing")
+            return Result.Ok(())
+        }
+        let listener = net.TcpListener.bind("127.0.0.1:0")?
+        let address = listener.local_addr()?.to_text()
+        ring.accept_tcp(185, listener)?
+        let _ = ring.submit()?
+        let mut client = TcpStream.connect(address.as_str())?
+        let accepted = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        assert_eq(accepted.user_data, 185)?
+        assert(accepted.listener.is_some())?
+        let mut stream = accepted.stream.unwrap()
+        let fd = stream.as_raw_fd() as i32
+        assert(unsafe { fcntl(fd, 3) } & 0x800 != 0)?
+        assert(unsafe { fcntl(fd, 1) } & 1 != 0)?
+        client.write_all("ok".as_bytes())?
+        let mut bytes = List<u8>.new()
+        stream.read_exact(&mut bytes, 2)?
+        assert_eq(bytes.to_text()?.as_str(), "ok")?
     }
 }

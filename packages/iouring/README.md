@@ -59,3 +59,11 @@ SIGPIPE and report short progress; receives return only the received
 prefix. A submitted `timeout` or `link_timeout` has its own completion
 and retains its timer storage until the kernel is finished. These differ
 from a deadline on `wait_timeout`, which does not submit a timer.
+
+`accept_tcp` takes an owned listener and returns it on completion, with
+a nonblocking, close-on-exec stream on success. Use the stream in the
+completion rather than treating the numeric result as another owner.
+Dropping a ring before collecting a successful accept closes that newly
+accepted connection. The loopback ownership tests also run on hosts
+that restrict `io_uring_setup`; the live queue fixture reports a skip
+in that case.

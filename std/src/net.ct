@@ -12,6 +12,7 @@ use fmt.{Debug, Display, Formatter}
 use io.{IoError, IoErrorKind}
 use reactor.{Interest, RawFd, offload, wait_io, wait_ready}
 use rw.{Read, Write}
+priv use target.Os
 use text.{chars, contains, ends_with}
 use time.Duration
 
@@ -1509,6 +1510,35 @@ struct TcpStream {
 }
 
 TcpStream {
+    /// Adopt a connected Linux TCP descriptor, transferring ownership
+    /// into this stream only on success.
+    ///
+    /// Safety: the descriptor must be live, exclusively owned, connected,
+    /// nonblocking and close-on-exec. For example, a successful Linux
+    /// accept4 with SOCK_NONBLOCK and SOCK_CLOEXEC provides these
+    /// invariants. Never close or adopt the same descriptor again.
+    ///
+    /// ```
+    /// # use std.net.TcpStream
+    /// unsafe fn take_verified(fd: i64): Result<TcpStream, IoError> {
+    ///     unsafe { TcpStream.adopt_linux_connected(fd) }
+    /// }
+    /// ```
+    unsafe fn adopt_linux_connected(fd: RawFd): Result<TcpStream, IoError> {
+        if target.os != Os.Linux {
+            return Result.Err(IoError.Net {
+                op: "adopt".to_string(),
+                addr: "Linux TCP descriptor".to_string(),
+                kind: IoErrorKind.Unsupported,
+                os_code: Option.None,
+            })
+        }
+        if fd < 0 || fd > i32.MAX as i64 {
+            return Result.Err(net_invalid("adopt", "Linux TCP descriptor"))
+        }
+        Result.Ok(TcpStream { fd, read_timeout: 0, write_timeout: 0 })
+    }
+
     /// Connects to `host:port`, waiting until the connection is established or refused.
     ///
     /// ```

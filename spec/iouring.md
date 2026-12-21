@@ -53,17 +53,23 @@ select it as the I/O backend.
 - **UR8. TCP and kernel timeouts.** Single-shot send/receive requests
   own their stream and buffer until completion. Sends use MSG_NOSIGNAL
   and can report short progress; receive exposes only bytes read. A
+  single-shot accept owns its listener and returns it regardless of outcome,
+  together with a nonblocking, close-on-exec stream on success. The numeric
+  result does not convey ownership. Drop drains published accepts and closes
+  any unclaimed stream. A
   relative kernel timeout and a timer linked to the preceding private
   SQE both own their timespec through completion or drain. Failed link
   staging leaves the previous request unchanged. A kernel timeout CQE
   is separate from the caller's reactor wait deadline.
-- **UR9. Not shipped.** Vectored file I/O, accept/connect, sendmsg/recvmsg,
+- **UR9. Not shipped.** Vectored file I/O, connect, sendmsg/recvmsg,
   raw submission, SQPOLL, and benchmarking remain separate.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds
 paths, plus simulated SQ/CQ reservations, kernel field encodings, and
 descriptor ownership. On an allowed kernel it exercises NOP links, fsync,
-readiness, cancellation, owned read/write, and dropping with in-flight user
-memory. A seccomp/kernel-policy skip does not verify the live queue path.
+readiness, cancellation, owned read/write, native TCP, and dropping with
+in-flight user memory. A real Linux loopback `accept4` descriptor also tests
+transfer and teardown through a simulated ring on restricted hosts. A
+seccomp/kernel-policy skip does not verify the live queue path.
 `tests/s3_iouring` checks compile-time rejection of borrowed buffers and use
 after moving a buffer into a request.

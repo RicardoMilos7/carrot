@@ -297,6 +297,11 @@ The decisions:
 * **`RawFd` is an `i64` on every system.** It holds a Unix descriptor and a Windows `SOCKET` alike, which is what
   `std.net` already stores, so a socket's `as_raw_fd` is its own field. `File.as_raw_fd` is the C runtime's
   descriptor (on Windows a `_open` descriptor, not a `HANDLE`). The object that returned it still owns it.
+* **Linux TCP adoption is a separate, unsafe ownership transfer.** `TcpStream.adopt_linux_connected(fd)`
+  accepts a uniquely owned, live, connected TCP descriptor with nonblocking and close-on-exec already set.
+  On success the stream owns the descriptor; the caller must not close it or adopt it again. A checked failure
+  leaves ownership with the caller. This is for native adapters such as an `io_uring` accept completion, not a
+  way to adopt the borrowed number returned by `as_raw_fd`.
 * **The call is safe, with a documented rule.** The caller must not close a descriptor while a wait on it is pending.
   Breaking the rule cannot corrupt memory: the wait record lives on the waiting task's stack until the wait ends, and
   `std` never touches a descriptor after the wait returns. What breaks is the wait itself: closing a descriptor
