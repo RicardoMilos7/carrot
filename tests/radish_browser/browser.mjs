@@ -226,7 +226,10 @@ async function exercise({app, root, snapshots}, expected) {
     assert(scroll && end, "Scrollable items missing from semantics");
     assert(scroll.contains(end), "Browser semantics lost the retained parent/child hierarchy");
     const expectedRows = ["Scroll start", ...Array.from({length: 30}, (_, i) => `Scroll line ${i + 2}`), "Scroll end"];
-    const actualRows = semanticNodes(scroll).map(node => node.getAttribute("aria-label") ?? node.textContent)
+    // A group without an aria-label inherits the concatenated textContent of
+    // its descendants. Count only semantic leaves, not that extra group.
+    const actualRows = semanticNodes(scroll).filter(node => !node.querySelector("[data-radish-access-id]"))
+        .map(node => node.getAttribute("aria-label") ?? node.textContent)
         .filter(name => name.startsWith("Scroll "));
     assert(actualRows.length === expectedRows.length && actualRows.every((name, i) => name === expectedRows[i]),
         "Wide column lost or reordered its 32 children: " + actualRows.join(", "));
