@@ -1,0 +1,89 @@
+//! Optional positional extent cloning of already allocated Windows ranges.
+use std.fs.File
+
+struct DuplicateExtents : C {
+    source: isize,
+    source_offset: i64,
+    destination_offset: i64,
+    byte_count: i64,
+}
+
+const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x98344
+
+c {
+    fn _get_osfhandle(descriptor: i32): isize
+    blocking fn DeviceIoControl(
+        handle: isize,
+        code: u32,
+        input: CPtr<DuplicateExtents>,
+        input_bytes: u32,
+        output: CPtr<CVoid>,
+        output_bytes: u32,
+        returned: CPtr<u32>,
+        overlapped: CPtr<CVoid>,
+    ): i32
+}
+
+fn eligible(source: u64, destination: u64, length: u64): bool {
+    // ReFS/NTFS choose the true cluster size. Avoid the native attempt for
+    // sub-page extents or requests at the Windows 4 GiB limit.
+    length >= 4096 && length < 0x100000000 && (source | destination | length) & 4095 == 0
+}
+
+fn file_length(file: &mut File): Result<u64, IoError> {
+    let cursor = file.seek(SeekFrom.Current(0))?
+    let length = file.seek(SeekFrom.End(0))
+    let _ = file.seek(SeekFrom.Start(cursor))?
+    length
+}
+
+// The common wrapper checks the signed offset domain first. Only clone ranges
+// within both existing lengths: no sizing or metadata is changed ahead of
+// an unsupported request, and the portable path can retry unchanged.
+fn try_windows_extents(
+    source: &mut File,
+    source_offset: u64,
+    destination: &mut File,
+    destination_offset: u64,
+    length: u64,
+): Result<bool, IoError> {
+    if !eligible(source_offset, destination_offset, length)
+        || source_offset + length > file_length(source)?
+        || destination_offset + length > file_length(destination)? {
+        return Result.Ok(false)
+    }
+    let input = unsafe { _get_osfhandle(source.as_raw_fd() as i32) }
+    let output = unsafe { _get_osfhandle(destination.as_raw_fd() as i32) }
+    if input <= 0 || output <= 0 {
+        return Result.Ok(false)
+    }
+    let mut request = DuplicateExtents {
+        source: input,
+        source_offset: source_offset as i64,
+        destination_offset: destination_offset as i64,
+        byte_count: length as i64,
+    }
+    let mut returned = 0 as u32
+    let ok = unsafe {
+        DeviceIoControl(
+            output,
+            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+            (&mut request) as CPtr<DuplicateExtents>,
+            DuplicateExtents.size() as u32,
+            CPtr.null(),
+            0,
+            (&mut returned) as CPtr<u32>,
+            CPtr.null(),
+        )
+    }
+    Result.Ok(ok != 0)
+}
+
+test "Windows block clone admission keeps the signed offsets and rejects partial clusters" {
+    assert_eq(DuplicateExtents.size(), 32)?
+    assert_eq(DuplicateExtents.align(), 8)?
+    assert(eligible(0, 4096, 4096))?
+    assert(!eligible(1, 0, 4096))?
+    assert(!eligible(0, 0, 4095))?
+    assert(!eligible(0, 0, 0x100000000))?
+}

@@ -42,9 +42,16 @@ select it as the I/O backend.
   key; its own completion is independent and can report that the target
   already finished. A target key is reserved until both results are read.
   One CQ slot is reserved for cancellation even at normal queue capacity.
-- **UR7. Not shipped.** Vectored/fixed-buffer file I/O, network payloads,
-  kernel timeouts, raw submission, SQPOLL, and benchmark coverage
-  remain separate work.
+- **UR7. Registered buffers.** The ring owns and registers a bounded,
+  initialized buffer table while idle. The same payload memory budget
+  includes the table. Fixed reads and writes explicitly name a slot,
+  disallow another operation on that slot, and return its index with
+  the completion. Callers cannot inspect or refill a slot before its
+  completion is popped. An idle ring can unregister and return the table.
+  Drop drains operations using fixed buffers before the table is unpinned.
+  Kernel memory-lock limits and permission failures are explicit.
+- **UR8. Not shipped.** Vectored file I/O, network payloads, kernel
+  timeouts, raw submission, SQPOLL, and benchmarking remain separate.
 
 Verification: `carrot test packages/iouring -v` checks the open and bounds
 paths, plus simulated SQ/CQ reservations, kernel field encodings, and

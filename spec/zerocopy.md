@@ -8,8 +8,10 @@ and socket paths from portable buffered transport.
   caller owns both streams, source ranges must not overlap destination ranges
   of the same file, and the destination must not use append mode. The normal
   operation preserves file cursors. Errors may leave partial output.
-- **ZC2. File-to-file.** On Linux, request copy_file_range; otherwise use a
-  buffer of at most 64 KiB. If the native operation declines partway through,
+- **ZC2. File-to-file.** On Linux, request copy_file_range. Windows attempts
+  FSCTL_DUPLICATE_EXTENTS_TO_FILE for aligned ranges within the existing
+  lengths of both files. Other hosts or unsupported requests use a buffer
+  of at most 64 KiB. If the native operation declines partway through,
   the buffered path resumes at the transferred offset rather than replaying
   it. `Transfer.zero_copy` is true only when every transferred byte took
   the native path and at least one byte transferred.
@@ -45,7 +47,7 @@ and socket paths from portable buffered transport.
   pipe constructor rejects with Unsupported; no buffered tee can preserve
   its non-consuming semantics.
 - **ZC6. Not shipped.** Native Windows socket transfer, native
-  data-only macOS clones, and Windows filesystem clones remain follow-ups.
+  data-only macOS clones, and Windows whole-file clones remain follow-ups.
 
 Verification: `carrot test packages/zerocopy` and the release variant cover
 byte-exact offset copies, forced fallback, EOF, cursor preservation, loopback

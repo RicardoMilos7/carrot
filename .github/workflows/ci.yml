@@ -677,6 +677,10 @@ jobs:
       - name: Check calling-thread, scheduler, and NUMA affinity
         if: matrix.part == 'tools-pkg-native'
         run: python tests/check_affinity.py
+      - name: Check native file-range and loopback transfers
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 8
+        run: python tests/check_zerocopy.py
       # The `audio` official package (issue #627; spec/audio.md): codecs, conversion, DSP, real-time callbacks, playback/capture.
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'
@@ -1504,6 +1508,10 @@ jobs:
       - name: Check calling-thread, scheduler, and NUMA affinity
         if: matrix.part == 'tools-pkg-native'
         run: python tests/check_affinity.py
+      - name: Check native file-range and loopback transfers
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 8
+        run: python tests/check_zerocopy.py
       # The `audio` official package (issue #627; spec/audio.md): codecs, conversion, DSP, real-time callbacks, playback/capture.
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'
@@ -2396,6 +2404,10 @@ jobs:
       - name: Check calling-thread, scheduler, and NUMA affinity
         if: matrix.part == 'tools-pkg-native'
         run: python tests/check_affinity.py
+      - name: Check native file-range and loopback transfers
+        if: matrix.part == 'tools-pkg-native'
+        timeout-minutes: 8
+        run: python tests/check_zerocopy.py
       # The `audio` official package (issue #627; spec/audio.md): codecs, conversion, DSP, real-time callbacks, playback/capture.
       - name: Check the audio package
         if: matrix.part == 'tools-pkg-native'

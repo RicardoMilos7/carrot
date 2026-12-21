@@ -10,6 +10,7 @@ priv use tempfile
 
 priv use pipe_abi.splice as native_splice
 priv use pipe_abi.tee as native_tee
+priv use windows_extents.try_windows_extents
 
 priv const CHUNK: usize = 65536
 
@@ -145,6 +146,11 @@ fn copy_range_with_kernel(
     validate_range(dest_offset, length)?
     if length == 0 {
         return Result.Ok(Transfer { bytes: 0, zero_copy: false })
+    }
+    if os == Os.Windows {
+        if kernel && try_windows_extents(source, source_offset, dest, dest_offset, length)? {
+            return Result.Ok(Transfer { bytes: length, zero_copy: true })
+        }
     }
     let mut sent: u64 = 0
     if os == Os.Linux && kernel {
@@ -653,6 +659,35 @@ test "file ranges preserve both cursors and fall back without losing bytes" {
     assert_eq(fast.bytes, 3)?
     assert_eq(read_to_string(c.as_str())?.as_str(), "567")?
     assert(copy_range(&mut input, u64.MAX, &mut output, 0, 1).is_err())?
+}
+
+test "preallocated aligned copy keeps neighboring bytes and file positions" {
+    let dir = tempfile.TempDir.new()?
+    let input_path = dir.join("extent-in")
+    let output_path = dir.join("extent-out")
+    let mut setup = File.create(input_path.as_str())?
+    let marker: [u8; 65536] = [91; 65536]
+    setup.write_all(marker[0..marker.len()])?
+    setup.close()?
+    let mut input = File.open(input_path.as_str())?
+    let mut output = File.create(output_path.as_str())?
+    output.set_len(196608)?
+    let _ = input.seek(SeekFrom.Start(5))?
+    let _ = output.seek(SeekFrom.Start(9))?
+    let actual = copy_range(&mut input, 0, &mut output, 65536, 65536)?
+    assert_eq(actual.bytes, 65536)?
+    assert_eq(input.seek(SeekFrom.Current(0))?, 5)?
+    assert_eq(output.seek(SeekFrom.Current(0))?, 9)?
+    output.close()?
+    let mut result = File.open(output_path.as_str())?
+    let _ = result.seek(SeekFrom.Start(65535))?
+    let mut samples = List<u8>.new()
+    result.read_exact(&mut samples, 65538)?
+    assert_eq(samples[0], 0)?
+    assert_eq(samples[65537], 0)?
+    for i in 1..65537 {
+        assert_eq(samples[i as usize], 91)?
+    }
 }
 
 test "portable file send honors explicit offsets on an in-process loopback" {

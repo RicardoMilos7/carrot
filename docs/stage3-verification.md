@@ -77,9 +77,9 @@ every native backend or every proposed extension is complete.
 | #1313 | `color` | Modern literal CSS color spaces and independent reference controls. |
 | #1344 | `iouring` | Owned operations and cancellable one-shot polls. Synthetic ring tests passed; the restricted kernel refused native ring setup. |
 | #1345 | `usb` | USB hotplug, owned asynchronous isochronous transfers and driver restoration exercised by a native libusb mock, not real hardware. |
-| #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and scripted D-Bus tests. This is not a native macOS/Windows or physical-device result. |
+| #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and private D-Bus tests. Windows/macOS have adapter-state probes, not native scanning or GATT. |
 | #1347 | `serial` | Linux custom baud readback, both-way PTY I/O and a parked one-worker read. Physical loopback and Windows virtual ports are opt-in. |
-| #1349 | `cpu` | OS-sourced feature/topology records; native CPUID/XGETBV and some OS identity features remain open. |
+| #1349 | `cpu` | Native x86 CPUID/XGETBV and OS topology/identity checks; process-wide feature caching remains open. |
 | #1352 | `blas` | Borrowed array/list matrix windows and immutable validated factors. Netlib and OpenBLAS with LAPACKE were verified on Linux; new Windows/macOS CI gates must pass natively. |
 | #1353 | `zerocopy` | Linux sendfile, copy range, reflink, splice and tee, plus Darwin clone and partial-progress sendfile. Native Darwin runtime and other native transfer paths remain unverified. |
-| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group and macOS hint APIs; scheduler-worker policy remains open. |
+| #1354 | `affinity` | Linux pinning and NUMA placement, Windows group and macOS hint APIs; startup worker pinning is implemented on Linux and Windows; macOS hard affinity is unsupported. |

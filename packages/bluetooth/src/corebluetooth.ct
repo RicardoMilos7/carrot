@@ -1,0 +1,275 @@
+//! Permission-preserving, synchronous snapshots of Apple's virtual BLE adapter.
+priv use std.dylib.Library
+priv use std.target.{Arch, Os, arch, os}
+priv use std.time.{Duration, Instant, sleep}
+
+priv use bluez.BluetoothError
+
+priv type Handle = CPtr<CVoid>
+
+priv struct Objc : Copy {
+    class: c fn(CPtr<CChar>): Handle,
+    sel: c fn(CPtr<CChar>): Handle,
+    method: c fn(Handle, Handle): Handle,
+    send: Handle,
+}
+
+priv fn unavailable(message: str): BluetoothError {
+    BluetoothError.NativeUnavailable(message.to_string())
+}
+
+priv fn load(path: str): Result<Library, BluetoothError> {
+    Library.open(path).map_err(|why| BluetoothError.NativeUnavailable(format("{why}")))
+}
+
+priv unsafe fn symbol(lib: &Library, name: str): Result<Handle, BluetoothError> {
+    let value = lib.symbol(name).map_err(|why| BluetoothError.NativeUnavailable(format("{why}")))?
+    if value.is_null() {
+        return Result.Err(unavailable(name))
+    }
+    Result.Ok(value)
+}
+
+priv unsafe fn class(objc: Objc, name: str): Handle {
+    let c_name = CString.from(name)
+    (objc.class)(c_name.as_ptr())
+}
+
+priv unsafe fn selector(objc: Objc, name: str): Handle {
+    let c_name = CString.from(name)
+    (objc.sel)(c_name.as_ptr())
+}
+
+// CBManagerAuthorization : NSInteger. A new or denied app must not create
+// a CBCentralManager just to inspect the adapter.
+priv fn already_authorized(raw: isize): Result<bool, BluetoothError> {
+    match raw {
+        0 | 1 | 2 => Result.Ok(false),
+        3 => Result.Ok(true),
+        _ => Result.Err(unavailable("CoreBluetooth returned an unknown authorization state")),
+    }
+}
+
+priv fn adapter_state(raw: isize): Result<i32, BluetoothError> {
+    if raw < 0 || raw > 5 {
+        return Result.Err(unavailable("CoreBluetooth returned an unknown manager state"))
+    }
+    Result.Ok(raw as i32)
+}
+
+priv struct Context : C {
+    send: Handle,
+    queue: Handle,
+    pool_class: Handle,
+    central_class: Handle,
+    dictionary_class: Handle,
+    number_class: Handle,
+    no_power_alert_key: Handle,
+    alloc_sel: Handle,
+    pool_new_sel: Handle,
+    pool_drain_sel: Handle,
+    init_sel: Handle,
+    state_sel: Handle,
+    release_sel: Handle,
+    number_sel: Handle,
+    dictionary_sel: Handle,
+    object: Handle,
+    state: isize,
+}
+
+// dispatch_sync_f keeps this stack-owned context valid. No delegate is installed:
+// CoreBluetooth does not retain a Carrot callback or a pointer to this context.
+priv c fn start_probe(context: Handle) {
+    unsafe {
+        let c = context as CPtr<Context>
+        let send0 = (*c).send as c fn(Handle, Handle): Handle
+        let integer = (*c).send as c fn(Handle, Handle, i32): Handle
+        let dictionary = (*c).send as c fn(Handle, Handle, Handle, Handle): Handle
+        let initialize = (*c).send as c fn(Handle, Handle, Handle, Handle, Handle): Handle
+        let action = (*c).send as c fn(Handle, Handle)
+        let pool = send0((*c).pool_class, (*c).pool_new_sel)
+        let number = integer((*c).number_class, (*c).number_sel, 0)
+        let options = dictionary((*c).dictionary_class, (*c).dictionary_sel, number, (*c).no_power_alert_key)
+        if !pool.is_null() && !number.is_null() && !options.is_null() {
+            let allocation = send0((*c).central_class, (*c).alloc_sel)
+            (*c).object = initialize(allocation, (*c).init_sel, CPtr.null(), (*c).queue, options)
+        }
+        action(pool, (*c).pool_drain_sel)
+    }
+}
+
+priv c fn snapshot_probe(context: Handle) {
+    unsafe {
+        let c = context as CPtr<Context>
+        let read = (*c).send as c fn(Handle, Handle): isize
+        (*c).state = read((*c).object, (*c).state_sel)
+    }
+}
+
+priv c fn finish_probe(context: Handle) {
+    unsafe {
+        let c = context as CPtr<Context>
+        let send0 = (*c).send as c fn(Handle, Handle): Handle
+        let action = (*c).send as c fn(Handle, Handle)
+        let pool = send0((*c).pool_class, (*c).pool_new_sel)
+        action((*c).object, (*c).release_sel)
+        (*c).object = CPtr.null()
+        action(pool, (*c).pool_drain_sel)
+    }
+}
+
+// Read the OS privacy metadata on the already-authorized path before any
+// manager construction. Do not initialize a manager in a process missing
+// the usage description, even when the OS reports an earlier grant.
+priv unsafe fn has_usage_description(objc: Objc, pool_class: Handle): bool {
+    let bundle_class = class(objc, "NSBundle")
+    let string_class = class(objc, "NSString")
+    let send0 = objc.send as c fn(Handle, Handle): Handle
+    let with_key = objc.send as c fn(Handle, Handle, Handle): Handle
+    let make_string = objc.send as c fn(Handle, Handle, CPtr<CChar>): Handle
+    let length = objc.send as c fn(Handle, Handle): usize
+    let action = objc.send as c fn(Handle, Handle)
+    let pool = send0(pool_class, selector(objc, "new"))
+    if pool.is_null() {
+        return false
+    }
+    let bundle = send0(bundle_class, selector(objc, "mainBundle"))
+    let key = CString.from("NSBluetoothAlwaysUsageDescription")
+    let name = make_string(string_class, selector(objc, "stringWithUTF8String:"), key.as_ptr())
+    let value = with_key(bundle, selector(objc, "objectForInfoDictionaryKey:"), name)
+    // The macOS Objective-C BOOL ABI is signed char on Intel and bool on
+    // arm64. Neither NSString's layout nor a CF toll-free cast is assumed.
+    let type_selector = selector(objc, "isKindOfClass:")
+    let is_text = if arch == Arch.Aarch64 {
+        let is_type = objc.send as c fn(Handle, Handle, Handle): u8
+        is_type(value, type_selector, string_class) != 0
+    } else {
+        let is_type = objc.send as c fn(Handle, Handle, Handle): i8
+        is_type(value, type_selector, string_class) != 0
+    }
+    let present = is_text && length(value, selector(objc, "length")) > 0
+    action(pool, selector(objc, "drain"))
+    present
+}
+
+priv unsafe fn state_on_macos(timeout_ms: u32): Result<i32, BluetoothError> {
+    let objc_lib = load("/usr/lib/libobjc.A.dylib")?
+    let framework = load("/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth")?
+    let dispatch = load("/usr/lib/system/libdispatch.dylib")?
+    let queue_create = symbol(&dispatch, "dispatch_queue_create")? as c fn(CPtr<CChar>, Handle): Handle
+    let sync = symbol(&dispatch, "dispatch_sync_f")? as c fn(Handle, Handle, c fn(Handle))
+    let release_queue = symbol(&dispatch, "dispatch_release")? as c fn(Handle)
+    let objc = Objc {
+        class: symbol(&objc_lib, "objc_getClass")? as c fn(CPtr<CChar>): Handle,
+        sel: symbol(&objc_lib, "sel_registerName")? as c fn(CPtr<CChar>): Handle,
+        method: symbol(&objc_lib, "class_getClassMethod")? as c fn(Handle, Handle): Handle,
+        send: symbol(&objc_lib, "objc_msgSend")?,
+    }
+    let central = class(objc, "CBCentralManager")
+    let manager = class(objc, "CBManager")
+    let auth_selector = selector(objc, "authorization")
+    if central.is_null() || manager.is_null() || (objc.method)(manager, auth_selector).is_null() {
+        return Result.Err(unavailable("CoreBluetooth class authorization API is unavailable"))
+    }
+    let read = objc.send as c fn(Handle, Handle): isize
+    if !already_authorized(read(manager, auth_selector))? {
+        return Result.Ok(3) // CBManagerStateUnauthorized
+    }
+    let pool = class(objc, "NSAutoreleasePool")
+    let dictionary = class(objc, "NSDictionary")
+    let number = class(objc, "NSNumber")
+    if pool.is_null() || dictionary.is_null() || number.is_null() {
+        return Result.Err(unavailable("Foundation classes are unavailable"))
+    }
+    if !has_usage_description(objc, pool) {
+        return Result.Err(unavailable("set NSBluetoothAlwaysUsageDescription in the application's Info.plist"))
+    }
+    let key_pointer = symbol(&framework, "CBCentralManagerOptionShowPowerAlertKey")? as CPtr<Handle>
+    let key = *key_pointer
+    if key.is_null() {
+        return Result.Err(unavailable("CoreBluetooth power-alert option is unavailable"))
+    }
+    let label = CString.from("org.carrot.bluetooth.adapter-state")
+    let queue = queue_create(label.as_ptr(), CPtr.null())
+    if queue.is_null() {
+        return Result.Err(unavailable("could not create the CoreBluetooth serial dispatch queue"))
+    }
+    let mut context = Context {
+        send: objc.send,
+        queue,
+        pool_class: pool,
+        central_class: central,
+        dictionary_class: dictionary,
+        number_class: number,
+        no_power_alert_key: key,
+        alloc_sel: selector(objc, "alloc"),
+        pool_new_sel: selector(objc, "new"),
+        pool_drain_sel: selector(objc, "drain"),
+        init_sel: selector(objc, "initWithDelegate:queue:options:"),
+        state_sel: selector(objc, "state"),
+        release_sel: selector(objc, "release"),
+        number_sel: selector(objc, "numberWithInt:"),
+        dictionary_sel: selector(objc, "dictionaryWithObject:forKey:"),
+        object: CPtr.null(),
+        state: 0,
+    }
+    sync(queue, (&mut context) as Handle, start_probe)
+    if context.object.is_null() {
+        release_queue(queue)
+        return Result.Err(unavailable("could not initialize CBCentralManager"))
+    }
+    let start = Instant.now()
+    let timeout = Duration.from_millis(timeout_ms as u64)
+    loop {
+        sync(queue, (&mut context) as Handle, snapshot_probe)
+        if context.state != 0 && context.state != 1 {
+            break
+        }
+        let elapsed = start.elapsed()
+        if elapsed >= timeout {
+            break
+        }
+        let wait_ms = (timeout - elapsed).as_millis().min(20).max(1)
+        sleep(Duration.from_millis(wait_ms))
+    }
+    sync(queue, (&mut context) as Handle, finish_probe)
+    release_queue(queue)
+    adapter_state(context.state)
+}
+
+/// Read the virtual CoreBluetooth adapter's raw CBManagerState. Unknown
+/// or resetting states can persist until the timeout. The probe does not
+/// request permission; an unapproved process receives Unauthorized.
+///
+/// ```
+/// use bluetooth
+/// // The public bluetooth.adapters API maps OS state to an AdapterInfo.
+/// assert(bluetooth.BluetoothError.Unsupported != bluetooth.BluetoothError.InvalidInput)
+/// ```
+fn corebluetooth_adapter_state(timeout_ms: u32): Result<i32, BluetoothError> {
+    if os == Os.MacOs {
+        if timeout_ms == 0 || timeout_ms > 30000 {
+            return Result.Err(BluetoothError.InvalidInput)
+        }
+        unsafe { state_on_macos(timeout_ms) }
+    } else {
+        Result.Err(BluetoothError.Unsupported)
+    }
+}
+
+test "CoreBluetooth authorization is conservative and state values cannot truncate" {
+    assert(!already_authorized(0)?)?
+    assert(!already_authorized(1)?)?
+    assert(!already_authorized(2)?)?
+    assert(already_authorized(3)?)?
+    assert(already_authorized(-1).is_err())?
+    assert(already_authorized(4).is_err())?
+    for i in 0 as isize..6 {
+        assert_eq(adapter_state(i)?, i as i32)?
+    }
+    assert(adapter_state(-1).is_err())?
+    assert(adapter_state(6).is_err())?
+    if os != Os.MacOs {
+        assert_eq(corebluetooth_adapter_state(10).err(), Option.Some(BluetoothError.Unsupported))?
+    }
+}

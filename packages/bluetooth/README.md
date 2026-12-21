@@ -45,3 +45,9 @@ the validator never uses the system bus or a radio. Linux developers can
 explicitly set `CARROT_TEST_BLUETOOTH` to a test peripheral's six-octet address
 to scan for and read that device's Battery Level, if available. The private
 bus does not emulate a Bluetooth controller.
+
+Adapter-state queries also have a native default-radio probe on Windows
+(WinRT) and macOS (CoreBluetooth). The Darwin probe observes an already
+authorized app and does not request access. These probes are not native
+scanning or GATT clients; discovery, connection, and GATT operations remain
+Linux BlueZ-only. Native non-Linux runtime and radio tests are pending.

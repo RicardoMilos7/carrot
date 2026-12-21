@@ -30,6 +30,8 @@ error enum RingError : Copy, Clone, Eq, Debug {
     BadSize "invalid ring size",
     BadRange "invalid or oversized file I/O range",
     BufferLimit "ring payloads reached the memory budget",
+    BufferBusy "the registered buffer is used by an outstanding request",
+    BufferTableExists "the ring already owns a registered buffer table",
     QueueFull "the ring reached its outstanding-operation limit",
     DuplicateKey "user_data already identifies outstanding work",
     NoPending "there are no outstanding completions",
@@ -97,6 +99,11 @@ priv struct Cqe : C, Copy {
     data: u64,
     result: i32,
     flags: u32,
+}
+
+priv struct UserIovec : C {
+    base: CPtr<u8>,
+    length: usize,
 }
 
 priv struct ProbeItem : C, Copy {
@@ -214,6 +221,8 @@ struct Completion {
     /// Owned data returned from a file request. Reads expose only the
     /// reported prefix; writes return the original unchanged buffer.
     buffer: Option<List<u8>>,
+    /// The registered slot used by a fixed-buffer request, when present.
+    fixed_slot: Option<u16>,
 }
 
 Completion {
@@ -221,7 +230,7 @@ Completion {
     ///
     /// ```
     /// # use iouring
-    /// let done = iouring.Completion { user_data: 7, result: 3, flags: 0, file: Option.None, buffer: Option.None }
+    /// let done = iouring.Completion { user_data: 7, result: 3, flags: 0, file: Option.None, buffer: Option.None, fixed_slot: Option.None }
     /// assert_eq(done.io_result().unwrap(), 3)
     /// ```
     fn io_result(&self): Result<i32, IoError> {
@@ -293,6 +302,10 @@ struct Ring {
     priv files: Map<u64, File>,
     priv payloads: Map<u64, Payload>,
     priv payload_bytes: usize,
+    priv fixed_bytes: usize,
+    priv fixed_buffers: List<List<u8>>,
+    priv fixed_active: Map<u64, (u16, usize)>,
+    priv fixed_busy: Set<u16>,
     priv polls: Map<u64, Descriptor>,
     priv cancellation_targets: Map<u64, u64>,
     priv cancelling: Set<u64>,
@@ -423,6 +436,10 @@ Ring {
             files: Map.new(),
             payloads: Map.new(),
             payload_bytes: 0,
+            fixed_bytes: 0,
+            fixed_buffers: List.new(),
+            fixed_active: Map.new(),
+            fixed_busy: Set.new(),
             polls: Map.new(),
             cancellation_targets: Map.new(),
             cancelling: Set.new(),
@@ -650,7 +667,7 @@ Ring {
         if length == 0 || length > MAX_PAYLOAD || offset > (i64.MAX as u64) - length as u64 {
             return Result.Err(RingError.BadRange)
         }
-        if length > MAX_PINNED_BYTES - self.payload_bytes {
+        if length > MAX_PINNED_BYTES - self.payload_bytes - self.fixed_bytes {
             return Result.Err(RingError.BufferLimit)
         }
         Result.Ok(())
@@ -660,7 +677,7 @@ Ring {
         let mut owner = payload
         let length = owner.bytes.len()
         let capacity = owner.bytes.capacity()
-        if capacity > MAX_PINNED_BYTES - self.payload_bytes {
+        if capacity > MAX_PINNED_BYTES - self.payload_bytes - self.fixed_bytes {
             return Result.Err(RingError.BufferLimit)
         }
         let address = unsafe { (&mut owner.bytes[0]) as CPtr<u8> as usize as u64 }
@@ -749,12 +766,22 @@ Ring {
             }
             buffer = Option.Some(payload.bytes)
         }
+        let fixed_slot = match self.take_fixed(value.data) {
+            Option.Some((slot, requested)) => {
+                if value.result >= 0 && value.result as usize > requested {
+                    return Result.Err(RingError.BadLayout)
+                }
+                Option.Some(slot)
+            }
+            Option.None => Option.None,
+        }
         Result.Ok(Option.Some(Completion {
                 user_data: value.data,
                 result: value.result,
                 flags: value.flags,
                 file: self.files.remove(&value.data),
                 buffer,
+                fixed_slot,
             }))
     }
 
@@ -967,6 +994,174 @@ Ring {
         self.queue(user_data, 3, index as i32, 1)
     }
 
+    /// Register owned initialized buffers. Linux pins the allocations until
+    /// unregister, so keep the table small enough for the process's memlock
+    /// limit. Only idle rings may change the table.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn register(ring: &mut iouring.Ring, buffers: List<List<u8>>) {
+    ///     let _ = ring.register_buffers(buffers)
+    /// }
+    /// ```
+    fn register_buffers(&mut self, buffers: List<List<u8>>): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if !self.fixed_buffers.is_empty() {
+            return Result.Err(RingError.BufferTableExists)
+        }
+        if !self.keys.is_empty() {
+            return Result.Err(RingError.QueueFull)
+        }
+        let bytes = checked_table(buffers.as_slice())?
+        let mut owned = buffers
+        let mut native = List<UserIovec>.with_capacity(owned.len())
+        for i in 0..owned.len() {
+            let length = owned[i].len()
+            let base = unsafe { (&mut owned[i][0]) as CPtr<u8> }
+            native.push(unsafe { UserIovec { base, length } })
+        }
+        let result = unsafe {
+            syscall(REGISTER, self.fd.value, 0 as u32, (&native[0]) as CPtr<UserIovec>, owned.len() as u32)
+        }
+        if result < 0 {
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        self.fixed_bytes = bytes
+        self.fixed_buffers = owned
+        Result.Ok(())
+    }
+
+    /// Unpin and return the entire registered-buffer table. No operation
+    /// can be pending, and a kernel error leaves ownership in the ring.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn release(ring: &mut iouring.Ring): Result<List<List<u8>>, iouring.RingError> {
+    ///     ring.unregister_buffers()
+    /// }
+    /// ```
+    fn unregister_buffers(&mut self): Result<List<List<u8>>, RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if self.fixed_buffers.is_empty() {
+            return Result.Ok(List<List<u8>>.new())
+        }
+        if !self.keys.is_empty() {
+            return Result.Err(RingError.QueueFull)
+        }
+        self.unpin_buffers()?
+        self.fixed_bytes = 0
+        Result.Ok(mem.replace(&mut self.fixed_buffers, List<List<u8>>.new()))
+    }
+
+    priv fn unpin_buffers(&self): Result<(), RingError> {
+        let result = unsafe { syscall(REGISTER, self.fd.value, 1 as u32, CPtr<u8>.null(), 0 as u32) }
+        if result < 0 {
+            return Result.Err(RingError.Kernel(errno()))
+        }
+        Result.Ok(())
+    }
+
+    /// Copy bytes into an idle registered slot without resizing it.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn prepare(ring: &mut iouring.Ring) {
+    ///     let _ = ring.fill_registered_buffer(0, "carrot".as_bytes())
+    /// }
+    /// ```
+    fn fill_registered_buffer(&mut self, slot: u16, bytes: [u8]): Result<(), RingError> {
+        self.check_fixed(slot, bytes.len())?
+        for i in 0..bytes.len() {
+            self.fixed_buffers[slot as usize][i] = bytes[i]
+        }
+        Result.Ok(())
+    }
+
+    /// Visit an idle registered slot without copying it. For reads, pass
+    /// the positive completion byte count to visit only the received prefix.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn inspect(ring: &iouring.Ring, count: usize): Result<usize, iouring.RingError> {
+    ///     ring.visit_registered_buffer(0, count, |prefix| prefix.len())
+    /// }
+    /// ```
+    fn visit_registered_buffer<T, F: FnOnce([u8]): T>(&self, slot: u16, count: usize, visit: F): Result<T, RingError> {
+        self.check_fixed(slot, count)?
+        Result.Ok(visit(self.fixed_buffers[slot as usize].as_slice()[0..count]))
+    }
+
+    priv fn check_fixed(&self, slot: u16, count: usize): Result<(), RingError> {
+        if os != Os.Linux {
+            return Result.Err(RingError.Unsupported)
+        }
+        if slot as usize >= self.fixed_buffers.len() || count > self.fixed_buffers[slot as usize].len() {
+            return Result.Err(RingError.BadRange)
+        }
+        if self.fixed_busy.contains(&slot) {
+            return Result.Err(RingError.BufferBusy)
+        }
+        Result.Ok(())
+    }
+
+    /// Stage a positional file read into a registered buffer. The slot is
+    /// inaccessible to callers until its matching completion is popped.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn read(ring: &mut iouring.Ring, file: File) {
+    ///     let _ = ring.read_fixed_at(10, file, 0, 0, 128)
+    /// }
+    /// ```
+    fn read_fixed_at(&mut self, key: u64, file: File, slot: u16, offset: u64, count: usize): Result<(), RingError> {
+        self.fixed_at(key, file, slot, offset, count, 4)
+    }
+
+    /// Stage a positional write from a registered buffer. The caller must
+    /// open the file without append mode for exact positioning.
+    ///
+    /// ```
+    /// # use iouring
+    /// fn write(ring: &mut iouring.Ring, file: File) {
+    ///     let _ = ring.write_fixed_at(11, file, 0, 0, 128)
+    /// }
+    /// ```
+    fn write_fixed_at(&mut self, key: u64, file: File, slot: u16, offset: u64, count: usize): Result<(), RingError> {
+        self.fixed_at(key, file, slot, offset, count, 5)
+    }
+
+    priv fn fixed_at(&mut self, key: u64, file: File, slot: u16, offset: u64, count: usize, opcode: u8): Result<
+        (),
+        RingError,
+    > {
+        self.check_fixed(slot, count)?
+        if count == 0 || offset > (i64.MAX as u64) - count as u64 {
+            return Result.Err(RingError.BadRange)
+        }
+        let address = unsafe { (&mut self.fixed_buffers[slot as usize][0]) as CPtr<u8> as usize as u64 }
+        let mut sqe = submission(key, opcode, file.as_raw_fd() as i32, 0, address, 0)
+        sqe.offset = offset
+        sqe.length = count as u32
+        sqe.index = slot
+        self.queue_sqe(sqe)?
+        self.fixed_busy.insert(slot)
+        let _ = self.fixed_active.insert(key, (slot, count))
+        let _ = self.files.insert(key, file)
+        Result.Ok(())
+    }
+
+    priv fn take_fixed(&mut self, key: u64): Option<(u16, usize)> {
+        if let Option.Some((slot, count)) = self.fixed_active.remove(&key) {
+            self.fixed_busy.remove(&slot)
+            return Option.Some((slot, count))
+        }
+        Option.None
+    }
+
     /// Route future completion wakeups through an owned nonblocking eventfd.
     ///
     /// ```
@@ -1041,19 +1236,45 @@ priv fn descriptors(files: [File]): List<i32> {
     result
 }
 
+priv fn checked_table(buffers: [List<u8>]): Result<usize, RingError> {
+    if buffers.is_empty() || buffers.len() > MAX_ENTRIES as usize {
+        return Result.Err(RingError.BadSize)
+    }
+    let mut total: usize = 0
+    for buffer in buffers {
+        if buffer.is_empty() || buffer.len() > MAX_PAYLOAD {
+            return Result.Err(RingError.BadRange)
+        }
+        if buffer.capacity() > MAX_PINNED_BYTES - total {
+            return Result.Err(RingError.BufferLimit)
+        }
+        total += buffer.capacity()
+    }
+    Result.Ok(total)
+}
+
 Ring : Drop {
     fn drop(&mut self) {
-        if os == Os.Linux && !self.payloads.is_empty() {
+        if os == Os.Linux && self.buffers_pending() {
             if self.drain_payloads().is_err() {
                 // A failed teardown cannot return: doing so would let the
                 // allocator reuse memory still reachable from the kernel.
                 panic("io_uring teardown failed with an outstanding user buffer")
             }
         }
+        if os == Os.Linux && !self.fixed_buffers.is_empty() && self.fd.value >= 0 {
+            // No SQPOLL, and all address-bearing work has completed.
+            // If unpin fails here, closing the ring still owns cleanup.
+            let _ = self.unpin_buffers()
+        }
     }
 }
 
 Ring {
+    priv fn buffers_pending(&self): bool {
+        !self.payloads.is_empty() || !self.fixed_active.is_empty()
+    }
+
     priv fn discard_unpublished(&mut self) {
         // This is safe because no mode exposes SQPOLL or any other
         // background submitter. Only entries past the published tail
@@ -1065,6 +1286,7 @@ Ring {
             let key = unsafe { (*((self.entries.pointer as CPtr<Sqe>) + slot)).data }
             self.keys.remove(&key)
             let _ = self.take_payload(key)
+            let _ = self.take_fixed(key)
             let _ = self.files.remove(&key)
             let _ = self.polls.remove(&key)
             if let Option.Some(target) = self.cancellation_targets.remove(&key) {
@@ -1079,6 +1301,11 @@ Ring {
                 return Option.Some(*key)
             }
         }
+        for (key, _) in self.fixed_active.iter() {
+            if !requested.contains(key) && !self.cancelling.contains(key) {
+                return Option.Some(*key)
+            }
+        }
         Option.None
     }
 
@@ -1086,11 +1313,11 @@ Ring {
         self.discard_unpublished()
         let mut requested = Set<u64>.new()
         let mut cancel_key = u64.MAX
-        while !self.payloads.is_empty() {
+        while self.buffers_pending() {
             while let Option.Some(result) = self.pop()? {
                 drop(result)
             }
-            if self.payloads.is_empty() {
+            if !self.buffers_pending() {
                 break
             }
             if let Option.Some(key) = self.next_payload_for_cancel(&requested) {
@@ -1274,6 +1501,10 @@ priv fn test_ring(): Ring {
         files: Map.new(),
         payloads: Map.new(),
         payload_bytes: 0,
+        fixed_bytes: 0,
+        fixed_buffers: List.new(),
+        fixed_active: Map.new(),
+        fixed_busy: Set.new(),
         polls: Map.new(),
         cancellation_targets: Map.new(),
         cancelling: Set.new(),
@@ -1504,5 +1735,92 @@ test "io_uring drop reaps a published completion before discarding private stagi
         complete_mock(&ring, 0, 94, 8)
         drop(ring)
         assert_eq(read_to_string(path.as_str())?.as_str(), "original")?
+    }
+}
+
+test "io_uring registered slots stay inaccessible until the matching CQE" {
+    if os == Os.Linux {
+        let dir = tempfile.TempDir.new()?
+        let path = dir.join("file")
+        write_file(path.as_str(), "original")?
+        let mut ring = test_ring()
+        let mut bytes = List<u8>.new()
+        bytes.extend_from_slice("abcd".as_bytes())
+        ring.fixed_buffers.push(bytes)
+        ring.fixed_bytes = checked_table(ring.fixed_buffers.as_slice())?
+        ring.read_fixed_at(120, File.open(path.as_str())?, 0, 3, 2)?
+        assert(ring.visit_registered_buffer(0, 2, |data| data.len()).err() == Option.Some(RingError.BufferBusy))?
+        assert(ring.fill_registered_buffer(0, "xx".as_bytes()).err() == Option.Some(RingError.BufferBusy))?
+        assert(ring.unregister_buffers().err() == Option.Some(RingError.QueueFull))?
+        assert(ring.read_fixed_at(121, File.open(path.as_str())?, 0, 3, 2).err() == Option.Some(RingError.BufferBusy))?
+        unsafe {
+            let entries = ring.entries.pointer as CPtr<Sqe>
+            let first = *entries
+            assert_eq((first.opcode, first.index, first.offset, first.length), (4, 0, 3, 2))?
+            let address = first.address as usize as CPtr<u8>
+            *address = 116
+            *(address + 1) = 101
+        }
+        complete_mock(&ring, 0, 120, 2)
+        assert_eq(ring.pop()?.unwrap().fixed_slot, Option.Some(0))?
+        assert_eq(ring.visit_registered_buffer(0, 2, |data| data[0])?, 116)?
+        ring.fill_registered_buffer(0, "xy".as_bytes())?
+        assert_eq(ring.visit_registered_buffer(0, 2, |data| data[1])?, 121)?
+        let mut opts = std.fs.OpenOptions.new()
+        opts.write(true)
+        ring.write_fixed_at(122, opts.open(path.as_str())?, 0, 4, 2)?
+        complete_mock(&ring, 1, 122, 3)
+        assert(ring.pop().err() == Option.Some(RingError.BadLayout))?
+        assert(!ring.fixed_busy.contains(&(0 as u16)))?
+    }
+}
+
+test "live Linux io_uring fixed buffer read, write, and unregister" {
+    if os == Os.Linux {
+        let mut ring = match Ring.new(8) {
+            Result.Ok(open) => open,
+            Result.Err(RingError.Blocked | RingError.Unsupported) => {
+                println("SKIP live io_uring fixed buffers: kernel or sandbox policy")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let supported = ring.probe()?
+        if !supported.contains(&(4 as u8)) || !supported.contains(&(5 as u8)) {
+            println("SKIP live io_uring fixed buffers: kernel opcodes missing")
+            return Result.Ok(())
+        }
+        let mut buffers = List<List<u8>>.new()
+        let mut slot = List<u8>.new()
+        slot.extend_from_slice("00000000".as_bytes())
+        buffers.push(slot)
+        match ring.register_buffers(buffers) {
+            Result.Ok(()) => {}
+            Result.Err(RingError.Kernel(1 | 12 | 13)) => {
+                println("SKIP live io_uring fixed buffers: pinning is blocked or exceeds memlock")
+                return Result.Ok(())
+            }
+            Result.Err(reason) => panic(format("{reason}").as_str()),
+        }
+        let dir = tempfile.TempDir.new()?
+        let path = dir.join("file")
+        write_file(path.as_str(), "original")?
+        let mut opts = std.fs.OpenOptions.new()
+        opts.read(true)
+        opts.write(true)
+        ring.fill_registered_buffer(0, "radish".as_bytes())?
+        ring.write_fixed_at(130, opts.open(path.as_str())?, 0, 1, 6)?
+        let written = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        assert_eq(written.io_result()?, 6)?
+        assert_eq(written.fixed_slot, Option.Some(0))?
+        ring.fill_registered_buffer(0, "XXXXXX".as_bytes())?
+        ring.read_fixed_at(131, written.file.unwrap(), 0, 1, 6)?
+        let read = ring.wait_timeout(Option.Some(Duration.from_secs(1)))?
+        assert_eq(read.io_result()?, 6)?
+        let first = ring.visit_registered_buffer(0, 6, |data| data[0])?
+        assert_eq(first, 114)?
+        let buffers = ring.unregister_buffers()?
+        assert_eq(buffers[0][5], 104)?
+        assert_eq(read_to_string(path.as_str())?.as_str(), "oradishl")?
     }
 }

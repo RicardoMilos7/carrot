@@ -2,6 +2,8 @@
 priv use std.target.{Os, os}
 
 priv use bluez.{BluetoothError, Bluez}
+priv use corebluetooth.corebluetooth_adapter_state
+priv use winrt.winrt_default_adapter
 
 /// A platform-reported Bluetooth LE radio state. Unknown does not imply off.
 ///
@@ -44,6 +46,34 @@ struct AdapterInfo : Clone {
 fn adapters(timeout_ms: u32): Result<List<AdapterInfo>, BluetoothError> {
     if timeout_ms == 0 || timeout_ms > 60000 {
         return Result.Err(BluetoothError.InvalidInput)
+    }
+    if os == Os.Windows {
+        return match winrt_default_adapter(timeout_ms) {
+            Result.Ok(Option.Some(adapter)) => Result.Ok(List.from([adapter])),
+            Result.Ok(Option.None) => Result.Ok(List.new()),
+            Result.Err(BluetoothError.AccessDenied(_)) => Result.Ok(List.from([
+                    AdapterInfo {
+                        id: "winrt:default".to_string(),
+                        address: Option.None,
+                        state: AdapterState.Unauthorized,
+                    },
+                ])),
+            Result.Err(why) => Result.Err(why),
+        }
+    }
+    if os == Os.MacOs {
+        let raw = corebluetooth_adapter_state(timeout_ms)?
+        let state = match raw {
+            1 => AdapterState.Resetting,
+            2 => AdapterState.Unsupported,
+            3 => AdapterState.Unauthorized,
+            4 => AdapterState.PoweredOff,
+            5 => AdapterState.PoweredOn,
+            _ => AdapterState.Unknown,
+        }
+        return Result.Ok(List.from([
+                AdapterInfo { id: "corebluetooth:central".to_string(), address: Option.None, state },
+            ]))
     }
     if os != Os.Linux {
         return Result.Err(BluetoothError.Unsupported)

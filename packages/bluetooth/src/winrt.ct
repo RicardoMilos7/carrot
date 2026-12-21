@@ -1,0 +1,297 @@
+//! The read-only default BLE adapter probe on 64-bit Windows WinRT.
+//! ABI order is from Microsoft's Windows metadata; no user radio access
+//! request, scanning, or GATT calls are performed by this adapter probe.
+priv use std.dylib.Library
+priv use std.target.{Os, os}
+priv use std.thread.spawn
+priv use std.time.{Duration, Instant, sleep}
+
+priv use adapters.{AdapterInfo, AdapterState}
+priv use bluez.BluetoothError
+
+priv type Raw = CPtr<CVoid>
+
+priv struct Guid : C {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+
+// https://learn.microsoft.com/uwp/api/windows.devices.bluetooth.bluetoothadapter
+// https://github.com/microsoft/windows-rs/tree/master/crates/libs/windows/src/Windows/Devices
+priv const IID_ADAPTER_STATICS: Guid = Guid {
+    d1: 0x8b02fb6a,
+    d2: 0xac4c,
+    d3: 0x4741,
+    d4: [0x86, 0x61, 0x8e, 0xab, 0x7d, 0x17, 0xea, 0x9f],
+}
+
+priv const IID_ASYNC_INFO: Guid = Guid {
+    d1: 0x00000036,
+    d2: 0,
+    d3: 0,
+    d4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46],
+}
+
+priv const DENIED: u32 = 0x80070005
+
+priv struct WinRt : Copy {
+    init: c fn(u32): i32,
+    uninit: c fn(),
+    make_string: c fn(CPtr<u16>, u32, CPtr<Raw>): i32,
+    delete_string: c fn(Raw): i32,
+    get_factory: c fn(Raw, CPtr<Guid>, CPtr<Raw>): i32,
+}
+
+priv struct Apartment {
+    uninit: c fn(),
+}
+
+Apartment : Drop {
+    fn drop(&mut self) {
+        unsafe { (self.uninit)() }
+    }
+}
+
+priv struct WinString {
+    value: Raw,
+    dispose: c fn(Raw): i32,
+}
+
+WinString : Drop {
+    fn drop(&mut self) {
+        let _ = unsafe { (self.dispose)(self.value) }
+    }
+}
+
+priv struct Com {
+    value: Raw,
+}
+
+Com : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.value.is_null() {
+                let call = method(self.value, 2) as c fn(Raw): u32
+                let _ = call(self.value)
+            }
+        }
+    }
+}
+
+priv unsafe fn method(value: Raw, index: usize): Raw {
+    let vtable = *(value as CPtr<CPtr<Raw>>)
+    *(vtable + index)
+}
+
+priv unsafe fn entry(library: &Library, name: str): Result<Raw, BluetoothError> {
+    library.symbol(name).map_err(|why| BluetoothError.NativeUnavailable(format("{why}")))
+}
+
+priv unsafe fn load_winrt(library: &Library): Result<WinRt, BluetoothError> {
+    Result.Ok(WinRt {
+        init: entry(library, "RoInitialize")? as c fn(u32): i32,
+        uninit: entry(library, "RoUninitialize")? as c fn(),
+        make_string: entry(library, "WindowsCreateString")? as c fn(CPtr<u16>, u32, CPtr<Raw>): i32,
+        delete_string: entry(library, "WindowsDeleteString")? as c fn(Raw): i32,
+        get_factory: entry(library, "RoGetActivationFactory")? as c fn(Raw, CPtr<Guid>, CPtr<Raw>): i32,
+    })
+}
+
+priv fn checked_hresult(status: i32, action: str): Result<(), BluetoothError> {
+    if status >= 0 {
+        return Result.Ok(())
+    }
+    if status as u32 == DENIED {
+        return Result.Err(BluetoothError.AccessDenied(format("Windows denied {}", action)))
+    }
+    Result.Err(BluetoothError.NativeUnavailable(format("{} failed (HRESULT {:08X})", action, status as u32)))
+}
+
+priv unsafe fn activate(api: WinRt): Result<Com, BluetoothError> {
+    let name = "Windows.Devices.Bluetooth.BluetoothAdapter"
+    let mut wide = List<u16>.with_capacity(name.len() + 1)
+    for byte in name.as_bytes() {
+        wide.push(byte as u16)
+    }
+    wide.push(0)
+    let mut string = Raw.null()
+    checked_hresult(
+        (api.make_string)((&wide[0]) as CPtr<u16>, name.len() as u32, (&mut string) as CPtr<Raw>),
+        "WinRT class name",
+    )?
+    let class = WinString { value: string, dispose: api.delete_string }
+    let id = IID_ADAPTER_STATICS
+    let mut out = Raw.null()
+    checked_hresult(
+        (api.get_factory)(class.value, (&id) as CPtr<Guid>, (&mut out) as CPtr<Raw>),
+        "WinRT Bluetooth activation",
+    )?
+    if out.is_null() {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    Result.Ok(Com { value: out })
+}
+
+priv unsafe fn start_call(object: &Com, slot: usize, name: str): Result<Com, BluetoothError> {
+    let call = method(object.value, slot) as c fn(Raw, CPtr<Raw>): i32
+    let mut out = Raw.null()
+    checked_hresult(call(object.value, (&mut out) as CPtr<Raw>), name)?
+    if out.is_null() {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    Result.Ok(Com { value: out })
+}
+
+priv unsafe fn await_call(operation: &Com, deadline: Instant): Result<Com, BluetoothError> {
+    let query = method(operation.value, 0) as c fn(Raw, CPtr<Guid>, CPtr<Raw>): i32
+    let id = IID_ASYNC_INFO
+    let mut raw = Raw.null()
+    checked_hresult(query(operation.value, (&id) as CPtr<Guid>, (&mut raw) as CPtr<Raw>), "WinRT IAsyncInfo")?
+    if raw.is_null() {
+        return Result.Err(BluetoothError.InvalidReply)
+    }
+    let info = Com { value: raw }
+    let status = method(info.value, 7) as c fn(Raw, CPtr<i32>): i32
+    let failure_code = method(info.value, 8) as c fn(Raw, CPtr<i32>): i32
+    let cancel = method(info.value, 9) as c fn(Raw): i32
+    let close = method(info.value, 10) as c fn(Raw): i32
+    let get_result = method(operation.value, 8) as c fn(Raw, CPtr<Raw>): i32
+    loop {
+        let mut current: i32 = 0
+        checked_hresult(status(info.value, (&mut current) as CPtr<i32>), "WinRT operation status")?
+        if current == 1 {
+            let mut out = Raw.null()
+            let code = get_result(operation.value, (&mut out) as CPtr<Raw>)
+            let _ = close(info.value)
+            checked_hresult(code, "WinRT Bluetooth query")?
+            // WinRT returns a successful null result when no default adapter exists.
+            return Result.Ok(Com { value: out })
+        }
+        if current == 3 {
+            let mut code: i32 = 0
+            let status = failure_code(info.value, (&mut code) as CPtr<i32>)
+            let _ = close(info.value)
+            checked_hresult(status, "WinRT Bluetooth error status")?
+            checked_hresult(code, "WinRT Bluetooth query")?
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        if current == 2 {
+            let _ = close(info.value)
+            return Result.Err(BluetoothError.NativeUnavailable("Windows canceled the Bluetooth query".to_string()))
+        }
+        if current != 0 {
+            return Result.Err(BluetoothError.InvalidReply)
+        }
+        let now = Instant.now()
+        if now >= deadline {
+            let _ = cancel(info.value)
+            return Result.Err(BluetoothError.NativeUnavailable("Windows Bluetooth query timed out".to_string()))
+        }
+        // This is the dedicated MTA thread, not the calling task worker.
+        sleep(Duration.from_nanos(deadline.duration_since(now).as_nanos().min(5000000)))
+    }
+}
+
+priv fn mac_address(value: u64): String {
+    let hex = "0123456789ABCDEF".as_bytes()
+    let mut out = String.new()
+    for i in 0..6 {
+        let byte = ((value >> ((5 - i as u64) * 8)) & 255) as usize
+        if i > 0 {
+            out.push(':')
+        }
+        out.push(hex[byte >> 4] as char)
+        out.push(hex[byte & 15] as char)
+    }
+    out
+}
+
+priv unsafe fn query_windows(api: WinRt, timeout_ms: u32): Result<Option<AdapterInfo>, BluetoothError> {
+    checked_hresult((api.init)(1), "WinRT multithreaded apartment")?
+    let _apartment = Apartment { uninit: api.uninit }
+    let deadline = Instant.now().checked_add(Duration.from_millis(timeout_ms as u64)).unwrap()
+    let factory = activate(api)?
+    let adapter = await_call(&start_call(&factory, 8, "default Bluetooth adapter")?, deadline)?
+    if adapter.value.is_null() {
+        return Result.Ok(Option.None)
+    }
+    let address_fn = method(adapter.value, 7) as c fn(Raw, CPtr<u64>): i32
+    let le_fn = method(adapter.value, 9) as c fn(Raw, CPtr<u8>): i32
+    let mut address: u64 = 0
+    let mut low_energy: u8 = 0
+    let address_result = address_fn(adapter.value, (&mut address) as CPtr<u64>)
+    checked_hresult(le_fn(adapter.value, (&mut low_energy) as CPtr<u8>), "Bluetooth LE capability")?
+    let address = if address_result >= 0 && address != 0 && address <= 0xffffffffffff {
+        Option.Some(mac_address(address))
+    } else {
+        Option.None
+    }
+    let id = if let Option.Some(mac) = address.clone() { format("winrt:{}", mac) } else { "winrt:default".to_string() }
+    let state = if low_energy == 0 {
+        AdapterState.Unsupported
+    } else {
+        match radio_state(&adapter, deadline) {
+            Result.Ok(state) => state,
+            Result.Err(BluetoothError.AccessDenied(_)) => AdapterState.Unauthorized,
+            Result.Err(why) => return Result.Err(why),
+        }
+    }
+    Result.Ok(Option.Some(AdapterInfo { id, address, state }))
+}
+
+priv unsafe fn radio_state(adapter: &Com, deadline: Instant): Result<AdapterState, BluetoothError> {
+    let radio = await_call(&start_call(adapter, 13, "Bluetooth radio state")?, deadline)?
+    if radio.value.is_null() {
+        return Result.Ok(AdapterState.Unknown)
+    }
+    let inspect = method(radio.value, 9) as c fn(Raw, CPtr<i32>): i32
+    let mut state: i32 = 0
+    checked_hresult(inspect(radio.value, (&mut state) as CPtr<i32>), "Bluetooth radio state")?
+    Result.Ok(
+        match state {
+            1 => AdapterState.PoweredOn,
+            2 | 3 => AdapterState.PoweredOff,
+            _ => AdapterState.Unknown,
+        },
+    )
+}
+
+priv fn winrt_probe(timeout_ms: u32): Result<Option<AdapterInfo>, BluetoothError> {
+    let dll = Library.open_system("combase.dll").map_err(|why| BluetoothError.NativeUnavailable(format("{why}")))?
+    unsafe { query_windows(load_winrt(&dll)?, timeout_ms) }
+}
+
+/// Query the default Windows LE adapter. The WinRT apartment, all COM objects,
+/// and the system DLL are owned by one dedicated worker thread.
+///
+/// ```carrot
+/// use bluetooth.{AdapterInfo, BluetoothError}
+/// use bluetooth.adapters
+/// fn inspect(): Result<List<AdapterInfo>, BluetoothError> {
+///     adapters(1000)
+/// }
+/// ```
+fn winrt_default_adapter(timeout_ms: u32): Result<Option<AdapterInfo>, BluetoothError> {
+    if os != Os.Windows {
+        return Result.Err(BluetoothError.Unsupported)
+    }
+    if timeout_ms == 0 || timeout_ms > 60000 {
+        return Result.Err(BluetoothError.InvalidInput)
+    }
+    let result = Channel<Result<Option<AdapterInfo>, BluetoothError>>.bounded(1)
+    let finished = result.clone()
+    let native = spawn(|| {
+        let _ = finished.try_send(winrt_probe(timeout_ms))
+        finished.close()
+    })
+    let value = result.recv() orelse Result.Err(BluetoothError.InvalidReply)
+    native.join()
+    value
+}
+
+test "WinRT GUID layout and hardware address formatting" {
+    assert_eq(Guid.size(), 16)?
+    assert_eq(mac_address(0x0001a20b00ff).as_str(), "00:01:A2:0B:00:FF")?
+}

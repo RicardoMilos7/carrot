@@ -1,7 +1,8 @@
 # zerocopy
 
 `copy_range` transfers an explicit file range with `copy_file_range` on Linux
-and a bounded buffered fallback on other hosts or filesystems. It reports the
+and tries Windows extent cloning for aligned ranges within existing file
+lengths. Other hosts and filesystems use the bounded buffered fallback. It reports the
 exact byte count, whether every byte used the kernel path, and short EOF.
 Neither file cursor moves. `copy_range_with_kernel(..., false)` deliberately
 exercises the portable path. Open a separate destination without append mode;

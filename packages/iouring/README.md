@@ -8,8 +8,8 @@ probing. A task may wait on the ring or an explicitly registered eventfd
 using standard reactor readiness. Registered file tables can be updated while
 idle. NOP and fsync never hand the kernel an application-memory pointer.
 
-SQPOLL, raw submission, socket payload I/O, fixed-buffer registration,
-kernel timeout requests and benchmarks are not included. Non-Linux
+SQPOLL, raw submission, socket payload I/O, kernel timeout requests and
+benchmarks are not included. Non-Linux
 hosts return `Unsupported`.
 
     carrot test packages/iouring -v
@@ -44,3 +44,11 @@ requests before freeing user buffers. This can block during teardown.
 If the kernel prevents teardown from confirming the remaining ownership,
 the process aborts instead of freeing memory the kernel could still use.
 Compile-fail fixtures reject borrowed buffers and use after transfer.
+
+
+For repeatedly used file buffers, `register_buffers` transfers an owned
+table of initialized buffers to Linux. `read_fixed_at` and `write_fixed_at`
+use a slot without relocating it, and `visit_registered_buffer` gives a
+scoped view without copying. A slot stays inaccessible until its matching
+completion is read. The kernel's pinning and memlock policies still
+apply. Use `unregister_buffers` on an idle ring to get the table back.

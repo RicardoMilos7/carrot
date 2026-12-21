@@ -55,3 +55,9 @@ On Linux, `--require-private-bus` also demands real sd-bus messaging against a
 synthetic BlueZ service on container loopback. This fixture uses no system bus
 or controller. Physical discovery, connect, and optional Battery Level read
 only run on Linux when an explicit `CARROT_TEST_BLUETOOTH` address is supplied.
+
+Adapter-state queries also have a native default-radio probe on Windows
+(WinRT) and macOS (CoreBluetooth). The Darwin probe observes an already
+authorized app and does not request access. These probes are not native
+scanning or GATT clients; discovery, connection, and GATT operations remain
+Linux BlueZ-only. Native non-Linux runtime and radio tests are pending.
