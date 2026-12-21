@@ -8,6 +8,7 @@ use worker.run_callback_worker
 priv use worker.{Worker, WorkerBridge}
 
 priv const MAX_TEXT: usize = 1048576
+priv const MAX_CHUNK_LABEL: usize = 48
 priv const MAX_VALUES: usize = 4096
 priv const MAX_DEPTH: usize = 16
 
@@ -21,7 +22,7 @@ error enum LuaError : Debug {
     Library(String) "Lua library: {0}",
     Memory "Lua could not allocate a state or extend its stack",
     Limit "Lua source or values exceed the conversion limits",
-    Argument "invalid Lua function path or table key",
+    Argument "invalid Lua chunk label, function path or table key",
     Worker(String) "Lua worker: {0}",
     Unsupported(i32) "Lua value type {0} cannot be copied to Carrot",
     Script(i32, String) "Lua status {0}: {1}",
@@ -271,11 +272,40 @@ State {
     /// }
     /// ```
     fn evaluate(&mut self, source: str): Result<List<Value>, LuaError> {
+        self.evaluate_chunk(source, "=carrot")
+    }
+
+    /// Like evaluate, but identifies the chunk by a label in syntax errors
+    /// and stack traces. This does not open a file. The label must be 1–48
+    /// UTF-8 bytes and must not contain ASCII control characters.
+    ///
+    /// ```
+    /// use lua.{State, Value}
+    /// if let Result.Ok(mut vm) = State.open() {
+    ///     let output = vm.evaluate_named("rates.lua", "return 2 * 3").unwrap()
+    ///     assert(if let Value.Integer(value) = output[0] { value == 6 } else { false })
+    /// }
+    /// ```
+    fn evaluate_named(&mut self, label: str, source: str): Result<List<Value>, LuaError> {
+        if label.is_empty() || label.len() > MAX_CHUNK_LABEL {
+            return Result.Err(LuaError.Argument)
+        }
+        for byte in label.as_bytes() {
+            if byte < 32 || byte == 127 {
+                return Result.Err(LuaError.Argument)
+            }
+        }
+        // Lua interprets "=" as a literal display label, not a filename.
+        let chunk = format("={label}")
+        self.evaluate_chunk(source, chunk.as_str())
+    }
+
+    priv fn evaluate_chunk(&mut self, source: str, chunk_name: str): Result<List<Value>, LuaError> {
         if source.len() > MAX_TEXT {
             return Result.Err(LuaError.Limit)
         }
         unsafe {
-            let loaded = self.load(source, "=carrot")
+            let loaded = self.load(source, chunk_name)
             if loaded != 0 {
                 let failure = self.script_error(loaded)
                 (self.api.lua_settop)(self.inner, 1)

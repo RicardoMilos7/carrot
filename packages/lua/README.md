@@ -32,6 +32,11 @@ or invalid UTF-8, and tables use typed entries. Function names are ASCII
 identifier paths, not Lua snippets. Invalid table keys or inputs above
 the conversion budget return errors.
 
+Use `vm.evaluate_named("rules.lua", source)` to label in-memory code in
+syntax errors and tracebacks (for example `rules.lua:3:`). This does not
+read the named file. Labels are limited to 48 UTF-8 bytes and may not
+contain ASCII control characters.
+
 No Lua standard libraries are exposed by default. Call
 `vm.enable_base_library()` for base functions such as `pcall`, `type`, and
 `error`. The base library also includes `loadfile` and `dofile`, so enable
