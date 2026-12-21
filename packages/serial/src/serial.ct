@@ -131,8 +131,10 @@ priv fn unix(): bool {
 priv fn errno(): i32 {
     if os == Os.Linux {
         unsafe { *__errno_location() }
-    } else {
+    } else if os == Os.MacOs {
         unsafe { *__error() }
+    } else {
+        38 // ENOSYS; Windows uses GetLastError, not a Unix errno symbol.
     }
 }
 

@@ -248,8 +248,11 @@ priv struct Descriptor {
 
 Descriptor : Drop {
     fn drop(&mut self) {
-        if os == Os.Linux && self.value >= 0 {
-            let _ = unsafe { close(self.value) }
+        // Keep the OS condition compile-time even though descriptor validity is runtime.
+        if os == Os.Linux {
+            if self.value >= 0 {
+                let _ = unsafe { close(self.value) }
+            }
         }
     }
 }

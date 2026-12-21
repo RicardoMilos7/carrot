@@ -122,5 +122,7 @@ Run `carrot run --offline --release benches/iouring/read.ct` from the repo
 root. It warms a temporary file, compares offset reads through `std.fs` with
 batches of 16 owned reads, and reports seven-sample medians for the same
 4 MiB per sample. Both paths reuse open descriptors and verify completion
-sizes and block boundaries. The native ring was denied in the development
-container, so this configuration has no measured speedup.
+sizes and block boundaries. The development container denied ring setup.
+In the [Linux CI run](https://github.com/RicardoMilos7/carrot/actions/runs/50723658216/job/156521450788),
+the benchmark measured 0.466 ms for sequential reads and 0.638 ms for the
+ring batch. For this warm-cache workload, batching did not improve latency.

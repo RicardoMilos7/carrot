@@ -82,7 +82,7 @@ every native backend or every proposed extension is complete.
 | #629 | `math.signal` | Stable statistics, extreme finite quantiles and Pearson correlation, NaN handling and Fourier transforms against independent fixtures. |
 | #1296 | `raylib` | Safe resource lifetime and input/window recreation. Linux Xvfb software-GL and native-header ABI checks passed. |
 | #1297 | `sdl3` | Owned window, rendering, events and audio; text and IME through a Linux dummy driver. Native desktop IME is not verified. |
-| #1298 | `miniaudio` | Native bounded PCM conversion/filters and null-device capture. Linux matched 148 C layout entries and exact teardown in both profiles. Native callbacks copy from pre-rendered PCM; arbitrary realtime Carrot closures are not supported. |
+| #1298 | `miniaudio` | Native bounded PCM conversion/filters and null-device capture. Linux matched 148 C layout entries and exact teardown in both profiles; the Null teardown also passed AddressSanitizer and LeakSanitizer in Linux CI. Native callbacks copy from pre-rendered PCM; arbitrary realtime Carrot closures are not supported. |
 | #1299 | `box2d` | Scoped physics world, filtered sensor overlap, ABI/layout checks, and native Linux/ASan fixtures. |
 | #1300 | `lua` | Named typed calls, protected tracebacks, and panic containment in explicitly isolated Carrot workers. Native Lua 5.4 debug/release and allocator teardown checked on Linux. |
 | #1301 | `glfw` | Scoped native resources and a Vulkan surface exercised with Linux Xvfb/lavapipe and validation enabled. |
@@ -97,9 +97,9 @@ every native backend or every proposed extension is complete.
 | #1311 | `jsonrpc` | Bounded batches and real stdio framing, errors, truncation and notification-only silence. |
 | #1312 | `state_machine` | Typed transitions, stable escaped DOT and compile-time exhaustiveness. |
 | #1313 | `color` | Modern literal CSS color spaces and independent reference controls. |
-| #1344 | `iouring` | Owned positional, vectored and fixed buffers, TCP accept/connect/send/receive and message I/O, directory-relative open/statx, linked timers, cancellation, registered CLOSE, optional SQPOLL, and a single-CQE unsafe escape hatch. Typed SQE fixtures exercise real syscalls with synthetic completions; actual ring setup was denied on the development kernel. |
+| #1344 | `iouring` | Owned positional, vectored and fixed buffers, TCP accept/connect/send/receive and message I/O, directory-relative open/statx, linked timers, cancellation, registered CLOSE, optional SQPOLL, and a single-CQE unsafe escape hatch. The development container denied ring setup; Linux GitHub Actions passed all 45 tests in both profiles without live-policy skips, including IPv6, SQPOLL, and cooperative eventfd waits. |
 | #1345 | `usb` | Recorded USB keyboard, storage and composite descriptors; hotplug, owned isochronous transfers and driver restoration tested with a native libusb mock, not hardware. |
-| #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and private D-Bus tests. Compile-checked WinRT and CoreBluetooth scanning, connection, GATT discovery/read/write and value streams. Native platform builds and explicit radio runs are separate verification. |
+| #1346 | `bluetooth` | Filtered BlueZ discovery, advertisement/GATT metadata, and private D-Bus tests. Native WinRT and CoreBluetooth smoke programs linked in CI. The macOS delegate tests and the Linux private D-Bus fixture passed. Physical radios and peripherals remain unverified. |
 | #1347 | `serial` | Linux custom baud readback, both-way PTY I/O and a parked one-worker read. Physical loopback and Windows virtual ports are opt-in. |
 | #1349 | `cpu` | Native x86 CPUID/XGETBV and OS topology/identity checks, plus a shared process-wide feature mask for dispatch. |
 | #1352 | `blas` | Borrowed array/list matrix windows and immutable validated factors. Netlib and OpenBLAS with LAPACKE were verified on Linux; new Windows/macOS CI gates must pass natively. |
