@@ -938,7 +938,7 @@ impl Globals {
         module: usize,
         diags: &mut Diagnostics,
     ) -> Option<Bound> {
-        if let ast::TypeKind::Fn { kind, params, ret } = &ty.kind {
+        if let ast::TypeKind::Fn { kind, params, ret, .. } = &ty.kind {
             if matches!(kind, ast::FnKind::C | ast::FnKind::CVariadic) {
                 diags
                     .error(

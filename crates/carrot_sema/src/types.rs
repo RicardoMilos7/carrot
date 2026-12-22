@@ -126,7 +126,10 @@ impl Globals {
                 let base = self.resolve_type_bounded(&p.self_ty, self_ty, subst, bounds, module, diags);
                 self.resolve_assoc_projection(base, p.iface.as_deref(), &p.name, subst, bounds, module, diags)
             }
-            ast::TypeKind::Fn { kind, params, ret } => {
+            ast::TypeKind::Fn { kind, params, ret, send, sync } => {
+                if *sync && !matches!(kind, ast::FnKind::Fn) {
+                    diags.error(Code::NOT_SEND, ty.span, "only an `Fn` closure can be shared with `+ Sync`");
+                }
                 let params = params
                     .iter()
                     .map(|p| self.resolve_type_bounded(p, self_ty, subst, bounds, module, diags))
@@ -166,7 +169,7 @@ impl Globals {
                     }),
                     kind: crate::generics::ast_kind(*kind),
                     borrowed: false,
-                    send: carrot_tir::FnSend::unknown(),
+                    send: carrot_tir::FnSend::marked(*send, *sync),
                 };
                 if c { Ty::CPtr(Box::new(value)) } else { value }
             }
@@ -1023,8 +1026,15 @@ pub(crate) fn compatible(actual: &Ty, expected: &Ty) -> bool {
 /// provides (CL5). A closure value may be used where a weaker call capability is expected.
 pub(crate) fn fn_compatible(actual: &Ty, expected: &Ty) -> bool {
     match (actual, expected) {
-        (Ty::Fn { sig: asig, kind: ak, borrowed: ab, .. }, Ty::Fn { sig: esig, kind: ek, borrowed: eb, .. }) => {
-            asig == esig && ab == eb && ak.at_least(*ek)
+        (
+            Ty::Fn { sig: asig, kind: ak, borrowed: ab, send: a },
+            Ty::Fn { sig: esig, kind: ek, borrowed: eb, send: e },
+        ) => {
+            asig == esig
+                && ab == eb
+                && ak.at_least(*ek)
+                && (!e.ok || a.ok)
+                && (!e.sync_ok || (*ak == carrot_tir::FnKind::Fn && a.sync_ok))
         }
         _ => false,
     }

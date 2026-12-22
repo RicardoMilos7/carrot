@@ -6,6 +6,12 @@ use crate::token::TokenKind;
 
 impl Parser<'_> {
     pub(super) fn ty(&mut self) -> PResult<Type> {
+        self.ty_with_markers(true)
+    }
+
+    /// The caller owns an unparenthesized trailing `+` in a bound or the return
+    /// type of another closure. Nested (...) and generic arguments start a new type.
+    pub(super) fn ty_with_markers(&mut self, markers: bool) -> PResult<Type> {
         let start = self.span();
         match self.kind().clone() {
             TokenKind::Extern => {
@@ -35,7 +41,10 @@ impl Parser<'_> {
                 }
                 self.close(&TokenKind::RParen)?;
                 let ret = if self.eat(&TokenKind::Colon) { Some(Box::new(self.ty()?)) } else { None };
-                Ok(Type { kind: TypeKind::Fn { kind, params, ret }, span: start.to(self.prev_span()) })
+                Ok(Type {
+                    kind: TypeKind::Fn { kind, params, ret, send: false, sync: false },
+                    span: start.to(self.prev_span()),
+                })
             }
             TokenKind::Ident(name) => {
                 // `Fn(...)`, `FnMut(...)`, and `FnOnce(...)` are the compiler-known closure types. Only the
@@ -59,8 +68,26 @@ impl Parser<'_> {
                         }
                     }
                     self.close(&TokenKind::RParen)?;
-                    let ret = if self.eat(&TokenKind::Colon) { Some(Box::new(self.ty()?)) } else { None };
-                    return Ok(Type { kind: TypeKind::Fn { kind, params, ret }, span: start.to(self.prev_span()) });
+                    let ret =
+                        if self.eat(&TokenKind::Colon) { Some(Box::new(self.ty_with_markers(false)?)) } else { None };
+                    let (mut send, mut sync) = (false, false);
+                    while markers && self.at(&TokenKind::Plus) {
+                        let marker = match self.nth_kind(1) {
+                            TokenKind::Ident(name) if name == "Send" => &mut send,
+                            TokenKind::Ident(name) if name == "Sync" => &mut sync,
+                            _ => break,
+                        };
+                        self.bump();
+                        let token = self.bump();
+                        if *marker {
+                            self.diags.error(carrot_diag::Code::SYNTAX, token.span, "duplicate closure marker");
+                        }
+                        *marker = true;
+                    }
+                    return Ok(Type {
+                        kind: TypeKind::Fn { kind, params, ret, send, sync },
+                        span: start.to(self.prev_span()),
+                    });
                 }
                 let mut segments = vec![self.path_segment()?];
                 while self.at(&TokenKind::Dot) && matches!(self.nth_kind(1), TokenKind::Ident(_)) {

@@ -1,0 +1,16 @@
+//@ compile-fail
+
+fn accept(_f: Fn(): bool + Send) {}
+fn invalid(_f: FnMut() + Sync) {} //~ E0280
+fn plain(_jobs: List<Fn()>) {}
+
+fn main() {
+    let p = unsafe { CPtr<i32>.null() }
+    accept(|| unsafe { p.is_null() }) //~ E0280
+
+    let erased: Fn(): bool = || true
+    accept(erased) //~ E0280
+
+    let marked = List<Fn() + Send>.new()
+    plain(marked) //~ E0003
+}

@@ -188,9 +188,9 @@ pub struct FnSig {
 }
 
 /// Whether a closure's captures are all `Send` (`spec/shared.md`, SH4). A closure type does not list its captures, so
-/// the closure expression decides this when it is checked and the type carries the answer. It is not part of the
-/// type's identity: two closure types with the same signature are the same type, and a closure written as a type
-/// annotation (`f: Fn(): ()`) is not known to be `Send`.
+/// the closure expression proves these capabilities from its captures. Erasure keeps only the
+/// guarantees written in the annotation. Capability bits participate in type identity (including
+/// inside invariant containers); diagnostic explanations do not.
 #[derive(Clone, Debug)]
 pub struct FnSend {
     /// Every capture may move to another task.
@@ -215,6 +215,11 @@ impl FnSend {
         FnSend { ok: false, why: None, sync_ok: false, sync_why: None }
     }
 
+    /// An erased closure stores exactly the guarantees required in its signature.
+    pub fn marked(send: bool, sync: bool) -> FnSend {
+        FnSend { ok: send, sync_ok: sync, why: None, sync_why: None }
+    }
+
     /// The same closure with its `Sync` answer: `None` when every capture is `Sync`, else the reason one is not.
     pub fn with_sync(mut self, why: Option<String>) -> FnSend {
         self.sync_ok = why.is_none();
@@ -229,15 +234,17 @@ impl FnSend {
 }
 
 impl PartialEq for FnSend {
-    fn eq(&self, _: &FnSend) -> bool {
-        true
+    fn eq(&self, other: &FnSend) -> bool {
+        (self.ok, self.sync_ok) == (other.ok, other.sync_ok)
     }
 }
 
 impl Eq for FnSend {}
 
 impl std::hash::Hash for FnSend {
-    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        (self.ok, self.sync_ok).hash(h);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -416,7 +423,7 @@ impl fmt::Display for Ty {
             Ty::Float(FloatTy::F64) => f.write_str("f64"),
             Ty::Str => f.write_str("str"),
             Ty::String => f.write_str("String"),
-            Ty::Fn { sig, kind, .. } => {
+            Ty::Fn { sig, kind, send, .. } => {
                 write!(f, "{}(", kind.name())?;
                 for (i, p) in sig.params.iter().enumerate() {
                     if i > 0 {
@@ -424,7 +431,18 @@ impl fmt::Display for Ty {
                     }
                     write!(f, "{p}")?;
                 }
-                write!(f, "): {}", sig.ret)
+                if matches!(&*sig.ret, Ty::Fn { .. }) {
+                    write!(f, "): ({})", sig.ret)?;
+                } else {
+                    write!(f, "): {}", sig.ret)?;
+                }
+                if send.ok {
+                    f.write_str(" + Send")?;
+                }
+                if send.sync_ok && *kind == FnKind::Fn {
+                    f.write_str(" + Sync")?;
+                }
+                Ok(())
             }
             Ty::Ref { mutable: false, inner } => write!(f, "&{inner}"),
             Ty::Ref { mutable: true, inner } => write!(f, "&mut {inner}"),

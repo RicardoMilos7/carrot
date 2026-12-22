@@ -419,7 +419,8 @@ impl FnCx<'_> {
                 child.locals[c.local.0].name, c.ty
             ))
         });
-        let send = send.with_sync(sync_why);
+        let mut send = send.with_sync(sync_why);
+        send.sync_ok &= kind == FnKind::Fn;
         let sig = FnSig { variadic: false, params: param_tys, ret: Box::new(ret_ty.clone()) };
         if let Some((_, expected_kind, _)) = &expected
             && !kind.at_least(*expected_kind)

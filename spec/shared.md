@@ -92,8 +92,12 @@ the compiler derives them from what the type is made of:
   closure cannot change its captures, so a shared view of the closure only reads them. An `FnMut` or `FnOnce`
   closure is never `Sync`. The closure expression decides both from the captures the compiler found, so a closure
   passed straight to `task.spawn` or a parallel adapter, or kept in a variable, carries its answer. A closure type
-  written as an annotation (`f: Fn(): i32`) says nothing about what the closure behind it captured, so it is neither
-  `Send` nor `Sync` (`s2_shared/closure_annotation_not_send`). A function used as a value is both.
+  with no written markers (`f: Fn(): i32`) erases both guarantees (`s2_shared/closure_annotation_not_send`).
+  Use `Fn(): i32 + Send + Sync` for a stored callback that may be both transferred and shared. Each promised marker
+  is checked at the conversion, with E0280 naming an offending capture. Only `Fn` may promise `Sync`. A value may
+  drop guarantees to fit a weaker callback type, but nested types (including lists) stay invariant. The guarantees
+  participate in type identity but not in value representation: no new vtable, handle, lock or runtime check is needed.
+  A function used as a value provides both guarantees.
 * A type parameter `T` is `Send` or `Sync` only through a bound, `fn run<T: Send>(own value: T)`; calling such a
   function with a type that is not is E0280 at the call (`s2_shared/generic_send_bound`).
 * `Shared<T>` follows SH2, `Mutex<T>` and `RwLock<T>` follow SH8 and SH10, and the atomics, `Channel<T>` (when `T` is
