@@ -2,7 +2,7 @@
 //! graph from disk before reusing a database. This initial protocol deliberately analyzes code only: build
 //! scripts, code generation and running programs stay in the normal CLI path.
 use carrot_lsp::json::Json;
-use carrot_query::{Db, EntryMode, Options, package};
+use carrot_query::{Analysis, Db, EntryMode, Options, package};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,9 +11,28 @@ const MAX_REQUEST: u64 = 64 * 1024;
 const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 const PROTOCOL: u32 = 1;
 
+fn identity() -> String {
+    format!("{}\nquery: {}", crate::version_text(), carrot_query::library::compiler_identity())
+}
+
 #[derive(Default)]
 struct Resident {
-    current: Option<(String, Db)>,
+    current: Option<Session>,
+}
+struct Session {
+    identity: String,
+    db: Db,
+    keep: Option<PathBuf>,
+    // One checked program, for the memory-origin receipts when saving. Never retain a
+    // previous revision's program after a failed analysis.
+    last: Option<Analysis>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let (Some(path), Some(analysis)) = (&self.keep, &self.last) {
+            self.db.checkpoint_resident(path, analysis);
+        }
+    }
 }
 
 /// The graph must match, even if the entry path did not change. Compare the structure that Db consumes,
@@ -81,7 +100,7 @@ impl Resident {
             }
         }
         let identity = shape(&path, mode, release, &workspace);
-        let reused = self.current.as_ref().is_some_and(|(key, _)| key == &identity);
+        let reused = self.current.as_ref().is_some_and(|session| session.identity == identity);
         if !reused {
             self.current = None;
             let options = Options {
@@ -93,9 +112,20 @@ impl Resident {
                 lazy_methods: true,
                 ..Options::default()
             };
-            self.current = Some((identity, Db::from_workspace(&workspace, &Default::default(), options)?));
+            let mut db = Db::from_workspace(&workspace, &Default::default(), options)?;
+            let keep = package::home_dir().and_then(|home| {
+                let directory = home.join("cache").join("daemon");
+                std::fs::create_dir_all(&directory).ok()?;
+                Some(directory.join(format!("{identity}.ctincr")))
+            });
+            if let Some(path) = &keep {
+                db.restore_resident(path);
+            }
+            self.current = Some(Session { identity, db, keep, last: None });
         }
-        let (_, db) = self.current.as_mut().expect("created resident database");
+        let session = self.current.as_mut().expect("created resident database");
+        let db = &mut session.db;
+        session.last = None;
         if reused {
             // Read all ordinary sources before mutating any of them; an error must not leave a partial update.
             let changes = workspace
@@ -115,7 +145,7 @@ impl Resident {
         }
         let analysis = db.analyze().map_err(|e| e.to_string())?;
         let stats = db.stats();
-        Ok(Json::obj()
+        let response = Json::obj()
             .with("ok", !analysis.diagnostics.has_errors())
             .with("diagnostics", analysis.diagnostics.render(db.sources()))
             .with("revision", analysis.revision)
@@ -123,12 +153,16 @@ impl Resident {
             .with("files_parsed", stats.files_parsed.len())
             .with("body_checks", stats.body_checks)
             .with("bodies_reused", stats.bodies_reused)
-            .with("memory_reused", stats.memory_reused))
+            .with("memory_reused", stats.memory_reused);
+        if !analysis.diagnostics.has_errors() {
+            session.last = Some(analysis);
+        }
+        Ok(response)
     }
 
     fn respond(&mut self, req: &Json) -> (Json, bool) {
         let id = req.get("id").clone();
-        let version = crate::version_text();
+        let version = identity();
         let base = Json::obj().with("id", id).with("protocol", PROTOCOL).with("compiler", version.clone());
         let method = req.get("method").as_str().unwrap_or("");
         if method == "hello" {
@@ -142,7 +176,10 @@ impl Resident {
                 Ok(result) => (base.with("result", result), false),
                 Err(error) => (base.with("error", error), false),
             },
-            "stop" => (base.with("result", Json::obj().with("ok", true)), true),
+            "stop" => {
+                self.current = None;
+                (base.with("result", Json::obj().with("ok", true)), true)
+            }
             _ => (base.with("error", "unknown daemon method"), false),
         }
     }
@@ -209,11 +246,8 @@ mod local {
         let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
         stream.set_read_timeout(Some(Duration::from_secs(120))).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
-        let mut req = Json::obj()
-            .with("id", 1u32)
-            .with("method", method)
-            .with("protocol", PROTOCOL)
-            .with("compiler", crate::version_text());
+        let mut req =
+            Json::obj().with("id", 1u32).with("method", method).with("protocol", PROTOCOL).with("compiler", identity());
         if let Some(target) = target {
             req = req.with("path", package::source_path_text(target)).with("mode", if test { "test" } else { "check" });
         }
@@ -224,7 +258,7 @@ mod local {
         let response = Json::parse(&text)?;
         if response.get("id").as_u32() != Some(1)
             || response.get("protocol").as_u32() != Some(PROTOCOL)
-            || response.get("compiler").as_str() != Some(&crate::version_text())
+            || response.get("compiler").as_str() != Some(&identity())
         {
             return Err("daemon version or response ID mismatch".into());
         }

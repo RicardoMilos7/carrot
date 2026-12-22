@@ -98,3 +98,33 @@ fn edit_one_literal_reuses_only_unchanged_units_and_matches_fresh_objects() {
     assert_eq!(from_hit.len(), 4);
     assert_eq!(from_hit, keys(&target), "fresh object keys and bytes must match");
 }
+
+#[test]
+fn release_cold_shard_preserves_initialization_and_calls_at_a_different_level() {
+    let dir = Fixture(std::env::temp_dir().join(format!("carrot-unit-tiers-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::create_dir(dir.0.join("src")).unwrap();
+    fs::write(
+        dir.0.join("carrot.toml"),
+        "[package]\nname=\"tiers\"\nversion=\"0.1.0\"\nedition=\"2027\"\n[profile.release]\ncold-units=true\n",
+    )
+    .unwrap();
+    fs::write(dir.0.join("src/main.ct"), "static mut VALUE: i32 = 31\nfn fail() { panic(\"bad input\") }\nfn inc(v: i32): i32 { v + 1 }\nfn main() {\n let v = unsafe { VALUE }\n if v == 0 { fail() }\n println(\"{}\", inc(v))\n}\n").unwrap();
+    let exe = dir.0.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+    let out = Command::new(env!("CARGO_BIN_EXE_carrot"))
+        .current_dir(&dir.0)
+        .env("CARROT_HOME", dir.0.join("home"))
+        .env("CARROT_NO_LIBRARY_CODE", "1")
+        .env("CARROT_CODEGEN_UNITS", "4")
+        .env_remove("CARROT_WHOLE_MODULE")
+        .args(["build", "-v", "--offline", "--release", "--backend=llvm", "-j", "1", ".", "-o"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("(-O2)") && log.contains("(-O1)"), "{log}");
+    let out = Command::new(exe).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), "32");
+}

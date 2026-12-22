@@ -54,6 +54,7 @@ pub(crate) struct Profile {
     pub(crate) dir: String,
     pub(crate) opt_level: OptLevel,
     pub(crate) target_cpu: carrot_codegen::CpuBaseline,
+    pub(crate) cold_units: bool,
     /// Emit source-level debug information (`-g`) for this profile.
     pub(crate) debug: bool,
     /// Keep `debug_assert*` and the error trace frames.
@@ -107,6 +108,9 @@ impl Profile {
         if self.target_cpu != carrot_codegen::CpuBaseline::Generic {
             key.push_str(";target-cpu=");
             key.push_str(self.target_cpu.spelling());
+        }
+        if self.cold_units {
+            key.push_str(";cold-units=true");
         }
         key
     }
@@ -246,6 +250,7 @@ fn builtin(name: &str) -> Option<Profile> {
         dir: dir_for(name).to_string(),
         opt_level,
         target_cpu: Default::default(),
+        cold_units: false,
         debug,
         debug_assertions,
         overflow_checks,
@@ -400,7 +405,7 @@ fn apply(
             }
             // The program is linked as one binary, so these are properties of the whole build, not of a package
             // in it (`spec/profiles.md`, BP7).
-            "opt-level" | "target-cpu" | "debug" | "panic" => {
+            "opt-level" | "target-cpu" | "cold-units" | "debug" | "panic" => {
                 return Err(Failure::Manifest(format!(
                     "{}: `{}` is a setting of the whole build; `[{}]` can override only `overflow-checks` and \
                      `debug-assertions`",
@@ -437,6 +442,10 @@ fn apply(
     }
     match entry.key.as_str() {
         "inherits" => {}
+        "cold-units" => {
+            profile.cold_units =
+                parse_bool(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
+        }
         "target-cpu" => {
             let value = parse_string(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
             profile.target_cpu = carrot_codegen::CpuBaseline::parse(&value)
@@ -477,7 +486,7 @@ fn apply(
         }
         other => {
             return Err(Failure::Manifest(format!(
-                "{}: `{other}` is not a profile setting (`opt-level`, `target-cpu`, `debug`, `debug-assertions`, \
+                "{}: `{other}` is not a profile setting (`opt-level`, `target-cpu`, `cold-units`, `debug`, `debug-assertions`, \
                  `overflow-checks`, `panic`)",
                 where_()
             )));
@@ -522,6 +531,17 @@ mod tests {
 
     fn entry(section: &str, key: &str, value: &str, line: usize) -> package::ProfileEntry {
         package::ProfileEntry { section: section.to_string(), key: key.to_string(), value: value.to_string(), line }
+    }
+
+    #[test]
+    fn cold_units_are_opt_in_and_part_of_the_profile_key() {
+        let mut p = Profile::release();
+        let base = p.key();
+        assert!(!p.cold_units);
+        apply(&mut p, &entry("profile.release", "cold-units", "true", 1), None, "carrot.toml").unwrap();
+        assert!(p.cold_units);
+        assert_ne!(p.key(), base);
+        assert!(apply(&mut p, &entry("profile.release", "cold-units", "1", 1), None, "carrot.toml").is_err());
     }
 
     #[test]

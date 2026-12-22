@@ -57,7 +57,10 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
     ] {
         part(&mut shared, s.as_bytes());
     }
-    part(&mut shared, &[u8::from(o.debug_assertions), u8::from(o.overflow_checks), u8::from(o.profile_alloc)]);
+    part(
+        &mut shared,
+        &[u8::from(o.debug_assertions), u8::from(o.overflow_checks), u8::from(o.profile_alloc), u8::from(o.cold_units)],
+    );
     typed(&mut shared, &o.package_flags.len());
     for flags in &o.package_flags {
         part(&mut shared, flags.dir.as_os_str().as_encoded_bytes());

@@ -677,17 +677,8 @@ impl Globals {
             resolved.push(ty.clone());
             env.push((info.params[i].clone(), ty));
         }
-        // A list holds its elements until it is dropped, so they must own their storage, and its allocator must be
-        // one. These are checked where the type is written, as for the other containers.
+        // Element views remain owned by their sources (SC3); validate the allocator independently.
         if Some(g) == self.lang_map || Some(g) == self.lang_map_into_iter {
-            for (i, what) in [(0, "a `Map` key"), (1, "a `Map` value")] {
-                if let (Some(ty), Some(arg)) = (resolved.get(i), args.get(i))
-                    && ty.is_second_class()
-                {
-                    check_storable(ty, arg.span, what, diags);
-                    return Ty::Error;
-                }
-            }
             if let (Some(alloc), Some(arg)) = (resolved.get(2), args.get(2))
                 && *alloc != Ty::Error
                 && !self.ty_has_param(alloc)
@@ -702,12 +693,6 @@ impl Globals {
             }
         }
         if Some(g) == self.lang_list || Some(g) == self.lang_list_into_iter {
-            if let (Some(elem), Some(arg)) = (resolved.first(), args.first())
-                && elem.is_second_class()
-            {
-                check_storable(elem, arg.span, "a `List` element", diags);
-                return Ty::Error;
-            }
             if let (Some(alloc), Some(arg)) = (resolved.get(1), args.get(1))
                 && *alloc != Ty::Error
                 && !self.ty_has_param(alloc)
@@ -800,7 +785,6 @@ impl Globals {
         Some(match (name, args.len()) {
             ("Heap", 1) | ("Heap", 2) => {
                 let inner = self.resolve_type_bounded(&args[0], self_ty, subst, bounds, module, diags);
-                check_storable(&inner, args[0].span, "a `Heap` element", diags);
                 let alloc = self.container_alloc(args.get(1), subst, bounds, module, diags);
                 Ty::Heap(Box::new(inner), alloc)
             }

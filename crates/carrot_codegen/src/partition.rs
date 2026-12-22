@@ -49,6 +49,7 @@ pub(crate) struct Plan {
     pub(crate) units: usize,
     /// Per-unit pre-lowering content keys when this build enables their cache.
     ir_keys: Option<Vec<[u8; 32]>>,
+    levels: Vec<crate::OptLevel>,
     /// The unit that defines each function of the program, by index: `None` for one no unit defines (nothing
     /// reaches it, or a library's archive has it).
     pub(crate) owner: Vec<Option<usize>>,
@@ -138,6 +139,40 @@ fn contains_callback(body: &tir::Block) -> bool {
     find.0
 }
 
+/// Coldness follows observable control flow, never a user-defined name. The static initializer
+/// runs once; a leaf whose whole body is a panic cannot be a successful hot path.
+fn cold_leaf(body: &tir::Block) -> bool {
+    let candidate = match (body.stmts.as_slice(), body.tail.as_deref()) {
+        ([], Some(e)) | ([tir::Stmt::Expr(e)], None) => e,
+        _ => return false,
+    };
+    matches!(candidate.kind, tir::ExprKind::Builtin(tir::Builtin::Panic, _))
+}
+
+/// Keep unit zero (entry point and runtime exports) hot. Do not move anything unless
+/// there are both hot and cold definitions and enough units for each.
+fn owners_by_tier(
+    names: &[String],
+    cold: &[bool],
+    units: usize,
+    level: crate::OptLevel,
+) -> (Vec<usize>, Vec<crate::OptLevel>) {
+    if units < 2 || !cold.contains(&true) || !cold.contains(&false) {
+        let own = assign(names, units);
+        let levels = vec![level; own.iter().max().map_or(1, |n| n + 1)];
+        return (own, levels);
+    }
+    let hot_names: Vec<_> = names.iter().zip(cold).filter_map(|(name, &c)| (!c).then_some(name)).collect();
+    let hot = assign(&hot_names, units - 1);
+    let cold_unit = hot.iter().max().copied().unwrap_or(0) + 1;
+    let mut hot = hot.into_iter();
+    let own =
+        cold.iter().map(|&c| if c { cold_unit } else { hot.next().expect("one assignment per hot name") }).collect();
+    let mut levels = vec![level; cold_unit];
+    levels.push(crate::OptLevel::O1);
+    (own, levels)
+}
+
 /// The plan for `program`, or `None` when it is compiled as one module: the build reads the whole module, or the
 /// program is one unit's size.
 pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &Options) -> Option<Plan> {
@@ -199,10 +234,35 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     if units < 2 {
         return None;
     }
-    let mut plan =
-        Plan { units, ir_keys: None, owner: vec![None; count], small, local, reach, prefix: opts.local_prefix.clone() };
+    let mut plan = Plan {
+        units,
+        ir_keys: None,
+        levels: Vec::new(),
+        owner: vec![None; count],
+        small,
+        local,
+        reach,
+        prefix: opts.local_prefix.clone(),
+    };
     let names: Vec<String> = defined.iter().map(|&i| plan.symbol(i, &program.functions[i])).collect();
-    let owners = assign(&names, units);
+    let tiered = opts.cold_units && !archive && matches!(opts.opt_level, crate::OptLevel::O2 | crate::OptLevel::O3);
+    let cold: Vec<_> = defined
+        .iter()
+        .map(|&i| {
+            let f = &program.functions[i];
+            tiered
+                && !f.exported
+                && program.main.is_none_or(|id| id.0 != i)
+                && (program.static_init.is_some_and(|id| id.0 == i) || cold_leaf(&f.body))
+        })
+        .collect();
+    let (owners, levels) = owners_by_tier(&names, &cold, units, opts.opt_level);
+    for (&i, c) in defined.iter().zip(cold) {
+        if c {
+            plan.small[i] = false;
+        }
+    }
+    plan.levels = levels;
     for (&i, &unit) in defined.iter().zip(&owners) {
         plan.owner[i] = Some(unit);
     }
@@ -215,6 +275,7 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
 #[derive(Default)]
 pub(crate) struct UnitInfo {
     pub(crate) compiled: Vec<usize>,
+    level: Option<crate::OptLevel>,
     pub(crate) library_functions: Vec<String>,
     pub(crate) library_needs: Vec<String>,
     pub(crate) runs_tasks: bool,
@@ -290,6 +351,7 @@ pub(crate) fn finalize(
             .unwrap_or(((Err("a codegen unit was not compiled".to_string()), Duration::ZERO), UnitInfo::default()));
         keys.extend(result?);
         emitted.unit_times.push(took);
+        emitted.unit_levels.push(info.level.unwrap_or(opts.opt_level));
         compiled.extend(info.compiled);
         defines.extend(info.library_functions);
         needs.extend(info.library_needs);
@@ -356,7 +418,9 @@ pub(crate) fn emit_unit(
     path: &Path,
     info: &mut UnitInfo,
 ) -> Result<Option<String>, String> {
-    let machine = crate::target_machine(opts.opt_level, opts.target_cpu)?;
+    let level = plan.levels[index];
+    info.level = Some(level);
+    let machine = crate::target_machine(level, opts.target_cpu)?;
     let context = Context::create();
     let cached = plan.ir_keys.as_ref().and_then(|k| opts.object_cache.as_ref().map(|c| (c, &k[index])));
     if let Some((c, key)) = cached
@@ -371,8 +435,8 @@ pub(crate) fn emit_unit(
         if std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
             eprintln!("unit-ir hit {index}");
         }
-        let original = c.key(&bytes, opts.opt_level.spelling(), &machine.get_triple().as_str().to_string_lossy());
-        return crate::split::compile_unit_keyed(&module, &machine, opts.opt_level, path, Some(c), Some(original));
+        let original = c.key(&bytes, level.spelling(), &machine.get_triple().as_str().to_string_lossy());
+        return crate::split::compile_unit_keyed(&module, &machine, level, path, Some(c), Some(original));
     }
     if cached.is_some() && std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
         eprintln!("unit-ir lower {index}");
@@ -401,7 +465,7 @@ pub(crate) fn emit_unit(
     let carrot: std::collections::HashSet<String> = program.functions.made().map(|(i, f)| plan.symbol(i, f)).collect();
     crate::legalize::legalize_large_aggregates(&module, &exported, &carrot);
     crate::add_unwind_tables(&module, false);
-    crate::add_codegen_attributes(&module, opts.opt_level, opts.target_cpu);
+    crate::add_codegen_attributes(&module, level, opts.target_cpu);
     module
         .run_passes(
             crate::cleanup_passes(opts.library_code, import_library),
@@ -421,10 +485,10 @@ pub(crate) fn emit_unit(
         let buffer = module.write_bitcode_to_memory();
         let bytes = buffer.as_slice();
         crate::unit_ir::write(c, index, key, bytes);
-        let original = c.key(bytes, opts.opt_level.spelling(), &machine.get_triple().as_str().to_string_lossy());
-        return crate::split::compile_unit_keyed(&module, &machine, opts.opt_level, path, Some(c), Some(original));
+        let original = c.key(bytes, level.spelling(), &machine.get_triple().as_str().to_string_lossy());
+        return crate::split::compile_unit_keyed(&module, &machine, level, path, Some(c), Some(original));
     }
-    crate::split::compile_unit(&module, &machine, opts.opt_level, path, opts.object_cache.as_ref())
+    crate::split::compile_unit(&module, &machine, level, path, opts.object_cache.as_ref())
 }
 
 #[cfg(test)]
@@ -443,6 +507,21 @@ mod tests {
 
     fn block(tail: Expr) -> tir::Block {
         tir::Block { stmts: Vec::new(), tail: Some(Box::new(tail)), close: span() }
+    }
+
+    #[test]
+    fn cold_definitions_are_separate_from_hot_entry_and_symbol_hash_is_stable() {
+        let names = ["main", "panic", "tiny", "init"].map(String::from);
+        let cold = [false, true, false, true];
+        let (owners, levels) = owners_by_tier(&names, &cold, 3, crate::OptLevel::O3);
+        assert_eq!(owners[1], owners[3]);
+        assert_eq!(levels[owners[1]], crate::OptLevel::O1);
+        assert_eq!(levels[owners[0]], crate::OptLevel::O3);
+        assert_eq!(levels[owners[2]], crate::OptLevel::O3);
+        assert_eq!(owners_by_tier(&names, &cold, 3, crate::OptLevel::O3), (owners, levels));
+        let (owners, levels) = owners_by_tier(&names, &[false; 4], 3, crate::OptLevel::O2);
+        assert_eq!(owners, assign(&names, 3));
+        assert!(levels.iter().all(|l| *l == crate::OptLevel::O2));
     }
 
     #[test]

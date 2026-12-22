@@ -3024,6 +3024,7 @@ pub(crate) fn emit_program_cached(
     let mut opts = carrot_codegen::Options {
         opt_level: options.profile.opt_level,
         target_cpu: options.profile.target_cpu,
+        cold_units: options.profile.cold_units,
         debug_assertions: options.profile.debug_assertions,
         overflow_checks: options.profile.overflow_checks,
         package_flags: package_flags(loaded, &options.profile),
@@ -3101,7 +3102,8 @@ pub(crate) fn emit_program_cached(
         eprintln!("  library inliner copies: {}", emitted.library_copies);
         let units = emitted.unit_times.len();
         for (index, time) in emitted.unit_times.iter().enumerate() {
-            eprintln!("  codegen unit {} of {units}: {}", index + 1, format_ms(*time));
+            let level = emitted.unit_levels.get(index).copied().unwrap_or(options.profile.opt_level);
+            eprintln!("  codegen unit {} of {units}: {} (-O{})", index + 1, format_ms(*time), level.spelling());
         }
     }
     if timings::is_active() {

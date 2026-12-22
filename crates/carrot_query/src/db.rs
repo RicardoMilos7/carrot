@@ -599,6 +599,28 @@ impl Db {
         self.budget = budget;
     }
 
+    /// Seed a fresh long-lived database from the checked, versioned disk memo without switching
+    /// to the batch compiler's one-run cache policy. The ordinary memo validation is retained.
+    pub fn restore_resident(&mut self, path: &Path) {
+        if self.revision == 0 && !self.options.no_cache && self.options.keep_in.is_none() {
+            self.identity = self.describe();
+            self.kept = crate::keep::open(path, self);
+        }
+    }
+
+    /// Atomically checkpoint only a successful analysis of the current revision. A stale analysis,
+    /// partial syntax tree or erroneous program must not replace the previous usable memo.
+    pub fn checkpoint_resident(&mut self, path: &Path, analysis: &Analysis) {
+        if analysis.revision == self.revision
+            && !self.options.no_cache
+            && !analysis.diagnostics.has_errors()
+            && let Some(program) = &analysis.program
+        {
+            self.identity = self.describe();
+            crate::keep::save(path, self, program, None);
+        }
+    }
+
     /// What the last analysis did, query by query.
     pub fn stats(&self) -> &RevisionStats {
         &self.last

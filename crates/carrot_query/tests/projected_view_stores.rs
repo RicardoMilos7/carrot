@@ -131,3 +131,23 @@ fn destruction_holds_only_a_view_that_a_destructor_can_read() {
     assert_eq!(diag.matches("error[E0123]").count(), 1, "{diag}");
     assert_eq!(report(include_str!("../../../tests/m06_conventions/holder_borrow_only_drop.ct")), "");
 }
+
+#[test]
+fn owned_containers_keep_their_contents_borrowed_and_their_own_buffers_local() {
+    for s in [
+        include_str!("../../../tests/m06_conventions/ref_in_collection.ct"),
+        include_str!("../../../tests/m24_stdlib/iter_chain_in_collection.ct"),
+        include_str!("../../../tests/m24_stdlib/from_array_view_key.ct"),
+        include_str!("../../../tests/m24_stdlib/string_split_field.ct"),
+    ] {
+        assert_eq!(report(s), "", "{s}");
+    }
+    for (s, n, code) in [
+        (include_str!("../../../tests/m06_conventions/holder_collection_escape.ct"), 4, "error[E0122]"),
+        (include_str!("../../../tests/m06_conventions/holder_collection_mutation.ct"), 2, "error[E0111]"),
+    ] {
+        let diag = report(s);
+        assert_eq!(diag.matches(code).count(), n, "{diag}");
+        assert_eq!(diag.matches("error[").count(), n, "{diag}");
+    }
+}

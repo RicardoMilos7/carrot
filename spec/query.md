@@ -335,4 +335,4 @@ On Unix, `carrot daemon start`, `status`, `stop`, `serve`, `check PATH` and `tes
 socket in the owner-only `CARROT_HOME/daemon` directory. Multiple clients are served serially; malformed or oversized
 requests are refused. The stdio mode is portable, including Windows. This is an analysis endpoint; the normal CLI
 and LSP/watch/build/run still use their existing paths in this initial implementation. Projects requiring build scripts
-or Rust interop must use the standalone compiler. The resident database itself is not yet persisted.
+or Rust interop must use the standalone compiler. The last successful current-revision analysis is checkpointed atomically in the ordinary versioned memo format when the resident workspace is replaced or the daemon shuts down. A later daemon validates and loads the memo; damaged or incompatible state is a cold miss.

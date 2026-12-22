@@ -349,8 +349,8 @@ impl Ty {
             Ty::Str | Ty::Slice(_) | Ty::Ref { .. } => true,
             // A closure with borrow captures points at the storage it captured (CL3).
             Ty::Fn { borrowed, .. } => *borrowed,
-            Ty::Array(t, _) => t.is_second_class(),
-            // A `Shared<T>` owns its heaped value, like a `Heap`.
+            Ty::Array(t, _) | Ty::Heap(t, _) => t.is_second_class(),
+            // Shared and concurrent containers require self-contained elements.
             Ty::Tuple(ts) => ts.iter().any(Ty::is_second_class),
             Ty::Struct(a) | Ty::Enum(a) => a.second_class,
             // A box owns its heaped value; an `any I` type argument is never a view of the box (AN1, AN3).

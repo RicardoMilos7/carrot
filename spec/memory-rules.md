@@ -421,6 +421,8 @@ place (E0113) and `into_iter` moves the collection (E0100); a chain is second-cl
 
 ## 8. Second-class types (SC)
 
+These rules supersede the former no-stored-views decision (#1413/#1074).
+
 **SC1** A view (`&T`, `&mut T`, `str`, or a slice) may be a local, parameter, result, or a field of an
 ordinary Carrot struct or enum. Storing a view stores its origin; it never converts the view to ownership.
 
@@ -428,11 +430,16 @@ ordinary Carrot struct or enum. Storing a view stores its origin; it never conve
 outlive its caller, and allocators cannot retain a borrowed value. A raw `CPtr<T>` is a plain `Copy` value;
 dereferencing it still requires `unsafe`. `CStr` is an alias for `CPtr<CChar>` (`stdlib.md`, issue #83).
 
-**SC3 Propagation.** Tuples, arrays, `Option`, `Result`, and user structs/enums carry the origins of the values
+**SC3 Propagation.** Tuples, arrays, `Option`, `Result`, ordinary `List`/`Map`/`Heap`, and user structs/enums carry the origins of the values
 they contain, transitively through fields, aliases, and generic arguments. For example, `struct Cursor { text:
 str, offset: usize }` requires neither an explicit lifetime nor a dummy type parameter. Returning a Cursor
 constructed from a local String is E0122; changing that String while its Cursor is still used is E0111.
 Views are checked by the compiler and add no runtime generation, flag, or owner pointer.
+
+Conformance: `m06_conventions/holder_{concrete_escape,concrete_conflict,collection_escape,collection_mutation,observing_drop}`
+reject invalid escapes or overlaps; `ref_in_struct_field`, `ref_in_enum_variant`, and `ref_in_collection` run without
+copying their sources. Lending a slice of a local array or list is still forbidden even when its elements all
+contain static views: the elements and the storage holding them are distinct origins (RT6).
 
 ## 9. Drop (DR)
 

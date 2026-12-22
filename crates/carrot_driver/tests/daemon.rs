@@ -64,6 +64,9 @@ fn stdio_reuses_database_refreshes_source_and_rejects_mismatched_client() {
     let edited = send(&mut input, &mut output, request(4u32, compiler));
     assert_eq!(edited.at(&["result", "ok"]).as_bool(), Some(false), "{edited:?}");
     assert!(edited.at(&["result", "diagnostics"]).as_str().unwrap().contains("E0003"));
+    std::fs::write(&src, "fn answer(): i32 { 2 }\nfn main() { println(\"{answer()}\") }\n").unwrap();
+    let repaired = send(&mut input, &mut output, request(5u32, compiler));
+    assert_eq!(repaired.at(&["result", "ok"]).as_bool(), Some(true), "{repaired:?}");
     let done = send(
         &mut input,
         &mut output,
@@ -71,6 +74,22 @@ fn stdio_reuses_database_refreshes_source_and_rejects_mismatched_client() {
     );
     assert_eq!(done.at(&["result", "ok"]).as_bool(), Some(true));
     assert!(child.wait().unwrap().success());
+    assert!(
+        std::fs::read_dir(temp.0.join("cache/daemon")).unwrap().any(|entry| entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "ctincr"))
+    );
+    let mut restarted =
+        cmd(&temp.0).args(["daemon", "serve", "--stdio"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = restarted.stdin.take().unwrap();
+    let mut output = BufReader::new(restarted.stdout.take().unwrap());
+    let warm_restart = send(&mut input, &mut output, request(6u32, compiler));
+    assert_eq!(warm_restart.at(&["result", "ok"]).as_bool(), Some(true), "{warm_restart:?}");
+    assert!(warm_restart.at(&["result", "bodies_reused"]).as_u32().unwrap_or(0) > 0);
+    drop(input);
+    assert!(restarted.wait().unwrap().success());
 }
 
 #[cfg(unix)]

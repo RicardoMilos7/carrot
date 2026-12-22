@@ -145,6 +145,8 @@ pub struct Options {
     pub opt_level: OptLevel,
     /// Portable by default; a named CPU is an explicit minimum ISA for the whole program.
     pub target_cpu: CpuBaseline,
+    /// Allow a separate O1 shard for proven one-shot/always-panicking functions in O2/O3 executables.
+    pub cold_units: bool,
     /// Keep `debug_assert*` (`spec/stdlib.md`).
     pub debug_assertions: bool,
     /// Panic on integer overflow (`spec/memory-rules.md`).
@@ -211,6 +213,7 @@ impl Default for Options {
         Options {
             opt_level: OptLevel::None,
             target_cpu: CpuBaseline::Generic,
+            cold_units: false,
             debug_assertions: true,
             overflow_checks: true,
             package_flags: Vec::new(),
@@ -415,6 +418,8 @@ pub fn resolve_jobs(jobs: usize) -> usize {
 pub struct Emitted {
     pub objects: Vec<PathBuf>,
     pub unit_times: Vec<std::time::Duration>,
+    /// Optimization levels of independently lowered units, in the same order as their durations.
+    pub unit_levels: Vec<OptLevel>,
     /// Archive members generated directly from TIR (zero for the legacy whole-module route).
     pub direct_archive_units: usize,
     /// With [`LibraryCode::Build`], the functions the objects define for a program, by name.

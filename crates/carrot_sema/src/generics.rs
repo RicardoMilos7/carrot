@@ -225,21 +225,11 @@ impl Globals {
         let mut ok = true;
         let info = &self.generic_adts[template];
         let subst: Vec<(String, Ty)> = info.params.iter().cloned().zip(args.iter().cloned()).collect();
-        // A `std` container owns what it holds, so a view cannot be its element (E0120, `spec/memory-rules.md`, SC2).
+        // Shared ownership is not bounded by the local holder; it still requires a self-contained value.
         let pkg = &self.packages[self.package_of(info.module)];
         if pkg.name == "std" && matches!(info.name.rsplit('.').next(), Some("Shared")) {
             for arg in args.iter().take(1) {
                 crate::types::check_storable(arg, span, &format!("an element of a `{}`", info.name), diags);
-            }
-        }
-        // A map owns its keys and values, so they cannot be views either; an instance whose arguments are inferred
-        // (`Map.from([("a", 1)])`) is checked here, a written one where the type is resolved.
-        if Some(template) == self.lang_map || Some(template) == self.lang_map_into_iter {
-            for (arg, what) in args.iter().zip(["a `Map` key", "a `Map` value"]) {
-                if arg.is_second_class() {
-                    crate::types::check_storable(arg, span, what, diags);
-                    ok = false;
-                }
             }
         }
         for ((pname, bounds), arg) in info.params.iter().zip(&info.bounds).zip(args).take(checked) {

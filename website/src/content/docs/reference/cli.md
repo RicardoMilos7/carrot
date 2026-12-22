@@ -403,6 +403,12 @@ changed source locations and changes to shared types or flags can invalidate
 multiple units. Leave the feature unset for normal builds; archive/link builds
 aren't opted in by this setting.
 
+
+For a release profile, `cold-units = true` in its `[profile.<name>]` table opts into
+placing one-shot initialization and functions that only panic in a separate O1 unit.
+Multi-unit O2/O3 executable builds are eligible; other builds stay uniform.
+Use `carrot build --profile <name> -v` to see the level used by each unit.
+
 ## Comparing remaining safety checks
 
 Use `carrot profile --static app.ct --json -o checks.json` to see which compiled functions still contain
@@ -428,7 +434,7 @@ unavailable; there is no need to change system permissions to run a bench.
 On Unix, start a local analysis process with `carrot daemon start`, inspect a program with
 `carrot daemon check path/to/app.ct`, inspect a package's test declarations with `carrot daemon test-check path/to/package`,
 and stop it with `carrot daemon stop`. JSON replies include diagnostics and body-reuse counts. The process refreshes source
-files and the dependency graph before each analysis; it runs no build scripts, executable programs or tests. On Windows,
+files and the dependency graph before each analysis; it checkpoints the last valid analysis on shutdown or switching workspaces. It runs no build scripts, executable programs or tests. On Windows,
 `carrot daemon serve --stdio` supports the same bounded JSON protocol for embedding. See QL14 in the query specification
 for the protocol and its current limitations; normal `carrot check`, watch and build/run are unchanged at this stage.
 

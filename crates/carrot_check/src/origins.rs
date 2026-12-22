@@ -507,6 +507,10 @@ impl<'a> Analyzer<'a> {
         if mode == BindMode::View || ty.is_second_class() {
             self.check_stored_view(origin, self.current_block, allow_temp, span);
             self.bindings[id.0] = Some(origin.clone());
+        } else if matches!(ty, tir::Ty::CPtr(_)) {
+            // Merely storing a raw pointer is not a checked borrow. Recover the known input
+            // origin if a later unsafe primitive moves a *safe view* out of that pointer.
+            self.bindings[id.0] = Some(origin.clone());
         }
     }
 
@@ -581,6 +585,9 @@ impl<'a> Analyzer<'a> {
     fn place_origin(&mut self, e: &tir::Expr) -> Origin {
         use tir::ExprKind as K;
         match &e.kind {
+            K::Local(id) if matches!(e.ty, tir::Ty::CPtr(_)) => {
+                self.bindings[id.0].clone().unwrap_or_else(|| self.local_storage(*id))
+            }
             K::Local(id) => self.local_storage(*id),
             // A static is storage that lives for the whole program, so a view of it is static data (RT4).
             K::Static(_) => Origin { static_storage: true, ..Origin::default() },
@@ -643,7 +650,7 @@ impl<'a> Analyzer<'a> {
             | K::LayoutOf { .. } => Origin::default(),
             // A plain value carries no view, even when its storage is a parameter's.
             K::Local(id) => {
-                if e.ty.is_second_class() {
+                if e.ty.is_second_class() || matches!(e.ty, tir::Ty::CPtr(_)) {
                     self.local_value(*id)
                 } else {
                     Origin::default()
@@ -683,7 +690,7 @@ impl<'a> Analyzer<'a> {
                 self.expr(lo);
                 self.expr(hi);
                 // Slicing a `String` views the string's own storage; slicing a view looks through it.
-                if base.ty.is_second_class() { self.expr(base) } else { self.place_origin(base) }
+                if is_view(&base.ty) { self.expr(base) } else { self.place_origin(base) }
             }
             // A `str` view of a `String` views the string's storage: the string's own place when it is owned,
             // or whatever a view of a string already views.
@@ -837,14 +844,20 @@ impl<'a> Analyzer<'a> {
                     // An empty container owns its (empty) buffer; storing it borrows nothing. The same holds for
                     // a container with a stored allocator.
                     // A value read out of raw memory is whatever was stored there; unsafe code answers for it.
+                    tir::Builtin::RawRead if e.ty.is_second_class() => {
+                        // Reading a retained view out of raw backing storage (e.g. List.pop)
+                        // does not magically make it static. Carry the input buffer’s origins.
+                        let mut origin = self.place_origin(&args[0]);
+                        origin.direct.clear();
+                        origin
+                    }
                     tir::Builtin::RawRead => Origin::default(),
+                    tir::Builtin::HeapNew | tir::Builtin::HeapNewIn => origins.pop().unwrap_or_default(),
                     // The names of the target and the profile are static strings, like a literal.
                     tir::Builtin::TargetOs | tir::Builtin::TargetArch | tir::Builtin::BuildProfile => Origin::default(),
-                    tir::Builtin::ListNew
-                    | tir::Builtin::MapNew
-                    | tir::Builtin::ListNewIn
-                    | tir::Builtin::MapNewIn
-                    | tir::Builtin::HeapNewIn => Origin::default(),
+                    tir::Builtin::ListNew | tir::Builtin::MapNew | tir::Builtin::ListNewIn | tir::Builtin::MapNewIn => {
+                        Origin::default()
+                    }
                     _ => Origin::temp(),
                 }
             }
@@ -877,7 +890,33 @@ impl<'a> Analyzer<'a> {
                 );
                 let mut origins = Vec::with_capacity(args.len());
                 for (i, arg) in args.iter().enumerate() {
-                    origins.push(if i == 0 && receiver_view { self.argument_storage(arg) } else { self.expr(arg) });
+                    origins.push(if i == 0 && receiver_view {
+                        let mut o = self.argument_storage(arg);
+                        // A slice or reference into a locally owned container cannot escape even if
+                        // its *elements* already contain a static or caller-provided view.
+                        if arg.ty.is_second_class()
+                            && !is_view(&arg.ty)
+                            && matches!(
+                                m,
+                                tir::Method::AsSlice
+                                    | tir::Method::ListLast
+                                    | tir::Method::ListFirst
+                                    | tir::Method::ListFirstMut
+                                    | tir::Method::ListLastMut
+                                    | tir::Method::ListGet
+                                    | tir::Method::ListGetMut
+                                    | tir::Method::MapGet
+                                    | tir::Method::MapGetMut
+                                    | tir::Method::MapGetOrInsert
+                                    | tir::Method::MapGetOr
+                            )
+                        {
+                            o.join(&self.place_origin(arg));
+                        }
+                        o
+                    } else {
+                        self.expr(arg)
+                    });
                 }
                 if args.first().is_some_and(|a| a.ty.is_second_class()) {
                     for (i, arg) in args.iter().enumerate().skip(1) {
@@ -909,7 +948,10 @@ impl<'a> Analyzer<'a> {
                     | tir::Method::Iter
                     | tir::Method::IterMut
                     | tir::Method::IterNext
-                    | tir::Method::IterNextBack => origins.into_iter().next().unwrap_or_default(),
+                    | tir::Method::IterNextBack
+                    | tir::Method::IntoIter | tir::Method::ListPop | tir::Method::ListRemove
+                    | tir::Method::ListSwapRemove | tir::Method::ListSplitOff | tir::Method::ListDrain
+                    => origins.into_iter().next().unwrap_or_default(),
                     _ => Origin::temp(),
                 }
             }
@@ -1032,6 +1074,12 @@ impl<'a> Analyzer<'a> {
                 let origin = self.expr(value);
                 if place.ty.is_second_class() {
                     self.store(place, &origin, value.span, true);
+                } else if let K::Local(id) = place.kind && matches!(place.ty, tir::Ty::CPtr(_)) {
+                    if self.conditional_depth == 0 && self.loops.is_empty() {
+                        self.bindings[id.0] = Some(origin);
+                    } else {
+                        self.bindings[id.0].get_or_insert_with(Origin::default).join(&origin);
+                    }
                 }
                 self.place_origin(place);
                 Origin::default()
@@ -1041,6 +1089,10 @@ impl<'a> Analyzer<'a> {
                 self.expr(value);
                 self.place_origin(place);
                 Origin::default()
+            }
+            K::Binary(tir::BinOp::Add | tir::BinOp::Sub, p, n) if matches!(p.ty, tir::Ty::CPtr(_)) => {
+                self.expr(n);
+                self.place_origin(p)
             }
             K::Binary(_, l, r) => {
                 self.expr(l);

@@ -61,6 +61,7 @@ A `[profile.<name>]` table accepts exactly these keys:
 | --- | --- | --- |
 | `inherits` | a profile name (custom profiles only) | required for a custom profile |
 | `opt-level` | `0`, `1`, `2`, `3`, `"s"`, `"z"` | inherited |
+| `cold-units` | `true` or `false`: split one-shot initialization and panic-only leaves into a separate O1 unit | inherited; false by default |
 | `target-cpu` | `"generic"` or a supported named baseline (see [SIMD](simd.md)) | inherited; built-ins use `"generic"` |
 | `debug` | `true`, `false` | inherited |
 | `debug-assertions` | `true`, `false` | inherited |
@@ -189,3 +190,19 @@ elements. The proof uses the target's integer widths and a bounded analysis of a
 evaluated expressions; it does not guess ranges for mutable locals. Division by zero,
 signed minimum divided by -1, invalid shifts, and out-of-range indices retain their
 normal checks whenever the corresponding condition cannot be ruled out.
+
+
+### Opting into cold units
+
+```toml
+[profile.compact-build]
+inherits = "release"
+cold-units = true
+```
+
+A multi-unit O2/O3 executable groups its non-exported static initializer and functions whose
+only expression is a panic into one O1 unit. Main, exported functions and all other definitions
+keep the requested level; a name like `cold` alone does not classify anything. The stable
+partition depends on symbols, not worker count. Verbose output reports the actual level per
+unit. Single-module, LTO, archive, O0/O1 and size-oriented builds stay uniform. Leave this option
+off unless measuring your application shows a worthwhile compile-time / runtime tradeoff.

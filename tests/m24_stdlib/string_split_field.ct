@@ -1,4 +1,4 @@
-//@ compile-fail
+//@ run
 
 // Split and Lines retain their original text when held in a field.
 struct Holder {
@@ -7,5 +7,5 @@ struct Holder {
 }
 
 fn main() {
-    let _: List<str> = List<str>.new() //~ E0120
+    let _: List<str> = List<str>.new()
 }
