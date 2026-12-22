@@ -2894,7 +2894,7 @@ fn target_table(section: &str) -> Option<Result<(Platform, TargetKind), String>>
     let kind_name = parts.next().unwrap_or("");
     if platform_name.is_empty() || kind_name.is_empty() || parts.next().is_some() {
         return Some(Err(format!(
-            "a target table is `[target.<platform>.<kind>]` with platform `windows`, `linux`, `macos`, `wasi`, `browser`, or `unix` \
+            "a target table is `[target.<platform>.<kind>]` with platform `windows`, `linux`, `macos`, `wasi`, `browser`, `android`, `ios`, or `unix` \
              and kind `dependencies`, `dev-dependencies`, `link`, or `foreign.<registry>`, found `[{section}]`"
         )));
     }

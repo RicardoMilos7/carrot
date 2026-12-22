@@ -25,9 +25,15 @@ links. When a platform, a check, or a gap changes, update this page in the same 
 | Browser | wasm32 | `wasm32-browser` | Preview target | [Browser conformance](../tests/wasm_browser_compiler/README.md) checks Node and headless Chromium on Linux; the freestanding module needs a JavaScript loader, not WASI |
 | other OS or 32-bit | — | — | Unsupported | `carrot_test_driver check_platform` reports a skip, and nothing in the build or the suite exercises it |
 
-The compiler targets the host it runs on unless `--target <triple>` names another of the six platforms above
-(`spec/cross-compilation.md`): `carrot build --target` writes that platform's object file and links it with a clang
-driver and sysroot the user supplies, and no CI job runs those six native cross-target artifacts directly. The separate WASI Preview 1 suite runs
+Android and iOS are cross-build targets, not compiler hosts. Android 10+ uses
+`aarch64-linux-android` (arm64-v8a) or `x86_64-linux-android` (x86-64); iOS 15+ uses
+`aarch64-apple-ios` (device) or `aarch64-apple-ios-sim` (Apple Silicon Simulator).
+Mobile apps link a Carrot archive into an SDK host; the desktop compiler conformance below is not a claim that the
+full standard library runs in a mobile app sandbox. [Cross-compilation](../spec/cross-compilation.md) describes the
+SDK requirements and the mobile archive checks.
+
+The compiler targets the host it runs on unless `--target <triple>` names another platform:
+`carrot build --target` writes that platform's object file and links it with a Clang driver and sysroot the user supplies. The separate WASI Preview 1 suite runs
 the produced WebAssembly command under a WASI runtime; its capabilities and limitations are in
 [the WASI specification](../spec/wasm.md). The browser target instead uses a freestanding module and an ES module loader;
 see [the browser specification](../spec/wasm-browser.md) for available APIs and current restrictions. "Tested" means the full conformance suite (m01-m24 and the stage 2 folders) passes in the

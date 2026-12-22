@@ -236,7 +236,8 @@ dependency, so it imports the package's public API via standard `use <package>.<
 - **`--bin <name>` / existence errors.** `build --bin`, `run --bin`, and `check --bin` act on one named binary
   target; an unknown name lists the package's binaries with the closest suggested (PKG58). `build --bins` and
   `check --bins` take every binary (for `build` that is also the default when there are several).
-- **`--lib`.** `build --lib` builds only a `[lib]` package's artifact and refuses a package without one;
+- **`--lib`.** `build --lib` builds only a `[lib]` package's artifact and refuses a package without one.
+  A standalone `.ct` file instead produces a static archive without a process entry point ([LB3](library.md));
   `check --lib` checks only the library the way `--tests` checks a library; `test --lib` runs only the
   library's own `test` blocks, skipping integration and doc tests. `test --doc` and `test --test <name>` keep
   their meanings (BT10).

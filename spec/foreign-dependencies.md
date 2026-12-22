@@ -10,7 +10,7 @@ transitive packages for all supported targets, regardless of which generated bin
 
 In `carrot.toml`, use one of `[foreign.npm]`, `[foreign.pypi]`, `[foreign.crates]`, or `[foreign.maven]` — or their
 target-specific forms `[target.<platform>.foreign.<registry>]` where `<platform>` is `windows`, `linux`, `macos`,
-`wasi`, `browser`, or `unix` (PKG27).
+`wasi`, `browser`, `android`, `ios`, or `unix` (PKG27).
 The key is the Carrot module name. The short form uses that name as the registry package name. The inline form gives
 the external `package` name, a `version` requirement, and registry-specific options.
 
@@ -98,7 +98,7 @@ The declared artifacts and generated adapters are compilation dependencies. Chan
 
 The foreign edit form is `carrot add <alias> --foreign <registry> --version <requirement>` with optional
 `--package <coordinate>`, repeated `--foreign-option <key=TOML-value>`, `--target <platform|triple>`, `--offline`,
-and `--manifest-path <path>`. A platform key (`windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`) declares into
+and `--manifest-path <path>`. A platform key (`windows`, `linux`, `macos`, `wasi`, `browser`, `android`, `ios`, or `unix`) declares into
 `[target.<platform>.foreign.<registry>]` (inactive platforms are validated without fetching on non-matching hosts); a
 build target triple prepares bindings for that target, and both forms may be given together. For registry crates,
 `--features` and `--no-default-features` are conveniences.

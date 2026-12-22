@@ -110,6 +110,12 @@ mod tests {
         for name in ["unix", "linux", "macos", "windows", "wasi", "browser", "android", "ios"] {
             assert_eq!(Platform::parse(name).unwrap().as_str(), name);
         }
+        for mobile in ["android", "ios"] {
+            let host = Host { os: mobile };
+            assert!(Platform::Unix.matches(host));
+            assert!(Platform::parse(mobile).unwrap().matches(host));
+            assert!(!Platform::Linux.matches(host) && !Platform::Macos.matches(host));
+        }
         assert!(Platform::Browser.matches(BROWSER) && !Platform::Browser.matches(WASI));
         assert!(!Platform::Unix.matches(BROWSER) && !Platform::Wasi.matches(BROWSER));
         assert!(Platform::Unix.matches(LINUX) && Platform::Unix.matches(MAC) && !Platform::Unix.matches(WINDOWS));
@@ -124,7 +130,7 @@ mod tests {
     fn unknown_platforms_are_errors() {
         let error = Platform::parse("wasm").unwrap_err();
         assert!(error.contains("unknown target platform `wasm`"), "{error}");
-        assert!(error.contains("windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`"), "{error}");
+        assert!(error.contains("`android`, `ios`, or `unix`"), "{error}");
         assert!(Platform::parse("Windows").is_err());
         assert!(Platform::parse("").is_err());
     }

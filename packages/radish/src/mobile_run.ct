@@ -531,6 +531,7 @@ where
         }
         if kind == 25 {
             self.driver.program.tree.release()
+            self.driver.program.tree.pointer.last_id = 0
             let _ = self.driver.program.dispatch(Input.Leave)
             return 1
         }
@@ -561,7 +562,10 @@ where
             }
         }
         let input = match kind {
-            1 => Input.Move(x, y),
+            // Native touch moves follow the same capture path as mouse moves.
+            // That path synthesizes Drag and drives built-in sliders, whereas
+            // dispatching Drag directly would route to the focused control.
+            1 | 12 => Input.Move(x, y),
             2 => if mobile_modifiers(a).shift { Input.ShiftDown(x, y) } else { Input.Down(x, y) }
             3 => Input.Up(x, y),
             5 => Input.KeyDown(mobile_key(text.as_str()), mobile_modifiers(a)),
@@ -571,7 +575,6 @@ where
             9 => Input.Blur,
             10 => Input.Enter,
             11 => Input.Leave,
-            12 => Input.Drag(x, y),
             13 => Input.DoubleClick(x, y),
             14 => Input.ContextMenu(x, y),
             _ => return -2,

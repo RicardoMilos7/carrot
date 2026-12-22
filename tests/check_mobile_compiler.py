@@ -139,6 +139,7 @@ def main():
     parser.add_argument("--carrot", type=Path, required=True)
     parser.add_argument("--llvm-bin", type=Path, required=True, help="directory with llvm-ar and llvm-nm")
     parser.add_argument("--ndk", type=Path, help="NDK LLVM host bin directory with clang")
+    parser.add_argument("--release", action="store_true", help="exercise release-profile code generation")
     parser.add_argument("--xcode", action="store_true", help="also link both Apple SDK variants via xcrun")
     args = parser.parse_args()
     carrot = args.carrot.resolve()
@@ -146,6 +147,7 @@ def main():
     llvm_ar = args.llvm_bin.resolve() / f"llvm-ar{suffix}"
     llvm_nm = args.llvm_bin.resolve() / f"llvm-nm{suffix}"
     env = dict(os.environ, CARROT_AR=str(llvm_ar))
+    profile = ("--release",) if args.release else ()
     with tempfile.TemporaryDirectory(prefix="carrot-mobile-compiler-") as directory:
         root = Path(directory)
         host = fixture(root)
@@ -155,10 +157,10 @@ def main():
                 FIXTURE.replace("SPEC", mobile_fact_check(triple, system)),
                 encoding="utf-8",
             )
-            run(carrot, "check", "--lib", source, "--target", triple, "-j", "1", cwd=root, env=env)
+            run(carrot, "check", "--lib", source, "--target", triple, "-j", "1", *profile, cwd=root, env=env)
             output = root / f"lib{triple}.a"
             run(carrot, "build", "--lib", source, "--target", triple, "--emit", "obj", "-o", output,
-                "-j", "1", cwd=root, env=env)
+                "-j", "1", *profile, cwd=root, env=env)
             members = run(llvm_ar, "t", output).splitlines()
             assert len(members) == 1, f"expected one relocatable object, got {members}"
             extracted = root / triple

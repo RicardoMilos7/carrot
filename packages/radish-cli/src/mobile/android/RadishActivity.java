@@ -39,7 +39,7 @@ public final class RadishActivity extends Activity {
     private static final String TAG = "RadishMobile";
     static final int MOVE = 1, DOWN = 2, UP = 3, SCROLL = 4;
     static final int KEY_DOWN = 5, KEY_UP = 6, TEXT = 7, PREEDIT = 8, BLUR = 9;
-    static final int ENTER_POINTER = 10, LEAVE_POINTER = 11, DRAG = 12, DOUBLE_CLICK = 13;
+    static final int ENTER_POINTER = 10, LEAVE_POINTER = 11, DRAG = 12;
     static final int CONTEXT_MENU = 14, ACCESS_FOCUS = 15, ACCESS_ACTIVATE = 16, ACCESS_NUMBER = 17;
     static final int ACCESS_TEXT = 19, BACK = 20, SELECT = 22, REPLACE = 23, ACCESS_SCROLL = 24;
     static final int CANCEL_POINTER = 25;
@@ -156,8 +156,6 @@ public final class RadishActivity extends Activity {
         private int pointer = -1;
         private float pressX, pressY, lastX, lastY;
         private boolean touch, hasScrollTarget, pan, longPress;
-        private long tapAt;
-        private float tapX, tapY;
         private int dead;
         private int editingId;
         private boolean showKeyboardOnFrame;
@@ -469,24 +467,13 @@ public final class RadishActivity extends Activity {
                         if (touch && Math.hypot(e.getX(index) - pressX, e.getY(index) - pressY)
                                 < gestures.getScaledTouchSlop()) {
                             performClick();
-                            long now = e.getEventTime();
-                            if (tapAt != 0 && now - tapAt <= ViewConfiguration.getDoubleTapTimeout() &&
-                                    Math.hypot(pressX - tapX, pressY - tapY) <= gestures.getScaledDoubleTapSlop()) {
-                                pointerEvent(DOUBLE_CLICK, e, index);
-                                tapAt = 0;
-                            } else {
-                                tapAt = now;
-                                tapX = pressX;
-                                tapY = pressY;
-                            }
-                        } else tapAt = 0;
-                    } else tapAt = 0;
+                        }
+                    }
                     pointer = -1;
                     pan = longPress = false;
                     return true;
                 case MotionEvent.ACTION_CANCEL:
                     cancelPointer();
-                    tapAt = 0;
                     return true;
                 default:
                     return super.onTouchEvent(e);

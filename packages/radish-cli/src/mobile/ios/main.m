@@ -16,7 +16,7 @@ enum {
     RDDown = RADISH_MOBILE_DOWN, RDUp = RADISH_MOBILE_UP, RDWheel = RADISH_MOBILE_SCROLL,
     RDKeyDown = RADISH_MOBILE_KEY_DOWN, RDKeyUp = RADISH_MOBILE_KEY_UP,
     RDText = RADISH_MOBILE_TEXT, RDPreedit = RADISH_MOBILE_PREEDIT, RDDrag = RADISH_MOBILE_DRAG,
-    RDDouble = RADISH_MOBILE_DOUBLE_CLICK, RDContext = RADISH_MOBILE_CONTEXT_MENU,
+    RDContext = RADISH_MOBILE_CONTEXT_MENU,
     RDFocus = RADISH_MOBILE_ACCESS_FOCUS, RDActivate = RADISH_MOBILE_ACCESS_ACTIVATE,
     RDNumber = RADISH_MOBILE_ACCESS_NUMBER, RDForeground = RADISH_MOBILE_FOREGROUND,
     RDBack = RADISH_MOBILE_BACK, RDRedraw = RADISH_MOBILE_INVALIDATE,
@@ -984,10 +984,11 @@ static UIAccessibilityTraits NodeTraits(NSDictionary *node) {
     if (!_panning && _scroller && !_directDrag) {
         dx = _touchStart.x - point.x;
         dy = _touchStart.y - point.y;
-        if (hypot(dx, dy) >= 8) {
-            [self simple:RDCancelPointer a:0];
-            _panning = YES;
-        }
+        // Classify a touch inside a scroller before forwarding movement.
+        // Small scroll attempts must not first drag a pressed widget.
+        if (hypot(dx, dy) < 8) return;
+        [self simple:RDCancelPointer a:0];
+        _panning = YES;
     }
     if (_panning) {
         [self send:RDWheel x:_touchStart.x y:_touchStart.y a:radish_ios_scroll_delta(dx)
@@ -1005,8 +1006,8 @@ static UIAccessibilityTraits NodeTraits(NSDictionary *node) {
         CGPoint point = [_touch locationInView:self];
         _keyboardAllowed = YES;
         _editorDirty = YES;
+        // Radish owns the tap history and derives double-click from Up.
         [self send:RDUp x:point.x y:point.y a:0 b:0 text:nil];
-        if (_touch.tapCount == 2) [self send:RDDouble x:point.x y:point.y a:0 b:0 text:nil];
     }
     _touch = nil;
     _contextOpened = NO;

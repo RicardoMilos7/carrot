@@ -16,7 +16,7 @@ priv use radish.{
     mobile_resize,
     mobile_stop,
     mount_mobile,
-    text,
+    slider,
     text_input,
 }
 
@@ -24,12 +24,14 @@ priv enum MobileTestMessage : Clone {
     Count,
     Field(String),
     Secret(String),
+    Level(f64),
 }
 
 priv struct MobileTestModel {
     count: i32,
     field: String,
     secret: String,
+    level: f64,
 }
 
 MobileTestModel : App<MobileTestMessage> {
@@ -45,7 +47,10 @@ MobileTestModel : App<MobileTestMessage> {
                 .height(40.0)
                 .password()
                 .key("secret"),
-            text<MobileTestMessage>("Ready"),
+            slider<MobileTestMessage>(if self.level > 0.75 { "Dragged" } else { "Level" }, self.level)
+                .on_change(|value| MobileTestMessage.Level(value))
+                .height(40.0)
+                .key("level"),
         ])
     }
 
@@ -54,6 +59,7 @@ MobileTestModel : App<MobileTestMessage> {
             MobileTestMessage.Count => { self.count += 1 }
             MobileTestMessage.Field(value) => { self.field = value }
             MobileTestMessage.Secret(value) => { self.secret = value }
+            MobileTestMessage.Level(value) => { self.level = value }
         }
     }
 
@@ -67,7 +73,7 @@ MobileTestModel : App<MobileTestMessage> {
 }
 
 priv fn fixture_model(): MobileTestModel {
-    MobileTestModel { count: 0, field: String.from("a🍓z"), secret: String.from("private secret") }
+    MobileTestModel { count: 0, field: String.from("a🍓z"), secret: String.from("private secret"), level: 0.0 }
 }
 
 priv fn test_event(kind: i32, x: f64 = 0.0, y: f64 = 0.0, a: i32 = 0, b: i32 = 0, text: str = ""): i32 {
@@ -146,6 +152,13 @@ test "mobile input cancels pointer capture and preserves model across lifecycle"
     let _ = test_frame()
     assert(test_access().contains("Count: 111"))?
     assert_eq(test_event(20), 0)?
+    // Frame capture continues to drive the slider while the finger moves
+    // off its initial position, rather than routing the drag to focus.
+    let _ = test_event(2, 20.0, 140.0)
+    let _ = test_event(12, 180.0, 140.0)
+    let _ = test_event(3, 180.0, 140.0)
+    let _ = test_frame()
+    assert(test_access().contains("Dragged"))?
     unsafe { mobile_stop() }
 }
 
