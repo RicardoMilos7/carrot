@@ -21,7 +21,7 @@ enum {
     RDNumber = RADISH_MOBILE_ACCESS_NUMBER, RDForeground = RADISH_MOBILE_FOREGROUND,
     RDBack = RADISH_MOBILE_BACK, RDRedraw = RADISH_MOBILE_INVALIDATE,
     RDSelect = RADISH_MOBILE_SELECT, RDReplace = RADISH_MOBILE_REPLACE,
-    RDScroll = RADISH_MOBILE_ACCESS_SCROLL, RDCancelPointer = 25,
+    RDScroll = RADISH_MOBILE_ACCESS_SCROLL, RDCancelPointer = RADISH_MOBILE_CANCEL_POINTER,
 };
 
 static NSString *Text(id value) {
@@ -635,13 +635,13 @@ static NSRange Difference(NSString *previous, NSString *present, NSRange *replac
         _editorID = nodeID;
         _editingSecure = secure;
         _editor.hidden = NO;
-        _editor.accessibilityLabel = Text(node[@"name"]);
         _editor.isAccessibilityElement = YES;
     }
 
     // Bound a transparent first responder to the visual field so UIKit can
     // anchor its input UI. A temporarily clipped focus must not hide the IME.
     CGRect rect = CGRectIntersection(NodeFrame(node), self.bounds);
+    _editor.accessibilityLabel = Text(node[@"name"]);
     _editor.frame = !CGRectIsNull(rect) && !CGRectIsEmpty(rect) ? rect : CGRectMake(0, 0, 1, 1);
     if (!_composing || switching) {
         NSString *text = Text(_editorState[@"text"]);
@@ -735,7 +735,7 @@ static NSRange Difference(NSString *previous, NSString *present, NSRange *replac
             if (a >= 0 && a <= INT32_MAX && b >= 0 && b <= INT32_MAX) {
                 int32_t status = [self send:RDReplace x:_editorID y:0 a:(int32_t)a b:(int32_t)b
                                        text:[present substringWithRange:replacement]];
-                if (status >= 0) {
+                if (status > 0) {
                     _committed = present;
                     [self selection:editor forText:present];
                 }
@@ -1021,7 +1021,7 @@ static UIAccessibilityTraits NodeTraits(NSDictionary *node) {
 }
 
 - (void)longPressed:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan || !_touch || _panning || _directDrag) return;
+    if (gesture.state != UIGestureRecognizerStateBegan || !_touch || _panning) return;
     _contextOpened = YES;
     [self simple:RDCancelPointer a:0];
     CGPoint point = [gesture locationInView:self];
@@ -1031,6 +1031,17 @@ static UIAccessibilityTraits NodeTraits(NSDictionary *node) {
 - (BOOL)accessibilityPerformEscape {
     if (!_active || !_started) return NO;
     if (_editor) [self flushEditor];
+    if (_composing) {
+        // The first Escape cancels marked text without resigning the editor.
+        // Set rather than unmark: unmarkText itself would commit the candidate.
+        _syncEditor = YES;
+        SetEditorText(_editor, _committed ?: @"");
+        _syncEditor = NO;
+        _composing = NO;
+        [self send:RDPreedit x:0 y:0 a:0 b:0 text:@""];
+        _editorDirty = YES;
+        return YES;
+    }
     if ([self simple:RDBack a:0] > 0) {
         _keyboardAllowed = NO;
         [self endEditor];
