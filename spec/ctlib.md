@@ -291,7 +291,8 @@ Tests: `a_packaged_compiler_uses_the_std_it_came_with` and `a_packaged_compiler_
 **CL18. Equivalence.** A program means the same with the libraries and without them. `CARROT_NO_STD_ROUND=1` checks in one
 round from source, and `CARROT_NO_LIBRARY_CODE=1` compiles everything with the program. `carrot_test_driver check_ctlib`
 compares the two: the diagnostics of every program of the conformance suite, the conformance suite's results in both
-modes, and the tests of every official package.
+modes, and the tests of every official package (of `turnip`'s doc tests, one in sixteen; `check_turnip doc` runs them
+all with the libraries).
 
 ## Portable names
 

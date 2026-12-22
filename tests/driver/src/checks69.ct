@@ -57,6 +57,12 @@ fn run_job69(carrot: str, root: str, job: &Job69): Option<String> {
     }
     let libraries = run_command(carrot, &job.args, root, &none, "", 1800)
     let (with, without) = (report69(&libraries), report69(&source))
+    if !job.exact && succeeded(&libraries) {
+        // The first line says only that the tests failed; the end says which.
+        let lines = text_lines(without.as_str())
+        let from = lines.len().saturating_sub(40)
+        return Option.Some(format("{} from source fails:\n{}", job.label, lines[from..lines.len()].join("\n")))
+    }
     if job.exact && with == without || !job.exact && !succeeded(&libraries) {
         return Option.None
     }
@@ -155,9 +161,21 @@ fn check_ctlib(_args: &List<String>): i32 {
         Result.Ok(entries) => {
             for name in entries.iter() {
                 let dir = format("packages/{}", name)
-                if is_file(format("{}/{}/carrot.toml", root, dir).as_str()) {
-                    let args = List<String>.from(["test".to_string(), dir.clone()])
-                    packages.push(Job69 { label: format("carrot test {}", dir), args: args, exact: false })
+                if !is_file(format("{}/{}/carrot.toml", root, dir).as_str()) {
+                    continue
+                }
+                // Turnip has over a thousand doc tests, each a server compiled from source: together they take longer
+                // than every other package. `check_turnip doc` runs them all with the libraries; here a part of them
+                // is enough beside the package's own tests.
+                let runs = if name.as_str() == "turnip" {
+                    ["test --lib".to_string(), "test --doc --shard 1/16".to_string()].to_list()
+                } else {
+                    ["test".to_string()].to_list()
+                }
+                for run in runs.iter() {
+                    let command = format("{} {}", run, dir)
+                    let args: List<String> = command.split(" ").map(|part| part.to_string()).collect()
+                    packages.push(Job69 { label: format("carrot {}", command), args: args, exact: false })
                 }
             }
         }

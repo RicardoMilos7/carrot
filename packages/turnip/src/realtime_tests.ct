@@ -178,7 +178,7 @@ test "websocket and event stream over a real socket, with a shutdown that ends b
         .get("/ws", |ws: WebSocketUpgrade| {
             ws
                 .ping_every(Duration.from_millis(30))
-                .idle_timeout(Duration.from_millis(200))
+                .idle_timeout(Duration.from_secs(1))
                 .on_upgrade(
                     |socket: Socket| {
                         let mut socket = socket
@@ -201,8 +201,8 @@ test "websocket and event stream over a real socket, with a shutdown that ends b
     let address = running.address.clone()
     let mut socket = websocket.connect(format("ws://{}/ws", address).as_str()).unwrap()
     socket.set_read_timeout(Option.Some(Duration.from_secs(5)))
-    // Longer than the idle timeout: the pings and their pongs keep it open.
-    for _i in 0..3 {
+    // Longer than the idle timeout in all, and each pause much shorter: the pings and their pongs keep it open.
+    for _i in 0..6 {
         socket.send_text("over tcp").unwrap()
         loop {
             match socket.recv().unwrap() {
@@ -213,7 +213,7 @@ test "websocket and event stream over a real socket, with a shutdown that ends b
                 else => {}
             }
         }
-        sleep(Duration.from_millis(100))
+        sleep(Duration.from_millis(200))
     }
     socket.close(CloseCode.Normal, "done").unwrap()
     let mut still = websocket.connect(format("ws://{}/still", address).as_str()).unwrap()

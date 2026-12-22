@@ -180,7 +180,14 @@ App : Handler {
             "/echo" => ServerResponse.upgrade("echo").with_upgrade(Echo { greeting: "hi;".to_string() }),
             "/split" => ServerResponse.upgrade("split").with_upgrade(SplitEcho {}),
             "/slow" => {
-                sleep(Duration.from_millis(200))
+                // Tells the test that it runs, and ends once the test says so.
+                self.live.get().store(false)
+                for _ in 0..2000 {
+                    if self.live.get().load() {
+                        break
+                    }
+                    sleep(Duration.from_millis(5))
+                }
                 ServerResponse.ok("slow")
             }
             "/204" => ServerResponse.empty(204).with_header("Content-Length", "9"),
@@ -633,9 +640,11 @@ test "a request in progress finishes, and the drain deadline cuts a stuck one" {
     slow.write_all("GET /slow HTTP/1.1\r\nHost: t\r\n\r\n".as_bytes()).unwrap()
     let mut stuck = dial(server.addr.as_str())
     stuck.write_all("POST /len HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nab".as_bytes()).unwrap()
+    assert(wait_until_false(&server.live))?
     sleep(Duration.from_millis(80))
     let started = Instant.now()
     server.stop.shutdown()
+    server.live.get().store(true)
     let answer = read_all(&mut slow)
     assert(answer.as_str().contains("Connection: close\r\n") && answer.as_str().ends_with("slow"))?
     let _ = read_all(&mut stuck)

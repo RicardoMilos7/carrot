@@ -90,7 +90,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:6f12bee3c12f21dbfda4045e922089f4efa0a87551a6c017f96cdc7a8caf6816"
+checksum = "sha256:a9f21a6306e67516c076f88d4267819b2332fbd0a3d69e28c35d998253bc0736"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]

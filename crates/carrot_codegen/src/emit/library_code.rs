@@ -306,11 +306,15 @@ pub fn library_defines(program: &carrot_tir::Program, opts: &crate::Options) -> 
     };
     let reach = selection.reachable();
     let mut layout = LayoutCache::default();
+    let indirect_params = crate::target_triple()
+        .is_ok_and(|triple| super::carrot_abi::passes_large_params_indirectly(&triple.as_str().to_string_lossy()));
     program
         .functions
         .made()
         .filter(|&(i, f)| {
-            selection.is_own_library_function(i) && reach.functions[i] && !layout.signature_is_large(program, f)
+            selection.is_own_library_function(i)
+                && reach.functions[i]
+                && !layout.signature_is_large(program, f, indirect_params)
         })
         .map(|(_, f)| f.name.clone())
         .collect()
@@ -323,12 +327,22 @@ struct LayoutCache {
 }
 
 impl LayoutCache {
-    fn signature_is_large(&mut self, program: &carrot_tir::Program, f: &carrot_tir::Function) -> bool {
+    /// Whether `legalize.rs` rewrites the signature of `f`. With `indirect_params` a large parameter is already a
+    /// pointer in the emitted signature (`carrot_abi.rs`), so only the result can be large.
+    fn signature_is_large(
+        &mut self,
+        program: &carrot_tir::Program,
+        f: &carrot_tir::Function,
+        indirect_params: bool,
+    ) -> bool {
         if self
             .ty_layout(program, &f.ret)
             .is_some_and(|(_, _, leaves)| leaves >= crate::legalize::LARGE_AGGREGATE_LEAVES)
         {
             return true;
+        }
+        if indirect_params {
+            return false;
         }
         f.params.iter().any(|p| {
             let local = &f.locals[p.0];
@@ -526,6 +540,31 @@ mod tests {
             consts: 0,
         });
         program
+    }
+
+    #[test]
+    fn a_large_parameter_passed_indirectly_leaves_the_signature_alone() {
+        let array = tir::Ty::Array(Box::new(tir::Ty::Int(tir::IntTy::I64)), crate::legalize::LARGE_AGGREGATE_LEAVES);
+        let program = program(vec![function("main", &[])], vec![None]);
+        let large = |f: &tir::Function, indirect| LayoutCache::default().signature_is_large(&program, f, indirect);
+        let mut takes = function("takes", &[]);
+        takes.params = vec![tir::LocalId(0)];
+        let local = tir::Local {
+            name: "values".into(),
+            ty: array.clone(),
+            mutable: false,
+            by_ref: false,
+            ref_param: false,
+            kind: tir::LocalKind::OwnParam,
+            span: span(),
+        };
+        let body = tir::Block { stmts: Vec::new(), tail: None, close: span() };
+        takes.code = tir::Code::new(vec![local], body).into();
+        assert!(large(&takes, false));
+        assert!(!large(&takes, true));
+        let mut returns = function("returns", &[]);
+        returns.ret = array;
+        assert!(large(&returns, true), "a large result is still returned through a pointer the pass adds");
     }
 
     fn flags(program: &tir::Program, import: bool) -> (Vec<bool>, Vec<bool>) {

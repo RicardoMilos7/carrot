@@ -3,6 +3,7 @@
 //! instances of generic types).
 
 use crate::builtins::{builtin, builtin_type};
+use crate::derives::parse_derives;
 use crate::generics::{
     BUILTIN_INTERFACES, Bound, GenericAdt, GenericFn, IfaceMethod, InterfaceInfo, param_ty, projection_owner,
 };
@@ -164,7 +165,9 @@ impl<'t> Sema<'t> {
                     repr_c: s.repr_c,
                     is_union: s.is_union,
                     packed: s.packed,
-                    derives: tir::Derives::default(),
+                    // An impl block on `Holder<List<T>>` makes a `List` of this type before the types are resolved,
+                    // and that instance gets the implementations whose `where` clauses hold when it is made.
+                    derives: parse_derives(&s.derives),
                     drop_method: None,
                     lang: None,
                 });
@@ -185,7 +188,7 @@ impl<'t> Sema<'t> {
                     lang: None,
                     name: full.clone(),
                     variants: Vec::new(),
-                    derives: tir::Derives::default(),
+                    derives: parse_derives(&e.derives),
                     drop_method: None,
                 });
                 self.globals.enum_refs.push(adt(id));

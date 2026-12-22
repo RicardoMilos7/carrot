@@ -19,6 +19,7 @@ The `http` package provides an HTTP/1.1 server alongside the HTTP/1.1 client (`s
 - `handler.ct` — `Handler`, `IntoResponse`, `ServerBody`, `ServerRequest`, `ServerResponse`, `Extensions`, `Router`
 - `middleware.ct` — composable `Handler` wrappers (`Cors`, `ErrorHandler`, `RequestLogger`, `Timeout`)
 - `server.ct` — `Server`, `ServerConfig`, `ShutdownHandle`, the accept loop, limits, graceful shutdown
+- `tasks.ct` — the tasks a server started and joins when it stops
 - `conn.ct`, `encode.ct`, `io.ct`, `poll.ct` — one connection: reading heads, writing responses, waiting
 - `body.ct` — `RequestBody`, `BodyMode`, `BodySource`, `BodyStream`
 - `upgrade.ct` — `UpgradeHandler`, `Upgraded`, `UpgradedReader`, `UpgradedWriter`

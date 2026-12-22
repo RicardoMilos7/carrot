@@ -34,6 +34,7 @@ use response
 use response.{Body, Conn, Idle, Response}
 use server
 use server.{Server, ServerConfig, ShutdownHandle}
+use tasks
 use upgrade
 use upgrade.{UpgradeHandler, Upgraded, UpgradedReader, UpgradedWriter}
 use url

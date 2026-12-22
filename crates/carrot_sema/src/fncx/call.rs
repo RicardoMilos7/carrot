@@ -2112,6 +2112,11 @@ impl FnCx<'_> {
                     return self.args_then_error(args, span);
                 }
             }
+            // `Option<T>: Show where T: Show` also covers `Option<!>`, because `!` meets every bound. No value of `!`
+            // exists, so the instance's `inner.show()` is never reached; the generic body has checked the call.
+            if recv_ty == Ty::Never && self.subst.iter().any(|(_, ty)| *ty == Ty::Never) {
+                return mk(tir::ExprKind::Builtin(Builtin::Unreachable, Vec::new()), Ty::Never, span);
+            }
             self.report_no_method(&recv_ty, &name.name, name.span);
             return self.args_then_error(args, span);
         };

@@ -7,6 +7,7 @@ priv use conn.{__State, __serve_connection}
 priv use errors.{HttpError, __io_failure}
 priv use h2_server.{Http2Limits}
 priv use handler.{Handler, ServerRequest, ServerResponse}
+priv use tasks.{__Tasks}
 priv use wire.{MAX_HEADERS, MAX_HEAD_BYTES, ParseMode}
 
 // ----- server configuration (HS10) -----------------------------------------------------------------------------
@@ -395,6 +396,7 @@ Server {
         let shared_handler = Shared.new(handler)
         let cut = Shared.new(AtomicBool.new(false))
         let open = Shared.new(AtomicUsize.new(0))
+        let mut connections = __Tasks.new()
         let state = Shared.new(__State {
             config: self.config.clone(),
             stop: self.stop.clone(),
@@ -434,30 +436,25 @@ Server {
             let _ = count.get().fetch_add(1)
             let peer_text = peer.to_string()
             let stack = self.config.task_stack_bytes
-            // The handle is dropped, which detaches the task: nothing grows with the connections served.
-            let _ = task.spawn_with_stack(stack, || {
-                serve_one(tcp, peer_text, shared, h)
-                let _ = count.get().fetch_sub(1)
-            })
+            connections.add(task.spawn_with_stack(stack, || {
+                    serve_one(tcp, peer_text, shared, h)
+                    let _ = count.get().fetch_sub(1)
+                }))
         }
         let started = Instant.now()
-        while open.get().load() > 0 {
+        while connections.join_finished() > 0 {
             if let Option.Some(limit) = self.config.drain_timeout {
                 if started.elapsed() >= limit {
                     cut.get().store(true)
                     // A second for the cut connections to end; one stuck inside a handler is left behind.
                     let cut_at = Instant.now()
-                    while open.get().load() > 0 && cut_at.elapsed() < Duration.from_secs(1) {
+                    while connections.join_finished() > 0 && cut_at.elapsed() < Duration.from_secs(1) {
                         sleep(Duration.from_millis(2))
                     }
                     break
                 }
             }
             sleep(Duration.from_millis(2))
-        }
-        // The last task gives the count back a moment before it lets go of it.
-        while open.get().load() == 0 && open.strong_count() > 1 {
-            task.yield()
         }
         match broken {
             Option.Some(failure) => Result.Err(failure),

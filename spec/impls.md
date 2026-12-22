@@ -31,7 +31,10 @@ binds to what it matches. `Stack<i32>` covers `Stack<i32>` only, `Pair<i32, B>` 
 `Pair<i32, i32>`, and `Holder<List<T>>` covers `Holder<List<i32>>`. Inside the impl, each name stands for the type it
 matched, as the parameters of `Stack<T>` do, with the bounds the type declares for the argument it was written for.
 `where` clauses (`Pair<i32, B> where B: Eq`) restrict the instances further, as for a generic impl: the impl covers
-the instance only when the bounds hold.
+the instance only when the bounds hold. An instance has the same methods and implementations wherever the program first names
+it, in the head of another impl block included. `!` meets every bound, since no value of it exists, so
+`Option<T>: Weigh where T: Weigh` covers `Option<!>`; a method call on a value of type `!` in such an instance is never
+reached and is not an error.
 
 ## IM3. The arguments meet the type's bounds
 
@@ -185,5 +188,6 @@ E0131), `derive_conditional` (IM8), `impl_builtin` (IM10: slices, arrays with a 
 `String`, default methods, associated functions, bounds, and the array view), and `impl_builtin_invalid` (IM10's
 E0003, E0007, E0140, E0142, E0143), `impl_free_params` (IM11: a generic struct and a built-in type with a free
 parameter, inference at the call, and a nested bound), and `impl_free_params_invalid` (IM11's E0141 at the call), `impl_free_params_captured` (IM11: a free parameter
-named like the type's own), `impl_own_method` (IM12: an inherent method that is the
+named like the type's own), `impl_nested_derived` (IM2: an instance first named in an impl head), `impl_never_argument`
+(IM2: `!` as an argument), `impl_own_method` (IM12: an inherent method that is the
 interface method, through a bound), and `impl_own_method_missing` (IM12's E0003 and E0140).

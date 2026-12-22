@@ -301,7 +301,9 @@ def read(path):
 def run(carrot, name, work):
     directory = os.path.join(work, name)
     os.makedirs(directory)
-    binary = os.path.join(directory, name + (".exe" if os.name == "nt" else ""))
+    # Not beside the server's files: `uploads` is also the folder that example stores in.
+    binary = os.path.join(work, "bin", name + (".exe" if os.name == "nt" else ""))
+    os.makedirs(os.path.dirname(binary), exist_ok=True)
     command = [carrot, "build", os.path.join(EXAMPLES, name), "-o", binary]
     built = subprocess.run(command, capture_output=True, text=True, timeout=600)
     check(built.returncode == 0, f"build failed:\n{built.stdout}{built.stderr}")

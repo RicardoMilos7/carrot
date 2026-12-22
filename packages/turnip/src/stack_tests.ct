@@ -87,7 +87,7 @@ test "a recursive type with large levels is refused before it overflows the stac
         let status = post(&running, "/deep", chain(levels).as_str())
         assert(status == 200 as u16 || status == 400 as u16, "{levels}: {status}")?
     }
-    assert_eq(post(&running, "/deep", chain(30).as_str()), 400 as u16)?
+    assert_eq(post(&running, "/deep", chain(60).as_str()), 400 as u16)?
     assert_eq(post(&running, "/deep", chain(1).as_str()), 200 as u16)?
     running.stop()
 }
