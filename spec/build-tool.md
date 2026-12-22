@@ -330,8 +330,8 @@ in a separate child process, without invoking the system linker. Neither flag si
 An explicit `--backend llvm` uses LLVM. On x86-64 Linux, a feature-enabled driver tries Cranelift AOT for
 supported dev builds of standalone files and binary packages (including selected workspace binaries) without a backend flag. Scripts, packages requiring native libraries or build scripts, instrumented builds, and programs
 whose runtime behaviour cannot be preserved use LLVM; the fallback reuses the already checked program. The
-standalone run cache distinguishes this automatic policy from explicit LLVM and still skips recompiling an
-unchanged file. JIT is never selected automatically. Release builds
+standalone run cache and package executable fingerprints distinguish this automatic policy from explicit LLVM.
+An unchanged eligible package can skip the frontend, lowering and linking; a changed source invalidates it. JIT is never selected automatically. Release builds
 remain LLVM-only.
 
 The experiment accepts a standalone Carrot source file or one binary package, with the unoptimized native dev profile. Package imports use the ordinary checked frontend.

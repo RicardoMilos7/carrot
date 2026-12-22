@@ -581,3 +581,36 @@ fn package_binaries_use_the_checked_graph_in_aot_and_jit() {
         }
     }
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn automatic_package_cache_is_fresh_only_for_its_backend_and_sources() {
+    let tmp = Temp::new();
+    std::fs::create_dir_all(tmp.0.join("src")).unwrap();
+    std::fs::write(tmp.0.join("carrot.toml"), "[package]\nname = \"cached\"\nversion = \"0.1.0\"\n").unwrap();
+    let src = tmp.0.join("src/main.ct");
+    std::fs::write(&src, AUTO_PROGRAM).unwrap();
+    let run = |llvm: bool| {
+        let mut cmd = tmp.driver();
+        cmd.args(["run", "--offline", "-v"]);
+        if llvm {
+            cmd.arg("--backend=llvm");
+        }
+        output(cmd.arg("."))
+    };
+    for (llvm, phase) in [
+        (false, "Cranelift (automatic)"),
+        (false, "phase cache:"),
+        (true, "phase codegen:"),
+        (true, "phase cache:"),
+        (false, "Cranelift (automatic)"),
+    ] {
+        let result = run(llvm);
+        assert_result("package cache", phase, &result, 0, b"automatic AOT\n");
+        assert!(String::from_utf8_lossy(&result.stderr).contains(phase), "{}", String::from_utf8_lossy(&result.stderr));
+    }
+    std::fs::write(&src, AUTO_PROGRAM.replace("automatic AOT", "edited package")).unwrap();
+    let result = run(false);
+    assert_result("package cache", "changed source", &result, 0, b"edited package\n");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Cranelift (automatic)"));
+}

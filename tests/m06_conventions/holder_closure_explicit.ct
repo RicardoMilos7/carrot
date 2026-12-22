@@ -1,0 +1,10 @@
+//@ compile-fail
+
+fn main() {
+    let mut slot: str = ""
+    let mut source = String.from("abc")
+    let save = |out: &mut str, value: str| { *out = value }
+    save(&mut slot, source.as_str())
+    source = String.from("changed") //~ E0111
+    println(slot)
+}

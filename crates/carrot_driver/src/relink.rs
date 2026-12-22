@@ -190,8 +190,9 @@ pub(crate) fn attempt(
     output: Option<&Path>,
     options: &CompileOptions,
     mut opened: Opened,
+    automatic: bool,
 ) -> Result<Attempt, ExitCode> {
-    let Some((plan, record)) = matching(target, options, &opened) else { return Ok(Attempt::Full(opened)) };
+    let Some((plan, record)) = matching(target, options, &opened, automatic) else { return Ok(Attempt::Full(opened)) };
     let output = match output {
         Some(path) => path.to_path_buf(),
         None => output_dir.join(&opened.loaded.stem).with_extension(platform::exe_extension()),
@@ -242,7 +243,12 @@ pub(crate) fn attempt(
 
 /// The plan of the build and the record of the last one, when only private bodies of libraries can differ between
 /// the two.
-fn matching(target: &Path, options: &CompileOptions, opened: &Opened) -> Option<(artifact::Plan, Record)> {
+fn matching(
+    target: &Path,
+    options: &CompileOptions,
+    opened: &Opened,
+    automatic: bool,
+) -> Option<(artifact::Plan, Record)> {
     let special = options.mode != EntryMode::Build
         || options.profile_alloc
         || options.profile_cpu
@@ -258,7 +264,16 @@ fn matching(target: &Path, options: &CompileOptions, opened: &Opened) -> Option<
     }
     let sources = opened.db.sources();
     let plan = |inputs: &[String]| {
-        artifact::Plan::for_build(&opened.loaded, &opened.files, sources, inputs, &opened.rust_libs, "", options)
+        artifact::Plan::for_build(
+            &opened.loaded,
+            &opened.files,
+            sources,
+            inputs,
+            &opened.rust_libs,
+            "",
+            options,
+            automatic,
+        )
     };
     let record = Record::parse(&std::fs::read_to_string(plan(&[])?.relink_path()).ok()?)?;
     // The embedded files are known only after a check; the ones of the last build are still the program's when

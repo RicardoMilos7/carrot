@@ -423,6 +423,11 @@ place (E0113) and `into_iter` moves the collection (E0100); a chain is second-cl
 
 These rules supersede the former no-stored-views decision (#1413/#1074).
 
+Dynamic interface calls and closures accept no unchecked escape hatch: a mutable captured holder or
+view-bearing out parameter conservatively retains other borrowed arguments if no concrete callee summary
+is available. A separately typed numerical container cannot retain a text view (RF5a).
+Tests: `holder_closure_capture`, `holder_closure_explicit`, `holder_dynamic_put`.
+
 **SC1** A view (`&T`, `&mut T`, `str`, or a slice) may be a local, parameter, result, or a field of an
 ordinary Carrot struct or enum. Storing a view stores its origin; it never converts the view to ownership.
 

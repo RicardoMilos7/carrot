@@ -715,10 +715,25 @@ impl<'a> Analyzer<'a> {
                 Origin::default()
             }
             // A dynamic call's result is an owned type (object safety), so it derives from no argument.
-            K::AnyCall { recv, args, .. } => {
+            K::AnyCall { recv, params, args, .. } => {
                 self.expr(recv);
-                for a in args {
-                    self.expr(a);
+                let mut sources = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let public = params.get(i);
+                    let direct = public.is_some_and(|p| p.by_ref && !p.own && !a.ty.is_second_class());
+                    let value = if direct { self.place_origin(a) } else { self.expr(a) };
+                    sources.push((value, a.ty.is_second_class() || direct));
+                }
+                // The concrete vtable entry isn't known here. Any mutable view-bearing
+                // out parameter may retain a compatible borrowed argument (RF5a).
+                for (i, dest) in args.iter().enumerate() {
+                    if params.get(i).is_some_and(|p| p.exclusive && p.ty.is_second_class()) {
+                        for (j, (o, possible)) in sources.iter().enumerate() {
+                            if i != j && *possible {
+                                self.store(dest, o, args[j].span, false);
+                            }
+                        }
+                    }
                 }
                 Origin::default()
             }
@@ -747,12 +762,52 @@ impl<'a> Analyzer<'a> {
                 origin
             }
             // A closure call's second-class result derives from the closure value it was called through.
-            K::ClosureCall { callee, args, .. } => {
-                let origin = self.expr(callee);
-                for arg in args {
-                    self.expr(arg);
+            K::ClosureCall { callee, args, kind } => {
+                let environment = self.expr(callee);
+                let values: Vec<_> = args.iter().map(|a| self.expr(a)).collect();
+                for (i, source) in args.iter().enumerate() {
+                    if !source.ty.is_second_class() {
+                        continue;
+                    }
+                    // A borrowed, mutable environment can retain a value in a captured
+                    // caller slot. Never attach the source just to the closure's temporary.
+                    if *kind != tir::FnKind::Fn && callee.ty.is_second_class() {
+                        self.store_at(
+                            &environment,
+                            &values[i],
+                            !environment.params.is_empty() || environment.static_storage,
+                            source.span,
+                            None,
+                        );
+                    }
+                    // A closure can also store through one of its explicit reference parameters.
+                    for (j, dest) in args.iter().enumerate() {
+                        if i != j
+                            && let tir::Ty::Ref { mutable: true, inner } = &dest.ty
+                            && inner.is_second_class()
+                        {
+                            let owner = &values[j];
+                            self.store_at(
+                                owner,
+                                &values[i],
+                                !owner.params.is_empty() || owner.static_storage,
+                                source.span,
+                                None,
+                            );
+                        }
+                    }
                 }
-                if e.ty.is_second_class() { origin } else { Origin::temp() }
+                if e.ty.is_second_class() {
+                    let mut result = environment;
+                    for (i, a) in args.iter().enumerate() {
+                        if a.ty.is_second_class() {
+                            result.join(&values[i]);
+                        }
+                    }
+                    result
+                } else {
+                    Origin::temp()
+                }
             }
             K::Struct(fields) | K::Variant(_, fields) => {
                 let mut origin = Origin::default();
@@ -1074,7 +1129,9 @@ impl<'a> Analyzer<'a> {
                 let origin = self.expr(value);
                 if place.ty.is_second_class() {
                     self.store(place, &origin, value.span, true);
-                } else if let K::Local(id) = place.kind && matches!(place.ty, tir::Ty::CPtr(_)) {
+                } else if let K::Local(id) = place.kind
+                    && matches!(place.ty, tir::Ty::CPtr(_))
+                {
                     if self.conditional_depth == 0 && self.loops.is_empty() {
                         self.bindings[id.0] = Some(origin);
                     } else {

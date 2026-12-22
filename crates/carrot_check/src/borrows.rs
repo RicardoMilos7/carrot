@@ -657,7 +657,7 @@ impl<'a> Checker<'a> {
         let Some((id, path, _)) = tir::place::tir_place(place) else {
             return self.reference_origin(place);
         };
-        if !tir::place::through_view(place) {
+        if !tir::place::through_view(place) && !matches!(place.ty, Ty::Fn { .. }) {
             return vec![(id, path)];
         }
         let mut roots = vec![(id, path)];
@@ -783,8 +783,47 @@ impl<'a> Checker<'a> {
                     }
                     tir::FnKind::FnOnce => self.expr(callee, Mode::Move),
                 }
+                let mut inputs = Vec::with_capacity(args.len());
                 for arg in args {
+                    let start = self.loans.len();
                     self.expr(arg, Mode::Move);
+                    inputs.push(self.source_loans(arg, start, self.loans.len()));
+                }
+                for (i, src) in args.iter().enumerate() {
+                    if !src.ty.is_second_class() {
+                        continue;
+                    }
+                    if *kind != tir::FnKind::Fn && callee.ty.is_second_class() {
+                        self.store(callee, &inputs[i], false);
+                        if let K::Closure { captures, .. } = &callee.kind {
+                            for c in captures {
+                                if c.mode == tir::CaptureMode::BorrowMut && c.ty.is_second_class() {
+                                    for &loan in &inputs[i] {
+                                        self.loans[loan].hold_at(c.local, &[]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (j, dst) in args.iter().enumerate() {
+                        if i != j
+                            && let Ty::Ref { mutable: true, inner } = &dst.ty
+                            && inner.is_second_class()
+                        {
+                            if let K::Ref { place, .. } = &dst.kind {
+                                self.store(place, &inputs[i], false);
+                            } else {
+                                for loan in &inputs[j] {
+                                    if self.loans[*loan].mutable {
+                                        let (id, path) = (self.loans[*loan].root, self.loans[*loan].path.clone());
+                                        for &k in &inputs[i] {
+                                            self.loans[k].hold_at(id, &path);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 // A view returned by the closure derives from the closure value it was called through.
                 if e.ty.is_second_class() {
@@ -880,12 +919,15 @@ impl<'a> Checker<'a> {
                 } else {
                     self.access_place(recv, Access::Read);
                 }
+                let has_dest = params.iter().any(|p| p.exclusive && p.ty.is_second_class());
+                let mut inputs = vec![Vec::new(); args.len()];
                 for i in carrot_tir::eval_order(args.len(), eval_order) {
                     let a = &args[i];
                     let Some(p) = params.get(i) else {
                         self.expr(a, Mode::Use);
                         continue;
                     };
+                    let start = self.loans.len();
                     if p.own {
                         self.expr(a, Mode::Move);
                     } else if p.exclusive {
@@ -893,6 +935,21 @@ impl<'a> Checker<'a> {
                         self.access_place(a, Access::BorrowMut);
                     } else {
                         self.expr(a, Mode::Use);
+                    }
+                    if has_dest && (a.ty.is_second_class() || p.by_ref && !p.own) {
+                        if p.by_ref && !a.ty.is_second_class() {
+                            self.add_loan(a, false);
+                        }
+                        inputs[i] = self.source_loans(a, start, self.loans.len());
+                    }
+                }
+                for (i, dest) in args.iter().enumerate() {
+                    if params.get(i).is_some_and(|p| p.exclusive && p.ty.is_second_class()) {
+                        for (j, source) in inputs.iter().enumerate() {
+                            if i != j {
+                                self.store(dest, source, false);
+                            }
+                        }
                     }
                 }
             }

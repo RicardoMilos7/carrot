@@ -246,7 +246,10 @@ Sockets accept IPv4 and bracketed IPv6 endpoints, including numeric link-local s
 (`[fe80::1%12]:443`). A wildcard IPv6 listener is **IPv6-only** on every target: bind
 `[::]:port` and `0.0.0.0:port` separately to serve both families. `SocketAddr.ip_addr()`
 retains the family; its legacy `ip()` and `octets()` are IPv4-only. Numeric origins are
-never silently truncated or mapped to IPv4. A hostname can resolve to either family.
+never silently truncated or mapped to IPv4. A hostname can resolve to either family. A single
+named bind prefers a usable IPv4 result for compatibility, but also accepts IPv6-only names;
+UDP sends resolve names to the bound socket’s family. The empty bind host (`:0`) is an
+IPv4 wildcard; use `[::]:0` for the IPv6 wildcard.
 
 Tests: `std/src/net.ct` (`tcp echo`, issue #225: a server task, a client task, one echo; `tcp messages`: 200 messages
 each way; `tcp read timeout`, `tcp refused`, `scope borrows listener`, `connect timeout`, `udp exchange`),

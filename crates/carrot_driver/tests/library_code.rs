@@ -544,6 +544,21 @@ fn a_packaged_compiler_uses_the_std_it_came_with() {
     // An installed release makes nothing again, and leaves the cache alone.
     assert!(!carrot("two", &[]), "the packaged code was not used");
     assert!(!dir.0.join("two/home/cache/std/libraries").exists());
+    // Corrupt an actual packaged archive without changing its manifest or size.
+    // The linker must never receive it. Rebuild once into the user's writable
+    // cache, then reuse the repair without changing the installed distribution.
+    let (archive, good) = one.iter().find(|(name, _)| name.ends_with(".a") || name.ends_with(".lib")).unwrap();
+    let mut damaged = good.clone();
+    let offset = damaged.len() / 2;
+    damaged[offset] ^= 0x5a;
+    let installed = dir.0.join("one/lib/carrot/libraries").join(archive);
+    fs::write(&installed, &damaged).unwrap();
+    assert!(carrot("one", &[]), "the corrupt packaged archive was not rebuilt");
+    assert_eq!(fs::read(&installed).unwrap(), damaged, "the install must remain read-only");
+    let repaired = dir.0.join("one/home/cache/std/libraries").join(archive);
+    assert_eq!(&fs::read(&repaired).unwrap(), good, "the rebuilt archive differs from its clean twin");
+    assert!(!carrot("one", &[]), "the intact repair was not reused");
+
     // Files packaged with another compiler are not this one's.
     dir.write("two/lib/carrot/compiler", "1 other\n");
     assert!(carrot("two", &[]), "another compiler's files were used");

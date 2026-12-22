@@ -151,3 +151,16 @@ fn owned_containers_keep_their_contents_borrowed_and_their_own_buffers_local() {
         assert_eq!(diag.matches("error[").count(), n, "{diag}");
     }
 }
+
+#[test]
+fn dynamically_dispatched_stores_observe_out_params_and_mutable_captures() {
+    for s in [
+        include_str!("../../../tests/m06_conventions/holder_closure_capture.ct"),
+        include_str!("../../../tests/m06_conventions/holder_closure_explicit.ct"),
+        include_str!("../../../tests/m06_conventions/holder_dynamic_put.ct"),
+    ] {
+        let diag = report(s);
+        assert_eq!(diag.matches("error[E0111]").count(), 1, "{s}\n{diag}");
+        assert_eq!(diag.matches("error[").count(), 1, "{s}\n{diag}");
+    }
+}

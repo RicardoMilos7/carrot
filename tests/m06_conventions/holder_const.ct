@@ -1,0 +1,6 @@
+//@ run
+//> static
+
+struct Label { title: str }
+const LABEL: Label = Label { title: "static" }
+fn main() { println(LABEL.title) }

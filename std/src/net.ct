@@ -1158,7 +1158,16 @@ SocketAddr {
         ((ip >> 24) as u8, (ip >> 16) as u8, (ip >> 8) as u8, ip as u8)
     }
 
-    /// The text `a.b.c.d:port`.
+    // An OS resolver takes the numeric host without brackets or a port. Retain the
+    // interface index for scoped IPv6; the caller already knows this address's family.
+    priv fn host_text(self): String {
+        if self.scope != 0 {
+            return format("{}%{}", self.address.to_text(), self.scope)
+        }
+        self.address.to_text()
+    }
+
+    /// The text `a.b.c.d:port` or `[ipv6%scope]:port` (without a zone when unscoped).
     ///
     /// ```
     /// assert_eq(SocketAddr.new(127, 0, 0, 1, 80).to_text(), String.from("127.0.0.1:80"))
@@ -1326,6 +1335,24 @@ priv fn socket_name(fd: i64, peer: bool, what: str): Result<SocketAddr, IoError>
         Option.Some(addr) => Result.Ok(addr),
         Option.None => Result.Err(net_invalid(op, what)),
     }
+}
+
+// A single bound socket has one family. Preserve IPv4-first named binds for old programs;
+// an IPv6-only name still selects a real IPv6 socket. DNS stays on the helper pool.
+priv fn bind_candidates(host: str, port: u16): Result<List<SocketAddr>, IoError> {
+    let found = lookup_host(host, port)?
+    let mut order = List<SocketAddr>.with_capacity(found.len())
+    for address in found.iter() {
+        if address.ip_addr().is_v4() {
+            order.push(address)
+        }
+    }
+    for address in found.iter() {
+        if address.ip_addr().is_v6() {
+            order.push(address)
+        }
+    }
+    Result.Ok(order)
 }
 
 // Runtime uses bits 0..15 as the network port, bit 16 selects AF_INET6 for getaddrinfo.
@@ -1544,25 +1571,45 @@ TcpListener {
     /// assert(listener.local_addr().unwrap().port() > 0)
     /// ```
     fn bind_with_backlog(addr: str, backlog: usize): Result<TcpListener, IoError> {
-        match split_addr(addr) {
-            Option.Some((host, port)) => unsafe {
-                let fd = __net_socket(if host.contains(":") { 3 } else { 1 })
-                if fd < 0 {
-                    return Result.Err(net_failure("bind", addr))
-                }
-                if __net_bind(fd, host, resolved_port(host, port)) < 0 {
-                    let failure = net_failure("bind", addr)
-                    let _ = __net_close(fd)
-                    return Result.Err(failure)
-                }
-                if __net_listen(fd, listen_backlog(backlog)) < 0 {
-                    let failure = net_failure("listen", addr)
-                    let _ = __net_close(fd)
-                    return Result.Err(failure)
-                }
-                Result.Ok(TcpListener { fd: fd })
+        let (host, port) = match split_addr(addr) {
+            Option.Some(pair) => pair,
+            Option.None => return Result.Err(net_invalid("bind", addr)),
+        }
+        if host.len() == 0 || host.contains(":") || Ipv4Addr.parse(host).is_some() {
+            return TcpListener.bind_number(addr, host, port, backlog)
+        }
+        let order = bind_candidates(host, port)?
+        let mut last: Option<IoError> = Option.None
+        for address in order.iter() {
+            match TcpListener.bind_number(addr, address.host_text().as_str(), port, backlog) {
+                Result.Ok(socket) => return Result.Ok(socket),
+                Result.Err(failure) => { last = Option.Some(failure) }
             }
+        }
+        match last {
+            Option.Some(why) => Result.Err(why),
             Option.None => Result.Err(net_invalid("bind", addr)),
+        }
+    }
+
+    priv fn bind_number(addr: str, host: str, port: u16, backlog: usize): Result<TcpListener, IoError> {
+        unsafe {
+            let host = if host.len() == 0 { "0.0.0.0" } else { host }
+            let fd = __net_socket(if host.contains(":") { 3 } else { 1 })
+            if fd < 0 {
+                return Result.Err(net_failure("bind", addr))
+            }
+            if __net_bind(fd, host, resolved_port(host, port)) < 0 {
+                let failure = net_failure("bind", addr)
+                let _ = __net_close(fd)
+                return Result.Err(failure)
+            }
+            if __net_listen(fd, listen_backlog(backlog)) < 0 {
+                let failure = net_failure("listen", addr)
+                let _ = __net_close(fd)
+                return Result.Err(failure)
+            }
+            Result.Ok(TcpListener { fd: fd })
         }
     }
 
@@ -2092,20 +2139,40 @@ UdpSocket {
     /// assert_eq(s.local_addr().unwrap().ip(), 2130706433)
     /// ```
     fn bind(addr: str): Result<UdpSocket, IoError> {
-        match split_addr(addr) {
-            Option.Some((host, port)) => unsafe {
-                let fd = __net_socket(if host.contains(":") { 4 } else { 2 })
-                if fd < 0 {
-                    return Result.Err(net_failure("bind", addr))
-                }
-                if __net_bind(fd, host, resolved_port(host, port)) < 0 {
-                    let failure = net_failure("bind", addr)
-                    let _ = __net_close(fd)
-                    return Result.Err(failure)
-                }
-                Result.Ok(UdpSocket { fd: fd, read_timeout: 0 })
+        let (host, port) = match split_addr(addr) {
+            Option.Some(pair) => pair,
+            Option.None => return Result.Err(net_invalid("bind", addr)),
+        }
+        if host.len() == 0 || host.contains(":") || Ipv4Addr.parse(host).is_some() {
+            return UdpSocket.bind_number(addr, host, port)
+        }
+        let order = bind_candidates(host, port)?
+        let mut last: Option<IoError> = Option.None
+        for address in order.iter() {
+            match UdpSocket.bind_number(addr, address.host_text().as_str(), port) {
+                Result.Ok(socket) => return Result.Ok(socket),
+                Result.Err(failure) => { last = Option.Some(failure) }
             }
+        }
+        match last {
+            Option.Some(why) => Result.Err(why),
             Option.None => Result.Err(net_invalid("bind", addr)),
+        }
+    }
+
+    priv fn bind_number(addr: str, host: str, port: u16): Result<UdpSocket, IoError> {
+        unsafe {
+            let host = if host.len() == 0 { "0.0.0.0" } else { host }
+            let fd = __net_socket(if host.contains(":") { 4 } else { 2 })
+            if fd < 0 {
+                return Result.Err(net_failure("bind", addr))
+            }
+            if __net_bind(fd, host, resolved_port(host, port)) < 0 {
+                let failure = net_failure("bind", addr)
+                let _ = __net_close(fd)
+                return Result.Err(failure)
+            }
+            Result.Ok(UdpSocket { fd: fd, read_timeout: 0 })
         }
     }
 
@@ -2146,23 +2213,38 @@ UdpSocket {
     /// assert_eq(sender.send_to("abc".as_bytes(), target.as_str()).unwrap(), 3)
     /// ```
     fn send_to(&self, data: [u8], addr: str): Result<usize, IoError> {
-        match split_addr(addr) {
-            Option.Some((host, port)) => unsafe {
-                let n = __net_send_to(self.fd, data, host, resolved_port(host, port))
-                if n >= 0 {
-                    return Result.Ok(n as usize)
-                }
-                if n == -1 {
-                    return Result.Err(IoError.Net {
-                        op: "send".to_string(),
-                        addr: addr.to_string(),
-                        kind: IoErrorKind.WouldBlock,
-                        os_code: Option.None,
-                    })
-                }
-                Result.Err(net_failure("send", addr))
+        let (host, port) = match split_addr(addr) {
+            Option.Some(pair) => pair,
+            Option.None => return Result.Err(net_invalid("send", addr)),
+        }
+        if host.contains(":") || Ipv4Addr.parse(host).is_some() {
+            return self.send_number(data, addr, host, port)
+        }
+        let family = self.local_addr()?.ip_addr().is_v6()
+        let found = lookup_host(host, port)?
+        for address in found.iter() {
+            if address.ip_addr().is_v6() == family {
+                return self.send_number(data, addr, address.host_text().as_str(), port)
             }
-            Option.None => Result.Err(net_invalid("send", addr)),
+        }
+        Result.Err(net_invalid("send", addr))
+    }
+
+    priv fn send_number(&self, data: [u8], addr: str, host: str, port: u16): Result<usize, IoError> {
+        unsafe {
+            let n = __net_send_to(self.fd, data, host, resolved_port(host, port))
+            if n >= 0 {
+                return Result.Ok(n as usize)
+            }
+            if n == -1 {
+                return Result.Err(IoError.Net {
+                    op: "send".to_string(),
+                    addr: addr.to_string(),
+                    kind: IoErrorKind.WouldBlock,
+                    os_code: Option.None,
+                })
+            }
+            Result.Err(net_failure("send", addr))
         }
     }
 
@@ -2321,6 +2403,7 @@ test "IPv6 scope parsing canonical text and ordered fallback" {
     for bad in ["::1:80", "[::1]", "[bad]:1", "[1.2.3.4]:1", "[::%]:1", "[::%4294967296]:1", "[::1]:65536"] {
         assert(SocketAddr.parse(bad).is_err())?
     }
+    assert_eq(TcpListener.bind(":0").unwrap().local_addr().unwrap().ip(), 0)?
     let a = SocketAddr.parse("[::1]:80").unwrap()
     let b = SocketAddr.parse("[::2]:80").unwrap()
     let c = SocketAddr.new(127, 0, 0, 1, 80)
@@ -2371,6 +2454,14 @@ test "IPv6 TCP and UDP echo, local and peer addresses and explicit v6-only wildc
     assert_eq(rx.recv_from(&mut packet, 0).unwrap().1, from)?
     let candidates = lookup_host("::1", 443).unwrap()
     assert_eq(candidates[0], SocketAddr.parse("[::1]:443").unwrap())?
+    let local = lookup_host("localhost", target.port()).unwrap()
+    for entry in local.iter() {
+        if entry.ip_addr().to_text().as_str() == "::1" {
+            tx.send_to("n".as_bytes(), format("localhost:{}", target.port()).as_str()).unwrap()
+            assert_eq(rx.recv_from(&mut packet, 1).unwrap().0, 1)?
+            break
+        }
+    }
     let wildcard = TcpListener.bind("[::]:0").unwrap()
     let v4 = format("127.0.0.1:{}", wildcard.local_addr().unwrap().port())
     assert(TcpStream.connect_timeout(v4.as_str(), Duration.from_secs(1)).is_err())?

@@ -1,0 +1,20 @@
+//@ compile-fail
+
+interface Writer {
+    fn store(&self, out: &mut str, value: str)
+}
+struct Direct {}
+Direct : Writer {
+    fn store(&self, out: &mut str, value: str) { *out = value }
+}
+fn apply(writer: &any Writer, slot: &mut str, value: str) {
+    writer.store(&mut *slot, value)
+}
+fn main() {
+    let writer: any Writer = Direct {}
+    let mut slot: str = ""
+    let mut source = String.from("abc")
+    apply(&writer, &mut slot, source.as_str())
+    source = String.from("changed") //~ E0111
+    println(slot)
+}

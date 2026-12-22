@@ -28,7 +28,7 @@ fn a_named_optional_reference_is_not_a_direct_lookup(values: &mut Map<i32, i32>,
     if let Option.Some(slot) = named {
         let _ = *slot
     } else {
-        values.insert(key, 1) //~ E0111
+        values.insert(key, 1) // OK: no later use on this control-flow path.
     }
 }
 
@@ -49,7 +49,7 @@ fn a_guard_fallback_does_not_prove_absence(values: &mut Map<i32, i32>, key: i32)
         Option.Some(slot) if *slot == 0 => {
             let _ = *slot
         }
-        _ => values.insert(key, 1), //~ E0111
+        _ => values.insert(key, 1), // OK: no later use on this control-flow path.
     }
 }
 
@@ -58,7 +58,7 @@ fn a_repeated_match_stays_conservative(values: &mut Map<i32, i32>) {
         if let Option.Some(slot) = values.get(&key) {
             let _ = *slot
         } else {
-            values.insert(key, 1) //~ E0111
+            values.insert(key, 1) // OK: no later use on this control-flow path.
         }
     }
 }

@@ -2461,7 +2461,7 @@ fn compile_bin_with_policy(
     }
     // Pre-front-end freshness check (`spec/target.md`, TG4; issue #1122): if every input recorded in the fingerprint
     // still matches on disk and the cached executable is intact, skip the front end, codegen, and link.
-    if !script_library && let Some(hit) = artifact::try_fast_hit_bin(target, options, bin) {
+    if !script_library && let Some(hit) = artifact::try_fast_hit_bin(target, options, bin, automatic_cranelift) {
         let hit = hit.map_err(|(path, error)| antivirus_error(&path, error))?;
         let out_path = match output {
             Some(path) => path.to_path_buf(),
@@ -2501,7 +2501,7 @@ fn compile_bin_with_policy(
     } else {
         let opened = open_front_end(target, options, &SourceOverrides::new(), bin)?;
         // Only a dependency's private bodies changed: the program's own code is up to date (`spec/ctlib.md`, CL16).
-        match relink::attempt(target, output_dir, output, options, opened)? {
+        match relink::attempt(target, output_dir, output, options, opened, automatic_cranelift)? {
             relink::Attempt::Linked(compiled) => return Ok(compiled),
             relink::Attempt::Full(opened) => opened,
         }
@@ -2636,9 +2636,6 @@ fn compile_bin_with_policy(
                 return Err(ExitCode::from(2));
             }
         }
-        None if automatic_cranelift
-            && rust_libs.is_empty()
-            && dev_backend::try_automatic(&program, &sources, &loaded, &output, options)? => {}
         None => {
             let libraries = library_code::Libraries { checked: &libraries, parsed: &parsed };
             write_executable(
@@ -2651,6 +2648,7 @@ fn compile_bin_with_policy(
                 &rust_libs,
                 &recorded_warnings,
                 &libraries,
+                automatic_cranelift,
             )?
         }
     }
@@ -2725,23 +2723,39 @@ fn write_executable(
     rust_libs: &[String],
     warnings: &str,
     libraries: &library_code::Libraries<'_>,
+    automatic: bool,
 ) -> Result<(), ExitCode> {
-    let Some(plan) =
-        artifact::Plan::for_build(loaded, files, sources, &program.build_inputs, rust_libs, warnings, options)
-    else {
-        return emit_program_cached(
+    // Use the ordinary package fingerprint and atomic publication regardless of which
+    // backend accepts this checked graph. A rejected automatic trial emits no executable.
+    let emit = |out: &Path, objects: Option<carrot_codegen::ObjectCache>, record: Option<&artifact::Plan>| {
+        if automatic && rust_libs.is_empty() && dev_backend::try_automatic(program, sources, loaded, out, options)? {
+            return Ok(());
+        }
+        emit_program_cached(
             program,
             sources,
             &loaded.stem,
-            output,
+            out,
             options,
             rust_libs,
             loaded,
-            None,
+            objects,
             Product::Program,
             Some(libraries),
-            None,
-        );
+            record,
+        )
+    };
+    let Some(plan) = artifact::Plan::for_build(
+        loaded,
+        files,
+        sources,
+        &program.build_inputs,
+        rust_libs,
+        warnings,
+        options,
+        automatic,
+    ) else {
+        return emit(output, None, None);
     };
     let blocked = |error| antivirus_error(&plan.exe, error);
     if plan.is_fresh().map_err(blocked)? {
@@ -2756,34 +2770,10 @@ fn write_executable(
     let Ok(staged) = plan.staging() else {
         // A cache that cannot be created is not a failed build: link straight into the output, as an uncached
         // build does.
-        return emit_program_cached(
-            program,
-            sources,
-            &loaded.stem,
-            output,
-            options,
-            rust_libs,
-            loaded,
-            None,
-            Product::Program,
-            Some(libraries),
-            None,
-        );
+        return emit(output, None, None);
     };
     let objects = carrot_codegen::ObjectCache { dir: plan.objects.clone(), identity: build::compiler_fingerprint() };
-    if let Err(code) = emit_program_cached(
-        program,
-        sources,
-        &loaded.stem,
-        &staged,
-        options,
-        rust_libs,
-        loaded,
-        Some(objects),
-        Product::Program,
-        Some(libraries),
-        warnings.is_empty().then_some(&plan),
-    ) {
+    if let Err(code) = emit(&staged, Some(objects), warnings.is_empty().then_some(&plan)) {
         let _ = std::fs::remove_file(&staged);
         return Err(code);
     }
