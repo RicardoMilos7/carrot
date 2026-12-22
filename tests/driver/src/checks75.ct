@@ -440,6 +440,13 @@ priv fn turnip_cli(run: &TurnipRun, checker: &mut Checker) {
 
     turnip_questions(run, checker, tool.as_str(), format("{}/app_api", work).as_str())
     turnip_make(run, checker, tool.as_str(), format("{}/app_api", work).as_str())
+    let mut python = which("python3")
+    if python.is_empty() {
+        python = which("python")
+    }
+    let script = format("{}/tests/turnip/supervision.py", run.root)
+    let args = List<String>.from([script, tool.clone()])
+    let _ = turnip_ok(checker, turnip_tool(run, python.as_str(), args, work.as_str()), "serve supervision")
     turnip_dev(run, checker, tool.as_str(), format("{}/app_minimal", work).as_str())
 }
 

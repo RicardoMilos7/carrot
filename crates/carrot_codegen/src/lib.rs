@@ -270,7 +270,7 @@ impl Options {
             && self.emit_asm.is_none()
             && program.fuzz_target.is_none()
             // The runtime calls this hook, and the archive's runtime was compiled without it.
-            && !program.functions.made().any(|(_, f)| f.exported && f.name == "carrot_before_panic")
+            && !program.functions.made().any(|(_, f)| f.exported && matches!(f.name.as_str(), "carrot_before_panic" | "carrot_write_panic_context"))
     }
 }
 

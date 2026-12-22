@@ -102,6 +102,9 @@ priv struct Task : C {
     scope: CPtr<ScopeState>,
     /// The token of the innermost cancellable scope on this task, if any.
     cancellation: CPtr<CancellationToken>,
+    // A borrowed, stack-scoped diagnostic context. Only this task dereferences it; it never
+    // crosses a spawn. It follows the task rather than the OS thread when the task migrates.
+    diagnostic_context: CPtr<String>,
     done: usize,
     /// The result is in the slot.
     stored: usize,
@@ -698,6 +701,7 @@ priv fn new_task(extra: usize): CPtr<Task> {
         (*t).waiter = CPtr.null()
         (*t).scope = CPtr.null()
         (*t).cancellation = CPtr.null()
+        (*t).diagnostic_context = CPtr.null()
         (*t).done = 0
         (*t).stored = 0
         (*t).detached = 0
@@ -1182,6 +1186,53 @@ fn scope_with_token<R, F: FnMut(Scope): R>(token: &CancellationToken, f: F): R {
 /// ```
 fn current_cancellation_token(): Option<CancellationToken> {
     unsafe { token_at(active_cancellation()) }
+}
+
+/// Run `body` with a diagnostic label for this task. Nested scopes restore the outer
+/// label on return; ordinary operating-system threads and independently spawned tasks
+/// have no label. This does not install a panic handler or enable unwinding.
+///
+/// ```
+/// let label = "work-1".to_string()
+/// assert_eq(task.with_diagnostic_context(&label, || 4), 4)
+/// ```
+fn with_diagnostic_context<R, F: FnMut(): R>(label: &String, f: F): R {
+    let mut body = f
+    unsafe {
+        let w = current_worker()
+        if w.is_null() {
+            return body()
+        }
+        let t = (*w).current
+        let outer = (*t).diagnostic_context
+        // `label` is borrowed for this call and never passed to another task.
+        (*t).diagnostic_context = label as CPtr<String>
+        let value = body()
+        (*t).diagnostic_context = outer
+        value
+    }
+}
+
+/// Write the current task's diagnostic label to stderr between two strings. No
+/// locks, allocations or formatting are needed in an aborting task. Writes
+/// nothing when no context has been set.
+///
+/// ```
+/// task.write_diagnostic_context("work=", " ")
+/// ```
+fn write_diagnostic_context(prefix: str, suffix: str) {
+    unsafe {
+        let w = current_worker()
+        if w.is_null() {
+            return
+        }
+        let label = (*(*w).current).diagnostic_context
+        if !label.is_null() {
+            __stderr_write_bytes(prefix.as_bytes())
+            __stderr_write_bytes((*label).as_str().as_bytes())
+            __stderr_write_bytes(suffix.as_bytes())
+        }
+    }
 }
 
 priv fn active_cancellation(): CPtr<CancellationToken> {

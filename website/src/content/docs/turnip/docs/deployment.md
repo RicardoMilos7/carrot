@@ -21,7 +21,13 @@ environment variables such as `TURNIP_DATABASE__URL`.
 
 ## A supervisor
 
-A panic in a handler ends the process, so something must start it again. With systemd:
+To serve a built executable with automatic restarts, run `turnip serve ./shop` (on Windows,
+`turnip serve .\shop.exe`). No compiler, project manifest, or file watcher is needed. A panic ends the
+child, including its other in-flight requests and in-memory state. The supervisor starts a fresh child;
+it does not replay requests. A default handler panic includes the request ID in stderr. Repeated failures
+back off from 100 ms to 5 seconds. An intentional zero exit or shutdown stops the supervisor.
+
+You can instead supervise the executable with systemd:
 
 ```ini
 [Service]

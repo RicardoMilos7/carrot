@@ -51,8 +51,12 @@ fn a_git_dependency_is_added_pinned_checked_and_loaded() {
 
     let repo = work.join("colors");
     package(&repo, "colors", "fn shade(): i32 {\n    1\n}\n");
+    package(&repo.join("examples/a"), "a", "fn demo() {}\n");
+    fs::create_dir_all(repo.join("examples/a/target")).unwrap();
+    fs::write(repo.join("examples/a/target/example"), "tracked build output\n").unwrap();
     git(&repo, &["init", "--quiet"]);
     git(&repo, &["add", "."]);
+    git(&repo, &["add", "-f", "examples/a/target/example"]);
     git(&repo, &["commit", "--quiet", "-m", "one"]);
     git(&repo, &["tag", "v1"]);
     let v1 = git(&repo, &["rev-parse", "HEAD"]);
@@ -93,6 +97,35 @@ fn a_git_dependency_is_added_pinned_checked_and_loaded() {
     let workspace = carrot_query::package::load(&app).unwrap();
     let loaded = workspace.packages.iter().find(|p| p.name == "colors").unwrap();
     assert_eq!(loaded.dir.as_deref().map(|d| d.canonicalize().unwrap()), Some(checkout.canonicalize().unwrap()));
+
+    // A revision pinned by the old PKG7 rule has a tracked nested target. Reproduce the old
+    // checksum independently from the known git tree, including the output, in byte-sorted order.
+    let mut sha = carrot_sha256::Sha256::new();
+    for path in
+        ["carrot.toml", "examples/a/carrot.toml", "examples/a/src/a.ct", "examples/a/target/example", "src/colors.ct"]
+    {
+        let bytes = fs::read(checkout.join(path)).unwrap();
+        sha.update(path.as_bytes());
+        sha.update(&[0]);
+        sha.update(bytes.len().to_string().as_bytes());
+        sha.update(&[0]);
+        sha.update(&bytes);
+    }
+    let old = format!("sha256:{}", sha.finish_hex());
+    let current = colors.checksum.as_ref().unwrap();
+    assert_ne!(&old, current);
+    let lock_path = app.join("carrot.lock");
+    let new_lock = fs::read_to_string(&lock_path).unwrap();
+    let old_lock = new_lock.replace(current, &old);
+    fs::write(&lock_path, &old_lock).unwrap();
+    assert!(sync(&app, true).unwrap_err().contains("out of date"));
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), old_lock);
+    // Unrelated changes still invalidate the pinned legacy digest and cannot be migrated.
+    fs::write(checkout.join("examples/a/src/a.ct"), "fn changed() {}\n").unwrap();
+    assert!(sync(&app, false).unwrap_err().contains("do not match the checksum"));
+    fs::write(checkout.join("examples/a/src/a.ct"), "fn demo() {}\n").unwrap();
+    assert_eq!(sync(&app, false).unwrap(), Synced::Wrote);
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), new_lock);
 
     // A changed checkout fails the checksum.
     fs::write(checkout.join("src").join("colors.ct"), "changed\n").unwrap();

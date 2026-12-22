@@ -65,6 +65,12 @@ fn well_formed(id: str): bool {
     true
 }
 
+// An optional diagnostic hook, independent of terminal cleanup. The panic is still fatal.
+// It emits no bytes for unrelated tasks; routine Result failures use the normal renderer.
+c fn carrot_write_panic_context() {
+    task.write_diagnostic_context("request_id=", " ")
+}
+
 RequestId : Layer {
     fn handle(&self, req: &mut Request, next: &Next): Response {
         let mut id = String.new()
@@ -80,7 +86,7 @@ RequestId : Layer {
         }
         req.set_header("X-Request-Id", id.as_str())
         req.insert(RequestIdValue { id: id.clone() })
-        let mut response = next.run(req)
+        let mut response = task.with_diagnostic_context(&id, || { next.run(req) })
         response.set_header("X-Request-Id", id.as_str())
         response
     }

@@ -2886,6 +2886,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             self.call(cleanup, &[])?;
         }
         self.call(flush, &[])?;
+        if let Some(context) = self.module.get_function("carrot_write_panic_context") {
+            self.call(context, &[])?;
+        }
         let stderr = i32_ty.const_int(2, false);
         self.call(write_all, &[stderr.into(), Self::ptr_param(f, 0).into(), Self::int_param(f, 1).into()])?;
         self.write_const(write_all, 2, b":")?;
