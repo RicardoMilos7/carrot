@@ -668,6 +668,7 @@ App {
         let handler = app.build()?
         let config = handler.state.get().config.clone()
         let host = config.get().get("server.host") orelse "127.0.0.1".to_string()
+        listen_host(host.as_str()).map_err(problem)?
         let port = config.get().get_as<u16>("server.port", 8080).map_err(problem)?
         for start in starts.iter() {
             start().map_err(problem)?
@@ -718,13 +719,10 @@ App {
         let background = Handler { state: handler.state.clone() }
         start_background(&background, false)
         let shutdown = server.shutdown_handle()
-        let done = Shared.new(AtomicBool.new(false))
-        let flag = done.clone()
-        let _ = spawn(|| {
+        let serving = spawn(|| {
             let _ = server.serve(handler)
-            flag.get().store(true)
         })
-        Result.Ok(Running { address, shutdown, done, stops, log_sink, background })
+        Result.Ok(Running { address, shutdown, serving, stops, log_sink, background })
     }
 }
 
@@ -738,7 +736,7 @@ struct Running {
     // Where it listens, e.g. `127.0.0.1:50123`.
     address: String,
     shutdown: http.ShutdownHandle,
-    priv done: Shared<AtomicBool>,
+    priv serving: JoinHandle<()>,
     priv stops: List<Fn()>,
     priv log_sink: Option<NonBlockingSink>,
     priv background: Handler,
@@ -752,9 +750,7 @@ Running {
     /// ```
     fn stop(self) {
         self.shutdown.shutdown()
-        while !self.done.get().load() {
-            sleep(Duration.from_millis(1))
-        }
+        self.serving.join()
         stop_background(&self.background)
         for stop in self.stops.iter() {
             stop()
@@ -785,6 +781,28 @@ StartError : anyerror.Error {}
 
 priv fn problem(message: String): StartError {
     StartError { message }
+}
+
+// Refuses an IPv6 address with the reason: the sockets of `std.net` are IPv4 only (spec/io.md).
+priv fn listen_host(host: str): Result<(), String> {
+    if host.contains(":") {
+        return Result.Err(
+            format(
+                "`server.host` is `{}`, but it takes an IPv4 address or a name, without a port; `0.0.0.0` is every interface",
+                host,
+            ),
+        )
+    }
+    Result.Ok(())
+}
+
+test "an IPv6 listen address is refused with the reason" {
+    for host in ["::", "[::1]", "127.0.0.1:80"] {
+        assert(listen_host(host).is_err())?
+    }
+    for host in ["0.0.0.0", "127.0.0.1", "localhost"] {
+        assert(listen_host(host).is_ok())?
+    }
 }
 
 // The HTTP server's configuration from `server.*`.

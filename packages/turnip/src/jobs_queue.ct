@@ -1,13 +1,12 @@
 // The queue of background jobs (TN19): registration of kinds, pushing, running with retries, and the workers.
 
 priv use app.{HANDLER_STACK}
-use std.atomic.{AtomicBool, AtomicI64}
+use std.atomic.{AtomicBool}
 use std.cmp.clamp
 use std.marker.{Send, Sync}
 use std.random.Random
 use std.serialize.{Deserialize, Serialize}
 use std.sync.Mutex
-use std.time.Instant
 
 use json
 
@@ -15,6 +14,7 @@ use app_state.AppState
 use clock.Clock
 use errors.Error
 use jobs.{Job, JobContext, JobOptions, JobRecord, JobStore, MemoryJobStore}
+use task_set.TaskSet
 
 // A lease lasts this long beyond the job's timeout, so a job that is only late is not run twice.
 priv const LEASE_MARGIN_MS: i64 = 30000
@@ -62,7 +62,7 @@ struct Queue {
     priv history: Mutex<List<JobRecord>>,
     priv random: Mutex<Random>,
     priv stopping: AtomicBool,
-    priv loops: AtomicI64,
+    priv workers: TaskSet,
 }
 
 unsafe Queue : Send {}
@@ -84,7 +84,7 @@ Queue {
             history: Mutex.new(List<JobRecord>.new()),
             random: Mutex.new(Random.from_entropy()),
             stopping: AtomicBool.new(false),
-            loops: AtomicI64.new(0),
+            workers: TaskSet.new(),
         }
     }
 
@@ -515,10 +515,7 @@ Queue {
     /// ```
     fn stop(&self, drain: Duration) {
         self.stopping.store(true)
-        let from = Instant.now()
-        while self.loops.load() > 0 && from.elapsed() < drain {
-            sleep(Duration.from_millis(1))
-        }
+        let _ = self.workers.wait(drain)
     }
 }
 
@@ -543,15 +540,14 @@ fn start_workers(queue: Shared<Queue>, app: Option<Shared<AppState>>) {
             let shared = queue.clone()
             let name = name.clone()
             let app = app.clone()
-            let _ = shared.get().loops.fetch_add(1)
-            let _ = task.spawn_with_stack(HANDLER_STACK, || {
+            let worker = task.spawn_with_stack(HANDLER_STACK, || {
                 while !shared.get().stopping.load() {
                     if !shared.get().work_one(name.as_str(), &app) {
                         sleep(Duration.from_millis(100))
                     }
                 }
-                let _ = shared.get().loops.fetch_sub(1)
             })
+            queue.get().workers.add(worker)
         }
     }
 }

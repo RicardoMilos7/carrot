@@ -436,7 +436,7 @@ Server {
             let stack = self.config.task_stack_bytes
             // The handle is dropped, which detaches the task: nothing grows with the connections served.
             let _ = task.spawn_with_stack(stack, || {
-                __serve_connection(tcp, peer_text, shared.get(), h)
+                serve_one(tcp, peer_text, shared, h)
                 let _ = count.get().fetch_sub(1)
             })
         }
@@ -455,11 +455,20 @@ Server {
             }
             sleep(Duration.from_millis(2))
         }
+        // The last task gives the count back a moment before it lets go of it.
+        while open.get().load() == 0 && open.strong_count() > 1 {
+            task.yield()
+        }
         match broken {
             Option.Some(failure) => Result.Err(failure),
             Option.None => Result.Ok(()),
         }
     }
+}
+
+// Serves one connection and drops what it holds before it returns, so that a connection no longer counted holds nothing.
+priv fn serve_one<H>(tcp: TcpStream, peer: String, state: Shared<__State>, handler: Shared<H>) where H: Handler {
+    __serve_connection(tcp, peer, state.get(), handler)
 }
 
 // ----- unit tests ----------------------------------------------------------------------------------------------

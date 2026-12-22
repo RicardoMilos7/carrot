@@ -5,13 +5,13 @@ use std.atomic.{AtomicBool, AtomicI64}
 use std.marker.{Send, Sync}
 use std.random.Random
 use std.sync.Mutex
-use std.time.Instant
 
 use cron.Cron
 use datetime.{Disambiguation, TimeZone}
 
 use clock.Clock
 use shapes.IsResult
+use task_set.TaskSet
 
 /// Runs a `&self` method of a `Service` on a schedule. Give exactly one of `cron` (five fields, or six with seconds
 /// first) and `every_seconds`. The expression is checked while compiling, the zone (an IANA name) when the app is
@@ -229,8 +229,7 @@ struct Scheduler {
     priv entries: Mutex<List<Shared<Entry>>>,
     priv random: Mutex<Random>,
     priv stopping: AtomicBool,
-    priv looping: AtomicBool,
-    priv active: Shared<AtomicI64>,
+    priv tasks: TaskSet,
 }
 
 unsafe Scheduler : Send {}
@@ -248,8 +247,7 @@ Scheduler {
             entries: Mutex.new(List<Shared<Entry>>.new()),
             random: Mutex.new(Random.from_entropy()),
             stopping: AtomicBool.new(false),
-            looping: AtomicBool.new(false),
-            active: Shared.new(AtomicI64.new(0)),
+            tasks: TaskSet.new(),
         }
     }
 
@@ -409,12 +407,7 @@ Scheduler {
         let count = due.len()
         for entry in due.iter() {
             let entry = entry.clone()
-            let active = self.active.clone()
-            let _ = active.get().fetch_add(1)
-            let _ = task.spawn_with_stack(HANDLER_STACK, || {
-                run_entry(entry.get())
-                let _ = active.get().fetch_sub(1)
-            })
+            self.tasks.add(task.spawn_with_stack(HANDLER_STACK, || { run_entry(entry.get()) }))
         }
         count
     }
@@ -502,10 +495,7 @@ Scheduler {
     /// ```
     fn stop(&self, drain: Duration) {
         self.stopping.store(true)
-        let from = Instant.now()
-        while (self.looping.load() || self.active.get().load() > 0) && from.elapsed() < drain {
-            sleep(Duration.from_millis(1))
-        }
+        let _ = self.tasks.wait(drain)
     }
 }
 
@@ -518,14 +508,18 @@ Scheduler {
 /// ```
 fn start_scheduler(scheduler: Shared<Scheduler>) {
     scheduler.get().stopping.store(false)
-    scheduler.get().looping.store(true)
-    let _ = spawn(|| {
-        while !scheduler.get().stopping.load() {
-            let _ = scheduler.get().tick()
-            sleep(Duration.from_millis(20))
-        }
-        scheduler.get().looping.store(false)
-    })
+    let running = scheduler.clone()
+    scheduler
+        .get()
+        .tasks
+        .add(
+            spawn(|| {
+                while !running.get().stopping.load() {
+                    let _ = running.get().tick()
+                    sleep(Duration.from_millis(20))
+                }
+            }),
+        )
 }
 
 priv fn run_entry(entry: &Entry) {

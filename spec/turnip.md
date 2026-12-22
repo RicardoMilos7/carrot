@@ -312,7 +312,7 @@ code (`App.set(key, value)`). `App.default_setting(key, value)` gives a value in
 `release`: `App.profile`, else `TURNIP_PROFILE`, else `app.profile`, else the build decides: `dev` when the program is
 compiled with debug assertions (`std.build.debug`: `carrot run`, `build`, and `test`), `release` otherwise
 (`--release`, `bench`, and custom profiles without debug assertions). The keys of the core are
-`server.host`, `server.port`, `server.max_body_bytes`, `server.max_connections`, `server.max_requests_per_connection`,
+`server.host` (an IPv4 address or a name), `server.port`, `server.max_body_bytes`, `server.max_connections`, `server.max_requests_per_connection`,
 `server.header_timeout_ms`, `server.idle_timeout_ms`, `server.write_timeout_ms`, `server.body_timeout_ms`,
 `server.drain_timeout_ms`, `server.tls.cert`, `server.tls.key`, `server.http2`, `server.task_stack_bytes`, `server.trusted_proxies`,
 `server.forwarded_headers`, `server.trust_forwarded_proto`, `server.trust_forwarded_host`, `forms.max_pairs`, `router.trailing_slash`, `multipart.max_part_bytes`,
