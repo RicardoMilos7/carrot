@@ -374,6 +374,7 @@ Session {
     /// another library that initializes, terminates or re-hints this GLFW library.
     /// Load the platform library and initialize the native implementation on the designated thread.
     ///
+    /// Automatic system-library lookup is desktop-only.
     /// ```
     /// use glfw.{GlfwError, Session}
     /// fn example(): Result<Session, GlfwError> {
@@ -384,6 +385,11 @@ Session {
         let name = match os {
             Os.Windows => "glfw3.dll",
             Os.MacOs => "libglfw.3.dylib",
+            Os.Android | Os.Ios => return Result.Err(
+                GlfwError.Library(
+                    "automatic desktop library loading is unavailable on Android and iOS".to_string(),
+                ),
+            ),
             _ => "libglfw.so.3",
         }
         Session.start(Library.open_system(name).map_err(library_error)?, platform)

@@ -524,6 +524,7 @@ Session {
     /// Caller is on the process main thread and has exclusive control over SDL init and quit.
     /// Load the platform library and initialize the native implementation on the designated thread.
     ///
+    /// Automatic system-library lookup is desktop-only.
     /// ```
     /// use sdl3.{SdlError, Session}
     /// fn example(): Result<Session, SdlError> {
@@ -534,6 +535,11 @@ Session {
         let name = match os {
             Os.Windows => "SDL3.dll",
             Os.MacOs => "libSDL3.0.dylib",
+            Os.Android | Os.Ios => return Result.Err(
+                SdlError.Library(
+                    "automatic desktop library loading is unavailable on Android and iOS".to_string(),
+                ),
+            ),
             _ => "libSDL3.so.0",
         }
         Session.start(Library.open_system(name).map_err(library_error)?, config)

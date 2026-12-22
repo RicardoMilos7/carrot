@@ -465,6 +465,7 @@ struct Audio {
 Audio {
     /// Loads the system-installed Carrot miniaudio bridge. Missing libraries return a typed error.
     ///
+    /// Automatic system-library lookup is desktop-only.
     /// ```
     /// use miniaudio.Audio
     /// let backend = Audio.open()
@@ -474,6 +475,11 @@ Audio {
         let name = match os {
             Os.Windows => "carrot_miniaudio.dll",
             Os.MacOs => "libcarrot_miniaudio.dylib",
+            Os.Android | Os.Ios => return Result.Err(
+                AudioError.Library(
+                    "automatic desktop library loading is unavailable on Android and iOS".to_string(),
+                ),
+            ),
             _ => "libcarrot_miniaudio.so",
         }
         let library = Library.open_system(name).map_err(library_error)?
