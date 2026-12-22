@@ -9,6 +9,7 @@ priv use animation.{AnimationSet, Entrance}
 priv use editor.Editor
 priv use editor_menu.{EditorMenu, EditorMenuClipboard}
 priv use events.Pointer
+priv use layout_spacing.Insets
 priv use paragraph.ParagraphLayout
 priv use pen.PenStroke
 priv use reconcile_trace.{DuplicateKey, PlanReasons, ReconcileOutcome, ReconcileReason, ReconcileTrace}
@@ -185,6 +186,7 @@ struct Tree<M> {
     lifecycle: Option<Fn(Change)>,
     width: f64,
     height: f64,
+    priv host_insets: Insets,
     scale: f64,
     /// The typeface policy for layout, editors and painting; see `use_text_face`.
     text_face: TextFace,
@@ -416,6 +418,7 @@ Tree<M> {
             lifecycle: Option.None,
             width: width.max(0.0),
             height: height.max(0.0),
+            host_insets: Insets.all(0.0),
             scale: 1.0,
             text_face: TextFace.Embedded,
             startup_font: Option.None,

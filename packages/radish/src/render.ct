@@ -339,11 +339,7 @@ Renderer {
         if lift <= 0.0 || (kind != Kind.Dialog && kind != Kind.Tooltip && !popover) {
             return
         }
-        let clip = if node.element.popover.is_some() {
-            Rect.new(0.0, 0.0, tree.width, tree.height)
-        } else {
-            tree.nodes[node.parent].clip
-        }
+        let clip = if node.element.popover.is_some() { tree.content_viewport() } else { tree.nodes[node.parent].clip }
         let r = node.bounds
         frame.save()
         frame.clip(clip.x, clip.y, clip.width, clip.height)

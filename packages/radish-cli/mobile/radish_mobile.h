@@ -41,6 +41,7 @@ enum RadishMobileEvent {
     RADISH_MOBILE_SELECT = 22,
     RADISH_MOBILE_REPLACE = 23,
     RADISH_MOBILE_ACCESS_SCROLL = 24,
+    RADISH_MOBILE_CANCEL_POINTER = 25,
 };
 
 typedef struct RadishMobileFrame {

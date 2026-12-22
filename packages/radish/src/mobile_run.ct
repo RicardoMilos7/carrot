@@ -1,0 +1,940 @@
+//! Native mobile host adapter for the same retained Radish program as desktop.
+priv use std.encoding.from_utf8
+priv use std.serialize.{Serialize, rename_all}
+
+priv use json
+
+priv use app.App
+priv use driver.{Driver, DriverOptions, prepare_driver}
+priv use events.{Input, Key, Modifiers}
+priv use host_lifecycle.HostLifecycleEvent
+priv use layout_spacing.Insets
+priv use platform_access.{AccessAction, AccessNode, Role, access_action, available}
+priv use render_style.Theme
+priv use retained.Tree
+
+priv const FRAME_PIXELS: u64 = 8388608
+priv const INPUT_BYTES: usize = 65536
+priv const SEMANTIC_NODES: usize = 2048
+priv const TEXT_BYTES: usize = 65536
+
+priv struct MobileViewport : Copy, Clone, Eq {
+    logical_width: f64,
+    logical_height: f64,
+    scale: f64,
+    width: u32,
+    height: u32,
+}
+
+MobileViewport {
+    priv fn new(width: f64, height: f64, scale: f64): Option<MobileViewport> {
+        if !width.is_finite()
+            || !height.is_finite()
+            || !scale.is_finite()
+            || width < 0.0
+            || width > 8192.0
+            || height < 0.0
+            || height > 8192.0
+            || scale <= 0.0 {
+            return Option.None
+        }
+        let mut dpi = scale.min(8.0)
+        if width > 0.0 && height > 0.0 {
+            dpi = dpi.min(8192.0 / width.max(height))
+            dpi = dpi.min((FRAME_PIXELS as f64 / (width.ceil() * height.ceil())).sqrt())
+        }
+        // Verify the exact backing allocation after rounding. At the limit
+        // reserve one pixel from each edge instead of overallocating.
+        let w = (width * dpi).ceil() as u32
+        let h = (height * dpi).ceil() as u32
+        if w as u64 * h as u64 > FRAME_PIXELS {
+            dpi *= ((w - 1) as f64 / w as f64).min((h - 1) as f64 / h as f64)
+        }
+        Option.Some(MobileViewport {
+            logical_width: width,
+            logical_height: height,
+            scale: dpi,
+            width: (width * dpi).ceil() as u32,
+            height: (height * dpi).ceil() as u32,
+        })
+    }
+}
+
+priv fn mobile_key(name: str): Key {
+    match name {
+        "Tab" => Key.Tab,
+        "Enter" => Key.Enter,
+        " " | "Spacebar" => Key.Space,
+        "Escape" | "Esc" => Key.Escape,
+        "ArrowUp" => Key.Up,
+        "ArrowDown" => Key.Down,
+        "ArrowLeft" => Key.Left,
+        "ArrowRight" => Key.Right,
+        "Home" => Key.Home,
+        "End" => Key.End,
+        "PageUp" => Key.PageUp,
+        "PageDown" => Key.PageDown,
+        "Backspace" => Key.Backspace,
+        "Delete" => Key.Delete,
+        "Insert" => Key.Insert,
+        "PrintScreen" => Key.PrintScreen,
+        "CapsLock" => Key.CapsLock,
+        "NumLock" => Key.NumLock,
+        "ScrollLock" => Key.ScrollLock,
+        "Pause" => Key.Pause,
+        "ContextMenu" => Key.ContextMenu,
+        "F1" => Key.F1,
+        "F2" => Key.F2,
+        "F3" => Key.F3,
+        "F4" => Key.F4,
+        "F5" => Key.F5,
+        "F6" => Key.F6,
+        "F7" => Key.F7,
+        "F8" => Key.F8,
+        "F9" => Key.F9,
+        "F10" => Key.F10,
+        "F11" => Key.F11,
+        "F12" => Key.F12,
+        "F13" => Key.F13,
+        "F14" => Key.F14,
+        "F15" => Key.F15,
+        "F16" => Key.F16,
+        "F17" => Key.F17,
+        "F18" => Key.F18,
+        "F19" => Key.F19,
+        "F20" => Key.F20,
+        "F21" => Key.F21,
+        "F22" => Key.F22,
+        "F23" => Key.F23,
+        "F24" => Key.F24,
+        _ => {
+            let mut chars = name.chars()
+            let first = chars.next() orelse return Key.Other
+            if chars.next().is_some() {
+                Key.Other
+            } else {
+                Key.Letter(first.to_ascii_lowercase())
+            }
+        }
+    }
+}
+
+priv fn mobile_modifiers(bits: i32): Modifiers {
+    Modifiers { shift: bits & 1 != 0, ctrl: bits & 2 != 0, alt: bits & 4 != 0, meta: bits & 8 != 0 }
+}
+
+priv fn aria_role(role: Role): str {
+    match role {
+        Role.Group => "group",
+        Role.Label => "text",
+        Role.Button => "button",
+        Role.Checkbox => "checkbox",
+        Role.Radio => "radio",
+        Role.Switch => "switch",
+        Role.Slider => "slider",
+        Role.Progress => "progressbar",
+        Role.Image => "img",
+        Role.ScrollView => "region",
+        Role.Splitter => "separator",
+        Role.TabList => "tablist",
+        Role.Menu => "menu",
+        Role.Tooltip => "tooltip",
+        Role.Dialog => "dialog",
+        Role.TextInput | Role.MultilineTextInput | Role.PasswordInput => "textbox",
+        Role.ListView => "list",
+        Role.Table => "table",
+        Role.TreeView => "tree",
+        Role.ComboBox => "combobox",
+        Role.Canvas => "img",
+        Role.MenuItem => "menuitem",
+        Role.Tab => "tab",
+        Role.MenuBar => "menubar",
+        Role.ListItem => "listitem",
+        Role.RowGroup => "rowgroup",
+        Role.Row => "row",
+        Role.ColumnHeader => "columnheader",
+        Role.Cell => "cell",
+        Role.TreeItem => "treeitem",
+        Role.ComboOption => "option",
+        Role.SpinButton => "spinbutton",
+        Role.MenuItemCheckbox => "menuitemcheckbox",
+        Role.MenuItemRadio => "menuitemradio",
+    }
+}
+
+#[rename_all("camelCase")]
+priv struct MobileAccessNode : Serialize {
+    id: usize,
+    parent: usize,
+    role: String,
+    name: String,
+    description: String,
+    value: String,
+    focused: bool,
+    enabled: bool,
+    checked: Option<bool>,
+    selected: Option<bool>,
+    expanded: Option<bool>,
+    level: Option<usize>,
+    can_focus: bool,
+    can_activate: bool,
+    can_edit: bool,
+    can_set_number: bool,
+    can_adjust: bool,
+    scrollable: bool,
+    secure: bool,
+    live: bool,
+    multiline: bool,
+    number: Option<f64>,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    step: Option<f64>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+// Keep worst-case serialization bounded even for a view with long labels
+// or many assistive nodes. Do not truncate in the middle of a UTF-8 scalar.
+priv fn mobile_label(text: str): String {
+    let mut end = text.len().min(1024)
+    while !text.is_char_boundary(end) {
+        end -= 1
+    }
+    text[0..end].to_string()
+}
+
+priv fn mobile_access_node(node: &AccessNode, parent: usize): MobileAccessNode {
+    let visible = node.bounds.intersection(node.clip)
+    MobileAccessNode {
+        id: node.id,
+        parent,
+        role: aria_role(node.role).to_string(),
+        name: mobile_label(node.name.as_str()),
+        description: mobile_label(node.description.as_str()),
+        value: if node.role == Role.PasswordInput { String.new() } else { mobile_label(node.value.as_str()) },
+        focused: node.focused,
+        enabled: node.enabled,
+        checked: node.checked,
+        selected: node.selected,
+        expanded: node.expanded,
+        level: node.level,
+        can_focus: node.can_focus,
+        can_activate: node.can_activate,
+        can_edit: node.can_edit,
+        can_set_number: node.can_set_number,
+        can_adjust: node.can_adjust,
+        scrollable: node.scroll.is_some(),
+        secure: node.role == Role.PasswordInput,
+        live: node.live,
+        multiline: node.role == Role.MultilineTextInput,
+        number: node.number,
+        minimum: node.minimum,
+        maximum: node.maximum,
+        step: node.step,
+        x: visible.x,
+        y: visible.y,
+        width: visible.width,
+        height: visible.height,
+    }
+}
+
+#[rename_all("camelCase")]
+priv struct MobileEditor : Serialize {
+    id: usize,
+    text: String,
+    start: usize,
+    end: usize,
+    text_complete: bool,
+    secure: bool,
+    multiline: bool,
+}
+
+priv struct MobileAccess : Serialize {
+    nodes: List<MobileAccessNode>,
+    editing: bool,
+    editor: Option<MobileEditor>,
+}
+
+/// Borrowed straight RGBA8 frame; the host must consume it synchronously.
+/// The pointer is null when no pixels are ready.
+///
+/// ```
+/// # use radish.MobileFrame
+/// assert(MobileFrame.size() >= 16)
+/// ```
+struct MobileFrame : C, Copy {
+    rgba: CPtr<u8>,
+    width: u32,
+    height: u32,
+    stride: u32,
+}
+
+/// Borrowed native host bytes, valid until the next bridge call.
+///
+/// ```
+/// # use radish.MobileBytes
+/// assert_eq(MobileBytes.size(), usize.size() * 2)
+/// ```
+struct MobileBytes : C, Copy {
+    data: CPtr<u8>,
+    len: usize,
+}
+
+priv struct MobileRunner<A: App<M>, M: Clone> {
+    driver: Driver<A, M>,
+    viewport: MobileViewport,
+    foreground: bool,
+    dirty: bool,
+    closed: bool,
+    clock_remainder: f64,
+    access_cache: String,
+    access_dirty: bool,
+}
+
+priv interface MobileApplication {
+    fn resize(&mut self, view: MobileViewport, insets: Insets): i32
+    fn frame(&mut self, delta_ms: f64, out: &mut MobileFrame): i32
+    fn event(&mut self, kind: i32, x: f64, y: f64, a: i32, b: i32, text: String): i32
+    fn accessibility(&mut self, out: &mut MobileBytes): i32
+}
+
+priv fn editor_index<M: Clone>(tree: &Tree<M>): Option<usize> {
+    let index = tree.index_of(tree.focus_id) orelse return Option.None
+    if !available(tree, index) {
+        return Option.None
+    }
+    let field = tree.nodes[index].editor() orelse return Option.None
+    if field.readonly {
+        Option.None
+    } else {
+        Option.Some(index)
+    }
+}
+
+priv fn current_editor<M: Clone>(tree: &Tree<M>): Option<MobileEditor> {
+    let index = editor_index(tree) orelse return Option.None
+    let node = &tree.nodes[index]
+    let field = node.editor() orelse return Option.None
+    let redacted = field.secret || field.text.len() > TEXT_BYTES
+    let (start, end) = if redacted { (0 as usize, 0 as usize) } else { field.selection() }
+    Option.Some(MobileEditor {
+        id: node.id,
+        text: if redacted { String.new() } else { field.text.clone() },
+        start,
+        end,
+        text_complete: !redacted,
+        secure: field.secret,
+        multiline: field.multiline,
+    })
+}
+
+MobileRunner<A, M>
+where
+    A: App<M>,
+    M: Clone,
+{
+    priv fn set_foreground(&mut self, foreground: bool): i32 {
+        if self.foreground == foreground {
+            return 0
+        }
+        self.foreground = foreground
+        self.dirty = true
+        self.access_dirty = true
+        self.clock_remainder = 0.0
+        if !foreground {
+            let _ = self.driver.program.dispatch(Input.Blur)
+        }
+        let lifecycle = if foreground { HostLifecycleEvent.Resumed } else { HostLifecycleEvent.EnteredBackground }
+        let effect = self.driver.program.model.mobile_lifecycle(lifecycle)
+        self.driver.program.submit(effect)
+        self.driver.program.view_dirty = true
+        // The native host may not deliver another frame after suspension.
+        let _ = self.driver.program.frame()
+        1
+    }
+
+    priv fn shutdown_request(&mut self): bool {
+        if self.driver.take_window_request().is_some() {
+            self.closed = true
+            self.driver.program.abandon_work()
+        }
+        self.closed
+    }
+
+    priv fn edit_range(&mut self, kind: i32, x: f64, a: i32, b: i32, text: String): i32 {
+        if x <= 0.0 || x > 9007199254740991.0 || x != x.floor() || a < 0 || b < 0 {
+            return -2
+        }
+        let at = editor_index(&self.driver.program.tree) orelse return 0
+        let start = a as usize
+        let end = b as usize
+        let (anchor, cursor, before) = {
+            let node = &self.driver.program.tree.nodes[at]
+            let field = node.editor().unwrap()
+            if node.id != x as usize || field.secret || field.text.len() > TEXT_BYTES {
+                return 0
+            }
+            let value = field.text.as_str()
+            if start > value.len()
+                || end > value.len()
+                || !value.is_char_boundary(start)
+                || !value.is_char_boundary(end) {
+                return -2
+            }
+            (field.anchor, field.cursor, if kind == 22 { String.new() } else { field.text.clone() })
+        }
+        if kind == 22 {
+            let area = self.driver.program.tree.nodes[at].editor_area()
+            self.driver.program.tree.nodes[at].editing[0].select(start, end)
+            self.driver.program.tree.nodes[at].editing[0].reveal(area)
+            self.driver.program.tree.dirty = true
+            return 1
+        }
+        // Validate against the same controlled editor that handles pointer and
+        // hardware-key input. Failed autocorrection must not move selection.
+        self.driver.program.tree.nodes[at].editing[0].select(start, end)
+        let message = self.driver.program.tree.edit(at, &Input.Text(text))
+        let field = &mut self.driver.program.tree.nodes[at].editing[0]
+        if field.text == before {
+            field.select(anchor, cursor)
+            return 0
+        }
+        self.driver.program.deliver_input(message)
+        1
+    }
+
+    priv fn access_event(&mut self, kind: i32, x: f64, a: i32, b: i32, text: String): i32 {
+        if a <= 0 {
+            return -2
+        }
+        let id = a as usize
+        let action = match kind {
+            15 => AccessAction.Focus,
+            16 => AccessAction.Activate,
+            17 => AccessAction.SetNumber(x),
+            19 => AccessAction.SetText(text),
+            _ => match b {
+                1 => AccessAction.ScrollUp,
+                2 => AccessAction.ScrollDown,
+                3 => AccessAction.ScrollLeft,
+                4 => AccessAction.ScrollRight,
+                _ => return -2,
+            }
+        }
+        let tree = &mut self.driver.program.tree
+        let at = tree.index_of(id) orelse return 0
+        if !available(&*tree, at) {
+            return 0
+        }
+        let message = access_action(tree, id, action)
+        self.driver.program.deliver_input(message)
+        1
+    }
+
+    priv fn back(&mut self): i32 {
+        let active = editor_index(&self.driver.program.tree)
+        if let Option.Some(at) = active {
+            if !self.driver.program.tree.nodes[at].editing[0].preedit.is_empty() {
+                let _ = self.driver.program.dispatch(Input.Preedit(String.new()))
+            } else {
+                let _ = self.driver.program.dispatch(Input.Blur)
+            }
+            return 1
+        }
+        let (result, consumed) = {
+            let tree = &mut self.driver.program.tree
+            let had_modal = tree.modal() > 0
+            let result = tree.dispatch(Input.KeyDown(Key.Escape, Modifiers.none()))
+            let consumed = result.is_some() || !tree.queued.is_empty() || (had_modal && tree.modal() == 0)
+            (result, consumed)
+        }
+        self.driver.program.deliver_input(result)
+        if consumed {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+MobileRunner<A, M> : MobileApplication
+where
+    A: App<M>,
+    M: Clone,
+{
+    fn resize(&mut self, view: MobileViewport, insets: Insets): i32 {
+        if self.closed {
+            return -1
+        }
+        let tree = &mut self.driver.program.tree
+        tree.resize_host(view.logical_width, view.logical_height, insets)
+        tree.set_scale(view.scale)
+        self.dirty = self.dirty || self.viewport != view
+        self.viewport = view
+        0
+    }
+
+    fn frame(&mut self, delta_ms: f64, out: &mut MobileFrame): i32 {
+        if self.closed {
+            return -1
+        }
+        if !self.foreground {
+            return 0
+        }
+        let elapsed = delta_ms + self.clock_remainder
+        let rounded = elapsed as u64
+        self.clock_remainder = elapsed - rounded as f64
+        self.driver.program.advance(rounded)
+        let changed = self.driver.program.frame()
+        self.dirty = self.dirty || changed
+        self.access_dirty = self.access_dirty || changed
+        if self.shutdown_request() {
+            return -1
+        }
+        let view = self.viewport
+        if !self.dirty || view.width == 0 || view.height == 0 {
+            return 0
+        }
+        self.driver.renderer.paint(&self.driver.program.tree, view.width as i32, view.height as i32, view.scale)
+        let bytes = self.driver.renderer.bytes()
+        let stride = view.width * 4
+        if bytes.len() != stride as usize * view.height as usize {
+            return -2
+        }
+        *out = MobileFrame { rgba: unsafe { &bytes[0] as CPtr<u8> }, width: view.width, height: view.height, stride }
+        self.dirty = false
+        1
+    }
+
+    fn event(&mut self, kind: i32, x: f64, y: f64, a: i32, b: i32, text: String): i32 {
+        if self.closed {
+            return -1
+        }
+        if kind == 18 {
+            return self.set_foreground(a != 0)
+        }
+        if kind == 21 {
+            self.dirty = true
+            return 0
+        }
+        if !self.foreground {
+            return 0
+        }
+        if kind == 20 {
+            return self.back()
+        }
+        if kind == 25 {
+            self.driver.program.tree.release()
+            let _ = self.driver.program.dispatch(Input.Leave)
+            return 1
+        }
+        if kind == 22 || kind == 23 {
+            return self.edit_range(kind, x, a, b, text)
+        }
+        if kind == 15 || kind == 16 || kind == 17 || kind == 19 || kind == 24 {
+            return self.access_event(kind, x, a, b, text)
+        }
+        if kind == 4 {
+            return if self.driver.program.dispatch_browser_wheel(x, y, a as f64 / 1000.0, b as f64 / 1000.0) {
+                1
+            } else {
+                0
+            }
+        }
+        let input = match kind {
+            1 => Input.Move(x, y),
+            2 => if mobile_modifiers(a).shift { Input.ShiftDown(x, y) } else { Input.Down(x, y) }
+            3 => Input.Up(x, y),
+            5 => Input.KeyDown(mobile_key(text.as_str()), mobile_modifiers(a)),
+            6 => Input.KeyUp(mobile_key(text.as_str()), mobile_modifiers(a)),
+            7 => Input.Text(text),
+            8 => Input.Preedit(text),
+            9 => Input.Blur,
+            10 => Input.Enter,
+            11 => Input.Leave,
+            12 => Input.Drag(x, y),
+            13 => Input.DoubleClick(x, y),
+            14 => Input.ContextMenu(x, y),
+            _ => return -2,
+        }
+        if self.driver.program.dispatch(input) {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn accessibility(&mut self, out: &mut MobileBytes): i32 {
+        if self.closed {
+            return -1
+        }
+        if self.access_dirty || self.access_cache.is_empty() {
+            let tree = &self.driver.program.tree
+            let editor = current_editor(tree)
+            let editing = editor.is_some()
+            let view = self.driver.semantics()
+            let limit = view.nodes.len().min(SEMANTIC_NODES)
+            let mut nodes = List<MobileAccessNode>.with_capacity(limit)
+            for i in 0..limit {
+                let node = &view.nodes[i]
+                let parent = if node.parent < i { view.nodes[node.parent].id } else { 0 }
+                nodes.push(mobile_access_node(node, parent))
+            }
+            self.access_cache = match json.to_string(&MobileAccess { nodes, editing, editor }) {
+                Result.Ok(value) => value,
+                Result.Err(_) => return -2,
+            }
+            self.access_dirty = false
+        }
+        let bytes = self.access_cache.as_str().as_bytes()
+        *out = MobileBytes { data: unsafe { &bytes[0] as CPtr<u8> }, len: bytes.len() }
+        1
+    }
+}
+
+// One app per process image, all methods serialized by the native UI thread.
+// The raw slot does not expose a Carrot reference or allocator to the host.
+priv struct MobileSlot {
+    app: any MobileApplication,
+}
+
+priv static mut MOBILE_SLOT: usize = 0
+
+/// Mount an app for an Android or iOS host. The Radish CLI normally generates
+/// the C entry point for this method; it does not open a window by itself.
+/// All bridge calls must be serialized on the owning UI thread.
+///
+/// ```
+/// # use radish.{App, Element, mobile_stop, mount_mobile, text}
+/// struct Phone {}
+/// Phone : App<i32> {
+///     fn view(&self): Element<i32> { text<i32>("Hello from a native host") }
+/// }
+/// // Call on the same thread that will send events and paint frames.
+/// unsafe {
+///     assert_eq(mount_mobile<Phone, i32>(Phone {}, 360.0, 640.0, 2.0), 0)
+///     mobile_stop()
+/// }
+/// ```
+unsafe fn mount_mobile<A: App<M>, M: Clone>(model: A, width: f64, height: f64, scale: f64): i32 {
+    if unsafe { MOBILE_SLOT != 0 } {
+        return -2
+    }
+    let view = MobileViewport.new(width, height, scale) orelse return -2
+    let driver = prepare_driver<A, M>(
+        model,
+        width,
+        height,
+        DriverOptions.native(view.scale, Theme.light()),
+        Option.None,
+    )
+    let app: any MobileApplication = MobileRunner<A, M> {
+        driver,
+        viewport: view,
+        foreground: true,
+        dirty: true,
+        closed: false,
+        clock_remainder: 0.0,
+        access_cache: String.new(),
+        access_dirty: true,
+    }
+    unsafe {
+        let storage = __alloc(MobileSlot.size(), MobileSlot.align()) as CPtr<MobileSlot>
+        if storage.is_null() {
+            return -2
+        }
+        __write(storage, MobileSlot { app })
+        MOBILE_SLOT = storage as usize
+    }
+    0
+}
+
+/// Apply native logical window size, density and insets without remounting.
+/// See the native host ABI for input units and return codes.
+///
+/// ```
+/// # use radish.mobile_resize
+/// assert_eq(unsafe { mobile_resize(100.0, 100.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0) }, -1)
+/// ```
+unsafe fn mobile_resize(
+    width: f64,
+    height: f64,
+    scale: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    left: f64,
+    keyboard_bottom: f64,
+): i32 {
+    let view = MobileViewport.new(width, height, scale) orelse return -2
+    let insets = Insets.new(top, right, bottom.max(keyboard_bottom), left)
+    unsafe {
+        if MOBILE_SLOT == 0 {
+            return -1
+        }
+        (*(MOBILE_SLOT as CPtr<MobileSlot>)).app.resize(view, insets)
+    }
+}
+
+/// Advance one host frame; the caller owns the writable output pointer and
+/// must consume any borrowed pixels before calling another bridge function.
+///
+/// ```
+/// # use radish.{MobileFrame, mobile_frame}
+/// assert_eq(unsafe { mobile_frame(0.0, CPtr<MobileFrame>.null()) }, -2)
+/// ```
+unsafe fn mobile_frame(delta_ms: f64, out: CPtr<MobileFrame>): i32 {
+    unsafe {
+        if out.is_null() || !delta_ms.is_finite() || delta_ms < 0.0 || delta_ms > 3600000.0 {
+            return -2
+        }
+        *out = MobileFrame { rgba: CPtr.null(), width: 0, height: 0, stride: 0 }
+        if MOBILE_SLOT == 0 {
+            return -1
+        }
+        (*(MOBILE_SLOT as CPtr<MobileSlot>)).app.frame(delta_ms, &mut *out)
+    }
+}
+
+/// Dispatch one native host event and optional readable UTF-8 bytes.
+///
+/// ```
+/// # use radish.mobile_event
+/// assert_eq(unsafe { mobile_event(20, 0.0, 0.0, 0, 0, CPtr<u8>.null(), 0) }, -1)
+/// ```
+unsafe fn mobile_event(
+    kind: i32,
+    x: f64,
+    y: f64,
+    a: i32,
+    b: i32,
+    utf8: CPtr<u8>,
+    len: usize,
+): i32 {
+    unsafe {
+        if !x.is_finite() || !y.is_finite() || len > INPUT_BYTES || (len > 0 && utf8.is_null()) {
+            return -2
+        }
+        if MOBILE_SLOT == 0 {
+            return -1
+        }
+        let text = if len == 0 {
+            String.new()
+        } else {
+            match from_utf8(__slice_raw(utf8, len)) {
+                Result.Ok(value) => value,
+                Result.Err(_) => return -2,
+            }
+        }
+        (*(MOBILE_SLOT as CPtr<MobileSlot>)).app.event(kind, x, y, a, b, text)
+    }
+}
+
+/// Borrow a UTF-8 semantic snapshot for the native accessibility adapter.
+/// The host must provide a writable, aligned output descriptor.
+///
+/// ```
+/// # use radish.{MobileBytes, mobile_accessibility}
+/// assert_eq(unsafe { mobile_accessibility(CPtr<MobileBytes>.null()) }, -2)
+/// ```
+unsafe fn mobile_accessibility(out: CPtr<MobileBytes>): i32 {
+    unsafe {
+        if out.is_null() {
+            return -2
+        }
+        *out = MobileBytes { data: CPtr.null(), len: 0 }
+        if MOBILE_SLOT == 0 {
+            return -1
+        }
+        (*(MOBILE_SLOT as CPtr<MobileSlot>)).app.accessibility(&mut *out)
+    }
+}
+
+/// Drop the app model and any pending effects. Calling it repeatedly is safe
+/// on the UI thread after all callbacks have been withdrawn.
+///
+/// ```
+/// # use radish.mobile_stop
+/// unsafe { mobile_stop() }
+/// ```
+unsafe fn mobile_stop() {
+    unsafe {
+        if MOBILE_SLOT == 0 {
+            return
+        }
+        let storage = MOBILE_SLOT as CPtr<MobileSlot>
+        MOBILE_SLOT = 0
+        drop(__read(storage))
+        __dealloc(storage as CPtr<u8>, MobileSlot.size(), MobileSlot.align())
+    }
+}
+
+priv use app.Effect
+priv use editor_widget.text_input
+priv use tree.{Element, button, column, text}
+
+priv enum MobileTestMessage : Clone {
+    Count,
+    Field(String),
+    Secret(String),
+}
+
+priv struct MobileTestModel {
+    count: i32,
+    field: String,
+    secret: String,
+}
+
+MobileTestModel : App<MobileTestMessage> {
+    fn view(&self): Element<MobileTestMessage> {
+        column([
+            button("Count: {self.count}").on_press(MobileTestMessage.Count).key("count").height(40.0),
+            text_input<MobileTestMessage>(self.field.as_str(), "Name")
+                .on_input(|value| MobileTestMessage.Field(value))
+                .height(40.0)
+                .key("name"),
+            text_input<MobileTestMessage>(self.secret.as_str(), "Password")
+                .on_input(|value| MobileTestMessage.Secret(value))
+                .height(40.0)
+                .password()
+                .key("secret"),
+            text<MobileTestMessage>("Ready"),
+        ])
+    }
+
+    fn update(&mut self, message: MobileTestMessage) {
+        match message {
+            MobileTestMessage.Count => { self.count += 1 }
+            MobileTestMessage.Field(value) => { self.field = value }
+            MobileTestMessage.Secret(value) => { self.secret = value }
+        }
+    }
+
+    fn mobile_lifecycle(&mut self, event: HostLifecycleEvent): Effect<MobileTestMessage> {
+        match event {
+            HostLifecycleEvent.EnteredBackground => { self.count += 10 }
+            HostLifecycleEvent.Resumed => { self.count += 100 }
+        }
+        Effect<MobileTestMessage>.none()
+    }
+}
+
+priv fn fixture_model(): MobileTestModel {
+    MobileTestModel { count: 0, field: String.from("a🍓z"), secret: String.from("private secret") }
+}
+
+priv fn test_event(kind: i32, x: f64 = 0.0, y: f64 = 0.0, a: i32 = 0, b: i32 = 0, text: str = ""): i32 {
+    let bytes = text.as_bytes()
+    unsafe {
+        if bytes.is_empty() {
+            mobile_event(kind, x, y, a, b, CPtr.null(), 0)
+        } else {
+            mobile_event(kind, x, y, a, b, &bytes[0] as CPtr<u8>, bytes.len())
+        }
+    }
+}
+
+priv fn test_access(): String {
+    unsafe {
+        let mut out = MobileBytes { data: CPtr.null(), len: 0 }
+        assert_eq(mobile_accessibility(&mut out as CPtr<MobileBytes>), 1).unwrap()
+        from_utf8(__slice_raw(out.data, out.len)).unwrap()
+    }
+}
+
+priv fn test_frame(): i32 {
+    unsafe {
+        let mut out = MobileFrame { rgba: CPtr.null(), width: 0, height: 0, stride: 0 }
+        mobile_frame(16.0, &mut out as CPtr<MobileFrame>)
+    }
+}
+
+test "mobile bridge paints a bounded retained viewport and redraws only when necessary" {
+    assert(MobileViewport.new(64.0, 64.0, 0.0).is_none())?
+    assert(MobileViewport.new(8193.0, 64.0, 1.0).is_none())?
+    let maximum = MobileViewport.new(8192.0, 8192.0, 64.0).unwrap()
+    assert(maximum.width as u64 * maximum.height as u64 <= FRAME_PIXELS)?
+    assert_eq(unsafe { mount_mobile<MobileTestModel, MobileTestMessage>(fixture_model(), 160.0, 160.0, 2.0) }, 0)?
+    assert_eq(unsafe { mount_mobile<MobileTestModel, MobileTestMessage>(fixture_model(), 160.0, 160.0, 2.0) }, -2)?
+    assert_eq(unsafe { mobile_resize(160.0, 180.0, 2.0, 12.0, 5.0, 9.0, 7.0, 30.0) }, 0)?
+    unsafe {
+        let mut out = MobileFrame { rgba: CPtr.null(), width: 0, height: 0, stride: 0 }
+        assert_eq(mobile_frame(0.0, &mut out as CPtr<MobileFrame>), 1)?
+        assert_eq((out.width, out.height, out.stride), (320 as u32, 360 as u32, 1280 as u32))?
+        assert(!out.rgba.is_null())?
+        assert_eq(*(out.rgba + 3), 255 as u8)?
+        assert_eq(mobile_frame(2.0, &mut out as CPtr<MobileFrame>), 0)?
+        assert(out.rgba.is_null())?
+    }
+    let snapshot = test_access()
+    assert(snapshot.contains("\"x\":7"))?
+    assert(snapshot.contains("\"y\":12"))?
+    // Rotation and keyboard changes update layout without rebuilding the app.
+    assert_eq(unsafe { mobile_resize(180.0, 160.0, 1.5, 0.0, 4.0, 7.0, 0.0, 0.0) }, 0)?
+    assert_eq(test_frame(), 1)?
+    assert_eq(test_event(21), 0)?
+    assert_eq(test_frame(), 1)?
+    unsafe { mobile_stop() }
+    unsafe { mobile_stop() }
+    assert_eq(test_frame(), -1)?
+}
+
+test "mobile input cancels pointer capture and preserves model across lifecycle" {
+    assert_eq(unsafe { mount_mobile<MobileTestModel, MobileTestMessage>(fixture_model(), 200.0, 180.0, 1.0) }, 0)?
+    assert_eq(test_frame(), 1)?
+    let _ = test_event(2, 20.0, 20.0)
+    assert_eq(test_event(25), 1)?
+    let _ = test_event(3, 20.0, 20.0)
+    let _ = test_frame()
+    assert(test_access().contains("Count: 0"))?
+    let _ = test_event(2, 20.0, 20.0)
+    let _ = test_event(3, 20.0, 20.0)
+    let _ = test_frame()
+    assert(test_access().contains("Count: 1"))?
+    assert_eq(test_event(18, a: 0), 1)?
+    assert_eq(test_event(18, a: 0), 0)?
+    assert_eq(test_frame(), 0)?
+    let _ = test_event(2, 20.0, 20.0)
+    let _ = test_event(3, 20.0, 20.0)
+    assert_eq(test_event(18, a: 1), 1)?
+    assert_eq(test_event(18, a: 1), 0)?
+    let _ = test_frame()
+    assert(test_access().contains("Count: 111"))?
+    assert_eq(test_event(20), 0)?
+    unsafe { mobile_stop() }
+}
+
+test "mobile IME edits byte ranges and never reveals password contents" {
+    assert_eq(unsafe { mount_mobile<MobileTestModel, MobileTestMessage>(fixture_model(), 220.0, 180.0, 1.0) }, 0)?
+    let _ = test_frame()
+    let _ = test_event(2, 20.0, 60.0)
+    let _ = test_event(3, 20.0, 60.0)
+    let _ = test_frame()
+    let base = test_access()
+    assert(base.contains("a🍓z"))?
+    // The column root, button, and name editor occupy the first three IDs.
+    assert_eq(test_event(22, 3.0, a: 2, b: 5), -2)? // middle of UTF-8 scalar
+    assert_eq(test_event(22, 3.0, a: 1, b: 5), 1)?
+    let _ = test_event(8, text: "か")
+    let _ = test_frame()
+    assert(test_access().contains("a🍓z"))?
+    assert_eq(test_event(23, 3.0, a: 1, b: 5, text: "か"), 1)?
+    let _ = test_frame()
+    assert(test_access().contains("aかz"))?
+    assert_eq(test_event(23, 3.0, a: 1, b: 4), 1)?
+    let _ = test_frame()
+    assert(test_access().contains("\"value\":\"az\""))?
+    let _ = test_event(2, 20.0, 100.0)
+    let _ = test_event(3, 20.0, 100.0)
+    let _ = test_frame()
+    let secret = test_access()
+    assert(secret.contains("\"secure\":true"))?
+    assert(!secret.contains("private secret"))?
+    assert_eq(test_event(23, 4.0, a: 0, b: 1, text: "_"), 0)?
+    assert_eq(test_event(20), 1)?
+    let _ = test_frame()
+    assert(test_access().contains("\"editing\":false"))?
+    unsafe { mobile_stop() }
+}

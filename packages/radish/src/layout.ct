@@ -5,6 +5,7 @@ priv use fonts.{Font, SansWeight}
 
 priv use builtin_icons.BuiltinIcon
 priv use button_recipe.ButtonSize
+priv use layout_spacing.Insets
 priv use paragraph.ParagraphLayout
 priv use render_fonts.TextFace
 priv use retained.{Node, Tree}
@@ -1253,12 +1254,38 @@ Tree<M> {
     /// assert_eq(tree.nodes[0].scroll_y, 32.0)
     /// ```
     fn resize(&mut self, width: f64, height: f64) {
+        self.resize_host(width, height, self.host_insets)
+    }
+
+    // Only the owning host supplies insets. Keep full physical layout size
+    // for the renderer and use this safe rectangle for every interactive node.
+    priv fn content_viewport(&self): Rect {
+        let inset = self.host_insets
+        Rect.new(
+            inset.left,
+            inset.top,
+            self.width - inset.left - inset.right,
+            self.height - inset.top - inset.bottom,
+        )
+    }
+
+    priv fn resize_host(&mut self, width: f64, height: f64, raw: Insets) {
         let w = width.max(0.0)
         let h = height.max(0.0)
-        if self.width != w || self.height != h {
+        let left = raw.left.min(w)
+        let top = raw.top.min(h)
+        let safe = Insets.new(top, raw.right.min(w - left), raw.bottom.min(h - top), left)
+        let before = self.host_insets
+        if self.width != w
+            || self.height != h
+            || before.top != safe.top
+            || before.right != safe.right
+            || before.bottom != safe.bottom
+            || before.left != safe.left {
             let focus = self.visible_resize_focus()
             self.width = w
             self.height = h
+            self.host_insets = safe
             self.dirty = true
             self.layout()
             self.settle_branches()
@@ -1341,13 +1368,13 @@ Tree<M> {
             }
         }
         let limits = self.nodes[0].element.limits
+        let viewport = self.content_viewport()
         let rect = Rect.new(
-            0.0,
-            0.0,
-            clamp(self.width, limits.min_width, limits.max_width),
-            clamp(self.height, limits.min_height, limits.max_height),
+            viewport.x,
+            viewport.y,
+            clamp(viewport.width, limits.min_width, limits.max_width),
+            clamp(viewport.height, limits.min_height, limits.max_height),
         )
-        let viewport = Rect.new(0.0, 0.0, self.width, self.height)
         self.pin_top = Option.None
         self.repin = false
         place(self, 0, rect, viewport)
@@ -1364,7 +1391,7 @@ Tree<M> {
         if self.popovers.is_empty() {
             return
         }
-        let viewport = Rect.new(0.0, 0.0, self.width, self.height)
+        let viewport = self.content_viewport()
         let mut slot: usize = 0
         while slot < self.popovers.len() {
             let index = self.popovers[slot]
