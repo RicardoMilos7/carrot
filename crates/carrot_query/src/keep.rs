@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"ctincr\0\x03";
+const MAGIC: &[u8; 8] = b"ctincr\0\x04";
 
 /// How many builds in a row continue one table of strings. What an edit removes stays in the table, so after this many
 /// the bodies are checked again and the table starts anew.

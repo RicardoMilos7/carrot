@@ -378,7 +378,9 @@ The callers that waited for a load get its value or its error; the error is not 
 value loaded while its key was set or invalidated (any tag invalidation counts for every load in progress) is given to
 its callers and not kept. This is per process: another process's invalidation in Redis is not seen by a load running
 here. A loader cannot be stopped, so one that panics ends the process (TK8) and one that outlives a `Timeout` still
-finishes.
+finishes. Stale hits schedule a refresh without making the request wait. After producers stop,
+`cache.wait_refreshes()` joins the already registered jobs without holding a lock while a loader runs. Call it
+from the shutdown path or a test, not from a loader belonging to the same cache.
 `cache.max_entries` and `cache.max_bytes` bound the memory cache. The `#[cache(seconds)]` annotation of TN9 only sets
 `Cache-Control`; it stores nothing.
 

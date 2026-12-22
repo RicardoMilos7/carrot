@@ -93,6 +93,7 @@ struct MemoryCache {
     priv clock: Clock,
 }
 
+// Each mutable shard lives behind its mutex; shared access reads only the shard list, bounds and clock.
 unsafe MemoryCache : Send {}
 unsafe MemoryCache : Sync {}
 
@@ -252,6 +253,7 @@ priv struct BackendBox {
     backend: any CacheBackend,
 }
 
+// The only constructor takes B: CacheBackend + Send + Sync before erasing B to its method interface.
 unsafe BackendBox : Send {}
 unsafe BackendBox : Sync {}
 
@@ -264,6 +266,7 @@ priv struct Flight {
     dirty: AtomicBool,
 }
 
+// Only atomics and the mutex protecting the owned result are accessed by concurrent callers.
 unsafe Flight : Send {}
 unsafe Flight : Sync {}
 
@@ -271,8 +274,11 @@ priv struct Flights {
     next: AtomicI64,
     loads: Mutex<Map<String, Shared<Flight>>>,
     refreshes: Mutex<Map<String, Shared<Flight>>>,
+    // Completed jobs are removed on the next launch; graceful shutdown can join one snapshot.
+    running: Mutex<List<task.JoinHandle<()>>>,
 }
 
+// Every mutable collection is behind its own mutex; joins take ownership of each Send handle exactly once.
 unsafe Flights : Send {}
 unsafe Flights : Sync {}
 
@@ -365,6 +371,7 @@ Cache {
                     next: AtomicI64.new(0),
                     loads: Mutex.new(Map<String, Shared<Flight>>.new()),
                     refreshes: Mutex.new(Map<String, Shared<Flight>>.new()),
+                    running: Mutex.new(List<task.JoinHandle<()>>.new()),
                 },
             ),
             clock,
@@ -555,6 +562,8 @@ Cache {
     /// clock.advance(1500)
     /// let old = cache.remember_stale<u32>("k", second, second, || { Result.Ok(2) })
     /// assert_eq((v.unwrap(), old.unwrap()), (1, 1))
+    /// cache.wait_refreshes()
+    /// assert_eq(cache.get<u32>("k"), Option.Some(2))
     /// ```
     fn remember_stale<T: Serialize + Deserialize>(
         &self,
@@ -573,6 +582,21 @@ Cache {
                 Result.Ok(value)
             }
             Option.None => self.load_once<T>(key, ttl, total, load),
+        }
+    }
+
+    /// Joins the background refreshes registered before this call. This is a shutdown or test boundary, not a
+    /// request-path requirement. Stop submitting refreshes first if the cache must become completely idle.
+    /// No lock is held while a loader finishes. Do not call it inside the cache's own refresh loader.
+    ///
+    /// ```
+    /// let cache = turnip.Cache.memory(10, 100, turnip.Clock.manual(0))
+    /// cache.wait_refreshes() // no work to wait for
+    /// ```
+    fn wait_refreshes(&self) {
+        let jobs = self.flights.get().running.lock(|handles| replace(handles, List<task.JoinHandle<()>>.new()))
+        for job in jobs.into_iter() {
+            job.join()
         }
     }
 
@@ -641,7 +665,7 @@ Cache {
         let me = (*self).clone()
         let key = key.to_string()
         let job = Shared.new(Refresh<T> { load })
-        let _ = spawn(|| {
+        let handle = spawn(|| {
             match (job.get().load)() {
                 Result.Ok(value) => {
                     let _ = me.keep_loaded<T>(key.as_str(), &value, ttl, total, flight.get())
@@ -649,6 +673,17 @@ Cache {
                 Result.Err(why) => eprintln("error: cache refresh of `{}`: {}", key, why),
             }
             land(&me.flights.get().refreshes, key.as_str(), flight.get().id)
+        })
+        flights.running.lock(|handles| {
+            let mut i: usize = 0
+            while i < handles.len() {
+                if handles[i].is_finished() {
+                    handles.swap_remove(i).join()
+                } else {
+                    i += 1
+                }
+            }
+            handles.push(handle)
         })
     }
 }

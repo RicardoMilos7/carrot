@@ -212,6 +212,9 @@ struct Analyzer<'a> {
     /// The origin of every local that is not a borrowed parameter; borrowed parameters are computed from the
     /// signature, and view bindings inherit the origin of their scrutinee.
     bindings: Vec<Option<Origin>>,
+    /// For an arm/loop proxy, the actual slot it views. Its component's stored payload
+    /// and the slot containing that payload can have different owners.
+    view_places: Vec<Option<Origin>>,
     /// The union of the origins of every returned expression.
     returns: Origin,
     /// A caller-provided holder may retain the source value beyond this call.
@@ -256,6 +259,7 @@ impl<'a> Analyzer<'a> {
             sigs,
             f,
             bindings: vec![None; f.locals.len()],
+            view_places: vec![None; f.locals.len()],
             returns: Origin::default(),
             stores: BTreeSet::new(),
             observed_drops: Vec::new(),
@@ -288,7 +292,7 @@ impl<'a> Analyzer<'a> {
         match local.kind {
             LocalKind::BorrowedParam => Origin::param_storage(self.param_index(id)),
             // An owned holder can carry caller views, but its *own storage* still dies at return.
-            LocalKind::View => self.bindings[id.0].clone().unwrap_or_else(|| Origin::local(id)),
+            LocalKind::View => self.view_places[id.0].clone().unwrap_or_else(|| Origin::local(id)),
             _ => Origin::local(id),
         }
     }
@@ -496,7 +500,15 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn set_binding(&mut self, id: LocalId, mode: BindMode, origin: &Origin, allow_temp: bool, span: Span) {
+    fn set_binding(
+        &mut self,
+        id: LocalId,
+        mode: BindMode,
+        value: &Origin,
+        place: &Origin,
+        allow_temp: bool,
+        span: Span,
+    ) {
         self.local_block[id.0] = Some(self.current_block);
         let local = &self.f.locals[id.0];
         let ty = &local.ty;
@@ -504,6 +516,19 @@ impl<'a> Analyzer<'a> {
         // view of a temporary in it is valid (RT5's arm-binding exception).
         let allow_temp = allow_temp || local.kind == LocalKind::Scrutinee;
         // A view binding, or any value of a view type, borrows from the same storage as the scrutinee.
+        let origin = if mode == BindMode::View {
+            self.view_places[id.0] = Some(place.clone());
+            if ty.is_second_class() {
+                if place != value {
+                    self.check_stored_view(place, self.current_block, allow_temp, span);
+                }
+                value
+            } else {
+                place
+            }
+        } else {
+            value
+        };
         if mode == BindMode::View || ty.is_second_class() {
             self.check_stored_view(origin, self.current_block, allow_temp, span);
             self.bindings[id.0] = Some(origin.clone());
@@ -514,27 +539,27 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn bind_pattern(&mut self, pat: &Pat, origin: &Origin, allow_temp: bool, span: Span) {
+    fn bind_pattern(&mut self, pat: &Pat, origin: &Origin, place: &Origin, allow_temp: bool, span: Span) {
         match pat {
             Pat::Wild | Pat::Bool(_) | Pat::Int(_) | Pat::Char(_) | Pat::Str(_) | Pat::Range(..) => {}
-            Pat::Binding(id, mode) => self.set_binding(*id, *mode, origin, allow_temp, span),
+            Pat::Binding(id, mode) => self.set_binding(*id, *mode, origin, place, allow_temp, span),
             Pat::At(id, mode, inner) => {
-                self.set_binding(*id, *mode, origin, allow_temp, span);
-                self.bind_pattern(inner, origin, allow_temp, span);
+                self.set_binding(*id, *mode, origin, place, allow_temp, span);
+                self.bind_pattern(inner, origin, place, allow_temp, span);
             }
             Pat::Or(alts) => {
                 for alt in alts {
-                    self.bind_pattern(alt, origin, allow_temp, span);
+                    self.bind_pattern(alt, origin, place, allow_temp, span);
                 }
             }
             Pat::Product(subs) | Pat::Variant(_, subs) => {
                 for sub in subs {
-                    self.bind_pattern(sub, origin, allow_temp, span);
+                    self.bind_pattern(sub, origin, place, allow_temp, span);
                 }
             }
             Pat::Slice { prefix, rest, suffix } => {
                 for sub in prefix.iter().chain(rest.as_deref()).chain(suffix) {
-                    self.bind_pattern(sub, origin, allow_temp, span);
+                    self.bind_pattern(sub, origin, place, allow_temp, span);
                 }
             }
         }
@@ -606,13 +631,17 @@ impl<'a> Analyzer<'a> {
         for stmt in &b.stmts {
             match stmt {
                 tir::Stmt::Let(pat, init, else_block) => {
-                    let origin = self.expr(init);
+                    let (origin, place) = if pattern_borrows_place(pat) {
+                        self.pattern_value_and_place(init)
+                    } else {
+                        (self.expr(init), Origin::default())
+                    };
                     if let Some(else_block) = else_block {
                         self.block(else_block);
                     }
                     // The binding outlives this statement, so a temporary source is too short-lived (RT5);
                     // the binding dies with the block, so a local of an inner block is fine.
-                    self.bind_pattern(pat, &origin, false, init.span);
+                    self.bind_pattern(pat, &origin, &place, false, init.span);
                 }
                 tir::Stmt::Expr(e) => {
                     self.expr(e);
@@ -665,12 +694,51 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Compute both facts needed by pattern proxies in one evaluation. E.g. matching
+    /// `*p : Mixed { label: str, text: String }` reads the held `label` *through* p
+    /// but taking a view of `text` borrows p's own storage. Do not visit an effectful
+    /// scrutinee twice merely to obtain the two facts.
+    fn pattern_value_and_place(&mut self, e: &tir::Expr) -> (Origin, Origin) {
+        use tir::ExprKind as K;
+        match &e.kind {
+            K::Local(id) => (self.expr(e), self.local_storage(*id)),
+            K::Static(_) => (Origin::default(), Origin { static_storage: true, ..Origin::default() }),
+            K::DerefRef(base) => {
+                let place = self.expr(base);
+                let payload = if e.ty.is_second_class() {
+                    self.ref_param_referent(e).map(Origin::param).unwrap_or_else(|| place.clone())
+                } else {
+                    Origin::default()
+                };
+                (payload, place)
+            }
+            K::Field(base, _) => {
+                let (value, owner) = self.pattern_value_and_place(base);
+                let place = if matches!(base.ty, tir::Ty::Ref { .. }) { value.clone() } else { owner };
+                let payload = if e.ty.is_second_class() {
+                    self.ref_param_referent(base).map(Origin::param).unwrap_or(value)
+                } else {
+                    Origin::default()
+                };
+                (payload, place)
+            }
+            K::Index(base, idx) => {
+                self.expr(idx);
+                let (value, owner) = self.pattern_value_and_place(base);
+                let place = if matches!(base.ty, tir::Ty::Slice(_)) { value.clone() } else { owner };
+                (value, place)
+            }
+            K::Deref(base) => self.pattern_value_and_place(base),
+            K::PtrDeref(base) => (Origin::temp(), self.place_origin(base)),
+            _ => (self.expr(e), Origin::temp()),
+        }
+    }
+
     /// The origin of the storage an argument hands to a call. A value of a second-class type carries a view, so
     /// its own origin is what matters; a `View` binding stands for the storage it views. Any other argument's
     /// storage belongs to the argument's place or temporary.
     fn argument_storage(&mut self, e: &tir::Expr) -> Origin {
-        let view_local = matches!(&e.kind, tir::ExprKind::Local(id) if self.f.locals[id.0].kind == LocalKind::View);
-        if e.ty.is_second_class() || view_local { self.expr(e) } else { self.place_origin(e) }
+        if e.ty.is_second_class() { self.expr(e) } else { self.place_origin(e) }
     }
 
     fn expr(&mut self, e: &tir::Expr) -> Origin {
@@ -1135,13 +1203,16 @@ impl<'a> Analyzer<'a> {
             | K::ForSlice { pat, slice: array, body }
             | K::ForMap { pat, map: array, body } => {
                 self.open_loop();
-                let origin = self.expr(array);
+                let (origin, storage) = self.pattern_value_and_place(array);
+                // Borrowed iteration over a slice reaches the elements it points to, not
+                // the local slot holding the slice's pointer/length pair.
+                let storage = if matches!(array.ty, tir::Ty::Slice(_)) { &origin } else { &storage };
                 let id = self.block_parent.len();
                 self.block_parent.push(Some(self.current_block));
                 self.current_block = id;
                 // The scrutinee's temporaries live until the end of the loop statement, so a view bound by the
                 // pattern is valid for the body even when the scrutinee was a temporary.
-                self.bind_pattern(pat, &origin, true, array.span);
+                self.bind_pattern(pat, &origin, storage, true, array.span);
                 self.repeat_origins(|a| {
                     a.block_body(body);
                 });
@@ -1152,8 +1223,11 @@ impl<'a> Analyzer<'a> {
             K::Match(scrutinee, arms) => {
                 // Pattern bindings view sub-places of the scrutinee, so a plain value contributes its storage;
                 // a value that is itself a view contributes whatever it views.
-                let origin =
-                    if scrutinee.ty.is_second_class() { self.expr(scrutinee) } else { self.place_origin(scrutinee) };
+                let (origin, place) = if arms.iter().any(|a| pattern_borrows_place(&a.pat)) {
+                    self.pattern_value_and_place(scrutinee)
+                } else {
+                    (self.expr(scrutinee), Origin::default())
+                };
                 let mut result = Origin::default();
                 self.conditional_depth += 1;
                 for arm in arms {
@@ -1163,7 +1237,7 @@ impl<'a> Analyzer<'a> {
                     self.current_block = id;
                     // An arm binding lives no longer than the match statement, whose temporaries are still
                     // alive, so a temporary scrutinee is fine here.
-                    self.bind_pattern(&arm.pat, &origin, true, scrutinee.span);
+                    self.bind_pattern(&arm.pat, &origin, &place, true, scrutinee.span);
                     if let Some(guard) = &arm.guard {
                         self.expr(guard);
                     }
@@ -1230,6 +1304,19 @@ impl<'a> Analyzer<'a> {
             }
             K::Continue(_) => Origin::default(),
         }
+    }
+}
+
+/// Only proxy bindings need both the payload origin and the scrutinee's storage.
+fn pattern_borrows_place(pat: &Pat) -> bool {
+    match pat {
+        Pat::Binding(_, mode) => *mode == BindMode::View,
+        Pat::At(_, mode, inner) => *mode == BindMode::View || pattern_borrows_place(inner),
+        Pat::Or(ps) | Pat::Product(ps) | Pat::Variant(_, ps) => ps.iter().any(pattern_borrows_place),
+        Pat::Slice { prefix, rest, suffix } => {
+            prefix.iter().chain(rest.as_deref()).chain(suffix).any(pattern_borrows_place)
+        }
+        _ => false,
     }
 }
 

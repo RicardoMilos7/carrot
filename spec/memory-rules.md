@@ -379,6 +379,10 @@ parameters (`Signature.ret_through`), and a call of it borrows what the argument
   every item is a different element (US). Any other mutable result borrows its argument exclusively, as before, so an
   iterator without the promise is *lending*: its item must be dead before the next `next`.
 
+Pattern bindings distinguish these two cases too. Matching a field already containing a `str` yields its
+held view; calling `.as_str()` on a matched owned `String` field borrows the aggregate's storage.
+See `holder_pattern_through` and `holder_pattern_storage` in `tests/m06_conventions`.
+
 A view that reaches its parameter's own storage keeps the plain rule (RF5): the call borrows the argument. RT2, RT5,
 and the conflict rules apply unchanged to the loans the result holds.
 Tests: `m06_conventions/unit/src/view_through_iterator` (run), `m06_conventions/unit/src/view_through_mut_iterator` (run); errors:

@@ -1063,8 +1063,9 @@ impl CheckCache {
         globals.located.set(false);
         let mark = Mark::take(globals, diags, sink_len);
         let portable_key = if self.enabled { key.portable.as_ref().zip(self.portable_domain) } else { None };
-        let rebound =
-            portable_key.and_then(|(key_, domain)| self.portable.reuse(key_, domain, key.span, self.generation));
+        let rebound = portable_key.and_then(|(key_, domain)| {
+            self.portable.reuse(key_, domain, self.declarations.unwrap_or_default(), key.span, self.generation)
+        });
         let cached = rebound.is_some();
         let value = match rebound {
             Some(f) => {
@@ -1090,7 +1091,7 @@ impl CheckCache {
             && delta.calls.is_empty()
             && delta.uses.is_empty()
         {
-            self.portable.save(portable, domain, key.span, f, self.generation);
+            self.portable.save(portable, domain, self.declarations.unwrap_or_default(), key.span, f, self.generation);
         }
         let chain_out = if delta.is_invisible() {
             pass.chain

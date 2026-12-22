@@ -265,10 +265,32 @@ fn scalar_queries_rebind_free_function_slots_and_recheck_signature_edges() {
     Calls(&mut calls).block(&twice.body);
     assert_eq!(calls.len(), 2);
     assert!(calls.iter().all(|&id| pr.functions[id].name == "main.plus"));
+    db.set_file("main.ct", &src);
+    let restored = db.analyze().unwrap();
+    assert_eq!(render(&db, &restored), "");
+    assert!(checked(&db).is_empty(), "{:?}", checked(&db));
     db.set_file("main.ct", &shifted.replace("plus(x: i32): i32", "plus(x: i64): i64"));
     let bad = db.analyze().unwrap();
     assert!(bad.diagnostics.has_errors());
     let after = checked(&db);
     assert!(after.iter().any(|n| n == "main.plus") && after.iter().any(|n| n == "main.twice"), "{after:?}");
     assert!(!after.iter().any(|n| n == "main.keep"), "{after:?}");
+}
+
+#[test]
+fn imported_signature_and_record_layout_edges_are_checked() {
+    let a = "struct Point { x: i32 }\nfn x_of(p: Point): i32 { let n = p.x\n n + 1 }";
+    let main = "use geom.Point\nuse geom.x_of\nfn project(p: Point): i32 { x_of(p) }\nfn main() {}";
+    let mut db = Db::from_files(&[("main.ct", main), ("geom.ct", a)], Default::default()).unwrap();
+    let result = db.analyze().unwrap();
+    assert_eq!(render(&db, &result), "");
+    let shifted = format!("{a}\nfn unused(): i32 {{ 1 }}");
+    db.set_file("geom.ct", &shifted);
+    let unchanged = db.analyze().unwrap();
+    assert_eq!(render(&db, &unchanged), "");
+    assert_eq!(checked(&db), ["geom.unused"]);
+    db.set_file("geom.ct", &shifted.replace("x: i32", "x: bool"));
+    let bad = db.analyze().unwrap();
+    assert!(bad.diagnostics.has_errors());
+    assert!(checked(&db).iter().any(|n| n == "geom.x_of"));
 }

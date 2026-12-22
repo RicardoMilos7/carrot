@@ -281,8 +281,9 @@ Supported tables in `config.toml`: `[build]` (`target-dir`, `jobs`), `[net]` (`o
 
 A command that checks a package keeps what it checked under `target/carrot/incremental/`. The next `carrot check`,
 `build`, `run`, or `test` parses only the files that changed and checks only the functions that changed. There is nothing
-to start or configure, and no background process. Changing a declaration (a signature, a type, or an import) checks every
-function again.
+to start or configure, and no background process. When you add or reorder an unrelated function, simple functions and their directly imported calls can retain
+their checked bodies. A changed callee signature invalidates the callers that used it. Bodies that depend on
+complex declarations, dynamic dispatch or borrowed return values are checked again when declarations change.
 
 `carrot build -v` shows how many function bodies were checked and how many were kept. `carrot clean` removes the kept
 files, and `CARROT_INCREMENTAL=0` turns them off for one command.

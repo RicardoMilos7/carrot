@@ -192,3 +192,10 @@ fn callbacks_specialize_on_whether_their_environment_can_retain_a_view() {
     assert_eq!(err.matches("error[E0111]").count(), 1, "{err}");
     assert_eq!(err.matches("error[").count(), 1, "{err}");
 }
+
+#[test]
+fn patterns_distinguish_the_aggregate_slot_from_its_held_payload() {
+    assert_eq!(report(include_str!("../../../tests/m06_conventions/holder_pattern_through.ct")), "");
+    let err = report(include_str!("../../../tests/m06_conventions/holder_pattern_storage.ct"));
+    assert_eq!(err.matches("error[E0122]").count(), 1, "{err}");
+}

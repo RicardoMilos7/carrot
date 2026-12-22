@@ -36,7 +36,7 @@ pub(crate) fn domain(
             let file = sources.get(module.file);
             (&module.path, &file.path).hash(&mut h);
             let text: &str = &file.text;
-            if !pkg.is_root {
+            if pkg.name == "std" {
                 text.hash(&mut h);
                 continue;
             }
@@ -74,10 +74,72 @@ pub(crate) fn domain(
 pub(crate) struct Key {
     signature: Fp,
     bindings: Vec<tir::FuncId>,
+    // Every nominal type retained here has an unchanged scalar-only layout at its current slot.
+    types: BTreeSet<(bool, usize)>,
 }
 
 fn scalar(t: &tir::Ty) -> bool {
     matches!(t, tir::Ty::Unit | tir::Ty::Bool | tir::Ty::Char | tir::Ty::Int(_) | tir::Ty::Float(_))
+}
+
+fn proved_ty(t: &tir::Ty, types: &BTreeSet<(bool, usize)>) -> bool {
+    scalar(t)
+        || match t {
+            tir::Ty::Struct(a) => !a.second_class && types.contains(&(false, a.id)),
+            tir::Ty::Enum(a) => !a.second_class && types.contains(&(true, a.id)),
+            _ => false,
+        }
+}
+
+/// Record the field/variant layout, visibility and copy policy a projection may read.
+/// Recursive, generic, drop-bearing or second-class ADTs stay on the strict path.
+/// Retaining the local slot in the signature makes a type-slot reorder a miss, never a misbind.
+fn types_for(s: &Sema<'_>, i: usize, types: &mut BTreeSet<(bool, usize)>, h: &mut Fingerprinter) -> bool {
+    let sig = &s.globals.sigs[i];
+    for t in std::iter::once(&sig.ret).chain(sig.params.iter().map(|p| &p.ty)) {
+        if scalar(t) {
+            continue;
+        }
+        match t {
+            tir::Ty::Struct(a) if !a.second_class && !a.name.contains('<') => {
+                let Some(d) = s.globals.structs.get(a.id) else {
+                    return false;
+                };
+                if d.drop_method.is_some() || d.lang.is_some() || d.is_union || !d.fields.iter().all(|f| scalar(&f.ty))
+                {
+                    return false;
+                }
+                if types.insert((false, a.id)) {
+                    (&d.name, d.derives.copy, d.repr_c, d.packed, d.fields.len()).hash(h);
+                    for f in &d.fields {
+                        (&f.name, &f.ty, f.is_priv).hash(h);
+                    }
+                }
+            }
+            tir::Ty::Enum(a) if !a.second_class && !a.name.contains('<') => {
+                let Some(d) = s.globals.enums.get(a.id) else {
+                    return false;
+                };
+                if d.drop_method.is_some()
+                    || d.lang.is_some()
+                    || !d.variants.iter().all(|v| v.fields.iter().all(|f| scalar(&f.ty)))
+                {
+                    return false;
+                }
+                if types.insert((true, a.id)) {
+                    (&d.name, d.derives.copy, d.variants.len()).hash(h);
+                    for v in &d.variants {
+                        (&v.name, v.fields.len()).hash(h);
+                        for f in &v.fields {
+                            (&f.name, &f.ty, f.is_priv).hash(h);
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn header(s: &Sema<'_>, i: usize, item: &FnItem<'_>) -> bool {
@@ -101,14 +163,13 @@ fn header(s: &Sema<'_>, i: usize, item: &FnItem<'_>) -> bool {
             .iter()
             .all(|p| p.annotations.is_empty() && p.default.is_none() && matches!(p.kind, ast::ParamKind::Named { .. }))
         && !sig.has_self
-        && scalar(&sig.ret)
-        && sig.params.iter().all(|p| scalar(&p.ty) && p.default.is_none())
+        && sig.params.iter().all(|p| p.default.is_none())
 }
 
 impl Key {
     pub fn for_function(s: &Sema<'_>, i: usize, item: &FnItem<'_>, text: Fp) -> Option<Key> {
         if item.decl.span.hi.saturating_sub(item.decl.span.lo) > BYTES as u32
-            || !s.globals.packages[s.globals.modules[item.module].package].is_root
+            || s.globals.packages[s.globals.modules[item.module].package].name == "std"
             || !header(s, i, item)
         {
             return None;
@@ -131,11 +192,21 @@ impl Key {
         h.fp(text);
         // Current signature in addition to the spelling catches type-alias resolution changes.
         Encoder::encode(item.decl.span.file, &s.globals.sigs[i]).hash(&mut h);
+        let mut types = BTreeSet::new();
+        if !types_for(s, i, &mut types, &mut h) {
+            return None;
+        }
         let mut bindings = Vec::new();
         for name in globals {
             let Global::Func(id) = s.globals.value(item.module, name)? else { return None };
             let callee = s.fn_items.get(id.0)?;
-            if callee.module != item.module || callee.decl.name.name != name || !header(s, id.0, callee) {
+            let pkg = &s.globals.packages[s.globals.modules[callee.module].package];
+            if pkg.name == "std"
+                || (callee.module != item.module && callee.decl.is_priv)
+                || callee.decl.name.name != name
+                || !header(s, id.0, callee)
+                || !types_for(s, id.0, &mut types, &mut h)
+            {
                 return None;
             }
             // Name is the stable edge; the numeric slot, rebound when loading the TIR, is not.
@@ -143,7 +214,7 @@ impl Key {
             Encoder::encode(callee.decl.span.file, &s.globals.sigs[id.0]).hash(&mut h);
             bindings.push(id);
         }
-        Some(Key { signature: h.finish_fp(), bindings })
+        Some(Key { signature: h.finish_fp(), bindings, types })
     }
 
     fn digest(&self, domain: Fp) -> Fp {
@@ -157,14 +228,31 @@ impl Key {
 // Only lexical parameter reads, literals, scalar operators and local direct calls. Name uses
 // elsewhere (consts, type metadata, methods/traits, derives, closure environments) are not inferred.
 fn block<'a>(b: &'a ast::Block, locals: &BTreeSet<&str>, globals: &mut BTreeSet<&'a str>) -> bool {
-    b.stmts.iter().all(|s| matches!(s, ast::Stmt::Expr(e) if expr(e,locals,globals)))
+    let mut scoped = locals.clone();
+    b.stmts.iter().all(|s| match s {
+        ast::Stmt::Expr(e) => expr(e, &scoped, globals),
+        ast::Stmt::Let { pattern, ty: None, init, else_block: None, .. } => {
+            if !expr(init, &scoped, globals) {
+                return false;
+            }
+            match &pattern.kind {
+                ast::PatternKind::Wild => true,
+                ast::PatternKind::Binding { name, .. } => {
+                    scoped.insert(name.name.as_str());
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    })
 }
 fn expr<'a>(e: &'a ast::Expr, locals: &BTreeSet<&str>, globals: &mut BTreeSet<&'a str>) -> bool {
     match &e.kind {
         A::Int(_) | A::Float(_) | A::Bool(_) | A::Char(_) | A::Unit => true,
         A::Name { name, args } => args.is_empty() && locals.contains(name.name.as_str()),
         A::Binary(_, a, b) => expr(a, locals, globals) && expr(b, locals, globals),
-        A::Unary(_, a) => expr(a, locals, globals),
+        A::Unary(_, a) | A::Field(a, _) => expr(a, locals, globals),
         A::Block(b) => block(b, locals, globals),
         A::Return(a) => a.as_ref().is_none_or(|a| expr(a, locals, globals)),
         A::If { cond, then_block, else_expr } => {
@@ -187,6 +275,7 @@ fn expr<'a>(e: &'a ast::Expr, locals: &BTreeSet<&str>, globals: &mut BTreeSet<&'
 const CAP: usize = 512;
 const BYTES: usize = 32 * 1024;
 struct Record {
+    declaration: Fp,
     slots: Vec<tir::FuncId>,
     bytes: SharedBytes,
     used: u64,
@@ -198,11 +287,12 @@ pub(crate) struct Store {
 
 struct Remap<'a> {
     map: &'a BTreeMap<usize, tir::FuncId>,
+    types: &'a BTreeSet<(bool, usize)>,
     valid: bool,
 }
 impl VisitMut for Remap<'_> {
     fn expr(&mut self, e: &mut tir::Expr) {
-        if !scalar(&e.ty) {
+        if !proved_ty(&e.ty, self.types) {
             self.valid = false;
             return;
         }
@@ -224,7 +314,8 @@ impl VisitMut for Remap<'_> {
             | K::Block(_)
             | K::Return(_)
             | K::If(..)
-            | K::Local(_) => (),
+            | K::Local(_)
+            | K::Field(..) => (),
             _ => {
                 self.valid = false;
                 return;
@@ -234,24 +325,30 @@ impl VisitMut for Remap<'_> {
     }
 }
 impl Store {
-    pub fn reuse(&mut self, key: &Key, domain: Fp, span: Span, now: u64) -> Option<tir::Function> {
+    pub fn reuse(&mut self, key: &Key, domain: Fp, declaration: Fp, span: Span, now: u64) -> Option<tir::Function> {
         let r = self.entries.get_mut(&key.digest(domain))?;
-        if r.slots.len() != key.bindings.len() {
+        // An ordinary body edit takes the existing body/diagnostic route, even when it restores
+        // earlier text; the relocatable copy is only an alternative on a declaration change.
+        if r.declaration == declaration || r.slots.len() != key.bindings.len() {
             return None;
         }
         let d = Decoder::new(&[], span.file);
         let mut f = d.context().anchored(span.file, span.lo).try_read(&r.bytes, tir::Function::decode).ok()?;
         let mapping = r.slots.iter().zip(&key.bindings).map(|(old, &new)| (old.0, new)).collect();
-        let mut remap = Remap { map: &mapping, valid: true };
+        let mut remap = Remap { map: &mapping, types: &key.types, valid: true };
         remap.block(&mut f.body);
-        if !remap.valid || f.locals.iter().any(|l| !scalar(&l.ty)) || f.span != span {
+        if !remap.valid || f.locals.iter().any(|l| !proved_ty(&l.ty, &key.types)) || f.span != span {
             return None;
         }
+        // The serialized body keeps its original slots, but this proof has now been used
+        // in the new declaration context. Returning to an earlier declaration context is
+        // another declaration edit; do not mistake it for a body-only change.
+        r.declaration = declaration;
         r.used = now;
         Some(f)
     }
-    pub fn save(&mut self, key: &Key, domain: Fp, span: Span, f: &tir::Function, now: u64) {
-        if !scalar(&f.ret) || f.locals.iter().any(|l| !scalar(&l.ty)) {
+    pub fn save(&mut self, key: &Key, domain: Fp, declaration: Fp, span: Span, f: &tir::Function, now: u64) {
+        if !proved_ty(&f.ret, &key.types) || f.locals.iter().any(|l| !proved_ty(&l.ty, &key.types)) {
             return;
         }
         let (bytes, covered) = Encoder::new(span.file).anchored(span, |e| f.encode(e));
@@ -263,7 +360,7 @@ impl Store {
         }
         self.entries.insert(
             key.digest(domain),
-            Record { slots: key.bindings.clone(), bytes: SharedBytes::from_vec(bytes), used: now },
+            Record { declaration, slots: key.bindings.clone(), bytes: SharedBytes::from_vec(bytes), used: now },
         );
     }
     pub fn evict(&mut self, n: usize) {
@@ -288,12 +385,13 @@ impl Store {
         }
         for _ in 0..count {
             let key = Fp::decode(d)?;
+            let declaration = Fp::decode(d)?;
             let slots = Vec::<tir::FuncId>::decode(d)?;
             let b = d.bytes()?;
             if slots.len() > CAP || b.len() > BYTES {
                 return Err(carrot_ctlib::Error::Malformed("oversized portable body"));
             }
-            entries.insert(key, Record { slots, bytes: SharedBytes::from_vec(b.to_vec()), used: 0 });
+            entries.insert(key, Record { declaration, slots, bytes: SharedBytes::from_vec(b.to_vec()), used: 0 });
         }
         self.entries = entries;
         Ok(())
@@ -304,6 +402,7 @@ impl Store {
         e.uint(records.len() as u128);
         for (k, r) in records {
             k.encode(e);
+            r.declaration.encode(e);
             r.slots.encode(e);
             e.bytes(r.bytes.as_slice());
         }
