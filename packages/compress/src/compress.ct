@@ -1,5 +1,5 @@
 use brotli
-use brotli.BrotliReader
+use brotli.{BrotliReader, BrotliWriter}
 use bzip2
 use bzip2.{Bzip2Reader, Bzip2Writer}
 use checksum

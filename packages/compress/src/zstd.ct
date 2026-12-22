@@ -66,8 +66,16 @@ ZstdReader<R> : Read where R: Read {
         if max == 0 {
             return Result.Ok(0)
         }
-        while self.dec.win.pending() == 0 && !self.dec.finished {
-            match self.dec.run(65536) {
+        let wanted = if max < 65536 { max } else { 65536 as usize }
+        while self.dec.win.pending() < wanted && !self.dec.finished {
+            // With little input buffered, decoding further could wait for bytes that are not sent yet (the writer
+            // flushed): hand out what there is, or else decode one step.
+            let low = self.dec.inp.available() < 512
+            if low && self.dec.win.pending() > 0 {
+                break
+            }
+            let target = if low { 1 as usize } else { self.dec.win.pending() + 512 }
+            match self.dec.run(target) {
                 Result.Ok(()) => {}
                 Result.Err(failure) => { return Result.Err(failure.to_io()) }
             }

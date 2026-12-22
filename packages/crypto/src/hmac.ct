@@ -3,6 +3,8 @@
 use hash.HashAlg
 
 use errors.CryptoError
+use sha256.{Sha256, midstate, pbkdf2_chain}
+use sha512.Sha512
 use util.constant_time_eq
 
 priv fn hmac_pads(alg: HashAlg, key: [u8]): (List<u8>, List<u8>) {
@@ -27,13 +29,38 @@ priv fn hmac_pads(alg: HashAlg, key: [u8]): (List<u8>, List<u8>) {
     (ipad, opad)
 }
 
+// H(first || second), without joining the two.
+priv fn digest_two(alg: HashAlg, first: [u8], second: [u8]): List<u8> {
+    match alg {
+        HashAlg.Sha256 => {
+            let mut h = Sha256.new()
+            h.update(first)
+            h.update(second)
+            h.finish()
+        }
+        HashAlg.Sha224 => {
+            let mut h = Sha256.new224()
+            h.update(first)
+            h.update(second)
+            h.finish()
+        }
+        HashAlg.Sha512 => {
+            let mut h = Sha512.new()
+            h.update(first)
+            h.update(second)
+            h.finish()
+        }
+        _ => {
+            let mut joined = first.to_list()
+            joined.extend_from_slice(second)
+            alg.digest(joined.as_slice())
+        }
+    }
+}
+
 priv fn hmac_with_pads(alg: HashAlg, ipad: [u8], opad: [u8], data: [u8]): List<u8> {
-    let mut inner = ipad.to_list()
-    inner.extend_from_slice(data)
-    let digest = alg.digest(inner.as_slice())
-    let mut outer = opad.to_list()
-    outer.extend_from_slice(digest.as_slice())
-    alg.digest(outer.as_slice())
+    let digest = digest_two(alg, ipad, data)
+    digest_two(alg, opad, digest.as_slice())
 }
 
 /// The HMAC of `data` under `key`.
@@ -217,6 +244,12 @@ fn pbkdf2(alg: HashAlg, password: [u8], salt: [u8], iterations: u32, length: usi
         seed.push((block_index >> 8) as u8)
         seed.push(block_index as u8)
         let mut u = hmac_with_pads(alg, ipad.as_slice(), opad.as_slice(), seed.as_slice())
+        if alg == HashAlg.Sha256 {
+            let block = pbkdf2_chain(midstate(ipad.as_slice()), midstate(opad.as_slice()), u.as_slice(), iterations)
+            out.extend_from_slice(block.as_slice())
+            block_index = block_index + 1
+            continue
+        }
         let mut t = u.clone()
         let mut round: u32 = 1
         while round < iterations {

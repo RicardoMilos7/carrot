@@ -1,0 +1,1191 @@
+// The Brotli encoder (RFC 7932; spec/compress.md, CMP19). Input is cut into meta-blocks. For each one, matches are
+// found (hash chains, the last four distances, and at the higher levels the static dictionary), the literals are
+// optionally spread over several prefix codes by their context, and the block is written in the smallest of three
+// forms: codes built for it, a flat literal code (cheap to describe, for short blocks), or uncompressed.
+//
+// Block switching and distance context modelling are not used.
+
+use brotli
+use brotli.{
+    CELL_COPY,
+    CELL_INS,
+    CLC_ORDER,
+    COPY_BASE,
+    COPY_EXTRA,
+    DICT_BITS,
+    DICT_OFFSET,
+    INS_BASE,
+    INS_EXTRA,
+    dictionary,
+}
+use brotli.BrotliWriter
+use brotli_tables.{CONTEXT_LUT, PREFIX_SUFFIX, PREFIX_SUFFIX_MAP, TRANSFORMS}
+use deflater.{BitWriter, zeros}
+use gzip
+use huffman.{code_lengths, reversed_codes}
+
+priv const LITERALS: usize = 256
+priv const COMMANDS: usize = 704
+priv const DISTANCES: usize = 64
+priv const CONTEXTS: usize = 64
+// The UTF8 context mode, and where its two halves start in `CONTEXT_LUT`.
+priv const UTF8_MODE: u32 = 2
+priv const UTF8_LUT: usize = 1024
+priv const DICT_HASH_BITS: u32 = 15
+// Where the chains and the entries start in the index file, in `u16`s.
+priv const DICT_NEXT: usize = 32768
+priv const DICT_ENTRY: usize = 46272
+
+/// A command: `insert` literals, then a copy of `copy` bytes that advances the output by `advance` (they differ for a
+/// dictionary word with a suffix). `code` is the distance symbol and `extra` its extra bits. `copy` 0 marks the
+/// literals that end a meta-block.
+priv struct Command : Copy, Clone {
+    insert: u32,
+    copy: u32,
+    advance: u32,
+    code: u32,
+    extra: u32,
+    extra_bits: u32,
+    insert_code: u32,
+    copy_code: u32,
+    symbol: u32,
+}
+
+/// A match: `advance` bytes of output, `copy` the copy length that is written, at `distance`.
+priv struct Match : Copy, Clone {
+    advance: usize,
+    copy: usize,
+    distance: u32,
+    dictionary: bool,
+    score: i64,
+}
+
+priv fn no_match(): Match {
+    Match { advance: 0, copy: 0, distance: 0, dictionary: false, score: 0 }
+}
+
+/// How one quality level searches.
+priv struct Settings : Copy, Clone {
+    window_bits: u32,
+    chain: u32,
+    lazy: bool,
+    nice: usize,
+    // The most literal codes context modelling may use; 1 turns it off.
+    trees: usize,
+    dictionary: bool,
+    block: usize,
+}
+
+priv fn settings(level: u32): Settings {
+    let fast = Settings {
+        window_bits: 18,
+        chain: 1,
+        lazy: false,
+        nice: 64,
+        trees: 1,
+        dictionary: false,
+        block: 65536,
+    }
+    match level {
+        0 => fast,
+        1 => Settings { chain: 2, ..fast },
+        2 => Settings { chain: 4, window_bits: 19, ..fast },
+        3 => Settings { chain: 8, window_bits: 19, ..fast },
+        4 => Settings { window_bits: 19, chain: 16, lazy: true, nice: 96, trees: 4, block: 262144, ..fast },
+        5 => Settings {
+            window_bits: 19,
+            chain: 32,
+            lazy: true,
+            nice: 128,
+            trees: 8,
+            dictionary: true,
+            block: 262144,
+        },
+        6 => Settings {
+            window_bits: 20,
+            chain: 64,
+            lazy: true,
+            nice: 160,
+            trees: 8,
+            dictionary: true,
+            block: 262144,
+        },
+        7 => Settings {
+            window_bits: 22,
+            chain: 128,
+            lazy: true,
+            nice: 256,
+            trees: 12,
+            dictionary: true,
+            block: 524288,
+        },
+        8 => Settings {
+            window_bits: 22,
+            chain: 256,
+            lazy: true,
+            nice: 325,
+            trees: 16,
+            dictionary: true,
+            block: 524288,
+        },
+        _ => Settings {
+            window_bits: 22,
+            chain: 1024,
+            lazy: true,
+            nice: 1024,
+            trees: 16,
+            dictionary: true,
+            block: 1048576,
+        },
+    }
+}
+
+// log2(1 + i/256) in 256ths, by repeated squaring, at compile time.
+priv fn make_log_table(): [u32; 256] {
+    let mut table: [u32; 256] = [0; 256]
+    for i in 0..(256 as usize) {
+        let mut x: u64 = ((256 + i) as u64) << 22
+        let mut fraction: u32 = 0
+        for _ in 0..8 {
+            x = (x * x) >> 30
+            fraction = fraction * 2
+            if x >= (2 << 30) {
+                fraction = fraction + 1
+                x = x >> 1
+            }
+        }
+        table[i] = fraction
+    }
+    table
+}
+
+priv static LOG_TABLE: [u32; 256] = make_log_table()
+
+/// log2(v) in 256ths; 0 for 0.
+priv fn log2_256(v: u32): u32 {
+    if v == 0 {
+        return 0
+    }
+    let top = 31 - v.leading_zeros()
+    let mantissa = if top >= 8 { v >> (top - 8) } else { v << (8 - top) }
+    (top << 8) + LOG_TABLE[(mantissa - 256) as usize]
+}
+
+/// An estimate, in 256ths of a bit, of coding the symbols counted in `histogram` with their own code, including the
+/// code's description.
+priv fn population_cost(histogram: [u32]): u64 {
+    let mut total: u32 = 0
+    let mut weighted: u64 = 0
+    let mut used: u64 = 0
+    for count in histogram {
+        if count > 0 {
+            total = total + count
+            weighted = weighted + (count as u64) * (log2_256(count) as u64)
+            used = used + 1
+        }
+    }
+    if total == 0 {
+        return 0
+    }
+    (total as u64) * (log2_256(total) as u64) - weighted + (used * 5 + 24) * 256
+}
+
+/// Groups the 64 context histograms (`CONTEXTS` rows of 256 in `rows`) into at most `trees` codes, merging the pair
+/// that costs least until a merge would no longer save and the limit holds. Gives the code of each context and the
+/// merged histograms, one row per code.
+priv fn cluster(rows: &mut List<u32>, trees: usize): (List<u8>, List<u32>) {
+    // Each used context starts as its own cluster; `owner` names the row it was merged into.
+    // Contexts with few literals cannot pay for a code of their own: they start out pooled.
+    let mut counts = List<u32>.with_capacity(CONTEXTS)
+    let mut sum: u32 = 0
+    for c in 0..CONTEXTS {
+        let mut n: u32 = 0
+        for count in rows[c * LITERALS..(c + 1) * LITERALS] {
+            n = n + count
+        }
+        counts.push(n)
+        sum = sum + n
+    }
+    let rare = sum / 128
+    let mut owner = List<u8>.with_capacity(CONTEXTS)
+    let mut pool: usize = CONTEXTS
+    for c in 0..CONTEXTS {
+        owner.push(c as u8)
+        if counts[c] > 0 && counts[c] < rare {
+            if pool == CONTEXTS {
+                pool = c
+            } else {
+                for s in 0..LITERALS {
+                    rows[pool * LITERALS + s] = rows[pool * LITERALS + s] + rows[c * LITERALS + s]
+                }
+                owner[c] = pool as u8
+                counts[c] = 0
+            }
+        }
+    }
+    let mut alive = List<usize>.new()
+    let mut cost = List<u64>.with_capacity(CONTEXTS)
+    for c in 0..CONTEXTS {
+        cost.push(population_cost(rows[c * LITERALS..(c + 1) * LITERALS]))
+        if counts[c] > 0 {
+            alive.push(c)
+        }
+    }
+    // What merging row `a` with row `b` adds; negative when it saves.
+    let mut delta = List<i64>.from([0; 4096])
+    for i in 0..alive.len() {
+        for j in i + 1..alive.len() {
+            let a = alive[i]
+            let b = alive[j]
+            delta[a * CONTEXTS + b] = merge_delta(&*rows, &cost, a, b)
+        }
+    }
+    while alive.len() > 1 {
+        let mut best: i64 = i64.MAX
+        let mut best_i: usize = 0
+        let mut best_j: usize = 0
+        for i in 0..alive.len() {
+            for j in i + 1..alive.len() {
+                let d = delta[alive[i] * CONTEXTS + alive[j]]
+                if d < best {
+                    best = d
+                    best_i = i
+                    best_j = j
+                }
+            }
+        }
+        if best >= 0 && alive.len() <= trees {
+            break
+        }
+        let a = alive[best_i]
+        let b = alive[best_j]
+        for s in 0..LITERALS {
+            rows[a * LITERALS + s] = rows[a * LITERALS + s] + rows[b * LITERALS + s]
+        }
+        cost[a] = population_cost(rows[a * LITERALS..(a + 1) * LITERALS])
+        for c in 0..CONTEXTS {
+            if owner[c] as usize == b {
+                owner[c] = a as u8
+            }
+        }
+        let _gone = alive.remove(best_j)
+        for other in alive.as_slice() {
+            if other < a {
+                delta[other * CONTEXTS + a] = merge_delta(&*rows, &cost, other, a)
+            } else if other > a {
+                delta[a * CONTEXTS + other] = merge_delta(&*rows, &cost, a, other)
+            }
+        }
+    }
+    let mut map = List<u8>.with_capacity(CONTEXTS)
+    for c in 0..CONTEXTS {
+        let mut index: u8 = 0
+        for i in 0..alive.len() {
+            if alive[i] == owner[c] as usize {
+                index = i as u8
+            }
+        }
+        map.push(index)
+    }
+    let mut merged = List<u32>.with_capacity(alive.len() * LITERALS)
+    for a in alive.as_slice() {
+        merged.extend_from_slice(rows[a * LITERALS..(a + 1) * LITERALS])
+    }
+    (map, merged)
+}
+
+// What coding rows `a` and `b` with one code costs more than with two: `population_cost` of their sum, computed
+// without building it.
+priv fn merge_delta(rows: &List<u32>, cost: &List<u64>, a: usize, b: usize): i64 {
+    let left = rows[a * LITERALS..(a + 1) * LITERALS]
+    let right = rows[b * LITERALS..(b + 1) * LITERALS]
+    let mut total: u32 = 0
+    let mut weighted: u64 = 0
+    let mut used: u64 = 0
+    for s in 0..LITERALS {
+        let count = left[s] + right[s]
+        if count > 0 {
+            total = total + count
+            weighted = weighted + (count as u64) * (log2_256(count) as u64)
+            used = used + 1
+        }
+    }
+    let merged = (total as u64) * (log2_256(total) as u64) - weighted + (used * 5 + 24) * 256
+    (merged as i64) - (cost[a] as i64) - (cost[b] as i64)
+}
+
+// ----- prefix codes -------------------------------------------------------------------------------------------
+
+/// A prefix code ready to write: the length and the bit-reversed code of each symbol.
+priv struct Code {
+    lengths: List<u8>,
+    codes: List<u16>,
+}
+
+// The fixed code of the code lengths of code lengths (RFC 7932, 3.5): the bits and their number for 0 to 5.
+priv static CLC_BITS: [u32; 6] = [0, 7, 3, 2, 1, 15]
+priv static CLC_SIZE: [u32; 6] = [2, 4, 3, 2, 2, 4]
+
+/// The code-length symbols of `lengths` with their extra bits (`symbol | extra << 8`): 16 repeats the previous
+/// length, 17 repeats zero.
+priv fn run_lengths(lengths: [u8]): List<u32> {
+    let mut out = List<u32>.new()
+    let mut previous: u8 = 8
+    let mut i: usize = 0
+    while i < lengths.len() {
+        let value = lengths[i]
+        let mut reps: usize = 1
+        while i + reps < lengths.len() && lengths[i + reps] == value {
+            reps = reps + 1
+        }
+        i = i + reps
+        let zero = value == 0
+        if !zero && value != previous {
+            out.push(value as u32)
+            reps = reps - 1
+        }
+        if (zero && reps == 11) || (!zero && reps == 7) {
+            out.push(value as u32)
+            reps = reps - 1
+        }
+        if reps < 3 {
+            for _ in 0..reps {
+                out.push(value as u32)
+            }
+        } else {
+            let symbol: u32 = if zero { 17 } else { 16 }
+            let width: u32 = if zero { 3 } else { 2 }
+            let mut left = reps - 3
+            let mut chain = List<u32>.new()
+            loop {
+                chain.push(symbol | (((left & ((1 << (width as usize)) - 1)) as u32) << 8))
+                left = left >> (width as usize)
+                if left == 0 {
+                    break
+                }
+                left = left - 1
+            }
+            while chain.len() > 0 {
+                out.push(chain.pop().unwrap())
+            }
+        }
+        if !zero {
+            previous = value
+        }
+    }
+    out
+}
+
+/// Writes the description of a code over `histogram.len()` symbols built from `histogram`, and gives the code.
+priv fn write_code(bw: &mut BitWriter, histogram: [u32]): Code {
+    let size = histogram.len()
+    let mut lengths = code_lengths(histogram, 15)
+    let mut used = List<u32>.new()
+    for s in 0..size {
+        if lengths[s] > 0 {
+            used.push(s as u32)
+        }
+    }
+    let width = 32 - ((size - 1) as u32).leading_zeros()
+    if used.len() <= 2 {
+        // A simple code: the symbols themselves.
+        bw.put(1, 2)
+        if used.len() <= 1 {
+            bw.put(0, 2)
+            let only: u32 = if used.len() == 1 { used[0] } else { 0 }
+            bw.put(only, width)
+            lengths[only as usize] = 0
+        } else {
+            bw.put(1, 2)
+            bw.put(used[0], width)
+            bw.put(used[1], width)
+        }
+        let codes = reversed_codes(lengths.as_slice())
+        return Code { lengths: lengths, codes: codes }
+    }
+    let last = used[used.len() - 1] as usize
+    write_lengths(bw, lengths[0..last + 1])
+    let codes = reversed_codes(lengths.as_slice())
+    Code { lengths: lengths, codes: codes }
+}
+
+/// Writes a complex code: the lengths of the code-length code, then `lengths` run-length coded.
+priv fn write_lengths(bw: &mut BitWriter, lengths: [u8]) {
+    let symbols = run_lengths(lengths)
+    let mut histogram = List<u32>.from([0; 18])
+    for s in symbols.as_slice() {
+        let at = (s & 0xff) as usize
+        histogram[at] = histogram[at] + 1
+    }
+    let mut cl = code_lengths(histogram.as_slice(), 5)
+    let mut used: usize = 0
+    for s in 0..(18 as usize) {
+        if cl[s] > 0 {
+            used = used + 1
+        }
+    }
+    let mut skip: usize = 0
+    if cl[CLC_ORDER[0]] == 0 && cl[CLC_ORDER[1]] == 0 {
+        skip = if cl[CLC_ORDER[2]] == 0 { 3 } else { 2 }
+    }
+    bw.put(skip as u32, 2)
+    let mut space: i32 = 32
+    for j in skip..18 {
+        let value = cl[CLC_ORDER[j]] as usize
+        bw.put(CLC_BITS[value], CLC_SIZE[value])
+        if value > 0 {
+            space = space - (32 >> (value as i32))
+            if used > 1 && space <= 0 {
+                break
+            }
+        }
+    }
+    // A code with one symbol is read without bits.
+    if used == 1 {
+        for s in 0..(18 as usize) {
+            cl[s] = 0
+        }
+    }
+    let codes = reversed_codes(cl.as_slice())
+    for s in symbols.as_slice() {
+        let at = (s & 0xff) as usize
+        bw.put(codes[at] as u32, cl[at] as u32)
+        if at == 16 {
+            bw.put(s >> 8, 2)
+        } else if at == 17 {
+            bw.put(s >> 8, 3)
+        }
+    }
+}
+
+/// A count from 1 to 256 in the variable-length form of RFC 7932, 9.2 (`value` is the count minus 1).
+priv fn write_count(bw: &mut BitWriter, value: u32) {
+    if value == 0 {
+        bw.put(0, 1)
+        return
+    }
+    bw.put(1, 1)
+    let n = 31 - value.leading_zeros()
+    bw.put(n, 3)
+    bw.put(value - (1 << n), n)
+}
+
+/// The flat literal code, every byte in 8 bits: its description takes a few bytes.
+priv fn write_flat_literals(bw: &mut BitWriter): Code {
+    let lengths = List<u8>.from([8; 256])
+    write_lengths(bw, lengths.as_slice())
+    let codes = reversed_codes(lengths.as_slice())
+    Code { lengths: lengths, codes: codes }
+}
+
+// ----- lengths and distances ----------------------------------------------------------------------------------
+
+/// The largest code whose base is at most `length`.
+priv fn length_code(bases: [u32], length: u32): usize {
+    let mut code = bases.len() - 1
+    while bases[code] > length {
+        code = code - 1
+    }
+    code
+}
+
+/// The command symbol for insert code `insert` and copy code `copy`; `reuse` asks for the form that repeats the last
+/// distance without writing it.
+priv fn command_symbol(insert: usize, copy: usize, reuse: bool): usize {
+    let low = ((insert & 7) << 3) | (copy & 7)
+    if reuse && insert < 8 && copy < 16 {
+        return if copy < 8 { low } else { 64 + low }
+    }
+    let ic = (insert - (insert & 7)) as u32
+    let cc = (copy - (copy & 7)) as u32
+    let mut cell: usize = 2
+    while CELL_INS[cell] != ic || CELL_COPY[cell] != cc {
+        cell = cell + 1
+    }
+    cell * 64 + low
+}
+
+/// The distance symbol, extra bits, and their number for `distance` (no direct distances, no postfix bits).
+priv fn distance_code(distance: u32): (u32, u32, u32) {
+    let shifted = distance + 3
+    let bits = 30 - shifted.leading_zeros()
+    let prefix = (shifted >> bits) & 1
+    let code = 16 + 2 * (bits - 1) + prefix
+    (code, shifted - ((2 + prefix) << bits), bits)
+}
+
+// ----- the encoder --------------------------------------------------------------------------------------------
+
+/// A Brotli encoder.
+priv struct BrotliEncoder {
+    set: Settings,
+    // The history and the input not yet encoded; `buf[0]` is at offset `base` of the whole input.
+    buf: List<u8>,
+    base: u64,
+    pos: usize,
+    // The hash chains: `head[h]` and `prev[p & mask]` hold a position in `buf` plus 1, or 0 for none.
+    head: List<u32>,
+    prev: List<u32>,
+    hash_shift: u32,
+    mask: usize,
+    hashed: usize,
+    // The last four distances, the newest first.
+    ring: [u32; 4],
+    commands: List<Command>,
+    bw: BitWriter,
+}
+
+BrotliEncoder {
+    /// An encoder at `level` for at most `hint` bytes of input (`usize.MAX` for a stream of unknown length).
+    fn new(level: u32, hint: usize): BrotliEncoder {
+        let mut set = settings(level)
+        // A short input needs no larger window, and smaller tables.
+        while set.window_bits > 16
+            && ((1 as usize) << (set.window_bits as usize)) - 16 >= hint
+            && ((1 as usize) << ((set.window_bits - 1) as usize)) - 16 >= hint {
+            set.window_bits = set.window_bits - 1
+        }
+        let mut bits: u32 = 8
+        let most: u32 = if level < 4 { 15 } else { 17 }
+        while bits < most && ((1 as usize) << (bits as usize)) < hint {
+            bits = bits + 1
+        }
+        let mut bw = BitWriter.new()
+        // The window size (RFC 7932, 9.1).
+        if set.window_bits == 16 {
+            bw.put(0, 1)
+        } else if set.window_bits == 17 {
+            bw.put(1, 7)
+        } else {
+            bw.put(1, 1)
+            bw.put(set.window_bits - 17, 3)
+        }
+        BrotliEncoder {
+            set: set,
+            buf: List<u8>.new(),
+            base: 0,
+            pos: 0,
+            head: zeros(1 << (bits as usize)),
+            prev: List<u32>.new(),
+            hash_shift: 32 - bits,
+            mask: (1 << (set.window_bits as usize)) - 1,
+            hashed: 0,
+            ring: [4, 11, 15, 16],
+            commands: List<Command>.new(),
+            bw: bw,
+        }
+    }
+
+    /// Adds input, encoding the full meta-blocks.
+    fn feed(&mut self, data: [u8]) {
+        self.buf.extend_from_slice(data)
+        while self.buf.len() - self.pos > self.set.block {
+            let block = self.set.block
+            self.meta_block(block)
+        }
+    }
+
+    /// Encodes everything fed so far and writes an empty metadata block, which ends on a byte boundary: a decoder can
+    /// produce all of the input from the bytes written so far.
+    fn flush(&mut self) {
+        self.encode_pending()
+        // ISLAST 0, MNIBBLES 0 (metadata), a reserved 0, and no bytes to skip.
+        self.bw.put(6, 6)
+        self.bw.align()
+    }
+
+    /// Encodes the rest and ends the stream with an empty last meta-block.
+    fn finish(&mut self) {
+        self.encode_pending()
+        self.bw.put(3, 2)
+        self.bw.align()
+    }
+
+    /// Takes the compressed bytes written so far.
+    fn take_output(&mut self, dst: &mut List<u8>) {
+        dst.extend_from_slice(self.bw.out.as_slice())
+        self.bw.out.clear()
+    }
+
+    priv fn encode_pending(&mut self) {
+        while self.buf.len() > self.pos {
+            let left = self.buf.len() - self.pos
+            let block = if left < self.set.block { left } else { self.set.block }
+            self.meta_block(block)
+        }
+    }
+
+    priv fn hash_at(&self, p: usize): usize {
+        let w = self.buf[p..p + 4]
+        let v = (w[0] as u32) | ((w[1] as u32) << 8) | ((w[2] as u32) << 16) | ((w[3] as u32) << 24)
+        (v.wrapping_mul(0x9E3779B1) >> self.hash_shift) as usize
+    }
+
+    /// Puts every position before `upto` that has four bytes into the chains.
+    priv fn insert_upto(&mut self, upto: usize) {
+        while self.hashed < upto && self.hashed + 4 <= self.buf.len() {
+            let p = self.hashed
+            let h = self.hash_at(p)
+            let slot = p & self.mask
+            while self.prev.len() <= slot {
+                self.prev.push(0)
+            }
+            self.prev[slot] = self.head[h]
+            self.head[h] = (p + 1) as u32
+            self.hashed = p + 1
+        }
+    }
+
+    /// How many bytes from `a` and from `b` agree, up to `max`.
+    priv fn same_length(&self, a: usize, b: usize, max: usize): usize {
+        let w = self.buf.as_slice()
+        let mut n: usize = 0
+        while n < max && w[a + n] == w[b + n] {
+            n = n + 1
+        }
+        n
+    }
+
+    /// The best match at `cur` that ends by `end`; `advance` 0 for none.
+    priv fn find(&self, cur: usize, end: usize): Match {
+        let max = end - cur
+        let mut best = no_match()
+        if max < 2 {
+            return best
+        }
+        let window = self.mask - 15
+        // The last distances cost a few bits, and may repeat a short match.
+        let recent: usize = if self.set.chain > 1 { 4 } else { 1 }
+        for k in 0..recent {
+            let distance = self.ring[k] as usize
+            if distance > cur || distance > window {
+                continue
+            }
+            let n = self.same_length(cur - distance, cur, max)
+            if n >= 3 || (n == 2 && k == 0) {
+                let score = 135 * (n as i64) + 600 - (k as i64) * 40
+                if score > best.score {
+                    best = Match {
+                        advance: n,
+                        copy: n,
+                        distance: distance as u32,
+                        dictionary: false,
+                        score: score,
+                    }
+                }
+            }
+        }
+        if max < 4 || cur + 4 > self.buf.len() {
+            return best
+        }
+        let w = self.buf.as_slice()
+        let mut candidate = self.head[self.hash_at(cur)] as usize
+        let mut chain = self.set.chain
+        let mut longest: usize = 3
+        while candidate > 0 && chain > 0 {
+            let c = candidate - 1
+            if c >= cur || cur - c > window {
+                break
+            }
+            if longest < max && w[c + longest] == w[cur + longest] {
+                let n = self.same_length(c, cur, max)
+                if n > longest {
+                    longest = n
+                    let distance = (cur - c) as u32
+                    let score = 135 * (n as i64) + 540 - 30 * ((31 - distance.leading_zeros()) as i64)
+                    if score > best.score {
+                        best = Match { advance: n, copy: n, distance: distance, dictionary: false, score: score }
+                    }
+                    if n >= self.set.nice {
+                        break
+                    }
+                }
+            }
+            candidate = self.prev[c & self.mask] as usize
+            chain = chain - 1
+        }
+        if self.set.dictionary && best.advance < 16 {
+            self.find_word(cur, max, false, &mut best)
+            if w[cur] == 32 {
+                self.find_word(cur + 1, max - 1, true, &mut best)
+            }
+        }
+        best
+    }
+
+    // Looks for a dictionary word at `at`, `max` bytes being left there. With `spaced`, the transform puts the space
+    // before `at` in front of the word, and the command starts there.
+    priv fn find_word(&self, at: usize, max: usize, spaced: bool, best: &mut Match) {
+        if max < 4 || at + 4 > self.buf.len() {
+            return
+        }
+        let w = self.buf.as_slice()
+        let words = dictionary()
+        let start = if spaced { at - 1 } else { at }
+        let total = self.base + (start as u64)
+        let window = (self.mask - 15) as u64
+        let reach = if total < window { total } else { window }
+        let index_bytes = dictionary_index()
+        let mut id = index_at(index_bytes, dictionary_hash(w, at))
+        let mut tries: usize = 16
+        while id > 0 && tries > 0 {
+            let entry = index_at(index_bytes, DICT_ENTRY + id - 1)
+            id = index_at(index_bytes, DICT_NEXT + id - 1)
+            tries = tries - 1
+            let length = entry >> 11
+            let index = (entry & 0x7ff) as u32
+            if length > max {
+                continue
+            }
+            let offset = (DICT_OFFSET[length] as usize) + (index as usize) * length
+            let mut n: usize = 0
+            while n < length && words[offset + n] == w[at + n] {
+                n = n + 1
+            }
+            if n < length {
+                continue
+            }
+            // The identity transforms with this prefix, and the longest suffix that follows in the input.
+            for t in 0..(121 as usize) {
+                if TRANSFORMS[3 * t + 1] != 0 || !affix_is(TRANSFORMS[3 * t], spaced) {
+                    continue
+                }
+                let suffix = affix(TRANSFORMS[3 * t + 2])
+                let extra = suffix.len()
+                if length + extra > max || !starts_at(w, at + length, suffix) {
+                    continue
+                }
+                let advance = length + extra + (at - start)
+                let distance = reach + 1 + (index as u64) + ((t as u64) << (DICT_BITS[length] as u64))
+                let score = 135 * (advance as i64) + 540 - 30 * ((31 - (distance as u32).leading_zeros()) as i64)
+                if advance >= 5 && score > best.score {
+                    *best = Match {
+                        advance: advance,
+                        copy: length,
+                        distance: distance as u32,
+                        dictionary: true,
+                        score: score,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records the command that inserts the literals from `from` to `at` and then copies `found`.
+    priv fn push_command(&mut self, from: usize, at: usize, found: Match) {
+        let mut code: u32 = 0
+        let mut extra: u32 = 0
+        let mut extra_bits: u32 = 0
+        if !found.dictionary && found.distance == self.ring[0] {
+            code = 0
+        } else if !found.dictionary && found.distance == self.ring[1] {
+            code = 1
+        } else if !found.dictionary && found.distance == self.ring[2] {
+            code = 2
+        } else if !found.dictionary && found.distance == self.ring[3] {
+            code = 3
+        } else {
+            let last = self.ring[0] as i64
+            let delta = (found.distance as i64) - last
+            if !found.dictionary && delta >= -3 && delta <= 3 && delta != 0 {
+                // Codes 4 to 9: the last distance minus or plus 1, 2, or 3.
+                let magnitude = if delta < 0 { -delta } else { delta }
+                code = (4 + 2 * (magnitude - 1) + (if delta > 0 { 1 as i64 } else { 0 })) as u32
+            } else {
+                let parts = distance_code(found.distance)
+                code = parts.0
+                extra = parts.1
+                extra_bits = parts.2
+            }
+        }
+        if code != 0 && !found.dictionary {
+            self.ring = [found.distance, self.ring[0], self.ring[1], self.ring[2]]
+        }
+        self.commands.push(
+            command((at - from) as u32, found.copy as u32, found.advance as u32, code, extra, extra_bits),
+        )
+    }
+
+    /// Finds the commands for `length` bytes from `pos`.
+    priv fn parse(&mut self, length: usize) {
+        self.commands.clear()
+        let end = self.pos + length
+        let mut at = self.pos
+        let mut from = at
+        let fast = self.set.chain <= 2
+        while at < end {
+            self.insert_upto(at)
+            let mut found = self.find(at, end)
+            if found.advance == 0 {
+                // The fast levels step over data that does not repeat.
+                let step = if fast { 1 + ((at - from) >> 6) } else { 1 }
+                at = at + step
+                continue
+            }
+            if self.set.lazy {
+                while found.advance < self.set.nice && at + 1 < end {
+                    self.insert_upto(at + 1)
+                    let next = self.find(at + 1, end)
+                    if next.score <= found.score + 175 {
+                        break
+                    }
+                    found = next
+                    at = at + 1
+                }
+            }
+            self.push_command(from, at, found)
+            let after = at + found.advance
+            if fast {
+                self.insert_upto(at + 2)
+                if self.hashed < after - 1 {
+                    self.hashed = after - 1
+                }
+            }
+            self.insert_upto(after)
+            at = after
+            from = after
+        }
+        if from < end {
+            self.commands.push(command((end - from) as u32, 0, 0, 0, 0, 0))
+        }
+    }
+
+    // The context of the literal at `at`.
+    priv fn context_of(&self, at: usize): usize {
+        let p1 = if at >= 1 { self.buf[at - 1] as usize } else { 0 }
+        let p2 = if at >= 2 { self.buf[at - 2] as usize } else { 0 }
+        (CONTEXT_LUT[UTF8_LUT + p1] | CONTEXT_LUT[UTF8_LUT + 256 + p2]) as usize
+    }
+
+    /// Writes `length` bytes from `pos` as one meta-block.
+    priv fn meta_block(&mut self, length: usize) {
+        let ring = self.ring
+        self.parse(length)
+        // The statistics.
+        let mut literals: usize = 0
+        for c in self.commands.as_slice() {
+            literals = literals + c.insert as usize
+        }
+        let modelled = self.set.trees > 1 && literals >= 1024
+        let rows: usize = if modelled { CONTEXTS } else { 1 }
+        let mut lit_rows = zeros(rows * LITERALS)
+        let mut cmd_histogram = zeros(COMMANDS)
+        let mut dist_histogram = zeros(DISTANCES)
+        let mut at = self.pos
+        for c in self.commands.as_slice() {
+            for i in at..at + (c.insert as usize) {
+                let row = if modelled { self.context_of(i) * LITERALS } else { 0 }
+                let s = row + self.buf[i] as usize
+                lit_rows[s] = lit_rows[s] + 1
+            }
+            at = at + (c.insert as usize) + (c.advance as usize)
+            let symbol = c.symbol as usize
+            cmd_histogram[symbol] = cmd_histogram[symbol] + 1
+            if has_distance(c) {
+                let d = c.code as usize
+                dist_histogram[d] = dist_histogram[d] + 1
+            }
+        }
+        let mut map = List<u8>.new()
+        let mut histograms = lit_rows
+        if modelled {
+            let (grouped, merged) = cluster(&mut histograms, self.set.trees)
+            map = grouped
+            histograms = merged
+        }
+        let built = self.write_block(length, &map, &histograms, &cmd_histogram, &dist_histogram, false)
+        let mut chosen = built
+        // Describing codes costs more than a short block can save: try the flat literal code too.
+        if literals > 0 && length <= 4096 {
+            let flat = self.write_block(length, &map, &histograms, &cmd_histogram, &dist_histogram, true)
+            if flat.out.len() * 8 + (flat.n as usize) < chosen.out.len() * 8 + (chosen.n as usize) {
+                chosen = flat
+            }
+        }
+        if chosen.out.len() >= length + 4 {
+            self.ring = ring
+            self.write_uncompressed(length)
+        } else {
+            self.append(&chosen)
+        }
+        self.pos = self.pos + length
+        self.slide()
+    }
+
+    // The meta-block with its codes, written to a writer of its own so that its size can be compared.
+    priv fn write_block(
+        &self,
+        length: usize,
+        map: &List<u8>,
+        histograms: &List<u32>,
+        cmd_histogram: &List<u32>,
+        dist_histogram: &List<u32>,
+        flat: bool,
+    ): BitWriter {
+        let mut bw = BitWriter.new()
+        write_block_header(&mut bw, length, false)
+        // One block type for literals, commands, and distances; no postfix bits, no direct distances.
+        bw.put(0, 3)
+        bw.put(0, 6)
+        bw.put(UTF8_MODE, 2)
+        let trees: usize = if flat || map.len() == 0 { 1 } else { histograms.len() / LITERALS }
+        write_count(&mut bw, (trees - 1) as u32)
+        if trees > 1 {
+            // The context map, without run-length coding or move-to-front.
+            bw.put(0, 1)
+            let mut used = zeros(trees)
+            for tree in map.as_slice() {
+                used[tree as usize] = used[tree as usize] + 1
+            }
+            let code = write_code(&mut bw, used.as_slice())
+            for tree in map.as_slice() {
+                bw.put(code.codes[tree as usize] as u32, code.lengths[tree as usize] as u32)
+            }
+            bw.put(0, 1)
+        }
+        // One distance code.
+        write_count(&mut bw, 0)
+        let mut lit_codes = List<Code>.with_capacity(trees)
+        if flat {
+            lit_codes.push(write_flat_literals(&mut bw))
+        } else if trees == 1 {
+            let mut all = zeros(LITERALS)
+            for i in 0..histograms.len() {
+                all[i % LITERALS] = all[i % LITERALS] + histograms[i]
+            }
+            lit_codes.push(write_code(&mut bw, all.as_slice()))
+        } else {
+            for t in 0..trees {
+                lit_codes.push(write_code(&mut bw, histograms[t * LITERALS..(t + 1) * LITERALS]))
+            }
+        }
+        let cmd_code = write_code(&mut bw, cmd_histogram.as_slice())
+        let dist_code = write_code(&mut bw, dist_histogram.as_slice())
+
+        let mut at = self.pos
+        for c in self.commands.as_slice() {
+            let symbol = c.symbol as usize
+            bw.put(cmd_code.codes[symbol] as u32, cmd_code.lengths[symbol] as u32)
+            let insert_code = c.insert_code as usize
+            let copy_code = c.copy_code as usize
+            bw.put(c.insert - INS_BASE[insert_code], INS_EXTRA[insert_code])
+            let copy: u32 = if c.copy == 0 { 2 } else { c.copy }
+            bw.put(copy - COPY_BASE[copy_code], COPY_EXTRA[copy_code])
+            for i in at..at + (c.insert as usize) {
+                let tree: usize = if trees > 1 { map[self.context_of(i)] as usize } else { 0 }
+                let code: &Code = &lit_codes[tree]
+                let byte = self.buf[i] as usize
+                bw.put(code.codes[byte] as u32, code.lengths[byte] as u32)
+            }
+            at = at + (c.insert as usize) + (c.advance as usize)
+            if has_distance(c) {
+                let d = c.code as usize
+                bw.put(dist_code.codes[d] as u32, dist_code.lengths[d] as u32)
+                bw.put(c.extra, c.extra_bits)
+            }
+        }
+        bw
+    }
+
+    // Appends the bits of `block` to the stream.
+    priv fn append(&mut self, block: &BitWriter) {
+        let data = block.out.as_slice()
+        let mut i: usize = 0
+        while i + 4 <= data.len() {
+            let word =
+                (data[i] as u32) |
+                ((data[i + 1] as u32) << 8) |
+                ((data[i + 2] as u32) << 16) |
+                ((data[i + 3] as u32) << 24)
+            self.bw.put(word, 32)
+            i = i + 4
+        }
+        while i < data.len() {
+            self.bw.put(data[i] as u32, 8)
+            i = i + 1
+        }
+        self.bw.put(block.acc as u32, block.n)
+    }
+
+    priv fn write_uncompressed(&mut self, length: usize) {
+        write_block_header(&mut self.bw, length, true)
+        self.bw.align()
+        self.bw.bytes(self.buf[self.pos..self.pos + length])
+    }
+
+    /// Drops history that no match can reach any more, shifting the positions in the chains.
+    priv fn slide(&mut self) {
+        let window = self.mask + 1
+        if self.pos < 2 * window {
+            return
+        }
+        // A multiple of the window, so `prev`'s slots (position modulo the window) stay where they are.
+        let cut = (self.pos - window) & (usize.MAX - self.mask)
+        let tail = self.buf.split_off(cut)
+        self.buf = tail
+        self.base = self.base + (cut as u64)
+        self.pos = self.pos - cut
+        self.hashed = if self.hashed > cut { self.hashed - cut } else { 0 }
+        let c = cut as u32
+        for i in 0..self.head.len() {
+            let v = self.head[i]
+            self.head[i] = if v > c { v - c } else { 0 }
+        }
+        for i in 0..self.prev.len() {
+            let v = self.prev[i]
+            self.prev[i] = if v > c { v - c } else { 0 }
+        }
+    }
+}
+
+priv fn command(insert: u32, copy: u32, advance: u32, code: u32, extra: u32, extra_bits: u32): Command {
+    let insert_code = length_code(INS_BASE[0..24], insert)
+    let copy_code = length_code(COPY_BASE[0..24], if copy == 0 { 2 as u32 } else { copy })
+    let symbol = command_symbol(insert_code, copy_code, code == 0)
+    Command {
+        insert: insert,
+        copy: copy,
+        advance: advance,
+        code: code,
+        extra: extra,
+        extra_bits: extra_bits,
+        insert_code: insert_code as u32,
+        copy_code: copy_code as u32,
+        symbol: symbol as u32,
+    }
+}
+
+/// Whether a distance follows `c`'s literals: the literals that end a meta-block have none, whatever their symbol
+/// says, and the symbols below 128 repeat the last one.
+priv fn has_distance(c: Command): bool {
+    c.copy != 0 && c.symbol >= 128
+}
+
+// ISLAST 0, the length, and ISUNCOMPRESSED.
+priv fn write_block_header(bw: &mut BitWriter, length: usize, uncompressed: bool) {
+    let value = (length - 1) as u32
+    let nibbles: u32 = if value < 0x10000 { 4 } else if value < 0x100000 { 5 } else { 6 }
+    bw.put(0, 1)
+    bw.put(nibbles - 4, 2)
+    bw.put(value, nibbles * 4)
+    bw.put(if uncompressed { 1 } else { 0 }, 1)
+}
+
+priv fn dictionary_hash(data: [u8], at: usize): usize {
+    let w = data[at..at + 4]
+    let v = (w[0] as u32) | ((w[1] as u32) << 8) | ((w[2] as u32) << 16) | ((w[3] as u32) << 24)
+    (v.wrapping_mul(0x9E3779B1) >> (32 - DICT_HASH_BITS)) as usize
+}
+
+// Whether `text` is at `at` in `data`, which has room for it.
+priv fn starts_at(data: [u8], at: usize, text: [u8]): bool {
+    for i in 0..text.len() {
+        if data[at + i] != text[i] {
+            return false
+        }
+    }
+    true
+}
+
+// The dictionary's words by the hash of their first four bytes (tests/compress/dictionary_index.py).
+priv fn dictionary_index(): [u8] {
+    embed("brotli_dictionary_index.bin")
+}
+
+priv fn index_at(index: [u8], at: usize): usize {
+    (index[2 * at] as usize) | ((index[2 * at + 1] as usize) << 8)
+}
+
+// The prefix or suffix `id` of the transforms.
+priv fn affix(id: u8): [u8] {
+    let at = PREFIX_SUFFIX_MAP[id as usize] as usize
+    let length = PREFIX_SUFFIX[at] as usize
+    PREFIX_SUFFIX[at + 1..at + 1 + length]
+}
+
+// Whether the prefix `id` is a single space (`spaced`) or empty.
+priv fn affix_is(id: u8, spaced: bool): bool {
+    let text = affix(id)
+    if spaced {
+        text.len() == 1 && text[0] == 32
+    } else {
+        text.len() == 0
+    }
+}
+
+// ----- tests --------------------------------------------------------------------------------------------------
+
+priv fn page(size: usize): List<u8> {
+    let mut text = String.new()
+    let mut i = 0
+    while text.len() < size {
+        text.push_str(
+            format(
+                "<li class=\"item\"><a href=\"/users/{}\">user {} of the information</a> {}</li>\n",
+                i * 7919 % 10007,
+                i,
+                i % 3 == 0,
+            ).as_str(),
+        )
+        i = i + 1
+    }
+    text.as_bytes()[0..size].to_list()
+}
+
+// Bytes from a fixed generator, over `alphabet` values.
+priv fn noise(size: usize, alphabet: u32): List<u8> {
+    let mut state: u32 = 0x2545f491
+    let mut out = List<u8>.with_capacity(size)
+    for _ in 0..size {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 17)
+        state = state ^ (state << 5)
+        out.push((state % alphabet) as u8)
+    }
+    out
+}
+
+test "every level round trips text, noise, runs, and short inputs" {
+    let mut inputs = List<List<u8>>.new()
+    inputs.push(List<u8>.new())
+    inputs.push("a".to_string().as_bytes().to_list())
+    inputs.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string().as_bytes().to_list())
+    inputs.push(page(100))
+    inputs.push(page(6000))
+    inputs.push(noise(3000, 256))
+    inputs.push(noise(3000, 4))
+    inputs.push(List<u8>.from([0; 20000]))
+    for data in inputs.iter() {
+        for level in 0..(10 as u32) {
+            let packed = brotli.compress(data.as_slice(), level)
+            assert_eq(brotli.decompress(packed.as_slice()).unwrap(), data.clone())?
+            // Nothing grows by more than a few bytes of framing.
+            assert(packed.len() <= data.len() + 8)?
+        }
+    }
+}
+
+test "a stream longer than the window slides it" {
+    let mut data = page(400000)
+    data.extend_from_slice(noise(300000, 7).as_slice())
+    data.extend_from_slice(page(200000).as_slice())
+    for level in [0 as u32, 4] {
+        let mut writer = BrotliWriter.with_level(Cursor.empty(), level)
+        let mut at: usize = 0
+        while at < data.len() {
+            let end = if at + 30011 > data.len() { data.len() } else { at + 30011 }
+            writer.write_all(data[at..end]).unwrap()
+            at = end
+        }
+        let packed = writer.finish().unwrap().into_inner()
+        assert_eq(brotli.decompress(packed.as_slice()).unwrap(), data.clone())?
+    }
+}
+
+test "the middle levels are smaller than gzip" {
+    let data = page(30000)
+    let gz = gzip.compress(data.as_slice(), 6).len()
+    for level in [4 as u32, 5, 6, 9] {
+        assert(brotli.compress(data.as_slice(), level).len() < gz)?
+    }
+}

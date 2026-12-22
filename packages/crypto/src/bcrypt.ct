@@ -1,0 +1,193 @@
+// bcrypt (the `$2b$` variant) in pure Carrot: the Blowfish cipher with an expensive key schedule.
+//
+// bcrypt reads at most 72 bytes of a password. This package never truncates silently: a longer password, or one with
+// a zero byte (which other implementations end the password at), is refused.
+
+use errors.CryptoError
+use util.{clear, clear_words}
+
+priv struct Blowfish {
+    p: [u32; 18],
+    s: List<u32>,
+}
+
+// The initial subkeys and S-boxes: the hexadecimal digits of the fraction of pi.
+priv fn pi_words(): List<u32> {
+    let table: [u8] = embed("blowfish_tables.bin")
+    let mut words = List<u32>.with_capacity(1042)
+    let mut i: usize = 0
+    while i < 4168 {
+        words.push(be_word(table, i))
+        i = i + 4
+    }
+    words
+}
+
+priv fn be_word(data: [u8], at: usize): u32 {
+    ((data[at] as u32) << 24) | ((data[at + 1] as u32) << 16) | ((data[at + 2] as u32) << 8) | (data[at + 3] as u32)
+}
+
+// The next four bytes of `data` read as a word, going round from the start when it ends.
+priv fn cycle_word(data: [u8], at: &mut usize): u32 {
+    let mut word: u32 = 0
+    for _ in 0..4 {
+        word = (word << 8) | (data[*at] as u32)
+        *at = (*at + 1) % data.len()
+    }
+    word
+}
+
+Blowfish {
+    fn new(): Blowfish {
+        let mut words = pi_words()
+        let s = words.split_off(18)
+        let mut p: [u32; 18] = [0; 18]
+        for i in 0..18 as usize {
+            p[i] = words[i]
+        }
+        Blowfish { p: p, s: s }
+    }
+
+    fn feistel(&self, x: u32): u32 {
+        let s = self.s.as_slice()
+        let a = s[(x >> 24) as usize]
+        let b = s[256 + ((x >> 16) & 0xff) as usize]
+        let c = s[512 + ((x >> 8) & 0xff) as usize]
+        let d = s[768 + (x & 0xff) as usize]
+        (a.wrapping_add(b) ^ c).wrapping_add(d)
+    }
+
+    fn encrypt(&self, left: u32, right: u32): (u32, u32) {
+        let mut l = left
+        let mut r = right
+        let mut i: usize = 0
+        while i < 16 {
+            l = l ^ self.p[i]
+            r = r ^ self.feistel(l)
+            r = r ^ self.p[i + 1]
+            l = l ^ self.feistel(r)
+            i = i + 2
+        }
+        (r ^ self.p[17], l ^ self.p[16])
+    }
+
+    // ExpandKey: `salt` of sixteen zeros is the plain Blowfish key schedule.
+    fn expand(&mut self, salt: [u8], key: [u8]) {
+        let mut key_at: usize = 0
+        for i in 0..18 as usize {
+            self.p[i] = self.p[i] ^ cycle_word(key, &mut key_at)
+        }
+        let mut salt_at: usize = 0
+        let mut l: u32 = 0
+        let mut r: u32 = 0
+        let mut i: usize = 0
+        while i < 18 {
+            l = l ^ cycle_word(salt, &mut salt_at)
+            r = r ^ cycle_word(salt, &mut salt_at)
+            let (nl, nr) = self.encrypt(l, r)
+            l = nl
+            r = nr
+            self.p[i] = l
+            self.p[i + 1] = r
+            i = i + 2
+        }
+        i = 0
+        while i < 1024 {
+            l = l ^ cycle_word(salt, &mut salt_at)
+            r = r ^ cycle_word(salt, &mut salt_at)
+            let (nl, nr) = self.encrypt(l, r)
+            l = nl
+            r = nr
+            self.s[i] = l
+            self.s[i + 1] = r
+            i = i + 2
+        }
+    }
+
+    fn wipe(&mut self) {
+        for i in 0..18 as usize {
+            self.p[i] = 0
+        }
+        clear_words(&mut self.s)
+    }
+}
+
+/// The 23-byte bcrypt hash of `password` with a 16-byte `salt` at `cost` (4 to 31; each step doubles the time).
+///
+/// A password longer than 72 bytes is `InvalidInput` (bcrypt would ignore the rest), and so is one that contains a
+/// zero byte. To store a password, use `password.hash`, which also makes the salt and the `$2b$` text.
+///
+/// ```
+/// # use crypto
+/// # use crypto.{bcrypt}
+/// let salt = List<u8>.from([7; 16])
+/// assert_eq(bcrypt("correct horse".as_bytes(), salt.as_slice(), 4).unwrap().len(), 23)
+/// ```
+fn bcrypt(password: [u8], salt: [u8], cost: u32): Result<List<u8>, CryptoError> {
+    if cost < 4 || cost > 31 {
+        return Result.Err(CryptoError.InvalidInput { what: "the bcrypt cost must be 4 to 31".to_string() })
+    }
+    if salt.len() != 16 {
+        return Result.Err(CryptoError.InvalidLength { what: "a bcrypt salt is 16 bytes".to_string() })
+    }
+    if password.len() > 72 {
+        return Result.Err(CryptoError.InvalidInput { what: "bcrypt passwords are at most 72 bytes".to_string() })
+    }
+    for b in password {
+        if b == 0 {
+            return Result.Err(
+                CryptoError.InvalidInput { what: "bcrypt passwords cannot contain a zero byte".to_string() },
+            )
+        }
+    }
+    // The key is the password and its terminating zero, cut to 72 bytes.
+    let mut key = password.to_list()
+    if key.len() < 72 {
+        key.push(0)
+    }
+    let zeros = List<u8>.from([0; 16])
+    let mut cipher = Blowfish.new()
+    cipher.expand(salt, key.as_slice())
+    let rounds: u64 = 1 << (cost as u64)
+    let mut i: u64 = 0
+    while i < rounds {
+        cipher.expand(zeros.as_slice(), key.as_slice())
+        cipher.expand(zeros.as_slice(), salt)
+        i = i + 1
+    }
+    let magic = "OrpheanBeholderScryDoubt".as_bytes()
+    let mut out = List<u8>.with_capacity(24)
+    let mut at: usize = 0
+    while at < 24 {
+        let mut l = be_word(magic, at)
+        let mut r = be_word(magic, at + 4)
+        for _ in 0..64 {
+            let (nl, nr) = cipher.encrypt(l, r)
+            l = nl
+            r = nr
+        }
+        for word in [l, r] {
+            out.push((word >> 24) as u8)
+            out.push((word >> 16) as u8)
+            out.push((word >> 8) as u8)
+            out.push(word as u8)
+        }
+        at = at + 8
+    }
+    out.truncate(23)
+    cipher.wipe()
+    clear(&mut key)
+    Result.Ok(out)
+}
+
+test "bcrypt refuses bad costs, salts, long passwords, and zero bytes" {
+    let salt = List<u8>.from([1; 16])
+    assert(bcrypt("p".as_bytes(), salt.as_slice(), 3).is_err())?
+    assert(bcrypt("p".as_bytes(), salt.as_slice(), 32).is_err())?
+    assert(bcrypt("p".as_bytes(), salt[0..15], 4).is_err())?
+    let long = List<u8>.from([97; 73])
+    assert(bcrypt(long.as_slice(), salt.as_slice(), 4).is_err())?
+    assert(bcrypt(long[0..72], salt.as_slice(), 4).is_ok())?
+    let zero = List<u8>.from([97, 0, 98])
+    assert(bcrypt(zero.as_slice(), salt.as_slice(), 4).is_err())?
+}

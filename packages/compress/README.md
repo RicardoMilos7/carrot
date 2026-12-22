@@ -22,7 +22,7 @@ that implement `Read` and `Write`, so they compose with files, sockets, and each
 | Zstandard (RFC 8878), several frames | `zstd` | full | levels 1-19 (a simpler encoder than the reference's) | `ZstdReader`, `ZstdWriter` |
 | LZ4 frame and block | `lz4` | yes | level 1 fast, 2-9 deeper search | `Lz4Reader`, `Lz4Writer` |
 | Snappy raw and framed | `snappy` | yes | yes | `SnappyReader`, `SnappyWriter` (framed) |
-| Brotli (RFC 7932) | `brotli` | yes | no | `BrotliReader` |
+| Brotli (RFC 7932) | `brotli` | yes | levels 0-9 (default 5) | `BrotliReader`, `BrotliWriter` |
 | xz, with the delta filter and every branch converter (x86, ARM, ARM-Thumb, ARM64, PowerPC, IA-64, SPARC, RISC-V) | `xz` | yes | no | `XzReader` |
 | LZMA (`.lzma`, "LZMA alone") | `lzma` | yes | no | `LzmaReader` |
 | bzip2 | `bzip2` | yes | levels 1-9 | `Bzip2Reader`, `Bzip2Writer` |
@@ -30,6 +30,12 @@ that implement `Read` and `Write`, so they compose with files, sockets, and each
 
 The checksums are in `checksum`: `crc32`, `crc32c`, `crc64` (the xz check), `adler32`, `xxh32`, and `xxh64`, with
 the incremental `Crc32`, `Adler32`, `Xxh32`, and `Xxh64`.
+
+`flush` on the DEFLATE, gzip, zlib, Zstandard, and Brotli writers is a sync flush, so a server can compress
+server-sent events or a page chunk by chunk and the client can decode each chunk as it arrives.
+
+For HTTP, Brotli levels 4-6 give smaller bodies than gzip level 6 (about 85-99% of its size on HTML, JSON, and
+JavaScript samples) at a lower speed; levels 0-3 are the fast ones, 7-9 are for files compressed once.
 
 Every failure is a `CompressError`: `Corrupt`, `Truncated`, `Checksum`, `Unsupported`, or `Io`. Through `Read` and
 `Write` it becomes an `IoError` (`to_io`): a truncated stream is `IoError.UnexpectedEof`.
@@ -66,8 +72,8 @@ fn main() {
   reference implementations (`tests/compress`).
 - **Decoders cover the formats as written; some encoders are absent or simpler.** The gaps are named in
   `spec/compress.md`: Zstandard and zlib dictionaries, Brotli's large-window extension, and bzip2's randomised blocks
-  are `Unsupported`. Brotli, xz, LZMA, and Deflate64 have no encoder: their decoders are what reading `http`
-  responses and archives needs.
+  are `Unsupported`. xz, LZMA, and Deflate64 have no encoder: their decoders are what reading archives needs. The
+  Brotli encoder does not split blocks, so its ratio at high levels is well below the reference's.
   The Zstandard encoder writes valid frames with a simpler match finder than the reference's, so its ratio is lower.
 - **Checksums are always verified.** A stream whose CRC, Adler-32, xxHash, or xz check does not match is
   `CompressError.Checksum`, even when the data looked fine.

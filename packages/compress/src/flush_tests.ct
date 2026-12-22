@@ -1,0 +1,99 @@
+// A writer's `flush` is a sync flush: what has reached the inner writer decodes to everything written so far, without
+// the end of the stream. A server relies on this to compress server-sent events and streamed pages chunk by chunk.
+
+use brotli.{BrotliReader, BrotliWriter}
+use deflate.{DeflateReader, DeflateWriter}
+use gzip.{GzipReader, GzipWriter}
+use zlib.{ZlibReader, ZlibWriter}
+use zstd.{ZstdReader, ZstdWriter}
+
+// Events of several shapes: short, repeated, empty, and larger than a block.
+priv fn events(): List<String> {
+    let mut all = List<String>.new()
+    all.push("data: hello\n\n".to_string())
+    all.push("data: hello\n\n".to_string())
+    all.push("".to_string())
+    all.push("x".to_string())
+    let mut long = String.new()
+    for i in 0..30000 {
+        long.push_str(format("data: {{\"id\": {}}}\n\n", i).as_str())
+    }
+    all.push(long)
+    all.push("data: bye\n\n".to_string())
+    all
+}
+
+// Reads from `reader` until `wanted` bytes have come out, without asking for the end of the stream.
+priv fn read_flushed<R: Read>(reader: &mut R, wanted: usize): List<u8> {
+    let mut got = List<u8>.new()
+    while got.len() < wanted {
+        let room = wanted - got.len()
+        let n = reader.read(&mut got, room).unwrap()
+        assert(n > 0)
+    }
+    got
+}
+
+priv fn written(events: &List<String>, count: usize): List<u8> {
+    let mut all = List<u8>.new()
+    for i in 0..count {
+        all.extend_from_slice(events[i].as_bytes())
+    }
+    all
+}
+
+test "a gzip flush makes everything written so far decodable" {
+    let all = events()
+    let mut writer = GzipWriter.new(File.create("out").unwrap())
+    for i in 0..all.len() {
+        writer.write_all(all[i].as_bytes()).unwrap()
+        writer.flush().unwrap()
+        let want = written(&all, i + 1)
+        let mut reader = GzipReader.new(Cursor.new(fs.read("out").unwrap()))
+        assert_eq(read_flushed(&mut reader, want.len()), want)?
+    }
+}
+
+test "a zlib and a deflate flush make everything written so far decodable" {
+    let all = events()
+    let mut zlib = ZlibWriter.new(File.create("z").unwrap())
+    let mut deflate = DeflateWriter.new(File.create("d").unwrap())
+    for i in 0..all.len() {
+        zlib.write_all(all[i].as_bytes()).unwrap()
+        zlib.flush().unwrap()
+        deflate.write_all(all[i].as_bytes()).unwrap()
+        deflate.flush().unwrap()
+        let want = written(&all, i + 1)
+        let mut first = ZlibReader.new(Cursor.new(fs.read("z").unwrap()))
+        assert_eq(read_flushed(&mut first, want.len()), want)?
+        let mut second = DeflateReader.new(Cursor.new(fs.read("d").unwrap()))
+        assert_eq(read_flushed(&mut second, want.len()), want)?
+    }
+}
+
+test "a zstd flush makes everything written so far decodable" {
+    let all = events()
+    let mut writer = ZstdWriter.new(File.create("out").unwrap())
+    for i in 0..all.len() {
+        writer.write_all(all[i].as_bytes()).unwrap()
+        writer.flush().unwrap()
+        let want = written(&all, i + 1)
+        let mut reader = ZstdReader.new(Cursor.new(fs.read("out").unwrap()))
+        assert_eq(read_flushed(&mut reader, want.len()), want)?
+    }
+}
+
+test "a brotli flush makes everything written so far decodable, at every level" {
+    let all = events()
+    for level in 0..(10 as u32) {
+        let mut writer = BrotliWriter.with_level(File.create("out").unwrap(), level)
+        for i in 0..all.len() {
+            writer.write_all(all[i].as_bytes()).unwrap()
+            writer.flush().unwrap()
+            let want = written(&all, i + 1)
+            let mut reader = BrotliReader.new(Cursor.new(fs.read("out").unwrap()))
+            assert_eq(read_flushed(&mut reader, want.len()), want)?
+        }
+        let _file = writer.finish().unwrap()
+    }
+}

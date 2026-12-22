@@ -1,7 +1,7 @@
 // SHA-224 and SHA-256 (FIPS 180-4), in pure Carrot. Not constant time with respect to the message length, which is
 // public in every use here; the compression function has no secret-dependent branches or table lookups.
 
-priv const SHA256_K: [u32; 64] = [
+priv static SHA256_K: [u32; 64] = [
     0x428a2f98,
     0x71374491,
     0xb5c0fbcf,
@@ -79,7 +79,8 @@ priv const SHA256_K: [u32; 64] = [
 /// ```
 struct Sha256 {
     h: [u32; 8],
-    buf: List<u8>,
+    buf: [u8; 64],
+    used: usize,
     total: u64,
     out_len: usize,
 }
@@ -104,7 +105,8 @@ Sha256 {
                 0x1f83d9ab,
                 0x5be0cd19,
             ],
-            buf: List<u8>.new(),
+            buf: [0; 64],
+            used: 0,
             total: 0,
             out_len: 32,
         }
@@ -129,7 +131,8 @@ Sha256 {
                 0x64f98fa7,
                 0xbefa4fa4,
             ],
-            buf: List<u8>.new(),
+            buf: [0; 64],
+            used: 0,
             total: 0,
             out_len: 28,
         }
@@ -170,23 +173,25 @@ Sha256 {
     fn update(&mut self, data: [u8]) {
         self.total = self.total.wrapping_add(data.len() as u64)
         let mut pos: usize = 0
-        if self.buf.len() > 0 {
-            while pos < data.len() && self.buf.len() < 64 {
-                self.buf.push(data[pos])
+        if self.used > 0 {
+            while pos < data.len() && self.used < 64 {
+                self.buf[self.used] = data[pos]
+                self.used = self.used + 1
                 pos = pos + 1
             }
-            if self.buf.len() == 64 {
-                let block = self.buf.clone()
-                self.compress(block.as_slice())
-                self.buf.clear()
+            if self.used == 64 {
+                let block = self.buf
+                compress(&mut self.h, block[0..64])
+                self.used = 0
             }
         }
         while pos + 64 <= data.len() {
-            self.compress(data[pos..pos + 64])
+            compress(&mut self.h, data[pos..pos + 64])
             pos = pos + 64
         }
         while pos < data.len() {
-            self.buf.push(data[pos])
+            self.buf[self.used] = data[pos]
+            self.used = self.used + 1
             pos = pos + 1
         }
     }
@@ -200,97 +205,151 @@ Sha256 {
     /// assert_eq(hasher.finish().to_hex().as_str(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
     /// ```
     fn finish(&mut self): List<u8> {
-        let bits = self.total.wrapping_mul(8)
-        self.update_padding(bits)
-        let mut out = List<u8>.new()
-        let mut i: usize = 0
-        while i < 8 {
-            let word = self.h[i]
-            out.push((word >> 24) as u8)
-            out.push((word >> 16) as u8)
-            out.push((word >> 8) as u8)
-            out.push(word as u8)
-            i = i + 1
+        let words = self.final_words()
+        let mut out = List<u8>.with_capacity(self.out_len)
+        for i in 0..self.out_len {
+            out.push((words[i / 4] >> (24 - ((i % 4) * 8) as u32)) as u8)
         }
-        out.truncate(self.out_len)
         out
     }
 
-    priv fn update_padding(&mut self, bits: u64) {
-        let mut pad = List<u8>.new()
-        pad.push(0x80)
-        while (self.buf.len() + pad.len()) % 64 != 56 {
-            pad.push(0)
+    // Pads, compresses the last block or two, and gives the state.
+    priv fn final_words(&mut self): [u32; 8] {
+        let bits = self.total.wrapping_mul(8)
+        let mut block: [u8; 64] = [0; 64]
+        for i in 0..self.used {
+            block[i] = self.buf[i]
         }
-        let mut shift: u32 = 56
-        loop {
-            pad.push((bits >> shift) as u8)
-            if shift == 0 {
-                break
-            }
-            shift = shift - 8
+        block[self.used] = 0x80
+        if self.used >= 56 {
+            compress(&mut self.h, block[0..64])
+            block = [0; 64]
         }
-        // The length is already counted; feed the padding without changing `total`.
-        let keep = self.total
-        self.update(pad.as_slice())
-        self.total = keep
+        for i in 0..(8 as usize) {
+            block[56 + i] = (bits >> (56 - (i * 8) as u64)) as u8
+        }
+        compress(&mut self.h, block[0..64])
+        self.used = 0
+        self.h
     }
+}
 
-    priv fn compress(&mut self, block: [u8]) {
-        let mut w: [u32; 64] = [0; 64]
-        let mut t: usize = 0
-        while t < 16 {
-            let j = t * 4
-            w[t] =
-                ((block[j] as u32) << 24) |
-                ((block[j + 1] as u32) << 16) |
-                ((block[j + 2] as u32) << 8) |
-                (block[j + 3] as u32)
-            t = t + 1
-        }
-        while t < 64 {
-            let w15 = w[t - 15]
-            let w2 = w[t - 2]
-            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3)
-            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10)
-            w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1)
-            t = t + 1
-        }
-        let mut a = self.h[0]
-        let mut b = self.h[1]
-        let mut c = self.h[2]
-        let mut d = self.h[3]
-        let mut e = self.h[4]
-        let mut f = self.h[5]
-        let mut g = self.h[6]
-        let mut h = self.h[7]
-        t = 0
-        while t < 64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)
-            let ch = (e & f) ^ ((e ^ 0xffffffff) & g)
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[t]).wrapping_add(w[t])
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)
-            let maj = (a & b) ^ (a & c) ^ (b & c)
-            let t2 = s0.wrapping_add(maj)
-            h = g
-            g = f
-            f = e
-            e = d.wrapping_add(t1)
-            d = c
-            c = b
-            b = a
-            a = t1.wrapping_add(t2)
-            t = t + 1
-        }
-        self.h[0] = self.h[0].wrapping_add(a)
-        self.h[1] = self.h[1].wrapping_add(b)
-        self.h[2] = self.h[2].wrapping_add(c)
-        self.h[3] = self.h[3].wrapping_add(d)
-        self.h[4] = self.h[4].wrapping_add(e)
-        self.h[5] = self.h[5].wrapping_add(f)
-        self.h[6] = self.h[6].wrapping_add(g)
-        self.h[7] = self.h[7].wrapping_add(h)
+priv fn round(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, kw: u32): (u32, u32) {
+    let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)
+    let choose = g ^ (e & (f ^ g))
+    let t1 = h.wrapping_add(s1).wrapping_add(choose).wrapping_add(kw)
+    let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)
+    let majority = (a & b) | (c & (a | b))
+    (d.wrapping_add(t1), t1.wrapping_add(s0).wrapping_add(majority))
+}
+
+// The compression function over one 64-byte block.
+priv fn compress(state: &mut [u32; 8], block: [u8]) {
+    let chunk = block[0..64]
+    let mut w: [u32; 64] = [0; 64]
+    for t in 0..(16 as usize) {
+        let j = t * 4
+        w[t] =
+            ((chunk[j] as u32) << 24) |
+            ((chunk[j + 1] as u32) << 16) |
+            ((chunk[j + 2] as u32) << 8) |
+            (chunk[j + 3] as u32)
     }
+    for t in (16 as usize)..64 {
+        let w15 = w[t - 15]
+        let w2 = w[t - 2]
+        let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3)
+        let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10)
+        w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1)
+    }
+    let mut a = state[0]
+    let mut b = state[1]
+    let mut c = state[2]
+    let mut d = state[3]
+    let mut e = state[4]
+    let mut f = state[5]
+    let mut g = state[6]
+    let mut h = state[7]
+    // Eight rounds a turn, so the eight words never move between registers.
+    let mut t: usize = 0
+    while t < 64 {
+        let (d0, h0) = round(a, b, c, d, e, f, g, h, SHA256_K[t].wrapping_add(w[t]))
+        d = d0
+        h = h0
+        let (c1, g1) = round(h, a, b, c, d, e, f, g, SHA256_K[t + 1].wrapping_add(w[t + 1]))
+        c = c1
+        g = g1
+        let (b2, f2) = round(g, h, a, b, c, d, e, f, SHA256_K[t + 2].wrapping_add(w[t + 2]))
+        b = b2
+        f = f2
+        let (a3, e3) = round(f, g, h, a, b, c, d, e, SHA256_K[t + 3].wrapping_add(w[t + 3]))
+        a = a3
+        e = e3
+        let (h4, d4) = round(e, f, g, h, a, b, c, d, SHA256_K[t + 4].wrapping_add(w[t + 4]))
+        h = h4
+        d = d4
+        let (g5, c5) = round(d, e, f, g, h, a, b, c, SHA256_K[t + 5].wrapping_add(w[t + 5]))
+        g = g5
+        c = c5
+        let (f6, b6) = round(c, d, e, f, g, h, a, b, SHA256_K[t + 6].wrapping_add(w[t + 6]))
+        f = f6
+        b = b6
+        let (e7, a7) = round(b, c, d, e, f, g, h, a, SHA256_K[t + 7].wrapping_add(w[t + 7]))
+        e = e7
+        a = a7
+        t = t + 8
+    }
+    state[0] = state[0].wrapping_add(a)
+    state[1] = state[1].wrapping_add(b)
+    state[2] = state[2].wrapping_add(c)
+    state[3] = state[3].wrapping_add(d)
+    state[4] = state[4].wrapping_add(e)
+    state[5] = state[5].wrapping_add(f)
+    state[6] = state[6].wrapping_add(g)
+    state[7] = state[7].wrapping_add(h)
+}
+
+// PBKDF2-HMAC-SHA-256's chain for one output block, from the states after the inner and outer pads: each round is
+// two compressions of a fixed-length block, with no allocation.
+priv fn pbkdf2_chain(inner: [u32; 8], outer: [u32; 8], first: [u8], rounds: u32): List<u8> {
+    let mut u: [u8; 64] = [0; 64]
+    let mut t: [u8; 32] = [0; 32]
+    for i in 0..(32 as usize) {
+        u[i] = first[i]
+        t[i] = first[i]
+    }
+    // 64 bytes of pad and 32 of digest are 768 bits.
+    u[32] = 0x80
+    u[62] = 0x03
+    let mut left = rounds
+    while left > 1 {
+        let mut state = inner
+        compress(&mut state, u[0..64])
+        put_words(&mut u, state)
+        state = outer
+        compress(&mut state, u[0..64])
+        put_words(&mut u, state)
+        for i in 0..(32 as usize) {
+            t[i] = t[i] ^ u[i]
+        }
+        left = left - 1
+    }
+    let mut out = List<u8>.with_capacity(32)
+    out.extend_from_slice(t[0..32])
+    out
+}
+
+priv fn put_words(block: &mut [u8; 64], words: [u32; 8]) {
+    for i in 0..(32 as usize) {
+        block[i] = (words[i / 4] >> (24 - ((i % 4) * 8) as u32)) as u8
+    }
+}
+
+// The state after hashing one 64-byte block from the start.
+priv fn midstate(block: [u8]): [u32; 8] {
+    let mut hasher = Sha256.new()
+    compress(&mut hasher.h, block)
+    hasher.h
 }
 
 /// The SHA-256 digest of `data`.

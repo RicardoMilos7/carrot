@@ -16,7 +16,7 @@ use stream.{Input, to_list}
 /// assert_eq(deflate.decompress(packed.as_slice()).unwrap(), "hello hello hello hello".as_bytes().to_list())
 /// ```
 fn compress(data: [u8], level: u32 = 6): List<u8> {
-    let mut enc = Deflater.new(level)
+    let mut enc = Deflater.sized(level, data.len())
     enc.feed(data)
     enc.finish()
     let mut out = List<u8>.new()
@@ -72,8 +72,16 @@ DeflateReader<R> : Read where R: Read {
         if max == 0 {
             return Result.Ok(0)
         }
-        if self.inf.win.pending() == 0 {
-            match self.inf.run(65536) {
+        let wanted = if max < 65536 { max } else { 65536 as usize }
+        while self.inf.win.pending() < wanted && !self.inf.done() {
+            // With little input buffered, decoding further could wait for bytes that are not sent yet (the writer
+            // flushed): hand out what there is, or else decode one step.
+            let low = self.inf.bits.inp.available() < 512
+            if low && self.inf.win.pending() > 0 {
+                break
+            }
+            let target = if low { 1 as usize } else { self.inf.win.pending() + 512 }
+            match self.inf.run(target) {
                 Result.Ok(()) => {}
                 Result.Err(failure) => { return Result.Err(failure.to_io()) }
             }

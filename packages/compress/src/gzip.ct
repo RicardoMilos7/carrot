@@ -37,7 +37,7 @@ priv fn push_u32_le(out: &mut List<u8>, v: u32) {
 /// ```
 fn compress(data: [u8], level: u32 = 6): List<u8> {
     let mut out = header(level)
-    let mut enc = Deflater.new(level)
+    let mut enc = Deflater.sized(level, data.len())
     enc.feed(data)
     enc.finish()
     enc.take_output(&mut out)
@@ -204,8 +204,16 @@ GzipReader<R> : Read where R: Read {
                 Result.Err(failure) => { return Result.Err(failure.to_io()) }
             }
         }
-        while self.dec.inf.win.pending() == 0 && !self.dec.finished {
-            match self.dec.run(65536) {
+        let wanted = if max < 65536 { max } else { 65536 as usize }
+        while self.dec.inf.win.pending() < wanted && !self.dec.finished {
+            // With little input buffered, decoding further could wait for bytes that are not sent yet (the writer
+            // flushed): hand out what there is, or else decode one step.
+            let low = self.dec.inf.bits.inp.available() < 512
+            if low && self.dec.inf.win.pending() > 0 {
+                break
+            }
+            let target = if low { 1 as usize } else { self.dec.inf.win.pending() + 512 }
+            match self.dec.run(target) {
                 Result.Ok(()) => {}
                 Result.Err(failure) => { return Result.Err(failure.to_io()) }
             }
