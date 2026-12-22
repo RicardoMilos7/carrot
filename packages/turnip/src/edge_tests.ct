@@ -290,13 +290,20 @@ test "a failing start hook stops the start" {
     assert(message.contains("no database"), "{}", message)?
 }
 
+priv struct Seen {
+    slow: Shared<AtomicBool>,
+}
+
 test "stopping drains the request in progress and runs the stop hooks" {
     let stopped = Shared.new(AtomicBool.new(false))
     let flag = stopped.clone()
+    let started = Shared.new(AtomicBool.new(false))
     let running = App
         .new()
         .on_stop(|| { flag.get().store(true) })
-        .get("/slow", || {
+        .provide(Seen { slow: started.clone() })
+        .get("/slow", |seen: Shared<Seen>| {
+            seen.get().slow.get().store(true)
             sleep(Duration.from_millis(300))
             "done".to_string()
         })
@@ -309,7 +316,10 @@ test "stopping drains the request in progress and runs the stop hooks" {
         let mut response = http.Client.new().get(url.as_str()).unwrap()
         let _ = out.send(response.text().unwrap())
     })
-    sleep(Duration.from_millis(100))
+    let waiting = Instant.now()
+    while !started.get().load() && waiting.elapsed().as_secs() < 10 {
+        sleep(Duration.from_millis(5))
+    }
     running.stop()
     assert_eq(answered.recv().unwrap().as_str(), "done")?
     assert(stopped.get().load())?

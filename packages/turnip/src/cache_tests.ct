@@ -150,7 +150,7 @@ test "the waiters of one load get its error, and the next request loads again" {
                 let count = loads.clone()
                 let got = cache.remember<u32>("k", Duration.from_secs(60), || {
                     let _ = count.get().fetch_add(1)
-                    sleep(Duration.from_millis(200))
+                    sleep(Duration.from_secs(1))
                     Result.Err(Error.internal("the database is gone"))
                 })
                 if got.is_err() {

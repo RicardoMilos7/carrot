@@ -154,6 +154,15 @@ App : Handler {
             ServerResponse.stream(200, "text/plain", Counted { left: 3, known: Option.Some(99) })
         } else if path == "/endless" {
             ServerResponse.stream(200, "text/plain", Ticks { live: self.live.clone() })
+        } else if path == "/held" {
+            // Runs until the test clears `live`.
+            for _ in 0..2000 {
+                if !self.live.get().load() {
+                    break
+                }
+                sleep(Duration.from_millis(5))
+            }
+            ServerResponse.ok("held")
         } else if path == "/slow" {
             sleep(Duration.from_millis(300))
             ServerResponse.ok("slow")
@@ -1082,7 +1091,8 @@ test "window updates of zero or past the limit reset the stream" {
     peer.get(1, "/big/10")
     peer.window_update(1, 0)
     assert_eq(peer.reset_of(1), PROTOCOL_ERROR)?
-    peer.get(3, "/big/10")
+    // Larger than the connection's window, so the stream is still open when the second update arrives.
+    peer.get(3, "/big/100000")
     peer.window_update(3, 2147483647)
     peer.window_update(3, 2147483647)
     assert_eq(peer.reset_of(3), FLOW_CONTROL_ERROR)?
@@ -1132,13 +1142,14 @@ test "reset streams count against the concurrency limit while their handlers run
     limits.max_concurrent_streams = 2
     let server = start(limited(limits))
     let mut peer = Peer.connect(server.addr.as_str())
-    peer.get(1, "/slow")
-    peer.get(3, "/slow")
+    peer.get(1, "/held")
+    peer.get(3, "/held")
     peer.frame(RST_STREAM, 0, 1, u32_bytes(CANCEL).as_slice())
     peer.frame(RST_STREAM, 0, 3, u32_bytes(CANCEL).as_slice())
     peer.get(5, "/fine")
     assert_eq(peer.reset_of(5), REFUSED_STREAM)?
     // Once the handlers have returned there is room again.
+    server.live.get().store(false)
     sleep(Duration.from_millis(600))
     peer.get(7, "/fine")
     assert_eq(peer.reply(7).text().as_str(), "path=/fine")?
@@ -1150,10 +1161,11 @@ test "more streams than allowed are refused" {
     limits.max_concurrent_streams = 1
     let server = start(limited(limits))
     let mut peer = Peer.connect(server.addr.as_str())
-    peer.get(1, "/slow")
+    peer.get(1, "/held")
     peer.get(3, "/slow")
     assert_eq(peer.reset_of(3), REFUSED_STREAM)?
-    assert_eq(peer.reply(1).text().as_str(), "slow")?
+    server.live.get().store(false)
+    assert_eq(peer.reply(1).text().as_str(), "held")?
     finish(server)
 }
 
@@ -1263,18 +1275,21 @@ test "a connection window that is never refilled does not hold streams for ever"
 }
 
 test "a silent client is closed: no preface, an unfinished header block, or nothing at all" {
-    let config = h2()
-        .header_read_timeout(Option.Some(Duration.from_millis(300)))
-        .idle_timeout(Option.Some(Duration.from_millis(300)))
-        .body_read_timeout(Option.Some(Duration.from_millis(300)))
-    let server = start(config)
+    // Each time only the limit in question is short, so no other one can be first.
+    let (short, long) = (Option.Some(Duration.from_millis(300)), Option.Some(Duration.from_secs(60)))
+    let config = || h2().header_read_timeout(long).idle_timeout(long).body_read_timeout(long)
+    let server = start(config().idle_timeout(short))
     let mut peer = Peer.connect(server.addr.as_str())
     assert_eq(peer.goaway(), 0)?
+    finish(server)
+    let server = start(config().header_read_timeout(short))
     let mut peer = Peer.connect(server.addr.as_str())
     let fields = request_fields("GET", "/")
     let block = peer.encoder.encode(fields.as_slice())
     peer.frame(HEADERS, END_STREAM, 1, block.as_slice())
     assert_eq(peer.goaway(), ENHANCE_YOUR_CALM)?
+    finish(server)
+    let server = start(config().body_read_timeout(short))
     let mut peer = Peer.connect(server.addr.as_str())
     let post = request_fields("POST", "/echo")
     peer.headers(1, &post, false)
@@ -1321,17 +1336,23 @@ test "a client that disconnects ends the streaming source" {
 test "shutdown sends GOAWAY, finishes what is in flight, and ends streams" {
     let server = start(h2())
     let mut peer = Peer.connect(server.addr.as_str())
-    peer.get(1, "/slow")
-    sleep(Duration.from_millis(50))
+    peer.get(1, "/held")
+    // The server reads the frames in order: with this answer, the first request is in progress.
+    peer.get(3, "/fine")
+    assert_eq(peer.reply(3).text().as_str(), "path=/fine")?
     server.stop.shutdown()
     let mut first = peer.next()
     while first.kind != GOAWAY {
         first = peer.next()
     }
     assert_eq(be32(first.payload[0..4]), 0x7fffffff)?
+    server.live.get().store(false)
     let reply = peer.reply_with_goaway(1)
-    assert_eq(reply.as_str(), "slow")?
-    assert(peer.try_next().is_none())?
+    assert_eq(reply.as_str(), "held")?
+    // The GOAWAY that names the last stream may come after the reply; nothing else does.
+    while let Option.Some(frame) = peer.try_next() {
+        assert(frame.kind == GOAWAY || frame.kind == PING, "frame of kind {frame.kind}")?
+    }
     let _ = server.task.join()
 
     let server = start(h2())

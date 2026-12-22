@@ -172,13 +172,21 @@ test "a hub reaches the members of one room, and many publishers lose nothing" {
     assert(a2.try_recv().is_some())?
 }
 
+priv fn matches_text(message: Message, want: str): bool {
+    if let Message.Text(text) = message {
+        text.as_str() == want
+    } else {
+        false
+    }
+}
+
 test "websocket and event stream over a real socket, with a shutdown that ends both" {
     let app = App
         .bare()
         .get("/ws", |ws: WebSocketUpgrade| {
             ws
-                .ping_every(Duration.from_millis(30))
-                .idle_timeout(Duration.from_secs(1))
+                .ping_every(Duration.from_millis(300))
+                .idle_timeout(Duration.from_secs(2))
                 .on_upgrade(
                     |socket: Socket| {
                         let mut socket = socket
@@ -201,21 +209,25 @@ test "websocket and event stream over a real socket, with a shutdown that ends b
     let address = running.address.clone()
     let mut socket = websocket.connect(format("ws://{}/ws", address).as_str()).unwrap()
     socket.set_read_timeout(Option.Some(Duration.from_secs(5)))
-    // Longer than the idle timeout in all, and each pause much shorter: the pings and their pongs keep it open.
-    for _i in 0..6 {
-        socket.send_text("over tcp").unwrap()
-        loop {
-            match socket.recv().unwrap() {
-                Message.Text(text) => {
-                    assert_eq(text.as_str(), "over tcp")?
-                    break
-                }
-                else => {}
-            }
+    socket.send_text("over tcp").unwrap()
+    // Longer than the idle timeout: the pings, which `try_recv` answers, keep it open. Its time limit starts again
+    // with each ping, so it is shorter than the time between two.
+    let (mut receiver, mut sender) = socket.split()
+    receiver.set_read_timeout(Option.Some(Duration.from_millis(100)))
+    let mut echoes = 0
+    let connected = time.Instant.now()
+    while connected.elapsed() < Duration.from_millis(2500) || (echoes == 0 && connected.elapsed().as_secs() < 10) {
+        if let Option.Some(Message.Text(text)) = receiver.try_recv().unwrap() {
+            assert_eq(text.as_str(), "over tcp")?
+            echoes += 1
         }
-        sleep(Duration.from_millis(200))
     }
-    socket.close(CloseCode.Normal, "done").unwrap()
+    assert_eq(echoes, 1)?
+    // And it still works.
+    sender.send_text("again").unwrap()
+    receiver.set_read_timeout(Option.Some(Duration.from_secs(5)))
+    assert(matches_text(receiver.recv().unwrap(), "again"))?
+    sender.close(CloseCode.Normal, "done").unwrap()
     let mut still = websocket.connect(format("ws://{}/still", address).as_str()).unwrap()
     still.set_read_timeout(Option.Some(Duration.from_secs(5)))
     let mut stream = TcpStream.connect(address.as_str()).unwrap()

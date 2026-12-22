@@ -234,9 +234,9 @@ priv fn start(config: ServerConfig): Running {
 priv fn quick(): ServerConfig {
     ServerConfig
         .new()
-        .header_read_timeout(Option.Some(Duration.from_millis(400)))
-        .idle_timeout(Option.Some(Duration.from_millis(400)))
-        .body_read_timeout(Option.Some(Duration.from_millis(400)))
+        .header_read_timeout(Option.Some(Duration.from_secs(1)))
+        .idle_timeout(Option.Some(Duration.from_secs(1)))
+        .body_read_timeout(Option.Some(Duration.from_secs(1)))
         .drain_timeout(Option.Some(Duration.from_secs(1)))
 }
 
@@ -641,7 +641,8 @@ test "a request in progress finishes, and the drain deadline cuts a stuck one" {
     let mut stuck = dial(server.addr.as_str())
     stuck.write_all("POST /len HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nab".as_bytes()).unwrap()
     assert(wait_until_false(&server.live))?
-    sleep(Duration.from_millis(80))
+    // Time for the server to read the head of the stuck one too.
+    sleep(Duration.from_millis(500))
     let started = Instant.now()
     server.stop.shutdown()
     server.live.get().store(true)
@@ -685,7 +686,7 @@ test "max_connections holds new clients back" {
 }
 
 test "more idle connections than the reactor holds are all served" {
-    let server = start(quick().idle_timeout(Option.Some(Duration.from_secs(60))))
+    let server = start(ServerConfig.new().idle_timeout(Option.Some(Duration.from_secs(60))))
     let mut open = List<TcpStream>.new()
     let request = "GET /a HTTP/1.1\r\nHost: t\r\n\r\n".as_bytes()
     for _ in 0..320 {

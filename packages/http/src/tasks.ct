@@ -41,10 +41,10 @@ __Tasks {
 
 test "finished tasks are let go while tasks are added" {
     let mut tasks = __Tasks.new()
-    for _i in 0..1000 {
+    for _i in 0..MIN_CHECK * 4 {
         let handle = spawn(|| {})
         while !handle.is_finished() {
-            std.task.yield()
+            sleep(Duration.from_millis(1))
         }
         tasks.add(handle)
         assert(tasks.handles.len() <= MIN_CHECK)?
