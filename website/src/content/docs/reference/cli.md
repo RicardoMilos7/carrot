@@ -86,8 +86,9 @@ such as `flamegraph.pl`, `inferno`, or `speedscope`.
 ### Building for another platform
 
 `carrot build --target <triple>` builds for a platform other than the one you are on, and `carrot check --target
-<triple>` checks the program as it is there. The targets are `x86_64` or `aarch64` with `unknown-linux-gnu`,
-`apple-darwin`, or `pc-windows-msvc`. `target.os` and `target.arch` report the target, so a compile-time `if` on them
+<triple>` checks the program as it is there. Desktop targets are `x86_64` or
+`aarch64` with `unknown-linux-gnu`, `apple-darwin`, or `pc-windows-msvc`.
+`target.os` and `target.arch` report the target, so a compile-time `if` on them
 keeps the target's code.
 
 ```console
@@ -100,9 +101,44 @@ The link needs a clang driver and the target's system root, which you provide: `
 names the driver (`<TRIPLE>` is the triple in capitals with `_` for `-`, such as `CARROT_CC_AARCH64_UNKNOWN_LINUX_GNU`),
 and `CARROT_SYSROOT_<TRIPLE>` or `CARROT_SYSROOT` names the root. The linker is lld unless `CARROT_LD` names another. A
 Windows target links with `clang-cl` and the Windows SDK. Without a cross toolchain, `--emit obj` still writes the
-object file. A program built for another platform cannot be run, tested, or benchmarked by Carrot, so `--target` is
-only for `build` and `check`; it does not combine with `--sanitize`, profile-guided optimization, or a `[rust.crates]`
-package. See `spec/cross-compilation.md` for the exact rules.
+object file. Native cross targets cannot be run, tested, or benchmarked by
+Carrot; use `build` and `check` and run the output on the target.
+Native cross targets do not combine with `--sanitize`, profile-guided
+optimization, or a `[rust.crates]` package. WebAssembly has separate rules
+for execution under WASI or a JavaScript host. See
+[the cross-compilation specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/cross-compilation.md)
+for the exact rules.
+
+### Mobile build targets
+
+Android and iOS are native **build targets**, not hosts for the compiler.
+A Carrot static archive is linked into an Android JNI or iOS UIKit host
+by the matching SDK; an archive is not an installable app.
+
+| `--target` | `target.os` | `target.arch` | `target.env` | Destination |
+| --- | --- | --- | --- | --- |
+| `aarch64-linux-android` | `Android` | `Aarch64` | `Android` | Android 10+ (API 29) arm64-v8a |
+| `x86_64-linux-android` | `Android` | `X86_64` | `Android` | Android 10+ (API 29) x86-64 emulator |
+| `aarch64-apple-ios` | `Ios` | `Aarch64` | `None` | iOS 15+ device |
+| `aarch64-apple-ios-sim` | `Ios` | `Aarch64` | `Simulator` | iOS Simulator on Apple Silicon |
+
+For a custom native host, put a C-callable function in `entry.ct`:
+
+```carrot
+c fn app_answer(): i32 { 42 }
+```
+
+```console
+$ carrot check --target aarch64-linux-android entry.ct
+$ carrot build --target aarch64-linux-android --lib -o libentry.a entry.ct
+```
+
+`check` needs no SDK. Archiving uses `llvm-ar` or `CARROT_AR`; link the
+result with the NDK or Xcode for the destination. The iOS device and Simulator
+objects are not interchangeable. Most apps should use
+[`radish build` and `radish dev`](/radish/docs/mobile/) instead: those generate
+the host entry, use the installed SDK, and package or launch the app.
+A successful compiler cross-check does not verify signing, UI, or hardware.
 
 ### Selecting features
 

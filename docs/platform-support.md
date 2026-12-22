@@ -13,6 +13,10 @@ links. When a platform, a check, or a gap changes, update this page in the same 
 
 ## Support matrix
 
+Desktop rows describe compiler hosts. WebAssembly has its own preview rows, and
+native mobile build targets are listed separately below; neither is an installer
+for the compiler on those systems.
+
 | OS | Architecture | Target triple | Support | Evidence |
 | --- | --- | --- | --- | --- |
 | Linux | x86-64 | `x86_64-unknown-linux-gnu` | Tested | `linux` job on `ubuntu-24.04`: m01-m24 and s2_tasks, s2_channels, s2_shared, and s2_io in the debug and release profiles, every check script, LLVM 23 from apt.llvm.org, `cc` (gcc and glibc) linking, and lld as the automatically chosen linker |
@@ -25,12 +29,22 @@ links. When a platform, a check, or a gap changes, update this page in the same 
 | Browser | wasm32 | `wasm32-browser` | Preview target | [Browser conformance](../tests/wasm_browser_compiler/README.md) checks Node and headless Chromium on Linux; the freestanding module needs a JavaScript loader, not WASI |
 | other OS or 32-bit | — | — | Unsupported | `carrot_test_driver check_platform` reports a skip, and nothing in the build or the suite exercises it |
 
-Android and iOS are cross-build targets, not compiler hosts. Android 10+ uses
-`aarch64-linux-android` (arm64-v8a) or `x86_64-linux-android` (x86-64); iOS 15+ uses
-`aarch64-apple-ios` (device) or `aarch64-apple-ios-sim` (Apple Silicon Simulator).
-Mobile apps link a Carrot archive into an SDK host; the desktop compiler conformance below is not a claim that the
-full standard library runs in a mobile app sandbox. [Cross-compilation](../spec/cross-compilation.md) describes the
-SDK requirements and the mobile archive checks.
+### Native mobile build targets
+
+| Target triple | App destination | SDK and artifact |
+| --- | --- | --- |
+| `aarch64-linux-android` | Android 10+ arm64-v8a device or ARM64 emulator | Android NDK and SDK; APK |
+| `x86_64-linux-android` | Android 10+ x86-64 emulator | Android NDK and SDK; APK |
+| `aarch64-apple-ios` | iOS 15+ arm64 device | Xcode iPhoneOS SDK; device .app with provisioning required for install |
+| `aarch64-apple-ios-sim` | iOS Simulator on an Apple Silicon Mac | Xcode iPhoneSimulator SDK and runtime; simulator .app |
+
+The [mobile workflow](../.github/workflows/radish-mobile.yml) separately checks
+standalone archive linkage, an audited ARM64 Android APK, and the shared Radish
+app in Android Emulator and iOS Simulator. These are the checks the workflow
+runs, not evidence that a specific revision passed them. The desktop compiler
+conformance columns below do not claim that the full standard library works in
+a mobile app sandbox. See [cross-compilation](../spec/cross-compilation.md) and
+the [Radish mobile guide](https://ricardomilos7.github.io/carrot/radish/docs/mobile/).
 
 The compiler targets the host it runs on unless `--target <triple>` names another platform:
 `carrot build --target` writes that platform's object file and links it with a Clang driver and sysroot the user supplies. The separate WASI Preview 1 suite runs

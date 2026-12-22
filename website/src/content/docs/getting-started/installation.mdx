@@ -109,7 +109,10 @@ Building needs three things: the Rust toolchain, LLVM 23 with its development fi
 <Aside type="tip" title="Which platforms are supported">
 Releases are built for Linux, macOS, and Windows, on x86-64 and arm64. The
 [platform support page](https://github.com/RicardoMilos7/carrot/blob/main/docs/platform-support.md) lists exactly which
-configurations CI tests and the known limitations of each.
+configurations CI tests and the known limitations of each. Android, iOS, WASI,
+and browser WebAssembly are build targets, not hosts for installing the compiler.
+For native phone or tablet apps, install Carrot on your development computer,
+then follow the [Radish mobile setup](/radish/docs/mobile/) for the SDK and CLI.
 </Aside>
 
 ## Next steps

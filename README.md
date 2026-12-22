@@ -63,6 +63,14 @@ hello, world
 
 Run `carrot --help` or browse the [CLI reference](https://ricardomilos7.github.io/carrot/reference/cli/) for more commands and options.
 
+## Build an interface with Radish
+
+[Radish](https://ricardomilos7.github.io/carrot/radish/) uses the same Carrot model, typed messages, and declarative
+view on the desktop, in the browser, and on native Android and iOS. Start with the [Radish CLI](packages/radish-cli/README.md)
+and the [shared mobile counter and form](packages/radish/examples/mobile-counter/src/main.ct). The
+[mobile guide](https://ricardomilos7.github.io/carrot/radish/docs/mobile/) covers the installed Android SDK/NDK or Xcode,
+packaging, and verification. The compiler runs on the development machine, not on the phone.
+
 ## Build from source
 
 Install the [pinned Rust toolchain](rust-toolchain.toml), LLVM 23 with development files, and a C toolchain.

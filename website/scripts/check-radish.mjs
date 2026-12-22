@@ -83,8 +83,11 @@ for (const section of ['install-the-cli', 'configure-radishtoml', 'develop-with-
 
 const mobile = read('radish/docs/mobile/index.html');
 assert.match(start, /href="[^"]*\/radish\/docs\/mobile\/"/);
+assert.match(html, /href="[^"]*\/radish\/docs\/mobile\/"[^>]*>Build for Android or iOS/);
+assert.match(architecture, /href="[^"]*\/radish\/docs\/mobile\/"[^>]*>Android and iOS guide/);
+assert.match(examples, /href="[^"]*\/radish\/docs\/mobile\/#try-the-shared-counter-and-form"/);
 assert.match(mobile, /href="[^"]*\/radish\/docs\/mobile\/" aria-current="page"/);
-for (const section of ['android', 'ios-simulator', 'validate-the-integration']) {
+for (const section of ['try-the-shared-counter-and-form', 'android', 'ios-simulator', 'choose-how-frames-are-presented', 'validate-the-integration']) {
     assert.ok(mobile.includes(`id="${section}"`), `missing Radish mobile docs section: ${section}`);
 }
 

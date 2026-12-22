@@ -22,6 +22,7 @@ const carrot = process.env.CARROT || 'carrot';
 const companionFiles = new Map([
 	['bluetooth', ['corebluetooth.md']],
 	['miniaudio', ['examples/stream_routed.ct']],
+	['radish', ['examples/mobile-counter/src/main.ct']],
 	['usb', ['bindings/libusb10.h']],
 ]);
 
@@ -72,7 +73,7 @@ function verifyRadishReference(dir) {
 	const assignment = search.match(/^window\.CARROT_DOC_INDEX = (\[[\s\S]*\]);\s*$/);
 	if (!assignment) throw new Error('the Radish API search index is missing its data array');
 	const entries = JSON.parse(assignment[1]);
-	for (const name of ['ComboChoice', 'text_input', 'Effect', 'Driver', 'button']) {
+	for (const name of ['ComboChoice', 'text_input', 'Effect', 'Driver', 'button', 'HostLifecycleEvent', 'MobileFrame', 'mobile_event']) {
 		const matches = entries.filter((entry) => entry.n === name && entry.p === `radish.${name}`);
 		if (matches.length !== 1 || !existsSync(join(dir, matches[0].u.split('#')[0]))) {
 			throw new Error(`missing or duplicate Radish import in API search: radish.${name}`);

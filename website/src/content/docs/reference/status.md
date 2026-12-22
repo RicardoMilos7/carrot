@@ -33,7 +33,10 @@ release builds on every change.
 | Linux, arm64 | Not tested. The compiler uses the host triple, but no job runs the suite |
 | macOS, x86-64 | Not tested |
 | Windows, arm64 | Not tested. The LLVM build that CI uses is x86-64 |
-| Other systems and 32-bit targets | Not supported |
+| Android 10+ | Native build target: arm64-v8a and x86-64 APKs. Hosted verification uses the Android Emulator; real Android hardware is separate. |
+| iOS 15+ | Native build target: arm64 device and Apple Silicon Simulator apps. Simulator verification is separate from signed-device installation. |
+| WASI and browser, wasm32 | Preview build targets. Tested under their respective host runtimes. |
+| Other systems and 32-bit native hosts | Not supported |
 
 The full matrix, with the test behind each row, is in
 [`docs/platform-support.md`](https://github.com/RicardoMilos7/carrot/blob/main/docs/platform-support.md).
@@ -69,11 +72,20 @@ The full matrix, with the test behind each row, is in
   against known answers. It is not a security claim, and it should not protect real data.
 - **Stack traces in `main` are rough.** An error returned from `fn main(): Result<T>` prints a trace that names an internal
   frame. The message itself is correct.
-- **Cross-compilation stops at the link.** `carrot build --target <triple>` writes the object file of any of the six
-  platforms and links it through a clang driver and sysroot you supply. Carrot does not install or find a cross
-  toolchain, and the cross-built programs are not run in CI: the runtime's layouts for other platforms follow their C
-  headers but are only checked on the host. `--sanitize`, profile-guided optimization, and Rust interop do not work
-  with `--target`.
+- **Native cross-compilation needs the target SDK or sysroot to link.** Carrot
+  emits an object or static archive for the [selected target](/reference/cli/#building-for-another-platform)
+  and does not install the cross toolchain. Generic desktop cross builds do
+  not prove execution on that target. Radish's separate mobile workflow
+  checks SDK linkage and launches the example in Android Emulator and iOS
+  Simulator. `--sanitize`, profile-guided optimization, and Rust interop
+  do not apply to a native cross target.
+- **Mobile hosts are not desktop ports of every service.** Radish shares the
+  model and views and uses a native presentation surface, touch, text input,
+  and accessibility adapters. Desktop-only window controls, file dialogs,
+  and providers do not follow the app automatically. See the
+  [mobile guide](/radish/docs/mobile/) for signing and verification, and
+  [Radish support status](/radish/docs/status/#mobile-verification) for
+  what remains to be verified on devices.
 - **Libraries are a first step.** A `[lib]` table builds a static or a shared library for C callers, on Linux as the
   tested platform. The Windows and macOS artifacts are not yet tested in CI, and a Carrot program cannot link a built
   artifact (it compiles the library's source). `--lto` and the sanitizers do not apply to a library, and there is no

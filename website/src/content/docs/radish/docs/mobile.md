@@ -9,10 +9,29 @@ browser build. Keep the same `App` and `#[radish_app]` model factory. The
 host manages drawing, density, touch, app lifecycle, text input and the
 accessible tree.
 
-Start with the included counter and form in
-`packages/radish/examples/mobile-counter`. It includes a headless test for
-counting, Unicode text, submitting, and retaining the model through
-viewport changes. A headless test does not run either mobile host.
+## Try the shared counter and form
+
+Start with the [counter/form source](/api/radish/examples/mobile-counter/src/main.ct)
+in `packages/radish/examples/mobile-counter`. It uses ordinary Radish buttons,
+text input, and messages. The included headless test covers counting, Unicode
+text, submitting, and retaining the model through viewport changes:
+
+```sh
+carrot test --offline packages/radish/examples/mobile-counter
+```
+
+A headless test does not run either mobile host. The screenshot below shows
+the real app after tapping **Increment** on the hosted Android Emulator.
+
+<figure>
+  <img src="/radish/mobile-counter-android.png" width="270" height="600" alt="Android Emulator showing Count: 1, an Increment button, and the empty guest-name field." loading="lazy" decoding="async">
+  <figcaption>Android Emulator, OpenGL ES presentation. This capture verifies the counter frame, not keyboard or screen-reader behavior.</figcaption>
+</figure>
+
+To start your own project use `radish new counter`; keep the generated
+model factory. `radish check --target android` and
+`radish check --target ios-simulator` check Carrot code without a native SDK.
+Build and run the actual packages using the steps below.
 
 ## Set up the tools
 
@@ -99,9 +118,31 @@ for the exact bundle identifier. For device `dev`, pass `--device`
 with the identifier from `xcrun devicectl list devices` and use a
 device configured for development that the selected Xcode can manage.
 The binary's deployment minimum does not guarantee that every Xcode
-version can deploy to that OS. A Simulator build is not installable on an iPhone,
-and a Simulator launch is not a test of a signed device bundle or an
-App Store submission.
+version can deploy to that OS. A Simulator build is not installable on an
+iPhone, and a Simulator launch is not a test of a signed device bundle or
+an App Store submission.
+
+## Choose how frames are presented
+
+Radish rasterizes the retained scene on the CPU. Android uploads the
+pixels to OpenGL ES and iOS uses Metal for presentation in `auto` mode.
+If initialization fails, `auto` can use the native software presenter
+instead. Select `gpu` to require the GPU presenter or `software` to
+diagnose the software path deliberately:
+
+```toml
+[window]
+renderer = "auto"
+```
+
+The device supplies logical size, density, safe-area insets, and keyboard
+occlusion. Desktop and browser annotation configuration is not applied on
+mobile, and `[window].width` or `height` do not resize a mobile window.
+Suspending or replacing the surface preserves the current in-memory
+model; killing the process does not. Apps can implement
+`App.mobile_lifecycle` (see the [Radish API](/api/radish/index.html))
+to observe background and resume, but should persist important edits when
+they happen instead of relying on a final background notification.
 
 ## Package assets
 
