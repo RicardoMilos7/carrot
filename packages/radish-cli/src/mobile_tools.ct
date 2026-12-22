@@ -4,11 +4,10 @@ priv use std.fs
 priv use std.path.Path
 priv use std.time.Duration
 
-priv use subprocess.{Command, Stdio}
-priv use tempfile.TempDir
-
 priv use mobile_config.tool_path
 priv use project_config.read_text_bounded
+priv use subprocess.{Command, Stdio}
+priv use tempfile.TempDir
 
 fn require_file(path: str, help: str): Result<String, String> {
     let resolved = fs.canonicalize(path).map_err(|why| format("{help}: {path}: {why}"))?
@@ -52,15 +51,24 @@ fn run_tool<const N: usize>(program: str, purpose: str, argv: [str; N], seconds:
     wait_tool(command, purpose, seconds)
 }
 
-fn tool_output<const N: usize>(program: str, purpose: str, argv: [str; N]): Result<String, String> {
+fn tool_output<const N: usize>(program: str, purpose: str, argv: [str; N], seconds: u64 = 30): Result<String, String> {
     let capture = TempDir.new().map_err(|why| format("Cannot stage tool output: {why}"))?
     let file = capture.join("stdout")
+    let stderr = capture.join("stderr")
     let mut command = Command.new(program)
     for arg in argv {
         command.arg(arg)
     }
     command.stdout(Stdio.File(file.clone()))
-    wait_tool(command, purpose, 30)?
+    command.stderr(Stdio.File(stderr.clone()))
+    if let Result.Err(why) = wait_tool(command, purpose, seconds) {
+        let diagnostic = read_text_bounded(stderr.as_str(), 16 * 1024).unwrap_or(String.new())
+        let detail = diagnostic.trim()
+        if detail.is_empty() {
+            return Result.Err(why)
+        }
+        return Result.Err(format("{why}\n{detail}"))
+    }
     let stdout = read_text_bounded(file.as_str(), 1024 * 1024)?
     Result.Ok(stdout.trim().to_string())
 }
@@ -143,4 +151,26 @@ test "SDK versions compare numerically and do not select preview releases" {
     assert(sdk_version("1000.0.0-rc3").is_none())?
     assert_eq(unsigned_decimal("35"), Option.Some(35))?
     assert(unsigned_decimal("4294967296").is_none())?
+}
+
+test "tool output reports stderr on nonzero exits and keeps a bounded wait" {
+    if target.os != Os.Windows {
+        let success = tool_output("sh", "output fixture", ["-c", "printf '  xcode path  \n'"], 5).unwrap()
+        assert_eq(success.as_str(), "xcode path")?
+        let failure = tool_output(
+            "sh",
+            "failure fixture",
+            ["-c", "echo 'original tool diagnostic' >&2; exit 2"],
+        ).unwrap_err()
+        assert(failure.contains("status Some(2)"))?
+        assert(failure.contains("original tool diagnostic"))?
+        let late = tool_output(
+            "sh",
+            "deadline fixture",
+            ["-c", "echo 'started discovery' >&2; exec sleep 15"],
+            1,
+        ).unwrap_err()
+        assert(late.contains("timed out"))?
+        assert(late.contains("started discovery"))?
+    }
 }

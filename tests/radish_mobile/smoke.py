@@ -265,13 +265,21 @@ def android(args, project):
                     adb("shell", "settings", "put", "system", key, value)
 
 
-def ios(args, project):
-    sim = ("xcrun", "simctl")
+def install_ios_fixture(args, project, sim):
     run(args.radish, "build", "--project", project, "--target", "ios-simulator", timeout=720)
     app = project / "target/radish/aarch64-apple-ios-sim/debug/mobile-counter.app"
     if not app.is_dir():
         raise RuntimeError(f"Radish did not emit an iOS Simulator bundle at {app}")
+    if args.boot_ios:
+        # A cold boot runs background migration and contends with Xcode's SDK
+        # lookup and compiler. Build and verify the bundle before starting it.
+        run(*sim, "bootstatus", args.device, "-b", timeout=300)
     run(*sim, "install", args.device, app, timeout=60)
+
+
+def ios(args, project):
+    sim = ("xcrun", "simctl")
+    install_ios_fixture(args, project, sim)
     env = {**os.environ, "SIMCTL_CHILD_RADISH_MOBILE_SMOKE": "1"}
     path = args.output / "ios.log"
     with path.open("wb") as log:
@@ -306,11 +314,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=("android", "ios"))
     parser.add_argument("--radish", default=os.environ.get("RADISH", "radish"))
-    parser.add_argument("--device", required=True, help="booted emulator serial or simulator UUID")
+    parser.add_argument("--device", required=True, help="booted emulator serial or iOS Simulator UUID")
     parser.add_argument("--output", required=True, type=Path, help="directory for screenshots and host logs")
     parser.add_argument("--android-build-tools", type=Path, help="audit the emulator APK using these SDK tools")
     parser.add_argument("--require-gpu", action="store_true", help="reject the host's software fallback")
+    parser.add_argument("--boot-ios", action="store_true", help="boot the iOS Simulator after building the fixture")
     args = parser.parse_args()
+    if args.boot_ios and args.platform != "ios":
+        parser.error("--boot-ios applies only to iOS")
     if args.platform != "android" and args.android_build_tools is not None:
         parser.error("--android-build-tools applies only to Android")
     args.output = args.output.resolve()

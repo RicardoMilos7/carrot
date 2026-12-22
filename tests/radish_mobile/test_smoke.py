@@ -1,9 +1,12 @@
 """Tests for the smoke harness's screenshot and accessibility assertions."""
 
 from io import BytesIO
+from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from PIL import Image
 
@@ -13,6 +16,7 @@ from smoke import (
     android_rotation_commands,
     check_png,
     discover_android_rotation_commands,
+    install_ios_fixture,
     rendered_changes,
 )
 
@@ -109,6 +113,36 @@ class MobileSmokeAssertions(unittest.TestCase):
         valid = window("org.radish.mobilefixture", "[0,0][2400,1080]")
         self.assertFalse(android_landscape_window(f"<hierarchy>{wrong}{portrait_fixture}</hierarchy>", 2400, 1080))
         self.assertTrue(android_landscape_window(f"<hierarchy>{wrong}{valid}</hierarchy>", 2400, 1080))
+
+    def test_builds_ios_fixture_before_booting_or_installing(self):
+        sim = ("xcrun", "simctl")
+        with TemporaryDirectory() as work:
+            project = Path(work)
+            app = project / "target/radish/aarch64-apple-ios-sim/debug/mobile-counter.app"
+            args = SimpleNamespace(radish="radish", boot_ios=True, device="test-uuid")
+
+            def build_bundle(*argv, **options):
+                if argv[0] == "radish":
+                    app.mkdir(parents=True, exist_ok=True)
+
+            build = call("radish", "build", "--project", project, "--target", "ios-simulator", timeout=720)
+            boot = call(*sim, "bootstatus", args.device, "-b", timeout=300)
+            install = call(*sim, "install", args.device, app, timeout=60)
+            with patch("smoke.run", side_effect=build_bundle) as run:
+                install_ios_fixture(args, project, sim)
+                self.assertEqual(run.call_args_list, [build, boot, install])
+            args.boot_ios = False
+            with patch("smoke.run", side_effect=build_bundle) as run:
+                install_ios_fixture(args, project, sim)
+                self.assertEqual(run.call_args_list, [build, install])
+
+    def test_wont_boot_if_cli_does_not_emit_the_bundle(self):
+        with TemporaryDirectory() as work, patch("smoke.run") as run:
+            args = SimpleNamespace(radish="radish", boot_ios=True, device="test-uuid")
+            with self.assertRaisesRegex(RuntimeError, "did not emit"):
+                install_ios_fixture(args, Path(work), ("xcrun", "simctl"))
+            run.assert_called_once_with("radish", "build", "--project", Path(work),
+                                        "--target", "ios-simulator", timeout=720)
 
 
 if __name__ == "__main__":

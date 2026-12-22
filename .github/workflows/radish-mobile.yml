@@ -232,7 +232,6 @@ jobs:
           sys.exit("No iPhone Simulator runtime on the hosted runner")
           ' "$RUNNER_TEMP/radish-mobile-results/simulators.json")
           trap 'xcrun simctl shutdown "$simulator" || true' EXIT
-          xcrun simctl bootstatus "$simulator" -b
           # Apple Silicon simulators can present with Metal; not every VM
           # exposes a device. Probe the actual runner and require Metal
           # when present so a renderer regression cannot quietly fall back.
@@ -254,7 +253,7 @@ jobs:
           else
             echo "::notice::This runner exposes no Metal device; verifying native CoreGraphics presentation instead."
           fi
-          python3 tests/radish_mobile/smoke.py ios --device "$simulator" "${metal[@]}" \
+          python3 tests/radish_mobile/smoke.py ios --device "$simulator" --boot-ios "${metal[@]}" \
             --output "$RUNNER_TEMP/radish-mobile-results"
       - uses: actions/upload-artifact@v4
         if: always()

@@ -21,6 +21,7 @@ use harness.{
     run_command,
     temp_dir,
     text_lines,
+    write_text,
 }
 
 fn env_or(name: str): String {
@@ -139,20 +140,40 @@ struct SrcResult {
     summary: String,
 }
 
-fn declared_tests(directory: str): i64 {
+fn declared_file_tests(path: str): i64 {
     let mut total: i64 = 0
-    let src = join_path(directory, "src")
-    match fs.walk(src.as_str()) {
+    for line in text_lines(read_text(path).as_str()) {
+        if line.starts_with("test \"") {
+            total = total + 1
+        }
+    }
+    total
+}
+
+// `check_source_tests` runs in a fresh copy without build output directories,
+// so the independent inventory must omit those same files.
+fn copied_library_path(relative: str): bool {
+    for part in relative.split("/") {
+        if part == "target" {
+            return false
+        }
+    }
+    true
+}
+
+fn declared_tree_tests(root: str): i64 {
+    let mut total: i64 = 0
+    match fs.walk(root) {
         Result.Ok(entries) => {
             for entry in entries.iter() {
                 if entry.ends_with(".ct") {
-                    let full = join_path(src.as_str(), entry.replace("\\", "/").as_str())
+                    let relative = entry.replace("\\", "/")
+                    if !copied_library_path(relative.as_str()) {
+                        continue
+                    }
+                    let full = join_path(root, relative.as_str())
                     if is_file(full.as_str()) {
-                        for line in text_lines(read_text(full.as_str()).as_str()) {
-                            if line.starts_with("test \"") {
-                                total = total + 1
-                            }
-                        }
+                        total = total + declared_file_tests(full.as_str())
                     }
                 }
             }
@@ -160,6 +181,46 @@ fn declared_tests(directory: str): i64 {
         Result.Err(_) => {}
     }
     total
+}
+
+// `carrot test` also discovers integration targets (BT10) from immediate
+// children of tests/: standalone .ct files and directories with main.ct.
+// In a directory target, every module in the staged source tree can declare tests.
+fn declared_tests(directory: str): i64 {
+    let src = join_path(directory, "src")
+    let mut total = declared_tree_tests(src.as_str())
+    let tests = join_path(directory, "tests")
+    match fs.read_dir(tests.as_str()) {
+        Result.Ok(entries) => {
+            for entry in entries.iter() {
+                if !copied_library_path(entry.as_str()) {
+                    continue
+                }
+                let full = join_path(tests.as_str(), entry.as_str())
+                if entry.len() > 3 && entry.ends_with(".ct") && is_file(full.as_str()) {
+                    total = total + declared_file_tests(full.as_str())
+                } else if is_dir(full.as_str()) && is_file(join_path(full.as_str(), "main.ct").as_str()) {
+                    total = total + declared_tree_tests(full.as_str())
+                }
+            }
+        }
+        Result.Err(_) => {}
+    }
+    total
+}
+
+test "source test count includes both integration target layouts" {
+    let declaration = "test \"checks an assertion\" {{ assert(true)? }}\r\n"
+    write_text("library/src/lib.ct", declaration)
+    write_text("library/tests/standalone.ct", declaration)
+    write_text("library/tests/with_modules/main.ct", declaration)
+    write_text("library/tests/with_modules/nested/helper.ct", declaration)
+    write_text("library/tests/with_modules/nested/target/generated.ct", declaration)
+    write_text("library/tests/target/main.ct", declaration)
+    write_text("library/tests/no_entry/helper.ct", declaration)
+    write_text("library/tests/helper.txt", declaration)
+    write_text("library/examples/showcase.ct", declaration)
+    assert_eq(declared_tests("library"), 4)?
 }
 
 fn tail_text(text: str, limit: usize): String {
@@ -180,13 +241,7 @@ fn copy_library(from: str, to: str) {
         Result.Ok(entries) => {
             for entry in entries.iter() {
                 let rel = entry.replace("\\", "/")
-                let mut skip = false
-                for part in rel.split("/") {
-                    if part == "target" {
-                        skip = true
-                    }
-                }
-                if skip {
+                if !copied_library_path(rel.as_str()) {
                     continue
                 }
                 let src = join_path(from, rel.as_str())

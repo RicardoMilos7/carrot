@@ -3,18 +3,19 @@
 priv use std.fs
 priv use std.path.Path
 
-priv use semver.Version
-priv use subprocess.Command
-priv use tempfile.TempDir
-
 priv use mobile_config.{MobileTarget, fill_template, variable, xml_text}
 priv use mobile_tools.{copy_file, make_dir, require_file, run_tool, tool_output, wait_tool, write_text}
 priv use project_assets.{PROJECT_FILE_LIMIT, asset_paths, owned_path}
 priv use project_config.ProjectConfig
+priv use semver.Version
+priv use subprocess.Command
+priv use tempfile.TempDir
 
 priv const INFO: str = embed("mobile/ios/Info.plist")
 priv const HOST: str = embed("mobile/ios/main.m")
 priv const CHECKS: str = embed("mobile/ios/frame_checks.h")
+// Xcode's first SDK/tool lookup can be slow while simulator services start.
+priv const XCODE_DISCOVERY_SECONDS: u64 = 90
 
 struct IosTools {
     sysroot: String,
@@ -44,10 +45,25 @@ fn ios_tools(platform: MobileTarget): Result<IosTools, String> {
     }
     let sdk = if platform.is_simulator() { "iphonesimulator" } else { "iphoneos" }
     let triple = if platform.is_simulator() { "arm64-apple-ios15.0-simulator" } else { "arm64-apple-ios15.0" }
-    let reported = tool_output("xcrun", "Xcode iOS SDK discovery", ["--sdk", sdk, "--show-sdk-path"])?
+    let reported = tool_output(
+        "xcrun",
+        "Xcode iOS SDK discovery",
+        ["--sdk", sdk, "--show-sdk-path"],
+        XCODE_DISCOVERY_SECONDS,
+    )?
     let sysroot = resolve_ios_sdk(reported.as_str())?
-    let clang = tool_output("xcrun", "Xcode clang discovery", ["--sdk", sdk, "--find", "clang"])?
-    let ar = tool_output("xcrun", "Xcode llvm-ar discovery", ["--sdk", sdk, "--find", "ar"])?
+    let clang = tool_output(
+        "xcrun",
+        "Xcode clang discovery",
+        ["--sdk", sdk, "--find", "clang"],
+        XCODE_DISCOVERY_SECONDS,
+    )?
+    let ar = tool_output(
+        "xcrun",
+        "Xcode archiver discovery",
+        ["--sdk", sdk, "--find", "ar"],
+        XCODE_DISCOVERY_SECONDS,
+    )?
     Result.Ok(IosTools {
         sysroot,
         triple: triple.to_string(),
