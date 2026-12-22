@@ -160,7 +160,9 @@ test "mobile IME edits byte ranges and never reveals password contents" {
     // The column root, button, and name editor occupy the first three IDs.
     assert_eq(test_event(22, 3.0, a: 2, b: 5), -2)? // middle of UTF-8 scalar
     assert_eq(test_event(22, 3.0, a: 1, b: 5), 1)?
-    let _ = test_event(8, text: "か")
+    assert_eq(test_event(7, 4.0, text: "stale"), 0)?
+    assert_eq(test_event(8, 3.5, text: "invalid"), -2)?
+    let _ = test_event(8, 3.0, text: "か")
     let _ = test_frame()
     assert(test_access().contains("a🍓z"))?
     assert_eq(test_event(23, 3.0, a: 1, b: 5, text: "か"), 1)?

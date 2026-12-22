@@ -79,6 +79,7 @@ int32_t radish_mobile_frame(double delta_ms, RadishMobileFrame *out);
 /* Key names follow DOM KeyboardEvent.key; a is shift/ctrl/alt/meta bits 1/2/4/8.
  * One primary pointer, with wheel deltas (a,b) in 1/1000 logical pixels.
  * TEXT commits and PREEDIT stages (empty clears without editing the model).
+ * Both accept an optional current editor id in x; zero targets current focus.
  * Access actions take the positive stable node id in a; scroll directions in b
  * are 1 up, 2 down, 3 left and 4 right. Number uses x. Focus/activate, wheel,
  * Back and editor updates return 1 when handled, 0 when not handled.

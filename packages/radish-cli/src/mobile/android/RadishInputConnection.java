@@ -202,7 +202,7 @@ final class RadishInputConnection extends BaseInputConnection {
     }
 
     private void clearComposition() {
-        if (composingStart >= 0) view.event(RadishActivity.PREEDIT, 0, 0, 0, 0, "");
+        if (composingStart >= 0) view.event(RadishActivity.PREEDIT, id, 0, 0, 0, "");
         composingStart = composingEnd = -1;
         existingComposition = false;
         draft = "";
@@ -250,7 +250,7 @@ final class RadishInputConnection extends BaseInputConnection {
         existingComposition = false;
         draft = value;
         selectionDirty = true;
-        return view.event(RadishActivity.PREEDIT, 0, 0, 0, 0, draft) >= 0;
+        return view.event(RadishActivity.PREEDIT, id, 0, 0, 0, draft) >= 0;
     }
 
     private boolean replace(int from, int to, String value, int cursor) {
@@ -284,7 +284,7 @@ final class RadishInputConnection extends BaseInputConnection {
             long where = cursor > 0 ? (long)from + value.length() + cursor - 1 : (long)from + cursor;
             return replace(from, to, value, (int)Math.max(0, Math.min(Integer.MAX_VALUE, where)));
         }
-        return value.isEmpty() || view.event(RadishActivity.TEXT, 0, 0, 0, 0, value) > 0;
+        return value.isEmpty() || view.event(RadishActivity.TEXT, id, 0, 0, 0, value) > 0;
     }
 
     @Override public boolean finishComposingText() {

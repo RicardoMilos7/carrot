@@ -536,6 +536,19 @@ where
         if kind == 15 || kind == 16 || kind == 17 || kind == 19 || kind == 24 {
             return self.access_event(kind, x, a, b, text)
         }
+        // Mobile text systems can deliver an edit after another field gained
+        // focus but before the host received the updated semantic snapshot.
+        // Match the supplied ID on the retained tree before applying it.
+        if (kind == 7 || kind == 8) && x != 0.0 {
+            if x < 0.0 || x > 9007199254740991.0 || x != x.floor() {
+                return -2
+            }
+            let tree = &self.driver.program.tree
+            let at = editor_index(tree) orelse return 0
+            if tree.nodes[at].id != x as usize {
+                return 0
+            }
+        }
         if kind == 4 {
             return if self.driver.program.dispatch_browser_wheel(x, y, a as f64 / 1000.0, b as f64 / 1000.0) {
                 1

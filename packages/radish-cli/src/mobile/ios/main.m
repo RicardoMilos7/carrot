@@ -52,7 +52,7 @@ static CGRect NodeFrame(NSDictionary *node) {
 @end
 
 // Round-robin staging textures are reused only after their command completes.
-// A slow GPU can skip a frame without blocking the run loop or reusing storage.
+// When every slot is busy, skip the frame rather than waiting to reuse storage.
 @interface RadishUpload : NSObject
 @property(nonatomic, strong) id<MTLTexture> texture;
 @property(nonatomic, readonly) dispatch_semaphore_t idle;
@@ -601,7 +601,7 @@ static NSRange Difference(NSString *previous, NSString *present, NSRange *replac
 - (void)endEditor {
     if (!_editor) return;
     _syncEditor = YES;
-    if (_composing) [self send:RDPreedit x:0 y:0 a:0 b:0 text:@""];
+    if (_composing) [self send:RDPreedit x:_editorID y:0 a:0 b:0 text:@""];
     [_editor resignFirstResponder];
     SetEditorText(_editor, @"");
     _editor.hidden = YES;
@@ -709,20 +709,20 @@ static NSRange Difference(NSString *previous, NSString *present, NSRange *replac
             }
         }
         _composing = YES;
-        [self send:RDPreedit x:0 y:0 a:0 b:0 text:part ?: @""];
+        [self send:RDPreedit x:_editorID y:0 a:0 b:0 text:part ?: @""];
         return;
     }
 
     if (_composing) {
         _composing = NO;
-        [self send:RDPreedit x:0 y:0 a:0 b:0 text:@""];
+        [self send:RDPreedit x:_editorID y:0 a:0 b:0 text:@""];
     }
 
     if (_editingScratch) {
         // A secure edit never reads the existing password back out of Carrot.
         // Commit this keystroke/paste once and immediately empty the native
         // mirror. The secure field's empty-delete handler sends Backspace.
-        if (present.length) [self send:RDText x:0 y:0 a:0 b:0 text:present];
+        if (present.length) [self send:RDText x:_editorID y:0 a:0 b:0 text:present];
         _syncEditor = YES;
         SetEditorText(editor, @"");
         _syncEditor = NO;
@@ -1038,7 +1038,7 @@ static UIAccessibilityTraits NodeTraits(NSDictionary *node) {
         SetEditorText(_editor, _committed ?: @"");
         _syncEditor = NO;
         _composing = NO;
-        [self send:RDPreedit x:0 y:0 a:0 b:0 text:@""];
+        [self send:RDPreedit x:_editorID y:0 a:0 b:0 text:@""];
         _editorDirty = YES;
         return YES;
     }

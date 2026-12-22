@@ -554,7 +554,7 @@ public final class RadishActivity extends Activity {
 
         boolean forwardKey(KeyEvent e) {
             if (e.getAction() == KeyEvent.ACTION_MULTIPLE) {
-                return activeEditor(editingId) && event(TEXT, 0, 0, 0, 0, e.getCharacters()) > 0;
+                return activeEditor(editingId) && event(TEXT, editingId, 0, 0, 0, e.getCharacters()) > 0;
             }
             int code = e.getKeyCode();
             if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_VOLUME_UP ||
@@ -583,7 +583,7 @@ public final class RadishActivity extends Activity {
                             : new String(Character.toChars(joined));
                     dead = 0;
                 }
-                event(TEXT, 0, 0, 0, 0, value);
+                event(TEXT, editingId, 0, 0, 0, value);
                 return true;
             }
             return handled > 0 || "Tab".equals(key);

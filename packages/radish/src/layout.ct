@@ -1254,7 +1254,8 @@ Tree<M> {
     /// assert_eq(tree.nodes[0].scroll_y, 32.0)
     /// ```
     fn resize(&mut self, width: f64, height: f64) {
-        self.resize_host(width, height, self.host_insets)
+        let insets = self.host_insets
+        self.resize_host(width, height, insets)
     }
 
     // Only the owning host supplies insets. Keep full physical layout size
