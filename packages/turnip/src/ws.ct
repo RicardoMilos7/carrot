@@ -159,7 +159,7 @@ WebSocketUpgrade {
     ///     })
     /// }
     /// ```
-    fn on_upgrade(self, run: FnOnce(Socket)): Response {
+    fn on_upgrade(self, run: FnOnce(Socket) + Send): Response {
         if !self.origin_allowed() {
             return Response.from_error(
                 Error.new(Status.FORBIDDEN, "origin_refused", "Forbidden").with_detail("this origin may not connect"),
@@ -249,10 +249,9 @@ priv fn write_wire(wire: &mut websocket.WsSender, message: Message): bool {
 // The handler of one connection. With a socket it runs in the task that answered the request, so what it captured
 // stays there, and `Send` holds; with no socket it is only used by tests.
 priv struct Job {
-    run: FnOnce(Socket),
+    run: FnOnce(Socket) + Send,
 }
 
-unsafe Job : Send {}
 
 Job {
     fn start(self, socket: Socket, ping: Duration) {
@@ -261,7 +260,7 @@ Job {
 }
 
 // Runs a handler with a ping task beside it, and closes what it leaves open.
-priv fn serve(socket: Socket, ping: Duration, run: FnOnce(Socket)) {
+priv fn serve(socket: Socket, ping: Duration, run: FnOnce(Socket) + Send) {
     let mut closer = socket.sender.clone()
     let stop = Channel<u8>.bounded(1)
     let mut pinging = Option<JoinHandle<()>>.None

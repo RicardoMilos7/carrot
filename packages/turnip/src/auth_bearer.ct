@@ -93,14 +93,11 @@ struct BearerGuard<U> {
     priv audience: Option<String>,
     priv leeway: i64,
     priv clock: Clock,
-    priv load: Fn(&BearerClaims): Option<U>,
+    priv load: Fn(&BearerClaims): Option<U> + Send + Sync,
 }
 
-unsafe BearerGuard<U> : Send {}
-unsafe BearerGuard<U> : Sync {}
-
 BearerGuard<U> {
-    priv fn make(algorithms: List<Algorithm>, source: Source, load: Fn(&BearerClaims): Option<U>): BearerGuard<U> {
+    priv fn make(algorithms: List<Algorithm>, source: Source, load: Fn(&BearerClaims): Option<U> + Send + Sync): BearerGuard<U> {
         BearerGuard<U> {
             source,
             algorithms,
@@ -124,7 +121,7 @@ BearerGuard<U> {
     fn new(
         algorithms: List<Algorithm>,
         key: VerifyingKey,
-        load: Fn(&BearerClaims): Option<U>,
+        load: Fn(&BearerClaims): Option<U> + Send + Sync,
     ): BearerGuard<U> {
         BearerGuard<U>.make(algorithms, Source.Fixed(key), load)
     }
@@ -143,7 +140,7 @@ BearerGuard<U> {
         algorithms: List<Algorithm>,
         url: str,
         ttl_secs: u64,
-        load: Fn(&BearerClaims): Option<U>,
+        load: Fn(&BearerClaims): Option<U> + Send + Sync,
     ): BearerGuard<U> {
         let cache = jwt.jwks_cache_http(url, ttl_secs)
         BearerGuard<U>.make(algorithms, Source.Remote(Shared.new(Mutex.new(cache))), load)

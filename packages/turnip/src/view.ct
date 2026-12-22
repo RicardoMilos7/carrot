@@ -166,7 +166,7 @@ enum Later {
 
 priv struct Share {
     name: String,
-    value: Shared<Fn(&Request): Option<Value>>,
+    value: Shared<Fn(&Request): Option<Value> + Send + Sync>,
 }
 
 /// The templates of an application and what its pages share. Give it to `App.views`.
@@ -243,7 +243,7 @@ Views {
     ///     Option.Some(template.Value.str(req.path()))
     /// })
     /// ```
-    fn share(self, name: str, value: Fn(&Request): Option<Value>): Views {
+    fn share(self, name: str, value: Fn(&Request): Option<Value> + Send + Sync): Views {
         let mut out = self
         out.shares.push(Share { name: name.to_string(), value: Shared.new(value) })
         out

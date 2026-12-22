@@ -537,7 +537,7 @@ Cache {
         &self,
         key: str,
         ttl: Duration,
-        load: Fn(): Result<T, Error>,
+        load: Fn(): Result<T, Error> + Send + Sync,
     ): Result<T, Error> {
         if let Option.Some(found) = self.entry<T>(key) {
             return Result.Ok(found.0)
@@ -561,7 +561,7 @@ Cache {
         key: str,
         ttl: Duration,
         stale: Duration,
-        load: Fn(): Result<T, Error>,
+        load: Fn(): Result<T, Error> + Send + Sync,
     ): Result<T, Error> {
         let total = Duration.from_millis(ttl.as_millis() + stale.as_millis())
         match self.entry<T>(key) {
@@ -582,7 +582,7 @@ Cache {
         key: str,
         ttl: Duration,
         total: Duration,
-        load: Fn(): Result<T, Error>,
+        load: Fn(): Result<T, Error> + Send + Sync,
     ): Result<T, Error> {
         let flight = join(self.flights.get(), key)
         flight.get().outcome.lock(|held|: Result<T, Error> {
@@ -623,7 +623,7 @@ Cache {
         key: str,
         ttl: Duration,
         total: Duration,
-        load: Fn(): Result<T, Error>,
+        load: Fn(): Result<T, Error> + Send + Sync,
     ) {
         let name = key.to_string()
         let flights = self.flights.get()
@@ -654,8 +654,6 @@ Cache {
 }
 
 priv struct Refresh<T> {
-    load: Fn(): Result<T, Error>,
+    load: Fn(): Result<T, Error> + Send + Sync,
 }
 
-unsafe Refresh<T> : Send {}
-unsafe Refresh<T> : Sync {}

@@ -32,11 +32,8 @@ unsafe StoreBox : Sync {}
 
 priv struct Kind {
     options: JobOptions,
-    run: Fn(str, &JobContext): Result<(), Error>,
+    run: Fn(str, &JobContext): Result<(), Error> + Send + Sync,
 }
-
-unsafe Kind : Send {}
-unsafe Kind : Sync {}
 
 /// Pushes jobs and runs them. The app has one in its container (`Shared<Queue>`, in memory unless provided), and
 /// `App.run` works it unless `jobs.in_app` is `false`; `App.run_worker` works it in a process of its own.
@@ -151,7 +148,7 @@ Queue {
     /// let _ = q.push_raw("echo", turnip.JobOptions.new(), "hi", Duration.from_millis(0), "").unwrap()
     /// assert_eq(q.work_off(), 1)
     /// ```
-    fn register_raw(&self, kind: str, options: JobOptions, run: Fn(str, &JobContext): Result<(), Error>) {
+    fn register_raw(&self, kind: str, options: JobOptions, run: Fn(str, &JobContext): Result<(), Error> + Send + Sync) {
         let name = kind.to_string()
         let entry = Shared.new(Kind { options, run })
         self.kinds.lock(|m| {

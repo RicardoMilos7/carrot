@@ -131,16 +131,13 @@ priv struct Entry {
     rule: Rule,
     jitter_ms: i64,
     overlap: bool,
-    run: Fn(): Result<(), String>,
+    run: Fn(): Result<(), String> + Send + Sync,
     timing: Mutex<Timing>,
     running: AtomicI64,
     runs: AtomicI64,
     skipped: AtomicI64,
     failures: AtomicI64,
 }
-
-unsafe Entry : Send {}
-unsafe Entry : Sync {}
 
 // The first time after `now` the rule gives, counted from `base`; `None` when it has no further time. A period is in
 // monotonic milliseconds, a cron expression in wall milliseconds.
@@ -257,7 +254,7 @@ Scheduler {
     /// let s = turnip.Scheduler.new(turnip.Clock.manual(0))
     /// assert(s.add("x", turnip.Schedule.cron("no"), || { Result.Ok(()) }).is_err())
     /// ```
-    fn add(&self, name: str, schedule: Schedule, run: Fn(): Result<(), String>): Result<(), String> {
+    fn add(&self, name: str, schedule: Schedule, run: Fn(): Result<(), String> + Send + Sync): Result<(), String> {
         let rule = if schedule.cron.len() > 0 {
             let expression = match Cron.parse(schedule.cron.as_str()) {
                 Result.Ok(e) => e,

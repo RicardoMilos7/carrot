@@ -27,11 +27,8 @@ annotation on_event on fn {
 }
 
 priv struct Listener<T> {
-    call: Fn(&T): Result<(), String>,
+    call: Fn(&T): Result<(), String> + Send + Sync,
 }
-
-unsafe Listener<T> : Send {}
-unsafe Listener<T> : Sync {}
 
 priv struct Listeners<T> {
     list: List<Shared<Listener<T>>>,
@@ -88,7 +85,7 @@ Events {
     /// ```
     /// turnip.Events.new().on<bool>(|_b: &bool|: Result<(), String> { Result.Ok(()) })
     /// ```
-    fn on<T>(&self, call: Fn(&T): Result<(), String>) {
+    fn on<T>(&self, call: Fn(&T): Result<(), String> + Send + Sync) {
         let listener = Shared.new(Listener<T> { call })
         self.listeners.lock(|map| {
             let mut found = map.take<Listeners<T>>() orelse Listeners<T> { list: List<Shared<Listener<T>>>.new() }

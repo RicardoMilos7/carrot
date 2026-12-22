@@ -207,7 +207,7 @@ use statuses.Status
 use storage
 use storage.{LocalStorage, Storage, is_storage_key}
 use typemap
-use typemap.TypeMap
+use typemap.{SharedTypeMap, TypeMap}
 use validate
 use validate.{Validate, Violations, check_valid}
 use validate_absent.{read_json, read_json_within}

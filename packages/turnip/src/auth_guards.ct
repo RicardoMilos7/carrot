@@ -59,11 +59,8 @@ fn logout(req: &Request) {
 /// assert(guard.authenticate(&turnip.Request.test("GET", "/", [])).is_err())
 /// ```
 struct SessionGuard<U> {
-    priv load: Fn(str): Option<U>,
+    priv load: Fn(str): Option<U> + Send + Sync,
 }
-
-unsafe SessionGuard<U> : Send {}
-unsafe SessionGuard<U> : Sync {}
 
 SessionGuard<U> {
     /// With the function that finds a user.
@@ -72,7 +69,7 @@ SessionGuard<U> {
     /// use turnip.{Identity, SessionGuard}
     /// let _ = SessionGuard<Identity>.new(|_id: str|: Option<Identity> { Option.None })
     /// ```
-    fn new(load: Fn(str): Option<U>): SessionGuard<U> {
+    fn new(load: Fn(str): Option<U> + Send + Sync): SessionGuard<U> {
         SessionGuard<U> { load }
     }
 }
@@ -108,11 +105,8 @@ SessionGuard<U> : Guard<U> {
 /// ```
 struct BasicGuard<U> {
     priv realm: String,
-    priv check: Fn(str, str): Option<U>,
+    priv check: Fn(str, str): Option<U> + Send + Sync,
 }
-
-unsafe BasicGuard<U> : Send {}
-unsafe BasicGuard<U> : Sync {}
 
 BasicGuard<U> {
     /// For `realm`, with the function that checks a name and password.
@@ -121,7 +115,7 @@ BasicGuard<U> {
     /// use turnip.{BasicGuard, Identity}
     /// let _ = BasicGuard<Identity>.new("r", |_u: str, _p: str|: Option<Identity> { Option.None })
     /// ```
-    fn new(realm: str, check: Fn(str, str): Option<U>): BasicGuard<U> {
+    fn new(realm: str, check: Fn(str, str): Option<U> + Send + Sync): BasicGuard<U> {
         BasicGuard<U> { realm: realm.replace("\"", ""), check }
     }
 }

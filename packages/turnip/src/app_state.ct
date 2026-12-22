@@ -243,11 +243,8 @@ Option<Response> : ErrorReply {
 /// assert((hook.call)(&turnip.Request.test("GET", "/", []), &turnip.Error.not_found("")).is_none())
 /// ```
 struct ErrorHook {
-    call: Fn(&Request, &Error): Option<Response>,
+    call: Fn(&Request, &Error): Option<Response> + Send + Sync,
 }
-
-unsafe ErrorHook : Send {}
-unsafe ErrorHook : Sync {}
 
 /// Everything a request needs; built once and read by every task.
 ///
@@ -284,9 +281,6 @@ struct AppState {
     // The default request log, flushed when the server stops.
     log_sink: Option<NonBlockingSink>,
 }
-
-unsafe AppState : Send {}
-unsafe AppState : Sync {}
 
 AppState {
     /// No routes, no layers, an empty container.

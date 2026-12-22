@@ -79,7 +79,7 @@ test "a stale value is answered while it is loaded again" {
     let cache = Cache.memory(100, 10000, clock.clone())
     let next = Shared.new(AtomicI64.new(0))
     let counter = next.clone()
-    let load: Fn(): Result<i64, Error> = ||: Result<i64, Error> { Result.Ok(counter.get().fetch_add(1)) }
+    let load: Fn(): Result<i64, Error> + Send + Sync = ||: Result<i64, Error> { Result.Ok(counter.get().fetch_add(1)) }
     assert_eq(cache.remember_stale<i64>("k", second(), second(), load)?, 0)?
     clock.advance(1500)
     let again = next.clone()

@@ -178,7 +178,7 @@ test "`on_error` may leave an error to the usual answer, and a browser's 401 goe
 }
 
 test "a failing check's message stays inside a release application" {
-    let down: Fn(): Result<(), String> = || { Result.Err("cannot reach db.internal:5432".to_string()) }
+    let down: Fn(): Result<(), String> + Send + Sync = || { Result.Err("cannot reach db.internal:5432".to_string()) }
     let client = TestClient.new(App.new().profile(Profile.Release).health_check("db", down))
     client.get("/health/ready").send().expect_status(503).expect_contains("\"db\":\"unavailable\"")
 }

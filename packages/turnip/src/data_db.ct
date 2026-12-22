@@ -74,11 +74,8 @@ List<Value> : SqlParams {
 /// ```
 struct Db {
     dialect: Dialect,
-    priv open: Fn(): Result<any Connection, DbError>,
+    priv open: Fn(): Result<any Connection, DbError> + Send + Sync,
 }
-
-unsafe Db : Send {}
-unsafe Db : Sync {}
 
 Db {
     /// Over `pool`, whose driver speaks `dialect`.
@@ -91,7 +88,7 @@ Db {
     /// let pool = Pool.new(sqlite.Options.new(":memory:"), PoolConfig.new())
     /// assert_eq(turnip.Db.new<sqlite.Options>(Dialect.Sqlite, pool).dialect, Dialect.Sqlite)
     /// ```
-    fn new<K: Connector>(dialect: Dialect, pool: Pool<K>): Db where K.Conn: Connection {
+    fn new<K: Connector + Send + Sync>(dialect: Dialect, pool: Pool<K>): Db where K.Conn: Connection + Send {
         let pool = Shared.new(pool)
         Db {
             dialect,
@@ -433,9 +430,6 @@ priv struct DbCell {
     found: Mutex<Option<Shared<Db>>>,
 }
 
-unsafe DbCell : Send {}
-unsafe DbCell : Sync {}
-
 App {
     /// Provides `Shared<Db>` and `Shared<Pool<K>>` from `database.url`, which `connect` turns into the driver's
     /// connector, with `database.max_size` connections (10). Adds the readiness check `database`.
@@ -450,11 +444,11 @@ App {
     ///     })
     /// assert(app.build().is_ok())
     /// ```
-    fn database<K: Connector>(
+    fn database<K: Connector + Send + Sync>(
         self,
         dialect: Dialect,
-        connect: Fn(str): Result<K, String>,
-    ): App where K.Conn: Connection {
+        connect: Fn(str): Result<K, String> + Send + Sync,
+    ): App where K.Conn: Connection + Send {
         let mut app = self
         let cell = Shared.new(DbCell { found: Mutex.new(Option<Shared<Db>>.None) })
         let connect = Shared.new(Connect<K> { connect })
@@ -538,5 +532,5 @@ App {
 }
 
 priv struct Connect<K> {
-    connect: Fn(str): Result<K, String>,
+    connect: Fn(str): Result<K, String> + Send + Sync,
 }
