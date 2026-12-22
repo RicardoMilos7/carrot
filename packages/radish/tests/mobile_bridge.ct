@@ -84,7 +84,7 @@ priv fn test_event(kind: i32, x: f64 = 0.0, y: f64 = 0.0, a: i32 = 0, b: i32 = 0
 priv fn test_access(): String {
     unsafe {
         let mut out = MobileBytes { data: CPtr.null(), len: 0 }
-        assert_eq(mobile_accessibility(&mut out as CPtr<MobileBytes>), 1).unwrap()
+        assert_eq(mobile_accessibility(&mut out as CPtr<MobileBytes>), 1)
         from_utf8(__slice_raw(out.data, out.len)).unwrap()
     }
 }
