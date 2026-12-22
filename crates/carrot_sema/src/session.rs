@@ -328,9 +328,65 @@ pub(crate) struct Sema<'t> {
     pub(crate) frozen: tir::LazyVec<'static, Option<FrozenBody>>,
     /// The closures the frozen bodies create, by the closure ids those bodies use: the first closures of every pass.
     pub(crate) frozen_closures: Vec<tir::Closure>,
+    /// Synthetic AST nodes created during this `Sema` run (annotation values, default parameters, `const assert`,
+    /// `where` predicate helpers, dummy/expanded tests, and derived impls), kept here instead of `Box::leak` so
+    /// they are freed when `Sema` drops (issue #2009).
+    ///
+    /// Must remain after every field that holds a reference into it.
+    pub(crate) arena: AstArena,
     /// The declarations and encoding context of the state this Sema was read from (CL12), so the next save copies what
-    /// was not made and keeps the numbering of the declarations the compiler made.
+    /// was not made, keeps the numbering of the declarations the compiler made, and keeps decoded `Arc<T>` nodes alive
+    /// for every `&'t T` stored in this `Sema<'t>` without `Box::leak` (issue #2010).
+    ///
+    /// Must remain the last field so every field holding a reference into its `Leaked` table drops before it does.
     pub(crate) snapshot_source: Option<std::rc::Rc<crate::snapshot::Named<'t>>>,
+}
+
+/// Owns synthetic AST nodes allocated during a single [`Sema`] run in stable heap boxes, avoiding `Box::leak`
+/// across repeated front-end invocations (issue #2009).
+#[derive(Default)]
+// `Box` keeps each node's address stable across `Vec` reallocations so references returned by `alloc_*` stay valid.
+#[allow(clippy::vec_box)]
+pub(crate) struct AstArena {
+    consts: std::cell::RefCell<Vec<Box<ast::ConstDecl>>>,
+    fns: std::cell::RefCell<Vec<Box<ast::FnDecl>>>,
+    impls: std::cell::RefCell<Vec<Box<ast::ImplBlock>>>,
+}
+
+impl AstArena {
+    /// Stores `value` and returns a reference valid for the enclosing `Sema<'t>`.
+    ///
+    /// # Safety
+    /// The caller must store the returned reference only inside fields of the same `Sema<'t>` that drop before
+    /// `arena` (the last field of `Sema<'t>`), and must not let it escape `Sema<'t>`.
+    pub(crate) unsafe fn alloc_const<'t>(&self, value: ast::ConstDecl) -> &'t ast::ConstDecl {
+        let mut slot = self.consts.borrow_mut();
+        slot.push(Box::new(value));
+        let ptr: *const ast::ConstDecl = &**slot.last().expect("just pushed");
+        unsafe { &*ptr }
+    }
+
+    /// Stores `value` and returns a reference valid for the enclosing `Sema<'t>`.
+    ///
+    /// # Safety
+    /// Same lifetime contract as [`AstArena::alloc_const`].
+    pub(crate) unsafe fn alloc_fn<'t>(&self, value: ast::FnDecl) -> &'t ast::FnDecl {
+        let mut slot = self.fns.borrow_mut();
+        slot.push(Box::new(value));
+        let ptr: *const ast::FnDecl = &**slot.last().expect("just pushed");
+        unsafe { &*ptr }
+    }
+
+    /// Stores `value` and returns a reference valid for the enclosing `Sema<'t>`.
+    ///
+    /// # Safety
+    /// Same lifetime contract as [`AstArena::alloc_const`].
+    pub(crate) unsafe fn alloc_impl<'t>(&self, value: ast::ImplBlock) -> &'t ast::ImplBlock {
+        let mut slot = self.impls.borrow_mut();
+        slot.push(Box::new(value));
+        let ptr: *const ast::ImplBlock = &**slot.last().expect("just pushed");
+        unsafe { &*ptr }
+    }
 }
 
 /// Where one round of the declaration phases starts, in each table they walk (`spec/ctlib.md`, CL11).
@@ -591,6 +647,7 @@ impl<'t> Sema<'t> {
             frozen: Default::default(),
             frozen_closures: Vec::new(),
             snapshot_source: None,
+            arena: AstArena::default(),
         }
     }
 

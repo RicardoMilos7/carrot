@@ -176,14 +176,14 @@ impl<'t> Sema<'t> {
         for (i, (field, default)) in a.value.fields.iter().zip(&a.defaults).enumerate() {
             let Some(default) = default else { continue };
             let name = format!("#{}.{}", a.name.name, field.name.name);
-            let decl: &'static ast::ConstDecl = Box::leak(Box::new(ast::ConstDecl {
+            let decl = ast::ConstDecl {
                 is_priv: true,
                 kind: ast::ConstKind::Const,
                 name: ast::Ident { name: name.clone(), span: field.name.span },
                 ty: field.ty.clone(),
                 value: default.clone(),
                 span: default.span,
-            }));
+            };
             let id = self.push_hidden_const(decl, name, module);
             self.globals.annotations[index].defaults[i] = Some(id);
         }
@@ -238,12 +238,15 @@ impl<'t> Sema<'t> {
     }
 
     /// A constant no program can name: a field default or an annotation's value.
-    pub(crate) fn push_hidden_const(&mut self, decl: &'static ast::ConstDecl, name: String, module: usize) -> ConstId {
+    pub(crate) fn push_hidden_const(&mut self, decl: ast::ConstDecl, name: String, module: usize) -> ConstId {
         let id = ConstId(self.const_decls.len());
+        let init = crate::globals::ConstInit(std::rc::Rc::new(decl.value.clone()));
+        // SAFETY: `self.arena` is the last field of `Sema` and outlives all references stored inside `self`.
+        let decl = unsafe { self.arena.alloc_const(decl) };
         self.globals.const_tys.push(Ty::Error);
         self.globals.const_kinds.push(tir::ConstKind::Const);
         self.globals.const_names.push(name);
-        self.globals.const_inits.push((module, &decl.value));
+        self.globals.const_inits.push((module, init));
         self.const_decls.push(NamedSrc { decl, module });
         id
     }
@@ -475,7 +478,7 @@ impl<'t> Sema<'t> {
                 continue;
             }
             let const_name = format!("#{name}@{}", a.span.lo);
-            let decl_ast: &'static ast::ConstDecl = Box::leak(Box::new(ast::ConstDecl {
+            let decl_ast = ast::ConstDecl {
                 is_priv: true,
                 kind: ast::ConstKind::Const,
                 name: ast::Ident { name: const_name.clone(), span: a.name.span },
@@ -488,7 +491,7 @@ impl<'t> Sema<'t> {
                 },
                 value: ast::Expr { kind: ast::ExprKind::AnnotationValue(Box::new(a.clone())), span: a.span },
                 span: a.span,
-            }));
+            };
             let value = self.push_hidden_const(decl_ast, const_name, module);
             self.globals.annotation_uses.push(AnnotationUse { annotation: index, decl, func: None, value });
         }

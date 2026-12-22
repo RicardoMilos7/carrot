@@ -235,8 +235,8 @@ impl<'t> Sema<'t> {
             ast::Item::TypeAlias(a) if !generics.is_empty() => {
                 let index = self.globals.generic_aliases.len();
                 self.globals.modules[module].types.insert(name.name.clone(), TypeName::GenericAlias(index));
-                // A copy that lives as long as the compilation: every use of the alias expands it again.
-                let decl: &'static ast::TypeAliasDecl = Box::leak(Box::new(a.clone()));
+                // Keep an owned copy on the database instead of leaking it for the whole process (issue #2009).
+                let decl = crate::aliases::AliasDecl(std::rc::Rc::new(a.clone()));
                 self.globals.generic_aliases.push(crate::aliases::GenericAlias { module, decl });
             }
             ast::Item::TypeAlias(a) => {
@@ -355,23 +355,26 @@ impl<'t> Sema<'t> {
             }]),
             span: pred.span,
         };
-        Box::leak(Box::new(ast::FnDecl {
-            is_priv: true,
-            is_unsafe: false,
-            is_blocking: false,
-            name: ast::Ident { name: format!("{}#where{index}", f.name.name), span: pred.span },
-            generics: f.generics.clone(),
-            params: Vec::new(),
-            is_vararg: false,
-            ret: Some(bool_ty),
-            where_clause: f.where_clause.clone(),
-            body: ast::Block { stmts: vec![ast::Stmt::Expr(pred.clone())], span: pred.span }.into(),
-            has_body: true,
-            is_const: false,
-            preds: Vec::new(),
-            annotations: Vec::new(),
-            span: pred.span,
-        }))
+        // SAFETY: `self.arena` is the last field of `Sema` and outlives all references stored inside `self`.
+        unsafe {
+            self.arena.alloc_fn(ast::FnDecl {
+                is_priv: true,
+                is_unsafe: false,
+                is_blocking: false,
+                name: ast::Ident { name: format!("{}#where{index}", f.name.name), span: pred.span },
+                generics: f.generics.clone(),
+                params: Vec::new(),
+                is_vararg: false,
+                ret: Some(bool_ty),
+                where_clause: f.where_clause.clone(),
+                body: ast::Block { stmts: vec![ast::Stmt::Expr(pred.clone())], span: pred.span }.into(),
+                has_body: true,
+                is_const: false,
+                preds: Vec::new(),
+                annotations: Vec::new(),
+                span: pred.span,
+            })
+        }
     }
 
     /// Registers a generic function the compiler made, which no name in the program reaches, and returns its index.
@@ -530,9 +533,10 @@ impl<'t> Sema<'t> {
                             ast::ConstKind::StaticMut => tir::ConstKind::StaticMut,
                         });
                         self.globals.const_names.push(name.clone());
-                        // A copy that lives as long as the compilation: array lengths and const arguments read
-                        // the initializers of the constants they name (`crate::consteval`).
-                        let init: &'static ast::Expr = Box::leak(Box::new(c.value.clone()));
+                        // Keep an owned copy on the database instead of leaking it for the whole process (issue #2009):
+                        // array lengths and const arguments read the initializers of the constants they name
+                        // (`crate::consteval`).
+                        let init = crate::globals::ConstInit(std::rc::Rc::new(c.value.clone()));
                         self.globals.const_inits.push((module, init));
                         self.const_decls.push(NamedSrc { decl: c, module });
                     }
@@ -541,18 +545,22 @@ impl<'t> Sema<'t> {
                     // is no identifier, so nothing can name it.
                     ast::Item::ConstAssert(a) => {
                         let name = format!("const assert@{}", a.span.lo);
-                        let decl: &'static ast::ConstDecl = Box::leak(Box::new(ast::ConstDecl {
+                        let value = ast::Expr { kind: ast::ExprKind::ConstAssert(Box::new(a.clone())), span: a.span };
+                        let init = crate::globals::ConstInit(std::rc::Rc::new(value.clone()));
+                        let decl = ast::ConstDecl {
                             is_priv: true,
                             kind: ast::ConstKind::Const,
                             name: ast::Ident { name: name.clone(), span: a.span },
                             ty: ast::Type { kind: ast::TypeKind::Unit, span: a.span },
-                            value: ast::Expr { kind: ast::ExprKind::ConstAssert(Box::new(a.clone())), span: a.span },
+                            value,
                             span: a.span,
-                        }));
+                        };
+                        // SAFETY: `self.arena` is the last field of `Sema` and outlives all references stored in `self`.
+                        let decl = unsafe { self.arena.alloc_const(decl) };
                         self.globals.const_tys.push(Ty::Error);
                         self.globals.const_kinds.push(tir::ConstKind::Const);
                         self.globals.const_names.push(name);
-                        self.globals.const_inits.push((module, &decl.value));
+                        self.globals.const_inits.push((module, init));
                         self.const_decls.push(NamedSrc { decl, module });
                     }
                     ast::Item::Extension(e) => self.declare_extension_name(module, e, diags),
@@ -921,7 +929,8 @@ impl<'t> Sema<'t> {
         if attrs.compile_skip_reason.is_some() || attrs.should_not_compile.is_some() {
             // For compile-time skipped or `#[should_not_compile]` tests, synthesize a dummy no-op function so the
             // body is never compiled into the binary (and compile-fail errors never break other tests).
-            let dummy = Box::leak(Box::new(dummy_ok_test_fn(&test.func.name.name, test.name_span)));
+            // SAFETY: `self.arena` is the last field of `Sema` and outlives all references stored inside `self`.
+            let dummy = unsafe { self.arena.alloc_fn(dummy_ok_test_fn(&test.func.name.name, test.name_span)) };
             let full = self.globals.qualified(module, &dummy.name.name);
             let id = self.push_fn(FnItem::plain(dummy, full, module, None));
             self.globals.modules[module].values.insert(dummy.name.name.clone(), Global::Func(id));

@@ -655,7 +655,7 @@ impl<'t> Sema<'t> {
         imp: &'t ast::ImplBlock,
         module: usize,
         params: Vec<String>,
-        head: GenericHead<'t>,
+        head: GenericHead,
         kind: ImplKind,
         iface_seg: Option<&'t ast::PathSegment>,
         diags: &mut Diagnostics,
@@ -902,7 +902,7 @@ impl<'t> Sema<'t> {
         imp: &'t ast::ImplBlock,
         module: usize,
         diags: &mut Diagnostics,
-    ) -> Option<(Vec<String>, ImplHead<'t>)> {
+    ) -> Option<(Vec<String>, ImplHead)> {
         let named = match &imp.ty.kind {
             ast::TypeKind::Path(segs) => self.head_type_name(segs, module).map(|name| (name, &segs[segs.len() - 1])),
             _ => None,
@@ -944,12 +944,12 @@ impl<'t> Sema<'t> {
     /// alias that expands into itself is E0009 (AL4).
     fn expand_impl_head(
         &self,
-        ty: &'t ast::Type,
+        ty: &ast::Type,
         subst: Vec<(String, Ty)>,
         bounds: Vec<(String, Vec<Bound>)>,
         module: usize,
         diags: &mut Diagnostics,
-    ) -> Option<ImplHead<'t>> {
+    ) -> Option<ImplHead> {
         if let ast::TypeKind::Path(segs) = &ty.kind
             && let Some(name) = self.head_type_name(segs, module)
         {
@@ -957,7 +957,7 @@ impl<'t> Sema<'t> {
             let depth = &self.globals.alias_depth;
             match name {
                 TypeName::GenericAdt(g) => {
-                    return Some(ImplHead::Generic(GenericHead { g, seg, subst, bounds, module }));
+                    return Some(ImplHead::Generic(GenericHead { g, seg: seg.clone(), subst, bounds, module }));
                 }
                 // An alias without parameters written with arguments is reported by the resolution below.
                 TypeName::Alias(j) if seg.args.is_empty() => {
@@ -976,7 +976,7 @@ impl<'t> Sema<'t> {
                     let (env, param_bounds) =
                         self.globals.generic_alias_env(a, ty.span, &seg.args, None, &subst, &bounds, module, diags)?;
                     let alias = &self.globals.generic_aliases[a];
-                    let (decl, alias_module): (&'t ast::TypeAliasDecl, usize) = (alias.decl, alias.module);
+                    let (decl, alias_module) = (alias.decl.clone(), alias.module);
                     depth.set(depth.get() + 1);
                     let head = self.expand_impl_head(&decl.ty, env, param_bounds, alias_module, diags);
                     depth.set(depth.get() - 1);
@@ -1342,9 +1342,9 @@ fn copy_by_hand(span: Span, diags: &mut Diagnostics) {
 }
 
 /// The type an impl block names, once the aliases in its head are expanded (`spec/type-aliases.md`, AL5).
-enum ImplHead<'t> {
+enum ImplHead {
     /// An instance pattern of a generic type.
-    Generic(GenericHead<'t>),
+    Generic(GenericHead),
     /// Any other type, resolved.
     Plain(Ty),
 }
@@ -1352,9 +1352,9 @@ enum ImplHead<'t> {
 /// Where the arguments of a generic type in an impl head are written: the segment that carries them, with what
 /// the names in them stand for and the module whose names apply. That is the impl's own module and names, or the
 /// module of the alias the type is reached through, with the alias's parameters (`spec/type-aliases.md`, AL2).
-struct GenericHead<'t> {
+struct GenericHead {
     g: usize,
-    seg: &'t ast::PathSegment,
+    seg: ast::PathSegment,
     subst: Vec<(String, Ty)>,
     bounds: Vec<(String, Vec<Bound>)>,
     module: usize,

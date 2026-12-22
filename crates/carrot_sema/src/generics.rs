@@ -434,6 +434,7 @@ impl Globals {
             // An unresolved projection belongs to symbolic code; it is resolved once the self type is concrete.
             Ty::Projection { .. } | Ty::TryFromError { .. } | Ty::FieldOf { .. } => true,
             Ty::Const(v) => *v >= crate::consteval::SYM_CONST,
+            Ty::ConstStr(_) => false,
             Ty::Array(inner, n) => *n >= crate::consteval::SYM_LEN || self.ty_has_param(inner),
             Ty::Ref { inner, .. } | Ty::Slice(inner) | Ty::CPtr(inner) => self.ty_has_param(inner),
             Ty::Heap(inner, alloc) => {
@@ -658,8 +659,8 @@ impl Globals {
             Ty::FieldOf { base, name } => {
                 let base = self.subst_ty(base, env);
                 let name = self.subst_ty(name, env);
-                let text = match name {
-                    Ty::Const(v) => carrot_tir::const_str(v),
+                let text = match &name {
+                    Ty::ConstStr(text) => Some(&**text),
                     _ => None,
                 };
                 match text {
@@ -1218,7 +1219,7 @@ impl Globals {
                     Ty::Fn { sig, kind: actual, .. } => **sig == self.bound_fn_sig(i, subst) && actual.at_least(kind),
                     _ => false,
                 },
-                Bound::ConstOf(_) => matches!(ty, Ty::Const(_)),
+                Bound::ConstOf(_) => matches!(ty, Ty::Const(_) | Ty::ConstStr(_)),
                 Bound::Projected(..) => unreachable!("a projected bound is checked above"),
             },
         }

@@ -422,7 +422,7 @@ fn library_rounds<'a>(
     cache: &mut CheckCache,
 ) -> Option<(Sema<'a>, usize)> {
     let keys = &chain.keys[..layers];
-    let load = |count: usize, bytes: &'static [u8]| {
+    let load = |count: usize, bytes: &carrot_diag::SharedBytes| {
         let modules = packages[..count].iter().flat_map(|p| &p.modules);
         let asts: Vec<&ast::File> = modules.clone().map(|m| m.ast).collect();
         let files: Vec<FileId> = modules.map(|m| m.file).collect();
@@ -431,7 +431,7 @@ fn library_rounds<'a>(
         sema.library_consts = sema.const_decls.len();
         Some(sema)
     };
-    let mut done: Option<(Sema<'a>, &'static [u8])> = None;
+    let mut done: Option<(Sema<'a>, carrot_diag::SharedBytes)> = None;
     let mut count = keys.len();
     // The run that makes the bundle of the official packages checks again every package whose state it does not hold:
     // making a library's archive needs the state after it, and the bundle's files keep only the last (CL17).
@@ -449,7 +449,7 @@ fn library_rounds<'a>(
     }
     while count > 0 && done.is_none() {
         done = library::load_state(&packages[count - 1].name, &keys[count - 1])
-            .and_then(|bytes| Some((load(count, bytes)?, bytes)));
+            .and_then(|bytes| Some((load(count, &bytes)?, bytes)));
         if done.is_none() {
             count -= 1;
         }
@@ -457,8 +457,18 @@ fn library_rounds<'a>(
     let round_trip = std::env::var_os("CARROT_SNAPSHOT_ROUNDTRIP").is_some();
     while count < keys.len() {
         let (package, key) = (&packages[count], &keys[count]);
+        let _key_lock = (!library::is_disabled()).then(|| library::lock_key(key));
+        let _held = _key_lock.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if library::refused(&package.name, key) {
             break;
+        }
+        // Another thread may have checked and saved this layer while we waited for its lock (issue #2010).
+        if let Some(bytes) = library::load_state(&package.name, key)
+            && let Some(sema) = load(count + 1, &bytes)
+        {
+            count += 1;
+            done = Some((sema, bytes));
+            continue;
         }
         let (before, bytes) = match done.take() {
             Some((sema, bytes)) => (sema, Some(bytes)),
@@ -485,7 +495,7 @@ fn library_rounds<'a>(
                 if round_trip || count < keys.len() {
                     // Continue from the bytes, not from the state that wrote them: what a later run does, and what
                     // lets the next save copy the entries this round did not read.
-                    sema = load(count, state).expect("a library's state reads back");
+                    sema = load(count, &state).expect("a library's state reads back");
                 }
                 sema.library_keys = keys[..count].to_vec();
                 sema.library_consts = sema.const_decls.len();
@@ -495,7 +505,7 @@ fn library_rounds<'a>(
             None => {
                 library::save(package, key, &chain.contents[count], sources, &[], Vec::new(), true);
                 // The state before it was used up by the attempt; read it again.
-                done = bytes.and_then(|bytes| Some((load(count, bytes)?, bytes)));
+                done = bytes.and_then(|bytes| Some((load(count, &bytes)?, bytes)));
                 break;
             }
         }
@@ -574,6 +584,11 @@ fn run_rounds<'a>(
     diags: &mut Diagnostics,
     cache: &mut CheckCache,
 ) -> Option<Program> {
+    // When library caching is disabled, skip library rounds so we don't leak `CHCK` snapshots that nothing can reuse
+    // (issue #2010); single-round `run_check` reclaims all memory when dropped.
+    if library::is_disabled() && std::env::var_os("CARROT_SNAPSHOT_ROUNDTRIP").is_none() {
+        return None;
+    }
     let sema_start = std::time::Instant::now();
     let (reordered, new_index, chain) = libraries_first(packages, sources)?;
     let mut library_cache = cache.detached();

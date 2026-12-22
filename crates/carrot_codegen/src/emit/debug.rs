@@ -327,6 +327,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             | Ty::Never
             | Ty::Param(_)
             | Ty::Const(_)
+            | Ty::ConstStr(_)
             | Ty::Projection { .. }
             | Ty::Error
             | Ty::TryFromError { .. }

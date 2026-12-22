@@ -8,8 +8,8 @@ use crate::globals::Globals;
 use carrot_diag::{FileId, SourceMap, Span};
 use carrot_sha256::Sha256;
 use carrot_tir::{self as tir, BinOp, ConstKind, Expr, ExprKind, FloatTy, FxHashMap, IntTy, Ty, UnOp};
-use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
 
 const MAGIC: &[u8; 8] = b"BSTD0001";
 
@@ -19,9 +19,10 @@ pub(crate) struct StdConstCache {
     pub(crate) entries: FxHashMap<(String, String), tir::Const>,
 }
 
-thread_local! {
-    /// Thread-local memo so repeated checks on the same thread (LSP, REPL, parity tests) avoid re-reading disk.
-    static MEM_CACHE: RefCell<Option<(String, StdConstCache)>> = const { RefCell::new(None) };
+/// Process-global memo so repeated checks across threads share cached `std` constants (issue #2010).
+fn mem_cache() -> &'static RwLock<Option<(String, StdConstCache)>> {
+    static MEM_CACHE: OnceLock<RwLock<Option<(String, StdConstCache)>>> = OnceLock::new();
+    MEM_CACHE.get_or_init(|| RwLock::new(None))
 }
 
 pub(crate) fn is_disabled() -> bool {
@@ -130,16 +131,15 @@ pub(crate) fn load(key: &str) -> Option<StdConstCache> {
     if is_disabled() {
         return None;
     }
-    if let Some(hit) = MEM_CACHE.with(|cell| {
-        let guard = cell.borrow();
-        guard.as_ref().filter(|(k, _)| k == key).map(|(_, c)| c.clone())
-    }) {
+    if let Some(hit) =
+        mem_cache().read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| k == key).map(|(_, c)| c.clone())
+    {
         return Some(hit);
     }
     let path = cache_path(key);
     let bytes = std::fs::read(&path).ok()?;
     let cached = decode_file(&bytes, key)?;
-    MEM_CACHE.with(|cell| *cell.borrow_mut() = Some((key.to_string(), cached.clone())));
+    *mem_cache().write().unwrap_or_else(|e| e.into_inner()) = Some((key.to_string(), cached.clone()));
     Some(cached)
 }
 
@@ -148,7 +148,7 @@ pub(crate) fn save(key: &str, cached: &StdConstCache) {
     if is_disabled() || cached.entries.is_empty() {
         return;
     }
-    MEM_CACHE.with(|cell| *cell.borrow_mut() = Some((key.to_string(), cached.clone())));
+    *mem_cache().write().unwrap_or_else(|e| e.into_inner()) = Some((key.to_string(), cached.clone()));
     let path = cache_path(key);
     let Some(parent) = path.parent() else { return };
     if std::fs::create_dir_all(parent).is_err() {

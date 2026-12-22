@@ -201,12 +201,12 @@ fn a_snapshot_read_back_gives_the_program_the_state_that_wrote_it() {
     let files = vec![f.lib_file];
 
     let sema = check_library(&packages, &f.sources, &mut cache).expect("the library checks");
-    let bytes: &'static [u8] = Box::leak(snapshot::save(&sema).into_boxed_slice());
+    let bytes = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
     let mut diags = Diagnostics::default();
     let direct = program_round(sema, &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("direct");
     assert_eq!(errors(&diags), Vec::<String>::new());
 
-    let loaded = snapshot::load(bytes, module_asts.clone(), files.clone(), EntryMode::Build, false, &f.sources)
+    let loaded = snapshot::load(&bytes, module_asts.clone(), files.clone(), EntryMode::Build, false, &f.sources)
         .expect("the snapshot reads back");
     // What was read writes as many bytes again (a hash set may list its members in another order).
     assert_eq!(snapshot::save(&loaded).len(), bytes.len());
@@ -247,8 +247,8 @@ fn main() {
     let packages = packages(&f);
     let mut cache = CheckCache::disabled();
     let sema = check_library(&packages, &f.sources, &mut cache).expect("the library checks");
-    let bytes = Box::leak(snapshot::save(&sema).into_boxed_slice());
-    let loaded = snapshot::load(bytes, vec![&f.lib_ast], vec![f.lib_file], EntryMode::Build, false, &f.sources)
+    let bytes = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
+    let loaded = snapshot::load(&bytes, vec![&f.lib_ast], vec![f.lib_file], EntryMode::Build, false, &f.sources)
         .expect("the snapshot reads back");
     let mut diags = Diagnostics::default();
     let program =
@@ -277,11 +277,11 @@ fn a_snapshot_reads_back_into_a_program_with_other_file_ids() {
     let written = packages(&writer);
     let sema = check_library(&written, &writer.sources, &mut cache).expect("the library checks");
     assert!(!sema.globals.distinct_item_fns.is_empty(), "the library has a distinct-item iterator");
-    let bytes: &'static [u8] = Box::leak(snapshot::save(&sema).into_boxed_slice());
+    let bytes = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
 
     let reader = files_after(3, &lib, MAIN);
     let loaded =
-        snapshot::load(bytes, vec![&reader.lib_ast], vec![reader.lib_file], EntryMode::Build, false, &reader.sources)
+        snapshot::load(&bytes, vec![&reader.lib_ast], vec![reader.lib_file], EntryMode::Build, false, &reader.sources)
             .expect("the snapshot reads back");
     assert!(loaded.globals.distinct_item_fns.iter().all(|(file, _)| *file == reader.lib_file));
 
@@ -303,9 +303,9 @@ fn a_damaged_snapshot_is_refused() {
     let sema = check_library(&packages, &f.sources, &mut cache).expect("the library checks");
     let bytes = snapshot::save(&sema);
     for cut in [0, 1, bytes.len() / 3, bytes.len() / 2, bytes.len() - 1] {
-        let part: &'static [u8] = Box::leak(bytes[..cut].to_vec().into_boxed_slice());
+        let part = carrot_diag::SharedBytes::from_vec(bytes[..cut].to_vec());
         assert!(
-            snapshot::load(part, vec![&f.lib_ast], vec![f.lib_file], EntryMode::Build, false, &f.sources).is_none(),
+            snapshot::load(&part, vec![&f.lib_ast], vec![f.lib_file], EntryMode::Build, false, &f.sources).is_none(),
             "a snapshot cut at {cut} of {} was read",
             bytes.len()
         );
@@ -326,13 +326,13 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
     let wpackages = packages(&writer);
     let mut cache = CheckCache::disabled();
     let sema = check_library(&wpackages, &writer.sources, &mut cache).expect("the library checks");
-    let full: &'static [u8] = Box::leak(snapshot::save(&sema).into_boxed_slice());
+    let full = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
     let loaded =
-        snapshot::load(full, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
+        snapshot::load(&full, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
             .expect("the snapshot reads back");
     // Make one entry in a table written by `Encode`, and leave the rest untouched.
     let _ = &loaded.globals.sigs[0];
-    let copied = Box::leak(snapshot::save(&loaded).into_boxed_slice());
+    let copied = carrot_diag::SharedBytes::from_vec(snapshot::save(&loaded));
     assert_eq!(loaded.globals.sigs.made().count(), 1, "saving made the other signatures");
     assert_eq!(loaded.globals.structs.made().count(), 0, "saving decoded the structs");
     assert_eq!(loaded.tpl.structs.made().count(), 0, "saving decoded the struct templates");
@@ -348,11 +348,11 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
         format!("{program:?}")
     };
     let written = program(
-        snapshot::load(full, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
+        snapshot::load(&full, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
             .expect("the full state reads back"),
     );
     let read = program(
-        snapshot::load(copied, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
+        snapshot::load(&copied, vec![&writer.lib_ast], vec![writer.lib_file], EntryMode::Build, false, &writer.sources)
             .expect("the copied state reads back"),
     );
     assert_eq!(read, written);
@@ -361,9 +361,9 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
     let reader = files_after(3, &lib, main);
     let rpackages = packages(&reader);
     let loaded =
-        snapshot::load(copied, vec![&reader.lib_ast], vec![reader.lib_file], EntryMode::Build, false, &reader.sources)
+        snapshot::load(&copied, vec![&reader.lib_ast], vec![reader.lib_file], EntryMode::Build, false, &reader.sources)
             .expect("the copied state reads back with other file ids");
-    let copied_reader = Box::leak(snapshot::save(&loaded).into_boxed_slice());
+    let copied_reader = carrot_diag::SharedBytes::from_vec(snapshot::save(&loaded));
     assert_eq!(loaded.globals.sigs.made().count(), 0, "saving decoded the reader's signatures");
     assert_eq!(loaded.tpl.structs.made().count(), 0, "saving decoded the reader's templates");
     let mut diags = Diagnostics::default();
@@ -380,7 +380,7 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
     let mut diags = Diagnostics::default();
     let read = program_round(
         snapshot::load(
-            copied_reader,
+            &copied_reader,
             vec![&reader.lib_ast],
             vec![reader.lib_file],
             EntryMode::Build,
@@ -399,10 +399,10 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
     assert_eq!(format!("{read:?}"), format!("{own:?}"));
 
     for cut in [0, 1, copied.len() / 3, copied.len() / 2, copied.len() - 1] {
-        let part: &'static [u8] = Box::leak(copied[..cut].to_vec().into_boxed_slice());
+        let part = carrot_diag::SharedBytes::from_vec(copied[..cut].to_vec());
         assert!(
             snapshot::load(
-                part,
+                &part,
                 vec![&reader.lib_ast],
                 vec![reader.lib_file],
                 EntryMode::Build,
@@ -499,10 +499,10 @@ fn a_library_is_checked_on_top_of_the_one_before_it() {
 
     // Every state goes through its bytes, as when the library before was built by another run.
     let read_back = |sema: Sema, count: usize| {
-        let bytes: &'static [u8] = Box::leak(snapshot::save(&sema).into_boxed_slice());
+        let bytes = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
         let modules = || packages[..count].iter().flat_map(|p| &p.modules);
         let (asts, files) = (modules().map(|m| m.ast).collect(), modules().map(|m| m.file).collect());
-        let mut sema = snapshot::load(bytes, asts, files, EntryMode::Build, false, &f.sources).expect("reads back");
+        let mut sema = snapshot::load(&bytes, asts, files, EntryMode::Build, false, &f.sources).expect("reads back");
         sema.library_keys = (0..count).map(|i| format!("key{i}")).collect();
         sema.library_consts = sema.const_decls.len();
         sema

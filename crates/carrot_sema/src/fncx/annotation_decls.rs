@@ -168,9 +168,9 @@ impl FnCx<'_> {
             let found = match (given[i], info.defaults[i]) {
                 (Some(arg), _) => self.globals.annotation_arg_type(arg, takes.optional, self.module, &what, self.diags),
                 (None, Some(default)) => {
-                    let (module, init) = self.globals.const_inits[default.0];
+                    let (module, init) = &self.globals.const_inits[default.0];
                     let mut quiet = Diagnostics::default();
-                    self.globals.annotation_arg_type(init, takes.optional, module, &what, &mut quiet)
+                    self.globals.annotation_arg_type(init, takes.optional, *module, &what, &mut quiet)
                 }
                 (None, None) => None,
             };
@@ -530,7 +530,8 @@ impl FnCx<'_> {
         let mut known = Vec::new();
         match carrier {
             Carrier::Declaration(value) => {
-                let (module, value) = globals.const_inits[value.0];
+                let (module, value) = &globals.const_inits[value.0];
+                let module = *module;
                 let ast::ExprKind::AnnotationValue(a) = &value.kind else { return };
                 let given = written_args(a, &names);
                 for (i, takes) in fields {
@@ -538,8 +539,8 @@ impl FnCx<'_> {
                     let mut quiet = Diagnostics::default();
                     let written = given[i].map(|e| (module, e)).or_else(|| {
                         info.defaults[i].map(|d| {
-                            let (module, e) = globals.const_inits[d.0];
-                            (module, e)
+                            let (module, e) = &globals.const_inits[d.0];
+                            (*module, &**e)
                         })
                     });
                     let ty = written

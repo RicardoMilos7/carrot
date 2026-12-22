@@ -305,7 +305,7 @@ pub enum Ty {
     },
     /// `T.field<F>`, the type of a field named by a `str` const parameter (`spec/reflection.md`, RFL15), while a
     /// generic signature or body is checked symbolically. `name` is the parameter (`Ty::Param`) or, when only the
-    /// base is still a parameter, the name itself (a string `Ty::Const`). It is opaque, equal only to itself, and
+    /// base is still a parameter, the name itself (`Ty::ConstStr`). It is opaque, equal only to itself, and
     /// resolves to the field's type once the base is concrete and the name known.
     FieldOf {
         base: Box<Ty>,
@@ -313,9 +313,11 @@ pub enum Ty {
     },
     /// A const generic argument: the value `Matrix<f64, 2, 3>` gives `R` and `C`. Values from `1 << 100` up are
     /// expressions over const parameters that sema has not folded yet, only seen while a generic body is checked
-    /// (`spec/const-generics.md`). Values from [`STR_CONST`] up to `STR_CONST + 2^32` are the strings of `str`
-    /// arguments ([`str_const`], CG10). It has no run-time representation.
+    /// (`spec/const-generics.md`). It has no run-time representation.
     Const(i128),
+    /// A `str` const generic argument (`spec/const-generics.md`, CG10). Owned as an `Arc<str>` instead of being
+    /// interned into a leaked process-wide table (issue #2010). It has no run-time representation.
+    ConstStr(Arc<str>),
     /// The type of an expression that already produced an error; it matches everything to avoid cascades.
     Error,
 }
@@ -481,55 +483,12 @@ impl fmt::Display for Ty {
             }
             Ty::TryFromError { self_ty, source } => write!(f, "<{self_ty} as TryFrom<{source}>>.Error"),
             Ty::FieldOf { base, name } => write!(f, "{base}.field<{name}>"),
-            Ty::Const(v) if let Some(text) = const_str(*v) => write!(f, "{text:?}"),
+            Ty::ConstStr(text) => write!(f, "{text:?}"),
             Ty::Const(v) if *v >= 1 << 100 => f.write_str("_"),
             Ty::Const(v) => write!(f, "{v}"),
             Ty::Error => f.write_str("{error}"),
         }
     }
-}
-
-/// The first [`Ty::Const`] value that stands for a `str` const argument (`spec/const-generics.md`, CG10). A value is
-/// made from the text alone, so two arguments with equal text are the same value, and so the same instance, also in
-/// another process that reads the value from a file. The texts are interned for the whole compilation.
-pub const STR_CONST: i128 = -(1 << 120);
-
-/// How many values from [`STR_CONST`] on stand for a text: 96 bits of hash, so no two texts share one.
-const STR_CONSTS: i128 = 1 << 96;
-
-/// The interned strings, by their value.
-fn const_strs() -> &'static std::sync::Mutex<std::collections::HashMap<i128, &'static str>> {
-    static STRS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i128, &'static str>>> =
-        std::sync::OnceLock::new();
-    STRS.get_or_init(Default::default)
-}
-
-/// The [`Ty::Const`] value of the `str` const argument `text`.
-pub fn str_const(text: &str) -> i128 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let hash = |salt: u8| {
-        let mut h = DefaultHasher::new();
-        (salt, text).hash(&mut h);
-        i128::from(h.finish())
-    };
-    let value = STR_CONST + ((hash(0) << 32) | (hash(1) & 0xffff_ffff));
-    let mut table = const_strs().lock().unwrap_or_else(|e| e.into_inner());
-    let interned = table.entry(value).or_insert_with(|| Box::leak(text.to_string().into_boxed_str()));
-    assert_eq!(*interned, text, "two `str` const arguments have one value");
-    value
-}
-
-/// Whether `value` is in the range [`str_const`] gives.
-pub fn is_str_const(value: i128) -> bool {
-    (STR_CONST..STR_CONST + STR_CONSTS).contains(&value)
-}
-
-/// The text of a [`Ty::Const`] value made by [`str_const`]; `None` for any other value.
-pub fn const_str(value: i128) -> Option<&'static str> {
-    if !is_str_const(value) {
-        return None;
-    }
-    const_strs().lock().unwrap_or_else(|e| e.into_inner()).get(&value).copied()
 }
 
 #[cfg(test)]
@@ -710,14 +669,12 @@ mod tests {
     }
 
     #[test]
-    fn str_consts_are_interned() {
-        let a = str_const("/users");
-        assert_eq!(str_const("/users"), a);
-        assert_ne!(str_const("/home"), a);
-        assert_eq!(const_str(a), Some("/users"));
-        assert_eq!(const_str(3), None);
-        assert!(is_str_const(a) && !is_str_const(3));
-        assert_eq!(const_str(STR_CONST), None);
-        assert_eq!(Ty::Const(a).to_string(), "\"/users\"");
+    fn const_str_displays_quoted_and_compares_by_text() {
+        let a = Ty::ConstStr(Arc::from("/users"));
+        let b = Ty::ConstStr(Arc::from("/users"));
+        let c = Ty::ConstStr(Arc::from("/home"));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.to_string(), "\"/users\"");
     }
 }

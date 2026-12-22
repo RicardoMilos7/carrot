@@ -11,6 +11,20 @@ use carrot_tir::{
     self as tir, AdtRef, Builtin, ConstId, FuncId, FxHashMap as HashMap, FxHashSet as HashSet, Signature, Ty,
 };
 use std::cell::RefCell;
+use std::ops::Deref;
+use std::rc::Rc;
+
+/// A constant initializer expression kept in [`Globals::const_inits`], avoiding `Box::leak` so repeated front-end
+/// runs reclaim it with the database (issues #2009, #2010).
+#[derive(Clone)]
+pub(crate) struct ConstInit(pub(crate) Rc<carrot_syntax::ast::Expr>);
+
+impl Deref for ConstInit {
+    type Target = carrot_syntax::ast::Expr;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// The iterator adapters and consumers that need a particular shape of source or item, each a generic function
 /// `iter_<name>` in `std` that takes the iterator first (`spec/iterators.md`, IT13).
@@ -389,7 +403,7 @@ pub(crate) struct Globals {
     pub(crate) sym_exprs: RefCell<Vec<crate::consteval::ConstExpr>>,
     /// The initializer of each constant and the module it is written in, by constant index: an array length may
     /// name a constant.
-    pub(crate) const_inits: tir::LazyVec<'static, (usize, &'static carrot_syntax::ast::Expr)>,
+    pub(crate) const_inits: tir::LazyVec<'static, (usize, ConstInit)>,
     /// The files `embed` read, in the order they were first read: inputs of the build (`spec/const-eval.md`, CE12).
     pub(crate) embedded: RefCell<Vec<String>>,
     /// The methods of `Type: From<..>` and `Type: TryFrom<..>` blocks: their one parameter is taken by ownership

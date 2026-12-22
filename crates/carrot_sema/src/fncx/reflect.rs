@@ -367,7 +367,7 @@ impl FnCx<'_> {
         let names = &self.globals.generic_adts[*template].params;
         args.iter()
             .zip(names)
-            .filter(|(arg, _)| !matches!(arg, Ty::Const(_)))
+            .filter(|(arg, _)| !matches!(arg, Ty::Const(_) | Ty::ConstStr(_)))
             .enumerate()
             .map(|(index, (arg, name))| ReflectItem {
                 info: info.clone(),
@@ -677,7 +677,7 @@ impl FnCx<'_> {
             return None;
         }
         match self.subst.iter().rev().find(|(n, _)| n == name)? {
-            (_, Ty::Const(v)) => carrot_tir::const_str(*v).map(str::to_string),
+            (_, Ty::ConstStr(text)) => Some(text.to_string()),
             _ => None,
         }
     }
@@ -691,7 +691,10 @@ impl FnCx<'_> {
         let is_str = self.bounds.iter().any(|(n, bs)| {
             *n == name.name && crate::globals::Globals::const_param_ty(bs).is_some_and(|t| *t == Ty::Str)
         });
-        let in_subst = self.subst.iter().any(|(n, t)| *n == name.name && matches!(t, Ty::Const(_) | Ty::Param(_)));
+        let in_subst = self
+            .subst
+            .iter()
+            .any(|(n, t)| *n == name.name && matches!(t, Ty::Const(_) | Ty::ConstStr(_) | Ty::Param(_)));
         (is_str && in_subst).then(|| name.name.clone())
     }
 

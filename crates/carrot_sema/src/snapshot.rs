@@ -71,6 +71,7 @@ carrot_ctlib::codec_enum!(ConstExpr {
     1 => Param(f0),
     2 => Neg(f0),
     3 => Bin(f0, f1, f2),
+    4 => Str(f0),
 });
 carrot_ctlib::codec_enum!(Bound {
     0 => User(f0, f1),
@@ -420,8 +421,8 @@ pub(crate) struct Out {
 }
 
 /// The reading side: the bytes, and the declarations the numbers name.
-pub(crate) struct In<'a, 't> {
-    d: &'a mut Decoder<'static>,
+pub(crate) struct In<'a, 'b, 't> {
+    d: &'a mut Decoder<'b>,
     decls: &'a Rc<Named<'t>>,
 }
 
@@ -438,10 +439,10 @@ pub(crate) struct Named<'t> {
 /// A value that refers to the library's syntax trees, or holds one that does.
 trait Snap<'t>: Sized {
     fn put(&self, out: &mut Out);
-    fn get(input: &mut In<'_, 't>) -> DResult<Self>;
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self>;
 }
 
-impl<'t, T: Declaration + Encode + Decode + 'static> Snap<'t> for &'t T {
+impl<'t, T: Declaration + Encode + Decode + Send + Sync + 'static> Snap<'t> for &'t T {
     fn put(&self, out: &mut Out) {
         let key = (T::KIND, *self as *const T as usize);
         let n = match out.numbers.get(&key) {
@@ -468,7 +469,7 @@ impl<'t, T: Declaration + Encode + Decode + 'static> Snap<'t> for &'t T {
             }
         }
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         match input.d.tag()? {
             0 => {
                 let (module, item, n) = <(usize, usize, usize)>::decode(input.d)?;
@@ -485,7 +486,11 @@ impl<'t, T: Declaration + Encode + Decode + 'static> Snap<'t> for &'t T {
                 if index >= input.decls.made[T::KIND].len() {
                     return Err(Error::Malformed("a declaration number is out of range"));
                 }
-                let decl: &'static T = input.decls.context.leak::<T>(input.decls.made[T::KIND].get(index));
+                let decl = input.decls.context.get_shared::<T>(&input.decls.made[T::KIND].get(index));
+                // SAFETY: `input.decls` is kept alive in `Sema::snapshot_source` (the last field of `Sema<'t>`) and
+                // in every `LazyVec` closure created from this snapshot, so the `Arc<T>` inside `Table::leaked`
+                // outlives every `&'t T` stored in `Sema<'t>` without `Box::leak` (issue #2010).
+                let decl: &'t T = unsafe { &*std::sync::Arc::as_ptr(&decl) };
                 input.decls.made_ptrs.borrow_mut().entry((T::KIND, decl as *const T as usize)).or_insert(index);
                 Ok(decl)
             }
@@ -514,12 +519,13 @@ impl<'t, T: Snap<'t> + 't> Snap<'t> for LazyVec<'t, T> {
             .collect();
         out.e.list(parts.len(), |e, i| e.buf.extend_from_slice(&parts[i]));
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         let parts = input.d.parts()?;
+        let len = parts.len();
         let (context, decls) = (input.d.context(), input.decls.clone());
-        let origin = Rc::new(EncodedParts::new(parts, context.clone()));
-        let load = move |i| context.read(parts.get(i), |d| T::get(&mut In { d, decls: &decls }));
-        Ok(LazyVec::new(parts.len(), Rc::new(load)).with_origin(origin))
+        let origin = Rc::new(EncodedParts::new(parts.clone(), context.clone()));
+        let load = move |i| context.read(&parts.get(i), |d| T::get(&mut In { d, decls: &decls }));
+        Ok(LazyVec::new(len, Rc::new(load)).with_origin(origin))
     }
 }
 
@@ -531,11 +537,44 @@ macro_rules! snap_part {
             fn put(&self, out: &mut Out) {
                 self.encode(&mut out.e);
             }
-            fn get(input: &mut In<'_, 't>) -> DResult<Self> {
-                <&'static $t>::decode(input.d)
+            fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
+                let value = input.d.get_shared::<$t>(Decode::decode)?;
+                // SAFETY: `Table::leaked` is kept alive by `Sema::snapshot_source` (the last field of `Sema<'t>`)
+                // and every `LazyVec` closure created from this snapshot (issue #2010).
+                Ok(unsafe { &*std::sync::Arc::as_ptr(&value) })
             }
         }
     )*};
+}
+
+impl Encode for crate::aliases::AliasDecl {
+    fn encode(&self, e: &mut Encoder) {
+        // Keep the length-prefixed framing of `impl Encode for &T` so `.ctlib` snapshots stay wire-compatible.
+        let decl: &ast::TypeAliasDecl = self;
+        <&ast::TypeAliasDecl as Encode>::encode(&decl, e);
+    }
+}
+
+impl Decode for crate::aliases::AliasDecl {
+    fn decode(d: &mut Decoder) -> DResult<Self> {
+        let bytes = d.bytes()?;
+        d.inner(bytes, Decode::decode).map(|v| crate::aliases::AliasDecl(Rc::new(v)))
+    }
+}
+
+impl Encode for crate::globals::ConstInit {
+    fn encode(&self, e: &mut Encoder) {
+        // Keep the length-prefixed framing of `impl Encode for &T` so `.ctlib` snapshots stay wire-compatible.
+        let expr: &ast::Expr = self;
+        <&ast::Expr as Encode>::encode(&expr, e);
+    }
+}
+
+impl Decode for crate::globals::ConstInit {
+    fn decode(d: &mut Decoder) -> DResult<Self> {
+        let bytes = d.bytes()?;
+        d.inner(bytes, Decode::decode).map(|v| crate::globals::ConstInit(Rc::new(v)))
+    }
 }
 
 snap_part!(ast::Type, ast::PathSegment, ast::Expr);
@@ -544,8 +583,11 @@ impl<'t> Snap<'t> for &'t [ast::WherePred] {
     fn put(&self, out: &mut Out) {
         self.encode(&mut out.e);
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
-        Ok(<&'static Vec<ast::WherePred>>::decode(input.d)?.as_slice())
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
+        let value = input.d.get_shared::<Vec<ast::WherePred>>(Decode::decode)?;
+        // SAFETY: `Table::leaked` is kept alive by `Sema::snapshot_source` (the last field of `Sema<'t>`)
+        // and every `LazyVec` closure created from this snapshot (issue #2010).
+        Ok(unsafe { (*std::sync::Arc::as_ptr(&value)).as_slice() })
     }
 }
 
@@ -556,7 +598,7 @@ macro_rules! snap_plain {
             fn put(&self, out: &mut Out) {
                 self.encode(&mut out.e);
             }
-            fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+            fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
                 <$t>::decode(input.d)
             }
         }
@@ -572,7 +614,7 @@ impl<'t, T: Snap<'t>> Snap<'t> for Vec<T> {
             v.put(out);
         }
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         let n = input.d.count()?;
         let mut items = Vec::with_capacity(n);
         for _ in 0..n {
@@ -592,7 +634,7 @@ impl<'t, T: Snap<'t>> Snap<'t> for Option<T> {
             }
         }
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         match input.d.tag()? {
             0 => Ok(None),
             1 => Ok(Some(T::get(input)?)),
@@ -606,7 +648,7 @@ impl<'t, A: Snap<'t>, B: Snap<'t>> Snap<'t> for (A, B) {
         self.0.put(out);
         self.1.put(out);
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         let a = A::get(input)?;
         Ok((a, B::get(input)?))
     }
@@ -618,7 +660,7 @@ impl<'t, A: Snap<'t>, B: Snap<'t>, C: Snap<'t>> Snap<'t> for (A, B, C) {
         self.1.put(out);
         self.2.put(out);
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         let a = A::get(input)?;
         let b = B::get(input)?;
         Ok((a, b, C::get(input)?))
@@ -632,7 +674,7 @@ macro_rules! snap_struct {
             fn put(&self, out: &mut Out) {
                 $( snap_struct!(@put self, out, $f $(: $r)?); )*
             }
-            fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+            fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
                 Ok($t { $( $f: snap_struct!(@get input $(: $r)?) ),* })
             }
         }
@@ -766,6 +808,7 @@ pub(crate) fn save(sema: &Sema) -> Vec<u8> {
         // A program on top of the library reads its own ([`Sema::settle`]).
         declared_files: _,
         snapshot_source,
+        arena: _,
     } = sema;
     debug_assert!(pending_defaults.is_empty(), "a checked library has resolved its inherited methods");
     let mut numbers: HashMap<(usize, usize), DeclNum> = HashMap::new();
@@ -888,7 +931,7 @@ pub(crate) fn save(sema: &Sema) -> Vec<u8> {
 /// Reads back what [`save`] wrote, for the library whose modules are `module_asts` (their files are `files`, in the
 /// order of the modules). `None` if the bytes are damaged.
 pub(crate) fn load<'t>(
-    bytes: &'static [u8],
+    bytes: &carrot_diag::SharedBytes,
     module_asts: Vec<&'t ast::File>,
     files: Vec<FileId>,
     mode: EntryMode,
@@ -911,15 +954,42 @@ pub(crate) fn load<'t>(
     d.at_end().then_some(sema)
 }
 
-/// What the reads of `bytes` with these `files` kept, so a process that checks many times keeps it once.
-fn leaked(bytes: &'static [u8], files: Vec<FileId>) -> Leaked {
-    type Reads = HashMap<(usize, Vec<FileId>), Leaked>;
-    thread_local!(static READS: RefCell<Reads> = RefCell::default());
-    READS.with(|reads| reads.borrow_mut().entry((bytes.as_ptr() as usize, files)).or_default().clone())
+/// What the reads of `bytes` with these `files` share while any reader is alive, across threads so parallel
+/// compilations decode each library's snapshot entries once and release them once every reader drops (issue #2010).
+///
+/// Tracks `Weak` handles for both `Arc`-backed buffers and the [`Leaked`] table so dropped snapshots are reclaimed
+/// immediately and address reuse cannot collide with a stale entry.
+fn leaked(bytes: &carrot_diag::SharedBytes, files: Vec<FileId>) -> Leaked {
+    use carrot_diag::SharedBytes;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    type WeakLeaked = Weak<Mutex<HashMap<usize, Arc<dyn std::any::Any + Send + Sync>>>>;
+    type Entry = (Option<Weak<[u8]>>, WeakLeaked);
+    type Reads = HashMap<(usize, usize, Vec<FileId>), Entry>;
+    static READS: OnceLock<Mutex<Reads>> = OnceLock::new();
+    let reads = READS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = reads.lock().unwrap_or_else(|e| e.into_inner());
+    let (key, weak) = match bytes {
+        SharedBytes::Static(s) => ((s.as_ptr() as usize, 0, files), None),
+        SharedBytes::Arc { buf, start, .. } => {
+            ((Arc::as_ptr(buf) as *const u8 as usize, *start, files), Some(Arc::downgrade(buf)))
+        }
+    };
+    if let Some((prev_weak, existing)) = map.get(&key) {
+        let buf_alive = prev_weak.as_ref().is_none_or(|w| w.upgrade().is_some());
+        if buf_alive && let Some(shared) = existing.upgrade() {
+            return shared;
+        }
+    }
+    map.retain(|_, (prev_weak, existing)| {
+        prev_weak.as_ref().is_none_or(|w| w.upgrade().is_some()) && existing.upgrade().is_some()
+    });
+    let fresh = Leaked::default();
+    map.insert(key, (weak, Arc::downgrade(&fresh)));
+    fresh
 }
 
 fn read<'t>(
-    input: &mut In<'_, 't>,
+    input: &mut In<'_, '_, 't>,
     module_asts: Vec<&'t ast::File>,
     mode: EntryMode,
     traces: bool,
@@ -1089,5 +1159,6 @@ fn read<'t>(
         traces,
         sources,
         snapshot_source: Some(source),
+        arena: Default::default(),
     })
 }

@@ -371,6 +371,7 @@ fn storage(p: &Program, ty: &Ty) -> Option<(u64, u64)> {
         | Ty::Error
         | Ty::Param(_)
         | Ty::Const(_)
+        | Ty::ConstStr(_)
         | Ty::Projection { .. }
         | Ty::TryFromError { .. }
         | Ty::FieldOf { .. } => return None,
@@ -757,7 +758,7 @@ impl<'p> Interp<'p, '_> {
             Builtin::TargetOs => Value::str(tir::target_os()),
             Builtin::TargetArch => Value::str(tir::target_arch()),
             Builtin::DebugAssertions => Value::Bool(self.debug_assertions),
-            Builtin::BuildProfile => Value::str(tir::profile::name()),
+            Builtin::BuildProfile => Value::str(&tir::profile::name()),
             // The portable kind of an OS error code (`spec/errors.md`, ERR11). It is pure, so it evaluates at
             // compile time like the target queries above.
             Builtin::IoErrorKind => {

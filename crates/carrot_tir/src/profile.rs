@@ -3,22 +3,23 @@
 //! the front end starts, like the target (`crate::target`); a tool that never resolves one (the language server, the
 //! REPL) sees `dev`, the default profile.
 
-use std::sync::Mutex;
+use std::sync::{OnceLock, RwLock};
 
-static NAME: Mutex<Option<&'static str>> = Mutex::new(None);
+fn slot() -> &'static RwLock<Option<String>> {
+    static NAME: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+    NAME.get_or_init(|| RwLock::new(None))
+}
 
 /// Records the name of the profile the program is compiled with.
 pub fn set(name: &str) {
-    let mut slot = NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slot.is_some_and(|old| old == name) {
+    let mut guard = slot().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.as_deref() == Some(name) {
         return;
     }
-    // A command resolves one profile, so leaking its short name once is cheaper than threading an owned string
-    // through every stage that may evaluate a constant.
-    *slot = Some(Box::leak(name.to_string().into_boxed_str()));
+    *guard = Some(name.to_string());
 }
 
 /// The name of the profile programs are compiled with now: `dev` until the driver records another.
-pub fn name() -> &'static str {
-    NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or("dev")
+pub fn name() -> String {
+    slot().read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| "dev".to_string())
 }

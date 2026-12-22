@@ -60,7 +60,7 @@ fn put(outcome: &Outcome, e: &mut Encoder) {
     facts.encode(e);
 }
 
-fn get(d: &mut Decoder<'static>) -> DResult<Outcome> {
+fn get(d: &mut Decoder) -> DResult<Outcome> {
     Ok(Outcome {
         callees: Decode::decode(d)?,
         summaries: Decode::decode(d)?,
@@ -101,7 +101,7 @@ impl MemoryCache {
 
     /// Reads what [`MemoryCache::write`] wrote in an earlier process for the same files, as
     /// [`carrot_sema::CheckCache::read`] does.
-    pub(crate) fn read(&mut self, d: &mut Decoder<'static>, edits: &[Edit], sources: &SourceMap) -> DResult<()> {
+    pub(crate) fn read(&mut self, d: &mut Decoder, edits: &[Edit], sources: &SourceMap) -> DResult<()> {
         let program = Decode::decode(d)?;
         let summaries = Decode::decode(d)?;
         let count = d.count()?;

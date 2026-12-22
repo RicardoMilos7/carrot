@@ -586,14 +586,14 @@ impl Sema<'_> {
                 })
                 .expect("a default belongs to a named parameter");
             let name = format!("#default.{}.{}", item.name, d.param_name);
-            let decl: &'static ast::ConstDecl = Box::leak(Box::new(ast::ConstDecl {
+            let decl = ast::ConstDecl {
                 is_priv: true,
                 kind: ast::ConstKind::Const,
                 name: ast::Ident { name: name.clone(), span: d.default.span },
                 ty,
                 value: d.default.clone(),
                 span: d.default.span,
-            }));
+            };
             let id = self.push_hidden_const(decl, name, module);
             self.globals.const_tys[id.0] = self.globals.sigs[d.func_id].params[d.param_idx].ty.clone();
         }

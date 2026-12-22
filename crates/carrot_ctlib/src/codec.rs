@@ -9,7 +9,7 @@
 //! a type is the order its fields are named in one place.
 
 use crate::format::Error;
-use carrot_diag::{FileId, Span};
+use carrot_diag::{FileId, SharedBytes, Span};
 
 /// Writes values into a byte buffer.
 pub struct Encoder {
@@ -121,7 +121,7 @@ impl Encoder {
         if let Some(read) = &context.table {
             for i in 0..read.strs.len() {
                 // Every string is written, also one that does not decode, so the numbers stay what they were.
-                table.number(&String::from_utf8_lossy(read.strs.get(i)));
+                table.number(&String::from_utf8_lossy(&read.strs.get(i)));
             }
         }
         let reuse = context.table.as_ref().map(|_| context.clone());
@@ -230,9 +230,9 @@ pub struct Decoder<'a> {
     pub file: FileId,
     /// What the offsets of the spans in [`Decoder::file`] are relative to ([`Encoder::anchored`]).
     base: u32,
-    /// The same bytes as `data` when they live for the whole run (a library compiled into the compiler): then a
+    /// The backing slice for `data` when its bytes outlive the decoder (a library or `.ctincr` buffer): then a
     /// function body is left encoded and decoded on first use (CL8).
-    lazy: Option<&'static [u8]>,
+    lazy: Option<SharedBytes>,
     /// The files an index written by an encoder with [`Encoder::files`] stands for.
     pub files: std::rc::Rc<[FileId]>,
     /// The shared values read so far, in the order they were written.
@@ -250,15 +250,17 @@ struct Table {
     leaked: Leaked,
 }
 
-/// The values that are kept for the whole run, by the address they were read from: reading the same bytes again finds
-/// the same value, so a process that reads a library many times keeps one of each.
-pub type Leaked = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, &'static dyn std::any::Any>>>;
+/// The values kept for as long as any reader holds this handle, by the address they were read from: reading the same
+/// bytes again finds the same value, so parallel readers of a library share one decoded copy and free it when the
+/// last reader drops (issue #2010).
+pub type Leaked =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<dyn std::any::Any + Send + Sync>>>>;
 
 /// A list written by [`Encoder::list`]: each part is found by its index.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Parts {
-    ends: &'static [u8],
-    bytes: &'static [u8],
+    ends: SharedBytes,
+    bytes: SharedBytes,
 }
 
 impl Parts {
@@ -276,9 +278,9 @@ impl Parts {
     }
 
     /// The bytes of part `index`.
-    pub fn get(&self, index: usize) -> &'static [u8] {
+    pub fn get(&self, index: usize) -> SharedBytes {
         let start = if index == 0 { 0 } else { self.end(index - 1) };
-        &self.bytes[start..self.end(index)]
+        self.bytes.slice(start..self.end(index))
     }
 }
 
@@ -312,7 +314,7 @@ impl EncodedParts {
         self.parts.is_empty()
     }
 
-    pub fn get(&self, index: usize) -> Option<&'static [u8]> {
+    pub fn get(&self, index: usize) -> Option<SharedBytes> {
         (index < self.parts.len()).then(|| self.parts.get(index))
     }
 
@@ -324,17 +326,17 @@ impl EncodedParts {
 /// The bytes of an encoded [`carrot_tir::Lazy`], kept so a value that was never made can be written back as it was.
 #[derive(Clone)]
 pub struct EncodedValue {
-    bytes: &'static [u8],
+    bytes: SharedBytes,
     context: Context,
 }
 
 impl EncodedValue {
-    pub fn new(bytes: &'static [u8], context: Context) -> Self {
+    pub fn new(bytes: SharedBytes, context: Context) -> Self {
         EncodedValue { bytes, context }
     }
 
-    pub fn bytes(&self) -> &'static [u8] {
-        self.bytes
+    pub fn bytes(&self) -> &SharedBytes {
+        &self.bytes
     }
 
     pub fn context(&self) -> &Context {
@@ -348,38 +350,43 @@ impl Context {
         Context { file, base: lo, ..self.clone() }
     }
 
-    /// Reads the value that fills `bytes`, or says why they are not one.
-    pub fn try_read<T>(
-        &self,
-        bytes: &'static [u8],
-        read: impl FnOnce(&mut Decoder<'static>) -> DResult<T>,
-    ) -> DResult<T> {
-        let mut d = Decoder::new_lazy(bytes, self.file);
+    /// A lazy decoder over `data` (backed by `lazy`) using this context's files, base, and string table.
+    pub fn decoder<'a>(&self, data: &'a [u8], lazy: SharedBytes) -> Decoder<'a> {
+        let mut d = Decoder::new_lazy(data, lazy, self.file);
         d.base = self.base;
         d.files = self.files.clone();
         d.table = self.table.clone();
+        d
+    }
+
+    /// Reads the value that fills `bytes`, or says why they are not one.
+    pub fn try_read<T>(&self, bytes: &SharedBytes, read: impl FnOnce(&mut Decoder) -> DResult<T>) -> DResult<T> {
+        let mut d = self.decoder(bytes.as_slice(), bytes.clone());
         let value = read(&mut d)?;
         if d.at_end() { Ok(value) } else { Err(Error::Malformed("trailing bytes after a value")) }
     }
 
     /// Reads the value that fills `bytes`. The checksum of the library was verified when it was opened, so bytes that
     /// do not decode are a bug in the codec.
-    pub fn read<T>(&self, bytes: &'static [u8], read: impl FnOnce(&mut Decoder<'static>) -> DResult<T>) -> T {
+    pub fn read<T>(&self, bytes: &SharedBytes, read: impl FnOnce(&mut Decoder) -> DResult<T>) -> T {
         self.try_read(bytes, read).expect("a part of a library decodes")
     }
 
-    /// The value that fills `bytes`, kept for the whole run and found again by the next read of the same bytes.
-    pub fn leak<T: Decode + 'static>(&self, bytes: &'static [u8]) -> &'static T {
-        let address = bytes.as_ptr() as usize;
+    /// The value that fills `bytes`, shared through [`Leaked`] and found again by the next read of the same bytes.
+    pub fn get_shared<T: Decode + Send + Sync + 'static>(&self, bytes: &SharedBytes) -> std::sync::Arc<T> {
+        let address = bytes.as_slice().as_ptr() as usize;
         let leaked = self.table.as_ref().map(|t| t.leaked.clone());
-        if let Some(found) = leaked.as_ref().and_then(|l| l.borrow().get(&address).copied()) {
-            return found.downcast_ref().expect("the bytes at one address are one value");
+        if let Some(found) =
+            leaked.as_ref().and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).get(&address).cloned())
+        {
+            return found.downcast::<T>().expect("the bytes at one address are one value");
         }
-        let value: &'static T = Box::leak(Box::new(self.read(bytes, T::decode)));
-        if let Some(leaked) = leaked {
-            leaked.borrow_mut().insert(address, value);
-        }
-        value
+        let value: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(self.read(bytes, T::decode));
+        let shared = match leaked {
+            Some(leaked) => leaked.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_insert(value).clone(),
+            None => value,
+        };
+        shared.downcast::<T>().expect("the bytes at one address are one value")
     }
 }
 
@@ -424,12 +431,12 @@ impl<'a> Decoder<'a> {
     /// A decoder of what [`Encoder::finish_table`] gave. `leaked` is the same for every read of the same bytes with
     /// the same `files`.
     pub fn with_table(
-        data: &'static [u8],
+        data: &'a SharedBytes,
         file: FileId,
         files: std::rc::Rc<[FileId]>,
         leaked: Leaked,
-    ) -> DResult<Decoder<'static>> {
-        let mut d = Decoder::new_lazy(data, file);
+    ) -> DResult<Decoder<'a>> {
+        let mut d = Decoder::new_lazy(data.as_slice(), data.clone(), file);
         d.files = files;
         let strs = d.parts()?;
         let made = std::cell::RefCell::new(vec![None; strs.len()]);
@@ -484,7 +491,7 @@ impl<'a> Decoder<'a> {
     /// files and the table.
     pub fn inner<T>(&self, bytes: &'a [u8], read: impl FnOnce(&mut Decoder) -> DResult<T>) -> DResult<T> {
         let mut d = match self.lazy_slice(bytes) {
-            Some(bytes) => Decoder::new_lazy(bytes, self.file),
+            Some(lazy) => Decoder::new_lazy(bytes, lazy, self.file),
             None => Decoder::new(bytes, self.file),
         };
         d.base = self.base;
@@ -494,31 +501,37 @@ impl<'a> Decoder<'a> {
         if d.at_end() { Ok(value) } else { Err(Error::Malformed("trailing bytes after a value")) }
     }
 
-    /// A value that lives for the whole run, written as a byte string of its own. With a table, the value read from
+    /// A value shared through [`Leaked`], written as a byte string of its own. With a table, the value read from
     /// these bytes before is found again.
-    fn leak<T: 'static>(&mut self, read: impl FnOnce(&mut Decoder) -> DResult<T>) -> DResult<&'static T> {
+    pub fn get_shared<T: Send + Sync + 'static>(
+        &mut self,
+        read: impl FnOnce(&mut Decoder) -> DResult<T>,
+    ) -> DResult<std::sync::Arc<T>> {
         let bytes = self.bytes()?;
         let address = bytes.as_ptr() as usize;
         let leaked = self.table.as_ref().map(|t| t.leaked.clone());
-        if let Some(found) = leaked.as_ref().and_then(|l| l.borrow().get(&address).copied()) {
-            return found.downcast_ref::<T>().ok_or(Error::Malformed("a kept value has another type"));
+        if let Some(found) =
+            leaked.as_ref().and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).get(&address).cloned())
+        {
+            return found.downcast::<T>().map_err(|_| Error::Malformed("a kept value has another type"));
         }
-        let value: &'static T = Box::leak(Box::new(self.inner(bytes, read)?));
-        if let Some(leaked) = leaked {
-            leaked.borrow_mut().insert(address, value);
-        }
-        Ok(value)
+        let value: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(self.inner(bytes, read)?);
+        let shared = match leaked {
+            Some(leaked) => leaked.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_insert(value).clone(),
+            None => value,
+        };
+        shared.downcast::<T>().map_err(|_| Error::Malformed("a kept value has another type"))
     }
 
-    /// A decoder over bytes that live for the whole run, so a part of the value may be left encoded and read on
+    /// A decoder over bytes backed by shared storage, so a part of the value may be left encoded and read on
     /// first use ([`Decoder::lazy_slice`]).
-    pub fn new_lazy(data: &'static [u8], file: FileId) -> Decoder<'static> {
+    pub fn new_lazy(data: &'a [u8], lazy: SharedBytes, file: FileId) -> Decoder<'a> {
         Decoder {
             data,
             pos: 0,
             file,
             base: 0,
-            lazy: Some(data),
+            lazy: Some(lazy),
             files: std::rc::Rc::from([]),
             shared: Vec::new(),
             shared_strs: Vec::new(),
@@ -526,19 +539,14 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    /// The current byte offset inside the decoder's input slice.
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
     /// Decodes one `T` that must fill `data` exactly, leaving function bodies encoded until they are read.
-    pub fn decode_lazy<T: Decode>(data: &'static [u8], file: FileId) -> DResult<T> {
-        let mut d = Decoder {
-            data,
-            pos: 0,
-            file,
-            base: 0,
-            lazy: Some(data),
-            files: std::rc::Rc::from([]),
-            shared: Vec::new(),
-            shared_strs: Vec::new(),
-            table: None,
-        };
+    pub fn decode_lazy<T: Decode>(data: &SharedBytes, file: FileId) -> DResult<T> {
+        let mut d = Decoder::new_lazy(data.as_slice(), data.clone(), file);
         let value = T::decode(&mut d)?;
         if d.pos != data.len() {
             return Err(Error::Malformed("trailing bytes after a value"));
@@ -546,11 +554,9 @@ impl<'a> Decoder<'a> {
         Ok(value)
     }
 
-    /// The `'static` copy of the bytes just read, when the decoder is lazy.
-    pub fn lazy_slice(&self, bytes: &[u8]) -> Option<&'static [u8]> {
-        let base = self.lazy?;
-        let start = bytes.as_ptr() as usize - self.data.as_ptr() as usize;
-        Some(&base[start..start + bytes.len()])
+    /// A [`SharedBytes`] handle to `bytes` inside this decoder's backing buffer, when the decoder is lazy.
+    pub fn lazy_slice(&self, bytes: &[u8]) -> Option<SharedBytes> {
+        self.lazy.as_ref()?.subslice_of(bytes)
     }
 
     /// Decodes one `T` that must fill `data` exactly.
@@ -848,28 +854,16 @@ macro_rules! codec_int {
 
 codec_int!(i8, i16, i32, isize);
 
-/// A value that stands for a `str` const argument is followed by its text, which the process that reads it may not have
-/// seen ([`carrot_tir::str_const`]).
 impl Encode for i128 {
     fn encode(&self, e: &mut Encoder) {
         e.uint(((*self << 1) ^ (*self >> 127)) as u128);
-        if carrot_tir::is_str_const(*self) {
-            carrot_tir::const_str(*self).map(str::to_string).encode(e);
-        }
     }
 }
 
 impl Decode for i128 {
     fn decode(d: &mut Decoder) -> DResult<Self> {
         let v = d.uint()?;
-        let value = ((v >> 1) as i128) ^ -((v & 1) as i128);
-        if carrot_tir::is_str_const(value)
-            && let Some(text) = Option::<String>::decode(d)?
-            && carrot_tir::str_const(&text) != value
-        {
-            return Err(Error::Malformed("a `str` const argument is not the value of its text"));
-        }
-        Ok(value)
+        Ok(((v >> 1) as i128) ^ -((v & 1) as i128))
     }
 }
 
@@ -915,14 +909,6 @@ impl<T: Encode + ?Sized> Encode for &T {
     }
 }
 
-/// A reference that lives for the whole run is decoded into a value of its own, which is leaked to give it that
-/// lifetime ([`Leaked`]).
-impl<T: Decode + 'static> Decode for &'static T {
-    fn decode(d: &mut Decoder) -> DResult<Self> {
-        d.leak(T::decode)
-    }
-}
-
 /// The entries of a table that is read entry by entry.
 impl<T: Encode> Encode for carrot_tir::LazyVec<'_, T> {
     fn encode(&self, e: &mut Encoder) {
@@ -933,7 +919,7 @@ impl<T: Encode> Encode for carrot_tir::LazyVec<'_, T> {
                 && let Some(source) = copy
                 && let Some(bytes) = source.get(i)
             {
-                e.buf.extend_from_slice(bytes);
+                e.buf.extend_from_slice(&bytes);
             } else {
                 self[i].encode(e);
             }
@@ -956,9 +942,9 @@ impl<T: Decode> Decode for carrot_tir::LazyVec<'_, T> {
         }
         let parts = d.parts()?;
         let context = d.context();
-        let origin = std::rc::Rc::new(EncodedParts::new(parts, context.clone()));
+        let origin = std::rc::Rc::new(EncodedParts::new(parts.clone(), context.clone()));
         let read = context;
-        Ok(carrot_tir::LazyVec::new(parts.len(), std::rc::Rc::new(move |i| read.read(parts.get(i), T::decode)))
+        Ok(carrot_tir::LazyVec::new(parts.len(), std::rc::Rc::new(move |i| read.read(&parts.get(i), T::decode)))
             .with_origin(origin))
     }
 }
@@ -1007,8 +993,8 @@ impl<T: Decode + 'static> Decode for carrot_tir::Lazy<T> {
         let bytes = d.bytes()?;
         let bytes = d.lazy_slice(bytes).ok_or(Error::Malformed("a part needs bytes that stay"))?;
         let context = d.context();
-        let origin = std::rc::Rc::new(EncodedValue::new(bytes, context.clone()));
-        Ok(carrot_tir::Lazy::new(std::rc::Rc::new(move || context.read(bytes, T::decode))).with_origin(origin))
+        let origin = std::rc::Rc::new(EncodedValue::new(bytes.clone(), context.clone()));
+        Ok(carrot_tir::Lazy::new(std::rc::Rc::new(move || context.read(&bytes, T::decode))).with_origin(origin))
     }
 }
 
@@ -1078,8 +1064,9 @@ impl Decode for std::rc::Rc<str> {
             let mut made = table.made.borrow_mut();
             let slot = made.get_mut(n).ok_or(Error::Malformed("a string's number is out of range"))?;
             if slot.is_none() {
-                let text = std::str::from_utf8(table.strs.get(n));
-                *slot = Some(std::rc::Rc::from(text.map_err(|_| Error::Malformed("a string is not UTF-8"))?));
+                let bytes = table.strs.get(n);
+                let text = std::str::from_utf8(&bytes).map_err(|_| Error::Malformed("a string is not UTF-8"))?;
+                *slot = Some(std::rc::Rc::from(text));
             }
             return Ok(slot.clone().expect("just made"));
         }
@@ -1131,8 +1118,9 @@ impl Decode for std::sync::Arc<str> {
             let mut made = table.made_arc.borrow_mut();
             let slot = made.get_mut(n).ok_or(Error::Malformed("a string's number is out of range"))?;
             if slot.is_none() {
-                let text = std::str::from_utf8(table.strs.get(n));
-                *slot = Some(std::sync::Arc::from(text.map_err(|_| Error::Malformed("a string is not UTF-8"))?));
+                let bytes = table.strs.get(n);
+                let text = std::str::from_utf8(&bytes).map_err(|_| Error::Malformed("a string is not UTF-8"))?;
+                *slot = Some(std::sync::Arc::from(text));
             }
             return Ok(slot.clone().expect("just made"));
         }
@@ -1529,13 +1517,12 @@ mod tests {
     }
 
     #[test]
-    fn a_str_const_argument_carries_its_text() {
-        let value = carrot_tir::str_const("balance");
-        let bytes = Encoder::encode(FileId(0), &value);
+    fn a_const_str_ty_round_trips() {
+        let ty = carrot_tir::Ty::ConstStr(std::sync::Arc::from("balance"));
+        let bytes = Encoder::encode(FileId(0), &ty);
         assert!(bytes.windows(7).any(|w| w == b"balance"));
-        assert_eq!(Decoder::decode::<i128>(&bytes, FileId(0)).unwrap(), value);
-        // An integer in the same range that stands for no text is only a number.
-        let number = carrot_tir::STR_CONST + 5;
+        assert_eq!(Decoder::decode::<carrot_tir::Ty>(&bytes, FileId(0)).unwrap(), ty);
+        let number: i128 = -123_456_789;
         let bytes = Encoder::encode(FileId(0), &number);
         assert_eq!(Decoder::decode::<i128>(&bytes, FileId(0)).unwrap(), number);
     }
@@ -1550,13 +1537,37 @@ mod tests {
         let (bytes, covered) = e.anchored(anchor, |e| value.encode(e));
         assert_eq!(covered, [span(1, 90, 200), span(4, 7, 21)]);
         e.bytes(&bytes);
-        let whole: &'static [u8] = e.finish_table().leak();
-        let mut d = Decoder::with_table(whole, FileId(0), std::rc::Rc::from([]), Leaked::default()).unwrap();
-        let part = d.bytes().unwrap();
+        let whole = SharedBytes::from_vec(e.finish_table());
+        let mut d = Decoder::with_table(&whole, FileId(0), std::rc::Rc::from([]), Leaked::default()).unwrap();
+        let raw = d.bytes().unwrap();
+        let part = d.lazy_slice(raw).unwrap();
         let context = d.context();
-        let moved: Vec<Span> = context.anchored(FileId(1), 150).try_read(part, Decode::decode).unwrap();
+        let moved: Vec<Span> = context.anchored(FileId(1), 150).try_read(&part, Decode::decode).unwrap();
         assert_eq!(moved, [span(1, 170, 180), span(1, 140, 145), span(4, 7, 9), span(4, 20, 21), span(1, 0, 0)]);
-        assert!(context.try_read(&part[..part.len() - 1], Vec::<Span>::decode).is_err());
+        assert!(context.try_read(&part.slice(0..part.len() - 1), Vec::<Span>::decode).is_err());
+    }
+
+    #[test]
+    fn get_shared_deduplicates_and_releases_when_dropped() {
+        use std::sync::Arc;
+        let mut e = Encoder::with_table(FileId(0));
+        let value = "shared-value".to_string();
+        let part = e.apart(|e| value.encode(e));
+        e.bytes(&part);
+        let whole = SharedBytes::from_vec(e.finish_table());
+        let leaked = Leaked::default();
+        let weak = Arc::downgrade(&leaked);
+        let mut d = Decoder::with_table(&whole, FileId(0), std::rc::Rc::from([]), leaked.clone()).unwrap();
+        let first: Arc<String> = d.get_shared(Decode::decode).unwrap();
+        let context = d.context();
+        drop(d);
+        let mut d2 = Decoder::with_table(&whole, FileId(0), std::rc::Rc::from([]), leaked.clone()).unwrap();
+        let second: Arc<String> = d2.get_shared(Decode::decode).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let val_weak = Arc::downgrade(&first);
+        drop((first, second, d2, context, leaked));
+        assert!(weak.upgrade().is_none(), "Leaked table must drop when all handles drop");
+        assert!(val_weak.upgrade().is_none(), "decoded value must drop when Leaked table drops");
     }
 
     #[test]

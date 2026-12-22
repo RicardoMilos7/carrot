@@ -13,9 +13,7 @@
 
 use super::Outcome;
 use crate::package::{self, Workspace};
-use crate::{
-    CompileOptions, EntryMode, FrontEnd, SourceOverrides, emit_program, front_end, front_end_seeded, render_options,
-};
+use crate::{CompileOptions, EntryMode, FrontEnd, SourceOverrides, front_end, front_end_seeded, render_options};
 use carrot_diag::{Diagnostic, Diagnostics, FileId, Severity, SourceMap, Span};
 use carrot_doc::markdown::{self, Block, BlockLine};
 use carrot_syntax::docs::{self, DocComment};
@@ -537,35 +535,58 @@ pub(super) fn build(
     jobs: Option<usize>,
     stream: Option<&super::report::Stream>,
 ) -> Result<Vec<(usize, Built)>, ExitCode> {
-    let jobs = jobs.unwrap_or_else(default_jobs).min(doc.len()).max(1);
+    let configured = crate::jobs_or_default(jobs);
+    let jobs = if configured == 0 { default_jobs() } else { configured }.min(doc.len()).max(1);
     // With more than one example building at once, a compile's own threads would multiply the workers; one build
     // alone still uses every thread the machine has.
     let per_compile = if doc.len() > 1 { 1 } else { options.jobs };
+    let build_and_emit = |plan_index: usize| -> Result<Built, ExitCode> {
+        let super::Run::Doc(example) = &tests[plan_index].case.run else {
+            unreachable!("a doc index points at a doc test")
+        };
+        let built = build_one(root, plan_index, example, options, per_compile)?;
+        // A decided test never starts a process, so its two events are emitted here; one that will run reports its
+        // start when the runner starts the process.
+        if let (Some(stream), Built::Done(outcome)) = (stream, &built) {
+            stream.test_started(&tests[plan_index]);
+            stream.test_finished(&tests[plan_index], outcome);
+        }
+        Ok(built)
+    };
+    // Warm each package's checked-library (`.ctlib`) and compiled-archive caches sequentially before fanning out
+    // to parallel workers, so a cold cache does not trigger `jobs` redundant full checks and LLVM archive builds at
+    // once (issue #2009).
+    let mut warmed_results = Vec::new();
+    let parallel_doc: Vec<usize>;
+    let queue: &[usize] = if jobs > 1 {
+        let (warmup, rest) = partition_warmup(doc, tests);
+        warmed_results.reserve(warmup.len());
+        for plan_index in warmup {
+            warmed_results.push((plan_index, build_and_emit(plan_index)?));
+        }
+        parallel_doc = rest;
+        &parallel_doc
+    } else {
+        doc
+    };
+    if queue.is_empty() {
+        return Ok(warmed_results);
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results = std::sync::Mutex::new(Vec::new());
+    let results = std::sync::Mutex::new(warmed_results);
     let failure = std::sync::Mutex::new(None::<ExitCode>);
+    let workers = jobs.min(queue.len());
     std::thread::scope(|scope| {
-        for _ in 0..jobs {
+        for _ in 0..workers {
             scope.spawn(|| {
                 loop {
                     let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&plan_index) = doc.get(slot) else { break };
+                    let Some(&plan_index) = queue.get(slot) else { break };
                     if failure.lock().unwrap().is_some() {
                         break;
                     }
-                    let super::Run::Doc(example) = &tests[plan_index].case.run else {
-                        unreachable!("a doc index points at a doc test")
-                    };
-                    match build_one(root, plan_index, example, options, per_compile) {
-                        Ok(built) => {
-                            // A decided test never starts a process, so its two events are emitted here; one that
-                            // will run reports its start when the runner starts the process.
-                            if let (Some(stream), Built::Done(outcome)) = (stream, &built) {
-                                stream.test_started(&tests[plan_index]);
-                                stream.test_finished(&tests[plan_index], outcome);
-                            }
-                            results.lock().unwrap().push((plan_index, built));
-                        }
+                    match build_and_emit(plan_index) {
+                        Ok(built) => results.lock().unwrap().push((plan_index, built)),
                         Err(code) => {
                             *failure.lock().unwrap() = Some(code);
                             break;
@@ -579,6 +600,36 @@ pub(super) fn build(
         Some(code) => Err(code),
         None => Ok(results.into_inner().unwrap()),
     }
+}
+
+/// Splits `doc` into one warmup example per distinct package and the remaining examples. Prefers the first runnable
+/// example (neither `no_run` nor `compile_fail`) so both the `.ctlib` checked state and the compiled library
+/// archive cache are populated before parallel workers start (issue #2009).
+fn partition_warmup(doc: &[usize], tests: &[super::Planned]) -> (Vec<usize>, Vec<usize>) {
+    let mut chosen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut chosen_runnable: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for &plan_index in doc {
+        let case = &tests[plan_index].case;
+        let pkg = case.package.as_str();
+        let runnable = !case.attrs.no_run && !case.attrs.compile_fail;
+        if !chosen.contains_key(pkg) || (runnable && !chosen_runnable.contains(pkg)) {
+            chosen.insert(pkg, plan_index);
+            if runnable {
+                chosen_runnable.insert(pkg);
+            }
+        }
+    }
+    let picked: std::collections::HashSet<usize> = chosen.into_values().collect();
+    let mut warmup = Vec::with_capacity(picked.len());
+    let mut rest = Vec::with_capacity(doc.len().saturating_sub(picked.len()));
+    for &plan_index in doc {
+        if picked.contains(&plan_index) {
+            warmup.push(plan_index);
+        } else {
+            rest.push(plan_index);
+        }
+    }
+    (warmup, rest)
 }
 
 fn default_jobs() -> usize {
@@ -627,7 +678,16 @@ fn build_one(
         verbose: false,
     };
     let FrontEnd {
-        loaded, files, sources, program: checked, diags, rust_libs, link_workspaces: _link_workspaces, ..
+        loaded,
+        files,
+        parsed,
+        libraries,
+        sources,
+        program: checked,
+        diags,
+        rust_libs,
+        link_workspaces: _link_workspaces,
+        ..
     } = match &example.dep {
         Dep::Package(project_dir) => front_end_seeded(&dir, &doc_options, &SourceOverrides::new(), project_dir)?,
         Dep::File | Dep::None => front_end(&dir, &doc_options, &SourceOverrides::new())?,
@@ -669,7 +729,20 @@ fn build_one(
     }
     let checked = checked.expect("no errors means checking produced a program");
     let exe = dir.join("program").with_extension(crate::platform::exe_extension());
-    emit_program(&checked, &sources, name, &exe, &doc_options, &rust_libs, &loaded)?;
+    let libs = crate::library_code::Libraries { checked: &libraries, parsed: &parsed };
+    crate::emit_program_cached(
+        &checked,
+        &sources,
+        name,
+        &exe,
+        &doc_options,
+        &rust_libs,
+        &loaded,
+        None,
+        crate::Product::Program,
+        Some(&libs),
+        None,
+    )?;
     Ok(Built::Exe(exe))
 }
 
@@ -1021,5 +1094,35 @@ use app.{Point}
     fn the_generated_package_names_avoid_the_dependency() {
         assert_eq!(entry_name("app"), "doctest");
         assert_eq!(entry_name("doctest"), "doctest_run");
+    }
+
+    #[test]
+    fn warmup_picks_first_runnable_example_per_package() {
+        let planned = |pkg: &str, no_run: bool, compile_fail: bool| super::super::Planned {
+            case: super::super::TestCase {
+                package: pkg.to_string(),
+                module: String::new(),
+                groups: Vec::new(),
+                name: String::new(),
+                local: String::new(),
+                display: String::new(),
+                path: String::new(),
+                file: String::new(),
+                line: 1,
+                run: super::super::Run::Doc(example(Vec::new(), (0, 0), 1)),
+                attrs: super::super::Attrs { no_run, compile_fail, ..super::super::Attrs::default() },
+            },
+            ignored: false,
+            timeout: None,
+        };
+        let tests = vec![
+            planned("a", true, false),  // 0: no_run
+            planned("a", false, false), // 1: first runnable for `a`
+            planned("a", false, false), // 2: rest
+            planned("b", false, true),  // 3: compile_fail (only option for `b`)
+        ];
+        let (warmup, rest) = partition_warmup(&[0, 1, 2, 3], &tests);
+        assert_eq!(warmup, [1, 3]);
+        assert_eq!(rest, [0, 2]);
     }
 }

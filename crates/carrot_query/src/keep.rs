@@ -9,7 +9,7 @@ use crate::Db;
 use crate::memory::{MemoryCache, Places};
 use carrot_ctlib::codec::{Context, DResult, Decode, Decoder, Encode, Encoder};
 use carrot_ctlib::format::hash64;
-use carrot_diag::{FileId, SourceMap};
+use carrot_diag::{FileId, SharedBytes, SourceMap};
 use carrot_sema::{CheckCache, Edit};
 use carrot_tir::Program;
 use std::collections::HashMap;
@@ -24,10 +24,12 @@ const GENERATIONS: u32 = 256;
 
 /// What an earlier process kept.
 pub(crate) struct Kept {
+    /// The backing `.ctincr` payload buffer, freed when `Kept` (and any lazy syntax/cache references) are dropped.
+    payload: SharedBytes,
     /// The encoded tree of each file whose text is the one it was made from.
-    syntax: HashMap<String, &'static [u8]>,
-    /// The bodies, when they are of the same files under the same options.
-    bodies: Option<Decoder<'static>>,
+    syntax: HashMap<String, SharedBytes>,
+    /// The byte offset in `payload` where the bodies begin, when they are of the same files under the same options.
+    bodies_pos: Option<usize>,
     context: Context,
     generation: u32,
 }
@@ -42,7 +44,9 @@ impl Kept {
         edits: &[Edit],
         sources: &SourceMap,
     ) -> bool {
-        let Some(mut d) = self.bodies.take() else { return false };
+        let Some(pos) = self.bodies_pos.take() else { return false };
+        let tail = &self.payload.as_slice()[pos..];
+        let mut d = self.context.decoder(tail, self.payload.slice(pos..self.payload.len()));
         let read = bodies.read(&mut d, edits, sources).and_then(|()| memory.read(&mut d, edits, sources));
         if read.is_err() {
             bodies.clear();
@@ -61,13 +65,13 @@ pub(crate) fn open(path: &Path, db: &mut Db) -> Option<Kept> {
     if magic != MAGIC || u64::from_le_bytes(*checksum) != hash64(payload) {
         return None;
     }
-    // One program is opened per run, and its bodies are read from the file until the run ends.
-    let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-    read(&bytes[16..], db).ok().flatten()
+    let bytes = SharedBytes::from_vec(bytes);
+    let payload = bytes.slice(16..bytes.len());
+    read(payload, db).ok().flatten()
 }
 
-fn read(payload: &'static [u8], db: &mut Db) -> DResult<Option<Kept>> {
-    let mut d = Decoder::with_table(payload, FileId(0), std::rc::Rc::from([]), Default::default())?;
+fn read(payload: SharedBytes, db: &mut Db) -> DResult<Option<Kept>> {
+    let mut d = Decoder::with_table(&payload, FileId(0), std::rc::Rc::from([]), Default::default())?;
     let generation = u32::decode(&mut d)?;
     if String::decode(&mut d)? != compiler() {
         return Ok(None);
@@ -75,15 +79,22 @@ fn read(payload: &'static [u8], db: &mut Db) -> DResult<Option<Kept>> {
     let same_program = String::decode(&mut d)? == db.identity;
     let mut files = Vec::new();
     for _ in 0..d.count()? {
-        let (path, text) = (String::decode(&mut d)?, d.bytes()?);
-        files.push((path, text, if bool::decode(&mut d)? { Some(d.bytes()?) } else { None }));
+        let path = String::decode(&mut d)?;
+        let text = d.bytes()?;
+        let tree = if bool::decode(&mut d)? {
+            let raw = d.bytes()?;
+            Some(d.lazy_slice(raw).ok_or(carrot_ctlib::format::Error::Malformed("a tree needs shared bytes"))?)
+        } else {
+            None
+        };
+        files.push((path, text, tree));
     }
     let mut syntax = HashMap::new();
     for (path, text, tree) in files {
         let Some(slot) = db.slot_of(&path) else { continue };
         if db.files[slot].text.as_bytes() == text {
             if let Some(tree) = tree {
-                db.load_syntax(FileId(slot as u32), tree);
+                db.load_syntax(FileId(slot as u32), tree.clone());
                 syntax.insert(path, tree);
             }
         } else if same_program {
@@ -91,8 +102,9 @@ fn read(payload: &'static [u8], db: &mut Db) -> DResult<Option<Kept>> {
         }
     }
     let context = d.context();
-    let bodies = (same_program && generation < GENERATIONS).then_some(d);
-    Ok(Some(Kept { syntax, bodies, context, generation }))
+    let bodies_pos = (same_program && generation < GENERATIONS).then_some(d.pos());
+    drop(d);
+    Ok(Some(Kept { payload, syntax, bodies_pos, context, generation }))
 }
 
 /// Writes what the next process needs of `db`, whose analysis made `program`. `kept` is the file this one started from.

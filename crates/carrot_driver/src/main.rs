@@ -1294,8 +1294,8 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
         return build_all_targets(args, options);
     }
     let workspace::Scope::Members { members, named, .. } = &args.scope else {
-        set_one_shot(true);
         if args.lib_only {
+            set_one_shot(true);
             if library::dir_is_library(&args.target) {
                 return match compile(&args.target, Path::new("."), args.output.as_deref(), options) {
                     Ok(_) => ExitCode::SUCCESS,
@@ -1311,6 +1311,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
             return ExitCode::from(1);
         }
         if let Some(ref bin_name) = args.bin_target {
+            set_one_shot(true);
             return match compile_bin(&args.target, Path::new("."), args.output.as_deref(), options, Some(bin_name)) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(code) => code,
@@ -1338,6 +1339,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
                     return ExitCode::SUCCESS;
                 }
                 Ok(bins) if bins.len() == 1 => {
+                    set_one_shot(true);
                     return match compile_bin(
                         &args.target,
                         Path::new("."),
@@ -1356,6 +1358,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
                 }
             }
         }
+        set_one_shot(true);
         return match compile_bin_with_policy(
             &args.target,
             Path::new("."),
@@ -1371,7 +1374,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
     // `--bin` and `--lib` name one kind of target in every selected member (BT11).
     if args.bin_target.is_some() || args.lib_only {
         let profile = &options.profile.dir;
-        set_one_shot(true);
+        set_one_shot(members.len() == 1);
         for member in members {
             let out_dir = carrot_query::workspace::target_dir(&member.dir).join("carrot").join(profile).join("bin");
             if let Err(e) = std::fs::create_dir_all(&out_dir) {
@@ -1450,7 +1453,6 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
 /// member order for a workspace. Each target is built even when an earlier one failed — its diagnostics are
 /// printed by its own compile — and the run ends with one summary naming the targets that failed.
 fn build_all_targets(args: &Args, options: &CompileOptions) -> ExitCode {
-    set_one_shot(true);
     let profile = &options.profile.dir;
     let mut failed: Vec<String> = Vec::new();
     let mut total = 0usize;
@@ -1665,7 +1667,7 @@ fn build_examples(args: &Args, options: &CompileOptions) -> ExitCode {
         eprintln!("error: cannot create {}: {e}", out_dir.display());
         return ExitCode::from(2);
     }
-    set_one_shot(true);
+    set_one_shot(selected.len() == 1);
     for ex in &selected {
         let staged = match targets::stage_wrapper(pkg_dir, ex, &stage_root) {
             Ok(dir) => dir,
@@ -2904,7 +2906,7 @@ pub(crate) fn emit_program(
 /// [`emit_program`] with the object cache of a cacheable build (`spec/target.md`, TG11), and for the product to link:
 /// a program, or a library (`spec/library.md`).
 #[allow(clippy::too_many_arguments)]
-fn emit_program_cached(
+pub(crate) fn emit_program_cached(
     program: &carrot_tir::Program,
     sources: &SourceMap,
     stem: &str,

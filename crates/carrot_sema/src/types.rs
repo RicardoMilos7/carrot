@@ -907,7 +907,15 @@ impl Globals {
     /// `Eq` on `Wrapper<T>` holds when the fields do, which is what a `T: Eq` bound provides (issue #69).
     pub(crate) fn has_eq_in(&self, ty: &Ty, env: &crate::generics::Env) -> bool {
         match ty {
-            Ty::Const(_) | Ty::Unit | Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Error | Ty::Never => true,
+            Ty::Const(_)
+            | Ty::ConstStr(_)
+            | Ty::Unit
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Error
+            | Ty::Never => true,
             // Text compares by value; `String` and `str` compare byte for byte.
             Ty::Str | Ty::String => true,
             Ty::Param(_) | Ty::Projection { .. } => self.env_provides(ty, &crate::generics::Bound::Eq, env),
@@ -988,7 +996,12 @@ impl Globals {
                             e.variants.iter().all(|v| v.fields.iter().all(|f| self.is_clone_in(&f.ty, env)))
                         }))
             }
-            Ty::Fn { .. } | Ty::Any(_) | Ty::Const(_) | Ty::TryFromError { .. } | Ty::FieldOf { .. } => false,
+            Ty::Fn { .. }
+            | Ty::Any(_)
+            | Ty::Const(_)
+            | Ty::ConstStr(_)
+            | Ty::TryFromError { .. }
+            | Ty::FieldOf { .. } => false,
         }
     }
 
@@ -1093,7 +1106,7 @@ impl Globals {
                 return Some(Ty::FieldOf { base: Box::new(base), name: Box::new(Ty::Param(p.into())) });
             }
             FieldName::Known(text) if self.ty_has_param(&base) => {
-                let name = Box::new(Ty::Const(carrot_tir::str_const(&text)));
+                let name = Box::new(Ty::ConstStr(std::sync::Arc::from(text.as_str())));
                 return Some(Ty::FieldOf { base: Box::new(base), name });
             }
             FieldName::Known(text) => text,
@@ -1128,9 +1141,7 @@ impl Globals {
             ast::TypeKind::Path(segs) if segs.len() == 1 && segs[0].args.is_empty() => {
                 let name = &segs[0].name.name;
                 match subst.iter().rev().find(|(n, _)| n == name).map(|(_, t)| t) {
-                    Some(Ty::Const(v)) => {
-                        carrot_tir::const_str(*v).map(|text| (FieldName::Known(text.to_string()), true))
-                    }
+                    Some(Ty::ConstStr(text)) => Some((FieldName::Known(text.to_string()), true)),
                     Some(Ty::Param(_)) => Some((FieldName::Param(name.clone()), true)),
                     _ => None,
                 }
