@@ -1,0 +1,1 @@
+{"name":"bench-express","private":true,"type":"module","dependencies":{"express":"5.3.0","zod":"^4"}}

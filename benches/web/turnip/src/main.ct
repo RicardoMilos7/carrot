@@ -1,0 +1,48 @@
+// The Turnip entry of `benches/web`: the same three routes as every other framework there.
+
+use std.env
+use std.serialize.{Deserialize, Serialize}
+use std.task
+
+use turnip.{App, Json, Path, Validate, email, items, length, nested, range}
+
+struct Message : Serialize {
+    message: String,
+}
+
+struct Item : Deserialize, Validate {
+    #[length(min: 1, max: 20)] sku: String,
+    #[range(min: 1.0, max: 100.0)] quantity: u32,
+    #[range(min: 1.0)] price_cents: u64,
+}
+
+struct Order : Deserialize, Validate {
+    #[email] email: String,
+    #[length(max: 200)] note: Option<String>,
+    #[items(min: 1, max: 50), nested] items: List<Item>,
+}
+
+struct Receipt : Serialize {
+    user_id: u64,
+    lines: usize,
+    total_cents: u64,
+}
+
+fn order(id: u64, body: Json<Order>): Json<Receipt> {
+    let mut total: u64 = 0
+    for item in body.value.items.iter() {
+        total += item.quantity as u64 * item.price_cents
+    }
+    Json { value: Receipt { user_id: id, lines: body.value.items.len(), total_cents: total } }
+}
+
+fn main(): Result<()> {
+    task.set_workers(usize.parse(env.get("WORKERS").unwrap().as_str()).unwrap())
+    // `App.bare` has no middleware, like the other frameworks here; `TURNIP_APP=new` measures the default set.
+    let app = if env.get("TURNIP_APP") == Option.Some("new".to_string()) { App.new() } else { App.bare() }
+    app
+        .get("/api/plaintext", || { "Hello, World!".to_string() })
+        .get("/api/json", || { Json { value: Message { message: "Hello, World!".to_string() } } })
+        .post("/api/users/:id/orders", order)
+        .run()
+}

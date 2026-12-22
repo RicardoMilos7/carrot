@@ -1,0 +1,10 @@
+node_modules/
+target/
+bin/
+obj/
+build/
+.gradle/
+.venv/
+__pycache__/
+storage/
+*.exe

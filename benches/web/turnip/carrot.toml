@@ -1,0 +1,4 @@
+[package]
+name = "bench_turnip"
+version = "0.0.0"
+edition = "2027"
