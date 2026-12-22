@@ -33,7 +33,10 @@ Use the target that matches the device or emulator's processor, not the
 processor of your development computer. Build artifacts live under
 `target/radish/<canonical-target>/<debug-or-release>/` by default. Give
 the app a reverse-DNS identifier in `[app].identifier`; this becomes its
-Android application ID or iOS bundle ID.
+Android application ID or iOS bundle ID. Use labels made of ASCII
+letters and digits, starting with a letter, to keep one ID portable.
+Use `[mobile].build-number` (1–9999, default 1) for the Android version
+code and iOS bundle build number; it is separate from `app.version`.
 
 ## Android
 
@@ -58,8 +61,15 @@ For an x86-64 emulator substitute `android-emulator` for `android`.
 If more than one device is present, pass `--device SERIAL` to `dev`.
 A debug APK can be installed with `adb install -r <path-to-apk>` as well.
 Hot reload is not implied by `dev` on mobile; run it again after editing
-to rebuild and relaunch. Check distribution signing separately from a
-successful debug installation.
+to rebuild and relaunch.
+
+Debug APKs use a development signing key. `radish build --release`
+emits an unsigned APK unless your environment supplies
+`RADISH_ANDROID_KEYSTORE`, `RADISH_ANDROID_KEY_ALIAS`, and
+`RADISH_ANDROID_STORE_PASSWORD`. Set `RADISH_ANDROID_KEY_PASSWORD`
+only if the key has a separate password. Keep the keystore and passwords
+out of the project and source control. A signed APK is not a Play Store
+bundle.
 
 ## iOS Simulator
 
@@ -76,10 +86,13 @@ radish dev --target ios-simulator --device <simulator-uuid> \
   --project packages/radish/examples/mobile-counter
 ```
 
-Pass `--target ios` to build for a real device instead. Device signing
-and provisioning require a matching bundle identifier, an appropriate
-certificate and provisioning profile in Xcode, and a device configured
-for development. A Simulator build is not installable on an iPhone,
+Pass `--target ios` to build for an iOS 15+ device instead. Without
+credentials the CLI can build an unsigned device bundle but cannot
+install it. Set `RADISH_IOS_SIGN_IDENTITY` to a suitable installed
+signing identity and `RADISH_IOS_PROFILE` to the provisioning profile
+for the exact bundle identifier. For device `dev`, pass `--device`
+with the identifier from `xcrun devicectl list devices` and use a
+device configured for development. A Simulator build is not installable on an iPhone,
 and a Simulator launch is not a test of a signed device bundle or an
 App Store submission.
 

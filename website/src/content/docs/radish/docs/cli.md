@@ -99,6 +99,9 @@ width = 800
 height = 600
 renderer = "auto"
 
+[mobile]
+build-number = 1
+
 [assets]
 paths = []
 
@@ -123,6 +126,7 @@ depends = []
 | `build.out-dir` | Project-relative root for generated output. |
 | `window.width`, `window.height` | Default logical window dimensions, from 1 through 8192 each. For a browser app these are CSS pixels. |
 | `window.renderer` | `auto`, `gpu`, or `software`. Browser GPU rendering still falls back when unavailable; software selects Canvas 2D. |
+| `mobile.build-number` | Android version code and iOS bundle build number, from 1 through 9999. Increment this separately from `app.version` for mobile updates. |
 | `assets.paths` | Project-relative files or directories for the development preview and bundles. Do not include symlinks or an output directory. |
 | `dev.watch` | Extra project-relative paths to watch in development. |
 | `dev.debounce-ms` | Time to wait for edits to settle before rebuilding, from 25 through 10000 milliseconds. |
