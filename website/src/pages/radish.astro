@@ -5,7 +5,7 @@ import '../styles/radish-home.css';
 import LiveExample from '../components/radish/LiveExample.astro';
 const base = import.meta.env.BASE_URL;
 const title = 'Radish';
-const description = 'Radish is the Elm-style UI framework for desktop and browser apps, built in Carrot.';
+const description = 'Radish is the Elm-style UI framework for desktop, browser, and mobile apps, built in Carrot.';
 const radish = (path = '') => base + 'radish/' + path;
 const guideHref = (doc: string) => {
     const [page, anchor] = doc.split('#');
@@ -135,7 +135,7 @@ const guides = [
             <div class="pitch">
                 <h1 class="pop-label" id="dui-title">Radish · A UI framework for Carrot</h1>
                 <p class="headline">One model.<br /><em>Two homes.</em></p>
-                <p class="summary">Build desktop and browser apps in Carrot. Radish keeps your state, messages and views in one place.</p>
+                <p class="summary">Build desktop, browser, and mobile apps in Carrot. Radish keeps your state, messages and views in one place.</p>
                 <div class="pop-actions">
                     <a href={radish('docs/')}>Get started <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
                     <a href={radish('examples/')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Examples</a>

@@ -45,7 +45,7 @@ for (const page of [html, examples, architecture, start]) {
     assert.match(page, /data-radish-theme/);
 }
 const carrot = read('index.html');
-assert.match(carrot, /Explore Radish, the desktop and browser UI framework/);
+assert.match(carrot, /Explore Radish, the UI framework for desktop, browser, and mobile/);
 
 // The gallery leads with playable programs while keeping the original captures as fallbacks.
 assert.ok(examples.includes('WebGPU + Canvas 2D'));
@@ -79,6 +79,13 @@ assert.match(start, /href="[^"]*\/radish\/docs\/cli\/"/);
 assert.match(cli, /href="[^"]*\/radish\/docs\/cli\/" aria-current="page"/);
 for (const section of ['install-the-cli', 'configure-radishtoml', 'develop-with-live-reload', 'bundle-a-release', 'project-commands', 'developer-utilities']) {
     assert.ok(cli.includes(`id="${section}"`), `missing Radish CLI docs section: ${section}`);
+}
+
+const mobile = read('radish/docs/mobile/index.html');
+assert.match(start, /href="[^"]*\/radish\/docs\/mobile\/"/);
+assert.match(mobile, /href="[^"]*\/radish\/docs\/mobile\/" aria-current="page"/);
+for (const section of ['android', 'ios-simulator', 'validate-the-integration']) {
+    assert.ok(mobile.includes(`id="${section}"`), `missing Radish mobile docs section: ${section}`);
 }
 
 const docRoutes = readdirSync(new URL('../src/content/docs/radish/docs/', import.meta.url), { recursive: true })
