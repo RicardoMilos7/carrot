@@ -90,7 +90,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:20c6160fa467f95ab66d4d05170974af0d30b4a9428c9d493dbf9e07a5ff15bf"
+checksum = "sha256:c6dff6c73c28e1cf2bdd8609e02e86ad7cf51a934c2919eda6c2e08b3759101d"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -233,7 +233,7 @@ dependencies = ["linux", "macos", "windows"]
 name = "template"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:46ba25c28c9a60df085a8ef3f14bca8463883df0028ca9dc21bb4f292af96574"
+checksum = "sha256:9f32b1ab4e071abaa6fb5bf2eac6fb972481fc7f0f9ba6deaa78a4b4bf38c52a"
 dependencies = ["html", "json"]
 
 [[package]]
@@ -254,7 +254,7 @@ dependencies = []
 name = "turnip"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:42e020ccb401ea48147c2333a954c8780cf585def271f9c01c86f28a19864391"
+checksum = "sha256:bad5d1c2e373e9b61ec064aa594f99a0b528d4afc9c72cf8db1f51e426fb80bd"
 dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "sqlite", "tempfile", "template", "tls", "url", "uuid", "websocket"]
 
 [[package]]
@@ -282,7 +282,7 @@ dependencies = ["crypto", "rand"]
 name = "websocket"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:42db6ef91b3347a79461cd0947299cec6c8060fd29edbc38836826523f886384"
+checksum = "sha256:13bf02f2b105aa830b85773baefed6cfb71478b1b5457270a16c3321d55485bf"
 dependencies = ["crypto", "http", "tls", "url"]
 
 [[package]]

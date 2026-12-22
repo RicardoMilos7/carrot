@@ -6,7 +6,7 @@ version = 1
 name = "crypto"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:27e831d19595db10d1f944314781a8b3054c73fe0b4d2087ea4b69f5deec90c5"
+checksum = "sha256:1958bbcf3b6ad0853e38b76a91ae37cb28492f252dc226eb54a4d2c53ff123bd"
 dependencies = []
 
 [[package]]
@@ -18,14 +18,14 @@ dependencies = ["websocket"]
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:e91084f6cbc8e026fbd668f42969a2805e701ae6e828c6a8a9ee6a0b1a3f553d"
+checksum = "sha256:c6dff6c73c28e1cf2bdd8609e02e86ad7cf51a934c2919eda6c2e08b3759101d"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:cd69ebc392d655a399de07bfe2ee5ebee27bfb6061f8c5bfd8e177b24a040047"
+checksum = "sha256:3002c0e94ddb46a2a0c6258777a9bc1c6855bd90b52f54eeb55c6034e12bbcd3"
 dependencies = []
 
 [[package]]
@@ -51,7 +51,7 @@ dependencies = ["crypto"]
 name = "tls"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:bcd6ced6b8b9b1e45da2c599b42f8ded3e7b892c2dc7d74e28bf43b5ad7bdac6"
+checksum = "sha256:69ffabf9fbd7f7aa2b96078c9bd82426cd13ee3b7d46523a30e7a5cfbffafad4"
 dependencies = ["openssl_link"]
 
 [[package]]
@@ -65,5 +65,5 @@ dependencies = ["json"]
 name = "websocket"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:56e77bc023eabcaf96e1b38cfe8153f2f5762f6af4b4c489d7ed68eb25317e02"
+checksum = "sha256:13bf02f2b105aa830b85773baefed6cfb71478b1b5457270a16c3321d55485bf"
 dependencies = ["crypto", "http", "tls", "url"]

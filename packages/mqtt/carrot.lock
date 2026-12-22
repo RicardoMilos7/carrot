@@ -20,7 +20,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:20c6160fa467f95ab66d4d05170974af0d30b4a9428c9d493dbf9e07a5ff15bf"
+checksum = "sha256:c6dff6c73c28e1cf2bdd8609e02e86ad7cf51a934c2919eda6c2e08b3759101d"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -72,7 +72,7 @@ dependencies = ["json"]
 name = "websocket"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:42db6ef91b3347a79461cd0947299cec6c8060fd29edbc38836826523f886384"
+checksum = "sha256:13bf02f2b105aa830b85773baefed6cfb71478b1b5457270a16c3321d55485bf"
 dependencies = ["crypto", "http", "tls", "url"]
 
 [[package]]

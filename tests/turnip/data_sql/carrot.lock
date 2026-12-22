@@ -95,7 +95,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:3cb1326fe83d503888ede07193631d6f086028307310d51f7eee96c14dc4463f"
+checksum = "sha256:c6dff6c73c28e1cf2bdd8609e02e86ad7cf51a934c2919eda6c2e08b3759101d"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -116,7 +116,7 @@ dependencies = []
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:cd69ebc392d655a399de07bfe2ee5ebee27bfb6061f8c5bfd8e177b24a040047"
+checksum = "sha256:3002c0e94ddb46a2a0c6258777a9bc1c6855bd90b52f54eeb55c6034e12bbcd3"
 dependencies = []
 
 [[package]]
@@ -233,7 +233,7 @@ dependencies = ["linux", "macos", "windows"]
 name = "template"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0d5d9029705c7c2eae65a486fd5226d0522ff2323c27b39e2907cb378236ea76"
+checksum = "sha256:9f32b1ab4e071abaa6fb5bf2eac6fb972481fc7f0f9ba6deaa78a4b4bf38c52a"
 dependencies = ["html", "json"]
 
 [[package]]
@@ -254,8 +254,8 @@ dependencies = []
 name = "turnip"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b7b07fb11b16da304c777ed9ff1eb82ad488169ad1f68dcc7b810129a837760d"
-dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "tempfile", "template", "tls", "url", "uuid", "websocket"]
+checksum = "sha256:bad5d1c2e373e9b61ec064aa594f99a0b528d4afc9c72cf8db1f51e426fb80bd"
+dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "sqlite", "tempfile", "template", "tls", "url", "uuid", "websocket"]
 
 [[package]]
 name = "unicode"
@@ -282,7 +282,7 @@ dependencies = ["crypto", "rand"]
 name = "websocket"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:42db6ef91b3347a79461cd0947299cec6c8060fd29edbc38836826523f886384"
+checksum = "sha256:13bf02f2b105aa830b85773baefed6cfb71478b1b5457270a16c3321d55485bf"
 dependencies = ["crypto", "http", "tls", "url"]
 
 [[package]]
