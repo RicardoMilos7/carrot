@@ -18,6 +18,7 @@ typedef struct {
     RadishAndroidPresenter presenter;
     ANativeWindow *window;
     pthread_t thread;
+    jlong token;
     enum RadishAndroidRenderer renderer;
     bool started;
     bool resumed;
@@ -28,11 +29,11 @@ typedef struct {
  * Activity task; keep this guard to reject overlap during Activity recreation.
  * All host calls, including text and accessibility, stay on the main looper. */
 static RadishAndroidSession *owner;
+static jlong next_token = 1;
 
 static RadishAndroidSession *session(jlong token) {
-    RadishAndroidSession *candidate = (RadishAndroidSession *)(uintptr_t)token;
-    return candidate && candidate == owner && pthread_equal(pthread_self(), owner->thread)
-        ? candidate : NULL;
+    return owner && token == owner->token && pthread_equal(pthread_self(), owner->thread)
+        ? owner : NULL;
 }
 
 static void detach(RadishAndroidSession *s) {
@@ -46,14 +47,15 @@ JNIEXPORT jlong JNICALL Java_org_radish_host_RadishActivity_nativeCreate(
     JNIEnv *env, jclass type, jint renderer) {
     (void)env;
     (void)type;
-    if (owner || renderer < RADISH_ANDROID_AUTO || renderer > RADISH_ANDROID_SOFTWARE ||
+    if (owner || next_token == INT64_MAX || renderer < RADISH_ANDROID_AUTO || renderer > RADISH_ANDROID_SOFTWARE ||
         radish_mobile_abi_version() != RADISH_MOBILE_ABI_VERSION) return 0;
     RadishAndroidSession *s = calloc(1, sizeof(*s));
     if (!s) return 0;
     s->thread = pthread_self();
+    s->token = next_token++;
     s->renderer = (enum RadishAndroidRenderer)renderer;
     owner = s;
-    return (jlong)(uintptr_t)s;
+    return s->token;
 }
 
 JNIEXPORT void JNICALL Java_org_radish_host_RadishActivity_nativeDestroy(
