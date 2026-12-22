@@ -1,7 +1,7 @@
 // RFC 6455 WebSocket opening handshake on top of `http` wire parsing and `crypto.sha1`.
 
 priv use crypto.{sha1}
-priv use http.{ParseMode, parse_request_head, parse_response_head}
+priv use http.{Headers, ParseMode, ServerRequest, parse_request_head, parse_response_head}
 priv use url.Url
 
 priv use errors.{WsError}
@@ -225,7 +225,19 @@ fn validate_client_request(head_bytes: [u8]): Result<ServerHandshake, WsError> {
     if head.method.to_text() != "GET" {
         return Result.Err(WsError.HandshakeFailed(format("expected GET, got {}", head.method.to_text())))
     }
-    match head.headers.get("Upgrade") {
+    let (key, protocols) = __check_upgrade_headers(&head.headers)?
+    let accept = compute_accept_key(key.as_str())
+    Result.Ok(ServerHandshake {
+        target: head.target,
+        key,
+        accept,
+        protocols,
+    })
+}
+
+// The checks of a request head that do not depend on how it was parsed.
+priv fn __check_upgrade_headers(headers: &Headers): Result<(String, List<String>), WsError> {
+    match headers.get("Upgrade") {
         Option.Some(val) => {
             if !header_has_token(val, "websocket") {
                 return Result.Err(WsError.HandshakeFailed(format("invalid Upgrade header '{}'", val)))
@@ -233,7 +245,7 @@ fn validate_client_request(head_bytes: [u8]): Result<ServerHandshake, WsError> {
         }
         Option.None => return Result.Err(WsError.HandshakeFailed("missing Upgrade header".to_string())),
     }
-    match head.headers.get("Connection") {
+    match headers.get("Connection") {
         Option.Some(val) => {
             if !header_has_token(val, "upgrade") {
                 return Result.Err(WsError.HandshakeFailed(format("invalid Connection header '{}'", val)))
@@ -241,7 +253,7 @@ fn validate_client_request(head_bytes: [u8]): Result<ServerHandshake, WsError> {
         }
         Option.None => return Result.Err(WsError.HandshakeFailed("missing Connection header".to_string())),
     }
-    match head.headers.get("Sec-WebSocket-Version") {
+    match headers.get("Sec-WebSocket-Version") {
         Option.Some(val) => {
             if val.trim() != "13" {
                 return Result.Err(WsError.HandshakeFailed(format("unsupported Sec-WebSocket-Version '{}'", val)))
@@ -249,7 +261,7 @@ fn validate_client_request(head_bytes: [u8]): Result<ServerHandshake, WsError> {
         }
         Option.None => return Result.Err(WsError.HandshakeFailed("missing Sec-WebSocket-Version header".to_string())),
     }
-    let key = match head.headers.get("Sec-WebSocket-Key") {
+    let key = match headers.get("Sec-WebSocket-Key") {
         Option.Some(val) => {
             let trimmed = val.trim()
             if trimmed.is_empty() {
@@ -261,7 +273,7 @@ fn validate_client_request(head_bytes: [u8]): Result<ServerHandshake, WsError> {
     }
 
     let mut protocols = List<String>.new()
-    match head.headers.get("Sec-WebSocket-Protocol") {
+    match headers.get("Sec-WebSocket-Protocol") {
         Option.Some(val) => {
             for part in val.split(",") {
                 let p = part.trim()
@@ -273,9 +285,18 @@ fn validate_client_request(head_bytes: [u8]): Result<ServerHandshake, WsError> {
         Option.None => {}
     }
 
+    Result.Ok((key, protocols))
+}
+
+// The same checks for a request `http.Server` already parsed.
+fn __check_upgrade_request(req: &ServerRequest): Result<ServerHandshake, WsError> {
+    if req.method.to_text() != "GET" {
+        return Result.Err(WsError.HandshakeFailed(format("expected GET, got {}", req.method.to_text())))
+    }
+    let (key, protocols) = __check_upgrade_headers(&req.headers)?
     let accept = compute_accept_key(key.as_str())
     Result.Ok(ServerHandshake {
-        target: head.target,
+        target: req.target.clone(),
         key,
         accept,
         protocols,

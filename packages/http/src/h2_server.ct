@@ -1,0 +1,2261 @@
+// The HTTP/2 side of `Server` (RFC 9113, spec/http2.md): one connection task owns the transport, reads frames, and is
+// the only writer; a second task waits for the socket to become readable; and each request runs in a task of its own,
+// which talks to the connection through one channel.
+
+priv use body.{BodyMode, BodySource, RequestBody, __H2Body, __h2_request_body}
+priv use date.{write_decimal, write_http_date}
+priv use encode.{__Framing}
+priv use errors.{HttpError}
+priv use h2_errors.{H2Error, H2ErrorCode}
+priv use h2_hpack.{HpackDecoder, HpackEncoder, HpackHeader, hpack_encode_int}
+priv use handler.{Handler, ServerBody, ServerRequest, ServerResponse}
+priv use headers.{Headers}
+priv use method.{Method}
+priv use middleware.{error_to_response}
+priv use poll.{__Waited, __wait_readable}
+priv use response.{Transport}
+priv use server.{ServerConfig}
+priv use wire.{RequestHead}
+
+// ----- limits --------------------------------------------------------------------------------------------------
+
+/// What one HTTP/2 connection may use and send (spec/http2.md, H2-8). The header list and header count limits are
+/// `ServerConfig.max_header_bytes` and `max_headers`, and the body limit is `max_body_bytes`, as for HTTP/1.1.
+///
+/// ```
+/// use http
+/// let mut limits = http.Http2Limits.new()
+/// limits.max_concurrent_streams = 32
+/// let config = http.ServerConfig.new().http2(true).http2_limits(limits)
+/// assert_eq(config.http2_limits.max_concurrent_streams, 32)
+/// ```
+struct Http2Limits : Copy, Clone, Eq, Debug {
+    /// `SETTINGS_MAX_CONCURRENT_STREAMS` (100). A stream still counts while its handler runs, even after a reset.
+    max_concurrent_streams: u32,
+    /// The receive window of each stream: how much of a body may be in flight or unread (256 KiB).
+    initial_window_size: u32,
+    /// The receive window of the connection, at least 65535 (1 MiB).
+    connection_window_size: u32,
+    /// Streams a client may reset, or have refused as malformed or too many, in one `flood_window` (200).
+    max_resets: u32,
+    /// `SETTINGS`, `PING`, `PRIORITY`, empty `DATA`, and unknown frames in one `flood_window` (1000).
+    max_control_frames: u32,
+    /// The period `max_resets` and `max_control_frames` count over (30 seconds).
+    flood_window: Duration,
+    /// `CONTINUATION` frames that may follow one `HEADERS` frame (32).
+    max_continuations: u32,
+    /// How long a response may wait for flow-control window without sending 16 KiB (30 seconds); `None` waits for
+    /// ever.
+    stall_timeout: Option<Duration>,
+    /// Requests served by one connection before it sends `GOAWAY` (10000).
+    max_streams_per_connection: u32,
+}
+
+Http2Limits {
+    /// The default limits.
+    ///
+    /// ```
+    /// use http
+    /// assert_eq(http.Http2Limits.new().max_concurrent_streams, 100)
+    /// ```
+    fn new(): Http2Limits {
+        Http2Limits {
+            max_concurrent_streams: 100,
+            initial_window_size: 262144,
+            connection_window_size: 1048576,
+            max_resets: 200,
+            max_control_frames: 1000,
+            flood_window: Duration.from_secs(30),
+            max_continuations: 32,
+            stall_timeout: Option.Some(Duration.from_secs(30)),
+            max_streams_per_connection: 10000,
+        }
+    }
+}
+
+// ----- protocol constants --------------------------------------------------------------------------------------
+
+const __H2_DATA: u8 = 0
+const __H2_HEADERS: u8 = 1
+const __H2_PRIORITY: u8 = 2
+const __H2_RST_STREAM: u8 = 3
+const __H2_SETTINGS: u8 = 4
+const __H2_PUSH_PROMISE: u8 = 5
+const __H2_PING: u8 = 6
+const __H2_GOAWAY: u8 = 7
+const __H2_WINDOW_UPDATE: u8 = 8
+const __H2_CONTINUATION: u8 = 9
+
+const __H2_END_STREAM: u8 = 0x1
+const __H2_ACK: u8 = 0x1
+const __H2_END_HEADERS: u8 = 0x4
+const __H2_PADDED: u8 = 0x8
+const __H2_PRIORITY_FLAG: u8 = 0x20
+
+// The largest frame accepted and sent: the protocol's default, which needs no negotiation.
+priv const __FRAME_SIZE: usize = 16384
+priv const __PROTOCOL_WINDOW: i64 = 65535
+priv const __MAX_WINDOW: i64 = 2147483647
+// Frames collected before they are written.
+priv const __BATCH: usize = 65536
+priv const __PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+// Whether `bytes` can still be the start of the client preface.
+fn __preface_prefix(bytes: [u8]): bool {
+    let preface = __PREFACE.as_bytes()
+    let n = if bytes.len() < preface.len() { bytes.len() } else { preface.len() }
+    for i in 0..n {
+        if bytes[i] != preface[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn __preface_len(): usize {
+    __PREFACE.len()
+}
+
+// ----- a second descriptor for the reader ----------------------------------------------------------------------
+
+// The reactor takes one wait per descriptor. The reader waits on a duplicate of the socket, so a write that waits for
+// room on the original is never refused while the reader is parked.
+c {
+    priv fn dup(oldfd: i32): i32
+    priv fn close(fd: i32): i32
+    priv fn GetCurrentProcessId(): u32
+    priv fn WSADuplicateSocketW(socket: usize, process: u32, info: CPtr<u8>): i32
+    priv fn WSASocketW(family: i32, kind: i32, protocol: i32, info: CPtr<u8>, group: u32, flags: u32): usize
+    priv fn closesocket(socket: usize): i32
+}
+
+priv fn __duplicate_socket(fd: i64): Option<i64> {
+    if target.os == target.Os.Windows {
+        // A `WSAPROTOCOL_INFOW` is 628 bytes.
+        let mut info = List<u8>.new()
+        for _ in 0..1024 {
+            info.push(0)
+        }
+        unsafe {
+            if WSADuplicateSocketW(fd as usize, GetCurrentProcessId(), (&mut info[0]) as CPtr<u8>) != 0 {
+                return Option.None
+            }
+            // -1 is `FROM_PROTOCOL_INFO`; 1 is `WSA_FLAG_OVERLAPPED`.
+            let copy = WSASocketW(-1, -1, -1, (&mut info[0]) as CPtr<u8>, 0, 1)
+            let signed = copy as i64
+            if signed < 0 {
+                return Option.None
+            }
+            Option.Some(signed)
+        }
+    } else {
+        let copy = unsafe { dup(fd as i32) }
+        if copy < 0 {
+            return Option.None
+        }
+        Option.Some(copy as i64)
+    }
+}
+
+priv fn __close_duplicate(fd: i64) {
+    if target.os == target.Os.Windows {
+        unsafe {
+            let _ = closesocket(fd as usize)
+        }
+    } else {
+        unsafe {
+            let _ = close(fd as i32)
+        }
+    }
+}
+
+// ----- what tasks tell the connection ----------------------------------------------------------------------------
+
+// Bytes of a response that wait for window.
+enum __H2Segment {
+    Empty,
+    Owned(List<u8>),
+    Shared(Shared<List<u8>>),
+}
+
+__H2Segment {
+    fn size(&self): usize {
+        match *self {
+            __H2Segment.Empty => 0,
+            __H2Segment.Owned(data) => data.len(),
+            __H2Segment.Shared(data) => data.get().len(),
+        }
+    }
+}
+
+enum __H2Event {
+    /// The socket has something to read.
+    Readable,
+    /// A response head, with the whole body unless `streaming`.
+    Head {
+        id: u32,
+        fields: List<HpackHeader>,
+        cookies: List<String>,
+        has_date: bool,
+        body: __H2Segment,
+        trailers: List<HpackHeader>,
+        streaming: bool,
+    },
+    Chunk {
+        id: u32,
+        data: List<u8>,
+    },
+    End {
+        id: u32,
+        trailers: List<HpackHeader>,
+    },
+    Fail {
+        id: u32,
+    },
+    /// The handler read this much of a streamed body.
+    Consumed {
+        id: u32,
+        count: usize,
+    },
+    /// The handler wants a body the client announced with `Expect: 100-continue`.
+    Continue {
+        id: u32,
+    },
+    /// The task of a stream ended.
+    Done {
+        id: u32,
+    },
+}
+
+// ----- request -------------------------------------------------------------------------------------------------
+
+priv struct __H2Request {
+    req: ServerRequest,
+    content_length: Option<u64>,
+    expect: bool,
+    unknown_expectation: bool,
+}
+
+priv fn __valid_value(value: str): bool {
+    let bytes = value.as_bytes()
+    for b in bytes {
+        if b == 0 || b == 10 || b == 13 {
+            return false
+        }
+    }
+    if bytes.len() > 0 {
+        let first = bytes[0]
+        let last = bytes[bytes.len() - 1]
+        if first == 32 || first == 9 || last == 32 || last == 9 {
+            return false
+        }
+    }
+    true
+}
+
+// A field name in a request or a trailer: a lowercase token.
+priv fn __valid_name(name: str): bool {
+    if name.len() == 0 {
+        return false
+    }
+    for b in name.bytes() {
+        if b <= 32 || b >= 127 || (b >= 65 && b <= 90) || b == 58 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn __connection_specific(name: str): bool {
+    match name {
+        "connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade" => true,
+        else => false,
+    }
+}
+
+priv fn __digits(value: str): Option<u64> {
+    if value.len() == 0 || value.len() > 18 {
+        return Option.None
+    }
+    let mut n: u64 = 0
+    for b in value.bytes() {
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        n = n * 10 + ((b - 48) as u64)
+    }
+    Option.Some(n)
+}
+
+// The request a decoded header block describes; `None` when it is malformed (RFC 9113, 8.1 to 8.3).
+priv fn __h2_build_request(fields: &List<HpackHeader>, peer: str): Option<__H2Request> {
+    let mut method = String.new()
+    let mut scheme = String.new()
+    let mut authority = String.new()
+    let mut path = String.new()
+    let mut seen: u8 = 0
+    let mut regular = false
+    let mut headers = Headers.new()
+    let mut cookie = String.new()
+    let mut host = String.new()
+    let mut content_length: Option<u64> = Option.None
+    let mut expect = false
+    let mut unknown_expectation = false
+    for i in 0..fields.len() {
+        let field = &fields[i]
+        let name = field.name.as_str()
+        let value = field.value.as_str()
+        if !__valid_value(value) {
+            return Option.None
+        }
+        if name.starts_with(":") {
+            if regular {
+                return Option.None
+            }
+            let bit: u8 = match name {
+                ":method" => 1,
+                ":scheme" => 2,
+                ":authority" => 4,
+                ":path" => 8,
+                else => return Option.None,
+            }
+            if (seen & bit) != 0 {
+                return Option.None
+            }
+            seen = seen | bit
+            match bit {
+                1 => method = value.to_string(),
+                2 => scheme = value.to_string(),
+                4 => authority = value.to_string(),
+                else => path = value.to_string(),
+            }
+            continue
+        }
+        regular = true
+        if !__valid_name(name) || __connection_specific(name) {
+            return Option.None
+        }
+        if name == "te" && value != "trailers" {
+            return Option.None
+        }
+        if name == "cookie" {
+            if cookie.len() > 0 {
+                cookie.push_str("; ")
+            }
+            cookie.push_str(value)
+            continue
+        }
+        if name == "host" {
+            if host.len() > 0 && host.as_str() != value {
+                return Option.None
+            }
+            host = value.to_string()
+            continue
+        }
+        if name == "content-length" {
+            let Option.Some(n) = __digits(value) else {
+                return Option.None
+            }
+            if let Option.Some(other) = content_length {
+                if other != n {
+                    return Option.None
+                }
+                continue
+            }
+            content_length = Option.Some(n)
+        }
+        if name == "expect" {
+            if value.eq_ignore_ascii_case("100-continue") {
+                expect = true
+            } else {
+                unknown_expectation = true
+            }
+        }
+        if headers.add(name, value).is_err() {
+            return Option.None
+        }
+    }
+    if (seen & 1) == 0 || method.len() == 0 {
+        return Option.None
+    }
+    let connect = method.as_str() == "CONNECT"
+    if connect {
+        if (seen & 14) != 4 || authority.len() == 0 {
+            return Option.None
+        }
+        path = authority.clone()
+    } else {
+        if (seen & 10) != 10 || scheme.len() == 0 || path.len() == 0 {
+            return Option.None
+        }
+        if !path.as_str().starts_with("/") && !(path.as_str() == "*" && method.as_str() == "OPTIONS") {
+            return Option.None
+        }
+    }
+    if authority.len() > 0 && host.len() > 0 && authority.as_str() != host.as_str() {
+        return Option.None
+    }
+    let name = if authority.len() > 0 { authority } else { host }
+    if name.len() > 0 && headers.add("host", name.as_str()).is_err() {
+        return Option.None
+    }
+    if cookie.len() > 0 && headers.add("cookie", cookie.as_str()).is_err() {
+        return Option.None
+    }
+    let parsed = match Method.parse(method.as_str()) {
+        Result.Ok(m) => m,
+        Result.Err(_) => return Option.None,
+    }
+    let head = RequestHead { method: parsed, target: path, minor: 1, headers: headers }
+    let mut req = ServerRequest.from_head(head, List<u8>.new(), peer)
+    req.extensions.insert("http.version", "2")
+    Option.Some(__H2Request {
+        req: req,
+        content_length: content_length,
+        expect: expect,
+        unknown_expectation: unknown_expectation,
+    })
+}
+
+// ----- response ------------------------------------------------------------------------------------------------
+
+priv fn __trailer_fields(trailers: &Headers): List<HpackHeader> {
+    let mut out = List<HpackHeader>.new()
+    for field in trailers.as_slice() {
+        let name = field.name.to_lowercase()
+        if __connection_specific(name.as_str()) || name.as_str() == "content-length" {
+            continue
+        }
+        out.push(HpackHeader { name: name, value: field.value.clone() })
+    }
+    out
+}
+
+priv fn __decimal(value: u64): String {
+    let mut out = List<u8>.new()
+    write_decimal(&mut out, value)
+    String.from_utf8_lossy(out.as_slice())
+}
+
+priv struct __H2Outgoing {
+    fields: List<HpackHeader>,
+    cookies: List<String>,
+    has_date: bool,
+    body: __H2Segment,
+    trailers: List<HpackHeader>,
+    stream: Option<any BodySource>,
+    counted: Option<u64>,
+}
+
+priv fn __h2_response(resp: ServerResponse, is_head: bool): __H2Outgoing {
+    // RFC 9113 removed `101`, so there is no connection to hand to an upgrade handler.
+    let resp = if resp.status == 101 {
+        ServerResponse.error(501, "protocol upgrade is not available over HTTP/2")
+    } else if resp.status < 200 || resp.status > 999 {
+        ServerResponse.error(500, "internal server error")
+    } else {
+        resp
+    }
+    let framing = __Framing.of(&resp, is_head, 1)
+    let mut fields = List<HpackHeader>.new()
+    fields.push(HpackHeader { name: ":status".to_string(), value: __decimal(resp.status as u64) })
+    let mut cookies = List<String>.new()
+    let mut has_date = false
+    let keeps_length = framing == __Framing.NotModified || framing == __Framing.HeadEmpty
+    for field in resp.headers.as_slice() {
+        let name = field.name.to_lowercase()
+        if __connection_specific(name.as_str()) || name.as_str() == "te" {
+            continue
+        }
+        if name.as_str() == "content-length" && !keeps_length {
+            continue
+        }
+        if name.as_str() == "set-cookie" {
+            cookies.push(field.value.clone())
+            continue
+        }
+        if name.as_str() == "date" {
+            has_date = true
+        }
+        fields.push(HpackHeader { name: name, value: field.value.clone() })
+    }
+    if let __Framing.Length(n) = framing {
+        fields.push(HpackHeader { name: "content-length".to_string(), value: __decimal(n) })
+    }
+    let mut out = __H2Outgoing {
+        fields: fields,
+        cookies: cookies,
+        has_date: has_date,
+        body: __H2Segment.Empty,
+        trailers: List<HpackHeader>.new(),
+        stream: Option.None,
+        counted: Option.None,
+    }
+    if is_head || framing == __Framing.None || keeps_length {
+        return out
+    }
+    match resp.body {
+        ServerBody.Bytes(data) => out.body = __H2Segment.Owned(data),
+        ServerBody.Shared(data) => out.body = __H2Segment.Shared(data.list.clone()),
+        ServerBody.Chunked { chunks, trailers } => {
+            let mut all = List<u8>.new()
+            for chunk in chunks.iter() {
+                all.extend_from_slice(chunk.as_slice())
+            }
+            out.body = __H2Segment.Owned(all)
+            out.trailers = __trailer_fields(&trailers)
+        }
+        ServerBody.Stream(stream) => {
+            out.stream = stream.take()
+            out.counted = stream.length()
+        }
+        ServerBody.Empty | ServerBody.Upgrade(_) => {}
+    }
+    out
+}
+
+// ----- the task of one stream ----------------------------------------------------------------------------------
+
+priv struct __H2Task {
+    id: u32,
+    req: ServerRequest,
+    body: Option<RequestBody>,
+    events: Channel<__H2Event>,
+    ack: Channel<bool>,
+    cancelled: Shared<AtomicBool>,
+    stop: Shared<AtomicBool>,
+    cut: Shared<AtomicBool>,
+}
+
+priv fn __h2_run<H>(handler: Shared<H>, task: __H2Task) where H: Handler {
+    let id = task.id
+    let events = task.events.clone()
+    __h2_answer(handler.get(), task)
+    let _ = events.send(__H2Event.Done { id: id })
+}
+
+priv fn __h2_answer<H>(handler: &H, task: __H2Task) where H: Handler {
+    let __H2Task { id, req, body, events, ack, cancelled, stop, cut } = task
+    let is_head = req.method == Method.Head
+    let connect = req.method.to_text() == "CONNECT"
+    let outcome: Result<ServerResponse, HttpError> = if connect {
+        Result.Ok(ServerResponse.error(501, "CONNECT is not supported"))
+    } else {
+        match body {
+            Option.Some(body) => {
+                let mut body = body
+                handler.handle_body(req, &mut body)
+            }
+            Option.None => handler.handle(req),
+        }
+    }
+    if cancelled.get().load() {
+        return
+    }
+    let resp = match outcome {
+        Result.Ok(r) => r,
+        Result.Err(err) => error_to_response(&err),
+    }
+    let out = __h2_response(resp, is_head)
+    let mut source = out.stream
+    let _ = events.send(
+        __H2Event.Head {
+            id: id,
+            fields: out.fields,
+            cookies: out.cookies,
+            has_date: out.has_date,
+            body: out.body,
+            trailers: out.trailers,
+            streaming: source.is_some(),
+        },
+    )
+    let Option.Some(mut source) = source.take() else {
+        return
+    }
+    let mut left: u64 = out.counted orelse 0
+    let counted = out.counted.is_some()
+    let mut chunk = List<u8>.new()
+    let mut pause: u64 = 1
+    loop {
+        if cancelled.get().load() || cut.get().load() {
+            return
+        }
+        if stop.get().load() {
+            break
+        }
+        chunk.clear()
+        let started = Instant.now()
+        let more = match source.next(&mut chunk) {
+            Result.Ok(more) => more,
+            Result.Err(_) => {
+                let _ = events.send(__H2Event.Fail { id: id })
+                return
+            }
+        }
+        if chunk.len() > 0 {
+            pause = 1
+            if counted {
+                if (chunk.len() as u64) > left {
+                    let _ = events.send(__H2Event.Fail { id: id })
+                    return
+                }
+                left = left - (chunk.len() as u64)
+            }
+            let _ = events.send(__H2Event.Chunk { id: id, data: chunk.clone() })
+            // The connection answers once the chunk is on the wire, so a slow client slows the source down.
+            if ack.recv().is_none() {
+                return
+            }
+        }
+        if !more {
+            break
+        }
+        // A source that says "nothing yet" at once must not make the task spin.
+        if chunk.len() == 0 && started.elapsed() < Duration.from_millis(1) {
+            sleep(Duration.from_millis(pause))
+            if pause < 32 {
+                pause = pause * 2
+            }
+        }
+    }
+    if counted && left != 0 {
+        let _ = events.send(__H2Event.Fail { id: id })
+        return
+    }
+    let trailers = source.trailers()
+    let _ = events.send(__H2Event.End { id: id, trailers: __trailer_fields(&trailers) })
+}
+
+// ----- connection ------------------------------------------------------------------------------------------------
+
+priv struct __H2Stream {
+    send_window: i64,
+    recv_window: i64,
+    /// Bytes of the request body given back to the window but not yet announced.
+    owed: usize,
+    /// Bytes of a streamed body the handler has not read.
+    unread: usize,
+    received: u64,
+    content_length: Option<u64>,
+    remote_done: bool,
+    local_done: bool,
+    reset: bool,
+    running: bool,
+    answered: bool,
+    queued: bool,
+    cancelled: Shared<AtomicBool>,
+    body_in: Option<Channel<List<u8>>>,
+    body_trailers: Option<Shared<Mutex<Headers>>>,
+    /// A request whose body is being collected.
+    waiting: Option<ServerRequest>,
+    collected: List<u8>,
+    limit: u64,
+    deadline: Option<Instant>,
+    ack: Channel<bool>,
+    ack_due: bool,
+    segment: __H2Segment,
+    offset: usize,
+    end: bool,
+    trailers: List<HpackHeader>,
+    sent_since: usize,
+    stall_from: Instant,
+}
+
+priv enum __H2Sent {
+    More,
+    Idle,
+    NoConnectionWindow,
+}
+
+/// Why the connection loop ends.
+priv enum __H2Stop {
+    /// The protocol was broken: `GOAWAY` with this code.
+    Broken(H2ErrorCode),
+    /// The peer left or the socket failed.
+    Gone,
+    /// Nothing more to do.
+    Finished,
+}
+
+priv struct __H2Conn<H> {
+    transport: Transport,
+    handler: Shared<H>,
+    peer: String,
+    config: ServerConfig,
+    limits: Http2Limits,
+    stop: Shared<AtomicBool>,
+    cut: Shared<AtomicBool>,
+    active: Shared<AtomicUsize>,
+    events: Channel<__H2Event>,
+    resume: Channel<bool>,
+    readable: bool,
+    input: List<u8>,
+    out: List<u8>,
+    decoder: HpackDecoder,
+    encoder: HpackEncoder,
+    table_size: usize,
+    streams: Map<u32, __H2Stream>,
+    queue: List<u32>,
+    /// Ids reset by us or ended lately, to tell a late frame from a broken peer.
+    reset_ids: List<u32>,
+    ended_ids: List<u32>,
+    send_window: i64,
+    peer_window: i64,
+    recv_window: i64,
+    owed: usize,
+    stream_window: i64,
+    acked: bool,
+    preface: bool,
+    greeted: bool,
+    last_id: u32,
+    accepted: u32,
+    tasks: usize,
+    block_id: u32,
+    block: List<u8>,
+    block_end: bool,
+    block_frames: u32,
+    block_from: Instant,
+    resets: u32,
+    controls: u32,
+    counted_from: Instant,
+    goaway: u8,
+    goaway_from: Instant,
+    peer_goaway: bool,
+    started: Instant,
+    idle_from: Instant,
+    date_second: i64,
+    date: String,
+}
+
+priv fn __frame_head(out: &mut List<u8>, length: usize, kind: u8, flags: u8, id: u32) {
+    out.push(((length >> 16) & 0xff) as u8)
+    out.push(((length >> 8) & 0xff) as u8)
+    out.push((length & 0xff) as u8)
+    out.push(kind)
+    out.push(flags)
+    __push_u32(&mut *out, id)
+}
+
+priv fn __push_u32(out: &mut List<u8>, value: u32) {
+    out.push(((value >> 24) & 0xff) as u8)
+    out.push(((value >> 16) & 0xff) as u8)
+    out.push(((value >> 8) & 0xff) as u8)
+    out.push((value & 0xff) as u8)
+}
+
+priv fn __read_u32(bytes: [u8], at: usize): u32 {
+    ((bytes[at] as u32) << 24) | ((bytes[at + 1] as u32) << 16) | ((bytes[at + 2] as u32) << 8) | (bytes[at + 3] as u32)
+}
+
+priv fn __remember(ids: &mut List<u32>, id: u32) {
+    if ids.len() >= 128 {
+        let _ = ids.remove(0)
+    }
+    ids.push(id)
+}
+
+__H2Conn<H> where H: Handler {
+    fn frame(&mut self, kind: u8, flags: u8, id: u32, payload: [u8]) {
+        __frame_head(&mut self.out, payload.len(), kind, flags, id)
+        self.out.extend_from_slice(payload)
+    }
+
+    fn u32_frame(&mut self, kind: u8, id: u32, value: u32) {
+        __frame_head(&mut self.out, 4, kind, 0, id)
+        __push_u32(&mut self.out, value)
+    }
+
+    fn send_goaway(&mut self, last: u32, code: H2ErrorCode) {
+        __frame_head(&mut self.out, 8, __H2_GOAWAY, 0, 0)
+        __push_u32(&mut self.out, last)
+        __push_u32(&mut self.out, code.to_u32())
+    }
+
+    fn setting(&mut self, name: u8, value: u32) {
+        self.out.push(0)
+        self.out.push(name)
+        __push_u32(&mut self.out, value)
+    }
+
+    // The server preface: our settings, and the window of the connection.
+    fn greet(&mut self) {
+        __frame_head(&mut self.out, 24, __H2_SETTINGS, 0, 0)
+        let streams = self.limits.max_concurrent_streams
+        let window = self.stream_window as u32
+        let header_list = self.config.max_header_bytes as u32
+        self.setting(3, streams)
+        self.setting(4, window)
+        self.setting(6, header_list)
+        // `SETTINGS_ENABLE_PUSH` is 0: a server does not push.
+        self.setting(2, 0)
+        let extra = self.recv_window - __PROTOCOL_WINDOW
+        if extra > 0 {
+            self.u32_frame(__H2_WINDOW_UPDATE, 0, extra as u32)
+        }
+    }
+
+    fn flush(&mut self): bool {
+        if self.out.len() == 0 {
+            return true
+        }
+        let ok = self.transport.write_all(self.out.as_slice()).is_ok()
+        self.out.clear()
+        if self.out.capacity() > 4 * __BATCH {
+            self.out = List<u8>.new()
+        }
+        ok
+    }
+
+    // Writes a header block as `HEADERS` and as many `CONTINUATION` frames as it needs.
+    fn header_frames(&mut self, id: u32, block: [u8], end_stream: bool) {
+        let mut at: usize = 0
+        let mut first = true
+        loop {
+            let left = block.len() - at
+            let n = if left > __FRAME_SIZE { __FRAME_SIZE } else { left }
+            let last = at + n == block.len()
+            let mut flags: u8 = if last { __H2_END_HEADERS } else { 0 }
+            if first && end_stream {
+                flags = flags | __H2_END_STREAM
+            }
+            self.frame(if first { __H2_HEADERS } else { __H2_CONTINUATION }, flags, id, block[at..at + n])
+            at = at + n
+            first = false
+            if last {
+                return
+            }
+        }
+    }
+
+    fn date_text(&mut self): String {
+        let now = SystemTime.now().unix_secs()
+        if now != self.date_second {
+            self.date_second = now
+            let mut bytes = List<u8>.new()
+            write_http_date(&mut bytes, now)
+            self.date = String.from_utf8_lossy(bytes.as_slice())
+        }
+        self.date.clone()
+    }
+
+    fn head_frames(&mut self, id: u32, fields: List<HpackHeader>, cookies: &List<String>, date: bool, end: bool) {
+        let mut fields = fields
+        if date && self.config.date_header {
+            let now = self.date_text()
+            fields.push(HpackHeader { name: "date".to_string(), value: now })
+        }
+        let mut block = self.encoder.encode(fields.as_slice())
+        // Cookies are never indexed (RFC 7541, 7.1.3): static name 55, plain value.
+        for cookie in cookies.iter() {
+            hpack_encode_int(&mut block, 55, 4, 0x10)
+            hpack_encode_int(&mut block, cookie.len(), 7, 0x00)
+            block.extend_from_slice(cookie.as_bytes())
+        }
+        self.header_frames(id, block.as_slice(), end)
+    }
+
+    fn charge_control(&mut self): Result<(), H2ErrorCode> {
+        self.age_counts()
+        self.controls = self.controls + 1
+        if self.controls > self.limits.max_control_frames {
+            return Result.Err(H2ErrorCode.EnhanceYourCalm)
+        }
+        Result.Ok(())
+    }
+
+    fn charge_reset(&mut self): Result<(), H2ErrorCode> {
+        self.age_counts()
+        self.resets = self.resets + 1
+        if self.resets > self.limits.max_resets {
+            return Result.Err(H2ErrorCode.EnhanceYourCalm)
+        }
+        Result.Ok(())
+    }
+
+    fn age_counts(&mut self) {
+        if self.counted_from.elapsed() >= self.limits.flood_window {
+            self.counted_from = Instant.now()
+            self.resets = 0
+            self.controls = 0
+        }
+    }
+
+    // Stops a stream's handler and source. The entry stays until its task has ended, so it keeps counting against
+    // the concurrency limit.
+    fn cancel(&mut self, id: u32) {
+        let mut idle = false
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.reset = true
+            st.cancelled.get().store(true)
+            st.ack.close()
+            if let Option.Some(chunks) = st.body_in {
+                chunks.close()
+            }
+            st.segment = __H2Segment.Empty
+            st.waiting = Option.None
+            st.collected = List<u8>.new()
+            idle = !st.running
+        }
+        if idle {
+            self.remove(id)
+        }
+    }
+
+    fn reset_stream(&mut self, id: u32, code: H2ErrorCode) {
+        self.u32_frame(__H2_RST_STREAM, id, code.to_u32())
+        __remember(&mut self.reset_ids, id)
+        self.cancel(id)
+    }
+
+    fn remove(&mut self, id: u32) {
+        let Option.Some(st) = self.streams.remove(&id) else {
+            return
+        }
+        let _ = self.active.get().fetch_sub(1)
+        // What the handler never read still has to go back to the connection window.
+        self.credit_connection(st.unread)
+        __remember(&mut self.ended_ids, id)
+        if self.streams.len() == 0 {
+            self.idle_from = Instant.now()
+        }
+    }
+
+    // Removes a stream that is over on both sides. A response that is complete before the request is ends the
+    // request with `RST_STREAM(NO_ERROR)` (RFC 9113, 8.1).
+    fn settle(&mut self, id: u32) {
+        let (over, cut_short) = match self.streams.get(&id) {
+            Option.Some(st) => (st.local_done && !st.running, !st.remote_done && !st.reset),
+            Option.None => return,
+        }
+        if !over {
+            return
+        }
+        if cut_short {
+            self.u32_frame(__H2_RST_STREAM, id, H2ErrorCode.NoError.to_u32())
+            __remember(&mut self.reset_ids, id)
+        }
+        self.remove(id)
+    }
+
+    fn credit_connection(&mut self, count: usize) {
+        self.owed = self.owed + count
+        if self.owed > 0 && self.owed >= (self.limits.connection_window_size as usize) / 2 {
+            let increment = self.owed as u32
+            self.u32_frame(__H2_WINDOW_UPDATE, 0, increment)
+            self.recv_window = self.recv_window + (self.owed as i64)
+            self.owed = 0
+        }
+    }
+
+    fn credit_stream(&mut self, id: u32, count: usize) {
+        let half = (self.stream_window as usize) / 2
+        let mut update: usize = 0
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.owed = st.owed + count
+            if !st.remote_done && !st.reset && st.owed > 0 && st.owed >= half {
+                update = st.owed
+                st.owed = 0
+                st.recv_window = st.recv_window + (update as i64)
+            }
+        }
+        if update > 0 {
+            self.u32_frame(__H2_WINDOW_UPDATE, id, update as u32)
+        }
+    }
+
+    fn enqueue(&mut self, id: u32) {
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            if !st.queued && !st.reset && !st.local_done && st.answered {
+                st.queued = true
+                self.queue.push(id)
+            }
+        }
+    }
+
+    // ----- sending ---------------------------------------------------------------------------------------------
+
+    // One `DATA` frame, or the end, of one stream.
+    fn send_one(&mut self, id: u32): __H2Sent {
+        let connection = self.send_window
+        let mut taken: usize = 0
+        let mut finished = false
+        let mut trailers = List<HpackHeader>.new()
+        let mut sent = __H2Sent.Idle
+        {
+            let Option.Some(st) = self.streams.get_mut(&id) else {
+                return __H2Sent.Idle
+            }
+            if st.reset || st.local_done {
+                return __H2Sent.Idle
+            }
+            let left = st.segment.size() - st.offset
+            if left > 0 {
+                let mut n: i64 = left as i64
+                if n > (__FRAME_SIZE as i64) {
+                    n = __FRAME_SIZE as i64
+                }
+                if n > st.send_window {
+                    n = st.send_window
+                }
+                if n > connection {
+                    n = connection
+                }
+                if n <= 0 {
+                    if st.send_window <= 0 {
+                        // Out of the queue until a `WINDOW_UPDATE` puts it back.
+                        st.queued = false
+                        return __H2Sent.Idle
+                    }
+                    return __H2Sent.NoConnectionWindow
+                }
+                let count = n as usize
+                let last = count == left && st.end && st.trailers.len() == 0
+                let flags: u8 = if last { __H2_END_STREAM } else { 0 }
+                __frame_head(&mut self.out, count, __H2_DATA, flags, id)
+                let from = st.offset
+                match st.segment {
+                    __H2Segment.Owned(data) => self.out.extend_from_slice(data[from..from + count]),
+                    __H2Segment.Shared(data) => {
+                        self.out.extend_from_slice(data.get().as_slice()[from..from + count])
+                    }
+                    __H2Segment.Empty => {}
+                }
+                taken = count
+                st.offset = from + count
+                st.send_window = st.send_window - n
+                st.sent_since = st.sent_since + count
+                if st.sent_since >= __FRAME_SIZE || count == left {
+                    st.sent_since = 0
+                    st.stall_from = Instant.now()
+                }
+                if count == left {
+                    st.segment = __H2Segment.Empty
+                    st.offset = 0
+                    if st.ack_due {
+                        st.ack_due = false
+                        let _ = st.ack.try_send(true)
+                    }
+                }
+                if last {
+                    finished = true
+                    st.local_done = true
+                } else if count < left || st.end {
+                    sent = __H2Sent.More
+                }
+            } else if st.end {
+                finished = true
+                st.local_done = true
+                trailers = st.trailers.clone()
+                if trailers.len() == 0 {
+                    __frame_head(&mut self.out, 0, __H2_DATA, __H2_END_STREAM, id)
+                }
+            }
+            match sent {
+                __H2Sent.Idle => st.queued = false,
+                __H2Sent.More | __H2Sent.NoConnectionWindow => {}
+            }
+        }
+        self.send_window = self.send_window - (taken as i64)
+        if trailers.len() > 0 {
+            let block = self.encoder.encode(trailers.as_slice())
+            self.header_frames(id, block.as_slice(), true)
+        }
+        if finished {
+            self.settle(id)
+        }
+        sent
+    }
+
+    // Sends what the windows allow, one frame of each stream in turn. Returns whether more is ready.
+    fn pump(&mut self): bool {
+        let mut blocked = List<u32>.new()
+        while self.queue.len() > 0 && self.out.len() < __BATCH {
+            let id = self.queue.remove(0)
+            match self.send_one(id) {
+                __H2Sent.More => self.queue.push(id),
+                __H2Sent.Idle => {}
+                __H2Sent.NoConnectionWindow => blocked.push(id),
+            }
+        }
+        let more = self.queue.len() > 0
+        for id in blocked {
+            self.queue.push(id)
+        }
+        more
+    }
+
+    // ----- requests ----------------------------------------------------------------------------------------------
+
+    // Answers a request the server refuses itself; its body is not collected.
+    fn refuse(&mut self, id: u32, status: u16, message: str) {
+        let out = __h2_response(ServerResponse.error(status, message), false)
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.waiting = Option.None
+            st.collected = List<u8>.new()
+            st.answered = true
+            st.segment = out.body
+            st.end = true
+            st.stall_from = Instant.now()
+        }
+        self.head_frames(id, out.fields, &out.cookies, !out.has_date, false)
+        self.enqueue(id)
+    }
+
+    fn spawn_task(&mut self, id: u32, req: ServerRequest, body: Option<RequestBody>) {
+        let Option.Some(st) = self.streams.get_mut(&id) else {
+            return
+        }
+        st.running = true
+        let task = __H2Task {
+            id: id,
+            req: req,
+            body: body,
+            events: self.events.clone(),
+            ack: st.ack.clone(),
+            cancelled: st.cancelled.clone(),
+            stop: self.stop.clone(),
+            cut: self.cut.clone(),
+        }
+        let handler = self.handler.clone()
+        self.tasks = self.tasks + 1
+        // The handle is dropped, which detaches the task; it reports its end through the channel.
+        let _ = spawn(|| { __h2_run(handler, task) })
+    }
+
+    fn open_stream(
+        &mut self,
+        id: u32,
+        fields: List<HpackHeader>,
+        list_size: usize,
+        end_stream: bool,
+    ): Result<(), H2ErrorCode> {
+        if id % 2 == 0 {
+            return Result.Err(H2ErrorCode.ProtocolError)
+        }
+        // After the last `GOAWAY` new streams are ignored: the client knows they were not processed.
+        if self.goaway == 2 {
+            return Result.Ok(())
+        }
+        self.last_id = id
+        if self.streams.len() >= (self.limits.max_concurrent_streams as usize) {
+            self.u32_frame(__H2_RST_STREAM, id, H2ErrorCode.RefusedStream.to_u32())
+            __remember(&mut self.reset_ids, id)
+            return self.charge_reset()
+        }
+        let built = __h2_build_request(&fields, self.peer.as_str())
+        let Option.Some(built) = built else {
+            self.u32_frame(__H2_RST_STREAM, id, H2ErrorCode.ProtocolError.to_u32())
+            __remember(&mut self.reset_ids, id)
+            return self.charge_reset()
+        }
+        let now = Instant.now()
+        let deadline = match self.config.body_read_timeout {
+            Option.Some(d) => now.checked_add(d),
+            Option.None => Option.None,
+        }
+        let initial = if self.acked || self.stream_window > __PROTOCOL_WINDOW {
+            self.stream_window
+        } else {
+            __PROTOCOL_WINDOW
+        }
+        self.streams.insert(
+            id,
+            __H2Stream {
+                send_window: self.peer_window,
+                recv_window: initial,
+                owed: 0,
+                unread: 0,
+                received: 0,
+                content_length: built.content_length,
+                remote_done: end_stream,
+                local_done: false,
+                reset: false,
+                running: false,
+                answered: false,
+                queued: false,
+                cancelled: Shared.new(AtomicBool.new(false)),
+                body_in: Option.None,
+                body_trailers: Option.None,
+                waiting: Option.None,
+                collected: List<u8>.new(),
+                limit: 0,
+                deadline: deadline,
+                ack: Channel<bool>.bounded(1),
+                ack_due: false,
+                segment: __H2Segment.Empty,
+                offset: 0,
+                end: false,
+                trailers: List<HpackHeader>.new(),
+                sent_since: 0,
+                stall_from: now,
+            },
+        )
+        let _ = self.active.get().fetch_add(1)
+        self.accepted = self.accepted + 1
+        if self.accepted >= self.limits.max_streams_per_connection && self.goaway == 0 {
+            self.goaway = 2
+            self.send_goaway(id, H2ErrorCode.NoError)
+        }
+        if list_size > self.config.max_header_bytes || fields.len() > self.config.max_headers + 4 {
+            self.refuse(id, 431, "request header too large")
+            return Result.Ok(())
+        }
+        if built.req.target.len() > self.config.max_request_line {
+            self.refuse(id, 414, "request line too long")
+            return Result.Ok(())
+        }
+        if built.unknown_expectation {
+            self.refuse(id, 417, "unsupported expectation")
+            return Result.Ok(())
+        }
+        if end_stream {
+            if let Option.Some(n) = built.content_length {
+                if n != 0 {
+                    self.reset_stream(id, H2ErrorCode.ProtocolError)
+                    return self.charge_reset()
+                }
+            }
+        }
+        let mode = self.handler.get().body_mode(&built.req)
+        let limit: u64 = match mode {
+            BodyMode.Buffered => self.config.max_body_bytes as u64,
+            BodyMode.BufferedLimit(n) => n as u64,
+            BodyMode.Streamed(n) => n,
+        }
+        if let Option.Some(n) = built.content_length {
+            if n > limit {
+                self.refuse(id, 413, format("payload too large (limit: {} bytes)", limit).as_str())
+                return Result.Ok(())
+            }
+        }
+        let streamed = match mode {
+            BodyMode.Streamed(_) => true,
+            BodyMode.Buffered | BodyMode.BufferedLimit(_) => false,
+        }
+        let expect = built.expect && !end_stream
+        let req = built.req
+        if streamed {
+            let chunks = Channel<List<u8>>.unbounded()
+            let trailers = Shared.new(Mutex.new(Headers.new()))
+            let cancelled = Shared.new(AtomicBool.new(false))
+            self.attach_body(id, chunks.clone(), trailers.clone(), cancelled.clone())
+            if end_stream {
+                chunks.close()
+            }
+            let source = __H2Body {
+                id: id,
+                chunks: chunks,
+                rest: List<u8>.new(),
+                at: 0,
+                events: self.events.clone(),
+                cancelled: cancelled,
+                trailers: trailers,
+                owe_continue: expect,
+                done: false,
+            }
+            let body = __h2_request_body(
+                source,
+                limit,
+                built.content_length,
+                deadline,
+                self.config.header_read_timeout,
+                self.cut.clone(),
+            )
+            self.spawn_task(id, req, Option.Some(body))
+        } else if end_stream {
+            self.spawn_task(id, req, Option.None)
+        } else {
+            self.wait_for_body(id, req, limit)
+            if expect {
+                self.continue_frame(id)
+            }
+        }
+        Result.Ok(())
+    }
+
+    fn attach_body(
+        &mut self,
+        id: u32,
+        chunks: Channel<List<u8>>,
+        trailers: Shared<Mutex<Headers>>,
+        cancelled: Shared<AtomicBool>,
+    ) {
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.body_in = Option.Some(chunks)
+            st.body_trailers = Option.Some(trailers)
+            st.deadline = Option.None
+            st.cancelled = cancelled
+        }
+    }
+
+    fn wait_for_body(&mut self, id: u32, req: ServerRequest, limit: u64) {
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.waiting = Option.Some(req)
+            st.limit = limit
+        }
+    }
+
+    fn continue_frame(&mut self, id: u32) {
+        let mut fields = List<HpackHeader>.new()
+        fields.push(HpackHeader.new(":status", "100"))
+        let block = self.encoder.encode(fields.as_slice())
+        self.header_frames(id, block.as_slice(), false)
+    }
+
+    // The request body is complete.
+    fn end_input(&mut self, id: u32): Result<(), H2ErrorCode> {
+        let mut req: Option<ServerRequest> = Option.None
+        let mut mismatch = false
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.remote_done = true
+            if let Option.Some(n) = st.content_length {
+                mismatch = n != st.received && !st.answered
+            }
+            if !mismatch {
+                if let Option.Some(chunks) = st.body_in {
+                    chunks.close()
+                }
+                if let Option.Some(waiting) = st.waiting.take() {
+                    let mut waiting = waiting
+                    waiting.body = replace(&mut st.collected, List<u8>.new())
+                    req = Option.Some(waiting)
+                }
+            }
+        }
+        if mismatch {
+            self.reset_stream(id, H2ErrorCode.ProtocolError)
+            return self.charge_reset()
+        }
+        if let Option.Some(req) = req {
+            self.spawn_task(id, req, Option.None)
+        } else {
+            self.settle(id)
+        }
+        Result.Ok(())
+    }
+
+    fn trailer_block(&mut self, id: u32, fields: &List<HpackHeader>, end_stream: bool): Result<(), H2ErrorCode> {
+        let mut closed = false
+        if let Option.Some(st) = self.streams.get(&id) {
+            if st.reset {
+                return Result.Ok(())
+            }
+            closed = st.remote_done
+        }
+        if closed {
+            self.reset_stream(id, H2ErrorCode.StreamClosed)
+            return self.charge_reset()
+        }
+        if !end_stream {
+            return Result.Err(H2ErrorCode.ProtocolError)
+        }
+        let mut headers = Headers.new()
+        let mut valid = true
+        for i in 0..fields.len() {
+            let name = fields[i].name.as_str()
+            let value = fields[i].value.as_str()
+            if !__valid_name(name) || __connection_specific(name) || !__valid_value(value) {
+                valid = false
+                break
+            }
+            if headers.add(name, value).is_err() {
+                valid = false
+                break
+            }
+        }
+        if !valid {
+            self.reset_stream(id, H2ErrorCode.ProtocolError)
+            return self.charge_reset()
+        }
+        if let Option.Some(st) = self.streams.get(&id) {
+            if let Option.Some(slot) = st.body_trailers {
+                slot.get().lock(|held: &mut Headers| { *held = headers.clone() })
+            }
+        }
+        self.end_input(id)
+    }
+
+    // A header block is complete. It is decoded whatever happens to the stream, or the table would fall out of step.
+    fn finish_block(&mut self): Result<(), H2ErrorCode> {
+        let id = self.block_id
+        let end_stream = self.block_end
+        self.block_id = 0
+        let block = replace(&mut self.block, List<u8>.new())
+        let fields = match self.decoder.decode(block.as_slice()) {
+            Result.Ok(fields) => fields,
+            Result.Err(failure) => return Result.Err(
+                match failure {
+                    H2Error.FloodLimit(_) => H2ErrorCode.EnhanceYourCalm,
+                    // lint: allow(else_on_local_enum)
+                    else => H2ErrorCode.CompressionError,
+                },
+            ),
+        }
+        if self.streams.contains_key(&id) {
+            return self.trailer_block(id, &fields, end_stream)
+        }
+        if id <= self.last_id {
+            if self.reset_ids.contains(&id) {
+                return Result.Ok(())
+            }
+            return Result.Err(
+                if self.ended_ids.contains(&id) { H2ErrorCode.StreamClosed } else { H2ErrorCode.ProtocolError },
+            )
+        }
+        let mut size: usize = 0
+        for i in 0..fields.len() {
+            size = size + fields[i].name.len() + fields[i].value.len() + 32
+        }
+        self.open_stream(id, fields, size, end_stream)
+    }
+
+    // ----- frames ----------------------------------------------------------------------------------------------
+
+    fn on_data(&mut self, flags: u8, id: u32, payload: [u8]): Result<(), H2ErrorCode> {
+        if id == 0 {
+            return Result.Err(H2ErrorCode.ProtocolError)
+        }
+        let length = payload.len()
+        let mut from: usize = 0
+        let mut to = length
+        if (flags & __H2_PADDED) != 0 {
+            if length == 0 || (payload[0] as usize) >= length {
+                return Result.Err(H2ErrorCode.ProtocolError)
+            }
+            from = 1
+            to = length - (payload[0] as usize)
+        }
+        if (length as i64) > self.recv_window {
+            return Result.Err(H2ErrorCode.FlowControlError)
+        }
+        self.recv_window = self.recv_window - (length as i64)
+        let end_stream = (flags & __H2_END_STREAM) != 0
+        let count = to - from
+        if count == 0 && !end_stream {
+            self.charge_control()?
+        }
+        let state = match self.streams.get(&id) {
+            Option.Some(st) => Option.Some((st.reset, st.remote_done, st.recv_window)),
+            Option.None => Option.None,
+        }
+        let Option.Some((reset, remote_done, window)) = state else {
+            if id > self.last_id {
+                return Result.Err(H2ErrorCode.ProtocolError)
+            }
+            self.credit_connection(length)
+            return Result.Ok(())
+        }
+        if reset {
+            self.credit_connection(length)
+            return Result.Ok(())
+        }
+        if remote_done {
+            self.credit_connection(length)
+            self.reset_stream(id, H2ErrorCode.StreamClosed)
+            return self.charge_reset()
+        }
+        if (length as i64) > window {
+            self.credit_connection(length)
+            self.reset_stream(id, H2ErrorCode.FlowControlError)
+            return self.charge_reset()
+        }
+        let mut give_back = length - count
+        let mut wrong_length = false
+        let mut too_large = false
+        let mut limit: u64 = 0
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.recv_window = st.recv_window - (length as i64)
+            st.received = st.received + (count as u64)
+            if let Option.Some(n) = st.content_length {
+                wrong_length = st.received > n && !st.answered
+            }
+            if let Option.Some(chunks) = st.body_in {
+                if count > 0 {
+                    let mut data = List<u8>.with_capacity(count)
+                    data.extend_from_slice(payload[from..to])
+                    st.unread = st.unread + count
+                    if chunks.send(data).is_err() {
+                        st.unread = st.unread - count
+                        give_back = give_back + count
+                    }
+                }
+            } else {
+                give_back = length
+                if st.waiting.is_some() {
+                    if (st.collected.len() as u64) + (count as u64) > st.limit {
+                        too_large = true
+                        limit = st.limit
+                    } else {
+                        st.collected.extend_from_slice(payload[from..to])
+                    }
+                }
+            }
+        }
+        if wrong_length {
+            self.credit_connection(give_back)
+            self.reset_stream(id, H2ErrorCode.ProtocolError)
+            return self.charge_reset()
+        }
+        if too_large {
+            self.refuse(id, 413, format("payload too large (limit: {} bytes)", limit).as_str())
+        }
+        if give_back > 0 {
+            self.credit_connection(give_back)
+            self.credit_stream(id, give_back)
+        }
+        if end_stream {
+            return self.end_input(id)
+        }
+        Result.Ok(())
+    }
+
+    fn on_headers(&mut self, flags: u8, id: u32, payload: [u8]): Result<(), H2ErrorCode> {
+        if id == 0 {
+            return Result.Err(H2ErrorCode.ProtocolError)
+        }
+        let length = payload.len()
+        let mut from: usize = 0
+        let mut to = length
+        if (flags & __H2_PADDED) != 0 {
+            if length == 0 || (payload[0] as usize) >= length {
+                return Result.Err(H2ErrorCode.ProtocolError)
+            }
+            from = 1
+            to = length - (payload[0] as usize)
+        }
+        if (flags & __H2_PRIORITY_FLAG) != 0 {
+            if to - from < 5 {
+                return Result.Err(H2ErrorCode.FrameSizeError)
+            }
+            from = from + 5
+        }
+        self.block_id = id
+        self.block_end = (flags & __H2_END_STREAM) != 0
+        self.block_frames = 0
+        self.block_from = Instant.now()
+        self.block.clear()
+        self.block.extend_from_slice(payload[from..to])
+        if (flags & __H2_END_HEADERS) != 0 {
+            return self.finish_block()
+        }
+        Result.Ok(())
+    }
+
+    fn on_continuation(&mut self, flags: u8, id: u32, payload: [u8]): Result<(), H2ErrorCode> {
+        if self.block_id == 0 || id != self.block_id {
+            return Result.Err(H2ErrorCode.ProtocolError)
+        }
+        self.block_frames = self.block_frames + 1
+        if self.block_frames > self.limits.max_continuations
+            || self.block.len() + payload.len() > 4 * self.config.max_header_bytes {
+            return Result.Err(H2ErrorCode.EnhanceYourCalm)
+        }
+        self.block.extend_from_slice(payload)
+        if (flags & __H2_END_HEADERS) != 0 {
+            return self.finish_block()
+        }
+        Result.Ok(())
+    }
+
+    fn on_settings(&mut self, flags: u8, id: u32, payload: [u8]): Result<(), H2ErrorCode> {
+        if id != 0 {
+            return Result.Err(H2ErrorCode.ProtocolError)
+        }
+        if (flags & __H2_ACK) != 0 {
+            if payload.len() != 0 {
+                return Result.Err(H2ErrorCode.FrameSizeError)
+            }
+            if !self.acked {
+                self.acked = true
+                // Streams opened before the client saw our window used the protocol's.
+                if self.stream_window < __PROTOCOL_WINDOW {
+                    let delta = __PROTOCOL_WINDOW - self.stream_window
+                    for key in self.stream_ids() {
+                        self.shrink_window(key, delta)
+                    }
+                }
+            }
+            return Result.Ok(())
+        }
+        if payload.len() % 6 != 0 {
+            return Result.Err(H2ErrorCode.FrameSizeError)
+        }
+        self.charge_control()?
+        let mut at: usize = 0
+        while at < payload.len() {
+            let name = ((payload[at] as u16) << 8) | (payload[at + 1] as u16)
+            let value = __read_u32(payload, at + 2)
+            at = at + 6
+            match name {
+                1 => {
+                    let size = if value > 4096 { 4096 as usize } else { value as usize }
+                    if size != self.table_size {
+                        self.table_size = size
+                        self.encoder.set_max_table_size(size)
+                    }
+                }
+                2 => {
+                    if value > 1 {
+                        return Result.Err(H2ErrorCode.ProtocolError)
+                    }
+                }
+                4 => {
+                    if (value as i64) > __MAX_WINDOW {
+                        return Result.Err(H2ErrorCode.FlowControlError)
+                    }
+                    let delta = (value as i64) - self.peer_window
+                    self.peer_window = value as i64
+                    for key in self.stream_ids() {
+                        self.shift_window(key, delta)?
+                    }
+                }
+                5 => {
+                    // Frames of 16384 bytes are sent whatever the peer would accept.
+                    if value < 16384 || value > 16777215 {
+                        return Result.Err(H2ErrorCode.ProtocolError)
+                    }
+                }
+                else => {}
+            }
+        }
+        __frame_head(&mut self.out, 0, __H2_SETTINGS, __H2_ACK, 0)
+        Result.Ok(())
+    }
+
+    // A new `SETTINGS_INITIAL_WINDOW_SIZE` moves the window of every stream by the difference (RFC 9113, 6.9.2).
+    fn shift_window(&mut self, id: u32, delta: i64): Result<(), H2ErrorCode> {
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.send_window = st.send_window + delta
+            if st.send_window > __MAX_WINDOW {
+                return Result.Err(H2ErrorCode.FlowControlError)
+            }
+        }
+        self.enqueue(id)
+        Result.Ok(())
+    }
+
+    fn shrink_window(&mut self, id: u32, delta: i64) {
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.recv_window = st.recv_window - delta
+        }
+    }
+
+    fn stream_ids(&self): List<u32> {
+        let mut out = List<u32>.new()
+        for (key, _) in self.streams.iter() {
+            out.push(*key)
+        }
+        out
+    }
+
+    fn on_window_update(&mut self, id: u32, payload: [u8]): Result<(), H2ErrorCode> {
+        if payload.len() != 4 {
+            return Result.Err(H2ErrorCode.FrameSizeError)
+        }
+        let increment = (__read_u32(payload, 0) & 0x7fffffff) as i64
+        if id == 0 {
+            if increment == 0 {
+                return Result.Err(H2ErrorCode.ProtocolError)
+            }
+            self.send_window = self.send_window + increment
+            if self.send_window > __MAX_WINDOW {
+                return Result.Err(H2ErrorCode.FlowControlError)
+            }
+            return Result.Ok(())
+        }
+        if id > self.last_id {
+            return Result.Err(H2ErrorCode.ProtocolError)
+        }
+        let mut failure: Option<H2ErrorCode> = Option.None
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            if st.reset {
+                return Result.Ok(())
+            }
+            if increment == 0 {
+                failure = Option.Some(H2ErrorCode.ProtocolError)
+            } else {
+                st.send_window = st.send_window + increment
+                if st.send_window > __MAX_WINDOW {
+                    failure = Option.Some(H2ErrorCode.FlowControlError)
+                }
+            }
+        }
+        if let Option.Some(code) = failure {
+            self.reset_stream(id, code)
+            return self.charge_reset()
+        }
+        self.enqueue(id)
+        Result.Ok(())
+    }
+
+    fn on_rst_stream(&mut self, id: u32, payload: [u8]): Result<(), H2ErrorCode> {
+        if id == 0 || id > self.last_id {
+            return Result.Err(H2ErrorCode.ProtocolError)
+        }
+        if payload.len() != 4 {
+            return Result.Err(H2ErrorCode.FrameSizeError)
+        }
+        let early = match self.streams.get(&id) {
+            Option.Some(st) => !st.reset && !st.local_done,
+            Option.None => false,
+        }
+        if early {
+            self.charge_reset()?
+        }
+        __remember(&mut self.reset_ids, id)
+        self.cancel(id)
+        Result.Ok(())
+    }
+
+    fn on_frame(&mut self, kind: u8, flags: u8, id: u32, payload: [u8]): Result<(), H2ErrorCode> {
+        if !self.greeted {
+            // The client's preface ends with its settings (RFC 9113, 3.4).
+            if kind != __H2_SETTINGS || (flags & __H2_ACK) != 0 {
+                return Result.Err(H2ErrorCode.ProtocolError)
+            }
+            self.greeted = true
+        }
+        if self.block_id != 0 && kind != __H2_CONTINUATION {
+            return Result.Err(H2ErrorCode.ProtocolError)
+        }
+        match kind {
+            0 => self.on_data(flags, id, payload),
+            1 => self.on_headers(flags, id, payload),
+            9 => self.on_continuation(flags, id, payload),
+            4 => self.on_settings(flags, id, payload),
+            8 => self.on_window_update(id, payload),
+            3 => self.on_rst_stream(id, payload),
+            6 => {
+                if id != 0 {
+                    return Result.Err(H2ErrorCode.ProtocolError)
+                }
+                if payload.len() != 8 {
+                    return Result.Err(H2ErrorCode.FrameSizeError)
+                }
+                if (flags & __H2_ACK) == 0 {
+                    self.charge_control()?
+                    self.frame(__H2_PING, __H2_ACK, 0, payload)
+                } else if self.goaway == 1 {
+                    self.final_goaway()
+                }
+                Result.Ok(())
+            }
+            7 => {
+                if id != 0 {
+                    return Result.Err(H2ErrorCode.ProtocolError)
+                }
+                if payload.len() < 8 {
+                    return Result.Err(H2ErrorCode.FrameSizeError)
+                }
+                self.peer_goaway = true
+                Result.Ok(())
+            }
+            2 => {
+                // Priorities are not used (RFC 9113 removed the scheme); only the shape is checked.
+                if id == 0 {
+                    return Result.Err(H2ErrorCode.ProtocolError)
+                }
+                if payload.len() != 5 {
+                    self.reset_stream(id, H2ErrorCode.FrameSizeError)
+                    return self.charge_reset()
+                }
+                self.charge_control()
+            }
+            5 => Result.Err(H2ErrorCode.ProtocolError),
+            else => self.charge_control(),
+        }
+    }
+
+    // Handles every whole frame that has arrived.
+    fn process(&mut self): Result<(), H2ErrorCode> {
+        let input = replace(&mut self.input, List<u8>.new())
+        let bytes = input.as_slice()
+        let mut at: usize = 0
+        if !self.preface {
+            if !__preface_prefix(bytes) {
+                return Result.Err(H2ErrorCode.ProtocolError)
+            }
+            if bytes.len() >= __preface_len() {
+                at = __preface_len()
+                self.preface = true
+            }
+        }
+        while self.preface && bytes.len() - at >= 9 {
+            let length = ((bytes[at] as usize) << 16) | ((bytes[at + 1] as usize) << 8) | (bytes[at + 2] as usize)
+            if length > __FRAME_SIZE {
+                return Result.Err(H2ErrorCode.FrameSizeError)
+            }
+            if bytes.len() - at - 9 < length {
+                break
+            }
+            let kind = bytes[at + 3]
+            let flags = bytes[at + 4]
+            let id = __read_u32(bytes, at + 5) & 0x7fffffff
+            self.on_frame(kind, flags, id, bytes[at + 9..at + 9 + length])?
+            at = at + 9 + length
+            // A peer that makes us answer faster than it reads must not grow the buffer.
+            if self.out.len() >= __BATCH && !self.flush() {
+                break
+            }
+        }
+        if at < bytes.len() {
+            self.input.extend_from_slice(bytes[at..bytes.len()])
+        }
+        Result.Ok(())
+    }
+
+    // Reads once. When the socket is empty the reader task is asked to watch it again.
+    fn read_more(&mut self): __H2Stop {
+        match self.transport.read(&mut self.input, 65536) {
+            Result.Ok(0) => __H2Stop.Gone,
+            Result.Ok(_) => match self.process() {
+                Result.Ok(()) => __H2Stop.Finished,
+                Result.Err(code) => __H2Stop.Broken(code),
+            }
+            Result.Err(failure) => {
+                if failure.kind() != IoErrorKind.TimedOut {
+                    return __H2Stop.Gone
+                }
+                self.readable = false
+                let _ = self.resume.send(true)
+                __H2Stop.Finished
+            }
+        }
+    }
+
+    // ----- events ----------------------------------------------------------------------------------------------
+
+    fn on_head(
+        &mut self,
+        id: u32,
+        fields: List<HpackHeader>,
+        cookies: List<String>,
+        has_date: bool,
+        body: __H2Segment,
+        trailers: List<HpackHeader>,
+        streaming: bool,
+    ) {
+        let mut end = false
+        let mut live = false
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            if !st.reset && !st.answered {
+                live = true
+                st.answered = true
+                st.end = !streaming
+                st.segment = body
+                st.trailers = trailers
+                st.stall_from = Instant.now()
+                end = !streaming && st.segment.size() == 0 && st.trailers.len() == 0
+                if end {
+                    st.local_done = true
+                }
+            }
+        }
+        if !live {
+            return
+        }
+        self.head_frames(id, fields, &cookies, !has_date, end)
+        if end {
+            self.settle(id)
+        } else {
+            self.enqueue(id)
+        }
+    }
+
+    fn on_chunk(&mut self, id: u32, data: List<u8>) {
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.segment = __H2Segment.Owned(data)
+            st.offset = 0
+            st.ack_due = true
+            st.stall_from = Instant.now()
+        }
+        self.enqueue(id)
+    }
+
+    fn on_end(&mut self, id: u32, trailers: List<HpackHeader>) {
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.end = true
+            st.trailers = trailers
+        }
+        self.enqueue(id)
+    }
+
+    fn on_consumed(&mut self, id: u32, count: usize) {
+        let mut known = false
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.unread = st.unread.saturating_sub(count)
+            known = true
+        }
+        if known {
+            self.credit_connection(count)
+            self.credit_stream(id, count)
+        }
+    }
+
+    fn on_fail(&mut self, id: u32) {
+        let live = match self.streams.get(&id) {
+            Option.Some(st) => !st.reset,
+            Option.None => false,
+        }
+        if live {
+            self.reset_stream(id, H2ErrorCode.InternalError)
+        }
+    }
+
+    fn on_continue(&mut self, id: u32) {
+        let wanted = match self.streams.get(&id) {
+            Option.Some(st) => !st.reset && !st.answered && !st.remote_done,
+            Option.None => false,
+        }
+        if wanted {
+            self.continue_frame(id)
+        }
+    }
+
+    fn on_done(&mut self, id: u32) {
+        self.tasks = self.tasks - 1
+        let mut gone = false
+        let mut silent = false
+        if let Option.Some(st) = self.streams.get_mut(&id) {
+            st.running = false
+            gone = st.reset
+            silent = !st.reset && !st.answered
+        }
+        if gone {
+            self.remove(id)
+        } else if silent {
+            self.reset_stream(id, H2ErrorCode.InternalError)
+        } else {
+            self.settle(id)
+        }
+    }
+
+    fn on_event(&mut self, event: __H2Event) {
+        match event {
+            __H2Event.Readable => self.readable = true,
+            __H2Event.Head { id, fields, cookies, has_date, body, trailers, streaming } => {
+                self.on_head(id, fields, cookies, has_date, body, trailers, streaming)
+            }
+            __H2Event.Chunk { id, data } => self.on_chunk(id, data),
+            __H2Event.End { id, trailers } => self.on_end(id, trailers),
+            __H2Event.Fail { id } => self.on_fail(id),
+            __H2Event.Consumed { id, count } => self.on_consumed(id, count),
+            __H2Event.Continue { id } => self.on_continue(id),
+            __H2Event.Done { id } => self.on_done(id),
+        }
+    }
+
+    // ----- time --------------------------------------------------------------------------------------------------
+
+    fn final_goaway(&mut self) {
+        if self.goaway != 2 {
+            self.goaway = 2
+            let last = self.last_id
+            self.send_goaway(last, H2ErrorCode.NoError)
+        }
+    }
+
+    fn check_time(&mut self): Result<(), H2ErrorCode> {
+        if !self.greeted {
+            if let Option.Some(limit) = self.config.header_read_timeout {
+                if self.started.elapsed() >= limit {
+                    return Result.Err(H2ErrorCode.ProtocolError)
+                }
+            }
+        }
+        if self.block_id != 0 {
+            if let Option.Some(limit) = self.config.header_read_timeout {
+                if self.block_from.elapsed() >= limit {
+                    return Result.Err(H2ErrorCode.EnhanceYourCalm)
+                }
+            }
+        }
+        if self.goaway == 1 && self.goaway_from.elapsed() >= Duration.from_secs(1) {
+            self.final_goaway()
+        }
+        if self.streams.len() == 0 {
+            return Result.Ok(())
+        }
+        let now = Instant.now()
+        let mut late = List<u32>.new()
+        let mut stalled = List<u32>.new()
+        for (key, st) in self.streams.iter() {
+            if st.waiting.is_some() {
+                if let Option.Some(deadline) = st.deadline {
+                    if now >= deadline {
+                        late.push(*key)
+                    }
+                }
+            }
+            if let Option.Some(limit) = self.limits.stall_timeout {
+                if !st.reset && st.segment.size() > st.offset && st.stall_from.elapsed() >= limit {
+                    stalled.push(*key)
+                }
+            }
+        }
+        for id in late {
+            self.refuse(id, 408, "request body timeout")
+        }
+        for id in stalled {
+            self.reset_stream(id, H2ErrorCode.Cancel)
+        }
+        Result.Ok(())
+    }
+
+    // Whether a connection with nothing to do has been idle too long.
+    fn idle_expired(&self): bool {
+        if self.streams.len() > 0 || !self.greeted {
+            return false
+        }
+        match self.config.idle_timeout {
+            Option.Some(limit) => self.idle_from.elapsed() >= limit,
+            Option.None => false,
+        }
+    }
+
+    // ----- the loop ----------------------------------------------------------------------------------------------
+
+    fn serve(&mut self): __H2Stop {
+        loop {
+            if self.cut.get().load() {
+                self.final_goaway()
+                return __H2Stop.Finished
+            }
+            if self.goaway == 0 && self.stop.get().load() {
+                // Two steps (RFC 9113, 6.8): requests already on their way are still accepted until the ping returns.
+                self.goaway = 1
+                self.goaway_from = Instant.now()
+                self.send_goaway(0x7fffffff, H2ErrorCode.NoError)
+                self.frame(__H2_PING, 0, 0, "\0\0\0\0\0\0\0\0".as_bytes())
+            }
+            let more = self.pump()
+            if !self.flush() {
+                return __H2Stop.Gone
+            }
+            if self.streams.len() == 0 && (self.goaway == 2 || self.peer_goaway) {
+                return __H2Stop.Finished
+            }
+            if self.readable {
+                match self.read_more() {
+                    __H2Stop.Finished => {}
+                    __H2Stop.Broken(code) => return __H2Stop.Broken(code),
+                    __H2Stop.Gone => return __H2Stop.Gone,
+                }
+            }
+            let busy = more || self.readable || self.out.len() > 0
+            let first = if busy {
+                self.events.try_recv()
+            } else {
+                let tick = if self.streams.len() > 0 { 20 as u64 } else { 100 as u64 }
+                self.events.recv_timeout(Duration.from_millis(tick))
+            }
+            let mut next = first
+            let mut handled: usize = 0
+            let mut yielded = false
+            loop {
+                match next {
+                    TryRecv.Value(event) => self.on_event(event),
+                    TryRecv.Empty => {
+                        // Let the tasks that are about to answer do so, so their frames share a write.
+                        if yielded || self.tasks == 0 || handled == 0 {
+                            break
+                        }
+                        yielded = true
+                        task.yield()
+                    }
+                    TryRecv.Closed => break,
+                }
+                handled = handled + 1
+                if handled >= 256 {
+                    break
+                }
+                next = self.events.try_recv()
+            }
+            if let Result.Err(code) = self.check_time() {
+                return __H2Stop.Broken(code)
+            }
+            if self.idle_expired() {
+                self.final_goaway()
+                return __H2Stop.Finished
+            }
+        }
+    }
+}
+
+priv fn __h2_reader(
+    fd: i64,
+    events: Channel<__H2Event>,
+    resume: Channel<bool>,
+    closing: Shared<AtomicBool>,
+    cut: Shared<AtomicBool>,
+    parked: Shared<AtomicUsize>,
+) {
+    while resume.recv().is_some() {
+        let waited = __wait_readable(
+            fd,
+            Duration.zero(),
+            Option.None,
+            closing.get(),
+            cut.get(),
+            parked.get(),
+        )
+        if waited != __Waited.Ready {
+            break
+        }
+        let _ = events.send(__H2Event.Readable)
+    }
+    __close_duplicate(fd)
+}
+
+// What a connection needs besides its transport.
+struct __H2Setup {
+    fd: i64,
+    peer: String,
+    config: ServerConfig,
+    stop: Shared<AtomicBool>,
+    cut: Shared<AtomicBool>,
+    active: Shared<AtomicUsize>,
+    parked: Shared<AtomicUsize>,
+}
+
+// Serves one HTTP/2 connection. `early` holds the bytes already read, the preface included.
+fn __serve_h2<H>(transport: Transport, early: List<u8>, setup: __H2Setup, handler: Shared<H>) where H: Handler {
+    let Option.Some(watched) = __duplicate_socket(setup.fd) else {
+        return
+    }
+    let events = Channel<__H2Event>.unbounded()
+    let resume = Channel<bool>.unbounded()
+    let closing = Shared.new(AtomicBool.new(false))
+    let reader = {
+        let events = events.clone()
+        let resume = resume.clone()
+        let closing = closing.clone()
+        let cut = setup.cut.clone()
+        let parked = setup.parked.clone()
+        spawn(|| { __h2_reader(watched, events, resume, closing, cut, parked) })
+    }
+    let limits = setup.config.http2_limits
+    let now = Instant.now()
+    let connection_window = if (limits.connection_window_size as i64) > __PROTOCOL_WINDOW {
+        limits.connection_window_size as i64
+    } else {
+        __PROTOCOL_WINDOW
+    }
+    let mut decoder = HpackDecoder.new(4096)
+    // Past the advertised size a request is answered 431; past four times it the connection ends.
+    decoder.set_max_header_list_size(4 * setup.config.max_header_bytes)
+    let mut conn = __H2Conn {
+        transport: transport,
+        handler: handler,
+        peer: setup.peer,
+        config: setup.config,
+        limits: limits,
+        stop: setup.stop,
+        cut: setup.cut,
+        active: setup.active,
+        events: events,
+        resume: resume,
+        readable: true,
+        input: early,
+        out: List<u8>.new(),
+        decoder: decoder,
+        encoder: HpackEncoder.new(4096),
+        table_size: 4096,
+        streams: Map<u32, __H2Stream>.new(),
+        queue: List<u32>.new(),
+        reset_ids: List<u32>.new(),
+        ended_ids: List<u32>.new(),
+        send_window: __PROTOCOL_WINDOW,
+        peer_window: __PROTOCOL_WINDOW,
+        recv_window: connection_window,
+        owed: 0,
+        stream_window: limits.initial_window_size as i64,
+        acked: false,
+        preface: false,
+        greeted: false,
+        last_id: 0,
+        accepted: 0,
+        tasks: 0,
+        block_id: 0,
+        block: List<u8>.new(),
+        block_end: false,
+        block_frames: 0,
+        block_from: now,
+        resets: 0,
+        controls: 0,
+        counted_from: now,
+        goaway: 0,
+        goaway_from: now,
+        peer_goaway: false,
+        started: now,
+        idle_from: now,
+        date_second: -1,
+        date: String.new(),
+    }
+    // A read returns at once when nothing is there; the reader task does the waiting.
+    conn.transport.set_read_timeout(Option.Some(Duration.from_nanos(1)))
+    conn.transport.set_write_timeout(conn.config.write_timeout)
+    conn.greet()
+    let early_result = conn.process()
+    let ended = match early_result {
+        Result.Ok(()) => conn.serve(),
+        Result.Err(code) => __H2Stop.Broken(code),
+    }
+    let mut linger = false
+    match ended {
+        __H2Stop.Broken(code) => {
+            let last = conn.last_id
+            conn.send_goaway(last, code)
+            linger = true
+        }
+        __H2Stop.Finished => linger = true,
+        __H2Stop.Gone => {}
+    }
+    let _ = conn.flush()
+    for id in conn.stream_ids() {
+        conn.cancel(id)
+    }
+    if linger {
+        conn.linger()
+    }
+    closing.get().store(true)
+    conn.resume.close()
+    conn.transport.__shutdown_read()
+    // The connection stays counted while a handler of it still runs.
+    while conn.tasks > 0 && !conn.cut.get().load() {
+        match conn.events.recv_timeout(Duration.from_millis(20)) {
+            TryRecv.Value(__H2Event.Done { id: _id }) => conn.tasks = conn.tasks - 1,
+            TryRecv.Value(_) | TryRecv.Empty => {}
+            TryRecv.Closed => break,
+        }
+    }
+    for id in conn.stream_ids() {
+        conn.remove(id)
+    }
+    conn.events.close()
+    reader.join()
+}
+
+__H2Conn<H> where H: Handler {
+    // Says that nothing more comes and drops what still arrives for at most a second, so that unread input does not
+    // reset the connection before the peer has read the `GOAWAY`.
+    fn linger(&mut self) {
+        self.transport.__shutdown_write()
+        let started = Instant.now()
+        let mut scratch = List<u8>.new()
+        let mut dropped: usize = 0
+        while dropped <= 262144 && started.elapsed() < Duration.from_secs(1) && !self.cut.get().load() {
+            scratch.clear()
+            match self.transport.read(&mut scratch, 8192) {
+                Result.Ok(0) => break,
+                Result.Ok(n) => dropped = dropped + n,
+                Result.Err(failure) => {
+                    if failure.kind() != IoErrorKind.TimedOut {
+                        break
+                    }
+                    sleep(Duration.from_millis(2))
+                }
+            }
+        }
+    }
+}

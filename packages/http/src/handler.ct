@@ -1,10 +1,14 @@
 // Barebones HTTP server types: Handler, IntoResponse, ServerRequest, ServerResponse, ServerBody, Extensions,
 // and a minimal Router (spec/http-server.md, HS1-HS3, HS7-HS8; issues #665, #314, #315).
 
+priv use body.{BodyMode, BodySource, BodyStream, RequestBody}
+priv use encode.{__Framing, __write_body, __write_head}
 priv use errors.{HttpError}
+priv use h2.{HttpVersion}
 priv use headers.{Headers}
 priv use method.{Method}
-priv use wire.{RequestHead, encode_chunked, reason_phrase}
+priv use upgrade.{UpgradeHandler, __UpgradeSlot}
+priv use wire.{RequestHead, reason_phrase}
 
 // ----- extensions ----------------------------------------------------------------------------------------------
 
@@ -45,6 +49,12 @@ enum ServerBody : Clone, Debug {
     Empty,
     Bytes(List<u8>),
     Chunked { chunks: List<List<u8>>, trailers: Headers },
+    /// Bytes many responses share; they are written from where they are.
+    Shared(SharedBytes),
+    /// Produced while it is sent.
+    Stream(BodyStream),
+    /// The connection is handed to a handler once the head is written.
+    Upgrade(__UpgradeSlot),
 }
 
 ServerBody {
@@ -68,6 +78,75 @@ ServerBody {
 
     fn chunked_with_trailers(chunks: List<List<u8>>, trailers: Headers): ServerBody {
         ServerBody.Chunked { chunks: chunks, trailers: trailers }
+    }
+}
+
+/// The bytes of a `ServerBody.Shared`: a handle to a list that many responses send without copying it.
+///
+/// ```
+/// use http
+/// let bytes = http.SharedBytes { list: Shared.new(List<u8>.new()) }
+/// assert_eq(bytes.len(), 0)
+/// ```
+struct SharedBytes : Clone {
+    list: Shared<List<u8>>,
+}
+
+SharedBytes {
+    /// The number of bytes.
+    ///
+    /// ```
+    /// use http
+    /// assert_eq(http.SharedBytes { list: Shared.new(List<u8>.new()) }.len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.list.get().len()
+    }
+}
+
+SharedBytes : Debug {
+    fn debug(&self, f: &mut Formatter) {
+        f.write_str("SharedBytes")
+    }
+}
+
+ServerBody {
+    // The bytes to send from where they are, when they are too many to copy behind the head.
+    fn __large(&self, limit: usize): Option<[u8]> {
+        match *self {
+            ServerBody.Bytes(data) => if data.len() > limit { Option.Some(data.as_slice()) } else { Option.None }
+            ServerBody.Shared(data) => if data.len() > limit {
+                Option.Some(data.list.get().as_slice())
+            } else {
+                Option.None
+            }
+            ServerBody.Empty
+                | ServerBody.Chunked { chunks: _, trailers: _ }
+                | ServerBody.Stream(_)
+                | ServerBody.Upgrade(_) => Option.None,
+        }
+    }
+
+    fn __stream(&self): Option<BodyStream> {
+        match *self {
+            ServerBody.Stream(body) => Option.Some(body.clone()),
+            ServerBody.Empty
+                | ServerBody.Bytes(_)
+                | ServerBody.Shared(_)
+                | ServerBody.Chunked { chunks: _, trailers: _ }
+                | ServerBody.Upgrade(_) => Option.None,
+        }
+    }
+
+    fn __upgrade(&self): Option<__UpgradeSlot> {
+        match *self {
+            ServerBody.Upgrade(slot) => Option.Some(slot.clone()),
+            ServerBody.Empty
+                | ServerBody.Bytes(_)
+                | ServerBody.Shared(_)
+                | ServerBody.Chunked { chunks: _, trailers: _ }
+                | ServerBody.Stream(_) => Option.None,
+        }
     }
 }
 
@@ -103,6 +182,51 @@ ServerRequest {
             extensions: Extensions.new(),
             remote_addr: remote_addr.to_string(),
         }
+    }
+
+    /// The protocol the request arrived over: `HttpVersion.Http2`, or `HttpVersion.Http11` for HTTP/1.x (`minor` tells
+    /// 1.0 and 1.1 apart, and is 1 for HTTP/2).
+    ///
+    /// ```
+    /// use http
+    /// fn is_h2(req: &http.ServerRequest): bool {
+    ///     req.http_version() == http.HttpVersion.Http2
+    /// }
+    /// ```
+    fn http_version(&self): HttpVersion {
+        match self.extensions.get("http.version") {
+            Option.Some(version) => if version.as_str() == "2" { HttpVersion.Http2 } else { HttpVersion.Http11 }
+            Option.None => HttpVersion.Http11,
+        }
+    }
+
+    /// Returns the first value of a request header (case-insensitive) as a view into the request, without copying it.
+    ///
+    /// ```
+    /// use http
+    /// fn agent(req: &http.ServerRequest): str {
+    ///     req.header_view("User-Agent") orelse "unknown"
+    /// }
+    /// ```
+    fn header_view(&self, name: str): Option<str> {
+        self.headers.view(name)
+    }
+
+    /// Returns a matched path parameter as a view into the request.
+    ///
+    /// ```
+    /// use http
+    /// fn id(req: &http.ServerRequest): str {
+    ///     req.param_view("id") orelse ""
+    /// }
+    /// ```
+    fn param_view(&self, name: str): Option<str> {
+        for (key, value) in self.params.iter() {
+            if key.as_str() == name {
+                return Option.Some(value.as_str())
+            }
+        }
+        Option.None
     }
 
     /// Returns the first value of a request header (case-insensitive).
@@ -238,60 +362,89 @@ ServerResponse {
         resp
     }
 
+    /// A response whose body many responses share, such as a file held in memory: it is never copied.
+    ///
+    /// ```
+    /// use http
+    /// let mut page = List<u8>.new()
+    /// page.extend_from_slice("<p>hi</p>".as_bytes())
+    /// let page = Shared.new(page)
+    /// let resp = http.ServerResponse.shared(200, "text/html", page.clone())
+    /// assert_eq(resp.status, 200)
+    /// ```
+    fn shared(status: u16, content_type: str, body: Shared<List<u8>>): ServerResponse {
+        let mut resp = ServerResponse.new(status, ServerBody.Shared(SharedBytes { list: body }))
+        let _ = resp.headers.set("Content-Type", content_type)
+        resp
+    }
+
+    /// A response whose body is produced while it is sent (`BodySource`): chunked, unless the source knows its length.
+    ///
+    /// ```
+    /// use http
+    /// struct Events {}
+    /// Events : http.BodySource {
+    ///     fn next(&mut self, out: &mut List<u8>): Result<bool, http.HttpError> {
+    ///         out.extend_from_slice("data: done\n\n".as_bytes())
+    ///         Result.Ok(false)
+    ///     }
+    /// }
+    /// let resp = http.ServerResponse.stream(200, "text/event-stream", Events {})
+    /// assert_eq(resp.status, 200)
+    /// ```
+    fn stream(status: u16, content_type: str, source: any BodySource): ServerResponse {
+        let mut resp = ServerResponse.new(status, ServerBody.Stream(BodyStream.new(source)))
+        let _ = resp.headers.set("Content-Type", content_type)
+        resp
+    }
+
+    /// Gives the connection to `handler` once this response's head is written. Use it on `ServerResponse.upgrade`; a
+    /// `101` without it closes the connection.
+    ///
+    /// ```
+    /// use http
+    /// struct Close {}
+    /// Close : http.UpgradeHandler {
+    ///     fn run(&mut self, io: http.Upgraded) {
+    ///         let _ = io
+    ///     }
+    /// }
+    /// let resp = http.ServerResponse.upgrade("echo").with_upgrade(Close {})
+    /// assert_eq(resp.status, 101)
+    /// ```
+    fn with_upgrade(self, handler: any UpgradeHandler): ServerResponse {
+        let mut out = self
+        out.body = ServerBody.Upgrade(__UpgradeSlot.new(handler))
+        out
+    }
+
     fn with_header(self, name: str, value: str): ServerResponse {
         let mut out = self
         let _ = out.headers.set(name, value)
         out
     }
 
-    /// Serializes the response into HTTP/1.1 wire bytes.
+    /// Serializes the response into HTTP/1.1 wire bytes. A streamed body is not included, since it is produced while
+    /// it is sent; the head says `Transfer-Encoding: chunked`.
+    ///
+    /// ```
+    /// use http
+    /// let bytes = http.ServerResponse.empty(204).to_wire_bytes(false, true)
+    /// assert(String.from_utf8_lossy(bytes.as_slice()).starts_with("HTTP/1.1 204 No Content\r\n"))
+    /// ```
     fn to_wire_bytes(&self, is_head: bool, keep_alive: bool): List<u8> {
         let mut out = List<u8>.new()
-        let status_line = format("HTTP/1.1 {} {}\r\n", self.status, self.reason)
-        out.extend_from_slice(status_line.as_bytes())
-
-        let mut headers = self.headers.clone()
-        if self.status != 101 {
-            if !headers.contains("Connection") {
-                if keep_alive {
-                    let _ = headers.set("Connection", "keep-alive")
-                } else {
-                    let _ = headers.set("Connection", "close")
-                }
-            }
+        let framing = __Framing.of(self, is_head, 1)
+        let connection: Option<str> = if self.status == 101 {
+            Option.None
+        } else if keep_alive {
+            Option.Some("keep-alive")
+        } else {
+            Option.Some("close")
         }
-
-        let no_body_status = (self.status >= 100 && self.status < 200) || self.status == 204 || self.status == 304
-        match self.body {
-            ServerBody.Empty => {
-                if !no_body_status && !headers.contains("Content-Length") && !headers.contains("Transfer-Encoding") {
-                    let _ = headers.set("Content-Length", "0")
-                }
-                out.extend_from_slice(headers.to_wire().as_bytes())
-                out.extend_from_slice("\r\n".as_bytes())
-            }
-            ServerBody.Bytes(data) => {
-                if !no_body_status && !headers.contains("Content-Length") && !headers.contains("Transfer-Encoding") {
-                    let _ = headers.set("Content-Length", format("{}", data.len()))
-                }
-                out.extend_from_slice(headers.to_wire().as_bytes())
-                out.extend_from_slice("\r\n".as_bytes())
-                if !is_head && !no_body_status {
-                    out.extend_from_slice(data.as_slice())
-                }
-            }
-            ServerBody.Chunked { chunks, trailers } => {
-                if !no_body_status {
-                    let _ = headers.set("Transfer-Encoding", "chunked")
-                    headers.remove("Content-Length")
-                }
-                out.extend_from_slice(headers.to_wire().as_bytes())
-                out.extend_from_slice("\r\n".as_bytes())
-                if !is_head && !no_body_status {
-                    let encoded = encode_chunked(&chunks, &trailers)
-                    out.extend_from_slice(encoded.as_slice())
-                }
-            }
+        __write_head(&mut out, self, framing, connection, Option.None)
+        if !is_head {
+            __write_body(&mut out, self, framing)
         }
         out
     }
@@ -327,6 +480,38 @@ str : IntoResponse {
 /// The core HTTP server handler interface (HS2, #665).
 interface Handler requires Send + Sync {
     fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError>
+
+    /// How the request body is read, decided from the head before any of it is (`req.body` is empty). Override it,
+    /// together with `handle_body`, to stream an upload or to allow a route a larger or smaller body.
+    ///
+    /// ```
+    /// use http
+    /// fn mode(handler: &any http.Handler, req: &http.ServerRequest): http.BodyMode {
+    ///     handler.body_mode(req)
+    /// }
+    /// ```
+    fn body_mode(&self, _req: &ServerRequest): BodyMode {
+        BodyMode.Buffered
+    }
+
+    /// Called instead of `handle` when `body_mode` answers `BodyMode.Streamed`; `body` reads from the connection. The
+    /// default reads it whole and calls `handle`.
+    ///
+    /// ```
+    /// use http
+    /// fn run(
+    ///     handler: &any http.Handler,
+    ///     req: http.ServerRequest,
+    ///     body: &mut http.RequestBody,
+    /// ): Result<http.ServerResponse, http.HttpError> {
+    ///     handler.handle_body(req, body)
+    /// }
+    /// ```
+    fn handle_body(&self, req: ServerRequest, body: &mut RequestBody): Result<ServerResponse, HttpError> {
+        let mut req = req
+        req.body = body.read_all()?
+        self.handle(req)
+    }
 }
 
 // ----- minimal router (HS7) ------------------------------------------------------------------------------------
@@ -390,6 +575,37 @@ unsafe Router : Send {}
 unsafe Router : Sync {}
 
 Router : Handler {
+    fn body_mode(&self, req: &ServerRequest): BodyMode {
+        for entry in self.routes.iter() {
+            if entry.method == req.method && match_pattern(entry.pattern.as_str(), req.path.as_str()).is_some() {
+                return entry.handler.body_mode(req)
+            }
+        }
+        BodyMode.Buffered
+    }
+
+    fn handle_body(&self, req: ServerRequest, body: &mut RequestBody): Result<ServerResponse, HttpError> {
+        let mut req = req
+        let mut found: Option<usize> = Option.None
+        for i in 0..self.routes.len() {
+            let entry = &self.routes[i]
+            if entry.method == req.method {
+                if let Option.Some(params) = match_pattern(entry.pattern.as_str(), req.path.as_str()) {
+                    req.params = params
+                    found = Option.Some(i)
+                    break
+                }
+            }
+        }
+        match found {
+            Option.Some(i) => self.routes[i].handler.handle_body(req, body),
+            Option.None => {
+                req.body = body.read_all()?
+                self.handle(req)
+            }
+        }
+    }
+
     fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
         let mut path_matched = false
         for entry in self.routes.iter() {

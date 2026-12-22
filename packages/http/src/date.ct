@@ -1,0 +1,183 @@
+// The IMF-fixdate of RFC 9110, as the `Date` and `Last-Modified` fields write it, and decimal integers written without
+// formatting.
+
+priv const __DAY_NAMES: str = "ThuFriSatSunMonTueWed"
+priv const __MONTH_NAMES: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/// Appends `value` in decimal to `out`.
+///
+/// ```
+/// use http
+/// let mut out = List<u8>.new()
+/// http.write_decimal(&mut out, 4096)
+/// assert_eq(String.from_utf8_lossy(out.as_slice()), "4096".to_string())
+/// ```
+fn write_decimal(out: &mut List<u8>, value: u64) {
+    let mut digits: [u8; 20] = [0; 20]
+    let mut at: usize = 20
+    let mut rest = value
+    loop {
+        at = at - 1
+        digits[at] = 48 + ((rest % 10) as u8)
+        rest = rest / 10
+        if rest == 0 {
+            break
+        }
+    }
+    while at < 20 {
+        out.push(digits[at])
+        at = at + 1
+    }
+}
+
+priv fn __push_two(out: &mut List<u8>, value: i64) {
+    out.push(48 + ((value / 10) as u8))
+    out.push(48 + ((value % 10) as u8))
+}
+
+/// Appends the IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) of `seconds` after the Unix epoch. A time before the
+/// epoch is written as the epoch.
+///
+/// ```
+/// use http
+/// let mut out = List<u8>.new()
+/// http.write_http_date(&mut out, 784111777)
+/// assert_eq(String.from_utf8_lossy(out.as_slice()), "Sun, 06 Nov 1994 08:49:37 GMT".to_string())
+/// ```
+fn write_http_date(out: &mut List<u8>, seconds: i64) {
+    let seconds: i64 = if seconds < 0 { 0 as i64 } else { seconds }
+    let days: i64 = seconds / 86400
+    let in_day: i64 = seconds % 86400
+    // Howard Hinnant's civil-from-days, with the era starting on 0000-03-01.
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = yoe + era * 400 + (if month <= 2 { 1 as i64 } else { 0 as i64 })
+    let weekday = (days % 7) as usize
+    out.extend_from_slice(__DAY_NAMES[weekday * 3..weekday * 3 + 3].as_bytes())
+    out.extend_from_slice(", ".as_bytes())
+    __push_two(&mut *out, day)
+    out.push(32)
+    let m = (month - 1) as usize
+    out.extend_from_slice(__MONTH_NAMES[m * 3..m * 3 + 3].as_bytes())
+    out.push(32)
+    write_decimal(&mut *out, year as u64)
+    out.push(32)
+    __push_two(&mut *out, in_day / 3600)
+    out.push(58)
+    __push_two(&mut *out, (in_day / 60) % 60)
+    out.push(58)
+    __push_two(&mut *out, in_day % 60)
+    out.extend_from_slice(" GMT".as_bytes())
+}
+
+/// The IMF-fixdate of a system time.
+///
+/// ```
+/// use http
+/// assert_eq(http.http_date(time.SystemTime.unix_epoch()), "Thu, 01 Jan 1970 00:00:00 GMT".to_string())
+/// ```
+fn http_date(when: SystemTime): String {
+    let mut out = List<u8>.new()
+    write_http_date(&mut out, when.unix_secs())
+    String.from_utf8_lossy(out.as_slice())
+}
+
+/// The seconds after the Unix epoch of an HTTP date in any of the three forms RFC 9110 has a recipient accept:
+/// IMF-fixdate, the obsolete RFC 850 form, and `asctime`. `None` for other text, and for a date before 1970.
+///
+/// ```
+/// use http
+/// assert_eq(http.parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Option.Some(784111777))
+/// assert_eq(http.parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), Option.Some(784111777))
+/// assert_eq(http.parse_http_date("Sun Nov  6 08:49:37 1994"), Option.Some(784111777))
+/// assert(http.parse_http_date("yesterday").is_none())
+/// ```
+fn parse_http_date(text: str): Option<i64> {
+    let mut parts = List<String>.new()
+    for part in text.trim().split(" ") {
+        if part.len() > 0 {
+            parts.push(part.to_string())
+        }
+    }
+    let (day, month, year, clock) = if parts.len() == 6 && parts[5].as_str() == "GMT" {
+        (parts[1].as_str(), parts[2].as_str(), __number(parts[3].as_str())?, parts[4].as_str())
+    } else if parts.len() == 4 && parts[3].as_str() == "GMT" {
+        let date = parts[1].as_str()
+        if date.len() != 9 || date[2..3] != "-" || date[6..7] != "-" {
+            return Option.None
+        }
+        let short = __number(date[7..9])?
+        (date[0..2], date[3..6], short + (if short < 70 { 2000 as i64 } else { 1900 as i64 }), parts[2].as_str())
+    } else if parts.len() == 5 {
+        (parts[2].as_str(), parts[1].as_str(), __number(parts[4].as_str())?, parts[3].as_str())
+    } else {
+        return Option.None
+    }
+    let day = __number(day)?
+    let mut m: i64 = 0
+    for i in 0 as usize..12 {
+        if __MONTH_NAMES[i * 3..i * 3 + 3] == month {
+            m = i as i64 + 1
+        }
+    }
+    if m == 0 || day < 1 || day > 31 || year < 1970 || year > 9999 || clock.len() != 8 {
+        return Option.None
+    }
+    if clock[2..3] != ":" || clock[5..6] != ":" {
+        return Option.None
+    }
+    let hours = __number(clock[0..2])?
+    let minutes = __number(clock[3..5])?
+    let seconds = __number(clock[6..8])?
+    if hours > 23 || minutes > 59 || seconds > 60 {
+        return Option.None
+    }
+    // Days from civil, the inverse of `write_http_date`.
+    let y = year - (if m <= 2 { 1 as i64 } else { 0 as i64 })
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    Option.Some(days * 86400 + hours * 3600 + minutes * 60 + seconds)
+}
+
+// A short run of ASCII digits.
+priv fn __number(text: str): Option<i64> {
+    if text.len() == 0 || text.len() > 4 {
+        return Option.None
+    }
+    let mut out: i64 = 0
+    for b in text.bytes() {
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        out = out * 10 + (b - 48) as i64
+    }
+    Option.Some(out)
+}
+
+test "http dates parse back" {
+    for seconds in [0 as i64, 784111777, 951782400, 1709251199, 4102444800] {
+        let text = http_date(SystemTime.from_unix_secs(seconds))
+        assert_eq(parse_http_date(text.as_str()), Option.Some(seconds))?
+    }
+    for bad in ["", "Sun, 06 Nov 1994 08:49:37", "Sun, 06 Foo 1994 08:49:37 GMT", "Sun, 06 Nov 1994 25:00:00 GMT"] {
+        assert(parse_http_date(bad).is_none())?
+    }
+}
+
+test "http dates across months, leap years, and the epoch" {
+    assert_eq(http_date(SystemTime.from_unix_secs(0)), "Thu, 01 Jan 1970 00:00:00 GMT".to_string())?
+    assert_eq(http_date(SystemTime.from_unix_secs(-5)), "Thu, 01 Jan 1970 00:00:00 GMT".to_string())?
+    assert_eq(http_date(SystemTime.from_unix_secs(951782400)), "Tue, 29 Feb 2000 00:00:00 GMT".to_string())?
+    assert_eq(http_date(SystemTime.from_unix_secs(1709251199)), "Thu, 29 Feb 2024 23:59:59 GMT".to_string())?
+    assert_eq(http_date(SystemTime.from_unix_secs(1735689600)), "Wed, 01 Jan 2025 00:00:00 GMT".to_string())?
+}

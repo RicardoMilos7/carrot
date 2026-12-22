@@ -1,0 +1,23 @@
+// The server the load generator measures: `GET /` answers `Hello, World!` as text.
+//
+//     carrot run --release packages/http/tools/plaintext -- 127.0.0.1:8080
+
+use http.{Handler, HttpError, Server, ServerConfig, ServerRequest, ServerResponse}
+
+struct Plaintext {}
+
+Plaintext : Handler {
+    fn handle(&self, _req: ServerRequest): Result<ServerResponse, HttpError> {
+        Result.Ok(ServerResponse.ok("Hello, World!"))
+    }
+}
+
+fn main(): Result<()> {
+    let args = env.args()
+    let addr = if args.len() > 1 { args[1].clone() } else { "127.0.0.1:8080".to_string() }
+    let config = ServerConfig.new().max_requests_per_conn(1000000000)
+    let server = Server.with_config(addr.as_str(), config)?
+    println("listening on {server.local_addr()}")
+    server.serve(Plaintext {})?
+    Result.Ok(())
+}

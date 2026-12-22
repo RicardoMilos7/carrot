@@ -98,6 +98,7 @@ struct ServerConfig {
     fn min_version(mut self, v: TlsVersion): Result<(), TlsError>
     fn max_version(mut self, v: TlsVersion): Result<(), TlsError>
     fn require_client_certificate(mut self, roots: TrustStore): Result<(), TlsError>
+    fn alpn(mut self, protocols: &List<String>): Result<(), TlsError>
 }
 enum TlsVersion { Tls12, Tls13 }
 ```
@@ -126,7 +127,9 @@ builder methods and is only read afterwards, so it is `Send` and `Sync` (an `uns
   minimum to 1.3 and `max_version` can cap the maximum at 1.2 (a server limited to 1.2 is how the tests make a version
   mismatch); a range that no version satisfies fails the handshake, not the setter.
 - **ALPN** (`ClientConfig.alpn`) offers the protocols in order on a client; the stream reports the one the peer chose,
-  or `Option.None` (`TlsStream.alpn_protocol()`). A server's selection is TLS8.
+  or `Option.None` (`TlsStream.alpn_protocol()`). `ServerConfig.alpn` sets what a server accepts, in its order of
+  preference: it picks the first of its protocols that the client offers. A client that offers only other protocols
+  fails the handshake; one that offers none is accepted without a protocol.
 - **`insecure_skip_verify`** is the single way to turn verification off. It is named for what it does, it is the only
   setting that can make a handshake succeed with an unverified peer, and the documentation says so in a warning. It
   sets `SSL_VERIFY_NONE` and skips the hostname check; it does not skip the protocol-version minimum.
@@ -331,10 +334,7 @@ only.
 
 ## TLS8. What is not provided
 
-- **Server-side ALPN selection and SNI-based certificate selection.** Both are OpenSSL callbacks
-  (`SSL_CTX_set_alpn_select_cb`, `SSL_CTX_set_tlsext_servername_callback`), and the C bridge cannot pass a Carrot
-  function to C (a C function pointer is a `CPtr<CVoid>` the program cannot make from a Carrot function). A server
-  therefore speaks no ALPN and serves one certificate per configuration. The same is why an encrypted private key
+- **SNI-based certificate selection.** A server serves one certificate per configuration. An encrypted private key
   (a password callback) is refused (TLS4).
 - **Session resumption and tickets, 0-RTT / early data, renegotiation controls, OCSP stapling and revocation
   (CRL/OCSP) checks, certificate transparency, custom cipher or group lists, and key logging.** OpenSSL's defaults

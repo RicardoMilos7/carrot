@@ -63,15 +63,21 @@ Budget {
 struct Transport {
     plain: Option<TcpStream>,
     secure: Option<TlsStream>,
+    priv write_limit: Option<Duration>,
 }
 
 Transport {
+    // Holds no stream: what is left where a transport was moved out.
+    fn __closed(): Transport {
+        Transport { plain: Option.None, secure: Option.None, write_limit: Option.None }
+    }
+
     fn plain(stream: TcpStream): Transport {
-        Transport { plain: Option.Some(stream), secure: Option.None }
+        Transport { plain: Option.Some(stream), secure: Option.None, write_limit: Option.None }
     }
 
     fn secure(stream: TlsStream): Transport {
-        Transport { plain: Option.None, secure: Option.Some(stream) }
+        Transport { plain: Option.None, secure: Option.Some(stream), write_limit: Option.None }
     }
 
     fn alpn_protocol(&mut self): Option<String> {
@@ -104,6 +110,42 @@ Transport {
         }
     }
 
+    // Ends the sending side of a plain socket. TLS has no half close here.
+    fn __shutdown_write(&mut self) {
+        if let Option.Some(mut stream) = self.plain.take() {
+            let _ = stream.shutdown_write()
+            self.plain = Option.Some(stream)
+        }
+    }
+
+    // Ends the receiving side of a plain socket, which wakes a task that waits for it to become readable.
+    fn __shutdown_read(&mut self) {
+        if let Option.Some(mut stream) = self.plain.take() {
+            let _ = stream.shutdown_read()
+            self.plain = Option.Some(stream)
+        }
+    }
+
+    // The write timeout last set on the underlying stream.
+    fn __write_timeout(&self): Option<Duration> {
+        self.write_limit
+    }
+
+    // Writes a prefix of `data` to a plain socket that has room, without waiting for more.
+    fn __write_some(&mut self, data: [u8]): Result<usize, IoError> {
+        match self.plain.take() {
+            Option.Some(mut stream) => {
+                let result = stream.write(data)
+                self.plain = Option.Some(stream)
+                result
+            }
+            Option.None => {
+                self.write_all(data)?
+                Result.Ok(data.len())
+            }
+        }
+    }
+
     fn set_read_timeout(&mut self, timeout: Option<Duration>) {
         match self.secure.take() {
             Option.Some(mut stream) => {
@@ -119,6 +161,7 @@ Transport {
     }
 
     fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+        self.write_limit = timeout
         match self.secure.take() {
             Option.Some(mut stream) => {
                 stream.set_write_timeout(timeout)

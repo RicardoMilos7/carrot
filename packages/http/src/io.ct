@@ -1,0 +1,50 @@
+// Reading a connection's transport with a deadline and a way to stop (spec/http-server.md, HS12).
+
+priv use poll.{__Waited, __wait_readable}
+priv use response.{Transport}
+
+fn __io_stop(kind: IoErrorKind): IoError {
+    IoError.Net { op: "read".to_string(), addr: "the connection".to_string(), kind: kind, os_code: Option.None }
+}
+
+// Appends up to `max` bytes to `buf`, like `Read.read`. `TimedOut` when `deadline` passes, `ConnectionAborted` when
+// `cancel` or `cancel_too` is set while waiting. A TLS connection is read first, since it may hold decrypted bytes
+// that the socket no longer shows.
+fn __read_some(
+    transport: &mut Transport,
+    fd: i64,
+    buf: &mut List<u8>,
+    max: usize,
+    spin: Duration,
+    deadline: Option<Instant>,
+    cancel: &AtomicBool,
+    cancel_too: &AtomicBool,
+    parked: &AtomicUsize,
+): Result<usize, IoError> {
+    let secure = transport.secure.is_some()
+    loop {
+        if !secure {
+            match __wait_readable(fd, spin, deadline, cancel, cancel_too, parked) {
+                __Waited.Ready => {}
+                __Waited.TimedOut => return Result.Err(__io_stop(IoErrorKind.TimedOut)),
+                __Waited.Cancelled => return Result.Err(__io_stop(IoErrorKind.ConnectionAborted)),
+            }
+        }
+        transport.set_read_timeout(Option.Some(Duration.from_millis(1)))
+        match transport.read(&mut *buf, max) {
+            Result.Ok(n) => return Result.Ok(n),
+            Result.Err(failure) => {
+                if failure.kind() != IoErrorKind.TimedOut {
+                    return Result.Err(failure)
+                }
+            }
+        }
+        if secure {
+            match __wait_readable(fd, spin, deadline, cancel, cancel_too, parked) {
+                __Waited.Ready => {}
+                __Waited.TimedOut => return Result.Err(__io_stop(IoErrorKind.TimedOut)),
+                __Waited.Cancelled => return Result.Err(__io_stop(IoErrorKind.ConnectionAborted)),
+            }
+        }
+    }
+}

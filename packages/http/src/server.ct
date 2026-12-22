@@ -1,28 +1,13 @@
 priv use tls
-priv use tls.{TlsStream}
 
 // Barebones HTTP/1.1 server: connection handling, limits, TLS, and graceful shutdown
 // (spec/http-server.md, HS4-HS6, HS10; issues #261, #666, #317).
 
+priv use conn.{__State, __serve_connection}
 priv use errors.{HttpError, __io_failure}
+priv use h2_server.{Http2Limits}
 priv use handler.{Handler, ServerRequest, ServerResponse}
-priv use method.{Method}
-priv use middleware.{error_to_response}
-priv use response.{Transport}
-priv use wire.{
-    BodyReader,
-    Framing,
-    MAX_HEADERS,
-    MAX_HEAD_BYTES,
-    ParseMode,
-    READ_CHUNK,
-    RequestHead,
-    __tail_of,
-    find_head_end_mode,
-    parse_request_head,
-    request_framing_of,
-    server_keeps_alive,
-}
+priv use wire.{MAX_HEADERS, MAX_HEAD_BYTES, ParseMode}
 
 // ----- server configuration (HS10) -----------------------------------------------------------------------------
 
@@ -37,6 +22,16 @@ struct ServerConfig : Clone {
     max_requests_per_conn: usize,
     parse_mode: ParseMode,
     tls: Option<Shared<tls.ServerConfig>>,
+    max_connections: usize,
+    max_request_line: usize,
+    body_read_timeout: Option<Duration>,
+    drain_timeout: Option<Duration>,
+    busy_poll: Duration,
+    date_header: bool,
+    /// Whether HTTP/2 is served as well (off by default; spec/http2.md).
+    http2: bool,
+    /// The limits of an HTTP/2 connection.
+    http2_limits: Http2Limits,
 }
 
 ServerConfig {
@@ -51,7 +46,94 @@ ServerConfig {
             max_requests_per_conn: 100,
             parse_mode: ParseMode.Strict,
             tls: Option.None,
+            max_connections: 10000,
+            max_request_line: 8192,
+            body_read_timeout: Option.Some(Duration.from_secs(30)),
+            drain_timeout: Option.Some(Duration.from_secs(30)),
+            busy_poll: Duration.from_micros(100),
+            date_header: true,
+            http2: false,
+            http2_limits: Http2Limits.new(),
         }
+    }
+
+    /// The most connections served at once (10000 by default). At the limit the server stops accepting until one
+    /// closes, and new clients wait in the listen queue.
+    ///
+    /// ```
+    /// use http
+    /// assert_eq(http.ServerConfig.new().max_connections(100).max_connections, 100)
+    /// ```
+    fn max_connections(self, limit: usize): ServerConfig {
+        let mut out = self
+        out.max_connections = limit
+        out
+    }
+
+    /// The longest request line (8192 bytes by default); a longer one is answered `414`.
+    ///
+    /// ```
+    /// use http
+    /// assert_eq(http.ServerConfig.new().max_request_line(1024).max_request_line, 1024)
+    /// ```
+    fn max_request_line(self, limit: usize): ServerConfig {
+        let mut out = self
+        out.max_request_line = limit
+        out
+    }
+
+    /// How long a whole request body may take (30 seconds by default); a slower one is answered `408`. A streamed body
+    /// can change it with `RequestBody.set_deadline`.
+    ///
+    /// ```
+    /// use http
+    /// let config = http.ServerConfig.new().body_read_timeout(Option.None)
+    /// assert_eq(config.body_read_timeout, Option.None)
+    /// ```
+    fn body_read_timeout(self, timeout: Option<Duration>): ServerConfig {
+        let mut out = self
+        out.body_read_timeout = timeout
+        out
+    }
+
+    /// How long `serve` waits for the connections after a shutdown before it cuts them (30 seconds by default); `None`
+    /// waits for ever.
+    ///
+    /// ```
+    /// use http
+    /// let config = http.ServerConfig.new().drain_timeout(Option.Some(time.Duration.from_secs(5)))
+    /// assert_eq(config.drain_timeout, Option.Some(time.Duration.from_secs(5)))
+    /// ```
+    fn drain_timeout(self, timeout: Option<Duration>): ServerConfig {
+        let mut out = self
+        out.drain_timeout = timeout
+        out
+    }
+
+    /// How long a connection keeps yielding, waiting for its next request, before it parks in the reactor (100
+    /// microseconds by default; zero parks at once). It trades a little CPU for much higher throughput.
+    ///
+    /// ```
+    /// use http
+    /// let config = http.ServerConfig.new().busy_poll(time.Duration.zero())
+    /// assert(config.busy_poll.is_zero())
+    /// ```
+    fn busy_poll(self, window: Duration): ServerConfig {
+        let mut out = self
+        out.busy_poll = window
+        out
+    }
+
+    /// Whether responses get a `Date` field (on by default).
+    ///
+    /// ```
+    /// use http
+    /// assert(!http.ServerConfig.new().date_header(false).date_header)
+    /// ```
+    fn date_header(self, on: bool): ServerConfig {
+        let mut out = self
+        out.date_header = on
+        out
     }
 
     fn max_header_bytes(self, limit: usize): ServerConfig {
@@ -107,6 +189,56 @@ ServerConfig {
         out.tls = Option.Some(Shared.new(tls_config))
         out
     }
+
+    /// Whether the server speaks HTTP/2 as well as HTTP/1.1 (off by default). In clear text a client that starts with
+    /// the HTTP/2 preface gets HTTP/2 (prior knowledge; `Upgrade: h2c` is not supported). Over TLS the client chooses
+    /// by ALPN, so the TLS configuration has to offer `h2`: use `tls_http2`, or call `tls.ServerConfig.alpn`.
+    ///
+    /// ```
+    /// use http
+    /// assert(http.ServerConfig.new().http2(true).http2)
+    /// ```
+    fn http2(self, on: bool): ServerConfig {
+        let mut out = self
+        out.http2 = on
+        out
+    }
+
+    /// The limits of each HTTP/2 connection.
+    ///
+    /// ```
+    /// use http
+    /// let mut limits = http.Http2Limits.new()
+    /// limits.initial_window_size = 65535
+    /// let config = http.ServerConfig.new().http2_limits(limits)
+    /// assert_eq(config.http2_limits.initial_window_size, 65535)
+    /// ```
+    fn http2_limits(self, limits: Http2Limits): ServerConfig {
+        let mut out = self
+        out.http2_limits = limits
+        out
+    }
+
+    /// TLS with HTTP/2: sets the ALPN protocols of `tls_config` to `h2` and `http/1.1`, uses it, and turns `http2`
+    /// on. A client that offers no protocol is served HTTP/1.1; one that offers only others fails the handshake.
+    ///
+    /// ```
+    /// use http
+    /// use tls
+    /// fn secure(identity: tls.ServerConfig): http.ServerConfig {
+    ///     http.ServerConfig.new().tls_http2(identity).unwrap()
+    /// }
+    /// ```
+    fn tls_http2(self, tls_config: tls.ServerConfig): Result<ServerConfig, HttpError> {
+        let mut tls_config = tls_config
+        let mut protocols = List<String>.new()
+        protocols.push("h2".to_string())
+        protocols.push("http/1.1".to_string())
+        if let Result.Err(failure) = tls_config.alpn(&protocols) {
+            return Result.Err(HttpError.Tls(failure))
+        }
+        Result.Ok(self.tls(tls_config).http2(true))
+    }
 }
 
 // ----- graceful shutdown handle (HS10) -------------------------------------------------------------------------
@@ -123,7 +255,7 @@ ShutdownHandle {
     fn shutdown(&self) {
         self.stop.get().store(true)
         // Wake a blocking `TcpListener.accept()` by opening and immediately closing a loopback connection.
-        let _ = TcpStream.connect(self.wake_addr.as_str())
+        let _ = TcpStream.connect(__wake_address(self.wake_addr.as_str()).as_str())
     }
 
     /// Whether shutdown has been requested.
@@ -149,9 +281,34 @@ ShutdownHandle {
     }
 }
 
+// The address that reaches a listener bound to `bound`: a wildcard address is not one to connect to.
+priv fn __wake_address(bound: str): String {
+    if bound.starts_with("0.0.0.0:") {
+        format("127.0.0.1:{}", bound[8..bound.len()])
+    } else if bound.starts_with("[::]:") {
+        format("[::1]:{}", bound[5..bound.len()])
+    } else {
+        bound.to_string()
+    }
+}
+
+// How long the accept loop waits after the `failures`th failure in a row: 5 ms, doubling to a second.
+priv fn __accept_backoff(failures: u32): Duration {
+    let mut millis: u64 = 5
+    let mut i: u32 = 1
+    while i < failures && millis < 1000 {
+        millis = millis * 2
+        i = i + 1
+    }
+    Duration.from_millis(if millis > 1000 { 1000 } else { millis })
+}
+
+// After this many accept failures in a row (some three minutes of them) the listener is taken to be broken.
+priv const __ACCEPT_FAILURES: u32 = 200
+
 // ----- HTTP/1.1 server -----------------------------------------------------------------------------------------
 
-/// A barebones HTTP/1.1 (and HTTPS) server (spec/http-server.md; issues #261, #666, #317).
+/// An HTTP/1.1 (and HTTPS) server (spec/http-server.md; issues #261, #666, #317).
 struct Server {
     priv listener: TcpListener,
     priv addr: String,
@@ -199,288 +356,94 @@ Server {
         }
     }
 
-    /// Accepts and serves connections until `ShutdownHandle.shutdown()` is called, then waits for in-flight
-    /// requests to finish (HS10).
+    /// Accepts and serves connections until `ShutdownHandle.shutdown()` is called. It then closes idle connections,
+    /// lets requests in progress finish for up to `drain_timeout`, and cuts what is left (HS10, HS16). A failed
+    /// accept (a connection that was reset, or no free descriptor) is retried with a growing pause.
+    ///
+    /// ```
+    /// use http
+    /// struct Hello {}
+    /// Hello : http.Handler {
+    ///     fn handle(&self, _req: http.ServerRequest): Result<http.ServerResponse, http.HttpError> {
+    ///         Result.Ok(http.ServerResponse.ok("hello"))
+    ///     }
+    /// }
+    /// let server = http.Server.bind("127.0.0.1:0").unwrap()
+    /// let stop = server.shutdown_handle()
+    /// let running = spawn(|| { server.serve(Hello {}).unwrap() })
+    /// stop.shutdown()
+    /// running.join()
+    /// ```
     fn serve<H>(&self, handler: H): Result<(), HttpError> where H: Handler {
         let shared_handler = Shared.new(handler)
-        let mut workers = List<JoinHandle<()>>.new()
+        let cut = Shared.new(AtomicBool.new(false))
+        let parked = Shared.new(AtomicUsize.new(0))
+        let open = Shared.new(AtomicUsize.new(0))
+        let state = Shared.new(__State {
+            config: self.config.clone(),
+            stop: self.stop.clone(),
+            cut: cut.clone(),
+            active: self.active.clone(),
+            parked: parked,
+        })
+        let mut failures: u32 = 0
+        let mut broken: Option<HttpError> = Option.None
         while !self.stop.get().load() {
+            if open.get().load() >= self.config.max_connections {
+                sleep(Duration.from_millis(2))
+                continue
+            }
             let (tcp, peer) = match self.listener.accept() {
                 Result.Ok(pair) => pair,
                 Result.Err(err) => {
                     if self.stop.get().load() {
                         break
                     }
-                    return Result.Err(__io_failure("accepting a connection", &err))
+                    failures = failures + 1
+                    if failures >= __ACCEPT_FAILURES {
+                        broken = Option.Some(__io_failure("accepting a connection", &err))
+                        self.stop.get().store(true)
+                        break
+                    }
+                    sleep(__accept_backoff(failures))
+                    continue
                 }
             }
+            failures = 0
             if self.stop.get().load() {
                 break
             }
             let h = shared_handler.clone()
-            let cfg = self.config.clone()
-            let stop = self.stop.clone()
-            let active = self.active.clone()
-            let peer_str = peer.to_string()
-            let handle = spawn(|| { serve_connection(tcp, peer_str, &cfg, &h, &stop, &active) })
-            workers.push(handle)
+            let shared = state.clone()
+            let count = open.clone()
+            let _ = count.get().fetch_add(1)
+            let peer_text = peer.to_string()
+            // The handle is dropped, which detaches the task: nothing grows with the connections served.
+            let _ = spawn(|| {
+                __serve_connection(tcp, peer_text, shared.get(), h)
+                let _ = count.get().fetch_sub(1)
+            })
         }
-        while workers.len() > 0 {
-            let w = workers.pop().unwrap()
-            let _ = w.join()
-        }
-        Result.Ok(())
-    }
-}
-
-/// Runs the HTTP/1.1 keep-alive loop on a single accepted TCP (or TLS) connection.
-priv fn serve_connection<H>(
-    tcp: TcpStream,
-    peer: String,
-    config: &ServerConfig,
-    handler: &Shared<H>,
-    stop: &Shared<AtomicBool>,
-    active: &Shared<AtomicUsize>,
-) where H: Handler {
-    let mut tcp = tcp
-    let mut transport = match config.tls {
-        Option.Some(tls_cfg) => {
-            let _ = tcp.set_read_timeout(config.header_read_timeout)
-            let _ = tcp.set_write_timeout(config.write_timeout)
-            match TlsStream.accept(tcp, tls_cfg.get()) {
-                Result.Ok(tls_stream) => Transport.secure(tls_stream),
-                Result.Err(_) => return,
-            }
-        }
-        Option.None => Transport.plain(tcp),
-    }
-
-    let mut leftover = List<u8>.new()
-    let mut handled: usize = 0
-
-    while !stop.get().load() && handled < config.max_requests_per_conn {
-        let timeout = if handled == 0 { config.header_read_timeout } else { config.idle_timeout }
-        let _ = transport.set_read_timeout(timeout)
-        let _ = transport.set_write_timeout(config.write_timeout)
-
-        // 1. Read request head.
-        let head_result = read_request_head(&mut transport, &mut leftover, config)
-        let (head, rest) = match head_result {
-            HeadRead.Eof => break,
-            HeadRead.Error(status, msg) => {
-                let err_resp = ServerResponse.error(status, msg.as_str())
-                let wire = err_resp.to_wire_bytes(false, false)
-                let _ = write_all_transport(&mut transport, wire.as_slice())
-                break
-            }
-            HeadRead.Ok(h, r) => (h, r),
-        }
-
-        active.get().fetch_add(1)
-        handled = handled + 1
-
-        // 2. Enforce header count limit.
-        if head.headers.len() > config.max_headers {
-            let err_resp = ServerResponse.error(431, "too many request headers")
-            let wire = err_resp.to_wire_bytes(false, false)
-            let _ = write_all_transport(&mut transport, wire.as_slice())
-            active.get().fetch_sub(1)
-            break
-        }
-
-        // 3. Determine request body framing.
-        let framing = match request_framing_of(&head.headers) {
-            Result.Ok(f) => f,
-            Result.Err(err) => {
-                let err_resp = error_to_response(&err)
-                let wire = err_resp.to_wire_bytes(false, false)
-                let _ = write_all_transport(&mut transport, wire.as_slice())
-                active.get().fetch_sub(1)
-                break
-            }
-        }
-
-        // Reject Content-Length larger than max_body_bytes before reading or sending 100-continue.
-        match framing {
-            Framing.Length(n) => {
-                if n > (config.max_body_bytes as u64) {
-                    let err_resp = ServerResponse.error(
-                        413,
-                        format("payload too large (limit: {} bytes)", config.max_body_bytes).as_str(),
-                    )
-                    let wire = err_resp.to_wire_bytes(false, false)
-                    let _ = write_all_transport(&mut transport, wire.as_slice())
-                    active.get().fetch_sub(1)
+        let started = Instant.now()
+        while open.get().load() > 0 {
+            if let Option.Some(limit) = self.config.drain_timeout {
+                if started.elapsed() >= limit {
+                    cut.get().store(true)
+                    // A second for the cut connections to end; one stuck inside a handler is left behind.
+                    let cut_at = Instant.now()
+                    while open.get().load() > 0 && cut_at.elapsed() < Duration.from_secs(1) {
+                        sleep(Duration.from_millis(2))
+                    }
                     break
                 }
             }
-            Framing.None | Framing.Chunked | Framing.UntilClose => {}
+            sleep(Duration.from_millis(2))
         }
-
-        // 4. Handle Expect: 100-continue (HS6).
-        if head.headers.has_token("Expect", "100-continue") {
-            if write_all_transport(&mut transport, "HTTP/1.1 100 Continue\r\n\r\n".as_bytes()).is_err() {
-                active.get().fetch_sub(1)
-                break
-            }
-        }
-
-        // 5. Read request body under max_body_bytes.
-        let mut body = List<u8>.new()
-        let mut next_leftover = rest
-        let mut body_ok = true
-        match framing {
-            Framing.None => {}
-            Framing.Length(_) | Framing.Chunked | Framing.UntilClose => {
-                let (reader_body, trailing, ok, err_status, err_msg) = read_request_body(
-                    transport,
-                    framing,
-                    next_leftover,
-                    config.max_body_bytes,
-                )
-                transport = reader_body.0
-                body = reader_body.1
-                next_leftover = trailing
-                if !ok {
-                    body_ok = false
-                    let err_resp = ServerResponse.error(err_status, err_msg.as_str())
-                    let wire = err_resp.to_wire_bytes(false, false)
-                    let _ = transport.write_all(wire.as_slice())
-                }
-            }
-        }
-        leftover = next_leftover
-        if !body_ok {
-            active.get().fetch_sub(1)
-            break
-        }
-
-        // 6. Dispatch to Handler.
-        let is_head = head.method == Method.Head
-        let req_minor = head.minor
-        let req_headers = head.headers.clone()
-        let req = ServerRequest.from_head(head, body, peer.as_str())
-        let resp = match handler.get().handle(req) {
-            Result.Ok(r) => r,
-            Result.Err(err) => error_to_response(&err),
-        }
-
-        // 7. Write response.
-        let is_upgrade = resp.status == 101
-        let keep =
-            !is_upgrade
-            && !stop.get().load()
-            && handled < config.max_requests_per_conn
-            && server_keeps_alive(req_minor, &req_headers, &resp.headers)
-        let wire = resp.to_wire_bytes(is_head, keep)
-        let write_ok = write_all_transport(&mut transport, wire.as_slice()).is_ok()
-
-        active.get().fetch_sub(1)
-
-        if !write_ok || !keep || is_upgrade {
-            break
+        match broken {
+            Option.Some(failure) => Result.Err(failure),
+            Option.None => Result.Ok(()),
         }
     }
-}
-
-priv enum HeadRead {
-    Ok(RequestHead, List<u8>),
-    Eof,
-    Error(u16, String),
-}
-
-priv fn parse_buffered_head(buffer: &List<u8>, end: usize, mode: ParseMode): Result<RequestHead, HttpError> {
-    let slice = buffer.as_slice()
-    parse_request_head(slice[0..end], mode)
-}
-
-priv fn read_request_head(
-    transport: &mut Transport,
-    buffer: &mut List<u8>,
-    config: &ServerConfig,
-): HeadRead {
-    loop {
-        match find_head_end_mode(&*buffer, config.parse_mode) {
-            Option.Some((end, sep_len)) => {
-                let parsed = parse_buffered_head(&*buffer, end, config.parse_mode)
-                let rest = __tail_of(&*buffer, end + sep_len)
-                return match parsed {
-                    Result.Ok(head) => HeadRead.Ok(head, rest),
-                    Result.Err(err) => HeadRead.Error(400, format("{}", err)),
-                }
-            }
-            Option.None => {}
-        }
-        if buffer.len() >= config.max_header_bytes {
-            return HeadRead.Error(431, "request header too large".to_string())
-        }
-        let mut chunk = List<u8>.new()
-        match transport.read(&mut chunk, 4096) {
-            Result.Ok(0) => {
-                if buffer.len() == 0 {
-                    return HeadRead.Eof
-                }
-                return HeadRead.Error(400, "connection closed mid-request".to_string())
-            }
-            Result.Ok(_) => {
-                buffer.extend_from_slice(chunk.as_slice())
-                if buffer.len() > config.max_header_bytes {
-                    return HeadRead.Error(431, "request header too large".to_string())
-                }
-            }
-            Result.Err(err) => {
-                match err.kind() {
-                    IoErrorKind.TimedOut => {
-                        if buffer.len() == 0 {
-                            return HeadRead.Eof
-                        }
-                        return HeadRead.Error(408, "request header timeout".to_string())
-                    }
-                    else => return HeadRead.Eof,
-                }
-            }
-        }
-    }
-}
-
-priv fn read_request_body(
-    transport: Transport,
-    framing: Framing,
-    rest: List<u8>,
-    max_body_bytes: usize,
-): ((Transport, List<u8>), List<u8>, bool, u16, String) {
-    let mut reader = BodyReader.new(transport, framing, rest)
-    let mut body = List<u8>.new()
-    loop {
-        let mut buf = List<u8>.new()
-        match reader.read_body(&mut buf, READ_CHUNK) {
-            Result.Ok(0) => {
-                let (t, trailing) = reader.into_parts()
-                return ((t, body), trailing, true, 200, "".to_string())
-            }
-            Result.Ok(_) => {
-                if body.len() + buf.len() > max_body_bytes {
-                    let (t, trailing) = reader.into_parts()
-                    return (
-                        (t, List<u8>.new()),
-                        trailing,
-                        false,
-                        413,
-                        format("payload too large (limit: {} bytes)", max_body_bytes),
-                    )
-                }
-                body.extend_from_slice(buf.as_slice())
-            }
-            Result.Err(err) => {
-                let (t, trailing) = reader.into_parts()
-                return ((t, List<u8>.new()), trailing, false, 400, format("{}", err))
-            }
-        }
-    }
-}
-
-priv fn write_all_transport(transport: &mut Transport, bytes: [u8]): Result<(), IoError> {
-    transport.write_all(bytes)
 }
 
 // ----- unit tests ----------------------------------------------------------------------------------------------
@@ -514,4 +477,16 @@ test "server end to end with keep alive and graceful shutdown" {
     shutdown.shutdown()
     assert(shutdown.wait_drained(Duration.from_secs(2)))?
     let _ = handle.join()
+}
+
+test "a wildcard bind is woken through loopback" {
+    assert_eq(__wake_address("0.0.0.0:80").as_str(), "127.0.0.1:80")?
+    assert_eq(__wake_address("[::]:80").as_str(), "[::1]:80")?
+    assert_eq(__wake_address("10.0.0.1:80").as_str(), "10.0.0.1:80")?
+}
+
+test "accept failures back off from 5 ms to a second" {
+    assert_eq(__accept_backoff(1), Duration.from_millis(5))?
+    assert_eq(__accept_backoff(2), Duration.from_millis(10))?
+    assert_eq(__accept_backoff(200), Duration.from_millis(1000))?
 }

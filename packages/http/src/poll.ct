@@ -1,0 +1,145 @@
+// Waiting for a socket in the server (spec/http-server.md, HS12): a probe that does not touch the reactor, a short
+// busy wait, and a sliced wait that notices shutdown.
+
+priv use std.reactor.{Interest, wait_ready}
+
+c {
+    priv fn poll(fds: CPtr<u8>, nfds: usize, timeout: i32): i32
+    priv fn WSAPoll(fds: CPtr<WsaPollSlot>, nfds: u32, timeout: i32): i32
+}
+
+priv struct PollSlot : C {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+priv struct WsaPollSlot : C {
+    fd: i64,
+    events: i16,
+    revents: i16,
+}
+
+// Whether a read (`writable == false`) or a write on `fd` would return at once. A socket with an error or a closed
+// peer counts as ready, since the next call reports it.
+fn __socket_ready(fd: i64, writable: bool): bool {
+    if target.os == target.Os.Windows {
+        // POLLRDNORM = 0x100, POLLWRNORM = 0x10.
+        let mut slot = WsaPollSlot { fd: fd, events: if writable { 0x10 } else { 0x100 }, revents: 0 }
+        unsafe { WSAPoll((&mut slot) as CPtr<WsaPollSlot>, 1, 0) != 0 }
+    } else {
+        // POLLIN = 1, POLLOUT = 4.
+        let mut slot = PollSlot { fd: fd as i32, events: if writable { 4 } else { 1 }, revents: 0 }
+        unsafe { poll(((&mut slot) as CPtr<PollSlot>) as CPtr<u8>, 1, 0) != 0 }
+    }
+}
+
+// How long one park lasts before the waiter looks at the cancel flag again.
+const __SLICE_MILLIS: u64 = 250
+
+// Parked readers the server keeps in the reactor at most. The Windows reactor holds 256 waits for the whole process;
+// past this the server polls with short sleeps instead, so more connections cost latency rather than fail.
+const __PARK_LIMIT: usize = 200
+
+/// Why a wait for a readable socket ended.
+enum __Waited : Copy, Clone, Eq, Debug {
+    Ready,
+    TimedOut,
+    Cancelled,
+}
+
+// Waits until `fd` is readable, `deadline` passes (`None` waits for ever), or `cancel` or `cancel_too` is set. A busy
+// connection's next request usually arrives within `spin`, so the task yields that long before it parks. `parked`
+// counts the waits held in the reactor.
+fn __wait_readable(
+    fd: i64,
+    spin: Duration,
+    deadline: Option<Instant>,
+    cancel: &AtomicBool,
+    cancel_too: &AtomicBool,
+    parked: &AtomicUsize,
+): __Waited {
+    if __socket_ready(fd, false) {
+        return __Waited.Ready
+    }
+    if !spin.is_zero() {
+        let started = Instant.now()
+        while started.elapsed() < spin {
+            task.yield()
+            if __socket_ready(fd, false) {
+                return __Waited.Ready
+            }
+        }
+    }
+    let mut pause: u64 = 1
+    loop {
+        if cancel.load() || cancel_too.load() {
+            return __Waited.Cancelled
+        }
+        let mut slice = Duration.from_millis(__SLICE_MILLIS)
+        if let Option.Some(end) = deadline {
+            let left = end.duration_since(Instant.now())
+            if left.is_zero() {
+                return __Waited.TimedOut
+            }
+            if left < slice {
+                slice = left
+            }
+        }
+        if target.os == target.Os.Windows && parked.load() >= __PARK_LIMIT {
+            sleep(Duration.from_millis(pause))
+            if pause < 16 {
+                pause = pause * 2
+            }
+            if __socket_ready(fd, false) {
+                return __Waited.Ready
+            }
+            continue
+        }
+        let _ = parked.fetch_add(1)
+        let outcome = wait_ready(fd, Interest.Readable, Option.Some(slice))
+        let _ = parked.fetch_sub(1)
+        match outcome {
+            Result.Ok(_) => return __Waited.Ready,
+            Result.Err(failure) => {
+                // Anything but the end of the slice is left to the read, which reports it.
+                if failure.kind() != IoErrorKind.TimedOut {
+                    return __Waited.Ready
+                }
+            }
+        }
+    }
+}
+
+test "socket probes see data and the end of the stream" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let mut client = TcpStream.connect(listener.local_addr().unwrap().to_text().as_str()).unwrap()
+    let (accepted, _) = listener.accept().unwrap()
+    let fd = accepted.as_raw_fd()
+    let never = AtomicBool.new(false)
+    let parked = AtomicUsize.new(0)
+    assert(!__socket_ready(fd, false))?
+    assert(__socket_ready(fd, true))?
+    let soon = Instant.now().checked_add(Duration.from_millis(30))
+    assert_eq(__wait_readable(fd, Duration.zero(), soon, &never, &never, &parked), __Waited.TimedOut)?
+    client.write_all("x".as_bytes()).unwrap()
+    assert_eq(__wait_readable(fd, Duration.zero(), Option.None, &never, &never, &parked), __Waited.Ready)?
+}
+
+test "a cancelled wait ends" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let _client = TcpStream.connect(listener.local_addr().unwrap().to_text().as_str()).unwrap()
+    let (accepted, _) = listener.accept().unwrap()
+    let cancel = Shared.new(AtomicBool.new(false))
+    let flag = cancel.clone()
+    let _ = spawn(|| {
+        sleep(Duration.from_millis(40))
+        flag.get().store(true)
+    })
+    let never = AtomicBool.new(false)
+    let parked = AtomicUsize.new(0)
+    let started = Instant.now()
+    let outcome = __wait_readable(accepted.as_raw_fd(), Duration.zero(), Option.None, cancel.get(), &never, &parked)
+    assert_eq(outcome, __Waited.Cancelled)?
+    assert(started.elapsed() < Duration.from_secs(5))?
+}

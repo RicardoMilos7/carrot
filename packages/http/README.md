@@ -138,9 +138,9 @@ when the proxy URL has credentials, SOCKS5 offers no-auth and username/password 
 SOCKS4a sends the user name as its user id. HTTPS handshakes run inside the tunnel and HTTP/2 over ALPN works there;
 HTTP/3 is skipped for proxied requests.
 
-## Barebones HTTP/1.1 Server
+## HTTP/1.1 server
 
-The `http` package also includes a minimal HTTP/1.1 (and HTTPS) server (`spec/http-server.md`): `Handler`,
+The `http` package also includes an HTTP/1.1 (and HTTPS) server (`spec/http-server.md`): `Handler`,
 `ServerRequest`, `ServerResponse`, `ServerBody`, `IntoResponse`, `Router`, composable middleware (`Cors`,
 `ErrorHandler`, `RequestLogger`, `Timeout`), `Server`, `ServerConfig`, and `ShutdownHandle`.
 
@@ -168,6 +168,100 @@ fn main() {
     let _ = server.serve(app)
 }
 ```
+
+### Streaming
+
+```carrot
+// example: streaming-server
+use http
+use http.{
+    BodyMode,
+    Handler,
+    HttpError,
+    RequestBody,
+    Router,
+    Server,
+    ServerConfig,
+    ServerRequest,
+    ServerResponse,
+}
+
+struct Upload {}
+
+Upload : Handler {
+    fn handle(&self, _req: ServerRequest): Result<ServerResponse, HttpError> {
+        Result.Ok(ServerResponse.empty(405))
+    }
+
+    fn body_mode(&self, _req: &ServerRequest): BodyMode {
+        BodyMode.Streamed(104857600)
+    }
+
+    fn handle_body(&self, _req: ServerRequest, body: &mut RequestBody): Result<ServerResponse, HttpError> {
+        let mut chunk = List<u8>.new()
+        let mut total: usize = 0
+        loop {
+            chunk.clear()
+            let n = body.read_chunk(&mut chunk, 65536)?
+            if n == 0 {
+                break
+            }
+            total = total + n
+        }
+        Result.Ok(ServerResponse.ok(format("received {total} bytes").as_str()))
+    }
+}
+
+struct Events {
+    left: u32,
+}
+
+Events : http.BodySource {
+    fn next(&mut self, out: &mut List<u8>): Result<bool, HttpError> {
+        out.extend_from_slice("data: tick\n\n".as_bytes())
+        self.left = self.left - 1
+        Result.Ok(self.left > 0)
+    }
+}
+
+struct Ticks {}
+
+Ticks : Handler {
+    fn handle(&self, _req: ServerRequest): Result<ServerResponse, HttpError> {
+        Result.Ok(ServerResponse.stream(200, "text/event-stream", Events { left: 3 }))
+    }
+}
+
+fn main(): Result<()> {
+    let mut router = Router.new()
+    router.post("/upload", Upload {})
+    router.get("/events", Ticks {})
+    let config = ServerConfig.new().max_connections(1000)
+    let server = Server.with_config("127.0.0.1:0", config)?
+    let shutdown = server.shutdown_handle()
+    shutdown.shutdown()
+    server.serve(router)?
+    Result.Ok(())
+}
+```
+
+- **Bodies**: `Handler.body_mode` chooses, before the body is read, between a buffered body (the default, in
+  `req.body`), a buffered one with its own limit, and a streamed one read through `RequestBody`. `100 Continue` is sent
+  when the body is first read.
+- **Streaming responses**: `ServerResponse.stream` sends a `BodySource` chunk by chunk, each flushed before the next is
+  asked for. `ServerResponse.shared` sends bytes many responses share without copying them.
+- **Upgrades**: `response.with_upgrade(handler)` hands the connection to an `UpgradeHandler`; `websocket.upgrade`
+  builds on it.
+- **Limits and shutdown**: `ServerConfig` bounds the request line, head, body, connections, and every wait;
+  `shutdown()` closes idle connections and cuts what is left after `drain_timeout`.
+- **HTTP/2**: `ServerConfig.http2(true)` serves it on the same port behind the same `Handler`, in clear text to a
+  client with prior knowledge and over TLS by ALPN (`tls_http2(identity)` sets that up). `http2_limits` bounds streams,
+  windows, and floods. There is no upgrade over HTTP/2: a `101` response becomes `501`.
+- **Not provided**: the `Upgrade: h2c` mechanism and server push. A panic in a handler ends the process (Carrot has no
+  unwinding).
+
+`tools/plaintext` and `tools/loadgen` are the server and the load generator used to measure throughput:
+`carrot run --release packages/http/tools/loadgen -- 127.0.0.1:8080 -c 64 -d 10`.
 
 ## Tests
 

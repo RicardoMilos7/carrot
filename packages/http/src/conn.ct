@@ -1,0 +1,669 @@
+priv use io.{__read_some}
+
+priv use tls.{TlsStream}
+
+// One server connection: reading request heads, running the handler, and writing responses (spec/http-server.md,
+// HS11-HS16). The read buffer and the write buffer live as long as the connection.
+
+priv use body.{BodyMode, __BodySocket, __finish_body, __request_body, __write_chunk, __write_last_chunk}
+priv use date.{write_http_date}
+priv use encode.{__Framing, __write_body, __write_head}
+priv use errors.{HttpError}
+priv use h2_server.{__H2Setup, __preface_len, __preface_prefix, __serve_h2}
+priv use handler.{Handler, ServerRequest, ServerResponse}
+priv use method.{Method}
+priv use middleware.{error_to_response}
+priv use poll.{__socket_ready}
+priv use response.{Transport}
+priv use server.{ServerConfig}
+priv use upgrade.{__Signals, __upgraded}
+priv use wire.{Framing, ParseMode, RequestHead, __parse_head, request_framing_of}
+
+// A body up to this size is copied behind its head, so both leave in one write; a larger one is written from where it
+// is.
+const __COPY_LIMIT: usize = 8192
+
+// The write buffer is flushed past this, even while more pipelined requests are waiting.
+const __FLUSH_AT: usize = 65536
+
+// What one server's connections share.
+struct __State {
+    config: ServerConfig,
+    stop: Shared<AtomicBool>,
+    cut: Shared<AtomicBool>,
+    active: Shared<AtomicUsize>,
+    parked: Shared<AtomicUsize>,
+}
+
+priv struct Connection {
+    transport: Transport,
+    fd: i64,
+    buf: List<u8>,
+    start: usize,
+    out: List<u8>,
+    date_second: i64,
+    date: List<u8>,
+}
+
+priv enum Head {
+    Request(RequestHead),
+    /// The connection ends without an answer.
+    Close,
+    Refused(u16, String),
+}
+
+// The end of the head that starts at `from`, looking from `scanned`: where the last header line ends and how many
+// bytes the empty line adds.
+priv fn __head_end(bytes: [u8], from: usize, scanned: usize, mode: ParseMode): Option<(usize, usize)> {
+    let n = bytes.len()
+    let lenient = mode == ParseMode.Lenient
+    let mut i = if scanned > from + 3 { scanned - 3 } else { from }
+    while i + 1 < n {
+        if bytes[i] == 13 {
+            if i + 3 < n && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+                return Option.Some((i, 4))
+            }
+        } else if lenient && bytes[i] == 10 && bytes[i + 1] == 10 {
+            return Option.Some((i, 2))
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+// Whether the request line that starts at `from` is longer than `limit`.
+priv fn __line_too_long(bytes: [u8], from: usize, limit: usize): bool {
+    let n = bytes.len()
+    let mut i = from
+    while i < n {
+        if bytes[i] == 10 {
+            return false
+        }
+        if i - from >= limit {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn __after(timeout: Option<Duration>): Option<Instant> {
+    match timeout {
+        Option.Some(d) => Instant.now().checked_add(d),
+        Option.None => Option.None,
+    }
+}
+
+Connection {
+    fn pending(&self): usize {
+        self.buf.len() - self.start
+    }
+
+    fn flush(&mut self): bool {
+        if self.out.len() == 0 {
+            return true
+        }
+        let ok = self.transport.write_all(self.out.as_slice()).is_ok()
+        self.out.clear()
+        if self.out.capacity() > 4 * __FLUSH_AT {
+            self.out = List<u8>.new()
+        }
+        ok
+    }
+
+    // Makes room at the front of the read buffer before reading more.
+    fn compact(&mut self) {
+        if self.start == 0 {
+            return
+        }
+        if self.start >= self.buf.len() {
+            self.buf.clear()
+        } else {
+            let mut rest = List<u8>.with_capacity(self.buf.len() - self.start)
+            rest.extend_from_slice(self.buf[self.start..self.buf.len()])
+            self.buf = rest
+        }
+        self.start = 0
+    }
+
+    fn fill(&mut self, state: &__State, idle: bool, deadline: Option<Instant>): Result<usize, IoError> {
+        // Only a connection waiting for its next request notices a shutdown; one being read is finished first.
+        let stop: &AtomicBool = if idle { state.stop.get() } else { state.cut.get() }
+        __read_some(
+            &mut self.transport,
+            self.fd,
+            &mut self.buf,
+            4096,
+            if idle { state.config.busy_poll } else { Duration.zero() },
+            deadline,
+            stop,
+            state.cut.get(),
+            state.parked.get(),
+        )
+    }
+
+    fn read_head(&mut self, state: &__State, handled: usize): Head {
+        let config = &state.config
+        let mut scanned = self.start
+        let mut deadline: Option<Instant> = Option.None
+        let mut started = false
+        loop {
+            // RFC 9112 asks a server to skip empty lines before a request line.
+            while self.pending() >= 2 && self.buf[self.start] == 13 && self.buf[self.start + 1] == 10 {
+                self.start = self.start + 2
+                scanned = self.start
+            }
+            if self.pending() > 0 {
+                if !started {
+                    started = true
+                    deadline = __after(config.header_read_timeout)
+                }
+                let end = __head_end(self.buf.as_slice(), self.start, scanned, config.parse_mode)
+                scanned = self.buf.len()
+                if __line_too_long(self.buf.as_slice(), self.start, config.max_request_line) {
+                    return Head.Refused(414, "request line too long".to_string())
+                }
+                if let Option.Some((at, separator)) = end {
+                    if at - self.start > config.max_header_bytes {
+                        return Head.Refused(431, "request header too large".to_string())
+                    }
+                    let parsed = __parse_head(self.buf[self.start..at], config.parse_mode, config.max_headers)
+                    self.start = at + separator
+                    return match parsed {
+                        Result.Ok(head) => Head.Request(head),
+                        Result.Err(reject) => Head.Refused(reject.status, format("{}", reject.cause)),
+                    }
+                }
+                if self.pending() > config.max_header_bytes {
+                    return Head.Refused(431, "request header too large".to_string())
+                }
+            }
+            if !self.flush() {
+                return Head.Close
+            }
+            let before = self.start
+            self.compact()
+            scanned = scanned - before
+            let waiting = if started {
+                deadline
+            } else if handled == 0 {
+                __after(config.header_read_timeout)
+            } else {
+                __after(config.idle_timeout)
+            }
+            match self.fill(state, !started, waiting) {
+                Result.Ok(0) => {
+                    if !started {
+                        return Head.Close
+                    }
+                    return Head.Refused(400, "connection closed mid-request".to_string())
+                }
+                Result.Ok(_) => {}
+                Result.Err(failure) => {
+                    if started && failure.kind() == IoErrorKind.TimedOut {
+                        return Head.Refused(408, "request header timeout".to_string())
+                    }
+                    return Head.Close
+                }
+            }
+        }
+    }
+
+    // The `Date` value, formatted at most once a second.
+    fn stamp(&mut self) {
+        let now = SystemTime.now().unix_secs()
+        if now != self.date_second {
+            self.date_second = now
+            self.date.clear()
+            write_http_date(&mut self.date, now)
+        }
+    }
+
+    fn head(&mut self, state: &__State, resp: &ServerResponse, framing: __Framing, connection: Option<str>) {
+        if state.config.date_header {
+            self.stamp()
+            __write_head(&mut self.out, resp, framing, connection, Option.Some(&self.date))
+        } else {
+            __write_head(&mut self.out, resp, framing, connection, Option.None)
+        }
+    }
+
+    fn refuse(&mut self, state: &__State, status: u16, message: str) {
+        let resp = ServerResponse.error(status, message)
+        let framing = __Framing.of(&resp, false, 1)
+        self.head(state, &resp, framing, Option.Some("close"))
+        __write_body(&mut self.out, &resp, framing)
+        let _ = self.flush()
+        self.linger(state)
+    }
+
+    // Closing with unread input resets the connection, and the reset can destroy the answer before the client has read
+    // it. So after refusing a request, say that nothing more comes and drop what still arrives, for at most a second.
+    fn linger(&mut self, state: &__State) {
+        self.transport.__shutdown_write()
+        let deadline = __after(Option.Some(Duration.from_secs(1)))
+        let mut scratch = List<u8>.new()
+        let mut dropped: usize = 0
+        while dropped <= 262144 {
+            scratch.clear()
+            match __read_some(
+                &mut self.transport,
+                self.fd,
+                &mut scratch,
+                8192,
+                Duration.zero(),
+                deadline,
+                state.cut.get(),
+                state.cut.get(),
+                state.parked.get(),
+            ) {
+                Result.Ok(0) => break,
+                Result.Ok(n) => dropped = dropped + n,
+                Result.Err(_) => break,
+            }
+        }
+    }
+
+    // Whether the client has closed its end. Bytes it sent meanwhile are kept.
+    fn client_gone(&mut self, max_buffered: usize): bool {
+        if self.pending() > max_buffered || !__socket_ready(self.fd, false) {
+            return false
+        }
+        self.transport.set_read_timeout(Option.Some(Duration.from_millis(1)))
+        match self.transport.read(&mut self.buf, 4096) {
+            Result.Ok(0) => true,
+            Result.Ok(_) => false,
+            Result.Err(failure) => failure.kind() != IoErrorKind.TimedOut,
+        }
+    }
+
+    // Sends a streamed body. Returns whether the connection can carry another request.
+    fn stream(&mut self, state: &__State, resp: &ServerResponse, framing: __Framing): bool {
+        let source = match resp.body.__stream() {
+            Option.Some(body) => body.take(),
+            Option.None => Option.None,
+        }
+        let Option.Some(mut source) = source else {
+            return false
+        }
+        if !self.flush() {
+            return false
+        }
+        let chunked = framing == __Framing.Chunked
+        let mut left: u64 = match framing {
+            __Framing.Length(n) => n,
+            __Framing.None
+                | __Framing.NotModified
+                | __Framing.HeadEmpty
+                | __Framing.Chunked
+                | __Framing.UntilClose => 0,
+        }
+        let counted = !chunked && framing != __Framing.UntilClose
+        let mut chunk = List<u8>.new()
+        let mut pause: u64 = 1
+        loop {
+            if state.cut.get().load() {
+                return false
+            }
+            if state.stop.get().load() {
+                break
+            }
+            chunk.clear()
+            let started = Instant.now()
+            let more = match source.next(&mut chunk) {
+                Result.Ok(more) => more,
+                // The response is cut short, so the client sees that it is incomplete.
+                Result.Err(_) => return false,
+            }
+            if chunk.len() > 0 {
+                pause = 1
+                if counted {
+                    if (chunk.len() as u64) > left {
+                        return false
+                    }
+                    left = left - (chunk.len() as u64)
+                }
+                if chunked {
+                    __write_chunk(&mut self.out, chunk.as_slice())
+                    if !self.flush() {
+                        return false
+                    }
+                } else if self.transport.write_all(chunk.as_slice()).is_err() {
+                    return false
+                }
+            }
+            if !more {
+                break
+            }
+            if self.client_gone(state.config.max_header_bytes) {
+                return false
+            }
+            // A source that says "nothing yet" at once must not make the task spin.
+            if chunk.len() == 0 && started.elapsed() < Duration.from_millis(1) {
+                sleep(Duration.from_millis(pause))
+                if pause < 32 {
+                    pause = pause * 2
+                }
+            }
+        }
+        if chunked {
+            let trailers = source.trailers()
+            __write_last_chunk(&mut self.out, &trailers)
+            self.flush()
+        } else {
+            counted && left == 0
+        }
+    }
+
+    // Writes `resp`. Returns whether the connection can carry another request.
+    fn respond(&mut self, state: &__State, resp: ServerResponse, is_head: bool, minor: u8, keep: bool): bool {
+        let framing = __Framing.of(&resp, is_head, minor)
+        let keep = keep && framing != __Framing.UntilClose
+        // HTTP/1.1 keeps the connection open without saying so.
+        let connection: Option<str> = if !keep {
+            Option.Some("close")
+        } else if minor == 0 {
+            Option.Some("keep-alive")
+        } else {
+            Option.None
+        }
+        self.head(state, &resp, framing, connection)
+        if !is_head {
+            if resp.body.__stream().is_some() {
+                return self.stream(state, &resp, framing) && keep
+            }
+            if framing != __Framing.None && framing != __Framing.NotModified {
+                if let Option.Some(large) = resp.body.__large(__COPY_LIMIT) {
+                    if !self.flush() {
+                        return false
+                    }
+                    return self.transport.write_all(large).is_ok() && keep
+                }
+            }
+            __write_body(&mut self.out, &resp, framing)
+        }
+        if !keep || self.out.len() >= __FLUSH_AT {
+            return self.flush() && keep
+        }
+        true
+    }
+
+    // Writes the head of an upgrade and runs its handler. The connection is closed afterwards.
+    fn upgrade(&mut self, state: &__State, resp: ServerResponse, peer: str) {
+        let handler = match resp.body.__upgrade() {
+            Option.Some(slot) => slot.take(),
+            Option.None => Option.None,
+        }
+        self.head(state, &resp, __Framing.None, Option.None)
+        if !self.flush() {
+            return
+        }
+        let Option.Some(mut handler) = handler else {
+            return
+        }
+        let mut leftover = List<u8>.new()
+        leftover.extend_from_slice(self.buf[self.start..self.buf.len()])
+        self.buf.clear()
+        self.start = 0
+        let transport = replace(&mut self.transport, Transport.__closed())
+        let io = __upgraded(
+            transport,
+            self.fd,
+            leftover,
+            __Signals { stop: state.stop.clone(), cut: state.cut.clone() },
+            peer.to_string(),
+        )
+        handler.run(io)
+    }
+
+    // Runs the handler for one request. Returns whether the connection can carry another.
+    fn exchange<H>(
+        &mut self,
+        state: &__State,
+        handler: &H,
+        head: RequestHead,
+        peer: str,
+        handled: usize,
+    ): bool where H: Handler {
+        let framing = match request_framing_of(&head.headers) {
+            Result.Ok(f) => f,
+            Result.Err(err) => {
+                let resp = error_to_response(&err)
+                self.refuse(state, resp.status, err.to_string().as_str())
+                return false
+            }
+        }
+        let is_head = head.method == Method.Head
+        let minor = head.minor
+        let mut expect = false
+        if minor >= 1 {
+            if let Option.Some(value) = head.headers.view("Expect") {
+                if !value.eq_ignore_ascii_case("100-continue") {
+                    self.refuse(state, 417, "unsupported expectation")
+                    return false
+                }
+                expect = true
+            }
+        }
+        let client_close = head.headers.has_token("Connection", "close")
+        let client_keep = head.headers.has_token("Connection", "keep-alive")
+        let req = ServerRequest.from_head(head, List<u8>.new(), peer)
+        let mode = handler.body_mode(&req)
+        let limit: u64 = match mode {
+            BodyMode.Buffered => state.config.max_body_bytes as u64,
+            BodyMode.BufferedLimit(n) => n as u64,
+            BodyMode.Streamed(n) => n,
+        }
+        if let Framing.Length(n) = framing {
+            if n > limit {
+                self.refuse(state, 413, format("payload too large (limit: {} bytes)", limit).as_str())
+                return false
+            }
+        }
+        let streamed = match mode {
+            BodyMode.Streamed(_) => true,
+            BodyMode.Buffered | BodyMode.BufferedLimit(_) => false,
+        }
+        let mut reusable = true
+        let outcome = if framing == Framing.None && !streamed {
+            handler.handle(req)
+        } else {
+            if !self.flush() {
+                return false
+            }
+            let mut leftover = List<u8>.new()
+            leftover.extend_from_slice(self.buf[self.start..self.buf.len()])
+            self.buf.clear()
+            self.start = 0
+            let socket = __BodySocket {
+                transport: replace(&mut self.transport, Transport.__closed()),
+                fd: self.fd,
+                expect: expect && framing != Framing.None,
+                deadline: __after(state.config.body_read_timeout),
+                idle: if streamed { state.config.header_read_timeout } else { Option.None },
+                cancel: state.cut.clone(),
+                never: state.cut.clone(),
+                parked: state.parked.clone(),
+                h2: Option.None,
+            }
+            let mut body = __request_body(socket, framing, leftover, limit)
+            let mut refused: Option<HttpError> = Option.None
+            let result = if streamed {
+                handler.handle_body(req, &mut body)
+            } else {
+                let mut req = req
+                match body.read_all() {
+                    Result.Ok(bytes) => {
+                        req.body = bytes
+                        handler.handle(req)
+                    }
+                    Result.Err(failure) => {
+                        refused = Option.Some(failure)
+                        Result.Ok(ServerResponse.empty(400))
+                    }
+                }
+            }
+            // What the handler left unread is skipped when it is small, so the connection can be used again. A client
+            // still waiting for `100 Continue` may or may not send the body, so that connection is closed.
+            if !body.is_complete() && refused.is_none() && !body.__reader_expects() {
+                let mut skipped: usize = 0
+                let mut scratch = List<u8>.new()
+                while skipped <= 65536 {
+                    scratch.clear()
+                    match body.read_chunk(&mut scratch, 8192) {
+                        Result.Ok(0) => break,
+                        Result.Ok(n) => skipped = skipped + n,
+                        Result.Err(_) => break,
+                    }
+                }
+            }
+            let end = __finish_body(body)
+            self.transport = end.transport
+            self.buf = end.rest
+            reusable = end.complete && !end.failed
+            if let Option.Some(failure) = refused {
+                let resp = error_to_response(&failure)
+                let framing = __Framing.of(&resp, is_head, minor)
+                self.head(state, &resp, framing, Option.Some("close"))
+                __write_body(&mut self.out, &resp, framing)
+                let _ = self.flush()
+                self.linger(state)
+                return false
+            }
+            result
+        }
+        let resp = match outcome {
+            Result.Ok(r) => r,
+            Result.Err(err) => error_to_response(&err),
+        }
+        if resp.status == 101 {
+            if minor >= 1 && reusable {
+                self.upgrade(state, resp, peer)
+            }
+            return false
+        }
+        let keep =
+            reusable
+            && !state.stop.get().load()
+            && handled < state.config.max_requests_per_conn
+            && !client_close
+            && (minor >= 1 || client_keep)
+            && !resp.headers.has_token("Connection", "close")
+        self.respond(state, resp, is_head, minor, keep)
+    }
+}
+
+// What a plain connection of an HTTP/2 server turned out to speak.
+priv enum Sniffed {
+    Http1,
+    Http2,
+    Closed,
+}
+
+Connection {
+    // Reads until the first bytes are either the HTTP/2 client preface or cannot be it (RFC 9113, 3.3).
+    fn sniff(&mut self, state: &__State): Sniffed {
+        let deadline = __after(state.config.header_read_timeout)
+        loop {
+            if !__preface_prefix(self.buf.as_slice()) {
+                return Sniffed.Http1
+            }
+            if self.buf.len() >= __preface_len() {
+                return Sniffed.Http2
+            }
+            match self.fill(state, true, deadline) {
+                Result.Ok(0) => return Sniffed.Closed,
+                Result.Ok(_) => {}
+                Result.Err(_) => return Sniffed.Closed,
+            }
+        }
+    }
+}
+
+priv fn __setup(state: &__State, fd: i64, peer: String): __H2Setup {
+    __H2Setup {
+        fd: fd,
+        peer: peer,
+        config: state.config.clone(),
+        stop: state.stop.clone(),
+        cut: state.cut.clone(),
+        active: state.active.clone(),
+        parked: state.parked.clone(),
+    }
+}
+
+// Serves one accepted connection until it closes.
+fn __serve_connection<H>(tcp: TcpStream, peer: String, state: &__State, handler: Shared<H>) where H: Handler {
+    let fd = tcp.as_raw_fd()
+    let _ = tcp.set_nodelay(true)
+    let mut tcp = tcp
+    let mut transport = match state.config.tls {
+        Option.Some(tls_config) => {
+            tcp.set_read_timeout(state.config.header_read_timeout)
+            tcp.set_write_timeout(state.config.write_timeout)
+            match TlsStream.accept(tcp, tls_config.get()) {
+                Result.Ok(stream) => Transport.secure(stream),
+                Result.Err(_) => return,
+            }
+        }
+        Option.None => Transport.plain(tcp),
+    }
+    transport.set_write_timeout(state.config.write_timeout)
+    let secure = transport.secure.is_some()
+    // Over TLS the client chooses HTTP/2 by ALPN (RFC 9113, 3.2).
+    if state.config.http2 && secure {
+        if let Option.Some(protocol) = transport.alpn_protocol() {
+            if protocol == "h2" {
+                __serve_h2(transport, List<u8>.new(), __setup(state, fd, peer), handler)
+                return
+            }
+        }
+    }
+    let mut conn = Connection {
+        transport: transport,
+        fd: fd,
+        buf: List<u8>.new(),
+        start: 0,
+        out: List<u8>.new(),
+        date_second: -1,
+        date: List<u8>.new(),
+    }
+    // In clear text a client that knows the server speaks HTTP/2 starts with the preface (RFC 9113, 3.3).
+    if state.config.http2 && !secure {
+        match conn.sniff(state) {
+            Sniffed.Http1 => {}
+            Sniffed.Http2 => {
+                let Connection { transport, fd: _, buf, start: _, out: _, date_second: _, date: _ } = conn
+                __serve_h2(transport, buf, __setup(state, fd, peer), handler)
+                return
+            }
+            Sniffed.Closed => return,
+        }
+    }
+    let mut handled: usize = 0
+    while handled < state.config.max_requests_per_conn {
+        match conn.read_head(state, handled) {
+            Head.Close => break,
+            Head.Refused(status, message) => {
+                conn.refuse(state, status, message.as_str())
+                break
+            }
+            Head.Request(head) => {
+                handled = handled + 1
+                let _ = state.active.get().fetch_add(1)
+                let keep = conn.exchange(state, handler.get(), head, peer.as_str(), handled)
+                if !keep || conn.pending() == 0 {
+                    if !conn.flush() {
+                        let _ = state.active.get().fetch_sub(1)
+                        break
+                    }
+                }
+                let _ = state.active.get().fetch_sub(1)
+                if !keep {
+                    break
+                }
+            }
+        }
+    }
+    let _ = conn.flush()
+}
