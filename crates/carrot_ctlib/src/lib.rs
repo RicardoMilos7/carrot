@@ -11,5 +11,5 @@ pub mod format;
 pub mod index;
 pub mod tir_codec;
 
-pub use format::{Error, Library, LibraryData, LibraryFile, ModuleData, SymbolKind};
+pub use format::{Error, Library, LibraryData, LibraryFile, ModuleData, OwnedLibrary, SymbolKind};
 pub use index::{Visibility, index_module, index_module_with, package_hashes, private_body_spans};

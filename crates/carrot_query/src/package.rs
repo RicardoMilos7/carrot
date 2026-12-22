@@ -3593,7 +3593,7 @@ mod tests {
             let file = carrot_diag::FileId(3);
             let mut diags = carrot_diag::Diagnostics::default();
             let parsed = carrot_syntax::parse(file, &text, &mut diags);
-            let decoded = carrot_ctlib::ast_codec::pending_file(syntax, file);
+            let decoded = carrot_ctlib::ast_codec::pending_file(carrot_diag::SharedBytes::from_static(syntax), file);
             assert_eq!(format!("{decoded:?}"), format!("{parsed:?}"), "`{}`", module.dotted_path());
         }
         // A copy of a module's text is not the library's own, so it is parsed.

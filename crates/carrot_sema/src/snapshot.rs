@@ -71,6 +71,7 @@ carrot_ctlib::codec_enum!(ConstExpr {
     1 => Param(f0),
     2 => Neg(f0),
     3 => Bin(f0, f1, f2),
+    4 => Str(f0),
 });
 carrot_ctlib::codec_enum!(Bound {
     0 => User(f0, f1),
@@ -420,8 +421,8 @@ pub(crate) struct Out {
 }
 
 /// The reading side: the bytes, and the declarations the numbers name.
-pub(crate) struct In<'a, 't> {
-    d: &'a mut Decoder<'static>,
+pub(crate) struct In<'a, 'b, 't> {
+    d: &'a mut Decoder<'b>,
     decls: &'a Rc<Named<'t>>,
 }
 
@@ -438,7 +439,7 @@ pub(crate) struct Named<'t> {
 /// A value that refers to the library's syntax trees, or holds one that does.
 trait Snap<'t>: Sized {
     fn put(&self, out: &mut Out);
-    fn get(input: &mut In<'_, 't>) -> DResult<Self>;
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self>;
 }
 
 impl<'t, T: Declaration + Encode + Decode + Send + Sync + 'static> Snap<'t> for &'t T {
@@ -468,7 +469,7 @@ impl<'t, T: Declaration + Encode + Decode + Send + Sync + 'static> Snap<'t> for 
             }
         }
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         match input.d.tag()? {
             0 => {
                 let (module, item, n) = <(usize, usize, usize)>::decode(input.d)?;
@@ -485,7 +486,7 @@ impl<'t, T: Declaration + Encode + Decode + Send + Sync + 'static> Snap<'t> for 
                 if index >= input.decls.made[T::KIND].len() {
                     return Err(Error::Malformed("a declaration number is out of range"));
                 }
-                let decl: &'static T = input.decls.context.leak::<T>(input.decls.made[T::KIND].get(index));
+                let decl: &'static T = input.decls.context.leak::<T>(&input.decls.made[T::KIND].get(index));
                 input.decls.made_ptrs.borrow_mut().entry((T::KIND, decl as *const T as usize)).or_insert(index);
                 Ok(decl)
             }
@@ -514,12 +515,13 @@ impl<'t, T: Snap<'t> + 't> Snap<'t> for LazyVec<'t, T> {
             .collect();
         out.e.list(parts.len(), |e, i| e.buf.extend_from_slice(&parts[i]));
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         let parts = input.d.parts()?;
+        let len = parts.len();
         let (context, decls) = (input.d.context(), input.decls.clone());
-        let origin = Rc::new(EncodedParts::new(parts, context.clone()));
-        let load = move |i| context.read(parts.get(i), |d| T::get(&mut In { d, decls: &decls }));
-        Ok(LazyVec::new(parts.len(), Rc::new(load)).with_origin(origin))
+        let origin = Rc::new(EncodedParts::new(parts.clone(), context.clone()));
+        let load = move |i| context.read(&parts.get(i), |d| T::get(&mut In { d, decls: &decls }));
+        Ok(LazyVec::new(len, Rc::new(load)).with_origin(origin))
     }
 }
 
@@ -531,7 +533,7 @@ macro_rules! snap_part {
             fn put(&self, out: &mut Out) {
                 self.encode(&mut out.e);
             }
-            fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+            fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
                 <&'static $t>::decode(input.d)
             }
         }
@@ -572,7 +574,7 @@ impl<'t> Snap<'t> for &'t [ast::WherePred] {
     fn put(&self, out: &mut Out) {
         self.encode(&mut out.e);
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         Ok(<&'static Vec<ast::WherePred>>::decode(input.d)?.as_slice())
     }
 }
@@ -584,7 +586,7 @@ macro_rules! snap_plain {
             fn put(&self, out: &mut Out) {
                 self.encode(&mut out.e);
             }
-            fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+            fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
                 <$t>::decode(input.d)
             }
         }
@@ -600,7 +602,7 @@ impl<'t, T: Snap<'t>> Snap<'t> for Vec<T> {
             v.put(out);
         }
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         let n = input.d.count()?;
         let mut items = Vec::with_capacity(n);
         for _ in 0..n {
@@ -620,7 +622,7 @@ impl<'t, T: Snap<'t>> Snap<'t> for Option<T> {
             }
         }
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         match input.d.tag()? {
             0 => Ok(None),
             1 => Ok(Some(T::get(input)?)),
@@ -634,7 +636,7 @@ impl<'t, A: Snap<'t>, B: Snap<'t>> Snap<'t> for (A, B) {
         self.0.put(out);
         self.1.put(out);
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         let a = A::get(input)?;
         Ok((a, B::get(input)?))
     }
@@ -646,7 +648,7 @@ impl<'t, A: Snap<'t>, B: Snap<'t>, C: Snap<'t>> Snap<'t> for (A, B, C) {
         self.1.put(out);
         self.2.put(out);
     }
-    fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+    fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
         let a = A::get(input)?;
         let b = B::get(input)?;
         Ok((a, b, C::get(input)?))
@@ -660,7 +662,7 @@ macro_rules! snap_struct {
             fn put(&self, out: &mut Out) {
                 $( snap_struct!(@put self, out, $f $(: $r)?); )*
             }
-            fn get(input: &mut In<'_, 't>) -> DResult<Self> {
+            fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
                 Ok($t { $( $f: snap_struct!(@get input $(: $r)?) ),* })
             }
         }
@@ -917,7 +919,7 @@ pub(crate) fn save(sema: &Sema) -> Vec<u8> {
 /// Reads back what [`save`] wrote, for the library whose modules are `module_asts` (their files are `files`, in the
 /// order of the modules). `None` if the bytes are damaged.
 pub(crate) fn load<'t>(
-    bytes: &'static [u8],
+    bytes: &carrot_diag::SharedBytes,
     module_asts: Vec<&'t ast::File>,
     files: Vec<FileId>,
     mode: EntryMode,
@@ -942,15 +944,38 @@ pub(crate) fn load<'t>(
 
 /// What the reads of `bytes` with these `files` kept, shared across threads so parallel compilations decode and
 /// retain each library's snapshot entries once instead of once per worker thread (issue #2010).
-fn leaked(bytes: &'static [u8], files: Vec<FileId>) -> Leaked {
-    type Reads = HashMap<(usize, Vec<FileId>), Leaked>;
+///
+/// Tracks a `Weak<[u8]>` for `Arc`-backed buffers so if a transient buffer (e.g. in tests) is dropped and a later
+/// allocation reuses its address, a fresh [`Leaked`] map is returned instead of colliding.
+fn leaked(bytes: &carrot_diag::SharedBytes, files: Vec<FileId>) -> Leaked {
+    use carrot_diag::SharedBytes;
+    type Entry = (Option<std::sync::Weak<[u8]>>, Leaked);
+    type Reads = HashMap<(usize, usize, Vec<FileId>), Entry>;
     static READS: std::sync::OnceLock<std::sync::Mutex<Reads>> = std::sync::OnceLock::new();
     let reads = READS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    reads.lock().unwrap_or_else(|e| e.into_inner()).entry((bytes.as_ptr() as usize, files)).or_default().clone()
+    let mut map = reads.lock().unwrap_or_else(|e| e.into_inner());
+    let (key, weak) = match bytes {
+        SharedBytes::Static(s) => ((s.as_ptr() as usize, 0, files), None),
+        SharedBytes::Arc { buf, start, .. } => {
+            ((std::sync::Arc::as_ptr(buf) as *const u8 as usize, *start, files), Some(std::sync::Arc::downgrade(buf)))
+        }
+    };
+    if let Some((prev_weak, existing)) = map.get(&key) {
+        let alive = match prev_weak {
+            None => true,
+            Some(w) => w.upgrade().is_some(),
+        };
+        if alive {
+            return existing.clone();
+        }
+    }
+    let fresh = Leaked::default();
+    map.insert(key, (weak, fresh.clone()));
+    fresh
 }
 
 fn read<'t>(
-    input: &mut In<'_, 't>,
+    input: &mut In<'_, '_, 't>,
     module_asts: Vec<&'t ast::File>,
     mode: EntryMode,
     traces: bool,

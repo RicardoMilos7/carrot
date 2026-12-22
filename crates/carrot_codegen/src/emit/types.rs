@@ -37,6 +37,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             | Ty::Error
             | Ty::Param(_)
             | Ty::Const(_)
+            | Ty::ConstStr(_)
             | Ty::Projection { .. }
             | Ty::TryFromError { .. }
             | Ty::FieldOf { .. } => return None,

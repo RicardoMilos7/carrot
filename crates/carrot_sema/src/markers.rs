@@ -66,6 +66,7 @@ impl Globals {
             | Ty::String
             | Ty::Never
             | Ty::Const(_)
+            | Ty::ConstStr(_)
             // A projection is opaque; the concrete binding is checked when it is substituted.
             | Ty::Projection { .. }
             | Ty::TryFromError { .. }

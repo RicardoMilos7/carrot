@@ -19,23 +19,23 @@ pub fn decode_file(bytes: &[u8], file: FileId) -> DResult<File> {
     Decoder::decode::<Tree>(bytes, file).map(File::from)
 }
 
-/// [`decode_file`] for bytes that live for the whole run: the tree stays encoded until it is first read, and each
-/// function body in it until that is (`spec/ctlib.md`, CL8). The bytes are a verified library's, so they decode.
-pub fn pending_file(bytes: &'static [u8], file: FileId) -> File {
-    fn decode(bytes: &'static [u8], file: FileId) -> Tree {
+/// [`decode_file`] for shared bytes: the tree stays encoded until it is first read, and each function body in it
+/// until that is (`spec/ctlib.md`, CL8). The bytes are a verified library's, so they decode.
+pub fn pending_file(bytes: carrot_diag::SharedBytes, file: FileId) -> File {
+    fn decode(bytes: &carrot_diag::SharedBytes, file: FileId) -> Tree {
         Decoder::decode_lazy(bytes, file).expect("a library's syntax tree decodes")
     }
-    fn items(bytes: &'static [u8], file: FileId) -> (Context, Parts) {
-        let mut d = Decoder::new_lazy(bytes, file);
+    fn items(bytes: &carrot_diag::SharedBytes, file: FileId) -> (Context, Parts) {
+        let mut d = Decoder::new_lazy(bytes.as_slice(), bytes.clone(), file);
         let items = d.parts().expect("a library's syntax tree starts with its items");
         (d.context(), items)
     }
-    fn item_count(bytes: &'static [u8], file: FileId) -> usize {
+    fn item_count(bytes: &carrot_diag::SharedBytes, file: FileId) -> usize {
         items(bytes, file).1.len()
     }
-    fn decode_item(bytes: &'static [u8], file: FileId, index: usize) -> Item {
+    fn decode_item(bytes: &carrot_diag::SharedBytes, file: FileId, index: usize) -> Item {
         let (context, items) = items(bytes, file);
-        context.read(items.get(index), Item::decode)
+        context.read(&items.get(index), Item::decode)
     }
     File::pending(PendingFile { bytes, file, decode, item_count, decode_item })
 }
@@ -96,7 +96,7 @@ impl Decode for LazyBlock {
 
 /// Decodes a body left encoded by [`pending_file`]. The bytes are part of a verified library, so a failure is a
 /// compiler bug.
-fn decode_body(bytes: &'static [u8], file: FileId) -> Block {
+fn decode_body(bytes: &carrot_diag::SharedBytes, file: FileId) -> Block {
     Decoder::decode_lazy(bytes, file).expect("an embedded function body decodes")
 }
 
@@ -330,8 +330,8 @@ mod tests {
             let decoded = decode_file(&bytes, FileId(4)).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             assert_eq!(format!("{decoded:?}"), format!("{ast:?}"), "{}", path.display());
             // Read lazily, the tree is the same once every body is read.
-            let leaked: &'static [u8] = Box::leak(bytes.clone().into_boxed_slice());
-            let lazy = pending_file(leaked, FileId(4));
+            let shared = carrot_diag::SharedBytes::from_vec(bytes.clone());
+            let lazy = pending_file(shared, FileId(4));
             assert_eq!(format!("{lazy:?}"), format!("{ast:?}"), "{}", path.display());
             // Loaded under another file id, every span moves to it.
             let moved = decode_file(&bytes, FileId(7)).unwrap();

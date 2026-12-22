@@ -672,7 +672,7 @@ impl Entry {
     }
 
     /// Reads what [`Entry::put`] wrote for the declaration at `span`.
-    fn get(d: &mut Decoder<'static>, span: Span) -> DResult<Entry> {
+    fn get(d: &mut Decoder, span: Span) -> DResult<Entry> {
         Ok(Entry {
             span,
             value: Decode::decode(d)?,
@@ -817,7 +817,7 @@ impl CheckCache {
 
     /// Reads what [`CheckCache::write`] wrote in an earlier process for the same files. `edits` turn the texts of that
     /// time into the ones of `sources`; a body one of them touches is left out.
-    pub fn read(&mut self, d: &mut Decoder<'static>, edits: &[Edit], sources: &SourceMap) -> DResult<()> {
+    pub fn read(&mut self, d: &mut Decoder, edits: &[Edit], sources: &SourceMap) -> DResult<()> {
         let declarations: Option<Fp> = Decode::decode(d)?;
         let count = d.count()?;
         let mut entries = HashMap::with_capacity_and_hasher(count, Default::default());

@@ -27,7 +27,7 @@ use std::io::{self, Read, Seek, Write};
 /// instead of subtly wrong.
 pub const MAGIC: [u8; 8] = *b"CTLIB\x00\r\n";
 /// The layout of the records. A reader rejects any other version.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 const HEADER_LEN: usize = 48;
 const SECTION_ENTRY_LEN: usize = 24;
@@ -501,17 +501,48 @@ impl LibraryFile {
     }
 
     /// The package itself (its modules, symbols, sources, and syntax trees), without the sections a compiler added.
-    /// The bytes are leaked for the rest of the run so a syntax tree read from them may leave its function bodies
-    /// encoded (CL8). Prefer `carrot_sema::library::open_package` to share one cached buffer per `(package, key)`
-    /// across databases and threads (issues #2009, #2010).
-    pub fn package(&mut self) -> Option<Library<'static>> {
+    /// Backed by [`carrot_diag::SharedBytes`] so callers drop the buffer when no syntax tree or cache references it
+    /// (issues #2009, #2010). Prefer `carrot_sema::library::open_package` to share one cached buffer per
+    /// `(package, key)` across databases and threads.
+    pub fn package(&mut self) -> Option<OwnedLibrary> {
         let own = self.table.entries.iter().filter(|e| tag::PACKAGE.contains(&e.tag));
         let end = own.map(|e| e.range().end).max()?.max(self.head.len());
         let mut bytes = self.head.clone();
         bytes.resize(end, 0);
         self.file.seek(std::io::SeekFrom::Start(self.head.len() as u64)).ok()?;
         self.file.read_exact(&mut bytes[self.head.len()..]).ok()?;
-        Library::open_prefix(Box::leak(bytes.into_boxed_slice()), true).ok()
+        let data = carrot_diag::SharedBytes::from_vec(bytes);
+        Library::open_prefix(data.as_slice(), true).ok()?;
+        Some(OwnedLibrary { data })
+    }
+}
+
+/// An opened [`Library`] that owns its backing [`carrot_diag::SharedBytes`] buffer, avoiding `Box::leak`.
+#[derive(Clone, Debug)]
+pub struct OwnedLibrary {
+    data: carrot_diag::SharedBytes,
+}
+
+impl OwnedLibrary {
+    /// Borrows this library as a [`Library`] view.
+    pub fn library(&self) -> Library<'_> {
+        Library::open_prefix(self.data.as_slice(), false).expect("OwnedLibrary was verified on open")
+    }
+
+    /// Returns the shared backing bytes.
+    pub fn bytes(&self) -> &carrot_diag::SharedBytes {
+        &self.data
+    }
+
+    /// Returns module `index`'s syntax bytes as a [`carrot_diag::SharedBytes`] subslice.
+    pub fn module_syntax(&self, index: usize) -> Option<carrot_diag::SharedBytes> {
+        let syntax = self.library().module(index).syntax()?;
+        self.data.subslice_of(syntax)
+    }
+
+    /// Copies this library into an owned [`LibraryData`].
+    pub fn to_data(&self) -> LibraryData {
+        self.library().to_data()
     }
 }
 
@@ -913,8 +944,10 @@ mod tests {
         assert_eq!(file.section(INPUTS).as_deref(), Some(&b"inputs"[..]));
         assert_eq!(file.section(CHECKED), None);
         assert_eq!(file.section(*b"NONE"), None);
-        let package = file.package().expect("the package's own sections are whole");
+        let owned = file.package().expect("the package's own sections are whole");
+        let package = owned.library();
         assert_eq!((package.name(), package.module(0).syntax()), ("geo", Some(&[1, 2, 3, 4, 5][..])));
+        assert_eq!(owned.module_syntax(0).as_deref(), Some(&[1, 2, 3, 4, 5][..]));
         assert_eq!(package.extra(CHECKED), None, "the package is read without the added sections");
         std::fs::write(&path, &bytes[..bytes.len() - 8]).unwrap();
         assert!(LibraryFile::open(&path).is_none(), "a truncated file opened");

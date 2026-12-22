@@ -954,6 +954,7 @@ impl<'a> Checker<'a> {
                 | Ty::Never
                 | Ty::Param(_)
                 | Ty::Const(_)
+                | Ty::ConstStr(_)
                 | Ty::Projection { .. }
                 | Ty::TryFromError { .. }
                 | Ty::FieldOf { .. }

@@ -1,10 +1,10 @@
 //! Const generics (`spec/const-generics.md`): the integer, `bool`, `char`, and `str` values that stand where a type
-//! argument does, and the array lengths written with them. A `str` value is interned (`carrot_tir::str_const`).
+//! argument does, and the array lengths written with them.
 //!
-//! A const argument is a [`Ty::Const`], so the instance keys, the substitution, and the unification that already
-//! work for types work for values too. Inside a generic body a const parameter is `Ty::Param(name)`, as a type
-//! parameter is; an array length or an argument computed from one (`R * C`) cannot be a number yet, so it is
-//! interned here as an expression and stands for it in the type (`Ty::Const(SYM_CONST + id)`, and
+//! A const argument is a [`Ty::Const`] or [`Ty::ConstStr`], so the instance keys, the substitution, and the
+//! unification that already work for types work for values too. Inside a generic body a const parameter is
+//! `Ty::Param(name)`, as a type parameter is; an array length or an argument computed from one (`R * C`) cannot be a
+//! number yet, so it is interned here as an expression and stands for it in the type (`Ty::Const(SYM_CONST + id)`, and
 //! `Ty::Array(_, SYM_LEN + id)`). Substituting the parameters folds the expression to a number.
 
 use crate::generics::Bound;
@@ -25,10 +25,11 @@ const MAX_LEN: i128 = u32::MAX as i128;
 /// How deep a constant may refer to other constants before the evaluator gives up.
 const MAX_DEPTH: usize = 32;
 
-/// A const expression with the names resolved: a number, a const parameter, or arithmetic on those.
+/// A const expression with the names resolved: a number, a string, a const parameter, or arithmetic on those.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ConstExpr {
     Lit(i128),
+    Str(std::sync::Arc<str>),
     Param(String),
     Neg(Box<ConstExpr>),
     Bin(ast::BinOp, Box<ConstExpr>, Box<ConstExpr>),
@@ -40,6 +41,7 @@ impl Globals {
         match ty {
             Ty::Const(v) if *v < SYM_CONST => Some(ConstExpr::Lit(*v)),
             Ty::Const(v) => self.sym_exprs.borrow().get((*v - SYM_CONST) as usize).cloned(),
+            Ty::ConstStr(text) => Some(ConstExpr::Str(text.clone())),
             Ty::Param(p) => Some(ConstExpr::Param(p.to_string())),
             _ => None,
         }
@@ -60,6 +62,7 @@ impl Globals {
     pub(crate) fn const_ty(&self, e: ConstExpr) -> Ty {
         match e {
             ConstExpr::Lit(v) => Ty::Const(v),
+            ConstExpr::Str(text) => Ty::ConstStr(text),
             ConstExpr::Param(p) => Ty::Param(p.into()),
             other => Ty::Const(SYM_CONST + self.intern(other) as i128),
         }
@@ -100,8 +103,8 @@ impl Globals {
                 Err(_) => fail("this number is too large for a const expression".to_string()),
             },
             K::Bool(b) => Some(ConstExpr::Lit(i128::from(*b))),
-            // A `str` argument is interned: its value is the string's identity, not a number (CG10).
-            K::Str(text) => Some(ConstExpr::Lit(carrot_tir::str_const(text))),
+            // A `str` argument is owned directly as `Arc<str>` (CG10, issue #2010).
+            K::Str(text) => Some(ConstExpr::Str(std::sync::Arc::from(text.as_str()))),
             K::Char(c) => Some(ConstExpr::Lit(*c as i128)),
             K::Name { name, args } if args.is_empty() => {
                 if let Some((_, ty)) = subst.iter().find(|(n, _)| *n == name.name) {
@@ -176,22 +179,18 @@ impl Globals {
     /// Substitutes the parameters in `env` and folds what becomes a number. `Err` is the reason a fold failed.
     pub(crate) fn fold_const(&self, e: &ConstExpr, env: &[(String, Ty)]) -> Result<ConstExpr, String> {
         Ok(match e {
-            ConstExpr::Lit(_) => e.clone(),
+            ConstExpr::Lit(_) | ConstExpr::Str(_) => e.clone(),
             ConstExpr::Param(p) => match env.iter().find(|(n, _)| n == p) {
                 Some((_, ty)) => self.const_expr_of(ty).unwrap_or_else(|| e.clone()),
                 None => e.clone(),
             },
             ConstExpr::Neg(a) => match self.fold_const(a, env)? {
-                ConstExpr::Lit(v) if carrot_tir::const_str(v).is_some() => return Err(NO_STR_ARITHMETIC.to_string()),
+                ConstExpr::Str(_) => return Err(NO_STR_ARITHMETIC.to_string()),
                 ConstExpr::Lit(v) => ConstExpr::Lit(v.checked_neg().ok_or("the value overflows")?),
                 other => ConstExpr::Neg(Box::new(other)),
             },
             ConstExpr::Bin(op, a, b) => match (self.fold_const(a, env)?, self.fold_const(b, env)?) {
-                (ConstExpr::Lit(x), ConstExpr::Lit(y))
-                    if carrot_tir::const_str(x).is_some() || carrot_tir::const_str(y).is_some() =>
-                {
-                    return Err(NO_STR_ARITHMETIC.to_string());
-                }
+                (ConstExpr::Str(_), _) | (_, ConstExpr::Str(_)) => return Err(NO_STR_ARITHMETIC.to_string()),
                 (ConstExpr::Lit(x), ConstExpr::Lit(y)) => ConstExpr::Lit(apply(*op, x, y)?),
                 (a, b) => ConstExpr::Bin(*op, Box::new(a), Box::new(b)),
             },
@@ -216,7 +215,7 @@ impl Globals {
             }
         };
         let value = match &folded {
-            ConstExpr::Lit(v) if carrot_tir::const_str(*v).is_some() => {
+            ConstExpr::Str(_) => {
                 diags.error(Code::CONST_EVAL, len.span, "an array length is a number, not a string");
                 return None;
             }
@@ -282,42 +281,41 @@ impl Globals {
                 return Ty::Error;
             }
         };
-        if let ConstExpr::Lit(v) = folded {
-            let text = carrot_tir::const_str(v);
-            match (declared, text) {
-                (Ty::Str, None) => {
-                    diags.error(
-                        Code::INVALID_CONST_GENERIC,
-                        arg.span,
-                        "the const parameter has the type `str`: give it a string literal or a `str` constant",
-                    );
-                    return Ty::Error;
-                }
-                (Ty::Str | Ty::Error, Some(_)) => return self.const_ty(folded),
-                (_, Some(text)) => {
-                    diags.error(
-                        Code::INVALID_CONST_GENERIC,
-                        arg.span,
-                        format!("the string {text:?} does not fit the const parameter's type `{declared}`"),
-                    );
-                    return Ty::Error;
-                }
-                _ => {}
-            }
-            let fits = match declared {
-                // Compared in the type's order, where a `u128` bit pattern above `i128::MAX` is in range (I128-1).
-                Ty::Int(int) => (int.key(int.min())..=int.key(int.max())).contains(&int.key(v)),
-                Ty::Bool => v == 0 || v == 1,
-                _ => true,
-            };
-            if !fits {
+        match (&folded, declared) {
+            (ConstExpr::Str(_), Ty::Str | Ty::Error) => return self.const_ty(folded),
+            (ConstExpr::Str(text), _) => {
                 diags.error(
                     Code::INVALID_CONST_GENERIC,
                     arg.span,
-                    format!("the value {v} does not fit the const parameter's type `{declared}`"),
+                    format!("the string {text:?} does not fit the const parameter's type `{declared}`"),
                 );
                 return Ty::Error;
             }
+            (ConstExpr::Lit(_), Ty::Str) => {
+                diags.error(
+                    Code::INVALID_CONST_GENERIC,
+                    arg.span,
+                    "the const parameter has the type `str`: give it a string literal or a `str` constant",
+                );
+                return Ty::Error;
+            }
+            (ConstExpr::Lit(v), _) => {
+                let fits = match declared {
+                    // Compared in the type's order, where a `u128` bit pattern above `i128::MAX` is in range (I128-1).
+                    Ty::Int(int) => (int.key(int.min())..=int.key(int.max())).contains(&int.key(*v)),
+                    Ty::Bool => *v == 0 || *v == 1,
+                    _ => true,
+                };
+                if !fits {
+                    diags.error(
+                        Code::INVALID_CONST_GENERIC,
+                        arg.span,
+                        format!("the value {v} does not fit the const parameter's type `{declared}`"),
+                    );
+                    return Ty::Error;
+                }
+            }
+            _ => {}
         }
         self.const_ty(folded)
     }

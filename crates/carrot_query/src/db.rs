@@ -299,7 +299,7 @@ impl Db {
                 };
                 let file = db.add_file(package::source_path_text(&module.file), text);
                 if let Some(bytes) = syntax {
-                    db.load_syntax(file, bytes);
+                    db.load_syntax(file, carrot_diag::SharedBytes::from_static(bytes));
                 }
                 modules.push(LayoutModule { path: module.path.clone(), file });
             }
@@ -410,12 +410,13 @@ impl Db {
             };
             libraries.push(library);
         }
-        for (offset, library) in libraries.into_iter().enumerate() {
+        for (offset, owned) in libraries.into_iter().enumerate() {
+            let library = owned.library();
             let mut modules = Vec::with_capacity(library.module_count());
-            for module in library.modules() {
+            for (mi, module) in library.modules().enumerate() {
                 let path = package::source_path_text(&carrot_diag::resolve_portable(module.file()));
                 let file = self.add_file(path, Arc::from(module.source()));
-                if let Some(syntax) = module.syntax() {
+                if let Some(syntax) = owned.module_syntax(mi) {
                     self.load_syntax(file, syntax);
                 }
                 modules.push(LayoutModule { path: module.path(), file });
@@ -436,12 +437,13 @@ impl Db {
                 continue;
             }
             // The chain was built in this order, so nothing after a missing library is there.
-            let Some(library) = library::open_package(&package.name, key) else { break };
+            let Some(owned) = library::open_package(&package.name, key) else { break };
+            let library = owned.library();
             if library.module_count() != files.len() {
                 continue;
             }
-            for (file, module) in files.into_iter().zip(library.modules()) {
-                if let Some(syntax) = module.syntax() {
+            for (mi, file) in files.into_iter().enumerate() {
+                if let Some(syntax) = owned.module_syntax(mi) {
                     self.load_syntax(file, syntax);
                 }
             }
@@ -470,7 +472,7 @@ impl Db {
     }
 
     /// Gives file `file` the syntax tree encoded in `bytes`, as if its text had been parsed.
-    pub(crate) fn load_syntax(&mut self, file: FileId, bytes: &'static [u8]) {
+    pub(crate) fn load_syntax(&mut self, file: FileId, bytes: carrot_diag::SharedBytes) {
         let slot = &mut self.files[file.0 as usize];
         let ast = carrot_ctlib::ast_codec::pending_file(bytes, file);
         slot.parsed = Some(Rc::new(Parsed { text: slot.text.clone(), ast, diags: Vec::new() }));

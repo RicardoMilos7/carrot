@@ -610,15 +610,15 @@ pub struct File {
 }
 
 /// The encoded form of a [`File`] that has not been decoded: what a [`PendingBlock`] is for a body.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct PendingFile {
-    pub bytes: &'static [u8],
+    pub bytes: carrot_diag::SharedBytes,
     pub file: carrot_diag::FileId,
-    pub decode: fn(&'static [u8], carrot_diag::FileId) -> Tree,
+    pub decode: fn(&carrot_diag::SharedBytes, carrot_diag::FileId) -> Tree,
     /// How many items the file has.
-    pub item_count: fn(&'static [u8], carrot_diag::FileId) -> usize,
+    pub item_count: fn(&carrot_diag::SharedBytes, carrot_diag::FileId) -> usize,
     /// Decodes one item of the file.
-    pub decode_item: fn(&'static [u8], carrot_diag::FileId, usize) -> Item,
+    pub decode_item: fn(&carrot_diag::SharedBytes, carrot_diag::FileId, usize) -> Item,
 }
 
 impl File {
@@ -630,12 +630,12 @@ impl File {
     /// Item `index` of the file. In a file that has not been decoded, only that item is. It is then a value of its
     /// own, apart from the one in the tree a later read of the whole file makes.
     pub fn item(&self, index: usize) -> Option<&Item> {
-        let Some(pending) = self.pending.filter(|_| !self.is_decoded()) else { return self.items.get(index) };
+        let Some(pending) = self.pending.as_ref().filter(|_| !self.is_decoded()) else { return self.items.get(index) };
         let alone = self.alone.get_or_init(|| {
-            let count = (pending.item_count)(pending.bytes, pending.file);
+            let count = (pending.item_count)(&pending.bytes, pending.file);
             std::iter::repeat_with(Default::default).take(count).collect()
         });
-        alone.get(index).map(|item| item.get_or_init(|| (pending.decode_item)(pending.bytes, pending.file, index)))
+        alone.get(index).map(|item| item.get_or_init(|| (pending.decode_item)(&pending.bytes, pending.file, index)))
     }
 
     /// The items [`File::item`] decoded alone, with their numbers.
@@ -654,8 +654,8 @@ impl File {
 
     fn get(&self) -> &Tree {
         self.tree.get_or_init(|| {
-            let pending = self.pending.expect("a file without a tree has its encoded form");
-            (pending.decode)(pending.bytes, pending.file)
+            let pending = self.pending.as_ref().expect("a file without a tree has its encoded form");
+            (pending.decode)(&pending.bytes, pending.file)
         })
     }
 }
@@ -688,7 +688,7 @@ impl std::ops::DerefMut for File {
 
 impl Clone for File {
     fn clone(&self) -> File {
-        File { tree: self.tree.clone(), pending: self.pending, alone: Default::default() }
+        File { tree: self.tree.clone(), pending: self.pending.clone(), alone: Default::default() }
     }
 }
 
@@ -715,12 +715,12 @@ pub struct LazyBlock {
 }
 
 /// The encoded form of a [`LazyBlock`] that has not been decoded: its bytes, the file its spans take, and the
-/// decoder. The bytes are `'static` because only a library compiled into the compiler is read lazily.
-#[derive(Clone, Copy)]
+/// decoder.
+#[derive(Clone)]
 pub struct PendingBlock {
-    pub bytes: &'static [u8],
+    pub bytes: carrot_diag::SharedBytes,
     pub file: carrot_diag::FileId,
-    pub decode: fn(&'static [u8], carrot_diag::FileId) -> Block,
+    pub decode: fn(&carrot_diag::SharedBytes, carrot_diag::FileId) -> Block,
 }
 
 impl LazyBlock {
@@ -745,8 +745,8 @@ impl LazyBlock {
     /// The body, decoding it on the first call.
     pub fn get(&self) -> &Block {
         self.cell.get_or_init(|| {
-            let pending = self.pending.expect("a lazy block without a value has its encoded form");
-            (pending.decode)(pending.bytes, pending.file)
+            let pending = self.pending.as_ref().expect("a lazy block without a value has its encoded form");
+            (pending.decode)(&pending.bytes, pending.file)
         })
     }
 }
@@ -778,7 +778,7 @@ impl Clone for LazyBlock {
     fn clone(&self) -> LazyBlock {
         match self.cell.get() {
             Some(block) => LazyBlock::from(block.clone()),
-            None => LazyBlock { cell: std::sync::OnceLock::new(), pending: self.pending, span: self.span },
+            None => LazyBlock { cell: std::sync::OnceLock::new(), pending: self.pending.clone(), span: self.span },
         }
     }
 }

@@ -28,10 +28,12 @@ pub mod edit;
 mod json;
 mod portable;
 mod sarif;
+mod shared_bytes;
 
 pub use json::{JSON_VERSION, Json};
 pub use portable::{PACKAGES_PREFIX, portable_path, resolve_portable, set_packages_root};
 pub use sarif::{Rule, SARIF_SCHEMA, SARIF_VERSION, Tool};
+pub use shared_bytes::SharedBytes;
 
 /// The root of the hosted error reference and lint reference. A code's page is `<URL_BASE>/errors/<code>` (and
 /// `<URL_BASE>/lints/<code>` for a lint), so every link ends in the code. The scheme is stable across versions:

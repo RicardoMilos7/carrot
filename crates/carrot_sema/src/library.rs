@@ -233,31 +233,31 @@ pub(crate) fn lock_key(key: &str) -> Arc<Mutex<()>> {
 
 /// The package sections of opened `.ctlib` files, shared across every database and thread in this process so
 /// repeated front-end runs (such as doc tests) read and keep each library once (issue #2009).
-fn packages() -> &'static RwLock<HashMap<String, carrot_ctlib::Library<'static>>> {
-    static PACKAGES: OnceLock<RwLock<HashMap<String, carrot_ctlib::Library<'static>>>> = OnceLock::new();
+fn packages() -> &'static RwLock<HashMap<String, carrot_ctlib::OwnedLibrary>> {
+    static PACKAGES: OnceLock<RwLock<HashMap<String, carrot_ctlib::OwnedLibrary>>> = OnceLock::new();
     PACKAGES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// Opens the package sections of the library `package` stored under `key`, reusing the cached buffer across threads
 /// and databases in this process. Returns `None` when the cache is disabled or the file is missing/unreadable.
-pub fn open_package(package: &str, key: &str) -> Option<carrot_ctlib::Library<'static>> {
+pub fn open_package(package: &str, key: &str) -> Option<carrot_ctlib::OwnedLibrary> {
     if std_cache::is_disabled() {
         return None;
     }
     let stem = file_stem(package, key);
-    if let Some(&library) = packages().read().unwrap_or_else(|e| e.into_inner()).get(&stem) {
+    if let Some(library) = packages().read().unwrap_or_else(|e| e.into_inner()).get(&stem).cloned() {
         return Some(library);
     }
     let mut cache = packages().write().unwrap_or_else(|e| e.into_inner());
-    if let Some(&library) = cache.get(&stem) {
+    if let Some(library) = cache.get(&stem).cloned() {
         return Some(library);
     }
     let library = open(package, key)?.package()?;
-    cache.insert(stem, library);
+    cache.insert(stem, library.clone());
     Some(library)
 }
 
-type MemoMap = HashMap<String, (&'static [u8], Inputs)>;
+type MemoMap = HashMap<String, (carrot_diag::SharedBytes, Inputs)>;
 
 /// The checked states read or written in this process, shared across threads so parallel compilations (such as doc
 /// tests) load and retain each library's `CHCK` section once instead of once per worker thread (issue #2009). A state
@@ -281,23 +281,24 @@ pub(crate) fn refused(package: &str, key: &str) -> bool {
 
 /// The checked state stored for `package` under `key`. It is empty when the package does not check as a library.
 ///
-/// The bytes are kept for the rest of the run: function bodies are decoded from them when a program reaches them.
-pub(crate) fn load_state(package: &str, key: &str) -> Option<&'static [u8]> {
+/// Stored as [`carrot_diag::SharedBytes`] in the process-wide memo so repeated loads share one buffer without
+/// `Box::leak`.
+pub(crate) fn load_state(package: &str, key: &str) -> Option<carrot_diag::SharedBytes> {
     if std_cache::is_disabled() {
         return None;
     }
     if let Some((state, inputs)) = memo().read().unwrap_or_else(|e| e.into_inner()).get(key) {
-        return inputs.current().then_some(*state);
+        return inputs.current().then(|| state.clone());
     }
     let mut cache = memo().write().unwrap_or_else(|e| e.into_inner());
     if let Some((state, inputs)) = cache.get(key) {
-        return inputs.current().then_some(*state);
+        return inputs.current().then(|| state.clone());
     }
     let mut file = open(package, key)?;
     let inputs = Inputs::decode(&file.section(format::INPUTS)?)?;
-    let state: &'static [u8] = Box::leak(file.section(format::CHECKED)?.into_boxed_slice());
+    let state = carrot_diag::SharedBytes::from_vec(file.section(format::CHECKED)?);
     cache.insert(key.to_string(), (state, inputs));
-    cache.get(key).filter(|(_, inputs)| inputs.current()).map(|(state, _)| *state)
+    cache.get(key).filter(|(_, inputs)| inputs.current()).map(|(state, _)| state.clone())
 }
 
 /// Whether this run holds the checked state stored under `key`: it checked the library, or read its state.
@@ -338,8 +339,8 @@ pub(crate) fn save(
     embedded: &[String],
     state: Vec<u8>,
     keep_state: bool,
-) -> &'static [u8] {
-    let state: &'static [u8] = Box::leak(state.into_boxed_slice());
+) -> carrot_diag::SharedBytes {
+    let state = carrot_diag::SharedBytes::from_vec(state);
     let file_name = format!("{}.ctlib", file_stem(&package.name, key));
     let Some(path) = library_file(&file_name) else {
         // Cache is disabled: do not retain unreachable entries in `memo()` (issue #2010).
@@ -364,7 +365,7 @@ pub(crate) fn save(
         embedded: embedded.iter().filter_map(|path| Some((path.clone(), content_hash(path)?))).collect(),
         link_libs: package.link_libs.clone(),
     };
-    memo().write().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), (state, inputs.clone()));
+    memo().write().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), (state.clone(), inputs.clone()));
     let data = LibraryData {
         name: package.name.clone(),
         edition: package.edition.as_str().to_string(),
@@ -375,7 +376,7 @@ pub(crate) fn save(
         modules,
         extra: vec![(format::INPUTS, Encoder::encode(FileId(0), &inputs))],
     };
-    let checked = [(format::CHECKED, state)];
+    let checked = [(format::CHECKED, state.as_slice())];
     let sections = if keep_state { checked.as_slice() } else { &[] };
     let _ = store(&path, |staged| {
         std::fs::File::create(staged)
@@ -543,21 +544,23 @@ mod tests {
     #[test]
     fn memo_and_open_package_caches_are_shared_across_threads() {
         let key = format!("issue-2009-memo-{}", std::process::id());
-        let bytes: &'static [u8] = b"shared-state";
+        let bytes = carrot_diag::SharedBytes::from_static(b"shared-state");
         let inputs = Inputs {
             content: "c".to_string(),
             interface: "i".to_string(),
             embedded: Vec::new(),
             link_libs: Vec::new(),
         };
-        memo().write().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), (bytes, inputs));
+        memo().write().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), (bytes.clone(), inputs));
         let ptr_from_other = std::thread::spawn({
             let key = key.clone();
-            move || memo().read().unwrap_or_else(|e| e.into_inner()).get(&key).map(|(b, _)| b.as_ptr() as usize)
+            move || {
+                memo().read().unwrap_or_else(|e| e.into_inner()).get(&key).map(|(b, _)| b.as_slice().as_ptr() as usize)
+            }
         })
         .join()
         .unwrap();
-        assert_eq!(ptr_from_other, Some(bytes.as_ptr() as usize));
+        assert_eq!(ptr_from_other, Some(bytes.as_slice().as_ptr() as usize));
         memo().write().unwrap_or_else(|e| e.into_inner()).remove(&key);
 
         let lock_a = lock_key(&key);

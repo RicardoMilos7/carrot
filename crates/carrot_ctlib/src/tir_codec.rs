@@ -699,4 +699,5 @@ crate::codec_enum!(Ty {
     21 => FieldOf { base, name },
     22 => Const(f0),
     23 => Error,
+    24 => ConstStr(f0),
 });
