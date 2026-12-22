@@ -1,0 +1,384 @@
+// Cookies, sessions, and CSRF (TN11), through `TestClient`, with the attacks written as tests.
+
+use std.sync.Mutex
+use testing.TestClient
+
+use annotations.{csrf_exempt, get, post, routes}
+use app.App
+use clock.Clock
+use controller.Controller
+use cookies.Cookie
+use cookies_jar.CookieKeys
+use csrf.{Csrf, csrf_field}
+use ratelimit.Rate
+use ratelimit_redis.RedisRateStore
+use request.Request
+use session.{Session, SessionChanges, SessionConfig, SessionLayer, SessionRecord}
+use session_cookie.CookieSessionStore
+use session_memory.MemorySessionStore
+use session_redis.RedisSessionStore
+
+priv fn secret(c: str): CookieKeys {
+    CookieKeys.new(c.repeat(32).as_bytes())
+}
+
+test "a signed value is bound to its cookie name and keys rotate" {
+    let old = secret("a")
+    let signed = old.sign("theme", "dark")
+    assert_eq(old.verify("theme", signed.as_str()), Option.Some("dark".to_string()))?
+    assert(old.verify("role", signed.as_str()).is_none())?
+    assert(old.verify("theme", format("x{}", signed).as_str()).is_none())?
+    let rotated = secret("b").previous("a".repeat(32).as_bytes())
+    assert_eq(rotated.verify("theme", signed.as_str()), Option.Some("dark".to_string()))?
+    assert(secret("b").verify("theme", signed.as_str()).is_none())?
+}
+
+test "a sealed value hides its text and refuses any change" {
+    let keys = secret("a")
+    let sealed = keys.seal("s", "user=42")
+    assert(!sealed.contains("user"))?
+    assert_eq(keys.open("s", sealed.as_str()), Option.Some("user=42".to_string()))?
+    assert(keys.open("other", sealed.as_str()).is_none())?
+    let tail = sealed.as_str()[1..sealed.len()]
+    let flipped = if sealed.starts_with("A") { format("B{}", tail) } else { format("A{}", tail) }
+    assert(keys.open("s", flipped.as_str()).is_none())?
+    assert(secret("b").open("s", sealed.as_str()).is_none())?
+}
+
+test "cookie prefixes force their attributes" {
+    let host = Cookie.host("id", "1").to_header()
+    assert(host.starts_with("__Host-id=1"), "{host}")?
+    assert(host.contains("Secure") && host.contains("Path=/") && !host.contains("Domain"), "{host}")?
+    let mut c = Cookie.new("x", "1")
+    c.partitioned = true
+    assert(c.to_header().contains("Secure") && c.to_header().contains("Partitioned"))?
+}
+
+priv fn counter(store: MemorySessionStore, config: SessionConfig): App {
+    App
+        .bare()
+        .layer(SessionLayer.with_config(store, config))
+        .get("/count", |s: Session| {
+            let n = s.get<i64>("n") orelse 0
+            s.set("n", &(n + 1))
+            format("{}", n + 1)
+        })
+        .get("/token", |s: Session| { s.csrf_token() })
+        .get("/peek", |s: Session| { format("{}", s.get<i64>("n") orelse 0) })
+        .post("/login", |s: Session| {
+            s.rotate()
+            s.set("user", &"ana".to_string())
+            "in".to_string()
+        })
+        .post("/logout", |s: Session| {
+            s.destroy()
+            "out".to_string()
+        })
+        .post("/bump", |s: Session| {
+            let n = s.get<i64>("n") orelse 0
+            s.set("n", &(n + 1))
+            "ok".to_string()
+        })
+}
+
+test "a session keeps typed values and starts no cookie when untouched" {
+    let store = MemorySessionStore.new(100)
+    let client = TestClient.new(counter(store.clone(), SessionConfig.new()))
+    assert(client.get("/peek").send().header("Set-Cookie").is_none())?
+    assert_eq(store.len(), 0)?
+    client.get("/count").send().expect_text("1")
+    client.get("/count").send().expect_text("2")
+    assert_eq(store.len(), 1)?
+}
+
+test "session fixation: the id changes at login and the old one is dead" {
+    let store = MemorySessionStore.new(100)
+    let client = TestClient.new(counter(store.clone(), SessionConfig.new()))
+    client.get("/count").send().expect_status(200)
+    let before = client.cookie("__Host-session").unwrap()
+    let token = client.get("/token").send().text()
+    client.post("/login").header("X-CSRF-Token", token.as_str()).send().expect_status(200)
+    let after = client.cookie("__Host-session").unwrap()
+    assert(before != after)?
+    assert(store.load(before.as_str()).unwrap().is_none())?
+    let thief = TestClient.new(counter(store.clone(), SessionConfig.new()))
+    thief.get("/peek").cookie("__Host-session", before.as_str()).send().expect_text("0")
+}
+
+test "a destroyed session cannot be replayed" {
+    let store = MemorySessionStore.new(100)
+    let client = TestClient.new(counter(store.clone(), SessionConfig.new()))
+    client.get("/count").send().expect_status(200)
+    let token = client.get("/token").send().text()
+    let stolen = client.cookie("__Host-session").unwrap()
+    client.post("/logout").header("X-CSRF-Token", token.as_str()).send().expect_status(200)
+    assert_eq(store.len(), 0)?
+    let thief = TestClient.new(counter(store.clone(), SessionConfig.new()))
+    thief.get("/peek").cookie("__Host-session", stolen.as_str()).send().expect_text("0")
+}
+
+test "sessions expire when idle and after the absolute limit" {
+    let clock = Clock.manual(0)
+    let mut config = SessionConfig.new()
+    config.clock = clock.clone()
+    config.idle_secs = 100
+    config.absolute_secs = 250
+    let store = MemorySessionStore.new(100)
+    let client = TestClient.new(counter(store, config))
+    client.get("/count").send().expect_text("1")
+    clock.advance(90000)
+    client.get("/count").send().expect_text("2")
+    clock.advance(90000)
+    client.get("/count").send().expect_text("3")
+    clock.advance(90000)
+    client.get("/peek").send().expect_text("0")
+    client.get("/count").send().expect_text("1")
+    clock.advance(101000)
+    client.get("/peek").send().expect_text("0")
+}
+
+test "the memory store stays bounded" {
+    let store = MemorySessionStore.new(8)
+    for i in 0..100 {
+        let _ = store.create(&SessionRecord.new(i as i64), 100)
+    }
+    assert(store.len() <= 8)?
+}
+
+test "concurrent writes of one session merge by key, and a destroyed one stays destroyed" {
+    let store = MemorySessionStore.new(10)
+    let mut start = SessionRecord.new(0)
+    start.data.insert("a".to_string(), "1".to_string())
+    let token = store.create(&start, 100).unwrap()
+    let mut first = SessionChanges.new()
+    first.set.insert("b".to_string(), "2".to_string())
+    let mut second = SessionChanges.new()
+    second.set.insert("c".to_string(), "3".to_string())
+    let _ = store.update(token.as_str(), &first, 1, 100)
+    let _ = store.update(token.as_str(), &second, 2, 100)
+    let merged = store.load(token.as_str()).unwrap().unwrap()
+    assert_eq(merged.data.len(), 3)?
+    store.delete(token.as_str()).unwrap()
+    assert(store.update(token.as_str(), &first, 3, 100).unwrap().is_none())?
+    assert(store.load(token.as_str()).unwrap().is_none())?
+}
+
+test "cross-site and token-less writes of a session are 403" {
+    let client = TestClient.new(counter(MemorySessionStore.new(10), SessionConfig.new()))
+    client.get("/count").send().expect_status(200)
+    let token = client.get("/token").send().text()
+    client.post("/bump").send().expect_status(403).expect_contains("csrf_rejected")
+    client.post("/bump").header("X-CSRF-Token", "wrong").send().expect_status(403)
+    client
+        .post("/bump")
+        .header("X-CSRF-Token", token.as_str())
+        .header("Origin", "https://evil.test")
+        .header("Host", "app.test")
+        .send()
+        .expect_status(403)
+    client
+        .post("/bump")
+        .header("X-CSRF-Token", token.as_str())
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .expect_status(403)
+    client.post("/bump").header("X-CSRF-Token", token.as_str()).send().expect_status(200)
+    client.post("/bump").form([("_csrf", token.as_str())]).send().expect_status(200)
+    client.get("/peek").send().expect_text("3")
+}
+
+#[routes("/h")]
+struct Hooks : Controller {}
+
+Hooks {
+    #[get("/form")]
+    fn form(&self, req: &Request): String {
+        csrf_field(req)
+    }
+
+    #[post("/pay")]
+    fn pay(&self): String {
+        "paid".to_string()
+    }
+
+    #[post("/hook"), csrf_exempt]
+    fn hook(&self): String {
+        "hooked".to_string()
+    }
+}
+
+test "double submit protects without sessions, and an exempt route is open" {
+    let client = TestClient.new(App.bare().layer(Csrf.new(secret("k"))).controller<Hooks>())
+    client.post("/h/pay").send().expect_status(403)
+    client.post("/h/hook").send().expect_status(200)
+    let field = client.get("/h/form").send().text()
+    let token = client.cookie("__Host-csrf").unwrap()
+    assert(field.contains(token.as_str()), "{field}")?
+    client.post("/h/pay").header("X-CSRF-Token", token.as_str()).send().expect_status(200)
+    client.post("/h/pay").form([("_csrf", token.as_str())]).send().expect_status(200)
+    client.post("/h/pay").header("X-CSRF-Token", "other").send().expect_status(403)
+    client
+        .post("/h/pay")
+        .header("X-CSRF-Token", token.as_str())
+        .header("Origin", "https://evil.test")
+        .header("Host", "app.test")
+        .send()
+        .expect_status(403)
+}
+
+test "a cookie the client made up is not a CSRF token" {
+    let client = TestClient.new(App.bare().layer(Csrf.new(secret("k"))).controller<Hooks>())
+    client.post("/h/pay").cookie("__Host-csrf", "abc").header("X-CSRF-Token", "abc").send().expect_status(403)
+}
+
+test "the cookie store keeps data in a sealed cookie and refuses a tampered one" {
+    let app = App
+        .bare()
+        .layer(SessionLayer.new(CookieSessionStore.new(secret("s"))))
+        .get("/put", |s: Session| {
+            s.set("secret", &"value-123".to_string())
+            "ok".to_string()
+        })
+        .get("/read", |s: Session| { s.get<String>("secret") orelse "none".to_string() })
+    let client = TestClient.new(app)
+    client.get("/put").send().expect_status(200)
+    let cookie = client.cookie("__Host-session").unwrap()
+    assert(!cookie.contains("value-123"))?
+    client.get("/read").send().expect_text("value-123")
+    let client2 = TestClient.new(
+        App
+            .bare()
+            .layer(SessionLayer.new(CookieSessionStore.new(secret("s"))))
+            .get("/read", |s: Session| { s.get<String>("secret") orelse "none".to_string() }),
+    )
+    client2.get("/read").cookie("__Host-session", format("{}x", cookie).as_str()).send().expect_text("none")
+}
+
+/// Reads one RESP command (an array of bulk strings) and returns its arguments joined by spaces.
+priv fn read_command(conn: &mut net.TcpStream, pending: &mut List<u8>): Option<String> {
+    loop {
+        match parse_command(&*pending) {
+            Option.Some(done) => {
+                let mut rest = List<u8>.new()
+                rest.extend_from_slice(pending[done.1..pending.len()])
+                *pending = rest
+                return Option.Some(done.0.clone())
+            }
+            Option.None => {}
+        }
+        match conn.read(pending, 4096) {
+            Result.Ok(0) => return Option.None,
+            Result.Ok(_) => {}
+            Result.Err(_) => return Option.None,
+        }
+    }
+}
+
+priv fn parse_command(bytes: &List<u8>): Option<(String, usize)> {
+    let mut at: usize = 0
+    let count = header(bytes, &mut at, 42)?
+    let mut parts = List<String>.new()
+    for _ in 0..count {
+        let length = header(bytes, &mut at, 36)?
+        if at + length + 2 > bytes.len() {
+            return Option.None
+        }
+        parts.push(String.from_utf8_lossy(bytes[at..at + length]))
+        at = at + length + 2
+    }
+    Option.Some((parts.join(" "), at))
+}
+
+priv fn header(bytes: &List<u8>, at: &mut usize, kind: u8): Option<usize> {
+    if *at >= bytes.len() || bytes[*at] != kind {
+        return Option.None
+    }
+    let mut i = *at + 1
+    let mut n: usize = 0
+    while i < bytes.len() && bytes[i] != 13 {
+        n = n * 10 + (bytes[i] - 48) as usize
+        i = i + 1
+    }
+    if i + 1 >= bytes.len() {
+        return Option.None
+    }
+    *at = i + 2
+    Option.Some(n)
+}
+
+// A scripted Redis: one connection, one reply per command read, the commands collected.
+priv fn serve(listener: &net.TcpListener, replies: &List<String>, seen: &Mutex<List<String>>) {
+    let (conn, _) = listener.accept().unwrap()
+    let mut conn = conn
+    let mut pending = List<u8>.new()
+    for reply in replies.iter() {
+        match read_command(&mut conn, &mut pending) {
+            Option.Some(text) => seen.lock(|list| { list.push(text.clone()) }),
+            Option.None => break,
+        }
+        let bytes = reply.to_utf8()
+        let _ = conn.write_all(bytes[0..bytes.len()])
+    }
+    let mut scratch = List<u8>.new()
+    loop {
+        match conn.read(&mut scratch, 1024) {
+            Result.Ok(0) => break,
+            Result.Ok(_) => {}
+            Result.Err(_) => break,
+        }
+    }
+}
+
+priv fn scripted<F: Fn(u16)>(replies: List<String>, body: F): List<String> {
+    let listener = net.TcpListener.bind("127.0.0.1:0").unwrap()
+    let port = listener.local_addr().unwrap().port()
+    let seen = Mutex.new(List<String>.new())
+    task.scope(|s| {
+        s.spawn(|| { serve(&listener, &replies, &seen) })
+        body(port)
+    })
+    seen.lock(|list| {
+        let mut copy = List<String>.new()
+        for c in list.iter() {
+            copy.push(c.clone())
+        }
+        copy
+    })
+}
+
+priv fn config_of(port: u16): redis.Config {
+    let mut config = redis.Config.new()
+    config.host = "127.0.0.1".to_string()
+    config.port = port
+    config.io_timeout = Option.Some(Duration.from_secs(5))
+    config
+}
+
+priv fn hello(): String {
+    "%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n".to_string()
+}
+
+test "the redis session store writes hashed keys with a ttl and never revives a session" {
+    let replies = [hello(), "+OK\r\n".to_string(), "_\r\n".to_string(), ":1\r\n".to_string()].to_list()
+    let seen = scripted(replies, |port: u16| {
+        let store = RedisSessionStore.new(config_of(port), "s:")
+        let token = store.create(&SessionRecord.new(5), 60).unwrap()
+        assert(store.update(token.as_str(), &SessionChanges.new(), 6, 60).unwrap().is_none())
+        store.delete(token.as_str()).unwrap()
+    })
+    assert_eq(seen.len(), 4)?
+    assert(seen[1].starts_with("SET s:") && seen[1].ends_with(" EX 60"), "{}", seen[1])?
+    assert(seen[2].starts_with("GET s:"), "{}", seen[2])?
+    assert(seen[3].starts_with("DEL s:"), "{}", seen[3])?
+}
+
+test "the redis rate store runs the script and reads its four numbers" {
+    let replies = [hello(), "*4\r\n:0\r\n:0\r\n:7000\r\n:3000\r\n".to_string()].to_list()
+    let seen = scripted(replies, |port: u16| {
+        let store = RedisRateStore.new(config_of(port), "r:")
+        let d = store.hit("k", Rate.per_seconds(2, 10), 1000).unwrap()
+        assert(!d.allowed && d.retry_ms == 3000 && d.reset_ms == 7000)
+    })
+    assert(seen[1].starts_with("EVALSHA "), "{}", seen[1])?
+    assert(seen[1].ends_with(" 1 r:k 1000000 10000000 2"), "{}", seen[1])?
+}

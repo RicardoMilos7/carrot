@@ -1,0 +1,12 @@
+// `required` on a field that is not an `Option`
+use turnip.{App, Json, required}
+use std.serialize.Deserialize
+use turnip.Validate
+
+struct Body : Deserialize, Validate {
+    #[required] name: String,
+}
+
+fn main() {
+    let _ = App.new().post("/", |_body: Json<Body>| {})
+}

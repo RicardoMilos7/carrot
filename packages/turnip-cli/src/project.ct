@@ -1,0 +1,175 @@
+// The project a command works on: where it is, how to build it, and how to ask the built application a question.
+
+use std.env
+use std.fs
+use std.io
+use std.path.Path
+use std.process.{Command, Stdio}
+use std.target.{Os, os}
+
+/// The marker lines around the application's answer (turnip's `cli_support`).
+const BEGIN_MARK: str = "--turnip-cli-answer--"
+
+const END_MARK: str = "--turnip-cli-end--"
+
+/// A message naming `path` and why it failed.
+fn failed<E: Display>(what: str, path: str, why: E): String {
+    format("cannot {} {}: {}", what, path, why)
+}
+
+/// The text of the file at `path`.
+fn read_file(path: str): Result<String, String> {
+    io.read_to_string(path).map_err(|e| { failed("read", path, e) })
+}
+
+/// Writes `text` to `path`, creating its directory.
+fn write_file(path: str, text: str): Result<(), String> {
+    if let Option.Some(parent) = Path.new(path).parent() {
+        let parent = parent.as_str().to_string()
+        if parent.len() > 0 {
+            fs.create_dir_all(parent.as_str()).map_err(|e| { failed("create", parent.as_str(), e) })?
+        }
+    }
+    fs.write(path, text.as_bytes()).map_err(|e| { failed("write", path, e) })
+}
+
+/// The compiler: `CARROT`, else `carrot` on the `PATH`.
+fn carrot_program(): String {
+    env.get("CARROT") orelse "carrot".to_string()
+}
+
+/// The file name of an executable called `name`.
+fn executable(name: str): String {
+    if os == Os.Windows { format("{}.exe", name) } else { name.to_string() }
+}
+
+/// The value of `name` in the `[package]` table of a manifest.
+fn manifest_name(manifest: str): Option<String> {
+    let mut in_package = false
+    for line in manifest.split("\n") {
+        let line = line.trim()
+        if line.starts_with("[") {
+            in_package = line == "[package]"
+        } else if in_package && line.starts_with("name") {
+            let rest = line[4..line.len()].trim_start()
+            if rest.starts_with("=") {
+                let value = rest[1..rest.len()].trim()
+                if value.len() > 2 && value.starts_with("\"") && value.ends_with("\"") {
+                    return Option.Some(value[1..value.len() - 1].to_string())
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+/// An application on disk.
+struct Project : Clone {
+    /// The directory of `carrot.toml`, which commands run in.
+    root: String,
+    name: String,
+}
+
+/// The project of `start`: the nearest directory at or above it that has a `carrot.toml`.
+fn find_project(start: str): Result<Project, String> {
+    let mut dir = fs.canonicalize(start).map_err(|e| { failed("open", start, e) })?
+    loop {
+        let manifest = format("{}/carrot.toml", dir)
+        if fs.exists(manifest.as_str()) {
+            let text = read_file(manifest.as_str())?
+            let Option.Some(name) = manifest_name(text.as_str()) else {
+                return Result.Err(format("{} names no package", manifest))
+            }
+            return Result.Ok(Project { root: dir, name })
+        }
+        match Path.new(dir.as_str()).parent() {
+            Option.Some(parent) => {
+                if parent.as_str().len() == 0 || parent.as_str() == dir.as_str() {
+                    return Result.Err("there is no carrot.toml here or above: run this inside a project".to_string())
+                }
+                dir = parent.as_str().to_string()
+            }
+            Option.None => return Result.Err(
+                "there is no carrot.toml here or above: run this inside a project".to_string(),
+            ),
+        }
+    }
+}
+
+/// Builds the project into `output` (relative to its root). The compiler's messages go to the terminal.
+fn build(project: &Project, output: str, release: bool, quiet: bool): Result<(), String> {
+    let parent = format("{}/target/turnip", project.root)
+    fs.create_dir_all(parent.as_str()).map_err(|e| { failed("create", parent.as_str(), e) })?
+    let program = carrot_program()
+    let mut command = Command.new(program.as_str())
+    command.arg("build")
+    command.arg(".")
+    command.arg("-o")
+    command.arg(output)
+    if release {
+        command.arg("--release")
+    }
+    if quiet {
+        command.arg("--quiet")
+    }
+    command.cwd(project.root.as_str())
+    let status = command.status().map_err(|e| { format("cannot run `{}` (set CARROT to its path): {}", program, e) })?
+    if status.code() == Option.Some(0) {
+        Result.Ok(())
+    } else {
+        Result.Err("the build failed".to_string())
+    }
+}
+
+/// The lines between the markers, without carriage returns.
+fn extract_answer(output: str): Option<String> {
+    let mut found = List<String>.new()
+    let mut inside = false
+    for line in output.split("\n") {
+        let line = line.trim_end()
+        if line == BEGIN_MARK {
+            inside = true
+        } else if line == END_MARK && inside {
+            return Option.Some(found.join("\n"))
+        } else if inside {
+            found.push(line.to_string())
+        }
+    }
+    Option.None
+}
+
+/// Builds the application and runs it in the mode where `App.run` answers `command` and exits.
+fn ask(project: &Project, command: str, arguments: &List<String>): Result<String, String> {
+    let output = format("target/turnip/{}", executable("ask"))
+    build(project, output.as_str(), false, true)?
+    let program = format("{}/{}", project.root, output)
+    let mut run = Command.new(program.as_str())
+    run.cwd(project.root.as_str())
+    run.env("TURNIP_CLI", command)
+    run.env("TURNIP_CLI_ARGS", arguments.join("\n").as_str())
+    run.stdin(Stdio.Null)
+    run.stdout(Stdio.Piped)
+    let mut child = run.spawn().map_err(|e| { failed("run", "the application", e) })?
+    let done = child.wait_with_output().map_err(|e| { failed("wait for", "the application", e) })?
+    if done.status.code() != Option.Some(0) {
+        return Result.Err("the application reported an error (see above)".to_string())
+    }
+    match extract_answer(done.stdout.as_str()) {
+        Option.Some(answer) => Result.Ok(answer),
+        Option.None => Result.Err(
+            "the application did not answer: its `main` must end in `App.run` for this command".to_string(),
+        ),
+    }
+}
+
+test "the name is read from the package table only" {
+    let text = "[dependencies]\nname = \"no\"\n[package]\nname = \"shop\"\n"
+    assert_eq(manifest_name(text), Option.Some("shop".to_string()))?
+    assert_eq(manifest_name("[package]\nversion = \"1\"\n"), Option.None)?
+}
+
+test "the answer is what the markers enclose" {
+    let out = "noise\r\n--turnip-cli-answer--\r\n{{\"a\":1}}\r\n--turnip-cli-end--\r\n"
+    assert_eq(extract_answer(out), Option.Some("{{\"a\":1}}".to_string()))?
+    assert_eq(extract_answer("--turnip-cli-answer--\nx"), Option.None)?
+}

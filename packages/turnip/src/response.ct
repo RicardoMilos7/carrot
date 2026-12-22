@@ -1,0 +1,601 @@
+// `Response` and `IntoResponse` (TN4).
+
+use std.serialize.Serialize
+
+use http
+use json
+
+use cookies.Cookie
+use errors.{Error, json_string}
+use route_meta.ResponseMeta
+use shapes.{Schema, response_schema_of}
+use statuses.Status
+use view
+
+/// A status, headers, and a body. It converts into the server's response without copying the body.
+///
+/// ```
+/// let r = turnip.Response.text("hi").with_header("X-A", "1")
+/// assert_eq(r.status().code, 200)
+/// assert_eq(r.header("x-a"), Option.Some("1"))
+/// assert(turnip.radix.same_bytes(r.body_view(), "hi".as_bytes()))
+/// ```
+struct Response {
+    raw: http.ServerResponse,
+    failed: Option<Heap<Error>>,
+    // The handler asked for content negotiation: answer 406 unless `Accept` takes JSON.
+    negotiated: bool,
+    // A view or a download, finished when the request is known (TN13).
+    later: Option<Heap<view.Later>>,
+}
+
+Response {
+    /// A response around the server's own type.
+    ///
+    /// ```
+    /// use http
+    /// assert_eq(turnip.Response.from_http(http.ServerResponse.empty(204)).status().code, 204)
+    /// ```
+    fn from_http(raw: http.ServerResponse): Response {
+        Response { raw, failed: Option.None, negotiated: false, later: Option.None }
+    }
+
+    /// An empty response with `status`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Response.new(turnip.Status.ACCEPTED).status().code, 202)
+    /// ```
+    fn new(status: Status): Response {
+        Response.from_http(http.ServerResponse.empty(status.code))
+    }
+
+    /// 200 `text/plain`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Response.text("x").header("Content-Type"), Option.Some("text/plain; charset=utf-8"))
+    /// ```
+    fn text(body: str): Response {
+        Response.from_http(http.ServerResponse.text(200, body))
+    }
+
+    /// 200 `text/html`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Response.html("<p>").header("Content-Type"), Option.Some("text/html; charset=utf-8"))
+    /// ```
+    fn html(body: str): Response {
+        Response.from_http(http.ServerResponse.text(200, body)).with_header("Content-Type", "text/html; charset=utf-8")
+    }
+
+    /// 200 `application/json` with a body that is already JSON.
+    ///
+    /// ```
+    /// assert(turnip.radix.same_bytes(turnip.Response.json_text("[]").body_view(), "[]".as_bytes()))
+    /// ```
+    fn json_text(body: str): Response {
+        let mut out = Response.from_http(http.ServerResponse.json(200, body))
+        out.set_header("Content-Type", "application/json")
+        out
+    }
+
+    /// 200 with bytes of `content_type`; the list is moved, not copied.
+    ///
+    /// ```
+    /// let mut data = List<u8>.new()
+    /// data.push(1)
+    /// assert_eq(turnip.Response.bytes("image/png", data).body_view().len(), 1)
+    /// ```
+    fn bytes(content_type: str, body: List<u8>): Response {
+        Response.from_http(http.ServerResponse.bytes(200, content_type, body))
+    }
+
+    /// 200 with bytes many responses share; they are never copied.
+    ///
+    /// ```
+    /// let data = Shared.new(List<u8>.new())
+    /// assert_eq(turnip.Response.shared("text/css", data.clone()).status().code, 200)
+    /// ```
+    fn shared(content_type: str, body: Shared<List<u8>>): Response {
+        Response.from_http(http.ServerResponse.shared(200, content_type, body))
+    }
+
+    /// 200 with a body produced while it is sent.
+    ///
+    /// ```
+    /// use http
+    /// struct Once {}
+    /// Once : http.BodySource {
+    ///     fn next(&mut self, out: &mut List<u8>): Result<bool, http.HttpError> {
+    ///         out.push(65)
+    ///         Result.Ok(false)
+    ///     }
+    /// }
+    /// assert_eq(turnip.Response.stream("text/plain", Once {}).status().code, 200)
+    /// ```
+    fn stream(content_type: str, source: any http.BodySource): Response {
+        Response.from_http(http.ServerResponse.stream(200, content_type, source))
+    }
+
+    /// `101 Switching Protocols`, handing the connection to `handler`.
+    ///
+    /// ```
+    /// use http
+    /// struct Close {}
+    /// Close : http.UpgradeHandler {
+    ///     fn run(&mut self, io: http.Upgraded) {
+    ///         let _ = io
+    ///     }
+    /// }
+    /// assert_eq(turnip.Response.upgrade("echo", Close {}).status().code, 101)
+    /// ```
+    fn upgrade(protocol: str, handler: any http.UpgradeHandler): Response {
+        Response.from_http(http.ServerResponse.upgrade(protocol).with_upgrade(handler))
+    }
+
+    /// The answer for an error. The application renders it for the client (HTML or Problem Details), runs `on_error`,
+    /// and logs the cause of a 5xx.
+    ///
+    /// ```
+    /// assert_eq(turnip.Response.from_error(turnip.Error.not_found("")).status().code, 404)
+    /// ```
+    fn from_error(failed: Error): Response {
+        let mut r = Response.from_http(
+            http.ServerResponse.text(failed.status.code, ""),
+        )
+        r.raw.body = http.ServerBody.from_text(failed.problem_json(false, "").as_str())
+        let _ = r.raw.headers.set("Content-Type", "application/problem+json")
+        for (name, value) in failed.headers.iter() {
+            let _ = r.raw.headers.add(name.as_str(), value.as_str())
+        }
+        r.failed = Option.Some(Heap.new(failed))
+        r
+    }
+
+    /// The status.
+    ///
+    /// ```
+    /// assert_eq(turnip.Response.text("").status(), turnip.Status.OK)
+    /// ```
+    fn status(&self): Status {
+        Status { code: self.raw.status }
+    }
+
+    /// Changes the status.
+    ///
+    /// ```
+    /// assert_eq(turnip.Response.text("").with_status(turnip.Status.CREATED).status().code, 201)
+    /// ```
+    fn with_status(self, status: Status): Response {
+        let mut r = self
+        r.set_status(status)
+        r
+    }
+
+    /// Changes the status in place.
+    ///
+    /// ```
+    /// let mut r = turnip.Response.text("")
+    /// r.set_status(turnip.Status.ACCEPTED)
+    /// assert_eq(r.status().code, 202)
+    /// ```
+    fn set_status(&mut self, status: Status) {
+        if self.raw.status != status.code {
+            self.raw.status = status.code
+            self.raw.reason = http.reason_phrase(status.code).to_string()
+        }
+    }
+
+    /// Sets a header, replacing those of the same name. A name or value that is not legal is dropped.
+    ///
+    /// ```
+    /// let r = turnip.Response.text("").with_header("X-A", "1").with_header("X-A", "2")
+    /// assert_eq(r.header("X-A"), Option.Some("2"))
+    /// ```
+    fn with_header(self, name: str, value: str): Response {
+        let mut r = self
+        r.set_header(name, value)
+        r
+    }
+
+    /// Sets a header in place.
+    ///
+    /// ```
+    /// let mut r = turnip.Response.text("")
+    /// r.set_header("X-B", "1")
+    /// assert_eq(r.header("X-B"), Option.Some("1"))
+    /// ```
+    fn set_header(&mut self, name: str, value: str) {
+        let _ = self.raw.headers.set(name, value)
+    }
+
+    /// Adds a header field, keeping others of the same name (`Set-Cookie`, `Vary`).
+    ///
+    /// ```
+    /// let mut r = turnip.Response.text("")
+    /// r.add_header("Vary", "Accept")
+    /// r.add_header("Vary", "Origin")
+    /// assert_eq(r.header_values("Vary").len(), 2)
+    /// ```
+    fn add_header(&mut self, name: str, value: str) {
+        let _ = self.raw.headers.add(name, value)
+    }
+
+    /// Every response header.
+    ///
+    /// ```
+    /// assert_eq(turnip.Response.text("").headers().len(), 1)
+    /// ```
+    fn headers(&self): &http.Headers {
+        &self.raw.headers
+    }
+
+    /// Removes a response header.
+    ///
+    /// ```
+    /// let mut r = turnip.Response.text("")
+    /// r.remove_header("Content-Type")
+    /// assert(r.header("Content-Type").is_none())
+    /// ```
+    fn remove_header(&mut self, name: str) {
+        let _ = self.raw.headers.remove(name)
+    }
+
+    /// Whether the body is buffered and empty. A stream or an upgrade is not.
+    ///
+    /// ```
+    /// assert(turnip.Response.new(turnip.Status.OK).is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        match self.raw.body {
+            http.ServerBody.Bytes(data) => data.len() == 0,
+            http.ServerBody.Shared(data) => data.list.get().len() == 0,
+            http.ServerBody.Empty => true,
+            else => false,
+        }
+    }
+
+    /// Adds a `Set-Cookie` header.
+    ///
+    /// ```
+    /// let r = turnip.Response.text("").with_cookie(&turnip.Cookie.new("a", "1"))
+    /// assert(r.header("Set-Cookie").unwrap().starts_with("a=1;"))
+    /// ```
+    fn with_cookie(self, cookie: &Cookie): Response {
+        let mut r = self
+        let line = cookie.to_header()
+        r.add_header("Set-Cookie", line.as_str())
+        r
+    }
+
+    /// The first value of a response header.
+    ///
+    /// ```
+    /// assert_eq(turnip.Response.text("").header("Missing"), Option.None)
+    /// ```
+    fn header(&self, name: str): Option<str> {
+        self.raw.headers.view(name)
+    }
+
+    /// Every value of a response header.
+    ///
+    /// ```
+    /// assert_eq(turnip.Response.text("").header_values("Content-Type").len(), 1)
+    /// ```
+    fn header_values(&self, name: str): List<String> {
+        self.raw.headers.get_all(name)
+    }
+
+    /// The buffered body; empty for a stream or an upgrade.
+    ///
+    /// ```
+    /// assert_eq(turnip.Response.new(turnip.Status.NO_CONTENT).body_view().len(), 0)
+    /// ```
+    fn body_view(&self): [u8] {
+        match self.raw.body {
+            http.ServerBody.Bytes(data) => data.as_slice(),
+            http.ServerBody.Shared(data) => data.list.get().as_slice(),
+            else => "".as_bytes(),
+        }
+    }
+
+    /// Replaces the body, keeping status and headers.
+    ///
+    /// ```
+    /// use http
+    /// let mut r = turnip.Response.text("a")
+    /// r.set_body(http.ServerBody.from_text("b"))
+    /// assert(turnip.radix.same_bytes(r.body_view(), "b".as_bytes()))
+    /// ```
+    fn set_body(&mut self, body: http.ServerBody) {
+        self.raw.body = body
+    }
+
+    /// The error this response renders, if it came from one.
+    ///
+    /// ```
+    /// assert(turnip.Response.text("").failure().is_none())
+    /// ```
+    fn failure(&self): Option<&Error> {
+        match self.failed {
+            Option.Some(e) => Option.Some(&*e),
+            Option.None => Option.None,
+        }
+    }
+
+    /// The server's response.
+    ///
+    /// ```
+    /// assert_eq(turnip.Response.text("").into_http().status, 200)
+    /// ```
+    fn into_http(self): http.ServerResponse {
+        self.raw
+    }
+}
+
+/// What a handler may return, apart from `Result<T, E>`, `Option<T>`, `()`, and `(Status, T)`, which `respond`
+/// handles.
+///
+/// ```
+/// struct Pong {}
+/// Pong : turnip.IntoResponse {
+///     fn to_response(self): turnip.Response {
+///         turnip.Response.text("pong")
+///     }
+/// }
+/// assert_eq(Pong {}.to_response().status().code, 200)
+/// ```
+interface IntoResponse {
+    fn to_response(self): Response
+
+    /// What this type contributes to the route's description (`ResponseMeta`): the schema and content type.
+    ///
+    /// ```
+    /// let mut meta = turnip.ResponseMeta.new()
+    /// turnip.Html.describe_response(&mut meta)
+    /// assert_eq(meta.content_type.as_str(), "text/html")
+    /// ```
+    fn describe_response(meta: &mut ResponseMeta) {
+        let _ = meta
+    }
+}
+
+Response : IntoResponse {
+    fn to_response(self): Response {
+        self
+    }
+}
+
+String : IntoResponse {
+    fn to_response(self): Response {
+        Response.text(self.as_str())
+    }
+
+    fn describe_response(meta: &mut ResponseMeta) {
+        meta.set("text/plain", Schema.string())
+    }
+}
+
+str : IntoResponse {
+    fn to_response(self): Response {
+        Response.text(self)
+    }
+
+    fn describe_response(meta: &mut ResponseMeta) {
+        meta.set("text/plain", Schema.string())
+    }
+}
+
+Status : IntoResponse {
+    fn to_response(self): Response {
+        Response.new(self)
+    }
+}
+
+/// A JSON body: what `Json<T>` sends and, as an extractor, receives.
+///
+/// ```
+/// use std.serialize.Serialize
+/// struct P : Serialize { n: u32 }
+/// let r = turnip.Json(P { n: 1 }).to_response()
+/// assert(turnip.radix.same_bytes(r.body_view(), "{{\"n\":1}}".as_bytes()))
+/// ```
+struct Json<T> {
+    value: T,
+}
+
+/// Wraps a value to send it as JSON: `Json(user)`.
+///
+/// ```
+/// assert_eq(turnip.Json(3).value, 3)
+/// ```
+// lint: allow(non_snake_case)
+fn Json<T>(value: T): Json<T> {
+    Json<T> { value }
+}
+
+Json<T> : IntoResponse where T: Serialize {
+    fn to_response(self): Response {
+        encode_json(&self.value)
+    }
+
+    fn describe_response(meta: &mut ResponseMeta) {
+        meta.set("application/json", response_schema_of<T>())
+    }
+}
+
+/// `value` as a JSON response; a serialization failure is a 500.
+///
+/// ```
+/// assert(turnip.radix.same_bytes(turnip.response.encode_json(&5).body_view(), "5".as_bytes()))
+/// ```
+fn encode_json<T: Serialize>(value: &T): Response {
+    match json.to_string(value) {
+        Result.Ok(text) => Response.json_text(text.as_str()),
+        Result.Err(e) => Response.from_error(Error.internal(format("cannot serialize the response: {}", e).as_str())),
+    }
+}
+
+/// An HTML page.
+///
+/// ```
+/// assert_eq(turnip.Html("<p>x</p>").to_response().status().code, 200)
+/// ```
+struct Html {
+    content: String,
+}
+
+/// Wraps text as an HTML page.
+///
+/// ```
+/// assert_eq(turnip.Html("<p>").content.as_str(), "<p>")
+/// ```
+// lint: allow(non_snake_case)
+fn Html(content: str): Html {
+    Html { content: content.to_string() }
+}
+
+Html : IntoResponse {
+    fn to_response(self): Response {
+        Response.html(self.content.as_str())
+    }
+
+    fn describe_response(meta: &mut ResponseMeta) {
+        meta.set("text/html", Schema.string())
+    }
+}
+
+/// A redirect.
+///
+/// ```
+/// let r = turnip.Redirect.to("/login").to_response()
+/// assert_eq(r.status().code, 303)
+/// assert_eq(r.header("Location"), Option.Some("/login"))
+/// ```
+struct Redirect {
+    location: String,
+    status: Status,
+}
+
+Redirect {
+    /// 303 See Other: after a form post.
+    ///
+    /// ```
+    /// assert_eq(turnip.Redirect.to("/").status.code, 303)
+    /// ```
+    fn to(location: str): Redirect {
+        Redirect { location: location.to_string(), status: Status.SEE_OTHER }
+    }
+
+    /// 307 Temporary Redirect, which keeps the method.
+    ///
+    /// ```
+    /// assert_eq(turnip.Redirect.temporary("/").status.code, 307)
+    /// ```
+    fn temporary(location: str): Redirect {
+        Redirect { location: location.to_string(), status: Status.TEMPORARY_REDIRECT }
+    }
+
+    /// 308 Permanent Redirect, which keeps the method.
+    ///
+    /// ```
+    /// assert_eq(turnip.Redirect.permanent("/").status.code, 308)
+    /// ```
+    fn permanent(location: str): Redirect {
+        Redirect { location: location.to_string(), status: Status.PERMANENT_REDIRECT }
+    }
+}
+
+Redirect : IntoResponse {
+    fn to_response(self): Response {
+        Response.new(self.status).with_header("Location", self.location.as_str())
+    }
+}
+
+/// Bytes: `application/octet-stream` as a response, the whole body as an extractor.
+///
+/// ```
+/// assert_eq(turnip.Bytes { data: List<u8>.new() }.to_response().status().code, 200)
+/// ```
+struct Bytes {
+    data: List<u8>,
+}
+
+Bytes : IntoResponse {
+    fn to_response(self): Response {
+        Response.bytes("application/octet-stream", self.data)
+    }
+
+    fn describe_response(meta: &mut ResponseMeta) {
+        meta.set("application/octet-stream", Schema.binary())
+    }
+}
+
+/// A body produced while it is sent.
+///
+/// ```
+/// use http
+/// struct Once {}
+/// Once : http.BodySource {
+///     fn next(&mut self, out: &mut List<u8>): Result<bool, http.HttpError> {
+///         out.push(65)
+///         Result.Ok(false)
+///     }
+/// }
+/// let s = turnip.Stream { content_type: "text/plain".to_string(), source: Once {} }
+/// assert_eq(s.to_response().status().code, 200)
+/// ```
+struct Stream {
+    content_type: String,
+    source: any http.BodySource,
+}
+
+Stream : IntoResponse {
+    fn to_response(self): Response {
+        Response.stream(self.content_type.as_str(), self.source)
+    }
+}
+
+/// JSON when `Accept` takes it, else 406 (TN4).
+///
+/// ```
+/// use std.serialize.Serialize
+/// struct P : Serialize { n: u32 }
+/// let r = turnip.Negotiated { value: P { n: 1 } }.to_response()
+/// assert(r.negotiated)
+/// ```
+struct Negotiated<T> {
+    value: T,
+}
+
+Negotiated<T> : IntoResponse where T: Serialize {
+    fn to_response(self): Response {
+        let mut r = encode_json(&self.value)
+        r.negotiated = true
+        r
+    }
+
+    fn describe_response(meta: &mut ResponseMeta) {
+        meta.set("application/json", response_schema_of<T>())
+    }
+}
+
+/// Whether an `Accept` header takes `application/json`.
+///
+/// ```
+/// assert(turnip.response.accepts_json("text/*, */*"))
+/// assert(!turnip.response.accepts_json("text/html"))
+/// ```
+fn accepts_json(accept: str): bool {
+    accept.len() == 0 || accept.contains("*/*") || accept.contains("application/*") || accept.contains("json")
+}
+
+/// Appends a JSON string, for code that writes JSON by hand.
+///
+/// ```
+/// let mut out = String.new()
+/// turnip.response.push_json_string(&mut out, "a")
+/// assert_eq(out.as_str(), "\"a\"")
+/// ```
+fn push_json_string(out: &mut String, text: str) {
+    json_string(out, text)
+}

@@ -1,0 +1,127 @@
+// The in-memory session store: bounded, expiring, and shared by every task.
+
+use std.encoding
+use std.sync.Mutex
+
+use crypto
+
+use csrf.random_token
+use session.{SessionChanges, SessionRecord, SessionStore}
+
+priv struct Entry : Clone {
+    record: SessionRecord,
+    expires: i64,
+}
+
+/// The hash a server store keeps instead of the token, so reading the store gives nobody a session.
+///
+/// ```
+/// assert_eq(turnip.session_memory.key_of("t").len(), 64)
+/// ```
+fn key_of(token: str): String {
+    let digest = crypto.sha256(token.as_bytes())
+    encoding.hex_encode(digest.as_slice())
+}
+
+/// Sessions in this process, at most `max`: a full store forgets the expired ones, then the quarter closest to
+/// expiring. They are lost when the process ends and are not shared between processes.
+///
+/// ```
+/// let store = turnip.MemorySessionStore.new(4)
+/// for i in 0..20 {
+///     let _ = store.create(&turnip.SessionRecord.new(i as i64), 100)
+/// }
+/// assert(store.len() <= 4)
+/// ```
+struct MemorySessionStore : Clone {
+    priv entries: Shared<Mutex<Map<String, Entry>>>,
+    priv max: usize,
+}
+
+MemorySessionStore {
+    /// An empty store.
+    ///
+    /// ```
+    /// assert_eq(turnip.MemorySessionStore.new(10).len(), 0)
+    /// ```
+    fn new(max: usize): MemorySessionStore {
+        MemorySessionStore {
+            entries: Shared.new(Mutex.new(Map<String, Entry>.new())),
+            max: if max == 0 { 1 } else { max },
+        }
+    }
+
+    /// How many sessions are kept, expired ones included until room is needed.
+    ///
+    /// ```
+    /// assert_eq(turnip.MemorySessionStore.new(10).len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.entries.get().lock(|m| m.len())
+    }
+}
+
+priv fn make_room(map: &mut Map<String, Entry>, now: i64, max: usize) {
+    map.retain(|_k: &String, e: &Entry|: bool { e.expires > now })
+    if map.len() < max {
+        return
+    }
+    let mut all = List<i64>.with_capacity(map.len())
+    for (_, e) in map.iter() {
+        all.push(e.expires)
+    }
+    all.sort()
+    let cutoff = all[all.len() / 4]
+    map.retain(|_k: &String, e: &Entry|: bool { e.expires > cutoff })
+}
+
+MemorySessionStore : SessionStore {
+    fn load(&self, token: str): Result<Option<SessionRecord>, String> {
+        let key = key_of(token)
+        Result.Ok(self.entries.get().lock(|m|: Option<SessionRecord> {
+                    match m.get(&key) {
+                        Option.Some(e) => Option.Some(e.record.clone()),
+                        Option.None => Option.None,
+                    }
+                }))
+    }
+
+    fn create(&self, record: &SessionRecord, ttl: i64): Result<String, String> {
+        let token = random_token()
+        let key = key_of(token.as_str())
+        let entry = Entry { record: (*record).clone(), expires: record.seen + ttl }
+        let max = self.max
+        let now = record.seen
+        self.entries.get().lock(|m| {
+                if m.len() >= max {
+                    make_room(m, now, max)
+                }
+                m.insert(key.clone(), entry.clone())
+            })
+        Result.Ok(token)
+    }
+
+    fn update(&self, token: str, changes: &SessionChanges, seen: i64, ttl: i64): Result<Option<String>, String> {
+        let key = key_of(token)
+        let changes = (*changes).clone()
+        // One lock for reading and writing: changes of requests that run at once are not lost.
+        let found = self.entries.get().lock(|m|: bool {
+                let Option.Some(entry) = m.get_mut(&key) else {
+                    return false
+                }
+                changes.apply(&mut entry.record)
+                entry.record.seen = seen
+                entry.expires = seen + ttl
+                true
+            })
+        Result.Ok(if found { Option.Some(token.to_string()) } else { Option.None })
+    }
+
+    fn delete(&self, token: str): Result<(), String> {
+        let key = key_of(token)
+        self.entries.get().lock(|m| {
+                let _ = m.remove(&key)
+            })
+        Result.Ok(())
+    }
+}

@@ -1,0 +1,134 @@
+// A JSON body that leaves out an `Option` field reads it as `None`, as a query or a form does. The serialization
+// derive reports such a field as missing, so when a body fails that way the absent members are added as `null`, by
+// reflection and under their wire names, and the body is read again.
+
+use std.reflect.TypeKind
+use std.serialize.{DeError, Deserialize, flatten, skip, skip_deserializing}
+
+use json
+
+use errors.json_string
+use shapes.{Describe, IsBoxed, IsMap, IsOption, Sequence}
+use shapes_names.{Direction, field_wire_name}
+
+/// Reads `text` as `T`, taking an absent `Option` member for `None` at any depth.
+///
+/// ```
+/// use std.serialize.Deserialize
+/// struct P : Deserialize { name: String, nick: Option<String> }
+/// let p = turnip.read_json<P>("{{\"name\":\"ada\"}}").unwrap()
+/// assert(p.nick.is_none())
+/// assert(turnip.read_json<P>("{{}}").is_err())
+/// ```
+fn read_json<T: Deserialize>(text: str): Result<T, DeError> {
+    let first = json.from_str<T>(text)
+    let failed = match first {
+        Result.Ok(value) => return Result.Ok(value),
+        Result.Err(e) => e,
+    }
+    if !failed.message.starts_with("missing field") {
+        return Result.Err(failed)
+    }
+    let Result.Ok(document) = json.Document.parse(text) else {
+        return Result.Err(failed)
+    }
+    let filled = fill<T>((*document.root()).clone())
+    let mut again = String.new()
+    write_value(&mut again, &filled)
+    json.from_str<T>(again.as_str())
+}
+
+priv fn fill<T>(value: json.Value): json.Value {
+    if implements<T, Describe>() {
+        value
+    } else if implements<T, IsOption>() {
+        match value {
+            json.Value.Null => json.Value.Null,
+            else => fill<T.Inner>(value),
+        }
+    } else if implements<T, IsBoxed>() {
+        fill<T.Inner>(value)
+    } else if implements<T, Sequence>() {
+        match value {
+            json.Value.Array(items) => {
+                let mut out = List<json.Value>.new()
+                for item in items.into_iter() {
+                    out.push(fill<T.Item>(item))
+                }
+                json.Value.Array(out)
+            }
+            else => value,
+        }
+    } else if implements<T, IsMap>() {
+        match value {
+            json.Value.Object(members) => {
+                let mut out = List<(String, json.Value)>.new()
+                for (name, member) in members.into_iter() {
+                    out.push((name, fill<T.Value>(member)))
+                }
+                json.Value.Object(out)
+            }
+            else => value,
+        }
+    } else if T.kind == TypeKind.Struct {
+        match value {
+            json.Value.Object(members) => json.Value.Object(fill_fields<T>(members)),
+            else => value,
+        }
+    } else {
+        value
+    }
+}
+
+priv fn fill_fields<T>(members: List<(String, json.Value)>): List<(String, json.Value)> {
+    let mut out = members
+    for f in T.fields {
+        if !f.has<flatten>() && !f.has<skip>() && !f.has<skip_deserializing>() {
+            let name = field_wire_name<T>(f, Direction.Request)
+            let mut at = out.len()
+            for i in 0..out.len() {
+                if out[i].0.as_str() == name.as_str() {
+                    at = i
+                }
+            }
+            if at < out.len() {
+                let (key, member) = out.remove(at)
+                out.insert(at, (key, fill<f.Type>(member)))
+            } else if implements<f.Type, IsOption>() {
+                out.push((name, json.Value.Null))
+            }
+        }
+    }
+    out
+}
+
+priv fn write_value(out: &mut String, value: &json.Value) {
+    match *value {
+        json.Value.Null => out.push_str("null"),
+        json.Value.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        json.Value.Number(n) => out.push_str(n.text()),
+        json.Value.String(s) => json_string(out, s.as_str()),
+        json.Value.Array(items) => {
+            out.push('[')
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                write_value(out, &items[i])
+            }
+            out.push(']')
+        }
+        json.Value.Object(members) => {
+            out.push('{')
+            for i in 0..members.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                json_string(out, members[i].0.as_str())
+                out.push(':')
+                write_value(out, &members[i].1)
+            }
+            out.push('}')
+        }
+    }
+}

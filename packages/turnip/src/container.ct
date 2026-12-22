@@ -1,0 +1,321 @@
+// The container (TN7): one shared value per type, resolved while the app is built.
+
+use annotations.value
+use appconfig.{AppConfig, Settings}
+use params.FromParam
+use shapes.IsOption
+use typemap.TypeMap
+
+// Kept by value: a `Shared<Factory<T>>` would make the compiler instantiate `Shared<T> : Injectable` for it, and so
+// without end. A factory is taken out when it runs, since its result is kept.
+priv struct Factory<T> {
+    make: Fn(&mut Resolver): Option<Shared<T>>,
+}
+
+/// What a route or a service needs from the container, checked when the app is built.
+///
+/// ```
+/// let mut deps = turnip.Dependencies.new()
+/// deps.need<i32>()
+/// assert_eq(deps.len(), 1)
+/// ```
+struct Dependencies {
+    priv checks: List<Fn(&mut Resolver, str)>,
+}
+
+Dependencies {
+    /// Nothing needed.
+    ///
+    /// ```
+    /// assert_eq(turnip.Dependencies.new().len(), 0)
+    /// ```
+    fn new(): Dependencies {
+        Dependencies { checks: List<Fn(&mut Resolver, str)>.new() }
+    }
+
+    /// Needs a `Shared<T>`.
+    ///
+    /// ```
+    /// let mut deps = turnip.Dependencies.new()
+    /// deps.need<bool>()
+    /// assert_eq(deps.len(), 1)
+    /// ```
+    fn need<T>(&mut self) {
+        self.checks.push(|r: &mut Resolver, asker: str| {
+            let _ = r.require<T>(asker)
+        })
+    }
+
+    /// How many types are needed.
+    ///
+    /// ```
+    /// assert_eq(turnip.Dependencies.new().len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.checks.len()
+    }
+
+    /// Records the missing ones as problems, naming `asker`.
+    ///
+    /// ```
+    /// let mut deps = turnip.Dependencies.new()
+    /// deps.need<u8>()
+    /// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+    /// deps.check(&mut r, "handler x")
+    /// assert_eq(r.problems.len(), 1)
+    /// ```
+    fn check(&self, resolver: &mut Resolver, asker: str) {
+        for need in self.checks.iter() {
+            need(&mut *resolver, asker)
+        }
+    }
+}
+
+/// Builds and keeps the services of an application. It collects every problem instead of stopping at the first.
+///
+/// ```
+/// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+/// r.provide(7)
+/// assert_eq(*r.resolve<i32>("x").unwrap().get(), 7)
+/// assert(r.require<String>("handler show").is_none())
+/// assert(r.problems[0].contains("Shared<String>"))
+/// ```
+struct Resolver {
+    // One `Shared<T>` per type.
+    values: TypeMap,
+    priv factories: TypeMap,
+    priv building: List<String>,
+    config: Shared<AppConfig>,
+    problems: List<String>,
+}
+
+Resolver {
+    /// An empty container over a configuration.
+    ///
+    /// ```
+    /// assert_eq(turnip.Resolver.new(Shared.new(turnip.AppConfig.empty())).problems.len(), 0)
+    /// ```
+    fn new(config: Shared<AppConfig>): Resolver {
+        Resolver {
+            values: TypeMap.new(),
+            factories: TypeMap.new(),
+            building: List<String>.new(),
+            config,
+            problems: List<String>.new(),
+        }
+    }
+
+    /// Registers a value. `T` may be `any Interface`, whose implementations must then be safe to share between tasks.
+    ///
+    /// ```
+    /// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+    /// r.provide("x".to_string())
+    /// assert(r.resolve<String>("t").is_some())
+    /// ```
+    fn provide<T>(&mut self, value: T) {
+        self.values.insert(Shared<T>.new(value))
+    }
+
+    /// Registers how to build a `T` when something first needs it.
+    ///
+    /// ```
+    /// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+    /// r.factory<i32>(|_r: &mut turnip.Resolver|: Option<Shared<i32>> { Option.Some(Shared.new(5)) })
+    /// assert_eq(*r.resolve<i32>("t").unwrap().get(), 5)
+    /// ```
+    fn factory<T>(&mut self, make: Fn(&mut Resolver): Option<Shared<T>>) {
+        self.factories.insert(Factory<T> { make })
+    }
+
+    /// The `Shared<T>`, building it if it has a factory or is a `Settings` section. `None` when nothing provides it.
+    ///
+    /// ```
+    /// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+    /// assert(r.resolve<u64>("t").is_none())
+    /// ```
+    fn resolve<T>(&mut self, asker: str): Option<Shared<T>> {
+        if let Option.Some(found) = self.values.get<Shared<T>>() {
+            return Option.Some(found)
+        }
+        let name = T.name.to_string()
+        if self.building.contains(&name) {
+            self.problems.push(format("dependency cycle through `{}` (asked for by {})", T.name, asker))
+            return Option.None
+        }
+        if let Option.Some(factory) = self.factories.take<Factory<T>>() {
+            self.building.push(name)
+            let built = (factory.make)(&mut *self)
+            let _ = self.building.pop()
+            if let Option.Some(value) = built {
+                self.values.insert<Shared<T>>(value.clone())
+                return Option.Some(value)
+            }
+            return Option.None
+        }
+        if implements<T, Settings>() {
+            let config = self.config.clone()
+            match T.bind(config.get()) {
+                Result.Ok(value) => {
+                    let shared = Shared<T>.new(value)
+                    self.values.insert(shared.clone())
+                    return Option.Some(shared)
+                }
+                Result.Err(why) => {
+                    self.problems.push(format("{} (asked for by {})", why, asker))
+                    return Option.None
+                }
+            }
+        }
+        Option.None
+    }
+
+    /// `resolve`, recording a missing dependency as a problem that names who asked.
+    ///
+    /// ```
+    /// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+    /// let _ = r.require<u8>("service Mailer")
+    /// assert(r.problems[0].contains("service Mailer"))
+    /// ```
+    fn require<T>(&mut self, asker: str): Option<Shared<T>> {
+        let before = self.problems.len()
+        let found = self.resolve<T>(asker)
+        if found.is_none() && self.problems.len() == before {
+            let registered = self.factories.contains<Factory<T>>()
+            if !registered {
+                self.problems.push(
+                    format(
+                        "missing dependency `Shared<{}>`, asked for by {}: provide it or register it",
+                        T.name,
+                        asker,
+                    ),
+                )
+            }
+        }
+        found
+    }
+}
+
+/// A type a service or a controller field can have, filled from the container: `Shared<T>`.
+///
+/// ```
+/// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+/// r.provide(3)
+/// assert(Shared<i32>.inject(&mut r, "x").is_some())
+/// ```
+interface Injectable {
+    fn inject(resolver: &mut Resolver, asker: str): Option<Self>
+}
+
+Shared<T> : Injectable {
+    fn inject(resolver: &mut Resolver, asker: str): Option<Shared<T>> {
+        resolver.require<T>(asker)
+    }
+}
+
+/// One field of a service: `#[value("key")]` reads the configuration, `Shared<T>` the container, `Option<..>` of either
+/// is optional, and a type with `Default` starts with it. Anything else does not compile.
+///
+/// ```
+/// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+/// assert_eq(turnip.container.field_value<u32>(&mut r, "x"), Option.Some(0))
+/// ```
+fn field_value<T>(resolver: &mut Resolver, asker: str): Option<T> {
+    if implements<T, Injectable>() {
+        T.inject(resolver, asker)
+    } else if implements<T, Default>() {
+        Option.Some(T.default())
+    } else {
+        const assert(false, "a service field is `Shared<T>`, has `#[value(\"key\")]`, or has a `Default`")
+        Option.None
+    }
+}
+
+/// The value of the configuration key of a `#[value]` field, recording why there is none.
+///
+/// ```
+/// let mut c = turnip.AppConfig.empty()
+/// c.set("n", "3")
+/// let mut r = turnip.Resolver.new(Shared.new(c))
+/// assert_eq(turnip.container.config_value<u32>(&mut r, "x", "n"), Option.Some(3))
+/// ```
+fn config_value<T>(resolver: &mut Resolver, asker: str, key: str): Option<T> {
+    if implements<T, IsOption>() {
+        if resolver.config.get().get(key).is_none() {
+            return Option.Some(T.wrap(Option.None))
+        }
+        match config_value<T.Inner>(resolver, asker, key) {
+            Option.Some(v) => Option.Some(T.wrap(Option.Some(v))),
+            Option.None => Option.None,
+        }
+    } else if implements<T, FromParam>() {
+        let Option.Some(text) = resolver.config.get().get(key) else {
+            resolver.problems.push(format("configuration key `{}` is not set, asked for by {}", key, asker))
+            return Option.None
+        }
+        match T.from_param(text.as_str()) {
+            Result.Ok(value) => Option.Some(value),
+            Result.Err(why) => {
+                resolver.problems.push(
+                    format("configuration key `{}`: {} (found `{}`), asked for by {}", key, why, text, asker),
+                )
+                Option.None
+            }
+        }
+    } else {
+        const assert(false, "a `#[value]` field is a type that implements `FromParam`, or an `Option` of one")
+        Option.None
+    }
+}
+
+/// A type the container builds by resolving its fields: `struct Mailer : Service { .. }`, registered with
+/// `app.service<Mailer>()`.
+///
+/// ```
+/// use turnip.{Service, value}
+/// struct Greeter : Service {
+///     #[value("greeting")]
+///     word: String,
+/// }
+/// let mut c = turnip.AppConfig.empty()
+/// c.set("greeting", "hi")
+/// let mut r = turnip.Resolver.new(Shared.new(c))
+/// assert_eq(Greeter.construct(&mut r).unwrap().word.as_str(), "hi")
+/// ```
+interface Service {
+    /// Resolves every field; `None` after recording the problems.
+    ///
+    /// ```
+    /// use turnip.Service
+    /// struct Counter : Service { hits: u64 }
+    /// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+    /// assert_eq(Counter.construct(&mut r).unwrap().hits, 0)
+    /// ```
+    fn construct(resolver: &mut Resolver): Option<Self> {
+        let mut complete = true
+        for f in Self.fields {
+            let asker = format("service `{}`, field `{}`", Self.name, f.name)
+            let found = if f.has<value>() {
+                config_value<f.Type>(resolver, asker.as_str(), f.get<value>().unwrap().key).is_some()
+            } else {
+                field_value<f.Type>(resolver, asker.as_str()).is_some()
+            }
+            if !found {
+                complete = false
+            }
+        }
+        if !complete {
+            return Option.None
+        }
+        Option.Some(
+            Self {
+                for f in Self.fields {
+                    .{f.name}: if f.has<value>() {
+                        config_value<f.Type>(resolver, f.name.as_str(), f.get<value>().unwrap().key).unwrap()
+                    } else {
+                        field_value<f.Type>(resolver, f.name.as_str()).unwrap()
+                    },
+                },
+            },
+        )
+    }
+}

@@ -1,0 +1,13 @@
+// `matches_field` names a field that is not there
+use turnip.{App, Json, matches_field}
+use std.serialize.Deserialize
+use turnip.Validate
+
+struct Body : Deserialize, Validate {
+    #[matches_field("pasword")] confirm: String,
+    password: String,
+}
+
+fn main() {
+    let _ = App.new().post("/", |_body: Json<Body>| {})
+}

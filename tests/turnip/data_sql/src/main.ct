@@ -1,0 +1,123 @@
+// turnip's data layer and SQL job store over SQLite (spec/turnip.md, TN20); `check_turnip` runs it.
+
+use db
+use sqlite
+use turnip.{App, Controller, Db, JobOptions, JobRecord, JobStore, Queue, SqlJobStore, TestClient, Tx, post, routes}
+
+fn main() {
+    println("run with `carrot test`")
+}
+
+fn connector(url: str): Result<sqlite.Options, String> {
+    Result.Ok(sqlite.Options.new(url))
+}
+
+fn notes(): List<db.Migration> {
+    [db.Migration.new(1, "notes", "CREATE TABLE notes (body TEXT NOT NULL)", "DROP TABLE notes")].to_list()
+}
+
+#[routes("/notes")]
+struct NotesController : Controller {}
+
+NotesController {
+    #[post("/:body")]
+    fn create(&self, body: String, tx: Tx): Result<(), turnip.Error> {
+        let _ = tx.execute("INSERT INTO notes (body) VALUES (?)", [db.Value.from(body.as_str())])?
+        if body.as_str() == "refused" {
+            return Result.Err(turnip.Error.bad_request("refused after writing"))
+        }
+        Result.Ok(())
+    }
+}
+
+fn count(database: &Db): i64 {
+    let rows = database.query("SELECT COUNT(*) FROM notes", List<db.Value>.new().as_slice()).unwrap()
+    rows.first().unwrap().int(0).unwrap()
+}
+
+test "a transaction commits on success and rolls back on an error" {
+    let url = "file:turnip_data?mode=memory&cache=shared"
+    // Held open so the shared in-memory database outlives the pool's connections.
+    let keep = sqlite.open(url).unwrap()
+    let client = TestClient.new(
+        App.new()
+            .set("database.url", url)
+            .database<sqlite.Options>(db.Dialect.Sqlite, connector)
+            .migrate(notes())
+            .controller<NotesController>(),
+    )
+    let database = client.resolve<Db>().unwrap()
+    assert_eq(client.post("/notes/kept").send().status(), 204)?
+    assert_eq(count(database.get()), 1)?
+    assert_eq(client.post("/notes/refused").send().status(), 400)?
+    assert_eq(count(database.get()), 1)?
+    assert_eq(client.get("/health/ready").send().status(), 200)?
+}
+
+test "a database without a url is a build problem" {
+    let built = App.new().database<sqlite.Options>(db.Dialect.Sqlite, connector).build()
+    assert(built.is_err())?
+}
+
+test "jobs live in a SQL table: claimed once, retried, buried, and revived" {
+    let url = "file:turnip_jobs?mode=memory&cache=shared"
+    let keep = sqlite.open(url).unwrap()
+    let pool = db.Pool.new(sqlite.Options.new(url), db.PoolConfig.new())
+    let store = SqlJobStore.new(Shared.new(Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)))
+    store.migrate().unwrap()
+    let record = JobRecord.new("default", "K", "{}", 3, 10)
+    assert(store.push(&record).unwrap())?
+    assert_eq(store.pending("default").unwrap(), 1)?
+    let claimed = store.reserve("default", 20, 1000).unwrap().unwrap()
+    assert_eq(claimed.attempts, 1)?
+    assert(store.reserve("default", 30, 1000).unwrap().is_none())?
+    // The lease ran out: another worker takes it, and the first one is fenced off.
+    let again = store.reserve("default", 2000, 1000).unwrap().unwrap()
+    assert_eq(again.attempts, 2)?
+    assert(!store.complete(claimed.id.as_str(), claimed.attempts).unwrap())?
+    let mut failed = again.clone()
+    failed.last_error = "boom".to_string()
+    assert(store.bury(&failed).unwrap())?
+    assert_eq(store.failed().unwrap().len(), 1)?
+    assert(store.revive(failed.id.as_str(), 3000).unwrap())?
+    let last = store.reserve("default", 3000, 1000).unwrap().unwrap()
+    assert(store.complete(last.id.as_str(), last.attempts).unwrap())?
+    assert_eq(store.pending("default").unwrap(), 0)?
+}
+
+test "a unique key is queued once" {
+    let url = "file:turnip_unique?mode=memory&cache=shared"
+    let keep = sqlite.open(url).unwrap()
+    let pool = db.Pool.new(sqlite.Options.new(url), db.PoolConfig.new())
+    let store = SqlJobStore.new(Shared.new(Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)))
+    store.migrate().unwrap()
+    let mut record = JobRecord.new("default", "K", "{}", 3, 10)
+    record.unique_key = Option.Some("once".to_string())
+    assert(store.push(&record).unwrap())?
+    let mut twin = JobRecord.new("default", "K", "{}", 3, 10)
+    twin.unique_key = Option.Some("once".to_string())
+    assert(!store.push(&twin).unwrap())?
+    assert_eq(store.pending("default").unwrap(), 1)?
+}
+
+test "App.sql_jobs keeps the queue in the database" {
+    let url = "file:turnip_app_jobs?mode=memory&cache=shared"
+    let keep = sqlite.open(url).unwrap()
+    let client = TestClient.new(
+        App.new()
+            .set("database.url", url)
+            .database<sqlite.Options>(db.Dialect.Sqlite, connector)
+            .sql_jobs(),
+    )
+    let queue = client.resolve<Queue>().unwrap()
+    let _ = queue.get().push_raw(
+        "K",
+        JobOptions.new(),
+        "{}",
+        Duration.from_millis(0),
+        Option<String>.None,
+    ).unwrap()
+    let database = client.resolve<Db>().unwrap()
+    let rows = database.get().query("SELECT kind FROM turnip_jobs", List<db.Value>.new().as_slice()).unwrap()
+    assert_eq(rows.len(), 1)?
+}

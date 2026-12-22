@@ -1,0 +1,446 @@
+// A collection of routes before the app is built: functions, controllers, groups, mounted and host routers.
+
+use std.marker.{Send, Sync}
+use std.reflect.TypeKind
+
+use http
+
+use container.{Dependencies, Resolver}
+use controller.Controller
+use errors.Error
+use extract.{BodyExtractor, FromRequest}
+use handlers.{Slot, describe_param, describe_response, extract_param, param_needs, respond}
+use layers.{Layer, LayerCell}
+use params.FromParam
+use pattern
+use request.{IsRequest, Request}
+use response.Response
+use route_meta.{Endpoint, ParamSource, RouteDef}
+use shapes.{IsOption, IsResult}
+use statuses.Status
+
+priv struct Pending {
+    prefix: String,
+    host: Option<String>,
+    layers: List<Shared<LayerCell>>,
+    register: Fn(&mut Resolver, &mut Router),
+}
+
+/// Routes that belong together. Build one, then `App.mount` it, or add routes to the app directly (which has the same
+/// methods).
+///
+/// ```
+/// let mut api = turnip.Router.new()
+/// api.get("/health", || { "ok".to_string() })
+/// api.group("/v1", |v1: &mut turnip.Router| { v1.get("/ping", || { "pong".to_string() }) })
+/// assert_eq(api.routes().len(), 2)
+/// assert_eq(api.routes()[1].pattern.as_str(), "/v1/ping")
+/// ```
+struct Router {
+    priv defs: List<RouteDef>,
+    priv pending: List<Pending>,
+    priv layers: List<Shared<LayerCell>>,
+    // Dependencies of function routes, with who asked.
+    priv needs: List<(String, Dependencies)>,
+    priv problems: List<String>,
+}
+
+Router {
+    /// An empty router.
+    ///
+    /// ```
+    /// assert_eq(turnip.Router.new().routes().len(), 0)
+    /// ```
+    fn new(): Router {
+        Router {
+            defs: List<RouteDef>.new(),
+            pending: List<Pending>.new(),
+            layers: List<Shared<LayerCell>>.new(),
+            needs: List<(String, Dependencies)>.new(),
+            problems: List<String>.new(),
+        }
+    }
+
+    /// The routes registered so far (a controller's appear when the app is built).
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.post("/a", || {})
+    /// assert_eq(r.routes()[0].method.to_text().as_str(), "POST")
+    /// ```
+    fn routes(&self): [RouteDef] {
+        self.defs.as_slice()
+    }
+
+    /// A function or closure for any method. Its parameters are extractors; a `FromParam` one (a number, a string)
+    /// takes the next path parameter, in order. It returns anything `respond` answers with.
+    ///
+    /// ```
+    /// use http
+    /// let mut r = turnip.Router.new()
+    /// r.route(http.Method.Trace, "/t/:id", |id: u32| { format("{}", id) })
+    /// assert_eq(r.routes().len(), 1)
+    /// ```
+    fn route<F>(&mut self, method: http.Method, path: str, handler: F) where F: Send + Sync {
+        const assert(F.kind == TypeKind.Fn, "a route handler is a function or a closure")
+        for p in F.params {
+            // A `const assert` of `implements` here panics the compiler, so the condition is an `if`.
+            if !(
+                implements<p.Type, FromRequest>()
+                    || implements<p.Type, FromParam>()
+                    || implements<p.Type, IsOption>()
+                    || implements<p.Type, IsResult>()
+                    || implements<p.Type, IsRequest>()
+                    || p.type_name == "str"
+            ) {
+                const assert(false, "a handler parameter is not an extractor: implement `FromRequest` or `FromParam`")
+            }
+            if implements<p.Type, BodyExtractor>() {
+                for q in F.params {
+                    if q.index > p.index && implements<q.Type, BodyExtractor>() {
+                        const assert(false, "a handler can take only one body extractor")
+                    }
+                }
+            }
+        }
+        let problem = pattern.path_problem(path)
+        if problem.len() > 0 {
+            self.problems.push(problem)
+            return
+        }
+        let verb = method.to_text()
+        let who = format("handler of `{} {}`", verb, path)
+        let names = pattern.param_names(path)
+        let mut def = RouteDef.new(method, path, Endpoint.respond(|_r: &Request|: Response { Response.new(Status.OK) }))
+        def.name = who.clone()
+        let mut slots = List<Slot>.new()
+        let mut taken: usize = 0
+        let mut deps = Dependencies.new()
+        for p in F.params {
+            let mut slot = Slot.named(ParamSource.Custom, p.name.as_str())
+            if implements<p.Type, IsRequest>() {
+                slot.source = ParamSource.Request
+            } else if !implements<p.Type, FromRequest>() && !implements<p.Type, IsResult>() {
+                if taken < names.len() {
+                    slot = Slot.at(taken)
+                    slot.name = names[taken].clone()
+                    taken = taken + 1
+                } else if implements<p.Type, IsOption>() {
+                    // An optional value the path does not have is never there.
+                    slot = Slot.named(ParamSource.Query, p.name.as_str())
+                } else {
+                    self.problems.push(
+                        format(
+                            "the {} takes more values than the path has parameters; name a query value with a `Query<T>`",
+                            who,
+                        ),
+                    )
+                }
+            }
+            if !implements<p.Type, IsRequest>() {
+                def.add_param(describe_param<p.Type>(slot.name.as_str(), &slot))
+                param_needs<p.Type>(&mut deps, &mut def.policy)
+            }
+            if p.type_name == "str" && slot.source != ParamSource.Path {
+                self.problems.push(format("the {}: a `str` parameter must take a path value; use `String`", who))
+            }
+            slots.push(slot)
+        }
+        describe_response<F.Return>(&mut def.meta.response)
+        def.endpoint = function_endpoint<F>(handler, slots)
+        if deps.len() > 0 {
+            self.needs.push((who, deps))
+        }
+        self.defs.push(def)
+    }
+
+    /// `GET` with a function or closure.
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.get("/users/:id", |id: u64| { format("{}", id) })
+    /// assert_eq(r.routes()[0].pattern.as_str(), "/users/:id")
+    /// ```
+    fn get<F>(&mut self, path: str, handler: F) where F: Send + Sync {
+        self.route<F>(http.Method.Get, path, handler)
+    }
+
+    /// `POST`.
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.post("/", |body: turnip.Text| { body.value })
+    /// assert_eq(r.routes().len(), 1)
+    /// ```
+    fn post<F>(&mut self, path: str, handler: F) where F: Send + Sync {
+        self.route<F>(http.Method.Post, path, handler)
+    }
+
+    /// `PUT`.
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.put("/x", || {})
+    /// assert_eq(r.routes().len(), 1)
+    /// ```
+    fn put<F>(&mut self, path: str, handler: F) where F: Send + Sync {
+        self.route<F>(http.Method.Put, path, handler)
+    }
+
+    /// `PATCH`.
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.patch("/x", || {})
+    /// assert_eq(r.routes().len(), 1)
+    /// ```
+    fn patch<F>(&mut self, path: str, handler: F) where F: Send + Sync {
+        self.route<F>(http.Method.Patch, path, handler)
+    }
+
+    /// `DELETE`.
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.delete("/x/:id", |id: u64| {})
+    /// assert_eq(r.routes().len(), 1)
+    /// ```
+    fn delete<F>(&mut self, path: str, handler: F) where F: Send + Sync {
+        self.route<F>(http.Method.Delete, path, handler)
+    }
+
+    /// Names the last route, for `url_for`.
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.get("/x", || {})
+    /// r.name("x")
+    /// assert_eq(r.routes()[0].name.as_str(), "x")
+    /// ```
+    fn name(&mut self, name: str) {
+        if self.defs.len() > 0 {
+            let last = self.defs.len() - 1
+            self.defs[last].named(name)
+        }
+    }
+
+    /// Adds a controller, constructed and registered when the app is built.
+    ///
+    /// ```
+    /// use turnip.{Controller, get}
+    /// struct Home : Controller {}
+    /// Home {
+    ///     #[get("/")]
+    ///     fn index(&self): String { String.new() }
+    /// }
+    /// let mut r = turnip.Router.new()
+    /// r.controller<Home>()
+    /// ```
+    fn controller<C: Controller>(&mut self) {
+        self.pending.push(
+            Pending {
+                prefix: "/".to_string(),
+                host: Option.None,
+                layers: List<Shared<LayerCell>>.new(),
+                register: |resolver: &mut Resolver, out: &mut Router| { C.register(&mut *resolver, &mut *out) },
+            },
+        )
+    }
+
+    /// A layer around every route of this router (not those added to the app outside it).
+    ///
+    /// ```
+    /// struct Pass {}
+    /// Pass : turnip.Layer {
+    ///     fn handle(&self, req: &mut turnip.Request, next: &turnip.Next): turnip.Response { next.run(req) }
+    /// }
+    /// let mut r = turnip.Router.new()
+    /// r.layer(Pass {})
+    /// ```
+    fn layer<L: Layer + Send + Sync>(&mut self, layer: L) {
+        self.layers.push(Shared.new(LayerCell.new(layer)))
+    }
+
+    /// This router's own layers, which also go around requests no route matches.
+    ///
+    /// ```
+    /// assert_eq(turnip.Router.new().__layers().len(), 0)
+    /// ```
+    fn __layers(&self): List<Shared<LayerCell>> {
+        concat(&self.layers, &List<Shared<LayerCell>>.new())
+    }
+
+    /// Puts `layers` outside the router's own.
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.__prepend_layers(List<Shared<turnip.LayerCell>>.new())
+    /// assert_eq(r.__layers().len(), 0)
+    /// ```
+    fn __prepend_layers(&mut self, layers: List<Shared<LayerCell>>) {
+        let merged = concat(&layers, &self.layers)
+        self.layers = merged
+    }
+
+    /// Routes under `prefix`, with their own layers.
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.group("/admin", |g: &mut turnip.Router| { g.get("/", || { "a".to_string() }) })
+    /// assert_eq(r.routes()[0].pattern.as_str(), "/admin")
+    /// ```
+    fn group(&mut self, prefix: str, build: Fn(&mut Router)) {
+        let mut inner = Router.new()
+        build(&mut inner)
+        self.mount(prefix, inner)
+    }
+
+    /// Puts another router's routes under `prefix`; its layers go inside this router's.
+    ///
+    /// ```
+    /// let mut sub = turnip.Router.new()
+    /// sub.get("/a", || {})
+    /// let mut r = turnip.Router.new()
+    /// r.mount("/s", sub)
+    /// assert_eq(r.routes()[0].pattern.as_str(), "/s/a")
+    /// ```
+    fn mount(&mut self, prefix: str, other: Router) {
+        let problem = pattern.path_problem(prefix)
+        if problem.len() > 0 {
+            self.problems.push(problem)
+            return
+        }
+        self.take_from(other, prefix, Option.None)
+    }
+
+    /// Routes that answer only for `host` (a name, or `*.example.com`); the port is ignored.
+    ///
+    /// ```
+    /// let mut admin = turnip.Router.new()
+    /// admin.get("/", || { "admin".to_string() })
+    /// let mut r = turnip.Router.new()
+    /// r.host("admin.example.com", admin)
+    /// assert_eq(r.routes()[0].host.clone().unwrap().as_str(), "admin.example.com")
+    /// ```
+    fn host(&mut self, host: str, other: Router) {
+        self.take_from(other, "/", Option.Some(host))
+    }
+
+    priv fn take_from(&mut self, other: Router, prefix: str, host: Option<str>) {
+        let mut other = other
+        for mut def in mem.replace(&mut other.defs, List<RouteDef>.new()).into_iter() {
+            def.pattern = pattern.join_paths(prefix, def.pattern.as_str())
+            if let Option.Some(h) = host {
+                def.host = Option.Some(h.to_string())
+            }
+            def.layers = concat(&other.layers, &def.layers)
+            self.defs.push(def)
+        }
+        for mut p in mem.replace(&mut other.pending, List<Pending>.new()).into_iter() {
+            p.prefix = pattern.join_paths(prefix, p.prefix.as_str())
+            if let Option.Some(h) = host {
+                p.host = Option.Some(h.to_string())
+            }
+            p.layers = concat(&other.layers, &p.layers)
+            self.pending.push(p)
+        }
+        for need in mem.replace(&mut other.needs, List<(String, Dependencies)>.new()).into_iter() {
+            self.needs.push(need)
+        }
+        for problem in mem.replace(&mut other.problems, List<String>.new()).into_iter() {
+            self.problems.push(problem)
+        }
+    }
+
+    /// Constructs the controllers and checks the dependencies, then gives every route, with this router's layers.
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.get("/", || {})
+    /// let mut resolver = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+    /// assert_eq(r.__finish(&mut resolver).len(), 1)
+    /// ```
+    fn __finish(self, resolver: &mut Resolver): List<RouteDef> {
+        let mut this = self
+        for problem in mem.replace(&mut this.problems, List<String>.new()).into_iter() {
+            resolver.problems.push(problem)
+        }
+        for (asker, deps) in this.needs.iter() {
+            deps.check(&mut *resolver, asker.as_str())
+        }
+        let mut out = List<RouteDef>.new()
+        for mut def in mem.replace(&mut this.defs, List<RouteDef>.new()).into_iter() {
+            def.layers = concat(&this.layers, &def.layers)
+            out.push(def)
+        }
+        for p in mem.replace(&mut this.pending, List<Pending>.new()).into_iter() {
+            let mut scratch = Router.new()
+            (p.register)(&mut *resolver, &mut scratch)
+            for problem in mem.replace(&mut scratch.problems, List<String>.new()).into_iter() {
+                resolver.problems.push(problem)
+            }
+            let outer = concat(&this.layers, &p.layers)
+            for mut def in mem.replace(&mut scratch.defs, List<RouteDef>.new()).into_iter() {
+                def.pattern = pattern.join_paths(p.prefix.as_str(), def.pattern.as_str())
+                def.host = match p.host {
+                    Option.Some(h) => Option.Some(h),
+                    Option.None => Option.None,
+                }
+                def.layers = concat(&outer, &def.layers)
+                out.push(def)
+            }
+        }
+        out
+    }
+
+    /// Adds a finished route, for code that builds its own (static files, documentation, health checks).
+    ///
+    /// ```
+    /// use http
+    /// let e = turnip.Endpoint.respond(|_req: &turnip.Request|: turnip.Response { turnip.Response.text("") })
+    /// let mut r = turnip.Router.new()
+    /// r.add(turnip.RouteDef.new(http.Method.Get, "/x", e))
+    /// assert_eq(r.routes().len(), 1)
+    /// ```
+    fn add(&mut self, def: RouteDef) {
+        let problem = pattern.path_problem(def.pattern.as_str())
+        if problem.len() > 0 {
+            self.problems.push(problem)
+            return
+        }
+        self.defs.push(def)
+    }
+}
+
+// The layers of `outer` around those of `inner`.
+priv fn concat(outer: &List<Shared<LayerCell>>, inner: &List<Shared<LayerCell>>): List<Shared<LayerCell>> {
+    let mut out = List<Shared<LayerCell>>.new()
+    for l in outer.iter() {
+        out.push(l.clone())
+    }
+    for l in inner.iter() {
+        out.push(l.clone())
+    }
+    out
+}
+
+// Calls `handler` with its extracted parameters.
+priv fn function_endpoint<F>(handler: F, slots: List<Slot>): Endpoint where F: Send + Sync {
+    const assert(F.kind == TypeKind.Fn)
+    Endpoint.new(|req: &Request|: Result<Response, Error> {
+        let result = handler(
+            for p in F.params {
+                if implements<p.Type, IsRequest>() {
+                    req
+                } else if p.type_name == "str" {
+                    req.param_at(slots[p.index].index)
+                } else if p.convention == ParamConvention.Ref {
+                    &extract_param<p.Type>(req, p.name.as_str(), &slots[p.index])?
+                } else {
+                    extract_param<p.Type>(req, p.name.as_str(), &slots[p.index])?
+                }
+            },
+        )
+        Result.Ok(respond<F.Return>(result))
+    })
+}

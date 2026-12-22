@@ -1,0 +1,12 @@
+// `items` on a `String`
+use turnip.{App, Json, items}
+use std.serialize.Deserialize
+use turnip.Validate
+
+struct Body : Deserialize, Validate {
+    #[items(min: 1)] name: String,
+}
+
+fn main() {
+    let _ = App.new().post("/", |_body: Json<Body>| {})
+}

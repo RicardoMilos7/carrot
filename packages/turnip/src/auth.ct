@@ -1,0 +1,452 @@
+// Who is calling and what they may do (TN12): identities, guards, the `Auth<U>` extractor, access rules, and the gate
+// of named permissions.
+
+use std.marker.{Send, Sync}
+
+use errors.Error
+use extract.FromRequest
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+
+/// The part of a user that access rules look at.
+///
+/// ```
+/// let who = turnip.Identity.new("7").role("admin").permission("posts.edit")
+/// assert(who.has_role("admin"))
+/// assert(!who.has_permission("posts.delete"))
+/// ```
+struct Identity : Clone, Debug {
+    id: String,
+    roles: List<String>,
+    permissions: List<String>,
+}
+
+Identity {
+    /// A user with no roles.
+    ///
+    /// ```
+    /// assert_eq(turnip.Identity.new("a").roles.len(), 0)
+    /// ```
+    fn new(id: str): Identity {
+        Identity { id: id.to_string(), roles: List<String>.new(), permissions: List<String>.new() }
+    }
+
+    /// With a role.
+    ///
+    /// ```
+    /// assert(turnip.Identity.new("a").role("x").has_role("x"))
+    /// ```
+    fn role(self, name: str): Identity {
+        let mut i = self
+        i.roles.push(name.to_string())
+        i
+    }
+
+    /// With a permission.
+    ///
+    /// ```
+    /// assert(turnip.Identity.new("a").permission("x").has_permission("x"))
+    /// ```
+    fn permission(self, name: str): Identity {
+        let mut i = self
+        i.permissions.push(name.to_string())
+        i
+    }
+
+    /// Whether the user has the role.
+    ///
+    /// ```
+    /// assert(!turnip.Identity.new("a").has_role("admin"))
+    /// ```
+    fn has_role(&self, name: str): bool {
+        let owned = name.to_string()
+        self.roles.contains(&owned)
+    }
+
+    /// Whether the permission was granted to the user.
+    ///
+    /// ```
+    /// assert(!turnip.Identity.new("a").has_permission("x"))
+    /// ```
+    fn has_permission(&self, name: str): bool {
+        let owned = name.to_string()
+        self.permissions.contains(&owned)
+    }
+}
+
+/// A user type a guard can produce.
+///
+/// ```
+/// struct User : Clone { id: u32 }
+/// User : turnip.Principal {
+///     fn identity(&self): turnip.Identity {
+///         turnip.Identity.new(format("{}", self.id).as_str())
+///     }
+/// }
+/// assert_eq(User { id: 3 }.identity().id.as_str(), "3")
+/// ```
+interface Principal {
+    fn identity(&self): Identity
+}
+
+Identity : Principal {
+    fn identity(&self): Identity {
+        (*self).clone()
+    }
+}
+
+/// Turns a request into a user. `Ok(None)` means the request brought none of this guard's credentials; an error means it
+/// brought wrong ones, which is answered even on open routes.
+///
+/// ```
+/// use turnip.ApiKeyGuard
+/// let guard = ApiKeyGuard<turnip.Identity>.new("X-Api-Key").key("s3cret", turnip.Identity.new("bot"))
+/// assert_eq(guard.challenge().as_str(), "ApiKey header=\"X-Api-Key\"")
+/// ```
+interface Guard<U> {
+    fn authenticate(&self, req: &Request): Result<Option<U>, Error>
+    fn challenge(&self): String
+}
+
+/// The `WWW-Authenticate` values of the guards of this request.
+///
+/// ```
+/// assert_eq(turnip.Challenges { values: List<String>.new() }.values.len(), 0)
+/// ```
+struct Challenges : Clone {
+    values: List<String>,
+}
+
+priv struct SignedIn<U> {
+    user: U,
+}
+
+SignedIn<U> : Clone where U: Clone {
+    fn clone(&self): SignedIn<U> {
+        SignedIn<U> { user: self.user.clone() }
+    }
+}
+
+priv struct Step {
+    run: Fn(&mut Request): Result<bool, Error>,
+    challenge: String,
+}
+
+/// Signs `user` in for one request, without a guard: what `TestClient.acting_as` does.
+///
+/// ```
+/// let mut req = turnip.Request.test("GET", "/", [])
+/// turnip.auth.sign_in<turnip.Identity>(&mut req, turnip.Identity.new("ana"))
+/// assert(req.get<turnip.Identity>().is_some())
+/// ```
+fn sign_in<U: Principal + Clone>(req: &mut Request, user: U) {
+    let identity = user.identity()
+    req.insert(identity)
+    req.insert(SignedIn<U> { user })
+}
+
+/// Runs guards in the order they were added until one finds a user, and remembers it for the rest of the request.
+/// Add it as an application, group, or route layer; `Auth<U>`, `#[authenticated]`, `#[roles]`, and `#[can]` read it.
+///
+/// ```
+/// use turnip.{ApiKeyGuard, App, Auth, Authenticate, Identity, TestClient}
+/// let guard = ApiKeyGuard<Identity>.new("X-Key").key("k1", Identity.new("bot"))
+/// let app = App.bare().layer(Authenticate.new().guard<Identity, ApiKeyGuard<Identity>>(guard)).get(
+///     "/me",
+///     |who: Auth<Identity>| { who.user.id.clone() },
+/// )
+/// let client = TestClient.new(app)
+/// let _ = client.get("/me").send().expect_status(401)
+/// let _ = client.get("/me").header("X-Key", "k1").send().expect_text("bot")
+/// ```
+struct Authenticate {
+    priv steps: List<Step>,
+}
+
+unsafe Authenticate : Send {}
+unsafe Authenticate : Sync {}
+
+Authenticate {
+    /// No guard yet.
+    ///
+    /// ```
+    /// let _ = turnip.Authenticate.new()
+    /// ```
+    fn new(): Authenticate {
+        Authenticate { steps: List<Step>.new() }
+    }
+
+    /// Adds a guard; `U` is the user type `Auth<U>` extracts.
+    ///
+    /// ```
+    /// use turnip.{Authenticate, Identity, ApiKeyGuard}
+    /// let _ = Authenticate.new().guard<Identity, ApiKeyGuard<Identity>>(ApiKeyGuard<Identity>.new("K"))
+    /// ```
+    fn guard<U: Principal + Clone, G: Guard<U> + Send + Sync>(self, guard: G): Authenticate {
+        let mut out = self
+        let challenge = guard.challenge()
+        let guard = Shared.new(guard)
+        out.steps.push(
+            Step {
+                run: |req: &mut Request|: Result<bool, Error> {
+                    match guard.get().authenticate(&*req)? {
+                        Option.Some(user) => {
+                            sign_in<U>(req, user)
+                            Result.Ok(true)
+                        }
+                        Option.None => Result.Ok(false),
+                    }
+                },
+                challenge,
+            },
+        )
+        out
+    }
+}
+
+Authenticate : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let mut challenges = List<String>.new()
+        for step in self.steps.iter() {
+            challenges.push(step.challenge.clone())
+        }
+        req.insert(Challenges { values: challenges })
+        for step in self.steps.iter() {
+            match (step.run)(req) {
+                Result.Ok(true) => break,
+                Result.Ok(false) => {}
+                Result.Err(e) => return Response.from_error(e),
+            }
+        }
+        next.run(req)
+    }
+}
+
+/// The 401 of a request without a user, with the `WWW-Authenticate` of its guards.
+///
+/// ```
+/// assert_eq(turnip.auth.unauthorized(&turnip.Request.test("GET", "/", [])).status.code, 401)
+/// ```
+fn unauthorized(req: &Request): Error {
+    let mut failed = Error.unauthorized("sign in to use this resource")
+    if let Option.Some(challenges) = req.get<Challenges>() {
+        for value in challenges.values.iter() {
+            failed = failed.with_header("WWW-Authenticate", value.as_str())
+        }
+    }
+    failed
+}
+
+/// The signed-in user of type `U`: a handler takes `who: Auth<User>` (401 without one) or `Option<Auth<User>>`.
+///
+/// ```
+/// let a = turnip.Auth<turnip.Identity> { user: turnip.Identity.new("1") }
+/// assert_eq(a.user.id.as_str(), "1")
+/// ```
+struct Auth<U> {
+    user: U,
+}
+
+Auth<U> {
+    /// 403 unless `policy` lets this user act on `resource`.
+    ///
+    /// ```
+    /// use turnip.{Auth, Identity}
+    /// let who = Auth<Identity> { user: Identity.new("1") }
+    /// let owner: Fn(&Identity, &String): bool = |u: &Identity, post: &String|: bool { u.id == *post }
+    /// assert(who.authorize<String>(&"1".to_string(), owner).is_ok())
+    /// ```
+    fn authorize<R>(&self, resource: &R, policy: Fn(&U, &R): bool): Result<(), Error> {
+        if policy(&self.user, resource) {
+            Result.Ok(())
+        } else {
+            Result.Err(Error.forbidden("you may not do this"))
+        }
+    }
+}
+
+Auth<U> : FromRequest where U: Principal + Clone {
+    fn from_request(req: &Request, _name: str): Result<Auth<U>, Error> {
+        match req.get<SignedIn<U>>() {
+            Option.Some(found) => Result.Ok(Auth<U> { user: found.user }),
+            Option.None => Result.Err(unauthorized(req).missing()),
+        }
+    }
+}
+
+/// Named permission rules, provided to the app (`app.provide(gate)`): `#[can("posts.edit")]` asks the rule of that name,
+/// and without one `Identity.permissions`.
+///
+/// ```
+/// let gate = turnip.Gate.new().define("staff", |u: &turnip.Identity|: bool { u.has_role("staff") })
+/// assert(gate.allows(&turnip.Identity.new("a").role("staff"), "staff"))
+/// assert(!gate.allows(&turnip.Identity.new("a"), "staff"))
+/// assert(gate.allows(&turnip.Identity.new("a").permission("x"), "x"))
+/// ```
+struct Gate {
+    priv rules: List<(String, Fn(&Identity): bool)>,
+}
+
+unsafe Gate : Send {}
+unsafe Gate : Sync {}
+
+Gate {
+    /// No rule.
+    ///
+    /// ```
+    /// assert(!turnip.Gate.new().allows(&turnip.Identity.new("a"), "x"))
+    /// ```
+    fn new(): Gate {
+        Gate { rules: List<(String, Fn(&Identity): bool)>.new() }
+    }
+
+    /// Defines a rule, a function of the user.
+    ///
+    /// ```
+    /// let _ = turnip.Gate.new().define("x", |_u: &turnip.Identity|: bool { true })
+    /// ```
+    fn define(self, permission: str, rule: Fn(&Identity): bool): Gate {
+        let mut g = self
+        g.rules.push((permission.to_string(), rule))
+        g
+    }
+
+    /// Whether `who` has `permission`.
+    ///
+    /// ```
+    /// assert(!turnip.Gate.new().allows(&turnip.Identity.new("a"), "p"))
+    /// ```
+    fn allows(&self, who: &Identity, permission: str): bool {
+        for (name, rule) in self.rules.iter() {
+            if name.as_str() == permission {
+                return rule(who)
+            }
+        }
+        who.has_permission(permission)
+    }
+}
+
+/// What a route asks of its user; the route fact of `#[roles]`, `#[can]`, and `#[authenticated]`, which the OpenAPI
+/// document reads.
+///
+/// ```
+/// let a = turnip.Access.signed_in().roles("admin, editor").permission("p")
+/// assert(a.required)
+/// assert_eq(a.any_role.len(), 2)
+/// ```
+struct Access : Clone {
+    // A user is needed.
+    required: bool,
+    any_role: List<String>,
+    needs: Option<String>,
+}
+
+Access {
+    /// No user needed.
+    ///
+    /// ```
+    /// assert(!turnip.Access.anyone().required)
+    /// ```
+    fn anyone(): Access {
+        Access { required: false, any_role: List<String>.new(), needs: Option.None }
+    }
+
+    /// Any signed-in user.
+    ///
+    /// ```
+    /// assert(turnip.Access.signed_in().required)
+    /// ```
+    fn signed_in(): Access {
+        let mut a = Access.anyone()
+        a.required = true
+        a
+    }
+
+    /// One of the comma-separated roles.
+    ///
+    /// ```
+    /// assert_eq(turnip.Access.signed_in().roles("a").any_role.len(), 1)
+    /// ```
+    fn roles(self, list: str): Access {
+        let mut a = self
+        for part in list.split(",") {
+            if part.trim().len() > 0 {
+                a.any_role.push(part.trim().to_string())
+            }
+        }
+        a
+    }
+
+    /// And a permission.
+    ///
+    /// ```
+    /// assert(turnip.Access.signed_in().permission("p").needs.is_some())
+    /// ```
+    fn permission(self, name: str): Access {
+        let mut a = self
+        a.needs = Option.Some(name.to_string())
+        a
+    }
+}
+
+/// The layer of `#[roles]`, `#[can]`, and `#[authenticated]`: 401 without a user, 403 without the role or permission.
+///
+/// ```
+/// use turnip.{Access, App, RequireAccess, TestClient}
+/// let app = App.bare().layer(RequireAccess.new(Access.signed_in())).get("/", || {})
+/// let _ = TestClient.new(app).get("/").send().expect_status(401)
+/// ```
+struct RequireAccess : Clone {
+    priv access: Access,
+}
+
+RequireAccess {
+    /// Enforces `access`.
+    ///
+    /// ```
+    /// let _ = turnip.RequireAccess.new(turnip.Access.signed_in())
+    /// ```
+    fn new(access: Access): RequireAccess {
+        RequireAccess { access }
+    }
+
+    priv fn check(&self, req: &Request): Result<(), Error> {
+        if !self.access.required {
+            return Result.Ok(())
+        }
+        let Option.Some(who) = req.get<Identity>() else {
+            return Result.Err(unauthorized(req))
+        }
+        if self.access.any_role.len() > 0 {
+            let mut found = false
+            for role in self.access.any_role.iter() {
+                if who.has_role(role.as_str()) {
+                    found = true
+                }
+            }
+            if !found {
+                return Result.Err(Error.forbidden("your role does not allow this"))
+            }
+        }
+        if let Option.Some(permission) = self.access.needs {
+            let allowed = match req.resolve<Gate>() {
+                Option.Some(gate) => gate.get().allows(&who, permission.as_str()),
+                Option.None => who.has_permission(permission.as_str()),
+            }
+            if !allowed {
+                return Result.Err(Error.forbidden("you do not have the permission for this"))
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+RequireAccess : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        match self.check(&*req) {
+            Result.Ok(_) => next.run(req),
+            Result.Err(e) => Response.from_error(e),
+        }
+    }
+}

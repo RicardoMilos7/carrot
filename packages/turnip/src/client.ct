@@ -1,0 +1,250 @@
+// Who is calling (TN9 `TrustedProxies`): the address, scheme, and host, taken from `Forwarded` and `X-Forwarded-*`
+// only when the peer is a trusted proxy.
+
+use std.net.{IpAddr, IpPrefix}
+
+use errors.Error
+use extract.FromRequest
+use request.Request
+
+/// The addresses whose forwarding headers are believed: CIDR blocks or single addresses.
+///
+/// ```
+/// let proxies = turnip.Proxies.parse("10.0.0.0/8, ::1").unwrap()
+/// assert(proxies.trusts("10.1.2.3"))
+/// assert(!proxies.trusts("192.0.2.1"))
+/// assert(turnip.Proxies.parse("10.0.0.0/99").is_err())
+/// ```
+struct Proxies : Clone {
+    priv nets: List<IpPrefix>,
+}
+
+Proxies {
+    /// Nobody is trusted.
+    ///
+    /// ```
+    /// assert(turnip.Proxies.none().is_empty())
+    /// ```
+    fn none(): Proxies {
+        Proxies { nets: List<IpPrefix>.new() }
+    }
+
+    /// A comma-separated list of CIDR blocks or addresses.
+    ///
+    /// ```
+    /// assert(turnip.Proxies.parse("127.0.0.1").unwrap().trusts("127.0.0.1"))
+    /// ```
+    fn parse(list: str): Result<Proxies, String> {
+        let mut nets = List<IpPrefix>.new()
+        for part in list.split(",") {
+            let part = part.trim()
+            if part.len() == 0 {
+                continue
+            }
+            let full = if part.contains("/") {
+                part.to_string()
+            } else if part.contains(":") {
+                format("{}/128", part)
+            } else {
+                format("{}/32", part)
+            }
+            match IpPrefix.parse_normalized(full.as_str()) {
+                Option.Some(net) => nets.push(net),
+                Option.None => return Result.Err(format("`{}` is not an address or CIDR block", part)),
+            }
+        }
+        Result.Ok(Proxies { nets })
+    }
+
+    /// Whether no block was given.
+    ///
+    /// ```
+    /// assert(!turnip.Proxies.parse("::1").unwrap().is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.nets.len() == 0
+    }
+
+    /// Whether `ip` is inside one of the blocks.
+    ///
+    /// ```
+    /// assert(turnip.Proxies.parse("fd00::/8").unwrap().trusts("fd12::1"))
+    /// ```
+    fn trusts(&self, ip: str): bool {
+        if self.nets.len() == 0 {
+            return false
+        }
+        let Option.Some(addr) = IpAddr.parse(ip) else {
+            return false
+        }
+        for net in self.nets.iter() {
+            if net.contains(addr) {
+                return true
+            }
+        }
+        false
+    }
+}
+
+/// The client as far as it can be known. `ip` is the peer's unless a trusted proxy said otherwise.
+///
+/// ```
+/// let req = turnip.Request.test("GET", "/", [("Host", "a.test"), ("X-Forwarded-For", "203.0.113.9")])
+/// let info = turnip.client_info(&req)
+/// assert_eq(info.ip.as_str(), "127.0.0.1")
+/// assert(!info.trusted_peer)
+/// ```
+struct ClientInfo : Clone, Debug {
+    ip: String,
+    // `http` or `https`.
+    scheme: String,
+    host: String,
+    // Whether the connection comes from a trusted proxy.
+    trusted_peer: bool,
+}
+
+/// The address of the peer without its port; an IPv6 address without brackets.
+///
+/// ```
+/// assert_eq(turnip.client.peer_ip("[::1]:80"), "::1")
+/// assert_eq(turnip.client.peer_ip("10.0.0.1:80"), "10.0.0.1")
+/// ```
+fn peer_ip(addr: str): str {
+    if addr.starts_with("[") {
+        return match addr.find(']') {
+            Option.Some(end) => addr[1..end],
+            Option.None => addr,
+        }
+    }
+    let Option.Some(colon) = addr.find(':') else {
+        return addr
+    }
+    if addr[colon + 1..addr.len()].contains(":") {
+        addr
+    } else {
+        addr[0..colon]
+    }
+}
+
+// An address as a forwarding header writes it: `"[2001:db8::1]:80"`, `192.0.2.1`, `unknown`.
+priv fn node_ip(node: str): str {
+    let node = node.trim()
+    if node.len() >= 2 && node.starts_with("\"") && node.ends_with("\"") {
+        return peer_ip(node[1..node.len() - 1])
+    }
+    peer_ip(node)
+}
+
+// The values of one parameter of every `Forwarded` element, or of an `X-Forwarded-*` header, left to right.
+priv fn forwarded(req: &Request, key: str, legacy: str): List<String> {
+    let mut out = List<String>.new()
+    let mut standard = false
+    for value in req.headers().get_all("Forwarded").iter() {
+        for element in value.as_str().split(",") {
+            standard = true
+            let mut found = ""
+            for pair in element.split(";") {
+                let pair = pair.trim()
+                if let Option.Some(eq) = pair.find('=') {
+                    if pair[0..eq].eq_ignore_ascii_case(key) {
+                        found = pair[eq + 1..pair.len()]
+                    }
+                }
+            }
+            out.push(found.to_string())
+        }
+    }
+    if standard {
+        return out
+    }
+    for value in req.headers().get_all(legacy).iter() {
+        for part in value.as_str().split(",") {
+            out.push(part.trim().to_string())
+        }
+    }
+    out
+}
+
+/// The client of `req` given who is trusted: walks `Forwarded` (or `X-Forwarded-For`) from the right and stops at the
+/// first address that is not a trusted proxy. Nothing in the headers counts when the peer is not trusted.
+///
+/// ```
+/// let req = turnip.Request.test("GET", "/", [("X-Forwarded-For", "198.51.100.7, 203.0.113.9")])
+/// let proxies = turnip.Proxies.parse("127.0.0.1").unwrap()
+/// assert_eq(turnip.client.resolve_client(&req, &proxies, false).ip.as_str(), "203.0.113.9")
+/// ```
+fn resolve_client(req: &Request, proxies: &Proxies, tls: bool): ClientInfo {
+    let peer = peer_ip(req.remote_addr())
+    let mut info = ClientInfo {
+        ip: peer.to_string(),
+        scheme: (if tls { "https" } else { "http" }).to_string(),
+        host: (req.header("Host") orelse "").to_string(),
+        trusted_peer: proxies.trusts(peer),
+    }
+    if !info.trusted_peer {
+        return info
+    }
+    let chain = forwarded(req, "for", "X-Forwarded-For")
+    let mut i = chain.len()
+    while i > 0 {
+        i = i - 1
+        let ip = node_ip(chain[i].as_str())
+        if IpAddr.parse(ip).is_none() {
+            break
+        }
+        info.ip = ip.to_string()
+        if !proxies.trusts(ip) {
+            break
+        }
+    }
+    let schemes = forwarded(req, "proto", "X-Forwarded-Proto")
+    if schemes.len() > 0 {
+        let last = schemes[schemes.len() - 1].as_str()
+        if last.eq_ignore_ascii_case("https") {
+            info.scheme = "https".to_string()
+        } else if last.eq_ignore_ascii_case("http") {
+            info.scheme = "http".to_string()
+        }
+    }
+    let hosts = forwarded(req, "host", "X-Forwarded-Host")
+    if hosts.len() > 0 && hosts[hosts.len() - 1].len() > 0 {
+        info.host = hosts[hosts.len() - 1].clone()
+    }
+    info
+}
+
+/// The client of a request: what `TrustedProxies` found, else resolved with `server.trusted_proxies`.
+///
+/// ```
+/// assert_eq(turnip.client_info(&turnip.Request.test("GET", "/", [])).scheme.as_str(), "http")
+/// ```
+fn client_info(req: &Request): ClientInfo {
+    match req.get<ClientInfo>() {
+        Option.Some(info) => info,
+        Option.None => resolve_client(req, &req.app().proxies, req.app().tls),
+    }
+}
+
+/// Whether the connection comes from a trusted proxy, without resolving anything else.
+///
+/// ```
+/// assert(!turnip.client.peer_trusted(&turnip.Request.test("GET", "/", [])))
+/// ```
+fn peer_trusted(req: &Request): bool {
+    if let Option.Some(info) = req.get<ClientInfo>() {
+        return info.trusted_peer
+    }
+    req.app().proxies.trusts(peer_ip(req.remote_addr()))
+}
+
+/// A handler takes `who: ClientInfo` for the caller's address.
+///
+/// ```
+/// let app = turnip.App.bare().get("/", |who: turnip.ClientInfo| { who.ip })
+/// let _ = turnip.TestClient.new(app).get("/").send().expect_text("127.0.0.1")
+/// ```
+ClientInfo : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<ClientInfo, Error> {
+        Result.Ok(client_info(req))
+    }
+}

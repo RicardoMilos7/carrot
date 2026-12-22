@@ -1,0 +1,301 @@
+// CSRF protection (TN11): a synchronizer token in the session, or a signed double-submit cookie without one, plus the
+// `Origin` and `Sec-Fetch-Site` checks. The token travels in `X-CSRF-Token` or the form field `_csrf`.
+
+use std.encoding
+
+use crypto
+
+use client.client_info
+use cookies.Cookie
+use cookies_jar.CookieKeys
+use errors.Error
+use forms.form_pairs
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+use statuses.Status
+
+/// The route fact of `#[csrf_exempt]`.
+///
+/// ```
+/// let _ = turnip.CsrfExempt {}
+/// ```
+struct CsrfExempt : Clone {}
+
+/// The token a form or a script must send back.
+///
+/// ```
+/// assert_eq(turnip.CsrfToken { value: "t".to_string() }.value.as_str(), "t")
+/// ```
+struct CsrfToken : Clone {
+    value: String,
+}
+
+/// The name of the form field and, lower-cased, of the header.
+///
+/// ```
+/// assert_eq(turnip.csrf.FIELD, "_csrf")
+/// ```
+const FIELD: str = "_csrf"
+
+/// 32 random bytes as URL-safe base64.
+///
+/// ```
+/// assert_eq(turnip.csrf.random_token().len(), 43)
+/// ```
+fn random_token(): String {
+    let bytes = crypto.random_bytes(32)
+    encoding.base64_url_encode(bytes.as_slice())
+}
+
+/// Whether a method changes state, so it needs the check.
+///
+/// ```
+/// use http
+/// assert(turnip.csrf.is_unsafe(&http.Method.Post))
+/// assert(!turnip.csrf.is_unsafe(&http.Method.Get))
+/// ```
+fn is_unsafe(method: &http.Method): bool {
+    match *method {
+        http.Method.Get | http.Method.Head | http.Method.Options | http.Method.Trace => false,
+        else => true,
+    }
+}
+
+/// The token sent with a request: the header, else the `_csrf` field of a form body.
+///
+/// ```
+/// let req = turnip.Request.test("POST", "/", [("X-CSRF-Token", "t")])
+/// assert_eq(turnip.csrf.sent_token(&req), Option.Some("t".to_string()))
+/// ```
+fn sent_token(req: &Request): Option<String> {
+    if let Option.Some(value) = req.header("X-CSRF-Token") {
+        return Option.Some(value.to_string())
+    }
+    if !(req.media_type() orelse "").eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        return Option.None
+    }
+    let text = String.from_utf8_lossy(req.body())
+    for (name, value) in form_pairs(text.as_str()).iter() {
+        if name.as_str() == FIELD {
+            return Option.Some(value.clone())
+        }
+    }
+    Option.None
+}
+
+// The host of `scheme://host[:port]`.
+priv fn authority(origin: str): str {
+    match origin.find('/') {
+        Option.Some(slash) => if origin.len() > slash + 2 { origin[slash + 2..origin.len()] } else { "" }
+        Option.None => "",
+    }
+}
+
+/// Why a browser's request comes from another site, or `None`: an `Origin` that is neither this host nor in `trusted`,
+/// or `Sec-Fetch-Site: cross-site` without a trusted `Origin`. Requests without those headers (not from a browser)
+/// pass, and are left to the token.
+///
+/// ```
+/// let trusted = List<String>.new()
+/// let req = turnip.Request.test("POST", "/", [("Host", "a.test"), ("Origin", "https://evil.test")])
+/// assert(turnip.csrf.cross_site(&req, &trusted).is_some())
+/// let ok = turnip.Request.test("POST", "/", [("Host", "a.test"), ("Origin", "https://a.test")])
+/// assert(turnip.csrf.cross_site(&ok, &trusted).is_none())
+/// ```
+fn cross_site(req: &Request, trusted: &List<String>): Option<String> {
+    let cross = req.header("Sec-Fetch-Site") == Option.Some("cross-site")
+    let Option.Some(origin) = req.header("Origin") else {
+        return if cross { Option.Some("the request comes from another site".to_string()) } else { Option.None }
+    }
+    for allowed in trusted.iter() {
+        if allowed.as_str() == origin {
+            return Option.None
+        }
+    }
+    let info = client_info(req)
+    if !cross && authority(origin).eq_ignore_ascii_case(info.host.as_str()) {
+        return Option.None
+    }
+    Option.Some("the request comes from another origin".to_string())
+}
+
+/// The 403 of a failed check.
+///
+/// ```
+/// assert_eq(turnip.csrf.rejected("no token").status().code, 403)
+/// ```
+fn rejected(why: str): Response {
+    Response.from_error(Error.new(Status.FORBIDDEN, "csrf_rejected", "Forbidden").with_detail(why))
+}
+
+/// Whether two tokens are the same, in constant time.
+///
+/// ```
+/// assert(turnip.csrf.same_token("a", "a"))
+/// assert(!turnip.csrf.same_token("a", "b"))
+/// ```
+fn same_token(a: str, b: str): bool {
+    crypto.constant_time_eq(a.as_bytes(), b.as_bytes())
+}
+
+/// Whether both tokens are there and the same.
+///
+/// ```
+/// assert(!turnip.csrf.matching(&Option.None, &Option.Some("a".to_string())))
+/// ```
+fn matching(expected: &Option<String>, sent: &Option<String>): bool {
+    match ((*expected).clone(), (*sent).clone()) {
+        (Option.Some(a), Option.Some(b)) => same_token(a.as_str(), b.as_str()),
+        else => false,
+    }
+}
+
+/// The token of this request, from `SessionLayer` (creating it in the session) or `Csrf`.
+///
+/// ```
+/// assert_eq(turnip.csrf_token(&turnip.Request.test("GET", "/", [])), Option.None)
+/// ```
+fn csrf_token(req: &Request): Option<String> {
+    if let Option.Some(t) = req.get<CsrfToken>() {
+        return Option.Some(t.value)
+    }
+    match req.get<session.Session>() {
+        Option.Some(s) => Option.Some(s.csrf_token()),
+        Option.None => Option.None,
+    }
+}
+
+/// The hidden form field, for a template: `<input type="hidden" name="_csrf" value="...">`, or empty without CSRF.
+///
+/// ```
+/// assert_eq(turnip.csrf_field(&turnip.Request.test("GET", "/", [])).len(), 0)
+/// ```
+fn csrf_field(req: &Request): String {
+    match csrf_token(req) {
+        Option.Some(token) => format("<input type=\"hidden\" name=\"{}\" value=\"{}\">", FIELD, token),
+        Option.None => String.new(),
+    }
+}
+
+/// Signed double-submit, for an application without sessions: a cookie holds a token signed with the keys, and every
+/// unsafe request must send the same token in `X-CSRF-Token` or `_csrf`. Another site cannot read the cookie, and
+/// cannot forge one the server signed.
+///
+/// ```
+/// use turnip.{App, CookieKeys, Csrf, TestClient}
+/// let keys = CookieKeys.new("k".repeat(32).as_bytes())
+/// let app = App.bare().layer(Csrf.new(keys)).post("/", || {})
+/// let _ = TestClient.new(app).post("/").send().expect_status(403)
+/// ```
+struct Csrf : Clone {
+    priv keys: CookieKeys,
+    priv secure: bool,
+    priv trusted: List<String>,
+    priv exempt: List<String>,
+}
+
+Csrf {
+    /// The cookie is `__Host-csrf`, `Secure` and `SameSite=Lax`.
+    ///
+    /// ```
+    /// let _ = turnip.Csrf.new(turnip.CookieKeys.new("k".repeat(32).as_bytes()))
+    /// ```
+    fn new(keys: CookieKeys): Csrf {
+        Csrf { keys, secure: true, trusted: List<String>.new(), exempt: List<String>.new() }
+    }
+
+    /// The cookie `csrf` without `Secure`, for development over plain HTTP.
+    ///
+    /// ```
+    /// let _ = turnip.Csrf.new(turnip.CookieKeys.new("k".repeat(32).as_bytes())).insecure()
+    /// ```
+    fn insecure(self): Csrf {
+        let mut c = self
+        c.secure = false
+        c
+    }
+
+    /// Another origin allowed to send unsafe requests.
+    ///
+    /// ```
+    /// let _ = turnip.Csrf.new(turnip.CookieKeys.new("k".repeat(32).as_bytes())).trust("https://a.test")
+    /// ```
+    fn trust(self, origin: str): Csrf {
+        let mut c = self
+        c.trusted.push(origin.to_string())
+        c
+    }
+
+    /// No check for the route with this pattern (for a function route; controllers have `#[csrf_exempt]`).
+    ///
+    /// ```
+    /// let _ = turnip.Csrf.new(turnip.CookieKeys.new("k".repeat(32).as_bytes())).exempt("/hook")
+    /// ```
+    fn exempt(self, pattern: str): Csrf {
+        let mut c = self
+        c.exempt.push(pattern.to_string())
+        c
+    }
+
+    priv fn cookie_name(&self): str {
+        if self.secure {
+            "__Host-csrf"
+        } else {
+            "csrf"
+        }
+    }
+}
+
+/// Whether the matched route is exempt: `#[csrf_exempt]`, or its pattern is in `patterns`.
+///
+/// ```
+/// assert(!turnip.csrf.is_exempt(&turnip.Request.test("GET", "/", []), &List<String>.new()))
+/// ```
+fn is_exempt(req: &Request, patterns: &List<String>): bool {
+    match req.route() {
+        Option.Some(def) => def.meta.facts.contains<CsrfExempt>() || patterns.contains(&def.pattern),
+        Option.None => false,
+    }
+}
+
+Csrf : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        // A token is ours when its signature is right.
+        let mine = match req.cookie(self.cookie_name()) {
+            Option.Some(value) => {
+                if self.keys.verify("csrf", value).is_some() {
+                    Option.Some(value.to_string())
+                } else {
+                    Option.None
+                }
+            }
+            Option.None => Option.None,
+        }
+        if is_unsafe(req.method()) && !is_exempt(&*req, &self.exempt) {
+            if let Option.Some(why) = cross_site(&*req, &self.trusted) {
+                return rejected(why.as_str())
+            }
+            let sent = sent_token(&*req)
+            let ok = matching(&mine, &sent)
+            if !ok {
+                return rejected("the CSRF token is missing or wrong")
+            }
+        }
+        let fresh = mine.is_none()
+        let token = match mine {
+            Option.Some(t) => t,
+            Option.None => self.keys.sign("csrf", random_token().as_str()),
+        }
+        req.insert(CsrfToken { value: token.clone() })
+        let mut response = next.run(req)
+        if fresh {
+            let mut cookie = Cookie.new(self.cookie_name(), token.as_str())
+            // Scripts read it to fill the header.
+            cookie.http_only = false
+            cookie.secure = self.secure
+            response = response.with_cookie(&cookie)
+        }
+        response
+    }
+}

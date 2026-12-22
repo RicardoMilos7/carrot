@@ -1,0 +1,133 @@
+// The Redis cache store.
+
+use db.{DbError, Pool, PoolConfig}
+use redis
+
+use cache_store.CacheBackend
+
+/// A `CacheBackend` in Redis, shared by every instance of the application. Keys are under `prefix`; a tag is a set of
+/// the keys stored under it.
+///
+/// ```
+/// let store = turnip.RedisCache.new(turnip.redis_config(), "app:")
+/// let _ = turnip.Cache.new(store, turnip.Clock.system())
+/// ```
+struct RedisCache {
+    prefix: String,
+    priv pool: Pool<redis.Config>,
+}
+
+/// The default Redis configuration, for examples.
+///
+/// ```
+/// assert_eq(turnip.redis_config().port, 6379)
+/// ```
+fn redis_config(): redis.Config {
+    redis.Config.new()
+}
+
+RedisCache {
+    /// Over connections made with `config`.
+    ///
+    /// ```
+    /// assert_eq(turnip.RedisCache.new(turnip.redis_config(), "c:").prefix.as_str(), "c:")
+    /// ```
+    fn new(config: redis.Config, prefix: str): RedisCache {
+        RedisCache { prefix: prefix.to_string(), pool: Pool.new(config, PoolConfig.new()) }
+    }
+
+    priv fn run(&self, command: redis.Cmd): Result<redis.Reply, String> {
+        let mut conn = self.pool.get().map_err(|e| format("{}", e))?
+        conn.conn().run(command).map_err(|e: DbError| { format("{}", e) })
+    }
+
+    priv fn key(&self, key: str): String {
+        format("{}v:{}", self.prefix, key)
+    }
+
+    priv fn tag(&self, tag: str): String {
+        format("{}t:{}", self.prefix, tag)
+    }
+
+    // Deletes the keys, returning how many existed.
+    priv fn delete(&self, keys: &List<String>): Result<u64, String> {
+        if keys.is_empty() {
+            return Result.Ok(0)
+        }
+        let mut command = redis.cmd("DEL")
+        for key in keys.iter() {
+            command = command.arg(key.as_str())
+        }
+        let reply = self.run(command)?
+        Result.Ok((reply.int() orelse 0) as u64)
+    }
+}
+
+// `MATCH` reads `*?[]\` as a pattern.
+priv fn escaped(text: str): String {
+    let mut out = String.new()
+    for c in text.chars() {
+        if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' {
+            out.push('\\')
+        }
+        out.push(c)
+    }
+    out
+}
+
+RedisCache : CacheBackend {
+    fn load(&self, key: str): Result<Option<String>, String> {
+        let reply = self.run(redis.cmd("GET").arg(self.key(key).as_str()))?
+        Result.Ok(reply.text())
+    }
+
+    fn store(&self, key: str, value: str, ttl_ms: i64, tags: [String]): Result<(), String> {
+        let name = self.key(key)
+        let ttl = if ttl_ms > 0 { ttl_ms } else { 1 }
+        let _ = self.run(redis.cmd("SET").arg(name.as_str()).arg(value).arg("PX").arg_int(ttl))?
+        for tag in tags {
+            let set = self.tag(tag.as_str())
+            let _ = self.run(redis.cmd("SADD").arg(set.as_str()).arg(name.as_str()))?
+            // The set lives at least as long as its longest key (Redis 7).
+            let _ = self.run(redis.cmd("PEXPIRE").arg(set.as_str()).arg_int(ttl).arg("NX"))?
+            let _ = self.run(redis.cmd("PEXPIRE").arg(set.as_str()).arg_int(ttl).arg("GT"))?
+        }
+        Result.Ok(())
+    }
+
+    fn remove(&self, key: str): Result<bool, String> {
+        let mut keys = List<String>.new()
+        keys.push(self.key(key))
+        Result.Ok(self.delete(&keys)? > 0)
+    }
+
+    fn remove_tag(&self, tag: str): Result<u64, String> {
+        let set = self.tag(tag)
+        let members = self.run(redis.cmd("SMEMBERS").arg(set.as_str()))?.strings()
+        let removed = self.delete(&members)?
+        let mut just_set = List<String>.new()
+        just_set.push(set)
+        let _ = self.delete(&just_set)?
+        Result.Ok(removed)
+    }
+
+    fn remove_prefix(&self, prefix: str): Result<u64, String> {
+        let pattern = format("{}v:{}*", escaped(self.prefix.as_str()), escaped(prefix))
+        let mut cursor = "0".to_string()
+        let mut removed: u64 = 0
+        loop {
+            let reply = self.run(
+                redis.cmd("SCAN").arg(cursor.as_str()).arg("MATCH").arg(pattern.as_str()).arg("COUNT").arg("500"),
+            )?
+            let parts = reply.items()
+            if parts.len() != 2 {
+                return Result.Err("unexpected reply to SCAN".to_string())
+            }
+            removed += self.delete(&parts[1].strings())?
+            cursor = parts[0].text() orelse "0".to_string()
+            if cursor.as_str() == "0" {
+                return Result.Ok(removed)
+            }
+        }
+    }
+}

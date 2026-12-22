@@ -1,0 +1,691 @@
+// WebSockets (TN14): a handler takes `ws: WebSocketUpgrade` and returns `ws.on_upgrade(...)`. The `Origin` is checked,
+// the handler has the connection to itself, a ping goes out while it is quiet, and a silent or slow peer is let go.
+
+use std.marker.{Send, Sync}
+use std.serialize.{Deserialize, Serialize}
+
+use http
+use json
+use websocket
+use websocket.{CloseCode, Message}
+
+use errors.Error
+use extract.FromRequest
+use request.Request
+use response.Response
+use route_meta.{ParamMeta, ParamSource}
+use statuses.Status
+
+// The two queues that stand for the connection when there is no socket (`TestRequest.websocket`).
+struct MemoryPeer {
+    to_server: Channel<Message>,
+    to_client: Channel<Message>,
+    // The task that runs the handler, so that the test's end of the connection can wait for it.
+    handler: Channel<JoinHandle<()>>,
+}
+
+MemoryPeer : Clone {
+    fn clone(&self): MemoryPeer {
+        MemoryPeer {
+            to_server: self.to_server.clone(),
+            to_client: self.to_client.clone(),
+            handler: self.handler.clone(),
+        }
+    }
+}
+
+/// A request that asks for a WebSocket. Configure it, then call `on_upgrade`.
+///
+/// Only the same origin may connect unless more are allowed: a browser sends its `Origin`, and other sites' pages must
+/// not use this application's cookies. A request without an `Origin` (not a browser) is accepted.
+///
+/// ```
+/// use turnip.{App, TestClient, WebSocketUpgrade}
+/// use websocket
+/// let app = App.bare().get("/echo", |ws: WebSocketUpgrade| {
+///     ws.on_upgrade(|socket: turnip.Socket| {
+///         let mut socket = socket
+///         while let Option.Some(message) = socket.recv() {
+///             let _ = socket.send(message)
+///         }
+///     })
+/// })
+/// let client = TestClient.new(app)
+/// let mut peer = client.get("/echo").websocket().unwrap()
+/// peer.send_text("hi")
+/// assert_eq(peer.recv_text(), Option.Some("hi".to_string()))
+/// ```
+struct WebSocketUpgrade {
+    priv request: http.ServerRequest,
+    priv memory: Option<MemoryPeer>,
+    priv origins: List<String>,
+    priv any_origin: bool,
+    priv config: websocket.WsConfig,
+    priv ping: Duration,
+    priv idle: Duration,
+}
+
+WebSocketUpgrade {
+    /// Also accepts pages of `origin` (`https://app.example`).
+    ///
+    /// ```
+    /// fn f(ws: turnip.WebSocketUpgrade): turnip.WebSocketUpgrade {
+    ///     ws.allow_origin("https://app.example")
+    /// }
+    /// ```
+    fn allow_origin(self, origin: str): WebSocketUpgrade {
+        let mut out = self
+        out.origins.push(origin.to_string())
+        out
+    }
+
+    /// Accepts a page of any site. Only for endpoints that trust no cookie and no network position.
+    ///
+    /// ```
+    /// fn f(ws: turnip.WebSocketUpgrade): turnip.WebSocketUpgrade {
+    ///     ws.allow_any_origin()
+    /// }
+    /// ```
+    fn allow_any_origin(self): WebSocketUpgrade {
+        let mut out = self
+        out.any_origin = true
+        out
+    }
+
+    /// The subprotocols the server speaks, best first; the client's first that is among them is chosen.
+    ///
+    /// ```
+    /// fn f(ws: turnip.WebSocketUpgrade): turnip.WebSocketUpgrade {
+    ///     ws.protocols(["chat.v2", "chat.v1"])
+    /// }
+    /// ```
+    fn protocols<const N: usize>(self, names: [str; N]): WebSocketUpgrade {
+        let mut out = self
+        for name in names {
+            out.config.protocols.push(name.to_string())
+        }
+        out
+    }
+
+    /// The largest message and frame that is read, 1 MiB unless set.
+    ///
+    /// ```
+    /// fn f(ws: turnip.WebSocketUpgrade): turnip.WebSocketUpgrade {
+    ///     ws.max_message_bytes(4096)
+    /// }
+    /// ```
+    fn max_message_bytes(self, bytes: usize): WebSocketUpgrade {
+        let mut out = self
+        out.config.max_message_size = bytes
+        out.config.max_frame_size = bytes
+        out
+    }
+
+    /// How often a ping goes out (30 seconds unless set; zero turns it off).
+    ///
+    /// ```
+    /// fn f(ws: turnip.WebSocketUpgrade): turnip.WebSocketUpgrade {
+    ///     ws.ping_every(Duration.from_secs(10))
+    /// }
+    /// ```
+    fn ping_every(self, every: Duration): WebSocketUpgrade {
+        let mut out = self
+        out.ping = every
+        out
+    }
+
+    /// Closes a connection that sends nothing, not even a pong, for this long (90 seconds unless set; zero never).
+    ///
+    /// ```
+    /// fn f(ws: turnip.WebSocketUpgrade): turnip.WebSocketUpgrade {
+    ///     ws.idle_timeout(Duration.from_secs(60))
+    /// }
+    /// ```
+    fn idle_timeout(self, after: Duration): WebSocketUpgrade {
+        let mut out = self
+        out.idle = after
+        out
+    }
+
+    /// Switches the connection to WebSocket and runs `run` with it in the connection's own task. When `run` returns,
+    /// the connection is closed. A request that may not be upgraded gets 403 or 400 instead.
+    ///
+    /// ```
+    /// fn f(ws: turnip.WebSocketUpgrade): turnip.Response {
+    ///     ws.on_upgrade(|socket: turnip.Socket| {
+    ///         let mut socket = socket
+    ///         let _ = socket.send_text("hello")
+    ///     })
+    /// }
+    /// ```
+    fn on_upgrade(self, run: FnOnce(Socket)): Response {
+        if !self.origin_allowed() {
+            return Response.from_error(
+                Error.new(Status.FORBIDDEN, "origin_refused", "Forbidden").with_detail("this origin may not connect"),
+            )
+        }
+        let ping = self.ping
+        let idle = self.idle
+        let job = Job { run }
+        match self.memory {
+            Option.Some(peer) => {
+                // No socket: the handler gets a task of its own, since the test client is this one.
+                let offered = peer.clone()
+                let task = spawn(|| {
+                    job.start(Socket.__memory(offered, idle), Duration.zero())
+                })
+                let _ = peer.handler.send(task)
+                let mut response = Response.new(Status { code: 101 })
+                if let Option.Some(name) = chosen(&self.request, &self.config.protocols) {
+                    response.set_header("Sec-WebSocket-Protocol", name.as_str())
+                }
+                response
+            }
+            Option.None => {
+                let upgraded = websocket.upgrade(
+                    &self.request,
+                    self.config.clone(),
+                    |socket: websocket.WebSocket| { job.start(Socket.__wire(socket, idle), ping) },
+                )
+                match upgraded {
+                    Result.Ok(response) => Response.from_http(response),
+                    Result.Err(why) => Response.from_error(Error.bad_request(format("{}", why).as_str())),
+                }
+            }
+        }
+    }
+
+    priv fn origin_allowed(&self): bool {
+        if self.any_origin {
+            return true
+        }
+        let Option.Some(origin) = self.request.header_view("Origin") else {
+            return true
+        }
+        for allowed in self.origins.iter() {
+            if allowed.as_str().eq_ignore_ascii_case(origin) {
+                return true
+            }
+        }
+        // The same host and port. The scheme cannot be compared: a proxy may end TLS in front of this server.
+        let authority: Option<str> = if origin.starts_with("http://") {
+            Option.Some(origin[7..origin.len()])
+        } else if origin.starts_with("https://") {
+            Option.Some(origin[8..origin.len()])
+        } else {
+            Option.None
+        }
+        match (authority, self.request.header_view("Host")) {
+            (Option.Some(authority), Option.Some(host)) => authority.eq_ignore_ascii_case(host),
+            else => false,
+        }
+    }
+}
+
+priv fn chosen(request: &http.ServerRequest, allowed: &List<String>): Option<String> {
+    let offered = request.header_view("Sec-WebSocket-Protocol")?
+    for name in offered.split(",") {
+        for candidate in allowed.iter() {
+            if candidate.as_str() == name.trim() {
+                return Option.Some(candidate.clone())
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn write_wire(wire: &mut websocket.WsSender, message: Message): bool {
+    match message {
+        Message.Text(text) => wire.send_text(text.as_str()).is_ok(),
+        Message.Binary(data) => wire.send_binary(data.as_slice()).is_ok(),
+        Message.Ping(data) => wire.ping(data.as_slice()).is_ok(),
+        Message.Pong(data) => wire.pong(data.as_slice()).is_ok(),
+        Message.Close(frame) => match frame {
+            Option.Some(f) => wire.close(f.code, f.reason.as_str()).is_ok(),
+            Option.None => wire.close(CloseCode.Normal, "").is_ok(),
+        }
+    }
+}
+
+// The handler of one connection. With a socket it runs in the task that answered the request, so what it captured
+// stays there, and `Send` holds; with no socket it is only used by tests.
+priv struct Job {
+    run: FnOnce(Socket),
+}
+
+unsafe Job : Send {}
+
+Job {
+    fn start(self, socket: Socket, ping: Duration) {
+        serve(socket, ping, self.run)
+    }
+}
+
+// Runs a handler with a ping task beside it, and closes what it leaves open.
+priv fn serve(socket: Socket, ping: Duration, run: FnOnce(Socket)) {
+    let mut closer = socket.sender.clone()
+    let stop = Channel<u8>.bounded(1)
+    let mut pinging = Option<JoinHandle<()>>.None
+    if ping.as_millis() > 0 {
+        let mut sender = socket.sender.clone()
+        let stopped = stop.clone()
+        pinging = Option.Some(
+            spawn(|| {
+                loop {
+                    match stopped.recv_timeout(ping) {
+                        TryRecv.Empty => if !sender.ping() {
+                            break
+                        }
+                        TryRecv.Value(_) | TryRecv.Closed => break,
+                    }
+                }
+            }),
+        )
+    }
+    run(socket)
+    stop.close()
+    if let Option.Some(task) = pinging {
+        task.join()
+    }
+    closer.close(CloseCode.Normal, "")
+}
+
+WebSocketUpgrade : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<WebSocketUpgrade, Error> {
+        let memory = req.get<MemoryPeer>()
+        let wants = match req.header("Upgrade") {
+            Option.Some(value) => value.eq_ignore_ascii_case("websocket"),
+            Option.None => false,
+        }
+        if !wants || *req.method() != http.Method.Get {
+            return Result.Err(
+                Error
+                    .new(Status { code: 426 }, "upgrade_required", "Upgrade Required")
+                    .with_header("Upgrade", "websocket"),
+            )
+        }
+        let mut config = websocket.WsConfig.default()
+        config.max_frame_size = 1048576
+        config.max_message_size = 1048576
+        Result.Ok(
+            WebSocketUpgrade {
+                request: req.__raw(),
+                memory,
+                origins: List<String>.new(),
+                any_origin: false,
+                config,
+                ping: Duration.from_secs(30),
+                idle: Duration.from_secs(90),
+            },
+        )
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Request
+    }
+}
+
+/// The sending half. Clones share the connection, so several tasks may send; each message goes out whole.
+///
+/// ```
+/// fn greet(sender: &mut turnip.SocketSender): bool {
+///     sender.send_text("hello")
+/// }
+/// ```
+struct SocketSender {
+    // Exactly one of the two: the socket's half, or the test client's queue.
+    priv wire: Option<websocket.WsSender>,
+    priv memory: Option<Channel<Message>>,
+    priv closed: Shared<AtomicBool>,
+}
+
+SocketSender {
+    /// Another handle to the same connection.
+    ///
+    /// ```
+    /// fn two(sender: &turnip.SocketSender): turnip.SocketSender {
+    ///     sender.clone()
+    /// }
+    /// ```
+    fn clone(&self): SocketSender {
+        let wire = match self.wire {
+            Option.Some(wire) => Option.Some(wire.clone()),
+            Option.None => Option.None,
+        }
+        let memory = match self.memory {
+            Option.Some(queue) => Option.Some(queue.clone()),
+            Option.None => Option.None,
+        }
+        SocketSender { wire, memory, closed: self.closed.clone() }
+    }
+
+    /// Sends a message; `false` when the connection is gone or closing. A peer that reads too slowly makes this wait
+    /// up to the write timeout and then fail.
+    ///
+    /// ```
+    /// fn f(sender: &mut turnip.SocketSender, message: websocket.Message): bool {
+    ///     sender.send(message)
+    /// }
+    /// ```
+    fn send(&mut self, message: Message): bool {
+        if self.closed.get().load() {
+            return false
+        }
+        let sent = match self.wire.take() {
+            Option.Some(mut wire) => {
+                let sent = write_wire(&mut wire, message)
+                self.wire = Option.Some(wire)
+                sent
+            }
+            Option.None => match self.memory {
+                Option.Some(queue) => queue.send(message).is_ok(),
+                Option.None => false,
+            }
+        }
+        if !sent {
+            self.closed.get().store(true)
+        }
+        sent
+    }
+
+    /// Sends text.
+    ///
+    /// ```
+    /// fn f(sender: &mut turnip.SocketSender) {
+    ///     let _ = sender.send_text("a")
+    /// }
+    /// ```
+    fn send_text(&mut self, text: str): bool {
+        self.send(Message.Text(text.to_string()))
+    }
+
+    /// Sends bytes.
+    ///
+    /// ```
+    /// fn f(sender: &mut turnip.SocketSender) {
+    ///     let _ = sender.send_binary("a".as_bytes())
+    /// }
+    /// ```
+    fn send_binary(&mut self, data: [u8]): bool {
+        let mut bytes = List<u8>.new()
+        bytes.extend_from_slice(data)
+        self.send(Message.Binary(bytes))
+    }
+
+    /// Sends a value as a JSON text message.
+    ///
+    /// ```
+    /// fn f(sender: &mut turnip.SocketSender) {
+    ///     let _ = sender.send_json(&7)
+    /// }
+    /// ```
+    fn send_json<T: Serialize>(&mut self, value: &T): bool {
+        match json.to_string(value) {
+            Result.Ok(text) => self.send(Message.Text(text)),
+            Result.Err(_) => false,
+        }
+    }
+
+    /// Sends a ping.
+    ///
+    /// ```
+    /// fn f(sender: &mut turnip.SocketSender) {
+    ///     let _ = sender.ping()
+    /// }
+    /// ```
+    fn ping(&mut self): bool {
+        if self.wire.is_some() {
+            return self.send(Message.Ping(List<u8>.new()))
+        }
+        // A memory peer is never silent.
+        !self.closed.get().load()
+    }
+
+    /// Ends the connection with a code and a reason; later sends fail. Closing again does nothing.
+    ///
+    /// ```
+    /// use websocket
+    /// fn f(sender: &mut turnip.SocketSender) {
+    ///     sender.close(websocket.CloseCode.Normal, "bye")
+    /// }
+    /// ```
+    fn close(&mut self, code: CloseCode, reason: str) {
+        if self.closed.get().load() {
+            return
+        }
+        let frame = websocket.CloseFrame { code, reason: reason.to_string() }
+        let _ = self.send(Message.Close(Option.Some(frame)))
+        self.closed.get().store(true)
+        if let Option.Some(queue) = self.memory {
+            queue.close()
+        }
+    }
+
+    /// Whether the connection is closed or closing.
+    ///
+    /// ```
+    /// fn f(sender: &turnip.SocketSender): bool {
+    ///     sender.is_closed()
+    /// }
+    /// ```
+    fn is_closed(&self): bool {
+        self.closed.get().load()
+    }
+}
+
+/// The receiving half.
+///
+/// ```
+/// fn drain(receiver: &mut turnip.SocketReceiver) {
+///     while let Option.Some(_) = receiver.recv() {}
+/// }
+/// ```
+struct SocketReceiver {
+    priv wire: Option<websocket.WsReceiver>,
+    priv memory: Option<Channel<Message>>,
+    priv sender: SocketSender,
+    priv idle: Duration,
+}
+
+SocketReceiver {
+    /// The next text or binary message. `None` when the connection is over: the peer closed it, it was silent longer
+    /// than the idle timeout, it broke the protocol, or the server is shutting down (it is then closed with 1001).
+    ///
+    /// ```
+    /// fn f(receiver: &mut turnip.SocketReceiver) {
+    ///     let _ = receiver.recv()
+    /// }
+    /// ```
+    fn recv(&mut self): Option<Message> {
+        let mut heard = Instant.now()
+        let step = Duration.from_millis(200)
+        loop {
+            let mut stopping = false
+            let found = match self.wire.take() {
+                Option.Some(mut wire) => {
+                    stopping = wire.is_shutting_down()
+                    wire.set_read_timeout(Option.Some(step))
+                    let read = wire.try_recv()
+                    self.wire = Option.Some(wire)
+                    match read {
+                        Result.Ok(found) => found,
+                        Result.Err(_) => return Option.None,
+                    }
+                }
+                Option.None => {
+                    match self.memory {
+                        Option.Some(queue) => match queue.recv_timeout(step) {
+                            TryRecv.Value(message) => Option.Some(message),
+                            TryRecv.Empty => Option.None,
+                            TryRecv.Closed => return Option.None,
+                        }
+                        Option.None => return Option.None,
+                    }
+                }
+            }
+            if stopping {
+                self.sender.close(CloseCode.GoingAway, "the server is shutting down")
+                return Option.None
+            }
+            match found {
+                Option.Some(message) => match message {
+                    Message.Text(_) | Message.Binary(_) => return Option.Some(message),
+                    Message.Close(_) => return Option.None,
+                    Message.Ping(_) | Message.Pong(_) => heard = Instant.now(),
+                }
+                Option.None => {}
+            }
+            if self.idle.as_millis() > 0 && heard.elapsed() >= self.idle {
+                self.sender.close(CloseCode.GoingAway, "idle")
+                return Option.None
+            }
+        }
+    }
+
+    /// The next message as a `T` from JSON text. `None` when the connection is over; `Some(Err)` for a message that is
+    /// not a `T`, after which the connection goes on.
+    ///
+    /// ```
+    /// fn f(receiver: &mut turnip.SocketReceiver) {
+    ///     let _ = receiver.recv_json<u32>()
+    /// }
+    /// ```
+    fn recv_json<T: Deserialize>(&mut self): Option<Result<T, Error>> {
+        let message = self.recv()?
+        Option.Some(parse<T>(message))
+    }
+}
+
+priv fn parse<T: Deserialize>(message: Message): Result<T, Error> {
+    let Message.Text(text) = message else {
+        return Result.Err(Error.bad_request("expected a text message"))
+    }
+    match json.from_str<T>(text.as_str()) {
+        Result.Ok(value) => Result.Ok(value),
+        Result.Err(e) => Result.Err(Error.bad_request(format("{}", e).as_str())),
+    }
+}
+
+/// A WebSocket connection of a handler. `split` gives halves for two tasks.
+///
+/// ```
+/// fn chat(socket: turnip.Socket) {
+///     let (receiver, sender) = socket.split()
+///     let mut receiver = receiver
+///     let mut sender = sender
+///     while let Option.Some(message) = receiver.recv() {
+///         let _ = sender.send(message)
+///     }
+/// }
+/// ```
+struct Socket {
+    priv receiver: SocketReceiver,
+    priv sender: SocketSender,
+}
+
+Socket {
+    fn __wire(socket: websocket.WebSocket, idle: Duration): Socket {
+        let (receiver, sender) = socket.split()
+        Socket.of(Option.Some(receiver), Option.Some(sender), Option.None, Option.None, idle)
+    }
+
+    fn __memory(peer: MemoryPeer, idle: Duration): Socket {
+        Socket.of(Option.None, Option.None, Option.Some(peer.to_server.clone()), Option.Some(peer.to_client.clone()), idle)
+    }
+
+    priv fn of(
+        receiver: Option<websocket.WsReceiver>,
+        sender: Option<websocket.WsSender>,
+        from_client: Option<Channel<Message>>,
+        to_client: Option<Channel<Message>>,
+        idle: Duration,
+    ): Socket {
+        let sender = SocketSender { wire: sender, memory: to_client, closed: Shared.new(AtomicBool.new(false)) }
+        let receiver = SocketReceiver { wire: receiver, memory: from_client, sender: sender.clone(), idle }
+        Socket { receiver, sender }
+    }
+
+    /// The halves.
+    ///
+    /// ```
+    /// fn f(socket: turnip.Socket) {
+    ///     let (receiver, sender) = socket.split()
+    /// }
+    /// ```
+    fn split(self): (SocketReceiver, SocketSender) {
+        (self.receiver, self.sender)
+    }
+
+    /// `SocketReceiver.recv`.
+    ///
+    /// ```
+    /// fn f(socket: &mut turnip.Socket) {
+    ///     let _ = socket.recv()
+    /// }
+    /// ```
+    fn recv(&mut self): Option<Message> {
+        self.receiver.recv()
+    }
+
+    /// `SocketReceiver.recv_json`.
+    ///
+    /// ```
+    /// fn f(socket: &mut turnip.Socket) {
+    ///     let _ = socket.recv_json<u32>()
+    /// }
+    /// ```
+    fn recv_json<T: Deserialize>(&mut self): Option<Result<T, Error>> {
+        self.receiver.recv_json<T>()
+    }
+
+    /// `SocketSender.send`.
+    ///
+    /// ```
+    /// fn f(socket: &mut turnip.Socket, message: websocket.Message) {
+    ///     let _ = socket.send(message)
+    /// }
+    /// ```
+    fn send(&mut self, message: Message): bool {
+        self.sender.send(message)
+    }
+
+    /// `SocketSender.send_text`.
+    ///
+    /// ```
+    /// fn f(socket: &mut turnip.Socket) {
+    ///     let _ = socket.send_text("x")
+    /// }
+    /// ```
+    fn send_text(&mut self, text: str): bool {
+        self.sender.send_text(text)
+    }
+
+    /// `SocketSender.send_json`.
+    ///
+    /// ```
+    /// fn f(socket: &mut turnip.Socket) {
+    ///     let _ = socket.send_json(&1)
+    /// }
+    /// ```
+    fn send_json<T: Serialize>(&mut self, value: &T): bool {
+        self.sender.send_json(value)
+    }
+
+    /// `SocketSender.close`.
+    ///
+    /// ```
+    /// use websocket
+    /// fn f(socket: &mut turnip.Socket) {
+    ///     socket.close(websocket.CloseCode.Normal, "done")
+    /// }
+    /// ```
+    fn close(&mut self, code: CloseCode, reason: str) {
+        self.sender.close(code, reason)
+    }
+}
+
+Request {
+    fn __raw(&self): http.ServerRequest {
+        self.raw.clone()
+    }
+}

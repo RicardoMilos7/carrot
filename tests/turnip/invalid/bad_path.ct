@@ -1,0 +1,13 @@
+// a route path that does not parse
+use turnip.{App, Controller, get, post, routes}
+
+struct C : Controller {}
+
+C {
+    #[get("/a/:")]
+    fn index(&self) {}
+}
+
+fn main() {
+    let _ = App.new().controller<C>()
+}

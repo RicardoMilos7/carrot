@@ -1,0 +1,67 @@
+// The cookie session store: the record travels in the cookie, encrypted.
+
+use json
+
+use cookies_jar.CookieKeys
+use session.{SessionChanges, SessionRecord, SessionStore}
+
+/// Sessions held by the browser, sealed with `keys` and bound to the cookie's name. No server state, so `destroy` and
+/// `rotate` cannot revoke a copy of an old cookie: it stays valid until it expires. Use a server store when logging
+/// out must end a stolen session. The record must fit a cookie (about 3 kB of values).
+///
+/// ```
+/// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
+/// let store = turnip.CookieSessionStore.new(keys)
+/// let token = store.create(&turnip.SessionRecord.new(1), 60).unwrap()
+/// assert_eq(store.load(token.as_str()).unwrap().unwrap().created, 1)
+/// assert(store.load("forged").unwrap().is_none())
+/// ```
+struct CookieSessionStore : Clone {
+    priv keys: CookieKeys,
+}
+
+CookieSessionStore {
+    /// A store sealing with `keys`.
+    ///
+    /// ```
+    /// let _ = turnip.CookieSessionStore.new(turnip.CookieKeys.new("k".repeat(32).as_bytes()))
+    /// ```
+    fn new(keys: CookieKeys): CookieSessionStore {
+        CookieSessionStore { keys }
+    }
+
+    priv fn pack(&self, record: &SessionRecord): Result<String, String> {
+        let text = json.to_string(record).map_err(|e| { format("{}", e) })?
+        let sealed = self.keys.seal("session", text.as_str())
+        if sealed.len() > 3900 {
+            return Result.Err("the session is too large for a cookie".to_string())
+        }
+        Result.Ok(sealed)
+    }
+}
+
+CookieSessionStore : SessionStore {
+    fn load(&self, token: str): Result<Option<SessionRecord>, String> {
+        let Option.Some(text) = self.keys.open("session", token) else {
+            return Result.Ok(Option.None)
+        }
+        Result.Ok(json.from_str<SessionRecord>(text.as_str()).ok())
+    }
+
+    fn create(&self, record: &SessionRecord, _ttl: i64): Result<String, String> {
+        self.pack(record)
+    }
+
+    fn update(&self, token: str, changes: &SessionChanges, seen: i64, _ttl: i64): Result<Option<String>, String> {
+        let Option.Some(mut record) = self.load(token)? else {
+            return Result.Ok(Option.None)
+        }
+        changes.apply(&mut record)
+        record.seen = seen
+        Result.Ok(Option.Some(self.pack(&record)?))
+    }
+
+    fn delete(&self, _token: str): Result<(), String> {
+        Result.Ok(())
+    }
+}

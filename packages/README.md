@@ -150,6 +150,9 @@ Official packages today:
 - `template` — a text and HTML template engine: interpolation, conditionals, loops, includes, inheritance, filters,
   contextual auto-escaping, and errors with the template name, line, and column (issue #546; `spec/template.md`,
   `packages/template/README.md`).
+- `turnip` — the web framework: annotated controllers and function routes, extractors, a radix router, dependency
+  injection, layers, configuration, problem-details errors, and a socket-free test client, on `http` (issue #664;
+  `spec/turnip.md`, `packages/turnip/README.md`). An experiment, not a security claim.
 - [`tui`](tui/README.md) — native terminal sessions, task-driven input, double-buffered rendering, layout, widgets, charts and headless tests (issue #270).
 - `console` — small terminal helpers: ANSI styles with `NO_COLOR`/`CLICOLOR_FORCE` and Windows virtual-terminal mode,
   Unicode display width, terminal size and tty checks, task-redrawn progress bars, spinners, multi-bar displays,

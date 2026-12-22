@@ -1,0 +1,181 @@
+// Validation of extracted values (TN10): `Violations`, the `Validate` interface, and the checks that `Json<T>`,
+// `Form<T>`, and `Query<T>` run before a handler. The field rules are in `validate_annotations.ct`, the walk over a
+// value in `validate_engine.ct`, and translation in `validate_messages.ct`.
+
+use errors.{Error, FieldError}
+use request.Request
+use validate_engine.{Patterns, validate_value}
+use validate_messages.translate
+
+// The most violations one answer lists, so that a long wrong list cannot make a response of any size.
+priv const MAX_VIOLATIONS: usize = 1000
+
+// What a violation needs to be translated: the message's key and its named arguments.
+struct Detail : Clone, Debug {
+    key: String,
+    args: List<(String, String)>,
+}
+
+/// The wrong fields of a value. Pointers are relative to the value being checked: inside a nested value, `add("/name",
+/// ..)` records `/owner/name`.
+///
+/// ```
+/// let mut v = turnip.Violations.new()
+/// v.add("/name", "not_blank", "must not be blank")
+/// assert_eq(v.items.len(), 1)
+/// assert(!v.is_empty())
+/// ```
+struct Violations : Clone {
+    items: List<FieldError>,
+    // One entry per item, in the same order.
+    details: List<Detail>,
+    // The pointer of the value being checked, and the lengths to cut it back to.
+    priv prefix: String,
+    priv marks: List<usize>,
+    priv patterns: Option<Shared<Patterns>>,
+}
+
+Violations {
+    /// No violations.
+    ///
+    /// ```
+    /// assert(turnip.Violations.new().is_empty())
+    /// ```
+    fn new(): Violations {
+        Violations {
+            items: List<FieldError>.new(),
+            details: List<Detail>.new(),
+            prefix: String.new(),
+            marks: List<usize>.new(),
+            patterns: Option.None,
+        }
+    }
+
+    /// Records one wrong field at a JSON pointer. The message is used as it is, unless the application's message
+    /// catalog has `validation-<code>` (see `ValidationMessages`).
+    ///
+    /// ```
+    /// let mut v = turnip.Violations.new()
+    /// v.add("/age", "range", "too small")
+    /// assert_eq(v.items[0].pointer.as_str(), "/age")
+    /// ```
+    fn add(&mut self, pointer: str, code: str, message: str) {
+        let key = format("validation-{}", code)
+        self.add_message(pointer, code, message, key.as_str(), List<(String, String)>.new())
+    }
+
+    // `add`, with the catalog key and the arguments of the translated message.
+    fn add_message(
+        &mut self,
+        pointer: str,
+        code: str,
+        message: str,
+        key: str,
+        args: List<(String, String)>,
+    ) {
+        if self.items.len() >= MAX_VIOLATIONS {
+            return
+        }
+        let full = format("{}{}", self.prefix, pointer)
+        self.items.push(FieldError.new(full.as_str(), code, message))
+        self.details.push(Detail { key: key.to_string(), args })
+    }
+
+    // Steps into the member `name` of the value being checked (`~` and `/` are escaped as RFC 6901 says).
+    fn enter(&mut self, name: str) {
+        self.marks.push(self.prefix.len())
+        self.prefix.push('/')
+        for c in name.chars() {
+            match c {
+                '~' => self.prefix.push_str("~0"),
+                '/' => self.prefix.push_str("~1"),
+                else => self.prefix.push(c),
+            }
+        }
+    }
+
+    // Steps back out of the last `enter`.
+    fn leave(&mut self) {
+        if let Option.Some(length) = self.marks.pop() {
+            let kept = self.prefix.as_str()[0..length].to_string()
+            self.prefix = kept
+        }
+    }
+
+    // The regular expressions the application compiled when it was built.
+    fn patterns(&self): Option<&Patterns> {
+        match self.patterns {
+            Option.Some(shared) => Option.Some(shared.get()),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Whether nothing is wrong.
+    ///
+    /// ```
+    /// assert(turnip.Violations.new().is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.items.len() == 0
+    }
+}
+
+/// A type whose values are checked. For the field annotations (`#[length(..)]`, ..) alone, list it in the struct:
+/// `struct X : Deserialize, Validate`. For checks that involve several fields, leave it out of that list and write
+/// `X : turnip.Validate { fn rules(..) }`; the annotations are checked too. `Json<T>`, `Form<T>`, and `Query<T>` check
+/// a `T : Validate` before the handler and answer 422 with every violation.
+///
+/// ```
+/// use turnip.{Validate, length}
+/// struct Range {
+///     #[length(min: 1)] label: String,
+///     low: i32,
+///     high: i32,
+/// }
+/// Range : turnip.Validate {
+///     fn rules(&self, v: &mut turnip.Violations) {
+///         if self.low > self.high {
+///             v.add("/high", "range", "must not be less than low")
+///         }
+///     }
+/// }
+/// let bad = Range { label: String.new(), low: 2, high: 1 }
+/// let e = turnip.check_valid(&bad).unwrap_err()
+/// assert_eq(e.fields.len(), 2)
+/// ```
+interface Validate {
+    fn rules(&self, violations: &mut Violations) {
+        let _ = violations
+    }
+}
+
+/// Runs the validation of `value`; a type that does not implement `Validate` (and has no validation annotations) is
+/// valid. Messages are English.
+///
+/// ```
+/// assert(turnip.check_valid(&1).is_ok())
+/// ```
+fn check_valid<T>(value: &T): Result<(), Error> {
+    let mut violations = Violations.new()
+    validate_value<T>(value, &mut violations)
+    answer(violations)
+}
+
+// `check_valid` for an extractor: uses the application's compiled expressions and message catalog.
+fn check_request<T>(req: &Request, value: &T): Result<(), Error> {
+    let mut violations = Violations.new()
+    violations.patterns = req.resolve<Patterns>()
+    validate_value<T>(value, &mut violations)
+    if !violations.is_empty() {
+        translate(req, &mut violations)
+    }
+    answer(violations)
+}
+
+priv fn answer(violations: Violations): Result<(), Error> {
+    if violations.is_empty() {
+        Result.Ok(())
+    } else {
+        Result.Err(Error.unprocessable(violations.items))
+    }
+}

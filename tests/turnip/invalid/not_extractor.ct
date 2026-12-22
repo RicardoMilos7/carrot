@@ -1,0 +1,15 @@
+// a handler parameter that is not an extractor
+use turnip.{App, Controller, get, post, routes}
+
+struct Nope {}
+
+struct C : Controller {}
+
+C {
+    #[get("/a")]
+    fn show(&self, nope: Nope) {}
+}
+
+fn main() {
+    let _ = App.new().controller<C>()
+}

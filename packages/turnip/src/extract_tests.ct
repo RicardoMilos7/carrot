@@ -1,0 +1,109 @@
+// Extractors, responses, and errors (TN3-TN5) through the application.
+
+use std.serialize.{Deserialize, Serialize}
+use testing.TestClient
+
+use app.App
+use errors.Error
+use extract.{Form, Path, Query, Text}
+use multipart.Multipart
+use request.Request
+use response.{Html, Json, Negotiated, Redirect}
+
+struct Item : Serialize, Deserialize, Clone {
+    name: String,
+    count: u32,
+}
+
+struct Page : Deserialize {
+    page: Option<u32>,
+    tag: List<String>,
+}
+
+struct Id : Deserialize {
+    id: u32,
+}
+
+fn client(): TestClient {
+    let app = App
+        .new()
+        .post("/items", |item: Json<Item>| { Json(item.value.clone()) })
+        .post("/form", |item: Form<Item>| { format("{} {}", item.value.name, item.value.count) })
+        .get("/q", |q: Query<Page>| { format("{} {}", q.value.page orelse 1, q.value.tag.len()) })
+        .get("/p/:id", |p: Path<Id>| { format("{}", p.value.id) })
+        .get("/opt", |n: Option<Query<Id>>| { format("{}", n.is_some()) })
+        .get("/res", |n: Result<Query<Id>, Error>| { format("{}", n.is_ok()) })
+        .get("/html", || { Html("<b>x</b>") })
+        .get("/go", || { Redirect.temporary("/html") })
+        .get("/neg", || { Negotiated { value: Item { name: "a".to_string(), count: 1 } } })
+        .get("/fail", |_req: &Request| { Result<String, Error>.Err(Error.internal("database password is hunter2")) })
+        .post("/upload", |form: Multipart| {
+            let part = form.part("doc").unwrap()
+            format("{} {} {}", form.field("title").unwrap(), part.file_name.clone().unwrap(), part.text().unwrap())
+        })
+    TestClient.new(app)
+}
+
+test "a JSON body is read and written" {
+    let item = Item { name: "nail".to_string(), count: 3 }
+    client().post("/items").json(&item).send().expect_json(&item).expect_header("Content-Type", "application/json")
+}
+
+test "a wrong content type is 415 and malformed JSON is 400 with the place" {
+    client().post("/items").text("{{}}").send().expect_status(415)
+    client()
+        .post("/items")
+        .header("Content-Type", "application/json")
+        .bytes("{{\n  x".as_bytes())
+        .send()
+        .expect_status(400)
+        .expect_contains("2")
+}
+
+test "forms, queries, and path structs" {
+    client().post("/form").form([("name", "a b"), ("count", "2")]).send().expect_text("a b 2")
+    client().get("/q?page=2&tag=a&tag=b").send().expect_text("2 2")
+    client().get("/q").send().expect_text("1 0")
+    client().get("/q?page=x").send().expect_status(400)
+    client().get("/p/7").send().expect_text("7")
+    client().get("/p/x").send().expect_status(404)
+}
+
+test "`Option` is `None` only when absent and `Result` takes the error" {
+    client().get("/opt").send().expect_text("false")
+    client().get("/opt?id=1").send().expect_text("true")
+    client().get("/opt?id=x").send().expect_status(400)
+    client().get("/res?id=x").send().expect_text("false")
+}
+
+test "HTML, redirects, and negotiation" {
+    client().get("/html").send().expect_header("Content-Type", "text/html; charset=utf-8")
+    client().get("/go").send().expect_status(307).expect_header("Location", "/html")
+    client().get("/neg").header("Accept", "application/json").send().expect_status(200)
+    client().get("/neg").header("Accept", "text/plain").send().expect_status(406)
+}
+
+test "an internal cause is not shown outside dev" {
+    let response = client().get("/fail").send().expect_status(500)
+    assert(!response.text().contains("hunter2"), "{}", response.text())?
+    let page = client().get("/fail").header("Accept", "text/html").send()
+    assert(!page.text().contains("hunter2"))?
+    page.expect_header("Content-Type", "text/html; charset=utf-8")
+}
+
+test "multipart parts and limits" {
+    client()
+        .post("/upload")
+        .multipart([("title", "t")], [("doc", "a.txt", "content")])
+        .send()
+        .expect_text(
+            "t a.txt content",
+        )
+    let app = App.new().set("multipart.max_part_bytes", "3").post("/", |_form: Multipart| {})
+    TestClient.new(app).post("/").multipart([], [("doc", "a", "too long")]).send().expect_status(413)
+}
+
+test "a body over the limit is 413" {
+    let app = App.new().set("server.max_body_bytes", "4").post("/", |t: Text| { t.value })
+    TestClient.new(app).post("/").text("12345").send().expect_status(413)
+}

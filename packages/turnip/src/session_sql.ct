@@ -1,0 +1,150 @@
+// The SQL session store, over any `db` driver.
+
+use db.{Connection, Connector, DbError, Pool, PoolConfig, Value}
+use json
+
+use csrf.random_token
+use session.{SessionChanges, SessionRecord, SessionStore}
+use session_memory.key_of
+
+/// The table a `SqlSessionStore` needs.
+///
+/// ```
+/// assert(turnip.session_sql.SCHEMA.contains("turnip_sessions"))
+/// ```
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS turnip_sessions (id VARCHAR(64) PRIMARY KEY, data TEXT NOT NULL, expires BIGINT NOT NULL)"
+
+/// Sessions in the table `turnip_sessions` of a database, keyed by the token's hash. Changes are merged by reading and
+/// updating the row, never inserting it again, so a destroyed session stays destroyed. `dollar` selects `$1`
+/// placeholders (PostgreSQL) instead of `?`. Expired rows are removed with `sweep`.
+///
+/// ```
+/// use sqlite
+/// use turnip.SqlSessionStore
+/// let store = SqlSessionStore<sqlite.Options>.new(sqlite.Options.new(":memory:"), false)
+/// store.migrate().unwrap()
+/// ```
+struct SqlSessionStore<K: Connector> {
+    priv pool: Pool<K>,
+    priv dollar: bool,
+}
+
+SqlSessionStore<K>
+where
+    K: Connector,
+    K.Conn: Connection,
+{
+    /// A store over a pool of `connector`.
+    ///
+    /// ```
+    /// use sqlite
+    /// use turnip.SqlSessionStore
+    /// let _ = SqlSessionStore<sqlite.Options>.new(sqlite.Options.new(":memory:"), false)
+    /// ```
+    fn new(connector: K, dollar: bool): SqlSessionStore<K> {
+        SqlSessionStore<K> { pool: Pool.new(connector, PoolConfig.new()), dollar }
+    }
+
+    /// Creates the table if it is missing.
+    ///
+    /// ```
+    /// use sqlite
+    /// use turnip.SqlSessionStore
+    /// assert(SqlSessionStore<sqlite.Options>.new(sqlite.Options.new(":memory:"), false).migrate().is_ok())
+    /// ```
+    fn migrate(&self): Result<(), String> {
+        let _ = self.run(SCHEMA, List<Value>.new())?
+        Result.Ok(())
+    }
+
+    /// Deletes the rows that expired before `now` (seconds) and returns how many.
+    ///
+    /// ```
+    /// use sqlite
+    /// use turnip.SqlSessionStore
+    /// let store = SqlSessionStore<sqlite.Options>.new(sqlite.Options.new(":memory:"), false)
+    /// store.migrate().unwrap()
+    /// assert_eq(store.sweep(100).unwrap(), 0)
+    /// ```
+    fn sweep(&self, now: i64): Result<u64, String> {
+        let sql = self.sql("DELETE FROM turnip_sessions WHERE expires < ?")
+        self.run(sql.as_str(), [Value.from(now)].to_list())
+    }
+
+    priv fn sql(&self, text: str): String {
+        if !self.dollar {
+            return text.to_string()
+        }
+        let mut out = String.new()
+        let mut n: u32 = 0
+        for c in text.chars() {
+            if c == '?' {
+                n = n + 1
+                out.push_str(format("${}", n).as_str())
+            } else {
+                out.push(c)
+            }
+        }
+        out
+    }
+
+    priv fn run(&self, sql: str, params: List<Value>): Result<u64, String> {
+        let mut conn = self.pool.get().map_err(|e| format("{}", e))?
+        let done = conn.execute(sql, params.as_slice()).map_err(|e| format("{}", e))?
+        Result.Ok(done.rows_affected)
+    }
+}
+
+SqlSessionStore<K> : SessionStore
+where
+    K: Connector,
+    K.Conn: Connection,
+{
+    fn load(&self, token: str): Result<Option<SessionRecord>, String> {
+        let sql = self.sql("SELECT data FROM turnip_sessions WHERE id = ?")
+        let params = [Value.from(key_of(token))].to_list()
+        let mut conn = self.pool.get().map_err(|e| format("{}", e))?
+        let rows = conn.query(sql.as_str(), params.as_slice()).map_err(|e: DbError| { format("{}", e) })?
+        if rows.is_empty() {
+            return Result.Ok(Option.None)
+        }
+        let text = rows
+            .first()
+            .map_err(|e: DbError| { format("{}", e) })?
+            .text(0)
+            .map_err(
+                |e: DbError| { format("{}", e) },
+            )?
+        Result.Ok(json.from_str<SessionRecord>(text.as_str()).ok())
+    }
+
+    fn create(&self, record: &SessionRecord, ttl: i64): Result<String, String> {
+        let token = random_token()
+        let text = json.to_string(record).map_err(|e| { format("{}", e) })?
+        let sql = self.sql("INSERT INTO turnip_sessions (id, data, expires) VALUES (?, ?, ?)")
+        let params = [Value.from(key_of(token.as_str())), Value.from(text), Value.from(record.seen + ttl)].to_list()
+        let _ = self.run(sql.as_str(), params)?
+        Result.Ok(token)
+    }
+
+    fn update(&self, token: str, changes: &SessionChanges, seen: i64, ttl: i64): Result<Option<String>, String> {
+        let Option.Some(mut record) = self.load(token)? else {
+            return Result.Ok(Option.None)
+        }
+        changes.apply(&mut record)
+        record.seen = seen
+        let text = json.to_string(&record).map_err(|e| { format("{}", e) })?
+        let sql = self.sql("UPDATE turnip_sessions SET data = ?, expires = ? WHERE id = ?")
+        let params = [Value.from(text), Value.from(seen + ttl), Value.from(key_of(token))].to_list()
+        if self.run(sql.as_str(), params)? == 0 {
+            return Result.Ok(Option.None)
+        }
+        Result.Ok(Option.Some(token.to_string()))
+    }
+
+    fn delete(&self, token: str): Result<(), String> {
+        let sql = self.sql("DELETE FROM turnip_sessions WHERE id = ?")
+        let _ = self.run(sql.as_str(), [Value.from(key_of(token))].to_list())?
+        Result.Ok(())
+    }
+}

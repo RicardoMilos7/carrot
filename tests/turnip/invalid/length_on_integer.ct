@@ -1,0 +1,12 @@
+// `length` on a number
+use turnip.{App, Json, length}
+use std.serialize.Deserialize
+use turnip.Validate
+
+struct Body : Deserialize, Validate {
+    #[length(min: 1)] age: u32,
+}
+
+fn main() {
+    let _ = App.new().post("/", |_body: Json<Body>| {})
+}

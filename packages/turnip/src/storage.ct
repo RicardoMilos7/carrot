@@ -1,0 +1,416 @@
+// File storage for uploads: a `Storage` of values by key, on the local disk, with signed temporary URLs.
+
+use std.marker.{Send, Sync}
+use std.rw.{Read, Write}
+
+use http
+
+use auth_tokens.{sign_url, verify_url}
+use clock.Clock
+use cookies_jar.CookieKeys
+use csrf.random_token
+use errors.Error
+use request.Request
+use response.Response
+use statuses.Status
+
+/// Values by key, such as `avatars/42.png`. A key is relative, `/`-separated, and never a path out of the store.
+///
+/// ```
+/// use turnip.Storage
+/// let dir = "store-interface"
+/// let store = turnip.LocalStorage.new(dir, "/files", turnip.CookieKeys.new("k".repeat(32).as_bytes())).unwrap()
+/// store.put("a/b.txt", "hi".as_bytes()).unwrap()
+/// assert_eq(store.get("a/b.txt").unwrap().unwrap().len(), 2)
+/// ```
+interface Storage {
+    /// Writes a value, replacing any; readers see the old or the new one.
+    ///
+    /// ```
+    /// fn save(store: &turnip.LocalStorage): Result<(), turnip.Error> {
+    ///     store.put("k", "v".as_bytes())
+    /// }
+    /// ```
+    fn put(&self, key: str, data: [u8]): Result<(), Error>
+
+    /// The value, `None` when there is none.
+    ///
+    /// ```
+    /// fn load(store: &turnip.LocalStorage): Result<Option<List<u8>>, turnip.Error> {
+    ///     store.get("k")
+    /// }
+    /// ```
+    fn get(&self, key: str): Result<Option<List<u8>>, Error>
+
+    /// Removes a value; whether there was one.
+    ///
+    /// ```
+    /// fn remove(store: &turnip.LocalStorage): Result<bool, turnip.Error> {
+    ///     store.delete("k")
+    /// }
+    /// ```
+    fn delete(&self, key: str): Result<bool, Error>
+
+    /// The size in bytes, `None` when there is no value.
+    ///
+    /// ```
+    /// fn bytes(store: &turnip.LocalStorage): Result<Option<u64>, turnip.Error> {
+    ///     store.size("k")
+    /// }
+    /// ```
+    fn size(&self, key: str): Result<Option<u64>, Error>
+
+    /// The URL of a value, which `LocalStorage.serve` answers only when signed.
+    ///
+    /// ```
+    /// fn link(store: &turnip.LocalStorage): Result<String, turnip.Error> {
+    ///     store.url("k")
+    /// }
+    /// ```
+    fn url(&self, key: str): Result<String, Error>
+
+    /// The URL of a value that works for `ttl`.
+    ///
+    /// ```
+    /// fn link(store: &turnip.LocalStorage): Result<String, turnip.Error> {
+    ///     store.temporary_url("k", Duration.from_secs(60))
+    /// }
+    /// ```
+    fn temporary_url(&self, key: str, ttl: Duration): Result<String, Error>
+}
+
+/// Whether `key` may name a stored value: up to 1024 bytes, `/`-separated parts of at most 255 bytes, none empty,
+/// starting with a dot, ending with a dot or space, holding `\ : * ? " < > |` or a control byte, or a Windows device
+/// name.
+///
+/// ```
+/// assert(turnip.is_storage_key("a/b.png"))
+/// assert(!turnip.is_storage_key("../etc/passwd") && !turnip.is_storage_key("a//b"))
+/// ```
+fn is_storage_key(key: str): bool {
+    if key.len() == 0 || key.len() > 1024 {
+        return false
+    }
+    for part in key.split("/") {
+        if part.len() == 0 || part.len() > 255 {
+            return false
+        }
+        if part.starts_with(".") || part.ends_with(".") || part.ends_with(" ") {
+            return false
+        }
+        for b in part.bytes() {
+            if b < 32 || b == 127 || "\\:*?\"<>|".bytes().any(|c| { c == b }) {
+                return false
+            }
+        }
+        let stem = match part.find('.') {
+            Option.Some(dot) => part[0..dot],
+            Option.None => part,
+        }
+        if is_device(stem.to_lowercase().as_str()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_device(name: str): bool {
+    match name {
+        "con" | "prn" | "aux" | "nul" => true,
+        "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9" => true,
+        "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9" => true,
+        else => false,
+    }
+}
+
+// Whether the canonical `path` is `root` or below it.
+priv fn under(root: str, path: str): bool {
+    if !path.starts_with(root) {
+        return false
+    }
+    path.len() == root.len() || path[root.len()..path.len()].starts_with("/")
+        || path[root.len()..path.len()].starts_with("\\")
+}
+
+priv fn refused(key: str): Error {
+    Error.new(Status.BAD_REQUEST, "invalid_key", "Bad Request").with_detail(format("`{}` is not a storage key", key).as_str())
+}
+
+/// Files under one directory. A symbolic link that leads out of it is refused. Signed URLs are `base_url` followed by
+/// the key, answered by `serve`.
+///
+/// ```
+/// use turnip.Storage
+/// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
+/// let store = turnip.LocalStorage.new("store-local", "/files", keys).unwrap()
+/// store.put("x.txt", "x".as_bytes()).unwrap()
+/// assert(store.temporary_url("x.txt", Duration.from_secs(60)).unwrap().contains("signature="))
+/// ```
+struct LocalStorage {
+    root: String,
+    base_url: String,
+    priv keys: CookieKeys,
+    priv clock: Clock,
+}
+
+unsafe LocalStorage : Send {}
+unsafe LocalStorage : Sync {}
+
+LocalStorage {
+    /// Over the directory `dir`, created when it is not there. `base_url` is the path `serve` answers under.
+    ///
+    /// ```
+    /// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
+    /// assert(turnip.LocalStorage.new("store-new", "/files", keys).is_ok())
+    /// ```
+    fn new(dir: str, base_url: str, keys: CookieKeys): Result<LocalStorage, Error> {
+        fs.create_dir_all(dir)?
+        let root = fs.canonicalize(dir)?
+        let base = if base_url.ends_with("/") { base_url[0..base_url.len() - 1] } else { base_url }
+        Result.Ok(LocalStorage { root, base_url: base.to_string(), keys, clock: Clock.system() })
+    }
+
+    /// Reads the time of signed URLs from `clock`.
+    ///
+    /// ```
+    /// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
+    /// let _ = turnip.LocalStorage.new("store-clock", "/f", keys).unwrap().with_clock(turnip.Clock.manual(0))
+    /// ```
+    fn with_clock(self, clock: Clock): LocalStorage {
+        let mut s = self
+        s.clock = clock
+        s
+    }
+
+    // The file of `key`, refused when its existing part leads outside the root.
+    priv fn path(&self, key: str): Result<String, Error> {
+        if !is_storage_key(key) {
+            return Result.Err(refused(key))
+        }
+        let full = format("{}/{}", self.root, key)
+        let mut existing = full.clone()
+        while !fs.exists(existing.as_str()) {
+            let Option.Some(cut) = last_slash(existing.as_str()) else {
+                return Result.Err(refused(key))
+            }
+            let shorter = existing.as_str()[0..cut].to_string()
+            existing = shorter
+        }
+        let real = fs.canonicalize(existing.as_str())?
+        if !under(self.root.as_str(), real.as_str()) {
+            return Result.Err(refused(key))
+        }
+        Result.Ok(full)
+    }
+
+    /// Writes a value read from `source`, refusing one over `max` bytes, and returns its size.
+    ///
+    /// ```
+    /// use std.rw.Cursor
+    /// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
+    /// let store = turnip.LocalStorage.new("store-stream", "/f", keys).unwrap()
+    /// let mut source = Cursor.from_text("abc")
+    /// assert_eq(store.put_stream<Cursor>("a", &mut source, 10).unwrap(), 3)
+    /// ```
+    fn put_stream<R: Read>(&self, key: str, source: &mut R, max: u64): Result<u64, Error> {
+        let path = self.path(key)?
+        let temp = self.temp_beside(path.as_str())?
+        let written = copy_bounded<R>(source, temp.as_str(), max)
+        match written {
+            Result.Ok(n) => {
+                fs.rename(temp.as_str(), path.as_str())?
+                Result.Ok(n)
+            }
+            Result.Err(e) => {
+                let _ = fs.remove_file(temp.as_str())
+                Result.Err(e)
+            }
+        }
+    }
+
+    // A new name in the directory of `path`, which is created. Keys cannot start with a dot.
+    priv fn temp_beside(&self, path: str): Result<String, Error> {
+        let Option.Some(cut) = last_slash(path) else {
+            return Result.Err(Error.internal("a stored path has no directory"))
+        }
+        let dir = path[0..cut]
+        fs.create_dir_all(dir)?
+        let real = fs.canonicalize(dir)?
+        if !under(self.root.as_str(), real.as_str()) {
+            return Result.Err(Error.internal("a stored directory leads outside the store"))
+        }
+        Result.Ok(format("{}/.tmp-{}", dir, random_token()))
+    }
+
+    /// Answers a request for a signed URL with the file, as a download: 403 when the signature is wrong or has
+    /// expired, 404 when there is no such file.
+    ///
+    /// ```
+    /// fn route(store: &turnip.LocalStorage, req: &turnip.Request): turnip.Response {
+    ///     store.serve(req)
+    /// }
+    /// ```
+    fn serve(&self, req: &Request): Response {
+        if !verify_url(&self.keys, req, self.clock.now_secs()) {
+            return Response.from_error(Error.forbidden("the link is not valid or has expired"))
+        }
+        let prefix = format("{}/", self.base_url)
+        let path = req.path()
+        if !path.starts_with(prefix.as_str()) {
+            return Response.from_error(Error.not_found("no such file"))
+        }
+        let Result.Ok(key) = encoding.url_decode(path[prefix.len()..path.len()]) else {
+            return Response.from_error(Error.not_found("no such file"))
+        }
+        let Result.Ok(file) = self.path(key.as_str()) else {
+            return Response.from_error(Error.not_found("no such file"))
+        }
+        let is_file = match fs.metadata(file.as_str()) {
+            Result.Ok(m) => m.kind == fs.FileKind.File,
+            Result.Err(_) => false,
+        }
+        if !is_file {
+            return Response.from_error(Error.not_found("no such file"))
+        }
+        let Result.Ok(open) = fs.File.open(file.as_str()) else {
+            return Response.from_error(Error.not_found("no such file"))
+        }
+        let name = match last_slash(key.as_str()) {
+            Option.Some(cut) => key.as_str()[cut + 1..key.len()],
+            Option.None => key.as_str(),
+        }
+        Response
+            .stream(content_type(name), FileSource { file: open })
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header(
+                "Content-Disposition",
+                format("attachment; filename*=UTF-8''{}", encoding.url_encode(name)).as_str(),
+            )
+    }
+
+    priv fn link(&self, key: str, expires: i64): Result<String, Error> {
+        if !is_storage_key(key) {
+            return Result.Err(refused(key))
+        }
+        let mut path = self.base_url.clone()
+        for part in key.split("/") {
+            path.push('/')
+            path.push_str(encoding.url_encode(part).as_str())
+        }
+        Result.Ok(sign_url(&self.keys, path.as_str(), expires))
+    }
+}
+
+priv fn last_slash(path: str): Option<usize> {
+    let bytes = path.as_bytes()
+    let mut i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == 47 || bytes[i] == 92 {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn copy_bounded<R: Read>(source: &mut R, path: str, max: u64): Result<u64, Error> {
+    let mut out = fs.File.create(path)?
+    let mut total: u64 = 0
+    let mut chunk = List<u8>.new()
+    loop {
+        chunk.clear()
+        let n = source.read(&mut chunk, 65536)?
+        if n == 0 {
+            return Result.Ok(total)
+        }
+        total += n as u64
+        if total > max {
+            return Result.Err(
+                Error.new(Status.PAYLOAD_TOO_LARGE, "body_too_large", "Payload Too Large"),
+            )
+        }
+        out.write_all(chunk.as_slice())?
+    }
+}
+
+priv fn content_type(name: str): str {
+    let lower = name.to_lowercase()
+    let pairs = [
+        (".txt", "text/plain; charset=utf-8"),
+        (".json", "application/json"),
+        (".csv", "text/csv; charset=utf-8"),
+        (".pdf", "application/pdf"),
+        (".png", "image/png"),
+        (".jpg", "image/jpeg"),
+        (".jpeg", "image/jpeg"),
+        (".gif", "image/gif"),
+        (".webp", "image/webp"),
+        (".zip", "application/zip"),
+    ]
+    for (suffix, kind) in pairs {
+        if lower.ends_with(suffix) {
+            return kind
+        }
+    }
+    "application/octet-stream"
+}
+
+priv struct FileSource {
+    file: fs.File,
+}
+
+FileSource : http.BodySource {
+    fn next(&mut self, out: &mut List<u8>): Result<bool, http.HttpError> {
+        match self.file.read(out, 65536) {
+            Result.Ok(n) => Result.Ok(n > 0),
+            Result.Err(e) => Result.Err(http.HttpError.Io { op: "reading a stored file".to_string(), reason: format("{}", e) }),
+        }
+    }
+}
+
+LocalStorage : Storage {
+    fn put(&self, key: str, data: [u8]): Result<(), Error> {
+        let path = self.path(key)?
+        let temp = self.temp_beside(path.as_str())?
+        let done = fs.write(temp.as_str(), data)
+        if let Result.Err(e) = done {
+            let _ = fs.remove_file(temp.as_str())
+            return Result.Err(Error.from(e))
+        }
+        fs.rename(temp.as_str(), path.as_str())?
+        Result.Ok(())
+    }
+
+    fn get(&self, key: str): Result<Option<List<u8>>, Error> {
+        let path = self.path(key)?
+        if !fs.exists(path.as_str()) {
+            return Result.Ok(Option.None)
+        }
+        Result.Ok(Option.Some(fs.read(path.as_str())?))
+    }
+
+    fn delete(&self, key: str): Result<bool, Error> {
+        let path = self.path(key)?
+        if !fs.exists(path.as_str()) {
+            return Result.Ok(false)
+        }
+        fs.remove_file(path.as_str())?
+        Result.Ok(true)
+    }
+
+    fn size(&self, key: str): Result<Option<u64>, Error> {
+        let path = self.path(key)?
+        match fs.metadata(path.as_str()) {
+            Result.Ok(m) => Result.Ok(if m.kind == fs.FileKind.File { Option.Some(m.size as u64) } else { Option.None }),
+            Result.Err(_) => Result.Ok(Option.None),
+        }
+    }
+
+    fn url(&self, key: str): Result<String, Error> {
+        self.link(key, i64.MAX)
+    }
+
+    fn temporary_url(&self, key: str, ttl: Duration): Result<String, Error> {
+        self.link(key, self.clock.now_secs() + ttl.as_secs() as i64)
+    }
+}

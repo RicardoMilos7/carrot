@@ -1,0 +1,271 @@
+// Bearer tokens (TN12): JWTs with an algorithm allow-list and the registered claims, keys given or from a JWKS URL.
+
+use std.serialize.{Deserialize, default, flatten, untagged}
+use std.sync.Mutex
+
+use jwt
+use jwt.{Algorithm, HttpJwksFetcher, JwksCache, Validation, VerifyingKey}
+
+use auth.Guard
+use clock.Clock
+use errors.Error
+use request.Request
+
+/// Any JSON value, for the claims a `BearerGuard` does not name.
+///
+/// ```
+/// let v = turnip.ClaimValue.Text("x".to_string())
+/// assert(v.as_text() == Option.Some("x"))
+/// ```
+#[untagged]
+enum ClaimValue : Clone, Deserialize {
+    Null(Option<bool>),
+    Flag(bool),
+    Number(f64),
+    Text(String),
+    Items(List<ClaimValue>),
+    Object(Map<String, ClaimValue>),
+}
+
+ClaimValue {
+    /// The string of a text claim.
+    ///
+    /// ```
+    /// assert(turnip.ClaimValue.Flag(true).as_text().is_none())
+    /// ```
+    fn as_text(&self): Option<str> {
+        match *self {
+            ClaimValue.Text(t) => Option.Some(t.as_str()),
+            ClaimValue.Null(_) => Option.None,
+            ClaimValue.Flag(_) => Option.None,
+            ClaimValue.Number(_) => Option.None,
+            ClaimValue.Items(_) => Option.None,
+            ClaimValue.Object(_) => Option.None,
+        }
+    }
+}
+
+/// The claims a `BearerGuard` reads. `roles` and `scope` are optional; every other claim is in `extra`.
+///
+/// ```
+/// let c = turnip.BearerClaims {
+///     sub: Option.Some("u".to_string()),
+///     roles: Option.None,
+///     scope: Option.None,
+///     extra: Map<String, turnip.ClaimValue>.new(),
+/// }
+/// assert(c.sub.is_some())
+/// ```
+struct BearerClaims : Clone, Deserialize {
+    #[default] sub: Option<String>,
+    #[default] roles: Option<List<String>>,
+    #[default] scope: Option<String>,
+    // Every other claim (`exp`, `iss`, custom ones).
+    #[flatten] extra: Map<String, ClaimValue>,
+}
+
+priv enum Source {
+    Fixed(VerifyingKey),
+    Remote(Shared<Mutex<JwksCache<HttpJwksFetcher>>>),
+}
+
+/// `Authorization: Bearer <jwt>`. The signature algorithm must be one of those given (so `none` and a key used with
+/// another algorithm are refused), `exp` is required and `nbf`, `iss`, and `aud` are checked. A refused token is 401
+/// with `error="invalid_token"` and says no more.
+///
+/// ```
+/// use jwt
+/// use turnip.{BearerGuard, Guard, Identity}
+/// let algorithms = [jwt.Algorithm.HS256].to_list()
+/// let key = jwt.VerifyingKey.from_hmac_secret("k".repeat(32).as_bytes())
+/// let guard = BearerGuard<Identity>.new(algorithms, key, |c: &turnip.BearerClaims|: Option<Identity> {
+///     Option.Some(Identity.new("x"))
+/// })
+/// assert(guard.authenticate(&turnip.Request.test("GET", "/", [])).unwrap().is_none())
+/// let bad = turnip.Request.test("GET", "/", [("Authorization", "Bearer a.b.c")])
+/// assert_eq(guard.authenticate(&bad).unwrap_err().status.code, 401)
+/// ```
+struct BearerGuard<U> {
+    priv source: Source,
+    priv algorithms: List<Algorithm>,
+    priv issuer: Option<String>,
+    priv audience: Option<String>,
+    priv leeway: i64,
+    priv clock: Clock,
+    priv load: Fn(&BearerClaims): Option<U>,
+}
+
+unsafe BearerGuard<U> : Send {}
+unsafe BearerGuard<U> : Sync {}
+
+BearerGuard<U> {
+    priv fn make(algorithms: List<Algorithm>, source: Source, load: Fn(&BearerClaims): Option<U>): BearerGuard<U> {
+        BearerGuard<U> {
+            source,
+            algorithms,
+            issuer: Option.None,
+            audience: Option.None,
+            leeway: 0,
+            clock: Clock.system(),
+            load,
+        }
+    }
+
+    /// Tokens signed with `key`; `load` makes a user from the claims of a token that passed every check.
+    ///
+    /// ```
+    /// use turnip.BearerGuard
+    /// use jwt
+    /// let key = jwt.VerifyingKey.from_hmac_secret("k".repeat(32).as_bytes())
+    /// let _ = BearerGuard<turnip.Identity>.new(
+    ///     [jwt.Algorithm.HS256].to_list(), key, |_c: &turnip.BearerClaims|: Option<turnip.Identity> { Option.None })
+    /// ```
+    fn new(
+        algorithms: List<Algorithm>,
+        key: VerifyingKey,
+        load: Fn(&BearerClaims): Option<U>,
+    ): BearerGuard<U> {
+        BearerGuard<U>.make(algorithms, Source.Fixed(key), load)
+    }
+
+    /// Keys from a JWKS URL, cached for `ttl_secs` (or the response's `max-age`), refetched when a token names an
+    /// unknown `kid`.
+    ///
+    /// ```
+    /// use turnip.BearerGuard
+    /// use jwt
+    /// let _ = BearerGuard<turnip.Identity>.jwks(
+    ///     [jwt.Algorithm.RS256].to_list(), "http://127.0.0.1:1/keys", 300,
+    ///     |_c: &turnip.BearerClaims|: Option<turnip.Identity> { Option.None })
+    /// ```
+    fn jwks(
+        algorithms: List<Algorithm>,
+        url: str,
+        ttl_secs: u64,
+        load: Fn(&BearerClaims): Option<U>,
+    ): BearerGuard<U> {
+        let cache = jwt.jwks_cache_http(url, ttl_secs)
+        BearerGuard<U>.make(algorithms, Source.Remote(Shared.new(Mutex.new(cache))), load)
+    }
+
+    /// The required `iss`.
+    ///
+    /// ```
+    /// use turnip.BearerGuard
+    /// use jwt
+    /// let key = jwt.VerifyingKey.from_hmac_secret("k".repeat(32).as_bytes())
+    /// let _ = BearerGuard<turnip.Identity>.new(
+    ///     [jwt.Algorithm.HS256].to_list(), key, |_c: &turnip.BearerClaims|: Option<turnip.Identity> { Option.None })
+    ///     .issuer("me").audience("api").leeway(30).clock(turnip.Clock.manual(0))
+    /// ```
+    fn issuer(self, value: str): BearerGuard<U> {
+        let mut g = self
+        g.issuer = Option.Some(value.to_string())
+        g
+    }
+
+    /// The required `aud` (the string, or one of the array's).
+    ///
+    /// ```
+    /// use turnip.BearerGuard
+    /// use jwt
+    /// let key = jwt.VerifyingKey.from_hmac_secret("k".repeat(32).as_bytes())
+    /// let _ = BearerGuard<turnip.Identity>.new(
+    ///     [jwt.Algorithm.HS256].to_list(), key, |_c: &turnip.BearerClaims|: Option<turnip.Identity> { Option.None })
+    ///     .audience("api")
+    /// ```
+    fn audience(self, value: str): BearerGuard<U> {
+        let mut g = self
+        g.audience = Option.Some(value.to_string())
+        g
+    }
+
+    /// Seconds of clock difference tolerated.
+    ///
+    /// ```
+    /// use turnip.BearerGuard
+    /// use jwt
+    /// let key = jwt.VerifyingKey.from_hmac_secret("k".repeat(32).as_bytes())
+    /// let _ = BearerGuard<turnip.Identity>.new(
+    ///     [jwt.Algorithm.HS256].to_list(), key, |_c: &turnip.BearerClaims|: Option<turnip.Identity> { Option.None })
+    ///     .leeway(5)
+    /// ```
+    fn leeway(self, seconds: i64): BearerGuard<U> {
+        let mut g = self
+        g.leeway = seconds
+        g
+    }
+
+    /// The clock `exp` and `nbf` are compared with.
+    ///
+    /// ```
+    /// use turnip.BearerGuard
+    /// use jwt
+    /// let key = jwt.VerifyingKey.from_hmac_secret("k".repeat(32).as_bytes())
+    /// let _ = BearerGuard<turnip.Identity>.new(
+    ///     [jwt.Algorithm.HS256].to_list(), key, |_c: &turnip.BearerClaims|: Option<turnip.Identity> { Option.None })
+    ///     .clock(turnip.Clock.manual(0))
+    /// ```
+    fn clock(self, clock: Clock): BearerGuard<U> {
+        let mut g = self
+        g.clock = clock
+        g
+    }
+
+    priv fn verify(&self, token: str): Option<BearerClaims> {
+        let now = self.clock.now_secs()
+        let mut rules = Validation.with_algorithms(self.algorithms.clone())
+        rules.require_exp = true
+        rules.leeway = self.leeway
+        rules.now = Option.Some(now)
+        rules.iss = self.issuer.clone()
+        rules.aud = self.audience.clone()
+        match self.source {
+            Source.Fixed(key) => match jwt.decode<BearerClaims>(token, &key, &rules) {
+                Result.Ok(data) => Option.Some(data.claims),
+                Result.Err(_) => Option.None,
+            }
+            Source.Remote(cache) => {
+                let Result.Ok(header) = jwt.jws_decode_header(token) else {
+                    return Option.None
+                }
+                let kid = header.kid.clone()?
+                let set = cache.get().lock(|c|: Option<jwt.JwkSet> {
+                        // A new `kid` refetches once: the issuer may have rotated its keys.
+                        if c.get_key(kid.as_str(), Option.Some(now)).is_err() {
+                            return Option.None
+                        }
+                        c.get_set(Option.Some(now)).ok()
+                    })?
+                match jwt.decode_with_jwks<BearerClaims>(token, &set, &rules) {
+                    Result.Ok(data) => Option.Some(data.claims),
+                    Result.Err(_) => Option.None,
+                }
+            }
+        }
+    }
+}
+
+priv fn refused(): Error {
+    Error.unauthorized("the token is not valid").with_header("WWW-Authenticate", "Bearer error=\"invalid_token\"")
+}
+
+BearerGuard<U> : Guard<U> {
+    fn authenticate(&self, req: &Request): Result<Option<U>, Error> {
+        let header = req.header("Authorization") orelse ""
+        if header.len() < 7 || !header[0..7].eq_ignore_ascii_case("Bearer ") {
+            return Result.Ok(Option.None)
+        }
+        let Option.Some(claims) = self.verify(header[7..header.len()].trim()) else {
+            return Result.Err(refused())
+        }
+        match (self.load)(&claims) {
+            Option.Some(user) => Result.Ok(Option.Some(user)),
+            Option.None => Result.Err(refused()),
+        }
+    }
+
+    fn challenge(&self): String {
+        "Bearer".to_string()
+    }
+}

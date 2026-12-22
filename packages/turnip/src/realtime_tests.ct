@@ -1,0 +1,247 @@
+// Sse, WebSocketUpgrade, and Hub (TN14) without a socket, and one of each over 127.0.0.1.
+
+use std.serialize.{Deserialize, Serialize}
+
+use http
+use websocket
+use websocket.{CloseCode, Message}
+
+use app.App
+use hub.{Hub, SlowPolicy}
+use sse.{LastEventId, Sse, SseEvent, SseSender}
+use testing.TestClient
+use ws.{Socket, WebSocketUpgrade}
+
+test "events keep their fields, their lines, and a comment keeps a quiet stream open" {
+    let events = Channel<SseEvent>.bounded(4)
+    let app = App.bare().provide(events.clone()).get("/e", |last: LastEventId, feed: Shared<Channel<SseEvent>>| {
+        let from = last.value orelse "0".to_string()
+        let _ = feed.get().send(SseEvent.new("a\r\nb").named("n").with_id(from.as_str()).retry(9))
+        let queue: &Channel<SseEvent> = feed.get()
+        Sse.channel((*queue).clone()).keep_alive(Duration.from_millis(20))
+    })
+    let client = TestClient.new(app)
+    let mut got = client.get("/e").header("Last-Event-ID", "5").events()
+    assert_eq(got.headers.view("Content-Type"), Option.Some("text/event-stream"))?
+    assert_eq(got.headers.view("Cache-Control"), Option.Some("no-cache"))?
+    let first = got.next().unwrap()
+    assert_eq(first.data.as_str(), "a\nb")?
+    assert_eq(first.event.as_str(), "n")?
+    assert_eq(first.id.as_str(), "5")?
+    assert_eq(first.retry_ms, 9)?
+    let _ = events.send(SseEvent.new("later"))
+    assert_eq(got.next().unwrap().data.as_str(), "later")?
+    events.close()
+    assert(got.next().is_none())?
+}
+
+test "a producer learns that the client left" {
+    let done = Channel<bool>.bounded(1)
+    let app = App.bare().provide(done.clone()).get("/e", |finished: Shared<Channel<bool>>| {
+        let queue: &Channel<bool> = finished.get()
+        Sse.spawn((*queue).clone(), |told: Channel<bool>, tx: SseSender| {
+            while tx.send(SseEvent.new("x")) {}
+            let _ = told.send(true)
+        })
+    })
+    {
+        let mut got = TestClient.new(app).get("/e").events()
+        assert_eq(got.next().unwrap().data.as_str(), "x")?
+    }
+    assert(match done.recv_timeout(Duration.from_secs(5)) {
+        TryRecv.Value(_) => true,
+        else => false,
+    })?
+}
+
+struct Note : Serialize, Deserialize {
+    text: String,
+}
+
+test "a websocket echoes text, bytes, and typed JSON, and closes when the handler returns" {
+    let app = App.bare().get("/ws", |ws: WebSocketUpgrade| {
+        ws.protocols(["v2", "v1"]).on_upgrade(|socket: Socket| {
+            let mut socket = socket
+            while let Option.Some(message) = socket.recv() {
+                match message {
+                    Message.Text(text) => {
+                        if text.as_str() == "stop" {
+                            return
+                        }
+                        let _ = socket.send_json(&Note { text: text.clone() })
+                    }
+                    else => {
+                        let _ = socket.send(message)
+                    }
+                }
+            }
+        })
+    })
+    let client = TestClient.new(app)
+    let mut peer = client.get("/ws").header("Sec-WebSocket-Protocol", "v1, v2").websocket().unwrap()
+    assert_eq(peer.protocol(), "v1")?
+    peer.send_text("hi")
+    let note: Note = peer.recv_json<Note>().unwrap()
+    assert_eq(note.text.as_str(), "hi")?
+    peer.send_text("stop")
+    let closed = peer.recv()
+    assert(match closed {
+        Option.Some(Message.Close(Option.Some(frame))) => frame.code == CloseCode.Normal,
+        else => false,
+    })?
+}
+
+test "an idle websocket is closed" {
+    let app = App.bare().get("/ws", |ws: WebSocketUpgrade| {
+        ws.idle_timeout(Duration.from_millis(100)).on_upgrade(|socket: Socket| {
+            let mut socket = socket
+            while socket.recv().is_some() {}
+        })
+    })
+    let mut peer = TestClient.new(app).get("/ws").websocket().unwrap()
+    assert(match peer.recv() {
+        Option.Some(Message.Close(Option.Some(frame))) => frame.reason.as_str() == "idle",
+        else => false,
+    })?
+}
+
+test "the origin is checked and a plain request is told to upgrade" {
+    let app = App
+        .bare()
+        .get("/ws", |ws: WebSocketUpgrade| {
+            ws.allow_origin("https://app.test").on_upgrade(|_s: Socket| {})
+        })
+        .get("/any", |ws: WebSocketUpgrade| { ws.allow_any_origin().on_upgrade(|_s: Socket| {}) })
+    let client = TestClient.new(app)
+    for allowed in ["http://test", "https://TEST", "https://app.test"] {
+        assert(client.get("/ws").header("Origin", allowed).websocket().is_ok())?
+    }
+    for refused in ["http://evil.test", "http://test.evil.test", "http://test:81", "null", "file://"] {
+        assert_eq(client.get("/ws").header("Origin", refused).websocket().err().unwrap().status, 403)?
+    }
+    assert(client.get("/any").header("Origin", "http://evil.test").websocket().is_ok())?
+    let plain = client.get("/ws").send()
+    assert_eq(plain.status, 426)?
+    assert_eq(plain.header("Upgrade"), Option.Some("websocket"))?
+}
+
+test "a slow member loses the oldest, the newest, or its place" {
+    for (policy, expected, members) in [
+        (SlowPolicy.DropOldest, 3 as u32, 1 as usize),
+        (SlowPolicy.DropNewest, 1, 1),
+        (SlowPolicy.Disconnect, 1, 0),
+    ] {
+        let hub = Hub<u32>.new(1, policy)
+        let slow = hub.join("r")
+        for i in 1..4 {
+            let _ = hub.publish("r", i as u32)
+        }
+        assert_eq(slow.recv(), Option.Some(expected))?
+        assert_eq(hub.count("r"), members)?
+    }
+}
+
+test "a hub reaches the members of one room, and many publishers lose nothing" {
+    let hub = Hub<u32>.new(1024, SlowPolicy.Disconnect)
+    let a = hub.join("a")
+    let a2 = hub.join("a")
+    let b = hub.join("b")
+    assert_eq(hub.count("a"), 2)?
+    assert_eq(hub.room_names().len(), 2)?
+    let mut tasks = List<JoinHandle<()>>.new()
+    for _i in 0..4 {
+        let shared = hub.clone()
+        tasks.push(spawn(|| {
+            for n in 0..100 {
+                let _ = shared.publish("a", n as u32)
+            }
+        }))
+    }
+    for task in tasks.into_iter() {
+        task.join()
+    }
+    let mut got: usize = 0
+    while a.try_recv().is_some() {
+        got += 1
+    }
+    assert_eq(got, 400)?
+    assert(b.try_recv().is_none())?
+    assert(a2.try_recv().is_some())?
+}
+
+test "websocket and event stream over a real socket, with a shutdown that ends both" {
+    let app = App
+        .bare()
+        .get("/ws", |ws: WebSocketUpgrade| {
+            ws.ping_every(Duration.from_millis(30)).idle_timeout(Duration.from_millis(200)).on_upgrade(
+                |socket: Socket| {
+                    let mut socket = socket
+                    while let Option.Some(message) = socket.recv() {
+                        let _ = socket.send(message)
+                    }
+                },
+            )
+        })
+        .get("/still", |ws: WebSocketUpgrade| {
+            ws.ping_every(Duration.zero()).on_upgrade(|socket: Socket| {
+                let mut socket = socket
+                while socket.recv().is_some() {}
+            })
+        })
+        .get("/e", || {
+            Sse.spawn(10, |every: i32, tx: SseSender| {
+                while tx.send(SseEvent.new("tick")) {
+                    sleep(Duration.from_millis(every as u64))
+                }
+            })
+        })
+    let running = app.profile(appconfig.Profile.Test).start("127.0.0.1:0").unwrap()
+    let address = running.address.clone()
+    let mut socket = websocket.connect(format("ws://{}/ws", address).as_str()).unwrap()
+    socket.set_read_timeout(Option.Some(Duration.from_secs(5)))
+    // Longer than the idle timeout: the pings and their pongs keep it open.
+    for _i in 0..3 {
+        socket.send_text("over tcp").unwrap()
+        loop {
+            match socket.recv().unwrap() {
+                Message.Text(text) => {
+                    assert_eq(text.as_str(), "over tcp")?
+                    break
+                }
+                else => {}
+            }
+        }
+        sleep(Duration.from_millis(100))
+    }
+    socket.close(CloseCode.Normal, "done").unwrap()
+    let mut still = websocket.connect(format("ws://{}/still", address).as_str()).unwrap()
+    still.set_read_timeout(Option.Some(Duration.from_secs(5)))
+    let mut stream = TcpStream.connect(address.as_str()).unwrap()
+    stream.write_all("GET /e HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes()).unwrap()
+    stream.set_read_timeout(Option.Some(Duration.from_secs(5)))
+    let mut seen = List<u8>.new()
+    while !String.from_utf8_lossy(seen.as_slice()).contains("data: tick\n\n") {
+        assert(stream.read(&mut seen, 1024).unwrap() > 0)?
+    }
+    running.stop()
+    let mut closed_with = 0 as u16
+    loop {
+        match still.recv() {
+            Result.Ok(Message.Close(Option.Some(frame))) => {
+                closed_with = frame.code.to_u16()
+                break
+            }
+            Result.Ok(_) => {}
+            Result.Err(_) => break,
+        }
+    }
+    assert_eq(closed_with, 1001)?
+    loop {
+        let mut more = List<u8>.new()
+        match stream.read(&mut more, 1024) {
+            Result.Ok(0) => break,
+            Result.Ok(_) => {}
+            Result.Err(_) => break,
+        }
+    }
+}

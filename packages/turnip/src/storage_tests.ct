@@ -1,0 +1,67 @@
+// Storage (TN20): keys that would leave the store are refused, and signed URLs expire and cannot be changed.
+
+use std.rw.Cursor
+
+use testing.TestClient
+
+use app.App
+use clock.Clock
+use cookies_jar.CookieKeys
+use request.Request
+use storage.{LocalStorage, Storage, is_storage_key}
+
+priv fn keys(): CookieKeys {
+    CookieKeys.new("s".repeat(32).as_bytes())
+}
+
+priv fn store(dir: str, clock: Clock): LocalStorage {
+    LocalStorage.new(dir, "/files", keys()).unwrap().with_clock(clock)
+}
+
+test "a value is written, read, replaced, and deleted" {
+    let s = store("s1", Clock.manual(0))
+    assert(s.get("a/b.txt")?.is_none())?
+    s.put("a/b.txt", "one".as_bytes())?
+    s.put("a/b.txt", "three".as_bytes())?
+    assert_eq(s.size("a/b.txt")?, Option.Some(5))?
+    assert(s.delete("a/b.txt")?)?
+    assert(!s.delete("a/b.txt")?)?
+    let mut source = Cursor.from_text("0123456789")
+    assert(s.put_stream<Cursor>("big", &mut source, 4).is_err())?
+    assert(s.get("big")?.is_none())?
+}
+
+test "keys that would leave the store or name a device are refused" {
+    let s = store("s2", Clock.manual(0))
+    let bad = [
+        "", "/etc/passwd", "../x", "a/../../x", "a/./b", "a\\..\\b", "C:/x", ".env", "a//b", "a/b/", "nul", "COM1.txt",
+        "x.", "x ", "a\0b",
+    ]
+    for key in bad {
+        assert(!is_storage_key(key), "{}", key)?
+        assert(s.put(key, "x".as_bytes()).is_err(), "{}", key)?
+        assert(s.get(key).is_err(), "{}", key)?
+    }
+    assert(is_storage_key("2024/01/photo of me.png"))?
+}
+
+test "a signed temporary URL works until it expires and only for its file" {
+    let clock = Clock.manual(1000000)
+    let s = store("s3", clock.clone())
+    s.put("docs/a b.pdf", "pdf".as_bytes())?
+    s.put("docs/secret", "no".as_bytes())?
+    let url = s.temporary_url("docs/a b.pdf", Duration.from_secs(60))?
+    let plain = s.url("docs/a b.pdf")?
+    assert(url.starts_with("/files/docs/a%20b.pdf?expires="), "{}", url)?
+    let held = Shared.new(s)
+    let app = App.new().get("/files/*path", |req: &Request| { held.get().serve(req) })
+    let client = TestClient.new(app)
+    let ok = client.get(url.as_str()).send().expect_status(200).expect_text("pdf")
+    let _ = ok.expect_header("Content-Type", "application/pdf").expect_header("X-Content-Type-Options", "nosniff")
+    let _ = client.get(plain.as_str()).send().expect_status(200)
+    let changed = url.replace("a%20b.pdf", "secret")
+    let _ = client.get(changed.as_str()).send().expect_status(403)
+    let _ = client.get("/files/docs/a%20b.pdf").send().expect_status(403)
+    clock.advance(120000)
+    let _ = client.get(url.as_str()).send().expect_status(403)
+}

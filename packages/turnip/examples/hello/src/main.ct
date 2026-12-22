@@ -1,0 +1,74 @@
+// The smallest turnip application: a controller, a function route, and a service shared between them.
+// `carrot run packages/turnip/examples/hello`, then `curl http://127.0.0.1:8080/users/0`.
+
+use std.sync.Mutex
+
+use turnip.{App, Controller, Error, Json, get, post, routes, status}
+
+struct User : Serialize, Deserialize, Clone {
+    name: String,
+}
+
+struct UserRepo {
+    users: Mutex<List<User>>,
+}
+
+UserRepo {
+    fn find(&self, id: usize): Option<User> {
+        self.users.lock(|users|: Option<User> {
+            if id < users.len() {
+                Option.Some(users[id].clone())
+            } else {
+                Option.None
+            }
+        })
+    }
+
+    fn add(&self, user: User) {
+        self.users.lock(|users| users.push(user.clone()))
+    }
+}
+
+#[routes("/users")]
+struct Users : Controller {
+    repo: Shared<UserRepo>,
+}
+
+Users {
+    /// Fetch one user.
+    #[get("/:id")]
+    fn show(&self, id: usize): Result<Json<User>, Error> {
+        match self.repo.get().find(id) {
+            Option.Some(user) => Result.Ok(Json(user)),
+            Option.None => Result.Err(Error.not_found("no such user")),
+        }
+    }
+
+    #[post("/"), status(201)]
+    fn create(&self, body: Json<User>): Json<User> {
+        self.repo.get().add(body.value.clone())
+        Json(body.value.clone())
+    }
+}
+
+fn app(): App {
+    let users = List<User>.from([User { name: "Ada".to_string() }])
+    App
+        .new()
+        .provide(UserRepo { users: Mutex.new(users) })
+        .controller<Users>()
+        .get("/", || { "Hello, World!".to_string() })
+}
+
+fn main(): Result<()> {
+    app().run()
+}
+
+test "the example answers" {
+    let client = turnip.TestClient.new(app())
+    client.get("/").send().expect_text("Hello, World!")
+    client.get("/users/0").send().expect_json(&User { name: "Ada".to_string() })
+    client.get("/users/9").send().expect_status(404)
+    client.post("/users").json(&User { name: "Grace".to_string() }).send().expect_status(201)
+    client.get("/users/1").send().expect_contains("Grace")
+}

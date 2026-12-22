@@ -1,0 +1,196 @@
+// Typed events (TN19): `#[on_event]` methods of a service listen for the type of their parameter, and `Events.emit`
+// sends a value to them, in the caller's task or through the job queue.
+
+use std.marker.{Send, Sync}
+use std.sync.Mutex
+
+use errors.Error
+use typemap.TypeMap
+
+/// Makes a `&self` method of a `Service` listen for the events of its parameter's type: `fn on(&self, event: &Signup)`,
+/// returning `()` or a `Result` with a `Display` error. With `queued: true` the event, which then implements
+/// `Serialize` and `Deserialize`, goes through the job `Queue`, so the listener runs later, is retried, and may run
+/// more than once.
+///
+/// ```
+/// use turnip.{Service, on_event}
+/// struct Signup : Clone { name: String }
+/// struct Welcome : Service {}
+/// Welcome {
+///     #[on_event]
+///     fn greet(&self, event: &Signup) {}
+/// }
+/// assert(turnip.App.new().service<Welcome>().build().is_ok())
+/// ```
+annotation on_event on fn {
+    queued: bool = false,
+}
+
+priv struct Listener<T> {
+    call: Fn(&T): Result<(), String>,
+}
+
+unsafe Listener<T> : Send {}
+unsafe Listener<T> : Sync {}
+
+priv struct Listeners<T> {
+    list: List<Shared<Listener<T>>>,
+}
+
+Listeners<T> : Clone {
+    fn clone(&self): Listeners<T> {
+        let mut list = List<Shared<Listener<T>>>.new()
+        for l in self.list.iter() {
+            list.push(l.clone())
+        }
+        Listeners<T> { list }
+    }
+}
+
+priv struct History<T> {
+    items: List<T>,
+}
+
+History<T> : Clone where T: Clone {
+    fn clone(&self): History<T> {
+        History<T> { items: self.items.clone() }
+    }
+}
+
+/// The application's event bus, `Shared<Events>` in the container.
+///
+/// ```
+/// let events = turnip.Events.new()
+/// events.on<u32>(|n: &u32|: Result<(), String> { Result.Ok(()) })
+/// assert(events.emit<u32>(7).is_ok())
+/// ```
+struct Events {
+    priv listeners: Mutex<TypeMap>,
+    priv history: Mutex<TypeMap>,
+    priv recording: Mutex<bool>,
+}
+
+unsafe Events : Send {}
+unsafe Events : Sync {}
+
+Events {
+    /// A bus with no listeners.
+    ///
+    /// ```
+    /// let _ = turnip.Events.new()
+    /// ```
+    fn new(): Events {
+        Events { listeners: Mutex.new(TypeMap.new()), history: Mutex.new(TypeMap.new()), recording: Mutex.new(false) }
+    }
+
+    /// Listens for events of type `T`; listeners run in the order they were added.
+    ///
+    /// ```
+    /// turnip.Events.new().on<bool>(|_b: &bool|: Result<(), String> { Result.Ok(()) })
+    /// ```
+    fn on<T>(&self, call: Fn(&T): Result<(), String>) {
+        let listener = Shared.new(Listener<T> { call })
+        self.listeners.lock(|map| {
+                let mut found = map.take<Listeners<T>>() orelse Listeners<T> { list: List<Shared<Listener<T>>>.new() }
+                found.list.push(listener)
+                map.insert<Listeners<T>>(found)
+            })
+    }
+
+    /// Keeps the emitted events for `emitted`; the app turns it on in the `test` profile. Only `Clone` types are kept.
+    ///
+    /// ```
+    /// turnip.Events.new().record(true)
+    /// ```
+    fn record(&self, on: bool) {
+        self.recording.lock(|r| { *r = on })
+    }
+
+    /// Calls every listener of `T`, each even when one before it failed; the error is the first one's.
+    ///
+    /// ```
+    /// let events = turnip.Events.new()
+    /// events.on<u8>(|_n: &u8|: Result<(), String> { Result.Err("no".to_string()) })
+    /// assert(events.emit<u8>(1).is_err())
+    /// ```
+    fn emit<T>(&self, event: T): Result<(), Error> {
+        let found = self.listeners.lock(|map|: Option<Listeners<T>> { map.get<Listeners<T>>() })
+        let mut first: Option<String> = Option.None
+        if let Option.Some(found) = found {
+            for listener in found.list.iter() {
+                if let Result.Err(why) = (listener.get().call)(&event) {
+                    eprintln("error: a listener of {} failed: {}", T.name, why)
+                    if first.is_none() {
+                        first = Option.Some(why)
+                    }
+                }
+            }
+        }
+        if implements<T, Clone>() {
+            self.keep<T>(&event)
+        }
+        match first {
+            Option.Some(why) => Result.Err(Error.internal(why.as_str())),
+            Option.None => Result.Ok(()),
+        }
+    }
+
+    priv fn keep<T: Clone>(&self, event: &T) {
+        if !self.recording.lock(|r|: bool { *r }) {
+            return
+        }
+        let copy = (*event).clone()
+        self.history.lock(|map| {
+                let mut kept = map.take<History<T>>() orelse History<T> { items: List<T>.new() }
+                if kept.items.len() >= 1000 {
+                    let _ = kept.items.remove(0)
+                }
+                kept.items.push(copy)
+                map.insert<History<T>>(kept)
+            })
+    }
+
+    /// The events of type `T` emitted since `record(true)`, oldest first.
+    ///
+    /// ```
+    /// let events = turnip.Events.new()
+    /// events.record(true)
+    /// events.emit<u8>(3).unwrap()
+    /// assert_eq(events.emitted<u8>().len(), 1)
+    /// ```
+    fn emitted<T: Clone>(&self): List<T> {
+        let found = self.history.lock(|map|: Option<History<T>> { map.get<History<T>>() })
+        match found {
+            Option.Some(kept) => kept.items,
+            Option.None => List<T>.new(),
+        }
+    }
+
+    /// Panics unless an event of type `T` for which `matches` is true was emitted.
+    ///
+    /// ```
+    /// let events = turnip.Events.new()
+    /// events.record(true)
+    /// events.emit<u8>(3).unwrap()
+    /// events.expect_emitted<u8>(|n| *n == 3)
+    /// ```
+    fn expect_emitted<T: Clone>(&self, matches: Fn(&T): bool) {
+        let items = self.emitted<T>()
+        for item in items.iter() {
+            if matches(&item) {
+                return
+            }
+        }
+        panic(format("no matching `{}` was emitted ({} of that type were)", T.name, items.len()))
+    }
+
+    /// Removes every listener.
+    ///
+    /// ```
+    /// turnip.Events.new().clear()
+    /// ```
+    fn clear(&self) {
+        let old = self.listeners.lock(|map|: TypeMap { mem.replace(map, TypeMap.new()) })
+        drop(old)
+    }
+}

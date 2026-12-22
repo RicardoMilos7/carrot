@@ -1,0 +1,12 @@
+// a controller field the container cannot fill
+use turnip.{App, Controller, get, post, routes}
+
+struct Nope {}
+
+struct C : Controller {
+    count: Nope,
+}
+
+fn main() {
+    let _ = App.new().controller<C>()
+}

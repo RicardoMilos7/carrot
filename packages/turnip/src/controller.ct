@@ -1,0 +1,608 @@
+// `Controller` (TN1-TN3): default methods that reflect over the type's fields and annotated methods, check them while
+// compiling, and register the routes.
+
+use std.marker.{Send, Sync}
+
+use annotations.{
+    apply_annotations,
+    cookie,
+    delete,
+    get,
+    head,
+    header,
+    layer,
+    options,
+    patch,
+    path,
+    post,
+    put,
+    query,
+    route,
+    routes,
+    value,
+}
+use container.{Dependencies, Resolver, Service, config_value, field_value}
+use errors.Error
+use extract.{BodyExtractor, FromRequest}
+use handlers.{Slot, describe_param, describe_response, extract_param, param_needs, respond}
+use layers.{Layer, LayerCell}
+use params.FromParam
+use pattern
+use request.{IsRequest, Request}
+use response.Response
+use route_meta.{Endpoint, ParamSource, RouteDef}
+use router.Router
+use shapes.{IsOption, IsResult}
+use statuses.Status
+
+// ----- compile-time checks ---------------------------------------------------------------------------------------
+
+/// How many route annotations `m` has.
+///
+/// ```
+/// struct C {}
+/// C { fn a(&self) {} }
+/// for m in C.methods {
+///     assert_eq(turnip.controller.route_count<C>(m), 0)
+/// }
+/// ```
+// Every helper that takes a `MethodInfo` is generic over the controller: a function that is not loses the
+// annotations of a type from another package.
+fn route_count<C>(m: MethodInfo): usize {
+    let mut n: usize = 0
+    if m.has<get>() {
+        n += 1
+    }
+    if m.has<post>() {
+        n += 1
+    }
+    if m.has<put>() {
+        n += 1
+    }
+    if m.has<patch>() {
+        n += 1
+    }
+    if m.has<delete>() {
+        n += 1
+    }
+    if m.has<head>() {
+        n += 1
+    }
+    if m.has<options>() {
+        n += 1
+    }
+    if m.has<route>() {
+        n += 1
+    }
+    n
+}
+
+/// The verb and path of a method's route annotation.
+///
+/// ```
+/// struct C {}
+/// C { fn a(&self) {} }
+/// for m in C.methods {
+///     assert_eq(turnip.controller.route_of<C>(m).0.len(), 0)
+/// }
+/// ```
+fn route_of<C>(m: MethodInfo): (String, String) {
+    if let Option.Some(a) = m.get<get>() {
+        ("GET".to_string(), a.path.to_string())
+    } else if let Option.Some(a) = m.get<post>() {
+        ("POST".to_string(), a.path.to_string())
+    } else if let Option.Some(a) = m.get<put>() {
+        ("PUT".to_string(), a.path.to_string())
+    } else if let Option.Some(a) = m.get<patch>() {
+        ("PATCH".to_string(), a.path.to_string())
+    } else if let Option.Some(a) = m.get<delete>() {
+        ("DELETE".to_string(), a.path.to_string())
+    } else if let Option.Some(a) = m.get<head>() {
+        ("HEAD".to_string(), a.path.to_string())
+    } else if let Option.Some(a) = m.get<options>() {
+        ("OPTIONS".to_string(), a.path.to_string())
+    } else if let Option.Some(a) = m.get<route>() {
+        (a.method.to_uppercase(), a.path.to_string())
+    } else {
+        (String.new(), String.new())
+    }
+}
+
+/// The controller's prefix, from `#[routes]`.
+///
+/// ```
+/// struct C {}
+/// assert_eq(turnip.controller.prefix_of<C>().as_str(), "/")
+/// ```
+fn prefix_of<C>(): String {
+    if C.has<routes>() {
+        C.get<routes>().unwrap().path.to_string()
+    } else {
+        "/".to_string()
+    }
+}
+
+/// The full pattern of a method's route.
+///
+/// ```
+/// struct C {}
+/// C { fn a(&self) {} }
+/// for m in C.methods {
+///     assert_eq(turnip.controller.full_path<C>("/c", m).as_str(), "/c")
+/// }
+/// ```
+fn full_path<C>(prefix: str, m: MethodInfo): String {
+    let (_, path) = route_of<C>(m)
+    pattern.join_paths(prefix, path.as_str())
+}
+
+/// Checks the prefix and the method's path; panics with what is wrong.
+///
+/// ```
+/// struct C {}
+/// C { fn a(&self) {} }
+/// for m in C.methods {
+///     assert(turnip.controller.check_route<C>("/c", m))
+/// }
+/// ```
+fn check_route<C>(prefix: str, m: MethodInfo): bool {
+    let (_, path) = route_of<C>(m.clone())
+    let _ = pattern.check_path(prefix)
+    if path.len() > 0 {
+        let _ = pattern.check_path(path.as_str())
+    }
+    pattern.check_path(full_path<C>(prefix, m).as_str())
+}
+
+/// Checks that every `:name` of the route has a handler parameter and every `#[path]` names one. `reads_path` says a
+/// parameter (`Path<T>`, `&Request`) reads the path itself.
+///
+/// ```
+/// struct C {}
+/// C { fn a(&self, id: u8) {} }
+/// for m in C.methods {
+///     assert(turnip.controller.check_params(Option<C>.None, "/c", m, m.params, false))
+/// }
+/// ```
+fn check_params<C, const N: usize>(
+    _of: Option<C>,
+    prefix: str,
+    m: MethodInfo,
+    params: [MethodParamInfo; N],
+    reads_path: bool,
+): bool {
+    let full = full_path<C>(prefix, m.clone())
+    for p in params {
+        if let Option.Some(a) = p.get<path>() {
+            if !pattern.has_param(full.as_str(), a.name) {
+                panic(
+                    format(
+                        "`{}`: the parameter `{}` is `#[path(\"{}\")]` but the path `{}` has no `:{}`",
+                        m.name,
+                        p.name,
+                        a.name,
+                        full,
+                        a.name,
+                    ),
+                )
+            }
+        }
+    }
+    if reads_path {
+        return true
+    }
+    for name in pattern.param_names(full.as_str()) {
+        let mut found = false
+        for p in params {
+            let read: String = match p.get<path>() {
+                Option.Some(a) => a.name.to_string(),
+                Option.None => p.name.clone(),
+            }
+            if read.as_str() == name.as_str() {
+                found = true
+            }
+        }
+        if !found {
+            panic(
+                format(
+                    "`{}`: the path `{}` has `:{}` but no parameter is named `{}`",
+                    m.name,
+                    full,
+                    name,
+                    name,
+                ),
+            )
+        }
+    }
+    true
+}
+
+/// Panics naming the method and its path when a route method breaks a rule of its signature.
+///
+/// ```
+/// assert(turnip.controller.must(true, "show", "/a", "takes `&self`"))
+/// ```
+fn must(ok: bool, method: str, path: str, rule: str): bool {
+    if !ok {
+        panic(format("route method `{}` (path `{}`) {}", method, path, rule))
+    }
+    true
+}
+
+/// Panics naming the parameter that is not an extractor.
+///
+/// ```
+/// assert(turnip.controller.bad_param("m", "p", "T", false))
+/// ```
+fn bad_param(method: str, name: str, type_name: str, bad: bool): bool {
+    if bad {
+        panic(
+            format(
+                "parameter `{}` of `{}` has type `{}`, which is not an extractor: implement `FromRequest` or `FromParam`",
+                name,
+                method,
+                type_name,
+            ),
+        )
+    }
+    true
+}
+
+/// Panics when a `str` parameter is not a path value.
+///
+/// ```
+/// struct C {}
+/// C { fn a(&self) {} }
+/// for m in C.methods {
+///     assert(turnip.controller.check_str<C>("/c/:id", m, "id"))
+/// }
+/// ```
+fn check_str<C>(prefix: str, m: MethodInfo, name: str): bool {
+    let full = full_path<C>(prefix, m.clone())
+    if !pattern.has_param(full.as_str(), name) {
+        panic(
+            format("`{}`: the `str` parameter `{}` must be a path parameter of `{}`; use `String`", m.name, name, full),
+        )
+    }
+    true
+}
+
+// ----- the interface ---------------------------------------------------------------------------------------------
+
+/// A group of routes written as annotated methods of one type: `struct Users : Controller { .. }`. Its fields are
+/// resolved from the container (like a `Service`), its `&self` methods with `#[get]`..., `#[route]` are the routes.
+///
+/// ```
+/// use turnip.{App, Controller, get, routes}
+/// #[routes("/hello")]
+/// struct Hello : Controller {}
+/// Hello {
+///     #[get("/:name")]
+///     fn greet(&self, name: str): String {
+///         format("hello {}", name)
+///     }
+/// }
+/// let app = App.new().controller<Hello>()
+/// let client = turnip.TestClient.new(app)
+/// let _ = client.get("/hello/ana").send().expect_status(200).expect_text("hello ana")
+/// ```
+interface Controller {
+    /// Resolves the fields; `None` after recording what is missing.
+    ///
+    /// ```
+    /// use turnip.Controller
+    /// struct C : Controller {}
+    /// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+    /// assert(C.build_controller(&mut r).is_some())
+    /// ```
+    fn build_controller(resolver: &mut Resolver): Option<Self> {
+        // Assigned inside a compile-time loop, which the lint does not see (`lint --fix` would break it).
+        // lint: allow(unused_mut)
+        let mut complete = true
+        for f in Self.fields {
+            let asker = format("controller `{}`, field `{}`", Self.name, f.name)
+            let found = if f.has<value>() {
+                config_value<f.Type>(resolver, asker.as_str(), f.get<value>().unwrap().key).is_some()
+            } else {
+                field_value<f.Type>(resolver, asker.as_str()).is_some()
+            }
+            if !found {
+                complete = false
+            }
+        }
+        if !complete {
+            return Option.None
+        }
+        Option.Some(
+            Self {
+                for f in Self.fields {
+                    .{f.name}: if f.has<value>() {
+                        config_value<f.Type>(resolver, f.name.as_str(), f.get<value>().unwrap().key).unwrap()
+                    } else {
+                        field_value<f.Type>(resolver, f.name.as_str()).unwrap()
+                    },
+                },
+            },
+        )
+    }
+
+    /// Adds the routes of every annotated method to `out`.
+    ///
+    /// ```
+    /// use turnip.{Controller, get}
+    /// struct C : Controller {}
+    /// C {
+    ///     #[get("/c")]
+    ///     fn index(&self) {}
+    /// }
+    /// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+    /// let mut out = turnip.Router.new()
+    /// C.register(&mut r, &mut out)
+    /// assert_eq(out.routes().len(), 1)
+    /// ```
+    fn register(resolver: &mut Resolver, out: &mut Router) {
+        let built = Self.build_controller(resolver)
+        let me: Option<Shared<Self>> = match built {
+            Option.Some(c) => Option.Some(Shared<Self>.new(c)),
+            Option.None => Option.None,
+        }
+        for m in Self.methods {
+            if m.has<get>()
+                || m.has<post>()
+                || m.has<put>()
+                || m.has<patch>()
+                || m.has<delete>()
+                || m.has<head>()
+                || m.has<options>()
+                || m.has<route>() {
+                const assert(route_count<Self>(m) >= 1)
+                const assert(
+                    must(
+                        m.is_pub,
+                        m.name.as_str(),
+                        full_path<Self>(prefix_of<Self>().as_str(), m).as_str(),
+                        "cannot be `priv`",
+                    ),
+                )
+                const assert(
+                    must(
+                        m.receiver == Receiver.Ref,
+                        m.name.as_str(),
+                        full_path<Self>(prefix_of<Self>().as_str(), m).as_str(),
+                        "must take `&self`",
+                    ),
+                )
+                const assert(
+                    must(
+                        !m.is_generic,
+                        m.name.as_str(),
+                        full_path<Self>(prefix_of<Self>().as_str(), m).as_str(),
+                        "cannot be generic",
+                    ),
+                )
+                const assert(
+                    must(
+                        route_count<Self>(m) == 1,
+                        m.name.as_str(),
+                        full_path<Self>(prefix_of<Self>().as_str(), m).as_str(),
+                        "takes one route annotation",
+                    ),
+                )
+                const assert(check_route<Self>(prefix_of<Self>().as_str(), m))
+                for p in m.params {
+                    const assert(
+                        bad_param(
+                            m.name.as_str(),
+                            p.name.as_str(),
+                            p.type_name.as_str(),
+                            !(
+                                implements<p.Type, FromRequest>()
+                                    || implements<p.Type, FromParam>()
+                                    || implements<p.Type, IsOption>()
+                                    || implements<p.Type, IsResult>()
+                                    || implements<p.Type, IsRequest>()
+                                    || p.type_name == "str"
+                            ),
+                        ),
+                    )
+                    if p.type_name == "str" {
+                        const assert(check_str<Self>(prefix_of<Self>().as_str(), m, p.name.as_str()))
+                    }
+                    if implements<p.Type, IsRequest>() {
+                        const assert(
+                            must(
+                                p.convention == ParamConvention.Ref,
+                                m.name.as_str(),
+                                full_path<Self>(prefix_of<Self>().as_str(), m).as_str(),
+                                format("takes the request as `&Request`, not `{}` by value", p.name).as_str(),
+                            ),
+                        )
+                    }
+                    if implements<p.Type, BodyExtractor>() {
+                        for q in m.params {
+                            if q.index > p.index && implements<q.Type, BodyExtractor>() {
+                                const assert(
+                                    must(
+                                        false,
+                                        m.name.as_str(),
+                                        full_path<Self>(prefix_of<Self>().as_str(), m).as_str(),
+                                        format(
+                                            "has two parameters that consume the body, `{}` and `{}`; a handler can take only one body extractor",
+                                            p.name,
+                                            q.name,
+                                        ).as_str(),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+                const assert(
+                    check_params(
+                        Option<Self>.None,
+                        prefix_of<Self>().as_str(),
+                        m,
+                        m.params,
+                        reads_path<Self>(m.name.as_str()),
+                    ),
+                )
+
+                let (verb, _) = route_of<Self>(m)
+                let full = full_path<Self>(prefix_of<Self>().as_str(), m)
+                let method = http.Method.parse(verb.as_str()) orelse http.Method.Custom(verb)
+                let who = format("{}.{}", Self.name, m.name)
+                let names = pattern.param_names(full.as_str())
+                let mut def = RouteDef.new(
+                    method,
+                    full.as_str(),
+                    Endpoint.respond(|_r: &Request|: Response { Response.new(Status.OK) }),
+                )
+                def.controller = Self.name.to_string()
+                def.handler_name = m.name.clone()
+                def.name = format("{}.{}", Self.name, m.name).to_lowercase()
+                def.doc = match m.doc {
+                    Option.Some(d) => Option.Some(d),
+                    Option.None => Option.None,
+                }
+                let mut slots = List<Slot>.new()
+                let mut deps = Dependencies.new()
+                for p in m.params {
+                    let mut slot = Slot.named(ParamSource.Custom, p.name.as_str())
+                    if implements<p.Type, IsRequest>() {
+                        slot.source = ParamSource.Request
+                    } else if p.has<path>() {
+                        let renamed = p.get<path>().unwrap().name
+                        slot = Slot.at(index_of(&names, renamed))
+                        slot.name = renamed.to_string()
+                    } else if p.has<query>() {
+                        slot = Slot.named(ParamSource.Query, p.get<query>().unwrap().name)
+                    } else if p.has<header>() {
+                        slot = Slot.named(ParamSource.Header, p.get<header>().unwrap().name)
+                    } else if p.has<cookie>() {
+                        slot = Slot.named(ParamSource.Cookie, p.get<cookie>().unwrap().name)
+                    } else if pattern.has_param(full.as_str(), p.name.as_str()) {
+                        if p.type_name == "str" || is_text<p.Type>() {
+                            slot = Slot.at(index_of(&names, p.name.as_str()))
+                            slot.name = p.name.clone()
+                        }
+                    }
+                    if !implements<p.Type, IsRequest>() {
+                        if p.type_name == "str" {
+                            def.add_param(describe_param<String>(slot.name.as_str(), &slot))
+                        } else {
+                            def.add_param(describe_param<p.Type>(slot.name.as_str(), &slot))
+                            param_needs<p.Type>(&mut deps, &mut def.policy)
+                        }
+                    }
+                    slots.push(slot)
+                }
+                describe_response<m.Return>(&mut def.meta.response)
+                apply_annotations<Self>(&m, &mut def)
+                deps.check(&mut *resolver, who.as_str())
+                add_controller_layers<Self>(resolver, &mut def)
+                if m.has<layer>() {
+                    let a = m.get<layer>().unwrap()
+                    push_layer<a.kind.Type>(resolver, &mut def)
+                    if a.second.is_some() {
+                        push_layer<a.second.Type>(resolver, &mut def)
+                    }
+                    if a.third.is_some() {
+                        push_layer<a.third.Type>(resolver, &mut def)
+                    }
+                }
+
+                // A method that failed the checks above is not called, so their messages are the only errors.
+                if m.is_pub && m.receiver == Receiver.Ref {
+                    let held = me.clone()
+                    def.endpoint = Endpoint.new(|req: &Request|: Result<Response, Error> {
+                        let Option.Some(shared) = held.clone() else {
+                            return Result.Err(Error.internal("the controller was not built"))
+                        }
+                        let controller = shared.get()
+                        let result = controller.{m.name}(
+                            for p in m.params {
+                                if implements<p.Type, IsRequest>() {
+                                    req
+                                } else if p.type_name == "str" {
+                                    req.param_at(slots[p.index].index)
+                                } else if p.convention == ParamConvention.Ref {
+                                    &extract_param<p.Type>(req, p.name.as_str(), &slots[p.index])?
+                                } else {
+                                    extract_param<p.Type>(req, p.name.as_str(), &slots[p.index])?
+                                }
+                            },
+                        )
+                        Result.Ok(respond<m.Return>(result))
+                    })
+                }
+                out.add(def)
+            }
+        }
+    }
+}
+
+/// Whether a parameter of `C`'s method `method` reads the path itself: a `Path<T>` or the request.
+///
+/// ```
+/// struct C {}
+/// assert(!turnip.controller.reads_path<C>("x"))
+/// ```
+fn reads_path<C>(method: str): bool {
+    for m in C.methods {
+        for p in m.params {
+            if m.name == method && (implements<p.Type, IsRequest>() || p.type_name.starts_with("Path<")) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_text<T>(): bool {
+    implements<T, FromParam>() || (implements<T, IsOption>() && is_text_inner<T>())
+}
+
+priv fn is_text_inner<T>(): bool {
+    if implements<T, IsOption>() {
+        implements<T.Inner, FromParam>()
+    } else {
+        false
+    }
+}
+
+priv fn index_of(names: &List<String>, name: str): usize {
+    for i in 0..names.len() {
+        if names[i].as_str() == name {
+            return i
+        }
+    }
+    0
+}
+
+// Constructs one layer named by `#[layer]` from the container.
+priv fn build_layer<L: Layer + Service + Send + Sync>(resolver: &mut Resolver): Option<Shared<LayerCell>> {
+    match L.construct(resolver) {
+        Option.Some(value) => Option.Some(Shared.new(LayerCell.new<L>(value))),
+        Option.None => Option.None,
+    }
+}
+
+// The layers of `#[layer]` on the controller.
+priv fn add_controller_layers<C>(resolver: &mut Resolver, def: &mut RouteDef) {
+    if C.has<layer>() {
+        let a = C.get<layer>().unwrap()
+        push_layer<a.kind.Type>(resolver, def)
+        if a.second.is_some() {
+            push_layer<a.second.Type>(resolver, def)
+        }
+        if a.third.is_some() {
+            push_layer<a.third.Type>(resolver, def)
+        }
+    }
+}
+
+priv fn push_layer<L: Layer + Service + Send + Sync>(resolver: &mut Resolver, def: &mut RouteDef) {
+    if let Option.Some(cell) = build_layer<L>(resolver) {
+        def.layers.push(cell)
+    }
+}

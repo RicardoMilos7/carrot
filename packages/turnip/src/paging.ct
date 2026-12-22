@@ -1,0 +1,319 @@
+// Pagination (TN20): `PageQuery` and `CursorQuery` read and bound the request's paging, and `Page<T>` and
+// `CursorPage<T>` answer with the items and `Link` headers.
+
+use std.serialize.Serialize
+
+use json
+
+use errors.Error
+use extract.FromRequest
+use request.Request
+use response.{IntoResponse, Response, push_json_string}
+use route_meta.ResponseMeta
+use shapes.{Schema, SchemaKind}
+use statuses.Status
+
+priv const DEFAULT_PER_PAGE: u64 = 20
+priv const MAX_PER_PAGE: u64 = 100
+// Keeps `offset` within an `i64`, which databases take.
+priv const MAX_PAGE: u64 = 1000000000
+
+priv fn bad(detail: str): Error {
+    Error.new(Status.BAD_REQUEST, "invalid_page", "Bad Request").with_detail(detail)
+}
+
+// A positive whole number of the query, `None` when it is not there.
+priv fn number(req: &Request, name: str): Result<Option<u64>, Error> {
+    let Option.Some(text) = req.query(name) else {
+        return Result.Ok(Option.None)
+    }
+    match u64.parse(text.as_str()) {
+        Result.Ok(n) => if n > 0 {
+            Result.Ok(Option.Some(n))
+        } else {
+            Result.Err(bad(format("`{}` starts at 1", name).as_str()))
+        }
+        Result.Err(_) => Result.Err(bad(format("`{}` is not a whole number", name).as_str())),
+    }
+}
+
+// The size asked for, from `per_page`, `paging.default_per_page` (20) and at most `paging.max_per_page` (100).
+priv fn size(req: &Request): Result<u64, Error> {
+    let most = req.config().get_as<u64>("paging.max_per_page", MAX_PER_PAGE) orelse MAX_PER_PAGE
+    let usual = req.config().get_as<u64>("paging.default_per_page", DEFAULT_PER_PAGE) orelse DEFAULT_PER_PAGE
+    let asked = number(req, "per_page")? orelse usual
+    Result.Ok(if asked > most { most } else { asked })
+}
+
+// The request's path and query without the parameters of `skip`, ready for one more `name=value`.
+priv fn base_of(req: &Request, skip: str): String {
+    let mut out = req.path().to_string()
+    out.push('?')
+    for (name, value) in req.query_pairs().iter() {
+        if name.as_str() == skip {
+            continue
+        }
+        out.push_str(encoding.url_encode(name.as_str()).as_str())
+        out.push('=')
+        out.push_str(encoding.url_encode(value.as_str()).as_str())
+        out.push('&')
+    }
+    out
+}
+
+/// Which page a request asks for: `?page=2&per_page=50`. The page starts at 1; a size over the most is lowered to it,
+/// and a value that is not a positive number is 400.
+///
+/// ```
+/// let app = turnip.App.new().get("/items", |page: turnip.PageQuery| {
+///     let all = [1, 2, 3].to_list()
+///     page.of<i32>(all[page.offset() as usize..all.len()].to_list(), 3)
+/// })
+/// let _ = turnip.TestClient.new(app).get("/items?per_page=2&page=1").send().expect_status(200)
+/// ```
+struct PageQuery {
+    page: u64,
+    per_page: u64,
+    priv base: String,
+}
+
+PageQuery : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<PageQuery, Error> {
+        let page = number(req, "page")? orelse 1
+        if page > MAX_PAGE {
+            return Result.Err(bad("`page` is too large"))
+        }
+        Result.Ok(PageQuery { page, per_page: size(req)?, base: base_of(req, "page") })
+    }
+}
+
+PageQuery {
+    /// How many items come before the page, for `OFFSET`.
+    ///
+    /// ```
+    /// fn offset(page: &turnip.PageQuery): u64 {
+    ///     page.offset()
+    /// }
+    /// ```
+    fn offset(&self): u64 {
+        (self.page - 1) * self.per_page
+    }
+
+    /// How many items the page holds at most, for `LIMIT`.
+    ///
+    /// ```
+    /// fn limit(page: &turnip.PageQuery): u64 {
+    ///     page.limit()
+    /// }
+    /// ```
+    fn limit(&self): u64 {
+        self.per_page
+    }
+
+    /// The answer with these items of `total`.
+    ///
+    /// ```
+    /// fn answer(page: turnip.PageQuery): turnip.Page<u8> {
+    ///     page.of<u8>(List<u8>.new(), 0)
+    /// }
+    /// ```
+    fn of<T>(&self, items: List<T>, total: u64): Page<T> {
+        Page<T> { items, total, page: self.page, per_page: self.per_page, base: self.base.clone() }
+    }
+}
+
+/// One page: `{"items":[..],"total":n,"page":p,"per_page":k,"pages":m}` with `Link` headers for `first`, `prev`,
+/// `next`, and `last`.
+///
+/// ```
+/// let app = turnip.App.new().get("/n", |page: turnip.PageQuery| { page.of<u32>([7].to_list(), 3) })
+/// let response = turnip.TestClient.new(app).get("/n?per_page=1").send()
+/// assert(response.header("Link").unwrap().contains("rel=\"next\""))
+/// ```
+struct Page<T> {
+    items: List<T>,
+    total: u64,
+    page: u64,
+    per_page: u64,
+    priv base: String,
+}
+
+Page<T> {
+    /// The number of pages, at least 1.
+    ///
+    /// ```
+    /// fn pages(page: &turnip.Page<u8>): u64 {
+    ///     page.pages()
+    /// }
+    /// ```
+    fn pages(&self): u64 {
+        if self.total == 0 {
+            1
+        } else {
+            (self.total - 1) / self.per_page + 1
+        }
+    }
+
+    priv fn links(&self): String {
+        let last = self.pages()
+        let mut out = String.new()
+        let mut add = List<(u64, String)>.new()
+        add.push((1, "first".to_string()))
+        if self.page > 1 {
+            add.push((if self.page - 1 > last { last } else { self.page - 1 }, "prev".to_string()))
+        }
+        if self.page < last {
+            add.push((self.page + 1, "next".to_string()))
+        }
+        add.push((last, "last".to_string()))
+        for (number, rel) in add.iter() {
+            if out.len() > 0 {
+                out.push_str(", ")
+            }
+            out.push_str(format("<{}page={}>; rel=\"{}\"", self.base, number, rel).as_str())
+        }
+        out
+    }
+}
+
+priv fn page_schema(): Schema {
+    Schema.of(SchemaKind.Object)
+}
+
+Page<T> : IntoResponse where T: Serialize {
+    fn to_response(self): Response {
+        let items = match json.to_string(&self.items) {
+            Result.Ok(t) => t,
+            Result.Err(why) => return Response.from_error(Error.internal(format("{}", why).as_str())),
+        }
+        let body = format(
+            "{{\"items\":{},\"total\":{},\"page\":{},\"per_page\":{},\"pages\":{}}}",
+            items,
+            self.total,
+            self.page,
+            self.per_page,
+            self.pages(),
+        )
+        Response.json_text(body).with_header("Link", self.links().as_str())
+    }
+
+    fn describe_response(meta: &mut ResponseMeta) {
+        meta.set("application/json", page_schema())
+    }
+}
+
+/// Keyset pagination: `?after=<cursor>&per_page=20`. The cursor is the text `CursorPage` gave as `next`.
+///
+/// ```
+/// let app = turnip.App.new().get("/n", |q: turnip.CursorQuery| {
+///     let from: u32 = match q.after.clone() {
+///         Option.Some(text) => u32.parse(text.as_str()) orelse 0,
+///         Option.None => 0,
+///     }
+///     q.of<u32>([from + 1, from + 2].to_list(), |n: &u32|: String { format("{}", n) })
+/// })
+/// let _ = turnip.TestClient.new(app).get("/n?per_page=1").send().expect_status(200)
+/// ```
+struct CursorQuery {
+    after: Option<String>,
+    per_page: u64,
+    priv base: String,
+}
+
+CursorQuery : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<CursorQuery, Error> {
+        let after = match req.query("after") {
+            Option.Some(text) => {
+                if text.len() > 2048 {
+                    return Result.Err(bad("`after` is too long"))
+                }
+                let Result.Ok(bytes) = encoding.base64_url_decode(text.as_str()) else {
+                    return Result.Err(bad("`after` is not a cursor"))
+                }
+                let Result.Ok(decoded) = String.from_utf8(bytes) else {
+                    return Result.Err(bad("`after` is not a cursor"))
+                }
+                Option.Some(decoded)
+            }
+            Option.None => Option.None,
+        }
+        Result.Ok(CursorQuery { after, per_page: size(req)?, base: base_of(req, "after") })
+    }
+}
+
+CursorQuery {
+    /// How many rows to fetch: one more than the page, so that `of` knows whether a next page exists.
+    ///
+    /// ```
+    /// fn fetch(q: &turnip.CursorQuery): u64 {
+    ///     q.fetch_limit()
+    /// }
+    /// ```
+    fn fetch_limit(&self): u64 {
+        self.per_page + 1
+    }
+
+    /// The page of at most `per_page` of `items`; with more than that, `next` is the cursor of the last one kept.
+    /// The cursor is encoded, so a client cannot rely on what is in it, but it is not signed: check what it names.
+    ///
+    /// ```
+    /// fn answer(q: turnip.CursorQuery): turnip.CursorPage<u8> {
+    ///     q.of<u8>(List<u8>.new(), |n: &u8|: String { format("{}", n) })
+    /// }
+    /// ```
+    fn of<T>(&self, items: List<T>, cursor_of: Fn(&T): String): CursorPage<T> {
+        let mut items = items
+        let mut next: Option<String> = Option.None
+        if items.len() as u64 > self.per_page {
+            while items.len() as u64 > self.per_page {
+                let _ = items.pop()
+            }
+            let last = cursor_of(&items[items.len() - 1])
+            next = Option.Some(encoding.base64_url_encode(last.as_bytes()))
+        }
+        CursorPage<T> { items, next, per_page: self.per_page, base: self.base.clone() }
+    }
+}
+
+/// One keyset page: `{"items":[..],"next":"cursor"|null}` with a `Link` header for `next`.
+///
+/// ```
+/// fn count(page: &turnip.CursorPage<u8>): usize {
+///     page.items.len()
+/// }
+/// ```
+struct CursorPage<T> {
+    items: List<T>,
+    next: Option<String>,
+    per_page: u64,
+    priv base: String,
+}
+
+CursorPage<T> : IntoResponse where T: Serialize {
+    fn to_response(self): Response {
+        let items = match json.to_string(&self.items) {
+            Result.Ok(t) => t,
+            Result.Err(why) => return Response.from_error(Error.internal(format("{}", why).as_str())),
+        }
+        let mut body = format("{{\"items\":{},\"next\":", items)
+        let mut link: Option<String> = Option.None
+        let base = self.base.clone()
+        match self.next {
+            Option.Some(cursor) => {
+                push_json_string(&mut body, cursor.as_str())
+                link = Option.Some(format("<{}after={}>; rel=\"next\"", base, cursor))
+            }
+            Option.None => body.push_str("null"),
+        }
+        body.push('}')
+        let mut response = Response.json_text(body)
+        if let Option.Some(link) = link {
+            response.set_header("Link", link.as_str())
+        }
+        response
+    }
+
+    fn describe_response(meta: &mut ResponseMeta) {
+        meta.set("application/json", page_schema())
+    }
+}

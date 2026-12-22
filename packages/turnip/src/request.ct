@@ -1,0 +1,503 @@
+// The request a handler and a layer see (TN4). It wraps the parsed `http.ServerRequest` without copying it.
+
+use http
+
+use app_state.AppState
+use appconfig.AppConfig
+use errors.Error
+use radix.Params
+use route_meta.RouteDef
+use typemap.TypeMap
+
+/// A request. It borrows nothing and cannot be sent to another task: while a streamed body is being read it holds a
+/// pointer into the connection.
+///
+/// Reads return views into it, so a route that reads no header copies none.
+///
+/// ```
+/// let req = turnip.Request.test("GET", "/search?q=a+b", [("X-Trace", "7")])
+/// assert_eq(req.path(), "/search")
+/// assert_eq(req.query("q").unwrap().as_str(), "a b")
+/// assert_eq(req.header("x-trace"), Option.Some("7"))
+/// ```
+struct Request {
+    priv raw: http.ServerRequest,
+    priv normalized: Option<String>,
+    priv params: Params,
+    priv route: Option<usize>,
+    priv state: Shared<AppState>,
+    priv stream: CPtr<http.RequestBody>,
+    priv ext: TypeMap,
+}
+
+Request {
+    /// Built by the application for each request; `state`, `route` and `params` come from the router.
+    ///
+    /// ```
+    /// let req = turnip.Request.test("GET", "/", [])
+    /// assert(req.route().is_none())
+    /// ```
+    fn __new(raw: http.ServerRequest, state: Shared<AppState>): Request {
+        Request {
+            raw,
+            normalized: Option.None,
+            params: Params.new(),
+            route: Option.None,
+            state,
+            stream: unsafe { CPtr<http.RequestBody>.null() },
+            ext: TypeMap.new(),
+        }
+    }
+
+    /// Sets what the router found: the route, the parameter offsets, and the decoded path when it had escapes.
+    ///
+    /// ```
+    /// let mut req = turnip.Request.test("GET", "/", [])
+    /// req.__matched(Option.None, turnip.Params.new(), Option.None)
+    /// ```
+    fn __matched(&mut self, route: Option<usize>, params: Params, normalized: Option<String>) {
+        self.route = route
+        self.params = params
+        self.normalized = normalized
+    }
+
+    /// Attaches a streamed body, which must outlive the handling of this request.
+    ///
+    /// ```
+    /// use http
+    /// let mut req = turnip.Request.test("GET", "/", [])
+    /// req.__stream(unsafe { CPtr<http.RequestBody>.null() })
+    /// assert_eq(req.body().len(), 0)
+    /// ```
+    fn __stream(&mut self, body: CPtr<http.RequestBody>) {
+        unsafe { self.stream = body }
+    }
+
+    /// Sets the buffered body.
+    ///
+    /// ```
+    /// let mut req = turnip.Request.test("POST", "/", [])
+    /// let mut body = List<u8>.new()
+    /// body.push(65)
+    /// req.__set_body(body)
+    /// assert_eq(req.body().len(), 1)
+    /// ```
+    fn __set_body(&mut self, body: List<u8>) {
+        self.raw.body = body
+    }
+
+    /// A request for unit tests of extractors and layers: a method, a target with its query, and headers. It belongs to
+    /// an empty application, so `resolve` finds nothing; `TestClient` sends requests through a real one.
+    ///
+    /// ```
+    /// let req = turnip.Request.test("POST", "/a", [("Content-Type", "text/plain")])
+    /// assert_eq(req.content_type(), Option.Some("text/plain"))
+    /// ```
+    fn test<const N: usize>(method: str, target: str, headers: [(str, str); N]): Request {
+        let mut h = http.Headers.new()
+        for (name, value) in headers {
+            let _ = h.add(name, value)
+        }
+        let head = http.RequestHead {
+            method: http.Method.parse(method) orelse http.Method.Get,
+            target: target.to_string(),
+            minor: 1,
+            headers: h,
+        }
+        let raw = http.ServerRequest.from_head(head, List<u8>.new(), "127.0.0.1:0")
+        Request.__new(raw, Shared<AppState>.new(AppState.empty()))
+    }
+
+    /// The method.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("PUT", "/", []).method().to_text().as_str(), "PUT")
+    /// ```
+    fn method(&self): &http.Method {
+        &self.raw.method
+    }
+
+    /// The path as it was sent, without the query, not decoded.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/a%20b?x=1", []).path(), "/a%20b")
+    /// ```
+    fn path(&self): str {
+        self.raw.path.as_str()
+    }
+
+    /// The query without `?`, or `None`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/?a=1", []).query_string(), Option.Some("a=1"))
+    /// ```
+    fn query_string(&self): Option<str> {
+        match self.raw.query {
+            Option.Some(q) => Option.Some(q.as_str()),
+            Option.None => Option.None,
+        }
+    }
+
+    /// The first value of a query key, decoded.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/?a=x%26y", []).query("a").unwrap().as_str(), "x&y")
+    /// ```
+    fn query(&self, name: str): Option<String> {
+        self.raw.query_param(name)
+    }
+
+    /// All query pairs, decoded, in order.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/?a=1&a=2", []).query_pairs().len(), 2)
+    /// ```
+    fn query_pairs(&self): List<(String, String)> {
+        self.raw.query_params()
+    }
+
+    /// The first value of a header, case-insensitive.
+    ///
+    /// ```
+    /// let req = turnip.Request.test("GET", "/", [("Accept", "*/*")])
+    /// assert_eq(req.header("accept"), Option.Some("*/*"))
+    /// ```
+    fn header(&self, name: str): Option<str> {
+        self.raw.header_view(name)
+    }
+
+    /// Every header.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/", [("A", "b")]).headers().len(), 1)
+    /// ```
+    fn headers(&self): &http.Headers {
+        &self.raw.headers
+    }
+
+    /// Replaces a request header, for layers. A name or value that is not legal is dropped.
+    ///
+    /// ```
+    /// let mut req = turnip.Request.test("GET", "/", [("A", "1")])
+    /// req.set_header("A", "2")
+    /// assert_eq(req.header("A"), Option.Some("2"))
+    /// ```
+    fn set_header(&mut self, name: str, value: str) {
+        let _ = self.raw.headers.set(name, value)
+    }
+
+    /// Removes a request header, for layers.
+    ///
+    /// ```
+    /// let mut req = turnip.Request.test("GET", "/", [("A", "1")])
+    /// req.remove_header("a")
+    /// assert(req.header("A").is_none())
+    /// ```
+    fn remove_header(&mut self, name: str) {
+        let _ = self.raw.headers.remove(name)
+    }
+
+    /// The `Content-Type`, without parameters.
+    ///
+    /// ```
+    /// let req = turnip.Request.test("GET", "/", [("Content-Type", "text/html; charset=utf-8")])
+    /// assert_eq(req.media_type(), Option.Some("text/html"))
+    /// ```
+    fn media_type(&self): Option<str> {
+        match self.header("Content-Type") {
+            Option.Some(value) => {
+                let end = value.find(';') orelse value.len()
+                Option.Some(value[0..end].trim())
+            }
+            Option.None => Option.None,
+        }
+    }
+
+    /// The whole `Content-Type` header.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/", []).content_type(), Option.None)
+    /// ```
+    fn content_type(&self): Option<str> {
+        self.header("Content-Type")
+    }
+
+    /// Whether the client prefers HTML to JSON, judged by `Accept`.
+    ///
+    /// ```
+    /// assert(turnip.Request.test("GET", "/", [("Accept", "text/html,*/*")]).prefers_html())
+    /// assert(!turnip.Request.test("GET", "/", [("Accept", "application/json")]).prefers_html())
+    /// ```
+    fn prefers_html(&self): bool {
+        match self.header("Accept") {
+            Option.Some(accept) => match accept.match_indices("text/html").next() {
+                Option.Some(html) => match accept.match_indices("json").next() {
+                    Option.Some(json) => html.0 < json.0,
+                    Option.None => true,
+                }
+                Option.None => false,
+            }
+            Option.None => false,
+        }
+    }
+
+    /// The `Host` header without its port.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/", [("Host", "a.example:80")]).host(), "a.example")
+    /// ```
+    fn host(&self): str {
+        match self.header("Host") {
+            Option.Some(host) => host_name(host),
+            Option.None => "",
+        }
+    }
+
+    /// The peer's address, `ip:port`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/", []).remote_addr(), "127.0.0.1:0")
+    /// ```
+    fn remote_addr(&self): str {
+        self.raw.remote_addr.as_str()
+    }
+
+    priv fn matched_path(&self): str {
+        match self.normalized {
+            Option.Some(p) => p.as_str(),
+            Option.None => self.raw.path.as_str(),
+        }
+    }
+
+    /// The value of a path parameter, percent-decoded except `%2F`, which stays so that a value never gains a
+    /// separator.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/", []).param("id"), Option.None)
+    /// ```
+    fn param(&self, name: str): Option<str> {
+        let Option.Some(route) = self.route else {
+            return Option.None
+        }
+        let names = &self.state.get().routes[route].param_names
+        for i in 0..names.len() {
+            if names[i].as_str() == name {
+                return Option.Some(self.params.value(self.matched_path(), i))
+            }
+        }
+        Option.None
+    }
+
+    /// The `index`th path parameter in the pattern's order, or an empty string.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/", []).param_at(0), "")
+    /// ```
+    fn param_at(&self, index: usize): str {
+        self.params.value(self.matched_path(), index)
+    }
+
+    /// How many path parameters were captured.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/", []).param_count(), 0)
+    /// ```
+    fn param_count(&self): usize {
+        self.params.len()
+    }
+
+    /// The first cookie called `name`, as sent (quotes removed).
+    ///
+    /// ```
+    /// let req = turnip.Request.test("GET", "/", [("Cookie", "a=1; sid=\"x\"")])
+    /// assert_eq(req.cookie("sid"), Option.Some("x"))
+    /// assert_eq(req.cookie("b"), Option.None)
+    /// ```
+    fn cookie(&self, name: str): Option<str> {
+        for field in self.raw.headers.as_slice() {
+            if !field.name.eq_ignore_ascii_case("Cookie") {
+                continue
+            }
+            if let Option.Some(value) = cookie_in(field.value.as_str(), name) {
+                return Option.Some(value)
+            }
+        }
+        Option.None
+    }
+
+    /// The buffered body; empty on a streamed route, where `read_body` and `read_chunk` read it.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/", []).body().len(), 0)
+    /// ```
+    fn body(&self): [u8] {
+        self.raw.body.as_slice()
+    }
+
+    /// Whether the body is read from the connection as it is consumed (a streamed route).
+    ///
+    /// ```
+    /// assert(!turnip.Request.test("GET", "/", []).is_streamed())
+    /// ```
+    fn is_streamed(&self): bool {
+        unsafe { !self.stream.is_null() }
+    }
+
+    /// Appends at most `max` bytes of a streamed body to `out`; 0 is its end. On a buffered route there is nothing to
+    /// read this way (use `body`).
+    ///
+    /// ```
+    /// let req = turnip.Request.test("POST", "/", [])
+    /// let mut out = List<u8>.new()
+    /// assert_eq(req.read_chunk(&mut out, 16).unwrap(), 0)
+    /// ```
+    fn read_chunk(&self, out: &mut List<u8>, max: usize): Result<usize, Error> {
+        if !self.is_streamed() {
+            return Result.Ok(0)
+        }
+        // The pointer is set by `handle_body` for the duration of this request, and `Request` cannot leave the task.
+        let body = unsafe { &mut *self.stream }
+        match body.read_chunk(out, max) {
+            Result.Ok(n) => Result.Ok(n),
+            Result.Err(e) => Result.Err(Error.from(e)),
+        }
+    }
+
+    /// The whole body, copied out: buffered or read from the connection.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("POST", "/", []).read_body().unwrap().len(), 0)
+    /// ```
+    fn read_body(&self): Result<List<u8>, Error> {
+        if !self.is_streamed() {
+            let mut out = List<u8>.new()
+            out.extend_from_slice(self.raw.body.as_slice())
+            return Result.Ok(out)
+        }
+        let body = unsafe { &mut *self.stream }
+        match body.read_all() {
+            Result.Ok(bytes) => Result.Ok(bytes),
+            Result.Err(e) => Result.Err(Error.from(e)),
+        }
+    }
+
+    /// Stores a value for the rest of this request, one per type (TN7).
+    ///
+    /// ```
+    /// let mut req = turnip.Request.test("GET", "/", [])
+    /// req.insert(7)
+    /// assert_eq(req.get<i32>(), Option.Some(7))
+    /// ```
+    fn insert<T>(&mut self, value: T) {
+        self.ext.insert(value)
+    }
+
+    /// A clone of the request-scoped `T`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/", []).get<i32>(), Option.None)
+    /// ```
+    fn get<T: Clone>(&self): Option<T> {
+        self.ext.get<T>()
+    }
+
+    /// The request-scoped values, for `with` and `contains`.
+    ///
+    /// ```
+    /// assert(turnip.Request.test("GET", "/", []).extensions().is_empty())
+    /// ```
+    fn extensions(&self): &TypeMap {
+        &self.ext
+    }
+
+    /// The shared service of type `T` from the container.
+    ///
+    /// ```
+    /// assert(turnip.Request.test("GET", "/", []).resolve<i32>().is_none())
+    /// ```
+    fn resolve<T>(&self): Option<Shared<T>> {
+        self.state.get().container.values.get<Shared<T>>()
+    }
+
+    /// The configuration.
+    ///
+    /// ```
+    /// assert(turnip.Request.test("GET", "/", []).config().get("nothing.here").is_none())
+    /// ```
+    fn config(&self): &AppConfig {
+        self.state.get().config.get()
+    }
+
+    /// The matched route, `None` for a request nothing matched (a layer of the whole app sees those).
+    ///
+    /// ```
+    /// assert(turnip.Request.test("GET", "/", []).route().is_none())
+    /// ```
+    fn route(&self): Option<&RouteDef> {
+        match self.route {
+            Option.Some(i) => Option.Some(&self.state.get().routes[i].def),
+            Option.None => Option.None,
+        }
+    }
+
+    /// The path of a named route with its parameters filled in (TN6).
+    ///
+    /// ```
+    /// assert(turnip.Request.test("GET", "/", []).url_for("x", []).is_none())
+    /// ```
+    fn url_for<const N: usize>(&self, name: str, params: [(str, str); N]): Option<String> {
+        self.state.get().url_for(name, params)
+    }
+
+    /// The application state this request belongs to.
+    ///
+    /// ```
+    /// assert_eq(turnip.Request.test("GET", "/", []).app().routes.len(), 0)
+    /// ```
+    fn app(&self): &AppState {
+        self.state.get()
+    }
+}
+
+/// Marks `Request` for generic code: a handler takes `&Request`.
+///
+/// ```
+/// assert(implements<turnip.Request, turnip.IsRequest>())
+/// ```
+interface IsRequest {}
+
+Request : IsRequest {}
+
+/// The host of a `Host` value without its port; an IPv6 literal keeps its brackets.
+///
+/// ```
+/// assert_eq(turnip.request.host_name("[::1]:8"), "[::1]")
+/// ```
+fn host_name(host: str): str {
+    if host.starts_with("[") {
+        return match host.find(']') {
+            Option.Some(end) => host[0..end + 1],
+            Option.None => host,
+        }
+    }
+    match host.find(':') {
+        Option.Some(colon) => host[0..colon],
+        Option.None => host,
+    }
+}
+
+priv fn cookie_in(header: str, name: str): Option<str> {
+    for part in header.split(";") {
+        let part = part.trim()
+        if let Option.Some(eq) = part.find('=') {
+            if part[0..eq] == name {
+                let value = part[eq + 1..part.len()]
+                if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+                    return Option.Some(value[1..value.len() - 1])
+                }
+                return Option.Some(value)
+            }
+        }
+    }
+    Option.None
+}

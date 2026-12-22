@@ -1,0 +1,183 @@
+// RateLimit (TN9): `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, and `Retry-After` on a 429.
+
+use std.encoding
+
+use crypto
+
+use auth.Identity
+use client.client_info
+use clock.Clock
+use errors.Error
+use layers.{Layer, Next}
+use ratelimit.{MemoryRateStore, Rate, RateDecision, RateStore}
+use request.Request
+use response.Response
+use statuses.Status
+
+/// What a rate limit counts by. `User` and `Header` fall back to the address when there is no user or no header.
+///
+/// ```
+/// assert_eq(turnip.RateKey.Ip, turnip.RateKey.Ip)
+/// ```
+enum RateKey : Clone, Eq, Debug {
+    Ip,
+    // The signed-in user (`Identity.id`).
+    User,
+    // An API key header; only its hash is kept.
+    Header(String),
+}
+
+/// Answers 429 once a key passes the rate. When the store cannot decide, the request is refused with 503 unless
+/// `fail_open` was set.
+///
+/// ```
+/// use turnip.{App, Rate, RateLimit, TestClient}
+/// let app = App.bare().layer(RateLimit.new(Rate.per_seconds(1, 60))).get("/", || { "x".to_string() })
+/// let client = TestClient.new(app)
+/// let _ = client.get("/").send().expect_status(200).expect_header("RateLimit-Remaining", "0")
+/// let _ = client.get("/").send().expect_status(429).expect_header("Retry-After", "60")
+/// ```
+struct RateLimit {
+    priv store: any RateStore,
+    priv rate: Rate,
+    priv key: RateKey,
+    priv name: String,
+    priv clock: Clock,
+    priv open: bool,
+}
+
+unsafe RateLimit : Send {}
+unsafe RateLimit : Sync {}
+
+RateLimit {
+    /// Counts by address, in memory (64 thousand keys at most).
+    ///
+    /// ```
+    /// let _ = turnip.RateLimit.new(turnip.Rate.per_seconds(10, 1))
+    /// ```
+    fn new(rate: Rate): RateLimit {
+        RateLimit {
+            store: MemoryRateStore.new(4096),
+            rate,
+            key: RateKey.Ip,
+            name: String.new(),
+            clock: Clock.system(),
+            open: false,
+        }
+    }
+
+    /// Where the state lives, such as `RedisRateStore`. It must be safe to share between tasks.
+    ///
+    /// ```
+    /// let _ = turnip.RateLimit.new(turnip.Rate.per_seconds(1, 1)).store(turnip.MemoryRateStore.new(8))
+    /// ```
+    fn store<S: RateStore + Send + Sync>(self, store: S): RateLimit {
+        let mut r = self
+        r.store = store
+        r
+    }
+
+    /// What to count by.
+    ///
+    /// ```
+    /// let _ = turnip.RateLimit.new(turnip.Rate.per_seconds(1, 1)).by(turnip.RateKey.User)
+    /// ```
+    fn by(self, key: RateKey): RateLimit {
+        let mut r = self
+        r.key = key
+        r
+    }
+
+    /// Keeps this limit's keys apart from others that share a store.
+    ///
+    /// ```
+    /// let _ = turnip.RateLimit.new(turnip.Rate.per_seconds(1, 1)).name("login")
+    /// ```
+    fn name(self, name: str): RateLimit {
+        let mut r = self
+        r.name = name.to_string()
+        r
+    }
+
+    /// The clock the rate is measured with.
+    ///
+    /// ```
+    /// let _ = turnip.RateLimit.new(turnip.Rate.per_seconds(1, 1)).clock(turnip.Clock.manual(0))
+    /// ```
+    fn clock(self, clock: Clock): RateLimit {
+        let mut r = self
+        r.clock = clock
+        r
+    }
+
+    /// Lets requests through while the store fails.
+    ///
+    /// ```
+    /// let _ = turnip.RateLimit.new(turnip.Rate.per_seconds(1, 1)).fail_open()
+    /// ```
+    fn fail_open(self): RateLimit {
+        let mut r = self
+        r.open = true
+        r
+    }
+
+    priv fn key_of(&self, req: &Request): String {
+        match self.key {
+            RateKey.User => {
+                if let Option.Some(who) = req.get<Identity>() {
+                    return format("{}|u|{}", self.name, who.id)
+                }
+            }
+            RateKey.Header(header) => {
+                if let Option.Some(value) = req.header(header.as_str()) {
+                    let digest = crypto.sha256(value.as_bytes())
+                    return format("{}|k|{}", self.name, encoding.hex_encode(digest.as_slice()[0..16]))
+                }
+            }
+            RateKey.Ip => {}
+        }
+        format("{}|i|{}", self.name, client_info(req).ip)
+    }
+}
+
+priv fn seconds(ms: i64): i64 {
+    (ms + 999) / 1000
+}
+
+priv fn headers_of(response: &mut Response, rate: Rate, decision: RateDecision) {
+    response.set_header("RateLimit-Limit", format("{}", rate.limit).as_str())
+    response.set_header("RateLimit-Remaining", format("{}", decision.remaining).as_str())
+    response.set_header("RateLimit-Reset", format("{}", seconds(decision.reset_ms)).as_str())
+}
+
+RateLimit : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let key = self.key_of(&*req)
+        match self.store.hit(key.as_str(), self.rate, self.clock.now_ms()) {
+            Result.Ok(decision) => {
+                if !decision.allowed {
+                    let mut response = Response.from_error(
+                        Error
+                            .new(Status.TOO_MANY_REQUESTS, "rate_limited", "Too Many Requests")
+                            .with_header("Retry-After", format("{}", seconds(decision.retry_ms)).as_str()),
+                    )
+                    headers_of(&mut response, self.rate, decision)
+                    return response
+                }
+                let mut response = next.run(req)
+                headers_of(&mut response, self.rate, decision)
+                response
+            }
+            Result.Err(why) => {
+                eprintln("error: rate limit store: {}", why)
+                if self.open {
+                    next.run(req)
+                } else {
+                    Response.from_error(
+                        Error.new(Status.SERVICE_UNAVAILABLE, "unavailable", "Service Unavailable"),
+                    )
+                }
+            }
+        }
+    }
+}

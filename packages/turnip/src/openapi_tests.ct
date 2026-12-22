@@ -1,0 +1,328 @@
+// The OpenAPI document and its page (TN15), read back through the application that serves them.
+
+use std.serialize.{Deserialize, Serialize, rename, rename_all, tag}
+use testing.TestClient
+
+use datetime.{Date, DateTime}
+use json
+use uuid.Uuid
+
+use annotations.{get, post, roles, routes, status}
+use app.App
+use auth.{Auth, Identity}
+use controller.Controller
+use extract.Query
+use openapi.{ApiInfo, SecurityScheme, api_tag, deprecated, hidden, returns, summary}
+use response.Json
+use validate.Validate
+use validate_annotations.{email, items, length, not_blank, one_of, pattern, range, url}
+
+enum Color : Serialize, Deserialize {
+    Red,
+    #[rename("very-blue")] Blue,
+}
+
+enum Shape : Serialize {
+    Dot,
+    Circle(f64),
+    Rect { w: u32 },
+}
+
+#[tag("kind")]
+enum Event : Serialize {
+    Created { id: u64 },
+    Gone,
+}
+
+struct Node : Serialize {
+    name: String,
+    children: List<Node>,
+}
+
+#[rename_all("camelCase")]
+struct NewUser : Deserialize, Validate {
+    #[length(min: 1, max: 20)] user_name: String,
+    #[email] email: String,
+    #[url] home: Option<String>,
+    #[range(min: 1.0, max: 99.0)] age: u8,
+    #[pattern("^[a-z]+$")] code: String,
+    #[one_of("a,b")] group: String,
+    #[items(min: 1, max: 3)] tags: List<String>,
+    #[not_blank] bio: String,
+    born: Date,
+    id: Uuid,
+    nick: Option<String>,
+}
+
+struct UserOut : Serialize {
+    id: u64,
+    seen: DateTime,
+    nick: Option<String>,
+    friend: Option<Node>,
+    scores: Map<String, i32>,
+    color: Color,
+    shape: Shape,
+    event: Event,
+    tree: Node,
+}
+
+struct Listing : Deserialize {
+    page: u32,
+    q: Option<String>,
+}
+
+#[routes("/users")]
+struct Users : Controller {}
+
+Users {
+    // `id` is the name of the path parameter, so it cannot start with `_`.
+    // lint: allow(unused_parameters)
+    /// Show one user.
+    ///
+    /// The second paragraph says more.
+    #[get("/:id"), returns(status: 404, description: "no such user"), returns(status: 409)]
+    fn show(&self, id: u64): Json<UserOut> {
+        panic("never called")
+    }
+
+    #[get("/"), summary("List the users"), api_tag("people"), deprecated]
+    fn list(&self, _filter: Query<Listing>): Json<List<u32>> {
+        Json<List<u32>> { value: List<u32>.new() }
+    }
+
+    #[post("/"), status(201), roles("admin")]
+    fn create(&self, _user: Json<NewUser>): String {
+        String.new()
+    }
+
+    #[get("/me")]
+    fn me(&self, _who: Auth<Identity>): String {
+        String.new()
+    }
+
+    #[get("/maybe")]
+    fn maybe(&self, _who: Option<Auth<Identity>>) {}
+
+    #[get("/internal"), hidden]
+    fn internal(&self) {}
+}
+
+priv fn document(info: ApiInfo): json.Document {
+    let client = TestClient.new(App.new().controller<Users>().openapi(info))
+    let response = client.get("/openapi.json").send().expect_status(200)
+    json.Document.parse(response.text().as_str()).unwrap()
+}
+
+priv fn info(): ApiInfo {
+    ApiInfo
+        .new("Users", "2.0")
+        .describe("About users")
+        .server("https://api.example")
+        .secured_by(SecurityScheme.bearer("token"))
+        .secured_by(SecurityScheme.api_key("key", "X-Api-Key"))
+}
+
+// The value at a JSON pointer as short text: a scalar itself, the names of an object, the length of an array.
+priv fn shown(doc: &json.Document, pointer: str): String {
+    let found = doc.pointer(pointer).unwrap()
+    let Option.Some(value) = found else {
+        return "<missing>".to_string()
+    }
+    if let Option.Some(text) = value.as_str() {
+        return text.to_string()
+    }
+    if let Option.Some(flag) = value.as_bool() {
+        return format("{}", flag)
+    }
+    if let Option.Some(number) = value.as_number() {
+        return number.text().to_string()
+    }
+    if let Option.Some(members) = value.as_object() {
+        let mut names = String.new()
+        for (name, _) in members.iter() {
+            if names.len() > 0 {
+                names.push(',')
+            }
+            names.push_str(name.as_str())
+        }
+        return names
+    }
+    if let Option.Some(list) = value.as_array() {
+        let mut out = String.new()
+        for item in list.iter() {
+            if out.len() > 0 {
+                out.push(',')
+            }
+            out.push_str(item.as_str() orelse "?")
+        }
+        return out
+    }
+    "null".to_string()
+}
+
+priv fn check<const N: usize>(doc: &json.Document, cases: [(str, str); N]) {
+    for (pointer, expected) in cases.iter() {
+        let got = shown(doc, pointer)
+        if got.as_str() != expected {
+            panic(format("{}: expected `{}`, got `{}`", pointer, expected, got))
+        }
+    }
+}
+
+test "the head of the document" {
+    let doc = document(info())
+    check(
+        &doc,
+        [
+            ("/openapi", "3.1.0"),
+            ("/info/title", "Users"),
+            ("/info/version", "2.0"),
+            ("/info/description", "About users"),
+            ("/servers/0/url", "https://api.example"),
+            ("/paths", "/users/{{id}},/users,/users/me,/users/maybe"),
+            ("/paths/~1users", "get,post"),
+            ("/components/securitySchemes", "token,key"),
+            ("/components/securitySchemes/token/type", "http"),
+            ("/components/securitySchemes/token/scheme", "bearer"),
+            ("/components/securitySchemes/key/in", "header"),
+            ("/components/securitySchemes/key/name", "X-Api-Key"),
+        ],
+    )
+}
+
+test "operations carry their documentation, parameters, and answers" {
+    let doc = document(info())
+    check(
+        &doc,
+        [
+            ("/paths/~1users~1{{id}}/get/summary", "Show one user."),
+            ("/paths/~1users~1{{id}}/get/description", "The second paragraph says more."),
+            ("/paths/~1users~1{{id}}/get/tags", "Users"),
+            ("/paths/~1users~1{{id}}/get/parameters/0/name", "id"),
+            ("/paths/~1users~1{{id}}/get/parameters/0/in", "path"),
+            ("/paths/~1users~1{{id}}/get/parameters/0/required", "true"),
+            ("/paths/~1users~1{{id}}/get/parameters/0/schema/type", "integer"),
+            ("/paths/~1users~1{{id}}/get/parameters/0/schema/minimum", "0"),
+            ("/paths/~1users~1{{id}}/get/responses", "200,404,409,default"),
+            ("/paths/~1users~1{{id}}/get/responses/404/description", "no such user"),
+            ("/paths/~1users~1{{id}}/get/responses/409/description", "Conflict"),
+            (
+                "/paths/~1users~1{{id}}/get/responses/404/content/application~1problem+json/schema/$ref",
+                "#/components/schemas/Problem",
+            ),
+            ("/paths/~1users/get/summary", "List the users"),
+            ("/paths/~1users/get/tags", "people"),
+            ("/paths/~1users/get/deprecated", "true"),
+            ("/paths/~1users/get/parameters/0/name", "page"),
+            ("/paths/~1users/get/parameters/0/in", "query"),
+            ("/paths/~1users/get/parameters/0/required", "true"),
+            ("/paths/~1users/get/parameters/1/name", "q"),
+            ("/paths/~1users/get/parameters/1/required", "false"),
+            ("/paths/~1users/post/responses", "201,400,401,403,413,415,422,default"),
+            ("/paths/~1users/post/requestBody/required", "true"),
+            ("/paths/~1users/post/requestBody/content", "application/json"),
+            ("/paths/~1users~1maybe/get/responses", "204,default"),
+            ("/paths/~1users~1maybe/get/security", "<missing>"),
+            ("/paths/~1users~1me/get/responses", "200,401,default"),
+            ("/paths/~1users~1me/get/security/0", "token"),
+            ("/paths/~1users~1me/get/security/1", "key"),
+            ("/paths/~1users/post/security/0", "token"),
+        ],
+    )
+}
+
+test "validation annotations are schema keywords, under the names on the wire" {
+    let doc = document(info())
+    let at = shown(&doc, "/paths/~1users/post/requestBody/content/application~1json/schema/$ref")
+    assert_eq(at.as_str(), "#/components/schemas/NewUser")?
+    check(
+        &doc,
+        [
+            (
+                "/components/schemas/NewUser/properties",
+                "userName,email,home,age,code,group,tags,bio,born,id,nick",
+            ),
+            ("/components/schemas/NewUser/required", "userName,email,age,code,group,tags,bio,born,id"),
+            ("/components/schemas/NewUser/properties/userName/minLength", "1"),
+            ("/components/schemas/NewUser/properties/userName/maxLength", "20"),
+            ("/components/schemas/NewUser/properties/email/format", "email"),
+            ("/components/schemas/NewUser/properties/home/format", "uri"),
+            ("/components/schemas/NewUser/properties/age/minimum", "1"),
+            ("/components/schemas/NewUser/properties/age/maximum", "99"),
+            ("/components/schemas/NewUser/properties/code/pattern", "^[a-z]+$"),
+            ("/components/schemas/NewUser/properties/group/enum", "a,b"),
+            ("/components/schemas/NewUser/properties/tags/minItems", "1"),
+            ("/components/schemas/NewUser/properties/tags/maxItems", "3"),
+            ("/components/schemas/NewUser/properties/tags/items/type", "string"),
+            ("/components/schemas/NewUser/properties/bio/pattern", "\\S"),
+            ("/components/schemas/NewUser/properties/born/format", "date"),
+            ("/components/schemas/NewUser/properties/id/format", "uuid"),
+        ],
+    )
+}
+
+test "responses are reflected, with enums, maps, optional values, and recursion" {
+    let doc = document(info())
+    let ok = "/paths/~1users~1{{id}}/get/responses/200/content/application~1json/schema/$ref"
+    assert_eq(shown(&doc, ok).as_str(), "#/components/schemas/UserOut")?
+    check(
+        &doc,
+        [
+            ("/components/schemas/UserOut/properties", "id,seen,nick,friend,scores,color,shape,event,tree"),
+            ("/components/schemas/UserOut/properties/id/format", "int64"),
+            ("/components/schemas/UserOut/properties/seen/format", "date-time"),
+            ("/components/schemas/UserOut/properties/nick/type", "string,null"),
+            ("/components/schemas/UserOut/properties/scores/additionalProperties/type", "integer"),
+            ("/components/schemas/UserOut/properties/tree/$ref", "#/components/schemas/Node"),
+            ("/components/schemas/UserOut/properties/friend/anyOf/0/$ref", "#/components/schemas/Node"),
+            ("/components/schemas/UserOut/properties/friend/anyOf/1/type", "null"),
+            ("/components/schemas/Node/properties/children/items/$ref", "#/components/schemas/Node"),
+        ],
+    )
+    let text = TestClient.new(App.new().controller<Users>().openapi(info())).get("/openapi.json").send().text()
+    for part in ["\"very-blue\"", "\"Dot\"", "\"Circle\"", "\"Rect\"", "\"kind\"", "\"Created\""].iter() {
+        assert(text.contains(part), "{}", part)?
+    }
+}
+
+test "the page is served with its files, and can be moved or left out" {
+    let client = TestClient.new(App.new().controller<Users>().openapi(info()))
+    let page = client.get("/docs").send().expect_status(200).expect_contains("docs.js").expect_contains("/openapi.json")
+    assert(page.header("Content-Security-Policy").is_some())?
+    client.get("/docs/docs.js").send().expect_status(200).expect_contains("textContent")
+    client.get("/docs/docs.css").send().expect_status(200)
+    let moved = TestClient.new(App.new().openapi(ApiInfo.new("a", "1").at("/spec.json", "")))
+    moved.get("/spec.json").send().expect_status(200)
+    moved.get("/openapi.json").send().expect_status(404)
+    moved.get("/docs").send().expect_status(404)
+}
+
+test "a title cannot put markup on the page" {
+    let client = TestClient.new(App.new().openapi(ApiInfo.new("<script>x</script>", "1")))
+    let page = client.get("/docs").send().text()
+    assert(!page.contains("<script>x"))?
+}
+
+// The golden file is the whole document of `Users` above. It was checked by hand against the official OpenAPI 3.1
+// meta-schema and JSON Schema 2020-12 (openapi-spec-validator); check it again when it changes.
+priv const GOLDEN: str = embed("openapi_golden.json")
+
+test "the document is the golden one" {
+    let client = TestClient.new(App.new().controller<Users>().openapi(info()))
+    let text = client.get("/openapi.json").send().text()
+    assert(text.as_str() == GOLDEN.trim(), "the document changed:\n{}", text)?
+}
+
+test "the wire has the shapes the schemas promise" {
+    let cases = [
+        (json.to_string(&Color.Blue).unwrap(), "\"very-blue\""),
+        (json.to_string(&Shape.Dot).unwrap(), "\"Dot\""),
+        (json.to_string(&Shape.Circle(1.5)).unwrap(), "{{\"Circle\":1.5}}"),
+        (json.to_string(&Shape.Rect { w: 3 }).unwrap(), "{{\"Rect\":3}}"),
+        (json.to_string(&Event.Created { id: 7 }).unwrap(), "{{\"kind\":\"Created\",\"id\":7}}"),
+        (json.to_string(&Event.Gone).unwrap(), "{{\"kind\":\"Gone\"}}"),
+    ]
+    for (got, expected) in cases.iter() {
+        assert_eq(got.as_str(), expected)?
+    }
+}

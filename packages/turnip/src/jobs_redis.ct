@@ -1,0 +1,198 @@
+// Jobs in Redis: a sorted set per queue scored by the time a job is due or its lease ends, and a hash per job.
+
+use db.{DbError, Pool, PoolConfig}
+use json
+use redis
+
+use jobs.{JobRecord, JobStore}
+
+priv const PUSH: str = "if ARGV[4] ~= '' then if not redis.call('SET', KEYS[3], ARGV[1], 'NX') then return 0 end end redis.call('HSET', KEYS[1], 'data', ARGV[3], 'attempts', 0, 'unique', ARGV[4] ~= '' and KEYS[3] or '') redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1]) return 1"
+
+priv const RESERVE: str = "local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 1) if #ids == 0 then return false end local job = ARGV[3] .. ids[1] local n = redis.call('HINCRBY', job, 'attempts', 1) redis.call('ZADD', KEYS[1], ARGV[2], ids[1]) local f = redis.call('HMGET', job, 'data', 'error') return {{f[1], n, f[2] or ''}}"
+
+priv const FINISH: str = "local f = redis.call('HMGET', KEYS[1], 'attempts', 'buried', 'unique') if f[1] ~= ARGV[2] or f[2] == '1' then return 0 end if ARGV[3] == 'extend' then redis.call('ZADD', KEYS[2], ARGV[4], ARGV[1]) return 1 end if ARGV[3] == 'retry' then redis.call('HSET', KEYS[1], 'error', ARGV[5]) redis.call('ZADD', KEYS[2], ARGV[4], ARGV[1]) return 1 end if f[3] and f[3] ~= '' then redis.call('DEL', f[3]) end redis.call('ZREM', KEYS[2], ARGV[1]) if ARGV[3] == 'bury' then redis.call('HSET', KEYS[1], 'buried', 1, 'error', ARGV[5], 'unique', '') redis.call('ZADD', KEYS[3], ARGV[4], ARGV[1]) return 1 end redis.call('DEL', KEYS[1]) return 1"
+
+priv const REVIVE: str = "if not redis.call('ZSCORE', KEYS[2], ARGV[1]) then return 0 end redis.call('ZREM', KEYS[2], ARGV[1]) redis.call('HSET', KEYS[1], 'attempts', 0, 'buried', 0, 'error', '') redis.call('ZADD', KEYS[3], ARGV[2], ARGV[1]) return 1"
+
+priv const FORGET: str = "if redis.call('ZREM', KEYS[2], ARGV[1]) == 0 then return 0 end redis.call('DEL', KEYS[1]) return 1"
+
+/// A `JobStore` in Redis under `prefix`, for one Redis node (its scripts name keys they build).
+///
+/// ```
+/// let store = turnip.RedisJobStore.new(turnip.redis_config(), "app:")
+/// let _ = turnip.Queue.new(store, turnip.Clock.system())
+/// ```
+struct RedisJobStore {
+    prefix: String,
+    priv pool: Pool<redis.Config>,
+}
+
+RedisJobStore {
+    /// Over connections made with `config`.
+    ///
+    /// ```
+    /// assert_eq(turnip.RedisJobStore.new(turnip.redis_config(), "j:").prefix.as_str(), "j:")
+    /// ```
+    fn new(config: redis.Config, prefix: str): RedisJobStore {
+        RedisJobStore { prefix: prefix.to_string(), pool: Pool.new(config, PoolConfig.new()) }
+    }
+
+    priv fn job(&self, id: str): String {
+        format("{}job:{}", self.prefix, id)
+    }
+
+    priv fn queue(&self, name: str): String {
+        format("{}queue:{}", self.prefix, name)
+    }
+
+    priv fn run(&self, command: redis.Cmd): Result<redis.Reply, String> {
+        let mut conn = self.pool.get().map_err(|e| format("{}", e))?
+        conn.conn().run(command).map_err(|e: DbError| { format("{}", e) })
+    }
+
+    priv fn script(&self, source: str, keys: List<String>, args: List<String>): Result<redis.Reply, String> {
+        let script = redis.Script.new(source)
+        let mut conn = self.pool.get().map_err(|e| format("{}", e))?
+        conn.conn()
+            .run_script(&script, keys.as_slice(), args.as_slice())
+            .map_err(|e: DbError| { format("{}", e) })
+    }
+
+    // Ends or moves attempt `attempts` of job `id` of `queue`.
+    priv fn finish(
+        &self,
+        id: str,
+        queue: str,
+        attempts: u32,
+        action: str,
+        at: i64,
+        why: str,
+    ): Result<bool, String> {
+        let keys = [self.job(id), self.queue(queue), format("{}failed", self.prefix)].to_list()
+        let args = [
+            id.to_string(),
+            format("{}", attempts),
+            action.to_string(),
+            format("{}", at),
+            why.to_string(),
+        ].to_list()
+        Result.Ok((self.script(FINISH, keys, args)?.int() orelse 0) == 1)
+    }
+
+    // The queue of a job, whose hash holds its data.
+    priv fn queue_of(&self, id: str): Result<Option<JobRecord>, String> {
+        let reply = self.run(redis.cmd("HMGET").arg(self.job(id).as_str()).arg("data").arg("error"))?
+        let parts = reply.items()
+        if parts.len() != 2 {
+            return Result.Ok(Option.None)
+        }
+        let Option.Some(data) = parts[0].text() else {
+            return Result.Ok(Option.None)
+        }
+        let mut record = json.from_str<JobRecord>(data.as_str()).map_err(|e| format("{}", e))?
+        record.last_error = parts[1].text() orelse String.new()
+        Result.Ok(Option.Some(record))
+    }
+}
+
+RedisJobStore : JobStore {
+    fn push(&self, record: &JobRecord): Result<bool, String> {
+        let data = json.to_string(record).map_err(|e| format("{}", e))?
+        let keys = [
+            self.job(record.id.as_str()),
+            self.queue(record.queue.as_str()),
+            format("{}unique:{}", self.prefix, record.unique_key),
+        ].to_list()
+        let args = [
+            record.id.clone(),
+            format("{}", record.run_at_ms),
+            data,
+            record.unique_key.clone(),
+        ].to_list()
+        Result.Ok((self.script(PUSH, keys, args)?.int() orelse 0) == 1)
+    }
+
+    fn reserve(&self, queue: str, now: i64, lease_ms: i64): Result<Option<JobRecord>, String> {
+        let keys = [self.queue(queue)].to_list()
+        let args = [format("{}", now), format("{}", now + lease_ms), format("{}job:", self.prefix)].to_list()
+        let reply = self.script(RESERVE, keys, args)?
+        let parts = reply.items()
+        if parts.len() != 3 {
+            return Result.Ok(Option.None)
+        }
+        let data = parts[0].text() orelse String.new()
+        let mut record = json.from_str<JobRecord>(data.as_str()).map_err(|e| format("job data: {}", e))?
+        record.attempts = (parts[1].int() orelse 0) as u32
+        record.last_error = parts[2].text() orelse String.new()
+        Result.Ok(Option.Some(record))
+    }
+
+    fn extend(&self, id: str, attempts: u32, until: i64): Result<(), String> {
+        let Option.Some(record) = self.queue_of(id)? else {
+            return Result.Ok(())
+        }
+        let _ = self.finish(id, record.queue.as_str(), attempts, "extend", until, "")?
+        Result.Ok(())
+    }
+
+    fn complete(&self, id: str, attempts: u32): Result<bool, String> {
+        let Option.Some(record) = self.queue_of(id)? else {
+            return Result.Ok(false)
+        }
+        self.finish(id, record.queue.as_str(), attempts, "complete", 0, "")
+    }
+
+    fn retry(&self, record: &JobRecord): Result<bool, String> {
+        self.finish(
+            record.id.as_str(),
+            record.queue.as_str(),
+            record.attempts,
+            "retry",
+            record.run_at_ms,
+            record.last_error.as_str(),
+        )
+    }
+
+    fn bury(&self, record: &JobRecord): Result<bool, String> {
+        self.finish(
+            record.id.as_str(),
+            record.queue.as_str(),
+            record.attempts,
+            "bury",
+            record.created_ms,
+            record.last_error.as_str(),
+        )
+    }
+
+    fn failed(&self): Result<List<JobRecord>, String> {
+        let set = format("{}failed", self.prefix)
+        let ids = self.run(redis.cmd("ZRANGE").arg(set.as_str()).arg("0").arg("-1"))?.strings()
+        let mut out = List<JobRecord>.new()
+        for id in ids.iter() {
+            if let Option.Some(record) = self.queue_of(id.as_str())? {
+                out.push(record)
+            }
+        }
+        Result.Ok(out)
+    }
+
+    fn revive(&self, id: str, now: i64): Result<bool, String> {
+        let Option.Some(record) = self.queue_of(id)? else {
+            return Result.Ok(false)
+        }
+        let keys = [self.job(id), format("{}failed", self.prefix), self.queue(record.queue.as_str())].to_list()
+        let args = [id.to_string(), format("{}", now)].to_list()
+        Result.Ok((self.script(REVIVE, keys, args)?.int() orelse 0) == 1)
+    }
+
+    fn forget(&self, id: str): Result<bool, String> {
+        let keys = [self.job(id), format("{}failed", self.prefix)].to_list()
+        let args = [id.to_string()].to_list()
+        Result.Ok((self.script(FORGET, keys, args)?.int() orelse 0) == 1)
+    }
+
+    fn pending(&self, queue: str): Result<u64, String> {
+        let reply = self.run(redis.cmd("ZCARD").arg(self.queue(queue).as_str()))?
+        Result.Ok((reply.int() orelse 0) as u64)
+    }
+}

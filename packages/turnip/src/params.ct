@@ -1,0 +1,241 @@
+// `FromParam`: a value written as text, in the path, the query, a header, a cookie, or a configuration value.
+
+use uuid.Uuid
+
+use shapes.{Schema, SchemaKind, schema_of}
+
+/// A value parsed from one piece of text. Implement it for your own types, such as an identifier.
+///
+/// ```
+/// enum Color : Copy, Clone, Eq, Debug { Red, Blue }
+/// Color : turnip.FromParam {
+///     fn from_param(text: str): Result<Color, String> {
+///         match text {
+///             "red" => Result.Ok(Color.Red),
+///             "blue" => Result.Ok(Color.Blue),
+///             else => Result.Err("not a color".to_string()),
+///         }
+///     }
+/// }
+/// assert_eq(Color.from_param("blue").unwrap(), Color.Blue)
+/// ```
+interface FromParam {
+    fn from_param(text: str): Result<Self, String>
+
+    /// The shape of the text, for the route's description.
+    ///
+    /// ```
+    /// assert_eq(u8.param_schema().kind, turnip.SchemaKind.Integer)
+    /// ```
+    fn param_schema(): Schema {
+        Schema.string()
+    }
+}
+
+String : FromParam {
+    fn from_param(text: str): Result<String, String> {
+        Result.Ok(text.to_string())
+    }
+
+    fn param_schema(): Schema {
+        Schema.string()
+    }
+}
+
+bool : FromParam {
+    fn from_param(text: str): Result<bool, String> {
+        match text {
+            "true" | "1" => Result.Ok(true),
+            "false" | "0" => Result.Ok(false),
+            else => Result.Err("expected `true` or `false`".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        Schema.of(SchemaKind.Boolean)
+    }
+}
+
+char : FromParam {
+    fn param_schema(): Schema {
+        Schema.string()
+    }
+
+    fn from_param(text: str): Result<char, String> {
+        let mut chars = text.chars()
+        match chars.next() {
+            Option.Some(c) => if chars.next().is_none() { return Result.Ok(c) }
+            Option.None => {}
+        }
+        Result.Err("expected one character".to_string())
+    }
+}
+
+i8 : FromParam {
+    fn from_param(text: str): Result<i8, String> {
+        match i8.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected an i8".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<i8>()
+    }
+}
+
+i16 : FromParam {
+    fn from_param(text: str): Result<i16, String> {
+        match i16.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected an i16".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<i16>()
+    }
+}
+
+i32 : FromParam {
+    fn from_param(text: str): Result<i32, String> {
+        match i32.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected an i32".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<i32>()
+    }
+}
+
+i64 : FromParam {
+    fn from_param(text: str): Result<i64, String> {
+        match i64.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected an i64".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<i64>()
+    }
+}
+
+isize : FromParam {
+    fn from_param(text: str): Result<isize, String> {
+        match isize.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected an isize".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<isize>()
+    }
+}
+
+u8 : FromParam {
+    fn from_param(text: str): Result<u8, String> {
+        match u8.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected a u8".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<u8>()
+    }
+}
+
+u16 : FromParam {
+    fn from_param(text: str): Result<u16, String> {
+        match u16.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected a u16".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<u16>()
+    }
+}
+
+u32 : FromParam {
+    fn from_param(text: str): Result<u32, String> {
+        match u32.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected a u32".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<u32>()
+    }
+}
+
+u64 : FromParam {
+    fn from_param(text: str): Result<u64, String> {
+        match u64.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected a u64".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<u64>()
+    }
+}
+
+usize : FromParam {
+    fn from_param(text: str): Result<usize, String> {
+        match usize.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected a usize".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<usize>()
+    }
+}
+
+f32 : FromParam {
+    fn from_param(text: str): Result<f32, String> {
+        match f32.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected a number".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<f32>()
+    }
+}
+
+f64 : FromParam {
+    fn from_param(text: str): Result<f64, String> {
+        match f64.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err("expected a number".to_string()),
+        }
+    }
+
+    fn param_schema(): Schema {
+        schema_of<f64>()
+    }
+}
+
+Uuid : FromParam {
+    fn from_param(text: str): Result<Uuid, String> {
+        match Uuid.parse(text) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(e) => Result.Err(format("{}", e)),
+        }
+    }
+
+    fn param_schema(): Schema {
+        Schema.string().with_format("uuid")
+    }
+}

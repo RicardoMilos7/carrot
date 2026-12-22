@@ -1,0 +1,191 @@
+// OAuth 2.0 / OpenID Connect sign-in (TN12): state, nonce, PKCE, and a safe place to return to.
+
+use std.serialize.{Deserialize, Serialize}
+use std.sync.Mutex
+
+use crypto
+use oauth
+use oauth.{IdTokenClaims, OidcClient}
+
+use clock.Clock
+use errors.Error
+use request.Request
+use response.Redirect
+use session.Session
+
+priv struct Pending : Clone, Serialize, Deserialize {
+    state: String,
+    verifier: String,
+    nonce: String,
+    back: String,
+}
+
+/// Whether `target` is a path of this application, so redirecting to it cannot leave it: it starts with `/` but not
+/// `//`, and has no backslash or control character.
+///
+/// ```
+/// assert(turnip.safe_redirect("/account?x=1"))
+/// assert(!turnip.safe_redirect("https://evil.test"))
+/// assert(!turnip.safe_redirect("//evil.test"))
+/// assert(!turnip.safe_redirect("/\\evil.test"))
+/// assert(!turnip.safe_redirect("/a\nb"))
+/// ```
+fn safe_redirect(target: str): bool {
+    if !target.starts_with("/") || target.starts_with("//") {
+        return false
+    }
+    for b in target.bytes() {
+        if b == 92 || b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// Sign-in with an OpenID Connect provider. `start` sends the browser there, `finish` handles the callback; both need a
+/// `SessionLayer`. After `finish`, call `login` with the user the claims name.
+///
+/// ```
+/// use oauth
+/// let metadata = oauth.OidcProviderMetadata {
+///     issuer: "https://id.test".to_string(),
+///     authorization_endpoint: "https://id.test/authorize".to_string(),
+///     token_endpoint: "https://id.test/token".to_string(),
+///     userinfo_endpoint: Option.None,
+///     jwks_uri: "https://id.test/jwks".to_string(),
+///     revocation_endpoint: Option.None,
+///     device_authorization_endpoint: Option.None,
+///     response_types_supported: Option.None,
+///     subject_types_supported: Option.None,
+///     id_token_signing_alg_values_supported: Option.None,
+///     scopes_supported: Option.None,
+/// }
+/// let client = oauth.OidcClient.from_metadata(metadata, "id", Option.None, Option.Some("https://app.test/cb"))
+/// let _ = turnip.OAuthLogin.new(client)
+/// ```
+struct OAuthLogin {
+    priv client: Shared<Mutex<OidcClient>>,
+    priv scopes: List<String>,
+    priv clock: Clock,
+}
+
+OAuthLogin {
+    /// With the scopes `openid profile email`.
+    ///
+    /// ```
+    /// use oauth
+    /// fn make(client: oauth.OidcClient): turnip.OAuthLogin {
+    ///     turnip.OAuthLogin.new(client)
+    /// }
+    /// ```
+    fn new(client: OidcClient): OAuthLogin {
+        OAuthLogin {
+            client: Shared.new(Mutex.new(client)),
+            scopes: ["openid".to_string(), "profile".to_string(), "email".to_string()].to_list(),
+            clock: Clock.system(),
+        }
+    }
+
+    /// Other scopes.
+    ///
+    /// ```
+    /// use oauth
+    /// fn make(client: oauth.OidcClient): turnip.OAuthLogin {
+    ///     turnip.OAuthLogin.new(client).scopes(["openid".to_string()].to_list())
+    /// }
+    /// ```
+    fn scopes(self, list: List<String>): OAuthLogin {
+        let mut o = self
+        o.scopes = list
+        o
+    }
+
+    /// The clock the ID token is checked against.
+    ///
+    /// ```
+    /// use oauth
+    /// fn make(client: oauth.OidcClient): turnip.OAuthLogin {
+    ///     turnip.OAuthLogin.new(client).clock(turnip.Clock.manual(0))
+    /// }
+    /// ```
+    fn clock(self, clock: Clock): OAuthLogin {
+        let mut o = self
+        o.clock = clock
+        o
+    }
+
+    /// The redirect to the provider. `back` is where to go afterwards; anything but a path of this application becomes
+    /// `/`.
+    ///
+    /// ```
+    /// use oauth
+    /// fn begin(login: &turnip.OAuthLogin, session: &turnip.Session): Result<turnip.Redirect, turnip.Error> {
+    ///     login.start(session, "/account")
+    /// }
+    /// ```
+    fn start(&self, session: &Session, back: str): Result<Redirect, Error> {
+        let scopes = self.scopes.clone()
+        let made = self.client.get().lock(|c| c.authorize_url(&scopes))
+        let Result.Ok(request) = made else {
+            return Result.Err(Error.internal("cannot build the authorization request"))
+        }
+        let pending = Pending {
+            state: request.state.clone(),
+            verifier: match request.pkce.clone() {
+                Option.Some(p) => p.verifier.clone(),
+                Option.None => String.new(),
+            },
+            nonce: request.nonce.clone() orelse String.new(),
+            back: (if safe_redirect(back) { back } else { "/" }).to_string(),
+        }
+        session.set("_oauth", &pending)
+        Result.Ok(Redirect.to(request.url.as_str()))
+    }
+
+    /// Handles the callback: checks `state` (used once), exchanges the code with the PKCE verifier, and validates the
+    /// ID token and its nonce. Returns the claims and the place `start` was given. Every failure is 401.
+    ///
+    /// ```
+    /// use oauth
+    /// fn done(login: &turnip.OAuthLogin, req: &turnip.Request, s: &turnip.Session): bool {
+    ///     login.finish(req, s).is_ok()
+    /// }
+    /// ```
+    fn finish(&self, req: &Request, session: &Session): Result<(IdTokenClaims, String), Error> {
+        let Option.Some(pending) = session.get<Pending>("_oauth") else {
+            return Result.Err(Error.unauthorized("no sign-in was started"))
+        }
+        session.remove("_oauth")
+        let state = req.query("state") orelse String.new()
+        if !crypto.constant_time_eq(state.as_bytes(), pending.state.as_bytes()) {
+            return Result.Err(Error.unauthorized("the sign-in state does not match"))
+        }
+        if req.query("error").is_some() {
+            return Result.Err(Error.unauthorized("the provider refused the sign-in"))
+        }
+        let Option.Some(code) = req.query("code") else {
+            return Result.Err(Error.unauthorized("the callback has no code"))
+        }
+        // A copy, so the lock is not held while the provider answers.
+        let mut client = self.client.get().lock(|c| (*c).clone())
+        let exchanged = client.oauth.exchange_code(code.as_str(), Option.Some(pending.verifier.as_str()))
+        let Result.Ok(tokens) = exchanged else {
+            return Result.Err(Error.unauthorized("the code could not be exchanged"))
+        }
+        let Option.Some(id_token) = tokens.id_token.clone() else {
+            return Result.Err(Error.unauthorized("the provider sent no ID token"))
+        }
+        let checked = client.validate_id_token(
+            id_token.as_str(),
+            Option.Some(pending.nonce.as_str()),
+            Option.Some(self.clock.now_secs()),
+            60,
+        )
+        let Result.Ok(claims) = checked else {
+            return Result.Err(Error.unauthorized("the ID token is not valid"))
+        }
+        // Keep the keys that were fetched.
+        self.client.get().lock(|c| { c.jwks = client.jwks.clone() })
+        Result.Ok((claims, pending.back.clone()))
+    }
+}

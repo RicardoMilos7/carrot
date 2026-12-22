@@ -1,0 +1,58 @@
+// ConcurrencyLimit (TN9).
+
+use std.atomic.AtomicI32
+
+use errors.Error
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+use statuses.Status
+
+/// At most `max` requests inside it at once; the next is answered 503 with `Retry-After: 1`, not queued.
+///
+/// ```
+/// use turnip.{App, ConcurrencyLimit, TestClient}
+/// let app = App.bare().layer(ConcurrencyLimit.new(1)).get("/", || { "a".to_string() })
+/// let _ = TestClient.new(app).get("/").send().expect_status(200)
+/// ```
+struct ConcurrencyLimit : Clone {
+    priv max: i32,
+    priv active: Shared<AtomicI32>,
+}
+
+ConcurrencyLimit {
+    /// The limit; clones share the count.
+    ///
+    /// ```
+    /// assert_eq(turnip.ConcurrencyLimit.new(2).active(), 0)
+    /// ```
+    fn new(max: i32): ConcurrencyLimit {
+        ConcurrencyLimit { max, active: Shared.new(AtomicI32.new(0)) }
+    }
+
+    /// How many requests are inside now.
+    ///
+    /// ```
+    /// assert_eq(turnip.ConcurrencyLimit.new(2).active(), 0)
+    /// ```
+    fn active(&self): i32 {
+        self.active.get().load()
+    }
+}
+
+ConcurrencyLimit : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        if self.active.get().fetch_add(1) >= self.max {
+            let _ = self.active.get().fetch_sub(1)
+            return Response.from_error(
+                Error
+                    .new(Status.SERVICE_UNAVAILABLE, "overloaded", "Service Unavailable")
+                    .with_detail("too many requests at once")
+                    .with_header("Retry-After", "1"),
+            )
+        }
+        let response = next.run(req)
+        let _ = self.active.get().fetch_sub(1)
+        response
+    }
+}

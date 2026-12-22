@@ -1,0 +1,172 @@
+// The names a serialization format writes: `#[rename]`, `#[rename_all]`, and their one-direction forms
+// (spec/serialization.md, SER17). JSON pointers of validation errors, query and form fields, and schemas use them.
+
+use std.serialize.{rename, rename_all, rename_all_fields, rename_deserialize, rename_serialize}
+
+/// Which side of the wire a name or a schema is for: what is read (`Request`) or what is written (`Response`).
+///
+/// ```
+/// assert_eq(turnip.Direction.Request, turnip.Direction.Request)
+/// ```
+enum Direction : Copy, Clone, Eq, Debug {
+    Request,
+    Response,
+}
+
+/// `name` in the case convention `style` of `#[rename_all]`, as the derive spells it. An unknown style leaves it.
+///
+/// ```
+/// assert_eq(turnip.apply_case("max_retries", "camelCase").as_str(), "maxRetries")
+/// assert_eq(turnip.apply_case("HttpServer", "kebab-case").as_str(), "http-server")
+/// ```
+fn apply_case(name: str, style: str): String {
+    let words = split_words(name)
+    if words.len() == 0 {
+        return name.to_string()
+    }
+    let mut out = String.new()
+    for i in 0..words.len() {
+        let word = words[i].as_str()
+        match style {
+            "lowercase" => out.push_str(word.to_lowercase().as_str()),
+            "UPPERCASE" => out.push_str(word.to_uppercase().as_str()),
+            "PascalCase" => push_capitalized(&mut out, word),
+            "camelCase" => if i == 0 {
+                out.push_str(word.to_lowercase().as_str())
+            } else {
+                push_capitalized(&mut out, word)
+            }
+            "snake_case" => push_joined(&mut out, i, '_', word.to_lowercase().as_str()),
+            "SCREAMING_SNAKE_CASE" => push_joined(&mut out, i, '_', word.to_uppercase().as_str()),
+            "kebab-case" => push_joined(&mut out, i, '-', word.to_lowercase().as_str()),
+            "SCREAMING-KEBAB-CASE" => push_joined(&mut out, i, '-', word.to_uppercase().as_str()),
+            else => return name.to_string(),
+        }
+    }
+    out
+}
+
+priv fn push_joined(out: &mut String, index: usize, separator: char, word: str) {
+    if index > 0 {
+        out.push(separator)
+    }
+    out.push_str(word)
+}
+
+priv fn push_capitalized(out: &mut String, word: str) {
+    let mut first = true
+    for c in word.chars() {
+        let mut one = String.new()
+        one.push(c)
+        if first {
+            out.push_str(one.to_uppercase().as_str())
+            first = false
+        } else {
+            out.push_str(one.to_lowercase().as_str())
+        }
+    }
+}
+
+priv fn split_words(name: str): List<String> {
+    let mut chars = List<char>.new()
+    for c in name.chars() {
+        chars.push(c)
+    }
+    let mut words = List<String>.new()
+    let mut current = String.new()
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c == '_' || c == '-' {
+            if current.len() > 0 {
+                words.push(current.clone())
+                current.clear()
+            }
+            continue
+        }
+        if c.is_uppercase() && current.len() > 0 {
+            let lower_before = chars[i - 1].is_lowercase() || chars[i - 1].is_ascii_digit()
+            let lower_after = i + 1 < chars.len() && chars[i + 1].is_lowercase()
+            if lower_before || lower_after {
+                words.push(current.clone())
+                current.clear()
+            }
+        }
+        current.push(c)
+    }
+    if current.len() > 0 {
+        words.push(current)
+    }
+    words
+}
+
+/// The wire name of the field `f` of the struct `T`.
+///
+/// ```
+/// use std.serialize.{Deserialize, rename}
+/// struct P : Deserialize { #[rename("user_id")] id: u64 }
+/// for f in P.fields {
+///     assert_eq(turnip.field_wire_name<P>(f, turnip.Direction.Request).as_str(), "user_id")
+/// }
+/// ```
+fn field_wire_name<T>(f: FieldInfo, direction: Direction): String {
+    if direction == Direction.Request && f.has<rename_deserialize>() {
+        return f.get<rename_deserialize>().unwrap().name.to_string()
+    }
+    if direction == Direction.Response && f.has<rename_serialize>() {
+        return f.get<rename_serialize>().unwrap().name.to_string()
+    }
+    if f.has<rename>() {
+        return f.get<rename>().unwrap().name.to_string()
+    }
+    if T.has<rename_all>() {
+        return apply_case(f.name.as_str(), T.get<rename_all>().unwrap().style)
+    }
+    f.name.clone()
+}
+
+/// The wire name of the variant `v` of the enum `T`.
+///
+/// ```
+/// use std.serialize.{Serialize, rename_all}
+/// #[rename_all("snake_case")]
+/// enum E : Serialize { TwoWords }
+/// for v in E.variants {
+///     assert_eq(turnip.variant_wire_name<E>(v, turnip.Direction.Response).as_str(), "two_words")
+/// }
+/// ```
+fn variant_wire_name<T>(v: VariantInfo, direction: Direction): String {
+    if direction == Direction.Request && v.has<rename_deserialize>() {
+        return v.get<rename_deserialize>().unwrap().name.to_string()
+    }
+    if direction == Direction.Response && v.has<rename_serialize>() {
+        return v.get<rename_serialize>().unwrap().name.to_string()
+    }
+    if v.has<rename>() {
+        return v.get<rename>().unwrap().name.to_string()
+    }
+    if T.has<rename_all>() {
+        return apply_case(v.name.as_str(), T.get<rename_all>().unwrap().style)
+    }
+    v.name.clone()
+}
+
+/// The wire name of a field named `name` of a struct variant of `T`, renamed by `#[rename_all]` on the variant or
+/// `#[rename_all_fields]` on the enum. `written` is the field's `#[rename]`, if any.
+///
+/// ```
+/// use std.serialize.{Serialize, rename_all_fields}
+/// #[rename_all_fields("camelCase")]
+/// enum E : Serialize { A { delta_x: i32 } }
+/// assert_eq(turnip.shapes_names.payload_name<E>("delta_x", "", "").as_str(), "deltaX")
+/// ```
+fn payload_name<T>(name: str, written: str, variant_style: str): String {
+    if written.len() > 0 {
+        written.to_string()
+    } else if variant_style.len() > 0 {
+        apply_case(name, variant_style)
+    } else if T.has<rename_all_fields>() {
+        apply_case(name, T.get<rename_all_fields>().unwrap().style)
+    } else {
+        name.to_string()
+    }
+}

@@ -1,0 +1,167 @@
+// ETag and conditional requests (TN9), and Cache-Control.
+
+use std.encoding
+
+use crypto
+
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+use statuses.Status
+
+/// The strong entity tag of `body`, quoted.
+///
+/// ```
+/// assert_eq(turnip.etag_of("a".as_bytes()).len(), 34)
+/// assert(turnip.etag_of("a".as_bytes()) != turnip.etag_of("b".as_bytes()))
+/// ```
+fn etag_of(body: [u8]): String {
+    let digest = crypto.sha256(body)
+    format("\"{}\"", encoding.hex_encode(digest.as_slice()[0..16]))
+}
+
+/// Whether an `If-None-Match` or `If-Match` value names `tag`. `weak` compares without `W/` (`If-None-Match`); a strong
+/// comparison matches no weak tag.
+///
+/// ```
+/// assert(turnip.layer_etag.matches("W/\"1\", \"2\"", "\"1\"", true))
+/// assert(!turnip.layer_etag.matches("W/\"1\"", "\"1\"", false))
+/// assert(turnip.layer_etag.matches("*", "\"9\"", false))
+/// ```
+fn matches(header: str, tag: str, weak: bool): bool {
+    let bare = if tag.starts_with("W/") { tag[2..tag.len()] } else { tag }
+    if !weak && tag.starts_with("W/") {
+        return false
+    }
+    for part in header.split(",") {
+        let part = part.trim()
+        if part == "*" {
+            return true
+        }
+        let weakly = part.starts_with("W/")
+        if weakly && !weak {
+            continue
+        }
+        let skip: usize = if weakly { 2 } else { 0 }
+        if part[skip..part.len()] == bare {
+            return true
+        }
+    }
+    false
+}
+
+/// For an unsafe method that knows the current tag of what it changes: the 412 when `If-Match` does not name it, or
+/// when `If-None-Match` does.
+///
+/// ```
+/// let req = turnip.Request.test("PUT", "/", [("If-Match", "\"old\"")])
+/// assert_eq(turnip.check_preconditions(&req, "\"new\"").unwrap_err().status.code, 412)
+/// ```
+fn check_preconditions(req: &Request, tag: str): Result<(), errors.Error> {
+    let failed = errors.Error.new(Status { code: 412 }, "precondition_failed", "Precondition Failed")
+    if let Option.Some(wanted) = req.header("If-Match") {
+        if !matches(wanted, tag, false) {
+            return Result.Err(failed)
+        }
+    }
+    if let Option.Some(other) = req.header("If-None-Match") {
+        if matches(other, tag, true) {
+            return Result.Err(failed)
+        }
+    }
+    Result.Ok(())
+}
+
+/// Gives a `GET` or `HEAD` answer of 200 with a buffered body an `ETag` (unless it has one) and answers 304 when
+/// `If-None-Match` names it.
+///
+/// ```
+/// use turnip.{App, ETag, TestClient}
+/// let client = TestClient.new(App.bare().layer(ETag {}).get("/", || { "v".to_string() }))
+/// let first = client.get("/").send()
+/// let tag = first.header("ETag").unwrap().to_string()
+/// let _ = client.get("/").header("If-None-Match", tag.as_str()).send().expect_status(304).expect_text("")
+/// ```
+struct ETag {}
+
+ETag : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let safe = *req.method() == http.Method.Get || *req.method() == http.Method.Head
+        let mut response = next.run(req)
+        if !safe || response.status().code != 200 || response.failure().is_some() {
+            return response
+        }
+        let mut tag = (response.header("ETag") orelse "").to_string()
+        if tag.len() == 0 {
+            if response.is_empty() {
+                return response
+            }
+            tag = etag_of(response.body_view())
+            response.set_header("ETag", tag.as_str())
+        }
+        if let Option.Some(wanted) = req.header("If-Match") {
+            if !matches(wanted, tag.as_str(), false) {
+                let failed = errors.Error.new(Status { code: 412 }, "precondition_failed", "Precondition Failed")
+                return Response.from_error(failed)
+            }
+        }
+        let Option.Some(known) = req.header("If-None-Match") else {
+            return response
+        }
+        if !matches(known, tag.as_str(), true) {
+            return response
+        }
+        response.set_status(Status.NOT_MODIFIED)
+        response.set_body(http.ServerBody.Empty)
+        response.remove_header("Content-Type")
+        response.remove_header("Content-Length")
+        response
+    }
+}
+
+/// Sets `Cache-Control` on a 200 answer to `GET` or `HEAD` that has none and sets no cookie (what `#[cache]` installs).
+/// It is `private` unless `public` was asked for, so a shared cache never keeps one user's page for another.
+///
+/// ```
+/// use turnip.{App, CacheFor, TestClient}
+/// let app = App.bare().layer(CacheFor.seconds(30)).get("/", || { "x".to_string() })
+/// let _ = TestClient.new(app).get("/").send().expect_header("Cache-Control", "private, max-age=30")
+/// ```
+struct CacheFor : Clone {
+    priv value: String,
+}
+
+CacheFor {
+    /// Private, for `n` seconds.
+    ///
+    /// ```
+    /// let _ = turnip.CacheFor.seconds(5)
+    /// ```
+    fn seconds(n: u64): CacheFor {
+        CacheFor { value: format("private, max-age={}", n) }
+    }
+
+    /// Cacheable by shared caches, for `n` seconds.
+    ///
+    /// ```
+    /// let _ = turnip.CacheFor.public_seconds(5)
+    /// ```
+    fn public_seconds(n: u64): CacheFor {
+        CacheFor { value: format("public, max-age={}", n) }
+    }
+}
+
+CacheFor : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let safe = *req.method() == http.Method.Get || *req.method() == http.Method.Head
+        let mut response = next.run(req)
+        if safe
+            && response.status().code == 200
+            && response.failure().is_none()
+            && response.header("Cache-Control").is_none()
+            && response.header("Set-Cookie").is_none() {
+            response.set_header("Cache-Control", self.value.as_str())
+        }
+        response
+    }
+}

@@ -1,0 +1,393 @@
+// `FromRequest` and the built-in extractors (TN3).
+
+use std.serialize.Deserialize
+
+use http
+
+use container.{Dependencies}
+use cookies.Cookies
+use errors.Error
+use forms.{form_pairs, from_pairs}
+use pattern
+use request.Request
+use response
+use response.{Json}
+use route_meta.{BodyPolicy, ParamMeta, ParamSource}
+use shapes.{Schema, schema_of}
+use statuses.Status
+use validate.check_request
+use validate_absent.read_json
+
+/// A type a handler parameter can have: it reads itself from the request.
+///
+/// ```
+/// struct UserAgent { value: String }
+/// UserAgent : turnip.FromRequest {
+///     fn from_request(req: &turnip.Request, _name: str): Result<UserAgent, turnip.Error> {
+///         Result.Ok(UserAgent { value: (req.header("User-Agent") orelse "").to_string() })
+///     }
+/// }
+/// let req = turnip.Request.test("GET", "/", [("User-Agent", "x")])
+/// assert_eq(UserAgent.from_request(&req, "a").unwrap().value.as_str(), "x")
+/// ```
+interface FromRequest {
+    /// Extracts the value. `name` is the parameter's name.
+    ///
+    /// ```
+    /// let req = turnip.Request.test("GET", "/", [])
+    /// assert(turnip.Text.from_request(&req, "t").is_ok())
+    /// ```
+    fn from_request(req: &Request, name: str): Result<Self, Error>
+
+    /// Adds what the parameter means to the route's description: source, schema, content type.
+    ///
+    /// ```
+    /// let mut p = turnip.ParamMeta.new("h", turnip.ParamSource.Custom, "Headers")
+    /// turnip.Cookies.describe_param(&mut p)
+    /// assert_eq(p.source, turnip.ParamSource.Cookie)
+    /// ```
+    fn describe_param(param: &mut ParamMeta) {
+        let _ = param
+    }
+
+    /// Names what the extractor needs from the container, checked when the app is built.
+    ///
+    /// ```
+    /// let mut deps = turnip.Dependencies.new()
+    /// turnip.Text.requires(&mut deps)
+    /// assert_eq(deps.len(), 0)
+    /// ```
+    fn requires(deps: &mut Dependencies) {
+        let _ = deps
+    }
+
+    /// Changes how the body of the route is taken (a larger limit, or streaming).
+    ///
+    /// ```
+    /// let mut p = turnip.BodyPolicy.new()
+    /// turnip.Multipart.policy(&mut p)
+    /// assert(p.streamed)
+    /// ```
+    fn policy(body: &mut BodyPolicy) {
+        let _ = body
+    }
+}
+
+/// Marks an extractor that consumes the body; a handler may take only one.
+///
+/// ```
+/// struct Raw {}
+/// Raw : turnip.BodyExtractor {}
+/// assert(implements<Raw, turnip.BodyExtractor>())
+/// ```
+interface BodyExtractor {}
+
+priv fn require_body(req: &Request, expected: str, json_like: bool): Result<(), Error> {
+    let Option.Some(kind) = req.media_type() else {
+        if req.body().len() == 0 && !req.is_streamed() {
+            return Result.Err(Error.bad_request("the request has no body").missing())
+        }
+        return Result.Err(unsupported(expected))
+    }
+    let ok =
+        kind.eq_ignore_ascii_case(expected)
+        || (json_like && kind.len() > 5 && kind[kind.len() - 5..kind.len()].eq_ignore_ascii_case("+json"))
+    if !ok {
+        return Result.Err(unsupported(expected))
+    }
+    Result.Ok(())
+}
+
+priv fn unsupported(expected: str): Error {
+    Error
+        .new(Status.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Unsupported Media Type")
+        .with_detail(format("the body must be {}", expected).as_str())
+}
+
+priv fn invalid_body(reason: str): Error {
+    Error.new(Status.BAD_REQUEST, "invalid_body", "Bad Request").with_detail(reason)
+}
+
+/// The body decoded as JSON, then validated.
+///
+/// ```
+/// use turnip.Json
+/// struct P : Deserialize { n: u32 }
+/// struct Sent : Serialize { n: u32 }
+/// let app = turnip.App.new().post("/", |body: Json<P>| { format("{}", body.value.n) })
+/// let _ = turnip.TestClient.new(app).post("/").json(&Sent { n: 2 }).send().expect_text("2")
+/// ```
+Json<T> : FromRequest where T: Deserialize {
+    fn from_request(req: &Request, _name: str): Result<Json<T>, Error> {
+        require_body(req, "application/json", true)?
+        let bytes = req.read_body()?
+        if bytes.len() == 0 {
+            return Result.Err(Error.bad_request("the request has no body").missing())
+        }
+        let text = match String.from_utf8(bytes) {
+            Result.Ok(t) => t,
+            Result.Err(_) => return Result.Err(invalid_body("the body is not UTF-8")),
+        }
+        match read_json<T>(text.as_str()) {
+            Result.Ok(value) => {
+                check_request(req, &value)?
+                Result.Ok(Json<T> { value })
+            }
+            Result.Err(e) => Result.Err(invalid_body(format("{}", e).as_str())),
+        }
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Body
+        param.content_type = "application/json".to_string()
+        param.schema = schema_of<T>()
+        param.type_name = T.name.to_string()
+    }
+}
+
+Json<T> : BodyExtractor where T: Deserialize {}
+
+/// An `application/x-www-form-urlencoded` body, validated.
+///
+/// ```
+/// use std.serialize.Deserialize
+/// use turnip.{FromRequest, Form}
+/// struct P : Deserialize { n: u32 }
+/// let mut req = turnip.Request.test("POST", "/", [("Content-Type", "application/x-www-form-urlencoded")])
+/// let mut body = List<u8>.new()
+/// body.extend_from_slice("n=2".as_bytes())
+/// req.__set_body(body)
+/// assert_eq(Form<P>.from_request(&req, "p").unwrap().value.n, 2)
+/// ```
+struct Form<T> {
+    value: T,
+}
+
+Form<T> : FromRequest where T: Deserialize {
+    fn from_request(req: &Request, _name: str): Result<Form<T>, Error> {
+        require_body(req, "application/x-www-form-urlencoded", false)?
+        let bytes = req.read_body()?
+        let text = String.from_utf8_lossy(bytes.as_slice())
+        let pairs = form_pairs(text.as_str())
+        match from_pairs<T>(&pairs) {
+            Result.Ok(value) => {
+                check_request(req, &value)?
+                Result.Ok(Form<T> { value })
+            }
+            Result.Err(e) => {
+                let rejected = invalid_body(format("{}", e).as_str())
+                Result.Err(if pairs.len() == 0 { rejected.missing() } else { rejected })
+            }
+        }
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Body
+        param.content_type = "application/x-www-form-urlencoded".to_string()
+        param.schema = schema_of<T>()
+        param.type_name = T.name.to_string()
+    }
+}
+
+Form<T> : BodyExtractor where T: Deserialize {}
+
+/// The query string as a struct, validated. A wrong value is 400.
+///
+/// ```
+/// use std.serialize.Deserialize
+/// use turnip.{FromRequest, Query}
+/// struct P : Deserialize { n: u32 }
+/// let req = turnip.Request.test("GET", "/?n=3", [])
+/// assert_eq(Query<P>.from_request(&req, "p").unwrap().value.n, 3)
+/// ```
+struct Query<T> {
+    value: T,
+}
+
+Query<T> : FromRequest where T: Deserialize {
+    fn from_request(req: &Request, _name: str): Result<Query<T>, Error> {
+        let pairs = req.query_pairs()
+        match from_pairs<T>(&pairs) {
+            Result.Ok(value) => {
+                check_request(req, &value)?
+                Result.Ok(Query<T> { value })
+            }
+            Result.Err(e) => {
+                let rejected = Error
+                    .new(Status.BAD_REQUEST, "invalid_query", "Bad Request")
+                    .with_detail(format("{}", e).as_str())
+                // Without a query string there is nothing to reject: an `Option<Query<T>>` is `None`.
+                Result.Err(if pairs.len() == 0 { rejected.missing() } else { rejected })
+            }
+        }
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Query
+        param.schema = schema_of<T>()
+        param.type_name = T.name.to_string()
+    }
+}
+
+/// All path parameters as a struct, one field per parameter. A wrong value is 404.
+///
+/// ```
+/// use std.serialize.Deserialize
+/// use turnip.{FromRequest, Path}
+/// struct P : Deserialize { id: u64 }
+/// let req = turnip.Request.test("GET", "/", [])
+/// assert(Path<P>.from_request(&req, "p").is_err())
+/// ```
+struct Path<T> {
+    value: T,
+}
+
+Path<T> : FromRequest where T: Deserialize {
+    fn from_request(req: &Request, _name: str): Result<Path<T>, Error> {
+        let mut pairs = List<(String, String)>.new()
+        if let Option.Some(route) = req.route() {
+            let names = pattern.param_names(route.pattern.as_str())
+            for i in 0..names.len() {
+                pairs.push((names[i].clone(), req.param_at(i).to_string()))
+            }
+        }
+        match from_pairs<T>(&pairs) {
+            Result.Ok(value) => Result.Ok(Path<T> { value }),
+            Result.Err(_) => Result.Err(Error.not_found("no such resource")),
+        }
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Path
+        param.schema = schema_of<T>()
+        param.type_name = T.name.to_string()
+    }
+}
+
+// The request's headers, as `http.Headers`.
+http.Headers : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<http.Headers, Error> {
+        Result.Ok((*req.headers()).clone())
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Header
+    }
+}
+
+Cookies : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<Cookies, Error> {
+        match req.header("Cookie") {
+            Option.Some(value) => Result.Ok(Cookies.parse(value)),
+            Option.None => Result.Ok(Cookies.parse("")),
+        }
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Cookie
+    }
+}
+
+/// The body as bytes (the extractor form of `Bytes`).
+///
+/// ```
+/// let req = turnip.Request.test("POST", "/", [])
+/// assert_eq(turnip.Bytes.from_request(&req, "b").unwrap().data.len(), 0)
+/// ```
+response.Bytes : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<response.Bytes, Error> {
+        Result.Ok(response.Bytes { data: req.read_body()? })
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Body
+        param.content_type = "application/octet-stream".to_string()
+        param.schema = Schema.binary()
+    }
+}
+
+response.Bytes : BodyExtractor {}
+
+/// The body as UTF-8 text.
+///
+/// ```
+/// let req = turnip.Request.test("POST", "/", [])
+/// assert_eq(turnip.Text.from_request(&req, "t").unwrap().value.len(), 0)
+/// ```
+struct Text {
+    value: String,
+}
+
+Text : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<Text, Error> {
+        match String.from_utf8(req.read_body()?) {
+            Result.Ok(value) => Result.Ok(Text { value }),
+            Result.Err(_) => Result.Err(invalid_body("the body is not UTF-8")),
+        }
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Body
+        param.content_type = "text/plain".to_string()
+        param.schema = Schema.string()
+    }
+}
+
+Text : BodyExtractor {}
+
+/// A shared service from the container. The app checks at build time that it exists.
+///
+/// ```
+/// use turnip.{FromRequest, State}
+/// let req = turnip.Request.test("GET", "/", [])
+/// assert(State<i32>.from_request(&req, "n").is_err())
+/// ```
+struct State<T> {
+    value: Shared<T>,
+}
+
+State<T> {
+    /// The service.
+    ///
+    /// ```
+    /// let s = turnip.State<i32> { value: Shared.new(1) }
+    /// assert_eq(*s.get(), 1)
+    /// ```
+    fn get(&self): &T {
+        self.value.get()
+    }
+}
+
+State<T> : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<State<T>, Error> {
+        match req.resolve<T>() {
+            Option.Some(value) => Result.Ok(State<T> { value }),
+            Option.None => Result.Err(Error.internal(format("no service of type {}", T.name).as_str())),
+        }
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Service
+    }
+
+    fn requires(deps: &mut Dependencies) {
+        deps.need<T>()
+    }
+}
+
+Shared<T> : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<Shared<T>, Error> {
+        match req.resolve<T>() {
+            Option.Some(value) => Result.Ok(value),
+            Option.None => Result.Err(Error.internal(format("no service of type {}", T.name).as_str())),
+        }
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Service
+    }
+
+    fn requires(deps: &mut Dependencies) {
+        deps.need<T>()
+    }
+}

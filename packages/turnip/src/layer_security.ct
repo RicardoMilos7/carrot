@@ -1,0 +1,168 @@
+// SecurityHeaders (TN9).
+
+use std.encoding
+
+use crypto
+
+use client.client_info
+use errors.Error
+use extract.FromRequest
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+
+/// The nonce of this response's `Content-Security-Policy`, for the `nonce` attribute of an inline script.
+///
+/// ```
+/// assert_eq(turnip.CspNonce { value: "n".to_string() }.value.as_str(), "n")
+/// ```
+struct CspNonce : Clone {
+    value: String,
+}
+
+CspNonce : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<CspNonce, Error> {
+        match req.get<CspNonce>() {
+            Option.Some(n) => Result.Ok(n),
+            Option.None => Result.Err(
+                Error.internal("`CspNonce` needs `SecurityHeaders.new().script_nonce()`").missing(),
+            ),
+        }
+    }
+}
+
+/// `X-Content-Type-Options: nosniff`, `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy`, and, over HTTPS
+/// only, `Strict-Transport-Security`. A header the handler set itself is left alone.
+///
+/// ```
+/// use turnip.{App, SecurityHeaders, TestClient}
+/// let app = App.bare().layer(SecurityHeaders.new()).get("/", || { "x".to_string() })
+/// let response = TestClient.new(app).get("/").send()
+/// assert_eq(response.header("X-Frame-Options"), Option.Some("DENY"))
+/// assert_eq(response.header("Strict-Transport-Security"), Option.None)
+/// ```
+struct SecurityHeaders : Clone {
+    priv csp: String,
+    priv frame: String,
+    priv referrer: String,
+    priv hsts: u64,
+    priv nonce: bool,
+}
+
+/// The policy `SecurityHeaders.new` sends.
+///
+/// ```
+/// assert(turnip.layer_security.DEFAULT_CSP.contains("default-src 'self'"))
+/// ```
+const DEFAULT_CSP: str = "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'"
+
+SecurityHeaders {
+    /// The defaults: deny framing, `no-referrer`, a same-origin policy, and HSTS for a year.
+    ///
+    /// ```
+    /// let _ = turnip.SecurityHeaders.new()
+    /// ```
+    fn new(): SecurityHeaders {
+        SecurityHeaders {
+            csp: DEFAULT_CSP.to_string(),
+            frame: "DENY".to_string(),
+            referrer: "no-referrer".to_string(),
+            hsts: 31536000,
+            nonce: false,
+        }
+    }
+
+    /// Replaces the `Content-Security-Policy`; empty sends none.
+    ///
+    /// ```
+    /// let _ = turnip.SecurityHeaders.new().csp("default-src 'none'")
+    /// ```
+    fn csp(self, policy: str): SecurityHeaders {
+        let mut s = self
+        s.csp = policy.to_string()
+        s
+    }
+
+    /// Adds `script-src 'self' 'nonce-...'` with a new nonce for every request, read with `CspNonce`.
+    ///
+    /// ```
+    /// use turnip.{App, CspNonce, SecurityHeaders, TestClient}
+    /// let app = App.bare().layer(SecurityHeaders.new().script_nonce()).get("/", |n: CspNonce| { n.value })
+    /// let response = TestClient.new(app).get("/").send()
+    /// assert(response.header("Content-Security-Policy").unwrap().contains(response.text().as_str()))
+    /// ```
+    fn script_nonce(self): SecurityHeaders {
+        let mut s = self
+        s.nonce = true
+        s
+    }
+
+    /// `X-Frame-Options`: `DENY` or `SAMEORIGIN`; empty sends none.
+    ///
+    /// ```
+    /// let _ = turnip.SecurityHeaders.new().frame_options("SAMEORIGIN")
+    /// ```
+    fn frame_options(self, value: str): SecurityHeaders {
+        let mut s = self
+        s.frame = value.to_string()
+        s
+    }
+
+    /// `Referrer-Policy`; empty sends none.
+    ///
+    /// ```
+    /// let _ = turnip.SecurityHeaders.new().referrer_policy("same-origin")
+    /// ```
+    fn referrer_policy(self, value: str): SecurityHeaders {
+        let mut s = self
+        s.referrer = value.to_string()
+        s
+    }
+
+    /// The `max-age` of HSTS in seconds; 0 sends none.
+    ///
+    /// ```
+    /// let _ = turnip.SecurityHeaders.new().hsts(0)
+    /// ```
+    fn hsts(self, seconds: u64): SecurityHeaders {
+        let mut s = self
+        s.hsts = seconds
+        s
+    }
+}
+
+priv fn put(response: &mut Response, name: str, value: str) {
+    if value.len() > 0 && response.header(name).is_none() {
+        response.add_header(name, value)
+    }
+}
+
+SecurityHeaders : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let mut nonce = String.new()
+        if self.nonce {
+            let random = crypto.random_bytes(16)
+            nonce = encoding.base64_url_encode(random.as_slice())
+            req.insert(CspNonce { value: nonce.clone() })
+        }
+        let mut response = next.run(req)
+        put(&mut response, "X-Content-Type-Options", "nosniff")
+        put(&mut response, "X-Frame-Options", self.frame.as_str())
+        put(&mut response, "Referrer-Policy", self.referrer.as_str())
+        if nonce.len() > 0 {
+            let mut policy = self.csp.clone()
+            if policy.len() > 0 {
+                policy.push_str("; ")
+            }
+            policy.push_str(format("script-src 'self' 'nonce-{}'", nonce).as_str())
+            put(&mut response, "Content-Security-Policy", policy.as_str())
+        } else {
+            put(&mut response, "Content-Security-Policy", self.csp.as_str())
+        }
+        // Behind a trusted proxy the scheme is the proxy's; otherwise it is the connection's.
+        if self.hsts > 0 && (req.app().tls || !req.app().proxies.is_empty()) && client_info(&*req).scheme == "https" {
+            put(&mut response, "Strict-Transport-Security", format("max-age={}", self.hsts).as_str())
+        }
+        response
+    }
+}

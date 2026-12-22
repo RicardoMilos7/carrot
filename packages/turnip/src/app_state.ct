@@ -1,0 +1,349 @@
+// The built application: its routes, the router tables, and the container. Requests reach it through `Shared`.
+
+use std.marker.{Send, Sync}
+
+use log.NonBlockingSink
+
+use appconfig.{AppConfig}
+use client.Proxies
+use container.Resolver
+use errors.Error
+use layers.{Chain, LayerCell}
+use radix.{Params, Tree}
+use request.Request
+use response.Response
+use route_meta.{Endpoint, RouteDef}
+
+/// What to do with a path that differs from a route only by a trailing slash (TN6).
+///
+/// ```
+/// assert_eq(turnip.TrailingSlash.parse("redirect"), Option.Some(turnip.TrailingSlash.Redirect))
+/// ```
+enum TrailingSlash : Copy, Clone, Eq, Debug {
+    Strict,
+    Redirect,
+    Ignore,
+}
+
+TrailingSlash {
+    /// The policy named `name`.
+    ///
+    /// ```
+    /// assert_eq(turnip.TrailingSlash.parse("x"), Option.None)
+    /// ```
+    fn parse(name: str): Option<TrailingSlash> {
+        match name {
+            "strict" => Option.Some(TrailingSlash.Strict),
+            "redirect" => Option.Some(TrailingSlash.Redirect),
+            "ignore" => Option.Some(TrailingSlash.Ignore),
+            else => Option.None,
+        }
+    }
+}
+
+/// A built route.
+///
+/// ```
+/// use http
+/// let e = turnip.Endpoint.respond(|_r: &turnip.Request|: turnip.Response { turnip.Response.text("") })
+/// let route = turnip.Route {
+///     def: turnip.RouteDef.new(http.Method.Get, "/a/:x", e),
+///     param_names: turnip.pattern.param_names("/a/:x"),
+///     chain: Option.None,
+/// }
+/// assert_eq(route.param_names.len(), 1)
+/// ```
+struct Route {
+    def: RouteDef,
+    param_names: List<String>,
+    // Only a route with layers has a chain.
+    chain: Option<Shared<Chain>>,
+}
+
+/// The radix trees of one host: one per method.
+///
+/// ```
+/// let t = turnip.Table.new("")
+/// assert(t.host.len() == 0)
+/// ```
+struct Table {
+    // Empty for the routes of every host.
+    host: String,
+    priv trees: List<Tree>,
+    // Trees of methods the standard list does not have, by name.
+    priv custom: List<(String, Tree)>,
+}
+
+/// The standard methods, in the order of a `Table`'s trees.
+///
+/// ```
+/// assert_eq(turnip.app_state.METHODS[1], "HEAD")
+/// ```
+const METHODS: [str; 8] = ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "TRACE"]
+
+/// The position of a method in `METHODS`.
+///
+/// ```
+/// use http
+/// assert_eq(turnip.app_state.method_index(&http.Method.Get), Option.Some(0))
+/// assert_eq(turnip.app_state.method_index(&http.Method.Custom("X".to_string())), Option.None)
+/// ```
+fn method_index(method: &http.Method): Option<usize> {
+    match *method {
+        http.Method.Get => Option.Some(0),
+        http.Method.Head => Option.Some(1),
+        http.Method.Post => Option.Some(2),
+        http.Method.Put => Option.Some(3),
+        http.Method.Delete => Option.Some(4),
+        http.Method.Options => Option.Some(5),
+        http.Method.Patch => Option.Some(6),
+        http.Method.Trace => Option.Some(7),
+        http.Method.Custom(_) => Option.None,
+    }
+}
+
+Table {
+    /// Empty trees for `host`.
+    ///
+    /// ```
+    /// let _ = turnip.Table.new("a.example.com")
+    /// ```
+    fn new(host: str): Table {
+        let mut trees = List<Tree>.new()
+        for _ in 0..METHODS.len() {
+            trees.push(Tree.new())
+        }
+        Table { host: host.to_string(), trees, custom: List<(String, Tree)>.new() }
+    }
+
+    /// Adds a route; the result is the route already there with the same shape.
+    ///
+    /// ```
+    /// use http
+    /// let mut t = turnip.Table.new("")
+    /// assert(t.insert(&http.Method.Get, "/a", 0).is_none())
+    /// assert_eq(t.insert(&http.Method.Get, "/a", 1), Option.Some(0))
+    /// ```
+    fn insert(&mut self, method: &http.Method, pattern: str, route: u32): Option<u32> {
+        match method_index(method) {
+            Option.Some(i) => self.trees[i].insert(pattern, route),
+            Option.None => {
+                let name = method.to_text()
+                for i in 0..self.custom.len() {
+                    if self.custom[i].0 == name {
+                        return self.custom[i].1.insert(pattern, route)
+                    }
+                }
+                let mut tree = Tree.new()
+                let found = tree.insert(pattern, route)
+                self.custom.push((name, tree))
+                found
+            }
+        }
+    }
+
+    /// The route for `method` and `path`, with its values in `params`.
+    ///
+    /// ```
+    /// use http
+    /// let mut t = turnip.Table.new("")
+    /// let _ = t.insert(&http.Method.Get, "/a/:x", 0)
+    /// let mut p = turnip.Params.new()
+    /// assert_eq(t.find(&http.Method.Get, "/a/1", &mut p), Option.Some(0))
+    /// ```
+    fn find(&self, method: &http.Method, path: str, params: &mut Params): Option<u32> {
+        match method_index(method) {
+            Option.Some(i) => self.trees[i].find(path, params),
+            Option.None => {
+                for (name, tree) in self.custom.iter() {
+                    if name.as_str() == method.to_text().as_str() {
+                        return tree.find(path, params)
+                    }
+                }
+                Option.None
+            }
+        }
+    }
+
+    /// The methods that have a route for `path`, as an `Allow` value; empty when none has.
+    ///
+    /// ```
+    /// use http
+    /// let mut t = turnip.Table.new("")
+    /// let _ = t.insert(&http.Method.Get, "/a", 0)
+    /// assert_eq(t.allow("/a").as_str(), "GET, HEAD, OPTIONS")
+    /// assert_eq(t.allow("/b").len(), 0)
+    /// ```
+    fn allow(&self, path: str): String {
+        let mut params = Params.new()
+        let mut found = List<String>.new()
+        for i in 0..self.trees.len() {
+            if self.trees[i].find(path, &mut params).is_some() {
+                found.push(METHODS[i].to_string())
+            }
+        }
+        for (name, tree) in self.custom.iter() {
+            if tree.find(path, &mut params).is_some() {
+                found.push(name.clone())
+            }
+        }
+        if found.len() == 0 {
+            return String.new()
+        }
+        // `HEAD` runs the `GET` route and `OPTIONS` is answered from this list.
+        add_after(&mut found, "GET", "HEAD")
+        if !found.contains(&"OPTIONS".to_string()) {
+            found.push("OPTIONS".to_string())
+        }
+        found.join(", ")
+    }
+}
+
+priv fn add_after(list: &mut List<String>, existing: str, extra: str) {
+    let extra = extra.to_string()
+    if list.contains(&extra) {
+        return
+    }
+    for i in 0..list.len() {
+        if list[i].as_str() == existing {
+            list.insert(i + 1, extra)
+            return
+        }
+    }
+}
+
+/// An `on_error` hook.
+///
+/// ```
+/// let hook = turnip.ErrorHook {
+///     call: |_req: &turnip.Request, e: &turnip.Error|: turnip.Response { turnip.Response.new(e.status) },
+/// }
+/// assert_eq((hook.call)(&turnip.Request.test("GET", "/", []), &turnip.Error.not_found("")).status().code, 404)
+/// ```
+struct ErrorHook {
+    call: Fn(&Request, &Error): Response,
+}
+
+unsafe ErrorHook : Send {}
+unsafe ErrorHook : Sync {}
+
+/// Everything a request needs; built once and read by every task.
+///
+/// ```
+/// assert_eq(turnip.AppState.empty().routes.len(), 0)
+/// ```
+struct AppState {
+    routes: List<Route>,
+    // The routes of every host, then one table per `host`.
+    tables: List<Table>,
+    container: Resolver,
+    config: Shared<AppConfig>,
+    // Layers around everything, including requests nothing matched.
+    layers: List<Shared<LayerCell>>,
+    fallback: Option<Shared<Endpoint>>,
+    on_error: Option<ErrorHook>,
+    trailing_slash: TrailingSlash,
+    // The largest body of a route without its own limit.
+    max_body: u64,
+    // Whether some route reads its body differently, so a request with a body is matched before it is read.
+    custom_bodies: bool,
+    max_body_of_all: u64,
+    dev: bool,
+    // Whose `Forwarded` headers are believed (`server.trusted_proxies`).
+    proxies: Proxies,
+    // Whether the server speaks TLS itself.
+    tls: bool,
+    // The default request log, flushed when the server stops.
+    log_sink: Option<NonBlockingSink>,
+}
+
+unsafe AppState : Send {}
+unsafe AppState : Sync {}
+
+AppState {
+    /// No routes, no layers, an empty container.
+    ///
+    /// ```
+    /// assert_eq(turnip.AppState.empty().tables.len(), 1)
+    /// ```
+    fn empty(): AppState {
+        let config = Shared<AppConfig>.new(AppConfig.empty())
+        let mut tables = List<Table>.new()
+        tables.push(Table.new(""))
+        AppState {
+            proxies: Proxies.none(),
+            tls: false,
+            log_sink: Option.None,
+            routes: List<Route>.new(),
+            tables,
+            container: Resolver.new(config.clone()),
+            config,
+            layers: List<Shared<LayerCell>>.new(),
+            fallback: Option.None,
+            on_error: Option.None,
+            trailing_slash: TrailingSlash.Strict,
+            max_body: 1048576,
+            custom_bodies: false,
+            max_body_of_all: 1048576,
+            dev: false,
+        }
+    }
+
+    /// The path of the route called `name` with its parameters filled in, percent-encoded; `None` when there is no
+    /// such route or a parameter is missing.
+    ///
+    /// ```
+    /// assert(turnip.AppState.empty().url_for("x", []).is_none())
+    /// ```
+    fn url_for<const N: usize>(&self, name: str, params: [(str, str); N]): Option<String> {
+        for route in self.routes.iter() {
+            if route.def.name.as_str() != name {
+                continue
+            }
+            let mut out = String.new()
+            for segment in route.def.pattern.split("/").skip(1) {
+                out.push('/')
+                if segment.starts_with(":") || segment.starts_with("*") {
+                    let wanted = segment[1..segment.len()]
+                    let mut value: Option<str> = Option.None
+                    for (key, v) in params {
+                        if key == wanted {
+                            value = Option.Some(v)
+                        }
+                    }
+                    let Option.Some(value) = value else {
+                        return Option.None
+                    }
+                    push_encoded(&mut out, value, segment.starts_with("*"))
+                } else {
+                    out.push_str(segment)
+                }
+            }
+            return Option.Some(out)
+        }
+        Option.None
+    }
+}
+
+// Percent-encodes a path value; `/` stays only in a wildcard.
+priv fn push_encoded(out: &mut String, value: str, wildcard: bool) {
+    let digits = "0123456789ABCDEF"
+    for b in value.bytes() {
+        let plain =
+            (b >= 97 && b <= 122)
+            || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57)
+            || b == 45
+            || b == 46
+            || b == 95
+            || b == 126
+            || (wildcard && b == 47)
+        if plain {
+            out.push((b as u32).to_char().unwrap())
+        } else {
+            out.push('%')
+            out.push_str(digits[(b / 16) as usize..(b / 16) as usize + 1])
+            out.push_str(digits[(b % 16) as usize..(b % 16) as usize + 1])
+        }
+    }
+}

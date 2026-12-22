@@ -1,0 +1,143 @@
+# turnip
+
+The web framework of Carrot (`spec/turnip.md`), built on [`http`](../http/README.md). Turnip is part of an experimental
+language and is not a security claim.
+
+```
+use turnip
+```
+
+An official package is never declared in `carrot.toml`. `server.tls` uses the `tls` package, so linking needs OpenSSL 3.
+
+## A first application
+
+A controller is a struct with annotated methods. A function or a closure is a route too.
+
+```
+use turnip.{App, Controller, Error, Json, get, post, routes, status}
+
+struct User : Serialize, Deserialize, Clone {
+    name: String,
+}
+
+#[routes("/users")]
+struct Users : Controller {}
+
+Users {
+    #[get("/:name")]
+    fn show(&self, name: str): Result<Json<User>, Error> {
+        if name != "ada" {
+            return Result.Err(Error.not_found("no such user"))
+        }
+        Result.Ok(Json(User { name: name.to_string() }))
+    }
+
+    #[post("/"), status(201)]
+    fn create(&self, body: Json<User>): Json<User> {
+        Json(body.value.clone())
+    }
+}
+
+fn main(): Result<()> {
+    App.new().controller<Users>().get("/", || { "Hello, World!".to_string() }).run()
+}
+```
+
+[`examples/hello`](examples/hello/src/main.ct) adds a shared repository from the container and a test.
+
+## Handler parameters
+
+A name in the route's path is a path parameter (`id: u64`, `name: str`). `Json<T>`, `Form<T>`, `Query<T>`, `Path<T>`,
+`http.Headers`, `Cookies`, `Multipart`, `Bytes`, `Text`, `State<T>`, `Shared<T>`, and `&Request` extract themselves.
+`Option<E>` and `Result<E, turnip.Error>` let a handler take the rejection. Another `FromParam` type is a query
+parameter. `#[path]`, `#[query]`, `#[header]`, and `#[cookie]` on a parameter choose the source. A closure's `FromParam`
+parameters take the path's parameters in order.
+
+Mistakes that can be seen in the signature (a path that does not parse, a parameter nothing reads, a type that is not an
+extractor, two body parameters, a `priv` route method) are compile-time errors. A missing dependency, two routes with
+one shape, and a bad setting are reported together by `App.build`.
+
+A handler that panics ends the process (`spec/tasks.md`, TK8). Run the server under a supervisor.
+
+## Responses and errors
+
+A handler returns `()` (204), an `IntoResponse` type, `(Status, T)`, `Option<T>` (`None` is 404), or
+`Result<T, E>` with `E: IntoError`. `Error` is rendered as `application/problem+json`, or as a page for a client that
+prefers HTML. The cause of a 5xx is logged and shown only in the `dev` profile.
+
+## Configuration
+
+`turnip.toml`, `turnip.<profile>.toml`, `.env`, `TURNIP_*` variables (`TURNIP_SERVER__PORT`), and `App.set`, later
+winning. `spec/turnip.md` TN17 lists the keys. A `struct X : Settings` with `#[settings("mail")]` binds a section, and
+`#[value("mail.from")]` fills one field of a service or a controller.
+
+## Testing
+
+`TestClient.new(app)` sends requests with no socket and keeps cookies. `app.replace<T>(fake)` puts a fake in the
+container, and `acting_as(user)` signs requests in. See `examples/hello`.
+
+## Layers, sessions, and sign-in
+
+`App.new()` sends the safe headers, gives each request an id, and logs one line per request. Add the rest with
+`App.layer`: `RateLimit`, `Compress`, `Cors`, `Metrics`, and others (`spec/turnip.md`, TN9).
+
+```carrot
+use turnip.{App, Auth, Authenticate, Identity, MemorySessionStore, Request, SessionGuard, SessionLayer, login}
+
+fn user(id: str): Option<Identity> {
+    Option.Some(Identity.new(id).role("member"))
+}
+
+fn main(): Result<()> {
+    App
+        .new()
+        .layer(SessionLayer.new(MemorySessionStore.new(10000)))
+        .layer(Authenticate.new().guard<Identity, SessionGuard<Identity>>(SessionGuard<Identity>.new(user)))
+        .post("/login", |req: &Request| {
+            // Check the password with `PasswordHasher` first, and throttle with `LoginThrottle`.
+            login(req, &Identity.new("ana"))
+            "signed in".to_string()
+        })
+        .get("/me", |who: Auth<Identity>| { who.user.id.clone() })
+        .run()
+}
+```
+
+On a method or a controller: `#[authenticated]`, `#[roles("admin")]`, `#[can("posts.edit")]`, `#[public]`,
+`#[rate_limit(limit: 5, per_seconds: 60)]`, `#[timeout(ms: 500)]`, `#[body_limit(bytes: 1024)]`,
+`#[cache(seconds: 30)]`, `#[cors(origin: "https://app.example")]`, `#[csrf_exempt]`, and `#[layer(T)]`.
+
+## Validation and OpenAPI
+
+```
+struct NewUser : Deserialize, Validate {
+    #[length(min: 1, max: 20)] name: String,
+    #[email] email: String,
+    #[range(min: 13.0)] age: u8,
+}
+```
+
+`Json<NewUser>` answers 422 with every violation and its JSON pointer. Rules across fields go in
+`NewUser : Validate { fn rules(&self, violations: &mut Violations) { .. } }`.
+
+`app.openapi(ApiInfo.new("Shop", "1.0.0"))` serves the OpenAPI 3.1 document at `/openapi.json` and a page at `/docs`
+(TN15 in `spec/turnip.md`).
+
+## Extending turnip
+
+| To add | Use |
+| --- | --- |
+| a handler parameter | implement `FromRequest`: `fn from_request(req: &Request, name: str): Result<Self, Error>`, and optionally `describe_param(param: &mut ParamMeta)`, `requires(deps: &mut Dependencies)`, `policy(body: &mut BodyPolicy)`; mark a body consumer `BodyExtractor` |
+| a path or query type | implement `FromParam`: `from_param(text: str): Result<Self, String>` and optionally `param_schema(): Schema` |
+| a response type | implement `IntoResponse`: `to_response(self): Response` and optionally `describe_response(meta: &mut ResponseMeta)` |
+| an error type | implement `IntoError`: `into_error(self): Error` |
+| a layer | implement `Layer`: `handle(&self, req: &mut Request, next: &Next): Response`; use `App.layer`, or `Service` and `#[layer(T)]` |
+| a validation rule | write `T : Validate { fn rules(&self, violations: &mut Violations) }` |
+| a type's schema | implement `Describe`: `schema(): Schema` |
+| a settings section | `Settings` with `#[settings("key")]` |
+| a route annotation | declare it in `src/annotations.ct`, write `apply_<name><C>(m: &MethodInfo, def: &mut RouteDef)`, and call it from `apply_annotations`; keep what it says in `def.meta.facts` (a `TypeMap`) |
+| per-request data | `req.insert(value)` in a layer, `req.get<T>()` later (`T: Clone`) |
+| a view of every route | `req.app().routes`, each with `def.method`, `def.pattern`, `def.name`, `def.controller`, `def.handler_name`, and `def.meta` (parameters, body, response, status, facts) |
+
+Services come from `App.provide`, `App.factory`, or `App.service<T>()` for a `struct T : Service`. `App.on_start`,
+`App.on_stop`, `App.health_check`, `App.on_error`, and `App.fallback` are the application's hooks.

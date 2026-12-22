@@ -1,0 +1,113 @@
+// `turnip new`: a project from one of the templates.
+
+use std.fs
+use std.path.Path
+
+use names.package_name_problem
+use project.{failed, write_file}
+
+priv struct Template {
+    /// Where the file goes, under the project.
+    path: String,
+    text: String,
+}
+
+priv fn file(path: str, text: str): Template {
+    Template { path: path.to_string(), text: text.to_string() }
+}
+
+priv fn common_files(): List<Template> {
+    List<Template>.from([
+        file("carrot.toml", embed("templates/common/carrot.toml.tpl")),
+        file(".gitignore", embed("templates/common/gitignore.tpl")),
+        file(".env.example", embed("templates/common/env.example.tpl")),
+        file("turnip.test.toml", embed("templates/common/turnip.test.toml.tpl")),
+        file("README.md", embed("templates/common/README.md.tpl")),
+    ])
+}
+
+priv fn template_files(template: str): Option<List<Template>> {
+    let mut files = common_files()
+    match template {
+        "minimal" => {
+            files.push(file("turnip.toml", embed("templates/minimal/turnip.toml.tpl")))
+            files.push(file("src/main.ct", embed("templates/minimal/main.ct.tpl")))
+        }
+        "api" => {
+            files.push(file("turnip.toml", embed("templates/api/turnip.toml.tpl")))
+            files.push(file("src/main.ct", embed("templates/api/main.ct.tpl")))
+            files.push(file("src/todo.ct", embed("templates/api/todo.ct.tpl")))
+            files.push(file("src/todo_store.ct", embed("templates/api/todo_store.ct.tpl")))
+            files.push(file("src/todo_service.ct", embed("templates/api/todo_service.ct.tpl")))
+            files.push(file("src/todo_controller.ct", embed("templates/api/todo_controller.ct.tpl")))
+            files.push(file("src/app_tests.ct", embed("templates/api/app_tests.ct.tpl")))
+        }
+        "web" => {
+            files.push(file("turnip.toml", embed("templates/web/turnip.toml.tpl")))
+            files.push(file("src/main.ct", embed("templates/web/main.ct.tpl")))
+            files.push(file("src/note_store.ct", embed("templates/web/note_store.ct.tpl")))
+            files.push(file("src/note_service.ct", embed("templates/web/note_service.ct.tpl")))
+            files.push(file("src/notes_controller.ct", embed("templates/web/notes_controller.ct.tpl")))
+            files.push(file("src/app_tests.ct", embed("templates/web/app_tests.ct.tpl")))
+            files.push(file("src/views/layout.html", embed("templates/web/layout.html.tpl")))
+            files.push(file("src/views/index.html", embed("templates/web/index.html.tpl")))
+            files.push(file("src/public/app.css", embed("templates/web/app.css.tpl")))
+        }
+        else => return Option.None,
+    }
+    Option.Some(files)
+}
+
+/// The names of the templates.
+const TEMPLATES: str = "api,web,minimal"
+
+priv fn is_empty_dir(path: str): bool {
+    match fs.read_dir(path) {
+        Result.Ok(entries) => entries.len() == 0,
+        Result.Err(_) => false,
+    }
+}
+
+/// Writes a new project called by the last part of `location`, and returns the files written. A directory that has
+/// files is refused, unless `force`, which overwrites the template's files only.
+fn create_project(location: str, template: str, force: bool): Result<List<String>, String> {
+    let name = Path.new(location).file_name() orelse String.new()
+    if let Option.Some(problem) = package_name_problem(name.as_str()) {
+        return Result.Err(format("`{}` cannot name a project: {}", name, problem))
+    }
+    let Option.Some(files) = template_files(template) else {
+        return Result.Err(format("there is no template `{}` ({})", template, TEMPLATES))
+    }
+    if fs.exists(location) && !force && !is_empty_dir(location) {
+        return Result.Err(format("{} exists and is not empty (use --force to write into it)", location))
+    }
+    fs.create_dir_all(location).map_err(|e| { failed("create", location, e) })?
+    let mut written = List<String>.new()
+    for entry in files.iter() {
+        let path = format("{}/{}", location, entry.path)
+        let text = entry.text.as_str().replace("__NAME__", name.as_str())
+        write_file(path.as_str(), text.as_str())?
+        written.push(entry.path.clone())
+    }
+    Result.Ok(written)
+}
+
+test "every template has a main and a manifest" {
+    for name in ["api", "web", "minimal"] {
+        let files = template_files(name).unwrap()
+        assert(files.iter().any(|f: &Template| f.path == "src/main.ct".to_string()))?
+        assert(files.iter().any(|f: &Template| f.path == "carrot.toml".to_string()))?
+    }
+    assert(template_files("cli").is_none())?
+}
+
+test "a project is written with its name and never over other files" {
+    let written = create_project("demo_app", "api", false).unwrap()
+    assert(written.contains(&"src/todo_controller.ct".to_string()))?
+    let manifest = io.read_to_string("demo_app/carrot.toml")?
+    assert(manifest.contains("name = \"demo_app\""))?
+    assert(create_project("demo_app", "api", false).is_err())?
+    assert(create_project("demo_app", "api", true).is_ok())?
+    assert(create_project("Bad-Name", "api", false).is_err())?
+    assert(create_project("other", "cli", false).is_err())?
+}

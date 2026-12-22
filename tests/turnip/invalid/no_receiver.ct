@@ -1,0 +1,13 @@
+// a route method without 
+use turnip.{App, Controller, get, post, routes}
+
+struct C : Controller {}
+
+C {
+    #[get("/a")]
+    fn show() {}
+}
+
+fn main() {
+    let _ = App.new().controller<C>()
+}

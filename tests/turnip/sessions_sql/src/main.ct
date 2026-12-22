@@ -1,0 +1,31 @@
+// turnip's SQL session store over SQLite (spec/turnip.md, TN11); `check_turnip` runs it.
+
+use sqlite
+use turnip.{SessionChanges, SessionRecord, SessionStore, SqlSessionStore}
+
+fn main() {
+    println("run with `carrot test`")
+}
+
+test "sessions live in a SQL table and a deleted one stays deleted" {
+    let database = "file:turnip_sessions?mode=memory&cache=shared"
+    // Held open so the shared in-memory database outlives the pool's connections.
+    let keep = sqlite.open(database).unwrap()
+    let store = SqlSessionStore<sqlite.Options>.new(sqlite.Options.new(database), false)
+    store.migrate().unwrap()
+    let mut record = SessionRecord.new(10)
+    record.data.insert("n".to_string(), "1".to_string())
+    let token = store.create(&record, 100).unwrap()
+    let loaded = store.load(token.as_str()).unwrap().unwrap()
+    assert_eq(loaded.data.len(), 1)?
+    assert(store.load("unknown").unwrap().is_none())?
+    let mut changes = SessionChanges.new()
+    changes.set.insert("m".to_string(), "2".to_string())
+    assert(store.update(token.as_str(), &changes, 20, 100).unwrap().is_some())?
+    assert_eq(store.load(token.as_str()).unwrap().unwrap().data.len(), 2)?
+    store.delete(token.as_str()).unwrap()
+    assert(store.load(token.as_str()).unwrap().is_none())?
+    assert(store.update(token.as_str(), &changes, 30, 100).unwrap().is_none())?
+    let _ = store.create(&record, 5).unwrap()
+    assert_eq(store.sweep(1000).unwrap(), 1)?
+}

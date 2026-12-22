@@ -1,0 +1,234 @@
+// The guards over a session, HTTP Basic, and API keys (TN12).
+
+use std.encoding
+
+use crypto
+
+use auth.{Guard, Principal}
+use csrf
+use errors.Error
+use request.Request
+use session.Session
+
+/// The session key of the signed-in user's id.
+///
+/// ```
+/// assert_eq(turnip.auth_guards.USER_KEY, "_user")
+/// ```
+const USER_KEY: str = "_user"
+
+/// Signs `who` in: a new session identifier (session fixation), a new CSRF token, and the user's id. Needs a
+/// `SessionLayer`.
+///
+/// ```
+/// use turnip.{App, Identity, MemorySessionStore, SessionLayer, TestClient}
+/// let app = App.bare().layer(SessionLayer.new(MemorySessionStore.new(10))).post("/in", |req: &turnip.Request| {
+///     turnip.login(req, &Identity.new("7"))
+/// })
+/// let client = TestClient.new(app)
+/// let _ = client.post("/in").send().expect_status(204)
+/// assert(client.cookie("__Host-session").is_some())
+/// ```
+fn login<U: Principal>(req: &Request, who: &U) {
+    let Option.Some(session) = req.get<Session>() else {
+        panic("`login` needs a `SessionLayer`")
+    }
+    let id = who.identity().id.clone()
+    session.rotate()
+    session.remove(csrf.FIELD)
+    session.set(USER_KEY, &id)
+}
+
+/// Signs the user out: the session stops working everywhere and the cookie is removed.
+///
+/// ```
+/// turnip.logout(&turnip.Request.test("GET", "/", []))
+/// ```
+fn logout(req: &Request) {
+    if let Option.Some(session) = req.get<Session>() {
+        session.destroy()
+    }
+}
+
+/// The user a session signed in with `login`; `load` finds the user from the id, `None` for one that no longer exists.
+///
+/// ```
+/// use turnip.{Guard, Identity, SessionGuard}
+/// let guard = SessionGuard<Identity>.new(|id: str|: Option<Identity> { Option.Some(Identity.new(id)) })
+/// // Without a `SessionLayer` there is no session to read: a mistake in the setup.
+/// assert(guard.authenticate(&turnip.Request.test("GET", "/", [])).is_err())
+/// ```
+struct SessionGuard<U> {
+    priv load: Fn(str): Option<U>,
+}
+
+unsafe SessionGuard<U> : Send {}
+unsafe SessionGuard<U> : Sync {}
+
+SessionGuard<U> {
+    /// With the function that finds a user.
+    ///
+    /// ```
+    /// use turnip.{Identity, SessionGuard}
+    /// let _ = SessionGuard<Identity>.new(|_id: str|: Option<Identity> { Option.None })
+    /// ```
+    fn new(load: Fn(str): Option<U>): SessionGuard<U> {
+        SessionGuard<U> { load }
+    }
+}
+
+SessionGuard<U> : Guard<U> {
+    fn authenticate(&self, req: &Request): Result<Option<U>, Error> {
+        let Option.Some(session) = req.get<Session>() else {
+            return Result.Err(Error.internal("`SessionGuard` needs a `SessionLayer` outside it"))
+        }
+        match session.get<String>(USER_KEY) {
+            Option.Some(id) => Result.Ok((self.load)(id.as_str())),
+            Option.None => Result.Ok(Option.None),
+        }
+    }
+
+    fn challenge(&self): String {
+        "Session".to_string()
+    }
+}
+
+/// HTTP Basic: `check(user, password)` returns the user. Use `PasswordHasher` inside it and `dummy_verify` for unknown
+/// names, and only serve it over HTTPS.
+///
+/// ```
+/// use turnip.{BasicGuard, Guard, Identity}
+/// let guard = BasicGuard<Identity>.new("app", |user: str, pass: str|: Option<Identity> {
+///     if user == "a" && pass == "b" { Option.Some(Identity.new(user)) } else { Option.None }
+/// })
+/// let ok = turnip.Request.test("GET", "/", [("Authorization", "Basic YTpi")])
+/// assert(guard.authenticate(&ok).unwrap().is_some())
+/// let bad = turnip.Request.test("GET", "/", [("Authorization", "Basic YTpj")])
+/// assert_eq(guard.authenticate(&bad).unwrap_err().status.code, 401)
+/// ```
+struct BasicGuard<U> {
+    priv realm: String,
+    priv check: Fn(str, str): Option<U>,
+}
+
+unsafe BasicGuard<U> : Send {}
+unsafe BasicGuard<U> : Sync {}
+
+BasicGuard<U> {
+    /// For `realm`, with the function that checks a name and password.
+    ///
+    /// ```
+    /// use turnip.{BasicGuard, Identity}
+    /// let _ = BasicGuard<Identity>.new("r", |_u: str, _p: str|: Option<Identity> { Option.None })
+    /// ```
+    fn new(realm: str, check: Fn(str, str): Option<U>): BasicGuard<U> {
+        BasicGuard<U> { realm: realm.replace("\"", ""), check }
+    }
+}
+
+priv fn wrong(challenge: str): Error {
+    Error.unauthorized("the credentials are not valid").with_header("WWW-Authenticate", challenge)
+}
+
+// The value after `scheme ` of `Authorization`, the scheme case-insensitive.
+priv fn credentials(req: &Request, scheme: str): Option<str> {
+    let header = req.header("Authorization")?
+    if header.len() <= scheme.len() || !header[0..scheme.len()].eq_ignore_ascii_case(scheme) {
+        return Option.None
+    }
+    if header.as_bytes()[scheme.len()] != 32 {
+        return Option.None
+    }
+    Option.Some(header[scheme.len() + 1..header.len()].trim())
+}
+
+BasicGuard<U> : Guard<U> {
+    fn authenticate(&self, req: &Request): Result<Option<U>, Error> {
+        let Option.Some(encoded) = credentials(req, "Basic") else {
+            return Result.Ok(Option.None)
+        }
+        let challenge = self.challenge()
+        let Result.Ok(bytes) = encoding.base64_decode(encoded) else {
+            return Result.Err(wrong(challenge.as_str()))
+        }
+        let Result.Ok(text) = String.from_utf8(bytes) else {
+            return Result.Err(wrong(challenge.as_str()))
+        }
+        let Option.Some(colon) = text.find(':') else {
+            return Result.Err(wrong(challenge.as_str()))
+        }
+        match (self.check)(text[0..colon], text[colon + 1..text.len()]) {
+            Option.Some(user) => Result.Ok(Option.Some(user)),
+            Option.None => Result.Err(wrong(challenge.as_str())),
+        }
+    }
+
+    fn challenge(&self): String {
+        format("Basic realm=\"{}\", charset=\"UTF-8\"", self.realm)
+    }
+}
+
+/// API keys in a header. Only the keys' SHA-256 hashes are kept, and every one is compared in constant time.
+///
+/// ```
+/// use turnip.{ApiKeyGuard, Guard, Identity}
+/// let guard = ApiKeyGuard<Identity>.new("X-Api-Key").key("s3cret", Identity.new("ci"))
+/// let ok = turnip.Request.test("GET", "/", [("X-Api-Key", "s3cret")])
+/// assert(guard.authenticate(&ok).unwrap().is_some())
+/// let bad = turnip.Request.test("GET", "/", [("X-Api-Key", "s3creu")])
+/// assert(guard.authenticate(&bad).is_err())
+/// ```
+struct ApiKeyGuard<U> {
+    priv header: String,
+    priv keys: List<(List<u8>, U)>,
+}
+
+unsafe ApiKeyGuard<U> : Send {}
+unsafe ApiKeyGuard<U> : Sync {}
+
+ApiKeyGuard<U> where U: Clone {
+    /// Keys read from the header `header`.
+    ///
+    /// ```
+    /// use turnip.ApiKeyGuard
+    /// let _ = ApiKeyGuard<turnip.Identity>.new("X-Api-Key")
+    /// ```
+    fn new(header: str): ApiKeyGuard<U> {
+        ApiKeyGuard<U> { header: header.to_string(), keys: List<(List<u8>, U)>.new() }
+    }
+
+    /// Accepts `key` as `user`. Give each client its own key, long and random.
+    ///
+    /// ```
+    /// use turnip.ApiKeyGuard
+    /// let _ = ApiKeyGuard<turnip.Identity>.new("K").key("abc", turnip.Identity.new("x"))
+    /// ```
+    fn key(self, key: str, user: U): ApiKeyGuard<U> {
+        let mut g = self
+        g.keys.push((crypto.sha256(key.as_bytes()), user))
+        g
+    }
+}
+
+ApiKeyGuard<U> : Guard<U> where U: Clone {
+    fn authenticate(&self, req: &Request): Result<Option<U>, Error> {
+        let Option.Some(sent) = req.header(self.header.as_str()) else {
+            return Result.Ok(Option.None)
+        }
+        let digest = crypto.sha256(sent.as_bytes())
+        let mut found: Option<U> = Option.None
+        for (hash, user) in self.keys.iter() {
+            if crypto.constant_time_eq(hash.as_slice(), digest.as_slice()) {
+                found = Option.Some(user.clone())
+            }
+        }
+        match found {
+            Option.Some(user) => Result.Ok(Option.Some(user)),
+            Option.None => Result.Err(wrong(self.challenge().as_str())),
+        }
+    }
+
+    fn challenge(&self): String {
+        format("ApiKey header=\"{}\"", self.header)
+    }
+}

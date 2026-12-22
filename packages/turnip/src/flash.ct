@@ -1,0 +1,366 @@
+// Messages, field errors, and typed-in values that survive one redirect (TN13), kept in the session, and a
+// `Redirect.back` that never leaves the application.
+
+use std.serialize.{Deserialize, Serialize}
+
+use auth_oauth.safe_redirect
+use errors.{Error, FieldError}
+use extract.FromRequest
+use forms.form_pairs
+use request.Request
+use response.Redirect
+use route_meta.{ParamMeta, ParamSource}
+use session.Session
+
+priv const MESSAGES: str = "_flash.messages"
+priv const ERRORS: str = "_flash.errors"
+priv const OLD: str = "_flash.old"
+
+/// One message for the next page.
+///
+/// ```
+/// let m = turnip.FlashMessage { level: "success".to_string(), text: "Saved".to_string() }
+/// assert_eq(m.level.as_str(), "success")
+/// ```
+struct FlashMessage : Clone, Serialize, Deserialize {
+    level: String,
+    text: String,
+}
+
+/// What a request leaves for the next one. A handler takes `flash: Flash`; it needs a `SessionLayer`. Everything read
+/// with a `take_` method is gone afterwards. A view reads `flash`, `errors`, and `old` by itself.
+///
+/// ```
+/// use turnip.{App, Flash, MemorySessionStore, Redirect, SessionConfig, SessionLayer, TestClient}
+/// let mut config = turnip.SessionConfig.new()
+/// config.csrf = false
+/// let app = App
+///     .bare()
+///     .layer(SessionLayer.with_config(MemorySessionStore.new(10), config))
+///     .post("/save", |flash: Flash| {
+///         flash.success("Saved")
+///         Redirect.to("/")
+///     })
+///     .get("/", |flash: Flash| {
+///         let mut out = String.new()
+///         for m in flash.take().iter() {
+///             out.push_str(m.text.as_str())
+///         }
+///         out
+///     })
+/// let client = TestClient.new(app)
+/// let _ = client.post("/save").send().expect_status(303)
+/// let _ = client.get("/").send().expect_text("Saved")
+/// let _ = client.get("/").send().expect_text("")
+/// ```
+struct Flash : Clone {
+    priv session: Session,
+}
+
+Flash {
+    /// The flash of a request that has a session.
+    ///
+    /// ```
+    /// let req = turnip.Request.test("GET", "/", [])
+    /// assert(turnip.Flash.of(&req).is_err())
+    /// ```
+    fn of(req: &Request): Result<Flash, Error> {
+        match req.get<Session>() {
+            Option.Some(session) => Result.Ok(Flash { session }),
+            Option.None => Result.Err(Error.internal("`Flash` needs a `SessionLayer`")),
+        }
+    }
+
+    /// The flash kept in `session`.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None)
+    /// turnip.Flash.from_session(s).info("x")
+    /// ```
+    fn from_session(session: Session): Flash {
+        Flash { session }
+    }
+
+    /// Adds a message with a level of your choice.
+    ///
+    /// ```
+    /// fn f(flash: &turnip.Flash) {
+    ///     flash.add("notice", "Sent")
+    /// }
+    /// ```
+    fn add(&self, level: str, text: str) {
+        let mut all = self.session.get<List<FlashMessage>>(MESSAGES) orelse List<FlashMessage>.new()
+        all.push(FlashMessage { level: level.to_string(), text: text.to_string() })
+        self.session.set(MESSAGES, &all)
+    }
+
+    /// Adds a `success` message.
+    ///
+    /// ```
+    /// fn f(flash: &turnip.Flash) {
+    ///     flash.success("Saved")
+    /// }
+    /// ```
+    fn success(&self, text: str) {
+        self.add("success", text)
+    }
+
+    /// Adds an `info` message.
+    ///
+    /// ```
+    /// fn f(flash: &turnip.Flash) {
+    ///     flash.info("Heads up")
+    /// }
+    /// ```
+    fn info(&self, text: str) {
+        self.add("info", text)
+    }
+
+    /// Adds a `warning` message.
+    ///
+    /// ```
+    /// fn f(flash: &turnip.Flash) {
+    ///     flash.warning("Almost full")
+    /// }
+    /// ```
+    fn warning(&self, text: str) {
+        self.add("warning", text)
+    }
+
+    /// Adds an `error` message.
+    ///
+    /// ```
+    /// fn f(flash: &turnip.Flash) {
+    ///     flash.error("That did not work")
+    /// }
+    /// ```
+    fn error(&self, text: str) {
+        self.add("error", text)
+    }
+
+    /// The messages, which are then gone.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let flash = turnip.Flash.from_session(
+    ///     turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None),
+    /// )
+    /// flash.info("a")
+    /// assert_eq(flash.take().len(), 1)
+    /// assert_eq(flash.take().len(), 0)
+    /// ```
+    fn take(&self): List<FlashMessage> {
+        match self.session.get<List<FlashMessage>>(MESSAGES) {
+            Option.Some(all) => {
+                self.session.remove(MESSAGES)
+                all
+            }
+            Option.None => List<FlashMessage>.new(),
+        }
+    }
+
+    /// Keeps the field errors of a rejected form. The first message of each field is kept.
+    ///
+    /// ```
+    /// fn f(flash: &turnip.Flash, rejected: &turnip.Error) {
+    ///     flash.field_errors(&rejected.fields)
+    /// }
+    /// ```
+    fn field_errors(&self, fields: &List<FieldError>) {
+        let mut out = self.session.get<Map<String, String>>(ERRORS) orelse Map<String, String>.new()
+        for field in fields.iter() {
+            // The pointer `/address/city` is the field `address.city`.
+            let pointer = field.pointer.as_str()
+            let name = pointer.strip_prefix("/") orelse pointer
+            let name = name.replace("/", ".")
+            if !out.contains_key(&name) {
+                out.insert(name, field.message.clone())
+            }
+        }
+        self.session.set(ERRORS, &out)
+    }
+
+    /// Keeps why a submission was rejected: its field errors, and the detail (or title) as an `error` message when it
+    /// has none.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let flash = turnip.Flash.from_session(
+    ///     turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None),
+    /// )
+    /// flash.invalid(&turnip.Error.bad_request("no name"))
+    /// assert_eq(flash.take()[0].text.as_str(), "no name")
+    /// ```
+    fn invalid(&self, rejected: &Error) {
+        if rejected.fields.len() > 0 {
+            self.field_errors(&rejected.fields)
+        } else if rejected.detail.len() > 0 {
+            self.error(rejected.detail.as_str())
+        } else {
+            self.error(rejected.title.as_str())
+        }
+    }
+
+    /// The field errors by field name, which are then gone.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let flash = turnip.Flash.from_session(
+    ///     turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None),
+    /// )
+    /// assert_eq(flash.take_errors().len(), 0)
+    /// ```
+    fn take_errors(&self): Map<String, String> {
+        self.take_map(ERRORS)
+    }
+
+    /// Keeps what was typed, to fill the form again. Fields whose name suggests a secret (`password`, `secret`,
+    /// `token`, `_csrf`) are never kept, nor values over 4096 bytes, nor more than 100 fields.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let flash = turnip.Flash.from_session(
+    ///     turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None),
+    /// )
+    /// let mut typed = List<(String, String)>.new()
+    /// typed.push(("name".to_string(), "Ada".to_string()))
+    /// typed.push(("password".to_string(), "x".to_string()))
+    /// flash.input(&typed)
+    /// assert_eq(flash.take_input().len(), 1)
+    /// ```
+    fn input(&self, pairs: &List<(String, String)>) {
+        let mut out = Map<String, String>.new()
+        for (name, value) in pairs.iter() {
+            if out.len() < 100 && value.len() <= 4096 && !is_secret(name.as_str()) {
+                out.insert(name.clone(), value.clone())
+            }
+        }
+        self.session.set(OLD, &out)
+    }
+
+    /// `input` with the fields of the request's urlencoded body; other bodies keep nothing.
+    ///
+    /// ```
+    /// fn f(flash: &turnip.Flash, req: &turnip.Request) {
+    ///     flash.keep_input(req)
+    /// }
+    /// ```
+    fn keep_input(&self, req: &Request) {
+        let urlencoded = match req.media_type() {
+            Option.Some(kind) => kind.eq_ignore_ascii_case("application/x-www-form-urlencoded"),
+            Option.None => false,
+        }
+        if !urlencoded {
+            return
+        }
+        if let Result.Ok(body) = req.read_body() {
+            let text = String.from_utf8_lossy(body.as_slice())
+            self.input(&form_pairs(text.as_str()))
+        }
+    }
+
+    /// The typed values by field name, which are then gone.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let flash = turnip.Flash.from_session(
+    ///     turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None),
+    /// )
+    /// assert_eq(flash.take_input().len(), 0)
+    /// ```
+    fn take_input(&self): Map<String, String> {
+        self.take_map(OLD)
+    }
+
+    /// Keeps the errors and the typed values of a rejected form and goes back to where it was submitted from.
+    ///
+    /// ```
+    /// fn f(flash: &turnip.Flash, req: &turnip.Request, rejected: &turnip.Error): turnip.Redirect {
+    ///     flash.back_with(req, rejected)
+    /// }
+    /// ```
+    fn back_with(&self, req: &Request, rejected: &Error): Redirect {
+        self.invalid(rejected)
+        self.keep_input(req)
+        Redirect.back(req)
+    }
+
+    priv fn take_map(&self, key: str): Map<String, String> {
+        match self.session.get<Map<String, String>>(key) {
+            Option.Some(found) => {
+                self.session.remove(key)
+                found
+            }
+            Option.None => Map<String, String>.new(),
+        }
+    }
+}
+
+priv fn is_secret(name: str): bool {
+    let lower = name.to_lowercase()
+    lower.contains("password") || lower.contains("secret") || lower.contains("token") || lower.contains("_csrf")
+}
+
+Flash : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<Flash, Error> {
+        Flash.of(req)
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Service
+    }
+}
+
+Redirect {
+    /// 303 to the page the request came from (its `Referer`), or `/` when there is none or it is another site. The
+    /// location is always a path of this application, so it cannot be used to redirect elsewhere.
+    ///
+    /// ```
+    /// let req = turnip.Request.test("POST", "/x", [("Host", "a.test"), ("Referer", "http://a.test/form?p=1")])
+    /// assert_eq(turnip.Redirect.back(&req).location.as_str(), "/form?p=1")
+    /// let evil = turnip.Request.test("POST", "/x", [("Host", "a.test"), ("Referer", "http://evil.test/form")])
+    /// assert_eq(turnip.Redirect.back(&evil).location.as_str(), "/")
+    /// ```
+    fn back(req: &Request): Redirect {
+        Redirect.back_or(req, "/")
+    }
+
+    /// `back`, going to `fallback` when the request says nothing usable.
+    ///
+    /// ```
+    /// let req = turnip.Request.test("POST", "/x", [])
+    /// assert_eq(turnip.Redirect.back_or(&req, "/list").location.as_str(), "/list")
+    /// ```
+    fn back_or(req: &Request, fallback: str): Redirect {
+        match req.header("Referer") {
+            Option.Some(referer) => match same_site_path(referer, req.header("Host") orelse "") {
+                Option.Some(path) => Redirect.to(path),
+                Option.None => Redirect.to(fallback),
+            }
+            Option.None => Redirect.to(fallback),
+        }
+    }
+}
+
+// The path and query of `referer` when it is this application's: a path, or an `http(s)` URL of the request's host.
+priv fn same_site_path(referer: str, host: str): Option<str> {
+    let mut path: str = referer
+    let after: Option<str> = if referer.starts_with("http://") {
+        Option.Some(referer[7..referer.len()])
+    } else if referer.starts_with("https://") {
+        Option.Some(referer[8..referer.len()])
+    } else {
+        Option.None
+    }
+    if let Option.Some(rest) = after {
+        let slash = rest.find('/') orelse rest.len()
+        if host.len() == 0 || !rest[0..slash].eq_ignore_ascii_case(host) {
+            return Option.None
+        }
+        let tail = rest[slash..rest.len()]
+        let end = tail.find('#') orelse tail.len()
+        path = tail[0..end]
+    }
+    if safe_redirect(path) { Option.Some(path) } else { Option.None }
+}

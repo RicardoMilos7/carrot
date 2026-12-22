@@ -1,0 +1,259 @@
+// The test client's side of WebSockets and server-sent events (TN16): no socket is opened.
+
+use std.serialize.{Deserialize, Serialize}
+
+use http
+use json
+use websocket.Message
+
+use sse.SseEvent
+use testing.{TestRequest, TestResponse}
+use ws.MemoryPeer
+
+/// The other end of a WebSocket a handler serves. Dropping it closes the connection.
+///
+/// ```
+/// fn f(peer: &mut turnip.TestSocket) {
+///     peer.send_json(&1)
+/// }
+/// ```
+struct TestSocket {
+    priv peer: MemoryPeer,
+    priv protocol: String,
+}
+
+TestSocket {
+    /// The subprotocol the server chose, or an empty string.
+    ///
+    /// ```
+    /// fn f(peer: &turnip.TestSocket) {
+    ///     assert_eq(peer.protocol(), "chat")
+    /// }
+    /// ```
+    fn protocol(&self): str {
+        self.protocol.as_str()
+    }
+
+    /// Sends a text message.
+    ///
+    /// ```
+    /// fn f(peer: &mut turnip.TestSocket) {
+    ///     peer.send_text("hi")
+    /// }
+    /// ```
+    fn send_text(&mut self, text: str) {
+        let _ = self.peer.to_server.send(Message.Text(text.to_string()))
+    }
+
+    /// Sends a value as JSON text.
+    ///
+    /// ```
+    /// fn f(peer: &mut turnip.TestSocket) {
+    ///     peer.send_json(&true)
+    /// }
+    /// ```
+    fn send_json<T: Serialize>(&mut self, value: &T) {
+        self.send_text(json.to_string(value).unwrap().as_str())
+    }
+
+    /// The next message from the server, waiting at most 5 seconds; `None` when it closed or stayed silent.
+    ///
+    /// ```
+    /// fn f(peer: &mut turnip.TestSocket) {
+    ///     let _ = peer.recv()
+    /// }
+    /// ```
+    fn recv(&mut self): Option<Message> {
+        match self.peer.to_client.recv_timeout(Duration.from_secs(5)) {
+            TryRecv.Value(message) => Option.Some(message),
+            TryRecv.Empty | TryRecv.Closed => Option.None,
+        }
+    }
+
+    /// The next message when it is text.
+    ///
+    /// ```
+    /// fn f(peer: &mut turnip.TestSocket) {
+    ///     let _ = peer.recv_text()
+    /// }
+    /// ```
+    fn recv_text(&mut self): Option<String> {
+        match self.recv()? {
+            Message.Text(text) => Option.Some(text),
+            else => Option.None,
+        }
+    }
+
+    /// The next text message as a `T`.
+    ///
+    /// ```
+    /// fn f(peer: &mut turnip.TestSocket) {
+    ///     let _ = peer.recv_json<u32>()
+    /// }
+    /// ```
+    fn recv_json<T: Deserialize>(&mut self): Option<T> {
+        let text = self.recv_text()?
+        json.from_str<T>(text.as_str()).ok()
+    }
+
+    /// Ends the connection, as a client that leaves does.
+    ///
+    /// ```
+    /// fn f(peer: &mut turnip.TestSocket) {
+    ///     peer.close()
+    /// }
+    /// ```
+    fn close(&mut self) {
+        self.peer.to_server.close()
+    }
+}
+
+TestSocket : Drop {
+    fn drop(&mut self) {
+        self.peer.to_server.close()
+        self.peer.to_client.close()
+        // The handler ends now that both queues are closed; waiting for it leaves no task behind in a test.
+        if let TryRecv.Value(task) = self.peer.handler.try_recv() {
+            let mut task = task
+            let _ = task.join_timeout(Duration.from_secs(5))
+        }
+    }
+}
+
+/// The events of a stream as the server makes them, one at a time.
+///
+/// ```
+/// fn f(events: &mut turnip.TestEvents) {
+///     let _ = events.next()
+/// }
+/// ```
+struct TestEvents {
+    priv source: any http.BodySource,
+    priv text: String,
+    status: u16,
+    headers: http.Headers,
+}
+
+TestEvents {
+    /// The next event, or `None` when the stream ended or gave nothing for 5 seconds. Comments are skipped.
+    ///
+    /// ```
+    /// fn f(events: &mut turnip.TestEvents) {
+    ///     while let Option.Some(event) = events.next() {
+    ///         println("{}", event.data)
+    ///     }
+    /// }
+    /// ```
+    fn next(&mut self): Option<SseEvent> {
+        let started = Instant.now()
+        let mut over = false
+        loop {
+            loop {
+                let end = match self.text.match_indices("\n\n").next() {
+                    Option.Some(found) => found.0,
+                    Option.None => break,
+                }
+                let block = self.text.as_str()[0..end].to_string()
+                let rest = self.text.as_str()[end + 2..self.text.len()].to_string()
+                self.text = rest
+                if let Option.Some(event) = event_of(block.as_str()) {
+                    return Option.Some(event)
+                }
+            }
+            if over || started.elapsed() > Duration.from_secs(5) {
+                return Option.None
+            }
+            let mut chunk = List<u8>.new()
+            match self.source.next(&mut chunk) {
+                Result.Ok(more) => over = !more,
+                Result.Err(_) => return Option.None,
+            }
+            self.text.push_str(String.from_utf8_lossy(chunk.as_slice()).as_str())
+        }
+    }
+}
+
+priv fn event_of(block: str): Option<SseEvent> {
+    let mut event = SseEvent.new("")
+    let mut data = false
+    for line in block.split("\n") {
+        let colon = line.find(':') orelse line.len()
+        if colon == 0 {
+            continue
+        }
+        let field = line[0..colon]
+        let mut value: str = if colon < line.len() { line[colon + 1..line.len()] } else { "" }
+        let value: str = value.strip_prefix(" ") orelse value
+        if field == "data" {
+            if data {
+                event.data.push('\n')
+            }
+            event.data.push_str(value)
+            data = true
+        } else if field == "event" {
+            event.event = value.to_string()
+        } else if field == "id" {
+            event.id = value.to_string()
+        } else if field == "retry" {
+            event.retry_ms = u64.parse(value) orelse 0
+        }
+    }
+    if data || event.retry_ms > 0 { Option.Some(event) } else { Option.None }
+}
+
+TestRequest {
+    /// Opens a WebSocket on the route, with no socket. `Err` is the response that refused it. The `Host` is `test` and
+    /// no `Origin` is sent unless a header sets it.
+    ///
+    /// ```
+    /// use turnip.{App, TestClient, WebSocketUpgrade}
+    /// let app = App.bare().get("/ws", |ws: WebSocketUpgrade| { ws.on_upgrade(|_s: turnip.Socket| {}) })
+    /// let refused = TestClient.new(app).get("/ws").header("Origin", "http://evil.test").websocket()
+    /// assert_eq(refused.err().unwrap().status, 403)
+    /// ```
+    fn websocket(self): Result<TestSocket, TestResponse> {
+        let peer = MemoryPeer {
+            to_server: Channel<Message>.bounded(64),
+            to_client: Channel<Message>.bounded(64),
+            handler: Channel<JoinHandle<()>>.bounded(1),
+        }
+        let offered = peer.clone()
+        let request = self
+            .header("Host", "test")
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .__prepared(|req: &mut request.Request| { req.insert(offered.clone()) })
+        let response = request.send()
+        if response.status != 101 {
+            return Result.Err(response)
+        }
+        let protocol = (response.header("Sec-WebSocket-Protocol") orelse "").to_string()
+        Result.Ok(TestSocket { peer, protocol })
+    }
+
+    /// Starts an event stream on the route and reads it as it is made. Panics when the answer is not a stream.
+    ///
+    /// ```
+    /// use turnip.{App, Sse, SseEvent, TestClient}
+    /// let app = App.bare().get("/", || {
+    ///     let mut all = List<SseEvent>.new()
+    ///     all.push(SseEvent.new("a"))
+    ///     Sse.iter(all.into_iter())
+    /// })
+    /// let mut events = TestClient.new(app).get("/").events()
+    /// assert_eq(events.next().unwrap().data.as_str(), "a")
+    /// ```
+    fn events(self): TestEvents {
+        let response = self.__raw_send()
+        let source = match response.body {
+            http.ServerBody.Stream(stream) => stream.take(),
+            else => Option.None,
+        }
+        let Option.Some(source) = source else {
+            panic(format("not a stream: status {}", response.status))
+        }
+        TestEvents { source, text: String.new(), status: response.status, headers: response.headers.clone() }
+    }
+}

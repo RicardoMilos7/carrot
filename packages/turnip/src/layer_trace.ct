@@ -1,0 +1,196 @@
+// Trace (TN9): one log line per request, with W3C `traceparent`. The route's pattern is logged, never the path, the
+// query, headers, or bodies, so a token in a URL does not reach the log.
+
+use std.encoding
+
+use crypto
+use log.{CompactSink, EnvFilter, Level, Logger, NonBlockingSink}
+
+use client.client_info
+use clock.Clock
+use layer_request_id.RequestIdValue
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+
+/// The W3C trace context of a request (`https://www.w3.org/TR/trace-context/`).
+///
+/// ```
+/// let t = turnip.TraceContext.parse("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01").unwrap()
+/// assert_eq(t.trace_id.as_str(), "0af7651916cd43dd8448eb211c80319c")
+/// assert(t.sampled)
+/// ```
+struct TraceContext : Clone, Debug {
+    trace_id: String,
+    // This request's span.
+    span_id: String,
+    sampled: bool,
+}
+
+priv fn lower_hex(text: str): bool {
+    for b in text.bytes() {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn zeros(text: str): bool {
+    for b in text.bytes() {
+        if b != 48 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn random_hex(bytes: usize): String {
+    let random = crypto.random_bytes(bytes)
+    encoding.hex_encode(random.as_slice())
+}
+
+TraceContext {
+    /// A `traceparent` value, or `None` when it is not one.
+    ///
+    /// ```
+    /// assert(turnip.TraceContext.parse("00-00000000000000000000000000000000-b7ad6b7169203331-01").is_none())
+    /// assert(turnip.TraceContext.parse("ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01").is_none())
+    /// ```
+    fn parse(text: str): Option<TraceContext> {
+        if text.len() < 55 {
+            return Option.None
+        }
+        let bytes = text.as_bytes()
+        if bytes[2] != 45 || bytes[35] != 45 || bytes[52] != 45 {
+            return Option.None
+        }
+        let version = text[0..2]
+        let trace = text[3..35]
+        let span = text[36..52]
+        let flags = text[53..55]
+        // Version 00 has exactly these four fields; a later one may add more after a `-`.
+        if version == "ff" || (version == "00" && text.len() != 55) || (text.len() > 55 && bytes[55] != 45) {
+            return Option.None
+        }
+        if !lower_hex(version) || !lower_hex(trace) || !lower_hex(span) || !lower_hex(flags) {
+            return Option.None
+        }
+        if zeros(trace) || zeros(span) {
+            return Option.None
+        }
+        let last = flags.as_bytes()[1]
+        let low = if last <= 57 { last - 48 } else { last - 87 }
+        Option.Some(TraceContext { trace_id: trace.to_string(), span_id: span.to_string(), sampled: low % 2 == 1 })
+    }
+
+    /// The `traceparent` value for calls this request makes.
+    ///
+    /// ```
+    /// let t = turnip.TraceContext { trace_id: "a".repeat(32), span_id: "b".repeat(16), sampled: false }
+    /// assert(t.header().starts_with("00-aaaa"))
+    /// ```
+    fn header(&self): String {
+        format("00-{}-{}-{}", self.trace_id, self.span_id, if self.sampled { "01" } else { "00" })
+    }
+}
+
+/// Logs `request method=GET route=/users/:id status=200 ms=1 id=... trace=... ip=...` once per request and gives the
+/// handler a `TraceContext` (read with `req.get<TraceContext>()`). An incoming `traceparent` continues its trace.
+///
+/// ```
+/// use log
+/// use turnip.{App, TestClient, Trace}
+/// let lines = log.MemorySink.new(log.FormatKind.Compact)
+/// let logger = log.Logger.new(log.EnvFilter.new(log.Level.Info), lines.clone())
+/// let app = App.bare().layer(Trace.new(logger)).get("/t/:secret", |secret: str| { String.new() })
+/// let _ = TestClient.new(app).get("/t/hunter2?token=x").send()
+/// assert(!lines.lines()[0].contains("hunter2"))
+/// assert(lines.lines()[0].contains("/t/:secret"))
+/// ```
+struct Trace {
+    priv logger: Logger,
+    priv clock: Clock,
+}
+
+unsafe Trace : Send {}
+unsafe Trace : Sync {}
+
+Trace {
+    /// Logs to `logger`. Its sink should not block: see `Trace.background`.
+    ///
+    /// ```
+    /// use log
+    /// let _ = turnip.Trace.new(log.Logger.compact())
+    /// ```
+    fn new(logger: Logger): Trace {
+        Trace { logger, clock: Clock.system() }
+    }
+
+    /// Lines written to standard error by a task of its own, so requests never wait for the terminal. A line is
+    /// dropped (and counted) when 4096 are waiting.
+    ///
+    /// ```
+    /// let (trace, sink) = turnip.Trace.background()
+    /// sink.shutdown()
+    /// ```
+    fn background(): (Trace, NonBlockingSink) {
+        let sink = NonBlockingSink.new(CompactSink.new(), 4096)
+        let logger = Logger.new(EnvFilter.new(Level.Info), sink.clone())
+        (Trace.new(logger.with_target("http")), sink)
+    }
+
+    /// The clock durations are measured with.
+    ///
+    /// ```
+    /// use log
+    /// let _ = turnip.Trace.new(log.Logger.compact()).clock(turnip.Clock.manual(0))
+    /// ```
+    fn clock(self, clock: Clock): Trace {
+        let mut t = self
+        t.clock = clock
+        t
+    }
+}
+
+Trace : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let incoming = match req.header("traceparent") {
+            Option.Some(value) => TraceContext.parse(value),
+            Option.None => Option.None,
+        }
+        let context = match incoming {
+            Option.Some(parent) => TraceContext {
+                trace_id: parent.trace_id.clone(),
+                span_id: random_hex(8),
+                sampled: parent.sampled,
+            },
+            Option.None => TraceContext { trace_id: random_hex(16), span_id: random_hex(8), sampled: true },
+        }
+        let header = context.header()
+        req.set_header("traceparent", header.as_str())
+        let trace_id = context.trace_id.clone()
+        req.insert(context)
+        let start = self.clock.now_ms()
+        let response = next.run(req)
+        let route = match req.route() {
+            Option.Some(def) => def.pattern.as_str(),
+            Option.None => "unmatched",
+        }
+        let id = match req.get<RequestIdValue>() {
+            Option.Some(v) => v.id,
+            Option.None => String.new(),
+        }
+        self.logger
+            .info_event("request")
+            .str("method", req.method().to_text().as_str())
+            .str("route", route)
+            .uint("status", response.status().code as u64)
+            .int("ms", self.clock.now_ms() - start)
+            .str("id", id.as_str())
+            .str("trace", trace_id.as_str())
+            .str("ip", client_info(&*req).ip.as_str())
+            .send()
+        response
+    }
+}

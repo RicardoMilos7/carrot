@@ -1,0 +1,71 @@
+// The clock layers and sessions read, which tests move by hand.
+
+use std.atomic.AtomicI64
+use std.time.SystemTime
+
+/// Milliseconds since the Unix epoch: the system's, or a value a test moves. Clones share a manual clock.
+///
+/// ```
+/// let clock = turnip.Clock.manual(1000)
+/// let other = clock.clone()
+/// other.advance(500)
+/// assert_eq(clock.now_ms(), 1500)
+/// assert(turnip.Clock.system().now_ms() > 0)
+/// ```
+struct Clock : Clone {
+    priv manual: Option<Shared<AtomicI64>>,
+}
+
+Clock {
+    /// The system's clock.
+    ///
+    /// ```
+    /// assert(turnip.Clock.system().now_secs() > 1700000000)
+    /// ```
+    fn system(): Clock {
+        Clock { manual: Option.None }
+    }
+
+    /// A clock that stands at `start_ms` until `advance` moves it.
+    ///
+    /// ```
+    /// assert_eq(turnip.Clock.manual(2000).now_secs(), 2)
+    /// ```
+    fn manual(start_ms: i64): Clock {
+        Clock { manual: Option.Some(Shared.new(AtomicI64.new(start_ms))) }
+    }
+
+    /// Now, in milliseconds.
+    ///
+    /// ```
+    /// assert_eq(turnip.Clock.manual(7).now_ms(), 7)
+    /// ```
+    fn now_ms(&self): i64 {
+        match self.manual {
+            Option.Some(at) => at.get().load(),
+            Option.None => SystemTime.now().unix_nanos() / 1000000,
+        }
+    }
+
+    /// Now, in whole seconds.
+    ///
+    /// ```
+    /// assert_eq(turnip.Clock.manual(5999).now_secs(), 5)
+    /// ```
+    fn now_secs(&self): i64 {
+        self.now_ms() / 1000
+    }
+
+    /// Moves a manual clock forward; the system's clock is not moved.
+    ///
+    /// ```
+    /// let c = turnip.Clock.manual(0)
+    /// c.advance(10)
+    /// assert_eq(c.now_ms(), 10)
+    /// ```
+    fn advance(&self, ms: i64) {
+        if let Option.Some(at) = self.manual {
+            let _ = at.get().fetch_add(ms)
+        }
+    }
+}

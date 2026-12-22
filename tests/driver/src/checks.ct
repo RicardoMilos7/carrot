@@ -70,6 +70,7 @@ use checks71.check_proxy
 use checks72.check_diff
 use checks73.check_kv
 use checks74.check_i18n
+use checks75.check_turnip
 use checks8.{
     check_audio,
     check_charset,
@@ -249,6 +250,9 @@ fn dispatch(name: str, args: &List<String>): i32 {
     }
     if name == "check_config" {
         return check_config(args)
+    }
+    if name == "check_turnip" {
+        return check_turnip(args)
     }
     if name == "check_args" {
         return check_args(args)

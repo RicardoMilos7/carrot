@@ -1,0 +1,51 @@
+// BodyLimit (TN9). The core already enforces `server.max_body_bytes` and `#[body_limit]`; this layer sets a smaller
+// limit for what it wraps.
+
+use errors.Error
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+use statuses.Status
+
+/// Answers 413 when the body, or the declared `Content-Length` of a streamed one, is larger than `bytes`.
+///
+/// ```
+/// use turnip.{App, BodyLimit, TestClient}
+/// let app = App.bare().layer(BodyLimit.new(3)).post("/", |b: turnip.Text| { b.value })
+/// let _ = TestClient.new(app).post("/").text("abcd").send().expect_status(413)
+/// ```
+struct BodyLimit : Copy, Clone {
+    priv bytes: u64,
+}
+
+BodyLimit {
+    /// The most bytes a body may have.
+    ///
+    /// ```
+    /// let _ = turnip.BodyLimit.new(1024)
+    /// ```
+    fn new(bytes: u64): BodyLimit {
+        BodyLimit { bytes }
+    }
+}
+
+BodyLimit : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let mut size = req.body().len() as u64
+        if let Option.Some(text) = req.header("Content-Length") {
+            if let Result.Ok(declared) = u64.parse(text.trim()) {
+                if declared > size {
+                    size = declared
+                }
+            }
+        }
+        if size > self.bytes {
+            return Response.from_error(
+                Error
+                    .new(Status.PAYLOAD_TOO_LARGE, "body_too_large", "Payload Too Large")
+                    .with_detail(format("the body is larger than {} bytes", self.bytes).as_str()),
+            )
+        }
+        next.run(req)
+    }
+}

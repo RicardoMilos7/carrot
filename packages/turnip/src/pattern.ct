@@ -1,0 +1,139 @@
+// Route patterns: `/users/:id` and `/files/*rest`. Everything here can run while compiling, so a controller's paths
+// are checked by `const assert` (TN2).
+
+/// The most parameters one pattern may have.
+///
+/// ```
+/// assert_eq(turnip.pattern.MAX_PARAMS, 8)
+/// ```
+const MAX_PARAMS: usize = 8
+
+priv fn is_name(text: str): bool {
+    if text.len() == 0 {
+        return false
+    }
+    for b in text.bytes() {
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// What is wrong with `path` as a route pattern, or an empty string.
+///
+/// ```
+/// assert_eq(turnip.pattern.path_problem("/users/:id").len(), 0)
+/// assert(turnip.pattern.path_problem("users").contains("start with `/`"))
+/// ```
+fn path_problem(path: str): String {
+    if !path.starts_with("/") {
+        return format("the path `{}` must start with `/`", path)
+    }
+    if path.contains("//") {
+        return format("the path `{}` has an empty segment (`//`)", path)
+    }
+    if path.contains("?") || path.contains("#") {
+        return format("the path `{}` may not contain `?` or `#`; a query is read with `Query<T>`", path)
+    }
+    if path.contains("{{") || path.contains("}}") {
+        return format("the path `{}` uses braces; a parameter is written `:name`", path)
+    }
+    let mut names = List<String>.new()
+    let mut done = false
+    for segment in path.split("/") {
+        if segment.len() == 0 {
+            continue
+        }
+        if done {
+            return format("the path `{}` has a segment after its `*` wildcard", path)
+        }
+        if segment.starts_with(":") || segment.starts_with("*") {
+            let name = segment[1..segment.len()]
+            if !is_name(name) {
+                return format("the path `{}` has a parameter without a name in `{}`", path, segment)
+            }
+            for other in names.iter() {
+                if other.as_str() == name {
+                    return format("the path `{}` names `{}` twice", path, name)
+                }
+            }
+            names.push(name.to_string())
+            done = segment.starts_with("*")
+        } else if segment.contains(":") || segment.contains("*") {
+            return format("the path `{}`: `:` and `*` must start a segment, as in `/users/:id`", path)
+        }
+    }
+    if names.len() > MAX_PARAMS {
+        return format("the path `{}` has more than {} parameters", path, MAX_PARAMS)
+    }
+    String.new()
+}
+
+/// True when `path` is a well-formed pattern; panics with the reason otherwise, which a `const assert` reports.
+///
+/// ```
+/// assert(turnip.pattern.check_path("/files/*rest"))
+/// ```
+fn check_path(path: str): bool {
+    let problem = path_problem(path)
+    if problem.len() > 0 {
+        panic(problem)
+    }
+    true
+}
+
+/// A controller prefix followed by a method path. `/` on either side adds nothing.
+///
+/// ```
+/// assert_eq(turnip.pattern.join_paths("/users", "/").as_str(), "/users")
+/// assert_eq(turnip.pattern.join_paths("/", "/:id").as_str(), "/:id")
+/// assert_eq(turnip.pattern.join_paths("/a", "/b").as_str(), "/a/b")
+/// ```
+fn join_paths(prefix: str, path: str): String {
+    let head = if prefix.ends_with("/") { prefix[0..prefix.len() - 1] } else { prefix }
+    if path.len() == 0 || path == "/" {
+        if head.len() == 0 {
+            return "/".to_string()
+        }
+        return head.to_string()
+    }
+    if path.starts_with("/") {
+        format("{}{}", head, path)
+    } else {
+        format("{}/{}", head, path)
+    }
+}
+
+/// The parameter names of a pattern, in order (the wildcard's name is last).
+///
+/// ```
+/// assert_eq(turnip.pattern.param_names("/a/:x/*rest").len(), 2)
+/// ```
+fn param_names(path: str): List<String> {
+    let mut names = List<String>.new()
+    for segment in path.split("/") {
+        if segment.len() > 1 && (segment.starts_with(":") || segment.starts_with("*")) {
+            names.push(segment[1..segment.len()].to_string())
+        }
+    }
+    names
+}
+
+/// Whether the pattern has a parameter called `name`.
+///
+/// ```
+/// assert(turnip.pattern.has_param("/a/:id", "id"))
+/// assert(!turnip.pattern.has_param("/a/id", "id"))
+/// ```
+fn has_param(path: str, name: str): bool {
+    for segment in path.split("/") {
+        if segment.len() > 1
+            && (segment.starts_with(":") || segment.starts_with("*"))
+            && segment[1..segment.len()] == name {
+            return true
+        }
+    }
+    false
+}

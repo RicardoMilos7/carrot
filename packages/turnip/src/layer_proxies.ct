@@ -1,0 +1,42 @@
+// TrustedProxies (TN9).
+
+use client.{Proxies, resolve_client}
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+
+/// Believes `Forwarded` and `X-Forwarded-*` from these addresses, for the layers and handlers inside it. The setting
+/// `server.trusted_proxies` does the same for the whole application, including the layers `App.new` installs.
+///
+/// ```
+/// use turnip.{App, TestClient, TrustedProxies}
+/// let proxies = TrustedProxies.new("127.0.0.0/8, 0.0.0.0/32")
+/// let app = App.bare().layer(proxies).get("/", |req: &turnip.Request| { turnip.client_info(req).ip })
+/// let client = TestClient.new(app)
+/// let _ = client.get("/").header("X-Forwarded-For", "203.0.113.9").send().expect_text("203.0.113.9")
+/// ```
+struct TrustedProxies {
+    priv proxies: Proxies,
+}
+
+TrustedProxies {
+    /// A comma-separated list of CIDR blocks; panics on a block that does not parse.
+    ///
+    /// ```
+    /// let _ = turnip.TrustedProxies.new("10.0.0.0/8")
+    /// ```
+    fn new(list: str): TrustedProxies {
+        match Proxies.parse(list) {
+            Result.Ok(proxies) => TrustedProxies { proxies },
+            Result.Err(why) => panic(why),
+        }
+    }
+}
+
+TrustedProxies : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let info = resolve_client(&*req, &self.proxies, req.app().tls)
+        req.insert(info)
+        next.run(req)
+    }
+}

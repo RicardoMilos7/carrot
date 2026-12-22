@@ -843,6 +843,9 @@ jobs:
       - name: Check the args package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_args
+      - name: Check the turnip package
+        if: matrix.part == 'tools-pkg-net'
+        run: target/carrot_test_driver check_turnip
       - name: Check the link table
         if: matrix.part == 'tools-pkg-build'
         run: target/carrot_test_driver check_link
@@ -1759,6 +1762,9 @@ jobs:
       - name: Check the args package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_args
+      - name: Check the turnip package
+        if: matrix.part == 'tools-pkg-net'
+        run: target/carrot_test_driver check_turnip
       - name: Check the link table
         if: matrix.part == 'tools-pkg-build'
         run: target/carrot_test_driver check_link
@@ -2670,6 +2676,9 @@ jobs:
       - name: Check the args package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_args
+      - name: Check the turnip package
+        if: matrix.part == 'tools-pkg-net'
+        run: target/carrot_test_driver check_turnip
       - name: Check the link table
         if: matrix.part == 'tools-pkg-build'
         run: target/carrot_test_driver check_link

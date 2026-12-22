@@ -1,0 +1,239 @@
+// Cors (TN9): preflights and the response headers. `*` is never sent with credentials.
+
+use errors.Error
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+use statuses.Status
+
+/// Which origins may call, with what. Nothing is allowed until an origin is named.
+///
+/// ```
+/// use turnip.{App, Cors, TestClient}
+/// let cors = Cors.new().origin("https://app.test")
+/// let app = App.bare().layer(cors).get("/", || { "x".to_string() })
+/// let client = TestClient.new(app)
+/// let ok = client.get("/").header("Origin", "https://app.test").send()
+/// assert_eq(ok.header("Access-Control-Allow-Origin"), Option.Some("https://app.test"))
+/// let no = client.get("/").header("Origin", "https://evil.test").send()
+/// assert_eq(no.header("Access-Control-Allow-Origin"), Option.None)
+/// ```
+struct Cors : Clone {
+    priv origins: List<String>,
+    priv everyone: bool,
+    priv with_credentials: bool,
+    priv methods: String,
+    priv headers: String,
+    priv exposed: String,
+    priv max_age: u64,
+}
+
+Cors {
+    /// No origin allowed; `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`; the headers `Content-Type` and
+    /// `Authorization`; preflights cached for 10 minutes.
+    ///
+    /// ```
+    /// let _ = turnip.Cors.new()
+    /// ```
+    fn new(): Cors {
+        Cors {
+            origins: List<String>.new(),
+            everyone: false,
+            with_credentials: false,
+            methods: "GET, HEAD, POST, PUT, PATCH, DELETE".to_string(),
+            headers: "Content-Type, Authorization".to_string(),
+            exposed: String.new(),
+            max_age: 600,
+        }
+    }
+
+    /// Allows an origin, written as browsers send it (`https://host[:port]`). `*` is `any_origin`.
+    ///
+    /// ```
+    /// let _ = turnip.Cors.new().origin("https://a.test")
+    /// ```
+    fn origin(self, origin: str): Cors {
+        if origin == "*" {
+            return self.any_origin()
+        }
+        let mut c = self
+        c.origins.push(origin.to_string())
+        c
+    }
+
+    /// Allows every origin, without credentials. Panics if `credentials` was asked for.
+    ///
+    /// ```
+    /// let _ = turnip.Cors.new().any_origin()
+    /// ```
+    fn any_origin(self): Cors {
+        let mut c = self
+        if c.with_credentials {
+            panic("CORS never allows any origin together with credentials: name the origins")
+        }
+        c.everyone = true
+        c
+    }
+
+    /// Allows cookies and `Authorization` from the named origins. Panics if any origin was allowed.
+    ///
+    /// ```
+    /// let _ = turnip.Cors.new().origin("https://a.test").credentials()
+    /// ```
+    fn credentials(self): Cors {
+        let mut c = self
+        if c.everyone {
+            panic("CORS never allows any origin together with credentials: name the origins")
+        }
+        c.with_credentials = true
+        c
+    }
+
+    /// The methods a preflight allows, comma separated.
+    ///
+    /// ```
+    /// let _ = turnip.Cors.new().methods("GET, POST")
+    /// ```
+    fn methods(self, list: str): Cors {
+        let mut c = self
+        c.methods = list.to_string()
+        c
+    }
+
+    /// The request headers a preflight allows, comma separated.
+    ///
+    /// ```
+    /// let _ = turnip.Cors.new().allow_headers("X-Token")
+    /// ```
+    fn allow_headers(self, list: str): Cors {
+        let mut c = self
+        c.headers = list.to_string()
+        c
+    }
+
+    /// The response headers scripts may read.
+    ///
+    /// ```
+    /// let _ = turnip.Cors.new().expose("X-Request-Id")
+    /// ```
+    fn expose(self, list: str): Cors {
+        let mut c = self
+        c.exposed = list.to_string()
+        c
+    }
+
+    /// How long a browser may keep a preflight answer.
+    ///
+    /// ```
+    /// let _ = turnip.Cors.new().max_age(60)
+    /// ```
+    fn max_age(self, seconds: u64): Cors {
+        let mut c = self
+        c.max_age = seconds
+        c
+    }
+
+    // The value of `Access-Control-Allow-Origin` for `origin`, if it may call.
+    priv fn allowed(&self, origin: str): Option<String> {
+        if self.everyone {
+            return Option.Some("*".to_string())
+        }
+        for o in self.origins.iter() {
+            if o.as_str() == origin {
+                return Option.Some(origin.to_string())
+            }
+        }
+        Option.None
+    }
+
+    /// The answer to a preflight: 204, or 403 when the origin, method, or a header is not allowed.
+    ///
+    /// ```
+    /// let req = turnip.Request.test("OPTIONS", "/", [("Origin", "https://a.test")])
+    /// assert_eq(turnip.Cors.new().preflight(&req).status().code, 403)
+    /// ```
+    fn preflight(&self, req: &Request): Response {
+        let origin = (req.header("Origin") orelse "")
+        let Option.Some(allow) = self.allowed(origin) else {
+            return rejected("the origin is not allowed")
+        }
+        let method = (req.header("Access-Control-Request-Method") orelse "")
+        if !listed(self.methods.as_str(), method) {
+            return rejected("the method is not allowed")
+        }
+        if let Option.Some(asked) = req.header("Access-Control-Request-Headers") {
+            for name in asked.split(",") {
+                let name = name.trim()
+                if name.len() > 0 && !listed(self.headers.as_str(), name) {
+                    return rejected("a request header is not allowed")
+                }
+            }
+        }
+        let mut r = Response.new(Status.NO_CONTENT)
+        r.set_header("Access-Control-Allow-Origin", allow.as_str())
+        r.set_header("Access-Control-Allow-Methods", self.methods.as_str())
+        r.set_header("Access-Control-Allow-Headers", self.headers.as_str())
+        r.set_header("Access-Control-Max-Age", format("{}", self.max_age).as_str())
+        r.set_header("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+        if self.with_credentials {
+            r.set_header("Access-Control-Allow-Credentials", "true")
+        }
+        r
+    }
+
+    /// Adds the response headers for a request from `origin`.
+    ///
+    /// ```
+    /// let mut r = turnip.Response.text("")
+    /// turnip.Cors.new().any_origin().decorate("https://a.test", &mut r)
+    /// assert_eq(r.header("Access-Control-Allow-Origin"), Option.Some("*"))
+    /// ```
+    fn decorate(&self, origin: str, response: &mut Response) {
+        if !self.everyone {
+            // The answer depends on the origin whether or not this one is allowed.
+            response.add_header("Vary", "Origin")
+        }
+        if origin.len() == 0 {
+            return
+        }
+        let Option.Some(allow) = self.allowed(origin) else {
+            return
+        }
+        response.set_header("Access-Control-Allow-Origin", allow.as_str())
+        if self.with_credentials {
+            response.set_header("Access-Control-Allow-Credentials", "true")
+        }
+        if self.exposed.len() > 0 {
+            response.set_header("Access-Control-Expose-Headers", self.exposed.as_str())
+        }
+    }
+}
+
+priv fn listed(list: str, name: str): bool {
+    for part in list.split(",") {
+        if part.trim().eq_ignore_ascii_case(name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rejected(detail: str): Response {
+    let mut r = Response.from_error(Error.new(Status.FORBIDDEN, "cors_rejected", "Forbidden").with_detail(detail))
+    r.add_header("Vary", "Origin")
+    r
+}
+
+Cors : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let origin = (req.header("Origin") orelse "").to_string()
+        if *req.method() == http.Method.Options
+            && origin.len() > 0
+            && req.header("Access-Control-Request-Method").is_some() {
+            return self.preflight(&*req)
+        }
+        let mut response = next.run(req)
+        self.decorate(origin.as_str(), &mut response)
+        response
+    }
+}

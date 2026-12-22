@@ -1,0 +1,79 @@
+// HTTP status codes.
+
+/// A response status.
+///
+/// ```
+/// assert_eq(turnip.Status.CREATED.code, 201)
+/// assert(turnip.Status.NOT_FOUND.is_client_error())
+/// assert_eq(turnip.Status { code: 299 }.code, 299)
+/// ```
+struct Status : Copy, Clone, Eq, Debug {
+    code: u16,
+}
+
+Status {
+    // lint: allow(non_snake_case)
+    const OK: Status = Status { code: 200 }
+    // lint: allow(non_snake_case)
+    const CREATED: Status = Status { code: 201 }
+    // lint: allow(non_snake_case)
+    const ACCEPTED: Status = Status { code: 202 }
+    // lint: allow(non_snake_case)
+    const NO_CONTENT: Status = Status { code: 204 }
+    // lint: allow(non_snake_case)
+    const MOVED_PERMANENTLY: Status = Status { code: 301 }
+    // lint: allow(non_snake_case)
+    const FOUND: Status = Status { code: 302 }
+    // lint: allow(non_snake_case)
+    const SEE_OTHER: Status = Status { code: 303 }
+    // lint: allow(non_snake_case)
+    const NOT_MODIFIED: Status = Status { code: 304 }
+    // lint: allow(non_snake_case)
+    const TEMPORARY_REDIRECT: Status = Status { code: 307 }
+    // lint: allow(non_snake_case)
+    const PERMANENT_REDIRECT: Status = Status { code: 308 }
+    // lint: allow(non_snake_case)
+    const BAD_REQUEST: Status = Status { code: 400 }
+    // lint: allow(non_snake_case)
+    const UNAUTHORIZED: Status = Status { code: 401 }
+    // lint: allow(non_snake_case)
+    const FORBIDDEN: Status = Status { code: 403 }
+    // lint: allow(non_snake_case)
+    const NOT_FOUND: Status = Status { code: 404 }
+    // lint: allow(non_snake_case)
+    const METHOD_NOT_ALLOWED: Status = Status { code: 405 }
+    // lint: allow(non_snake_case)
+    const NOT_ACCEPTABLE: Status = Status { code: 406 }
+    // lint: allow(non_snake_case)
+    const CONFLICT: Status = Status { code: 409 }
+    // lint: allow(non_snake_case)
+    const PAYLOAD_TOO_LARGE: Status = Status { code: 413 }
+    // lint: allow(non_snake_case)
+    const UNSUPPORTED_MEDIA_TYPE: Status = Status { code: 415 }
+    // lint: allow(non_snake_case)
+    const UNPROCESSABLE: Status = Status { code: 422 }
+    // lint: allow(non_snake_case)
+    const TOO_MANY_REQUESTS: Status = Status { code: 429 }
+    // lint: allow(non_snake_case)
+    const INTERNAL: Status = Status { code: 500 }
+    // lint: allow(non_snake_case)
+    const SERVICE_UNAVAILABLE: Status = Status { code: 503 }
+
+    /// Whether this is a 4xx status.
+    ///
+    /// ```
+    /// assert(!turnip.Status.OK.is_client_error())
+    /// ```
+    fn is_client_error(self): bool {
+        self.code >= 400 && self.code < 500
+    }
+
+    /// Whether this is a 5xx status.
+    ///
+    /// ```
+    /// assert(turnip.Status.INTERNAL.is_server_error())
+    /// ```
+    fn is_server_error(self): bool {
+        self.code >= 500
+    }
+}

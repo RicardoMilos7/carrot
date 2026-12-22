@@ -1,0 +1,498 @@
+// Scheduled work (TN19): `#[scheduled]` methods of a service, run by the `Scheduler`.
+
+use std.atomic.{AtomicBool, AtomicI64}
+use std.marker.{Send, Sync}
+use std.random.Random
+use std.sync.Mutex
+use std.time.Instant
+
+use cron.Cron
+use datetime.TimeZone
+
+use clock.Clock
+use shapes.IsResult
+
+/// Runs a `&self` method of a `Service` on a schedule. Give exactly one of `cron` (five fields, or six with seconds
+/// first) and `every_seconds`. The expression is checked while compiling, the zone (an IANA name) when the app is
+/// built. A run that is still going when the next is due makes that one be skipped, unless `overlap: true`.
+/// `jitter_seconds` delays each run by a random time up to that.
+///
+/// ```
+/// use turnip.{Service, scheduled}
+/// struct Reports : Service {}
+/// Reports {
+///     #[scheduled(cron: "0 3 * * *", zone: "Europe/Paris")]
+///     fn nightly(&self) {}
+///     #[scheduled(every_seconds: 60, jitter_seconds: 5)]
+///     fn refresh(&self): Result<(), turnip.Error> { Result.Ok(()) }
+/// }
+/// assert(turnip.App.new().service<Reports>().build().is_ok())
+/// ```
+annotation scheduled on fn {
+    cron: str = "",
+    every_seconds: u64 = 0,
+    zone: str = "UTC",
+    jitter_seconds: u64 = 0,
+    overlap: bool = false,
+}
+
+/// When an entry runs: a cron expression or a period, with a time zone, jitter, and the overlap policy.
+///
+/// ```
+/// let s = turnip.Schedule.every(Duration.from_secs(5)).jitter(Duration.from_secs(1))
+/// assert_eq(s.every_ms, 5000)
+/// ```
+struct Schedule : Clone {
+    cron: String,
+    every_ms: i64,
+    zone: String,
+    jitter_ms: i64,
+    overlap: bool,
+}
+
+Schedule {
+    /// Every time the cron expression matches, in UTC.
+    ///
+    /// ```
+    /// assert_eq(turnip.Schedule.cron("0 * * * *").zone.as_str(), "UTC")
+    /// ```
+    fn cron(expression: str): Schedule {
+        Schedule {
+            cron: expression.to_string(),
+            every_ms: 0,
+            zone: "UTC".to_string(),
+            jitter_ms: 0,
+            overlap: false,
+        }
+    }
+
+    /// Every `period`, the first one period from now.
+    ///
+    /// ```
+    /// assert_eq(turnip.Schedule.every(Duration.from_millis(20)).every_ms, 20)
+    /// ```
+    fn every(period: Duration): Schedule {
+        let mut s = Schedule.cron("")
+        s.every_ms = period.as_millis() as i64
+        s
+    }
+
+    /// The zone the cron expression is read in.
+    ///
+    /// ```
+    /// assert_eq(turnip.Schedule.cron("0 0 * * *").in_zone("Asia/Tokyo").zone.as_str(), "Asia/Tokyo")
+    /// ```
+    fn in_zone(self, zone: str): Schedule {
+        let mut s = self
+        s.zone = zone.to_string()
+        s
+    }
+
+    /// Delays each run by a random time up to `most`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Schedule.cron("0 0 * * *").jitter(Duration.from_secs(2)).jitter_ms, 2000)
+    /// ```
+    fn jitter(self, most: Duration): Schedule {
+        let mut s = self
+        s.jitter_ms = most.as_millis() as i64
+        s
+    }
+
+    /// Lets a run start while the one before it is still going.
+    ///
+    /// ```
+    /// assert(turnip.Schedule.cron("0 0 * * *").overlapping().overlap)
+    /// ```
+    fn overlapping(self): Schedule {
+        let mut s = self
+        s.overlap = true
+        s
+    }
+}
+
+priv enum Rule {
+    Cron(Cron, TimeZone),
+    Every(i64),
+}
+
+priv struct Timing {
+    // The time the rule gave, without jitter, so that jitter never accumulates.
+    base: i64,
+    next: i64,
+}
+
+priv struct Entry {
+    name: String,
+    rule: Rule,
+    jitter_ms: i64,
+    overlap: bool,
+    run: Fn(): Result<(), String>,
+    timing: Mutex<Timing>,
+    running: AtomicI64,
+    runs: AtomicI64,
+    skipped: AtomicI64,
+    failures: AtomicI64,
+}
+
+unsafe Entry : Send {}
+unsafe Entry : Sync {}
+
+// The first time after `now` the rule gives, counted from `base`; `None` when it has no further time.
+priv fn following(rule: &Rule, base: i64, now: i64): Option<i64> {
+    match *rule {
+        Rule.Every(ms) => Option.Some(base + ((if now > base { now - base } else { 0 }) / ms + 1) * ms),
+        Rule.Cron(expression, zone) => {
+            let from = if now > base { now } else { base }
+            match expression.next_after(from / 1000, &zone) {
+                Result.Ok(at) => Option.Some(at * 1000),
+                Result.Err(_) => Option.None,
+            }
+        }
+    }
+}
+
+/// Runs entries when they are due by its `Clock`. The app builds one for the `#[scheduled]` methods of its services
+/// and starts it in `run` and `run_worker`; a test moves a manual clock and calls `run_due`.
+///
+/// ```
+/// let clock = turnip.Clock.manual(0)
+/// let scheduler = turnip.Scheduler.new(clock.clone())
+/// scheduler.add("beat", turnip.Schedule.every(Duration.from_secs(10)), || { Result.Ok(()) }).unwrap()
+/// assert_eq(scheduler.run_due(), 0)
+/// clock.advance(10000)
+/// assert_eq(scheduler.run_due(), 1)
+/// assert_eq(scheduler.runs("beat"), 1)
+/// ```
+struct Scheduler {
+    clock: Clock,
+    priv entries: Mutex<List<Shared<Entry>>>,
+    priv random: Mutex<Random>,
+    priv stopping: AtomicBool,
+    priv looping: AtomicBool,
+    priv active: Shared<AtomicI64>,
+}
+
+unsafe Scheduler : Send {}
+unsafe Scheduler : Sync {}
+
+Scheduler {
+    /// An empty scheduler over `clock`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Scheduler.new(turnip.Clock.system()).len(), 0)
+    /// ```
+    fn new(clock: Clock): Scheduler {
+        Scheduler {
+            clock,
+            entries: Mutex.new(List<Shared<Entry>>.new()),
+            random: Mutex.new(Random.from_entropy()),
+            stopping: AtomicBool.new(false),
+            looping: AtomicBool.new(false),
+            active: Shared.new(AtomicI64.new(0)),
+        }
+    }
+
+    /// Adds an entry. An error names a cron expression, zone, or period that does not work.
+    ///
+    /// ```
+    /// let s = turnip.Scheduler.new(turnip.Clock.manual(0))
+    /// assert(s.add("x", turnip.Schedule.cron("no"), || { Result.Ok(()) }).is_err())
+    /// ```
+    fn add(&self, name: str, schedule: Schedule, run: Fn(): Result<(), String>): Result<(), String> {
+        let rule = if schedule.cron.len() > 0 {
+            let expression = match Cron.parse(schedule.cron.as_str()) {
+                Result.Ok(e) => e,
+                Result.Err(e) => return Result.Err(
+                    format("scheduled `{}`: `{}` is not a cron expression: {}", name, schedule.cron, e),
+                ),
+            }
+            let zone = if schedule.zone.as_str() == "UTC" {
+                TimeZone.utc()
+            } else {
+                match TimeZone.get(schedule.zone.as_str()) {
+                    Result.Ok(z) => z,
+                    Result.Err(_) => return Result.Err(
+                        format("scheduled `{}`: `{}` is not a time zone", name, schedule.zone),
+                    ),
+                }
+            }
+            Rule.Cron(expression, zone)
+        } else {
+            if schedule.every_ms <= 0 {
+                return Result.Err(format("scheduled `{}`: the period must be positive", name))
+            }
+            Rule.Every(schedule.every_ms)
+        }
+        let now = self.clock.now_ms()
+        let Option.Some(base) = following(&rule, now, now) else {
+            return Result.Err(format("scheduled `{}`: the expression never matches", name))
+        }
+        let next = base + self.delay(schedule.jitter_ms)
+        let entry = Shared.new(
+            Entry {
+                name: name.to_string(),
+                rule,
+                jitter_ms: schedule.jitter_ms,
+                overlap: schedule.overlap,
+                run,
+                timing: Mutex.new(Timing { base, next }),
+                running: AtomicI64.new(0),
+                runs: AtomicI64.new(0),
+                skipped: AtomicI64.new(0),
+                failures: AtomicI64.new(0),
+            },
+        )
+        self.entries.lock(|list| {
+                list.push(entry)
+            })
+        Result.Ok(())
+    }
+
+    priv fn delay(&self, most: i64): i64 {
+        if most <= 0 {
+            return 0
+        }
+        self.random.lock(|r|: i64 { r.below(most as u64 + 1) as i64 })
+    }
+
+    priv fn all(&self): List<Shared<Entry>> {
+        self.entries.lock(|list|: List<Shared<Entry>> {
+                let mut out = List<Shared<Entry>>.new()
+                for e in list.iter() {
+                    out.push(e.clone())
+                }
+                out
+            })
+    }
+
+    /// The number of entries.
+    ///
+    /// ```
+    /// assert_eq(turnip.Scheduler.new(turnip.Clock.system()).len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.entries.lock(|list|: usize { list.len() })
+    }
+
+    // The entries that are due, moved to their next time; an entry still running is counted as skipped.
+    priv fn take_due(&self): List<Shared<Entry>> {
+        let now = self.clock.now_ms()
+        let mut due = List<Shared<Entry>>.new()
+        for entry in self.all().iter() {
+            let found = entry.get()
+            let is_due = found.timing.lock(|t|: bool { t.next <= now })
+            if !is_due {
+                continue
+            }
+            let jitter = self.delay(found.jitter_ms)
+            found.timing.lock(|t| {
+                    match following(&found.rule, t.base, now) {
+                        Option.Some(base) => {
+                            t.base = base
+                            t.next = base + jitter
+                        }
+                        Option.None => t.next = i64.MAX,
+                    }
+                })
+            if !found.overlap && found.running.load() > 0 {
+                let _ = found.skipped.fetch_add(1)
+                continue
+            }
+            let _ = found.running.fetch_add(1)
+            due.push(entry.clone())
+        }
+        due
+    }
+
+    /// Runs every due entry now, in this task, and returns how many ran. Tests use it.
+    ///
+    /// ```
+    /// assert_eq(turnip.Scheduler.new(turnip.Clock.manual(0)).run_due(), 0)
+    /// ```
+    fn run_due(&self): usize {
+        let due = self.take_due()
+        for entry in due.iter() {
+            run_entry(entry.get())
+        }
+        due.len()
+    }
+
+    /// Starts every due entry in a task of its own and returns how many.
+    ///
+    /// ```
+    /// assert_eq(turnip.Scheduler.new(turnip.Clock.manual(0)).tick(), 0)
+    /// ```
+    fn tick(&self): usize {
+        let due = self.take_due()
+        let count = due.len()
+        for entry in due.iter() {
+            let entry = entry.clone()
+            let active = self.active.clone()
+            let _ = active.get().fetch_add(1)
+            let _ = spawn(|| {
+                run_entry(entry.get())
+                let _ = active.get().fetch_sub(1)
+            })
+        }
+        count
+    }
+
+    /// How many runs of `name` have finished.
+    ///
+    /// ```
+    /// assert_eq(turnip.Scheduler.new(turnip.Clock.system()).runs("x"), 0)
+    /// ```
+    fn runs(&self, name: str): i64 {
+        match self.find(name) {
+            Option.Some(e) => e.get().runs.load(),
+            Option.None => 0,
+        }
+    }
+
+    /// How many runs of `name` returned an error.
+    ///
+    /// ```
+    /// assert_eq(turnip.Scheduler.new(turnip.Clock.system()).failures("x"), 0)
+    /// ```
+    fn failures(&self, name: str): i64 {
+        match self.find(name) {
+            Option.Some(e) => e.get().failures.load(),
+            Option.None => 0,
+        }
+    }
+
+    /// How many times `name` was due while it was still running.
+    ///
+    /// ```
+    /// assert_eq(turnip.Scheduler.new(turnip.Clock.system()).skipped("x"), 0)
+    /// ```
+    fn skipped(&self, name: str): i64 {
+        match self.find(name) {
+            Option.Some(e) => e.get().skipped.load(),
+            Option.None => 0,
+        }
+    }
+
+    /// When `name` runs next, in milliseconds since the epoch.
+    ///
+    /// ```
+    /// let s = turnip.Scheduler.new(turnip.Clock.manual(1000))
+    /// s.add("m", turnip.Schedule.cron("* * * * *"), || { Result.Ok(()) }).unwrap()
+    /// assert_eq(s.next_run("m"), Option.Some(60000))
+    /// ```
+    fn next_run(&self, name: str): Option<i64> {
+        match self.find(name) {
+            Option.Some(e) => Option.Some(e.get().timing.lock(|t|: i64 { t.next })),
+            Option.None => Option.None,
+        }
+    }
+
+    priv fn find(&self, name: str): Option<Shared<Entry>> {
+        for entry in self.all().iter() {
+            if entry.get().name.as_str() == name {
+                return Option.Some(entry.clone())
+            }
+        }
+        Option.None
+    }
+
+    /// Drops every entry.
+    ///
+    /// ```
+    /// let s = turnip.Scheduler.new(turnip.Clock.system())
+    /// s.clear()
+    /// assert_eq(s.len(), 0)
+    /// ```
+    fn clear(&self) {
+        self.entries.lock(|list| {
+                list.clear()
+            })
+    }
+
+    /// Stops starting runs and waits, at most `drain`, for those going on.
+    ///
+    /// ```
+    /// turnip.Scheduler.new(turnip.Clock.system()).stop(Duration.from_millis(10))
+    /// ```
+    fn stop(&self, drain: Duration) {
+        self.stopping.store(true)
+        let from = Instant.now()
+        while (self.looping.load() || self.active.get().load() > 0) && from.elapsed() < drain {
+            sleep(Duration.from_millis(1))
+        }
+    }
+}
+
+/// Starts the task that runs due entries until `stop`.
+///
+/// ```
+/// let s = Shared.new(turnip.Scheduler.new(turnip.Clock.system()))
+/// turnip.schedule.start_scheduler(s.clone())
+/// s.get().stop(Duration.from_secs(1))
+/// ```
+fn start_scheduler(scheduler: Shared<Scheduler>) {
+    scheduler.get().stopping.store(false)
+    scheduler.get().looping.store(true)
+    let _ = spawn(|| {
+        while !scheduler.get().stopping.load() {
+            let _ = scheduler.get().tick()
+            sleep(Duration.from_millis(20))
+        }
+        scheduler.get().looping.store(false)
+    })
+}
+
+priv fn run_entry(entry: &Entry) {
+    if let Result.Err(why) = (entry.run)() {
+        let _ = entry.failures.fetch_add(1)
+        eprintln("error: scheduled task {} failed: {}", entry.name, why)
+    }
+    let _ = entry.runs.fetch_add(1)
+    let _ = entry.running.fetch_sub(1)
+}
+
+/// What a scheduled method returned, as success or the text of its error.
+///
+/// ```
+/// assert(turnip.schedule.outcome<()>(()).is_ok())
+/// ```
+fn outcome<R>(value: R): Result<(), String> {
+    if implements<R, IsResult>() {
+        match value.open() {
+            Result.Ok(_) => Result.Ok(()),
+            Result.Err(e) => Result.Err(failure_text<R.Failure>(&e)),
+        }
+    } else if R.kind == TypeKind.Unit {
+        Result.Ok(())
+    } else {
+        const assert(false, "a scheduled method or a listener returns `()` or a `Result` with a `Display` error")
+        Result.Ok(())
+    }
+}
+
+priv fn failure_text<E>(failure: &E): String {
+    if implements<E, Display>() {
+        format("{}", failure)
+    } else {
+        const assert(false, "the error of a scheduled method or a listener implements `Display`")
+        String.new()
+    }
+}
+
+/// Panics, while compiling, when a `#[scheduled]` method's arguments do not work.
+///
+/// ```
+/// assert(turnip.schedule.check_scheduled("Jobs.sweep", "0 3 * * *", 0))
+/// ```
+fn check_scheduled(method: str, cron: str, every_seconds: u64): bool {
+    if (cron.len() == 0) == (every_seconds == 0) {
+        panic(format("`{}`: `#[scheduled]` takes exactly one of `cron` and `every_seconds`", method))
+    }
+    if cron.len() > 0 {
+        if Cron.parse(cron).is_err() {
+            panic(format("`{}`: `{}` is not a cron expression", method, cron))
+        }
+    }
+    true
+}

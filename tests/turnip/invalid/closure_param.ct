@@ -1,0 +1,8 @@
+// a closure parameter that is not an extractor
+use turnip.{App, Controller, get, post, routes}
+
+struct Nope {}
+
+fn main() {
+    let _ = App.new().get("/a", |nope: Nope| { "a".to_string() })
+}

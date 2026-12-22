@@ -1,0 +1,311 @@
+// Ties background work to the application (TN19): the services of the container, the `#[scheduled]` and `#[on_event]`
+// methods of its services, and starting and stopping with the server.
+
+use std.marker.{Send, Sync}
+use std.serialize.{Deserialize, Serialize}
+
+use json
+
+use app.{App, StartError}
+use appconfig.Profile
+use cache_store.Cache
+use clock.Clock
+use container.{Resolver, Service}
+use dispatch.Handler
+use errors.Error
+use events.{Events, on_event}
+use jobs.{Job, JobContext, JobOptions, Queue, start_workers}
+use schedule.{Schedule, Scheduler, check_scheduled, outcome, scheduled, start_scheduler}
+use signals
+use testing.TestClient
+
+// The `Shared<T>` of the container, made with `make` when nothing provides one.
+priv fn shared_of<T>(r: &mut Resolver, make: Fn(&mut Resolver): T): Shared<T> {
+    if let Option.Some(found) = r.resolve<T>("the application") {
+        return found
+    }
+    let value = Shared<T>.new(make(r))
+    r.values.insert(value.clone())
+    value
+}
+
+// Listeners and handlers hold services that may hold the bus and the queue, a cycle that dropping the container breaks.
+priv struct Unlink {
+    events: Option<Shared<Events>>,
+    queue: Option<Shared<Queue>>,
+    scheduler: Option<Shared<Scheduler>>,
+}
+
+Unlink : Drop {
+    fn drop(&mut self) {
+        if let Option.Some(events) = self.events {
+            events.get().clear()
+        }
+        if let Option.Some(queue) = self.queue {
+            queue.get().clear()
+        }
+        if let Option.Some(scheduler) = self.scheduler {
+            scheduler.get().clear()
+        }
+    }
+}
+
+// What the application provides when nothing else does: a system clock, an event bus, a scheduler, and a queue in
+// memory. Each records for tests in the `test` profile.
+fn register_defaults(r: &mut Resolver) {
+    r.factory<Clock>(|_r: &mut Resolver|: Option<Shared<Clock>> { Option.Some(Shared.new(Clock.system())) })
+    r.factory<Events>(|r: &mut Resolver|: Option<Shared<Events>> {
+        let events = Events.new()
+        events.record(r.config.get().profile == Profile.Test)
+        Option.Some(Shared.new(events))
+    })
+    r.factory<Scheduler>(|r: &mut Resolver|: Option<Shared<Scheduler>> {
+        let clock = shared_of<Clock>(r, |_r: &mut Resolver|: Clock { Clock.system() })
+        Option.Some(Shared.new(Scheduler.new((*clock.get()).clone())))
+    })
+    r.factory<Cache>(|r: &mut Resolver|: Option<Shared<Cache>> {
+        let clock = shared_of<Clock>(r, |_r: &mut Resolver|: Clock { Clock.system() })
+        let mut entries: usize = 10000
+        let mut bytes: usize = 67108864
+        match r.config.get().get_as<usize>("cache.max_entries", entries) {
+            Result.Ok(n) => entries = n,
+            Result.Err(why) => r.problems.push(why),
+        }
+        match r.config.get().get_as<usize>("cache.max_bytes", bytes) {
+            Result.Ok(n) => bytes = n,
+            Result.Err(why) => r.problems.push(why),
+        }
+        Option.Some(Shared.new(Cache.memory(entries, bytes, (*clock.get()).clone())))
+    })
+    r.factory<Queue>(|r: &mut Resolver|: Option<Shared<Queue>> {
+        let clock = shared_of<Clock>(r, |_r: &mut Resolver|: Clock { Clock.system() })
+        let queue = Queue.memory((*clock.get()).clone())
+        queue.record(r.config.get().profile == Profile.Test)
+        Option.Some(Shared.new(queue))
+    })
+}
+
+// Run once every service is built: remembers what `drop` has to let go of.
+fn register_cleanup(r: &mut Resolver) {
+    let held = Unlink {
+        events: r.values.get<Shared<Events>>(),
+        queue: r.values.get<Shared<Queue>>(),
+        scheduler: r.values.get<Shared<Scheduler>>(),
+    }
+    r.values.insert(Shared.new(held))
+}
+
+/// Registers the `#[scheduled]` and `#[on_event]` methods of the service `T`; `App.service` calls it.
+///
+/// ```
+/// use turnip.Service
+/// struct S : Service {}
+/// let mut r = turnip.Resolver.new(Shared.new(turnip.AppConfig.empty()))
+/// turnip.schedule_lifecycle.register_background<S>(&mut r)
+/// assert(r.problems.is_empty())
+/// ```
+fn register_background<T: Service>(r: &mut Resolver) {
+    for m in T.methods {
+        if m.has<scheduled>() {
+            const assert(
+                check_scheduled(
+                    format("{}.{}", T.name, m.name).as_str(),
+                    m.get<scheduled>().unwrap().cron,
+                    m.get<scheduled>().unwrap().every_seconds,
+                ),
+            )
+            const assert(m.receiver == Receiver.Ref && m.arity == 0, "a `#[scheduled]` method is `fn name(&self)`")
+            const assert(m.is_pub, "a `#[scheduled]` method cannot be `priv`")
+            if let Option.Some(service) = r.resolve<T>("the scheduler") {
+                let a = m.get<scheduled>().unwrap()
+                let scheduler = shared_of<Scheduler>(
+                    r,
+                    |_r: &mut Resolver|: Scheduler { Scheduler.new(Clock.system()) },
+                )
+                let spec = Schedule {
+                    cron: a.cron.to_string(),
+                    every_ms: a.every_seconds as i64 * 1000,
+                    zone: a.zone.to_string(),
+                    jitter_ms: a.jitter_seconds as i64 * 1000,
+                    overlap: a.overlap,
+                }
+                let held = service.clone()
+                let name = format("{}.{}", T.name, m.name)
+                if let Result.Err(why) = scheduler.get().add(
+                    name.as_str(),
+                    spec,
+                    || { outcome<m.Return>(held.get().{m.name}()) },
+                ) {
+                    r.problems.push(why)
+                }
+            }
+        }
+        if m.has<on_event>() {
+            const assert(m.receiver == Receiver.Ref && m.arity == 1, "an `#[on_event]` method is `fn name(&self, event: &E)`")
+            const assert(m.is_pub, "an `#[on_event]` method cannot be `priv`")
+            if let Option.Some(service) = r.resolve<T>("the events") {
+                let events = shared_of<Events>(r, |_r: &mut Resolver|: Events { Events.new() })
+                for p in m.params {
+                    const assert(p.convention == ParamConvention.Ref, "an `#[on_event]` method takes the event as `&E`")
+                    let held = service.clone()
+                    let call: Fn(&p.Type): Result<(), String> = |event: &p.Type|: Result<(), String> {
+                        outcome<m.Return>(held.get().{m.name}(event))
+                    }
+                    if m.get<on_event>().unwrap().queued {
+                        const assert(
+                            implements<p.Type, Serialize>() && implements<p.Type, Deserialize>(),
+                            "a queued event implements `Serialize` and `Deserialize`",
+                        )
+                        let queue = shared_of<Queue>(
+                            r,
+                            |_r: &mut Resolver|: Queue { Queue.memory(Clock.system()) },
+                        )
+                        queued_listener<p.Type>(&events, queue, format("event:{}:{}.{}", p.type_name, T.name, m.name), call)
+                    } else {
+                        events.get().on<p.Type>(call)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The queue runs the listener, and the bus pushes the event to the queue.
+priv fn queued_listener<E: Serialize + Deserialize>(
+    events: &Shared<Events>,
+    queue: Shared<Queue>,
+    kind: String,
+    call: Fn(&E): Result<(), String>,
+) {
+    queue.get().register_raw(
+        kind.as_str(),
+        JobOptions.new(),
+        |payload: str, _ctx: &JobContext|: Result<(), Error> {
+            match json.from_str<E>(payload) {
+                Result.Ok(event) => call(&event).map_err(|why| Error.internal(why.as_str())),
+                Result.Err(why) => Result.Err(Error.internal(format("the event does not decode: {}", why).as_str())),
+            }
+        },
+    )
+    events.get().on<E>(
+        |event: &E|: Result<(), String> {
+            let payload = json.to_string(event).map_err(|why| format("{}", why))?
+            match queue.get().push_raw(kind.as_str(), JobOptions.new(), payload.as_str(), Duration.from_millis(0), "") {
+                Result.Ok(_) => Result.Ok(()),
+                Result.Err(why) => Result.Err(format("{}", why)),
+            }
+        },
+    )
+}
+
+App {
+    /// Lets the application run jobs of type `J`, through `Shared<Queue>`.
+    ///
+    /// ```
+    /// use turnip.{App, Job, JobContext}
+    /// struct J : Serialize, Deserialize {}
+    /// J : Job { fn run(&self, ctx: &JobContext): Result<(), turnip.Error> { Result.Ok(()) } }
+    /// assert(App.new().job<J>().build().is_ok())
+    /// ```
+    fn job<J: Job + Deserialize>(self): App {
+        let mut app = self
+        app.eager.push(|r: &mut Resolver| {
+            let queue = shared_of<Queue>(r, |_r: &mut Resolver|: Queue { Queue.memory(Clock.system()) })
+            queue.get().register<J>()
+        })
+        app
+    }
+
+    /// Builds the application and runs its scheduled tasks and jobs without serving HTTP, until SIGINT, SIGTERM, or
+    /// Ctrl+C; then waits for the running ones, at most `server.drain_timeout_ms` (30 s).
+    ///
+    /// ```
+    /// fn worker_main(): Result<()> {
+    ///     turnip.App.new().run_worker()
+    /// }
+    /// ```
+    fn run_worker(self): Result<()> {
+        let mut app = self
+        let starts = mem.replace(&mut app.starts, List<Fn(): Result<(), String>>.new())
+        let stops = mem.replace(&mut app.stops, List<Fn()>.new())
+        let handler = app.build()?
+        for start in starts.iter() {
+            start().map_err(|message| StartError { message })?
+        }
+        start_background(&handler, true)
+        signals.wait()
+        stop_background(&handler)
+        for stop in stops.iter() {
+            stop()
+        }
+        Result.Ok(())
+    }
+}
+
+// Starts the scheduler and the workers, unless `scheduler.enabled` or `jobs.in_app` is `false`. A worker process
+// ignores both.
+fn start_background(handler: &Handler, worker: bool) {
+    let state = handler.state.get()
+    let config = state.config.get()
+    let off = Option.Some("false".to_string())
+    if worker || config.get("scheduler.enabled") != off {
+        if let Option.Some(scheduler) = state.container.values.get<Shared<Scheduler>>() {
+            if scheduler.get().len() > 0 {
+                start_scheduler(scheduler)
+            }
+        }
+    }
+    if worker || config.get("jobs.in_app") != off {
+        if let Option.Some(queue) = state.container.values.get<Shared<Queue>>() {
+            start_workers(queue, Option.Some(handler.state.clone()))
+        }
+    }
+}
+
+// Stops starting work and waits for what runs, at most the drain time of the server.
+fn stop_background(handler: &Handler) {
+    let state = handler.state.get()
+    let drain = Duration.from_millis(state.config.get().get_as<u64>("server.drain_timeout_ms", 30000) orelse 30000)
+    if let Option.Some(scheduler) = state.container.values.get<Shared<Scheduler>>() {
+        scheduler.get().stop(drain)
+    }
+    if let Option.Some(queue) = state.container.values.get<Shared<Queue>>() {
+        queue.get().stop(drain)
+    }
+}
+
+TestClient {
+    /// The `Shared<T>` of the application's container; `None` when nothing needed one.
+    ///
+    /// ```
+    /// let client = turnip.TestClient.new(turnip.App.new().provide(3))
+    /// assert_eq(*client.resolve<i32>().unwrap().get(), 3)
+    /// ```
+    fn resolve<T>(&self): Option<Shared<T>> {
+        self.handler.state.get().container.values.get<Shared<T>>()
+    }
+
+    /// Runs every job that is due, with the application's container, and returns how many attempts ran.
+    ///
+    /// ```
+    /// assert_eq(turnip.TestClient.new(turnip.App.new()).work_jobs(), 0)
+    /// ```
+    fn work_jobs(&self): usize {
+        match self.resolve<Queue>() {
+            Option.Some(queue) => queue.get().work_off_in(&Option.Some(self.handler.state.clone())),
+            Option.None => 0,
+        }
+    }
+
+    /// Runs the `#[scheduled]` methods that are due by the application's clock, and returns how many.
+    ///
+    /// ```
+    /// assert_eq(turnip.TestClient.new(turnip.App.new()).run_scheduled(), 0)
+    /// ```
+    fn run_scheduled(&self): usize {
+        match self.resolve<Scheduler>() {
+            Option.Some(scheduler) => scheduler.get().run_due(),
+            Option.None => 0,
+        }
+    }
+}

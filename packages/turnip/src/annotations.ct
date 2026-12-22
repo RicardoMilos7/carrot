@@ -1,0 +1,537 @@
+// The annotations, and the functions that turn declarative ones into route facts. To add a declarative feature: declare
+// its annotation here, write one `apply_<name><C>` function, and add one call to it in `apply_annotations`.
+
+use auth.{Access, RequireAccess}
+use container.Service
+use csrf.CsrfExempt
+use layer_cors.Cors
+use layer_etag.CacheFor
+use layer_ratelimit.{RateKey, RateLimit}
+use layer_timeout.Timeout
+use layers.{Layer, LayerCell}
+use openapi.apply_api
+use ratelimit.Rate
+use route_meta.{RouteDef}
+
+/// A controller's path prefix.
+///
+/// ```
+/// use turnip.{Controller, get, routes}
+/// #[routes("/users")]
+/// struct Users : Controller {}
+/// assert(Users.has<routes>())
+/// ```
+annotation routes on struct {
+    path: str,
+}
+
+/// A `GET` route.
+///
+/// ```
+/// use turnip.{Controller, get}
+/// struct C : Controller {}
+/// C {
+///     #[get("/")]
+///     fn index(&self): str {
+///         ""
+///     }
+/// }
+/// ```
+annotation get on fn {
+    path: str,
+}
+
+/// A `POST` route.
+///
+/// ```
+/// use turnip.{Controller, post}
+/// struct C : Controller {}
+/// C {
+///     #[post("/")]
+///     fn create(&self): str {
+///         ""
+///     }
+/// }
+/// ```
+annotation post on fn {
+    path: str,
+}
+
+/// A `PUT` route.
+///
+/// ```
+/// use turnip.{Controller, put}
+/// struct C : Controller {}
+/// C {
+///     #[put("/:id")]
+///     fn replace(&self, id: u64): str {
+///         ""
+///     }
+/// }
+/// ```
+annotation put on fn {
+    path: str,
+}
+
+/// A `PATCH` route.
+///
+/// ```
+/// use turnip.{Controller, patch}
+/// struct C : Controller {}
+/// C {
+///     #[patch("/:id")]
+///     fn update(&self, id: u64): str {
+///         ""
+///     }
+/// }
+/// ```
+annotation patch on fn {
+    path: str,
+}
+
+/// A `DELETE` route.
+///
+/// ```
+/// use turnip.{Controller, delete}
+/// struct C : Controller {}
+/// C {
+///     #[delete("/:id")]
+///     fn remove(&self, id: u64) {}
+/// }
+/// ```
+annotation delete on fn {
+    path: str,
+}
+
+/// A `HEAD` route (without one, `HEAD` runs the `GET` route).
+///
+/// ```
+/// use turnip.{Controller, head}
+/// struct C : Controller {}
+/// C {
+///     #[head("/")]
+///     fn probe(&self) {}
+/// }
+/// ```
+annotation head on fn {
+    path: str,
+}
+
+/// An `OPTIONS` route (without one, `OPTIONS` answers `Allow`).
+///
+/// ```
+/// use turnip.{Controller, options}
+/// struct C : Controller {}
+/// C {
+///     #[options("/")]
+///     fn allow(&self) {}
+/// }
+/// ```
+annotation options on fn {
+    path: str,
+}
+
+/// A route with any method, such as `TRACE` or a custom one: `#[route(method: "REPORT", path: "/")]`.
+///
+/// ```
+/// use turnip.{Controller, route}
+/// struct C : Controller {}
+/// C {
+///     #[route(method: "REPORT", path: "/")]
+///     fn report(&self) {}
+/// }
+/// ```
+annotation route on fn {
+    method: str,
+    path: str,
+}
+
+/// The status of a successful answer: `#[status(201)]`.
+///
+/// ```
+/// use turnip.{Controller, post, status}
+/// struct C : Controller {}
+/// C {
+///     #[post("/"), status(201)]
+///     fn create(&self) {}
+/// }
+/// ```
+annotation status on fn {
+    code: u16,
+}
+
+/// Layers around a controller or a method, constructed from the container (`struct X : Service`): `#[layer(Admin)]`, or
+/// `#[layer(Admin, second: Audit)]` for more.
+///
+/// ```
+/// use turnip.{Controller, Layer, Service, get, layer}
+/// struct Audit : Service {}
+/// Audit : Layer {
+///     fn handle(&self, req: &mut turnip.Request, next: &turnip.Next): turnip.Response {
+///         next.run(req)
+///     }
+/// }
+/// struct C : Controller {}
+/// C {
+///     #[get("/"), layer(Audit)]
+///     fn index(&self) {}
+/// }
+/// ```
+annotation layer on struct, fn {
+    kind: type impl Layer + Service + Send + Sync,
+    second: Option<type impl Layer + Service + Send + Sync> = Option.None,
+    third: Option<type impl Layer + Service + Send + Sync> = Option.None,
+}
+
+/// The most bytes a request body may have on this route or controller.
+///
+/// ```
+/// use turnip.{Controller, body_limit, post}
+/// struct C : Controller {}
+/// C {
+///     #[post("/upload"), body_limit(bytes: 104857600)]
+///     fn upload(&self) {}
+/// }
+/// ```
+annotation body_limit on struct, fn {
+    bytes: u64,
+}
+
+/// Reads the parameter from the path, under `name`.
+///
+/// ```
+/// use turnip.{Controller, get, path}
+/// struct C : Controller {}
+/// C {
+///     #[get("/:user_id")]
+///     fn show(&self, #[path("user_id")] id: u64) {}
+/// }
+/// ```
+annotation path on param {
+    name: str,
+}
+
+/// Reads the parameter from the query, under `name`.
+///
+/// ```
+/// use turnip.{Controller, get, query}
+/// struct C : Controller {}
+/// C {
+///     #[get("/")]
+///     fn find(&self, #[query("q")] term: String) {}
+/// }
+/// ```
+annotation query on param {
+    name: str,
+}
+
+/// Reads the parameter from a header.
+///
+/// ```
+/// use turnip.{Controller, get, header}
+/// struct C : Controller {}
+/// C {
+///     #[get("/")]
+///     fn show(&self, #[header("x-tenant")] tenant: String) {}
+/// }
+/// ```
+annotation header on param {
+    name: str,
+}
+
+/// Reads the parameter from a cookie.
+///
+/// ```
+/// use turnip.{Controller, cookie, get}
+/// struct C : Controller {}
+/// C {
+///     #[get("/")]
+///     fn show(&self, #[cookie("theme")] theme: Option<String>) {}
+/// }
+/// ```
+annotation cookie on param {
+    name: str,
+}
+
+/// Fills a service or controller field from the configuration.
+///
+/// ```
+/// use turnip.{Service, value}
+/// struct Mailer : Service {
+///     #[value("mail.from")] from: String,
+/// }
+/// ```
+annotation value on field {
+    key: str,
+}
+
+/// The configuration section a `Settings` struct binds.
+///
+/// ```
+/// use turnip.{Settings, settings}
+/// #[settings("mail")]
+/// struct Mail : Deserialize, Settings {
+///     from: String,
+/// }
+/// ```
+annotation settings on struct {
+    key: str,
+}
+
+/// Sets the request's `Deadline`, and answers 503 when the handler runs past it (`Timeout`).
+///
+/// ```
+/// use turnip.{Controller, get, timeout}
+/// struct C : Controller {}
+/// C {
+///     #[get("/"), timeout(ms: 500)]
+///     fn index(&self) {}
+/// }
+/// ```
+annotation timeout on struct, fn {
+    ms: u64,
+}
+
+/// At most `limit` requests every `per_seconds`, counted by `by`: `"ip"`, `"user"`, or a header name such as
+/// `"X-Api-Key"`. Each route counts on its own, in memory.
+///
+/// ```
+/// use turnip.{Controller, post, rate_limit}
+/// struct C : Controller {}
+/// C {
+///     #[post("/login"), rate_limit(limit: 5, per_seconds: 60)]
+///     fn login(&self) {}
+/// }
+/// ```
+annotation rate_limit on struct, fn {
+    limit: u32,
+    per_seconds: u64,
+    by: str = "ip",
+}
+
+/// `Cache-Control: max-age=seconds` on 200 answers, `private` unless `public` is true (`CacheFor`).
+///
+/// ```
+/// use turnip.{Controller, cache, get}
+/// struct C : Controller {}
+/// C {
+///     #[get("/"), cache(seconds: 30)]
+///     fn index(&self) {}
+/// }
+/// ```
+annotation cache on struct, fn {
+    seconds: u64,
+    public: bool = false,
+}
+
+/// Lets the comma-separated `origin`s call the route, preflights included. `*` (the default) is any origin, without
+/// credentials.
+///
+/// ```
+/// use turnip.{Controller, cors, get}
+/// struct C : Controller {}
+/// C {
+///     #[get("/"), cors(origin: "https://app.example")]
+///     fn index(&self) {}
+/// }
+/// ```
+annotation cors on struct, fn {
+    origin: str = "*",
+    credentials: bool = false,
+}
+
+/// The signed-in user needs one of these comma-separated roles (401 without a user, 403 without the role). On a method,
+/// it replaces the controller's access annotations.
+///
+/// ```
+/// use turnip.{Controller, get, roles}
+/// struct C : Controller {}
+/// C {
+///     #[get("/admin"), roles("admin")]
+///     fn admin(&self) {}
+/// }
+/// ```
+annotation roles on struct, fn {
+    role: str,
+}
+
+/// The signed-in user needs this permission: the `Gate` rule of that name, else `Identity.permissions`.
+///
+/// ```
+/// use turnip.{Controller, can, post}
+/// struct C : Controller {}
+/// C {
+///     #[post("/posts"), can("posts.edit")]
+///     fn edit(&self) {}
+/// }
+/// ```
+annotation can on struct, fn {
+    permission: str,
+}
+
+/// The route needs a signed-in user (401 otherwise).
+///
+/// ```
+/// use turnip.{Controller, authenticated, get}
+/// struct C : Controller {}
+/// C {
+///     #[get("/me"), authenticated]
+///     fn me(&self) {}
+/// }
+/// ```
+annotation authenticated on struct, fn {}
+
+/// The route is open even though its controller requires a user.
+///
+/// ```
+/// use turnip.{Controller, authenticated, get, public}
+/// #[authenticated]
+/// struct C : Controller {}
+/// C {
+///     #[get("/open"), public]
+///     fn open(&self) {}
+/// }
+/// ```
+annotation public on struct, fn {}
+
+/// No CSRF check on this route, for a webhook another service calls.
+///
+/// ```
+/// use turnip.{Controller, csrf_exempt, post}
+/// struct C : Controller {}
+/// C {
+///     #[post("/hook"), csrf_exempt]
+///     fn hook(&self) {}
+/// }
+/// ```
+annotation csrf_exempt on struct, fn {}
+
+// ----- declarative features, one function each -------------------------------------------------------------------
+
+// Applies every declarative annotation of a controller `C` and its method `m` to the route. The method's annotation
+// wins over the controller's.
+priv fn apply_annotations<C>(m: &MethodInfo, def: &mut RouteDef) {
+    apply_status<C>(m, def)
+    apply_body_limit<C>(m, def)
+    apply_csrf_exempt<C>(m, def)
+    // The order here is the order the layers run in, outside in.
+    apply_cors<C>(m, def)
+    apply_rate_limit<C>(m, def)
+    apply_timeout<C>(m, def)
+    apply_access<C>(m, def)
+    apply_cache<C>(m, def)
+    apply_api<C>(m, def)
+}
+
+priv fn wrap<L: Layer + Send + Sync>(def: &mut RouteDef, value: L) {
+    def.layers.push(Shared.new(LayerCell.new<L>(value)))
+}
+
+priv fn apply_csrf_exempt<C>(m: &MethodInfo, def: &mut RouteDef) {
+    if m.has<csrf_exempt>() || C.has<csrf_exempt>() {
+        def.meta.facts.insert(CsrfExempt {})
+    }
+}
+
+priv fn cors_policy(origins: str, credentials: bool): Cors {
+    let mut policy = Cors.new()
+    for origin in origins.split(",") {
+        policy = policy.origin(origin.trim())
+    }
+    if credentials {
+        policy = policy.credentials()
+    }
+    policy
+}
+
+priv fn apply_cors<C>(m: &MethodInfo, def: &mut RouteDef) {
+    let mut found: Option<Cors> = Option.None
+    if let Option.Some(a) = m.get<cors>() {
+        found = Option.Some(cors_policy(a.origin, a.credentials))
+    } else if let Option.Some(a) = C.get<cors>() {
+        found = Option.Some(cors_policy(a.origin, a.credentials))
+    }
+    if let Option.Some(policy) = found {
+        def.meta.facts.insert(policy.clone())
+        wrap<Cors>(def, policy)
+    }
+}
+
+priv fn limiter(limit: u32, per_seconds: u64, by: str, route: str): RateLimit {
+    let key = if by == "ip" { RateKey.Ip } else if by == "user" { RateKey.User } else { RateKey.Header(by.to_string()) }
+    RateLimit.new(Rate.per_seconds(limit, per_seconds)).by(key).name(route)
+}
+
+priv fn apply_rate_limit<C>(m: &MethodInfo, def: &mut RouteDef) {
+    let route = def.name.clone()
+    if let Option.Some(a) = m.get<rate_limit>() {
+        wrap<RateLimit>(def, limiter(a.limit, a.per_seconds, a.by, route.as_str()))
+    } else if let Option.Some(a) = C.get<rate_limit>() {
+        wrap<RateLimit>(def, limiter(a.limit, a.per_seconds, a.by, route.as_str()))
+    }
+}
+
+priv fn apply_timeout<C>(m: &MethodInfo, def: &mut RouteDef) {
+    if let Option.Some(a) = m.get<timeout>() {
+        wrap<Timeout>(def, Timeout.ms(a.ms))
+    } else if let Option.Some(a) = C.get<timeout>() {
+        wrap<Timeout>(def, Timeout.ms(a.ms))
+    }
+}
+
+// A method with any access annotation replaces all of the controller's.
+priv fn apply_access<C>(m: &MethodInfo, def: &mut RouteDef) {
+    let mine = m.has<public>() || m.has<authenticated>() || m.has<roles>() || m.has<can>()
+    let mut access = Access.anyone()
+    if mine {
+        if m.has<public>() {
+            return
+        }
+        access = Access.signed_in()
+        if let Option.Some(a) = m.get<roles>() {
+            access = access.roles(a.role)
+        }
+        if let Option.Some(a) = m.get<can>() {
+            access = access.permission(a.permission)
+        }
+    } else {
+        if C.has<public>() || !(C.has<authenticated>() || C.has<roles>() || C.has<can>()) {
+            return
+        }
+        access = Access.signed_in()
+        if let Option.Some(a) = C.get<roles>() {
+            access = access.roles(a.role)
+        }
+        if let Option.Some(a) = C.get<can>() {
+            access = access.permission(a.permission)
+        }
+    }
+    def.meta.facts.insert(access.clone())
+    wrap<RequireAccess>(def, RequireAccess.new(access))
+}
+
+priv fn apply_cache<C>(m: &MethodInfo, def: &mut RouteDef) {
+    let mut found: Option<CacheFor> = Option.None
+    if let Option.Some(a) = m.get<cache>() {
+        found = Option.Some(if a.public { CacheFor.public_seconds(a.seconds) } else { CacheFor.seconds(a.seconds) })
+    } else if let Option.Some(a) = C.get<cache>() {
+        found = Option.Some(if a.public { CacheFor.public_seconds(a.seconds) } else { CacheFor.seconds(a.seconds) })
+    }
+    if let Option.Some(layer) = found {
+        wrap<CacheFor>(def, layer)
+    }
+}
+
+priv fn apply_status<C>(m: &MethodInfo, def: &mut RouteDef) {
+    if let Option.Some(a) = m.get<status>() {
+        def.meta.status = a.code
+    }
+}
+
+priv fn apply_body_limit<C>(m: &MethodInfo, def: &mut RouteDef) {
+    if let Option.Some(a) = m.get<body_limit>() {
+        def.body_limit(a.bytes)
+    } else if let Option.Some(a) = C.get<body_limit>() {
+        def.body_limit(a.bytes)
+    }
+}

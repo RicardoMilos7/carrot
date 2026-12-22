@@ -1,0 +1,37 @@
+// CatchErrors (TN9).
+
+use errors.Error
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+use statuses.Status
+
+/// Turns a bare error status (400 or more, no body, set by a handler or an inner layer) into the Problem Details the
+/// application renders for every error. A panic cannot be caught: it ends the process (TN5).
+///
+/// ```
+/// use turnip.{App, CatchErrors, Status, TestClient}
+/// let app = App.bare().layer(CatchErrors {}).get("/", || { Status.CONFLICT })
+/// let _ = TestClient.new(app).get("/").send().expect_status(409).expect_contains("\"status\":409")
+/// ```
+struct CatchErrors {}
+
+CatchErrors : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let response = next.run(req)
+        let status = response.status().code
+        if status < 400 || response.failure().is_some() || !response.is_empty() {
+            return response
+        }
+        let title = http.reason_phrase(status)
+        let code = title.to_lowercase().replace(" ", "_")
+        let mut failed = Error.new(Status { code: status }, code.as_str(), title)
+        for header in response.headers().as_slice() {
+            if !header.name.eq_ignore_ascii_case("Content-Type")
+                && !header.name.eq_ignore_ascii_case("Content-Length") {
+                failed = failed.with_header(header.name.as_str(), header.value.as_str())
+            }
+        }
+        Response.from_error(failed)
+    }
+}

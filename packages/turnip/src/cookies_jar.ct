@@ -1,0 +1,150 @@
+// Signed and encrypted cookie values (TN11), bound to the cookie's name, with key rotation.
+
+use std.encoding
+
+use crypto
+use crypto.HashAlg
+
+/// The keys of signed and encrypted cookies. The first key makes new values; every key reads old ones, so a key is
+/// rotated by putting the new one in front and dropping the old one once its cookies have expired.
+///
+/// ```
+/// let keys = turnip.CookieKeys.new("a-secret-of-at-least-32-bytes-long!".as_bytes())
+/// let signed = keys.sign("user", "7")
+/// assert_eq(keys.verify("user", signed.as_str()), Option.Some("7".to_string()))
+/// assert_eq(keys.verify("admin", signed.as_str()), Option.None)
+/// ```
+struct CookieKeys : Clone {
+    priv signing: List<List<u8>>,
+    priv sealing: List<List<u8>>,
+}
+
+priv fn derive(master: [u8], label: str): List<u8> {
+    crypto.hkdf(HashAlg.Sha256, "turnip.cookies".as_bytes(), master, label.as_bytes(), 32).unwrap()
+}
+
+CookieKeys {
+    /// Keys derived from a secret of at least 32 random bytes. Panics on a shorter one.
+    ///
+    /// ```
+    /// let _ = turnip.CookieKeys.new("0123456789abcdef0123456789abcdef".as_bytes())
+    /// ```
+    fn new(secret: [u8]): CookieKeys {
+        let mut keys = CookieKeys { signing: List<List<u8>>.new(), sealing: List<List<u8>>.new() }
+        keys.add(secret)
+        keys
+    }
+
+    priv fn add(&mut self, secret: [u8]) {
+        if secret.len() < 32 {
+            panic("a cookie secret needs at least 32 bytes")
+        }
+        self.signing.push(derive(secret, "sign"))
+        self.sealing.push(derive(secret, "seal"))
+    }
+
+    /// Also accepts values made with an older secret.
+    ///
+    /// ```
+    /// let old = turnip.CookieKeys.new("o".repeat(32).as_bytes())
+    /// let signed = old.sign("a", "1")
+    /// let new = turnip.CookieKeys.new("n".repeat(32).as_bytes()).previous("o".repeat(32).as_bytes())
+    /// assert(new.verify("a", signed.as_str()).is_some())
+    /// ```
+    fn previous(self, secret: [u8]): CookieKeys {
+        let mut keys = self
+        keys.add(secret)
+        keys
+    }
+
+    // The bytes a tag covers: the name cannot run into the value.
+    priv fn message(name: str, value: str): String {
+        format("{}:{}:{}", name.len(), name, value)
+    }
+
+    /// `value` with an HMAC-SHA-256 tag bound to `name`: readable by anyone, changeable by nobody.
+    ///
+    /// ```
+    /// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
+    /// assert(keys.sign("a", "v").contains("."))
+    /// ```
+    fn sign(&self, name: str, value: str): String {
+        let message = CookieKeys.message(name, value)
+        let tag = crypto.hmac(HashAlg.Sha256, self.signing[0].as_slice(), message.as_bytes())
+        format("{}.{}", encoding.base64_url_encode(value.as_bytes()), encoding.base64_url_encode(tag.as_slice()))
+    }
+
+    /// The value of a signed cookie, if its tag is right for `name` under any key. The comparison takes constant time.
+    ///
+    /// ```
+    /// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
+    /// assert(keys.verify("a", "bad").is_none())
+    /// ```
+    fn verify(&self, name: str, signed: str): Option<String> {
+        let Option.Some(dot) = signed.find('.') else {
+            return Option.None
+        }
+        let Result.Ok(bytes) = encoding.base64_url_decode(signed[0..dot]) else {
+            return Option.None
+        }
+        let Result.Ok(tag) = encoding.base64_url_decode(signed[dot + 1..signed.len()]) else {
+            return Option.None
+        }
+        let Result.Ok(value) = String.from_utf8(bytes) else {
+            return Option.None
+        }
+        let message = CookieKeys.message(name, value.as_str())
+        for key in self.signing.iter() {
+            if crypto.hmac_verify(HashAlg.Sha256, key.as_slice(), message.as_bytes(), tag.as_slice()) {
+                return Option.Some(value)
+            }
+        }
+        Option.None
+    }
+
+    /// `value` encrypted and authenticated (XChaCha20-Poly1305), with `name` as associated data.
+    ///
+    /// ```
+    /// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
+    /// let sealed = keys.seal("a", "secret")
+    /// assert(!sealed.contains("secret"))
+    /// assert_eq(keys.open("a", sealed.as_str()), Option.Some("secret".to_string()))
+    /// assert_eq(keys.open("b", sealed.as_str()), Option.None)
+    /// ```
+    fn seal(&self, name: str, value: str): String {
+        let nonce = crypto.random_bytes(24)
+        let sealed = crypto
+            .xchacha20_poly1305_seal(self.sealing[0].as_slice(), nonce.as_slice(), name.as_bytes(), value.as_bytes())
+            .unwrap()
+        let mut all = nonce
+        all.extend_from_slice(sealed.as_slice())
+        encoding.base64_url_encode(all.as_slice())
+    }
+
+    /// The value of a sealed cookie, `None` for one that was changed, is for another name, or was made with no key of
+    /// these.
+    ///
+    /// ```
+    /// assert(turnip.CookieKeys.new("k".repeat(32).as_bytes()).open("a", "AAAA").is_none())
+    /// ```
+    fn open(&self, name: str, sealed: str): Option<String> {
+        let Result.Ok(all) = encoding.base64_url_decode(sealed) else {
+            return Option.None
+        }
+        if all.len() < 40 {
+            return Option.None
+        }
+        for key in self.sealing.iter() {
+            let opened = crypto.xchacha20_poly1305_open(
+                key.as_slice(),
+                all.as_slice()[0..24],
+                name.as_bytes(),
+                all.as_slice()[24..all.len()],
+            )
+            if let Result.Ok(plain) = opened {
+                return String.from_utf8(plain).ok()
+            }
+        }
+        Option.None
+    }
+}

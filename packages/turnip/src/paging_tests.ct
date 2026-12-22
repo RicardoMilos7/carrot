@@ -1,0 +1,75 @@
+// Pagination (TN20): bounds, `Link` headers, cursors.
+
+use testing.TestClient
+
+use annotations.{get, routes}
+use app.App
+use controller.Controller
+use paging.{CursorPage, CursorQuery, Page, PageQuery}
+
+priv fn numbers(from: u32, count: u64): List<u32> {
+    let mut out = List<u32>.new()
+    for i in 0..count as u32 {
+        out.push(from + i)
+    }
+    out
+}
+
+#[routes("/n")]
+priv struct Numbers : Controller {}
+
+Numbers {
+    #[get("/")]
+    fn list(&self, page: PageQuery): Page<u32> {
+        let left = if page.offset() < 45 { 45 - page.offset() } else { 0 }
+        let count = if left < page.limit() { left } else { page.limit() }
+        page.of<u32>(numbers(page.offset() as u32, count), 45)
+    }
+
+    #[get("/after")]
+    fn after(&self, q: CursorQuery): CursorPage<u32> {
+        let start: u32 = match q.after.clone() {
+            Option.Some(text) => (u32.parse(text.as_str()) orelse 0) + 1,
+            Option.None => 0,
+        }
+        let count = if start + q.fetch_limit() as u32 > 5 { 5 - start } else { q.fetch_limit() as u32 }
+        q.of<u32>(numbers(start, count as u64), |n: &u32|: String { format("{}", n) })
+    }
+}
+
+priv fn client(): TestClient {
+    TestClient.new(App.new().controller<Numbers>())
+}
+
+test "a page carries its totals and links to the others" {
+    let r = client().get("/n?page=2&per_page=10&q=a%20b").send().expect_status(200)
+    assert(r.text().contains("\"total\":45,\"page\":2,\"per_page\":10,\"pages\":5"), "{}", r.text())?
+    assert(r.text().contains("\"items\":[10,11,12,13,14,15,16,17,18,19]"), "{}", r.text())?
+    assert_eq(
+        r.header("Link").unwrap(),
+        "</n?per_page=10&q=a%20b&page=1>; rel=\"first\", </n?per_page=10&q=a%20b&page=1>; rel=\"prev\", </n?per_page=10&q=a%20b&page=3>; rel=\"next\", </n?per_page=10&q=a%20b&page=5>; rel=\"last\"",
+    )?
+}
+
+test "page sizes are bounded and bad numbers are refused" {
+    let c = client()
+    assert(c.get("/n").send().text().contains("\"per_page\":20"))?
+    assert(c.get("/n?per_page=100000").send().text().contains("\"per_page\":100"))?
+    let _ = c.get("/n?per_page=0").send().expect_status(400)
+    let _ = c.get("/n?page=-1").send().expect_status(400)
+    let _ = c.get("/n?page=x").send().expect_status(400)
+    let _ = c.get("/n?page=99999999999999999").send().expect_status(400)
+    let capped = TestClient.new(App.new().set("paging.max_per_page", "3").controller<Numbers>())
+    assert(capped.get("/n?per_page=50").send().text().contains("\"per_page\":3"))?
+}
+
+test "a cursor page gives an opaque next cursor until the end" {
+    let c = client()
+    let first = c.get("/n/after?per_page=3").send().expect_status(200)
+    assert(first.text().contains("\"items\":[0,1,2],\"next\":\"Mg\""), "{}", first.text())?
+    assert(first.header("Link").unwrap().contains("after=Mg>; rel=\"next\""))?
+    let last = c.get("/n/after?per_page=3&after=Mg").send().expect_status(200)
+    assert(last.text().contains("\"items\":[3,4],\"next\":null"), "{}", last.text())?
+    assert(last.header("Link").is_none())?
+    let _ = c.get("/n/after?after=%21").send().expect_status(400)
+}

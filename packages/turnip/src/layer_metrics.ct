@@ -1,0 +1,153 @@
+// Metrics (TN9): counts and durations labelled with the route's pattern, never the path, and `/metrics`.
+
+use std.sync.ConcurrentMap
+
+use metrics
+use metrics.{Counter, Histogram, Label, Registry}
+
+use clock.Clock
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+
+priv struct Series : Clone {
+    count: Counter,
+    seconds: Histogram,
+}
+
+/// Counts requests and their duration by method, route pattern, and status, and answers `GET /metrics` in the
+/// Prometheus text format. A request that matches no route is counted as `unmatched`, so made-up paths add no series.
+///
+/// ```
+/// use turnip.{App, Metrics, TestClient}
+/// let client = TestClient.new(App.bare().layer(Metrics.new()).get("/u/:id", |id: u32| { String.new() }))
+/// let _ = client.get("/u/7").send().expect_status(200)
+/// let _ = client.get("/metrics").send().expect_contains("route=\"/u/:id\"")
+/// ```
+struct Metrics {
+    priv registry: Registry,
+    priv series: Shared<ConcurrentMap<String, Series>>,
+    priv path: String,
+    priv clock: Clock,
+}
+
+unsafe Metrics : Send {}
+unsafe Metrics : Sync {}
+
+Metrics {
+    /// A registry of its own, served at `/metrics`.
+    ///
+    /// ```
+    /// let _ = turnip.Metrics.new()
+    /// ```
+    fn new(): Metrics {
+        Metrics.with_registry(Registry.new())
+    }
+
+    /// Counts into `registry`, which the application's own metrics may share.
+    ///
+    /// ```
+    /// use metrics
+    /// let _ = turnip.Metrics.with_registry(metrics.Registry.new())
+    /// ```
+    fn with_registry(registry: Registry): Metrics {
+        Metrics {
+            registry,
+            series: Shared.new(ConcurrentMap<String, Series>.new()),
+            path: "/metrics".to_string(),
+            clock: Clock.system(),
+        }
+    }
+
+    /// Where the text is served; empty serves it nowhere.
+    ///
+    /// ```
+    /// let _ = turnip.Metrics.new().path("/_metrics")
+    /// ```
+    fn path(self, path: str): Metrics {
+        let mut m = self
+        m.path = path.to_string()
+        m
+    }
+
+    /// The clock durations are measured with.
+    ///
+    /// ```
+    /// let _ = turnip.Metrics.new().clock(turnip.Clock.manual(0))
+    /// ```
+    fn clock(self, clock: Clock): Metrics {
+        let mut m = self
+        m.clock = clock
+        m
+    }
+
+    /// The text `/metrics` serves.
+    ///
+    /// ```
+    /// assert_eq(turnip.Metrics.new().render().len(), 0)
+    /// ```
+    fn render(&self): String {
+        self.registry.render_prometheus()
+    }
+
+    priv fn record(&self, method: str, route: str, status: u16, took_ms: i64) {
+        let key = format("{} {} {}", method, status, route)
+        let found = self.series.get().get_with(&key, |s: &Series|: Series { (*s).clone() })
+        let series = match found {
+            Option.Some(s) => s,
+            Option.None => {
+                let mut labels = List<Label>.new()
+                labels.push(Label.new("method", method))
+                labels.push(Label.new("route", route))
+                let durations = self.registry.histogram_labeled(
+                    "http_request_duration_seconds",
+                    "Time to answer a request",
+                    &labels,
+                )
+                labels.push(Label.new("status", format("{}", status).as_str()))
+                let made = Series {
+                    count: self.registry.counter_labeled("http_requests_total", "Requests answered", &labels),
+                    seconds: durations,
+                }
+                self.series.get().insert(key, made.clone())
+                made
+            }
+        }
+        series.count.inc()
+        series.seconds.observe(took_ms as f64 / 1000.0)
+    }
+}
+
+// A method outside the standard ones must not make a series of its own.
+priv fn method_label(method: &http.Method): str {
+    match *method {
+        http.Method.Get => "GET",
+        http.Method.Head => "HEAD",
+        http.Method.Post => "POST",
+        http.Method.Put => "PUT",
+        http.Method.Patch => "PATCH",
+        http.Method.Delete => "DELETE",
+        http.Method.Options => "OPTIONS",
+        else => "OTHER",
+    }
+}
+
+Metrics : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        if self.path.len() > 0 && req.path() == self.path.as_str() && *req.method() == http.Method.Get {
+            return Response
+                .from_http(
+                    http.ServerResponse.text(200, self.registry.render_prometheus().as_str()),
+                )
+                .with_header("Content-Type", metrics.PROMETHEUS_CONTENT_TYPE)
+        }
+        let start = self.clock.now_ms()
+        let response = next.run(req)
+        let route = match req.route() {
+            Option.Some(def) => def.pattern.as_str(),
+            Option.None => "unmatched",
+        }
+        self.record(method_label(req.method()), route, response.status().code, self.clock.now_ms() - start)
+        response
+    }
+}
