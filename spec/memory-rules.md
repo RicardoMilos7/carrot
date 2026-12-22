@@ -253,6 +253,11 @@ Tests: `m06_conventions/unit/src/borrow_ends_at_last_use`, `m06_conventions/unit
 `m06_conventions/unit/src/shared_map_lookup`, `m06_conventions/shared_map_lookup_conflicts`,
 `m06_conventions/unit/src/loop_bool_block_loan`, `m06_conventions/loop_bool_block_loan_conflicts`.
 
+**RF2a Stored views.** A store of a view into a field, tuple element, indexed element, or via a mutable
+reference transfers the source loans to the destination place, just as a whole-local assignment does.
+A partial overwrite must not release loans still carried by siblings, other copies, or a possible alias.
+See `holder_field`, `holder_tuple`, `holder_index`, and `holder_deref` in `tests/m06_conventions`.
+
 **RF3 Conflicts.** While a shared borrow of `P` is live, an overlapping place may not be assigned, moved, borrowed with `&mut`,
 or passed as `mut`. While a mutable borrow of `P` is live, an overlapping place may not be read, assigned, borrowed, or moved
 at all. Violation: E0111, reported at the conflicting access.
@@ -282,6 +287,11 @@ the loan at the conversion: the pointer is only usable inside `unsafe`, where th
 validity (US).
 Tests: `m06_conventions/unit/src/return_ref_single_source` (`*first_mut(mut p) = 9`), `derived_borrow_keeps_arg_borrowed`,
 `m08_modules/c_out_parameter`.
+
+**RF5a Out parameters.** A call that can store an argument's views into a mutable holder transfers their
+loans to the caller's destination; this includes method receivers. An unrelated mutable scalar or collection
+that cannot contain the source view does not retain its loans.
+Tests: `holder_setter`, `holder_generic_put`, `holder_put`, `holder_call_scope`.
 
 **RF6 Reference parameters.** A parameter of type `&T` or `&mut T` is allowed. The call site passes `&x` or `&mut x`, with no `mut` marker. Inside the
 callee it is a reference like any other.
@@ -338,6 +348,11 @@ again, and its bindings and temporaries end with that pass (`spec/grammar.md`, r
 Tests: `m06_conventions/unit/src/view_lifetime_ok`, `m06_conventions/unit/src/view_of_earlier_local_ok`;
 errors: `view_outlives_temporary`, `view_outlives_inner_local`, `view_outlives_string` (all in `m06_conventions`,
 E0123).
+
+RT5 also applies to a write into a holder's sub-place or its referent. The owning place, not the lexical
+scope of the assignment or its short-lived reference, determines the required lifetime. A write through a
+caller-provided out parameter cannot retain a callee-local or temporary; storing a caller-provided view is
+permitted because RF5a transfers its loans. Tests: `holder_field_scope`, `holder_caller_escape`.
 
 **RT6 Views through a held view (issue #1130).** A parameter whose type is second-class holds views of other
 storage: a struct generic over its source (`Chars<str>`, `DequeIter<&Deque<i32>, i32>`, SC3) is passed by reference,

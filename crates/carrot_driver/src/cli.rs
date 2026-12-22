@@ -498,7 +498,7 @@ fn opt_level() -> Arg {
     Arg::new("opt-level")
         .short('O')
         .value_name("n")
-        .help("Optimize at level n, from 0 to 3, instead of the profile's opt-level (-O2 is -O 2)")
+        .help("Override the profile's optimization: 0-3 for speed, s or z for size (-Oz is -O z)")
 }
 
 fn debug_info() -> Arg {

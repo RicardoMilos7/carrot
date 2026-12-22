@@ -1,0 +1,11 @@
+//@ compile-fail
+
+fn put(slot: &mut str, value: str) { *slot = value }
+
+fn main() {
+    let mut source = String.from("abc")
+    let mut holder: str = ""
+    put(&mut holder, source.as_str())
+    source = String.from("changed") //~ E0111
+    println(holder)
+}

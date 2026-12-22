@@ -388,7 +388,7 @@ pub(crate) fn compile_unit(
     let key = cache.map(|c| {
         let unit = module.write_bitcode_to_memory();
         let triple = module.get_triple();
-        c.key(unit.as_slice(), level.number(), &triple.as_str().to_string_lossy())
+        c.key(unit.as_slice(), level.spelling(), &triple.as_str().to_string_lossy())
     });
     if let (Some(cache), Some(key)) = (cache, &key)
         && cache.fetch(key, path)
@@ -423,7 +423,7 @@ mod tests {
             define available_externally i64 @inliner(i64 %v) { %r = add i64 %v, 3 ret i64 %r }\n\
             define internal ptr @literal() { ret ptr @text }\n\
             define i64 @answer() { %s = load i64, ptr @state %r = call i64 @inliner(i64 %s) %p = call ptr @literal() ret i64 %r }\n";
-        for level in [OptLevel::None, OptLevel::O1, OptLevel::O3] {
+        for level in [OptLevel::None, OptLevel::O1, OptLevel::O3, OptLevel::Os, OptLevel::Oz] {
             for library_code in [
                 LibraryCode::Inline,
                 LibraryCode::Build { checking: false, layer: 0 },

@@ -95,7 +95,7 @@ impl Profile {
     pub(crate) fn key(&self) -> String {
         format!(
             "opt={};debug={};debug-assertions={};overflow-checks={};panic={}",
-            self.opt_level.number(),
+            self.opt_level.spelling(),
             self.debug,
             self.debug_assertions,
             self.overflow_checks,
@@ -125,23 +125,27 @@ pub(crate) enum Failure {
     Manifest(String),
 }
 
-/// The level a `-O` option names, `0` to `3` (`spec/profiles.md`, BP4). `-O2` and `-O 2` name the same level.
+/// Parse the CLI spelling, not a quoted TOML string. Size levels never change overflow
+/// checks or assertions: those belong to the independently resolved profile.
 pub(crate) fn parse_opt_level(value: &str) -> Result<OptLevel, String> {
-    value
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .and_then(OptLevel::from_number)
-        .ok_or_else(|| format!("`-O` needs an optimization level from 0 to 3, got `{}`", value.trim()))
+    let value = value.trim();
+    match value {
+        "s" => Some(OptLevel::Os),
+        "z" => Some(OptLevel::Oz),
+        _ => value.parse::<i64>().ok().and_then(OptLevel::from_number),
+    }
+    .ok_or_else(|| format!("`-O` needs an optimization level (0, 1, 2, 3, s, or z), got `{value}`"))
 }
 
 /// Records a `-O` option's level in `slot`. A second `-O` that names another level is a usage error, as
 /// `--release` with another `--profile` is (BP4); the same level twice is accepted.
 pub(crate) fn set_opt_level(slot: &mut Option<OptLevel>, level: OptLevel) -> Result<(), String> {
     match *slot {
-        Some(previous) if previous != level => {
-            Err(format!("`-O{}` conflicts with `-O{}`: give one optimization level", level.number(), previous.number()))
-        }
+        Some(previous) if previous != level => Err(format!(
+            "`-O{}` conflicts with `-O{}`: give one optimization level",
+            level.spelling(),
+            previous.spelling()
+        )),
         _ => {
             *slot = Some(level);
             Ok(())
@@ -424,13 +428,14 @@ fn apply(
     match entry.key.as_str() {
         "inherits" => {}
         "opt-level" => {
-            let number: i64 = entry
-                .value
-                .trim()
-                .parse()
-                .map_err(|_| Failure::Manifest(format!("{}: `opt-level` needs a number from 0 to 3", where_())))?;
-            profile.opt_level = OptLevel::from_number(number).ok_or_else(|| {
-                Failure::Manifest(format!("{}: `opt-level` is 0, 1, 2, or 3; got `{number}`", where_()))
+            let raw = entry.value.trim();
+            profile.opt_level = match raw {
+                "\"s\"" | "'s'" => Some(OptLevel::Os),
+                "\"z\"" | "'z'" => Some(OptLevel::Oz),
+                _ => raw.parse().ok().and_then(OptLevel::from_number),
+            }
+            .ok_or_else(|| {
+                Failure::Manifest(format!("{}: `opt-level` is 0, 1, 2, 3, \"s\", or \"z\"; got `{raw}`", where_()))
             })?;
         }
         "debug" => {
@@ -566,12 +571,32 @@ mod tests {
     }
 
     #[test]
-    fn opt_levels_are_zero_to_three() {
+    fn numeric_opt_levels_are_zero_to_three() {
         assert_eq!(OptLevel::from_number(0), Some(OptLevel::None));
         assert_eq!(OptLevel::from_number(3), Some(OptLevel::O3));
         assert_eq!(OptLevel::from_number(4), None);
         assert_eq!(OptLevel::O3.pipeline(), "default<O3>");
         assert!(!OptLevel::None.optimized());
+    }
+
+    #[test]
+    fn size_levels_select_separate_pipelines_and_cache_keys_without_changing_checks() {
+        let mut keys = std::collections::HashSet::new();
+        for (spelling, level) in [("s", OptLevel::Os), ("z", OptLevel::Oz), ("2", OptLevel::O2)] {
+            let from_cli = parse_opt_level(spelling).unwrap();
+            assert_eq!(from_cli, level);
+            assert_eq!(level.pipeline(), format!("default<O{spelling}>"));
+            let mut profile = Profile::dev();
+            let raw = if level == OptLevel::O2 { spelling.to_string() } else { format!("\"{spelling}\"") };
+            apply(&mut profile, &entry("profile.dev", "opt-level", &raw, 1), None, "carrot.toml").unwrap();
+            assert_eq!(profile, Profile::dev().with_opt_level(Some(level)));
+            assert!(keys.insert(profile.key()));
+        }
+        for bad in ["s", "z", "\"2\"", "\"size\"", "\"Z\""] {
+            assert!(
+                apply(&mut Profile::dev(), &entry("profile.dev", "opt-level", bad, 1), None, "carrot.toml").is_err()
+            );
+        }
     }
 
     #[test]

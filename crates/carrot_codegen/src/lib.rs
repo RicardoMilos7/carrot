@@ -71,7 +71,7 @@ pub fn direct_archives_requested() -> bool {
 const LIBRARY_UNIT_INSTRUCTIONS: usize = 4_000;
 const MAX_LIBRARY_UNITS: usize = 64;
 
-/// The optimization level a build asks for (`spec/profiles.md`): LLVM's four. There is no `s` or `z` yet.
+/// The optimization level a build asks for (`spec/profiles.md`): numeric levels optimize for speed; `Os` and `Oz` optimize for size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OptLevel {
     /// No optimization pipeline.
@@ -80,6 +80,8 @@ pub enum OptLevel {
     O1,
     O2,
     O3,
+    Os,
+    Oz,
 }
 
 impl OptLevel {
@@ -94,20 +96,22 @@ impl OptLevel {
         }
     }
 
-    /// The level as a number, the way the profile cache key spells it.
-    pub fn number(self) -> u8 {
+    /// Canonical flag spelling. It is also stored in all LLVM pipeline and artifact keys.
+    pub fn spelling(self) -> &'static str {
         match self {
-            OptLevel::None => 0,
-            OptLevel::O1 => 1,
-            OptLevel::O2 => 2,
-            OptLevel::O3 => 3,
+            Self::None => "0",
+            Self::O1 => "1",
+            Self::O2 => "2",
+            Self::O3 => "3",
+            Self::Os => "s",
+            Self::Oz => "z",
         }
     }
 
-    /// The LLVM pass pipeline for the level. Level 0 is named too, because the always-on cleanup runs there as
-    /// well, so the IR the backend sees is the same shape in every profile.
+    /// LLVM's pass builder distinguishes the size pipelines even though target-machine
+    /// codegen has only the four speed levels. Cleanup still runs at level zero.
     pub fn pipeline(self) -> String {
-        format!("default<O{}>", self.number())
+        format!("default<O{}>", self.spelling())
     }
 
     /// Whether anything optimizes.
@@ -360,7 +364,7 @@ fn target_machine(level: OptLevel) -> Result<TargetMachine, String> {
     let level = match level {
         OptLevel::None => OptimizationLevel::None,
         OptLevel::O1 => OptimizationLevel::Less,
-        OptLevel::O2 => OptimizationLevel::Default,
+        OptLevel::O2 | OptLevel::Os | OptLevel::Oz => OptimizationLevel::Default,
         OptLevel::O3 => OptimizationLevel::Aggressive,
     };
     // A standalone WebAssembly module is linked statically. PIC would request the dynamic-linking
@@ -589,6 +593,7 @@ pub(crate) fn prepare_module(
         add_unwind_tables(&module, opts.profile_cpu);
     }
 
+    add_size_attributes(&module, opts.opt_level);
     if let Some(path) = &opts.emit_ir {
         module.print_to_file(path).map_err(|e| e.to_string())?;
     }
@@ -658,7 +663,7 @@ pub(crate) fn prepare_module(
     let cache = opts.object_cache.as_ref().filter(|_| !single);
     let cache_key = cache.map(|c| {
         let bitcode = module.write_bitcode_to_memory();
-        c.key(bitcode.as_slice(), opts.opt_level.number(), &triple.as_str().to_string_lossy())
+        c.key(bitcode.as_slice(), opts.opt_level.spelling(), &triple.as_str().to_string_lossy())
     });
     let cache_started = std::time::Instant::now();
     if let (Some(cache), Some(key)) = (cache, &cache_key)
@@ -778,6 +783,27 @@ fn emit_single(
         }
     }
     Ok(vec![object.to_path_buf()])
+}
+
+/// LLVM's size pass pipeline and its per-function instruction selection are separate. Mark only
+/// definitions we own (never promise anything about an external declaration). Keep `optnone`
+/// functions as-is; LLVM disallows combining that attribute with `optsize` or `minsize`.
+fn add_size_attributes(module: &Module<'_>, level: OptLevel) {
+    if !matches!(level, OptLevel::Os | OptLevel::Oz) {
+        return;
+    }
+    let cx = module.get_context();
+    let optnone = Attribute::get_named_enum_kind_id("optnone");
+    let optsize = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("optsize"), 0);
+    let minsize = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("minsize"), 0);
+    for f in module.get_functions() {
+        if f.count_basic_blocks() > 0 && f.get_enum_attribute(AttributeLoc::Function, optnone).is_none() {
+            f.add_attribute(AttributeLoc::Function, optsize);
+            if level == OptLevel::Oz {
+                f.add_attribute(AttributeLoc::Function, minsize);
+            }
+        }
+    }
 }
 
 /// Opts every definition in to AddressSanitizer and ThreadSanitizer, which only instrument functions that carry

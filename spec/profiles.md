@@ -60,14 +60,14 @@ A `[profile.<name>]` table accepts exactly these keys:
 | Key | Values | Default |
 | --- | --- | --- |
 | `inherits` | a profile name (custom profiles only) | required for a custom profile |
-| `opt-level` | `0`, `1`, `2`, `3` | inherited |
+| `opt-level` | `0`, `1`, `2`, `3`, `"s"`, `"z"` | inherited |
 | `debug` | `true`, `false` | inherited |
 | `debug-assertions` | `true`, `false` | inherited |
 | `overflow-checks` | `true`, `false` | inherited |
 | `panic` | `"abort"` | `abort` |
 
-`opt-level` maps to LLVM's four levels: 0 runs no optimization pipeline, 1 is `O1`, 2 is `O2`, and 3 is `O3`.
-There is no `s` or `z` yet. An unknown key, a value of the wrong type, an unsupported `opt-level`, and
+`opt-level` maps to LLVM's default pipelines. Numeric levels are O0–O3; the strings `"s"` and `"z"`
+select Os (optimize for size) and Oz (optimize more aggressively for size). An unknown key, a value of the wrong type, an unsupported `opt-level`, and
 `panic = "unwind"` are errors reported at the entry's line. Every profile table the entry manifest writes is
 validated, not only the selected one, so a typo cannot hide in an unused profile; the first error in file order is
 reported. A package that names a profile that does not exist sees a usage error that lists the profiles available
@@ -86,10 +86,10 @@ The default is the profile the command's name suggests (BP1): `build` and `run` 
 `bench` uses `bench`, and the others use `dev`. `carrot watch` passes the arguments through, so it selects the
 same profile as the command it reruns.
 
-`-O<n>` sets the optimization level of one invocation: `-O0`, `-O1`, `-O2`, or `-O3`, or `-O <n>` (issue #289).
+`-O<n>` sets the optimization level of one invocation: `-O0`, `-O1`, `-O2`, `-O3`, `-Os`, or `-Oz`, or `-O <n>` (issue #289).
 It takes the commands `--profile` takes, and `carrot watch` passes it through. It replaces the `opt-level` of the
 selected profile, however the profile was chosen, and changes nothing else (BP5). `-O2` is the level `release` and
-`bench` use; it does not select them. A level outside 0 to 3 is a usage error, as is an `-O` with no level, and two
+`bench` use; it does not select them. An unknown level is a usage error, as is an `-O` with no level, and two
 `-O` options that name different levels, as `--release` with another `--profile` is. A repeated `-O` with the same
 level is accepted.
 

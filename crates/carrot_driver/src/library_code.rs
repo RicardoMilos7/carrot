@@ -307,7 +307,7 @@ impl Libraries<'_> {
             let flags = format!(
                 "{} {} {checking} {} {}",
                 layers[0].key,
-                opts.opt_level.number(),
+                opts.opt_level.spelling(),
                 opts.debug_assertions,
                 opts.overflow_checks
             );

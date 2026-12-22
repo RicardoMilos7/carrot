@@ -437,7 +437,7 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0120 | Reference or view stored in a struct field, enum variant, or collection |
 | E0121 | Returned reference or view derives from more than one parameter (reported at the signature) |
 | E0122 | Returned reference or view points to a local |
-| E0123 | A view stored in a binding outlives the storage it borrows from (a temporary or a local of an inner block) |
+| E0123 | A view stored in a binding, projected holder, or mutable out parameter would outlive its source (RT5; `m06_conventions/holder_{field_scope,call_scope,caller_escape}`) |
 | E0130 | Derive requirement not met (reported at the offending field or derive clause), or `Copy` written as an impl block instead of `: Copy` |
 | E0131 | A `Drop` implementation that is not exactly one method named `drop` |
 | E0140 | Interface implementation is missing a method (reported at the `impl` line) |

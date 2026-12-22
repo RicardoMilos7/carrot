@@ -344,7 +344,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--jit" if args.command == "run" => args.jit = flag_without_value(a, inline)?,
             "--profile" => args.profile_name = Some(option_value(&mut it, inline, a, "a profile name")?),
             "-O" => {
-                let value = option_value(&mut it, inline, a, "an optimization level from 0 to 3")?;
+                let value = option_value(&mut it, inline, a, "an optimization level (0, 1, 2, 3, s, or z)")?;
                 profile::set_opt_level(&mut args.opt_level, profile::parse_opt_level(&value)?)?;
             }
             "-g" | "--debug-info" => args.debug = flag_without_value(a, inline)?,

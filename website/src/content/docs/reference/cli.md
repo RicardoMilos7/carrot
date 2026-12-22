@@ -367,3 +367,19 @@ The complete behavior of each command is in the repository's specification:
 [lint](https://github.com/RicardoMilos7/carrot/blob/main/spec/lint.md), and
 [packages](https://github.com/RicardoMilos7/carrot/blob/main/spec/packages.md). The
 [language reference](/reference/language-spec/) lists every specification file.
+
+
+## Smaller native or Wasm builds
+
+Use `carrot build --release -Os` to favor smaller code, or `-Oz` for LLVM's more
+aggressive size pipeline. Neither flag changes overflow checks, debug assertions, or
+the selected target. To keep a size build alongside a normal release:
+
+```toml
+[profile.compact]
+inherits = "release"
+opt-level = "z"
+```
+
+Build with `carrot build --profile compact`. Compare the stripped binaries on your
+actual target: optimizing for size may trade throughput for bytes.

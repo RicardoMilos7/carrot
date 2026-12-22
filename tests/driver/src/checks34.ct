@@ -324,6 +324,16 @@ fn check_profiles(_args: &List<String>): i32 {
     checker.check(o2_ir.as_str() != o0_ir.as_str(), "`-O2` did not change the optimized IR")
     checker.check(o2_ir.as_str() == o2_spaced_ir.as_str(), "`-O 2` and `-O2` wrote different IR")
 
+    let os_ir = emit_opt(levels.as_str(), &List<String>.from(["-Os".to_string()]), "os", &mut checker)
+    let oz_ir = emit_opt(levels.as_str(), &List<String>.from(["-O".to_string(), "z".to_string()]), "oz", &mut checker)
+    checker.check(os_ir.contains("optsize"), "`-Os` did not mark definitions for size")
+    checker.check(oz_ir.contains("minsize"), "`-O z` did not request minimum size")
+    let checked_size = run34(&List<String>.from(["run".to_string(), overflow.clone(), "-Oz".to_string()]))
+    checker.check(
+        checked_size.code != Option.Some(0) && err34(&checked_size).contains("attempt to add with overflow"),
+        "`dev -Oz` lost the overflow check",
+    )
+
     let configured = prof_package(work_path.as_str(), "configured", ir_program, "\n[profile.dev]\nopt-level = 2\n")
     let configured_ir = {
         let target = format("{}/configured-default", work_path)

@@ -27,7 +27,7 @@ pub struct ObjectCache {
 
 impl ObjectCache {
     /// The key of a module whose bitcode is `bitcode`, compiled at `level` for `triple`.
-    pub(crate) fn key(&self, bitcode: &[u8], level: u8, triple: &str) -> String {
+    pub(crate) fn key(&self, bitcode: &[u8], level: &str, triple: &str) -> String {
         let mut hash = carrot_sha256::Sha256::new();
         hash.update(format!("{FORMAT}\n{}\nopt {level}\ntriple {triple}\n", self.identity).as_bytes());
         hash.update(bitcode);
@@ -94,14 +94,18 @@ mod tests {
     fn the_key_depends_on_every_input() {
         let dir = scratch("key");
         let cache = cache(&dir);
-        let base = cache.key(b"module", 0, "x86_64-linux");
+        let base = cache.key(b"module", "0", "x86_64-linux");
         assert_eq!(base.len(), 64);
-        assert_eq!(base, cache.key(b"module", 0, "x86_64-linux"));
-        assert_ne!(base, cache.key(b"module!", 0, "x86_64-linux"));
-        assert_ne!(base, cache.key(b"module", 2, "x86_64-linux"));
-        assert_ne!(base, cache.key(b"module", 0, "aarch64-linux"));
+        assert_eq!(base, cache.key(b"module", "0", "x86_64-linux"));
+        assert_ne!(base, cache.key(b"module!", "0", "x86_64-linux"));
+        assert_ne!(base, cache.key(b"module", "2", "x86_64-linux"));
+        assert_ne!(base, cache.key(b"module", "0", "aarch64-linux"));
+        let mut keys = HashSet::new();
+        for level in ["0", "1", "2", "3", "s", "z"] {
+            assert!(keys.insert(cache.key(b"module", level, "x86_64-linux")));
+        }
         let other = ObjectCache { identity: "another-compiler".to_string(), ..cache.clone() };
-        assert_ne!(base, other.key(b"module", 0, "x86_64-linux"));
+        assert_ne!(base, other.key(b"module", "0", "x86_64-linux"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

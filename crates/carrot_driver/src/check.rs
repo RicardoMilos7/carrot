@@ -104,7 +104,7 @@ fn parse(argv: &[String]) -> Result<CheckArgs, String> {
             "--release" => args.release = flag_without_value(a, inline)?,
             "--profile" => args.profile_name = Some(option_value(&mut it, inline, a, "a profile name")?),
             "-O" => {
-                let value = option_value(&mut it, inline, a, "an optimization level from 0 to 3")?;
+                let value = option_value(&mut it, inline, a, "an optimization level (0, 1, 2, 3, s, or z)")?;
                 crate::profile::set_opt_level(&mut args.opt_level, crate::profile::parse_opt_level(&value)?)?;
             }
             "--tests" => args.tests = flag_without_value(a, inline)?,
