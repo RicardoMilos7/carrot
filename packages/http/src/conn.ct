@@ -32,7 +32,6 @@ struct __State {
     stop: Shared<AtomicBool>,
     cut: Shared<AtomicBool>,
     active: Shared<AtomicUsize>,
-    parked: Shared<AtomicUsize>,
 }
 
 priv struct Connection {
@@ -138,7 +137,6 @@ Connection {
             deadline,
             stop,
             state.cut.get(),
-            state.parked.get(),
         )
     }
 
@@ -255,7 +253,6 @@ Connection {
                 deadline,
                 state.cut.get(),
                 state.cut.get(),
-                state.parked.get(),
             ) {
                 Result.Ok(0) => break,
                 Result.Ok(n) => dropped = dropped + n,
@@ -483,7 +480,6 @@ Connection {
                 idle: if streamed { state.config.header_read_timeout } else { Option.None },
                 cancel: state.cut.clone(),
                 never: state.cut.clone(),
-                parked: state.parked.clone(),
                 h2: Option.None,
             }
             let mut body = __request_body(socket, framing, leftover, limit)
@@ -588,7 +584,6 @@ priv fn __setup(state: &__State, fd: i64, peer: String): __H2Setup {
         stop: state.stop.clone(),
         cut: state.cut.clone(),
         active: state.active.clone(),
-        parked: state.parked.clone(),
     }
 }
 

@@ -150,6 +150,7 @@ fn decode<T: Deserialize>(token: str, key: &VerifyingKey, validation: &Validatio
 
 /// Verifies and decodes a compact JWT by looking up its header `kid` in `jwks`.
 ///
+/// A token without a `kid` is checked with the set's key when it has exactly one (OIDC Core 1.0, 10.1).
 /// If the matched JWK specifies an `alg` field, it must match the token header's `alg`.
 fn decode_with_jwks<T: Deserialize>(
     token: str,
@@ -157,13 +158,17 @@ fn decode_with_jwks<T: Deserialize>(
     validation: &Validation,
 ): Result<TokenData<T>, JwtError> {
     let header = jws_decode_header(token)?
-    let kid = match header.kid {
-        Option.Some(k) => k,
-        Option.None => return Result.Err(JwtError.KeyNotFound("JWT header has no 'kid'".to_string())),
-    }
-    let jwk = match jwks.find_by_kid(kid.as_str()) {
-        Option.Some(k) => k,
-        Option.None => return Result.Err(JwtError.KeyNotFound(format("no JWK with kid '{}'", kid))),
+    let jwk = match header.kid {
+        Option.Some(kid) => match jwks.find_by_kid(kid.as_str()) {
+            Option.Some(k) => k,
+            Option.None => return Result.Err(JwtError.KeyNotFound(format("no JWK with kid '{}'", kid))),
+        }
+        Option.None => {
+            if jwks.keys.len() != 1 {
+                return Result.Err(JwtError.KeyNotFound("JWT header has no 'kid'".to_string()))
+            }
+            jwks.keys[0].clone()
+        }
     }
     match jwk.alg.clone() {
         Option.Some(jwk_alg) => {

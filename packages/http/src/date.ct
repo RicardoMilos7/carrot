@@ -99,6 +99,12 @@ fn http_date(when: SystemTime): String {
 /// assert(http.parse_http_date("yesterday").is_none())
 /// ```
 fn parse_http_date(text: str): Option<i64> {
+    // The slices below are by byte, and a client writes this text.
+    for b in text.bytes() {
+        if b >= 128 {
+            return Option.None
+        }
+    }
     let mut parts = List<String>.new()
     for part in text.trim().split(" ") {
         if part.len() > 0 {
@@ -169,7 +175,15 @@ test "http dates parse back" {
         let text = http_date(SystemTime.from_unix_secs(seconds))
         assert_eq(parse_http_date(text.as_str()), Option.Some(seconds))?
     }
-    for bad in ["", "Sun, 06 Nov 1994 08:49:37", "Sun, 06 Foo 1994 08:49:37 GMT", "Sun, 06 Nov 1994 25:00:00 GMT"] {
+    for bad in [
+        "",
+        "Sun, 06 Nov 1994 08:49:37",
+        "Sun, 06 Foo 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 25:00:00 GMT",
+        "Sun, 1é345678 08:49:37 GMT",
+        "Sun, 06 Nov 1994 0é:49:3 GMT",
+        "Sun, é6-Nov-9 08:49:37 GMT",
+    ] {
         assert(parse_http_date(bad).is_none())?
     }
 }

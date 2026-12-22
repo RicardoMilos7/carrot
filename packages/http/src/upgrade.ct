@@ -256,7 +256,6 @@ Upgraded : Read {
             self.transport.set_read_timeout(self.read_timeout)
             return self.transport.read(&mut *buf, max)
         }
-        let parked = AtomicUsize.new(0)
         __read_some(
             &mut self.transport,
             self.fd,
@@ -266,7 +265,6 @@ Upgraded : Read {
             __until(self.read_timeout),
             self.signals.cut.get(),
             self.signals.cut.get(),
-            &parked,
         )
     }
 }
@@ -355,11 +353,10 @@ UpgradedReader : Read {
         let cut = duplex.signals.cut.get()
         // A plain socket is waited for without holding the lock, so a writer is never held up. A TLS connection may
         // hold decrypted bytes the socket no longer shows, so it is polled with short reads and sleeps.
-        let parked = AtomicUsize.new(0)
         let mut pause: u64 = 1
         loop {
             if !duplex.secure {
-                match __wait_readable(duplex.fd, Duration.zero(), deadline, cut, cut, &parked) {
+                match __wait_readable(duplex.fd, Duration.zero(), deadline, cut, cut) {
                     __Waited.Ready => {}
                     __Waited.TimedOut => return Result.Err(__io_stop(IoErrorKind.TimedOut)),
                     __Waited.Cancelled => return Result.Err(__io_stop(IoErrorKind.ConnectionAborted)),

@@ -67,7 +67,7 @@ struct IdTokenClaims : Clone, Eq, Debug, Serialize, Deserialize {
     iss: String,
     /// Subject identifier.
     sub: String,
-    /// Audience (single string form).
+    /// Audience. For a token with several, `validate_id_token` gives the client id, which it found among them.
     #[default] aud: Option<String>,
     /// Expiration time (Unix timestamp in seconds).
     exp: i64,
@@ -122,6 +122,13 @@ struct UserInfo : Clone, Eq, Debug, Serialize, Deserialize {
     #[default] picture: Option<String>,
     /// End-user's locale (e.g. `"en-US"`).
     #[default] locale: Option<String>,
+}
+
+priv fn member(claims: &Map<String, AnyValue>, name: str): Option<AnyValue> {
+    match claims.get(&name.to_string()) {
+        Option.Some(value) => Option.Some((*value).clone()),
+        Option.None => Option.None,
+    }
 }
 
 priv fn parse_alg_name(name: str): Option<Algorithm> {
@@ -515,7 +522,22 @@ OidcClient {
                 }
             }
         }
-        let claims = match lenient.pick<IdTokenClaims>(&data.claims, ID_TOKEN_FIELDS) {
+        let mut members = data.claims.clone()
+        if let Option.Some(AnyValue.Items(audiences)) = member(&data.claims, "aud") {
+            // `decode_with_jwks` found the client id in the array. A token for several parties also has to name this
+            // one as the party it was issued to (OIDC Core 1.0, 3.1.3.7).
+            let issued_to_us = match member(&data.claims, "azp") {
+                Option.Some(AnyValue.Text(party)) => party == self.oauth.client_id,
+                else => false,
+            }
+            if audiences.len() > 1 && !issued_to_us {
+                return Result.Err(
+                    OAuthError.IdToken("a token for several audiences needs this client as 'azp'".to_string()),
+                )
+            }
+            members.insert("aud".to_string(), AnyValue.Text(self.oauth.client_id.clone()))
+        }
+        let claims = match lenient.pick<IdTokenClaims>(&members, ID_TOKEN_FIELDS) {
             Result.Ok(c) => c,
             Result.Err(e) => return Result.Err(OAuthError.IdToken(e)),
         }
@@ -599,4 +621,39 @@ OidcClient {
             Result.Err(e) => Result.Err(OAuthError.InvalidResponse(format("invalid userinfo JSON: {}", e))),
         }
     }
+}
+
+test "an id token may have several audiences, and no kid when the provider has one key" {
+    let raw = "{{\"issuer\":\"i\",\"authorization_endpoint\":\"a\",\"token_endpoint\":\"t\",\"jwks_uri\":\"j\",\"id_token_signing_alg_values_supported\":[\"HS256\"]}}"
+    let mut client = OidcClient.from_metadata(
+        json.from_str<OidcProviderMetadata>(raw).unwrap(),
+        "app",
+        Option.None,
+        Option.None,
+    )
+    let secret = "k".repeat(32)
+    let mut set = JwkSet.new()
+    set.keys.push(jwt.Jwk.from_hmac_secret(secret.as_bytes()))
+    client.jwks = Option.Some(set.clone())
+    let key = set.keys[0].to_signing_key().unwrap()
+    let sign = |aud: str, azp: str|: String {
+        let claims = format("{{\"iss\":\"i\",\"sub\":\"u\",\"aud\":{},{}\"exp\":2000,\"iat\":1000}}", aud, azp)
+        let members = json.from_str<Map<String, AnyValue>>(claims.as_str()).unwrap()
+        jwt.encode(&jwt.JwsHeader.new(Algorithm.HS256), &members, &key).unwrap()
+    }
+    let check = |token: String, client: &mut OidcClient|: Option<String> {
+        client.validate_id_token(token.as_str(), Option.None, Option.Some(1500), 0).ok()?.aud
+    }
+    let app = Option.Some("app".to_string())
+    assert_eq(check(sign("\"app\"", ""), &mut client), app.clone())?
+    assert_eq(check(sign("[\"app\"]", ""), &mut client), app.clone())?
+    assert_eq(check(sign("[\"api\",\"app\"]", "\"azp\":\"app\","), &mut client), app)?
+    assert(check(sign("[\"api\",\"app\"]", ""), &mut client).is_none())?
+    assert(check(sign("[\"api\",\"app\"]", "\"azp\":\"api\","), &mut client).is_none())?
+    assert(check(sign("[\"api\"]", ""), &mut client).is_none())?
+    // With two keys a token has to say which one signed it.
+    let mut two = set.clone()
+    two.keys.push(set.keys[0].clone())
+    client.jwks = Option.Some(two)
+    assert(check(sign("\"app\"", ""), &mut client).is_none())?
 }

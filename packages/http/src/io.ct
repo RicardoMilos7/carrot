@@ -19,12 +19,11 @@ fn __read_some(
     deadline: Option<Instant>,
     cancel: &AtomicBool,
     cancel_too: &AtomicBool,
-    parked: &AtomicUsize,
 ): Result<usize, IoError> {
     let secure = transport.secure.is_some()
     loop {
         if !secure {
-            match __wait_readable(fd, spin, deadline, cancel, cancel_too, parked) {
+            match __wait_readable(fd, spin, deadline, cancel, cancel_too) {
                 __Waited.Ready => {}
                 __Waited.TimedOut => return Result.Err(__io_stop(IoErrorKind.TimedOut)),
                 __Waited.Cancelled => return Result.Err(__io_stop(IoErrorKind.ConnectionAborted)),
@@ -40,7 +39,7 @@ fn __read_some(
             }
         }
         if secure {
-            match __wait_readable(fd, spin, deadline, cancel, cancel_too, parked) {
+            match __wait_readable(fd, spin, deadline, cancel, cancel_too) {
                 __Waited.Ready => {}
                 __Waited.TimedOut => return Result.Err(__io_stop(IoErrorKind.TimedOut)),
                 __Waited.Cancelled => return Result.Err(__io_stop(IoErrorKind.ConnectionAborted)),

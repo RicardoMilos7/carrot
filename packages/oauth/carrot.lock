@@ -20,7 +20,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2feb8720dfeb5e8d630d0fc4a170e5ffe6fc6944795cb103cb0d6c41f4df6a88"
+checksum = "sha256:3cb1326fe83d503888ede07193631d6f086028307310d51f7eee96c14dc4463f"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -34,7 +34,7 @@ dependencies = []
 name = "jwt"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:94c88332bac6319b0dd4c6ffdc6c0fd9c9b34888efcac34476ca62fafaa0f88f"
+checksum = "sha256:0ab4b1ac67c787fe54df3bc3d3e611854e63f6fbbc83aed2138c48a9c0327914"
 dependencies = ["crypto", "json", "x509"]
 
 [[package]]

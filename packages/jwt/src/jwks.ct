@@ -1,6 +1,8 @@
 // Remote JWKS fetching and TTL-based caching (RFC 7517 Section 5).
 
+use std.atomic.AtomicU64
 use std.net.TcpStream
+use std.sync.Shared
 use std.time.SystemTime
 
 use errors.JwtError
@@ -75,7 +77,12 @@ struct JwksCache<F> {
     cached: Option<JwkSet>,
     expires_at: i64,
     fetch_count: u64,
+    // No refetch for an unknown `kid` before this time: anyone can send one.
+    next_miss_at: i64,
 }
+
+// The least time between two refetches for an unknown `kid`.
+const MISS_INTERVAL_SECS: i64 = 30
 
 JwksCache<F> where F: JwksFetcher {
     /// Creates a new `JwksCache` with a custom `JwksFetcher` and default TTL in seconds.
@@ -87,6 +94,7 @@ JwksCache<F> where F: JwksFetcher {
             cached: Option.None,
             expires_at: 0,
             fetch_count: 0,
+            next_miss_at: 0,
         }
     }
 
@@ -115,6 +123,11 @@ JwksCache<F> where F: JwksFetcher {
             }
             Option.None => {}
         }
+        self.refresh(now)
+    }
+
+    // Fetches the set; an error leaves the cached one in place.
+    priv fn refresh(&mut self, now: i64): Result<JwkSet, JwtError> {
         let resp = self.fetcher.fetch(self.url.as_str())?
         let set = JwkSet.from_json(resp.body.as_str())?
         let ttl = match resp.max_age_secs {
@@ -127,16 +140,21 @@ JwksCache<F> where F: JwksFetcher {
         Result.Ok(set)
     }
 
-    /// Looks up a JWK by `kid`. If not found in a cached set, refreshes once in case of key rotation.
+    /// Looks up a JWK by `kid`. If not found in a cached set, refreshes once in case of key rotation, at
+    /// most every 30 seconds: a token with an unknown `kid` costs its sender nothing. A failed refresh keeps the set.
     fn get_key(&mut self, kid: str, now_secs: Option<i64>): Result<Jwk, JwtError> {
+        let now = match now_secs {
+            Option.Some(t) => t,
+            Option.None => SystemTime.now().unix_secs(),
+        }
         let had_cache = self.cached.is_some()
-        let set = self.get_set(now_secs)?
+        let set = self.get_set(Option.Some(now))?
         match set.find_by_kid(kid) {
             Option.Some(jwk) => Result.Ok(jwk),
             Option.None => {
-                if had_cache {
-                    self.invalidate()
-                    let fresh = self.get_set(now_secs)?
+                if had_cache && now >= self.next_miss_at {
+                    self.next_miss_at = now + MISS_INTERVAL_SECS
+                    let fresh = self.refresh(now)?
                     match fresh.find_by_kid(kid) {
                         Option.Some(jwk) => return Result.Ok(jwk),
                         Option.None => {}
@@ -235,4 +253,32 @@ priv fn parse_cache_control_max_age(header_lower: str): Option<u64> {
         }
         Option.None => Option.None,
     }
+}
+
+// Answers with one empty set, then fails.
+priv struct OnceFetcher {
+    calls: Shared<AtomicU64>,
+}
+
+OnceFetcher : JwksFetcher {
+    fn fetch(&self, _url: str): Result<JwksResponse, JwtError> {
+        if self.calls.get().fetch_add(1) > 0 {
+            return Result.Err(JwtError.FetchFailed("down".to_string()))
+        }
+        Result.Ok(JwksResponse { body: "{{\"keys\":[]}}".to_string(), max_age_secs: Option.Some(600) })
+    }
+}
+
+test "unknown key ids refetch at most every 30 seconds and a failed refetch keeps the set" {
+    let calls = Shared.new(AtomicU64.new(0))
+    let mut cache = JwksCache.with_fetcher("http://issuer.test", OnceFetcher { calls: calls.clone() }, 300)
+    cache.get_set(Option.Some(1000))?
+    for i in 0 as i64..29 {
+        assert(cache.get_key("forged", Option.Some(1000 + i)).is_err())?
+    }
+    assert_eq(calls.get().load(), 2)?
+    // The issuer is down, and the keys it gave are still used.
+    assert(cache.get_set(Option.Some(1010)).is_ok())?
+    assert(cache.get_key("forged", Option.Some(1031)).is_err())?
+    assert_eq(calls.get().load(), 3)?
 }

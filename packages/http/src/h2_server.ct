@@ -2088,7 +2088,6 @@ priv fn __h2_reader(
     resume: Channel<bool>,
     closing: Shared<AtomicBool>,
     cut: Shared<AtomicBool>,
-    parked: Shared<AtomicUsize>,
 ) {
     while resume.recv().is_some() {
         let waited = __wait_readable(
@@ -2097,7 +2096,6 @@ priv fn __h2_reader(
             Option.None,
             closing.get(),
             cut.get(),
-            parked.get(),
         )
         if waited != __Waited.Ready {
             break
@@ -2115,7 +2113,6 @@ struct __H2Setup {
     stop: Shared<AtomicBool>,
     cut: Shared<AtomicBool>,
     active: Shared<AtomicUsize>,
-    parked: Shared<AtomicUsize>,
 }
 
 // Serves one HTTP/2 connection. `early` holds the bytes already read, the preface included.
@@ -2131,8 +2128,7 @@ fn __serve_h2<H>(transport: Transport, early: List<u8>, setup: __H2Setup, handle
         let resume = resume.clone()
         let closing = closing.clone()
         let cut = setup.cut.clone()
-        let parked = setup.parked.clone()
-        spawn(|| { __h2_reader(watched, events, resume, closing, cut, parked) })
+        spawn(|| { __h2_reader(watched, events, resume, closing, cut) })
     }
     let limits = setup.config.http2_limits
     let now = Instant.now()

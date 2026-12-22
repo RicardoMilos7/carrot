@@ -377,14 +377,12 @@ Server {
     fn serve<H>(&self, handler: H): Result<(), HttpError> where H: Handler {
         let shared_handler = Shared.new(handler)
         let cut = Shared.new(AtomicBool.new(false))
-        let parked = Shared.new(AtomicUsize.new(0))
         let open = Shared.new(AtomicUsize.new(0))
         let state = Shared.new(__State {
             config: self.config.clone(),
             stop: self.stop.clone(),
             cut: cut.clone(),
             active: self.active.clone(),
-            parked: parked,
         })
         let mut failures: u32 = 0
         let mut broken: Option<HttpError> = Option.None

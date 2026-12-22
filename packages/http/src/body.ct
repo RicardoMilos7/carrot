@@ -37,7 +37,6 @@ struct __BodySocket {
     idle: Option<Duration>,
     cancel: Shared<AtomicBool>,
     never: Shared<AtomicBool>,
-    parked: Shared<AtomicUsize>,
     /// Set for a request of an HTTP/2 stream, whose body the connection task passes on; `transport` then holds no
     /// stream.
     h2: Option<__H2Body>,
@@ -118,7 +117,6 @@ fn __h2_request_body(
         idle: idle,
         cancel: cut.clone(),
         never: cut,
-        parked: Shared.new(AtomicUsize.new(0)),
         h2: Option.Some(source),
     }
     RequestBody {
@@ -156,7 +154,6 @@ __BodySocket : Read {
             deadline,
             self.cancel.get(),
             self.never.get(),
-            self.parked.get(),
         )
     }
 }

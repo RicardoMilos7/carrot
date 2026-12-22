@@ -132,7 +132,7 @@ One read buffer and one write buffer live as long as a connection. Responses to 
 
 Before a connection waits for its next request in the reactor, it looks for data for up to `busy_poll` (default 100 µs), yielding its task in between. `Duration.zero()` turns this off. This raises throughput on busy connections at the cost of CPU time for that long after each response. A parked connection wakes at least every 250 ms to see a shutdown.
 
-On Windows the reactor holds at most 256 waits in the process. The server keeps at most 200 connections parked in it and polls the rest with sleeps of up to 16 ms, so beyond 200 idle connections latency rises and nothing fails.
+Every idle connection waits in the reactor, on Windows too, where the reactor has no limit on its waits (`spec/io.md`).
 
 ### HS13: Request Bodies
 
