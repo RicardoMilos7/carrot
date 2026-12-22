@@ -1,0 +1,384 @@
+//! Resident, local analysis service. Requests use bounded newline-delimited JSON and reload the workspace
+//! graph from disk before reusing a database. This initial protocol deliberately analyzes code only: build
+//! scripts, code generation and running programs stay in the normal CLI path.
+use carrot_lsp::json::Json;
+use carrot_query::{Db, EntryMode, Options, package};
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const MAX_REQUEST: u64 = 64 * 1024;
+const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
+const PROTOCOL: u32 = 1;
+
+#[derive(Default)]
+struct Resident {
+    current: Option<(String, Db)>,
+}
+
+/// The graph must match, even if the entry path did not change. Compare the structure that Db consumes,
+/// including generated source text; ordinary disk source texts are refreshed independently. An edit that
+/// adds or removes an import, file or package cannot reuse the old layout.
+fn shape(path: &Path, mode: EntryMode, release: bool, workspace: &package::Workspace) -> String {
+    let mut sha = carrot_sha256::Sha256::new();
+    let mut field = |s: &str| {
+        sha.update(&(s.len() as u64).to_le_bytes());
+        sha.update(s.as_bytes());
+    };
+    field(&format!("{:?}:{mode:?}:{release}:{}:{}", path, workspace.entry_package, workspace.entry_module));
+    for p in &workspace.packages {
+        field(&format!(
+            "{:?}",
+            (
+                &p.name,
+                &p.dir,
+                &p.deps,
+                &p.build_allow,
+                &p.link_libs,
+                p.root_module,
+                &p.lint,
+                &p.lib,
+                &p.rust,
+                p.edition
+            )
+        ));
+        field(&p.modules.len().to_string());
+        for m in &p.modules {
+            field(&format!("{:?}", (&m.path, &m.file)));
+            // Generated and embedded source is part of the layout. Never retain a stale generated module.
+            match &m.text {
+                Some(std::borrow::Cow::Borrowed(_)) => field("compiler-embedded"),
+                Some(std::borrow::Cow::Owned(text)) => {
+                    field("generated");
+                    field(text);
+                }
+                None => field("disk"),
+            }
+        }
+    }
+    sha.finish_hex()
+}
+
+impl Resident {
+    fn analyze(&mut self, req: &Json) -> Result<Json, String> {
+        let path = PathBuf::from(req.get("path").as_str().ok_or("path is required")?);
+        if !path.is_absolute() {
+            return Err("analysis path must be absolute".into());
+        }
+        let path = path.canonicalize().map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+        let mode = match req.get("mode").as_str().unwrap_or("check") {
+            "check" => EntryMode::Build,
+            "test" => EntryMode::Test,
+            other => return Err(format!("unsupported analysis mode `{other}`")),
+        };
+        let release = req.get("release").as_bool().unwrap_or(false);
+        let workspace = package::load_selected(&path, mode, &Default::default())?;
+        // Unlike the driver this endpoint never invokes scripts or foreign build tools. Refuse projects
+        // that require them rather than report a misleading successful build check.
+        for p in &workspace.packages {
+            if p.dir.as_ref().is_some_and(|dir| dir.join("build.ct").exists()) || !p.rust.crates.is_empty() {
+                return Err("build scripts and Rust interop require the standalone compiler".into());
+            }
+        }
+        let identity = shape(&path, mode, release, &workspace);
+        let reused = self.current.as_ref().is_some_and(|(key, _)| key == &identity);
+        if !reused {
+            self.current = None;
+            let options = Options {
+                mode,
+                release,
+                overflow_checks: !release,
+                debug_assertions: !release,
+                jobs: 1,
+                lazy_methods: true,
+                ..Options::default()
+            };
+            self.current = Some((identity, Db::from_workspace(&workspace, &Default::default(), options)?));
+        }
+        let (_, db) = self.current.as_mut().expect("created resident database");
+        if reused {
+            // Read all ordinary sources before mutating any of them; an error must not leave a partial update.
+            let changes = workspace
+                .packages
+                .iter()
+                .flat_map(|p| &p.modules)
+                .filter(|m| m.text.is_none())
+                .map(|m| {
+                    let file = m.file.display().to_string();
+                    let text = std::fs::read_to_string(&m.file).map_err(|e| format!("cannot read {file}: {e}"))?;
+                    Ok((package::source_path_text(&m.file), text))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            for (file, text) in changes {
+                db.set_file(&file, &text);
+            }
+        }
+        let analysis = db.analyze().map_err(|e| e.to_string())?;
+        let stats = db.stats();
+        Ok(Json::obj()
+            .with("ok", !analysis.diagnostics.has_errors())
+            .with("diagnostics", analysis.diagnostics.render(db.sources()))
+            .with("revision", analysis.revision)
+            .with("reused_workspace", reused)
+            .with("files_parsed", stats.files_parsed.len())
+            .with("body_checks", stats.body_checks)
+            .with("bodies_reused", stats.bodies_reused)
+            .with("memory_reused", stats.memory_reused))
+    }
+
+    fn respond(&mut self, req: &Json) -> (Json, bool) {
+        let id = req.get("id").clone();
+        let version = crate::version_text();
+        let base = Json::obj().with("id", id).with("protocol", PROTOCOL).with("compiler", version.clone());
+        let method = req.get("method").as_str().unwrap_or("");
+        if method == "hello" {
+            return (base.with("result", Json::obj().with("ok", true)), false);
+        }
+        if req.get("protocol").as_u32() != Some(PROTOCOL) || req.get("compiler").as_str() != Some(&version) {
+            return (base.with("error", "incompatible compiler or protocol"), false);
+        }
+        match method {
+            "analyze" => match self.analyze(req) {
+                Ok(result) => (base.with("result", result), false),
+                Err(error) => (base.with("error", error), false),
+            },
+            "stop" => (base.with("result", Json::obj().with("ok", true)), true),
+            _ => (base.with("error", "unknown daemon method"), false),
+        }
+    }
+}
+
+/// A request is at most 64 KiB, including its newline. Refuse a longer frame without allocating it.
+fn line(input: &mut impl BufRead, limit: u64) -> io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    let count = input.take(limit + 1).read_until(b'\n', &mut bytes)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if count as u64 > limit || bytes.last() != Some(&b'\n') {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid or oversized daemon frame"));
+    }
+    String::from_utf8(bytes).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn serve_stream(state: &mut Resident, input: &mut impl BufRead, output: &mut impl Write) -> io::Result<bool> {
+    while let Some(text) = line(input, MAX_REQUEST)? {
+        let (response, stop) = match Json::parse(&text) {
+            Ok(req) => state.respond(&req),
+            Err(error) => (Json::obj().with("error", error), false),
+        };
+        let text = response.to_text();
+        if text.len() as u64 >= MAX_RESPONSE {
+            writeln!(output, "{{\"error\":\"daemon response too large\"}}")?;
+        } else {
+            writeln!(output, "{text}")?;
+        }
+        output.flush()?;
+        if stop {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+mod local {
+    use super::*;
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::{Duration, Instant};
+
+    fn socket() -> Result<PathBuf, String> {
+        let home = package::home_dir().ok_or("cannot find CARROT_HOME")?;
+        let dir = home.join("daemon");
+        fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let meta = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+            return Err("daemon directory must be a real owner-only directory (0700)".into());
+        }
+        Ok(dir.join("analysis.sock"))
+    }
+
+    fn request(path: &Path, method: &str, target: Option<&Path>, test: bool) -> Result<Json, String> {
+        let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(Duration::from_secs(120))).map_err(|e| e.to_string())?;
+        stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+        let mut req = Json::obj()
+            .with("id", 1u32)
+            .with("method", method)
+            .with("protocol", PROTOCOL)
+            .with("compiler", crate::version_text());
+        if let Some(target) = target {
+            req = req.with("path", package::source_path_text(target)).with("mode", if test { "test" } else { "check" });
+        }
+        writeln!(stream, "{}", req.to_text()).map_err(|e| e.to_string())?;
+        let text = line(&mut io::BufReader::new(&stream), MAX_RESPONSE)
+            .map_err(|e| e.to_string())?
+            .ok_or("daemon closed connection")?;
+        let response = Json::parse(&text)?;
+        if response.get("id").as_u32() != Some(1)
+            || response.get("protocol").as_u32() != Some(PROTOCOL)
+            || response.get("compiler").as_str() != Some(&crate::version_text())
+        {
+            return Err("daemon version or response ID mismatch".into());
+        }
+        if let Some(error) = response.get("error").as_str() {
+            return Err(error.into());
+        }
+        Ok(response.get("result").clone())
+    }
+
+    fn serve(path: &Path) -> Result<(), String> {
+        // Only a private directory is allowed; bind without unlinking an existing endpoint, even if stale.
+        let listener = UnixListener::bind(path).map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.to_path_buf());
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        let mut state = Resident::default();
+        for connection in listener.incoming() {
+            let mut connection = connection.map_err(|e| e.to_string())?;
+            connection.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+            connection.set_write_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
+            let mut reader = io::BufReader::new(connection.try_clone().map_err(|e| e.to_string())?);
+            // A single client request is serialized; close after the reply so idle clients cannot hold the daemon.
+            match line(&mut reader, MAX_REQUEST) {
+                Ok(Some(text)) => {
+                    let (response, stop) = match Json::parse(&text) {
+                        Ok(req) => state.respond(&req),
+                        Err(error) => (Json::obj().with("error", error), false),
+                    };
+                    let text = response.to_text();
+                    if text.len() as u64 >= MAX_RESPONSE {
+                        let _ = writeln!(connection, "{{\"error\":\"daemon response too large\"}}");
+                    } else {
+                        let _ = writeln!(connection, "{text}");
+                    }
+                    if stop {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn run(args: &[String]) -> Result<ExitCode, String> {
+        let path = socket()?;
+        match args {
+            [cmd] if cmd == "serve" => {
+                serve(&path)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            [cmd] if cmd == "start" => {
+                if request(&path, "hello", None, false).is_ok() {
+                    println!("daemon already running");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                // Clean only a verified socket left by a dead daemon in the private directory. Do not remove
+                // another compiler's active/incompatible endpoint or arbitrary filesystem entries.
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(&path) {
+                        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                            fs::remove_file(&path).map_err(|e| e.to_string())?
+                        }
+                        _ => return Err("daemon socket is active or inaccessible".into()),
+                    },
+                    Ok(_) => return Err("daemon path already exists and is not a socket".into()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+                let log_path = path.with_file_name(format!("startup-{}.log", std::process::id()));
+                let log = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&log_path)
+                    .map_err(|e| e.to_string())?;
+                struct RemoveLog(PathBuf);
+                impl Drop for RemoveLog {
+                    fn drop(&mut self) {
+                        let _ = fs::remove_file(&self.0);
+                    }
+                }
+                let _log = RemoveLog(log_path.clone());
+                let mut child = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+                    .args(["daemon", "serve"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(log)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                let until = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if request(&path, "hello", None, false).is_ok() {
+                        println!("daemon started");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                        let mut detail = String::new();
+                        if let Ok(file) = fs::File::open(&log_path) {
+                            let _ = file.take(16 * 1024).read_to_string(&mut detail);
+                        }
+                        return Err(format!("daemon exited during startup: {}", detail.trim()));
+                    }
+                    if Instant::now() >= until {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("daemon startup timed out".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+            [cmd] if cmd == "status" => {
+                request(&path, "hello", None, false)?;
+                println!("daemon running");
+                Ok(ExitCode::SUCCESS)
+            }
+            [cmd] if cmd == "stop" => {
+                request(&path, "stop", None, false)?;
+                println!("daemon stopped");
+                Ok(ExitCode::SUCCESS)
+            }
+            [cmd, target] if cmd == "check" || cmd == "test-check" => {
+                let target = Path::new(target).canonicalize().map_err(|e| e.to_string())?;
+                let result = request(&path, "analyze", Some(&target), cmd == "test-check")?;
+                println!("{}", result.to_text());
+                Ok(if result.get("ok").as_bool() == Some(true) { ExitCode::SUCCESS } else { ExitCode::from(1) })
+            }
+            _ => Err("usage: carrot daemon start|status|stop|serve [--stdio]|check PATH|test-check PATH".into()),
+        }
+    }
+}
+
+pub(crate) fn run(args: &[String]) -> ExitCode {
+    let result = if args == ["serve", "--stdio"] {
+        serve_stream(&mut Resident::default(), &mut io::stdin().lock(), &mut io::stdout().lock())
+            .map(|_| ExitCode::SUCCESS)
+            .map_err(|e| e.to_string())
+    } else {
+        #[cfg(unix)]
+        {
+            local::run(args)
+        }
+        #[cfg(not(unix))]
+        {
+            Err("this platform currently supports `carrot daemon serve --stdio` only".into())
+        }
+    };
+    result.unwrap_or_else(|error| {
+        eprintln!("daemon: {error}");
+        ExitCode::from(1)
+    })
+}

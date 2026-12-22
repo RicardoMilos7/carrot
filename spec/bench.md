@@ -185,3 +185,11 @@ bench binaries and nothing else.
 | Baselines: save, compare, regression, missing, versions | `carrot_test_driver check_bench`, unit tests in `bench_runner.rs` |
 | `--profile-time` | `carrot_test_driver check_bench` |
 | `carrot fmt` lays out bench items | `tests/fmt/exprs` (golden), `carrot_test_driver check_fmt` |
+
+### Separate, one-iteration operation probe (#2036)
+
+`carrot bench --metrics` keeps the timed binary unchanged and builds a separate instrumented executable.
+Each selected bench is timed normally, then invoked once in a fresh process for its allocation, requested-byte,
+and nonempty compiler buffer-copy counts. Budgets have the same inclusive per-invocation meaning as for
+`carrot test`. JSON exposes unavailable metrics, including retired instructions on unsupported hosts, as
+`null`, never zero. Measurements describe Carrot runtime requests, not allocator internals or foreign code.

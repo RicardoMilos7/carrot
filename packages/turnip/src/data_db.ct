@@ -206,13 +206,19 @@ priv fn placeholders(dialect: Dialect, text: str): String {
             quoted = !quoted
         }
         if c == '?' && !quoted {
-            n += 1
+            // Dialect.placeholder takes a zero-based index ($1 for the first binding).
             out.push_str(dialect.placeholder(n).as_str())
+            n += 1
         } else {
             out.push(c)
         }
     }
     out
+}
+
+test "portable SQL numbers the first PostgreSQL placeholder from one" {
+    assert_eq(placeholders(Dialect.Postgres, "SELECT ?, '?', ?").as_str(), "SELECT $1, '?', $2")?
+    assert_eq(placeholders(Dialect.Mysql, "SELECT ?").as_str(), "SELECT ?")?
 }
 
 // The connection of a request's transaction, begun by the first `Tx` of the request.

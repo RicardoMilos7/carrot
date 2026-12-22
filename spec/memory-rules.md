@@ -217,9 +217,12 @@ operand that is a reference to an integer, a float, `bool`, or `char` through th
 (`a + b` for `a: &i32`; `operators.md` OP15, issue #1249); a write through a reference is always spelled `*r`.
 Tests: `m06_conventions/unit/src/references_basic`.
 
-**RF2 Liveness.** A borrow is live from where it is created to the last use of the reference or of any value derived
-from it. It is not tied to a scope. Stage 0 computes liveness per top-level statement, so a use anywhere inside a loop
-keeps the loan live for the whole loop; that is conservative, not a full CFG analysis.
+**RF2 Liveness.** A named reference or other view holder is live from its definition to its last reachable
+use, including its use through another holder, an evaluated argument, or an observing destructor.
+The checker solves liveness on the body's operation control-flow graph: branches join, a loop has a
+backedge, and labelled or early exits target their own successor. A new loan stored near the bottom
+of a loop can therefore conflict with an access near the beginning of a later iteration.
+Tests: `holder_cfg_last_use`, `holder_loop_carried` in `tests/m06_conventions`.
 For a plain boolean `if` whose condition consists only of known built-in reads, views, and scalar predicates,
 a temporary loan created in the condition and held by no binding or task ends once the **whole** condition
 has been evaluated, before either branch. This also applies to such an `if` inside a loop; it changes

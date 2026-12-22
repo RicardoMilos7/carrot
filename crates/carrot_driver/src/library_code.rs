@@ -307,13 +307,13 @@ fn store_archive(
     let path = cache_destination(&archive_name(stem, &text))?;
     // The manifest goes last. Renaming avoids copying large objects when the
     // temporary directory and cache share a filesystem.
-    library::store(&path, |staged| {
+    let published = library::store_or_raced(&path, |staged| {
         std::fs::rename(&built, staged)
             .or_else(|_| std::fs::copy(&built, staged).map(|_| ()))
             .map_err(|e| e.to_string())
     })?;
     // store() tolerates competing writers, but not a damaged object with a matching name.
-    if built.exists() && archive_digest(&path).ok().as_ref() != Some(&manifest.archive_digest) {
+    if !published && archive_digest(&path).ok().as_ref() != Some(&manifest.archive_digest) {
         return Err("could not publish verified archive in the user cache".into());
     }
     store(stem, &text)?;

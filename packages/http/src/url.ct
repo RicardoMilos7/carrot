@@ -1,5 +1,7 @@
 // HTTP and HTTPS URL parsing and reference resolution.
 
+priv use std.net.SocketAddr
+
 priv use errors.{HttpError, __bad_url}
 
 // ----- URLs ----------------------------------------------------------------------------------------------------
@@ -100,7 +102,7 @@ priv fn __remove_dot_segments(path: str): String {
 }
 
 Url {
-    /// Reads an absolute `http` or `https` URL (HC1). The userinfo (`user:password@`), an IPv6 literal, a space, a
+    /// Reads an absolute `http` or `https` URL (HC1). The userinfo (`user:password@`), a space, a
     /// control character, and a non-ASCII byte are rejected; an empty path becomes `/`.
     ///
     /// ```
@@ -138,35 +140,69 @@ Url {
         if authority.find('@').is_some() {
             return Result.Err(__bad_url("a user name and password in the URL are not supported", text))
         }
-        if authority.starts_with("[") {
-            return Result.Err(__bad_url("IPv6 addresses are not supported", text))
-        }
         let default_port: u16 = if scheme.as_str() == "https" { 443 } else { 80 }
-        let mut host_text = authority
         let mut port = default_port
-        match authority.rfind(':') {
-            Option.Some(colon) => {
+        let mut host = String.new()
+        if authority.starts_with("[") {
+            let end = match authority.find(']') {
+                Option.Some(i) => i,
+                Option.None => return Result.Err(__bad_url("an IPv6 host needs a closing bracket", text)),
+            }
+            let literal = authority[1..end]
+            let rest = authority[end + 1..authority.len()]
+            if rest.len() > 0 {
+                if !rest.starts_with(":") {
+                    return Result.Err(__bad_url("unexpected text after the IPv6 host", text))
+                }
+                port = Url.parse_port(rest[1..rest.len()], text)?
+            }
+            // In a URI, the percent sign introducing a numeric zone is escaped as %25.
+            let socket_host = match literal.find('%') {
+                Option.Some(i) => {
+                    let zone = literal[i..literal.len()]
+                    if !zone.starts_with("%25") {
+                        return Result.Err(__bad_url("escape the zone separator as %25", text))
+                    }
+                    format("{}%{}", literal[0..i], zone[3..zone.len()])
+                }
+                Option.None => literal.to_string(),
+            }
+            let numeric = SocketAddr
+                .parse(format("[{}]:{}", socket_host, port).as_str())
+                .map_err(|_e| __bad_url("invalid IPv6 literal or zone", text))?
+            host = numeric.ip_addr().to_text()
+            if numeric.scope_id() != 0 {
+                host.push_str(format("%{}", numeric.scope_id()).as_str())
+            }
+        } else {
+            let mut host_text = authority
+            if let Option.Some(colon) = authority.rfind(':') {
                 host_text = authority[0..colon]
                 let digits = authority[colon + 1..authority.len()]
                 if digits.len() > 0 {
                     port = Url.parse_port(digits, text)?
                 }
             }
-            Option.None => {}
-        }
-        if host_text.len() == 0 {
-            return Result.Err(__bad_url("the host is missing", text))
-        }
-        for b in host_text.bytes() {
-            let ok =
-                (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95
-            if !ok {
-                return Result.Err(__bad_url("the host has a character a host name cannot have", text))
+            if host_text.len() == 0 {
+                return Result.Err(__bad_url("the host is missing", text))
             }
+            for b in host_text.bytes() {
+                let ok =
+                    (b >= 48 && b <= 57)
+                    || (b >= 65 && b <= 90)
+                    || (b >= 97 && b <= 122)
+                    || b == 45
+                    || b == 46
+                    || b == 95
+                if !ok {
+                    return Result.Err(__bad_url("the host has a character a host name cannot have", text))
+                }
+            }
+            host = host_text.to_ascii_lowercase()
         }
         let (raw_path, query) = __split_query(tail)
         let path = if raw_path.len() == 0 { "/".to_string() } else { raw_path }
-        Result.Ok(Url { scheme: scheme, host: host_text.to_ascii_lowercase(), port: port, path: path, query: query })
+        Result.Ok(Url { scheme: scheme, host: host, port: port, path: path, query: query })
     }
 
     priv fn parse_port(digits: str, text: str): Result<u16, HttpError> {
@@ -217,11 +253,23 @@ Url {
     /// assert_eq(http.Url.parse("http://example.test:8080/x").unwrap().authority().as_str(), "example.test:8080")
     /// ```
     fn authority(&self): String {
+        let host = self.wire_host()
         if self.port == self.default_port() {
-            self.host.clone()
+            host
         } else {
-            format("{}:{}", self.host, self.port)
+            format("{}:{}", host, self.port)
         }
+    }
+
+    priv fn wire_host(&self): String {
+        if self.host.contains(":") {
+            let host = self.host.as_str()
+            if let Option.Some(zone) = host.find('%') {
+                return format("[{}%25{}]", host[0..zone], host[zone + 1..host.len()])
+            }
+            return format("[{}]", host)
+        }
+        self.host.clone()
     }
 
     /// `host:port`, the address a connection is made to.
@@ -231,7 +279,11 @@ Url {
     /// assert_eq(http.Url.parse("http://example.test/").unwrap().address().as_str(), "example.test:80")
     /// ```
     fn address(&self): String {
-        format("{}:{}", self.host, self.port)
+        if self.host.contains(":") {
+            format("[{}]:{}", self.host, self.port)
+        } else {
+            format("{}:{}", self.host, self.port)
+        }
     }
 
     /// The path and query: the target of the request line.
@@ -255,7 +307,7 @@ Url {
     /// assert_eq(http.Url.parse("http://example.test:8080/a").unwrap().origin().as_str(), "http://example.test:8080")
     /// ```
     fn origin(&self): String {
-        format("{}://{}:{}", self.scheme, self.host, self.port)
+        format("{}://{}:{}", self.scheme, self.wire_host(), self.port)
     }
 
     /// Whether `other` has the same scheme, host, and port: the test a redirect makes before it keeps credentials.
@@ -342,5 +394,18 @@ Url {
 Url : Display {
     fn fmt(&self, f: &mut Formatter) {
         f.pad_plain(self.to_text().as_str())
+    }
+}
+
+test "IPv6 URL keeps wire brackets separate from a socket host and numeric zone" {
+    let literal = Url.parse("https://[0:0:0:0:0:0:0:1]:8443/path").unwrap()
+    assert_eq(literal.host.as_str(), "::1")?
+    assert_eq(literal.authority().as_str(), "[::1]:8443")?
+    assert_eq(literal.origin().as_str(), "https://[::1]:8443")?
+    let zone = Url.parse("http://[fe80::a%254]/").unwrap()
+    assert_eq(zone.address().as_str(), "[fe80::a%4]:80")?
+    assert_eq(zone.authority().as_str(), "[fe80::a%254]")?
+    for bad in ["http://[127.0.0.1]/", "http://[::1]junk/", "http://[::1", "http://::1/", "http://[::1]:/"] {
+        assert(Url.parse(bad).is_err())?
     }
 }

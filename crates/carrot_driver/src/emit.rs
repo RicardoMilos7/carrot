@@ -70,6 +70,7 @@ pub(crate) struct Emit {
     pub(crate) skip_link: bool,
     /// A static profile inspects the final LLVM module before it is freed; never set by ordinary builds.
     pub(crate) safety_report: Option<PathBuf>,
+    pub(crate) runtime_metrics: bool,
 }
 
 impl Emit {

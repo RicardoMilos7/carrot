@@ -540,11 +540,15 @@ pub enum RtOp {
     NetLastPeer,
     /// `__net_last_error() -> i32`: the system code of the last failed socket primitive on this thread.
     NetLastError,
+    /// Receives a datagram and writes the sender into 32 bytes of caller-owned storage.
+    NetRecvFromAddr,
+    /// Writes the local (0) or peer (1) address into 32 bytes of caller-owned storage.
+    NetName,
 }
 
 impl RtOp {
     /// Every primitive, with the name `std` calls it by.
-    pub const ALL: [(&'static str, RtOp); 53] = [
+    pub const ALL: [(&'static str, RtOp); 55] = [
         ("__thread_start", RtOp::ThreadStart),
         ("__thread_yield", RtOp::ThreadYield),
         ("__mutex_new", RtOp::MutexNew),
@@ -598,6 +602,8 @@ impl RtOp {
         ("__net_peer_addr", RtOp::NetPeerAddr),
         ("__net_last_peer", RtOp::NetLastPeer),
         ("__net_last_error", RtOp::NetLastError),
+        ("__net_recv_from_addr", RtOp::NetRecvFromAddr),
+        ("__net_name", RtOp::NetName),
     ];
 
     /// Whether the primitive consumes an owned closure argument.

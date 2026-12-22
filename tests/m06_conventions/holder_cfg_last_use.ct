@@ -1,0 +1,19 @@
+//@ run
+//> old
+//> new
+
+fn work(left: bool) {
+    let mut source = String.from("old")
+    let view = source.as_str()
+    if left {
+        println(view)
+    } else {
+        source = String.from("new")
+        println(source.as_str())
+    }
+}
+
+fn main() {
+    work(true)
+    work(false)
+}

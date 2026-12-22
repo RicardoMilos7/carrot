@@ -198,6 +198,7 @@ struct Outcome {
     pub(super) repeat_summary: Option<String>,
     /// Dynamic subtests recorded during this test (#1229).
     pub(super) subtests: Vec<SubtestOutcome>,
+    pub(super) metrics: Option<crate::perf_metrics::Metrics>,
 }
 
 /// One compiled package: its test binary and the tests inside it.
@@ -302,6 +303,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let emit_metrics = crate::emit::Emit { runtime_metrics: true, ..Default::default() };
     let options = CompileOptions {
         profile: args.profile.clone(),
         debug: args.debug,
@@ -312,9 +314,9 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         pgo_generate: args.pgo_generate,
         pgo_use: args.pgo_use.as_deref(),
         emit_ir: args.emit_ir.as_deref(),
-        emit: None,
+        emit: args.metrics.then_some(&emit_metrics),
         check_only: false,
-        incremental: true,
+        incremental: !args.metrics,
         link_libs: &args.link_libs,
         mode: EntryMode::Test,
         diagnostics: &args.diagnostics,
@@ -536,11 +538,18 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         .map(|(index, _)| index)
         .collect();
     if !doc_indices.is_empty() {
-        let built =
-            match doc_tests::build(&binaries.path, &doc_indices, &plan.tests, &options, args.jobs, stream.as_ref()) {
-                Ok(built) => built,
-                Err(code) => return code,
-            };
+        let uninstrumented = CompileOptions { emit: None, ..options.clone() };
+        let built = match doc_tests::build(
+            &binaries.path,
+            &doc_indices,
+            &plan.tests,
+            &uninstrumented,
+            args.jobs,
+            stream.as_ref(),
+        ) {
+            Ok(built) => built,
+            Err(code) => return code,
+        };
         for (index, built) in built {
             match built {
                 doc_tests::Built::Exe(exe) => plan.tests[index].case.run = Run::DocExe(exe),
@@ -1460,7 +1469,12 @@ fn run_one(
             note = Some(format!("{count} soft assertion(s) failed"));
         }
     }
-    Ok(Outcome { passed: note.is_none(), stdout, stderr, note, duration, subtests, ..Outcome::default() })
+    let metrics =
+        if args.metrics && matches!(run, Run::Block { .. }) { crate::perf_metrics::take(&mut stderr) } else { None };
+    if note.is_none() && matches!(run, Run::Block { .. }) {
+        note = args.metric_limits.failure(metrics);
+    }
+    Ok(Outcome { passed: note.is_none(), stdout, stderr, note, duration, subtests, metrics, ..Outcome::default() })
 }
 
 /// Whether a fuzz replay passed: the target must finish on the input (FZ6). A panic or a sanitizer report is the

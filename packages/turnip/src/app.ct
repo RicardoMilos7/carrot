@@ -1,3 +1,4 @@
+priv use std.net
 // The application (TN1, TN7, TN16, TN17): what you register, how it is checked and built, and how it runs.
 
 use std.anyerror
@@ -682,7 +683,7 @@ App {
         }
         let server_config = server_config(config.get()).map_err(problem)?
         let log_sink = handler.state.get().log_sink.clone()
-        let addr = format("{}:{}", host, port)
+        let addr = listen_address(host.as_str(), port)
         let server = http.Server.with_config(addr.as_str(), server_config)?
         signals.install(server.shutdown_handle())
         let background = Handler { state: handler.state.clone() }
@@ -790,25 +791,33 @@ priv fn problem(message: String): StartError {
     StartError { message }
 }
 
-// Refuses an IPv6 address with the reason: the sockets of `std.net` are IPv4 only (spec/io.md).
+// Host and port are separate config properties. Accept bracketed and unbracketed IPv6; never treat
+// a colon in a hostname as part of the numeric port.
+priv fn listen_address(host: str, port: u16): String {
+    if host.contains(":") && !host.starts_with("[") {
+        format("[{}]:{}", host, port)
+    } else {
+        format("{}:{}", host, port)
+    }
+}
+
 priv fn listen_host(host: str): Result<(), String> {
-    if host.contains(":") {
-        return Result.Err(
-            format(
-                "`server.host` is `{}`, but it takes an IPv4 address or a name, without a port; `0.0.0.0` is every interface",
-                host,
-            ),
-        )
+    if host.contains(":") || host.starts_with("[") || host.ends_with("]") {
+        if net.SocketAddr.parse(listen_address(host, 0).as_str()).is_err() {
+            return Result.Err(
+                format("invalid `server.host` '{}'; use an IPv4/IPv6 address or hostname, not a port", host),
+            )
+        }
     }
     Result.Ok(())
 }
 
-test "an IPv6 listen address is refused with the reason" {
-    for host in ["::", "[::1]", "127.0.0.1:80"] {
-        assert(listen_host(host).is_err())?
-    }
-    for host in ["0.0.0.0", "127.0.0.1", "localhost"] {
+test "listen host accepts both address families without conflating a port" {
+    for host in ["::", "::1", "[::1]", "fe80::1%12", "0.0.0.0", "127.0.0.1", "localhost"] {
         assert(listen_host(host).is_ok())?
+    }
+    for host in ["127.0.0.1:80", "[::1]:80", "[::1", "bad:hostname"] {
+        assert(listen_host(host).is_err())?
     }
 }
 

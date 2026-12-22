@@ -91,3 +91,10 @@ fn transitive_mutation_summary_preserves_only_disjoint_borrows_and_invalidates_c
     let changed = db.analyze().unwrap();
     assert!(render(&db, &changed).contains("error[E0111]"));
 }
+
+#[test]
+fn holder_liveness_follows_branches_and_iteration_backedges() {
+    assert_eq!(report(include_str!("../../../tests/m06_conventions/holder_cfg_last_use.ct")), "");
+    let err = report(include_str!("../../../tests/m06_conventions/holder_loop_carried.ct"));
+    assert_eq!(err.matches("error[E0111]").count(), 1, "{err}");
+}

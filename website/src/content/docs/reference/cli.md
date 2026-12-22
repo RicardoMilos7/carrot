@@ -399,3 +399,20 @@ bounds, overflow, division or shift failure paths. This mode does **not** run th
 release pipeline, or `--max-checks 12` to fail a CI step above twelve surviving panic/check sites.
 Keep the target and profile identical when comparing. Zero sites in a function is not a proof of panic freedom:
 indirect calls and platform runtime routines are not analyzed. Spills without backend evidence appear as null.
+
+
+To guard a hot path without relying on wall-clock timing, run `carrot test --max-heap-allocs 0`, or
+`carrot bench --metrics --save-baseline main` followed by `carrot bench --baseline main --fail-on-regression 5`.
+An allocation budget is per test or bench invocation, not the sum of the suite. `--max-heap-bytes` limits
+requested bytes and `--max-buffer-copies` limits nonempty copy operations. For benches, counters come from
+one invocation of a separate executable; they never include warmup or change the timed binary.
+Use `--format json` for named metrics; a metric that could not be collected is `null`, not zero.
+
+## Resident analysis service (experimental)
+
+On Unix, start a local analysis process with `carrot daemon start`, inspect a program with
+`carrot daemon check path/to/app.ct`, inspect a package's test declarations with `carrot daemon test-check path/to/package`,
+and stop it with `carrot daemon stop`. JSON replies include diagnostics and body-reuse counts. The process refreshes source
+files and the dependency graph before each analysis; it runs no build scripts, executable programs or tests. On Windows,
+`carrot daemon serve --stdio` supports the same bounded JSON protocol for embedding. See QL14 in the query specification
+for the protocol and its current limitations; normal `carrot check`, watch and build/run are unchanged at this stage.

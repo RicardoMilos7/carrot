@@ -169,12 +169,16 @@ fn rt_sig(op: RtOp, globals: &Globals) -> Signature {
             }
             (params, i64_ty())
         }
-        RtOp::NetRecv | RtOp::NetRecvFrom => {
+        RtOp::NetName => (vec![plain(i64_ty()), plain(i32_ty()), plain(ptr())], i64_ty()),
+        RtOp::NetRecv | RtOp::NetRecvFrom | RtOp::NetRecvFromAddr => {
             let mut buf = ParamSig::plain(globals.list_of(Ty::Int(IntTy::U8)));
             buf.by_ref = true;
             buf.mut_param = true;
             buf.exclusive = true;
-            let params = vec![plain(i64_ty()), buf, plain(usize_ty())];
+            let mut params = vec![plain(i64_ty()), buf, plain(usize_ty())];
+            if op == RtOp::NetRecvFromAddr {
+                params.push(plain(ptr()));
+            }
             (params, i64_ty())
         }
         RtOp::NetClose => (vec![plain(i64_ty())], i64_ty()),

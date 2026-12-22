@@ -2445,8 +2445,7 @@ struct UdpSocket {
 fn lookup_host(host: str, port: u16): Result<List<SocketAddr>, IoError>
 ```
 
-An address is `host:port`; port 0 asks the system for a free port, which `local_addr` reports. The sockets are
-IPv4 only. Every call looks blocking and parks the calling task (or blocks the calling thread); the reactor and the
+An address is `host:port`; port 0 asks the system for a free port, which `local_addr` reports. A numeric IPv6 endpoint is bracketed (for example `[::1]:8080`); IPv6 binds are IPv6-only across platforms. Every call looks blocking and parks the calling task (or blocks the calling thread); the reactor and the
 helper pool that make that work are `spec/io.md` IO1-IO9. A socket is `Send` and `Sync` because its state is in the
 kernel and its value is a descriptor; `TcpStream` and `UdpSocket` implement `Read`/`Write` where the interface
 applies. A failure is `IoError.Net { op, addr, kind, os_code }`, with the network kinds of ERR11.
@@ -2454,8 +2453,7 @@ applies. A failure is `IoError.Net { op, addr, kind, os_code }`, with the networ
 ### IP addresses and CIDR prefixes (`std.net`, issue #1787)
 
 Decision: the address and prefix values are **additive value types in `std.net`**, not a separate official package. They
-are pure values with no OS calls, DNS, or unbounded enumeration, and they do not change `SocketAddr` or any socket API
-(which stay IPv4 only for now).
+are pure values with no OS calls, DNS, or unbounded enumeration, and are also the family-aware representation used by `SocketAddr.ip_addr()`.
 
 ```
 struct Ipv4Addr: Copy, Clone, Eq, Hash {

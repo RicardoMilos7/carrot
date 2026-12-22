@@ -270,8 +270,7 @@ which hold everything else, are kept in `libraries/` in the same places, under k
 
 **QL13. The memo between processes** (issue #1487). `carrot build`, `run`, `check`, `test`, `bench`, `fuzz`, and
 `debug` keep the memo in a file, so the next command checks only what an edit changed. The commands that only read a
-package (`fix`, `lint`, `doc`, `expand`, `asm`, and `bloat`) neither read nor write it. There is no daemon: a
-process reads the file, and replaces it when it is done. `Options::keep_in` names the file; the database then serves one
+package (`fix`, `lint`, `doc`, `expand`, `asm`, and `bloat`) neither read nor write it. The ordinary one-shot path reads the file and replaces it when it is done. `Options::keep_in` names the file; the database then serves one
 analysis.
 
 - **What is kept.** For the entry package and the dependencies that no library holds (`spec/ctlib.md`): the text and the
@@ -322,3 +321,18 @@ functions evaluated at compile time. Failed results, lazy reads that computed an
 and closures are not memoized. Short evaluations may be rerun instead of stored. A changed target, overflow/assertion
 policy, or step budget cannot inherit a success from another context. When the query budget is exhausted or the
 incremental file is absent, damaged, or incompatible, normal interpretation is the fallback.
+
+### Resident analysis protocol (QL14, initial implementation)
+
+`carrot daemon serve --stdio` accepts bounded UTF-8 JSON lines, one request and one reply per line. `hello`
+returns the compiler identity and protocol version. `analyze` requires that version, an absolute source/package
+path, and a request ID; `mode` selects `check` or `test` analysis (not execution). Replies report diagnostics,
+revision and parse/body reuse counters. Each request reloads the package graph, compares its structure, refreshes
+all disk source text, and rebuilds the database if module/package identity changes. A daemon retains only the
+last workspace and uses the ordinary query budget. `stop` ends the service. There is no network listener.
+
+On Unix, `carrot daemon start`, `status`, `stop`, `serve`, `check PATH` and `test-check PATH` use a local
+socket in the owner-only `CARROT_HOME/daemon` directory. Multiple clients are served serially; malformed or oversized
+requests are refused. The stdio mode is portable, including Windows. This is an analysis endpoint; the normal CLI
+and LSP/watch/build/run still use their existing paths in this initial implementation. Projects requiring build scripts
+or Rust interop must use the standalone compiler. The resident database itself is not yet persisted.

@@ -370,7 +370,8 @@ fn a_damaged_cache_directory_does_not_fail_the_build() {
     // A file where the cache directory should be: nothing can be stored.
     fs::write(dir.0.join("home"), "").expect("write the file");
     let exe = dir.0.join(if cfg!(windows) { "main.exe" } else { "main" });
-    let out = dir.carrot(&["build", "-v", "main.ct", "-o", exe.to_str().expect("a UTF-8 path")], false);
+    let out =
+        dir.carrot(&["build", "--backend=llvm", "-v", "main.ct", "-o", exe.to_str().expect("a UTF-8 path")], false);
     let log = text(&out.stderr);
     assert!(out.status.success(), "{log}");
     assert!(log.contains("phase library code `std`: not kept:"), "{log}");
@@ -506,7 +507,7 @@ fn a_packaged_compiler_uses_the_std_it_came_with() {
     let carrot = |release: &str, variables: &[(&str, PathBuf)]| {
         let exe = dir.0.join(if cfg!(windows) { "main.exe" } else { "main" });
         let mut command = Command::new(dir.0.join(release).join(name));
-        command.args(["build", "-v", "main.ct", "-o"]).arg(&exe).current_dir(&dir.0);
+        command.args(["build", "--backend=llvm", "-v", "main.ct", "-o"]).arg(&exe).current_dir(&dir.0);
         command
             .env_remove("CARROT_NO_LIBRARY_CODE")
             .env_remove("CARROT_NO_STD_CACHE")

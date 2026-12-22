@@ -39,6 +39,7 @@ mod emit;
 mod legalize;
 mod parallel;
 mod partition;
+pub mod perf_metrics;
 mod platform;
 mod profrt;
 mod runtime;
@@ -169,6 +170,8 @@ pub struct Options {
     pub emit_opt_ir: Option<PathBuf>,
     /// Inspect surviving codegen checks in the final optimized module, without running it.
     pub safety_report: Option<PathBuf>,
+    /// Collect deterministic runtime operation counts for test/bench probes only.
+    pub runtime_metrics: bool,
     /// Also write the optimized module as LLVM bitcode (`--emit=llvm-bc`).
     pub emit_bitcode: Option<PathBuf>,
     /// Also write the program's assembly (`--emit=asm`, `carrot asm`). With debug information the text carries
@@ -225,6 +228,7 @@ impl Default for Options {
             units: None,
             emit_opt_ir: None,
             safety_report: None,
+            runtime_metrics: false,
             emit_bitcode: None,
             emit_asm: None,
             asm_syntax: AsmSyntax::Default,
@@ -278,6 +282,7 @@ impl Options {
             && !(self.sanitize.instruments() || self.sanitize.needs_runtime())
             && self.emit_ir.is_none()
             && self.pgo_ir.is_none()
+            && !self.runtime_metrics
             && self.safety_report.is_none()
             && self.emit_opt_ir.is_none()
             && self.emit_bitcode.is_none()
@@ -560,6 +565,9 @@ pub(crate) fn prepare_module(
         let triple_str = triple.as_str().to_string_lossy();
         profrt::link(&context, &module, &triple_str)?;
     }
+    if opts.runtime_metrics {
+        perf_metrics::declare(&module)?;
+    }
     cg.program()?;
     cg.finish_debug();
     let mut emitted = match opts.library_code {
@@ -598,6 +606,9 @@ pub(crate) fn prepare_module(
         .map(|(_, f)| if f.exported { f.name.clone() } else { format!("carrot.{}", f.name) })
         .collect();
     legalize::legalize_large_aggregates(&module, &exported, &carrot);
+    if opts.runtime_metrics {
+        perf_metrics::instrument(&module, uses_checking_allocator(program))?;
+    }
     if opts.sanitize.address {
         runtime::define_asan_default_options(&context, &module)?;
     }
@@ -630,6 +641,7 @@ pub(crate) fn prepare_module(
         || opts.instrument
         || opts.profile_cpu
         || opts.pgo_ir.is_some()
+        || opts.runtime_metrics
         || opts.safety_report.is_some()
         || opts.emit_opt_ir.is_some()
         || opts.emit_bitcode.is_some()

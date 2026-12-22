@@ -5,6 +5,7 @@
 mod borrows;
 pub mod cpu;
 mod effects;
+mod liveness;
 mod moves;
 mod origins;
 pub mod wasm;

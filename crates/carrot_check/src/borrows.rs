@@ -4,10 +4,8 @@
 //! is derived from an argument (RF5). A loan lives from its creation to the last use of the locals that hold it
 //! (RF2); reusing the storage while the loan is live is E0111.
 //!
-//! Liveness is computed per statement: for every local, the highest top-level statement index that uses it. A
-//! statement nested in a loop is part of the enclosing top-level statement, so a loan used inside a loop is live
-//! for the whole loop. This is conservative for liveness and simple to keep sound, which is the right trade for
-//! the stage 0 analysis.
+//! Named holders use operation-level liveness on a per-body control-flow graph, including loop
+//! backedges. Anonymous expression loans last through consumption. No runtime bookkeeping is emitted.
 
 use crate::Env;
 use carrot_diag::{Code, Diagnostics, Span};
@@ -67,6 +65,7 @@ struct Checker<'a> {
     env: Env<'a>,
     locals: &'a [tir::Local],
     last_use: Vec<Option<usize>>,
+    flow: super::liveness::Flow,
     loans: Vec<Loan>,
     /// The top-level statement being checked.
     stmt: usize,
@@ -109,6 +108,7 @@ pub(crate) fn check(
         env,
         locals: &f.locals,
         last_use,
+        flow: super::liveness::Flow::new(f, env.defs),
         loans: Vec::new(),
         stmt: 0,
         skip_result_loan: false,
@@ -151,12 +151,15 @@ impl<'a> Checker<'a> {
         self.env.defs.is_copy(ty)
     }
 
-    fn loan_live(&self, loan: &Loan, stmt: usize) -> bool {
+    fn loan_live(&self, loan: &Loan, stmt: usize, point: &tir::Expr) -> bool {
         if loan.start > stmt {
             return false;
         }
         if loan.pinned {
             return true;
+        }
+        if !loan.holders.is_empty() && loan.holders.iter().all(|h| self.flow.live(point, *h).is_some()) {
+            return loan.holders.iter().any(|h| self.flow.live(point, *h) == Some(true));
         }
         let mut end: Option<usize> = None;
         for holder in &loan.holders {
@@ -175,7 +178,7 @@ impl<'a> Checker<'a> {
         self.loans.iter().find(|loan| {
             loan.root == root
                 && (path.starts_with(&loan.path) || loan.path.starts_with(&path))
-                && self.loan_live(loan, self.stmt)
+                && self.loan_live(loan, self.stmt, e)
                 && match access {
                     Access::Read => loan.mutable,
                     Access::Write | Access::BorrowMut | Access::Move => true,
@@ -200,7 +203,7 @@ impl<'a> Checker<'a> {
                     loan.root == root
                         && (*write || loan.mutable)
                         && (path.starts_with(&loan.path) || loan.path.starts_with(&path))
-                        && self.loan_live(loan, self.stmt)
+                        && self.loan_live(loan, self.stmt, arg)
                 }) {
                     self.error(arg.span, Some((loan.span, loan.mutable)));
                     break;
@@ -523,9 +526,57 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn loop_block(&mut self, b: &tir::Block) {
+    fn loop_block(&mut self, b: &tir::Block, condition: Option<&tir::Expr>) {
         self.loop_depth += 1;
-        self.block(b);
+        let head = condition.or_else(|| match b.stmts.first() {
+            Some(tir::Stmt::Expr(e) | tir::Stmt::Let(_, e, _)) => Some(e),
+            None => b.tail.as_deref(),
+        });
+        // A store at the bottom of an iteration may reach an access *before* that store in
+        // the next one. Iterate while a new (source, holder) fact reaches the loop head.
+        let carried = |cx: &Self| {
+            let mut keys = std::collections::BTreeSet::new();
+            if let Some(head) = head {
+                for loan in &cx.loans {
+                    for &h in &loan.holders {
+                        if cx.flow.live(head, h) == Some(true) {
+                            keys.insert((
+                                loan.root.0,
+                                loan.path.clone(),
+                                loan.mutable,
+                                loan.span.file,
+                                loan.span.lo,
+                                loan.span.hi,
+                                h.0,
+                            ));
+                        }
+                    }
+                }
+            }
+            keys
+        };
+        let mut known = carried(self);
+        let mut later = false;
+        loop {
+            let events = self.events.len();
+            if later && let Some(cond) = condition {
+                let saved = self.in_while_condition;
+                self.in_while_condition = true;
+                self.expr(cond, Mode::Use);
+                self.in_while_condition = saved;
+            }
+            self.block(b);
+            if later {
+                self.events.truncate(events);
+            }
+            let now = carried(self);
+            let count = known.len();
+            known.extend(now);
+            if known.len() == count {
+                break;
+            }
+            later = true;
+        }
         self.loop_depth -= 1;
     }
 
@@ -561,7 +612,7 @@ impl<'a> Checker<'a> {
         let mut i = start;
         while i < self.loans.len() {
             let loan = &self.loans[i];
-            let held = loan.holders.iter().any(|h| self.last_use[h.0].is_some());
+            let held = loan.holders.iter().any(|h| self.last_use[h.0].is_some() || self.flow.dropped(*h));
             if !loan.pinned && !held {
                 self.loans.remove(i);
             } else {
@@ -915,36 +966,36 @@ impl<'a> Checker<'a> {
                 self.in_while_condition = true;
                 self.expr(cond, Mode::Use);
                 self.in_while_condition = saved;
-                self.loop_block(body);
+                self.loop_block(body, Some(cond));
             }
-            K::Loop(body) => self.loop_block(body),
+            K::Loop(body) => self.loop_block(body, None),
             K::Labeled(_, inner) => self.expr(inner, mode),
             K::ForRange { lo, hi, body, .. } => {
                 self.expr(lo, Mode::Use);
                 self.expr(hi, Mode::Use);
-                self.loop_block(body);
+                self.loop_block(body, None);
             }
             K::ForRangeValue { range, body, .. } => {
                 self.expr(range, Mode::Use);
-                self.loop_block(body);
+                self.loop_block(body, None);
             }
             K::ForArray { array, body, .. } => {
                 // The loop borrows the collection for as long as it runs, so the body cannot change it.
                 self.access_place(array, Access::Read);
                 self.add_loan(array, false);
-                self.loop_block(body);
+                self.loop_block(body, None);
             }
             K::ForSlice { slice, body, .. } => {
                 // The loop borrows the collection for as long as it runs, so the body cannot change it.
                 self.access_place(slice, Access::Read);
                 self.add_loan(slice, false);
-                self.loop_block(body);
+                self.loop_block(body, None);
             }
             K::ForMap { map, body, .. } => {
                 // The loop borrows the collection for as long as it runs, so the body cannot change it.
                 self.access_place(map, Access::Read);
                 self.add_loan(map, false);
-                self.loop_block(body);
+                self.loop_block(body, None);
             }
             K::Match(scrutinee, arms) => {
                 let start = self.loans.len();
@@ -1536,7 +1587,7 @@ fn view_bindings(pat: &Pat, locals: &[tir::Local], out: &mut Vec<LocalId>) {
 }
 
 /// Every local an expression mentions, for the holder transfer of `let q = r` and for liveness.
-fn locals_used(e: &tir::Expr, out: &mut Vec<LocalId>) {
+pub(super) fn locals_used(e: &tir::Expr, out: &mut Vec<LocalId>) {
     use tir::ExprKind as K;
     match &e.kind {
         K::Local(id) => out.push(*id),

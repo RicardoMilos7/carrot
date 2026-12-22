@@ -95,6 +95,9 @@ pub(super) fn print_human(plan: &Plan, outcomes: &[Option<Outcome>], summary: &S
             }
             continue;
         }
+        if let Some(metrics) = outcome.metrics {
+            println!("metrics {display}: {metrics}");
+        }
         if outcome.flaky {
             print_output(label, display, outcome, at.as_deref());
             println!("FLAKY {display}");
@@ -362,6 +365,7 @@ impl Stream {
             }
         }
         let duration = outcome.duration.as_millis();
+        let identity = format!("{identity},\"metrics\":{}", crate::perf_metrics::json(outcome.metrics));
         let stdout = quoted(&String::from_utf8_lossy(&outcome.stdout));
         let stderr = quoted(&String::from_utf8_lossy(&outcome.stderr));
         if outcome.not_run {

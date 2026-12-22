@@ -367,6 +367,7 @@ pub(crate) fn command() -> Command {
             // Measure, iterate, and explore.
             bench(),
             watch(),
+            Command::new("daemon").about("Run a resident local analysis service").override_usage("carrot daemon start|status|stop|serve [--stdio]|check PATH|test-check PATH"),
             repl(),
             debug(),
             profile_cmd(),
@@ -761,6 +762,15 @@ fn filters(help: &'static str) -> Arg {
     Arg::new("filters").value_name("filter").num_args(0..).help(help)
 }
 
+fn runtime_metrics() -> [Arg; 4] {
+    [
+        flag("metrics", "Collect allocation, requested-byte and buffer-copy counts"),
+        option("max-heap-allocs", "n", "Limit successful heap requests per test or bench invocation"),
+        option("max-heap-bytes", "n", "Limit requested heap bytes per invocation"),
+        option("max-buffer-copies", "n", "Limit nonempty buffer copies per invocation"),
+    ]
+}
+
 fn test() -> Command {
     with_diagnostics(
         Command::new("test")
@@ -769,6 +779,7 @@ fn test() -> Command {
             .arg(target_or_here())
             .arg(filters("Run only tests whose full path (`module.test name`) contains any filter"))
             .args(selection("tests"))
+            .args(runtime_metrics())
             .args(
                 [
                     flag("ignored", "Run only tests marked [ignore]"),
@@ -885,6 +896,7 @@ fn bench() -> Command {
             .arg(target_or_here())
             .arg(filters("Measure only benches whose full path contains any filter"))
             .args(selection("benches"))
+            .args(runtime_metrics())
             .args([
                 option("bench", "name", "Run only the named benchmark target under benches/"),
                 flag("list", "Print the selected benches without measuring them"),

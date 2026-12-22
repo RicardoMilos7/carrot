@@ -294,6 +294,8 @@ crate::codec_enum!(RtOp {
     50 => NetPeerAddr,
     51 => NetLastPeer,
     52 => NetLastError,
+    53 => NetRecvFromAddr,
+    54 => NetName,
 });
 crate::codec_enum!(Method {
     0 => ToString,

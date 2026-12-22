@@ -8,7 +8,8 @@
   scheme=http host=127.0.0.1 port=80 path=/ query=none authority=127.0.0.1 target=/ origin=http://127.0.0.1:80
   text=http://127.0.0.1/
 > http://[::1]:80/p
-  error: invalid URL: IPv6 addresses are not supported: http://[::1]:80/p
+  scheme=http host=::1 port=80 path=/p query=none authority=[::1] target=/p origin=http://[::1]:80
+  text=http://[::1]/p
 > https://example.test/secure
   scheme=https host=example.test port=443 path=/secure query=none authority=example.test target=/secure origin=https://example.test:443
   text=https://example.test/secure

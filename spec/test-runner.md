@@ -604,3 +604,14 @@ example is an ordinary program with no dispatcher to return an error.
 - **Checked doc-test output (#1235):** trailing `// Output:` and `// Unordered output:` comments in doc tests checked against stdout and rendered as an Output panel by `carrot doc`.
 - **Test doubles decision (#1236):** Carrot chooses **Option 1** — hand-written fakes implementing interfaces directly, supported by `std.testing.Calls<Args>` (`record`, `assert_called_times`, `assert_called_with`) and `std.testing.Answers<Args, Ret>` (`on`, `push_sequence`, `answer`). Compiler-generated mocks (Option 2) remain a future upgrade if hand-written fakes become burdensome; runtime interface reflection / dynamic method synthesis (Option 3) is ruled out.
 
+
+### Opt-in operation budgets (#2036)
+
+`carrot test --metrics` instruments native test blocks. `--max-heap-allocs N`, `--max-heap-bytes N`
+and `--max-buffer-copies N` imply metrics; limits are inclusive and apply to one test body, in its own
+process. Counts reset just before calling that body, include joined child threads and exclude static setup
+and the final leak check. The checking allocator still reports leaks. A heap request means a successful
+Carrot Global allocation or reallocation, with bytes counting the requested size (not RSS); a buffer copy
+is a nonempty compiler/runtime memcpy or memmove request before target optimization. These are not counts
+of individual instructions, scalar moves, or allocations inside a foreign library. A body that never returns
+cannot produce a successful budget measurement. Interpreted tests and doc examples are not instrumented.

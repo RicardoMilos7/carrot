@@ -110,9 +110,9 @@ ServerAddr {
         }
     }
 
-    /// The endpoint in the `host:port` form the socket API takes (IPv4 and host names; `std` sockets are IPv4).
+    /// The address notation accepted by std.net, including brackets around IPv6.
     priv fn socket_text(&self): String {
-        format("{}:{}", self.host, self.port)
+        self.to_text()
     }
 }
 

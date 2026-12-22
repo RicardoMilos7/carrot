@@ -13,7 +13,7 @@ use io.{IoError, IoErrorKind}
 use reactor.{Interest, RawFd, offload, wait_io, wait_would_block}
 use rw.{Read, Write}
 priv use target.Os
-use text.{chars, contains, ends_with}
+use text.{bytes, chars, contains, ends_with}
 use time.Duration
 
 /// What a socket waits for when it is readable.
@@ -1078,15 +1078,16 @@ IpPrefix : Display {
     }
 }
 
-/// An IPv4 address and a port.
+/// An IPv4 or IPv6 endpoint. IPv6 text uses brackets and may include a numeric scope ID.
 ///
 /// ```
 /// let a = SocketAddr.new(127, 0, 0, 1, 8080)
 /// assert_eq(format("{}", a), String.from("127.0.0.1:8080"))
 /// ```
 struct SocketAddr : Copy, Clone, Eq, Debug {
-    priv ip: u32,
+    priv address: IpAddr,
     priv port: u16,
+    priv scope: u32,
 }
 
 SocketAddr {
@@ -1098,16 +1099,44 @@ SocketAddr {
     /// assert_eq(a.to_text(), String.from("10.0.0.1:80"))
     /// ```
     fn new(a: u8, b: u8, c: u8, d: u8, port: u16): SocketAddr {
-        SocketAddr { ip: ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | (d as u32), port: port }
+        SocketAddr { address: IpAddr.V4(Ipv4Addr.new(a, b, c, d)), port, scope: 0 }
     }
 
-    /// The address as one number, `a` in the highest byte.
+    /// Makes an IPv6 endpoint; a scope is an interface index, or zero for an unscoped address.
+    /// ```
+    /// let a = SocketAddr.from_v6(Ipv6Addr.parse("fe80::1").unwrap(), 80, 3)
+    /// assert_eq(a.to_text().as_str(), "[fe80::1%3]:80")
+    /// ```
+    fn from_v6(ip: Ipv6Addr, port: u16, scope: u32 = 0): SocketAddr {
+        SocketAddr { address: IpAddr.V6(ip), port, scope }
+    }
+
+    /// The full address without a port, preserving its family.
+    /// ```
+    /// assert(SocketAddr.parse("[::1]:443").unwrap().ip_addr().is_v6())
+    /// ```
+    fn ip_addr(self): IpAddr {
+        self.address
+    }
+
+    /// The link-local interface index; zero for IPv4 and unscoped IPv6.
+    /// ```
+    /// assert_eq(SocketAddr.parse("[fe80::1%9]:80").unwrap().scope_id(), 9)
+    /// ```
+    fn scope_id(self): u32 {
+        self.scope
+    }
+
+    /// The IPv4 address as one number, `a` in the highest byte. For either family use `ip_addr()`.
     ///
     /// ```
     /// assert_eq(SocketAddr.new(1, 2, 3, 4, 5).ip(), 16909060)
     /// ```
     fn ip(self): u32 {
-        self.ip
+        match self.address {
+            IpAddr.V4(v4) => v4.to_u32(),
+            IpAddr.V6(_) => panic("SocketAddr.ip() requires IPv4; use ip_addr()"),
+        }
     }
 
     /// The port number.
@@ -1125,7 +1154,8 @@ SocketAddr {
     /// assert_eq(SocketAddr.new(192, 168, 0, 1, 1).octets().0, 192)
     /// ```
     fn octets(self): (u8, u8, u8, u8) {
-        ((self.ip >> 24) as u8, (self.ip >> 16) as u8, (self.ip >> 8) as u8, self.ip as u8)
+        let ip = self.ip()
+        ((ip >> 24) as u8, (ip >> 16) as u8, (ip >> 8) as u8, ip as u8)
     }
 
     /// The text `a.b.c.d:port`.
@@ -1134,6 +1164,12 @@ SocketAddr {
     /// assert_eq(SocketAddr.new(127, 0, 0, 1, 80).to_text(), String.from("127.0.0.1:80"))
     /// ```
     fn to_text(self): String {
+        if let IpAddr.V6(v6) = self.address {
+            if self.scope != 0 {
+                return format("[{}%{}]:{}", v6.to_text(), self.scope, self.port)
+            }
+            return format("[{}]:{}", v6.to_text(), self.port)
+        }
         // `255.255.255.255:65535` is 21 bytes, so the digits go straight into one allocation, adopted as the `String`
         // without a copy (issue #1037).
         let (a, b, c, d) = self.octets()
@@ -1151,7 +1187,7 @@ SocketAddr {
         unsafe { __bytes_into_string(out) }
     }
 
-    /// Parses a numeric `a.b.c.d:port`. A name is not accepted: `lookup_host` resolves names.
+    /// Parses a numeric IPv4 endpoint or bracketed IPv6 endpoint. Names are resolved by `lookup_host`.
     ///
     /// ```
     /// let a = SocketAddr.parse("10.1.2.3:443").unwrap()
@@ -1160,10 +1196,7 @@ SocketAddr {
     /// ```
     fn parse(text: str): Result<SocketAddr, IoError> {
         let parsed = match split_addr(text) {
-            Option.Some((host, port)) => match parse_v4(host) {
-                Option.Some(addr) => Option.Some(SocketAddr { ip: addr.to_u32(), port: port }),
-                Option.None => Option.None,
-            }
+            Option.Some((host, port)) => numeric_endpoint(host, port),
             Option.None => Option.None,
         }
         match parsed {
@@ -1176,6 +1209,37 @@ SocketAddr {
             }),
         }
     }
+}
+
+// Interleave families in system preference order, as dns.happy_eyeballs_order does.
+// This is ordered fallback, not a speculative parallel connection race.
+priv fn connection_order(answers: &List<SocketAddr>): List<SocketAddr> {
+    let mut out = List<SocketAddr>.with_capacity(answers.len())
+    if answers.len() == 0 {
+        return out
+    }
+    let mut v4 = List<SocketAddr>.new()
+    let mut v6 = List<SocketAddr>.new()
+    for addr in answers.iter() {
+        if addr.ip_addr().is_v6() {
+            v6.push(addr)
+        } else {
+            v4.push(addr)
+        }
+    }
+    let first_v6 = answers[0].ip_addr().is_v6()
+    for i in 0..answers.len() {
+        if !first_v6 && i < v4.len() {
+            out.push(v4[i])
+        }
+        if i < v6.len() {
+            out.push(v6[i])
+        }
+        if first_v6 && i < v4.len() {
+            out.push(v4[i])
+        }
+    }
+    out
 }
 
 /// Appends the ASCII decimal digits of `value` to `out` with no temporary `String`: they are made in a stack buffer,
@@ -1203,15 +1267,74 @@ SocketAddr : Display {
     }
 }
 
-/// The address bytes of a resolved `sockaddr_in`, packed by the runtime: bits 0-31 the IPv4 address in big-endian
-/// order and bits 32-63 the port. `-1` (as an `i64`) is a failure.
-priv fn unpack(packed: u64): Option<SocketAddr> {
-    if packed as i64 == -1 {
+// A scope is the numeric OS interface index, not a zone name interpreted in some other namespace.
+priv fn numeric_endpoint(host: str, port: u16): Option<SocketAddr> {
+    if let Option.Some(zone) = host.find('%') {
+        let v6 = match Ipv6Addr.parse(host[0..zone]) {
+            Option.Some(ip) => ip,
+            Option.None => return Option.None,
+        }
+        let digits = host[zone + 1..host.len()]
+        if digits.len() == 0 {
+            return Option.None
+        }
+        let mut scope: u64 = 0
+        for c in digits.bytes() {
+            if c < 48 || c > 57 {
+                return Option.None
+            }
+            scope = scope * 10 + (c - 48) as u64
+            if scope > 4294967295 {
+                return Option.None
+            }
+        }
+        return Option.Some(SocketAddr.from_v6(v6, port, scope as u32))
+    }
+    match IpAddr.parse(host) {
+        Option.Some(ip) => Option.Some(SocketAddr { address: ip, port, scope: 0 }),
+        Option.None => Option.None,
+    }
+}
+
+// Bytes 0..28 are the sockaddr returned by the OS; the runtime writes its length in byte 31.
+// sin_port and sin6_addr are in network order; sin6_scope_id is a native u32 on all supported OSes.
+priv fn decode_name(bytes: &[u8; 32]): Option<SocketAddr> {
+    let port = ((bytes[2] as u16) << 8) | (bytes[3] as u16)
+    if bytes[31] == 16 {
+        return Option.Some(SocketAddr.new(bytes[4], bytes[5], bytes[6], bytes[7], port))
+    }
+    if bytes[31] != 28 {
         return Option.None
     }
-    let ip = (packed & 0xffff_ffff) as u32
-    let port = (packed >> 32) as u16
-    Option.Some(SocketAddr { ip: ip, port: port })
+    let mut octets: [u8; 16] = [0; 16]
+    for i in 0..(16 as usize) {
+        octets[i] = bytes[8 + i]
+    }
+    let scope = u32.from_ne_bytes([bytes[24], bytes[25], bytes[26], bytes[27]])
+    Option.Some(SocketAddr.from_v6(Ipv6Addr.new(octets), port, scope))
+}
+
+priv fn socket_name(fd: i64, peer: bool, what: str): Result<SocketAddr, IoError> {
+    let mut bytes: [u8; 32] = [0; 32]
+    let op = if peer { "peer address" } else { "local address" }
+    let mode: i32 = if peer { 1 } else { 0 }
+    let rc = unsafe { __net_name(fd, mode, (&mut bytes[0]) as CPtr<u8>) }
+    if rc < 0 {
+        return Result.Err(net_failure(op, what))
+    }
+    match decode_name(&bytes) {
+        Option.Some(addr) => Result.Ok(addr),
+        Option.None => Result.Err(net_invalid(op, what)),
+    }
+}
+
+// Runtime uses bits 0..15 as the network port, bit 16 selects AF_INET6 for getaddrinfo.
+priv fn resolved_port(host: str, port: u16): i32 {
+    if host.contains(":") {
+        65536 + (port as i32)
+    } else {
+        port as i32
+    }
 }
 
 /// `a.b.c.d`, with each part 0 to 255.
@@ -1254,11 +1377,32 @@ priv fn parse_v4(text: str): Option<Ipv4Addr> {
 
 /// Splits `host:port` at the last colon. An empty host is the wildcard address for `bind`.
 priv fn split_addr(text: str): Option<(str, u16)> {
-    let at = match text.find(':') {
-        Option.Some(i) => i,
-        Option.None => return Option.None,
+    let mut start: usize = 0
+    let at = if text.len() > 0 && text.as_bytes()[0] == 91 {
+        let end = match text.find(']') {
+            Option.Some(n) => n,
+            Option.None => return Option.None,
+        }
+        if end + 1 >= text.len() || text.as_bytes()[end + 1] != 58 {
+            return Option.None
+        }
+        let inside = text[1..end]
+        if !inside.contains(":") || numeric_endpoint(inside, 0).is_none() {
+            return Option.None
+        }
+        start = 1
+        end + 1
+    } else {
+        match text.find(':') {
+            Option.Some(i) => i,
+            Option.None => return Option.None,
+        }
     }
-    let host = text[0..at]
+    let end = if start == 1 { at - 1 } else { at }
+    let host = text[start..end]
+    if host.contains("\0") {
+        return Option.None
+    }
     let port_text = text[at + 1..text.len()]
     if port_text.len() == 0 {
         return Option.None
@@ -1402,11 +1546,11 @@ TcpListener {
     fn bind_with_backlog(addr: str, backlog: usize): Result<TcpListener, IoError> {
         match split_addr(addr) {
             Option.Some((host, port)) => unsafe {
-                let fd = __net_socket(1)
+                let fd = __net_socket(if host.contains(":") { 3 } else { 1 })
                 if fd < 0 {
                     return Result.Err(net_failure("bind", addr))
                 }
-                if __net_bind(fd, host, port as i32) < 0 {
+                if __net_bind(fd, host, resolved_port(host, port)) < 0 {
                     let failure = net_failure("bind", addr)
                     let _ = __net_close(fd)
                     return Result.Err(failure)
@@ -1440,9 +1584,12 @@ TcpListener {
             unsafe {
                 let fd = __net_accept(self.fd)
                 if fd >= 0 {
-                    let peer = match unpack(__net_peer_addr(fd)) {
-                        Option.Some(a) => a,
-                        Option.None => SocketAddr.new(0, 0, 0, 0, 0),
+                    let peer = match socket_name(fd, true, "accepted socket") {
+                        Result.Ok(a) => a,
+                        Result.Err(failure) => {
+                            let _ = __net_close(fd)
+                            return Result.Err(failure)
+                        }
                     }
                     return Result.Ok((TcpStream { fd: fd, read_timeout: 0, write_timeout: 0 }, peer))
                 }
@@ -1461,12 +1608,7 @@ TcpListener {
     /// assert_eq(listener.local_addr().unwrap().ip(), 2130706433)
     /// ```
     fn local_addr(&self): Result<SocketAddr, IoError> {
-        unsafe {
-            match unpack(__net_local_addr(self.fd)) {
-                Option.Some(addr) => Result.Ok(addr),
-                Option.None => Result.Err(net_failure("local address", "the listener")),
-            }
-        }
+        socket_name(self.fd, false, "the listener")
     }
 
     /// The socket's descriptor, for a package that hands it to an operating-system call (`spec/io.md`, IO9). The socket
@@ -1597,13 +1739,48 @@ TcpStream {
 
     /// The connection attempt behind `connect` and `connect_timeout`; `timeout_nanos` 0 waits forever.
     priv fn connect_nanos(addr: str, timeout_nanos: u64): Result<TcpStream, IoError> {
+        let (host, port) = match split_addr(addr) {
+            Option.Some(parts) => parts,
+            Option.None => return Result.Err(net_invalid("connect", addr)),
+        }
+        let end = deadline(timeout_nanos)
+        if numeric_endpoint(host, port).is_some() {
+            return TcpStream.connect_one(addr, end)
+        }
+        let answers = lookup_host(host, port)?
+        let ordered = connection_order(&answers)
+        let mut last: Option<IoError> = Option.None
+        for candidate in ordered.iter() {
+            if end != 0 && remaining(end) == 0 {
+                return Result.Err(
+                    IoError.Net {
+                        op: "connect".to_string(),
+                        addr: addr.to_string(),
+                        kind: IoErrorKind.TimedOut,
+                        os_code: Option.None,
+                    },
+                )
+            }
+            match TcpStream.connect_one(candidate.to_text().as_str(), end) {
+                Result.Ok(stream) => return Result.Ok(stream),
+                Result.Err(failure) => { last = Option.Some(failure) }
+            }
+        }
+        match last {
+            Option.Some(e) => Result.Err(e),
+            Option.None => Result.Err(net_invalid("connect", addr)),
+        }
+    }
+
+    // One numeric connection. All candidates share an absolute deadline, not a fresh timeout per address.
+    priv fn connect_one(addr: str, end: u64): Result<TcpStream, IoError> {
         match split_addr(addr) {
             Option.Some((host, port)) => unsafe {
-                let fd = __net_socket(1)
+                let fd = __net_socket(if host.contains(":") { 3 } else { 1 })
                 if fd < 0 {
                     return Result.Err(net_failure("connect", addr))
                 }
-                let connected = __net_connect(fd, host, port as i32)
+                let connected = __net_connect(fd, host, resolved_port(host, port))
                 if connected == 0 {
                     return Result.Ok(TcpStream { fd: fd, read_timeout: 0, write_timeout: 0 })
                 }
@@ -1613,7 +1790,7 @@ TcpStream {
                     return Result.Err(failure)
                 }
                 // In progress: wait until the socket is writable, then read the pending error.
-                match wait_socket(fd, WRITABLE, deadline(timeout_nanos), "connect", addr) {
+                match wait_socket(fd, WRITABLE, end, "connect", addr) {
                     Result.Ok(()) => {}
                     Result.Err(failure) => {
                         let _ = __net_close(fd)
@@ -1645,12 +1822,7 @@ TcpStream {
     /// assert_eq(client.peer_addr().unwrap().port(), port)
     /// ```
     fn peer_addr(&self): Result<SocketAddr, IoError> {
-        unsafe {
-            match unpack(__net_peer_addr(self.fd)) {
-                Option.Some(addr) => Result.Ok(addr),
-                Option.None => Result.Err(net_failure("peer address", "the socket")),
-            }
-        }
+        socket_name(self.fd, true, "the socket")
     }
 
     /// The address of this end.
@@ -1662,12 +1834,7 @@ TcpStream {
     /// assert(client.local_addr().unwrap().port() > 0)
     /// ```
     fn local_addr(&self): Result<SocketAddr, IoError> {
-        unsafe {
-            match unpack(__net_local_addr(self.fd)) {
-                Option.Some(addr) => Result.Ok(addr),
-                Option.None => Result.Err(net_failure("local address", "the socket")),
-            }
-        }
+        socket_name(self.fd, false, "the socket")
     }
 
     /// How long one read may wait for bytes; `None` waits forever.
@@ -1927,11 +2094,11 @@ UdpSocket {
     fn bind(addr: str): Result<UdpSocket, IoError> {
         match split_addr(addr) {
             Option.Some((host, port)) => unsafe {
-                let fd = __net_socket(2)
+                let fd = __net_socket(if host.contains(":") { 4 } else { 2 })
                 if fd < 0 {
                     return Result.Err(net_failure("bind", addr))
                 }
-                if __net_bind(fd, host, port as i32) < 0 {
+                if __net_bind(fd, host, resolved_port(host, port)) < 0 {
                     let failure = net_failure("bind", addr)
                     let _ = __net_close(fd)
                     return Result.Err(failure)
@@ -1949,12 +2116,7 @@ UdpSocket {
     /// assert(s.local_addr().unwrap().port() > 0)
     /// ```
     fn local_addr(&self): Result<SocketAddr, IoError> {
-        unsafe {
-            match unpack(__net_local_addr(self.fd)) {
-                Option.Some(addr) => Result.Ok(addr),
-                Option.None => Result.Err(net_failure("local address", "the socket")),
-            }
-        }
+        socket_name(self.fd, false, "the socket")
     }
 
     /// How long one receive may wait for a datagram; `None` waits forever.
@@ -1986,7 +2148,7 @@ UdpSocket {
     fn send_to(&self, data: [u8], addr: str): Result<usize, IoError> {
         match split_addr(addr) {
             Option.Some((host, port)) => unsafe {
-                let n = __net_send_to(self.fd, data, host, port as i32)
+                let n = __net_send_to(self.fd, data, host, resolved_port(host, port))
                 if n >= 0 {
                     return Result.Ok(n as usize)
                 }
@@ -2020,11 +2182,12 @@ UdpSocket {
         let deadline = deadline(self.read_timeout)
         loop {
             unsafe {
-                let n = __net_recv_from(self.fd, *buf, max)
+                let mut bytes: [u8; 32] = [0; 32]
+                let n = __net_recv_from_addr(self.fd, *buf, max, (&mut bytes[0]) as CPtr<u8>)
                 if n >= 0 {
-                    let peer = match unpack(__net_last_peer()) {
+                    let peer = match decode_name(&bytes) {
                         Option.Some(a) => a,
-                        Option.None => SocketAddr.new(0, 0, 0, 0, 0),
+                        Option.None => return Result.Err(net_invalid("receive", "invalid sender address")),
                     }
                     return Result.Ok((n as usize, peer))
                 }
@@ -2083,7 +2246,7 @@ UdpSocket : Drop {
 
 // ---- name resolution ---------------------------------------------------------------------------------------------
 
-/// Resolves `host` to its IPv4 addresses with `port`. The lookup runs on the helper pool, so a slow resolver parks
+/// Resolves `host` to IPv4 and IPv6 addresses with `port`, in resolver preference order. The lookup runs on the helper pool, so a slow resolver parks
 /// the task instead of holding a worker (`spec/io.md`, IO6).
 ///
 /// ```
@@ -2091,6 +2254,9 @@ UdpSocket : Drop {
 /// assert(addrs.len() > 0)
 /// ```
 fn lookup_host(host: str, port: u16): Result<List<SocketAddr>, IoError> {
+    if host.contains("\0") || host.len() == 0 {
+        return Result.Err(net_invalid("resolve", host))
+    }
     let text = match offload(|| __dns_lookup(host)) {
         Result.Ok(text) => text,
         Result.Err(code) => { return Result.Err(IoError.Net {
@@ -2112,9 +2278,17 @@ fn lookup_host(host: str, port: u16): Result<List<SocketAddr>, IoError> {
             continue
         }
         if i > start {
-            match parse_v4(all[start..i]) {
-                Option.Some(addr) => addresses.push(SocketAddr { ip: addr.to_u32(), port: port }),
-                Option.None => {}
+            if let Option.Some(addr) = numeric_endpoint(all[start..i], port) {
+                let mut seen = false
+                for other in addresses.iter() {
+                    if other == addr {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    addresses.push(addr)
+                }
             }
         }
         i = i + 1
@@ -2129,6 +2303,77 @@ fn lookup_host(host: str, port: u16): Result<List<SocketAddr>, IoError> {
         })
     }
     Result.Ok(addresses)
+}
+
+// ENOSYS is not a skip: only the OS lacking AF_INET6 or a loopback address makes these tests inapplicable.
+priv fn ipv6_missing(failure: &IoError): bool {
+    match failure.os_code() {
+        Option.Some(code) => code == 97 || code == 99 || code == 47 || code == 49 || code == 10047 || code == 10049,
+        Option.None => false,
+    }
+}
+
+test "IPv6 scope parsing canonical text and ordered fallback" {
+    let v6 = SocketAddr.parse("[fe80::a%4294967295]:443").unwrap()
+    assert(v6.ip_addr().is_v6())?
+    assert_eq(v6.scope_id(), u32.MAX)?
+    assert_eq(v6.to_text().as_str(), "[fe80::a%4294967295]:443")?
+    for bad in ["::1:80", "[::1]", "[bad]:1", "[1.2.3.4]:1", "[::%]:1", "[::%4294967296]:1", "[::1]:65536"] {
+        assert(SocketAddr.parse(bad).is_err())?
+    }
+    let a = SocketAddr.parse("[::1]:80").unwrap()
+    let b = SocketAddr.parse("[::2]:80").unwrap()
+    let c = SocketAddr.new(127, 0, 0, 1, 80)
+    assert_eq(connection_order(&[a, b, c].to_list()), [a, c, b].to_list())?
+    assert_eq(connection_order(&[c, b, a].to_list()), [c, b, a].to_list())?
+}
+
+test "IPv6 TCP and UDP echo, local and peer addresses and explicit v6-only wildcard" {
+    let listener = match TcpListener.bind("[::1]:0") {
+        Result.Ok(server) => server,
+        Result.Err(e) => {
+            if ipv6_missing(&e) {
+                println("SKIP IPv6 loopback unavailable: {}", e)
+                return Result.Ok(())
+            }
+            panic(format("IPv6 listener: {}", e).as_str())
+        }
+    }
+    let here = listener.local_addr().unwrap()
+    assert_eq(here.ip_addr().to_text().as_str(), "::1")?
+    let mut client = TcpStream.connect_timeout(here.to_text().as_str(), Duration.from_secs(5)).unwrap()
+    let (mut peer, remote) = listener.accept().unwrap()
+    assert_eq(client.local_addr().unwrap(), remote)?
+    assert_eq(client.peer_addr().unwrap(), here)?
+    assert_eq(peer.peer_addr().unwrap(), remote)?
+    client.write_all("tcp".as_bytes()).unwrap()
+    let mut bytes = List<u8>.new()
+    peer.read_exact(&mut bytes, 3).unwrap()
+    peer.write_all(bytes.as_slice()).unwrap()
+    let mut reply = List<u8>.new()
+    client.read_exact(&mut reply, 3).unwrap()
+    assert_eq(reply, bytes)?
+    let mut rx = UdpSocket.bind("[::1]:0").unwrap()
+    let mut tx = UdpSocket.bind("[::1]:0").unwrap()
+    rx.set_read_timeout(Option.Some(Duration.from_secs(5)))
+    tx.set_read_timeout(Option.Some(Duration.from_secs(5)))
+    let target = rx.local_addr().unwrap()
+    tx.send_to("udp".as_bytes(), target.to_text().as_str()).unwrap()
+    let mut packet = List<u8>.new()
+    let (n, from) = rx.recv_from(&mut packet, 20).unwrap()
+    assert_eq(n, 3)?
+    assert_eq(from, tx.local_addr().unwrap())?
+    rx.send_to(packet.as_slice(), from.to_text().as_str()).unwrap()
+    let mut echoed = List<u8>.new()
+    assert_eq(tx.recv_from(&mut echoed, 20).unwrap().1, target)?
+    assert_eq(echoed, packet)?
+    tx.send_to("".as_bytes(), target.to_text().as_str()).unwrap()
+    assert_eq(rx.recv_from(&mut packet, 0).unwrap().1, from)?
+    let candidates = lookup_host("::1", 443).unwrap()
+    assert_eq(candidates[0], SocketAddr.parse("[::1]:443").unwrap())?
+    let wildcard = TcpListener.bind("[::]:0").unwrap()
+    let v4 = format("127.0.0.1:{}", wildcard.local_addr().unwrap().port())
+    assert(TcpStream.connect_timeout(v4.as_str(), Duration.from_secs(1)).is_err())?
 }
 
 // Tests moved from tests/m24_stdlib (issue #1145).

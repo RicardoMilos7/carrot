@@ -19,6 +19,7 @@ mod cli;
 mod completions;
 mod cpu_profile;
 mod debug;
+mod daemon;
 mod dev_backend;
 mod doc;
 mod emit;
@@ -38,6 +39,7 @@ mod migrate;
 mod msvc;
 mod new;
 mod pack;
+mod perf_metrics;
 mod pkg_query;
 mod platform;
 mod profile;
@@ -255,6 +257,8 @@ pub(crate) struct Args {
     pub(crate) fail_on_regression: Option<f64>,
     /// `--profile-time <seconds>`: run one selected bench in a loop for this long without measuring.
     pub(crate) profile_time: Option<f64>,
+    pub(crate) metrics: bool,
+    pub(crate) metric_limits: perf_metrics::Limits,
     /// `--warmup <ms>`: how long the warmup of each bench runs.
     pub(crate) warmup_ms: Option<u64>,
     /// `--sample-count <n>`: how many samples each bench takes.
@@ -555,6 +559,17 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--" => {
                 args.program_args.extend(it.by_ref().cloned());
             }
+            "--metrics" => args.metrics = flag_without_value(a, inline)?,
+            "--max-heap-allocs" | "--max-heap-bytes" | "--max-buffer-copies" => {
+                let v = option_value(&mut it, inline, a, "a nonnegative integer")?;
+                let count = v.parse::<u64>().map_err(|_| format!("`{a}` needs a nonnegative integer"))?;
+                match a {
+                    "--max-heap-allocs" => args.metric_limits.allocs = Some(count),
+                    "--max-heap-bytes" => args.metric_limits.bytes = Some(count),
+                    _ => args.metric_limits.copies = Some(count),
+                }
+                args.metrics = true;
+            }
             "--save-baseline" => {
                 args.save_baseline = Some(option_value(&mut it, inline, a, "a name")?);
             }
@@ -809,6 +824,15 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     if args.fail_on_regression.is_some() && args.baseline.is_none() {
         return Err("`--fail-on-regression` needs `--baseline <name>` to compare with".to_string());
+    }
+    if args.metrics
+        && (args.command != "test" && args.command != "bench"
+            || args.interpret
+            || args.doc_only
+            || args.profile_time.is_some()
+            || args.mutate)
+    {
+        return Err("runtime operation metrics need compiled test blocks or measured benches".to_owned());
     }
     if args.profile_time.is_some() && (args.list || args.save_baseline.is_some() || args.baseline.is_some()) {
         return Err(
@@ -1075,6 +1099,7 @@ fn driver_main() -> ExitCode {
     let rest = &argv[1..];
     match command.as_str() {
         "fmt" => return fmt::run(rest),
+        "daemon" => return daemon::run(rest),
         "check" if !watch::asks_for_watch(rest) => {
             set_one_shot(true);
             return check::run(rest);
@@ -1189,6 +1214,7 @@ fn driver_main() -> ExitCode {
         asm_syntax: args.asm_syntax,
         skip_link: false,
         safety_report: None,
+        runtime_metrics: false,
     });
     let options = CompileOptions {
         profile: args.profile.clone(),
@@ -2987,6 +3013,7 @@ pub(crate) fn emit_program_cached(
         units: if emit.is_some_and(|e| e.wants(emit::EmitKind::Obj)) { Some(1) } else { env_codegen_units() },
         emit_opt_ir: artifact(emit::EmitKind::LlvmIrOpt),
         safety_report: emit.and_then(|e| e.safety_report.clone()),
+        runtime_metrics: emit.is_some_and(|e| e.runtime_metrics),
         emit_bitcode: artifact(emit::EmitKind::LlvmBc),
         emit_asm: artifact(emit::EmitKind::Asm),
         asm_syntax: emit.map_or(Default::default(), |e| e.asm_syntax),

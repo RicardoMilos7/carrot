@@ -75,6 +75,8 @@ const FIND_DATA_FILE_NAME_OFFSET: u64 = 44;
 const SOCKADDR_PORT_OFFSET: u64 = 2;
 const SOCKADDR_ADDR_OFFSET: u64 = 4;
 const SOCKADDR_SIZE: u64 = 16;
+const SOCKADDR_V6_SIZE: u64 = 28;
+const SOCKADDR_STORAGE_BYTES: u64 = 32; // std.net keeps the returned socklen in byte 31
 /// `addrinfo.ai_flags`, at the start of the structure on both platforms.
 const ADDRINFO_FLAGS_OFFSET: u64 = 0;
 /// `AI_PASSIVE`: resolve a wildcard address for `bind`.
@@ -778,6 +780,9 @@ pub(crate) fn define_test_main<'ctx>(
             b.build_int_compare(IntPredicate::EQ, index, i32_ty.const_int(i as u64, false), "").map_err(llvm_err)?;
         b.build_conditional_branch(is, case, next).map_err(llvm_err)?;
         b.position_at_end(case);
+        if let Some(start) = module.get_function(crate::perf_metrics::BEGIN) {
+            b.build_call(start, &[], "").map_err(llvm_err)?;
+        }
         let result = b
             .build_call(*test, &[], "result")
             .map_err(llvm_err)?
@@ -785,6 +790,9 @@ pub(crate) fn define_test_main<'ctx>(
             .basic()
             .expect("a test returns its Result")
             .into_struct_value();
+        if let Some(finish) = module.get_function(crate::perf_metrics::END) {
+            b.build_call(finish, &[], "").map_err(llvm_err)?;
+        }
         // `Result.Ok` is variant 0 of `std`'s enum: the tag is zero.
         let tag = b.build_extract_value(result, 0, "tag").map_err(llvm_err)?.into_int_value();
         let ok = b.build_int_compare(IntPredicate::EQ, tag, i32_ty.const_zero(), "ok").map_err(llvm_err)?;
@@ -950,6 +958,17 @@ pub(crate) fn define_bench_main<'ctx>(
             b.build_int_compare(IntPredicate::EQ, index, i32_ty.const_int(i as u64, false), "").map_err(llvm_err)?;
         b.build_conditional_branch(is, case, next).map_err(llvm_err)?;
         b.position_at_end(case);
+        if let Some(start) = module.get_function(crate::perf_metrics::BEGIN) {
+            // A separately compiled probe calls the selected bench exactly once. Never mix these
+            // atomic counters into its ordinary calibration / warmup / timed samples.
+            b.build_call(start, &[], "").map_err(llvm_err)?;
+            b.build_call(*bench, &[], "").map_err(llvm_err)?;
+            b.build_call(module.get_function(crate::perf_metrics::END).expect("paired counters"), &[], "")
+                .map_err(llvm_err)?;
+            b.build_return(Some(&i32_ty.const_zero())).map_err(llvm_err)?;
+            b.position_at_end(next);
+            continue;
+        }
         // The mode is spelled by the runner; its first letter is enough to tell the two apart.
         let first = b.build_load(cx.i8_type(), mode, "mode.0").map_err(llvm_err)?.into_int_value();
         let is_profile = b
@@ -10366,8 +10385,32 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b
             .build_memset(hints, 8, self.i8().const_zero(), self.usize_ty.const_int(self.sys.addrinfo_size, false))
             .map_err(llvm_err)?;
+        let ipv6 = self
+            .b
+            .build_int_compare(IntPredicate::UGE, port, i32_ty.const_int(65536, false), "resolve.v6")
+            .map_err(llvm_err)?;
+        let family_number = self
+            .b
+            .build_select(
+                ipv6,
+                i32_ty.const_int(self.af_inet6(), false),
+                i32_ty.const_int(AF_INET as u64, false),
+                "family",
+            )
+            .map_err(llvm_err)?
+            .into_int_value();
+        let size = self
+            .b
+            .build_select(
+                ipv6,
+                self.usize_ty.const_int(SOCKADDR_V6_SIZE, false),
+                self.usize_ty.const_int(SOCKADDR_SIZE, false),
+                "size",
+            )
+            .map_err(llvm_err)?
+            .into_int_value();
         let family = self.offset(hints, self.usize_ty.const_int(self.sys.addrinfo_family_offset, false))?;
-        self.b.build_store(family, i32_ty.const_int(u64::from(AF_INET as u32), false)).map_err(llvm_err)?;
+        self.b.build_store(family, family_number).map_err(llvm_err)?;
         let flags = self.offset(hints, self.usize_ty.const_int(ADDRINFO_FLAGS_OFFSET, false))?;
         let passive_flag = self
             .b
@@ -10432,7 +10475,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(copy);
         let addr_at = self.offset(first, self.usize_ty.const_int(self.sys.addrinfo_addr_offset, false))?;
         let addr = self.b.build_load(ptr_ty, addr_at, "ai.addr").map_err(llvm_err)?.into_pointer_value();
-        self.b.build_memcpy(out, 1, addr, 1, self.usize_ty.const_int(SOCKADDR_SIZE, false)).map_err(llvm_err)?;
+        self.b.build_memcpy(out, 1, addr, 1, size).map_err(llvm_err)?;
         // The port is in network byte order: the high byte first.
         let high = self
             .b
@@ -10449,8 +10492,19 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_store(low_at, low).map_err(llvm_err)?;
         self.call(freeaddrinfo, &[first.into()])?;
         self.call(free, &[node.into()])?;
-        self.b.build_return(Some(&i64_ty.const_zero())).map_err(llvm_err)?;
+        let result_len = self.widen_i64(size)?;
+        self.b.build_return(Some(&result_len)).map_err(llvm_err)?;
         Ok(f)
+    }
+
+    fn af_inet6(&self) -> u64 {
+        if self.windows {
+            23
+        } else if self.darwin {
+            30
+        } else {
+            10
+        }
     }
 
     /// The runtime's socket functions.
@@ -10472,10 +10526,25 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let kind = Self::int_param(f, 0);
         self.net_startup()?;
         let socket = libc(self.module, "socket", fd_ty.fn_type(&[i32_ty.into(), i32_ty.into(), i32_ty.into()], false));
+        let ipv6 = self
+            .b
+            .build_int_compare(IntPredicate::UGT, kind, i32_ty.const_int(2, false), "socket.v6")
+            .map_err(llvm_err)?;
+        let family = self
+            .b
+            .build_select(
+                ipv6,
+                i32_ty.const_int(self.af_inet6(), false),
+                i32_ty.const_int(AF_INET as u64, false),
+                "socket.family",
+            )
+            .map_err(llvm_err)?
+            .into_int_value();
+        let low_bit = self.b.build_and(kind, i32_ty.const_int(1, false), "").map_err(llvm_err)?;
         let type_ = self
             .b
             .build_select(
-                self.b.build_int_compare(IntPredicate::EQ, kind, i32_ty.const_int(2, false), "").map_err(llvm_err)?,
+                self.b.build_int_compare(IntPredicate::EQ, low_bit, i32_ty.const_zero(), "").map_err(llvm_err)?,
                 i32_ty.const_int(u64::from(SOCK_DGRAM as u32), false),
                 i32_ty.const_int(u64::from(SOCK_STREAM as u32), false),
                 "sock.type",
@@ -10483,10 +10552,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             .map_err(llvm_err)?
             .into_int_value();
         let raw = self
-            .call(
-                socket,
-                &[i32_ty.const_int(u64::from(AF_INET as u32), false).into(), type_.into(), i32_ty.const_zero().into()],
-            )?
+            .call(socket, &[family.into(), type_.into(), i32_ty.const_zero().into()])?
             .expect("socket returns a descriptor")
             .into_int_value();
         let fd = self.widen_i64(raw)?;
@@ -10499,6 +10565,45 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.net_capture_error()?;
         self.b.build_return(Some(&i64_ty.const_int(u64::MAX - 1, true))).map_err(llvm_err)?;
         self.b.position_at_end(ok);
+        // A wildcard IPv6 socket must have the same IPv6-only policy on every OS.
+        let configure = self.block(f, "sock.v6only");
+        let nonblock = self.block(f, "sock.nonblock");
+        self.b.build_conditional_branch(ipv6, configure, nonblock).map_err(llvm_err)?;
+        self.b.position_at_end(configure);
+        let one = self.b.build_alloca(i32_ty, "one").map_err(llvm_err)?;
+        self.b.build_store(one, i32_ty.const_int(1, false)).map_err(llvm_err)?;
+        let set = libc(
+            self.module,
+            "setsockopt",
+            i32_ty.fn_type(&[i64_ty.into(), i32_ty.into(), i32_ty.into(), ptr_ty.into(), i32_ty.into()], false),
+        );
+        let opt = if self.windows || self.darwin { 27 } else { 26 };
+        let rc = self
+            .call(
+                set,
+                &[
+                    fd.into(),
+                    i32_ty.const_int(41, false).into(),
+                    i32_ty.const_int(opt, false).into(),
+                    one.into(),
+                    i32_ty.const_int(4, false).into(),
+                ],
+            )?
+            .expect("setsockopt returns a result")
+            .into_int_value();
+        let failed = self.b.build_int_compare(IntPredicate::NE, rc, i32_ty.const_zero(), "").map_err(llvm_err)?;
+        let discard = self.block(f, "sock.close.failed");
+        self.b.build_conditional_branch(failed, discard, nonblock).map_err(llvm_err)?;
+        self.b.position_at_end(discard);
+        self.net_capture_error()?;
+        let close = libc(
+            self.module,
+            if self.windows { "closesocket" } else { "close" },
+            i32_ty.fn_type(&[fd_ty.into()], false),
+        );
+        self.call(close, &[raw.into()])?;
+        self.b.build_return(Some(&i64_ty.const_int(u64::MAX - 1, true))).map_err(llvm_err)?;
+        self.b.position_at_end(nonblock);
         // Non-blocking is what makes a wait on the reactor possible.
         if self.windows {
             let on = self.b.build_alloca(i32_ty, "nonblock").map_err(llvm_err)?;
@@ -10565,7 +10670,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         );
         let (fd, host, len, port) =
             (Self::int_param(f, 0), Self::ptr_param(f, 1), Self::int_param(f, 2), Self::int_param(f, 3));
-        let sockaddr = self.b.build_alloca(self.i8().array_type(SOCKADDR_SIZE as u32), "sockaddr").map_err(llvm_err)?;
+        let sockaddr =
+            self.b.build_alloca(self.i8().array_type(SOCKADDR_V6_SIZE as u32), "sockaddr").map_err(llvm_err)?;
         let resolved = self
             .call(resolve, &[host.into(), len.into(), port.into(), sockaddr.into(), i32_ty.const_int(1, false).into()])?
             .expect("resolve returns a code")
@@ -10580,9 +10686,10 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(fail);
         self.b.build_return(Some(&i64_ty.const_int(u64::MAX - 1, true))).map_err(llvm_err)?;
         self.b.position_at_end(go);
+        let resolved_size = self.b.build_int_truncate(resolved, i32_ty, "addr.len").map_err(llvm_err)?;
         let bind = libc(self.module, "bind", i32_ty.fn_type(&[i64_ty.into(), ptr_ty.into(), i32_ty.into()], false));
         let raw = self
-            .call(bind, &[fd.into(), sockaddr.into(), i32_ty.const_int(SOCKADDR_SIZE, false).into()])?
+            .call(bind, &[fd.into(), sockaddr.into(), resolved_size.into()])?
             .expect("bind returns a code")
             .into_int_value();
         let out = self.net_result(raw)?;
@@ -10647,7 +10754,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         );
         let (fd, host, len, port) =
             (Self::int_param(f, 0), Self::ptr_param(f, 1), Self::int_param(f, 2), Self::int_param(f, 3));
-        let sockaddr = self.b.build_alloca(self.i8().array_type(SOCKADDR_SIZE as u32), "sockaddr").map_err(llvm_err)?;
+        let sockaddr =
+            self.b.build_alloca(self.i8().array_type(SOCKADDR_V6_SIZE as u32), "sockaddr").map_err(llvm_err)?;
         self.net_startup()?;
         let resolved = self
             .call(resolve, &[host.into(), len.into(), port.into(), sockaddr.into(), i32_ty.const_zero().into()])?
@@ -10663,10 +10771,11 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(fail);
         self.b.build_return(Some(&i64_ty.const_int(u64::MAX - 1, true))).map_err(llvm_err)?;
         self.b.position_at_end(go);
+        let resolved_size = self.b.build_int_truncate(resolved, i32_ty, "addr.len").map_err(llvm_err)?;
         let connect =
             libc(self.module, "connect", i32_ty.fn_type(&[i64_ty.into(), ptr_ty.into(), i32_ty.into()], false));
         let raw = self
-            .call(connect, &[fd.into(), sockaddr.into(), i32_ty.const_int(SOCKADDR_SIZE, false).into()])?
+            .call(connect, &[fd.into(), sockaddr.into(), resolved_size.into()])?
             .expect("connect returns a code")
             .into_int_value();
         let out = self.net_result(raw)?;
@@ -10712,7 +10821,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             Self::int_param(f, 4),
             Self::int_param(f, 5),
         );
-        let sockaddr = self.b.build_alloca(self.i8().array_type(SOCKADDR_SIZE as u32), "sockaddr").map_err(llvm_err)?;
+        let sockaddr =
+            self.b.build_alloca(self.i8().array_type(SOCKADDR_V6_SIZE as u32), "sockaddr").map_err(llvm_err)?;
         let resolved = self
             .call(resolve, &[host.into(), host_len.into(), port.into(), sockaddr.into(), i32_ty.const_zero().into()])?
             .expect("resolve returns a code")
@@ -10727,6 +10837,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(fail);
         self.b.build_return(Some(&i64_ty.const_int(u64::MAX - 1, true))).map_err(llvm_err)?;
         self.b.position_at_end(go);
+        let resolved_size = self.b.build_int_truncate(resolved, i32_ty, "addr.len").map_err(llvm_err)?;
         let sendto = libc(
             self.module,
             "sendto",
@@ -10744,7 +10855,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
                     len.into(),
                     i32_ty.const_int(self.sys.msg_nosignal as u32 as u64, false).into(),
                     sockaddr.into(),
-                    i32_ty.const_int(SOCKADDR_SIZE, false).into(),
+                    resolved_size.into(),
                 ],
             )?
             .expect("sendto returns a count")
@@ -10753,8 +10864,16 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_return(Some(&out)).map_err(llvm_err)?;
 
         // `net_recv(fd, out: *List<u8>, max)` and `net_recv_from`: append what arrived, like `file_read`.
-        for (name, with_peer) in [("carrot_rt_net_recv", false), ("carrot_rt_net_recv_from", true)] {
-            let f = self.function(name, i64_ty.fn_type(&[i64_ty.into(), ptr_ty.into(), i64_ty.into()], false));
+        for (name, with_peer, with_addr) in [
+            ("carrot_rt_net_recv", false, false),
+            ("carrot_rt_net_recv_from", true, false),
+            ("carrot_rt_net_recv_from_addr", true, true),
+        ] {
+            let mut params = vec![i64_ty.into(), ptr_ty.into(), i64_ty.into()];
+            if with_addr {
+                params.push(ptr_ty.into());
+            }
+            let f = self.function(name, i64_ty.fn_type(&params, false));
             let (fd, out, max) = (Self::int_param(f, 0), Self::ptr_param(f, 1), Self::int_param(f, 2));
             let ptr_field = self.b.build_struct_gep(self.string_ty, out, 0, "list.ptr").map_err(llvm_err)?;
             let len_field = self.b.build_struct_gep(self.string_ty, out, 1, "list.len").map_err(llvm_err)?;
@@ -10763,7 +10882,11 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             let empty = self.b.build_int_compare(IntPredicate::EQ, max, zero, "empty").map_err(llvm_err)?;
             let check = self.block(f, "recv.check");
             let none = self.block(f, "recv.none");
-            self.b.build_conditional_branch(empty, none, check).map_err(llvm_err)?;
+            if with_addr {
+                self.b.build_unconditional_branch(check).map_err(llvm_err)?;
+            } else {
+                self.b.build_conditional_branch(empty, none, check).map_err(llvm_err)?;
+            }
             self.b.position_at_end(none);
             self.b.build_return(Some(&zero)).map_err(llvm_err)?;
 
@@ -10811,11 +10934,26 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             let len = self.b.build_load(self.usize_ty, len_field, "len").map_err(llvm_err)?.into_int_value();
             let data = self.b.build_load(ptr_ty, ptr_field, "ptr").map_err(llvm_err)?.into_pointer_value();
             let dest = self.offset(data, len)?;
+            let dest = if with_addr {
+                // Even a zero-length receive consumes one datagram and reports its sender.
+                let dummy = self.b.build_alloca(self.i8(), "empty.datagram").map_err(llvm_err)?;
+                self.b.build_select(empty, dummy, dest, "recv.dest").map_err(llvm_err)?.into_pointer_value()
+            } else {
+                dest
+            };
             let raw = if with_peer {
-                let addr =
-                    self.b.build_alloca(self.i8().array_type(SOCKADDR_SIZE as u32), "peer.addr").map_err(llvm_err)?;
+                let addr = if with_addr {
+                    Self::ptr_param(f, 3)
+                } else {
+                    self.b.build_alloca(self.i8().array_type(SOCKADDR_SIZE as u32), "peer.addr").map_err(llvm_err)?
+                };
                 let addr_len = self.b.build_alloca(i32_ty, "peer.len").map_err(llvm_err)?;
-                self.b.build_store(addr_len, i32_ty.const_int(SOCKADDR_SIZE, false)).map_err(llvm_err)?;
+                self.b
+                    .build_store(
+                        addr_len,
+                        i32_ty.const_int(if with_addr { SOCKADDR_V6_SIZE } else { SOCKADDR_SIZE }, false),
+                    )
+                    .map_err(llvm_err)?;
                 let recvfrom = libc(
                     self.module,
                     "recvfrom",
@@ -10831,10 +10969,18 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
                     )?
                     .expect("recvfrom returns a count")
                     .into_int_value();
-                // Pack the sender: bits 0-31 the address in big-endian order, bits 32-63 the port.
-                let peer_slot = self.module.get_global("carrot_rt_net_peer").expect("the peer slot exists");
-                let packed = self.pack_address(addr)?;
-                self.b.build_store(peer_slot.as_pointer_value(), packed).map_err(llvm_err)?;
+                if with_addr {
+                    let returned = self.b.build_load(i32_ty, addr_len, "returned").map_err(llvm_err)?.into_int_value();
+                    let tag = self.offset(addr, self.usize_ty.const_int(SOCKADDR_STORAGE_BYTES - 1, false))?;
+                    self.b
+                        .build_store(tag, self.b.build_int_truncate(returned, self.i8(), "").map_err(llvm_err)?)
+                        .map_err(llvm_err)?;
+                } else {
+                    // Pack the sender: bits 0-31 the address in big-endian order, bits 32-63 the port.
+                    let peer_slot = self.module.get_global("carrot_rt_net_peer").expect("the peer slot exists");
+                    let packed = self.pack_address(addr)?;
+                    self.b.build_store(peer_slot.as_pointer_value(), packed).map_err(llvm_err)?;
+                }
                 raw
             } else {
                 let recv = libc(
@@ -10984,6 +11130,36 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             self.b.build_return(Some(&packed)).map_err(llvm_err)?;
         }
 
+        // The socket family-specific sockaddr is returned in caller-owned storage, never a TLS scratch slot.
+        let f =
+            self.function("carrot_rt_net_name", i64_ty.fn_type(&[i64_ty.into(), i32_ty.into(), ptr_ty.into()], false));
+        let fd = Self::int_param(f, 0);
+        let out = Self::ptr_param(f, 2);
+        let length = self.b.build_alloca(i32_ty, "addr.len").map_err(llvm_err)?;
+        self.b.build_store(length, i32_ty.const_int(SOCKADDR_V6_SIZE, false)).map_err(llvm_err)?;
+        let peer = self
+            .b
+            .build_int_compare(IntPredicate::NE, Self::int_param(f, 1), i32_ty.const_zero(), "")
+            .map_err(llvm_err)?;
+        let local = self.block(f, "get.local");
+        let remote = self.block(f, "get.peer");
+        self.b.build_conditional_branch(peer, remote, local).map_err(llvm_err)?;
+        for (block, name) in [(local, "getsockname"), (remote, "getpeername")] {
+            self.b.position_at_end(block);
+            let get = libc(self.module, name, i32_ty.fn_type(&[i64_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+            let rc = self
+                .call(get, &[fd.into(), out.into(), length.into()])?
+                .expect("socket name returns code")
+                .into_int_value();
+            let result = self.net_result(rc)?;
+            let returned = self.b.build_load(i32_ty, length, "returned").map_err(llvm_err)?.into_int_value();
+            let tag = self.offset(out, self.usize_ty.const_int(SOCKADDR_STORAGE_BYTES - 1, false))?;
+            self.b
+                .build_store(tag, self.b.build_int_truncate(returned, self.i8(), "").map_err(llvm_err)?)
+                .map_err(llvm_err)?;
+            self.b.build_return(Some(&result)).map_err(llvm_err)?;
+        }
+
         // `net_last_peer()` and `net_last_error()`.
         let _f = self.function("carrot_rt_net_last_peer", i64_ty.fn_type(&[], false));
         let slot = self.module.get_global("carrot_rt_net_peer").expect("the peer slot exists");
@@ -11005,8 +11181,10 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b
             .build_memset(hints, 8, self.i8().const_zero(), self.usize_ty.const_int(self.sys.addrinfo_size, false))
             .map_err(llvm_err)?;
-        let family = self.offset(hints, self.usize_ty.const_int(self.sys.addrinfo_family_offset, false))?;
-        self.b.build_store(family, i32_ty.const_int(u64::from(AF_INET as u32), false)).map_err(llvm_err)?;
+        let socktype = self.offset(hints, self.usize_ty.const_int(8, false))?;
+        self.b.build_store(socktype, i32_ty.const_int(SOCK_STREAM as u64, false)).map_err(llvm_err)?;
+        let text = self.b.build_alloca(self.i8().array_type(48), "dns.text").map_err(llvm_err)?;
+        let zone = self.b.build_alloca(self.i8().array_type(16), "dns.zone").map_err(llvm_err)?;
         let node = self.cstring_of(host, len, malloc)?;
         let head = self.b.build_alloca(ptr_ty, "dns.head").map_err(llvm_err)?;
         let cursor = self.b.build_alloca(ptr_ty, "dns.cursor").map_err(llvm_err)?;
@@ -11039,28 +11217,70 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(next);
         let addr_at = self.offset(entry, self.usize_ty.const_int(self.sys.addrinfo_addr_offset, false))?;
         let addr = self.b.build_load(ptr_ty, addr_at, "dns.addr").map_err(llvm_err)?.into_pointer_value();
-        // `inet_ntop` takes the 4-byte address, not the whole `sockaddr_in`. Winsock's `InetNtopA` is a macro for
-        // it, and `ws2_32.lib` exports the `inet_ntop` symbol, so the same name works on both platforms.
-        let in_addr = self.offset(addr, self.usize_ty.const_int(SOCKADDR_ADDR_OFFSET, false))?;
-        let text = self.b.build_alloca(self.i8().array_type(16), "dns.text").map_err(llvm_err)?;
+        let family_at = self.offset(entry, self.usize_ty.const_int(self.sys.addrinfo_family_offset, false))?;
+        let family = self.b.build_load(i32_ty, family_at, "family").map_err(llvm_err)?.into_int_value();
+        let v6 = self
+            .b
+            .build_int_compare(IntPredicate::EQ, family, i32_ty.const_int(self.af_inet6(), false), "v6")
+            .map_err(llvm_err)?;
+        let v4 = self
+            .b
+            .build_int_compare(IntPredicate::EQ, family, i32_ty.const_int(AF_INET as u64, false), "v4")
+            .map_err(llvm_err)?;
+        let known = self.b.build_or(v4, v6, "internet").map_err(llvm_err)?;
+        let convert = self.block(f, "dns.convert");
+        let advance = self.block(f, "dns.advance");
+        self.b.build_conditional_branch(known, convert, advance).map_err(llvm_err)?;
+        self.b.position_at_end(convert);
+        let offset = self
+            .b
+            .build_select(
+                v6,
+                self.usize_ty.const_int(8, false),
+                self.usize_ty.const_int(SOCKADDR_ADDR_OFFSET, false),
+                "",
+            )
+            .map_err(llvm_err)?
+            .into_int_value();
+        let in_addr = self.offset(addr, offset)?;
+        let capacity_ty = if self.windows { self.usize_ty } else { i32_ty };
         let inet = libc(
             self.module,
             "inet_ntop",
-            ptr_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), ptr_ty.into(), i32_ty.into()], false),
+            ptr_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), ptr_ty.into(), capacity_ty.into()], false),
         );
-        self.call(
-            inet,
-            &[
-                i32_ty.const_int(u64::from(AF_INET as u32), false).into(),
-                in_addr.into(),
-                text.into(),
-                i32_ty.const_int(16, false).into(),
-            ],
-        )?;
+        let converted = self
+            .call(inet, &[family.into(), in_addr.into(), text.into(), capacity_ty.const_int(48, false).into()])?
+            .expect("inet_ntop returns pointer")
+            .into_pointer_value();
+        let valid = self.b.build_is_not_null(converted, "").map_err(llvm_err)?;
+        let append = self.block(f, "dns.append");
+        self.b.build_conditional_branch(valid, append, advance).map_err(llvm_err)?;
+        self.b.position_at_end(append);
         let strlen = libc(self.module, "strlen", self.usize_ty.fn_type(&[ptr_ty.into()], false));
         let text_len = self.call(strlen, &[text.into()])?.expect("strlen returns a size").into_int_value();
         self.call(string_push_str, &[out.into(), text.into(), text_len.into()])?;
+        let scoped = self.block(f, "dns.scoped");
+        let newline = self.block(f, "dns.newline");
+        self.b.build_conditional_branch(v6, scoped, newline).map_err(llvm_err)?;
+        self.b.position_at_end(scoped);
+        let scope_at = self.offset(addr, self.usize_ty.const_int(24, false))?;
+        let scope = self.b.build_load(i32_ty, scope_at, "scope").map_err(llvm_err)?.into_int_value();
+        let has_scope = self.b.build_int_compare(IntPredicate::NE, scope, i32_ty.const_zero(), "").map_err(llvm_err)?;
+        let write_scope = self.block(f, "dns.zone");
+        self.b.build_conditional_branch(has_scope, write_scope, newline).map_err(llvm_err)?;
+        self.b.position_at_end(write_scope);
+        let snprintf =
+            libc(self.module, "snprintf", i32_ty.fn_type(&[ptr_ty.into(), self.usize_ty.into(), ptr_ty.into()], true));
+        let fmt = self.bytes(b"%%%u\0");
+        self.call(snprintf, &[zone.into(), self.usize_ty.const_int(16, false).into(), fmt.into(), scope.into()])?;
+        let zone_len = self.call(strlen, &[zone.into()])?.unwrap().into_int_value();
+        self.call(string_push_str, &[out.into(), zone.into(), zone_len.into()])?;
+        self.b.build_unconditional_branch(newline).map_err(llvm_err)?;
+        self.b.position_at_end(newline);
         self.call(string_push_char, &[out.into(), i32_ty.const_int(10, false).into()])?;
+        self.b.build_unconditional_branch(advance).map_err(llvm_err)?;
+        self.b.position_at_end(advance);
         let next_at = self.offset(entry, self.usize_ty.const_int(self.sys.addrinfo_next_offset, false))?;
         let following = self.b.build_load(ptr_ty, next_at, "dns.next").map_err(llvm_err)?.into_pointer_value();
         self.b.build_store(cursor, following).map_err(llvm_err)?;
