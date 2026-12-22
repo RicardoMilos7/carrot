@@ -29,9 +29,6 @@ struct Violations : Clone {
     items: List<FieldError>,
     // One entry per item, in the same order.
     details: List<Detail>,
-    // The pointer of the value being checked, and the lengths to cut it back to.
-    priv prefix: String,
-    priv marks: List<usize>,
     priv patterns: Option<Shared<Patterns>>,
 }
 
@@ -45,8 +42,6 @@ Violations {
         Violations {
             items: List<FieldError>.new(),
             details: List<Detail>.new(),
-            prefix: String.new(),
-            marks: List<usize>.new(),
             patterns: Option.None,
         }
     }
@@ -76,29 +71,24 @@ Violations {
         if self.items.len() >= MAX_VIOLATIONS {
             return
         }
-        let full = format("{}{}", self.prefix, pointer)
-        self.items.push(FieldError.new(full.as_str(), code, message))
+        self.items.push(FieldError.new(pointer, code, message))
         self.details.push(Detail { key: key.to_string(), args })
     }
 
-    // Steps into the member `name` of the value being checked (`~` and `/` are escaped as RFC 6901 says).
-    fn enter(&mut self, name: str) {
-        self.marks.push(self.prefix.len())
-        self.prefix.push('/')
+    // Puts the violations added since there were `from` under the member `name` (`~` and `/` are escaped as RFC 6901
+    // says). A pointer is built from the inside out, and only for a value that is wrong.
+    fn nest(&mut self, from: usize, name: str) {
+        let mut prefix = String.new()
+        prefix.push('/')
         for c in name.chars() {
             match c {
-                '~' => self.prefix.push_str("~0"),
-                '/' => self.prefix.push_str("~1"),
-                else => self.prefix.push(c),
+                '~' => prefix.push_str("~0"),
+                '/' => prefix.push_str("~1"),
+                else => prefix.push(c),
             }
         }
-    }
-
-    // Steps back out of the last `enter`.
-    fn leave(&mut self) {
-        if let Option.Some(length) = self.marks.pop() {
-            let kept = self.prefix.as_str()[0..length].to_string()
-            self.prefix = kept
+        for i in from..self.items.len() {
+            self.items[i].pointer = format("{}{}", prefix, self.items[i].pointer)
         }
     }
 

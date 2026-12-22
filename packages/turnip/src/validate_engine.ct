@@ -355,15 +355,19 @@ fn validate_value<T>(value: &T, violations: &mut Violations) {
         }
     } else if implements<T, ListItems>() {
         for i in 0..value.item_count() {
-            violations.enter(format("{}", i).as_str())
+            let from = violations.items.len()
             validate_value<T.Elem>(value.item(i), violations)
-            violations.leave()
+            if violations.items.len() > from {
+                violations.nest(from, format("{}", i).as_str())
+            }
         }
     } else if implements<T, MapItems>() {
         for key in value.item_keys().iter() {
-            violations.enter(key.as_str())
+            let from = violations.items.len()
             validate_value<T.Member>(value.item_at(&key), violations)
-            violations.leave()
+            if violations.items.len() > from {
+                violations.nest(from, key.as_str())
+            }
         }
     } else if implements<T, SharedItem>() {
         validate_value<T.Content>(value.content(), violations)
@@ -379,6 +383,8 @@ fn validate_value<T>(value: &T, violations: &mut Violations) {
     }
 }
 
+// The checks are written out here: a `FieldInfo` holds strings, and handing one to a function would copy them for every
+// field of every value.
 priv fn validate_fields<T>(value: &T, violations: &mut Violations) {
     for f in T.fields {
         // The conditions that guard a `const assert` are spelled out, not put in a function: the checker decides
@@ -402,11 +408,7 @@ priv fn validate_fields<T>(value: &T, violations: &mut Violations) {
             const assert(need(false, T.name, f.name.as_str(), "a validated field cannot be `priv`"))
         }
         if f.is_pub {
-            let name = field_wire_name<T>(f, Direction.Request)
-            let flat = f.has<flatten>()
-            if !flat {
-                violations.enter(name.as_str())
-            }
+            let from = violations.items.len()
             if !f.has<skip>() && !f.has<skip_deserializing>() {
                 if f.has<required>() {
                     if implements<f.Type, IsOption>() {
@@ -455,7 +457,52 @@ priv fn validate_fields<T>(value: &T, violations: &mut Violations) {
                     || f.has<check>() {
                     if implements<f.Type, TextValue>() {
                         if let Option.Some(text) = value.{f.name}.text_value() {
-                            check_text<T>(f, text, violations)
+                            if f.has<not_blank>() && text.trim().len() == 0 {
+                                report(violations, "not_blank", "must not be blank", List<(String, String)>.new())
+                            }
+                            if f.has<length>() {
+                                let limits = f.get<length>().unwrap()
+                                let mut count: usize = 0
+                                for _ in text.chars() {
+                                    count += 1
+                                }
+                                check_count("length", "characters", count, limits.min, limits.max, violations)
+                            }
+                            if f.has<email>() && !is_email(text) {
+                                report(violations, "email", "must be an email address", List<(String, String)>.new())
+                            }
+                            if f.has<url>() && !is_web_url(text) {
+                                report(violations, "url", "must be an http or https URL", List<(String, String)>.new())
+                            }
+                            if f.has<pattern>() {
+                                let expression = f.get<pattern>().unwrap().regex
+                                let cached = match violations.patterns() {
+                                    Option.Some(all) => all.matches(expression, text),
+                                    Option.None => Option.None,
+                                }
+                                let matched = match cached {
+                                    Option.Some(yes) => yes,
+                                    // Outside an application (`check_valid`) there is nothing compiled to reuse.
+                                    Option.None => match Regex.new(expression) {
+                                        Result.Ok(found) => found.is_match(text),
+                                        Result.Err(_) => false,
+                                    }
+                                }
+                                if !matched {
+                                    report(
+                                        violations,
+                                        "pattern",
+                                        "does not have the expected format",
+                                        List<(String, String)>.new(),
+                                    )
+                                }
+                            }
+                            if f.has<check>() {
+                                match (f.get<check>().unwrap().function)(text) {
+                                    Result.Ok(_) => {}
+                                    Result.Err(why) => custom(violations, why.as_str()),
+                                }
+                            }
                         }
                     } else {
                         const assert(
@@ -500,7 +547,16 @@ priv fn validate_fields<T>(value: &T, violations: &mut Violations) {
                 if f.has<range>() || f.has<check_number>() {
                     if implements<f.Type, NumberValue>() {
                         if let Option.Some(n) = value.{f.name}.number_value() {
-                            check_numbers<T>(f, n, violations)
+                            if f.has<range>() {
+                                let limits = f.get<range>().unwrap()
+                                check_range(n, limits.min, limits.max, violations)
+                            }
+                            if f.has<check_number>() {
+                                match (f.get<check_number>().unwrap().function)(n) {
+                                    Result.Ok(_) => {}
+                                    Result.Err(why) => custom(violations, why.as_str()),
+                                }
+                            }
                         }
                     } else {
                         const assert(
@@ -582,8 +638,8 @@ priv fn validate_fields<T>(value: &T, violations: &mut Violations) {
                     )
                 }
             }
-            if !flat {
-                violations.leave()
+            if !f.has<flatten>() && violations.items.len() > from {
+                violations.nest(from, field_wire_name<T>(f, Direction.Request).as_str())
             }
         }
     }
@@ -698,66 +754,9 @@ priv fn check_range(n: f64, min: Option<f64>, max: Option<f64>, violations: &mut
     violations.add_message("", "range", text.as_str(), key.as_str(), args)
 }
 
-priv fn check_numbers<T>(f: FieldInfo, n: f64, violations: &mut Violations) {
-    if f.has<range>() {
-        let limits = f.get<range>().unwrap()
-        check_range(n, limits.min, limits.max, violations)
-    }
-    if f.has<check_number>() {
-        match (f.get<check_number>().unwrap().function)(n) {
-            Result.Ok(_) => {}
-            Result.Err(why) => custom(violations, why.as_str()),
-        }
-    }
-}
-
 // The violation of a `check` function: its message, which the catalog can also name as an id.
 priv fn custom(violations: &mut Violations, message: str) {
     violations.add_message("", "check", message, message, List<(String, String)>.new())
-}
-
-priv fn check_text<T>(f: FieldInfo, text: str, violations: &mut Violations) {
-    if f.has<not_blank>() && text.trim().len() == 0 {
-        report(violations, "not_blank", "must not be blank", List<(String, String)>.new())
-    }
-    if f.has<length>() {
-        let limits = f.get<length>().unwrap()
-        let mut count: usize = 0
-        for _ in text.chars() {
-            count += 1
-        }
-        check_count("length", "characters", count, limits.min, limits.max, violations)
-    }
-    if f.has<email>() && !is_email(text) {
-        report(violations, "email", "must be an email address", List<(String, String)>.new())
-    }
-    if f.has<url>() && !is_web_url(text) {
-        report(violations, "url", "must be an http or https URL", List<(String, String)>.new())
-    }
-    if f.has<pattern>() {
-        let expression = f.get<pattern>().unwrap().regex
-        let cached = match violations.patterns() {
-            Option.Some(all) => all.matches(expression, text),
-            Option.None => Option.None,
-        }
-        let matched = match cached {
-            Option.Some(yes) => yes,
-            // Outside an application (`check_valid`) there is nothing compiled to reuse.
-            Option.None => match Regex.new(expression) {
-                Result.Ok(found) => found.is_match(text),
-                Result.Err(_) => false,
-            }
-        }
-        if !matched {
-            report(violations, "pattern", "does not have the expected format", List<(String, String)>.new())
-        }
-    }
-    if f.has<check>() {
-        match (f.get<check>().unwrap().function)(text) {
-            Result.Ok(_) => {}
-            Result.Err(why) => custom(violations, why.as_str()),
-        }
-    }
 }
 
 priv fn check_one_of(allowed: str, text: str, violations: &mut Violations) {
@@ -791,7 +790,7 @@ fn is_email(text: str): bool {
         return false
     }
     for c in local.chars() {
-        if (c as u32) <= 32 || (c as u32) == 127 || "()<>[]:;,\\\"@".contains(format("{}", c).as_str()) {
+        if (c as u32) <= 32 || (c as u32) == 127 || "()<>[]:;,\\\"@".find(c).is_some() {
             return false
         }
     }

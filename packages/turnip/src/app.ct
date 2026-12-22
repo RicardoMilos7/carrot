@@ -528,9 +528,14 @@ App {
                 1048576
             }
         }
-        if let Result.Err(why) = config.get_as<bool>("json.ignore_unknown_fields", false) {
-            problems.push(why)
+        let ignore_unknown = match config.get_as<bool>("json.ignore_unknown_fields", false) {
+            Result.Ok(yes) => yes,
+            Result.Err(why) => {
+                problems.push(why)
+                false
+            }
         }
+        let task_stack = config.get_as<usize>("server.task_stack_bytes", HANDLER_STACK).unwrap_or(HANDLER_STACK)
         let trailing = match config.get("router.trailing_slash") {
             Option.Some(text) => match TrailingSlash.parse(text.as_str()) {
                 Option.Some(t) => t,
@@ -620,6 +625,8 @@ App {
         state.trailing_slash = trailing
         state.max_body = max_body
         state.max_body_of_all = max_body
+        state.ignore_unknown = ignore_unknown
+        state.task_stack = task_stack
         state.dev = dev
         state.proxies = proxies
         state.tls = tls

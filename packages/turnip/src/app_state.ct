@@ -272,6 +272,10 @@ struct AppState {
     // Whether some route reads its body differently, so a request with a body is matched before it is read.
     custom_bodies: bool,
     max_body_of_all: u64,
+    // `json.ignore_unknown_fields`, and the stack of a request's task (`server.task_stack_bytes`): read once, since
+    // every JSON body needs them.
+    ignore_unknown: bool,
+    task_stack: usize,
     dev: bool,
     // Whose `Forwarded` headers are believed (`server.trusted_proxies`).
     proxies: Proxies,
@@ -310,6 +314,8 @@ AppState {
             max_body: 1048576,
             custom_bodies: false,
             max_body_of_all: 1048576,
+            ignore_unknown: false,
+            task_stack: app.HANDLER_STACK,
             dev: false,
         }
     }

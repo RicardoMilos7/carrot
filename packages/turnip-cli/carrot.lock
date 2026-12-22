@@ -34,7 +34,7 @@ dependencies = []
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:3002c0e94ddb46a2a0c6258777a9bc1c6855bd90b52f54eeb55c6034e12bbcd3"
+checksum = "sha256:046114d35da6b5b3f2b9b1fc6a2be8a4cfa513924d454739354e688501e1fcac"
 dependencies = []
 
 [[package]]
