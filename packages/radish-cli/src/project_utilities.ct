@@ -119,6 +119,7 @@ fn utilities_completions(shell: str): Result<(), String> {
     case "${COMP_WORDS[1]-}" in
         signer) words='generate public sign verify --input --key --output --signature' ;;
         completions) words='bash zsh fish powershell' ;;
+        dev) words='--help --project --target --release --port --device' ;;
         *) words='--help --project --target --release' ;;
     esac
     if (( COMP_CWORD == 1 )); then
@@ -136,6 +137,7 @@ complete -F _radish radish
                 r#"case "$words[1]" in
     signer) _values 'signer' generate public sign verify --input --key --output --signature ;;
     completions) _values 'shell' bash zsh fish powershell ;;
+    dev) _values 'option' --help --project --target --release --port --device ;;
     *) _values 'option' --help --project --target --release ;;
 esac
 "#,
@@ -156,7 +158,8 @@ esac
             println(
                 "complete -c radish -n '__fish_seen_subcommand_from dev serve build bundle check info doctor app' -l target -r",
             )
-            println("complete -c radish -n '__fish_seen_subcommand_from build bundle app' -l release")
+            println("complete -c radish -n '__fish_seen_subcommand_from build bundle app dev' -l release")
+            println("complete -c radish -n '__fish_seen_subcommand_from dev' -l device -r")
         }
         "powershell" => {
             print(
@@ -170,6 +173,9 @@ esac
         }
         if ($commandAst.CommandElements.Count -gt 2 -and $commandAst.CommandElements[1].Extent.Text -notin 'signer','completions') {
             $choices = '--help --project --target --release'
+            if ($commandAst.CommandElements[1].Extent.Text -eq 'dev') {
+                $choices += ' --port --device'
+            }
         }
     }
     $choices -split ' ' | Where-Object { $_.StartsWith($wordToComplete) } | ForEach-Object {
