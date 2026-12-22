@@ -6,6 +6,7 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <application
         android:allowBackup="false"
+        android:extractNativeLibs="true"
         android:label="@APPLICATION_NAME@"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
