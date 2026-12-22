@@ -33,6 +33,7 @@ fn main(): Result<()> {
 - **Pushing a job is not part of a database transaction.**
 - **A debug build uses much more stack than a release build.** It may refuse nested JSON that a release build
   accepts.
-- **Redis support is tested against scripted replies only,** not against a real server.
-- **The PostgreSQL and MySQL paths are untested ([#2019](https://github.com/RicardoMilos7/carrot/issues/2019)).**
+- The Linux live-store CI gate exercises repository CRUD and paging, migration up/down, rollback, sessions,
+  two competing job workers and lease fencing against SQLite, PostgreSQL and MySQL. The Redis gate exercises
+  sessions, job leases and server-side cache expiry. These checks do not certify every version, cluster or failover configuration.
 - **The pagination cursor is encoded, not signed.**

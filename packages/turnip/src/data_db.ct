@@ -176,10 +176,25 @@ Db {
     ///     Result.Ok(database.migrate([one].to_list().as_slice())?.len())
     /// }
     /// ```
-    fn migrate(&self, migrations: [Migration]): Result<List<AppliedMigration>, DbError> {
+    fn migrate(&self, migrations: [Migration], table: str = "schema_migrations"): Result<List<AppliedMigration>, DbError> {
         let mut conn = self.connect()?
-        Migrator.new(self.dialect).up(&mut conn, migrations)
+        Migrator.new(self.dialect).with_table(table).up(&mut conn, migrations)
     }
+
+    /// Reverts the last `steps` applied migrations using their down scripts.
+    /// The optional tracking table must match that used by `migrate`.
+    ///
+    /// ```
+    /// use db
+    /// fn revert(database: &turnip.Db, versions: [db.Migration]): Result<List<i64>, db.DbError> {
+    ///     database.migrate_down(versions, 1)
+    /// }
+    /// ```
+    fn migrate_down(&self, migrations: [Migration], steps: usize, table: str = "schema_migrations"): Result<List<i64>, DbError> {
+        let mut conn = self.connect()?
+        Migrator.new(self.dialect).with_table(table).down(&mut conn, migrations, steps)
+    }
+
 }
 
 priv fn placeholders(dialect: Dialect, text: str): String {
