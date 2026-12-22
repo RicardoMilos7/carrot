@@ -1,0 +1,59 @@
+//! The same annotated app runs on either native mobile host.
+use radish.{App, Driver, Element, Key, Modifiers, button, column, radish_app, text, text_input}
+
+enum Msg : Clone {
+    Increment,
+    EditName(String),
+    Submit(String),
+}
+
+struct CounterForm {
+    count: i32,
+    draft: String,
+    saved: String,
+}
+
+CounterForm : App<Msg> {
+    fn view(&self): Element<Msg> {
+        column([
+            text<Msg>("Count: {self.count}").live_region(),
+            button("Increment").on_press(Msg.Increment).key("increment"),
+            text_input<Msg>(self.draft.as_str(), "Type here")
+                .named("Guest name")
+                .key("name")
+                .width(240.0)
+                .on_input(Msg.EditName)
+                .on_submit(Msg.Submit),
+            text<Msg>("Name: {self.draft}").live_region(),
+            text<Msg>("Saved: {self.saved}").live_region(),
+        ]).padding(16.0).spacing(8.0)
+    }
+
+    fn update(&mut self, message: Msg) {
+        match message {
+            Msg.Increment => { self.count += 1 }
+            Msg.EditName(value) => { self.draft = value }
+            Msg.Submit(value) => { self.saved = value }
+        }
+    }
+}
+
+#[radish_app(model: CounterForm, message: Msg)]
+fn initial_model(): CounterForm {
+    CounterForm { count: 0, draft: String.new(), saved: String.new() }
+}
+
+test "shared mobile model counts, edits Unicode and keeps state through resizing" {
+    let mut driver = Driver<CounterForm, Msg>.new(initial_model(), 360.0, 640.0)
+    assert(driver.find_text("Count: 0").is_some())?
+    assert(driver.click("increment"))?
+    assert(driver.find_text("Count: 1").is_some())?
+    assert(driver.focus("name"))?
+    assert(driver.type_text("Zoë 🌱"))?
+    assert(driver.find_text("Name: Zoë 🌱").is_some())?
+    assert(driver.press(Key.Enter, Modifiers.none()))?
+    assert(driver.find_text("Saved: Zoë 🌱").is_some())?
+    driver.resize(640.0, 360.0, 2.75)
+    assert(driver.find_text("Count: 1").is_some())?
+    assert(driver.find_text("Name: Zoë 🌱").is_some())?
+}
