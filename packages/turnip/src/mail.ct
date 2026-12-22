@@ -524,41 +524,45 @@ MailJob : Job {
     }
 }
 
-// The mailer of the `mail.*` keys.
+// The mailer of the `mail.*` keys. Every key that is missing or wrong is named, not only the first.
 priv fn configured(r: &mut Resolver): Option<Mailer> {
-    let profile = r.config.get().profile
-    let config = r.config.get()
-    let kind = match config.get("mail.transport") {
-        Option.Some(k) => k,
-        Option.None => match profile {
-            Profile.Test => "memory".to_string(),
-            Profile.Dev => "log".to_string(),
-            Profile.Release => String.new(),
-        }
-    }
-    let from = config.get("mail.from")
-    let from = match from {
+    let shared = r.config.clone()
+    let config = shared.get()
+    let known = r.problems.len()
+    let from = match config.get("mail.from") {
         Option.Some(f) => f,
-        Option.None => if profile == Profile.Release {
-            r.problems.push("configuration key `mail.from` is not set".to_string())
-            return Option.None
-        } else {
+        Option.None => {
+            if config.profile == Profile.Release {
+                r.problems.push(config.missing("mail.from"))
+            }
             "no-reply@localhost".to_string()
         }
+    }
+    let kind = match config.get("mail.transport") {
+        Option.Some(k) => k,
+        Option.None => match config.profile {
+            Profile.Test => "memory".to_string(),
+            Profile.Dev => "log".to_string(),
+            Profile.Release => {
+                r.problems.push(format("{} (smtp, log, or memory)", config.missing("mail.transport")))
+                return Option.None
+            }
+        }
+    }
+    let host = config.get("mail.host") orelse String.new()
+    match kind.as_str() {
+        "memory" | "log" => {}
+        "smtp" => if host.is_empty() { r.problems.push(config.missing("mail.host")) }
+        _ => r.problems.push(format("`mail.transport` is smtp, log, or memory, not `{}`", kind)),
+    }
+    if r.problems.len() > known {
+        return Option.None
     }
     if kind.as_str() == "memory" {
         return Option.Some(Mailer.memory(from.as_str()))
     }
     if kind.as_str() == "log" {
         return Option.Some(Mailer.new(LogTransport {}, from.as_str()))
-    }
-    if kind.as_str() != "smtp" {
-        r.problems.push(format("`mail.transport` is smtp, log, or memory, and is required in release, not `{}`", kind))
-        return Option.None
-    }
-    let Option.Some(host) = config.get("mail.host") else {
-        r.problems.push("configuration key `mail.host` is not set".to_string())
-        return Option.None
     }
     let security_text = config.get("mail.tls") orelse "tls".to_string()
     let Option.Some(security) = SmtpSecurity.parse(security_text.as_str()) else {

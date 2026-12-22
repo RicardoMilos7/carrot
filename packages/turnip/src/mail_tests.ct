@@ -42,7 +42,8 @@ test "the mail settings choose the transport and are checked at build" {
     let wrong = App.new().set("mail.transport", "pigeon").mail().build()
     assert(format("{}", wrong.unwrap_err()).contains("pigeon"))?
     let release = App.new().profile(turnip_profile()).mail().build()
-    assert(format("{}", release.unwrap_err()).contains("mail.from"))?
+    let why = format("{}", release.unwrap_err())
+    assert(why.contains("mail.from") && why.contains("mail.transport"), "{}", why)?
     let ok = TestClient.new(App.new().set("mail.from", "x@y.test").mail())
     assert_eq(ok.resolve<Mailer>().unwrap().get().from.as_str(), "x@y.test")?
 }

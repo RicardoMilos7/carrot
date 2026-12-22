@@ -5,7 +5,7 @@ use testing.TestClient
 
 use annotations.{settings, value}
 use app.App
-use appconfig.Settings
+use appconfig.{Profile, Settings}
 use container.Service
 use extract.State
 
@@ -20,7 +20,7 @@ struct Digest : Deserialize, Settings {
 }
 
 test "a missing key is named with the profile and where it was looked for" {
-    let message = format("{}", App.new().service<Sender>().build().unwrap_err())
+    let message = format("{}", App.new().profile(Profile.Dev).service<Sender>().build().unwrap_err())
     assert(message.contains("`mail.from` is not set in the dev profile"), "{}", message)?
     assert(message.contains("`TURNIP_MAIL__FROM`"), "{}", message)?
     let message = format("{}", App.new().get("/d", |d: State<Digest>| { d.get().to.clone() }).build().unwrap_err())
