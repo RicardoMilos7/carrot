@@ -33,6 +33,8 @@ pub mod cranelift;
 
 mod browserrt;
 mod cache;
+mod cpu;
+pub use cpu::CpuBaseline;
 mod emit;
 mod legalize;
 mod parallel;
@@ -134,6 +136,8 @@ pub use cache::ObjectCache;
 pub struct Options {
     /// The optimization level (`spec/profiles.md`).
     pub opt_level: OptLevel,
+    /// Portable by default; a named CPU is an explicit minimum ISA for the whole program.
+    pub target_cpu: CpuBaseline,
     /// Keep `debug_assert*` (`spec/stdlib.md`).
     pub debug_assertions: bool,
     /// Panic on integer overflow (`spec/memory-rules.md`).
@@ -195,6 +199,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             opt_level: OptLevel::None,
+            target_cpu: CpuBaseline::Generic,
             debug_assertions: true,
             overflow_checks: true,
             package_flags: Vec::new(),
@@ -358,7 +363,8 @@ fn target_triple() -> Result<TargetTriple, String> {
 /// The target machine at the profile's optimization level. Native uses PIC, including COFF: a
 /// static relocation model makes LLVM address string constants with 32-bit absolute relocations
 /// (`IMAGE_REL_AMD64_ADDR32`), which the MSVC linker rejects without `/LARGEADDRESSAWARE:NO`.
-fn target_machine(level: OptLevel) -> Result<TargetMachine, String> {
+fn target_machine(level: OptLevel, cpu: CpuBaseline) -> Result<TargetMachine, String> {
+    cpu.check(carrot_tir::target::current().arch)?;
     let triple = target_triple()?;
     let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
     let level = match level {
@@ -371,7 +377,7 @@ fn target_machine(level: OptLevel) -> Result<TargetMachine, String> {
     // memory/table base convention, which a WASI command does not use.
     let reloc = if triple.as_str().to_bytes().starts_with(b"wasm32-") { RelocMode::Static } else { RelocMode::PIC };
     target
-        .create_target_machine(&triple, "generic", "", level, reloc, CodeModel::Default)
+        .create_target_machine(&triple, cpu.spelling(), "", level, reloc, CodeModel::Default)
         .ok_or_else(|| format!("LLVM cannot create a target machine for {}", triple.as_str().to_string_lossy()))
 }
 
@@ -525,7 +531,7 @@ pub(crate) fn prepare_module(
     object: &Path,
     opts: &Options,
 ) -> Result<PreparedModule, String> {
-    let machine = target_machine(opts.opt_level)?;
+    let machine = target_machine(opts.opt_level, opts.target_cpu)?;
     let triple = target_triple()?;
 
     let context = Context::create();
@@ -593,7 +599,7 @@ pub(crate) fn prepare_module(
         add_unwind_tables(&module, opts.profile_cpu);
     }
 
-    add_size_attributes(&module, opts.opt_level);
+    add_codegen_attributes(&module, opts.opt_level, opts.target_cpu);
     if let Some(path) = &opts.emit_ir {
         module.print_to_file(path).map_err(|e| e.to_string())?;
     }
@@ -633,7 +639,7 @@ pub(crate) fn prepare_module(
         split::separate_functions(&module, layer);
     }
     if units > 1 || library && !single {
-        let plan = split::prepare(&module, units, &opts.local_prefix);
+        let plan = split::prepare(&module, units, &opts.local_prefix, opts.target_cpu);
         if plan.units == 1 {
             // Small library archives still need the split policy (symbol naming, inliner imports and per-function
             // sections), but have no independent unit to send to another worker. Reuse this worker's module and
@@ -788,16 +794,26 @@ fn emit_single(
 /// LLVM's size pass pipeline and its per-function instruction selection are separate. Mark only
 /// definitions we own (never promise anything about an external declaration). Keep `optnone`
 /// functions as-is; LLVM disallows combining that attribute with `optsize` or `minsize`.
-fn add_size_attributes(module: &Module<'_>, level: OptLevel) {
-    if !matches!(level, OptLevel::Os | OptLevel::Oz) {
+fn add_codegen_attributes(module: &Module<'_>, level: OptLevel, cpu: CpuBaseline) {
+    let size = matches!(level, OptLevel::Os | OptLevel::Oz);
+    if !size && cpu == CpuBaseline::Generic {
         return;
     }
     let cx = module.get_context();
+    let target_cpu = cx.create_string_attribute("target-cpu", cpu.spelling());
     let optnone = Attribute::get_named_enum_kind_id("optnone");
     let optsize = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("optsize"), 0);
     let minsize = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("minsize"), 0);
     for f in module.get_functions() {
-        if f.count_basic_blocks() > 0 && f.get_enum_attribute(AttributeLoc::Function, optnone).is_none() {
+        if f.count_basic_blocks() == 0 {
+            continue;
+        }
+        // Persist the baseline in bitcode as well: external PGO and LTO tools otherwise
+        // reconstruct a generic target machine and can silently lose the setting.
+        if cpu != CpuBaseline::Generic {
+            f.add_attribute(AttributeLoc::Function, target_cpu);
+        }
+        if size && f.get_enum_attribute(AttributeLoc::Function, optnone).is_none() {
             f.add_attribute(AttributeLoc::Function, optsize);
             if level == OptLevel::Oz {
                 f.add_attribute(AttributeLoc::Function, minsize);

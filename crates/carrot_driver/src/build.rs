@@ -265,8 +265,11 @@ fn run_script(
     let _ = std::fs::remove_file(out.join(INPUTS_FILE));
 
     let exe = out.join("build-script").with_extension(std::env::consts::EXE_EXTENSION);
+    // Build scripts run on the build host, which may have a different ISA (or an
+    // older CPU) than the final executable. Never copy a deployment baseline here.
+    let script_profile = crate::profile::Profile { target_cpu: Default::default(), ..profile.clone() };
     let nested = CompileOptions {
-        profile: profile.clone(),
+        profile: script_profile,
         debug: false,
         profile_alloc: false,
         profile_cpu: false,

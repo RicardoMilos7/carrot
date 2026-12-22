@@ -352,7 +352,7 @@ pub(crate) fn emit_unit(
     path: &Path,
     info: &mut UnitInfo,
 ) -> Result<Option<String>, String> {
-    let machine = crate::target_machine(opts.opt_level)?;
+    let machine = crate::target_machine(opts.opt_level, opts.target_cpu)?;
     let context = Context::create();
     let module = context.create_module(module_name);
     module.set_triple(&machine.get_triple());
@@ -378,7 +378,7 @@ pub(crate) fn emit_unit(
     let carrot: std::collections::HashSet<String> = program.functions.made().map(|(i, f)| plan.symbol(i, f)).collect();
     crate::legalize::legalize_large_aggregates(&module, &exported, &carrot);
     crate::add_unwind_tables(&module, false);
-    crate::add_size_attributes(&module, opts.opt_level);
+    crate::add_codegen_attributes(&module, opts.opt_level, opts.target_cpu);
     module
         .run_passes(
             crate::cleanup_passes(opts.library_code, import_library),

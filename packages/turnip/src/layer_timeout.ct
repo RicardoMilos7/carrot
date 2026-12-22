@@ -1,6 +1,9 @@
 // Timeout (TN9). A task cannot be stopped from outside (spec/tasks.md), so a timeout is a deadline the handler can see,
 // and the answer of a handler that ran past it is replaced.
 
+use std.channel.{Channel, TryRecv}
+use std.marker.Send
+use std.time.Duration
 use clock.Clock
 use errors.Error
 use extract.FromRequest
@@ -39,13 +42,54 @@ Deadline {
         }
     }
 
+    /// Sleep no longer than this request allows. Returns the ordinary timeout error when
+    /// the request expires, so a handler using `?` releases scoped resources.
+    ///
+    /// ```
+    /// let d = turnip.Deadline { at_ms: 0, clock: turnip.Clock.manual(0) }
+    /// assert(d.sleep(Duration.from_secs(10)).is_err())
+    /// ```
+    fn sleep(&self, duration: Duration): Result<(), Error> {
+        self.check()?
+        let left = self.budget()
+        if duration >= left {
+            time.sleep(left)
+            return Result.Err(timed_out())
+        }
+        time.sleep(duration)
+        self.check()
+    }
+
+    /// Wait for a value, distinguishing closure (`Ok(None)`) from deadline expiry.
+    ///
+    /// ```
+    /// let d = turnip.Deadline { at_ms: 0, clock: turnip.Clock.manual(0) }
+    /// assert(d.receive(&Channel<i32>.bounded(1)).is_err())
+    /// ```
+    fn receive<T: Send>(&self, chan: &Channel<T>): Result<Option<T>, Error> {
+        self.check()?
+        match chan.recv_timeout(self.budget()) {
+            TryRecv.Value(value) => Result.Ok(Option.Some(value)),
+            TryRecv.Closed => Result.Ok(Option.None),
+            TryRecv.Empty => Result.Err(timed_out()),
+        }
+    }
+
+    priv fn budget(&self): Duration {
+        let ms = self.remaining_ms() as u64
+        Duration.from_millis(ms.min(u64.MAX / 1_000_000))
+    }
+
     /// Whether the time is up.
     ///
     /// ```
     /// assert(!turnip.Deadline { at_ms: 1, clock: turnip.Clock.manual(0) }.expired())
     /// ```
     fn expired(&self): bool {
-        self.clock.now_ms() >= self.at_ms
+        self.clock.now_ms() >= self.at_ms || match task.wait_remaining() {
+            Option.Some(left) => left.is_zero(),
+            Option.None => false,
+        }
     }
 
     /// `Ok` while there is time, the 503 once it is up: `deadline.check()?` between two steps of a handler.
@@ -99,7 +143,7 @@ Timeout {
     /// let _ = turnip.Timeout.ms(500)
     /// ```
     fn ms(limit: u64): Timeout {
-        Timeout { limit_ms: limit as i64, clock: Clock.system() }
+        Timeout { limit_ms: limit.min(u64.MAX / 1_000_000) as i64, clock: Clock.system() }
     }
 
     /// The clock to measure with.
@@ -116,13 +160,12 @@ Timeout {
 
 Timeout : Layer {
     fn handle(&self, req: &mut Request, next: &Next): Response {
-        let deadline = Deadline { at_ms: self.clock.now_ms() + self.limit_ms, clock: self.clock.clone() }
+        let deadline = Deadline { at_ms: self.clock.now_ms().saturating_add(self.limit_ms), clock: self.clock.clone() }
         let mine = deadline.clone()
         req.insert(deadline)
-        let response = next.run(req)
-        if mine.expired() {
-            return Response.from_error(timed_out())
-        }
-        response
+        task.with_wait_timeout(mine.budget(), || {
+            let response = next.run(req)
+            if mine.expired() { Response.from_error(timed_out()) } else { response }
+        })
     }
 }

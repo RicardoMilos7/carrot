@@ -2960,6 +2960,7 @@ pub(crate) fn emit_program_cached(
     let artifact = |kind: emit::EmitKind| emit.filter(|e| e.wants(kind)).map(|e| e.path(output, kind));
     let mut opts = carrot_codegen::Options {
         opt_level: options.profile.opt_level,
+        target_cpu: options.profile.target_cpu,
         debug_assertions: options.profile.debug_assertions,
         overflow_checks: options.profile.overflow_checks,
         package_flags: package_flags(loaded, &options.profile),

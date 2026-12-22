@@ -312,12 +312,14 @@ impl Libraries<'_> {
                 opts.overflow_checks
             );
             let fingerprint = build::compiler_fingerprint();
+            let cpu = opts.target_cpu.spelling();
             // The library itself, and what it can see of the ones before it: an edit inside a private body of one of
             // those leaves this archive as it is (CL16).
             let key = hash_parts(
                 [fingerprint.as_str(), &flags, &layer.package, &layer.content]
                     .into_iter()
                     .chain(before.iter().flat_map(|l| [l.package.as_str(), &l.interface]))
+                    .chain((opts.target_cpu != carrot_codegen::CpuBaseline::Generic).then_some(cpu))
                     .chain(carrot_codegen::direct_archives_requested().then_some("direct-archive-experimental-v1")),
             );
             let stem = library::file_stem(&layer.package, &key);
@@ -387,6 +389,7 @@ impl Libraries<'_> {
             let object = dir.path.join(if platform::windows() { "library.obj" } else { "library.o" });
             let options = carrot_codegen::Options {
                 opt_level: opts.opt_level,
+                target_cpu: opts.target_cpu,
                 debug_assertions: opts.debug_assertions,
                 overflow_checks: opts.overflow_checks,
                 jobs: opts.jobs,

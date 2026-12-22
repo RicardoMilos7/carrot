@@ -963,7 +963,7 @@ mod tests {
         );
         let cx = Context::create();
         let module = cx.create_module("allocator_glue");
-        let machine = crate::target_machine(crate::OptLevel::None).unwrap();
+        let machine = crate::target_machine(crate::OptLevel::None, crate::CpuBaseline::Generic).unwrap();
         let sources = carrot_diag::SourceMap::default();
         let flags = ProfileFlags {
             debug_assertions: true,

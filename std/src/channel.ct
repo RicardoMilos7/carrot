@@ -354,7 +354,8 @@ Channel<T> {
     }
 
     /// Takes the oldest value out of the channel, waiting while it is empty. Returns `None` when the channel is closed
-    /// and every value sent before the close has been received.
+    /// and drained, or when an explicitly installed task wait deadline expires. Use `recv_timeout`
+    /// if expiry must be distinguished from a closed channel (it returns `Empty` in that case).
     ///
     /// ```
     /// let ch: Channel<String> = Channel.unbounded()
@@ -362,7 +363,7 @@ Channel<T> {
     /// assert_eq(ch.recv(), Option.Some(String.from("hi")))
     /// ```
     fn recv(&self): Option<T> {
-        self.recv_before(Option.None).unwrap()
+        self.recv_before(Option.None) orelse Option.None
     }
 
     /// Waits up to `timeout` for the oldest value. `Empty` means the wait expired and `Closed` means
@@ -400,6 +401,8 @@ Channel<T> {
     }
 
     priv fn recv_before(&self, deadline: Option<u64>): Option<Option<T>> {
+        let upper = task.wait_end_nanos()
+        let deadline = if upper != 0 && upper < (deadline orelse u64.MAX) { Option.Some(upper) } else { deadline }
         let mut slot: Option<T> = Option.None
         unsafe {
             let h = self.head as CPtr<Head>

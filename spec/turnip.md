@@ -176,8 +176,12 @@ both, `#[body_limit]` changes it for a route, and `BodyLimit` adds a stricter on
   id, trace id, address; never the path, query, or headers) through a non-blocking sink, so workers do not queue on it. A
   full queue drops lines.
 - `Metrics` labels by route pattern (`unmatched` otherwise) and normalises the method; `/metrics` serves the text format.
-- `Timeout` cannot stop a task, since tasks are cooperative. The handler gets a `Deadline` to check, and an answer that is
-  late is replaced by 503. What the handler already did stays done.
+- `Timeout` installs the innermost monotonic wait budget (#2017). Socket reads/writes, timer waits, channel receives and
+  waiting for a pooled connection use at most the remaining budget, including those reached from SQL, HTTP or cache calls.
+  A late response is 503. `Deadline.sleep(d)?` and `Deadline.receive(&ch)?` return ordinary errors. A CPU-only handler
+  still checks `Deadline.check()?`; work already committed is not undone. A partially read database stream is discarded,
+  not returned to the pool. Open database transactions roll back (on disconnect for a broken stream). Losing the client
+  alone is not a cancellation signal: HTTP/1 clients may half-close writes while waiting for an answer.
 - `Cors` refuses `*` together with credentials when it is built, answers preflights (the route's `#[cors]` too), and adds
   `Vary: Origin`.
 - `Compress` picks by `Accept-Encoding` q-values and skips small, already encoded, `no-transform`, and streamed answers

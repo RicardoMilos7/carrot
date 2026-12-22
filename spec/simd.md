@@ -65,3 +65,24 @@ saturating float-to-integer conversions.
 `tests/simd/`, `tests/check_simd.py`, and `benches/simd/` cover the public surface,
 integer edges, IEEE values, panics, invalid shapes, interpretation, vector IR and
 x86-64/arm64 assembly. The check runs debug, release, and interpreted fixtures.
+
+## Whole-program CPU baseline
+
+A package can explicitly raise the minimum instruction set of a build:
+
+```toml
+[profile.fleet]
+inherits = "release"
+target-cpu = "x86-64-v3"
+```
+
+`carrot build --profile fleet` passes that CPU to LLVM for codegen units and library
+archives, and preserves it on definitions in LLVM bitcode. A program built this way
+may not run on older processors. The built-in profiles use `"generic"`; they never
+detect the build machine's features. Supported x86-64 choices are `x86-64-v2`,
+`x86-64-v3`, and `x86-64-v4`; AArch64 choices are `apple-m1`, `neoverse-n1`,
+and `cortex-a72`. Wasm accepts only `generic`. A named baseline is validated against
+the selected target, not the host. Native build scripts retain a generic host baseline.
+
+Different baselines do not share compiled artifacts. This setting promises support on
+the deployment machine; it does not select kernels by probing the host at runtime.

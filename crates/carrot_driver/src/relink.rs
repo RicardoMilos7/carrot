@@ -307,6 +307,7 @@ fn link_again(
     }
     let opts = carrot_codegen::Options {
         opt_level: options.profile.opt_level,
+        target_cpu: options.profile.target_cpu,
         debug_assertions: options.profile.debug_assertions,
         overflow_checks: options.profile.overflow_checks,
         jobs: options.jobs,

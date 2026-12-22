@@ -23,7 +23,7 @@ fn main(): Result<()> {
 
 - **Carrot is experimental.** So is its `crypto` package. Nothing here is for production.
 - **A panic in a handler ends the process.** Use `turnip serve ./app` to restart it. All in-flight requests in that process are lost; no request is replayed.
-- **A timeout answers 503 but cannot stop the running handler.** What it already did stays done ([#2017](https://github.com/RicardoMilos7/carrot/issues/2017)).
+- **A timeout bounds waits but cannot preempt computation.** Check `Deadline` between CPU steps. Already committed changes are not undone.
 - **It listens on IPv4 only** ([#2018](https://github.com/RicardoMilos7/carrot/issues/2018)).
 - **Cookie-only sessions cannot be revoked one by one.** Use a server store when logging out must end a stolen session.
 - **A closure cannot return a view** (error E0171). Use a named function.

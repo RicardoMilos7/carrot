@@ -53,6 +53,7 @@ pub(crate) struct Profile {
     /// `bench`, and the profile's own name for a custom one.
     pub(crate) dir: String,
     pub(crate) opt_level: OptLevel,
+    pub(crate) target_cpu: carrot_codegen::CpuBaseline,
     /// Emit source-level debug information (`-g`) for this profile.
     pub(crate) debug: bool,
     /// Keep `debug_assert*` and the error trace frames.
@@ -93,7 +94,7 @@ impl Profile {
     /// The settings that change the generated code, as the build-script cache key spells them. Two profiles with
     /// the same settings share the key (so `dev` and `test` do not rerun a script for no reason).
     pub(crate) fn key(&self) -> String {
-        format!(
+        let mut key = format!(
             "opt={};debug={};debug-assertions={};overflow-checks={};panic={}",
             self.opt_level.spelling(),
             self.debug,
@@ -102,7 +103,12 @@ impl Profile {
             match self.panic {
                 PanicStrategy::Abort => "abort",
             }
-        )
+        );
+        if self.target_cpu != carrot_codegen::CpuBaseline::Generic {
+            key.push_str(";target-cpu=");
+            key.push_str(self.target_cpu.spelling());
+        }
+        key
     }
 
     /// The overflow and debug-assertion settings that apply to `package`, falling back to the profile's.
@@ -166,6 +172,9 @@ pub(crate) fn resolve_for_command(
 ) -> Result<Profile, ExitCode> {
     match resolve(target, requested, default_name) {
         Ok(profile) => {
+            if let Err(message) = profile.target_cpu.check(carrot_tir::target::current().arch) {
+                return Err(cli::usage_error(command, &message));
+            }
             // `build.profile` and `build.profile_name` report it (`spec/const-eval.md`, CE4a).
             carrot_tir::profile::set(&profile.name);
             Ok(profile.with_opt_level(opt_level))
@@ -236,6 +245,7 @@ fn builtin(name: &str) -> Option<Profile> {
         name: name.to_string(),
         dir: dir_for(name).to_string(),
         opt_level,
+        target_cpu: Default::default(),
         debug,
         debug_assertions,
         overflow_checks,
@@ -390,7 +400,7 @@ fn apply(
             }
             // The program is linked as one binary, so these are properties of the whole build, not of a package
             // in it (`spec/profiles.md`, BP7).
-            "opt-level" | "debug" | "panic" => {
+            "opt-level" | "target-cpu" | "debug" | "panic" => {
                 return Err(Failure::Manifest(format!(
                     "{}: `{}` is a setting of the whole build; `[{}]` can override only `overflow-checks` and \
                      `debug-assertions`",
@@ -427,6 +437,11 @@ fn apply(
     }
     match entry.key.as_str() {
         "inherits" => {}
+        "target-cpu" => {
+            let value = parse_string(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
+            profile.target_cpu = carrot_codegen::CpuBaseline::parse(&value)
+                .map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
+        }
         "opt-level" => {
             let raw = entry.value.trim();
             profile.opt_level = match raw {
@@ -462,7 +477,7 @@ fn apply(
         }
         other => {
             return Err(Failure::Manifest(format!(
-                "{}: `{other}` is not a profile setting (`opt-level`, `debug`, `debug-assertions`, \
+                "{}: `{other}` is not a profile setting (`opt-level`, `target-cpu`, `debug`, `debug-assertions`, \
                  `overflow-checks`, `panic`)",
                 where_()
             )));
@@ -577,6 +592,22 @@ mod tests {
         assert_eq!(OptLevel::from_number(4), None);
         assert_eq!(OptLevel::O3.pipeline(), "default<O3>");
         assert!(!OptLevel::None.optimized());
+    }
+
+    #[test]
+    fn cpu_baseline_is_an_inherited_whole_build_setting() {
+        let mut profile = Profile::release();
+        let portable_key = profile.key();
+        let arm = entry("profile.arm-hosts", "target-cpu", "\"apple-m1\"", 3);
+        apply(&mut profile, &arm, None, "carrot.toml").unwrap();
+        assert_eq!(profile.target_cpu.spelling(), "apple-m1");
+        assert_ne!(profile.key(), portable_key);
+        assert!(apply(&mut profile, &arm, Some("std"), "carrot.toml").is_err());
+        let host_guess = entry("profile.arm-hosts", "target-cpu", "\"native\"", 4);
+        assert!(apply(&mut profile, &host_guess, None, "carrot.toml").is_err());
+        let portable = entry("profile.arm-hosts", "target-cpu", "\"generic\"", 5);
+        apply(&mut profile, &portable, None, "carrot.toml").unwrap();
+        assert_eq!(profile.key(), portable_key);
     }
 
     #[test]

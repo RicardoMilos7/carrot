@@ -405,3 +405,8 @@ socket`), and `s2_io/stress_connections` with `std.net` waiting through `wait_re
 | IO6 | `std/src/net.ct` (`lookup host parks`) |
 | IO7 | `std/src/time.ct`, `std/src/channel.ct` (`select watchdog`) |
 | IO9 | `std/src/reactor.ct` (the `wait ready` and `as raw fd` tests), `std/src/net.ct`, `s2_io/stress_connections` |
+
+An active task wait budget caps socket readiness waits, even when a stream was created without a timeout. It
+does not close the socket. A driver that abandoned a partially read protocol message must discard its connection:
+the database packages retire the stream and the pool may open a replacement. A libc name lookup, a blocking
+foreign call, a CPU loop or an already performed side effect cannot be undone by this mechanism.

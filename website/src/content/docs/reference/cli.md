@@ -383,3 +383,11 @@ opt-level = "z"
 
 Build with `carrot build --profile compact`. Compare the stripped binaries on your
 actual target: optimizing for size may trade throughput for bytes.
+
+### Targeting a known machine
+
+If every machine you deploy to supports x86-64-v3, set
+`target-cpu = "x86-64-v3"` in the same profile table. Choose
+`"generic"` (the default) for portable distributions. `"apple-m1"`
+is a named AArch64 baseline. The compiler checks the target architecture
+but does **not** check the CPU of the machine that eventually runs the binary.

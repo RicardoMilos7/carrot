@@ -61,6 +61,7 @@ A `[profile.<name>]` table accepts exactly these keys:
 | --- | --- | --- |
 | `inherits` | a profile name (custom profiles only) | required for a custom profile |
 | `opt-level` | `0`, `1`, `2`, `3`, `"s"`, `"z"` | inherited |
+| `target-cpu` | `"generic"` or a supported named baseline (see [SIMD](simd.md)) | inherited; built-ins use `"generic"` |
 | `debug` | `true`, `false` | inherited |
 | `debug-assertions` | `true`, `false` | inherited |
 | `overflow-checks` | `true`, `false` | inherited |

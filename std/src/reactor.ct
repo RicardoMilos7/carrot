@@ -615,6 +615,8 @@ fn wait_ready(fd: RawFd, interest: Interest, timeout: Option<Duration>): Result<
         Option.Some(d) => (__clock(1) as u64).saturating_add(d.as_nanos()),
         Option.None => 0,
     }
+    let upper = task.wait_end_nanos()
+    let deadline = if upper != 0 && (deadline == 0 || upper < deadline) { upper } else { deadline }
     // Starting the reactor first also starts Winsock, which the Windows probe needs.
     let r = unsafe { reactor() }
     let mut claim = unsafe { FdClaim { fd: fd, next: CPtr.null() } }
@@ -634,6 +636,15 @@ priv fn wait_would_block(fd: RawFd, interest: Interest, timeout: Option<Duration
     let mut left: u64 = 0
     if timeout.is_some() {
         left = timeout.unwrap().as_nanos().max(1)
+    }
+    if let Option.Some(budget) = task.wait_remaining() {
+        let nanos = budget.as_nanos()
+        if nanos == 0 {
+            return Result.Err(fd_error("wait for", fd, IoErrorKind.TimedOut, Option.None))
+        }
+        if left == 0 || left > nanos {
+            left = nanos
+        }
     }
     let r = unsafe { reactor() }
     let mut claim = unsafe { FdClaim { fd: fd, next: CPtr.null() } }
