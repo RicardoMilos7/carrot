@@ -11,7 +11,9 @@
 ///         || target.os == Os.MacOs
 ///         || target.os == Os.Windows
 ///         || target.os == Os.Wasi
-///         || target.os == Os.Browser,
+///         || target.os == Os.Browser
+///         || target.os == Os.Android
+///         || target.os == Os.Ios,
 /// )
 /// ```
 enum Os : Copy, Clone, Eq {
@@ -20,6 +22,8 @@ enum Os : Copy, Clone, Eq {
     Windows,
     Wasi,
     Browser,
+    Android,
+    Ios,
 }
 
 /// A processor architecture.
@@ -34,10 +38,13 @@ enum Arch : Copy, Clone, Eq {
     Wasm32,
 }
 
-/// A family of operating systems: Linux and macOS are `Unix`.
+/// A family of operating systems: Linux, macOS, Android, and iOS are `Unix`.
 ///
 /// ```
-/// assert((target.family == Family.Unix) == (target.os == Os.Linux || target.os == Os.MacOs))
+/// assert(
+///     (target.family == Family.Unix) ==
+///         (target.os == Os.Linux || target.os == Os.MacOs || target.os == Os.Android || target.os == Os.Ios),
+/// )
 /// ```
 enum Family : Copy, Clone, Eq {
     Unix,
@@ -49,7 +56,7 @@ enum Family : Copy, Clone, Eq {
 /// The vendor part of the target triple.
 ///
 /// ```
-/// assert((target.vendor == Vendor.Apple) == (target.os == Os.MacOs))
+/// assert((target.vendor == Vendor.Apple) == (target.os == Os.MacOs || target.os == Os.Ios))
 /// ```
 enum Vendor : Copy, Clone, Eq {
     Unknown,
@@ -67,6 +74,8 @@ enum Env : Copy, Clone, Eq {
     Msvc,
     None,
     Wasi,
+    Android,
+    Simulator,
 }
 
 /// The byte order of the target's integers.
@@ -88,6 +97,8 @@ enum Endian : Copy, Clone, Eq {
 ///     Os.Windows => "windows",
 ///     Os.Wasi => "wasi",
 ///     Os.Browser => "browser",
+///     Os.Android => "android",
+///     Os.Ios => "ios",
 /// }
 /// assert(name.len() > 0)
 /// ```
@@ -117,9 +128,11 @@ const family: Family = match os {
     Os.Windows => Family.Windows,
     Os.Wasi => Family.Wasi,
     Os.Browser => Family.Browser,
+    Os.Android => Family.Unix,
+    Os.Ios => Family.Unix,
 }
 
-/// The vendor of the target triple: `Apple` for macOS, `Pc` for Windows, `Unknown` for Linux and WebAssembly.
+/// The vendor of the target triple: `Apple` for macOS and iOS, `Pc` for Windows, `Unknown` elsewhere.
 ///
 /// ```
 /// assert(target.vendor != Vendor.Pc || target.os == Os.Windows)
@@ -131,9 +144,11 @@ const vendor: Vendor = match os {
     Os.Windows => Vendor.Pc,
     Os.Wasi => Vendor.Unknown,
     Os.Browser => Vendor.Unknown,
+    Os.Android => Vendor.Unknown,
+    Os.Ios => Vendor.Apple,
 }
 
-/// The environment of the target triple: `Gnu` for Linux, `Msvc` for Windows, `None` for macOS and browser, `Wasi` for WASI.
+/// The environment of the target triple. Bionic is `Android`; iOS Simulator is `Simulator`.
 ///
 /// ```
 /// assert(target.env != Env.Gnu || target.os == Os.Linux)
@@ -145,6 +160,8 @@ const env: Env = match os {
     Os.Windows => Env.Msvc,
     Os.Wasi => Env.Wasi,
     Os.Browser => Env.None,
+    Os.Android => Env.Android,
+    Os.Ios => if triple == "aarch64-apple-ios-sim" { Env.Simulator } else { Env.None }
 }
 
 /// The target triple, as `--target` names it (spec/cross-compilation.md, XC1).
@@ -157,13 +174,7 @@ const env: Env = match os {
 /// )
 /// ```
 // lint: allow(non_screaming_case)
-const triple: str = match os {
-    Os.Linux => if arch == Arch.Aarch64 { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" }
-    Os.MacOs => if arch == Arch.Aarch64 { "aarch64-apple-darwin" } else { "x86_64-apple-darwin" }
-    Os.Windows => if arch == Arch.Aarch64 { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
-    Os.Wasi => "wasm32-wasi",
-    Os.Browser => "wasm32-unknown-unknown",
-}
+const triple: str = __target_triple()
 
 /// The width of a pointer, and so of `isize` and `usize`, in bits.
 ///
@@ -217,6 +228,8 @@ const dll_suffix: str = match os {
     Os.Windows => ".dll",
     Os.Wasi => "",
     Os.Browser => "",
+    Os.Android => ".so",
+    Os.Ios => ".dylib",
 }
 
 /// The prefix of a static library's file name: `"lib"` on Unix, empty on Windows.
@@ -259,6 +272,8 @@ priv fn current_os(): Os {
         "macos" => Os.MacOs,
         "wasi" => Os.Wasi,
         "browser" => Os.Browser,
+        "android" => Os.Android,
+        "ios" => Os.Ios,
         _ => Os.Linux,
     }
 }

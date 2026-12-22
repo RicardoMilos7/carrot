@@ -5,6 +5,7 @@
 //! library is written by `compile` (`main.rs`): its objects are archived or linked as a shared library, and
 //! `c-header` is written by the C-header export (`export.rs`).
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use carrot_diag::Code;
@@ -115,6 +116,11 @@ pub(crate) fn table(lib: &[(String, String, usize)], has_main: bool) -> Result<O
 /// The entry package's checked `[lib]` table (see [`table`]).
 pub(crate) fn validate(package: &PackageFiles) -> Result<Option<Library>, Failure> {
     table(&package.lib, package.modules.iter().any(|module| module.path == ["main"]))
+}
+
+/// A standalone Carrot script, which `build --lib` can archive without a package manifest.
+pub(crate) fn standalone_source(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("ct")) && path.is_file()
 }
 
 /// Whether the package in `dir` has a `[lib]` table that makes it a library: a static or shared one, or an invalid one

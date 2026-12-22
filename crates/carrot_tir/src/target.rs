@@ -16,6 +16,10 @@ pub enum Os {
     Windows,
     Wasi,
     Browser,
+    Android,
+    Ios,
+    /// A different Mach-O platform from an iOS device, even though both report iOS.
+    IosSimulator,
 }
 
 /// A processor architecture a program can be built for.
@@ -35,7 +39,7 @@ pub struct Target {
 
 impl Target {
     /// The supported platforms, with the triple that names each.
-    pub const SUPPORTED: [(Target, &'static str); 8] = [
+    pub const SUPPORTED: [(Target, &'static str); 12] = [
         (Target { os: Os::Linux, arch: Arch::X86_64 }, "x86_64-unknown-linux-gnu"),
         (Target { os: Os::Linux, arch: Arch::Aarch64 }, "aarch64-unknown-linux-gnu"),
         (Target { os: Os::MacOs, arch: Arch::X86_64 }, "x86_64-apple-darwin"),
@@ -44,6 +48,10 @@ impl Target {
         (Target { os: Os::Windows, arch: Arch::Aarch64 }, "aarch64-pc-windows-msvc"),
         (Target { os: Os::Wasi, arch: Arch::Wasm32 }, "wasm32-wasi"),
         (Target { os: Os::Browser, arch: Arch::Wasm32 }, "wasm32-unknown-unknown"),
+        (Target { os: Os::Android, arch: Arch::Aarch64 }, "aarch64-linux-android"),
+        (Target { os: Os::Android, arch: Arch::X86_64 }, "x86_64-linux-android"),
+        (Target { os: Os::Ios, arch: Arch::Aarch64 }, "aarch64-apple-ios"),
+        (Target { os: Os::IosSimulator, arch: Arch::Aarch64 }, "aarch64-apple-ios-sim"),
     ];
 
     /// The machine this compiler runs on.
@@ -81,7 +89,19 @@ impl Target {
         Self::SUPPORTED.iter().find(|(target, _)| *target == self).map_or("", |(_, name)| name)
     }
 
-    /// `linux`, `macos`, `windows`, `wasi`, or `browser`, as `target.os` and `target_os = "..."` spell it.
+    /// The SDK-aware triple, used for LLVM object generation and Clang cross links.
+    /// The deployment minimums also apply to mobile app host code, so objects agree at the final SDK link.
+    pub fn backend_triple(self) -> &'static str {
+        match (self.os, self.arch) {
+            (Os::Android, Arch::Aarch64) => "aarch64-unknown-linux-android26",
+            (Os::Android, Arch::X86_64) => "x86_64-unknown-linux-android26",
+            (Os::Ios, Arch::Aarch64) => "arm64-apple-ios15.0",
+            (Os::IosSimulator, Arch::Aarch64) => "arm64-apple-ios15.0-simulator",
+            _ => self.triple(),
+        }
+    }
+
+    /// The source and manifest OS name. Both of the Apple mobile ABIs report `ios`.
     pub fn os_name(self) -> &'static str {
         match self.os {
             Os::Linux => "linux",
@@ -89,6 +109,8 @@ impl Target {
             Os::Windows => "windows",
             Os::Wasi => "wasi",
             Os::Browser => "browser",
+            Os::Android => "android",
+            Os::Ios | Os::IosSimulator => "ios",
         }
     }
 

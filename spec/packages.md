@@ -688,7 +688,7 @@ other line, comment, and blank line and the file's line endings, then re-resolve
 declared dependencies with the closest suggested (PKG58); an official package's error says to remove the `use`
 instead. A failed remove changes neither file. `carrot add` takes `--dev` (declare in `[dev-dependencies]`),
 `--target <platform>` (declare in `[target.<platform>.dependencies]`, or `[target.<platform>.dev-dependencies]` with
-`--dev`, for `windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`; an invalid or repeated target is a usage error
+`--dev`, for `windows`, `linux`, `macos`, `wasi`, `browser`, `android`, `ios`, or `unix`; an invalid or repeated target is a usage error
 and leaves both files unchanged),
 `--optional`, `--version <req>`, `--features <list>` (repeatable), and `--no-default-features`, for both
 `--path` and `--git` sources; the extras are written into the one inline table. `--dev` with `--optional` is an

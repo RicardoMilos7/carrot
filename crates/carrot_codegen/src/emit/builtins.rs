@@ -60,6 +60,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             // The program is compiled for the machine the compiler runs on.
             Builtin::TargetOs => return Ok(Some(self.str_literal(carrot_tir::target_os().as_bytes()).into())),
             Builtin::TargetArch => return Ok(Some(self.str_literal(carrot_tir::target_arch().as_bytes()).into())),
+            Builtin::TargetTriple => {
+                return Ok(Some(self.str_literal(carrot_tir::target::current().triple().as_bytes()).into()));
+            }
             Builtin::BuildProfile => {
                 return Ok(Some(self.str_literal(carrot_tir::profile::name().as_bytes()).into()));
             }

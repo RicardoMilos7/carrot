@@ -296,6 +296,8 @@ pub enum Builtin {
     TargetOs,
     /// `target.arch`'s primitive: `"x86_64"` or `"aarch64"`.
     TargetArch,
+    /// `target.triple`'s primitive: the canonical target triple including its ABI (e.g. iOS simulator).
+    TargetTriple,
     /// `build.debug`'s primitive: the profile's `debug-assertions` setting (`spec/const-eval.md`, CE4).
     DebugAssertions,
     /// `build.profile`'s primitive: the name of the profile the program is compiled with (`crate::profile`).

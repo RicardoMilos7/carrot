@@ -9,7 +9,7 @@ Without `--target` nothing changes: the platform is the machine the compiler run
 
 ## The targets
 
-XC1. `--target` takes one of the following six native triples, or the WASI target in [WA1](wasm.md):
+XC1. `--target` takes one of the following native triples, or a WebAssembly target in [WA1](wasm.md):
 
 | Triple                       | `target.os` | `target.arch` |
 | ---------------------------- | ------------- | --------------- |
@@ -19,6 +19,10 @@ XC1. `--target` takes one of the following six native triples, or the WASI targe
 | `aarch64-apple-darwin`       | `MacOs`       | `Aarch64`       |
 | `x86_64-pc-windows-msvc`     | `Windows`     | `X86_64`        |
 | `aarch64-pc-windows-msvc`    | `Windows`     | `Aarch64`       |
+| `aarch64-linux-android`      | `Android`     | `Aarch64`       |
+| `x86_64-linux-android`       | `Android`     | `X86_64`        |
+| `aarch64-apple-ios`          | `Ios`         | `Aarch64`       |
+| `aarch64-apple-ios-sim`      | `Ios`         | `Aarch64`       |
 
 An unknown triple is a usage error (exit status 2) that names the supported triples. Native cross targets are
 accepted by `build` and `check`, not by `run`, `test`, `bench`, or `fuzz`. WASI can also run and test through
@@ -40,7 +44,7 @@ file is in the target's format (ELF, Mach-O, or COFF) for the target's architect
 `--emit llvm-ir`, and `--emit llvm-bc` write the target's artifacts. `--emit asm`'s `--intel` and `--att` need an
 x86-64 target. The object file's extension is the target's (`.obj` for Windows).
 
-XC4. The six native targets are 64-bit and little-endian: `usize`, `isize`, and pointers are 8 bytes.
+XC4. The native targets are 64-bit and little-endian: `usize`, `isize`, and pointers are 8 bytes.
 The WASI target is little-endian with 32-bit pointer integers (see [WA2](wasm.md)). The C ABI of an `extern` function or a `: C` type is the target's, as LLVM
 lays it out for the triple.
 
@@ -69,7 +73,11 @@ error names `CARROT_CC_<TRIPLE>` and `CARROT_SYSROOT_<TRIPLE>`, and an `--emit o
 
 The command line is:
 
-- `--target=<triple>` first;
+- `--target=<triple>` first. Mobile builds use the corresponding SDK-aware spelling for codegen and Clang:
+  `aarch64-unknown-linux-android26`, `x86_64-unknown-linux-android26`, `arm64-apple-ios15.0`, or
+  `arm64-apple-ios15.0-simulator`. The user-visible triple stays unchanged. Device and Simulator Mach-O objects
+  cannot be substituted for each other, even though both are arm64 and report `target.Os.Ios`; Simulator reports
+  `target.Env.Simulator`.
 - `--sysroot=<dir>` when `CARROT_SYSROOT_<TRIPLE>` or `CARROT_SYSROOT` is set: the target's C library and startup
   files (a Linux sysroot, or the macOS SDK);
 - `-fuse-ld=lld`, or `-fuse-ld=<name>` when `CARROT_LD` names another linker, because the host's own linker cannot link
@@ -100,6 +108,12 @@ XC12. A `[rust.crates]` package is built with `cargo` for the host (`spec/rust-i
 an error. `--sanitize` and PGO are refused (XC1). A native cross build cannot be run, tested, or benchmarked by
 Carrot; run the executable on the target. For WASI `run` and `test`, see [WA5](wasm.md). `carrot asm`, `carrot bloat`, and `carrot expand` have no `--target`: use
 `carrot build --target <triple> --emit asm`.
+
+For Android apps, build a static library with `carrot build --lib` and link it into the host JNI shared
+library using Android NDK Clang (API 26 or higher). Bionic before API 33 lacks libc backtrace functions; panics emit
+their normal message and terminate, leaving the native trace to Android crash reporting. For iOS apps, link the
+static library into UIKit with the corresponding Xcode SDK and target; the minimum deployment version is iOS 15.
+Use `radish build --target android` or `radish build --target ios-sim` for the integrated SDK build.
 
 No toolchain is installed or located by the compiler. A cross link needs a clang driver, lld, and the target's
 sysroot, all supplied by the user (XC8).

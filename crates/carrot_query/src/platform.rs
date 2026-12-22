@@ -1,13 +1,13 @@
 //! Target platforms: the plain platform name of a `[target.<platform>.<kind>]` table (`spec/packages.md`, PKG27).
 //!
 //! The platform is evaluated for the requested build target, or otherwise for the host. The names are
-//! `windows`, `linux`, `macos`, `wasi`, `browser`, and `unix` (Linux and macOS). Unknown names are errors, so a typo
+//! `windows`, `linux`, `macos`, `wasi`, `browser`, `android`, `ios`, and `unix`. Unknown names are errors, so a typo
 //! does not silently drop a dependency.
 
 /// A target platform of a manifest table (`spec/packages.md`, PKG27).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
-    /// `unix`: Linux and macOS.
+    /// `unix`: Linux, macOS, Android, and iOS.
     Unix,
     /// `linux`.
     Linux,
@@ -19,12 +19,16 @@ pub enum Platform {
     Wasi,
     /// `browser`: freestanding WebAssembly.
     Browser,
+    /// `android`: Android NDK.
+    Android,
+    /// `ios`: iOS device and Simulator.
+    Ios,
 }
 
 /// The platform a target table is evaluated for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Host {
-    /// `linux`, `macos`, `windows`, `wasi`, or `browser` (`carrot_tir::target_os`).
+    /// The OS name from `carrot_tir::target_os`.
     pub os: &'static str,
 }
 
@@ -46,8 +50,10 @@ impl Platform {
             "unix" => Ok(Platform::Unix),
             "wasi" => Ok(Platform::Wasi),
             "browser" => Ok(Platform::Browser),
+            "android" => Ok(Platform::Android),
+            "ios" => Ok(Platform::Ios),
             other => Err(format!(
-                "unknown target platform `{other}`: a target table takes `windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`"
+                "unknown target platform `{other}`: a target table takes `windows`, `linux`, `macos`, `wasi`, `browser`, `android`, `ios`, or `unix`"
             )),
         }
     }
@@ -61,18 +67,22 @@ impl Platform {
             Platform::Windows => "windows",
             Platform::Wasi => "wasi",
             Platform::Browser => "browser",
+            Platform::Android => "android",
+            Platform::Ios => "ios",
         }
     }
 
     /// Whether the platform holds on `host`.
     pub fn matches(&self, host: Host) -> bool {
         match self {
-            Platform::Unix => host.os == "linux" || host.os == "macos",
+            Platform::Unix => matches!(host.os, "linux" | "macos" | "android" | "ios"),
             Platform::Linux => host.os == "linux",
             Platform::Macos => host.os == "macos",
             Platform::Windows => host.os == "windows",
             Platform::Wasi => host.os == "wasi",
             Platform::Browser => host.os == "browser",
+            Platform::Android => host.os == "android",
+            Platform::Ios => host.os == "ios",
         }
     }
 }
@@ -97,7 +107,7 @@ mod tests {
         assert!(Platform::Wasi.matches(WASI) && !Platform::Wasi.matches(LINUX));
         assert!(!Platform::Unix.matches(WASI));
         assert_eq!(Platform::parse("browser"), Ok(Platform::Browser));
-        for name in ["unix", "linux", "macos", "windows", "wasi", "browser"] {
+        for name in ["unix", "linux", "macos", "windows", "wasi", "browser", "android", "ios"] {
             assert_eq!(Platform::parse(name).unwrap().as_str(), name);
         }
         assert!(Platform::Browser.matches(BROWSER) && !Platform::Browser.matches(WASI));

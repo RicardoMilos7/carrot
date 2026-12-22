@@ -548,7 +548,7 @@ fn link_lib() -> Arg {
 fn target_triple() -> Arg {
     Arg::new("triple").long("target").value_name("triple").help(
         "Build for another platform: wasm32-wasi, wasm32-browser, or x86_64/aarch64 with unknown-linux-gnu, \
-         apple-darwin, or pc-windows-msvc (spec/cross-compilation.md)",
+         apple-darwin, pc-windows-msvc, linux-android, aarch64-apple-ios, or aarch64-apple-ios-sim (spec/cross-compilation.md)",
     )
 }
 

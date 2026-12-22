@@ -342,7 +342,7 @@ fn target_triple() -> Result<TargetTriple, String> {
             } else {
                 Target::initialize_all(&config);
             }
-            Ok(TargetTriple::create(target.triple()))
+            Ok(TargetTriple::create(target.backend_triple()))
         }
         None => {
             Target::initialize_native(&config)?;
@@ -918,7 +918,9 @@ fn set_asm_syntax(syntax: AsmSyntax) -> Result<(), String> {
 fn add_unwind_tables(module: &Module<'_>, force_frame_pointers: bool) {
     let context = module.get_context();
     let uwtable = context.create_enum_attribute(Attribute::get_named_enum_kind_id("uwtable"), 1);
-    let darwin = module.get_triple().as_str().to_string_lossy().contains("darwin");
+    let triple = module.get_triple();
+    let name = triple.as_str().to_string_lossy();
+    let darwin = name.contains("darwin") || name.contains("apple");
     let frame_pointer = context.create_string_attribute("frame-pointer", "all");
     for function in module.get_functions() {
         if function.count_basic_blocks() > 0 {

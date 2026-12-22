@@ -1296,16 +1296,25 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
     let workspace::Scope::Members { members, named, .. } = &args.scope else {
         if args.lib_only {
             set_one_shot(true);
-            if library::dir_is_library(&args.target) {
-                return match compile(&args.target, Path::new("."), args.output.as_deref(), options) {
+            let script = library::standalone_source(&args.target);
+            if script || library::dir_is_library(&args.target) {
+                return match compile_bin_with_policy(
+                    &args.target,
+                    Path::new("."),
+                    args.output.as_deref(),
+                    options,
+                    None,
+                    false,
+                    script,
+                ) {
                     Ok(_) => ExitCode::SUCCESS,
                     Err(code) => code,
                 };
             }
             eprintln!(
                 "error: {} has no library target to build with `--lib`: `--lib` builds a `[lib]` package's \
-                 artifact (spec/library.md); use `carrot check --lib` to check the library modules of a \
-                 package without one",
+                 artifact or archives a standalone .ct file (spec/library.md); use `carrot check --lib` to check \
+                 the library modules of a package without a library artifact",
                 args.target.display()
             );
             return ExitCode::from(1);
@@ -1366,6 +1375,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
             options,
             None,
             dev_backend::automatic_requested(args, options),
+            false,
         ) {
             Ok(_) => ExitCode::SUCCESS,
             Err(code) => code,
@@ -1609,6 +1619,7 @@ fn run(args: &Args, options: &CompileOptions) -> ExitCode {
         options,
         args.bin_target.as_deref(),
         dev_backend::automatic_requested(args, options),
+        false,
     ) {
         Ok(compiled) => compiled.exe,
         Err(code) => return code,
@@ -2382,7 +2393,7 @@ pub(crate) fn compile_bin(
     options: &CompileOptions,
     bin: Option<&str>,
 ) -> Result<Compiled, ExitCode> {
-    compile_bin_with_policy(target, output_dir, output, options, bin, false)
+    compile_bin_with_policy(target, output_dir, output, options, bin, false, false)
 }
 
 fn compile_bin_with_policy(
@@ -2392,6 +2403,7 @@ fn compile_bin_with_policy(
     options: &CompileOptions,
     bin: Option<&str>,
     automatic_cranelift: bool,
+    script_library: bool,
 ) -> Result<Compiled, ExitCode> {
     let record_timings = timings::is_active();
     let unit_start = if record_timings { timings::session_elapsed() } else { std::time::Duration::ZERO };
@@ -2401,7 +2413,7 @@ fn compile_bin_with_policy(
     }
     // Pre-front-end freshness check (`spec/target.md`, TG4; issue #1122): if every input recorded in the fingerprint
     // still matches on disk and the cached executable is intact, skip the front end, codegen, and link.
-    if let Some(hit) = artifact::try_fast_hit_bin(target, options, bin) {
+    if !script_library && let Some(hit) = artifact::try_fast_hit_bin(target, options, bin) {
         let hit = hit.map_err(|(path, error)| antivirus_error(&path, error))?;
         let out_path = match output {
             Some(path) => path.to_path_buf(),
@@ -2434,11 +2446,17 @@ fn compile_bin_with_policy(
         }
         return Ok(Compiled::program(out_path));
     }
-    let opened = open_front_end(target, options, &SourceOverrides::new(), bin)?;
-    // Only a dependency's private bodies changed: the program's own code is up to date (`spec/ctlib.md`, CL16).
-    let opened = match relink::attempt(target, output_dir, output, options, opened)? {
-        relink::Attempt::Linked(compiled) => return Ok(compiled),
-        relink::Attempt::Full(opened) => opened,
+    let opened = if script_library {
+        // A standalone library keeps the script loader (including source-relative paths), but needs no main.
+        let library_options = CompileOptions { mode: EntryMode::Test, ..options.clone() };
+        open_front_end(target, &library_options, &SourceOverrides::new(), bin)?
+    } else {
+        let opened = open_front_end(target, options, &SourceOverrides::new(), bin)?;
+        // Only a dependency's private bodies changed: the program's own code is up to date (`spec/ctlib.md`, CL16).
+        match relink::attempt(target, output_dir, output, options, opened)? {
+            relink::Attempt::Linked(compiled) => return Ok(compiled),
+            relink::Attempt::Full(opened) => opened,
+        }
     };
     let FrontEnd {
         loaded,
@@ -2501,6 +2519,7 @@ fn compile_bin_with_policy(
     // The `[lib]` table says what this package writes: a library's artifact, or (the default) a program (`spec/library.md`).
     // A test, bench, or fuzz build is always a program, whatever the package's `[lib]` table says.
     let library = match library::validate(&loaded.packages[loaded.entry_package]) {
+        Ok(_) if script_library => Some(library::Library { kind: library::Kind::Static, c_header: None }),
         Ok(library) if options.mode == EntryMode::Build => library,
         Ok(_) => None,
         Err(failure) => {
@@ -2538,6 +2557,10 @@ fn compile_bin_with_policy(
         }
     }
     match &library {
+        Some(library) if script_library => {
+            // Independent mobile ABIs can build the same script concurrently, with distinct outputs.
+            write_library(&program, &sources, &loaded, &output, options, &rust_libs, library.kind)?;
+        }
         Some(library) => {
             // A program is cached in the target directory and copied to where it was asked for; a library is written
             // there the same way, though it is not cached (`spec/library.md`, LB3 and LB11).
@@ -3664,7 +3687,7 @@ fn cross_sysroot() -> Option<String> {
 /// Windows SDK root as `/winsysroot`.
 fn cross_target_args(cc: &str, sysroot: Option<&str>) -> Vec<OsString> {
     // Modern clang names Preview 1 explicitly and warns on the public legacy spelling.
-    let triple = if platform::wasi() { "wasm32-wasip1" } else { carrot_tir::target::current().triple() };
+    let triple = if platform::wasi() { "wasm32-wasip1" } else { carrot_tir::target::current().backend_triple() };
     let mut args: Vec<OsString> = vec![format!("--target={triple}").into()];
     if is_msvc_style(cc) {
         if let Some(root) = sysroot {
