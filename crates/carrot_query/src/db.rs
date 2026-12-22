@@ -405,7 +405,7 @@ impl Db {
         }
         let mut libraries = Vec::with_capacity(missing.len());
         for layer in &missing {
-            let Some(library) = library::open(&layer.name, &layer.key).and_then(|mut file| file.package()) else {
+            let Some(library) = library::open_package(&layer.name, &layer.key) else {
                 return;
             };
             libraries.push(library);
@@ -436,7 +436,7 @@ impl Db {
                 continue;
             }
             // The chain was built in this order, so nothing after a missing library is there.
-            let Some(library) = library::open(&package.name, key).and_then(|mut file| file.package()) else { break };
+            let Some(library) = library::open_package(&package.name, key) else { break };
             if library.module_count() != files.len() {
                 continue;
             }

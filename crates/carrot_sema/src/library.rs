@@ -13,6 +13,7 @@ use carrot_sha256::Sha256;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
 /// What a package is to the build that reads it.
@@ -217,10 +218,40 @@ pub fn content_hash(path: &str) -> Option<String> {
     std::fs::read(carrot_diag::resolve_portable(path)).ok().map(|bytes| carrot_sha256::hex(&bytes))
 }
 
-thread_local! {
-    /// The checked states read or written on this thread, so a server that checks again does not read the files
-    /// again. A state that stands for "not a library" is empty.
-    static MEMO: RefCell<HashMap<String, (&'static [u8], Inputs)>> = RefCell::new(HashMap::new());
+/// The package sections of opened `.ctlib` files, shared across every database and thread in this process so
+/// repeated front-end runs (such as doc tests) read and keep each library once (issue #2009).
+fn packages() -> &'static RwLock<HashMap<String, carrot_ctlib::Library<'static>>> {
+    static PACKAGES: OnceLock<RwLock<HashMap<String, carrot_ctlib::Library<'static>>>> = OnceLock::new();
+    PACKAGES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Opens the package sections of the library `package` stored under `key`, reusing the cached buffer across threads
+/// and databases in this process. Returns `None` when the cache is disabled or the file is missing/unreadable.
+pub fn open_package(package: &str, key: &str) -> Option<carrot_ctlib::Library<'static>> {
+    if std_cache::is_disabled() {
+        return None;
+    }
+    let stem = file_stem(package, key);
+    if let Some(&library) = packages().read().unwrap_or_else(|e| e.into_inner()).get(&stem) {
+        return Some(library);
+    }
+    let mut cache = packages().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&library) = cache.get(&stem) {
+        return Some(library);
+    }
+    let library = open(package, key)?.package()?;
+    cache.insert(stem, library);
+    Some(library)
+}
+
+type MemoMap = HashMap<String, (&'static [u8], Inputs)>;
+
+/// The checked states read or written in this process, shared across threads so parallel compilations (such as doc
+/// tests) load and retain each library's `CHCK` section once instead of once per worker thread (issue #2009). A state
+/// that stands for "not a library" is empty.
+fn memo() -> &'static RwLock<MemoMap> {
+    static MEMO: OnceLock<RwLock<MemoMap>> = OnceLock::new();
+    MEMO.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// Whether the library `package` stored under `key` is known not to check as a library: its file holds an empty
@@ -229,7 +260,7 @@ pub(crate) fn refused(package: &str, key: &str) -> bool {
     if std_cache::is_disabled() {
         return false;
     }
-    if let Some(empty) = MEMO.with(|memo| memo.borrow().get(key).map(|(state, _)| state.is_empty())) {
+    if let Some(empty) = memo().read().unwrap_or_else(|e| e.into_inner()).get(key).map(|(state, _)| state.is_empty()) {
         return empty;
     }
     open(package, key).is_some_and(|file| file.section_len(format::CHECKED) == Some(0))
@@ -242,18 +273,23 @@ pub(crate) fn load_state(package: &str, key: &str) -> Option<&'static [u8]> {
     if std_cache::is_disabled() {
         return None;
     }
-    if !MEMO.with(|memo| memo.borrow().contains_key(key)) {
-        let mut file = open(package, key)?;
-        let inputs = Inputs::decode(&file.section(format::INPUTS)?)?;
-        let state: &'static [u8] = Box::leak(file.section(format::CHECKED)?.into_boxed_slice());
-        MEMO.with(|memo| memo.borrow_mut().insert(key.to_string(), (state, inputs)));
+    if let Some((state, inputs)) = memo().read().unwrap_or_else(|e| e.into_inner()).get(key) {
+        return inputs.current().then_some(*state);
     }
-    MEMO.with(|memo| memo.borrow().get(key).filter(|(_, inputs)| inputs.current()).map(|(state, _)| *state))
+    let mut cache = memo().write().unwrap_or_else(|e| e.into_inner());
+    if let Some((state, inputs)) = cache.get(key) {
+        return inputs.current().then_some(*state);
+    }
+    let mut file = open(package, key)?;
+    let inputs = Inputs::decode(&file.section(format::INPUTS)?)?;
+    let state: &'static [u8] = Box::leak(file.section(format::CHECKED)?.into_boxed_slice());
+    cache.insert(key.to_string(), (state, inputs));
+    cache.get(key).filter(|(_, inputs)| inputs.current()).map(|(state, _)| *state)
 }
 
 /// Whether this run holds the checked state stored under `key`: it checked the library, or read its state.
 pub(crate) fn in_memory(key: &str) -> bool {
-    MEMO.with(|memo| memo.borrow().contains_key(key))
+    memo().read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
 }
 
 /// Whether a run can read the checked state of the library `package` stored under `key` without checking anything:
@@ -263,7 +299,7 @@ pub fn has_state(package: &str, key: &str) -> bool {
     if std_cache::is_disabled() {
         return false;
     }
-    MEMO.with(|memo| memo.borrow().contains_key(key))
+    memo().read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
         || open(package, key).is_some_and(|file| file.section_len(format::CHECKED).is_some_and(|len| len > 0))
 }
 
@@ -312,7 +348,7 @@ pub(crate) fn save(
         embedded: embedded.iter().filter_map(|path| Some((path.clone(), content_hash(path)?))).collect(),
         link_libs: package.link_libs.clone(),
     };
-    MEMO.with(|memo| memo.borrow_mut().insert(key.to_string(), (state, inputs.clone())));
+    memo().write().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), (state, inputs.clone()));
     let data = LibraryData {
         name: package.name.clone(),
         edition: package.edition.as_str().to_string(),
@@ -483,5 +519,26 @@ mod tests {
         assert_eq!(left, expected, "the new file, the one just used, and the 14 used last before them");
         assert!(other.is_file() && code.is_file(), "other packages and kinds are not counted");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memo_and_open_package_caches_are_shared_across_threads() {
+        let key = format!("issue-2009-memo-{}", std::process::id());
+        let bytes: &'static [u8] = b"shared-state";
+        let inputs = Inputs {
+            content: "c".to_string(),
+            interface: "i".to_string(),
+            embedded: Vec::new(),
+            link_libs: Vec::new(),
+        };
+        memo().write().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), (bytes, inputs));
+        let ptr_from_other = std::thread::spawn({
+            let key = key.clone();
+            move || memo().read().unwrap_or_else(|e| e.into_inner()).get(&key).map(|(b, _)| b.as_ptr() as usize)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(ptr_from_other, Some(bytes.as_ptr() as usize));
+        memo().write().unwrap_or_else(|e| e.into_inner()).remove(&key);
     }
 }

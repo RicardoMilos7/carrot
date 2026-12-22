@@ -7,6 +7,26 @@ use crate::globals::Globals;
 use carrot_diag::{Code, Diagnostics, Span};
 use carrot_syntax::ast;
 use carrot_tir::Ty;
+use std::ops::Deref;
+use std::rc::Rc;
+
+/// A generic alias declaration kept in [`Globals::generic_aliases`], avoiding `Box::leak` for freshly declared
+/// aliases so repeated front-end runs reclaim them with the database (issue #2009).
+#[derive(Clone)]
+pub(crate) enum AliasDecl {
+    Static(&'static ast::TypeAliasDecl),
+    Owned(Rc<ast::TypeAliasDecl>),
+}
+
+impl Deref for AliasDecl {
+    type Target = ast::TypeAliasDecl;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            AliasDecl::Static(decl) => decl,
+            AliasDecl::Owned(decl) => decl,
+        }
+    }
+}
 
 /// How many generic aliases may expand inside one another before the expansion is called endless.
 pub(crate) const MAX_EXPANSION_DEPTH: usize = 32;
@@ -19,7 +39,7 @@ pub(crate) type AliasEnv = (Vec<(String, Ty)>, Vec<(String, Vec<Bound>)>);
 pub(crate) struct GenericAlias {
     pub(crate) module: usize,
     /// The declaration, kept for as long as the compilation runs: every use expands it again.
-    pub(crate) decl: &'static ast::TypeAliasDecl,
+    pub(crate) decl: AliasDecl,
 }
 
 impl Globals {
@@ -67,7 +87,7 @@ impl Globals {
         diags: &mut Diagnostics,
     ) -> Option<AliasEnv> {
         let alias = &self.generic_aliases[index];
-        let decl = alias.decl;
+        let decl = &*alias.decl;
         if args.len() != decl.generics.len() {
             diags.error(
                 Code::TYPE_MISMATCH,

@@ -28,10 +28,11 @@ impl<'t> Sema<'t> {
                     let Some((assoc, methods)) = self.declared_impl_methods(module, &name.name, clause, diags) else {
                         continue;
                     };
-                    // The generated syntax lives as long as the compilation does: sema holds references into it
-                    // for every method it checks, and the compiler exits when the compilation ends.
-                    let imp: &'t ast::ImplBlock =
-                        Box::leak(Box::new(generated_impl(name, generics, clause, assoc, methods, clause.span)));
+                    // The generated syntax lives as long as this `Sema` run (freed when `self.arena` drops).
+                    // SAFETY: `self.arena` is the last field of `Sema` and outlives all references stored in `self`.
+                    let imp: &'t ast::ImplBlock = unsafe {
+                        self.arena.alloc_impl(generated_impl(name, generics, clause, assoc, methods, clause.span))
+                    };
                     self.register_impl(imp, module, diags);
                 }
             }

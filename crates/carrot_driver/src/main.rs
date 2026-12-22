@@ -2904,7 +2904,7 @@ pub(crate) fn emit_program(
 /// [`emit_program`] with the object cache of a cacheable build (`spec/target.md`, TG11), and for the product to link:
 /// a program, or a library (`spec/library.md`).
 #[allow(clippy::too_many_arguments)]
-fn emit_program_cached(
+pub(crate) fn emit_program_cached(
     program: &carrot_tir::Program,
     sources: &SourceMap,
     stem: &str,

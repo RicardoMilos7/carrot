@@ -372,8 +372,11 @@ fn expand_glob(base_dir: &Path, pattern: &str, exclude: Option<&str>) -> Vec<Pat
     out
 }
 
-/// Parses a synthesized wrapper function into an `ast::FnDecl` and leaks it for `'t` storage.
-fn parse_wrapper(src: &str, file_id: FileId) -> Option<&'static ast::FnDecl> {
+/// Parses a synthesized wrapper function into an `ast::FnDecl` stored in `arena` for `'t` lifetime.
+///
+/// # Safety
+/// `arena` must be the enclosing `Sema`'s last-field [`crate::session::AstArena`].
+unsafe fn parse_wrapper<'t>(src: &str, file_id: FileId, arena: &crate::session::AstArena) -> Option<&'t ast::FnDecl> {
     let mut dummy = Diagnostics::default();
     let parsed = carrot_syntax::parse(file_id, src, &mut dummy);
     for item in parsed.into_tree().items {
@@ -381,7 +384,7 @@ fn parse_wrapper(src: &str, file_id: FileId) -> Option<&'static ast::FnDecl> {
             // The wrapper is the compiler's code, written in the forms before 2027 (`mut __t` at a call) whatever
             // the package's edition: marking it generated checks it that way and never deprecates it (BP12).
             f.name.span = f.body.span;
-            return Some(Box::leak(Box::new(f)));
+            return Some(unsafe { arena.alloc_fn(f) });
         }
     }
     None
@@ -619,7 +622,8 @@ priv fn {wrapper_name}(): Result<()> {{
                 gen_lines.join("\n"),
                 call_args.join(", "),
             );
-            if let Some(wrapper_ast) = parse_wrapper(&src, test.name_span.file) {
+            // SAFETY: `self.arena` is the last field of `Sema` and outlives all references stored inside `self`.
+            if let Some(wrapper_ast) = unsafe { parse_wrapper(&src, test.name_span.file, &self.arena) } {
                 let full = self.globals.qualified(module, &wrapper_name);
                 let fid = self.push_fn(FnItem::plain(wrapper_ast, full, module, None));
                 self.globals.modules[module].values.insert(wrapper_name.clone(), Global::Func(fid));
@@ -651,7 +655,8 @@ priv fn {fuzz_fn_name}(data: [u8]) {{
                 gen_lines.join("\n"),
                 call_args.join(", "),
             );
-            if let Some(fuzz_ast) = parse_wrapper(&fuzz_src, test.name_span.file) {
+            // SAFETY: `self.arena` is the last field of `Sema` and outlives all references stored inside `self`.
+            if let Some(fuzz_ast) = unsafe { parse_wrapper(&fuzz_src, test.name_span.file, &self.arena) } {
                 let full = self.globals.qualified(module, &fuzz_fn_name);
                 let fz_id = self.push_fn(FnItem::plain(fuzz_ast, full, module, None));
                 self.globals.modules[module].values.insert(fuzz_fn_name.clone(), Global::Func(fz_id));
@@ -1043,7 +1048,8 @@ priv fn {wrapper_name}(): Result<()> {{
                 call_args.join(", "),
                 teardown_lines.join("\n"),
             );
-            if let Some(wrapper_ast) = parse_wrapper(&src, test.name_span.file) {
+            // SAFETY: `self.arena` is the last field of `Sema` and outlives all references stored inside `self`.
+            if let Some(wrapper_ast) = unsafe { parse_wrapper(&src, test.name_span.file, &self.arena) } {
                 let full = self.globals.qualified(module, &wrapper_name);
                 let fid = self.push_fn(FnItem::plain(wrapper_ast, full, module, None));
                 self.globals.modules[module].values.insert(wrapper_name.clone(), Global::Func(fid));

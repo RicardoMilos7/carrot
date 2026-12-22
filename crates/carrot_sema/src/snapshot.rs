@@ -538,6 +538,34 @@ macro_rules! snap_part {
     )*};
 }
 
+impl Encode for crate::aliases::AliasDecl {
+    fn encode(&self, e: &mut Encoder) {
+        // Keep the length-prefixed framing of `impl Encode for &T` so `.ctlib` snapshots stay wire-compatible.
+        let decl: &ast::TypeAliasDecl = self;
+        <&ast::TypeAliasDecl as Encode>::encode(&decl, e);
+    }
+}
+
+impl Decode for crate::aliases::AliasDecl {
+    fn decode(d: &mut Decoder) -> DResult<Self> {
+        <&'static ast::TypeAliasDecl>::decode(d).map(crate::aliases::AliasDecl::Static)
+    }
+}
+
+impl Encode for crate::globals::ConstInit {
+    fn encode(&self, e: &mut Encoder) {
+        // Keep the length-prefixed framing of `impl Encode for &T` so `.ctlib` snapshots stay wire-compatible.
+        let expr: &ast::Expr = self;
+        <&ast::Expr as Encode>::encode(&expr, e);
+    }
+}
+
+impl Decode for crate::globals::ConstInit {
+    fn decode(d: &mut Decoder) -> DResult<Self> {
+        <&'static ast::Expr>::decode(d).map(crate::globals::ConstInit::Static)
+    }
+}
+
 snap_part!(ast::Type, ast::PathSegment, ast::Expr);
 
 impl<'t> Snap<'t> for &'t [ast::WherePred] {
@@ -766,6 +794,7 @@ pub(crate) fn save(sema: &Sema) -> Vec<u8> {
         // A program on top of the library reads its own ([`Sema::settle`]).
         declared_files: _,
         snapshot_source,
+        arena: _,
     } = sema;
     debug_assert!(pending_defaults.is_empty(), "a checked library has resolved its inherited methods");
     let mut numbers: HashMap<(usize, usize), DeclNum> = HashMap::new();
@@ -1089,5 +1118,6 @@ fn read<'t>(
         traces,
         sources,
         snapshot_source: Some(source),
+        arena: Default::default(),
     })
 }

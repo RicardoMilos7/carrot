@@ -119,8 +119,8 @@ impl Globals {
                 }
                 match self.value(module, &name.name) {
                     Some(Global::Const(id)) if depth < MAX_DEPTH => {
-                        let (home, init) = self.const_inits[id.0];
-                        self.lower_const(init, &[], home, depth + 1, diags)
+                        let (home, init) = &self.const_inits[id.0];
+                        self.lower_const(init, &[], *home, depth + 1, diags)
                     }
                     Some(Global::Const(_)) => fail(format!("the constant `{}` refers to itself", name.name)),
                     _ => fail(format!(
