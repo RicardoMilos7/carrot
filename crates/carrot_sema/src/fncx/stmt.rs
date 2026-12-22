@@ -86,6 +86,13 @@ impl FnCx<'_> {
                         checked
                     });
                     let pat = self.pattern(pattern, &local_ty, true);
+                    if ty.is_none()
+                        && let tir::Pat::Binding(id, _) = &pat
+                        && let tir::ExprKind::Local(from) = init.kind
+                        && let Some(kind) = self.call_kinds.get(&from).copied()
+                    {
+                        self.call_kinds.insert(*id, kind);
+                    }
                     if self.capture_plan.is_some()
                         && ty.is_none()
                         && let tir::Pat::Binding(id, _) = &pat

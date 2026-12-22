@@ -9,3 +9,5 @@ binding, bind a fresh per-worker value, or use one of the [language guide's four
 A stored callback's type can now require `+ Send` and (for `Fn`) `+ Sync`. An unmarked written type still erases
 these proofs. Markers do not add fields, allocations, dynamic checks or wrappers. Turnip shared hook constructors now
 require the corresponding markers instead of asserting them internally; reject non-shareable captures at registration.
+
+Template functions registered on an `Environment` also require shareable captures. Turnip renders these functions concurrently from one compiled environment, so custom functions meet the same contract as view-sharing hooks.

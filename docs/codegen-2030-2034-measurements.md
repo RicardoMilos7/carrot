@@ -47,3 +47,26 @@ index `n & 7` no longer emits a bounds-failure block for an array of eight entri
 Both binaries printed `-16256` then `7`. This is a count of the guard removed in
 each *named function*, not a claim that the rest of the program's guards went away.
 The tests also exercise cases that still must trap.
+
+## Editing a package with cached unit IR (#2029)
+
+`crates/carrot_bench/compare_unit_ir.py` times a native debug-profile compiler and checked,
+unoptimized Carrot code (inline libraries; four units, one compiler worker). It changes one literal
+per build, keeps source spans fixed, alternates baseline/candidate order and verifies stdout.
+After two warmups, the following are medians of seven builds on the same shared Linux host;
+the run was not isolated from other compilation. The fixture has 16 or 128 additional arithmetic
+functions. For each of 14 measured cache-enabled builds, **three units skipped lowering and one
+was lowered**, with identical program output for all modes.
+
+| Functions | Compiler/mode | Codegen phase (ms) | End to end (ms) |
+|---:|---|---:|---:|
+|16| main |51.77|156.07|
+|16| candidate, cache off |58.69|174.74|
+|16| candidate, cache on |53.39|155.48|
+|128| main |119.36|272.01|
+|128| candidate, cache off |127.09|258.03|
+|128| candidate, cache on |114.03|264.63|
+
+The cache reduced codegen time versus the disabled candidate in both fixtures, but the
+128-function program took slightly *longer end to end* with the cache than without. These
+noisy results don't establish a general wall-time gain, so the feature remains opt-in.

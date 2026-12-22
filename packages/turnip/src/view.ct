@@ -287,9 +287,6 @@ priv struct Cell {
     loaded: Loaded,
 }
 
-unsafe Cell : Send {}
-unsafe Cell : Sync {}
-
 priv struct Routes {
     names: List<(String, String)>,
 }
@@ -303,9 +300,6 @@ struct ViewEngine {
     priv assets: Option<StaticFiles>,
     priv asset_prefix: String,
 }
-
-unsafe ViewEngine : Send {}
-unsafe ViewEngine : Sync {}
 
 priv fn read_sources(dir: str): Result<List<(String, String)>, String> {
     let names = match fs.walk(dir) {

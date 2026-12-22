@@ -177,6 +177,7 @@ Perfetto). `--timings-out <file>` overrides the output path. See `spec/build-too
 ```console
 $ carrot test .
 $ carrot test --list .
+$ carrot test . --changed
 ```
 
 ## Code quality and changes
@@ -430,3 +431,7 @@ and stop it with `carrot daemon stop`. JSON replies include diagnostics and body
 files and the dependency graph before each analysis; it runs no build scripts, executable programs or tests. On Windows,
 `carrot daemon serve --stdio` supports the same bounded JSON protocol for embedding. See QL14 in the query specification
 for the protocol and its current limitations; normal `carrot check`, watch and build/run are unchanged at this stage.
+
+### Test verdicts
+
+`carrot test --changed` skips tests whose previous pass and transitive inputs are proven unchanged. Set `CARROT_NO_VERDICT_CACHE=1` to force execution. See [Warm tests and changed-only runs](/guide/testing/#warm-tests-and-changed-only-runs).

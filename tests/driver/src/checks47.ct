@@ -409,21 +409,21 @@ fn check_watch(_args: &List<String>): i32 {
         let _ = stop47(&mut script_watcher)
     }
 
-    // test: the changed module and its dependents run first.
+    // test: an edit runs the affected test cones, not unaffected processes.
     let testing = format("{}/suite", work_path)
     watch_package47(testing.as_str(), "suite")
     write47(format("{}/src/main.ct", testing).as_str(), "fn main() {{}}\n")
     write47(
         format("{}/src/alpha.ct", testing).as_str(),
-        "fn one(): i32 {{\n    1\n}}\n\ntest \"alpha one\" {{\n    assert_eq(one(), 1)?\n}}\n",
+        "fn one(): i32 {{\n    1\n}}\n\ntest \"alpha one\" {{\n    assert(one() == 1)?\n}}\n",
     )
     write47(
         format("{}/src/beta.ct", testing).as_str(),
-        "use alpha.one\n\nfn two(): i32 {{\n    one() + 1\n}}\n\ntest \"beta two\" {{\n    assert_eq(two(), 2)?\n}}\n",
+        "use alpha.one\n\nfn two(): i32 {{\n    one() + 1\n}}\n\ntest \"beta two\" {{\n    assert(two() == 2)?\n}}\n",
     )
     write47(
         format("{}/src/gamma.ct", testing).as_str(),
-        "fn three(): i32 {{\n    3\n}}\n\ntest \"gamma three\" {{\n    assert_eq(three(), 3)?\n}}\n",
+        "fn three(): i32 {{\n    3\n}}\n\ntest \"gamma three\" {{\n    assert(three() == 3)?\n}}\n",
     )
     {
         let mut tester = start_watch47(
@@ -441,39 +441,15 @@ fn check_watch(_args: &List<String>): i32 {
         checker.check(!first_run.contains("tests of"), "the first run was split")
         write47(
             format("{}/src/alpha.ct", testing).as_str(),
-            "fn one(): i32 {{\n    1\n}}\n\ntest \"alpha one\" {{\n    assert_eq(one(), 1)?\n}}\n// edit\n",
+            "fn one(): i32 {{\n    0 + 1\n}}\n\ntest \"alpha one\" {{\n    assert(one() == 1)?\n}}\n",
         )
         let edit_ok = wait_runs47(&mut tester, 2, 120)
         checker.check(edit_ok, "the edit did not rerun the tests")
-        let finished_ok = wait_contains_count47(&mut tester, "watch: test finished", 3, 60)
-        checker.check(finished_ok, "the full suite did not run after the changed modules")
         let snapped = output47(&mut tester)
         let rerun = since47(snapped.as_str(), "watch: alpha.ct changed")
         checker.check(
-            rerun.contains("running the tests of alpha., beta. first"),
-            format("the changed modules are not named:\n{}", rerun).as_str(),
-        )
-        let mut before = String.new()
-        let mut after = String.new()
-        match rerun.find_str("watch: test finished") {
-            Option.Some(split) => {
-                before = rerun.get(0, split).unwrap().to_string()
-                after = rerun.get(split, rerun.len()).unwrap().to_string()
-            }
-            Option.None => {
-                if rerun.len() > 0 {
-                    before = rerun.get(0, rerun.len() - 1).unwrap().to_string()
-                    after = rerun.get(rerun.len() - 1, rerun.len()).unwrap().to_string()
-                }
-            }
-        }
-        checker.check(
-            before.contains("2 passed, 0 failed, 1 filtered out"),
-            format("the first phase is not the two modules:\n{}", before).as_str(),
-        )
-        checker.check(
-            after.contains("3 passed, 0 failed"),
-            format("the second phase did not run the whole suite:\n{}", after).as_str(),
+            rerun.contains("2 passed, 0 failed, 1 skipped (2 executed, 1 cached)"),
+            format("watch did not run exactly the changed test cones:\n{}", rerun).as_str(),
         )
         let _ = stop47(&mut tester)
     }
@@ -594,19 +570,4 @@ fn check_watch(_args: &List<String>): i32 {
     }
     println("No problems.")
     0
-}
-
-fn wait_contains_count47(w: &mut Watch47, needle: str, wanted: i64, timeout_secs: i64): bool {
-    let mut tries: i64 = 0
-    let max_tries = timeout_secs * 20
-    while tries < max_tries {
-        let text = output47(w)
-        if count47(text.as_str(), needle) >= wanted {
-            return true
-        }
-        sleep(Duration.from_millis(50))
-        tries = tries + 1
-    }
-    let text = output47(w)
-    count47(text.as_str(), needle) >= wanted
 }

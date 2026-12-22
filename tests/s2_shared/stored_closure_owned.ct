@@ -2,7 +2,9 @@
 //@ keep-run: tasks and OS threads must execute a stored closure with the compiler-proved moved captures
 //> 41,42,42,3,42,42,42
 
-fn call(f: Fn(): i32): i32 { f() }
+fn call(f: Fn(): i32): i32 {
+    f()
+}
 
 fn main() {
     let mut n = 40

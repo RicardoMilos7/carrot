@@ -208,7 +208,7 @@ impl<'a> Checker<'a> {
                         && (path.starts_with(&loan.path) || loan.path.starts_with(&path))
                         && self.loan_live(loan, self.stmt, arg)
                 }) {
-                    self.error(arg.span, Some((loan.span, loan.mutable)));
+                    self.error(arg.span, Some((loan.span, loan.mutable, loan.pinned)));
                     break;
                 }
             }

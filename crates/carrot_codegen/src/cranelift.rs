@@ -2061,7 +2061,7 @@ fn main() {
                 assert!(relocation.get_offset() < section.get_size(), "relocation outside __text");
                 let (kind, _) = relocation.get_type();
                 // PIC may use a direct branch (2) or a symbol-based GOT load/reference (3/4).
-                if matches!(kind, 2 | 3 | 4) {
+                if matches!(kind, 2..=4) {
                     let symbol = relocation.get_symbol();
                     if let Some(name) = symbol.get_name() {
                         let name = name.to_bytes();

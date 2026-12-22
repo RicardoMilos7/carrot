@@ -11,12 +11,16 @@ test "an array and a List own their closures" {
     assert_eq(list[1](5), 7)?
 }
 
-struct Stored { f: Fn(): i32 }
+struct Stored {
+    f: Fn(): i32,
+}
 
 fn make_stored(explicit_return: bool): Fn(): i32 {
     let n = 40
     let f = || n + 2
-    if explicit_return { return f }
+    if explicit_return {
+        return f
+    }
     f
 }
 
@@ -32,4 +36,18 @@ test "ownership propagates through return, field and list positions" {
     let a = make_stored(true)
     let b = make_stored(false)
     assert_eq((a(), b()), (42, 42))?
+}
+
+fn invoke_once<F: FnOnce(): i32>(f: F): i32 {
+    let alias = f
+    alias()
+}
+
+test "a generic FnOnce bound consumes an owning writer without requiring an FnMut place" {
+    let mut n = 40
+    let writer = || {
+        n += 2
+        n
+    }
+    assert_eq(invoke_once(writer), 42)?
 }

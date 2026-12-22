@@ -181,6 +181,8 @@ pub(crate) struct Args {
     pub(crate) skip: Vec<String>,
     /// `--failed`: run only the tests that failed in the previous run.
     pub(crate) failed: bool,
+    /// Execute only tests without a current proven pass (#2028).
+    pub(crate) changed: bool,
     /// `--shard i/n`, with `i` counted from 1.
     pub(crate) shard: Option<(usize, usize)>,
     /// Milliseconds; `Some(0)` disables the timeout. `None` keeps the default.
@@ -441,6 +443,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--filter" => args.filters.push(option_value(&mut it, inline, a, "a text")?),
             "--exact" => args.exact = flag_without_value(a, inline)?,
             "--skip" => args.skip.push(option_value(&mut it, inline, a, "a pattern")?),
+            "--changed" => args.changed = flag_without_value(a, inline)?,
             "--failed" => args.failed = flag_without_value(a, inline)?,
             "--shard" => args.shard = Some(parse_shard(&option_value(&mut it, inline, a, "`<i>/<n>`")?)?),
             "--list" => args.list = flag_without_value(a, inline)?,
@@ -740,6 +743,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         && (args.junit.is_some()
             || args.shard.is_some()
             || args.failed
+            || args.changed
             || args.slow_ms.is_some()
             || args.doc_only
             || args.format != TestFormat::Human)
@@ -784,6 +788,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     if !tests {
         if args.ignored_only || args.include_ignored {
             return Err("`--ignored` and `--include-ignored` are only valid for `carrot test`".to_string());
+        }
+        if args.changed {
+            return Err("`--changed` is only valid for `carrot test`".into());
         }
         if args.failed || args.shard.is_some() || args.junit.is_some() {
             return Err("`--failed`, `--shard`, and `--junit` are only valid for `carrot test`".to_string());
@@ -1874,6 +1881,7 @@ pub(crate) struct CompileOptions<'a> {
 pub(crate) struct Compiled {
     pub(crate) exe: PathBuf,
     pub(crate) tests: Vec<carrot_tir::TestEntry>,
+    pub(crate) test_proofs: Vec<Option<String>>,
     /// Where each test is declared, in the order of `tests`.
     pub(crate) test_sites: Vec<Site>,
     /// `#[before_all]` / `#[after_all]` hooks in dispatcher order (#1231).
@@ -1896,6 +1904,7 @@ impl Compiled {
             exe,
             tests: Vec::new(),
             test_sites: Vec::new(),
+            test_proofs: Vec::new(),
             test_hooks: Vec::new(),
             benches: Vec::new(),
             bench_sites: Vec::new(),
@@ -2529,6 +2538,16 @@ fn compile_bin_with_policy(
         }
     }
     // A build system watching `--emit-deps` must rebuild when a header the script declared changes too.
+    let test_provable = options.mode == EntryMode::Test
+        && options.link_libs.is_empty()
+        && loaded.packages.iter().any(|pkg| pkg.name == "std" && pkg.dir.is_none())
+        && rust_libs.is_empty()
+        && script_inputs.is_empty()
+        && !loaded.packages.iter().any(|pkg| {
+            !pkg.link_libs.is_empty()
+                || rust_build::has_crates(pkg)
+                || pkg.dir.as_ref().is_some_and(|d| d.join("build.ct").is_file())
+        });
     program.build_inputs.extend(script_inputs);
     let mut deps = String::new();
     for input in &program.build_inputs {
@@ -2673,6 +2692,11 @@ fn compile_bin_with_policy(
     let fuzz_sites = program.fuzzes.iter().map(|fuzz| site(fuzz.span)).collect();
     let compiled = Compiled {
         exe: output,
+        test_proofs: if test_provable {
+            carrot_query::test_cone::pure_test_cones(&program, &sources)
+        } else {
+            Vec::new()
+        },
         tests: std::mem::take(&mut program.tests),
         test_sites,
         test_hooks: std::mem::take(&mut program.test_hooks),

@@ -284,7 +284,14 @@ impl Plan {
             args.push("--emit-deps".into());
             args.push(deps_file.display().to_string());
         }
+        let bypass_verdicts = std::env::var("CARROT_NO_VERDICT_CACHE").as_deref() == Ok("1");
+        if self.command == "test" && changed.is_some() && !bypass_verdicts && !args.iter().any(|a| a == "--changed") {
+            // One complete plan runs changed and unproven tests; no filtered pre-pass starts
+            // processes a second time for tests without a verdict proof.
+            args.push("--changed".into());
+        }
         if self.command == "test"
+            && bypass_verdicts
             && let Some(first) = changed.and_then(|c| self.changed_module_filters(c))
         {
             eprintln!("watch: running the tests of {} first", first.join(", "));
@@ -369,7 +376,8 @@ impl Plan {
     /// entry package, or one that reaches the entry module (its tests have no module prefix to filter by).
     fn changed_module_filters(&self, changed: &[PathBuf]) -> Option<Vec<String>> {
         let dir = self.package_dir.as_ref()?;
-        let selecting = ["--filter", "--exact", "--shard", "--failed", "--list", "--doc", "--ignored", "--workspace"];
+        let selecting =
+            ["--filter", "--exact", "--shard", "--failed", "--changed", "--list", "--doc", "--ignored", "--workspace"];
         if self.args.iter().any(|a| selecting.iter().any(|s| a == s || a.starts_with(&format!("{s}="))))
             || positionals("test", &self.args).len() > 1
         {

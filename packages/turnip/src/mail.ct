@@ -340,9 +340,6 @@ struct Mailer {
     priv queue: Option<Shared<Queue>>,
 }
 
-unsafe Mailer : Send {}
-unsafe Mailer : Sync {}
-
 Mailer {
     /// Over a transport, from `from`.
     ///

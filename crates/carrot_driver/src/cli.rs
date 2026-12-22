@@ -784,6 +784,7 @@ fn test() -> Command {
                 [
                     flag("ignored", "Run only tests marked [ignore]"),
                     flag("include-ignored", "Run ignored tests too"),
+                    flag("changed", "Run tests without a matching, proven passing verdict"),
                     flag("failed", "Run only the tests that failed in the previous run"),
                     option("shard", "i/n", "Run the i-th of n deterministic slices of the selected tests"),
                     flag("doc", "Run only the doc tests: the Carrot code blocks of doc comments"),

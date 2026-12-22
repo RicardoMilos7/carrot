@@ -48,3 +48,7 @@ its headers. Set `server.forwarded_headers = "forwarded"` if your proxy sends `F
 ## Health
 
 Point the load balancer at `/health/ready` and the restart check at `/health/live`.
+
+### IPv6 listeners
+
+Set `server.host` to `::1` for local IPv6 or `::` for all IPv6 interfaces. Keep the port in `server.port`. Connect with a bracketed URL such as `http://[::1]:8080/`. On every platform an IPv6 wildcard listener is **IPv6-only**; expose a separate IPv4 listener or a reverse proxy when both families are needed. Turnip reports the unbracketed client address in `ClientInfo.ip`.

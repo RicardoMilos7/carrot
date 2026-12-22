@@ -245,6 +245,12 @@ fn check_function_with(
     diags: &mut Diagnostics,
     infer: bool,
 ) -> (tir::Function, Vec<Ty>) {
+    // A package/API-only check leaves some bodies deliberately lazy (CK13). Do not decode a
+    // dependency body simply to look for closures that this invocation will never check.
+    let item = &sema.fn_items[index];
+    if !item.check_body || !item.decl.has_body {
+        return (stub(item), Vec::new());
+    }
     // Fast path: no stored closure means no extra compiler pass and no speculative state.
     struct Stored(bool);
     impl carrot_syntax::walk::Visit for Stored {
@@ -444,6 +450,37 @@ impl FnCx<'_> {
             let owned = ps.own || ps.written == tir::ParamSurface::Value;
             let kind = if owned { LocalKind::OwnParam } else { LocalKind::BorrowedParam };
             let id = self.declare(name, ty, mutable, kind, name_span);
+            // The body of `fn once<F: FnOnce()>(f: F) { f() }` consumes f, even when F was
+            // instantiated with an FnMut. Looking only at the stronger concrete kind would instead
+            // demand a mutable binding and leave the capture record alive.
+            if let ast::ParamKind::Named { ty, .. } = &p.kind
+                && let ast::TypeKind::Path(path) = &ty.kind
+                && let [segment] = path.as_slice()
+                && segment.args.is_empty()
+                && let Some(bound_kind) = f
+                    .generics
+                    .iter()
+                    .filter(|g| g.name.name == segment.name.name)
+                    .flat_map(|g| &g.bounds)
+                    .chain(
+                        f.where_clause
+                            .iter()
+                            .filter(|w| {
+                                matches!(&w.ty.kind, ast::TypeKind::Path(p)
+                        if matches!(p.as_slice(), [seg] if seg.name.name == segment.name.name && seg.args.is_empty()))
+                            })
+                            .flat_map(|w| &w.bounds),
+                    )
+                    .find_map(|b| {
+                        if let ast::TypeKind::Fn { kind, .. } = b.kind {
+                            Some(crate::generics::ast_kind(kind))
+                        } else {
+                            None
+                        }
+                    })
+            {
+                self.call_kinds.insert(id, bound_kind);
+            }
             self.locals[id.0].by_ref = ps.by_ref && !ref_param;
             self.locals[id.0].ref_param = ref_param;
             self.param_locals.push(id);

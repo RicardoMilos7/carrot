@@ -1,0 +1,20 @@
+// The four patterns documented for preserving changes across a callback (CL4).
+test "scope, returned result, atomic and mutex each retain one update" {
+    let mut total = 0
+    task.scope(|s| { s.spawn(|| { total += 1 }) })
+    assert_eq(total, 1)?
+
+    let mut count = 0
+    count = task.spawn(|| count + 1).join()
+    assert_eq(count, 1)?
+
+    let hits = Shared.new(AtomicI32.new(0))
+    let theirs = hits.clone()
+    task.spawn(|| { theirs.get().fetch_add(1) }).join()
+    assert_eq(hits.get().load(), 1)?
+
+    let state = Shared.new(Mutex.new(0))
+    let other = state.clone()
+    task.spawn(|| { other.get().lock(|v| { *v += 1 }) }).join()
+    assert_eq(state.get().lock(|v| *v), 1)?
+}

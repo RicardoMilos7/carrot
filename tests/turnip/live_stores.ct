@@ -2,12 +2,26 @@
 // Run in a disposable database. Individual runs use distinct tables, job queues and Redis prefixes.
 use std.concurrency.Barrier
 use std.marker.Sync
+
 use db.{Connection, Connector, Dialect, Migration, Pool, PoolConfig, Value}
 use mysql
 use postgres
 use redis
 use sqlite
-use turnip.{CacheBackend, Db, JobRecord, JobStore, RedisCache, RedisJobStore, RedisSessionStore, SessionChanges, SessionRecord, SessionStore, SqlJobStore, SqlSessionStore}
+use turnip.{
+    CacheBackend,
+    Db,
+    JobRecord,
+    JobStore,
+    RedisCache,
+    RedisJobStore,
+    RedisSessionStore,
+    SessionChanges,
+    SessionRecord,
+    SessionStore,
+    SqlJobStore,
+    SqlSessionStore,
+}
 
 fn sessions<S: SessionStore>(store: &S) {
     let token = store.create(&SessionRecord.new(10), 120).unwrap()
@@ -48,6 +62,41 @@ fn jobs<S: JobStore + Sync>(store: &S, name: str) {
     assert_eq(store.pending(name).unwrap(), 0)
 }
 
+// A repository is an application service over Turnip's shared Db, as in the TodoRepo example.
+// Return a typed domain object, not driver-specific rows. Table names here are generated from digits.
+struct Note : Clone, Eq, Debug {
+    id: i64,
+    title: String,
+}
+struct NoteRepo {
+    database: Shared<Db>,
+    table: String,
+}
+
+NoteRepo {
+    fn insert(&self, id: i64, title: str): u64 {
+        let sql = format("INSERT INTO {} (id, title) VALUES (?, ?)", self.table)
+        self.database.get().execute(sql.as_str(), [Value.Int(id), Value.from(title)]).unwrap().rows_affected
+    }
+    fn update(&self, id: i64, title: str): u64 {
+        let sql = format("UPDATE {} SET title = ? WHERE id = ?", self.table)
+        self.database.get().execute(sql.as_str(), [Value.from(title), Value.Int(id)]).unwrap().rows_affected
+    }
+    fn page(&self, limit: i64, offset: i64): List<Note> {
+        let sql = format("SELECT id, title FROM {} ORDER BY id LIMIT ? OFFSET ?", self.table)
+        let rows = self.database.get().query(sql.as_str(), [Value.Int(limit), Value.Int(offset)]).unwrap()
+        let mut notes = List<Note>.new()
+        for row in rows.rows.iter() {
+            notes.push(Note { id: row.int_named("id").unwrap(), title: row.text_named("title").unwrap() })
+        }
+        notes
+    }
+    fn remove(&self, id: i64): u64 {
+        let sql = format("DELETE FROM {} WHERE id = ?", self.table)
+        self.database.get().execute(sql.as_str(), [Value.Int(id)]).unwrap().rows_affected
+    }
+}
+
 fn sql<K: Connector + Clone>(connector: K, dialect: Dialect, id: str) where K.Conn: Connection {
     let database = Shared.new(Db.new<K>(dialect, Pool.new(connector.clone(), PoolConfig.new())))
     let db = database.get()
@@ -58,18 +107,20 @@ fn sql<K: Connector + Clone>(connector: K, dialect: Dialect, id: str) where K.Co
     let steps = [Migration.new(1, "notes", create.as_str(), down.as_str())].to_list()
     assert_eq(db.migrate(steps.as_slice(), tracking.as_str()).unwrap().len(), 1)
     assert_eq(db.migrate(steps.as_slice(), tracking.as_str()).unwrap().len(), 0)
-    let put = format("INSERT INTO {} (id, title) VALUES (?, ?)", name)
+    let repo = NoteRepo { database: database.clone(), table: name.clone() }
     for i in 1..5 {
-        let result = db.execute(put.as_str(), [Value.Int(i as i64), Value.from("note")]).unwrap()
-        assert_eq(result.rows_affected, 1)
+        assert_eq(repo.insert(i as i64, "note"), 1)
     }
-    let update = format("UPDATE {} SET title = ? WHERE id = ?", name)
-    assert_eq(db.execute(update.as_str(), [Value.from("mañana"), Value.Int(3)]).unwrap().rows_affected, 1)
-    let page = format("SELECT id, title FROM {} ORDER BY id LIMIT ? OFFSET ?", name)
-    let rows = db.query(page.as_str(), [Value.Int(2), Value.Int(2)]).unwrap()
-    assert_eq(rows.len(), 2)
-    assert_eq(rows.first().unwrap().int(0).unwrap(), 3)
-    assert_eq(rows.first().unwrap().text(1).unwrap().as_str(), "mañana")
+    assert_eq(repo.update(3, "mañana"), 1)
+    assert_eq(
+        repo.page(2, 0),
+        [Note { id: 1, title: "note".to_string() }, Note { id: 2, title: "note".to_string() }].to_list(),
+    )
+    assert_eq(
+        repo.page(2, 2),
+        [Note { id: 3, title: "mañana".to_string() }, Note { id: 4, title: "note".to_string() }].to_list(),
+    )
+    assert(repo.page(2, 4).is_empty())
     let delete = format("DELETE FROM {} WHERE id = ?", name)
     {
         let mut tx = db.connect().unwrap()
@@ -78,8 +129,8 @@ fn sql<K: Connector + Clone>(connector: K, dialect: Dialect, id: str) where K.Co
         tx.rollback().unwrap()
     }
     // A row deleted inside the rolled-back transaction still exists and is deleted exactly once.
-    assert_eq(db.execute(delete.as_str(), [Value.Int(3)]).unwrap().rows_affected, 1)
-    assert_eq(db.execute(delete.as_str(), [Value.Int(3)]).unwrap().rows_affected, 0)
+    assert_eq(repo.remove(3), 1)
+    assert_eq(repo.remove(3), 0)
     let sessions_store = SqlSessionStore<K>.new(connector, dialect == Dialect.Postgres)
     sessions_store.migrate().unwrap()
     sessions(&sessions_store)

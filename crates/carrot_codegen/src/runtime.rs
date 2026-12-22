@@ -10365,8 +10365,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.get_insert_block().and_then(|b| b.get_parent()).expect("the builder is inside a function")
     }
 
-    /// `resolve(host, len, port, out_sockaddr, passive) -> i64`: the first IPv4 address of `host` as a 16-byte
-    /// `sockaddr_in` with the port filled in. `host` with length 0 is the wildcard address for `bind`.
+    /// `resolve(host, len, port, out_sockaddr, passive) -> i64`: the requested IPv4 or IPv6 address of `host` as an OS
+    /// `sockaddr` with the port filled in; returns its byte length on success. `host` with length 0 is the wildcard address for `bind`.
     fn net_resolve(&mut self) -> GenResult<FunctionValue<'ctx>> {
         let (i64_ty, ptr_ty, i32_ty) = (self.i64(), self.ptr_ty, self.i32());
         let params = [ptr_ty.into(), i64_ty.into(), i32_ty.into(), ptr_ty.into(), i32_ty.into()];
@@ -10521,7 +10521,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
         let resolve = self.net_resolve()?;
 
-        // `net_socket(kind)`: 1 is a stream socket and 2 a datagram socket.
+        // `net_socket(kind)`: 1/2 select IPv4 stream/datagram, 3/4 select IPv6 stream/datagram.
         let f = self.function("carrot_rt_net_socket", i64_ty.fn_type(&[i32_ty.into()], false));
         let kind = Self::int_param(f, 0);
         self.net_startup()?;
@@ -11170,7 +11170,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let code = self.b.build_load(i32_ty, slot.as_pointer_value(), "net.err").map_err(llvm_err)?.into_int_value();
         self.b.build_return(Some(&code)).map_err(llvm_err)?;
 
-        // `dns_lookup(host, len, out: *String) -> i32`: one `a.b.c.d` line per address, `0` or the resolver's
+        // `dns_lookup(host, len, out: *String) -> i32`: one numeric IPv4/IPv6 line per address, `0` or the resolver's
         // code. The caller runs it on the helper pool, so a slow resolver never holds a scheduler worker.
         let f = self
             .function("carrot_rt_dns_lookup", i32_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));

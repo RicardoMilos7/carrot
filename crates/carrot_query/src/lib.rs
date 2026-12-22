@@ -26,6 +26,7 @@ pub mod platform;
 mod reparse;
 pub mod semver;
 mod stats;
+pub mod test_cone;
 pub mod workspace;
 
 pub use api::{

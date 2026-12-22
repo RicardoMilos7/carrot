@@ -12,6 +12,7 @@ mod mutate;
 mod report;
 pub(crate) mod select;
 pub(crate) mod snapshots;
+mod verdicts;
 
 use crate::package::{self, Workspace};
 use crate::workspace;
@@ -184,6 +185,8 @@ pub(super) struct SubtestOutcome {
 #[derive(Default)]
 struct Outcome {
     pub(super) passed: bool,
+    pub(super) cached: bool,
+    pub(super) executed: bool,
     pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
     pub(super) note: Option<String>,
@@ -206,6 +209,7 @@ struct CompiledPackage {
     name: String,
     exe: PathBuf,
     tests: Vec<TestEntry>,
+    proofs: Vec<Option<String>>,
     sites: Vec<Site>,
     /// `#[before_all]` / `#[after_all]` hooks in dispatcher order (`-(idx + 1)`, #1231).
     hooks: Vec<carrot_tir::TestHookEntry>,
@@ -359,6 +363,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                         name: package.name.clone(),
                         exe,
                         tests: built.tests,
+                        proofs: built.test_proofs,
                         sites: built.test_sites,
                         hooks: built.test_hooks,
                         replays,
@@ -389,6 +394,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                             name: format!("{}::tests::{}", package.name, int_test.name),
                             exe: int_exe,
                             tests: built.tests,
+                            proofs: built.test_proofs,
                             sites: built.test_sites,
                             hooks: built.test_hooks,
                             replays: Vec::new(),
@@ -557,6 +563,29 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             }
         }
     }
+    let policy = verdicts::Policy::new(args, record_path.as_deref());
+    let receipts: Vec<_> = plan.tests.iter().map(|p| policy.receipt(p, &compiled)).collect();
+    for (index, planned) in plan.tests.iter().enumerate() {
+        if planned.ignored
+            || prefilled[index].is_some()
+            || !receipts[index].as_ref().is_some_and(verdicts::Receipt::hit)
+        {
+            continue;
+        }
+        let outcome = Outcome {
+            passed: true,
+            cached: true,
+            skipped: args.changed.then(|| "unchanged: matching verified pass".into()),
+            ..Outcome::default()
+        };
+        if let Some(stream) = &stream {
+            if !args.changed {
+                stream.test_started(planned);
+            }
+            stream.test_finished(planned, &outcome);
+        }
+        prefilled[index] = Some(outcome);
+    }
     let mut runnable: Vec<usize> = plan
         .tests
         .iter()
@@ -675,12 +704,24 @@ pub(crate) fn run(args: &Args) -> ExitCode {
     for updated in &settled.updated {
         eprintln!("note: updated {updated}");
     }
+    for (receipt, outcome) in receipts.iter().zip(&outcomes) {
+        let (Some(receipt), Some(outcome)) = (receipt.as_ref(), outcome.as_ref()) else { continue };
+        if !outcome.executed || outcome.not_run || outcome.skipped.is_some() {
+            continue;
+        }
+        if !outcome.passed || outcome.flaky {
+            receipt.revoke();
+        } else if outcome.stdout.is_empty() && outcome.stderr.is_empty() && outcome.subtests.is_empty() {
+            receipt.pass();
+        }
+    }
     let slow_ms = args.slow_ms.unwrap_or(DEFAULT_SLOW_MS);
     let summary = report::summarize(&plan, &outcomes, slow_ms, started.elapsed());
     // A snapshot file no test checked is stale, which only a run of every test of the selected packages can tell.
     let complete = args.filters.is_empty()
         && args.skip.is_empty()
         && !args.failed
+        && !args.changed
         && args.shard.is_none()
         && !args.ignored_only
         && !args.doc_only
@@ -1226,7 +1267,8 @@ fn execute(
                     let res = run_with_policy(args, planned, capture_dir, shared_dir, run_seed, plan_index);
                     scheduler.release(&locks);
                     match res {
-                        Ok(outcome) => {
+                        Ok(mut outcome) => {
+                            outcome.executed = true;
                             if !outcome.passed && outcome.skipped.is_none() && !outcome.not_run {
                                 failures_seen.fetch_add(1, Ordering::Relaxed);
                             }
@@ -2063,6 +2105,7 @@ mod tests {
             exe: PathBuf::from(format!("{name}-bin")),
             tests,
             sites,
+            proofs: Vec::new(),
             hooks: Vec::new(),
             replays: Vec::new(),
         }

@@ -16,6 +16,7 @@ pub(super) struct OuterLocal {
     mutable: bool,
     kind: LocalKind,
     source: Option<Span>,
+    call_kind: Option<FnKind>,
 }
 
 /// The state of one closure body being checked: where captures come from, which ones were found, and whether the
@@ -83,6 +84,7 @@ impl FnCx<'_> {
         let outer = ctx.outer.iter().find(|o| o.name == name)?;
         let outer_id = outer.id;
         let source = outer.source;
+        let call_kind = outer.call_kind;
         let ty = outer.ty.clone();
         if let Some(index) = ctx.parents.iter().position(|p| *p == outer_id) {
             let local = ctx.captures[index].local;
@@ -92,6 +94,9 @@ impl FnCx<'_> {
         let parent_kind = outer.kind;
         let move_captures = ctx.move_captures;
         let local = self.declare_capture(name, ty.clone(), mutable, parent_kind, move_captures, outer_id, span);
+        if let Some(kind) = call_kind {
+            self.call_kinds.insert(local, kind);
+        }
         if let Some(source) = source {
             self.closure_sources.insert(local, source);
             if move_captures && let Some(plan) = &self.capture_plan {
@@ -165,6 +170,7 @@ impl FnCx<'_> {
                     mutable: local.mutable,
                     kind: local.kind,
                     source: self.closure_sources.get(id).copied(),
+                    call_kind: self.call_kinds.get(id).copied(),
                 });
             }
         }
@@ -523,6 +529,15 @@ impl FnCx<'_> {
         mk(tir::ExprKind::Closure { closure: index, captures: expr_captures }, ty, span)
     }
 
+    fn value_call_sig(&self, callee: &tir::Expr) -> Option<(FnSig, FnKind)> {
+        let (sig, kind) = self.globals.fn_call_sig(&callee.ty, &self.bounds)?;
+        let effective = match &callee.kind {
+            tir::ExprKind::Local(id) => self.call_kinds.get(id).copied().unwrap_or(kind),
+            _ => kind,
+        };
+        Some((sig, effective))
+    }
+
     /// Checks a call whose callee is a closure value. A callee whose type is a type parameter needs an `Fn`-family
     /// bound (CL6, E0141).
     pub(super) fn closure_call(&mut self, callee: tir::Expr, args: &[ast::Arg], span: Span) -> tir::Expr {
@@ -582,7 +597,7 @@ impl FnCx<'_> {
                 span,
             );
         }
-        let Some((sig, kind)) = self.globals.fn_call_sig(&callee.ty, &self.bounds) else {
+        let Some((sig, kind)) = self.value_call_sig(&callee) else {
             let found = callee.ty.clone();
             if matches!(found, Ty::Param(_)) {
                 self.diags.error(
@@ -638,7 +653,7 @@ impl FnCx<'_> {
     /// are no AST arguments to check, so only the arity and the `FnMut` receiver rule apply (CL6).
     pub(super) fn closure_call_typed(&mut self, callee: tir::Expr, args: Vec<tir::Expr>, span: Span) -> tir::Expr {
         let callee = self.auto_deref(callee);
-        let Some((sig, kind)) = self.globals.fn_call_sig(&callee.ty, &self.bounds) else {
+        let Some((sig, kind)) = self.value_call_sig(&callee) else {
             self.diags.error(
                 Code::TYPE_MISMATCH,
                 span,

@@ -135,6 +135,8 @@ struct FnCx<'a> {
     /// The plan is shared with nested closures; locals are scoped to this frame.
     capture_plan: Option<Rc<RefCell<HashMap<Span, Span>>>>,
     closure_sources: HashMap<LocalId, Span>,
+    /// A generic parameter is called at its declared capability, even when specialized for a stronger closure.
+    call_kinds: HashMap<LocalId, tir::FnKind>,
     /// The enclosing loops, innermost last (see `LoopScope`).
     loops: Vec<LoopScope>,
     /// The `get_all` call a `for` is checking as its source (RFL18).
@@ -239,6 +241,7 @@ impl<'a> FnCx<'a> {
             ret_span: None,
             capture_plan: None,
             closure_sources: HashMap::default(),
+            call_kinds: HashMap::default(),
             loops: Vec::new(),
             looped_query: None,
             self_ty,

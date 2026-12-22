@@ -244,3 +244,15 @@ On failure, the runner tries shorter lists and simpler values. An option can
 shrink to `None`; a result keeps its `Ok` or `Err` branch. String prefixes end
 at a Unicode character boundary. Replay the printed seed with `--seed`, or
 keep a failing seed in the test's `regressions/` directory.
+
+## Warm tests and changed-only runs
+
+`carrot test .` still reports the full selected suite. For a test with a proven, unchanged passing result, it can reuse the pass without launching a process. For example, a test that calls a pure arithmetic helper with `assert(helper(2) == 4)?` depends on that helper too: changing it invalidates the result even if the test itself did not change. Tests that need the filesystem, a clock, the network, native libraries, hooks or an operation the compiler cannot prove pure still run every time.
+
+```console
+$ carrot test .
+$ carrot test . --changed
+$ carrot watch test .
+```
+
+With `--changed`, unchanged tests are **skipped**, not reported as new passes. Watch selects changed tests after the initial run. Human summaries distinguish executed and cached tests, and `--format json` includes the counts. Use an explicit name filter to debug one test, or set `CARROT_NO_VERDICT_CACHE=1` to execute all selected tests. Changing the compiler, target, profile or relevant environment requires a new pass.

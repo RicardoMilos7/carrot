@@ -615,3 +615,23 @@ Carrot Global allocation or reallocation, with bytes counting the requested size
 is a nonempty compiler/runtime memcpy or memmove request before target optimization. These are not counts
 of individual instructions, scalar moves, or allocations inside a foreign library. A body that never returns
 cannot produce a successful budget measurement. Interpreted tests and doc examples are not instrumented.
+
+## Proven passing verdicts and changed tests (#2028)
+
+On a package target, an ordinary successful block test with a verified side-effect-free call graph may
+be replayed instead of starting another child process. The runner fingerprints the test, transitive
+function bodies, materialized constants, compiler image, build profile, target, features and isolation
+environment. The cache under `target/carrot/verdicts/v1/` has a per-test last-pass marker and an
+immutable per-input receipt. Both must match; errors and corrupt/missing entries always run. A later
+failure revokes the last pass. Nothing from a failed, flaky, skipped or unexecuted test is published.
+
+This is a positive proof over typed code, not a blacklist of function names. Dynamic or native calls,
+I/O, allocation with unproven destruction, asynchronous/unsafe code, test hooks, native link inputs,
+properties, external fixtures and unproven operations must run. Explicit filters and debugging, seeds,
+repeat/replay, sanitizer, snapshot update/review, timing overrides, operation metrics/budgets and `CARROT_NO_VERDICT_CACHE=1`
+force execution. A passing proof is not a replacement for rerunning tests on another target.
+
+`carrot test --changed` reports a proven unchanged test as *skipped*, not as a pass. Tests without an
+eligible matching pass run. An ordinary run still selects the full suite and counts replayed passes
+separately. JSON suite summaries expose `executed` and `cached` counts. Watch can use this selector
+without starting every unchanged pure test on each subsequent change.

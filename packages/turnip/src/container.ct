@@ -124,6 +124,7 @@ Resolver {
     /// assert_eq(*r.resolve<i32>("t").unwrap().get(), 5)
     /// ```
     fn factory<T>(&mut self, make: Fn(&mut Resolver): Option<Shared<T>> + Send + Sync) {
+        const assert(implements<T, Send>() && implements<T, Sync>(), "a shared factory result must be Send + Sync")
         self.factories.insert(Factory<T> { make })
     }
 

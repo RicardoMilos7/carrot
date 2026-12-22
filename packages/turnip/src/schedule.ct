@@ -229,9 +229,6 @@ struct Scheduler {
     priv tasks: TaskSet,
 }
 
-unsafe Scheduler : Send {}
-unsafe Scheduler : Sync {}
-
 Scheduler {
     /// An empty scheduler over `clock`.
     ///

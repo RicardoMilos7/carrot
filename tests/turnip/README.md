@@ -5,3 +5,21 @@
 To run against your own **disposable test databases**, build `tests/turnip/live_stores.ct` with `carrot build`, then run the binary in a temporary directory. SQLite always runs; define `CARROT_TEST_POSTGRES`, `CARROT_TEST_MYSQL`, or `CARROT_TEST_REDIS` to opt in to each real server. Every configured service must pass, otherwise the program fails. The SQL account needs create, select, update, delete and drop privileges. Turnip infrastructure tables are retained; each run uses a distinct fixture table, migration history and queue. No credentials or URLs are printed by the harness. A failed run can leave test data.
 
 `check_turnip cli` runs `supervision.py` against the real CLI and a compiled handler; it asserts that a panic loses the crashed worker's in-flight connections, records its request ID, and that new requests succeed after a restart.
+
+## Validation record
+
+On x86-64 Linux, the same native binary completed all four `PASS` rows against SQLite **3.46.1**, PostgreSQL **17.12**, MySQL Community **8.4.13.1**, and Redis **8.0.2**. The servers ran on disposable loopback ports (MySQL: TCP only). The regression for the first PostgreSQL placeholder is covered twice: a unit assertion for `$1`, then actual prepared inserts and paged queries in the service fixture. These versions are a recorded run, not the only supported versions. The CI command above reproduces the same assertions using its own service versions.
+
+Focused commands from the repository root:
+
+```sh
+carrot test std "IPv6 " "tcp echo" "udp exchange" "lookup host parks" --lib
+carrot test packages/http "IPv6 URL keeps" --lib
+carrot test packages/dns --lib
+carrot test packages/turnip --lib
+carrot test tests/turnip/data_sql --lib
+carrot build packages/turnip-cli -o /tmp/turnip
+CARROT="$(command -v carrot)" python3 tests/turnip/supervision.py /tmp/turnip
+```
+
+The Linux run passed **5 socket tests**, the focused HTTP URL test, **14 DNS tests**, **246 Turnip tests**, and **10 transaction/pool tests**. The supervisor fixture checked in-flight request loss on a worker panic, correlated the panic to its request ID, observed service recovery and exponential backoff, and confirmed a clean shutdown. An IPv6 TCP/UDP/DNS probe also cross-compiled to Mach-O arm64 and Windows COFF x86-64/ARM64; only the Linux socket behavior was executed in that run.
