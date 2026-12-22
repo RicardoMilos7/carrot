@@ -54,18 +54,48 @@ def check_png(data):
     return width, height
 
 
+def android_rect(node):
+    coords = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+    if coords:
+        left, top, right, bottom = map(int, coords.groups())
+        if right > left and bottom > top:
+            return left, top, right, bottom
+    return None
+
+
 def android_bounds(xml, label, widget_class=None):
     for node in ET.fromstring(xml).iter("node"):
         if widget_class is not None and node.get("class") != widget_class:
             continue
         if node.get("text") != label and node.get("content-desc") != label:
             continue
-        coords = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
-        if coords:
-            left, top, right, bottom = map(int, coords.groups())
-            if right > left and bottom > top:
-                return left, top, right, bottom
+        bounds = android_rect(node)
+        if bounds:
+            return bounds
     return None
+
+
+def android_landscape_window(xml, width, height):
+    # A rotated screenshot alone does not establish that the app's window
+    # actually got new landscape bounds: it could be portrait-letterboxed.
+    for node in ET.fromstring(xml).iter("node"):
+        if node.get("package") != APP_ID or node.get("class") != "android.widget.FrameLayout":
+            continue
+        bounds = android_rect(node)
+        if bounds:
+            left, top, right, bottom = bounds
+            if right <= width and bottom <= height and right - left > bottom - top:
+                return True
+    return False
+
+
+def android_rotation_commands(help_text):
+    if re.search(r"^\s*user-rotation\b", help_text, flags=re.MULTILINE):
+        return "user-rotation", "fixed-to-user-rotation"
+    # Android 10 uses the initial setter-only spelling.
+    if re.search(r"^\s*set-user-rotation\b", help_text, flags=re.MULTILINE):
+        return "set-user-rotation", None
+    raise RuntimeError("The Android emulator does not support a WindowManager user rotation command")
 
 
 def rendered_changes(before, after, rect):
@@ -115,16 +145,37 @@ def android(args, project):
     sdk = capture("shell", "getprop", "ro.build.version.sdk").strip()
     if not sdk.isdigit() or int(sdk) < 29:
         raise RuntimeError(f"Radish needs Android 10 (API 29) or newer; emulator reported {sdk!r}")
-    adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
-    adb("shell", "settings", "put", "system", "user_rotation", "0")
-    adb("shell", "wm", "dismiss-keyguard")
-    # Only the dedicated test emulator is touched. Clear stale events from a
-    # previous instance of this fixture so a new launch can't pass on old logs.
-    adb("shell", "am", "force-stop", APP_ID)
-    adb("logcat", "-c")
-    run(args.radish, "dev", "--project", project, "--target", "android-emulator",
-        "--device", args.device, timeout=720)
+    rotation, fixed = android_rotation_commands(capture("shell", "wm", "help").decode(errors="replace"))
+    previous = {}
+    for key in ("user_rotation", "accelerometer_rotation"):
+        value = capture("shell", "settings", "get", "system", key).decode().strip()
+        if value not in ("null", "0", "1", "2", "3"):
+            raise RuntimeError(f"Unexpected Android rotation setting {key}: {value!r}")
+        previous[key] = value
+    previous_fixed = None
+    if fixed:
+        previous_fixed = capture("shell", "wm", fixed).decode().strip()
+        if previous_fixed not in ("default", "disabled", "enabled", "enabled_if_no_auto_rotation"):
+            raise RuntimeError(f"Unexpected emulator fixed rotation mode: {previous_fixed!r}")
+
+    def portrait():
+        width, height = check_png(capture("exec-out", "screencap", "-p"))
+        return height > width
+
     try:
+        # Change the display's orientation through WindowManager, not an
+        # asynchronous Settings write that the emulator policy can ignore.
+        if fixed:
+            adb("shell", "wm", fixed, "enabled")
+        adb("shell", "wm", rotation, "lock", "0")
+        until("Android's initial portrait display", portrait)
+        adb("shell", "wm", "dismiss-keyguard")
+        # Only the dedicated test emulator is touched. Clear stale events from a
+        # previous instance of this fixture so a new launch can't pass on old logs.
+        adb("shell", "am", "force-stop", APP_ID)
+        adb("logcat", "-c")
+        run(args.radish, "dev", "--project", project, "--target", "android-emulator",
+            "--device", args.device, timeout=720)
         if args.android_build_tools is not None:
             apk = project / "target/radish/x86_64-linux-android/debug/mobile-counter.apk"
             run(sys.executable, ROOT / "packages/radish-cli/tests/check_android_apk.py", apk,
@@ -165,19 +216,36 @@ def android(args, project):
         until("Android to leave the app", launcher_focused)
         adb("shell", "am", "start", "-n", ACTIVITY)
         bounds("Name: Radish")
-        adb("shell", "settings", "put", "system", "user_rotation", "1")
+        adb("shell", "wm", rotation, "lock", "1")
+
         def landscape():
             width, height = check_png(capture("exec-out", "screencap", "-p"))
-            return width > height
+            return (width, height) if width > height else None
 
-        until("surface to rotate into landscape", landscape)
+        width, height = until("Android's display to rotate into landscape", landscape)
+        until("the Radish app window to get landscape bounds",
+              lambda: android_landscape_window(xml(), width, height))
         bounds("Count: 1")
         bounds("Name: Radish")
         screenshot("android-landscape")
         print(f"PASS Android Emulator: {ready[1]}, changed pixels, touch, editor, background/restore, rotation")
     finally:
-        (args.output / "android.log").write_bytes(capture("logcat", "-d", "-t", "600"))
-        adb("shell", "settings", "put", "system", "user_rotation", "0")
+        try:
+            (args.output / "android.log").write_bytes(capture("logcat", "-d", "-t", "600"))
+            (args.output / "android-window-displays.txt").write_bytes(
+                capture("shell", "dumpsys", "window", "displays"))
+            if fixed:
+                (args.output / "android-rotation.txt").write_bytes(capture("shell", "wm", rotation))
+        finally:
+            # Restore rather than leave the caller's emulator stuck in
+            # landscape (or change auto-rotation for their other apps).
+            if previous_fixed is not None:
+                adb("shell", "wm", fixed, previous_fixed)
+            for key, value in previous.items():
+                if value == "null":
+                    adb("shell", "settings", "delete", "system", key)
+                else:
+                    adb("shell", "settings", "put", "system", key, value)
 
 
 def ios(args, project):

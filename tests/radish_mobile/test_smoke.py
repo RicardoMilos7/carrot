@@ -5,7 +5,7 @@ import unittest
 
 from PIL import Image
 
-from smoke import android_bounds, check_png, rendered_changes
+from smoke import android_bounds, android_landscape_window, android_rotation_commands, check_png, rendered_changes
 
 
 def png(color=None, *, x=0, y=0, size=(240, 240)):
@@ -50,6 +50,24 @@ class MobileSmokeAssertions(unittest.TestCase):
         self.assertIsNone(android_bounds(tree, "Radish", "android.widget.TextView"))
         self.assertIsNone(android_bounds(tree, "Count: 0"))
         self.assertIsNone(android_bounds(tree, "bad"))
+
+    def test_selects_api_appropriate_rotation_commands(self):
+        self.assertEqual(android_rotation_commands("  user-rotation [-d DISPLAY_ID] [free|lock] [rotation]"),
+                         ("user-rotation", "fixed-to-user-rotation"))
+        self.assertEqual(android_rotation_commands("  set-user-rotation [free|lock] [-d DISPLAY_ID] [rotation]"),
+                         ("set-user-rotation", None))
+        with self.assertRaisesRegex(RuntimeError, "rotation command"):
+            android_rotation_commands("  rotation-config ignored")
+
+    def test_requires_the_fixture_window_not_just_a_rotated_display(self):
+        def window(package, bounds):
+            return f'<node package="{package}" class="android.widget.FrameLayout" bounds="{bounds}"/>'
+
+        wrong = window("android", "[0,0][2400,1080]")
+        portrait_fixture = window("org.radish.mobilefixture", "[600,0][1800,2200]")
+        valid = window("org.radish.mobilefixture", "[0,0][2400,1080]")
+        self.assertFalse(android_landscape_window(f"<hierarchy>{wrong}{portrait_fixture}</hierarchy>", 2400, 1080))
+        self.assertTrue(android_landscape_window(f"<hierarchy>{wrong}{valid}</hierarchy>", 2400, 1080))
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ on:
       - 'tests/radish_mobile/**'
       - 'tests/check_mobile_compiler.py'
   push:
-    branches: [main, dot/radish-mobile-1971]
+    branches: [main]
     paths:
       - '.github/workflows/radish-mobile.yml'
       - '.github/scripts/retry.sh'
