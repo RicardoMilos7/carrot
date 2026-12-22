@@ -947,7 +947,7 @@ static UIAccessibilityTraits NodeTraits(NSDictionary *node) {
         NSDictionary *node = _nodes[nodeID];
         if (!CGRectContainsPoint(NodeFrame(node), point)) continue;
         NSString *role = Text(node[@"role"]);
-        _directDrag = Yes(node, @"canEdit") || Yes(node, @"canSetNumber")
+        _directDrag = Yes(node, @"pointerDrag") || Yes(node, @"canEdit") || Yes(node, @"canSetNumber")
             || [role isEqualToString:@"separator"] || [role isEqualToString:@"canvas"];
         for (NSUInteger i = 0; i < _nodes.count && nodeID.intValue > 0; ++i) {
             NSDictionary *ancestor = _nodes[nodeID];

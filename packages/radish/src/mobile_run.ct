@@ -182,6 +182,7 @@ priv struct MobileAccessNode : Serialize {
     can_set_number: bool,
     can_adjust: bool,
     scrollable: bool,
+    pointer_drag: bool,
     secure: bool,
     live: bool,
     multiline: bool,
@@ -226,6 +227,9 @@ priv fn mobile_access_node(node: &AccessNode, parent: usize): MobileAccessNode {
         can_set_number: node.can_set_number,
         can_adjust: node.can_adjust,
         scrollable: node.scroll.is_some(),
+        // Keep a canvas, slider or splitter drag local rather than converting
+        // it to a scroll gesture merely because an ancestor can scroll.
+        pointer_drag: node.role == Role.Canvas || node.role == Role.Slider || node.role == Role.Splitter,
         secure: node.role == Role.PasswordInput,
         live: node.live,
         multiline: node.role == Role.MultilineTextInput,

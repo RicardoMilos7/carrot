@@ -36,6 +36,7 @@ priv const TARGET_API: str = "35"
 struct AndroidTools {
     sdk: String,
     android_jar: String,
+    lambda_stubs: String,
     aapt2: String,
     zipalign: String,
     d8_jar: String,
@@ -119,6 +120,10 @@ fn android_tools(): Result<AndroidTools, String> {
     let java = variable("JAVA_HOME")
     Result.Ok(AndroidTools {
         android_jar: android_jar(sdk.as_str())?,
+        lambda_stubs: require_file(
+            Path.new(installed.as_str()).join("core-lambda-stubs.jar").as_str(),
+            "Missing Android SDK Java 8 lambda stubs",
+        )?,
         aapt2: require_file(tool_path(installed.as_str(), "aapt2").as_str(), "Missing Android SDK aapt2")?,
         zipalign: require_file(tool_path(installed.as_str(), "zipalign").as_str(), "Missing Android SDK zipalign")?,
         d8_jar: require_file(Path.new(installed.as_str()).join("lib/d8.jar").as_str(), "Missing Android SDK D8")?,
@@ -166,6 +171,10 @@ priv fn application_label(title: str): String {
 priv fn build_android_dex(sdk: &AndroidTools, work: &TempDir): Result<(), String> {
     let classes = make_dir(work.join("classes").as_str())?
     let classes_jar = work.join("classes.jar")
+    // Match the Android Java boot classpath, including SDK stubs for
+    // javac's method-reference bootstrap. D8 converts these to normal DEX.
+    let separator = if target.os == Os.Windows { ";" } else { ":" }
+    let boot = format("{}{separator}{}", sdk.android_jar, sdk.lambda_stubs)
     run_tool(
         sdk.javac.as_str(),
         "Android host javac",
@@ -178,7 +187,7 @@ priv fn build_android_dex(sdk: &AndroidTools, work: &TempDir): Result<(), String
             "8",
             "-Xlint:-options",
             "-bootclasspath",
-            sdk.android_jar.as_str(),
+            boot.as_str(),
             "-d",
             classes.as_str(),
             work.join("android/RadishActivity.java").as_str(),

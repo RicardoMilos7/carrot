@@ -63,7 +63,7 @@ final class RadishAccessibility extends AccessibilityNodeProvider {
         final int id, parent;
         final String role, name, description, value;
         final boolean focused, enabled, checkable, checked, selected, multiline, secure;
-        final boolean focusable, clickable, editable, adjustable, scrollable, live;
+        final boolean focusable, clickable, editable, adjustable, scrollable, pointerDrag, live;
         final float number, minimum, maximum, step;
         final double x, y, width, height;
         final List<Integer> children = new ArrayList<>();
@@ -88,6 +88,7 @@ final class RadishAccessibility extends AccessibilityNodeProvider {
             editable = enabled && json.optBoolean("canEdit");
             adjustable = enabled && json.optBoolean("canSetNumber");
             scrollable = enabled && json.optBoolean("scrollable");
+            pointerDrag = enabled && json.optBoolean("pointerDrag");
             number = (float)json.optDouble("number");
             minimum = (float)json.optDouble("minimum");
             maximum = (float)json.optDouble("maximum");
@@ -188,9 +189,10 @@ final class RadishAccessibility extends AccessibilityNodeProvider {
         for (int i = paintOrder.size() - 1; i >= 0; --i) {
             Node n = paintOrder.get(i);
             if (!n.contains(x, y)) continue;
-            // Do not steal a text selection or slider drag from its widget.
+            // Do not steal text selection or a widget-owned drag.
             if (n.editable || n.adjustable) return false;
             for (Node ancestor = n; ancestor != null; ancestor = nodes.get(ancestor.parent)) {
+                if (ancestor.pointerDrag) return false;
                 if (ancestor.scrollable) return true;
             }
             if (n.semantic()) return false;
