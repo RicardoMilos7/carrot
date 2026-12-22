@@ -338,6 +338,7 @@ struct RedisBroadcaster {
     priv prefix: String,
     priv client: Shared<Mutex<Option<redis.Client>>>,
     priv stop: Shared<AtomicBool>,
+    priv listener: Option<JoinHandle<()>>,
 }
 
 unsafe RedisBroadcaster : Send {}
@@ -359,12 +360,13 @@ RedisBroadcaster {
         let listener = config.clone()
         let pattern = format("{}*", prefix)
         let stem = prefix.to_string()
-        let _ = spawn(|| { listen(listener, pattern, stem, hub, stopped) })
+        let task = spawn(|| { listen(listener, pattern, stem, hub, stopped) })
         RedisBroadcaster {
             config,
             prefix: prefix.to_string(),
             client: Shared.new(Mutex.new(Option.None)),
             stop,
+            listener: Option.Some(task),
         }
     }
 }
@@ -425,5 +427,10 @@ RedisBroadcaster : Broadcaster {
 RedisBroadcaster : Drop {
     fn drop(&mut self) {
         self.stop.get().store(true)
+        // It sees the flag within its read limit; one that is still connecting is left to finish on its own.
+        if let Option.Some(task) = self.listener.take() {
+            let mut task = task
+            let _ = task.join_timeout(Duration.from_secs(2))
+        }
     }
 }

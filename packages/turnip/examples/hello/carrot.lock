@@ -95,7 +95,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:f41c9f8a6190f2008cb78c0df45b7ab4d76ffbe17b6cf841fe86f1b1c2b6b600"
+checksum = "sha256:3cb1326fe83d503888ede07193631d6f086028307310d51f7eee96c14dc4463f"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -123,7 +123,7 @@ dependencies = []
 name = "jwt"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:14a3ff9c548990d74ec02f6ee0dbd79c51b4c65093d5702fe1798b3cd717e554"
+checksum = "sha256:0ab4b1ac67c787fe54df3bc3d3e611854e63f6fbbc83aed2138c48a9c0327914"
 dependencies = ["crypto", "json", "x509"]
 
 [[package]]
@@ -165,7 +165,7 @@ dependencies = ["tempfile"]
 name = "oauth"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:faafc21037c47bd49ca4f3048b569d70e013deb8d6866654f89de6525b66b066"
+checksum = "sha256:ab41c020470425253066dd9349018b720e50aa4cb814980c7c565c8071a4deeb"
 dependencies = ["crypto", "http", "json", "jwt", "url"]
 
 [[package]]
@@ -247,7 +247,7 @@ dependencies = []
 name = "turnip"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:cb9123d7c01c099e89452d24be26f15497c717933ba1e4b592f06ab1f2afefb8"
+checksum = "sha256:4a2d5f590553632ed13ef89932acf50a9dff2f231bbef8db63fc4048748e9bb6"
 dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "tempfile", "template", "tls", "url", "uuid", "websocket"]
 
 [[package]]

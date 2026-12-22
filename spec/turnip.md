@@ -230,7 +230,10 @@ multiple `Range`s (at most 16; overlapping ones beyond the size give the whole f
 `Last-Modified`, conditional requests, immutable caching for hashed names and `?v=` URLs, precompressed `.br`, `.zst`, and
 `.gz` siblings by q-value, index files, and a fallback page. A dot file, a Windows device name, a name with `:`, `\`, a
 trailing dot or space, and any path that resolves outside the root (symbolic links included) are not found. Files over
-64 KiB are streamed. `Download.file`/`bytes` answers as an attachment with an RFC 6266 `Content-Disposition`.
+64 KiB are streamed. Smaller files of a directory are kept in memory, `cache_bytes` in all (32 MiB by default, 0 for
+none), the least recently used dropped first; one is served without asking the disk for `revalidate_after` (1 s), and then
+checked by size and modification time (whole seconds), together with its siblings. Only a file spelled in the request as
+on disk is kept, and nothing that was not found. `Download.file`/`bytes` answers as an attachment with an RFC 6266 `Content-Disposition`.
 
 `Flash` keeps messages, field errors, and old input (never passwords, secrets, tokens, or the CSRF field) in the session
 for the next request. `Redirect.back(req)` follows the `Referer` only when it is a path or a URL of the request's host.
