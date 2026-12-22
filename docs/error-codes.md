@@ -606,28 +606,6 @@ fn main() {}
 **How to fix:** store the value itself and own it, or pass the reference as a function parameter instead of
 packing it into a data type.
 
-## E0121: Returned reference derives from more than one parameter
-
-A second-class result must derive from exactly one parameter (RT1). This function returns a reference that can
-come from either of two parameters, so the caller cannot tell which one stays borrowed.
-
-<!-- error-example: E0121 -->
-```carrot
-struct Counter {
-    n: i32
-}
-
-fn pick(a: &Counter, b: &Counter, first: bool): &i32 { //~ E0121
-    if first { &a.n } else { &b.n }
-}
-
-fn main() {}
-```
-<!-- /error-example -->
-
-**How to fix:** return a reference derived from one parameter only, or return an owned value instead. A static
-string literal is the one result that needs no parameter.
-
 ## E0122: Returned reference points to a local
 
 A returned reference or view points at storage that dies when the function returns: a local, a by-value parameter

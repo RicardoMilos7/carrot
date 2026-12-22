@@ -238,7 +238,6 @@ impl Code {
     pub const MISSING_MUT_MARKER: Code = Code("E0114");
     pub const UNNEEDED_MUT_MARKER: Code = Code("E0115");
     pub const SECOND_CLASS_POSITION: Code = Code("E0120");
-    pub const RETURN_MULTIPLE_ORIGINS: Code = Code("E0121");
     pub const RETURN_LOCAL_ORIGIN: Code = Code("E0122");
     pub const VIEW_OUTLIVES_SOURCE: Code = Code("E0123");
     pub const DERIVE_REQUIREMENT: Code = Code("E0130");

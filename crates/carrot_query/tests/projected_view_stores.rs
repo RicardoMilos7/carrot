@@ -63,3 +63,16 @@ fn sibling_loans_survive_overwrite_but_exact_overwrite_releases_its_source() {
     }
     assert_eq!(report(include_str!("../../../tests/m06_conventions/holder_positive.ct")), "");
 }
+
+#[test]
+fn the_inferred_union_keeps_both_sources_live_even_for_one_result_view() {
+    for source in [
+        include_str!("../../../tests/m06_conventions/return_ref_two_sources.ct"),
+        include_str!("../../../tests/m06_conventions/return_option_ref_two_sources.ct"),
+        include_str!("../../../tests/m06_conventions/return_str_two_sources.ct"),
+    ] {
+        assert_eq!(report(source), "");
+    }
+    let report = report(include_str!("../../../tests/m06_conventions/holder_multi_origin_conflicts.ct"));
+    assert_eq!(report.matches("error[E0111]").count(), 2, "{report}");
+}

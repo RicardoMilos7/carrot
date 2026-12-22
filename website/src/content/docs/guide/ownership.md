@@ -254,33 +254,24 @@ fn main() {
 }
 ```
 
-A function that returns a view must take it from exactly one borrowed parameter. Carrot has no lifetime annotations, so the
-checker reads one function at a time, from its signature alone. If the result could come from two parameters, the
-compiler does not know which one, and it refuses:
+A returned view may come from several inputs. Carrot infers which parameters contribute
+to the result; it keeps all of their sources borrowed until the last use of the result.
+There is no lifetime annotation or runtime bookkeeping.
 
-```carrot fragment
+```carrot
 fn pick(a: str, b: str): str {
-    if a.len() > b.len() {
-        a
-    } else {
-        b
-    }
+    if a.len() > b.len() { a } else { b }
+}
+
+fn main() {
+    let carrot = String.from("carrot")
+    let pea = String.from("pea")
+    println(pick(carrot.as_str(), pea.as_str()))
 }
 ```
 
-```text
-main.ct:1:1: error[E0121]: this returns views of more than one parameter (`a`,
-    `b`); a second-class result must derive from exactly one parameter
-  = note: main.ct:1:9: `a` is one of the sources of this result
-  = note: main.ct:1:17: `b` is one of the sources of this result
-  = help: run `carrot check --explain` to trace the path to this error
-error: could not compile main.ct (1 error)
-note: for an explanation of an error code, run `carrot explain <code>`
-```
-
-The fix is to return an owned `String`, which you build from the two inputs, or to take the inputs one at a time. A
-reference to a local variable, or to a parameter the function owns, cannot be returned at all, because the value is
-dropped when the function returns. The compiler reports that as E0122.
+A reference to a local variable, a temporary, or storage owned by a by-value parameter
+cannot be returned: that storage dies at return (E0122). Return an owned value instead.
 
 ## Cursors over borrowed input
 

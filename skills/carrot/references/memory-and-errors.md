@@ -107,12 +107,12 @@ fn length(own s: String): usize {
 - Borrows are lexical and end at their **last use** in the function.
 - `str` and `[T]` are second-class views:
   - Cannot be stored in struct fields, enum variants, or `List`/`Map` (`E0120`).
-  - Cannot be returned if derived from more than one borrowed parameter
-    (`E0121`), or from a local or an owned parameter (`E0122`).
+  - May derive from multiple borrowed parameters; all possible sources remain borrowed.
+    Local or temporary storage still cannot be returned (`E0122`).
   - Cannot outlive a temporary they were taken from (`E0123`): bind the owner
     with `let` first (see [Strings and Text](./strings-and-text.md)).
 - References (`&T`, `&mut T`) follow the same rules as these views.
-  - Fix `E0121` / `E0122` by returning an owned `String` or `List<T>`.
+  - Fix `E0122` by returning an owned `String` or `List<T>`.
 - Through a reference, fields and methods auto-dereference, but a whole value
   needs `*`: `(*r).clone()` copies the referenced value, while `r.clone()` on a
   `&String` only copies the reference.
@@ -288,7 +288,6 @@ test "workers share inherited rules and can extend them locally" {
 | `E0111` | Conflicting borrow while a reference is still live | Finish reading the reference before mutating/moving |
 | `E0113` | Mutable use of an immutable binding | Change `let x` to `let mut x` |
 | `E0120` | View (`str`, `[T]`, `&T`) stored in struct/enum/collection | Store owned `String`, `List<T>`, or `Heap<T>` |
-| `E0121` | Returned view derives from multiple parameters | Return owned `String` / `List<T>`, or split the function |
 | `E0122` | Returned view points to a local or an owned parameter | Return an owned value, or borrow the parameter (`&T`) |
 | `E0123` | A view bound with `let` outlives the temporary it borrows from (`let t = make().trim()`) | Bind the owner first (`let s = make()`, then `s.trim()`), or own the result (`.to_string()`) |
 

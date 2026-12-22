@@ -397,6 +397,8 @@ a missing registry cache makes that verification a note, unless `CARROT_DEPS_REQ
 every CI job sets, after `cargo build`). The policy and the review are
 [`docs/dependencies.md`](../docs/dependencies.md).
 
+E0121 was retired: RT3 now infers the full set of possible parameters even for a single returned view.
+
 ## Error codes
 
 The registry the tests use. The compiler adopts these numbers (or the tests are updated). Every code also has a
@@ -435,7 +437,6 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0114 | Missing `mut` marker at the call site for a `mut` parameter |
 | E0115 | `mut` marker on an argument whose parameter is not `mut` |
 | E0120 | Reference or view stored in a struct field, enum variant, or collection |
-| E0121 | Returned reference or view derives from more than one parameter (reported at the signature) |
 | E0122 | Returned reference or view points to a local |
 | E0123 | A view stored in a binding, projected holder, or mutable out parameter would outlive its source (RT5; `m06_conventions/holder_{field_scope,call_scope,caller_escape}`) |
 | E0130 | Derive requirement not met (reported at the offending field or derive clause), or `Copy` written as an impl block instead of `: Copy` |
@@ -958,7 +959,7 @@ m04_ m05_ m06_ m07_ m08_ m09_ m10_ m11_` prints them; fixtures outside those fol
 | `m03_typecheck` | 10 | inference from context, `as`, E0002/E0003/E0004/E0005/E0008 |
 | `m04_data` | 9 | structs, methods, tuples, aliases, enums, patterns, E0006 exhaustiveness |
 | `m05_ownership` | 18 | moves, reassignment, partial and conditional moves, drop order and flags, `Heap` |
-| `m06_conventions` | 43 | `mut`/`own`, exclusivity, borrows, views, return origins, E0120/E0121/E0122 |
+| `m06_conventions` | 43 | `mut`/`own`, exclusivity, borrows, views, return origins, E0120/E0122 |
 | `m07_generics` | 12 | monomorphization, bounds, interfaces, defaults, `requires`, derives, E0140/E0141/E0142 |
 | `m08_modules` | 6 | files and folders as modules, `use`, `priv` in and across packages, `c`, E0150/E0161 |
 | `m09_stdlib` | 15 | `Option`/`Result`/`?`, `String`, `List`, `Map`, file I/O, process and environment |

@@ -140,9 +140,8 @@ only—with **no lifetime annotations**.
 4. **Views (`str`, `[T]`, `&T`):** Second-class. Cannot be stored in structs,
    enums, or collections (`E0120`), cannot be returned from a local or an owned
    parameter (`E0122`), cannot outlive a temporary (`E0123`: bind the owner to
-   a `let` first), and a function returning a view must derive it from **at
-   most one** borrowed parameter (`E0121`). Return an owned `String` or
-   `List<T>` when combining inputs.
+   a `let` first), and a function returning a view may borrow
+   from several parameters: the caller keeps every possible source live until the last use.
 5. **Heap & shared ownership:** Use `Heap.new(val)` (`Heap<T>`) for single
    heap values and recursive types; use `Shared.new(val)` (`Shared<T>`) for
    reference-counted sharing (with `Mutex<T>` or `RwLock<T>` for mutation).

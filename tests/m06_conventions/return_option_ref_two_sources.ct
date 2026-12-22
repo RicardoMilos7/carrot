@@ -1,13 +1,14 @@
-//@ compile-fail
+//@ run
+//> 1
 
-// RT3 still holds for a result that is itself a view: an `Option` of a reference is not an aggregate of several
-// views, so it derives from exactly one parameter.
 struct Counter {
     n: i32
 }
 
-fn pick(a: &Counter, b: &Counter, first: bool): Option<&i32> { //~ E0121
+fn pick(a: &Counter, b: &Counter, first: bool): Option<&i32> {
     if first { Option.Some(&a.n) } else { Option.Some(&b.n) }
 }
 
-fn main() {}
+fn main() {
+    println("{*pick(&Counter { n: 1 }, &Counter { n: 2 }, true).unwrap()}")
+}

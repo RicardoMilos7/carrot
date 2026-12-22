@@ -218,7 +218,7 @@ pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut ear
 
     let mut origin_found = {
         let todo: Vec<usize> = fn_todo.iter().map(|&k| checked[k]).collect();
-        origins::report(signatures, functions, enums, &todo).into_iter()
+        origins::report(signatures, functions, &todo).into_iter()
     };
     let mut fn_out: Vec<Outcome> = Vec::with_capacity(checked.len());
     for k in 0..checked.len() {

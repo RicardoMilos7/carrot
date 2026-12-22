@@ -304,27 +304,23 @@ comes from. The compiler infers an *origin set* for each returned expression by 
 `p.a` or `xs[i]` has origin `p` or `xs`; `s[0..i]` has origin `s`; calling a function with a second-class result gives that
 call's origins mapped back to its arguments; `if` and `match` give the union of their branches.
 
-**RT1** The union of origins over all returned expressions must contain **exactly one parameter**, or be empty with every
-returned expression static (RT4).
+**RT1** The inferred origin set is the union of possible parameter origins of all returned values.
+Static sources add no parameter.
 
 **RT2** An origin must be a read-only, `mut`, or reference/view-typed parameter. An `own` parameter, a local, or a temporary is dropped at return,
 so a result derived from one is E0122, reported at the returned expression.
 
-**RT3** Two or more origin parameters is E0121, reported at the function signature, unless the result is a tuple or an
-instance of a struct or enum (RT3a): a result that is a view (`&T`, `&mut T`, `str`, `[T]`) or a built-in wrapper of one
-(`Option<&T>`, `Result`, an array, a list) derives from exactly one parameter.
+**RT3 Multiple possible origins.** A view may come from any of several parameters. The signature
+stores this inferred set even for a single reference or `str`, not just for aggregates. A caller
+keeps **every** possible source borrowed while the returned value or a derived holder is live. No
+runtime origin tag, lifetime parameter, or other new syntax is needed. A view of a local or
+temporary is still rejected (RT2). This supersedes the older single-source restriction.
 
-**RT3a Several origins in an aggregate.** A result that is a tuple, or an instance of a generic struct or enum, that
-holds views (`(&i32, &i32)`, `Pair<&i32, &i32>`, a chain such as `ZipIter<[i32], i32, [i32], i32>`) may derive from several
-parameters. The signature's return origin is then the set of those parameters (`Signature.ret_origins`), a call's
-result takes the union of the storage of the matching arguments, and the borrow checker keeps every one of them
-borrowed while the result is live (RF5): writing or moving any source is E0111 or E0100. The reason for the
-asymmetry with RT3 is that a result that is a single view would force a caller to guess which source it came from,
-while an aggregate that holds several views is exactly their union. An origin that is a local or a temporary is still
-E0122 (RT2).
-Tests: `m06_conventions/unit/src/return_aggregate_two_sources` (run); errors: `return_aggregate_two_sources_borrow`,
-`return_aggregate_first_source_borrow` (E0111), `return_option_ref_two_sources` (E0121);
-`std/src/iter.ct` (the chains), `m24_stdlib/iter_chain_while_mutating_second`, `m24_stdlib/iter_zip_while_mutating_first`.
+**RT3a Aggregate results.** The same rule applies to any view-bearing result, for example a tuple,
+an option, or an iterator that retains several sources. Tests: `return_ref_two_sources`,
+`return_str_two_sources`, `return_option_ref_two_sources`, `holder_multi_origin_conflicts`,
+`return_aggregate_first_source_borrow` and `return_aggregate_two_sources_borrow` in
+`tests/m06_conventions`.
 
 **RT4 Static.** String literals are static views. A literal can be returned from any function, whatever its parameters,
 in any returned expression: a tail expression, `return`, a block, an `if` branch, or a `match` arm. The same holds for
@@ -334,7 +330,7 @@ not have type `[u8]`, E0221). No other expression is static in stage 0: a view o
 RT1-RT3, and `&` of a constant is E0003 because a constant is not a place.
 Tests: `m06_conventions/unit/src/return_literal_ok`, `m06_conventions/unit/src/static_literals`, `const_is_not_a_place`, `m06_conventions/unit/src/return_ref_single_source`,
 `m06_conventions/unit/src/str_views`, `m06_conventions/unit/src/slice_views`, `m06_conventions/unit/src/option_of_reference_ok`, `m21_reflect/embed_slice`;
-errors: `return_ref_two_sources`, `return_str_two_sources` (E0121), `return_ref_to_local`, `return_view_of_local_string`,
+errors: `return_ref_to_local`, `return_view_of_local_string`,
 `return_ref_from_own_param` (E0122).
 
 **RT5 View lifetime in a local.** A value of a second-class type stored in a local (`let`, an assignment, or a
@@ -674,7 +670,7 @@ Tests: `tests/s2_tasks/scope_*.ct`, `tests/s2_tasks/custom_stack_scope_conflict.
 
 E0003 IC1, RT4, CL5, CL9 · E0005 MU1, MU2, MU4 · E0100 MV2, MV5, MV8, MV9, CL6 · E0101 MV7, CV1, CV2, CL4, CL6, CL8 ·
 E0103 MV5 · E0104 MV3 · E0110 EX1 · E0111 RF3, IT1, CL7, SK1, SK3 · E0113 CV2, MU3, MU4, CL6 · E0114 CV2 · E0115 CV2 ·
-E0120 SC2, CL3 · E0121 RT3, RT3a · E0122 RT2 · E0123 RT5, CL3 · E0130 DR8, CP, CL10 · E0141 CL5, CL6 · E0161 US, CL11 ·
+E0120 SC2, CL3 · E0122 RT2 · E0123 RT5, CL3 · E0130 DR8, CP, CL10 · E0141 CL5, CL6 · E0161 US, CL11 ·
 E0171 CL3, CL9, CL11, SK2, SK3.
 
 ## C record storage (CU)

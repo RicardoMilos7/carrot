@@ -131,48 +131,17 @@ pub(crate) fn fixpoint(
     history
 }
 
-/// Reports E0121, E0122, and E0123 for each function of `todo`, from the stable summaries: what each one reports, in
+/// Reports E0122 and E0123 for each function of `todo`, from the stable summaries: what each one reports, in
 /// order.
 pub(crate) fn report(
     sigs: &LazyVec<'static, Signature>,
     functions: &LazyVec<'static, tir::Function>,
-    enums: &LazyVec<'static, tir::EnumDef>,
     todo: &[usize],
 ) -> Vec<Vec<carrot_diag::Diagnostic>> {
     crate::map(todo.len(), |k| {
         let f = &functions[todo[k]];
         let mut found = Diagnostics::default();
-        let origin = Analyzer::new(sigs, f, Some(&mut found)).body();
-        // A result that is itself a view derives from exactly one parameter (RT3); a struct, enum, or tuple of
-        // views may derive from several, and its holder keeps every one of them borrowed (RT3a).
-        // `Option` and `Result` are enums of `std`, but a view inside one is the result itself, not an aggregate
-        // of views.
-        let aggregate = match &f.ret {
-            tir::Ty::Enum(a) => enums[a.id].lang.is_none(),
-            tir::Ty::Struct(_) | tir::Ty::Tuple(_) => true,
-            _ => false,
-        };
-        if f.ret.is_second_class() && !aggregate && origin.params.len() > 1 {
-            let names: Vec<String> = origin.params.iter().map(|p| f.locals[f.params[*p].0].name.clone()).collect();
-            let error = found.error(
-                Code::RETURN_MULTIPLE_ORIGINS,
-                f.span,
-                format!(
-                    "this returns views of more than one parameter (`{}`); a second-class result must derive from \
-                     exactly one parameter",
-                    names.join("`, `")
-                ),
-            );
-            for p in &origin.params {
-                let local = &f.locals[f.params[*p].0];
-                if local.span.lo < local.span.hi {
-                    error.label(local.span, format!("`{}` is one of the sources of this result", local.name));
-                }
-            }
-            error
-                .note_without_span("spec/memory-rules.md, RT4: a returned view must derive from at most one parameter");
-            error.help(crate::moves::TRACE_HELP);
-        }
+        Analyzer::new(sigs, f, Some(&mut found)).body();
         found.into_vec()
     })
 }

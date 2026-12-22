@@ -850,7 +850,6 @@ fn memory_rule(code: &str) -> Option<&'static str> {
         "E0104" => "MV3",
         "E0110" => "EX1",
         "E0111" => "RF3",
-        "E0121" => "RT3",
         "E0122" => "RT2",
         "E0123" => "RT5",
         _ => return None,

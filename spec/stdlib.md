@@ -1368,9 +1368,7 @@ and `MapValues` are the nameable iterator types, second-class because they view 
 `MapIntoValues` own the entries they have not handed out.
 
 `get_or(key, default)` is the read-only form of `get_or_insert`: it returns the value stored under `key`, storing
-`default` first when the key is absent. A read-only view of a caller's default that is not stored would need the
-result to derive from two parameters, which the return-origin rule does not allow (E0121), so the default is
-always stored. `get_or` keeps the map borrowed (shared) until the view's last use.
+`default` first when the key is absent. The default is moved into the map, so both outcomes return a view into its storage. `get_or` keeps the map borrowed (shared) until the view's last use.
 
 `remove_entry` moves the stored key and value out; `remove` drops the stored key and returns only the value.
 `retain` calls its predicate on a view of each entry and drops the ones it rejects, shifting the rest of the probe
@@ -2085,8 +2083,7 @@ order, issue #703). The decisions behind it:
   `max_by_key`, `PriorityHeap`, and `sort`; a type that implements `Eq` is accepted wherever `T: Eq` is. The compiler-implemented `List.sort`, `contains`, `dedup`, and the
   `Map`/`Set` lookups call the type's `lt` and `eq` (`derives.md`, issue #918); a hand-written-`eq` key must also
   derive `Hash`. Hand-written `Eq`/`Ord`/`Hash` stay E9000 under #402 (`Hash`: HS5).
-- A closure comparator or key function sees views of the values (`&T`), so the helpers return an owned `T`: `min`
-  and friends cannot be called on two `str` views (E0121, a view cannot come from two parameters); use `String`.
+- A closure comparator or key function sees views of the values (`&T`), so the helpers return a `T` by value. For a view-bearing `T`, the result may retain either input (RT3).
 
 Tests: `std/src/cmp.ct`,
 `reverse`, `m24_stdlib/cmp_float_has_no_cmp`, `m24_stdlib/cmp_needs_ord`.
