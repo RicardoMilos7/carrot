@@ -161,6 +161,8 @@ pub(crate) struct Codegen<'ctx, 'a> {
     builder: Builder<'ctx>,
     /// Positioned at the end of the current function's `entry` block, for stack slots.
     entry_builder: Builder<'ctx>,
+    /// The shared slots of [`Codegen::scratch`], by entry block, type, and name.
+    scratch_slots: std::cell::RefCell<HashMap<(BasicBlock<'ctx>, usize, &'static str), PointerValue<'ctx>>>,
     usize_ty: IntType<'ctx>,
     target_data: TargetData,
     str_ty: StructType<'ctx>,
@@ -365,6 +367,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             runtime_symbols: library_code::defined_symbols(module),
             builder: cx.create_builder(),
             entry_builder: cx.create_builder(),
+            scratch_slots: std::cell::RefCell::new(HashMap::new()),
             usize_ty,
             target_data: machine.get_target_data(),
             str_ty,

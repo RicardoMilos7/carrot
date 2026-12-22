@@ -202,7 +202,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> GenResult<BasicValueEnum<'ctx>> {
         let Ty::Enum(a) = ty else { unreachable!("a variant has an enum type") };
         let et = self.enum_ty(a.id);
-        let slot = self.alloca(et.into(), "variant")?;
+        let slot = self.scratch(et.into(), "variant")?;
         // The slot starts zeroed, so a variant without fields (and its padding) is deterministic.
         self.builder.build_store(slot, et.const_zero()).map_err(llvm_err)?;
         // A niche layout has no tag word: the zeroed slot already reads as the unit variant (null), and the
@@ -236,7 +236,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let scratch = scratch.into_struct_value();
         let tag = self.builder.build_extract_value(scratch, 0, "is_some").map_err(llvm_err)?.into_int_value();
         let et = self.enum_ty(a.id);
-        let slot = self.alloca(et.into(), "option.out")?;
+        let slot = self.scratch(et.into(), "option.out")?;
         self.builder.build_store(slot, et.const_zero()).map_err(llvm_err)?;
         if self.enum_niche(a.id).is_some() {
             // The pointer is the tag: `None` must read as null, so an absent payload stores null, not the
@@ -276,7 +276,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let scratch = scratch.into_struct_value();
         let is_ok = self.builder.build_extract_value(scratch, 0, "is_ok").map_err(llvm_err)?.into_int_value();
         let et = self.llvm_ty(ty).expect("a Result has a type");
-        let slot = self.alloca(et, "result.out")?;
+        let slot = self.scratch(et, "result.out")?;
         let ok_bb = self.new_block("result.scratch.ok");
         let err_bb = self.new_block("result.scratch.err");
         let end = self.new_block("result.scratch.end");
