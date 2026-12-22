@@ -152,6 +152,7 @@ impl Globals {
                 has_self: m.sig.has_self,
                 ret_origins: Vec::new(),
                 ret_through: false,
+                view_stores: Vec::new(),
                 distinct_items: false,
                 track_caller: false,
             };

@@ -485,7 +485,16 @@ crate::codec_enum!(ParamSurface {
     2 => RefMut,
     3 => Value,
 });
-crate::codec_struct!(Signature { params, ret, has_self, ret_origins, ret_through, distinct_items, track_caller });
+crate::codec_struct!(Signature {
+    params,
+    ret,
+    has_self,
+    ret_origins,
+    ret_through,
+    view_stores,
+    distinct_items,
+    track_caller
+});
 crate::codec_enum!(Os {
     0 => Linux,
     1 => MacOs,

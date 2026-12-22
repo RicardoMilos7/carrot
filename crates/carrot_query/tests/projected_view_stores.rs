@@ -1,0 +1,50 @@
+//! Exercise RF2a/RF5a through the same complete front end used by editors. The conformance
+//! driver independently checks the exact annotated source lines of these compile-fail cases.
+mod common;
+
+use carrot_query::{Db, Options};
+use common::render;
+
+fn report(source: &str) -> String {
+    let mut db = Db::from_files(&[("main.ct", source)], Options::default()).unwrap();
+    let analysis = db.analyze().unwrap();
+    render(&db, &analysis)
+}
+
+#[test]
+fn projected_stores_and_out_parameters_keep_the_owner_alive() {
+    let files = [
+        ("field", include_str!("../../../tests/m06_conventions/holder_field.ct"), "E0111"),
+        ("tuple", include_str!("../../../tests/m06_conventions/holder_tuple.ct"), "E0111"),
+        ("index", include_str!("../../../tests/m06_conventions/holder_index.ct"), "E0111"),
+        ("deref", include_str!("../../../tests/m06_conventions/holder_deref.ct"), "E0111"),
+        ("setter", include_str!("../../../tests/m06_conventions/holder_setter.ct"), "E0111"),
+        ("generic put", include_str!("../../../tests/m06_conventions/holder_generic_put.ct"), "E0111"),
+        ("put", include_str!("../../../tests/m06_conventions/holder_put.ct"), "E0111"),
+        ("field scope", include_str!("../../../tests/m06_conventions/holder_field_scope.ct"), "E0123"),
+        ("call scope", include_str!("../../../tests/m06_conventions/holder_call_scope.ct"), "E0123"),
+        ("caller escape", include_str!("../../../tests/m06_conventions/holder_caller_escape.ct"), "E0123"),
+    ];
+    let mut failed = Vec::new();
+    for (name, text, code) in files {
+        let found = report(text);
+        if !found.contains(code) || found.matches("error[").count() != 1 {
+            failed.push((name, found));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn caller_is_rechecked_when_only_its_callees_store_effect_changes() {
+    let before = "fn save(dst: &mut str, v: str) { *dst = \"\" }\nfn main() {\n let mut s = String.from(\"a\")\n let mut hold: str = \"\"\n save(&mut hold, s.as_str())\n s = String.from(\"b\")\n println(hold)\n}\n";
+    let mut db = Db::from_files(&[("main.ct", before)], Options::default()).unwrap();
+    let clean = db.analyze().unwrap();
+    assert_eq!(render(&db, &clean), "");
+    db.set_file("main.ct", &before.replace("*dst = \"\"", "*dst = v"));
+    let changed = db.analyze().unwrap();
+    assert!(render(&db, &changed).contains("E0111"));
+    db.set_file("main.ct", before);
+    let restored = db.analyze().unwrap();
+    assert_eq!(render(&db, &restored), "");
+}

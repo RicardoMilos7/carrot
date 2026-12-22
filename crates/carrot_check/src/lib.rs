@@ -203,8 +203,8 @@ pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut ear
         Some(e) => checked
             .iter()
             .map(|&i| {
-                let now = (&signatures[i].ret_origins, signatures[i].ret_through);
-                (i, (e.summary)(i).is_some_and(|(origins, through)| (&origins, through) == now))
+                let now = (&signatures[i].ret_origins, signatures[i].ret_through, &signatures[i].view_stores);
+                (i, (e.summary)(i).is_some_and(|(origins, through, stores)| (&origins, through, &stores) == now))
             })
             .collect(),
         None => Default::default(),

@@ -82,7 +82,7 @@ impl Origin {
 
 /// A function's return-origin summary after one pass of the fixpoint: the parameters it derives from, and whether it
 /// reaches them only through the views they hold (RT6).
-pub type Summary = (Vec<usize>, bool);
+pub type Summary = (Vec<usize>, bool, Vec<(usize, usize, bool)>);
 
 /// Computes every signature's return origin, to a fixpoint, and gives the summary each function of `checked` had after
 /// each pass. `callees[k]` are the functions `checked[k]` calls; `replay[k]` is, for a function that and every function
@@ -103,7 +103,7 @@ pub(crate) fn fixpoint(
         let mut changed = false;
         for k in 0..checked.len() {
             let i = checked[k];
-            let (summary, through) = match replay[k] {
+            let (summary, through, stores) = match replay[k] {
                 // What the earlier run found in this pass; past its last pass, the summary stayed what it was.
                 Some(earlier) => earlier[pass.min(earlier.len() - 1)].clone(),
                 None => {
@@ -112,9 +112,10 @@ pub(crate) fn fixpoint(
                     summary
                 }
             };
-            if sigs[i].ret_origins != summary || sigs[i].ret_through != through {
+            if sigs[i].ret_origins != summary || sigs[i].ret_through != through || sigs[i].view_stores != stores {
                 sigs[i].ret_origins = summary;
                 sigs[i].ret_through = through;
+                sigs[i].view_stores = stores;
                 changed = true;
             }
         }
@@ -179,8 +180,9 @@ pub(crate) fn report(
 /// The return origin of `f` from the signatures as they are: its summary and whether it reaches its parameters only
 /// through the views they hold.
 fn summarize(sigs: &LazyVec<'static, Signature>, f: &tir::Function) -> Summary {
-    let origin = Analyzer::new(sigs, f, None).body();
-    (origin.summary(), !origin.escapes() && origin.through_only())
+    let mut analyzer = Analyzer::new(sigs, f, None);
+    let origin = analyzer.body();
+    (origin.summary(), !origin.escapes() && origin.through_only(), analyzer.stores.into_iter().collect())
 }
 
 /// The functions `f`'s body calls: the signatures its summary reads.
@@ -221,6 +223,8 @@ struct Analyzer<'a> {
     bindings: Vec<Option<Origin>>,
     /// The union of the origins of every returned expression.
     returns: Origin,
+    /// A caller-provided holder may retain the source value beyond this call.
+    stores: BTreeSet<(usize, usize, bool)>,
     /// `Some` on the reporting pass.
     report: Option<&'a mut Diagnostics>,
     /// The block tree: `block_parent[id]` is the block that encloses block `id`, or `None` for the function body.
@@ -258,6 +262,7 @@ impl<'a> Analyzer<'a> {
             f,
             bindings: vec![None; f.locals.len()],
             returns: Origin::default(),
+            stores: BTreeSet::new(),
             report,
             block_parent: vec![None],
             current_block: 0,
@@ -416,6 +421,48 @@ impl<'a> Analyzer<'a> {
                 error.note_without_span("the source is a temporary, dropped at the end of the statement that made it");
             }
             error.help(crate::moves::TRACE_HELP);
+        }
+    }
+
+    /// Write to the owner, not to the local containing the address used to reach it. Sources
+    /// written through a caller-provided place must survive the *call*, not just this block.
+    fn store(&mut self, place: &tir::Expr, origin: &Origin, span: Span, replacing: bool) {
+        use tir::ExprKind as K;
+        // A projection of owned storage belongs to its local. An out parameter, proxy pattern
+        // binding or reference dereference instead designates another owner's storage.
+        let owner = match tir::place::place_root(place) {
+            Some(id)
+                if !tir::place::through_view(place)
+                    && self.f.locals[id.0].kind != LocalKind::View
+                    && !(self.f.locals[id.0].kind == LocalKind::BorrowedParam && self.f.locals[id.0].by_ref) =>
+            {
+                Origin::local(id)
+            }
+            _ => self.place_origin(place),
+        };
+        for &dest in &owner.locals {
+            let target = self.local_block[dest].unwrap_or(self.current_block);
+            self.check_stored_view(origin, target, false, span);
+            if replacing && matches!(place.kind, K::Local(id) if id.0 == dest) {
+                self.bindings[dest] = Some(origin.clone());
+            } else {
+                self.bindings[dest].get_or_insert_with(Origin::default).join(origin);
+            }
+        }
+        // Local/temporary data cannot be written to a caller's or static slot. A source
+        // already provided by the caller is permitted: its origin travels in the signature.
+        let external = !owner.params.is_empty() || matches!(place.kind, K::Static(_));
+        if external
+            && origin.escapes()
+            && let Some(diags) = self.report.as_deref_mut()
+        {
+            diags.error(Code::VIEW_OUTLIVES_SOURCE, span, "a view of local or temporary storage cannot be written through an out parameter or into static storage")
+                .note_without_span("spec/memory-rules.md, RT5: a view stored for a caller must survive this call");
+        }
+        for &dest in &owner.params {
+            for &source in &origin.params {
+                self.stores.insert((dest, source, origin.direct.contains(&source)));
+            }
         }
     }
 
@@ -707,6 +754,13 @@ impl<'a> Analyzer<'a> {
                         storages.push(self.argument_storage(arg));
                     }
                 }
+                // The signature also describes non-returning paths for views: a setter may have
+                // stored an input in a caller-provided destination even when the result is unit.
+                for &(dest, source, direct) in &self.sigs[f.0].view_stores {
+                    let (Some(place), Some(arg)) = (args.get(dest), args.get(source)) else { continue };
+                    let origin = if direct { self.place_origin(arg) } else { storages[source].clone() };
+                    self.store(place, &origin, arg.span, false);
+                }
                 let sig = &self.sigs[f.0];
                 if !sig.ret.is_second_class() {
                     return Origin::temp();
@@ -917,13 +971,8 @@ impl<'a> Analyzer<'a> {
             }
             K::Assign(place, value) | K::OpAssign(_, place, value) => {
                 let origin = self.expr(value);
-                if let K::Local(id) = &place.kind
-                    && self.f.locals[id.0].ty.is_second_class()
-                {
-                    // The target outlives this statement; its block decides how long its view may borrow.
-                    let target = self.local_block[id.0].unwrap_or(self.current_block);
-                    self.check_stored_view(&origin, target, false, value.span);
-                    self.bindings[id.0] = Some(origin);
+                if place.ty.is_second_class() {
+                    self.store(place, &origin, value.span, true);
                 }
                 self.place_origin(place);
                 Origin::default()

@@ -425,6 +425,10 @@ pub struct Signature {
     /// a call borrows what the arguments' views borrow, not the arguments (memory-rules.md, RT6). Inferred from the
     /// body by the return-origin check, with `ret_origins`.
     pub ret_through: bool,
+    /// Each (destination parameter, source parameter, borrows its own storage) is a possible
+    /// outward view store in this body, including stores performed by callees (RF5a).
+    /// Sorted, deduplicated and serialized with the interface; absent entries do not borrow.
+    pub view_stores: Vec<(usize, usize, bool)>,
     /// `next` or `next_back` of an `unsafe` impl of `Iterator` or `DoubleEndedIterator`: the impl promises distinct
     /// items, so a mutable item returned through the iterator's view borrows the collection (RT6).
     pub distinct_items: bool,
@@ -447,6 +451,7 @@ impl Signature {
             has_self,
             ret_origins: Vec::new(),
             ret_through: false,
+            view_stores: Vec::new(),
             distinct_items: false,
             track_caller: false,
         }
