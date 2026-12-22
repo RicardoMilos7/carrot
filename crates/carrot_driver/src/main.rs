@@ -1108,6 +1108,7 @@ fn driver_main() -> ExitCode {
         "fmt" => return fmt::run(rest),
         "daemon" => return daemon::run(rest),
         "check" if !watch::asks_for_watch(rest) => {
+            if let Some(code) = daemon::try_check(rest) { return code; }
             set_one_shot(true);
             return check::run(rest);
         }
@@ -1735,7 +1736,15 @@ fn build_examples(args: &Args, options: &CompileOptions) -> ExitCode {
         };
         let out_path =
             args.output.clone().unwrap_or_else(|| out_dir.join(&ex.name).with_extension(platform::exe_extension()));
-        if let Err(code) = compile(&staged, &out_dir, Some(&out_path), options) {
+        if let Err(code) = compile_bin_with_policy(
+            &staged,
+            &out_dir,
+            Some(&out_path),
+            options,
+            None,
+            dev_backend::automatic_requested(args, options),
+            false,
+        ) {
             return code;
         }
     }
@@ -1769,7 +1778,15 @@ fn run_example(args: &Args, options: &CompileOptions, name: &str) -> ExitCode {
         }
     };
     set_one_shot(true);
-    let exe = match compile(&staged, &dir.path, None, options) {
+    let exe = match compile_bin_with_policy(
+        &staged,
+        &dir.path,
+        None,
+        options,
+        None,
+        dev_backend::automatic_requested(args, options),
+        false,
+    ) {
         Ok(compiled) => compiled.exe,
         Err(code) => return code,
     };

@@ -136,6 +136,21 @@ pub(super) fn observed_drops(f: &tir::Function, defs: TypeDefs) -> Vec<bool> {
             if let Some(id) = replaced {
                 self.changed[id.0] = true;
             }
+            let passed: &[Expr] = match &e.kind {
+                K::Call(_, args, _)
+                | K::Builtin(_, args)
+                | K::ExternCall(_, args)
+                | K::ClosureCall { args, .. }
+                | K::AnyCall { args, .. } => args,
+                _ => &[],
+            };
+            for a in passed {
+                if matches!(a.ty, tir::Ty::Fn { .. })
+                    && let Some(id) = tir::place::place_root(a)
+                {
+                    self.changed[id.0] = true;
+                }
+            }
             if let K::Closure { captures, .. } = &e.kind {
                 for c in captures {
                     if c.mode == tir::CaptureMode::BorrowMut {

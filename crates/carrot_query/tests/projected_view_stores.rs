@@ -164,3 +164,15 @@ fn dynamically_dispatched_stores_observe_out_params_and_mutable_captures() {
         assert_eq!(diag.matches("error[").count(), 1, "{s}\n{diag}");
     }
 }
+
+#[test]
+fn loop_carried_return_origins_and_exclusive_field_reads() {
+    for s in [
+        include_str!("../../../tests/m06_conventions/holder_loop_return_origins.ct"),
+        include_str!("../../../tests/m06_conventions/holder_exclusive_field.ct"),
+    ] {
+        let diag = report(s);
+        assert_eq!(diag.matches("error[E0111]").count(), 1, "{diag}");
+        assert_eq!(diag.matches("error[").count(), 1, "{diag}");
+    }
+}

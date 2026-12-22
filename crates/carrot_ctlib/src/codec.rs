@@ -1488,6 +1488,26 @@ mod tests {
     }
 
     #[test]
+    fn stored_callback_markers_survive_library_metadata_round_trips() {
+        use carrot_tir::{FnKind, FnSend, FnSig, Ty};
+        use std::sync::Arc;
+        let sig = Arc::new(FnSig { variadic: false, params: vec![Ty::String], ret: Box::new(Ty::Unit) });
+        let ty = |kind, pin| Ty::Fn { sig: sig.clone(), kind, borrowed: false, send: pin };
+        let shapes = vec![
+            ty(FnKind::Fn, FnSend::unknown()),
+            ty(FnKind::Fn, FnSend::marked(true, false)),
+            ty(FnKind::Fn, FnSend::marked(false, true)),
+            ty(FnKind::Fn, FnSend::marked(true, true)),
+            ty(FnKind::FnMut, FnSend::marked(true, false)),
+            ty(FnKind::FnOnce, FnSend::marked(true, false)),
+        ];
+        let bytes = Encoder::encode(FileId(2), &shapes);
+        let got: Vec<Ty> = Decoder::decode(&bytes, FileId(7)).unwrap();
+        assert_eq!(got, shapes);
+        assert!(got.iter().enumerate().all(|(i, t)| !got[..i].contains(t)));
+    }
+
+    #[test]
     fn an_arc_is_written_once_and_read_back_shared() {
         use std::sync::Arc;
         let text: Arc<str> = Arc::from("a name that a library repeats");

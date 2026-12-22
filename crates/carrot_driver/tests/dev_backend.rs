@@ -614,3 +614,45 @@ fn automatic_package_cache_is_fresh_only_for_its_backend_and_sources() {
     assert_result("package cache", "changed source", &result, 0, b"edited package\n");
     assert!(String::from_utf8_lossy(&result.stderr).contains("Cranelift (automatic)"));
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn workspace_members_and_examples_use_the_real_selected_package_in_all_modes() {
+    let tmp = Temp::new();
+    let write = |path: &str, body: &str| {
+        let path = tmp.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    write("carrot.toml", "[workspace]\nmembers = [\"app\", \"util\"]\n");
+    write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\nutil={path=\"../util\"}\n");
+    write("util/carrot.toml", "[package]\nname=\"util\"\nversion=\"0.1.0\"\n");
+    write("util/src/lib.ct", "fn yes(): bool { true }\n");
+    write("app/src/main.ct", "use util.yes\nfn main() { if !yes() { return }; println(\"member\") }\n");
+    write("app/src/lib.ct", "fn phrase(): bool { true }\n");
+    write("app/examples/hello.ct", "use app.phrase\nfn main() { if !phrase() { return }; println(\"example\") }\n");
+    for (flag, phase) in
+        [("--backend=llvm", LLVM.2), ("--backend=cranelift", AOT.2), ("--jit", JIT.2), ("", "Cranelift (automatic)")]
+    {
+        for (is_example, stdout) in [(false, b"member\n".as_slice()), (true, b"example\n".as_slice())] {
+            let mut cmd = tmp.driver();
+            cmd.args(["run", "--offline", "-v", "-p", "app"]);
+            if !flag.is_empty() {
+                cmd.arg(flag);
+            }
+            if is_example {
+                cmd.args(["--example", "hello"]);
+            }
+            let result = output(cmd.arg("."));
+            assert_result("workspace", flag, &result, 0, stdout);
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(phase),
+                "missing {phase}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+    let built = output(tmp.driver().args(["build", "--workspace", "--backend=cranelift", "--offline", "-v", "."]));
+    assert_result("workspace build", "AOT", &built, 0, b"");
+    assert_eq!(output(&mut Command::new(tmp.0.join("target/carrot/debug/bin/app"))).stdout, b"member\n");
+}

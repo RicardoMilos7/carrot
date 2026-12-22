@@ -334,7 +334,7 @@ standalone run cache and package executable fingerprints distinguish this automa
 An unchanged eligible package can skip the frontend, lowering and linking; a changed source invalidates it. JIT is never selected automatically. Release builds
 remain LLVM-only.
 
-The experiment accepts a standalone Carrot source file or one binary package, with the unoptimized native dev profile. Package imports use the ordinary checked frontend.
+The experiment accepts standalone sources, binary packages, workspace member selections and staged examples using the unoptimized native dev profile. For example, `carrot run -p app --example basic --jit` resolves imports from the same package and runs one isolated JIT child. `carrot build --workspace --backend cranelift` writes each selected binary in the usual shared target tree, and refuses a single `-o` for several outputs.
 Explicit bare AOT is available in feature-enabled builds on native Linux and is a preview on
 native x86-64 and ARM64 macOS or native x86-64 Windows MSVC. JIT remains Linux-only.
 It supports scalar computation, structured control flow, scalar borrowing, direct calls and literal

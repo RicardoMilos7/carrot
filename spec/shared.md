@@ -138,6 +138,9 @@ struct Wrapper<T> { cell: CPtr<u8>, value: T }
 unsafe Wrapper<T>: Send where T: Send { }     // the condition is a `where` clause
 ```
 
+* A wrapper around a shared callback should store a marked callback such as `Fn(): i32 + Send + Sync`.
+  Derivation then checks the other fields too. An unconditional unsafe impl hiding an unmarked callback does not
+  add the missing capture proof; use the marked field and verify the closure at registration instead.
 * Only `Send` and `Sync` are implemented this way. The block is empty, and `unsafe` is mandatory: the declaration is a
   promise, and the keyword says where to look when a data race appears.
 * An `unsafe` impl replaces the derivation for that type: the compiler no longer looks at the fields. For a generic

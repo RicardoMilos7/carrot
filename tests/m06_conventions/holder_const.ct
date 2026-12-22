@@ -1,4 +1,5 @@
 //@ run
+//@ keep-run: Check native aggregate constant layout and static backing across function calls.
 //> static
 
 struct Label { title: str }

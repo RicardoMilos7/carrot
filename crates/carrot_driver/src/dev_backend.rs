@@ -51,8 +51,6 @@ pub(crate) fn automatic_requested(args: &Args, options: &CompileOptions) -> bool
         && !args.lib_only
         && !args.tests
         && !args.all_targets
-        && args.example.is_none()
-        && !args.examples
         && args.cross.is_none()
         && !options.debug
         && !options.profile.debug
@@ -158,19 +156,8 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
     if args.release || !matches!(options.profile.name.as_str(), "dev") || options.profile.opt_level.optimized() {
         return cli::usage_error(&args.command, "Cranelift currently supports only the unoptimized dev profile");
     }
-    if !development_target(&args.target)
-        || args.bins
-        || args.lib_only
-        || args.tests
-        || args.all_targets
-        || args.example.is_some()
-        || args.examples
-        || !matches!(args.scope, crate::workspace::Scope::Standalone)
-    {
-        return cli::usage_error(
-            &args.command,
-            "the experimental Cranelift backend requires one .ct file or one binary package (select one target)",
-        );
+    if !development_target(&args.target) || args.lib_only || args.tests || args.all_targets {
+        return cli::usage_error(&args.command, "Cranelift requires a native source, binary package or example target");
     }
     if args.cross.is_some()
         || options.debug
@@ -207,8 +194,6 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
                 "the experimental Cranelift backend does not support scripts with manifests or shebangs",
             );
         }
-    } else if crate::library::dir_is_library(&args.target) && args.bin_target.is_none() {
-        return cli::usage_error(&args.command, "Cranelift requires a binary package, not a library artifact");
     }
     #[cfg(feature = "cranelift")]
     {
@@ -224,7 +209,18 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
                 }
             };
         }
-        execute(args, options).unwrap_or_else(|code| code)
+        let selected = match selected_targets(args, options) {
+            Ok(selected) => selected,
+            Err(error) => return error,
+        };
+        crate::set_one_shot(selected.len() == 1);
+        for target in &selected {
+            let code = execute(target, options).unwrap_or_else(|code| code);
+            if code != ExitCode::SUCCESS {
+                return code;
+            }
+        }
+        ExitCode::SUCCESS
     }
     #[cfg(not(feature = "cranelift"))]
     {
@@ -234,12 +230,101 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
     }
 }
 
+/// Resolve the same checked packages, named binaries and staged examples that the
+/// ordinary frontend builds. Resolve *all* outputs before compiling any of them,
+/// so a multi-target `-o` never leaves a partially overwritten executable.
+#[cfg(feature = "cranelift")]
+fn selected_targets(args: &Args, options: &CompileOptions) -> Result<Vec<Args>, ExitCode> {
+    use crate::{
+        targets::{self, TargetKind},
+        workspace::Scope,
+    };
+    let error = |message: String| {
+        eprintln!("error: {message}");
+        ExitCode::from(1)
+    };
+    let is_build = args.command == "build";
+    let workspace = matches!(args.scope, Scope::Members { .. });
+    let dirs = match &args.scope {
+        Scope::Standalone => vec![(&args.target, true)],
+        Scope::Members { members, named, .. } => {
+            if !is_build && members.len() != 1 {
+                return Err(cli::usage_error("run", "select one workspace package with `-p`"));
+            }
+            members.iter().map(|m| (&m.dir, named.contains(&m.name))).collect()
+        }
+    };
+    let mut selected = Vec::new();
+    for (dir, required) in dirs {
+        let mut single = args.clone();
+        single.scope = Scope::Standalone;
+        single.target = dir.clone();
+        let target_root = carrot_query::workspace::target_dir(dir).join("carrot").join(&options.profile.dir);
+        let mut push = |mut target: Args, folder: &str, name: &str| {
+            if is_build && target.output.is_none() {
+                let out = target_root.join(folder);
+                std::fs::create_dir_all(&out).map_err(|e| error(format!("cannot create {}: {e}", out.display())))?;
+                target.output = Some(out.join(name).with_extension(crate::platform::exe_extension()));
+            }
+            selected.push(target);
+            Ok::<(), ExitCode>(())
+        };
+        if args.example.is_some() || args.examples {
+            let examples = if let Some(name) = &args.example {
+                vec![targets::find_by_name(dir, TargetKind::Example, name).map_err(error)?]
+            } else {
+                targets::discover(dir, TargetKind::Example)
+            };
+            for example in &examples {
+                let mut ex = single.clone();
+                ex.target = targets::stage_wrapper(dir, example, &target_root.join("targets")).map_err(error)?;
+                ex.example = None;
+                ex.examples = false;
+                push(ex, "examples", &example.name)?;
+            }
+        } else if (workspace || args.bins) && dir.is_dir() {
+            let mut bins = crate::package_bin_targets(dir).map_err(error)?;
+            if let Some(name) = &args.bin_target {
+                bins.retain(|bin| &bin.name == name);
+            }
+            if bins.is_empty() {
+                if required || args.bin_target.is_some() {
+                    return Err(error(format!("{} has no selected binary target", dir.display())));
+                }
+                continue;
+            }
+            if !is_build && bins.len() > 1 {
+                return Err(cli::usage_error("run", "select one binary with `--bin <name>`"));
+            }
+            for bin in bins {
+                let mut named = single.clone();
+                named.bin_target = Some(bin.name.clone());
+                push(named, "bin", &bin.name)?;
+            }
+        } else {
+            if args.bin_target.is_none() && crate::library::dir_is_library(dir) {
+                return Err(cli::usage_error(
+                    &args.command,
+                    "Cranelift requires a binary package, not a library artifact",
+                ));
+            }
+            selected.push(single);
+        }
+    }
+    if selected.is_empty() {
+        return Err(error("no selected binary or example target".into()));
+    }
+    if selected.len() > 1 && args.output.is_some() {
+        return Err(cli::usage_error("build", "`-o` names one file: select one package, binary or example"));
+    }
+    Ok(selected)
+}
+
 #[cfg(feature = "cranelift")]
 fn execute(args: &Args, options: &CompileOptions) -> Result<ExitCode, ExitCode> {
     use carrot_codegen::cranelift;
     use std::{path::Path, time::Instant};
 
-    crate::set_one_shot(true);
     let options = &CompileOptions { run_build_scripts: false, ..options.clone() };
     let opened =
         crate::open_front_end(&args.target, options, &crate::SourceOverrides::new(), args.bin_target.as_deref())?;

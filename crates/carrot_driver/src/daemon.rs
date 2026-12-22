@@ -15,6 +15,26 @@ fn identity() -> String {
     format!("{}\nquery: {}", crate::version_text(), carrot_query::library::compiler_identity())
 }
 
+// Hash only the configuration values that affect a standalone frontend. No raw environment is sent.
+fn config_stamp() -> String {
+    let mut sha = carrot_sha256::Sha256::new();
+    for key in [
+        "CARROT_HOME",
+        "CARROT_PACKAGES",
+        "CARROT_CONFIG",
+        "CARROT_NO_STD_CACHE",
+        "CARROT_STD_CACHE_BUILD_ID",
+        "CARROT_TARGET_DIR",
+        "CARROT_JOBS",
+    ] {
+        let value = std::env::var_os(key);
+        let text = format!("{key}={value:?}");
+        sha.update(&(text.len() as u64).to_le_bytes());
+        sha.update(text.as_bytes());
+    }
+    sha.finish_hex()
+}
+
 #[derive(Default)]
 struct Resident {
     current: Option<Session>,
@@ -92,6 +112,18 @@ impl Resident {
         };
         let release = req.get("release").as_bool().unwrap_or(false);
         let workspace = package::load_selected(&path, mode, &Default::default())?;
+        let strict_cli = req.get("strict_cli").as_bool() == Some(true);
+        if strict_cli
+            && (!crate::library::standalone_source(&path)
+                || mode != EntryMode::Build
+                || release
+                || req.get("config").as_str() != Some(&config_stamp())
+                || workspace.packages.iter().any(|package| package.dir.is_some()))
+        {
+            return Err("standalone compiler required for this request".into());
+        }
+        // Profile introspection observes the selected dev/release profile, not a previous request.
+        carrot_tir::profile::set(if release { "release" } else { "dev" });
         // Unlike the driver this endpoint never invokes scripts or foreign build tools. Refuse projects
         // that require them rather than report a misleading successful build check.
         for p in &workspace.packages {
@@ -145,7 +177,7 @@ impl Resident {
         }
         let analysis = db.analyze().map_err(|e| e.to_string())?;
         let stats = db.stats();
-        let response = Json::obj()
+        let mut response = Json::obj()
             .with("ok", !analysis.diagnostics.has_errors())
             .with("diagnostics", analysis.diagnostics.render(db.sources()))
             .with("revision", analysis.revision)
@@ -154,6 +186,16 @@ impl Resident {
             .with("body_checks", stats.body_checks)
             .with("bodies_reused", stats.bodies_reused)
             .with("memory_reused", stats.memory_reused);
+        if strict_cli {
+            let render = carrot_diag::RenderOptions {
+                color: req.get("color").as_bool().unwrap_or(false),
+                width: req.get("width").as_u32().unwrap_or(80) as usize,
+                hyperlinks: req.get("hyperlinks").as_bool().unwrap_or(false),
+                ..Default::default()
+            };
+            let display = analysis.diagnostics.render_with(db.sources(), &render);
+            response = response.with("human", display.text).with("errors", display.total);
+        }
         if !analysis.diagnostics.has_errors() {
             session.last = Some(analysis);
         }
@@ -243,14 +285,18 @@ mod local {
     }
 
     fn request(path: &Path, method: &str, target: Option<&Path>, test: bool) -> Result<Json, String> {
-        let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
-        stream.set_read_timeout(Some(Duration::from_secs(120))).map_err(|e| e.to_string())?;
-        stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
         let mut req =
             Json::obj().with("id", 1u32).with("method", method).with("protocol", PROTOCOL).with("compiler", identity());
         if let Some(target) = target {
             req = req.with("path", package::source_path_text(target)).with("mode", if test { "test" } else { "check" });
         }
+        exchange(path, req)
+    }
+
+    fn exchange(path: &Path, req: Json) -> Result<Json, String> {
+        let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(Duration::from_secs(120))).map_err(|e| e.to_string())?;
+        stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
         writeln!(stream, "{}", req.to_text()).map_err(|e| e.to_string())?;
         let text = line(&mut io::BufReader::new(&stream), MAX_RESPONSE)
             .map_err(|e| e.to_string())?
@@ -266,6 +312,25 @@ mod local {
             return Err(error.into());
         }
         Ok(response.get("result").clone())
+    }
+
+    pub(super) fn check_cli(target: &Path) -> Option<Json> {
+        let render = crate::render_options(
+            &crate::DiagnosticOptions::default(),
+            std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        );
+        let req = Json::obj()
+            .with("id", 1u32)
+            .with("method", "analyze")
+            .with("protocol", PROTOCOL)
+            .with("compiler", identity())
+            .with("path", package::source_path_text(target))
+            .with("strict_cli", true)
+            .with("config", config_stamp())
+            .with("color", render.color)
+            .with("width", render.width)
+            .with("hyperlinks", render.hyperlinks);
+        exchange(&socket().ok()?, req).ok()
     }
 
     fn serve(path: &Path) -> Result<(), String> {
@@ -393,6 +458,49 @@ mod local {
             }
             _ => Err("usage: carrot daemon start|status|stop|serve [--stdio]|check PATH|test-check PATH".into()),
         }
+    }
+}
+
+/// Opt-in ordinary CLI forwarding is fail-closed. Until richer option negotiation is implemented,
+/// only an absolute standalone source with baseline options qualifies. Unknown or absent service,
+/// incompatible configuration, and any package/build-script request run the ordinary path.
+pub(crate) fn try_check(args: &[String]) -> Option<ExitCode> {
+    if std::env::var("CARROT_DAEMON").as_deref() != Ok("1") || crate::timings::is_active() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let target = match args {
+            [target] => Path::new(target),
+            [target, option] if option == "--offline" => Path::new(target),
+            [option, target] if option == "--offline" => Path::new(target),
+            _ => return None,
+        };
+        if !target.is_absolute() || !crate::library::standalone_source(target) {
+            return None;
+        }
+        if target.canonicalize().ok()?.as_path() != target {
+            return None;
+        }
+        let result = local::check_cli(target)?;
+        let ok = result.get("ok").as_bool()?;
+        let errors = result.get("errors").as_u32()?;
+        let diagnostics = result.get("human").as_str()?;
+        if std::env::var("CARROT_TRACE_DAEMON").as_deref() == Ok("1") {
+            eprintln!("daemon: analyzed resident workspace");
+        }
+        eprint!("{diagnostics}");
+        if !ok {
+            let suffix = if errors == 1 { "" } else { "s" };
+            eprintln!("error: could not check {} ({errors} error{suffix})", target.display());
+            eprintln!("note: for an explanation of an error code, run `carrot explain <code>`");
+        }
+        Some(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = args;
+        None
     }
 }
 

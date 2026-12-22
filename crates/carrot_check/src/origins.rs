@@ -545,6 +545,51 @@ impl<'a> Analyzer<'a> {
         self.loops.push(LoopOrigin { label: self.pending_label.take(), origin: Origin::default() });
     }
 
+    /// Compute loop-carried origins at the backedge. Each outer binding acquires only
+    /// members of a finite set of parameter/local origins. Bindings declared afresh in
+    /// an iteration never flow into the following one. Diagnostics are emitted once
+    /// against the converged entry state, not once per iteration of the analysis.
+    fn repeat_origins(&mut self, mut step: impl FnMut(&mut Self)) {
+        let outer: Vec<_> = (0..self.bindings.len())
+            .filter(|&i| {
+                (self.f.locals[i].ty.is_second_class() || matches!(self.f.locals[i].ty, tir::Ty::CPtr(_)))
+                    && (self.outlives(LocalId(i), self.current_block) && self.local_block[i].is_some()
+                        || self.f.params.contains(&LocalId(i)))
+            })
+            .collect();
+        if outer.is_empty() {
+            step(self);
+            return;
+        }
+        let report = self.report.take();
+        let base = self.block_parent.len();
+        let local_blocks = self.local_block.clone();
+        let mut entry: Vec<_> = outer.iter().map(|&i| self.bindings[i].clone()).collect();
+        loop {
+            self.local_block.clone_from(&local_blocks);
+            self.block_parent.truncate(base);
+            step(self);
+            let mut changed = false;
+            for (p, &i) in outer.iter().enumerate() {
+                if let Some(new) = &self.bindings[i] {
+                    let before = entry[p].clone();
+                    entry[p].get_or_insert_with(Origin::default).join(new);
+                    changed |= before != entry[p];
+                }
+                self.bindings[i].clone_from(&entry[p]);
+            }
+            if !changed {
+                break;
+            }
+        }
+        if report.is_some() {
+            self.report = report;
+            self.local_block = local_blocks;
+            self.block_parent.truncate(base);
+            step(self);
+        }
+    }
+
     /// Analyzes a block in a new scope.
     fn block(&mut self, b: &tir::Block) -> Origin {
         let parent = self.current_block;
@@ -1031,14 +1076,18 @@ impl<'a> Analyzer<'a> {
             }
             K::While(cond, body) => {
                 self.open_loop();
-                self.expr(cond);
-                self.block(body);
+                self.repeat_origins(|a| {
+                    a.expr(cond);
+                    a.block(body);
+                });
                 self.loops.pop();
                 Origin::default()
             }
             K::Loop(body) => {
                 self.open_loop();
-                self.block(body);
+                self.repeat_origins(|a| {
+                    a.block(body);
+                });
                 let origin = self.loops.pop().expect("opened above").origin;
                 // A `loop` gives back the joined origin of its break values; `while` and `for` give `()`.
                 origin
@@ -1057,7 +1106,9 @@ impl<'a> Analyzer<'a> {
                 if let Some(var) = var {
                     self.local_block[var.0] = Some(id);
                 }
-                self.block_body(body);
+                self.repeat_origins(|a| {
+                    a.block_body(body);
+                });
                 self.current_block = self.block_parent[id].expect("a nested block has a parent");
                 self.loops.pop();
                 Origin::default()
@@ -1073,7 +1124,9 @@ impl<'a> Analyzer<'a> {
                     // The loop binding lives for one iteration of the body.
                     self.local_block[var.0] = Some(id);
                 }
-                self.block_body(body);
+                self.repeat_origins(|a| {
+                    a.block_body(body);
+                });
                 self.current_block = self.block_parent[id].expect("a nested block has a parent");
                 self.loops.pop();
                 Origin::default()
@@ -1089,7 +1142,9 @@ impl<'a> Analyzer<'a> {
                 // The scrutinee's temporaries live until the end of the loop statement, so a view bound by the
                 // pattern is valid for the body even when the scrutinee was a temporary.
                 self.bind_pattern(pat, &origin, true, array.span);
-                self.block_body(body);
+                self.repeat_origins(|a| {
+                    a.block_body(body);
+                });
                 self.current_block = self.block_parent[id].expect("a nested block has a parent");
                 self.loops.pop();
                 Origin::default()

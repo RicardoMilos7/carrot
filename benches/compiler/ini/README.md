@@ -27,5 +27,5 @@ to this fixture if running against an older checkout):
 ```sh
 CARROT_PACKAGES="$PWD/packages" carrot build /path/to/ini_borrowed_lines.ct --release -o /tmp/ini-before
 # Repeat in the candidate checkout with its compiler, using -o /tmp/ini-after.
-python3 benchmarks/blood/measure_ini.py /tmp/ini-before /tmp/ini-after --pairs 21
+python3 benches/compiler/ini/measure_ini.py /tmp/ini-before /tmp/ini-after --pairs 21
 ```

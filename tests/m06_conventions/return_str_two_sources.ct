@@ -1,4 +1,5 @@
 //@ run
+//@ keep-run: The incremental frontend suite compiles this exact main separately; verify its native output too.
 //> carrot
 
 fn longer(a: str, b: str): str {

@@ -338,6 +338,10 @@ last workspace and uses the ordinary query budget. `stop` ends the service. Ther
 
 On Unix, `carrot daemon start`, `status`, `stop`, `serve`, `check PATH` and `test-check PATH` use a local
 socket in the owner-only `CARROT_HOME/daemon` directory. Multiple clients are served serially; malformed or oversized
-requests are refused. The stdio mode is portable, including Windows. This is an analysis endpoint; the normal CLI
-and LSP/watch/build/run still use their existing paths in this initial implementation. Projects requiring build scripts
-or Rust interop must use the standalone compiler. The last successful current-revision analysis is checkpointed atomically in the ordinary versioned memo format when the resident workspace is replaced or the daemon shuts down. A later daemon validates and loads the memo; damaged or incompatible state is a cold miss.
+requests are refused. The stdio mode is portable, including Windows. With `CARROT_DAEMON=1`, ordinary Unix checks
+of an absolute standalone source using baseline options can use the service; absent, stale or incompatible services,
+configuration and unsupported input fall back to the normal path. Package checks, LSP and build/run retain their
+existing paths at this stage. Watch inherits the opt-in environment for eligible check invocations. Projects requiring
+build scripts or Rust interop must use the standalone compiler. The last successful current-revision analysis is
+checkpointed atomically in the ordinary versioned memo format when the workspace is replaced or the daemon shuts down.
+A later daemon validates and loads the memo; damaged or incompatible state is a cold miss.

@@ -13,7 +13,7 @@
 ((identifier) @type.builtin
   (#any-of? @type.builtin
     "bool" "char" "str" "f32" "f64" "i8" "i16" "i32" "i64" "i128" "isize" "u8" "u16" "u32" "u64" "u128"
-    "usize"))
+    "usize" "Send" "Sync"))
 
 ((identifier) @variable.special
   (#eq? @variable.special "_"))
@@ -41,6 +41,11 @@
 ((call
   function: (identifier) @constructor)
   (#match? @constructor "^[A-Z]"))
+
+; Unlike a variant constructor, Fn/FnMut/FnOnce before a signature are closure types.
+((call
+  function: (identifier) @type.builtin)
+  (#any-of? @type.builtin "Fn" "FnMut" "FnOnce"))
 
 (function_declaration
   receiver: (identifier) @type)

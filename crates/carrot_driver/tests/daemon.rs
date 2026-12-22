@@ -104,8 +104,26 @@ fn owner_private_socket_lifecycle() {
     assert_eq!(permissions & 0o077, 0);
     assert!(cmd(&temp.0).args(["daemon", "status"]).status().unwrap().success());
     let check = cmd(&temp.0).args(["daemon", "check"]).arg(&src).output().unwrap();
+    let cli =
+        cmd(&temp.0).env("CARROT_DAEMON", "1").env("CARROT_TRACE_DAEMON", "1").arg("check").arg(&src).output().unwrap();
     let stop = cmd(&temp.0).args(["daemon", "stop"]).status().unwrap();
+    assert!(cli.status.success());
+    assert!(String::from_utf8_lossy(&cli.stderr).contains("daemon: analyzed resident workspace"));
     assert!(stop.success());
     assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
     assert_eq!(Json::parse(std::str::from_utf8(&check.stdout).unwrap()).unwrap().get("ok").as_bool(), Some(true));
+}
+
+#[test]
+fn ordinary_check_falls_back_when_daemon_unavailable() {
+    let temp = Temp::new();
+    let src = temp.0.join("main.ct");
+    std::fs::write(&src, "fn main() { let n: i32 = \"bad\" }\n").unwrap();
+    let plain = cmd(&temp.0).env_remove("CARROT_DAEMON").arg("check").arg(&src).output().unwrap();
+    let fallback =
+        cmd(&temp.0).env("CARROT_DAEMON", "1").env("CARROT_TRACE_DAEMON", "1").arg("check").arg(&src).output().unwrap();
+    assert!(!plain.status.success());
+    assert_eq!(fallback.status.code(), plain.status.code());
+    assert_eq!(fallback.stdout, plain.stdout);
+    assert_eq!(fallback.stderr, plain.stderr);
 }

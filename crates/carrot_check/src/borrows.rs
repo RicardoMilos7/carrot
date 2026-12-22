@@ -1499,7 +1499,7 @@ impl Checker<'_> {
             repeated |= in_loop && loan.mutable;
         }
         if repeated {
-            self.error(task.span, None);
+            self.error(task.span, Some((task.span, true, true)));
         }
     }
 }
