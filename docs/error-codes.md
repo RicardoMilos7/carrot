@@ -588,23 +588,23 @@ fn main() {
 **How to fix:** remove the `mut` marker. The diagnostic's JSON suggestion is the deletion of the marker and the
 whitespace after it.
 
-## E0120: Reference or view in a struct field, enum variant, or collection
+## E0120: A view in storage that requires ownership
 
-References and views are second-class: they may live in a local, a parameter, a return value, and a pattern
-binding, but not inside a struct field, an enum variant, a collection element, or a type stored in one.
+Ordinary Carrot structs and enum payloads can hold references. A C-layout type, a shared owner,
+or an independently running channel cannot retain a view tied to a caller's scope.
 
 <!-- error-example: E0120 -->
 ```carrot
-struct Holder {
-    o: Option<&i32> //~ E0120
+struct Holder : C {
+    o: &i32 //~ E0120
 }
 
 fn main() {}
 ```
 <!-- /error-example -->
 
-**How to fix:** store the value itself and own it, or pass the reference as a function parameter instead of
-packing it into a data type.
+**How to fix:** keep the view in ordinary Carrot storage while its owner is alive, or transfer
+an owned value (for example `String` instead of `str`) across the boundary.
 
 ## E0122: Returned reference points to a local
 

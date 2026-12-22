@@ -34,6 +34,7 @@ pub mod cranelift;
 mod browserrt;
 mod cache;
 mod cpu;
+mod unit_ir;
 pub use cpu::CpuBaseline;
 mod emit;
 mod legalize;
@@ -457,7 +458,7 @@ pub fn emit_object_timed(
     set_asm_syntax(opts.asm_syntax)?;
 
     if !carrot_tir::target::current().is_browser()
-        && let Some(plan) = partition::plan(program, opts)
+        && let Some(plan) = partition::plan(program, sources, module_name, opts)
     {
         return partition::emit(program, sources, module_name, object, opts, &plan);
     }

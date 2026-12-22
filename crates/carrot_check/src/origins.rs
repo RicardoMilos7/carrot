@@ -1,7 +1,7 @@
 //! Origin inference for returned views and for views stored in locals (memory-rules.md, RT).
 //!
 //! A function whose return type is second-class (`&T`, `&mut T`, `str`, `[T]`, or an aggregate containing one)
-//! must return a view of exactly one of its parameters, or a static view. The origin set of an expression is
+//! must return a view of its contributing parameters, or a static view. The origin set of an expression is
 //! inferred by data flow through the body; a call with a second-class result maps the callee's signature origin
 //! back to the argument. The check stays local: a body is analyzed against signatures only.
 //!
@@ -26,6 +26,8 @@ struct Origin {
     locals: BTreeSet<usize>,
     /// The value borrows from a temporary, which dies at the end of its statement.
     temp: bool,
+    /// A projected destination may be permanent storage even when reached by an alias.
+    static_storage: bool,
     /// The parameters in `params` whose *own* storage the value may borrow: their place, an owned field, or a
     /// pointee of a pointer they hold. A parameter in `params` but not here is reached only through a view it holds
     /// (memory-rules.md, RT6).
@@ -57,6 +59,7 @@ impl Origin {
         self.params.extend(other.params.iter().copied());
         self.locals.extend(other.locals.iter().copied());
         self.temp |= other.temp;
+        self.static_storage |= other.static_storage;
         self.direct.extend(other.direct.iter().copied());
     }
 
@@ -142,11 +145,14 @@ pub(crate) fn report(
     sigs: &LazyVec<'static, Signature>,
     functions: &LazyVec<'static, tir::Function>,
     todo: &[usize],
+    defs: tir::TypeDefs,
 ) -> Vec<Vec<carrot_diag::Diagnostic>> {
     crate::map(todo.len(), |k| {
         let f = &functions[todo[k]];
         let mut found = Diagnostics::default();
-        Analyzer::new(sigs, f, Some(&mut found)).body();
+        let mut a = Analyzer::new(sigs, f, Some(&mut found));
+        a.observed_drops = crate::liveness::observed_drops(f, defs);
+        a.body();
         found.into_vec()
     })
 }
@@ -184,13 +190,19 @@ pub(crate) fn callees_of(f: &tir::Function) -> Vec<usize> {
 
 /// Runs the RT5 check (a view stored in a binding) on a closure body. A closure's return type is never
 /// second-class (sema rejects it), so the return-origin part reports nothing.
-pub(crate) fn check_closure(func: &tir::Function, sigs: &LazyVec<'static, Signature>, diags: &mut Diagnostics) {
+pub(crate) fn check_closure(
+    func: &tir::Function,
+    sigs: &LazyVec<'static, Signature>,
+    defs: tir::TypeDefs,
+    diags: &mut Diagnostics,
+) {
     // A closure's return type is never second-class: sema already reported E0171, so the return-origin rules
     // would only add a second diagnostic for the same mistake.
     if func.symbolic || func.ret.is_second_class() {
         return;
     }
     let mut analyzer = Analyzer::new(sigs, func, Some(diags));
+    analyzer.observed_drops = crate::liveness::observed_drops(func, defs);
     analyzer.body();
 }
 
@@ -204,6 +216,8 @@ struct Analyzer<'a> {
     returns: Origin,
     /// A caller-provided holder may retain the source value beyond this call.
     stores: BTreeSet<(usize, usize, bool)>,
+    /// Only a destructor that may read a retained view imposes reverse-declaration-order constraints.
+    observed_drops: Vec<bool>,
     /// `Some` on the reporting pass.
     report: Option<&'a mut Diagnostics>,
     /// The block tree: `block_parent[id]` is the block that encloses block `id`, or `None` for the function body.
@@ -244,6 +258,7 @@ impl<'a> Analyzer<'a> {
             bindings: vec![None; f.locals.len()],
             returns: Origin::default(),
             stores: BTreeSet::new(),
+            observed_drops: Vec::new(),
             report,
             block_parent: vec![None],
             current_block: 0,
@@ -409,7 +424,6 @@ impl<'a> Analyzer<'a> {
     /// Write to the owner, not to the local containing the address used to reach it. Sources
     /// written through a caller-provided place must survive the *call*, not just this block.
     fn store(&mut self, place: &tir::Expr, origin: &Origin, span: Span, replacing: bool) {
-        use tir::ExprKind as K;
         // A projection of owned storage belongs to its local. An out parameter, proxy pattern
         // binding or reference dereference instead designates another owner's storage.
         let owner = match tir::place::place_root(place) {
@@ -422,7 +436,7 @@ impl<'a> Analyzer<'a> {
             }
             _ => self.place_origin(place),
         };
-        let external = !owner.params.is_empty() || matches!(place.kind, K::Static(_));
+        let external = !owner.params.is_empty() || owner.static_storage;
         self.store_at(
             &owner,
             origin,
@@ -444,6 +458,22 @@ impl<'a> Analyzer<'a> {
         for &dest in &owner.locals {
             let target = self.local_block[dest].unwrap_or(self.current_block);
             self.check_stored_view(origin, target, false, span);
+            // Locals in one block are destroyed in reverse declaration order. A holder
+            // declared first must not observe a later owner's dead storage from user Drop.
+            if self.observed_drops.get(dest) == Some(&true)
+                && let Some(&source) =
+                    origin.locals.iter().find(|&&source| source > dest && self.local_block[source] == Some(target))
+                && let Some(diags) = self.report.as_deref_mut()
+            {
+                let owner = &self.f.locals[source];
+                diags
+                    .error(
+                        Code::VIEW_OUTLIVES_SOURCE,
+                        span,
+                        "the owner is dropped before this holder's destructor can read the stored view",
+                    )
+                    .label(owner.span, format!("declare `{}` before the holder so it drops afterwards", owner.name));
+            }
             if matches!(replacing, Some(K::Local(id)) if id.0 == dest) {
                 self.bindings[dest] = Some(origin.clone());
             } else {
@@ -453,7 +483,7 @@ impl<'a> Analyzer<'a> {
         // Local/temporary data cannot be written to a caller's or static slot. A source
         // already provided by the caller is permitted: its origin travels in the signature.
         if external
-            && origin.escapes()
+            && (origin.escapes() || owner.static_storage && !origin.params.is_empty())
             && let Some(diags) = self.report.as_deref_mut()
         {
             diags.error(Code::VIEW_OUTLIVES_SOURCE, span, "a view of local or temporary storage cannot be written through an out parameter or into static storage")
@@ -553,7 +583,7 @@ impl<'a> Analyzer<'a> {
         match &e.kind {
             K::Local(id) => self.local_storage(*id),
             // A static is storage that lives for the whole program, so a view of it is static data (RT4).
-            K::Static(_) => Origin::default(),
+            K::Static(_) => Origin { static_storage: true, ..Origin::default() },
             // A field of a referent is the referent's storage, which the reference views.
             K::Field(base, _) if matches!(base.ty, tir::Ty::Ref { .. }) => self.expr(base),
             K::Field(base, _) => self.place_origin(base),

@@ -1,0 +1,10 @@
+//@ run
+//> 3
+
+fn main() {
+    let mut n = 1
+    let mut inc = || { n += 1 }
+    inc()
+    inc()
+    println(n.to_string())
+}

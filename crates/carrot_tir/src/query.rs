@@ -140,6 +140,52 @@ impl TypeDefs<'_> {
         self.needs_drop_seen(ty, &mut Vec::new())
     }
 
+    /// Can implicit destruction actually observe data through a view? Freeing a buffer or
+    /// dropping a raw reference does not read its referent. User drop code, by contrast, may.
+    pub fn observes_views_on_drop(&self, ty: &Ty) -> bool {
+        self.observes_views_seen(ty, &mut Vec::new())
+    }
+
+    fn observes_views_seen(&self, ty: &Ty, seen: &mut Vec<(bool, usize)>) -> bool {
+        if !ty.is_second_class() {
+            return false;
+        }
+        match ty {
+            Ty::Array(t, n) => *n != 0 && self.observes_views_seen(t, seen),
+            Ty::Tuple(ts) => ts.iter().any(|t| self.observes_views_seen(t, seen)),
+            Ty::Heap(t, _) => self.observes_views_seen(t, seen),
+            // An erased closure may own a captured value whose user destructor observes its view.
+            Ty::Fn { .. } => true,
+            Ty::Struct(a) => {
+                if seen.contains(&(false, a.id)) {
+                    return false;
+                }
+                seen.push((false, a.id));
+                let s = &self.structs[a.id];
+                if s.lang == Some(LangItem::ManuallyDrop) {
+                    return false;
+                }
+                if let Some((t, _)) = self.list_parts(ty).or_else(|| self.list_into_iter_parts(ty)) {
+                    return self.observes_views_seen(t, seen);
+                }
+                if let Some((k, v, _)) = self.map_parts(ty).or_else(|| self.map_into_iter_parts(ty)) {
+                    return self.observes_views_seen(k, seen) || self.observes_views_seen(v, seen);
+                }
+                s.drop_method.is_some() || s.fields.iter().any(|f| self.observes_views_seen(&f.ty, seen))
+            }
+            Ty::Enum(a) => {
+                if seen.contains(&(true, a.id)) {
+                    return false;
+                }
+                seen.push((true, a.id));
+                let e = &self.enums[a.id];
+                e.drop_method.is_some()
+                    || e.variants.iter().any(|v| v.fields.iter().any(|f| self.observes_views_seen(&f.ty, seen)))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the type itself declares `Type: Drop { ... }` (fields cannot be moved out, DR8).
     pub fn has_drop_impl(&self, ty: &Ty) -> bool {
         match ty {

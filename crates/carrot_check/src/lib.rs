@@ -137,6 +137,7 @@ pub struct Run {
 /// functions, and computed for the rest, which gives the fixpoint a full run gives (`origins::fixpoint`).
 pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut earlier: Option<Earlier<'_>>) -> Run {
     let Bodies { functions, closures, consts, structs, enums, signatures, any_ifaces } = bodies;
+    let defs = TypeDefs { structs, enums };
     let checked: Vec<usize> = functions.made().filter(|(_, f)| to_check(f)).map(|(i, _)| i).collect();
     let open: Vec<usize> = (0..closures.len()).filter(|&c| to_check(&closures[c].func)).collect();
     let keep = earlier.is_some();
@@ -230,7 +231,7 @@ pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut ear
 
     let mut origin_found = {
         let todo: Vec<usize> = fn_todo.iter().map(|&k| checked[k]).collect();
-        origins::report(signatures, functions, &todo).into_iter()
+        origins::report(signatures, functions, &todo, defs).into_iter()
     };
     let mut fn_out: Vec<Outcome> = Vec::with_capacity(checked.len());
     for k in 0..checked.len() {
@@ -253,7 +254,6 @@ pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut ear
         })
         .collect();
 
-    let defs = TypeDefs { structs, enums };
     let moved = {
         let shared = (Env { defs, sigs: signatures, any_ifaces, functions }, &*closures);
         let fns = map(fn_todo.len(), |n| {
@@ -294,7 +294,7 @@ pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut ear
             let mut diags = Diagnostics::default();
             let outer: Vec<_> = closure.captures.iter().map(|c| c.local).collect();
             let events = borrows::check(&closure.func, env, &outer, &mut diags);
-            origins::check_closure(&closure.func, env.sigs, &mut diags);
+            origins::check_closure(&closure.func, env.sigs, env.defs, &mut diags);
             (events, diags)
         });
         (fns, cls)

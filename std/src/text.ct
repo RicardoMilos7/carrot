@@ -245,8 +245,7 @@ priv fn concat(a: str, b: str): String {
 
 /// The lazy iterator of `chars()`: the text it reads and the byte range `front..back` not yet yielded. It decodes one
 /// character per `next` or `next_back` and allocates nothing. `S` is the text it reads, so a `Chars<str>` holds a view
-/// and is second-class like any view (`spec/memory-rules.md`, SC2): a local, a parameter, a return value, or a
-/// temporary, never a field of a user struct, and the text stays borrowed until the iterator's last use.
+/// and can live in another struct; the text stays borrowed until the iterator's last use (SC3).
 ///
 /// ```
 /// let mut it = "añ".chars()
@@ -370,7 +369,7 @@ CharIndices<str> : DoubleEndedIterator<(usize, char)> {
 /// ```
 struct Split<S> : Clone {
     priv text: S,
-    priv sep: S,
+    priv sep: str,
     priv pos: usize,
     priv done: bool,
 }
@@ -410,7 +409,7 @@ Split<str> : Iterator<str> {
 /// ```
 struct RSplit<S> : Clone {
     priv text: S,
-    priv sep: S,
+    priv sep: str,
     priv end: usize,
     priv done: bool,
 }
@@ -753,7 +752,7 @@ Lines<str> : DoubleEndedIterator<str> {
 /// ```
 struct MatchIndices<S> : Clone {
     priv text: S,
-    priv needle: S,
+    priv needle: str,
     priv pos: usize,
 }
 

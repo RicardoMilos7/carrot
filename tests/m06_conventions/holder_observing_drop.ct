@@ -1,0 +1,12 @@
+//@ compile-fail
+
+struct Log { message: str }
+Log : Drop {
+    fn drop(&mut self) { println(self.message) }
+}
+
+fn main() {
+    let mut log = Log { message: "" }
+    let owner = String.from("later")
+    log.message = owner.as_str() //~ E0123
+}

@@ -207,3 +207,17 @@ process is reading can fail on Windows; the build then copies its staged program
 **Not done.** There is no `carrot clean`, and staging files of interrupted builds are not removed. Bench, fuzz, and
 debug builds are not cached (TG2). There is no `--offline` mode, and there are no workspaces or registries to publish
 to, so the parts of the issue's verification that name them do not apply to this compiler.
+
+**TG17. Lowered-unit cache (experimental).** With `CARROT_UNIT_IR_CACHE=1`, a native executable
+whose library functions are lowered inline can keep the bitcode of up to 16 directly lowered units.
+An unchanged unit can skip TIR lowering before looking up its normal TG11 object. Slots live beside the
+cached objects (`lowered-<unit>.cgu`), at most 8 MiB each. Atomic replacement keeps at most one result
+per slot; corrupt, interrupted, mismatched and oversized entries fall back to ordinary lowering.
+The key covers compiler identity, target, CPU baseline, optimization/overflow/assertion policies, the
+partition and its reachable graph, types, signatures, checked library identities, and source locations and
+snippets. Worker count does not affect it. An edit to the digits of a non-inlined literal-returning
+function reuses the other units when snippets are disabled and the source locations are unchanged;
+other changes currently invalidate conservatively, including the first transition from cold
+to installed/warm library metadata. Linked library/archive modes keep the existing object
+cache and do not read these slots. No cache directory is required. `CARROT_TRACE_UNIT_IR=1` prints
+`unit-ir hit N` versus `unit-ir lower N`; a complete executable-cache hit bypasses this stage.

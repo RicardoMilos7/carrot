@@ -47,6 +47,8 @@ const UNIT_STACK: usize = 256 << 20;
 /// How the program is split into units, which every unit reads.
 pub(crate) struct Plan {
     pub(crate) units: usize,
+    /// Per-unit pre-lowering content keys when this build enables their cache.
+    ir_keys: Option<Vec<[u8; 32]>>,
     /// The unit that defines each function of the program, by index: `None` for one no unit defines (nothing
     /// reaches it, or a library's archive has it).
     pub(crate) owner: Vec<Option<usize>>,
@@ -138,7 +140,7 @@ fn contains_callback(body: &tir::Block) -> bool {
 
 /// The plan for `program`, or `None` when it is compiled as one module: the build reads the whole module, or the
 /// program is one unit's size.
-pub(crate) fn plan(program: &Program, opts: &Options) -> Option<Plan> {
+pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &Options) -> Option<Plan> {
     if !eligible(opts) {
         return None;
     }
@@ -197,13 +199,15 @@ pub(crate) fn plan(program: &Program, opts: &Options) -> Option<Plan> {
     if units < 2 {
         return None;
     }
-    let mut plan = Plan { units, owner: vec![None; count], small, local, reach, prefix: opts.local_prefix.clone() };
+    let mut plan =
+        Plan { units, ir_keys: None, owner: vec![None; count], small, local, reach, prefix: opts.local_prefix.clone() };
     let names: Vec<String> = defined.iter().map(|&i| plan.symbol(i, &program.functions[i])).collect();
     let owners = assign(&names, units);
     for (&i, &unit) in defined.iter().zip(&owners) {
         plan.owner[i] = Some(unit);
     }
     plan.units = owners.iter().copied().max().map_or(1, |last| last + 1);
+    plan.ir_keys = crate::unit_ir::keys(program, sources, module, opts, &plan);
     Some(plan)
 }
 
@@ -354,6 +358,25 @@ pub(crate) fn emit_unit(
 ) -> Result<Option<String>, String> {
     let machine = crate::target_machine(opts.opt_level, opts.target_cpu)?;
     let context = Context::create();
+    let cached = plan.ir_keys.as_ref().and_then(|k| opts.object_cache.as_ref().map(|c| (c, &k[index])));
+    if let Some((c, key)) = cached
+        && let Some(bytes) = crate::unit_ir::read(c, index, key)
+        && let Ok(module) = inkwell::module::Module::parse_bitcode_from_buffer(
+            &inkwell::memory_buffer::MemoryBuffer::create_from_memory_range(&bytes, module_name),
+            &context,
+        )
+        && module.get_triple() == machine.get_triple()
+        && module.verify().is_ok()
+    {
+        if std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
+            eprintln!("unit-ir hit {index}");
+        }
+        let original = c.key(&bytes, opts.opt_level.spelling(), &machine.get_triple().as_str().to_string_lossy());
+        return crate::split::compile_unit_keyed(&module, &machine, opts.opt_level, path, Some(c), Some(original));
+    }
+    if cached.is_some() && std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
+        eprintln!("unit-ir lower {index}");
+    }
     let module = context.create_module(module_name);
     module.set_triple(&machine.get_triple());
     module.set_data_layout(&machine.get_target_data().get_data_layout());
@@ -393,6 +416,13 @@ pub(crate) fn emit_unit(
         module
             .verify()
             .map_err(|e| format!("LLVM verification of codegen unit {index} failed:\n{}", e.to_string_lossy()))?;
+    }
+    if let Some((c, key)) = cached {
+        let buffer = module.write_bitcode_to_memory();
+        let bytes = buffer.as_slice();
+        crate::unit_ir::write(c, index, key, bytes);
+        let original = c.key(bytes, opts.opt_level.spelling(), &machine.get_triple().as_str().to_string_lossy());
+        return crate::split::compile_unit_keyed(&module, &machine, opts.opt_level, path, Some(c), Some(original));
     }
     crate::split::compile_unit(&module, &machine, opts.opt_level, path, opts.object_cache.as_ref())
 }

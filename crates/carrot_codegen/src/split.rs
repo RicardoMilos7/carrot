@@ -391,6 +391,20 @@ pub(crate) fn compile_unit(
         let triple = module.get_triple();
         c.key(unit.as_slice(), level.spelling(), &triple.as_str().to_string_lossy())
     });
+    compile_unit_keyed(module, machine, level, path, cache, key)
+}
+
+/// A bitcode-cache hit must use the key of the original bytes. LLVM may choose
+/// a different internal numbering when it reserializes the parsed module, despite
+/// emitting exactly the same object.
+pub(crate) fn compile_unit_keyed(
+    module: &Module<'_>,
+    machine: &inkwell::targets::TargetMachine,
+    level: OptLevel,
+    path: &Path,
+    cache: Option<&ObjectCache>,
+    key: Option<String>,
+) -> Result<Option<String>, String> {
     if let (Some(cache), Some(key)) = (cache, &key)
         && cache.fetch(key, path)
     {

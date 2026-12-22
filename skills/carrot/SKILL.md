@@ -137,8 +137,8 @@ only—with **no lifetime annotations**.
 3. **Lexical borrows (`&x`, `&mut x`):** A borrow is live until its last use.
    Multiple readers are allowed; a `&mut` borrow or write is rejected while any
    borrow is still live (`E0111`).
-4. **Views (`str`, `[T]`, `&T`):** Second-class. Cannot be stored in structs,
-   enums, or collections (`E0120`), cannot be returned from a local or an owned
+4. **Views (`str`, `[T]`, `&T`):** May be fields of ordinary structs/enums, but not C layouts or channels (`E0120`);
+   they cannot be returned from a local or an owned
    parameter (`E0122`), cannot outlive a temporary (`E0123`: bind the owner to
    a `let` first), and a function returning a view may borrow
    from several parameters: the caller keeps every possible source live until the last use.

@@ -1,0 +1,196 @@
+; Native String ABI: three words, little endian. Heap capacity cannot exceed isize.MAX.
+; Inline bytes start at the owner's own address. Last byte = 0x80 | length; when shorter
+; than capacity-of-object, the preceding byte stores the exact logical capacity.
+; All loads/stores accept a packed enclosing structure (align 1).
+%text = type {ptr, @I@, @I@}
+declare void @llvm.memcpy.p0.p0.@I@(ptr,ptr,@I@,i1 immarg)
+declare void @llvm.memset.p0.@I@(ptr,i8,@I@,i1 immarg)
+
+define i1 @carrot.sso.small(ptr %s) alwaysinline {
+  %t = getelementptr i8, ptr %s, @I@ @N@
+  %tag = load i8, ptr %t, align 1
+  %small = icmp slt i8 %tag, 0
+  ret i1 %small
+}
+define ptr @carrot.sso.data(ptr %s) alwaysinline {
+  %small = call i1 @carrot.sso.small(ptr %s)
+  %heap = load ptr, ptr %s, align 1
+  %p = select i1 %small, ptr %s, ptr %heap
+  ret ptr %p
+}
+define @I@ @carrot.sso.len(ptr %s) alwaysinline {
+  %t = getelementptr i8, ptr %s, @I@ @N@
+  %tag = load i8, ptr %t, align 1
+  %small = icmp slt i8 %tag, 0
+  %length = and i8 %tag, 127
+  %n = zext i8 %length to @I@
+  %lp = getelementptr %text, ptr %s, i32 0, i32 1
+  %heap = load @I@, ptr %lp, align 1
+  %out = select i1 %small, @I@ %n, @I@ %heap
+  ret @I@ %out
+}
+define @I@ @carrot.sso.cap(ptr %s) alwaysinline {
+  %t = getelementptr i8, ptr %s, @I@ @N@
+  %tag = load i8, ptr %t, align 1
+  %small = icmp slt i8 %tag, 0
+  %length = and i8 %tag, 127
+  %full = icmp eq i8 %length, @N@
+  %spare = getelementptr i8, ptr %s, @I@ @PREV@
+  %cap = load i8, ptr %spare, align 1
+  %inline = select i1 %full, i8 @N@, i8 %cap
+  %wide = zext i8 %inline to @I@
+  %cp = getelementptr %text, ptr %s, i32 0, i32 2
+  %heap = load @I@, ptr %cp, align 1
+  %out = select i1 %small, @I@ %wide, @I@ %heap
+  ret @I@ %out
+}
+; Caller owns the storage and has filled bytes 0..n. Never overwrite the last payload
+; byte when the inline value is full; in that state the capacity is necessarily N.
+define void @carrot.sso.mark(ptr %s, @I@ %n, @I@ %cap) alwaysinline {
+  %full = icmp eq @I@ %n, @N@
+  br i1 %full, label %tag, label %capacity
+capacity:
+  %spare = getelementptr i8, ptr %s, @I@ @PREV@
+  %byte = trunc @I@ %cap to i8
+  store i8 %byte, ptr %spare, align 1
+  br label %tag
+tag:
+  %t = getelementptr i8, ptr %s, @I@ @N@
+  %narrow = trunc @I@ %n to i8
+  %bits = or i8 %narrow, -128
+  store i8 %bits, ptr %t, align 1
+  ret void
+}
+define void @carrot.sso.setlen(ptr %s, @I@ %n, @I@ %cap) alwaysinline {
+  %small = call i1 @carrot.sso.small(ptr %s)
+  br i1 %small, label %inline, label %heap
+inline:
+  call void @carrot.sso.mark(ptr %s, @I@ %n, @I@ %cap)
+  ret void
+heap:
+  %lp = getelementptr %text, ptr %s, i32 0, i32 1
+  store @I@ %n, ptr %lp, align 1
+  ret void
+}
+define void @carrot.sso.raw(ptr %s, ptr %data, @I@ %n, @I@ %cap) alwaysinline {
+  %lp = getelementptr %text, ptr %s, i32 0, i32 1
+  %cp = getelementptr %text, ptr %s, i32 0, i32 2
+  store ptr %data, ptr %s, align 1
+  store @I@ %n, ptr %lp, align 1
+  store @I@ %cap, ptr %cp, align 1
+  ret void
+}
+; Returns false for a long string without modifying the destination. Source and
+; destination must be distinct; this is construction, not a mutable replacement.
+define i1 @carrot.sso.init(ptr %s, ptr %bytes, @I@ %n, @I@ %cap) {
+  %fits = icmp ule @I@ %cap, @N@
+  br i1 %fits, label %inline, label %done
+inline:
+  call void @llvm.memset.p0.@I@(ptr %s, i8 0, @I@ @SIZE@, i1 false)
+  call void @llvm.memcpy.p0.p0.@I@(ptr %s, ptr %bytes, @I@ %n, i1 false)
+  call void @carrot.sso.mark(ptr %s, @I@ %n, @I@ %cap)
+  br label %done
+done:
+  ret i1 %fits
+}
+; A writable raw buffer for the byte-list ownership transfer. Capacity and bytes are
+; preserved; already heap-backed values keep their original pointer. Allocator is the
+; actual selected Carrot allocator (including test/leak/sanitizer instrumentation).
+define void @carrot.sso.promote(ptr %s, ptr %allocate) {
+  %small = call i1 @carrot.sso.small(ptr %s)
+  br i1 %small, label %inline, label %done
+inline:
+  %n = call @I@ @carrot.sso.len(ptr %s)
+  %cap = call @I@ @carrot.sso.cap(ptr %s)
+  %zero = icmp eq @I@ %cap, 0
+  br i1 %zero, label %empty, label %copy
+empty:
+  call void @carrot.sso.raw(ptr %s, ptr null, @I@ 0, @I@ 0)
+  br label %done
+copy:
+  %p = call ptr %allocate(@I@ %cap, ptr null, @I@ 0)
+  call void @llvm.memcpy.p0.p0.@I@(ptr %p, ptr %s, @I@ %n, i1 false)
+  call void @carrot.sso.raw(ptr %s, ptr %p, @I@ %n, @I@ %cap)
+  br label %done
+done:
+  ret void
+}
+; Try to reserve enough bytes for a target total. No mutation before a failing allocation.
+define i32 @carrot.sso.reserve(ptr %s, @I@ %need, ptr %allocate, ptr %reallocate, ptr %site, @I@ %site_len) {
+  %too_big = icmp slt @I@ %need, 0
+  br i1 %too_big, label %overflow, label %check
+check:
+  %cap = call @I@ @carrot.sso.cap(ptr %s)
+  %fits = icmp ule @I@ %need, %cap
+  br i1 %fits, label %ok, label %grow
+grow:
+  %n = call @I@ @carrot.sso.len(ptr %s)
+  %small = call i1 @carrot.sso.small(ptr %s)
+  %empty = icmp eq @I@ %cap, 0
+  %compact = or i1 %small, %empty
+  %short = icmp ule @I@ %need, @N@
+  %inline = and i1 %short, %compact
+  br i1 %inline, label %extend, label %heap
+extend:
+  call void @carrot.sso.mark(ptr %s, @I@ %n, @I@ @N@)
+  br label %ok
+heap:
+  %half = lshr @I@ %cap, 1
+  %extra = add @I@ %half, 8
+  %grown = add @I@ %cap, %extra
+  %usable = icmp sge @I@ %grown, %need
+  %newcap = select i1 %usable, @I@ %grown, @I@ %need
+  br i1 %small, label %fresh, label %resize
+fresh:
+  %out = call ptr %allocate(@I@ %newcap, ptr %site, @I@ %site_len)
+  %oom = icmp eq ptr %out, null
+  br i1 %oom, label %refused, label %copy
+copy:
+  call void @llvm.memcpy.p0.p0.@I@(ptr %out, ptr %s, @I@ %n, i1 false)
+  br label %adopt
+resize:
+  %old = load ptr, ptr %s, align 1
+  %resized = call ptr %reallocate(ptr %old, @I@ %newcap, ptr %site, @I@ %site_len)
+  %null = icmp eq ptr %resized, null
+  br i1 %null, label %refused, label %adopt
+adopt:
+  %p = phi ptr [%out, %copy], [%resized, %resize]
+  call void @carrot.sso.raw(ptr %s, ptr %p, @I@ %n, @I@ %newcap)
+  br label %ok
+ok:
+  ret i32 0
+overflow:
+  ret i32 1
+refused:
+  ret i32 2
+}
+define void @carrot.sso.shrink(ptr %s, ptr %release, ptr %resize) {
+  %n = call @I@ @carrot.sso.len(ptr %s)
+  %cap = call @I@ @carrot.sso.cap(ptr %s)
+  %short = icmp ule @I@ %n, @N@
+  br i1 %short, label %small, label %long
+small:
+  %tag = call i1 @carrot.sso.small(ptr %s)
+  br i1 %tag, label %tight, label %move
+tight:
+  call void @carrot.sso.mark(ptr %s, @I@ %n, @I@ %n)
+  ret void
+move:
+  %p = load ptr, ptr %s, align 1
+  call i1 @carrot.sso.init(ptr %s, ptr %p, @I@ %n, @I@ %n)
+  %owned = icmp ne @I@ %cap, 0
+  br i1 %owned, label %free, label %done
+free:
+  call void %release(ptr %p)
+  br label %done
+long:
+  %smaller = icmp ult @I@ %n, %cap
+  br i1 %smaller, label %resize_heap, label %done
+resize_heap:
+  %h = load ptr, ptr %s, align 1
+  %q = call ptr %resize(ptr %h, @I@ %n, ptr null, @I@ 0)
+  call void @carrot.sso.raw(ptr %s, ptr %q, @I@ %n, @I@ %n)
+  br label %done
+done:
+  ret void
+}

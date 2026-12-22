@@ -104,9 +104,9 @@ fn length(own s: String): usize {
 
 - `&x` creates a read-only reference; `&mut x` creates a mutable reference.
   Dereference with `*r`.
-- Borrows are lexical and end at their **last use** in the function.
+- Borrow liveness follows control flow to the holder’s **last use**.
 - `str` and `[T]` are second-class views:
-  - Cannot be stored in struct fields, enum variants, or `List`/`Map` (`E0120`).
+  - Can be stored in ordinary struct fields and enum payloads, with the original owner still borrowed.
   - May derive from multiple borrowed parameters; all possible sources remain borrowed.
     Local or temporary storage still cannot be returned (`E0122`).
   - Cannot outlive a temporary they were taken from (`E0123`): bind the owner
@@ -202,9 +202,7 @@ test "literal-backed spec and owned report row" {
 `LangSpec<str>` and `Option<LangSpec<str>>` are second-class. They can be
 locals, parameters, or return values under the usual view lifetime rules.
 `detect` returns literal views. When returning views into caller-owned text,
-derive them from at most one borrowed parameter. A view-bearing spec cannot
-go into a stored field, an enum payload, a `const`, or a container such as
-`List`, `Map`, `Heap`, or `Shared` (E0120). Use `LangSpec<String>` when you need
+the compiler infers contributing parameters. A view-bearing spec can be stored in a field or enum payload but cannot go into `Shared` (E0120). Use `LangSpec<String>` when you need
 to store the whole spec, or when it must outlive the text it came from.
 
 ## Heap and Shared Ownership
@@ -287,7 +285,7 @@ test "workers share inherited rules and can extend them locally" {
 | `E0110` | Exclusivity violation (a `&mut` arg aliases another arg) | Copy/clone one argument or split into separate steps |
 | `E0111` | Conflicting borrow while a reference is still live | Finish reading the reference before mutating/moving |
 | `E0113` | Mutable use of an immutable binding | Change `let x` to `let mut x` |
-| `E0120` | View (`str`, `[T]`, `&T`) stored in struct/enum/collection | Store owned `String`, `List<T>`, or `Heap<T>` |
+| `E0120` | View placed in storage requiring ownership, e.g. C-layout field / channel | Store owned `String`, `List<T>`, or `Heap<T>` |
 | `E0122` | Returned view points to a local or an owned parameter | Return an owned value, or borrow the parameter (`&T`) |
 | `E0123` | A view bound with `let` outlives the temporary it borrows from (`let t = make().trim()`) | Bind the owner first (`let s = make()`, then `s.trim()`), or own the result (`.to_string()`) |
 

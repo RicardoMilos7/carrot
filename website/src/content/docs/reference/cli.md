@@ -392,6 +392,16 @@ If every machine you deploy to supports x86-64-v3, set
 is a named AArch64 baseline. The compiler checks the target architecture
 but does **not** check the CPU of the machine that eventually runs the binary.
 
+### Inspecting experimental codegen-unit reuse
+
+For a native LLVM **package executable** compiled with library code inline, set
+`CARROT_UNIT_IR_CACHE=1` and `CARROT_TRACE_UNIT_IR=1` to see which directly lowered
+units reuse bitcode on a rebuild. A line such as `unit-ir hit 2` means unit 2
+skipped lowering, not that every stage of the build was cached. Release inlining,
+changed source locations and changes to shared types or flags can invalidate
+multiple units. Leave the feature unset for normal builds; archive/link builds
+aren't opted in by this setting.
+
 ## Comparing remaining safety checks
 
 Use `carrot profile --static app.ct --json -o checks.json` to see which compiled functions still contain

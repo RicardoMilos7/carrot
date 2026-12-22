@@ -124,3 +124,10 @@ fn concrete_field_origins_survive_types_aliases_and_nested_instantiation() {
         assert_eq!(diag.matches("error[").count(), 1, "{diag}");
     }
 }
+
+#[test]
+fn destruction_holds_only_a_view_that_a_destructor_can_read() {
+    let diag = report(include_str!("../../../tests/m06_conventions/holder_observing_drop.ct"));
+    assert_eq!(diag.matches("error[E0123]").count(), 1, "{diag}");
+    assert_eq!(report(include_str!("../../../tests/m06_conventions/holder_borrow_only_drop.ct")), "");
+}
