@@ -175,9 +175,6 @@ parameter forms, the diagnostic table, and idiomatic fixes.
   build other characters from a number (`(27 as u32).to_char()`) or bytes.
 - **An enum value used inside a closure must be `Copy`** (`E0101` otherwise):
   declare `enum Mode: Copy, Eq { ... }`.
-- **`for (_, v) in map.into_iter()` can leak the key** when `v` is a struct
-  (`carrot test` fails with a leak). Use `map.into_values()`, `map.iter()`, or
-  name the key (`(_k, v)`).
 - **`carrot test` runs each test in a fresh, empty temporary directory**, not
   the package root: create fixtures inside the test.
 - **`println(x)` takes a `str`**: a `String` works, a `&String` does not; use
@@ -297,7 +294,7 @@ Read the one that matches the task:
   characters and bytes, and format specifiers.
 - [Collections, Iteration, and Sorting](./references/collections-and-iteration.md):
   `List`, `Map`, `Set`, what a `for` loop binds, when to write `&x`, map
-  iteration without leaks, sorting with `Ordering`, and enums in closures.
+  iteration, sorting with `Ordering`, and enums in closures.
 - [Command-Line Programs](./references/cli-programs.md): the `args` package,
   stdin, TTY detection, environment variables, exit codes, files, child
   processes, and compile-time `embed`.

@@ -110,14 +110,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(())
     }
 
-    /// Drops every scope above `depth`, from the innermost out; used by `break`, `continue`, and `return` (DR6).
-    pub(super) fn drop_scopes_above(&mut self, depth: usize) -> GenResult<()> {
-        for index in (depth..self.scopes.len()).rev() {
-            self.drop_scope(index)?;
-        }
-        Ok(())
-    }
-
     /// Emits a loop's body with its targets: `break` and `continue` go to `break_bb` and `continue_bb`, and a
     /// labeled one finds this loop by `label`. `result` is the slot a `break` value is stored in, for a `loop`
     /// used as a value.
@@ -192,8 +184,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     let latch = poll.map_or(header, |_| this.new_block("while.next"));
                     this.builder.build_unconditional_branch(header).map_err(llvm_err)?;
                     this.builder.position_at_end(header);
+                    // The condition is evaluated once a pass, so its temporaries end with each evaluation (DR5).
+                    let depth = this.temps.len();
+                    this.temps.push(Vec::new());
                     let c = this.expr_mode(cond, Mode::Use)?;
                     let c = this.need_int(c, &Ty::Bool);
+                    this.free_temps_from(depth)?;
+                    this.temps.pop();
                     this.builder.build_conditional_branch(c, body_bb, exit).map_err(llvm_err)?;
                     this.builder.position_at_end(body_bb);
                     this.loop_body(body, latch, exit, label, None)?;

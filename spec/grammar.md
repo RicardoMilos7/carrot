@@ -432,7 +432,8 @@ UnaryExpr     = ( "-" | "!" | "*" | "&" [ "mut" ] ) UnaryExpr | PostfixExpr ;
 PostfixExpr   = Primary { "?" | "." IDENT [ GenericArgs ] | "." "{" Expr "}" | "." INT | "(" [ ArgList ] ")" | "[" Expr "]" } ;
                                                         (* `x.{name}`: a field chosen by a compile-time string, `spec/reflection.md` RFL5 *)
 ArgList       = Arg { "," Arg } [ "," ] ;
-Arg           = [ "mut" ] [ IDENT ":" ] Expr ;          (* `IDENT ":"` names the parameter; "mut" marks an argument passed to a mut parameter before edition 2027 (rule 8.4); at 2027 a borrow is the expression `&x` or `&mut x` *)
+Arg           = [ "mut" ] [ IDENT ":" ] Expr            (* `IDENT ":"` names the parameter; "mut" marks an argument passed to a mut parameter before edition 2027 (rule 8.4); at 2027 a borrow is the expression `&x` or `&mut x` *)
+              | "for" IDENT "in" Expr "{" Expr "}" ;    (* one positional argument per item of `m.params` or `F.params`, `spec/reflection.md` RFL25; the list's expression takes no struct literal *)
 
 Primary       = Literal | PathExpr | "self" | "Self" | "(" ")" | "(" Expr ")" | TupleExpr
               | ArrayExpr | StructLiteral | ReflectLiteral | Block | ClosureExpr | IfExpr | MatchExpr | LoopExpr | WhileExpr

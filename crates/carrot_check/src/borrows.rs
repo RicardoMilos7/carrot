@@ -503,6 +503,7 @@ impl<'a> Checker<'a> {
             }
             tir::Stmt::Expr(e) => self.expr(e, Mode::Move),
         }
+        self.end_scoped_loans(stmt, start);
         // Any loan created by this statement that no used binding holds and no scoped task pinned ends with the
         // statement (RF2 / DR5), even inside a nested block whose statements share `self.stmt`.
         let mut i = start;
@@ -510,6 +511,39 @@ impl<'a> Checker<'a> {
             let loan = &self.loans[i];
             let held = loan.holders.iter().any(|h| self.last_use[h.0].is_some());
             if !loan.pinned && !held {
+                self.loans.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Ends the loans a statement created that only bindings of its own inner scopes hold: an `if let` or `match`
+    /// arm, or a block's `let`, inside it. They are out of scope after it, also when it is nested and shares the
+    /// top-level index of the statements that follow it (RF2). A statement that stores into a view held outside
+    /// keeps them.
+    fn end_scoped_loans(&mut self, stmt: &tir::Stmt, start: usize) {
+        if self.loans.len() == start {
+            return;
+        }
+        let mut inner = InnerBindings { locals: self.locals, bound: Vec::new(), stored: Vec::new() };
+        match stmt {
+            tir::Stmt::Let(_, init, else_block) => {
+                inner.expr(init);
+                if let Some(else_block) = else_block {
+                    inner.block(else_block);
+                }
+            }
+            tir::Stmt::Expr(e) => inner.expr(e),
+        }
+        let InnerBindings { bound, stored, .. } = inner;
+        if stored.iter().any(|root| !bound.contains(root)) {
+            return;
+        }
+        let mut i = start;
+        while i < self.loans.len() {
+            let loan = &self.loans[i];
+            if !loan.pinned && !loan.holders.is_empty() && loan.holders.iter().all(|h| bound.contains(h)) {
                 self.loans.remove(i);
             } else {
                 i += 1;
@@ -1377,6 +1411,30 @@ enum Mode {
 
 /// The bindings of a pattern whose value is a view of the initializer: view bindings, and bindings of a
 /// second-class type (which are copies of a reference).
+/// What a statement binds in scopes of its own, and the second-class locals it stores into.
+struct InnerBindings<'a> {
+    locals: &'a [tir::Local],
+    bound: Vec<LocalId>,
+    stored: Vec<LocalId>,
+}
+
+impl tir::visit::Visit for InnerBindings<'_> {
+    fn expr(&mut self, e: &tir::Expr) {
+        if let tir::ExprKind::Assign(place, value) = &e.kind
+            && value.ty.is_second_class()
+            && let Some((root, _, _)) = carrot_tir::place::tir_place(place)
+            && self.locals[root.0].ty.is_second_class()
+        {
+            self.stored.push(root);
+        }
+        tir::visit::walk_expr(self, e);
+    }
+
+    fn pat(&mut self, p: &Pat) {
+        view_bindings(p, self.locals, &mut self.bound);
+    }
+}
+
 fn view_bindings(pat: &Pat, locals: &[tir::Local], out: &mut Vec<LocalId>) {
     match pat {
         Pat::Wild | Pat::Bool(_) | Pat::Int(_) | Pat::Char(_) | Pat::Str(_) | Pat::Range(..) => {}

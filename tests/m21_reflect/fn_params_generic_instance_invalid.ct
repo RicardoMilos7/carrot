@@ -1,0 +1,20 @@
+//@ compile-fail
+
+// A generic instance that only a function type names is that type in a `const assert` over its parameters, so a
+// false one is E0226 (spec/reflection.md, RFL26).
+
+interface Tag {}
+
+struct S<T> {
+    x: T,
+}
+
+fn check<F>() {
+    for p in F.params {
+        const assert(implements<p.Type, Tag>(), "a parameter is tagged") //~ E0226
+    }
+}
+
+fn main() {
+    check<Fn(S<i32>)>()
+}

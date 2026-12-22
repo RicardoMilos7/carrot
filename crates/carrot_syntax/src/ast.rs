@@ -987,6 +987,9 @@ pub enum ExprKind {
     /// `recv.{name}`: a field chosen by a compile-time string, for derive bodies and a `for` over
     /// `Type.fields` (`spec/reflection.md`, RFL5).
     DynField(Box<Expr>, Box<Expr>),
+    /// `for p in m.params { extract<p.Type>(req)? }` as an entry of an argument list (`spec/reflection.md`, RFL25).
+    /// Only a call's argument is one.
+    EachArg(Box<EachArg>),
     /// `recv.name<T>`: type arguments on a member, as in `x.downcast<Circle>()` (spec/existentials.md, AN6).
     TypeArgs(Box<Expr>, Vec<Type>),
     TupleField(Box<Expr>, u32, Span),
@@ -1154,6 +1157,20 @@ pub struct FieldInit {
     /// `for f in Type.fields { .{f.name}: value }`: one field per item of an unrolled reflection loop
     /// (`spec/reflection.md`, RFL14). `name` is then the loop variable and `value` the value written for each item.
     pub each: Option<Box<EachField>>,
+}
+
+/// The entry `for <var> in <iter> { <value> }` of an argument list: one positional argument per item of a
+/// reflection list (`spec/reflection.md`, RFL25).
+#[derive(Debug, Clone)]
+pub struct EachArg {
+    /// The loop variable.
+    pub var: Ident,
+    /// The reflection list: `method.params` or `F.params`.
+    pub iter: Expr,
+    /// The argument written for each item.
+    pub value: Expr,
+    /// `None` as written. The checker expands the entry into one copy per item and gives each its position.
+    pub index: Option<u32>,
 }
 
 /// The loop of a reflective field initializer: `for <var> in <iter> { .{<name>}: <value> }` (RFL14).

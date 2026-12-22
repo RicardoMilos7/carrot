@@ -135,6 +135,17 @@ priv unsafe fn merge_sort_rec<T, F: FnMut(&T, &T): Ordering>(
     }
 }
 
+/// The stable sort of the `n` initialized elements at `ptr`, for `[T].sort_by`. It allocates a scratch buffer of
+/// `n / 2` elements. Runs of at most `INSERTION_THRESHOLD` elements are insertion sorted.
+priv unsafe fn sort_raw<T, F: FnMut(&T, &T): Ordering>(ptr: CPtr<T>, n: usize, f: &mut F) {
+    if n <= INSERTION_THRESHOLD {
+        unsafe { insertion_sort_ptr(ptr, 0, n, f) }
+        return
+    }
+    let scratch = List<T>.with_capacity(n / 2)
+    unsafe { merge_sort_rec(ptr, scratch.ptr, 0, n, f) }
+}
+
 priv unsafe fn merge_if_needed<T, F: FnMut(&T, &T): Ordering>(
     ptr: CPtr<T>,
     scratch: CPtr<T>,

@@ -72,6 +72,9 @@ pub(crate) struct AnnotationUse {
     pub(crate) decl: u64,
     /// For an annotation on a function, the span of the function's name, which finds it from a `FuncId` (RFL22).
     pub(crate) func: Option<Span>,
+    /// For an annotation on a parameter of a method, the parameter's position without the receiver; `func` is then
+    /// the method's name (RFL24).
+    pub(crate) param: Option<u32>,
     /// The hidden constant that holds its value.
     pub(crate) value: ConstId,
 }
@@ -385,8 +388,7 @@ impl<'t> Sema<'t> {
                     }
                 }
             }
-            // A method's and an interface's annotations are checked and evaluated, but reflection has no member that
-            // reads them yet (RFL18).
+            // A function's annotations are found by the span of its name (RFL22).
             ast::Item::Fn(f) => {
                 let key = decl_key(&["fn", &owner(&f.name.name)]);
                 let first = self.globals.annotation_uses.len();
@@ -402,11 +404,23 @@ impl<'t> Sema<'t> {
                 }
             }
             ast::Item::Impl(imp) => {
+                // Two types' methods share their names, so a method's annotations are found by where its name is
+                // written, and `Type.methods` reads them by that (RFL23, RFL24).
+                let module_name = self.globals.modules[module].path.join(".");
                 for m in &imp.methods {
+                    let at = m.name.span.lo.to_string();
                     if !m.annotations.is_empty() {
-                        let q = self.globals.qualified(module, &m.name.name);
-                        let key = decl_key(&["fn", &q]);
-                        self.annotate(module, &m.annotations, "fn", key, diags);
+                        let key = decl_key(&["method", &module_name, &at]);
+                        self.annotate_method(module, &m.annotations, "fn", key, m.name.span, None, diags);
+                    }
+                    let params = m.params.iter().filter(|p| !matches!(p.kind, ast::ParamKind::SelfParam));
+                    for (i, param) in params.enumerate() {
+                        if param.annotations.is_empty() {
+                            continue;
+                        }
+                        let key = decl_key(&["param", &module_name, &at, &i.to_string()]);
+                        let position = Some(i as u32);
+                        self.annotate_method(module, &param.annotations, "param", key, m.name.span, position, diags);
                     }
                 }
             }
@@ -415,6 +429,26 @@ impl<'t> Sema<'t> {
                 self.annotate(module, &i.annotations, "interface", key, diags);
             }
             _ => {}
+        }
+    }
+
+    /// [`Self::annotate`] for a method or one of its parameters, which `func` and `param` find.
+    #[allow(clippy::too_many_arguments)]
+    fn annotate_method(
+        &mut self,
+        module: usize,
+        list: &'t [ast::Annotation],
+        target: &str,
+        decl: u64,
+        func: Span,
+        param: Option<u32>,
+        diags: &mut Diagnostics,
+    ) {
+        let first = self.globals.annotation_uses.len();
+        self.annotate(module, list, target, decl, diags);
+        for u in &mut self.globals.annotation_uses[first..] {
+            u.func = Some(func);
+            u.param = param;
         }
     }
 
@@ -493,7 +527,13 @@ impl<'t> Sema<'t> {
                 span: a.span,
             };
             let value = self.push_hidden_const(decl_ast, const_name, module);
-            self.globals.annotation_uses.push(AnnotationUse { annotation: index, decl, func: None, value });
+            self.globals.annotation_uses.push(AnnotationUse {
+                annotation: index,
+                decl,
+                func: None,
+                param: None,
+                value,
+            });
         }
         for (k, &(index, span)) in seen.iter().enumerate() {
             let info = &self.globals.annotations[index];

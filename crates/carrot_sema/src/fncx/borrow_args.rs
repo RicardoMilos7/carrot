@@ -267,6 +267,11 @@ impl FnCx<'_> {
     /// wrote itself, the argument is checked as an expression and the markers are checked by the caller; from
     /// edition 2027 on it is checked as its parameter takes it (BP3).
     pub(super) fn call_arg(&mut self, name: &str, p: &ParamSig, a: &ast::Arg, hint: Option<&Ty>) -> tir::Expr {
+        // One copy of a `for` entry is the argument it writes, checked with the loop variable bound (RFL25).
+        if let ast::ExprKind::EachArg(each) = &a.expr.kind {
+            let written = ast::Arg { expr: each.value.clone(), ..a.clone() };
+            return self.with_each_item(each, a.expr.span, |cx| cx.call_arg(name, p, &written, hint));
+        }
         if !self.explicit_borrows() {
             let e = self.expr_arg(&a.expr, hint, p.mut_param);
             self.deprecated_call_arg(p, a, &e);

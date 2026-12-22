@@ -548,7 +548,9 @@ fn check_library<'a>(
     Some(sema)
 }
 
-/// The last round (CL11): the packages of `packages` after the libraries, on top of the library rounds' `sema`.
+/// The last round (CL11): the packages of `packages` after the libraries, on top of the library rounds' `sema`. With
+/// the program, the first layer whose frozen bodies read annotations at run time of which a later package writes more
+/// (`spec/reflection.md`, RFL18), if one does: that layer must be checked together with the package that writes them.
 fn program_round<'a>(
     mut sema: Sema<'a>,
     packages: &'a [Package<'a>],
@@ -556,7 +558,7 @@ fn program_round<'a>(
     mode: EntryMode,
     diags: &mut Diagnostics,
     cache: &mut CheckCache,
-) -> Option<Program> {
+) -> Option<(Program, Option<usize>)> {
     sema.library = false;
     sema.mode = mode;
     sema.start = sema.round_start();
@@ -566,7 +568,8 @@ fn program_round<'a>(
     sema.entry = sema.first_module_of(entry_package) + entry_module;
     sema.declare_all(diags);
     let (functions, consts, closures) = sema.settle(diags, cache)?;
-    Some(sema.finish(functions, consts, closures, diags))
+    let stale = sema.stale_value_queries();
+    Some((sema.finish(functions, consts, closures, diags), stale))
 }
 
 /// The check in rounds (`spec/ctlib.md`, CL11): each library of the program on top of the ones before it, its bodies
@@ -591,13 +594,26 @@ fn run_rounds<'a>(
     }
     let sema_start = std::time::Instant::now();
     let (reordered, new_index, chain) = libraries_first(packages, sources)?;
-    let mut library_cache = cache.detached();
-    let (sema, count) =
-        library_rounds(&reordered, &chain, chain.keys.len(), traces, sources, memory, &mut library_cache)?;
     let entry = (new_index[entry_package], entry_module);
-    let (keys, rest) = (&chain.keys[..count], &reordered[count..]);
-    cache.begin(|| cache::declaration_fingerprint(keys, rest, true, entry, mode, traces, sources));
-    let r = program_round(sema, &reordered, entry, mode, diags, cache)?;
+    let mut layers = chain.keys.len();
+    let r = loop {
+        let mut library_cache = cache.detached();
+        let (sema, count) = library_rounds(&reordered, &chain, layers, traces, sources, memory, &mut library_cache)?;
+        let (keys, rest) = (&chain.keys[..count], &reordered[count..]);
+        cache.begin(|| cache::declaration_fingerprint(keys, rest, true, entry, mode, traces, sources));
+        let mut round_diags = Diagnostics::default();
+        let (r, stale) = program_round(sema, &reordered, entry, mode, &mut round_diags, cache)?;
+        match stale {
+            // A library reads at run time the annotations the program writes: its bodies are checked again with them.
+            Some(layer) if layer < count && layer > 0 => layers = layer,
+            // `std` declares no annotation and reads none, so there is always a layer to keep.
+            Some(_) => return None,
+            None => {
+                diags.absorb(round_diags);
+                break r;
+            }
+        }
+    };
     let bodies_time = cache.stats().check_bodies_time;
     cache.record_timings(sema_start.elapsed().saturating_sub(bodies_time), bodies_time);
     Some(r)

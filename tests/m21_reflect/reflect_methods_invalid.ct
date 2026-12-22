@@ -1,0 +1,39 @@
+//@ compile-fail
+
+// `methods` is reserved on every type (E0231), only a struct and an enum have methods (E0230), the list of a method's
+// parameters exists only on the loop variable (E0232), and `break` cannot leave the unrolled loop (E0220)
+// (spec/reflection.md, RFL23, RFL24).
+
+struct Point {
+    x: i32,
+}
+
+Point {
+    fn methods(): i32 { //~ E0231
+        0
+    }
+
+    fn x(&self): i32 {
+        self.x
+    }
+}
+
+enum Tool {
+    methods, //~ E0231
+    Other,
+}
+
+fn main() {
+    let count = i32.methods //~ E0230
+    let methods = Point.methods
+    for m in methods {
+        for p in m.params { //~ E0232
+            println(p.name)
+        }
+        let kind = m.Return //~ E0232
+    }
+    for m in Point.methods {
+        let value = m.Return //~ E0003
+        break //~ E0220
+    }
+}

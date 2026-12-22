@@ -1,0 +1,32 @@
+//@ run
+//> f m
+//> g none
+//> x true
+//> y false
+
+// A function of one package that is not generic sees the annotations another package writes on the value it is given
+// (spec/reflection.md, RFL18).
+
+use lib.{tag, tag_of, tagged}
+
+struct S {
+    #[tag("f")]
+    x: i32,
+    y: i32,
+}
+
+S {
+    #[tag("m")]
+    fn f(&self) {}
+
+    fn g(&self) {}
+}
+
+fn main() {
+    for m in S.methods {
+        println("{} {}", m.name, tag_of(m))
+    }
+    for f in S.fields {
+        println("{} {}", f.name, tagged(f))
+    }
+}

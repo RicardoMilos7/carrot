@@ -1,0 +1,69 @@
+//@ run
+//> handle: 3 params
+//>   0 id i32 Own default=false skipped
+//>   1 name String Ref default=false
+//>   2 out std.list.List<i32> Mut default=true
+//> words: 2 params
+//>   0 text str Own default=false
+//>   1 items [i32] Own default=false
+//> types 4 24
+//> marked name
+
+// `for p in m.params` is unrolled over a method's parameters without the receiver (spec/reflection.md, RFL24):
+// name, type with a reference removed, convention, whether it has a default, and its annotations.
+
+annotation skip on param
+
+annotation mark on param {
+    label: str,
+}
+
+struct Api {}
+
+Api {
+    fn handle(&self, #[skip] id: i32, #[mark("name")] name: &String, out: &mut List<i32>, limit: i32 = 10) {}
+
+    fn words(text: str, items: [i32]) {}
+}
+
+fn main() {
+    for m in Api.methods {
+        if m.name == "handle" {
+            println("handle: {} params", m.arity - 1)
+            for p in m.params {
+                if p.index < 3 {
+                    println(
+                        "  {} {} {} {:?} default={}{}",
+                        p.index,
+                        p.name,
+                        p.type_name,
+                        p.convention,
+                        p.index == 2,
+                        if p.has<skip>() { " skipped" } else { "" },
+                    )
+                }
+            }
+        } else {
+            println("words: {} params", m.arity)
+            for p in m.params {
+                println("  {} {} {} {:?} default={}", p.index, p.name, p.type_name, p.convention, p.has_default)
+            }
+        }
+    }
+    for m in Api.methods {
+        if m.name == "handle" {
+            let mut size: usize = 0
+            for p in m.params {
+                if p.name == "id" || p.name == "limit" {
+                    size += p.Type.size
+                }
+            }
+            println("types {} {}", m.params.len(), String.size)
+            for p in m.params {
+                if p.has<mark>() {
+                    println("marked {}", p.get<mark>().unwrap().label)
+                }
+            }
+        }
+    }
+}

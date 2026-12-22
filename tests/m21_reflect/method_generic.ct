@@ -1,0 +1,108 @@
+//@ run
+//> Pair<i32>: sum=3
+//> Pair<String>: joined=ab
+//> identity is generic, returns U
+//> Box: 2 methods
+//> Box<bool>: get -> &bool
+//> Wrapper reflects: Wrapper<Marker> show
+//> generic walk: ping pong
+
+// Methods of generic types are listed with the instance's types, a method with type parameters of its own keeps
+// them, and a body generic in `T` sees the methods of each instance (spec/reflection.md, RFL23).
+
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+Pair<i32> {
+    fn sum(&self): i32 {
+        self.a + self.b
+    }
+}
+
+Pair<String> {
+    fn joined(&self): String {
+        format("{}{}", self.a, self.b)
+    }
+}
+
+struct Box<T> {
+    value: T,
+}
+
+Box<T> {
+    fn get(&self): &T {
+        &self.value
+    }
+
+    fn identity<U>(&self, u: U): U {
+        u
+    }
+}
+
+interface Describe {
+    fn describe(): String {
+        let mut out = String.from("")
+        for m in Self.methods {
+            out.push_str(format("{} {}", Self.name, m.name).as_str())
+        }
+        out
+    }
+}
+
+struct Marker : Describe {}
+
+struct Wrapper<T> : Describe {
+    value: T,
+}
+
+Wrapper<T> {
+    fn show(&self) {}
+}
+
+struct Game {}
+
+Game {
+    fn ping(): str {
+        "ping"
+    }
+
+    fn pong(): str {
+        "pong"
+    }
+}
+
+fn walk<T>(): String {
+    let mut out = String.from("generic walk:")
+    for m in T.methods {
+        out.push_str(" ")
+        out.push_str(T.{m.name}())
+    }
+    out
+}
+
+fn main() {
+    let ints = Pair<i32> { a: 1, b: 2 }
+    for m in Pair<i32>.methods {
+        println("Pair<i32>: {}={}", m.name, ints.{m.name}(for p in m.params { 0 }))
+    }
+    let texts = Pair<String> { a: String.from("a"), b: String.from("b") }
+    for m in Pair<String>.methods {
+        println("Pair<String>: {}={}", m.name, texts.{m.name}(for p in m.params { 0 }))
+    }
+    let boxed = Box<bool> { value: true }
+    for m in Box<bool>.methods {
+        if m.is_generic {
+            println("{} is generic, returns {}", m.name, m.return_name)
+        }
+    }
+    println("Box: {} methods", Box<bool>.methods.len())
+    for m in Box<bool>.methods {
+        if m.name == "get" {
+            println("Box<bool>: {} -> {}", m.name, m.Return.name)
+        }
+    }
+    println("Wrapper reflects: {}", Wrapper<Marker>.describe())
+    println(walk<Game>())
+}

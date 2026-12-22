@@ -13,8 +13,13 @@ use fmt.{Debug, Formatter}
 use iter.{FromIterator, Iterable, Iterator, list_from_iter, list_from_iter_with_list}
 use marker.{Send, Sync}
 use mem.drop
+use reflect.TypeKind
 use set.Set
 use slice.{contains, sort}
+
+c {
+    priv fn memcpy(dst: CPtr<u8>, src: CPtr<u8>, n: usize): CPtr<u8>
+}
 
 /// A growable, owned array. `A` is where its buffer comes from (`Global` unless it was made with `new_in`).
 ///
@@ -885,7 +890,19 @@ where
     /// assert_eq(l.len(), 2)
     /// ```
     fn extend_from_slice(&mut self, values: [T]) {
-        self.reserve(values.len())
+        let n = values.len()
+        self.reserve(n)
+        // A primitive's clone is its bytes, so the whole slice is copied at once.
+        if T.kind == TypeKind.Int || T.kind == TypeKind.Float || T.kind == TypeKind.Bool || T.kind == TypeKind.Char {
+            if n > 0 {
+                unsafe {
+                    let dst = (self.ptr + self.len) as CPtr<u8>
+                    let _ = memcpy(dst, &values[0] as CPtr<T> as CPtr<u8>, n * T.size())
+                }
+                self.len = self.len + n
+            }
+            return
+        }
         for x in values {
             let item = x.clone()
             // The reservation covers the whole slice. Keep len at the initialized prefix,

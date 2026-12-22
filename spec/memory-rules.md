@@ -215,6 +215,9 @@ Tests: `m06_conventions/unit/src/references_basic`.
 **RF2 Liveness.** A borrow is live from where it is created to the last use of the reference or of any value derived
 from it. It is not tied to a scope. Stage 0 computes liveness per top-level statement, so a use anywhere inside a loop
 keeps the loan live for the whole loop; that is conservative, not a full CFG analysis.
+A loan held only by bindings of a scope inside a statement (an `if let` or `match` arm, a block's `let`) ends with
+that statement, also when it is nested in a larger one, unless the statement stores a view into a binding outside
+(`m05_ownership/nested_block_borrow_ends`, `m05_ownership/nested_block_borrow_stored` (E0111)).
 For a plain boolean `if` whose condition consists only of known built-in reads, views, and scalar predicates,
 a temporary loan created in the condition and held by no binding or task ends once the **whole** condition
 has been evaluated, before either branch. This also applies to such an `if` inside a loop; it changes
@@ -440,17 +443,24 @@ Tests: `m05_ownership/unit/src/move_and_reinit`, `m05_ownership/overwrite_drop_f
 `let` statement itself. Reading a field of a temporary does not extend its life; moving a field, constant element, or
 `Heap` pointee out of a temporary drops only the remaining unmoved parts at the end of the statement in field or index
 order (DR7). `let _ = e` does not bind, so `e` is a temporary. `let _x = e` binds. The temporaries of a block's tail
-expression are dropped when that expression finishes, before the block's locals.
+expression are dropped when that expression finishes, before the block's locals. The condition of a `while` is a
+statement of its own for this: its temporaries are dropped at the end of each evaluation of it.
 Tests: `m05_ownership/unit/src/drop_temporaries`, `m05_ownership/unit/src/drop_block_tail`,
 `m05_ownership/unit/src/drop_discarded_tail`, `m05_ownership/unit/src/drop_params_and_let_underscore`,
-`m05_ownership/unit/src/move_temp_field`, `m05_ownership/move_temp_field_leaks`.
+`m05_ownership/unit/src/move_temp_field`, `m05_ownership/move_temp_field_leaks`,
+`m05_ownership/unit/src/loop_temporaries`, `m05_ownership/unit/src/discarded_pattern_parts`.
 
 **DR6 Early exits.** `return`, `break`, `continue`, and `?` drop every initialized value in the scopes being left, in reverse
 order, before control transfers. A returned value is computed before the drops run, and so is a `break` value (which
 the loop then gives back). A labeled `break 'l` or `continue 'l`
 leaves every loop between it and the loop labeled `'l`, and drops the scopes of all of them, innermost first (issue #275).
+An early exit from the middle of an expression also drops what the statement has built and not yet handed over: the
+parts already evaluated of a struct, tuple, variant, or array literal, the arguments of a call that has not been made,
+the operand before the one that leaves, and the value of an assignment whose place leaves (`list[f()?] = value`).
+These temporaries are newer than the locals declared before the statement, so they drop before them.
 Tests: `m02_basics/unit/src/labeled_loops` (the drops of a labeled `break` and of a labeled `continue`).
-Tests: `m05_ownership/unit/src/drop_early_return`, `m09_stdlib/unit/src/question_and_from`.
+Tests: `m05_ownership/unit/src/drop_early_return`, `m05_ownership/unit/src/drop_partial_literal`,
+`m09_stdlib/unit/src/question_and_from`.
 
 **DR7 Partial and conditional moves.** Remaining fields of a partially moved owner are dropped at its scope end (in field order;
 an array or `List` drops its remaining elements in index order, and a `Heap` drops the remaining pointee fields and frees).

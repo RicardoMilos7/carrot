@@ -254,6 +254,16 @@ impl Parser<'_> {
                             self.unexpected("an argument or `)`");
                             break;
                         }
+                        // `for p in m.params { expr }`: one argument per item (`spec/reflection.md`, RFL25). A `for`
+                        // loop is not an expression, so the keyword cannot start anything else here.
+                        if self.at(&TokenKind::For) {
+                            let expr = self.each_arg()?;
+                            args.push(Arg { name: None, mut_marker: false, synthetic: false, mut_span: None, expr });
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                            continue;
+                        }
                         let mut_span = self.at(&TokenKind::Mut).then(|| self.bump().span);
                         // `name: value` names the parameter this argument fills (spec/arguments.md, AG4).
                         // Inside an argument list, an identifier followed by `:` cannot start any other
@@ -617,6 +627,19 @@ impl Parser<'_> {
         let TokenKind::Label(name) = self.kind().clone() else { return None };
         let span = self.bump().span;
         Some(Ident { name, span })
+    }
+
+    /// `for p in method.params { value }` inside an argument list (`spec/reflection.md`, RFL25).
+    fn each_arg(&mut self) -> PResult<Expr> {
+        let start = self.expect(&TokenKind::For)?.span;
+        let var = self.ident("a loop variable")?;
+        self.expect(&TokenKind::In)?;
+        let iter = self.expr_r(Restriction::NoStructLiteral)?;
+        self.open(&TokenKind::LBrace, true)?;
+        let value = self.expr()?;
+        let close = self.close(&TokenKind::RBrace)?;
+        let span = start.to(close.span);
+        Ok(Expr { kind: ExprKind::EachArg(Box::new(EachArg { var, iter, value, index: None })), span })
     }
 
     /// `for f in Type.fields { .{f.name}: value }` inside a struct literal (`spec/reflection.md`, RFL14).

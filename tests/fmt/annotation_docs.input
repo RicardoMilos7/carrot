@@ -1,0 +1,34 @@
+#[mark]
+/// Struct between.
+struct S {
+    #[mark]
+    /// Field between.
+    a: i32,
+    #[mark] b: i32,
+}
+
+S {
+    /// Above.
+    #[mark]
+    /// Between doc.
+    fn g(&self) {}
+
+    #[mark]
+    #[other]
+    /// Two lists.
+    priv const K: i32 = 1
+}
+
+enum E {
+    #[mark]
+    /// Variant.
+    A,
+}
+
+#[mark]
+/// Free between.
+fn main(
+    #[mark]
+    /// Parameter.
+    x: i32,
+) {}

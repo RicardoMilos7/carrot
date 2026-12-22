@@ -70,11 +70,15 @@ priv struct Reactor : C {
     io: CPtr<u8>,
     lock: CPtr<u8>,
     timers: CPtr<Timer>,
+    /// The latest deadline: a new one is usually later than all, so the list is searched from this end.
+    last_timer: CPtr<Timer>,
     started: usize,
     /// The descriptors being waited on, one node per `wait_ready` call, guarded by `lock` (IO9: one wait per
-    /// descriptor).
-    claims: CPtr<FdClaim>,
+    /// descriptor): `CLAIM_CHAINS` chains by descriptor, so a wait does not look through all the others.
+    claims: CPtr<CPtr<FdClaim>>,
 }
+
+priv const CLAIM_CHAINS: usize = 4096
 
 /// One descriptor a `wait_ready` call holds, on that call's stack.
 priv struct FdClaim : C {
@@ -104,8 +108,10 @@ priv fn reactor(): CPtr<Reactor> {
         (*r).io = __io_new()
         (*r).lock = __mutex_new()
         (*r).timers = CPtr.null()
+        (*r).last_timer = CPtr.null()
         (*r).started = 1
-        (*r).claims = CPtr.null()
+        // Zeroed memory is a table of empty chains.
+        (*r).claims = calloc(CLAIM_CHAINS, CPtr<FdClaim>.size()) as CPtr<CPtr<FdClaim>>
         __io_global_set(r as CPtr<u8>)
         __spin_unlock()
         // The thread is started outside the creation lock: it may need the scheduler's lock, which is taken under
@@ -165,31 +171,27 @@ priv fn wait_io(fd: i64, events: i32, timeout_nanos: u64): i32 {
 /// `wait_io`, which also stores the operating system's code in `failure` when the reactor cannot watch `fd`. The
 /// code is read right after the failed registration, before anything else can overwrite it. Both readiness bits
 /// (`events == 3`) are only passed on Linux and Windows, whose facilities watch both with one registration.
+///
+/// The registration is made without the scheduler's lock: an event that comes before this task has parked marks the
+/// waiter notified, and it does not block. Each system reports the event to a `poll` already waiting, so the reactor
+/// is not woken for a registration.
 priv fn wait_events(fd: i64, events: i32, timeout_nanos: u64, failure: &mut i32): i32 {
     unsafe {
         let r = reactor()
         let wait = new_wait(fd)
-        sched_lock()
-        if timeout_nanos > 0 {
-            let deadline = (__clock(1) as u64) + timeout_nanos
-            timer_add(r, (&wait) as CPtr<Wait>, deadline)
-        }
         if fd >= 0 {
             let watched = __io_watch((*r).io, fd, events, (&wait) as CPtr<u8>)
             if watched != 0 {
                 *failure = last_os_error()
-                __mutex_lock((*r).lock)
-                timer_unlink(r, (&wait) as CPtr<Wait>)
-                __mutex_unlock((*r).lock)
-                sched_unlock()
                 waiter_free(wait.waiter)
                 return -1
             }
-            // The reactor may be waiting with a poll set taken before this registration. epoll and kqueue wake
-            // when one is added, but `WSAPoll` keeps waiting on the set it was given, so the reactor is woken
-            // explicitly to take a fresh one.
-            __io_wake((*r).io)
         }
+        if timeout_nanos > 0 {
+            let deadline = (__clock(1) as u64) + timeout_nanos
+            timer_add(r, (&wait) as CPtr<Wait>, deadline)
+        }
+        sched_lock()
         waiter_block(wait.waiter)
         waiter_free(wait.waiter)
         match wait.claimed {
@@ -226,35 +228,42 @@ priv fn next_timeout(r: CPtr<Reactor>): i64 {
     }
 }
 
-/// Links a timer for `w`. The caller holds the scheduler's lock, and the reactor is woken so it recomputes its
-/// timeout.
+/// Links a timer for `w`, unless an event claimed the wait already: the record is then about to be freed. The
+/// reactor is woken when the new deadline is the earliest, so it shortens its wait.
 priv fn timer_add(r: CPtr<Reactor>, w: CPtr<Wait>, deadline: u64) {
     unsafe {
         let node = __alloc(Timer.size(), 8) as CPtr<Timer>
         (*node).deadline = deadline
         (*node).wait = w
-        (*node).prev = CPtr.null()
-        (*node).next = CPtr.null()
         __mutex_lock((*r).lock)
-        let mut cur = (*r).timers
-        let mut prev: CPtr<Timer> = CPtr.null()
-        while !cur.is_null() && (*cur).deadline <= deadline {
-            prev = cur
-            cur = (*cur).next
+        if (*w).claimed != 0 {
+            __mutex_unlock((*r).lock)
+            __dealloc(node as CPtr<u8>, Timer.size(), 8)
+            return
         }
-        (*node).next = cur
+        let mut prev = (*r).last_timer
+        while !prev.is_null() && (*prev).deadline > deadline {
+            prev = (*prev).prev
+        }
+        let next = if prev.is_null() { (*r).timers } else { (*prev).next }
         (*node).prev = prev
-        if !cur.is_null() {
-            (*cur).prev = node
+        (*node).next = next
+        if next.is_null() {
+            (*r).last_timer = node
+        } else {
+            (*next).prev = node
         }
-        if prev.is_null() {
+        let earliest = prev.is_null()
+        if earliest {
             (*r).timers = node
         } else {
             (*prev).next = node
         }
         (*w).timer = node as CPtr<u8>
         __mutex_unlock((*r).lock)
-        __io_wake((*r).io)
+        if earliest {
+            __io_wake((*r).io)
+        }
     }
 }
 
@@ -270,7 +279,9 @@ priv fn timer_unlink(r: CPtr<Reactor>, w: CPtr<Wait>) {
         } else {
             (*(*node).prev).next = (*node).next
         }
-        if !(*node).next.is_null() {
+        if (*node).next.is_null() {
+            (*r).last_timer = (*node).prev
+        } else {
             (*(*node).next).prev = (*node).prev
         }
         (*w).timer = CPtr.null()
@@ -294,7 +305,9 @@ priv fn expire_timers(r: CPtr<Reactor>) {
                 break
             }
             (*r).timers = (*head).next
-            if !(*head).next.is_null() {
+            if (*head).next.is_null() {
+                (*r).last_timer = CPtr.null()
+            } else {
                 (*(*head).next).prev = CPtr.null()
             }
             let w = (*head).wait
@@ -614,6 +627,30 @@ fn wait_ready(fd: RawFd, interest: Interest, timeout: Option<Duration>): Result<
     result
 }
 
+/// `wait_ready` for `std.net`, right after an operation on its own non-blocking socket returned `EAGAIN`. The
+/// registration reports a socket that is ready already, and the caller retries its operation, so neither probe of
+/// `wait_ready` is needed: a wait costs the registration alone.
+priv fn wait_would_block(fd: RawFd, interest: Interest, timeout: Option<Duration>): Result<(), IoError> {
+    let mut left: u64 = 0
+    if timeout.is_some() {
+        left = timeout.unwrap().as_nanos().max(1)
+    }
+    let r = unsafe { reactor() }
+    let mut claim = unsafe { FdClaim { fd: fd, next: CPtr.null() } }
+    let claimed = unsafe { claim_fd(r, (&mut claim) as CPtr<FdClaim>) }
+    if !claimed {
+        return Result.Err(fd_error("wait for", fd, IoErrorKind.ResourceBusy, Option.None))
+    }
+    let mut failure: i32 = 0
+    let status = wait_for(fd, interest, left, &mut failure)
+    unsafe { release_fd(r, fd) }
+    match status {
+        0 => Result.Ok(()),
+        1 => Result.Err(fd_error("wait for", fd, IoErrorKind.TimedOut, Option.None)),
+        _ => Result.Err(os_failure("wait for", fd, failure)),
+    }
+}
+
 /// Puts `fd` in non-blocking mode (`on`) or back in blocking mode (`spec/io.md`, IO9): `fcntl` with `O_NONBLOCK` on
 /// Linux and macOS, `ioctlsocket` with `FIONBIO` on Windows, where only a socket can be non-blocking and anything else
 /// is `IoErrorKind.Unsupported`. The errors are `IoError.Net` with the operation `set non-blocking mode on`.
@@ -799,11 +836,18 @@ priv fn probe(fd: RawFd, interest: Interest): Result<Ready, IoError> {
     }
 }
 
+/// The chain of `fd` in the claim table. A Windows `SOCKET` is a multiple of 4.
+priv fn claim_chain(r: CPtr<Reactor>, fd: RawFd): CPtr<CPtr<FdClaim>> {
+    let word = if os == Os.Windows { fd / 4 } else { fd }
+    unsafe { (*r).claims + (word as usize % CLAIM_CHAINS) }
+}
+
 /// Records that a `wait_ready` call waits on `claim`'s descriptor, or returns false when another call already does.
 priv fn claim_fd(r: CPtr<Reactor>, claim: CPtr<FdClaim>): bool {
     unsafe {
         __mutex_lock((*r).lock)
-        let mut cur = (*r).claims
+        let chain = claim_chain(r, (*claim).fd)
+        let mut cur = *chain
         while !cur.is_null() {
             if (*cur).fd == (*claim).fd {
                 __mutex_unlock((*r).lock)
@@ -811,23 +855,24 @@ priv fn claim_fd(r: CPtr<Reactor>, claim: CPtr<FdClaim>): bool {
             }
             cur = (*cur).next
         }
-        (*claim).next = (*r).claims
-        (*r).claims = claim
+        (*claim).next = *chain
+        *chain = claim
         __mutex_unlock((*r).lock)
         true
     }
 }
 
-/// Removes the claim on `fd`. The list holds each descriptor at most once.
+/// Removes the claim on `fd`. The table holds each descriptor at most once.
 priv fn release_fd(r: CPtr<Reactor>, fd: RawFd) {
     unsafe {
         __mutex_lock((*r).lock)
+        let chain = claim_chain(r, fd)
         let mut prev: CPtr<FdClaim> = CPtr.null()
-        let mut cur = (*r).claims
+        let mut cur = *chain
         while !cur.is_null() {
             if (*cur).fd == fd {
                 if prev.is_null() {
-                    (*r).claims = (*cur).next
+                    *chain = (*cur).next
                 } else {
                     (*prev).next = (*cur).next
                 }

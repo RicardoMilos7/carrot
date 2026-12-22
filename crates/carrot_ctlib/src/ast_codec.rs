@@ -280,6 +280,7 @@ codec_enum!(ExprKind {
     45 => InlineSnapshot(v),
     46 => ConstAssert(v),
     47 => AnnotationValue(v),
+    48 => EachArg(v),
 });
 codec_struct!(ConstAssert { cond, message, span });
 codec_enum!(InterpPart { 0 => Lit(v), 1 => Hole(v) });
@@ -291,6 +292,7 @@ codec_struct!(FormatSpec { fill, align, plus, alt, zero, width, precision, kind,
 codec_struct!(ClosureParam { pattern, ty });
 codec_struct!(FieldInit { name, value, each });
 codec_struct!(EachField { iter, name, span });
+codec_struct!(EachArg { var, iter, value, index });
 codec_struct!(MatchArm { pattern, guard, body, span });
 codec_struct!(Expr { kind, span });
 

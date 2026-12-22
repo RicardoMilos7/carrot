@@ -269,8 +269,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             other => return Err(format!("a slice copy on `{other}`")),
         };
         let Some(elem_ty) = self.llvm_ty(&elem) else { return Ok(None) };
-        if !clone {
-            // The elements are `Copy`, so moving their bytes leaves the source valid.
+        if !clone || matches!(elem, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char) {
+            // The elements are `Copy`, so moving their bytes leaves the source valid; a primitive's clone is its bytes.
             let size = self.elem_size(&elem);
             let bytes = self.builder.build_int_mul(len, self.usize_ty.const_int(size, false), "").map_err(llvm_err)?;
             self.builder.build_memcpy(dst, 1, src, 1, bytes).map_err(llvm_err)?;

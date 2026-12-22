@@ -715,6 +715,9 @@ impl<'a> FnCx<'a> {
     /// Checks a call argument for a parameter with the write-place mode its convention needs: the argument of a
     /// `mut` parameter may assign through an index, so its index expressions lower to `index_mut`.
     pub(super) fn expr_arg(&mut self, e: &ast::Expr, expect: Option<&Ty>, mutable: bool) -> tir::Expr {
+        if let ast::ExprKind::EachArg(each) = &e.kind {
+            return self.with_each_item(each, e.span, |cx| cx.expr_arg(&each.value, expect, mutable));
+        }
         let saved = self.write_place;
         self.write_place = mutable;
         let checked = self.expr(e, expect);

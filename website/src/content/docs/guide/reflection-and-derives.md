@@ -13,9 +13,11 @@ Every type provides compile-time reflection members:
 - **`Type.name`** and **`Type.path`**: the short name (`"Point"`, `"Pair<i32>"`) and the full module-qualified path.
 - **`Type.size`** and **`Type.align`**: size and alignment in bytes (`usize`).
 - **`Type.kind`**: a `TypeKind` value (`Struct`, `Enum`, `Tuple`, `Array`, `Slice`, `Int`, `Float`, `Bool`, `Char`, `Str`, `Fn`, `Ref`, `Other`).
-- **`Type.fields`**: for structs and tuples, an array of `FieldInfo` (`name`, `type_name`, `index`, `offset`, `is_priv`, `doc`, `decl`).
+- **`Type.fields`**: for structs and tuples, an array of `FieldInfo` (`name`, `type_name`, `index`, `offset`, `is_pub`, `doc`, `decl`).
 - **`Type.variants`**: for enums, an array of `VariantInfo` (`name`, `index`, `arity`, `doc`, `decl`).
-- **`Type.params`**: for generic instances, an array of `TypeParamInfo` (`name`, `type_name`).
+- **`Type.params`**: for generic instances, an array of `ParamInfo` (`name`, `type_name`, `index`).
+- **`Type.methods`**: for structs and enums, an array of `MethodInfo` (`name`, `index`, `arity`, `receiver`,
+  `return_name`, `is_generic`, `is_pub`, `doc`, `decl`). See [Methods](#methods).
 - **`Type.len`** and **`Type.Element`**: for fixed-size arrays `[T; N]`, the length `N` and element type `T`.
 
 ```carrot
@@ -115,6 +117,47 @@ fn main() {
 }
 ```
 
+## Methods
+
+`for m in Type.methods` is unrolled over the methods and associated functions of the type's own blocks, in declaration
+order. `m.params` lists the parameters without the receiver (`name`, `type_name`, `convention`, `has_default`, and the
+type `p.Type` with any `&` removed), and `m.Return` is the result type. `x.{m.name}(...)` calls the method, and the
+argument entry `for p in m.params { ... }` passes one argument for each parameter. Annotations on a method or a parameter
+are read with `has<A>()` and `get<A>()`:
+
+```carrot
+annotation command on fn {
+    name: str
+}
+
+struct Tool {
+    prefix: String
+}
+
+Tool {
+    #[command("greet")]
+    fn greet(&self, who: &String): String {
+        format("{}hello {}", self.prefix, who)
+    }
+}
+
+fn main() {
+    let tool = Tool { prefix: String.from("> ") }
+    let arg = String.from("ada")
+    for m in Tool.methods {
+        if m.has<command>() {
+            println("{}", tool.{m.name}(for p in m.params { &arg }))
+        }
+    }
+}
+```
+
+The same list works in the default method of an interface, so a library can register every annotated method of a type
+declared in another package.
+
+A generic function can also accept a function or closure of any number of parameters: for a type parameter `F`,
+`F.params` lists the parameter types, `F.Return` is the result, and `f(for p in F.params { ... })` calls it.
+
 ## `str` const parameters and `T.field<F>`
 
 A generic function or method can take a `const F: str` parameter to access a field by name, refer to its type as
@@ -150,9 +193,35 @@ functions, and interfaces with `#[Name(...)]`:
 - **Fields and defaults**: fields can be integers, floats, `bool`, `char`, `str`, payloadless enums, or arrays/`Option`
   of those. Fields with `= expr` have defaults; fields without `=` are required. An `Option<T>` field accepts a bare `T`
   value as `Option.Some(value)`.
-- **Reading annotations**: `item.has<A>(): bool` and `item.get<A>(): Option<A>` work on `FieldInfo`, `VariantInfo`, and
+- **Reading annotations**: `item.has<A>(): bool` and `item.get<A>(): Option<A>` work on `FieldInfo`, `VariantInfo`,
+  `MethodInfo`, `MethodParamInfo` (annotation target `param`), and
   `Type` (`Type.has<A>()`, `Type.get<A>()`)—both at compile time inside unrolled loops (where `has<A>()` can drive a
   compile-time `if`) and at run time on `Type.fields` / `Type.variants`.
+- **Repeatable annotations**: `annotation Name repeatable` may be written several times on one declaration.
+  `item.get<A>()` gives the first; `item.get_all<A>(): [A; N]` gives every one in the order written, with `N` 0 when
+  there is none. It needs a declaration known while compiling (a type, a function, or an item of an unrolled loop, also
+  in generic code and default methods), not a value read at run time:
+
+  ```carrot
+  annotation returns repeatable on fn {
+      status: u32,
+  }
+
+  struct Users {}
+
+  Users {
+      #[returns(404), returns(409)]
+      fn show(&self) {}
+  }
+
+  fn main() {
+      for m in Users.methods {
+          for answer in m.get_all<returns>() {
+              println("{} {}", m.name, answer.status)
+          }
+      }
+  }
+  ```
 
 ```carrot
 annotation Rename on struct, field, variant {

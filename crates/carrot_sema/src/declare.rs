@@ -1585,7 +1585,7 @@ pub(crate) fn fn_bounds(f: &ast::FnDecl, globals: &Globals, module: usize, diags
 }
 
 /// Whether an interface default method body uses compile-time reflection on `Self` (`Self.fields`, `Self.variants`,
-/// `Self { ... }`, `Self.{...}`, `recv.{...}`), which can only be checked against a concrete implementing type.
+/// `Self.methods`, `Self { ... }`, `Self.{...}`, `recv.{...}`), which can only be checked against a concrete implementing type.
 fn uses_self_reflection(f: &ast::FnDecl) -> bool {
     struct Finder(bool);
     impl carrot_syntax::walk::Visit for Finder {
@@ -1603,7 +1603,7 @@ fn uses_self_reflection(f: &ast::FnDecl) -> bool {
                     return;
                 }
                 ast::ExprKind::Field(base, member)
-                    if matches!(member.name.as_str(), "fields" | "variants")
+                    if matches!(member.name.as_str(), "fields" | "variants" | "methods")
                         && matches!(&base.kind, ast::ExprKind::Name { name, args } if name.name == "Self" && args.is_empty()) =>
                 {
                     self.0 = true;

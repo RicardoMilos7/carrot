@@ -13,6 +13,7 @@ use fmt.{Debug, Display, Formatter}
 use glob.{Glob, GlobCase, GlobError, compile_ignore}
 use io.{IoError, IoErrorKind, read_to_string, write_file}
 use iter.Iterator
+use list.reverse
 use path.Path
 use reactor.{RawFd, offload}
 use rw.{BufReader, BufWriter, COPY_CHUNK, Read, Seek, SeekFrom, Write}
@@ -1342,7 +1343,7 @@ ReadDir {
                     break
                 }
             }
-            out.push(self.buf.remove(0))
+            out.push(self.buf.pop().unwrap())
         }
         out
     }
@@ -1357,7 +1358,9 @@ ReadDir {
         let dir_path = self.path.as_str()
         let name_ptr = unsafe { (&mut self.name) as CPtr<String> }
         let (items, finished) = unsafe { offload(|| unsafe { read_dir_fill(id, dir_path, name_ptr, max) }) }
+        // Held last first, so that taking the next item is a `pop`, not a shift of everything behind it.
         self.buf = items
+        self.buf.reverse()
         self.done = finished
     }
 }
@@ -1405,7 +1408,7 @@ ReadDir : Iterator<Result<String, IoError>> {
                 return Option.None
             }
         }
-        Option.Some(self.buf.remove(0))
+        self.buf.pop()
     }
 }
 
@@ -1557,7 +1560,7 @@ DirEntries {
                     break
                 }
             }
-            out.push(self.buf.remove(0))
+            out.push(self.buf.pop().unwrap())
         }
         out
     }
@@ -1573,7 +1576,9 @@ DirEntries {
         let dir_path = self.path.as_str()
         let name_ptr = unsafe { (&mut self.name) as CPtr<String> }
         let (items, finished) = unsafe { offload(|| unsafe { dir_entries_fill(id, dir_path, name_ptr, max) }) }
+        // Held last first, so that taking the next item is a `pop`, not a shift of everything behind it.
         self.buf = items
+        self.buf.reverse()
         self.done = finished
     }
 }
@@ -1634,7 +1639,7 @@ DirEntries : Iterator<Result<DirEntry, IoError>> {
                 return Option.None
             }
         }
-        Option.Some(self.buf.remove(0))
+        self.buf.pop()
     }
 }
 

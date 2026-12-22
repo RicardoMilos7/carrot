@@ -109,7 +109,9 @@ depend on the chain and not on the program. A library's round checks every body 
 (`spec/memory-rules.md`) included, and freezes them with the functions, types, and closures each one reaches. A
 default-argument constant becomes a hidden constant of its own, so its id stays put when a later round declares more. A
 package that reports anything, a warning included, is not a library: the chain ends before it, and it is checked with
-the program. The program's round checks only its own bodies and the instances it asks for: a frozen body is replayed,
+the program. A library that reads an annotation from a run-time value (`spec/reflection.md`, RFL18) lists the uses
+declared when its round checked it; when a later package writes that annotation again, the chain ends before the library,
+and it is checked with that package (`tests/m21_reflect/value_query_packages`). The program's round checks only its own bodies and the instances it asks for: a frozen body is replayed,
 and the closures of frozen bodies the program does not reach are emptied, keeping their ids.
 
 An impl block a later package gives an instance of a library's generic type (`spec/impls.md`) has its functions created

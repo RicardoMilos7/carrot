@@ -1,0 +1,68 @@
+//@ run
+//> extract first
+//> extract second
+//> take first second
+//> drop second
+//> drop first
+//> extract first
+//> drop first
+//> failed: no second
+//> moved into the method
+//> drop owned
+
+// The arguments of a `for` entry are evaluated in order like written ones, and a `?` leaves the function after
+// dropping the arguments already evaluated (spec/reflection.md, RFL25).
+
+struct Token {
+    name: String,
+}
+
+Token : Drop {
+    fn drop(&mut self) {
+        println("drop {}", self.name)
+    }
+}
+
+struct Sink {}
+
+Sink {
+    fn take(&self, first: Token, second: Token) {
+        println("take {} {}", first.name, second.name)
+    }
+
+    fn consume(token: Token) {
+        println("moved into the method")
+    }
+}
+
+fn extract(name: str, fail: bool): Result<Token, String> {
+    if fail && name == "second" {
+        return Result.Err(String.from("no second"))
+    }
+    println("extract {}", name)
+    Result.Ok(Token { name: String.from(name) })
+}
+
+fn run(fail: bool): Result<(), String> {
+    let sink = Sink {}
+    for m in Sink.methods {
+        if m.name == "take" {
+            sink.{m.name}(for p in m.params { extract(p.name.as_str(), fail)? })
+        }
+    }
+    Result.Ok(())
+}
+
+fn main() {
+    run(false).unwrap()
+    match run(true) {
+        Result.Ok(_) => println("unexpected"),
+        Result.Err(e) => println("failed: {}", e),
+    }
+    for m in Sink.methods {
+        if m.name == "consume" {
+            let token = Token { name: String.from("owned") }
+            Sink.{m.name}(for p in m.params { token })
+        }
+    }
+}

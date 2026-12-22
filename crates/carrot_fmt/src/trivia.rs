@@ -118,7 +118,69 @@ fn attach(src: &str, tokens: Vec<Token>) -> Vec<Tok> {
         });
         previous_end = hi;
     }
+    hoist_annotation_docs(&mut toks);
     toks
+}
+
+/// A doc comment may stand between a declaration's `#[...]` lists and the declaration (`spec/doc.md`, DC1). It is
+/// laid out above the lists, so it is given to the first `#` (FM3); any other comment there moves with it. A file that
+/// turns formatting off somewhere keeps its comments where they are, since that source is copied as written.
+fn hoist_annotation_docs(toks: &mut [Tok]) {
+    if toks.iter().any(|t| t.lead.iter().chain(&t.trail).any(|c| fmt_directive(c).is_some())) {
+        return;
+    }
+    let opens = |toks: &[Tok], i: usize| {
+        toks[i].kind == TokenKind::Hash && toks.get(i + 1).is_some_and(|t| t.kind == TokenKind::LBracket)
+    };
+    let mut first = 0;
+    while first < toks.len() {
+        if !opens(toks, first) {
+            first += 1;
+            continue;
+        }
+        // The first token of each list after this one, and the token after the last list.
+        let mut followers = Vec::new();
+        let mut at = first;
+        while at < toks.len() && opens(toks, at) {
+            let mut depth = 0usize;
+            at += 1;
+            while at < toks.len() {
+                match toks[at].kind {
+                    TokenKind::LBracket => depth += 1,
+                    TokenKind::RBracket => depth -= 1,
+                    _ => {}
+                }
+                at += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            if at < toks.len() {
+                followers.push(at);
+            }
+        }
+        let is_doc = |c: &Comment| c.line && c.text.starts_with("///") && !c.text.starts_with("////");
+        if followers.iter().any(|&i| toks[i].lead.iter().any(is_doc)) {
+            let mut moved = Vec::new();
+            for i in followers {
+                let (lint, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut toks[i].lead)
+                    .into_iter()
+                    .partition(|c| c.text.trim_start_matches('/').trim_start().starts_with("lint:"));
+                toks[i].lead = lint;
+                toks[i].start = toks[i].lead.first().map_or(toks[i].lo, |c| c.lo);
+                moved.extend(rest);
+            }
+            if let Some(head) = moved.first_mut() {
+                head.nl_before = toks[first].nls.max(1);
+            }
+            if let Some(last) = moved.last_mut() {
+                last.nl_after = 1;
+                toks[first].nls = 1;
+            }
+            toks[first].lead.extend(moved);
+        }
+        first = at.max(first + 1);
+    }
 }
 
 struct Gap {

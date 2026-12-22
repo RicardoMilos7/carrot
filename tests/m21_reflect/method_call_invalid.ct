@@ -1,0 +1,33 @@
+//@ compile-fail
+
+// A call by a compile-time name is checked like the written call: a missing method is E0002, a wrong argument type or
+// count is E0003 or E0004, a name that is not known while compiling is E0232, and a `for` among the arguments goes
+// only over `params` (E0232). A `&T` parameter takes `&e` (spec/reflection.md, RFL25).
+
+struct Calc {
+    n: i32,
+}
+
+Calc {
+    fn add(&self, a: i32): i32 {
+        self.n + a
+    }
+
+    fn show(&self, label: &String) {}
+}
+
+fn main() {
+    let calc = Calc { n: 1 }
+    calc.{"sub"}(1) //~ E0002
+    let name = String.from("add")
+    calc.{name}(1) //~ E0232
+    for m in Calc.methods {
+        if m.name == "add" {
+            calc.{m.name}(for p in m.params { "one" }) //~ E0003
+            calc.{m.name}(2, for p in m.params { 1 }) //~ E0004
+            calc.{m.name}(for p in Calc.fields { 1 }) //~ E0232
+        } else {
+            calc.{m.name}(for p in m.params { String.from("x") }) //~ E0003
+        }
+    }
+}

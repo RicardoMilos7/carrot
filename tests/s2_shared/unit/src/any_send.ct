@@ -1,0 +1,78 @@
+// `any I` is `Send` when `I` requires `Send`, and `Sync` when it requires `Sync`, directly or through another
+// interface (spec/shared.md, SH4): a box holds only a value that implements `I`, and every impl is checked against
+// what `I` requires. So such a box crosses to a task, travels back from one, goes through a channel, and is shared.
+
+interface Named requires Send + Sync {
+    fn name(&self): String
+}
+
+interface Job requires Named {
+    fn run(&self): i32
+}
+
+interface Movable requires Send {
+    fn size(&self): usize
+}
+
+struct Count {
+    n: i32,
+    label: String,
+}
+
+Count : Named {
+    fn name(&self): String {
+        self.label.clone()
+    }
+}
+
+Count : Job {
+    fn run(&self): i32 {
+        self.n
+    }
+}
+
+Count : Movable {
+    fn size(&self): usize {
+        self.label.len()
+    }
+}
+
+fn bounce<T: Send>(value: T): T {
+    task.spawn(|| value).join()
+}
+
+fn both<T: Send + Sync>(value: T): T {
+    task.spawn(|| value).join()
+}
+
+test "a box of an interface that requires Send crosses to a task and back" {
+    let job: any Job = Count { n: 7, label: "seven".to_string() }
+    let back = both(job)
+    assert_eq(back.run(), 7)?
+    let movable: any Movable = Count { n: 1, label: "one".to_string() }
+    assert_eq(bounce(movable).size(), 3)?
+    let named: any Named = back
+    assert_eq(both(named).name().as_str(), "seven")?
+}
+
+test "tasks share one box behind a Shared handle" {
+    let job: any Job = Count { n: 5, label: "five".to_string() }
+    let shared = Shared.new(job)
+    let other = shared.clone()
+    let h = task.spawn(|| other.get().run())
+    assert_eq(h.join() + shared.get().run(), 10)?
+}
+
+test "a list of boxes crosses in one value" {
+    let mut jobs: List<any Job> = List.new()
+    jobs.push(Count { n: 1, label: "a".to_string() })
+    jobs.push(Count { n: 2, label: "b".to_string() })
+    let h = task.spawn(|| {
+        let mut sum = 0
+        for job in jobs.iter() {
+            sum += job.run()
+        }
+        sum
+    })
+    assert_eq(h.join(), 3)?
+}

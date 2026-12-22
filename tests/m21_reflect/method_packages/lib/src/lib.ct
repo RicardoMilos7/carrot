@@ -1,0 +1,112 @@
+// A small router written with method reflection (spec/reflection.md, RFL23-RFL26): the pattern a web framework uses.
+
+annotation get on fn {
+    path: str,
+}
+
+annotation query on param
+
+struct Request {
+    id: i32,
+    name: String,
+}
+
+interface FromRequest {
+    fn from_request(req: &Request, name: str): Result<Self, String>
+}
+
+i32 : FromRequest {
+    fn from_request(req: &Request, name: str): Result<i32, String> {
+        if name == "id" {
+            return Result.Ok(req.id)
+        }
+        Result.Err(format("no integer {}", name))
+    }
+}
+
+String : FromRequest {
+    fn from_request(req: &Request, name: str): Result<String, String> {
+        Result.Ok(req.name.clone())
+    }
+}
+
+interface IntoText {
+    fn into_text(&self): String
+}
+
+String : IntoText {
+    fn into_text(&self): String {
+        String.from(self.as_str())
+    }
+}
+
+i32 : IntoText {
+    fn into_text(&self): String {
+        format("number {}", self)
+    }
+}
+
+struct Route {
+    path: String,
+    handler: Fn(&Request): Result<String, String>,
+}
+
+struct Registry {
+    routes: List<Route>,
+}
+
+Registry {
+    fn new(): Registry {
+        Registry { routes: List.new() }
+    }
+
+    fn add(&mut self, path: str, handler: Fn(&Request): Result<String, String>) {
+        self.routes.push(Route { path: String.from(path), handler })
+    }
+
+    fn call(&self, path: str, req: &Request): Result<String, String> {
+        for route in self.routes.iter() {
+            if route.path.as_str() == path {
+                return (route.handler)(req)
+            }
+        }
+        Result.Err(String.from("not found"))
+    }
+}
+
+fn extract<T: FromRequest>(req: &Request, name: str): Result<T, String> {
+    T.from_request(req, name)
+}
+
+fn respond<T: IntoText>(value: T): String {
+    value.into_text()
+}
+
+interface Controller {
+    fn register(r: &mut Registry, me: Shared<Self>) {
+        for m in Self.methods {
+            if m.has<get>() {
+                let route = m.get<get>().unwrap()
+                for p in m.params {
+                    const assert(implements<p.Type, FromRequest>(), "a handler parameter is extracted from the request")
+                }
+                const assert(m.receiver == Receiver.Ref, "a handler takes `&self`")
+                let c = me.clone()
+                r.add(route.path, |req: &Request| {
+                    let out = c
+                        .get()
+                        .{m.name}(
+                            for p in m.params {
+                                if p.convention == ParamConvention.Ref {
+                                    &extract<p.Type>(req, p.name.as_str())?
+                                } else {
+                                    extract<p.Type>(req, p.name.as_str())?
+                                }
+                            },
+                        )
+                    Result.Ok(respond<m.Return>(out))
+                })
+            }
+        }
+    }
+}

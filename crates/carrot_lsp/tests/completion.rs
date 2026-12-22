@@ -1380,6 +1380,12 @@ fn reflect_demo<T>() {
     for p in Point.params {
         p.
     }
+    for m in Point.methods {
+        m.
+        for q in m.params {
+            q.
+        }
+    }
 }
 
 ";
@@ -1388,7 +1394,7 @@ fn reflect_demo<T>() {
 
     // Struct: aggregate reflection members, not array-only `len`/`Element`.
     let point = s.complete("    Point.\n", 10);
-    for name in ["name", "path", "size", "align", "kind", "fields", "variants", "params"] {
+    for name in ["name", "path", "size", "align", "kind", "fields", "variants", "methods", "params"] {
         assert!(has(&point, name), "Point.{name} missing: {:?}", labels(&point));
     }
     assert!(!has(&point, "len") && !has(&point, "Element"), "{:?}", labels(&point));
@@ -1424,6 +1430,17 @@ fn reflect_demo<T>() {
     let param_var = s.complete("        p.\n", 10);
     for name in ["name", "type_name", "index", "Type"] {
         assert!(has(&param_var, name), "p.{name} missing: {:?}", labels(&param_var));
+    }
+
+    let method_var = s.complete("        m.\n", 10);
+    for name in ["name", "index", "arity", "receiver", "return_name", "is_generic", "is_pub", "doc", "params", "Return"]
+    {
+        assert!(has(&method_var, name), "m.{name} missing: {:?}", labels(&method_var));
+    }
+
+    let method_param_var = s.complete("            q.\n", 14);
+    for name in ["name", "type_name", "has_default", "convention", "Type"] {
+        assert!(has(&method_param_var, name), "q.{name} missing: {:?}", labels(&method_param_var));
     }
 
     assert_eq!(s.client.shutdown(), 0);

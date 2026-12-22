@@ -39,8 +39,19 @@ fn check_files(cx: &Ctx, out: &mut Vec<Finding>) {
             item_names(item, out);
         }
         for_each_fn(file, &|span| cx.is_generated(span), &mut |origin, f| {
-            if matches!(origin, FnOrigin::Free | FnOrigin::Method | FnOrigin::InterfaceDecl) && !is_snake(&f.name.name)
-            {
+            let declares = matches!(origin, FnOrigin::Free | FnOrigin::Method | FnOrigin::InterfaceDecl);
+            // An associated constant is held as a function without parameters (AT8); it is named like a constant.
+            if declares && f.is_const {
+                if !is_screaming(&f.name.name) {
+                    out.push(finding(
+                        Lint::NonScreamingCase,
+                        f.name.span,
+                        "constant",
+                        &f.name.name,
+                        to_screaming(&f.name.name),
+                    ));
+                }
+            } else if declares && !is_snake(&f.name.name) {
                 out.push(finding(Lint::NonSnakeCase, f.name.span, "function", &f.name.name, to_snake(&f.name.name)));
             }
             if origin == FnOrigin::Exported {

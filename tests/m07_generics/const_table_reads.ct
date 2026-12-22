@@ -1,0 +1,40 @@
+//@ run
+//> 22 44 two 7
+//> 3 1.5 b
+//> 4950
+//> 0 250
+
+// Reading an element or a field of a `const` array takes it from read-only data, without copying the array
+// (spec/const-eval.md).
+
+struct Entry : Copy {
+    code: i64,
+}
+
+const TABLE: [u64; 4] = [11, 22, 33, 44]
+const ENTRIES: [Entry; 2] = [Entry { code: 1 }, Entry { code: 2 }]
+const NAMES: [str; 2] = ["one", "two"]
+const PAIRS: [(f64, char); 2] = [(1.5, 'a'), (2.5, 'b')]
+const GRID: [[i32; 3]; 2] = [[1, 2, 3], [4, 5, 7]]
+const BIG: [u32; 100000] = [7; 100000]
+
+fn pick(i: usize): u64 {
+    TABLE[i]
+}
+
+fn main() {
+    println("{} {} {} {}", pick(1), pick(3), NAMES[ENTRIES[1].code as usize - 1], GRID[1][2])
+    println("{} {} {}", GRID[0][2], PAIRS[0].0, PAIRS[1].1)
+    let mut total: u64 = 0
+    for i in (0 as usize)..100 {
+        total += i as u64
+    }
+    println("{total}")
+    let mut sum: u64 = 0
+    for i in (0 as usize)..100000 {
+        sum += BIG[i] as u64 - 7
+    }
+    let mut copy = TABLE
+    copy[0] = 250
+    println("{sum} {}", copy[0])
+}

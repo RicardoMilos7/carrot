@@ -1,7 +1,7 @@
 # Reflection and user derives
 
 Milestone 21 adds reflection over types and derives written in Carrot. This page is the exact behavior; the tests are
-`tests/m21_reflect/`. Rule IDs are RFL1-RFL22 and the later rules listed in the table of contents of each section.
+`tests/m21_reflect/`. Rule IDs are RFL1-RFL26 and the later rules listed in the table of contents of each section.
 The decisions it records (issue #167) are: the reflection API is a set of compile-time members of every type, the
 access to a field by a compile-time name is `x.{name}`, and interfaces with default implementations can use reflection directly. Issues
 #1209 and #1213 added field types as types, `kind`, `implements`, and the rest of the metadata.
@@ -369,6 +369,8 @@ annotation Positional on field conflicts Arg, Count
   package-private; `use m.Name` imports it like any other item.
 - **Targets (`on`).** `on struct, enum, field, variant, fn, interface` lists the declaration kinds the annotation may be
   written on. An annotation without `on` is allowed in every position. An unknown target name is E0235.
+- **Repetition (`repeatable`).** An annotation declared `annotation Name repeatable` may be written more than once on
+  one declaration (RFL18, `get_all`).
 - **Rules (`requires` and `conflicts`).** `requires A, B` means every declaration carrying this annotation must also
   carry `A` and `B`. `conflicts A, B` means it cannot appear together with `A` or `B`. Every name in `requires` and
   `conflicts` must be an annotation in scope, may not be the annotation itself, and `requires` may not form a cycle;
@@ -394,7 +396,7 @@ Annotations are written before a declaration in `#[...]` lists (`#[A, B]` and `#
   `Option.Some(value)`, alongside `Option.Some(...)` and `Option.None`. This wrapping is one level deep: for
   `Option<Option<T>>`, a bare `T` is a type mismatch (E0003).
 
-## RFL18. Reading annotations: `has<A>()` and `get<A>()` (issue #1214)
+## RFL18. Reading annotations: `has<A>()`, `get<A>()`, and `get_all<A>()` (issue #1214)
 
 - `item.has<A>(): bool` and `item.get<A>(): Option<A>` work on `FieldInfo` and `VariantInfo` values, as well as on
   `Type.has<A>()` and `Type.get<A>()` for a struct or enum type `Type`, and on the name of a function
@@ -404,7 +406,16 @@ Annotations are written before a declaration in `#[...]` lists (`#[A, B]` and `#
   at compile time, so `if f.has<A>()` is a compile-time condition (RFL11).
 - On a `FieldInfo` or `VariantInfo` value read at run time (for example `let fields = User.fields`), `has<A>()` and
   `get<A>()` look up the annotation by the item's `decl` identity. Annotation values are stored as constant data only for
-  declarations whose annotations are queried.
+  declarations whose annotations are queried. A value read at run time answers for every declaration of the program,
+  whichever package writes it: a function of a library that is not generic sees the annotations a package that depends
+  on it writes (`spec/ctlib.md`, CL11; `tests/m21_reflect/value_query_packages`).
+- `get<A>()` gives the first `A` a declaration carries. `item.get_all<A>(): [A; N]` gives all of them, in the order they
+  are written, and `N` is how many there are: 0 when it carries none, at most 1 unless `A` is `repeatable`. It takes the
+  same items as `get<A>()` (types, fields, variants, methods, parameters, and functions), also in a generic body or an
+  interface's default method, where each instance has its own `N`. `N` is part of the type, so the declaration has to be
+  known while compiling: on a `FieldInfo`, `VariantInfo`, `MethodInfo`, or `MethodParamInfo` value read at run time,
+  `get_all` is E0236. In the check of a generic body itself, where the type is not known yet, the array is empty.
+  Tests: `tests/m21_reflect/` `get_all`, `get_all_invalid`, `get_all_packages`.
 
 ## RFL20. Annotation fields that take a declaration (issue #1985)
 
@@ -501,3 +512,61 @@ fn run<C>(): i32 {
   own. With alternatives (`A | B`), which one holds is not known, so neither gives the body anything.
 
 Tests: `annotation_decls.ct`, `annotation_decls_packages`, `annotation_decls_invalid.ct`.
+
+## RFL23. Reflection over methods: `Type.methods`
+
+`Type.methods` lists the methods a struct or an enum declares, so a library can act on annotated methods (a route, a
+scheduled job, an event listener) without generated source (issue #2008). It extends the mechanisms of RFL2-RFL5 and RFL14 and adds
+no macro system (issue #1012).
+
+- **What is listed.** Every method and associated function of the type's own blocks (`Type { ... }`), in declaration
+  order: blocks in source order within the module, then the functions in each. A method with type or const
+  parameters of its own is listed too, with `is_generic` set; its own parameters stay type parameters in `p.Type`. Not
+  listed: members of interface implementations, extension methods, associated constants, and functions the compiler
+  generated. For a generic instance, the methods of the blocks that apply to it are listed
+  with the instance's types. The list is read from signatures only; no body is looked at.
+- **`MethodInfo`** (`spec/stdlib.md`) has `name: String`, `index: usize`, `arity: usize` (parameters without the
+  receiver), `receiver: Receiver` (`None`, `Ref`, `Mut`, `Own`), `return_name: String`, `is_generic: bool`, `is_pub: bool`,
+  `doc: Option<String>`, and `decl: u64`. The members of an unrolled loop variable are literals and are facts for RFL11.
+  `receiver` compares with `==` against the variants of `Receiver`.
+- **The loop.** `for m in Type.methods { ... }` is unrolled by the rule of RFL4. `m.has<A>()` and `m.get<A>()` read the
+  annotations written on the method (RFL18), and so do they on a `MethodInfo` read at run time. Methods keep the `fn`
+  annotation target; there is no separate `method` target. `m.Return` is the type the method returns, usable wherever a type is; `()`
+  for a method that declares none.
+- **Reserved.** `methods` joins the reserved names of RFL3 (E0231). `Type.methods` on a type that is neither a struct
+  nor an enum is E0230. A type parameter lists no methods in the symbolic check (RFL7).
+
+## RFL24. A method's parameters: `m.params`
+
+`for p in m.params { ... }` is unrolled over the parameters of the method `m` stands for, without the receiver. `p` is a
+`MethodParamInfo`: `name`, `type_name`, `index`, `has_default: bool`, and `decl`. `p.Type` is the parameter's type with a
+reference removed (`&Request` gives `Request`; `str` and `[T]` are themselves), and `p.convention: ParamConvention`
+says how it is passed (`Own`, `Ref`, `Mut`). `p.has<A>()` and `p.get<A>()` read annotations written on the parameter
+(`on param`). Like a variant's `fields`, `m.params` exists only on the loop variable (E0232 elsewhere).
+
+## RFL25. Calling a method by a compile-time name
+
+- `x.{m.name}(args)` calls the method named by the compile-time string, with every rule of the written call: moves,
+  borrows, privacy (E0150), and argument checks. `Type.{m.name}(args)` calls an associated function.
+- **An argument list from reflection.** The entry `for p in LIST { EXPR }` in the argument list of a call stands for one
+  positional argument per item, in order, with `p` standing for the item while `EXPR` is checked:
+
+  ```
+  self.{m.name}(for p in m.params { extract<p.Type>(req, p.name.as_str())? })
+  ```
+
+  `LIST` is `m.params` or `F.params` (RFL26); anything else is E0232. The entry may follow written positional arguments.
+  Each copy is checked against its parameter like a written argument, so `EXPR` is written `&e` for a `&T` parameter,
+  and `if p.convention == ParamConvention.Ref { ... }` (RFL11) selects between forms. A temporary lives to the end of
+  the call, as for any argument. `?` leaves the enclosing function, and arguments already evaluated are dropped.
+
+## RFL26. Parameters of a function type: `F.params`
+
+For a type parameter `F` whose argument is a function type, `F.params` lists the parameter types as in RFL24 (names are
+`"0"`, `"1"`, ...; no annotations), `F.Return` is its result, and `f(for p in F.params { EXPR })` calls a value `f` of
+type `F`. `F.kind == TypeKind.Fn` is the fact to test first. In the symbolic check of a body generic in an unbounded
+`F`, such a call has the opaque type `F.Return`, equal only to itself; every instance is checked in full. This gives one
+generic function that accepts handlers of any arity.
+
+Tests (RFL23-RFL26): `tests/m21_reflect/` `reflect_methods`, `reflect_methods_invalid`, `method_annotations`, `method_params`, `method_call`,
+`method_call_moves`, `method_generic`, `method_packages`, `fn_params`, `fn_params_generic_instance`, and the `_invalid` case of each.

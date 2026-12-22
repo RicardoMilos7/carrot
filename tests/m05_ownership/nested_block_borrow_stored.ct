@@ -1,0 +1,18 @@
+//@ compile-fail
+
+// A view that an inner block stores in a binding of the block around it keeps the collection borrowed
+// (spec/memory-rules.md, RF2).
+
+fn main() {
+    let mut m = Map<i32, List<i32>>.new()
+    m.insert(1, List.new())
+    let mut other = List<i32>.new()
+    if true {
+        let mut held = &mut other
+        if let Option.Some(st) = m.get_mut(&1) {
+            held = st
+        }
+        m.insert(2, List.new()) //~ E0111
+        held.push(1)
+    }
+}

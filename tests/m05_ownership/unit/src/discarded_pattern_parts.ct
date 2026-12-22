@@ -1,0 +1,135 @@
+// A part that a pattern discards with `_`, from a value that is consumed, is still dropped: the key of
+// `for (_, v) in map.into_iter()` and the same shape in `match`, `if let`, and `let` (MV8, issue #1286).
+// The leak check of `carrot test` fails a test that loses the key.
+
+struct Tally {
+    n: usize,
+}
+
+test "into_iter map" {
+    let mut totals: Map<String, Tally> = Map.new()
+    totals.insert(String.from("Rust"), Tally { n: 2 })
+    let mut sum: usize = 0
+    for (_, t) in totals.into_iter() {
+        sum += t.n
+    }
+    assert_eq(sum, 2)?
+}
+
+test "into_iter map int" {
+    let mut totals: Map<String, i32> = Map.new()
+    totals.insert(String.from("Rust"), 2)
+    for (_, t) in totals.into_iter() {}
+}
+
+test "list" {
+    let list = List.from([(String.from("k"), Tally { n: 1 })])
+    for (_, t) in list.into_iter() {}
+}
+
+test "array" {
+    for (_, t) in [(String.from("k"), Tally { n: 1 })] {}
+}
+
+test "match" {
+    match (String.from("k"), Tally { n: 1 }) {
+        (_, t) => {}
+    }
+}
+
+test "if let" {
+    if let Option.Some((_, t)) = Option.Some((String.from("k"), Tally { n: 1 })) {}
+}
+
+test "let" {
+    let (_, t) = (String.from("k"), Tally { n: 1 })
+}
+
+test "let else" {
+    let Option.Some((_, t)) = Option.Some((String.from("k"), Tally { n: 1 })) else {
+        panic("no")
+    }
+}
+
+test "nested" {
+    match (String.from("k"), (String.from("j"), Tally { n: 1 })) {
+        (_, (_, t)) => {}
+    }
+}
+
+test "named" {
+    match (String.from("k"), Tally { n: 1 }) {
+        (k, t) => {}
+    }
+}
+
+struct Owned {
+    s: String,
+}
+
+fn generic<V>(m: Map<String, V>): usize {
+    let mut n: usize = 0
+    for (_, v) in m.into_iter() {
+        n += 1
+    }
+    n
+}
+
+test "generic" {
+    let mut totals: Map<String, Tally> = Map.new()
+    totals.insert(String.from("Rust"), Tally { n: 2 })
+    assert_eq(generic(totals), 1)?
+    let mut others: Map<String, Owned> = Map.new()
+    others.insert(String.from("Rust"), Owned { s: String.from("x") })
+    assert_eq(generic(others), 1)?
+}
+
+test "exact skill form" {
+    let mut totals = Map<String, Tally>.new()
+    totals.insert(String.from("Rust"), Tally { n: 2 })
+    totals.insert(String.from("Go"), Tally { n: 1 })
+    let mut moved = List<usize>.new()
+    for (_, t) in totals.into_iter() {
+        moved.push(t.n)
+    }
+    assert_eq(moved.len(), 2)?
+}
+
+struct Key : Eq, Hash {
+    s: String,
+}
+
+struct Dropper {
+    n: usize,
+}
+
+Dropper : Drop {
+    fn drop(&mut self) {}
+}
+
+struct Holder {
+    totals: Map<String, Tally>,
+}
+
+test "more shapes" {
+    let mut a: Map<Key, Tally> = Map.new()
+    a.insert(Key { s: String.from("k") }, Tally { n: 1 })
+    for (_, t) in a.into_iter() {}
+    let mut b: Map<String, Dropper> = Map.new()
+    b.insert(String.from("k"), Dropper { n: 1 })
+    for (_, t) in b.into_iter() {}
+    let mut h = Holder { totals: Map.new() }
+    h.totals.insert(String.from("k"), Tally { n: 1 })
+    h.totals.insert(String.from("l"), Tally { n: 1 })
+    for (_, t) in h.totals.into_iter() {
+        let Tally { n } = t
+        break
+    }
+    let mut c: Map<String, (usize, usize)> = Map.new()
+    c.insert(String.from("k"), (1, 2))
+    for (_, t) in c.into_iter() {}
+    let mut d: Map<String, Tally> = Map.new()
+    d.insert(String.from("k"), Tally { n: 1 })
+    let mut it = d.into_iter()
+    while let Option.Some((_, t)) = it.next() {}
+}

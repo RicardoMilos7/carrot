@@ -480,9 +480,9 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0224 | An impure operation (output, files, the environment, processes, or C) during compile-time evaluation |
 | E0225 | Compile-time evaluation exceeded its step budget or its call depth |
 | E0226 | A `const assert` whose condition is false (spec/const-eval.md, CE13) |
-| E0230 | Invalid reflection: `Type.fields` or `Type.variants` on a type that is not a struct, an enum, or a tuple (a number, `bool`, `str`, an array, ...), or `Type.len` on a type that is not an array |
-| E0231 | A name the reflection members reserve (`name`, `size`, `align`, `fields`, `variants`, `kind`, `path`, `params`, `len`) used for an associated function or an enum variant |
-| E0232 | Invalid computed name: in `x.{name}`, `Type.{name}(p)`, or `Type.{name} { ... }` the name is not a string literal, the `name` of a reflection loop variable, or a `str` const parameter; a `for` entry of a struct literal is not over a reflection list; or `item.Type` (or a variant's `fields`) is on something that is not the variable of an unrolled reflection loop; or `a.field.Type` is on something that is not a type field of an annotation value the checker knows (`spec/reflection.md`, RFL22) |
+| E0230 | Invalid reflection: `Type.fields` or `Type.variants` on a type that is not a struct, an enum, or a tuple (a number, `bool`, `str`, an array, ...), `Type.methods` on a type that is not a struct or an enum, or `Type.len` on a type that is not an array |
+| E0231 | A name the reflection members reserve (`name`, `size`, `align`, `fields`, `variants`, `kind`, `path`, `params`, `len`, `methods`) used for an associated function or an enum variant |
+| E0232 | Invalid computed name: in `x.{name}`, `Type.{name}(p)`, or `Type.{name} { ... }` the name is not a string literal, the `name` of a reflection loop variable, or a `str` const parameter; a `for` entry of a struct literal is not over a reflection list, or a `for` entry of an argument list is not over `m.params` or `F.params`; or `item.Type` (or `m.Return`, `m.params`, or a variant's `fields`) is on something that is not the variable of an unrolled reflection loop; or `a.field.Type` is on something that is not a type field of an annotation value the checker knows (`spec/reflection.md`, RFL22) |
 | E0234 | An interface after a struct's or enum's name that the declaration cannot implement: it has a method with no default body (`Drop`, `From`, `Display`, ...) |
 | E0235 | Invalid annotation declaration: an unknown target in `on`, a non-annotation or self-reference in `requires`/`conflicts`, a `requires` cycle, a field type that is not a scalar, `str`, enum without payloads, array/`Option` of those, or a declaration type (`type`, `struct`, `enum`, `fn(...)`, or `Option` of one), or a constraint that names an optional field |
 | E0236 | Invalid annotation use or query: an unknown annotation (or ordinary type) in `#[Name]`, an annotation on a position its `on` list excludes, an annotation written twice on one declaration, an argument that is not the kind of declaration its field takes (`spec/reflection.md`, RFL20), or `has<A>`/`get<A>` where `A` is not an annotation |
@@ -779,6 +779,10 @@ These extend the list above; they are settled in `spec/` and witnessed by the st
     methods all have default bodies (and default associated constants, `const N: usize = Self.fields.len()`, read as
     `Type.N`, `spec/associated-types.md` AT8) can be derived directly via `struct T: Name` (with `where P: Name` on
     each type parameter), and reflection in those default bodies sees each implementing type. `E0233` is retired.
+    `.methods` (an array of `MethodInfo`) lists the methods of a type's own blocks; `for m in Type.methods` gives
+    `m.params` and `m.Return`, `x.{m.name}(args)` calls the method, and the argument entry
+    `for p in m.params { expr }` (or over `F.params` of a function type `F`) passes one argument per parameter
+    (RFL23-RFL26, issue #2008).
     `spec/reflection.md`, `tests/m21_reflect/`.
 
 27. **Const generics and `embed`.** `const N: usize` (an integer, `bool`, `char`, or `str` type) is a generic

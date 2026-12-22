@@ -1,0 +1,155 @@
+// The temporaries of a `while` condition end with each evaluation of it, and those of a guard, a `match`
+// scrutinee, and a `for` iterable end even when an arm, a guard, or the loop leaves early (DR5). The leak check of
+// `carrot test` fails a test that loses an allocation.
+
+struct Noisy {
+    id: i32,
+    name: String,
+}
+
+Noisy {
+    fn positive(&self): bool {
+        self.id > 0
+    }
+}
+
+fn noisy(id: i32): Noisy {
+    Noisy { id, name: String.from("noisy") }
+}
+
+fn maybe(id: i32): Option<Noisy> {
+    if id > 0 {
+        return Option.Some(noisy(id))
+    }
+    Option.None
+}
+
+test "while condition" {
+    let mut list: List<u8> = List.from([98])
+    while !String.from_utf8_lossy(list.as_slice()).contains("a") {
+        list.push(97)
+    }
+}
+
+test "while condition, method temporary" {
+    let mut i = 3
+    while noisy(i).positive() {
+        i -= 1
+        if i == 1 {
+            continue
+        }
+    }
+}
+
+test "while condition and break" {
+    let mut i = 0
+    while noisy(i).id < 10 {
+        i += 1
+        if i == 2 {
+            break
+        }
+    }
+}
+
+test "while let" {
+    let mut i = 3
+    while let Option.Some(n) = maybe(i) {
+        i -= 1
+    }
+    let mut j = 3
+    while let Option.Some(_) = maybe(j) {
+        j -= 1
+        if j == 1 {
+            break
+        }
+    }
+    let mut k = 3
+    while let Option.Some(Noisy { id, .. }) = maybe(k) {
+        k -= 1
+        if k == 1 {
+            continue
+        }
+    }
+}
+
+test "if and match" {
+    if String.from("abc").contains("a") {} else if noisy(1).positive() {}
+    if let Option.Some(n) = maybe(1) {}
+    if let Option.Some(Noisy { id, .. }) = maybe(1) {}
+    let m = match noisy(1).name.len() {
+        0 => 0,
+        _ => 1,
+    }
+    match (noisy(1), noisy(2)) {
+        (a, _) => {}
+    }
+    match maybe(1) {
+        Option.Some(n) if String.from("g").len() > 0 => {}
+        Option.Some(_) => {}
+        Option.None => {}
+    }
+    match maybe(1) {
+        Option.Some(n) if String.from("g").len() > 5 => {}
+        Option.Some(_) => {}
+        Option.None => {}
+    }
+    let mut c = 0
+    while c < 3 {
+        match maybe(2) {
+            Option.Some(n) if n.name.len() > 100 => {}
+            Option.Some(Noisy { name, .. }) if c == 1 => {}
+            _ => {}
+        }
+        c += 1
+    }
+}
+
+test "for iterables" {
+    for n in List.from([noisy(1), noisy(2)]).into_iter() {
+        break
+    }
+    for n in [noisy(1), noisy(2)] {
+        break
+    }
+    for i in 0..String.from("abc").len() {}
+}
+
+fn guard_leaves(): Result<(), i32> {
+    match maybe(1) {
+        Option.Some(n) if failing()? => {}
+        _ => {}
+    }
+    Result.Ok(())
+}
+
+fn failing(): Result<bool, i32> {
+    Result.Err(1)
+}
+
+fn arm_leaves(): Result<(), i32> {
+    match (noisy(1), noisy(2)) {
+        (a, _) => {
+            let x = failing()?
+        }
+    }
+    Result.Ok(())
+}
+
+fn condition_leaves(): Result<(), i32> {
+    while noisy(1).positive() && failing()? {}
+    Result.Ok(())
+}
+
+fn scrutinee_leaves(): Result<(), i32> {
+    match (noisy(1), failing()?) {
+        (a, _) => {}
+    }
+    Result.Ok(())
+}
+
+test "leaving from guards and arms" {
+    assert(guard_leaves().is_err())?
+    assert(arm_leaves().is_err())?
+    assert(condition_leaves().is_err())?
+    assert(scrutinee_leaves().is_err())?
+}

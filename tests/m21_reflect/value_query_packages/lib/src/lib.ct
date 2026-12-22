@@ -1,0 +1,16 @@
+// The annotations and functions that are not generic: each reads what another package writes (RFL18).
+
+annotation tag on fn, field {
+    name: str,
+}
+
+fn tag_of(m: MethodInfo): str {
+    match m.get<tag>() {
+        Option.Some(t) => t.name,
+        Option.None => "none",
+    }
+}
+
+fn tagged(f: FieldInfo): bool {
+    f.has<tag>()
+}

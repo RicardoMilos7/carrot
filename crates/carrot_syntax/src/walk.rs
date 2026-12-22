@@ -192,6 +192,10 @@ pub fn walk_expr<V: Visit + ?Sized>(v: &mut V, e: &Expr) {
             v.expr(a);
             v.expr(b);
         }
+        K::EachArg(each) => {
+            v.expr(&each.iter);
+            v.expr(&each.value);
+        }
         K::ConstAssert(a) => v.expr(&a.cond),
         K::AnnotationValue(a) => a.args.iter().for_each(|x| v.expr(&x.expr)),
         K::TypeArgs(x, ts) => {

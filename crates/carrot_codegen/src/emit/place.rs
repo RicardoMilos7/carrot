@@ -2,7 +2,7 @@
 
 use super::{Codegen, GenResult, Mode, llvm_err};
 use carrot_tir::place::{constant_index, temp_projection_path};
-use carrot_tir::{self as tir, IntTy, Ty};
+use carrot_tir::{self as tir, IntTy, LocalKind, Ty};
 use inkwell::AddressSpace;
 use inkwell::module::Linkage;
 use inkwell::values::{BasicValue, BasicValueEnum, PointerValue};
@@ -18,7 +18,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             None
         };
         let root_moved = moved_temp.as_ref().map(|(root, path)| (*root as *const tir::Expr, path.as_slice()));
-        let Some(ptr) = self.place_ptr_with(e, root_moved)? else { return Ok(None) };
+        // A `Copy` element or field of a `const` is read where the value lies in read-only data: the whole `const`
+        // is not copied to the stack for it. Only reads come this way, so nothing can write to the data.
+        let ptr = if self.is_copy(&e.ty)
+            && let Some(id) = const_root(e)
+            && let Some(data) = self.const_table(id)?
+        {
+            self.const_element_ptr(e, data)?
+        } else {
+            self.place_ptr_with(e, root_moved)?
+        };
+        let Some(ptr) = ptr else { return Ok(None) };
         let Some(t) = self.llvm_ty(&e.ty) else { return Ok(None) };
         let v = self.builder.build_load(t, ptr, "").map_err(llvm_err)?;
         v.as_instruction_value().expect("load instruction").set_alignment(1).map_err(|e| e.to_string())?;
@@ -33,11 +43,119 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(Some(v))
     }
 
+    /// The read-only global that holds the value of the `const` `id`, when it is plain data: scalars, text, and
+    /// arrays, tuples, and structs of them.
+    fn const_table(&mut self, id: usize) -> GenResult<Option<PointerValue<'ctx>>> {
+        if let Some(known) = self.const_tables.get(&id) {
+            return Ok(*known);
+        }
+        let program = self.program;
+        let decl = &program.consts[id];
+        let table = match self.constant_data(&decl.value)? {
+            Some(value) => {
+                let global = self.module.add_global(value.get_type(), None, &format!("const.{}", decl.name));
+                global.set_initializer(&value);
+                global.set_constant(true);
+                global.set_linkage(Linkage::Private);
+                Some(global.as_pointer_value())
+            }
+            None => None,
+        };
+        self.const_tables.insert(id, table);
+        Ok(table)
+    }
+
+    /// `e` as an LLVM constant, built without emitting an instruction, or `None` when it is not literal data.
+    fn constant_data(&mut self, e: &'a tir::Expr) -> GenResult<Option<BasicValueEnum<'ctx>>> {
+        use tir::ExprKind as K;
+        let Some(t) = self.llvm_ty(&e.ty) else { return Ok(None) };
+        let mut slots = Vec::new();
+        match &e.kind {
+            K::Bool(_) | K::Int(_) | K::Float(_) | K::Char(_) => return self.expr_mode(e, Mode::Use),
+            K::Str(_) if e.ty == Ty::Str => return self.expr_mode(e, Mode::Use),
+            K::Array(elems) if matches!(e.ty, Ty::Array(..)) => {
+                for (i, elem) in elems.iter().enumerate() {
+                    let Some(v) = self.constant_data(elem)? else { return Ok(None) };
+                    slots.push((i as u32, v));
+                }
+            }
+            K::ArrayRepeat(value, n) if *n <= 1 << 20 => {
+                let Some(v) = self.constant_data(value)? else { return Ok(None) };
+                slots.extend((0..*n as u32).map(|i| (i, v)));
+            }
+            K::Tuple(elems) => {
+                for (i, elem) in elems.iter().enumerate() {
+                    if self.llvm_ty(&elem.ty).is_none() {
+                        continue;
+                    }
+                    let Some(v) = self.constant_data(elem)? else { return Ok(None) };
+                    slots.push((i as u32, v));
+                }
+            }
+            K::Struct(fields) => {
+                let Ty::Struct(a) = &e.ty else { return Ok(None) };
+                // A union or a packed struct is laid out by offsets, not as an LLVM struct of its fields.
+                let decl = &self.program.structs[a.id];
+                if decl.is_union || decl.packed.is_some() {
+                    return Ok(None);
+                }
+                for (i, field) in fields {
+                    if self.llvm_ty(&field.ty).is_none() {
+                        continue;
+                    }
+                    let Some(v) = self.constant_data(field)? else { return Ok(None) };
+                    slots.push((*i as u32, v));
+                }
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(self.build_aggregate(t, &slots)?))
+    }
+
+    /// The address of the element or field `e` inside the read-only global `data` of the `const` it reads.
+    fn const_element_ptr(
+        &mut self,
+        e: &'a tir::Expr,
+        data: PointerValue<'ctx>,
+    ) -> GenResult<Option<PointerValue<'ctx>>> {
+        match &e.kind {
+            tir::ExprKind::Field(base, index) => {
+                let ptr = self.const_element_ptr(base, data)?;
+                let (Some(ptr), Some(t)) = (ptr, self.llvm_ty(&base.ty)) else { return Ok(None) };
+                Ok(Some(self.c_field_ptr(t, ptr, &base.ty, *index)?))
+            }
+            tir::ExprKind::Index(base, index) => {
+                let Ty::Array(_, len) = &base.ty else { return Ok(None) };
+                let len = *len;
+                let base_ptr = self.const_element_ptr(base, data)?;
+                let i = self.expr_mode(index, Mode::Use)?;
+                let i = self.need_int(i, &Ty::Int(IntTy::Usize));
+                let constant = matches!(index.kind, tir::ExprKind::Int(v) if v >= 0 && (v as u64) < len);
+                if !constant && !self.index_in_bounds(base, index) {
+                    self.bounds_check(i, self.usize_ty.const_int(len, false), e.span)?;
+                }
+                let (Some(base_ptr), Some(array_t)) = (base_ptr, self.llvm_ty(&base.ty)) else { return Ok(None) };
+                let zero = self.usize_ty.const_int(0, false);
+                // SAFETY (LLVM): the index was checked against the array length above.
+                let ptr = unsafe { self.builder.build_in_bounds_gep(array_t, base_ptr, &[zero, i], "") }
+                    .map_err(llvm_err)?;
+                Ok(Some(ptr))
+            }
+            _ => Ok(Some(data)),
+        }
+    }
+
     /// `place = value`: evaluates the value (by the caller), drops the old value (DR4), stores, and marks the place
     /// initialized again. A place behind an index or a `Heap` dereference is not tracked (neither is a place), so
     /// its old value is dropped through its address and no drop flag is touched.
-    pub(super) fn assign(&mut self, place: &'a tir::Expr, v: Option<BasicValueEnum<'ctx>>) -> GenResult<()> {
+    pub(super) fn assign(
+        &mut self,
+        place: &'a tir::Expr,
+        v: Option<BasicValueEnum<'ctx>>,
+        held: Option<PointerValue<'ctx>>,
+    ) -> GenResult<()> {
         let Some(ptr) = self.place_ptr(place)? else { return Ok(()) };
+        self.release_arguments(held.into_iter().collect())?;
         self.assign_at(place, ptr, v)
     }
 
@@ -96,15 +214,21 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     pub(super) fn op_assign(&mut self, place: &'a tir::Expr, call: &'a tir::Expr) -> GenResult<()> {
         let tir::ExprKind::Call(f, args, _) = &call.kind else {
             let v = self.expr_mode(call, Mode::Move)?;
-            return self.assign(place, v);
+            return self.assign(place, v, None);
         };
         let program = self.program;
         let callee = &program.functions[f.0];
         let mut evaluated = vec![None; args.len()];
+        let mut held = Vec::new();
         for (i, arg) in args.iter().enumerate().skip(1) {
             evaluated[i] = self.call_arg(callee, i, arg)?;
+            if owns_param(callee, i) && super::expr::may_leave(place) {
+                let value = evaluated[i].and_then(|v| BasicValueEnum::try_from(v).ok());
+                held.extend(self.hold_argument(value, &arg.ty)?);
+            }
         }
         let ptr = self.place_ptr(place)?;
+        self.release_arguments(held)?;
         if let Some(p) = callee.params.first() {
             let local = &callee.locals[p.0];
             evaluated[0] = if local.by_ref || local.ref_param {
@@ -346,6 +470,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 }
 
+/// Whether `callee` takes over argument `i`: an owned parameter, passed by value.
+pub(super) fn owns_param(callee: &tir::Function, i: usize) -> bool {
+    callee.params.get(i).is_some_and(|p| {
+        let local = &callee.locals[p.0];
+        !local.by_ref && !local.ref_param && local.kind == LocalKind::OwnParam
+    })
+}
+
 /// A local, possibly followed by fields, indexing, and dereferences: its storage outlives the current statement.
 /// A reference dereference is always a place, even when the reference came from a call (a user `Index`
 /// implementation returns one, `spec/operators.md` OP9): the referent belongs to someone else's storage, so
@@ -388,4 +520,17 @@ pub(super) fn is_tracked_place(defs: &carrot_tir::TypeDefs, e: &tir::Expr) -> bo
         tir::ExprKind::Deref(base) => is_tracked_place(defs, base) && matches!(base.ty, Ty::Heap(_, _)),
         _ => false,
     }
+}
+
+/// The `const` whose element or field `e` reads, through array indexes and fields only.
+fn const_root(e: &tir::Expr) -> Option<usize> {
+    fn walk(e: &tir::Expr) -> Option<usize> {
+        match &e.kind {
+            tir::ExprKind::Const(id) => Some(id.0),
+            tir::ExprKind::Field(base, _) => walk(base),
+            tir::ExprKind::Index(base, _) if matches!(base.ty, Ty::Array(..)) => walk(base),
+            _ => None,
+        }
+    }
+    matches!(e.kind, tir::ExprKind::Index(..) | tir::ExprKind::Field(..)).then(|| walk(e)).flatten()
 }

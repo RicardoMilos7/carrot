@@ -101,11 +101,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             return Ok(Some(self.builder.build_load(t, slot, "c.record").map_err(llvm_err)?));
         }
-        let mut values = Vec::new();
-        for (i, e) in fields {
-            let v = self.expr_mode(e, Mode::Move)?;
-            values.push((*i, v, &e.ty));
-        }
+        let parts: Vec<&'a tir::Expr> = fields.iter().map(|(_, e)| *e).collect();
+        let evaluated = self.move_parts(&parts)?;
+        let values: Vec<_> = fields.iter().zip(evaluated).map(|((i, e), v)| (*i, v, &e.ty)).collect();
         let Some(t) = self.llvm_ty(ty) else { return Ok(None) };
         let mut slots = Vec::new();
         for (i, v, fty) in values {
@@ -188,11 +186,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             return Ok(Some(self.builder.build_load(t, slot, "c.record").map_err(llvm_err)?));
         }
-        let mut values = Vec::new();
-        for (i, e) in fields {
-            let v = self.expr_mode(e, Mode::Move)?;
-            values.push((*i, v, e.ty.clone()));
-        }
+        let parts: Vec<&'a tir::Expr> = fields.iter().map(|(_, e)| e).collect();
+        let evaluated = self.move_parts(&parts)?;
+        let values = fields.iter().zip(evaluated).map(|((i, e), v)| (*i, v, e.ty.clone())).collect();
         Ok(Some(self.build_variant(ty, index, values)?))
     }
 

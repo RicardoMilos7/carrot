@@ -77,6 +77,24 @@ What each plan keeps in the compiler is the intrinsics (raw allocation, overflow
 atomics, context switch) and the layouts above, each declared in `std` as a body-less signature with an intrinsic
 marker so that `carrot doc`, `carrot lsp`, and `carrot expand` read one source (#1073).
 
+## Reflection (`std.reflect`)
+
+What the reflection members return (`spec/reflection.md`). The names are in scope without a `use` where a reflection
+member gives a value of them; naming one (`ParamConvention.Ref`, `Receiver.Own`, `TypeKind.Fn`) follows the ordinary
+rules for `std` types. Every struct below is `Clone, Eq, Debug`, and every enum is also `Copy`.
+
+| Type | Members | Given by |
+| --- | --- | --- |
+| `FieldInfo` | `name: String`, `type_name: String`, `index: usize`, `offset: usize`, `is_pub: bool`, `doc: Option<String>`, `decl: u64` | `Type.fields`, `v.fields` |
+| `VariantInfo` | `name: String`, `index: usize`, `arity: usize`, `is_tuple: bool`, `decl: u64` | `Type.variants` |
+| `ParamInfo` | `name: String`, `type_name: String`, `index: usize` | `Type.params` |
+| `MethodInfo` | `name: String`, `index: usize`, `arity: usize`, `receiver: Receiver`, `return_name: String`, `is_generic: bool`, `is_pub: bool`, `doc: Option<String>`, `decl: u64` | `Type.methods` (RFL23) |
+| `MethodParamInfo` | `name: String`, `type_name: String`, `index: usize`, `has_default: bool`, `convention: ParamConvention`, `decl: u64` | `m.params`, `F.params` (RFL24, RFL26) |
+| `TypeRef` | `name: String`, `path: String`, `kind: TypeKind`, `decl: u64` | a type field of an annotation (RFL22) |
+| `Receiver` | `None`, `Ref`, `Mut`, `Own` | `m.receiver` |
+| `ParamConvention` | `Own`, `Ref`, `Mut` | `p.convention` |
+| `TypeKind` | `Struct`, `Enum`, `Int`, `Float`, `Bool`, `Char`, `Str`, `String`, `Unit`, `Tuple`, `Array`, `Slice`, `Ref`, `Fn`, `Other` | `Type.kind` |
+
 ## Output
 
 ```
@@ -1241,8 +1259,9 @@ A method that writes takes `mut self`, so the slice must be a mutable place: `le
 (`xs[0..2].sort()` and `xs.as_slice().swap(0, 1)` need a mutable `xs`, E0113 otherwise). The swap-based
 algorithms move elements byte for byte, so a non-`Copy` element is never cloned and is dropped exactly once;
 `fill` and `clone_from_slice` drop each old element before storing a clone, and `copy_from_slice` copies `Copy`
-bytes. The sort is insertion sort: stable, and a comparator that is not a total order cannot lose, duplicate, or
-corrupt an element.
+bytes. `sort`, `sort_by`, and `sort_by_key` are stable and take O(n log n) comparisons: a slice of more than 20
+elements is merge sorted with a scratch buffer of half its length, and a shorter one is insertion sorted in place. A
+comparator that is not a total order cannot lose, duplicate, or corrupt an element. They do not run at compile time.
 
 `get` takes either an index or a range: `xs.get(3)` is `Option<&T>` and `xs.get(1..4)` / `xs.get(1..=3)` is
 `Option<[T]>`. A stored range works when its endpoints are `usize`; a `Range<i32>` at `get` is E0003, because
@@ -2390,7 +2409,8 @@ SocketAddr {
 SocketAddr: Display
 
 struct TcpListener {
-    fn bind(addr: str): Result<TcpListener, IoError>
+    fn bind(addr: str): Result<TcpListener, IoError>                                  // the system's longest queue
+    fn bind_with_backlog(addr: str, backlog: usize): Result<TcpListener, IoError>     // a chosen queue length
     fn accept(self): Result<(TcpStream, SocketAddr), IoError>
     fn local_addr(self): Result<SocketAddr, IoError>
     fn as_raw_fd(self): RawFd

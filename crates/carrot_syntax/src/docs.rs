@@ -39,31 +39,28 @@ fn is_lint_comment(trimmed: &str) -> bool {
 /// The doc comment of the declaration that starts at byte `offset`, or `None`. The declaration must be the first
 /// thing on its line (only modifiers such as `priv` or `unsafe` may come before it, so the second field of
 /// `a: i32, b: i32` has no doc comment), and the comment must end on the line above it: a blank line or an ordinary
-/// comment detaches it.
+/// comment detaches it. The declaration's `#[...]` annotations are part of it (DC1): the comment may be above them,
+/// between them and the declaration, or both, and `offset` may be at the first `#` or after the last `]`.
 pub fn doc_before(file: FileId, text: &str, offset: u32) -> Option<DocComment> {
-    let offset = offset as usize;
+    let mut offset = offset as usize;
     if offset > text.len() || !text.is_char_boundary(offset) {
         return None;
     }
-    let line_start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
+    if text[offset..].starts_with("#[") {
+        offset = skip_annotations(text, offset);
+    }
+    let line_start = line_start_of(text, offset);
+    let head = annotations_start(text, line_start, offset);
     let modifiers_only =
         text[line_start..offset].chars().all(|c| c.is_whitespace() || c.is_alphanumeric() || c == '_' || c == '"');
-    if !modifiers_only {
+    if head.is_none() && !modifiers_only {
         return None;
     }
+    // Bottom up: the lines between the annotations and the declaration, then the lines above the annotations.
     let mut lines: Vec<(usize, usize, &str)> = Vec::new();
-    let mut end = line_start;
-    while end > 0 {
-        let start = text[..end - 1].rfind('\n').map_or(0, |i| i + 1);
-        let line = text[start..end - 1].trim_end_matches('\r');
-        let trimmed = line.trim_start();
-        if let Some(body) = doc_line(trimmed) {
-            let lo = start + (line.len() - trimmed.len());
-            lines.push((lo, start + line.len(), body));
-        } else if !is_lint_comment(trimmed) {
-            break;
-        }
-        end = start;
+    doc_lines_above(text, line_start, &mut lines);
+    if let Some(head) = head.filter(|head| *head < line_start) {
+        doc_lines_above(text, head, &mut lines);
     }
     let (Some(first), Some(last)) = (lines.last(), lines.first()) else {
         return None;
@@ -72,6 +69,91 @@ pub fn doc_before(file: FileId, text: &str, offset: u32) -> Option<DocComment> {
     let text = lines.iter().rev().map(|l| l.2).collect::<Vec<_>>().join("\n");
     let lines = lines.iter().rev().map(|l| Span::new(file, l.0 as u32, l.1 as u32)).collect();
     Some(DocComment { text, span, lines })
+}
+
+fn line_start_of(text: &str, offset: usize) -> usize {
+    text[..offset].rfind('\n').map_or(0, |i| i + 1)
+}
+
+/// Adds the run of `///` lines that ends right above the line at `line_start`, the lowest line first.
+fn doc_lines_above<'a>(text: &'a str, line_start: usize, lines: &mut Vec<(usize, usize, &'a str)>) {
+    let mut end = line_start;
+    while end > 0 {
+        let start = line_start_of(text, end - 1);
+        let line = text[start..end - 1].trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        if let Some(body) = doc_line(trimmed) {
+            lines.push((start + (line.len() - trimmed.len()), start + line.len(), body));
+        } else if !is_lint_comment(trimmed) {
+            break;
+        }
+        end = start;
+    }
+}
+
+/// Where the first annotation line of the declaration at `offset` starts, or `None` when it has no annotations.
+/// `line_start` is the start of the declaration's own line, which may hold them too.
+fn annotations_start(text: &str, line_start: usize, offset: usize) -> Option<usize> {
+    let mut found = None;
+    let mut start = line_start;
+    // A list of annotations longer than this is not looked through.
+    for _ in 0..200 {
+        let first = start + (text[start..].len() - text[start..].trim_start_matches([' ', '\t']).len());
+        if text[first..].starts_with("#[") {
+            let end = skip_annotations(text, first);
+            let modifiers = text.get(end..offset).is_some_and(|between| {
+                between.chars().all(|c| c != '\n' && (c.is_whitespace() || c.is_alphanumeric() || c == '_' || c == '"'))
+            });
+            if modifiers {
+                found = Some(start);
+            }
+        }
+        if start == 0 {
+            break;
+        }
+        start = line_start_of(text, start - 1);
+    }
+    found
+}
+
+/// The first byte at or after `at` that is not white space, a comment, or part of a `#[...]` list.
+fn skip_annotations(text: &str, mut at: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                at += text[at..].find('\n').unwrap_or(text.len() - at);
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at += text[at + 2..].find("*/").map_or(text.len() - at, |i| i + 4);
+            }
+            b'#' if depth == 0 && bytes.get(at + 1) == Some(&b'[') => at += 1,
+            b'[' => {
+                depth += 1;
+                at += 1;
+            }
+            b']' if depth > 0 => {
+                depth -= 1;
+                at += 1;
+            }
+            quote @ (b'"' | b'\'') if depth > 0 => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => at += 1,
+            _ if depth > 0 => at += 1,
+            _ => break,
+        }
+    }
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at += 1;
+    }
+    at
 }
 
 /// The text of one leading `//` module-header comment line (excluding `///`, `////`, `//!`, `// lint:`, and test
@@ -288,6 +370,23 @@ mod tests {
         assert_eq!(doc(t, "x: i32").as_deref(), Some("the x"));
         assert_eq!(doc(t, "y: i32"), None);
         assert_eq!(doc("/// doc\npriv fn f() {}\n", "priv fn").as_deref(), Some("doc"));
+    }
+
+    #[test]
+    fn annotations_are_part_of_the_declaration() {
+        for t in [
+            "/// doc\n#[mark]\nfn f() {}\n",
+            "#[mark]\n/// doc\nfn f() {}\n",
+            "/// doc\n#[mark] fn f() {}\n",
+            "/// doc\n#[a(x: \"]\")]\n#[b(\n    y: [1, 2],\n)]\npriv fn f() {}\n",
+        ] {
+            assert_eq!(doc(t, "fn f").as_deref(), Some("doc"), "{t}");
+            assert_eq!(doc(t, "#[").as_deref(), Some("doc"), "{t}");
+        }
+        assert_eq!(doc("/// one\n#[mark]\n/// two\nfn f() {}\n", "fn f").as_deref(), Some("one\ntwo"));
+        assert_eq!(doc("/// doc\n\n#[mark]\nfn f() {}\n", "fn f"), None);
+        assert_eq!(doc("struct S {\n    #[a] x: i32,\n    y: i32,\n}\n", "y: i32"), None);
+        assert_eq!(doc("/// doc\n#[a] x: i32,\n#[a] y: i32,\n", "y: i32"), None);
     }
 
     #[test]

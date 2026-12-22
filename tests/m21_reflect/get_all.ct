@@ -1,0 +1,93 @@
+//@ run
+//> 3: a b c
+//> 0
+//> field x: 1 2
+//> field y:
+//> variant On: 7
+//> param p: 8 9
+//> fn: f g
+//> type through a generic: a b c
+//> one: once 1
+
+// `get_all<A>()` is every value of `A` on a declaration, as an array in the order written (RFL18).
+
+annotation name repeatable {
+    text: str,
+}
+
+annotation num repeatable {
+    n: u32,
+}
+
+annotation once {
+    n: u32,
+}
+
+#[name("a"), name("b")]
+#[once(1)]
+#[name("c")]
+struct S {
+    #[num(1), num(2)]
+    x: i32,
+    y: i32,
+}
+
+struct Plain {}
+
+enum Mode {
+    #[num(7)]
+    On,
+}
+
+S {
+    fn take(&self, #[num(8), num(9)] p: i32) {}
+}
+
+#[name("f"), name("g")]
+fn work() {}
+
+fn names<T>(): String {
+    let mut out = String.new()
+    for n in T.get_all<name>() {
+        out.push(' ')
+        out.push_str(n.text)
+    }
+    out
+}
+
+fn main() {
+    let all = S.get_all<name>()
+    println("{}: {} {} {}", all.len(), all[0].text, all[1].text, all[2].text)
+    println("{}", Plain.get_all<name>().len())
+    for f in S.fields {
+        let mut out = String.new()
+        for v in f.get_all<num>() {
+            out.push_str(format(" {}", v.n))
+        }
+        println("field {}:{out}", f.name)
+    }
+    for v in Mode.variants {
+        for x in v.get_all<num>() {
+            println("variant {}: {}", v.name, x.n)
+        }
+    }
+    for m in S.methods {
+        for p in m.params {
+            let mut out = String.new()
+            for v in p.get_all<num>() {
+                out.push_str(format(" {}", v.n))
+            }
+            println("param {}:{out}", p.name)
+        }
+    }
+    let mut fns = String.new()
+    for n in work.get_all<name>() {
+        fns.push(' ')
+        fns.push_str(n.text)
+    }
+    println("fn:{fns}")
+    println("type through a generic:{}", names<S>())
+    for o in S.get_all<once>() {
+        println("one: once {}", o.n)
+    }
+}

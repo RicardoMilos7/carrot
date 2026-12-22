@@ -16,6 +16,9 @@ pub(crate) struct MethodInfo {
     pub(crate) is_priv: bool,
     /// An associated constant, `const NAME: Ty = expr` (`spec/associated-types.md`, AT8).
     pub(crate) is_const: bool,
+    /// Declared in the type's own blocks, not in an interface implementation: what `Type.methods` lists
+    /// (`spec/reflection.md`, RFL23).
+    pub(crate) is_inherent: bool,
     /// Where it was declared.
     pub(crate) span: Span,
     /// The package of the impl block or interface that defines it, for visibility.

@@ -1,7 +1,7 @@
-//! Reflection (`spec/reflection.md`): the members `Type.name`, `.size`, `.align`, `.fields`, `.variants`, `.kind`,
-//! `.path`, `.params`, and `.len`, the type-valued members `item.Type` and `Type.Element`, the unrolled `for` over
-//! `Type.fields`, `Type.variants`, `Type.params`, and a variant's `fields`, the computed field access `x.{name}`,
-//! and the conditions on type facts that are decided while a body is checked (RFL11).
+//! Reflection (`spec/reflection.md`): the members `Type.name`, `.size`, `.align`, `.fields`, `.variants`, `.methods`,
+//! `.kind`, `.path`, `.params`, and `.len`, the type-valued members `item.Type`, `method.Return`, and `Type.Element`,
+//! the unrolled `for` over those lists (a variant's `fields` and a method's `params` among them), the computed field
+//! access `x.{name}`, and the conditions on type facts that are decided while a body is checked (RFL11).
 //!
 //! The members are ordinary compile-time values: `Type.fields` is an array of the standard library's `FieldInfo`
 //! structs, built from the declaration. A reflection `for` is unrolled here, while the body is checked, because
@@ -15,8 +15,8 @@ use carrot_tir::{self as tir, IntTy, LocalKind, Ty};
 use std::collections::HashMap;
 
 /// The names every type reserves for its reflection members (RFL3).
-pub(crate) const RESERVED_MEMBERS: [&str; 9] =
-    ["name", "size", "align", "fields", "variants", "kind", "path", "params", "len"];
+pub(crate) const RESERVED_MEMBERS: [&str; 10] =
+    ["name", "size", "align", "fields", "variants", "methods", "kind", "path", "params", "len"];
 
 /// What one reflection item describes, beyond its name and index.
 #[derive(Clone)]
@@ -39,13 +39,35 @@ pub(super) enum Detail {
         /// The argument: what `item.Type` names.
         ty: Ty,
     },
+    /// A method or associated function of the type's own blocks (RFL23).
+    Method {
+        /// The result type: what `item.Return` names.
+        ret: Ty,
+        /// A variant of `Receiver`.
+        receiver: &'static str,
+        params: Vec<ReflectItem>,
+        is_generic: bool,
+        is_pub: bool,
+        doc: Option<String>,
+        decl: u64,
+    },
+    /// A parameter of a method or of a function type (RFL24, RFL26).
+    MethodParam {
+        /// The type with a reference removed: what `item.Type` names.
+        ty: Ty,
+        /// A variant of `ParamConvention`.
+        convention: &'static str,
+        has_default: bool,
+        /// 0 for a parameter of a function type, which has no declaration.
+        decl: u64,
+    },
 }
 
-/// One item of `Type.fields`, `Type.variants`, or `Type.params`, as the checker holds it while a reflection `for`
-/// is unrolled.
+/// One item of `Type.fields`, `Type.variants`, `Type.params`, or `Type.methods`, as the checker holds it while a
+/// reflection `for` is unrolled.
 #[derive(Clone)]
 pub(super) struct ReflectItem {
-    /// `FieldInfo`, `VariantInfo`, or `ParamInfo`.
+    /// `FieldInfo`, `VariantInfo`, `ParamInfo`, `MethodInfo`, or `MethodParamInfo`.
     info: Ty,
     name: String,
     index: usize,
@@ -53,18 +75,18 @@ pub(super) struct ReflectItem {
 }
 
 impl ReflectItem {
-    /// The type `item.Type` names: a field's type or a type argument. `None` for a variant.
+    /// The type `item.Type` names: a field's or parameter's type, or a type argument. `None` for a variant and a method.
     pub(super) fn item_ty(&self) -> Option<&Ty> {
         match &self.detail {
-            Detail::Field { ty, .. } | Detail::Param { ty } => Some(ty),
-            Detail::Variant { .. } => None,
+            Detail::Field { ty, .. } | Detail::Param { ty } | Detail::MethodParam { ty, .. } => Some(ty),
+            Detail::Variant { .. } | Detail::Method { .. } => None,
         }
     }
 
-    /// A variant's payload fields, for an unrolled `for` over `v.fields` (RFL13).
-    pub(super) fn variant_fields(&self) -> Option<&[ReflectItem]> {
+    /// The type `item.Return` names: a method's result type.
+    fn return_ty(&self) -> Option<&Ty> {
         match &self.detail {
-            Detail::Variant { fields, .. } => Some(fields),
+            Detail::Method { ret, .. } => Some(ret),
             _ => None,
         }
     }
@@ -79,8 +101,8 @@ pub(super) enum Known {
     Bool(bool),
     Int(i128),
     Str(String),
-    /// A variant of `TypeKind`, by name.
-    Kind(String),
+    /// A variant of `TypeKind`, `Receiver`, or `ParamConvention`, by the enum's name and its own.
+    Variant(&'static str, String),
 }
 
 /// A stable identity of a declaration (a field, a variant, or a type), built from its qualified name and member
@@ -137,7 +159,7 @@ impl FnCx<'_> {
         match (member, &item.detail) {
             ("name", _) => Some(self.text_lit(&item.name, span)),
             ("index", _) => Some(Self::usize_lit(item.index, span)),
-            ("type_name", Detail::Field { ty, .. } | Detail::Param { ty }) => {
+            ("type_name", Detail::Field { ty, .. } | Detail::Param { ty } | Detail::MethodParam { ty, .. }) => {
                 Some(self.text_lit(&ty.to_string(), span))
             }
             ("offset", Detail::Field { owner, .. }) => Some(mk(
@@ -145,27 +167,59 @@ impl FnCx<'_> {
                 Ty::Int(IntTy::Usize),
                 span,
             )),
-            ("is_pub", Detail::Field { is_pub, .. }) => Some(bool_lit(*is_pub)),
-            ("doc", Detail::Field { doc, .. }) => {
+            ("is_pub", Detail::Field { is_pub, .. } | Detail::Method { is_pub, .. }) => Some(bool_lit(*is_pub)),
+            ("doc", Detail::Field { doc, .. } | Detail::Method { doc, .. }) => {
                 let option = self.globals.option_ty(Ty::String);
                 Some(match doc {
                     Some(text) => mk(tir::ExprKind::Variant(1, vec![(0, self.text_lit(text, span))]), option, span),
                     None => mk(tir::ExprKind::Variant(0, Vec::new()), option, span),
                 })
             }
-            ("decl", Detail::Field { decl, .. } | Detail::Variant { decl, .. }) => Some(decl_lit(*decl)),
+            (
+                "decl",
+                Detail::Field { decl, .. }
+                | Detail::Variant { decl, .. }
+                | Detail::Method { decl, .. }
+                | Detail::MethodParam { decl, .. },
+            ) => Some(decl_lit(*decl)),
+            ("receiver", Detail::Method { receiver, .. }) => self.std_variant("Receiver", receiver, span),
+            ("return_name", Detail::Method { ret, .. }) => Some(self.text_lit(&ret.to_string(), span)),
+            ("is_generic", Detail::Method { is_generic, .. }) => Some(bool_lit(*is_generic)),
+            ("arity", Detail::Method { params, .. }) => Some(Self::usize_lit(params.len(), span)),
+            ("convention", Detail::MethodParam { convention, .. }) => {
+                self.std_variant("ParamConvention", convention, span)
+            }
+            ("has_default", Detail::MethodParam { has_default, .. }) => Some(bool_lit(*has_default)),
+            // A method's parameters, like a variant's `fields`: the list exists only on the loop variable.
+            ("params", Detail::Method { params, .. }) => {
+                let info = self.globals.std_adt_ty("MethodParamInfo")?;
+                Some(self.item_array(params, info, span))
+            }
             ("arity", Detail::Variant { arity, .. }) => Some(Self::usize_lit(*arity, span)),
             ("is_tuple", Detail::Variant { is_tuple, .. }) => Some(bool_lit(*is_tuple)),
             // A variant's payload, as an array like `Type.fields` (RFL10). It exists only on the loop variable:
             // `VariantInfo` cannot hold an array whose length differs from one variant to the next.
             ("fields", Detail::Variant { fields, .. }) => {
                 let info = self.globals.std_adt_ty("FieldInfo")?;
-                let elems: Vec<tir::Expr> = fields.iter().map(|f| self.item_literal(f, span)).collect();
-                let len = elems.len() as u64;
-                Some(mk(tir::ExprKind::Array(elems), Ty::Array(Box::new(info), len), span))
+                Some(self.item_array(fields, info, span))
             }
             _ => None,
         }
+    }
+
+    /// The literals of `items` as an array of their `info` struct.
+    fn item_array(&self, items: &[ReflectItem], info: Ty, span: Span) -> tir::Expr {
+        let elems: Vec<tir::Expr> = items.iter().map(|item| self.item_literal(item, span)).collect();
+        let len = elems.len() as u64;
+        mk(tir::ExprKind::Array(elems), Ty::Array(Box::new(info), len), span)
+    }
+
+    /// The variant `name` of the standard library's payload-free enum `of`.
+    fn std_variant(&self, of: &str, name: &str, span: Span) -> Option<tir::Expr> {
+        let ty @ Ty::Enum(_) = self.globals.std_adt_ty(of)? else { return None };
+        let Ty::Enum(adt) = &ty else { return None };
+        let index = self.globals.enums[adt.id].variants.iter().position(|v| v.name == name)?;
+        Some(mk(tir::ExprKind::Variant(index, Vec::new()), ty.clone(), span))
     }
 
     /// The compile-time value of `item.member`, for the conditions of RFL11.
@@ -173,16 +227,26 @@ impl FnCx<'_> {
         Some(match (member, &item.detail) {
             ("name", _) => Known::Str(item.name.clone()),
             ("index", _) => Known::Int(item.index as i128),
-            ("type_name", Detail::Field { ty, .. } | Detail::Param { ty }) => Known::Str(ty.to_string()),
-            ("is_pub", Detail::Field { is_pub, .. }) => Known::Bool(*is_pub),
+            ("type_name", Detail::Field { ty, .. } | Detail::Param { ty } | Detail::MethodParam { ty, .. }) => {
+                Known::Str(ty.to_string())
+            }
+            ("is_pub", Detail::Field { is_pub, .. } | Detail::Method { is_pub, .. }) => Known::Bool(*is_pub),
+            ("receiver", Detail::Method { receiver, .. }) => Known::Variant("Receiver", (*receiver).to_string()),
+            ("return_name", Detail::Method { ret, .. }) => Known::Str(ret.to_string()),
+            ("is_generic", Detail::Method { is_generic, .. }) => Known::Bool(*is_generic),
+            ("arity", Detail::Method { params, .. }) => Known::Int(params.len() as i128),
+            ("convention", Detail::MethodParam { convention, .. }) => {
+                Known::Variant("ParamConvention", (*convention).to_string())
+            }
+            ("has_default", Detail::MethodParam { has_default, .. }) => Known::Bool(*has_default),
             ("arity", Detail::Variant { arity, .. }) => Known::Int(*arity as i128),
             ("is_tuple", Detail::Variant { is_tuple, .. }) => Known::Bool(*is_tuple),
             _ => return None,
         })
     }
 
-    /// The struct literal of an item's `FieldInfo`, `VariantInfo`, or `ParamInfo`, built field by field from the
-    /// standard library's declaration.
+    /// The struct literal of an item's `FieldInfo` (or other info struct), built field by field from the standard
+    /// library's declaration.
     fn item_literal(&self, item: &ReflectItem, span: Span) -> tir::Expr {
         let Ty::Struct(adt) = &item.info else { return error_expr(span) };
         let fields = self.globals.structs[adt.id]
@@ -205,8 +269,8 @@ impl FnCx<'_> {
         mk(tir::ExprKind::Variant(index, Vec::new()), kind_ty.clone(), span)
     }
 
-    /// `Type.name`, `.size`, `.align`, `.fields`, `.variants`, `.kind`, `.path`, `.params`, or `.len` (RFL2), or
-    /// `None` when `name` is no reflection member.
+    /// `Type.name`, `.size`, `.align`, `.fields`, `.variants`, `.methods`, `.kind`, `.path`, `.params`, or `.len`
+    /// (RFL2), or `None` when `name` is no reflection member.
     pub(super) fn reflect_member(&mut self, ty: &Ty, name: &ast::Ident, span: Span) -> Option<tir::Expr> {
         let member = name.name.as_str();
         if !RESERVED_MEMBERS.contains(&member) {
@@ -239,10 +303,8 @@ impl FnCx<'_> {
             },
             _ => {
                 let Some(items) = self.reflect_items(ty, member, name.span) else { return Some(error_expr(span)) };
-                let Some(info) = self.reflect_info_ty(member) else { return Some(error_expr(span)) };
-                let len = items.len() as u64;
-                let elems = items.iter().map(|item| self.item_literal(item, span)).collect();
-                mk(tir::ExprKind::Array(elems), Ty::Array(Box::new(info), len), span)
+                let Some(info) = self.reflect_info_ty(member, ty) else { return Some(error_expr(span)) };
+                self.item_array(&items, info, span)
             }
         })
     }
@@ -263,11 +325,14 @@ impl FnCx<'_> {
         }
     }
 
-    /// `FieldInfo` for `fields`, `VariantInfo` for `variants`, `ParamInfo` for `params`, from the standard library.
-    fn reflect_info_ty(&self, member: &str) -> Option<Ty> {
+    /// `FieldInfo` for `fields`, `VariantInfo` for `variants`, `MethodInfo` for `methods`, and for `params`
+    /// `ParamInfo` or, on a function type, `MethodParamInfo`, from the standard library.
+    fn reflect_info_ty(&self, member: &str, ty: &Ty) -> Option<Ty> {
         self.globals.std_adt_ty(match member {
             "fields" => "FieldInfo",
             "variants" => "VariantInfo",
+            "methods" => "MethodInfo",
+            _ if matches!(ty, Ty::Fn { .. }) => "MethodParamInfo",
             _ => "ParamInfo",
         })
     }
@@ -378,10 +443,119 @@ impl FnCx<'_> {
             .collect()
     }
 
-    /// The items `ty.fields`, `ty.variants`, or `ty.params` lists, in declaration order. Reports E0230 and returns
-    /// `None` when the member does not apply to `ty`.
+    /// The methods of the type's own blocks, in declaration order (RFL23). `None` when one of them does not exist
+    /// yet: the lookup requested it, and the pass that asked is followed by one in which it does (QL12).
+    fn method_items(&self, ty: &Ty, info: &Ty) -> Option<Vec<ReflectItem>> {
+        let Some(key) = crate::globals::adt_key(ty) else { return Some(Vec::new()) };
+        let param_info = self.globals.std_adt_ty("MethodParamInfo")?;
+        let mut found: Vec<(Span, &String, bool)> = self
+            .globals
+            .methods
+            .names(key)
+            .filter_map(|name| {
+                let m = self.globals.methods.get(key, name)?;
+                (m.is_inherent && !m.is_const).then_some((m.span, name, m.is_priv))
+            })
+            .collect();
+        found.sort_by_key(|(span, _, _)| (span.file.0, span.lo));
+        // Every method is asked for before giving up, so one more pass is enough.
+        let funcs: Vec<Option<tir::FuncId>> = found.iter().map(|(_, n, _)| self.globals.method(key, n)).collect();
+        let owner = self.decl_name(ty);
+        let mut items = Vec::with_capacity(found.len());
+        for (index, ((span, name, is_priv), func)) in found.into_iter().zip(funcs).enumerate() {
+            let func = func?;
+            let sig = &self.globals.sigs[func.0];
+            let decl = |param: Option<u32>| {
+                self.globals
+                    .annotation_uses
+                    .iter()
+                    .find(|u| u.func == Some(span) && u.param == param)
+                    .map(|u| u.decl)
+                    .unwrap_or_else(|| {
+                        let at = param.map(|p| p.to_string()).unwrap_or_default();
+                        decl_key(&["method", &owner, name, &at])
+                    })
+            };
+            let receiver = match sig.params.first() {
+                Some(p) if sig.has_self => self.convention(p),
+                _ => "None",
+            };
+            let params = sig
+                .params
+                .iter()
+                .skip(usize::from(sig.has_self))
+                .enumerate()
+                .map(|(i, p)| ReflectItem {
+                    info: param_info.clone(),
+                    name: p.name.clone().unwrap_or_else(|| i.to_string()),
+                    index: i,
+                    detail: Detail::MethodParam {
+                        ty: without_ref(&p.ty),
+                        convention: self.convention(p),
+                        has_default: p.default.is_some(),
+                        decl: decl(Some(i as u32)),
+                    },
+                })
+                .collect();
+            items.push(ReflectItem {
+                info: info.clone(),
+                name: name.clone(),
+                index,
+                detail: Detail::Method {
+                    ret: sig.ret.clone(),
+                    receiver,
+                    params,
+                    is_generic: self.globals.method_templates.contains_key(&func),
+                    is_pub: !is_priv,
+                    doc: self.doc_at(span),
+                    decl: decl(None),
+                },
+            });
+        }
+        Some(items)
+    }
+
+    /// How a parameter is passed, as a variant of `ParamConvention`.
+    fn convention(&self, p: &tir::ParamSig) -> &'static str {
+        match (p.written, &p.ty) {
+            (_, Ty::Ref { mutable: true, .. }) | (tir::ParamSurface::RefMut, _) => "Mut",
+            (_, Ty::Ref { .. }) | (tir::ParamSurface::Ref, _) => "Ref",
+            (tir::ParamSurface::Value, _) => "Own",
+            (tir::ParamSurface::Legacy, _) if p.own => "Own",
+            (tir::ParamSurface::Legacy, _) if p.mut_param || p.exclusive => "Mut",
+            (tir::ParamSurface::Legacy, ty) if self.globals.is_copy(ty) => "Own",
+            (tir::ParamSurface::Legacy, _) => "Ref",
+        }
+    }
+
+    /// The parameters of a function type, as `F.params` lists them (RFL26).
+    fn fn_param_items(&self, params: &[Ty], info: &Ty) -> Vec<ReflectItem> {
+        params
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| ReflectItem {
+                info: info.clone(),
+                name: index.to_string(),
+                index,
+                detail: Detail::MethodParam {
+                    ty: without_ref(ty),
+                    convention: match ty {
+                        Ty::Ref { mutable: true, .. } => "Mut",
+                        Ty::Ref { .. } => "Ref",
+                        _ => "Own",
+                    },
+                    has_default: false,
+                    decl: 0,
+                },
+            })
+            .collect()
+    }
+
+    /// The items `ty.fields`, `ty.variants`, `ty.methods`, or `ty.params` lists, in declaration order. Reports E0230
+    /// and returns `None` when the member does not apply to `ty`, and `None` without a report when the list is not
+    /// complete yet ([`Self::method_items`]).
     fn reflect_items(&mut self, ty: &Ty, member: &str, at: Span) -> Option<Vec<ReflectItem>> {
-        let Some(info) = self.reflect_info_ty(member) else {
+        let Some(info) = self.reflect_info_ty(member, ty) else {
             self.diags.error(
                 Code::INVALID_REFLECTION,
                 at,
@@ -390,7 +564,9 @@ impl FnCx<'_> {
             return None;
         };
         match (member, ty) {
+            ("params", Ty::Fn { sig, .. }) => Some(self.fn_param_items(&sig.params, &info)),
             ("params", _) => Some(self.param_items(ty, &info)),
+            ("methods", Ty::Struct(_) | Ty::Enum(_)) => self.method_items(ty, &info),
             ("fields", Ty::Struct(_)) => Some(self.struct_field_items(ty, &info)),
             // A tuple's elements are its fields, named by position (RFL2).
             ("fields", Ty::Tuple(elems)) => Some(
@@ -419,8 +595,8 @@ impl FnCx<'_> {
                     Code::INVALID_REFLECTION,
                     at,
                     format!(
-                        "`{ty}` has no `{member}`: only a struct and a tuple have fields and only an enum has \
-                         variants (spec/reflection.md, RFL2)"
+                        "`{ty}` has no `{member}`: only a struct and a tuple have fields, only an enum has \
+                         variants, and only a struct or an enum has methods (spec/reflection.md, RFL2, RFL23)"
                     ),
                 );
                 None
@@ -428,9 +604,11 @@ impl FnCx<'_> {
         }
     }
 
-    /// Whether `ty` is one of the standard library's reflection structs (`FieldInfo`, `VariantInfo`, `ParamInfo`).
+    /// Whether `ty` is one of the standard library's reflection structs.
     pub(super) fn is_reflection_info(&self, ty: &Ty) -> bool {
-        ["FieldInfo", "VariantInfo", "ParamInfo"].iter().any(|n| self.globals.std_adt_ty(n).as_ref() == Some(ty))
+        ["FieldInfo", "VariantInfo", "ParamInfo", "MethodInfo", "MethodParamInfo"]
+            .iter()
+            .any(|n| self.globals.std_adt_ty(n).as_ref() == Some(ty))
     }
 
     /// The reflection loop variable `e` names, when it is one.
@@ -443,8 +621,9 @@ impl FnCx<'_> {
         self.reflect.get(&local)
     }
 
-    /// The type a type-valued reflection path names: `f.Type` for the variable of an unrolled loop over fields or
-    /// type arguments, and `T.Element` for an array or slice type (RFL2). `None` when `e` is neither.
+    /// The type a type-valued reflection path names: `f.Type` for the variable of an unrolled loop over fields, type
+    /// arguments, or parameters, `m.Return` and `F.Return` for a method or a function type, and `T.Element` for an
+    /// array or slice type (RFL2). `None` when `e` is none of these.
     pub(super) fn reflect_type_path(&mut self, e: &ast::Expr) -> Option<Ty> {
         let ast::ExprKind::Field(base, member) = &e.kind else { return None };
         match member.name.as_str() {
@@ -452,6 +631,16 @@ impl FnCx<'_> {
                 Some(ty) => Some(ty.clone()),
                 None => self.annotation_field_type(base),
             },
+            "Return" => {
+                if let Some(ret) = self.reflect_var(base).and_then(ReflectItem::return_ty) {
+                    return Some(ret.clone());
+                }
+                match self.type_path(base)? {
+                    PathTy::Ty(Ty::Fn { sig, .. }) => Some((*sig.ret).clone()),
+                    PathTy::Ty(Ty::Param(name)) => Some(Ty::Param(format!("{name}.Return").into())),
+                    _ => None,
+                }
+            }
             "Element" => {
                 let base_ty = match self.type_path(base)? {
                     PathTy::Ty(ty) => ty,
@@ -465,7 +654,8 @@ impl FnCx<'_> {
 
     /// `for item in <reflection list> { ... }`: the body is checked once per item with the loop variable standing
     /// for the item's literal, and the checked copies are the result (RFL4). The list is `Type.fields`,
-    /// `Type.variants`, `Type.params`, or the `fields` of a variant loop variable (RFL10). Returns `None` when
+    /// `Type.variants`, `Type.params`, `Type.methods`, the `fields` of a variant loop variable, or the `params` of a
+    /// method loop variable (RFL10). Returns `None` when
     /// `iter` is none of these or the pattern is not a plain name, and the ordinary run-time `for` applies.
     pub(super) fn for_reflect(
         &mut self,
@@ -496,19 +686,20 @@ impl FnCx<'_> {
         Some(mk(tir::ExprKind::Block(tir::Block { stmts: copies, tail: None, close: span }), Ty::Unit, span))
     }
 
-    /// The items of a reflection list: `Type.fields`, `Type.variants`, `Type.params`, or the `fields` of a variant
-    /// loop variable (RFL4, RFL13). `None` when `iter` is not one; `Some(None)` when it is one and an error about it
+    /// The items of a reflection list: `Type.fields`, `Type.variants`, `Type.params`, `Type.methods`, the `fields` of
+    /// a variant loop variable, or the `params` of a method loop variable (RFL4, RFL13, RFL24). `None` when `iter` is not one; `Some(None)` when it is one and an error about it
     /// was reported.
     pub(super) fn reflect_list(&mut self, iter: &ast::Expr) -> Option<Option<Vec<ReflectItem>>> {
         let ast::ExprKind::Field(base, member) = &iter.kind else { return None };
-        if !matches!(member.name.as_str(), "fields" | "variants" | "params") {
+        if !matches!(member.name.as_str(), "fields" | "variants" | "params" | "methods") {
             return None;
         }
-        if let Some(fields) = self.reflect_var(base).and_then(ReflectItem::variant_fields) {
-            if member.name != "fields" {
-                return None;
+        if let Some(item) = self.reflect_var(base) {
+            match (&item.detail, member.name.as_str()) {
+                (Detail::Variant { fields, .. }, "fields") => return Some(Some(fields.clone())),
+                (Detail::Method { params, .. }, "params") => return Some(Some(params.clone())),
+                _ => return None,
             }
-            return Some(Some(fields.to_vec()));
         }
         let ty = match self.type_path(base) {
             Some(PathTy::Ty(ty)) => ty,
@@ -527,10 +718,11 @@ impl FnCx<'_> {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.scopes.push(Default::default());
-        let type_entry = match (var, item.item_ty()) {
-            (Some(name), Some(ty)) => Some((format!("{}.Type", name.name), ty.clone())),
-            _ => None,
-        };
+        let type_entry = var.and_then(|name| match (item.item_ty(), item.return_ty()) {
+            (Some(ty), _) => Some((format!("{}.Type", name.name), ty.clone())),
+            (None, Some(ret)) => Some((format!("{}.Return", name.name), ret.clone())),
+            (None, None) => None,
+        });
         if let Some(entry) = &type_entry {
             self.subst.push(entry.clone());
         }
@@ -555,7 +747,7 @@ impl FnCx<'_> {
                 Code::INVALID_CONST_EVAL,
                 span,
                 format!(
-                    "`{word}` cannot leave a `for` over `Type.fields` or `Type.variants`: the body is repeated in \
+                    "`{word}` cannot leave an unrolled reflection `for`: the body is repeated in \
                      the generated code, not looped (spec/reflection.md, RFL4)"
                 ),
             );
@@ -572,9 +764,11 @@ impl FnCx<'_> {
         span: Span,
     ) -> Option<tir::Expr> {
         let item = self.reflect_var(base)?.clone();
-        if member.name == "Type" {
+        if member.name == "Type" || member.name == "Return" && matches!(item.detail, Detail::Method { .. }) {
             let what = match &item.detail {
                 Detail::Variant { .. } => "a variant has no `Type`; its payload is `fields`",
+                Detail::Method { .. } if member.name == "Type" => "a method has no `Type`; its result is `Return`",
+                Detail::Method { .. } => "`method.Return` is a type, not a value: use it where a type goes",
                 _ => "`item.Type` is a type, not a value: use it where a type goes, or ask for one of its members",
             };
             self.diags.error(Code::TYPE_MISMATCH, member.span, what);
@@ -586,6 +780,152 @@ impl FnCx<'_> {
     /// The literal a reflection loop variable stands for, when `local` is one.
     pub(super) fn reflect_literal(&self, local: tir::LocalId, span: Span) -> Option<tir::Expr> {
         self.reflect.get(&local).map(|item| self.item_literal(item, span))
+    }
+
+    /// Whether an argument list has a `for` entry that has not been expanded (RFL25).
+    pub(super) fn has_each_arg(args: &[ast::Arg]) -> bool {
+        args.iter().any(|a| matches!(&a.expr.kind, ast::ExprKind::EachArg(each) if each.index.is_none()))
+    }
+
+    /// Checks `f` with the loop variable of one copy of a `for` entry standing for its item.
+    pub(super) fn with_each_item(
+        &mut self,
+        each: &ast::EachArg,
+        span: Span,
+        f: impl FnOnce(&mut Self) -> tir::Expr,
+    ) -> tir::Expr {
+        let item = match (self.reflect_list(&each.iter), each.index) {
+            (Some(Some(items)), Some(index)) => items.into_iter().nth(index as usize),
+            _ => None,
+        };
+        match item {
+            Some(item) => self.with_reflect_item(Some(&each.var), item, f),
+            None => error_expr(span),
+        }
+    }
+
+    /// One copy of a `for` entry checked outside an argument's own checks (a generic call infers its type
+    /// arguments from it). An entry that was never expanded is not an argument of a call that can take it.
+    pub(super) fn each_arg_value(&mut self, each: &ast::EachArg, expect: Option<&Ty>, span: Span) -> tir::Expr {
+        if each.index.is_none() {
+            self.diags.error(
+                Code::INVALID_COMPUTED_FIELD,
+                span,
+                "a `for` entry stands for arguments of a function or method call (spec/reflection.md, RFL25)",
+            );
+            return error_expr(span);
+        }
+        self.with_each_item(each, span, |cx| cx.expr(&each.value, expect))
+    }
+
+    /// A call with `for` entries among its arguments: each becomes one argument per item of its list, and the call
+    /// is then checked as written (RFL25). In the symbolic check of a body generic in an unbounded `F`, the
+    /// parameters of `F` are not known, and the call has the opaque type `F.Return` (RFL26).
+    pub(super) fn each_call(
+        &mut self,
+        callee: &ast::Expr,
+        args: &[ast::Arg],
+        span: Span,
+        expect: Option<&Ty>,
+    ) -> tir::Expr {
+        let mut expanded = Vec::with_capacity(args.len());
+        let mut opaque = None;
+        for arg in args {
+            let ast::ExprKind::EachArg(each) = &arg.expr.kind else {
+                expanded.push(arg.clone());
+                continue;
+            };
+            let ast::ExprKind::Field(base, member) = &each.iter.kind else {
+                return self.bad_each_list(each.iter.span, span);
+            };
+            if member.name != "params" {
+                return self.bad_each_list(each.iter.span, span);
+            }
+            let is_method = self.reflect_var(base).is_some_and(|item| matches!(item.detail, Detail::Method { .. }));
+            if !is_method {
+                match self.type_path(base) {
+                    Some(PathTy::Ty(Ty::Param(name))) => {
+                        opaque = Some(name);
+                        continue;
+                    }
+                    Some(PathTy::Ty(Ty::Fn { .. })) => {}
+                    Some(PathTy::Ty(Ty::Error)) => return error_expr(span),
+                    _ => return self.bad_each_list(each.iter.span, span),
+                }
+            }
+            let items = match self.reflect_list(&each.iter) {
+                Some(Some(items)) => items,
+                _ => return error_expr(span),
+            };
+            for (index, item) in items.into_iter().enumerate() {
+                let value = self.selected_branch(&each.var, item, &each.value);
+                let span = value.span;
+                let copy = ast::EachArg { value, index: Some(index as u32), ..(**each).clone() };
+                let expr = ast::Expr { kind: ast::ExprKind::EachArg(Box::new(copy)), span };
+                expanded.push(ast::Arg { expr, ..arg.clone() });
+            }
+        }
+        let Some(param) = opaque else { return self.call(callee, &expanded, span, expect) };
+        self.opaque_call(callee, &expanded, &param, span)
+    }
+
+    /// The argument one copy of a `for` entry writes: an `if` the checker decides (RFL11) is the branch it selects,
+    /// when that branch is one expression. So `if p.convention == ParamConvention.Ref { &e } else { e }` passes
+    /// `&e` to a `&T` parameter as if it were written so.
+    fn selected_branch(&mut self, var: &ast::Ident, item: ReflectItem, value: &ast::Expr) -> ast::Expr {
+        let ast::ExprKind::If { cond, then_block, else_expr } = &value.kind else { return value.clone() };
+        let mut known = None;
+        self.with_reflect_item(Some(var), item.clone(), |cx| {
+            known = cx.known_condition(cond);
+            error_expr(value.span)
+        });
+        let only = |b: &ast::Block| match b.stmts.as_slice() {
+            [ast::Stmt::Expr(e)] => Some(e.clone()),
+            _ => None,
+        };
+        let chosen = match known {
+            Some(true) => only(then_block),
+            Some(false) => else_expr.as_ref().and_then(|other| match &other.kind {
+                ast::ExprKind::Block(b) => only(b),
+                _ => Some((**other).clone()),
+            }),
+            None => None,
+        };
+        match chosen {
+            Some(chosen) => self.selected_branch(var, item, &chosen),
+            None => value.clone(),
+        }
+    }
+
+    fn bad_each_list(&mut self, at: Span, span: Span) -> tir::Expr {
+        self.diags.error(
+            Code::INVALID_COMPUTED_FIELD,
+            at,
+            "a `for` among the arguments of a call goes over `method.params` or `F.params` (spec/reflection.md, RFL25)",
+        );
+        error_expr(span)
+    }
+
+    /// The symbolic form of `f(for p in F.params { ... })`: the callee and the written arguments are checked, and
+    /// the result has the type `F.Return`. No code is made for a symbolic body, and every instance is checked in
+    /// full.
+    fn opaque_call(&mut self, callee: &ast::Expr, written: &[ast::Arg], param: &str, span: Span) -> tir::Expr {
+        for arg in written {
+            self.expr(&arg.expr, None);
+        }
+        let ret = Ty::Param(format!("{param}.Return").into());
+        let before = self.diags.len();
+        let value = self.expr(callee, None);
+        let value = self.auto_deref(value);
+        if value.ty != Ty::Param(param.into()) {
+            // The callee is not a value of the type whose parameters were asked for (a method, say): only the
+            // instances can check it.
+            self.diags.truncate(before);
+            let literal = mk(tir::ExprKind::Str(String::new()), Ty::Str, span);
+            return mk(tir::ExprKind::Builtin(tir::Builtin::Panic, vec![literal]), Ty::Never, span);
+        }
+        let call = tir::ExprKind::ClosureCall { callee: Box::new(value), args: Vec::new(), kind: tir::FnKind::Fn };
+        mk(call, ret, span)
     }
 
     /// `base.{name}`: the field called by a compile-time string (RFL5). The name is a string literal or
@@ -770,7 +1110,7 @@ impl FnCx<'_> {
             ast::ExprKind::Field(base, member) => {
                 self.reflect_var(base).is_some()
                     || matches!(member.name.as_str(), "kind" | "name" | "path" | "len")
-                    || matches!(&base.kind, ast::ExprKind::Name { name, .. } if name.name == "TypeKind")
+                    || matches!(&base.kind, ast::ExprKind::Name { name, .. } if fact_enum(&name.name).is_some())
             }
             ast::ExprKind::Call(callee, args) if args.is_empty() => match &callee.kind {
                 ast::ExprKind::Name { name, args } => name.name == "implements" && args.len() == 2,
@@ -817,25 +1157,25 @@ impl FnCx<'_> {
                 if let Some(item) = self.reflect_var(base) {
                     return Self::item_known(item, &member.name);
                 }
-                // `TypeKind.Struct`: a variant of the standard library's enum, unless a local or a type of the
-                // module hides the name.
+                // `TypeKind.Struct`, `Receiver.Ref`, or `ParamConvention.Mut`: a variant of the standard library's
+                // enum, unless a local or a type of the module hides the name.
                 if let ast::ExprKind::Name { name, args } = &base.kind
-                    && name.name == "TypeKind"
+                    && let Some(of) = fact_enum(&name.name)
                     && args.is_empty()
                 {
-                    let kind = self.globals.std_adt_ty("TypeKind");
+                    let kind = self.globals.std_adt_ty(of);
                     let here = self.type_path(base).and_then(|p| match p {
                         PathTy::Ty(t) => Some(t),
                         PathTy::Template(_) => None,
                     });
-                    return (kind.is_some() && here == kind).then(|| Known::Kind(member.name.clone()));
+                    return (kind.is_some() && here == kind).then(|| Known::Variant(of, member.name.clone()));
                 }
                 let ty = self.simple_type_path(base)?;
                 if self.globals.ty_has_param(&ty) {
                     return None;
                 }
                 match member.name.as_str() {
-                    "kind" => Some(Known::Kind(kind_name(&ty).to_string())),
+                    "kind" => Some(Known::Variant("TypeKind", kind_name(&ty).to_string())),
                     "name" => Some(Known::Str(short_type_name(&ty.to_string()))),
                     "path" => Some(Known::Str(self.full_type_path(&ty))),
                     "len" => match ty {
@@ -928,6 +1268,19 @@ impl FnCx<'_> {
             }
             _ => Vec::new(),
         }
+    }
+}
+
+/// The standard library's enum called `name` whose variants are facts of RFL11.
+fn fact_enum(name: &str) -> Option<&'static str> {
+    ["TypeKind", "Receiver", "ParamConvention"].into_iter().find(|of| *of == name)
+}
+
+/// A parameter's type as `p.Type` gives it: a reference is removed (RFL24).
+fn without_ref(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Ref { inner, .. } => (**inner).clone(),
+        other => other.clone(),
     }
 }
 

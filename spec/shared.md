@@ -81,8 +81,12 @@ the compiler derives them from what the type is made of:
   enum, tuple, array, `Option`, `List`, `Map`, `Heap`, and `Result`, "everything" is every field, element, and type
   argument. Numbers, `bool`, `char`, `String`, and `()` are both.
 * A raw pointer `CPtr<T>` is never `Send` and never `Sync`. This is the one primitive reason a type is not.
-* `any I` (a boxed existential) is never `Send` and never `Sync`: the compiler does not know the type behind it.
-  (`impl I` is the concrete type, and follows it.)
+* `any I` (a boxed existential) is `Send` exactly when `I` requires `Send`, directly or through another interface it
+  requires, and `Sync` exactly when `I` requires `Sync` (`interface Job requires Send + Sync`). The compiler does not
+  know the type behind the box, but a value is boxed only if it implements `I`, and every impl of `I` is checked
+  against what `I` requires (E0141), so the requirement holds for whatever is inside. `any J` reached from `any I` by
+  AN13 has only what `J` requires. An `any I` without the requirement is neither (E0280)
+  (`s2_shared/unit/src/any_send`, `s2_shared/any_not_send`). (`impl I` is the concrete type, and follows it.)
 * A closure is `Send` when each value it moves is `Send` and each value it borrows is `Sync`. A closure is `Sync` when
   it is an `Fn` closure and every value it captures, moved or borrowed, is `Sync` (decision, issue #971): an `Fn`
   closure cannot change its captures, so a shared view of the closure only reads them. An `FnMut` or `FnOnce`

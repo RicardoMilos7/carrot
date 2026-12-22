@@ -1,0 +1,22 @@
+//@ run
+//> ok
+
+// The parameters of a function type are the written types even when a generic instance among them is named nowhere
+// else, so a `const assert` over them sees the instance and not a placeholder (spec/reflection.md, RFL26).
+
+interface Tag {}
+
+struct S<T> {
+    x: T,
+}
+
+fn check<F>() {
+    for p in F.params {
+        const assert(!implements<p.Type, Tag>(), "no parameter is tagged")
+    }
+}
+
+fn main() {
+    check<Fn(S<i32>)>()
+    println("ok")
+}

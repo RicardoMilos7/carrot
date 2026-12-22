@@ -1,0 +1,54 @@
+//@ run
+//> 4
+
+// A borrow held by a binding of an inner block ends with that block, also when the block is nested and more of the
+// enclosing statement follows it (spec/memory-rules.md, RF2).
+
+struct S {
+    m: Map<i32, List<i32>>,
+    n: i32,
+}
+
+S {
+    fn bump(&mut self) {
+        self.n += 1
+    }
+
+    fn in_if(&mut self, on: bool, id: i32) {
+        if on {
+            if let Option.Some(st) = self.m.get_mut(&id) {
+                st.push(1)
+            }
+            self.bump()
+        }
+    }
+
+    fn in_block(&mut self, id: i32) {
+        {
+            match self.m.get_mut(&id) {
+                Option.Some(st) => st.push(1),
+                Option.None => {}
+            }
+            self.bump()
+        }
+    }
+
+    fn in_loop(&mut self, id: i32) {
+        for _ in 0..2 {
+            {
+                let view = &mut self.m
+                view.insert(id, List.new())
+            }
+            self.bump();
+        }
+    }
+}
+
+fn main() {
+    let mut s = S { m: Map.new(), n: 0 }
+    s.m.insert(1, List.new())
+    s.in_if(true, 1)
+    s.in_block(1)
+    s.in_loop(2)
+    println("{}", s.n)
+}

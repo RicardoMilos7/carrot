@@ -96,46 +96,6 @@ A loop borrows its collection, so pushing to or removing from the same
 collection inside the loop is `E0111`. Collect the changes into a new list
 and apply them after the loop.
 
-## Maps: Iterate Without Leaking
-
-`carrot test` fails any test that leaks memory, and one map pattern leaks
-today: discarding the key with `_` while consuming the map
-(`for (_, v) in map.into_iter()`) leaks each key when the value is a struct
-(issue #1286). Use one of these instead:
-
-```carrot
-struct Tally {
-    n: usize,
-}
-
-fn main() {
-    println("ok")
-}
-
-test "values without leaking the keys" {
-    let mut totals = Map<String, Tally>.new()
-    totals.insert(String.from("Rust"), Tally { n: 2 })
-    totals.insert(String.from("Go"), Tally { n: 1 })
-
-    let mut sum: usize = 0
-    for (_, t) in totals.iter() {
-        sum = sum + t.n
-    }
-
-    let mut moved = List<usize>.new()
-    for t in totals.into_values() {
-        moved.push(t.n)
-    }
-    assert_eq(sum, 3)?
-    assert_eq(moved.len(), 2)?
-}
-```
-
-When a test reports `test leak: N allocation(s) leaked`, look for a value that
-is consumed and partly discarded: a `_` pattern over owned data, or a struct
-moved out of a collection and dropped half-way. Binding the part to a name
-(`(_k, v)`) frees it.
-
 ## Sorting
 
 - `list.sort()` sorts ascending; the element type needs `Ord` (derive it with

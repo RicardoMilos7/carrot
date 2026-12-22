@@ -1,0 +1,111 @@
+//@ run
+//> /zero takes 0 -> zero
+//> /one takes 1 -> one 7
+//> /two takes 2 -> two 7 ada
+//> /ref takes 1 -> ref ada
+//> /closure takes 1 -> hello 7
+//> types: i32 String
+//> not a function
+//> return types: str i32
+
+// `F.params` lists the parameter types of a function type and `F.Return` is its result, so one generic function
+// accepts handlers of any arity (spec/reflection.md, RFL26).
+
+struct Request {
+    id: i32,
+    name: String,
+}
+
+interface FromRequest {
+    fn from_request(req: &Request): Self
+}
+
+i32 : FromRequest {
+    fn from_request(req: &Request): i32 {
+        req.id
+    }
+}
+
+String : FromRequest {
+    fn from_request(req: &Request): String {
+        req.name.clone()
+    }
+}
+
+struct Router {
+    handlers: List<Fn(&Request): String>,
+}
+
+fn extract<T: FromRequest>(req: &Request): T {
+    T.from_request(req)
+}
+
+fn route<F>(router: &mut Router, path: str, f: F) {
+    if F.kind == TypeKind.Fn {
+        let mut count = 0
+        for p in F.params {
+            count += 1
+        }
+        println("{} takes {} -> {}", path, count, run<F>(f))
+    } else {
+        println("not a function")
+    }
+}
+
+fn run<F>(f: F): String {
+    let req = Request { id: 7, name: String.from("ada") }
+    let handler = |r: &Request|: String {
+        let out = f(
+            for p in F.params {
+                if p.convention == ParamConvention.Ref { &extract<p.Type>(r) } else { extract<p.Type>(r) }
+            },
+        )
+        if implements<F.Return, Display>() {
+            format("{}", out)
+        } else {
+            String.from("?")
+        }
+    }
+    handler(&req)
+}
+
+fn zero(): String {
+    String.from("zero")
+}
+
+fn one(id: i32): String {
+    format("one {}", id)
+}
+
+fn two(id: i32, name: String): String {
+    format("two {} {}", id, name)
+}
+
+fn by_ref(name: &String): String {
+    format("ref {}", name)
+}
+
+fn names<F>() {
+    let mut out = String.from("types:")
+    for p in F.params {
+        out.push_str(format(" {}", p.type_name).as_str())
+    }
+    println(out)
+}
+
+fn result<F>(): str {
+    F.Return.name
+}
+
+fn main() {
+    let mut router = Router { handlers: List.new() }
+    route(&mut router, "/zero", zero)
+    route(&mut router, "/one", one)
+    route(&mut router, "/two", two)
+    route(&mut router, "/ref", by_ref)
+    let greeting = String.from("hello")
+    route(&mut router, "/closure", |id: i32|: String { format("{} {}", greeting, id) })
+    names<Fn(i32, String)>()
+    route(&mut router, "/number", 3)
+    println("return types: {} {}", result<Fn(): str>(), result<Fn(i32): i32>())
+}

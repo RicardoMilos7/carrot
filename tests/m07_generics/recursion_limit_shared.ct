@@ -1,0 +1,25 @@
+//@ compile-fail
+
+// A generic method that names an ever larger type through `Shared<T>`, whose `Send` and `Sync` ask about `T` twice,
+// is E0181 at the program's own declaration with the chain of instantiations, and is found quickly.
+
+use std.sync.Shared
+
+struct Factory<T> {
+    x: Option<T>,
+}
+
+Factory<T> {
+    fn wrap(&self): Option<Shared<Factory<Shared<T>>>> { //~ E0181
+        Option.None
+    }
+
+    fn go(&self): usize {
+        0
+    }
+}
+
+fn main() {
+    let f = Factory<i32> { x: Option.None }
+    println("{}", f.go())
+}

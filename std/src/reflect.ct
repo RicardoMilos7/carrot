@@ -1,4 +1,5 @@
-// What `Type.fields`, `Type.variants`, `Type.params`, and `Type.kind` describe (spec/reflection.md, RFL2).
+// What `Type.fields`, `Type.variants`, `Type.params`, `Type.methods`, and `Type.kind` describe (spec/reflection.md,
+// RFL2, RFL23).
 
 use fmt.{Debug, Formatter}
 
@@ -68,6 +69,121 @@ struct ParamInfo : Clone, Eq, Debug {
     name: String,
     type_name: String,
     index: usize,
+}
+
+/// How a method takes its receiver, as `MethodInfo.receiver` reports it (`spec/reflection.md`, RFL23): `None` for an
+/// associated function, `Ref` for `&self`, `Mut` for `&mut self`, and `Own` for `self`.
+///
+/// ```
+/// struct Counter {
+///     n: i32,
+/// }
+///
+/// Counter {
+///     fn value(&self): i32 {
+///         self.n
+///     }
+/// }
+///
+/// fn main() {
+///     assert(Counter.methods[0].receiver == Receiver.Ref)
+/// }
+/// ```
+enum Receiver : Copy, Clone, Eq, Debug {
+    None,
+    Ref,
+    Mut,
+    Own,
+}
+
+/// How a parameter is passed, as `MethodParamInfo.convention` reports it (`spec/reflection.md`, RFL24): by value
+/// (`Own`), as `&T` (`Ref`), or as `&mut T` (`Mut`).
+///
+/// ```
+/// struct Sink {}
+///
+/// Sink {
+///     fn take(text: &String) {
+///         println("{}", text)
+///     }
+/// }
+///
+/// fn main() {
+///     for m in Sink.methods {
+///         for p in m.params {
+///             assert(p.convention == ParamConvention.Ref)
+///         }
+///     }
+/// }
+/// ```
+enum ParamConvention : Copy, Clone, Eq, Debug {
+    Own,
+    Ref,
+    Mut,
+}
+
+/// One method or associated function of a struct's or enum's own blocks, as `Type.methods` describes it
+/// (`spec/reflection.md`, RFL23). `arity` counts the parameters without the receiver, `return_name` is the result type
+/// spelled as `FieldInfo.type_name` is, `is_generic` says whether the method has type or const parameters of its own,
+/// and `decl` identifies the declaration, which `has` and `get` read annotations through.
+///
+/// ```
+/// struct Point {
+///     x: i32,
+/// }
+///
+/// Point {
+///     fn x(&self): i32 {
+///         self.x
+///     }
+/// }
+///
+/// fn main() {
+///     assert_eq(Point.methods[0].name, String.from("x"))
+///     assert_eq(Point.methods[0].arity, 0)
+/// }
+/// ```
+struct MethodInfo : Clone, Eq, Debug {
+    name: String,
+    index: usize,
+    arity: usize,
+    receiver: Receiver,
+    return_name: String,
+    is_generic: bool,
+    is_pub: bool,
+    doc: Option<String>,
+    decl: u64,
+}
+
+/// One parameter of a method (without the receiver), as `m.params` of an unrolled loop over `Type.methods` describes
+/// it (`spec/reflection.md`, RFL24), or one parameter of a function type, as `F.params` does (RFL26), where the names
+/// are `"0"`, `"1"`, and so on. `type_name` is the type with a reference removed, `has_default` says whether the
+/// parameter has a default value, and `decl` identifies the declaration.
+///
+/// ```
+/// struct Adder {}
+///
+/// Adder {
+///     fn add(a: i32, b: i32 = 1): i32 {
+///         a + b
+///     }
+/// }
+///
+/// fn main() {
+///     for m in Adder.methods {
+///         for p in m.params {
+///             println("{}: {} {}", p.name, p.type_name, p.has_default)
+///         }
+///     }
+/// }
+/// ```
+struct MethodParamInfo : Clone, Eq, Debug {
+    name: String,
+    type_name: String,
+    index: usize,
+    has_default: bool,
+    convention: ParamConvention,
+    decl: u64,
 }
 
 /// A type an annotation names, as a `type`, `struct`, or `enum` field of the annotation holds it

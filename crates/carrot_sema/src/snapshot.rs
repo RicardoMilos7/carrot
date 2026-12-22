@@ -53,7 +53,7 @@ carrot_ctlib::codec_struct!(AnnotationInfo {
 });
 carrot_ctlib::codec_enum!(DeclFieldKind { 0 => Type, 1 => Struct, 2 => Enum, 3 => Fn });
 carrot_ctlib::codec_struct!(DeclField { kind, optional, bounds, span });
-carrot_ctlib::codec_struct!(AnnotationUse { annotation, decl, func, value });
+carrot_ctlib::codec_struct!(AnnotationUse { annotation, decl, func, param, value });
 carrot_ctlib::codec_struct!(AnyState {
     ifaces,
     iface_index,
@@ -236,6 +236,7 @@ carrot_ctlib::codec_struct!(Globals {
     instance_origins,
     annotations,
     annotation_uses,
+    value_queries,
     std_modules,
     iterator_iface,
     distinct_item_fns,
@@ -297,6 +298,7 @@ carrot_ctlib::codec_struct!(Globals {
     any,
     allocator_requests,
     marker_active,
+    marker_memo,
     derive_active,
     embeds,
     asked,
@@ -304,7 +306,7 @@ carrot_ctlib::codec_struct!(Globals {
     located,
 });
 
-carrot_ctlib::codec_struct!(MethodInfo { func, is_priv, is_const, span, package });
+carrot_ctlib::codec_struct!(MethodInfo { func, is_priv, is_const, is_inherent, span, package });
 carrot_ctlib::codec_enum!(Func {
     0 => Created(f0),
     1 => Deferred(f0),
