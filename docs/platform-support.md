@@ -23,7 +23,7 @@ for the compiler on those systems.
 | macOS | arm64 | `aarch64-apple-darwin` | Tested | `macos` job on `macos-latest` (Apple Silicon): the same suite and scripts, Homebrew `llvm@23`, and Apple `cc` (clang and libSystem) linking |
 | Windows | x86-64 | `x86_64-pc-windows-msvc` | Tested | `windows` job on `windows-latest` (MSVC): the same suite and scripts, LLVM 23 from the official archive, `lld-link` or `link.exe` run directly, a `CARROT_CC=cl` rerun of m01 and m11, and a hello world linked with `LIB` and `INCLUDE` cleared |
 | Linux | arm64 | `aarch64-unknown-linux-gnu` | Untested | The compiler uses the host triple and `carrot_test_driver check_platform` recognizes the host, but no CI job runs the suite there |
-| macOS | x86-64 | `x86_64-apple-darwin` | Untested | Same: the `macos` job runs on Apple Silicon, and no job runs the suite on Intel |
+| macOS | x86-64 | `x86_64-apple-darwin` | Untested | Legacy cross target; Intel Macs are not officially supported compiler hosts. The `macos` job runs on Apple Silicon |
 | Windows | arm64 | `aarch64-pc-windows-msvc` | Untested | Same; the official LLVM 23 Windows archive that CI uses is x86-64, so a native arm64 LLVM build would come first |
 | WASI Preview 1 | wasm32 | `wasm32-wasi` | Preview target | [WASI conformance](../tests/wasm/README.md) runs portable programs and tests under Wasmtime in Linux CI; this is not a native host or full standard library port |
 | Browser | wasm32 | `wasm32-browser` | Preview target | [Browser conformance](../tests/wasm_browser_compiler/README.md) checks Node and headless Chromium on Linux; the freestanding module needs a JavaScript loader, not WASI |
@@ -168,8 +168,8 @@ than a hang, and `undefined` — the checks Carrot generates itself — still ru
 - **Linux arm64 and Windows arm64 are untested.** The driver uses the host triple and `carrot_test_driver check_platform`
   recognizes `aarch64`, so no code change is expected, but no job runs the suite there. Windows arm64 would also
   need an arm64 LLVM build; the official archive that CI uses ships x86-64 binaries.
-- **macOS x86-64 (Intel) is untested.** `macos-latest` is Apple Silicon, so the Intel path through the same
-  toolchain and libc is not exercised.
+- **Intel Mac hosts are not officially supported.** The legacy `x86_64-apple-darwin` cross target
+  is still recognized, but `macos-latest` is Apple Silicon and no Intel host behavior is verified.
 
 ### Untested libc assumptions
 

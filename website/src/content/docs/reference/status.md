@@ -31,7 +31,7 @@ release builds on every change.
 | macOS, arm64 (Apple Silicon) | Tested on every change, without the address, leak, and thread sanitizers and without fuzzing |
 | Windows, x86-64 (MSVC) | Tested on every change, without the LTO and PGO flags and without the sanitizers except `undefined` |
 | Linux, arm64 | Not tested. The compiler uses the host triple, but no job runs the suite |
-| macOS, x86-64 | Not tested |
+| macOS, x86-64 (Intel) | Not an officially supported compiler host. The legacy desktop cross target is accepted, but no Intel host suite runs. |
 | Windows, arm64 | Not tested. The LLVM build that CI uses is x86-64 |
 | Android 10+ | Native build target: arm64-v8a and x86-64 APKs. Hosted verification uses the Android Emulator; real Android hardware is separate. |
 | iOS 15+ | Native build target: arm64 device and Apple Silicon Simulator apps. Simulator verification is separate from signed-device installation. |

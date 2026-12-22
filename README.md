@@ -20,7 +20,7 @@ personal experiment in active development.
 
 ## Quick start
 
-**Install Carrot** on Linux or macOS.
+**Install Carrot** on Linux or Apple Silicon macOS.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.sh | sh

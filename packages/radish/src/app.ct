@@ -42,8 +42,27 @@ interface App<M> {
         Effect<M>.none()
     }
 
-    /// Optional effect for a mobile host observing application-wide lifecycle.
-    /// Background delivery is best effort; never rely on it for durable writes.
+    /// Observe app-wide background and resume when an Android or iOS host is
+    /// active. Launch is not a transition. A host may suspend or kill the
+    /// process without delivering this hook, so persist important edits when
+    /// they happen rather than waiting for background.
+    ///
+    /// ```
+    /// # use radish.{App, Effect, Element, HostLifecycleEvent, text}
+    /// struct Session { foreground: bool }
+    /// Session : App<i32> {
+    ///     fn view(&self): Element<i32> { text<i32>("Session") }
+    ///     fn mobile_lifecycle(&mut self, event: HostLifecycleEvent): Effect<i32> {
+    ///         self.foreground = event == HostLifecycleEvent.Resumed
+    ///         Effect<i32>.none()
+    ///     }
+    /// }
+    /// let mut session = Session { foreground: true }
+    /// let _ = session.mobile_lifecycle(HostLifecycleEvent.EnteredBackground)
+    /// assert(!session.foreground)
+    /// let _ = session.mobile_lifecycle(HostLifecycleEvent.Resumed)
+    /// assert(session.foreground)
+    /// ```
     fn mobile_lifecycle(&mut self, event: HostLifecycleEvent): Effect<M> {
         let _ = event
         Effect<M>.none()

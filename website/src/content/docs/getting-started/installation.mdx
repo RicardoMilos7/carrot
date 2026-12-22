@@ -44,6 +44,8 @@ Programs are linked with the system C compiler driver, `cc`. On Ubuntu or Debian
 	</TabItem>
 	<TabItem label="macOS" os="macos">
 
+Use an Apple Silicon Mac. Intel Macs are not officially supported compiler hosts.
+
 ```console
 curl -fsSL https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.sh | sh
 ```
@@ -107,7 +109,9 @@ Building needs three things: the Rust toolchain, LLVM 23 with its development fi
 </Steps>
 
 <Aside type="tip" title="Which platforms are supported">
-Releases are built for Linux, macOS, and Windows, on x86-64 and arm64. The
+The tested compiler hosts are Linux x86-64, Apple Silicon macOS, and Windows x86-64.
+The release archive list and the set of recognized cross targets do not imply
+official host support. The
 [platform support page](https://github.com/RicardoMilos7/carrot/blob/main/docs/platform-support.md) lists exactly which
 configurations CI tests and the known limitations of each. Android, iOS, WASI,
 and browser WebAssembly are build targets, not hosts for installing the compiler.

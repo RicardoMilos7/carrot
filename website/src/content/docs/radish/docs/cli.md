@@ -169,7 +169,8 @@ use `radish check` with the same project and target flags.
 | --- | --- |
 | `native` | The current supported desktop host. |
 | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | 64-bit Linux. Cross-linking needs the matching compiler, libraries, and sysroot. |
-| `x86_64-apple-darwin`, `aarch64-apple-darwin` | Intel or Apple Silicon macOS. Native builds use the Apple toolchain; cross-linking needs a compatible SDK and linker. |
+| `aarch64-apple-darwin` | Apple Silicon macOS. Use an Apple toolchain, SDK, and linker. |
+| `x86_64-apple-darwin` | Legacy Intel macOS cross target. Intel Macs are not officially supported hosts. |
 | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | 64-bit Windows. Use the appropriate MSVC tools and Windows SDK or a Carrot-supported cross-linker. |
 | `wasm32-browser` | Serve to a browser. Use a Wasm linker and test the host, input, and renderer in a browser. |
 | `android`, `android-emulator` | Native ARM64 device or x86-64 Emulator APK. |
