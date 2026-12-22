@@ -23,16 +23,29 @@ struct IosTools {
     ar: String,
 }
 
+priv fn resolve_ios_sdk(reported: str): Result<String, String> {
+    if !Path.new(reported).is_absolute() || reported.chars().any(|ch| ch.is_control()) {
+        return Result.Err("xcrun did not report an absolute iOS SDK path".to_string())
+    }
+    // Xcode can report its unversioned .sdk symlink. Carrot metadata uses
+    // lstat on Unix, so inspect the resolved directory rather than the link.
+    let actual = fs
+        .canonicalize(reported)
+        .map_err(|why| format("Cannot resolve the iOS SDK directory reported by xcrun ({reported}): {why}"))?
+    match fs.metadata(actual.as_str()) {
+        Result.Ok(info) if info.is_dir() => Result.Ok(actual),
+        _ => Result.Err(format("The iOS SDK path reported by xcrun is not a directory: {actual}")),
+    }
+}
+
 fn ios_tools(platform: MobileTarget): Result<IosTools, String> {
     if target.os != Os.MacOs {
         return Result.Err("Building iOS apps requires a macOS host with Xcode and its iOS SDK".to_string())
     }
     let sdk = if platform.is_simulator() { "iphonesimulator" } else { "iphoneos" }
     let triple = if platform.is_simulator() { "arm64-apple-ios15.0-simulator" } else { "arm64-apple-ios15.0" }
-    let sysroot = tool_output("xcrun", "Xcode iOS SDK discovery", ["--sdk", sdk, "--show-sdk-path"])?
-    if !fs.metadata(sysroot.as_str()).map(|m| m.is_dir()).unwrap_or(false) {
-        return Result.Err("Xcode did not report an installed iOS SDK directory".to_string())
-    }
+    let reported = tool_output("xcrun", "Xcode iOS SDK discovery", ["--sdk", sdk, "--show-sdk-path"])?
+    let sysroot = resolve_ios_sdk(reported.as_str())?
     let clang = tool_output("xcrun", "Xcode clang discovery", ["--sdk", sdk, "--find", "clang"])?
     let ar = tool_output("xcrun", "Xcode llvm-ar discovery", ["--sdk", sdk, "--find", "ar"])?
     Result.Ok(IosTools {
@@ -269,4 +282,34 @@ fn ios_doctor(sdk: &IosTools, work: &TempDir, archive: str): Result<(), String> 
 test "iOS bundle versions use the numeric semver triplet" {
     assert_eq(version_core("12.34.56-beta.1+build").unwrap().as_str(), "12.34.56")?
     assert(version_core("1").is_err())?
+}
+
+test "iOS SDK discovery follows the directory symlink reported by a tool" {
+    if target.os != Os.Windows {
+        let work = TempDir.new().unwrap()
+        let root = work.join("Xcode Test.app/Contents/Developer/SDKs")
+        let path = Path.new(root.as_str())
+        let sdk = path.join("iPhoneSimulator26.2.sdk")
+        let alias = path.join("iPhoneSimulator.sdk")
+        make_dir(sdk.as_str()).unwrap()
+        run_tool("ln", "SDK alias fixture", ["-s", sdk.as_str(), alias.as_str()], 10).unwrap()
+        assert(fs.metadata(alias.as_str()).unwrap().is_symlink())?
+        assert(!fs.metadata(alias.as_str()).unwrap().is_dir())?
+        let reported = tool_output("printf", "SDK path fixture", ["%s\n", alias.as_str()]).unwrap()
+        assert_eq(
+            resolve_ios_sdk(reported.as_str()).unwrap(),
+            fs.canonicalize(sdk.as_str()).unwrap(),
+        )?
+        fs.remove_file(alias.as_str()).unwrap()
+        assert(resolve_ios_sdk(reported.as_str()).is_err())?
+    }
+}
+
+test "iOS SDK discovery rejects files, relative paths and multiple lines" {
+    let work = TempDir.new().unwrap()
+    let file = work.join("SDKSettings.json")
+    write_text(file.as_str(), "{{}}").unwrap()
+    assert(resolve_ios_sdk(file.as_str()).is_err())?
+    assert(resolve_ios_sdk("iPhoneSimulator.sdk").is_err())?
+    assert(resolve_ios_sdk(format("{}\nextra output", work.path()).as_str()).is_err())?
 }

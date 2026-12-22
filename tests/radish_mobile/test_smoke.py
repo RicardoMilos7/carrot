@@ -38,11 +38,16 @@ class MobileSmokeAssertions(unittest.TestCase):
         tree = b'''<hierarchy>
             <node text="Count: 1" bounds="[1,0][1,0]"/>
             <node text="Count: 1" bounds="[30,90][130,118]"/>
-            <node content-desc="Guest name" bounds="[20,145][180,189]"/>
+            <node class="android.widget.TextView" content-desc="Guest name" bounds="[20,145][180,189]"/>
+            <node class="android.widget.EditText" text="Guest name" bounds="[20,190][180,234]"/>
+            <node class="android.widget.EditText" text="Radish" bounds="[20,235][180,279]"/>
             <node text="bad" bounds="broken"/>
         </hierarchy>'''
         self.assertEqual(android_bounds(tree, "Count: 1"), (30, 90, 130, 118))
         self.assertEqual(android_bounds(tree, "Guest name"), (20, 145, 180, 189))
+        self.assertEqual(android_bounds(tree, "Guest name", "android.widget.EditText"), (20, 190, 180, 234))
+        self.assertEqual(android_bounds(tree, "Radish", "android.widget.EditText"), (20, 235, 180, 279))
+        self.assertIsNone(android_bounds(tree, "Radish", "android.widget.TextView"))
         self.assertIsNone(android_bounds(tree, "Count: 0"))
         self.assertIsNone(android_bounds(tree, "bad"))
 

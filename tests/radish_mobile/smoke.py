@@ -54,8 +54,10 @@ def check_png(data):
     return width, height
 
 
-def android_bounds(xml, label):
+def android_bounds(xml, label, widget_class=None):
     for node in ET.fromstring(xml).iter("node"):
+        if widget_class is not None and node.get("class") != widget_class:
+            continue
         if node.get("text") != label and node.get("content-desc") != label:
             continue
         coords = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
@@ -93,10 +95,12 @@ def android(args, project):
     def xml():
         adb("shell", "rm", "-f", ANDROID_DUMP)
         capture("shell", "uiautomator", "dump", ANDROID_DUMP, timeout=15)
-        return capture("shell", "cat", ANDROID_DUMP)
+        tree = capture("shell", "cat", ANDROID_DUMP)
+        (args.output / "android-ui.xml").write_bytes(tree)
+        return tree
 
-    def bounds(label):
-        return until(f"accessibility node {label!r}", lambda: android_bounds(xml(), label))
+    def bounds(label, widget_class=None):
+        return until(f"accessibility node {label!r}", lambda: android_bounds(xml(), label, widget_class))
 
     def tap(rect):
         left, top, right, bottom = rect
@@ -142,8 +146,10 @@ def android(args, project):
         after = until("the drawn count pixels to change", updated_pixels)
         (args.output / "android-incremented.png").write_bytes(after)
 
-        tap(bounds("Guest name"))
+        edit_text = "android.widget.EditText"
+        tap(bounds("Guest name", edit_text))
         adb("shell", "input", "text", "Radish")
+        bounds("Radish", edit_text)
         bounds("Name: Radish")
         screenshot("android-form")
         # Hide the input method and confirm the same model survives backgrounding

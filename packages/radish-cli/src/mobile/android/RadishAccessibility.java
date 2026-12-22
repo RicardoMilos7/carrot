@@ -353,7 +353,12 @@ final class RadishAccessibility extends AccessibilityNodeProvider {
             info.setHintText(n.name);
             if (!n.secure) {
                 String value = editor != null && editor.id == id && editor.complete ? editor.text : n.value;
-                info.setText(value);
+                // Match native EditText: an empty editor's accessible text is
+                // its hint, explicitly marked as a hint rather than a value.
+                // Some consumers (including UI Automator's XML) read only text.
+                boolean showingHint = value.isEmpty() && !n.name.isEmpty();
+                info.setText(showingHint ? n.name : value);
+                info.setShowingHintText(showingHint);
                 if (editor != null && editor.id == id && editor.complete) {
                     info.setTextSelection(editor.start, editor.end);
                     info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_SELECTION);
