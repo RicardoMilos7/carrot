@@ -7,7 +7,7 @@ priv use std.path.Path
 priv use project_config.ProjectConfig
 
 priv const MARKER: str = "radish-output-v1\n"
-priv const BUILD_TARGETS: [str; 8] = [
+priv const BUILD_TARGETS: [str; 12] = [
     "native",
     "wasm32-browser",
     "x86_64-unknown-linux-gnu",
@@ -16,6 +16,10 @@ priv const BUILD_TARGETS: [str; 8] = [
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
+    "aarch64-linux-android",
+    "x86_64-linux-android",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
 ]
 
 priv fn canonical_equal(path: str): Result<bool, String> {

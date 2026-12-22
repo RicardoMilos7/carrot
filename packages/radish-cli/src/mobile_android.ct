@@ -1,0 +1,524 @@
+//! Android application assembly using only installed Android SDK, NDK and JDK tools.
+
+priv use std.fs
+priv use std.io.IoErrorKind
+priv use std.path.Path
+
+priv use subprocess.Command
+priv use tempfile.{TempDir, TempFile}
+
+priv use mobile_config.{MobileTarget, fill_template, tool_path, variable, xml_text}
+priv use mobile_tools.{
+    latest_sdk_dir,
+    locate_executable,
+    make_dir,
+    require_file,
+    run_tool,
+    tool_output,
+    unsigned_decimal,
+    wait_tool,
+    write_text,
+}
+priv use project_assets.read_local_file
+priv use project_config.ProjectConfig
+
+priv const MANIFEST: str = embed("mobile/android/AndroidManifest.xml")
+priv const ACTIVITY: str = embed("mobile/android/RadishActivity.java")
+priv const INPUT: str = embed("mobile/android/RadishInputConnection.java")
+priv const ACCESSIBILITY: str = embed("mobile/android/RadishAccessibility.java")
+priv const JNI: str = embed("mobile/android/radish_android.c")
+priv const PRESENT: str = embed("mobile/android/radish_android_present.c")
+priv const PRESENT_HEADER: str = embed("mobile/android/radish_android_present.h")
+priv const PIXELS_HEADER: str = embed("mobile/android/radish_android_pixels.h")
+priv const MIN_API: str = "26"
+priv const TARGET_API: str = "35"
+
+struct AndroidTools {
+    sdk: String,
+    android_jar: String,
+    aapt2: String,
+    zipalign: String,
+    d8_jar: String,
+    apksigner_jar: String,
+    java: String,
+    javac: String,
+    jar: String,
+    keytool: String,
+    clang: String,
+    ar: String,
+}
+
+priv fn sdk_root(): Result<String, String> {
+    let candidate = variable("ANDROID_HOME").or_else(|| variable("ANDROID_SDK_ROOT"))
+    let sdk = match candidate {
+        Option.Some(path) => path,
+        Option.None => {
+            if target.os == Os.Windows {
+                let home =
+                    variable("LOCALAPPDATA") orelse return Result.Err("Set ANDROID_HOME to the Android SDK".to_string())
+                Path.new(home.as_str()).join("Android/Sdk").as_str().to_string()
+            } else {
+                let home = variable("HOME") orelse return Result.Err("Set ANDROID_HOME to the Android SDK".to_string())
+                let relative = if target.os == Os.MacOs { "Library/Android/sdk" } else { "Android/Sdk" }
+                Path.new(home.as_str()).join(relative).as_str().to_string()
+            }
+        }
+    }
+    fs.canonicalize(sdk.as_str()).map_err(|why| format("Set ANDROID_HOME to an installed Android SDK: {why}"))
+}
+
+priv fn android_jar(sdk: str): Result<String, String> {
+    let platforms = Path.new(sdk).join("platforms")
+    let entries = fs
+        .read_dir(platforms.as_str())
+        .map_err(|why| format("Install Android SDK Platform 35 or newer: {why}"))?
+    let mut newest: u32 = 34
+    let mut jar = String.new()
+    for entry in entries.iter() {
+        let label = entry.as_str()
+        if !label.starts_with("android-") {
+            continue
+        }
+        let api = unsigned_decimal(label[8..label.len()]) orelse continue
+        if api <= newest {
+            continue
+        }
+        let file = platforms.join(label).join("android.jar")
+        if require_file(file.as_str(), "Missing SDK jar").is_ok() {
+            newest = api
+            jar = file.as_str().to_string()
+        }
+    }
+    if jar.is_empty() {
+        Result.Err("Install Android SDK Platform 35 or newer in the selected SDK".to_string())
+    } else {
+        Result.Ok(jar)
+    }
+}
+
+priv fn ndk_bin(sdk: str): Result<String, String> {
+    let host = match target.os {
+        Os.Windows => "windows-x86_64",
+        Os.MacOs => "darwin-x86_64", // Android's macOS prebuilt is universal despite this directory name.
+        Os.Linux if target.arch == Arch.Aarch64 => "linux-aarch64",
+        Os.Linux => "linux-x86_64",
+        _ => return Result.Err("Android builds require a Linux, Windows or macOS build host".to_string()),
+    }
+    let relative = format("toolchains/llvm/prebuilt/{host}/bin")
+    let ndk = match variable("ANDROID_NDK_HOME").or_else(|| variable("ANDROID_NDK_ROOT")) {
+        Option.Some(path) => fs.canonicalize(path.as_str()).map_err(|why| format("Invalid Android NDK path: {why}"))?,
+        Option.None => latest_sdk_dir(Path.new(sdk).join("ndk").as_str(), relative.as_str())?,
+    }
+    Result.Ok(Path.new(ndk.as_str()).join(relative.as_str()).as_str().to_string())
+}
+
+fn android_tools(): Result<AndroidTools, String> {
+    let sdk = sdk_root()?
+    let ndk = ndk_bin(sdk.as_str())?
+    let installed = latest_sdk_dir(Path.new(sdk.as_str()).join("build-tools").as_str(), "lib/d8.jar")?
+    let java = variable("JAVA_HOME")
+    Result.Ok(AndroidTools {
+        android_jar: android_jar(sdk.as_str())?,
+        aapt2: require_file(tool_path(installed.as_str(), "aapt2").as_str(), "Missing Android SDK aapt2")?,
+        zipalign: require_file(tool_path(installed.as_str(), "zipalign").as_str(), "Missing Android SDK zipalign")?,
+        d8_jar: require_file(Path.new(installed.as_str()).join("lib/d8.jar").as_str(), "Missing Android SDK D8")?,
+        apksigner_jar: require_file(
+            Path.new(installed.as_str()).join("lib/apksigner.jar").as_str(),
+            "Missing Android SDK apksigner",
+        )?,
+        java: locate_executable("java", java.clone())?,
+        javac: locate_executable("javac", java.clone())?,
+        jar: locate_executable("jar", java.clone())?,
+        keytool: locate_executable("keytool", java)?,
+        clang: require_file(tool_path(ndk.as_str(), "clang").as_str(), "Missing Android NDK clang for this host")?,
+        ar: require_file(tool_path(ndk.as_str(), "llvm-ar").as_str(), "Missing Android NDK llvm-ar for this host")?,
+        sdk,
+    })
+}
+
+priv fn android_abi(platform: MobileTarget): str {
+    if platform == MobileTarget.AndroidArm {
+        "arm64-v8a"
+    } else {
+        "x86_64"
+    }
+}
+
+priv fn android_clang_target(platform: MobileTarget): String {
+    let arch = if platform == MobileTarget.AndroidArm { "aarch64" } else { "x86_64" }
+    format("--target={arch}-linux-android{MIN_API}")
+}
+
+// Android labels are Android resources inside XML attributes. Escape both grammars;
+// quoting as a resource literal preserves apostrophes, whitespace and leading @/?.
+priv fn application_label(title: str): String {
+    let mut literal = String.from("\"")
+    for ch in title.chars() {
+        if ch == '"' || ch == '\\' {
+            literal.push('\\')
+        }
+        literal.push(ch)
+    }
+    literal.push('"')
+    xml_text(literal.as_str())
+}
+
+priv fn build_android_dex(sdk: &AndroidTools, work: &TempDir): Result<(), String> {
+    let classes = make_dir(work.join("classes").as_str())?
+    let classes_jar = work.join("classes.jar")
+    run_tool(
+        sdk.javac.as_str(),
+        "Android host javac",
+        [
+            "-encoding",
+            "UTF-8",
+            "-source",
+            "8",
+            "-target",
+            "8",
+            "-Xlint:-options",
+            "-bootclasspath",
+            sdk.android_jar.as_str(),
+            "-d",
+            classes.as_str(),
+            work.join("android/RadishActivity.java").as_str(),
+            work.join("android/RadishInputConnection.java").as_str(),
+            work.join("android/RadishAccessibility.java").as_str(),
+        ],
+        120,
+    )?
+    run_tool(
+        sdk.jar.as_str(),
+        "JDK class archive",
+        ["--create", "--file", classes_jar.as_str(), "-C", classes.as_str(), "."],
+        60,
+    )?
+    run_tool(
+        sdk.java.as_str(),
+        "Android host D8",
+        [
+            "-cp",
+            sdk.d8_jar.as_str(),
+            "com.android.tools.r8.D8",
+            "--min-api",
+            MIN_API,
+            "--lib",
+            sdk.android_jar.as_str(),
+            "--output",
+            work.join("payload").as_str(),
+            classes_jar.as_str(),
+        ],
+        120,
+    )
+}
+
+priv fn project_debug_key(sdk: &AndroidTools, work: &TempDir, directory: str): Result<String, String> {
+    let path = Path.new(directory).join(".android-debug.keystore")
+    match fs.metadata(path.as_str()) {
+        Result.Ok(info) if info.is_file() && !info.is_symlink() => return Result.Ok(path.as_str().to_string()),
+        Result.Err(err) if err.kind() == IoErrorKind.NotFound => {}
+        _ => return Result.Err("Radish debug keystore must be a regular file, not a link".to_string()),
+    }
+    let new_key = work.join("debug-key.p12")
+    run_tool(
+        sdk.keytool.as_str(),
+        "Android debug signing key generation",
+        [
+            "-genkeypair",
+            "-noprompt",
+            "-keystore",
+            new_key.as_str(),
+            "-storetype",
+            "PKCS12",
+            "-alias",
+            "androiddebugkey",
+            "-storepass",
+            "android",
+            "-keypass",
+            "android",
+            "-dname",
+            "CN=Radish Debug",
+            "-keyalg",
+            "RSA",
+            "-keysize",
+            "2048",
+            "-validity",
+            "10000",
+        ],
+        120,
+    )?
+    let bytes = read_local_file(new_key.as_str(), 1024 * 1024)?
+    let mut key = TempFile.new_in(directory).map_err(|why| format("Cannot stage Android debug key: {why}"))?
+    key.write_all(bytes.as_slice()).map_err(|why| format("Cannot save Android debug key: {why}"))?
+    if let Result.Err(why) = key.persist_noclobber_closed(path.as_str()) {
+        // Another build can finish generating the project's debug key first.
+        if !fs.metadata(path.as_str()).map(|m| m.is_file() && !m.is_symlink()).unwrap_or(false) {
+            return Result.Err(format("Cannot publish Android debug key: {why}"))
+        }
+    }
+    Result.Ok(path.as_str().to_string())
+}
+
+priv fn sign_apk(sdk: &AndroidTools, work: &TempDir, directory: str, aligned: str, release: bool): Result<
+    String,
+    String,
+> {
+    let external = variable("RADISH_ANDROID_KEYSTORE")
+    if release && external.is_none() {
+        if variable("RADISH_ANDROID_KEY_ALIAS").is_some()
+            || variable("RADISH_ANDROID_STORE_PASSWORD").is_some()
+            || variable("RADISH_ANDROID_KEY_PASSWORD").is_some() {
+            return Result.Err("Android signing variables require RADISH_ANDROID_KEYSTORE".to_string())
+        }
+        println("Built an unsigned release APK; set RADISH_ANDROID_KEYSTORE to sign it.")
+        return Result.Ok(aligned.to_string())
+    }
+    let signed = work.join("signed.apk")
+    let mut sign = Command.new(sdk.java.as_str())
+    for arg in ["-jar", sdk.apksigner_jar.as_str(), "sign", "--min-sdk-version", MIN_API, "--out", signed.as_str()] {
+        sign.arg(arg)
+    }
+    match external {
+        Option.Some(path) => {
+            require_file(path.as_str(), "Cannot find RADISH_ANDROID_KEYSTORE")?
+            let alias =
+                variable("RADISH_ANDROID_KEY_ALIAS")
+                orelse return Result.Err("Set RADISH_ANDROID_KEY_ALIAS".to_string())
+            if variable("RADISH_ANDROID_STORE_PASSWORD").is_none() {
+                return Result.Err("Set RADISH_ANDROID_STORE_PASSWORD for noninteractive APK signing".to_string())
+            }
+            for arg in [
+                "--ks",
+                path.as_str(),
+                "--ks-key-alias",
+                alias.as_str(),
+                "--ks-pass",
+                "env:RADISH_ANDROID_STORE_PASSWORD",
+            ] {
+                sign.arg(arg)
+            }
+            if variable("RADISH_ANDROID_KEY_PASSWORD").is_some() {
+                sign.arg("--key-pass")
+                sign.arg("env:RADISH_ANDROID_KEY_PASSWORD")
+            }
+        }
+        Option.None => {
+            let path = project_debug_key(sdk, work, directory)?
+            for arg in [
+                "--ks",
+                path.as_str(),
+                "--ks-key-alias",
+                "androiddebugkey",
+                "--ks-pass",
+                "pass:android",
+                "--key-pass",
+                "pass:android",
+            ] {
+                sign.arg(arg)
+            }
+        }
+    }
+    sign.arg(aligned)
+    wait_tool(sign, "APK signing", 120)?
+    run_tool(
+        sdk.java.as_str(),
+        "APK signature verification",
+        ["-jar", sdk.apksigner_jar.as_str(), "verify", "--min-sdk-version", MIN_API, signed.as_str()],
+        60,
+    )?
+    Result.Ok(signed)
+}
+
+/// Assemble an Android APK in a private staging directory. Only the caller publishes it.
+fn assemble_android(
+    config: &ProjectConfig,
+    sdk: &AndroidTools,
+    platform: MobileTarget,
+    identifier: str,
+    work: &TempDir,
+    directory: str,
+    archive: str,
+    release: bool,
+): Result<String, String> {
+    let label = application_label(config.title.as_str())
+    let manifest = fill_template(MANIFEST, [
+        ("APPLICATION_ID", identifier),
+        ("APPLICATION_NAME", label.as_str()),
+        ("RENDERER", config.renderer.as_str()),
+    ])
+    make_dir(work.join("android").as_str())?
+    let xml = work.join("AndroidManifest.xml")
+    write_text(xml.as_str(), manifest.as_str())?
+    for (name, source) in [
+        ("RadishActivity", ACTIVITY),
+        ("RadishInputConnection", INPUT),
+        ("RadishAccessibility", ACCESSIBILITY),
+    ] {
+        write_text(work.join(format("android/{name}.java").as_str()).as_str(), source)?
+    }
+    for (name, source) in [
+        ("radish_android.c", JNI),
+        ("radish_android_present.c", PRESENT),
+        ("radish_android_present.h", PRESENT_HEADER),
+        ("radish_android_pixels.h", PIXELS_HEADER),
+    ] {
+        write_text(work.join(format("android/{name}").as_str()).as_str(), source)?
+    }
+    let abi = android_abi(platform)
+    let so = work.join(format("payload/lib/{abi}/libradish_host.so").as_str())
+    make_dir(Path.new(so.as_str()).parent().unwrap().as_str())?
+    let triple = android_clang_target(platform)
+    run_tool(
+        sdk.clang.as_str(),
+        "Android native host link",
+        [
+            triple.as_str(),
+            "-std=c11",
+            "-O2",
+            "-fPIC",
+            "-I",
+            work.path(),
+            "-shared",
+            "-Wl,--no-undefined,-z,max-page-size=16384",
+            "-o",
+            so.as_str(),
+            work.join("android/radish_android.c").as_str(),
+            work.join("android/radish_android_present.c").as_str(),
+            archive,
+            "-landroid",
+            "-llog",
+            "-lEGL",
+            "-lGLESv2",
+            "-lm",
+            "-ldl",
+        ],
+        300,
+    )?
+    build_android_dex(sdk, work)?
+    let base = work.join("base.apk")
+    let version = format("{}", config.mobile_build_number)
+    let mut aapt = Command.new(sdk.aapt2.as_str())
+    for arg in [
+        "link",
+        "-I",
+        sdk.android_jar.as_str(),
+        "--manifest",
+        xml.as_str(),
+        "--min-sdk-version",
+        MIN_API,
+        "--target-sdk-version",
+        TARGET_API,
+        "--version-code",
+        version.as_str(),
+        "--version-name",
+        config.version.as_str(),
+        "-o",
+        base.as_str(),
+    ] {
+        aapt.arg(arg)
+    }
+    if fs.exists(work.join("assets").as_str()) {
+        aapt.arg("-A")
+        aapt.arg(work.join("assets").as_str())
+    }
+    wait_tool(aapt, "Android resource package", 120)?
+    let payload = work.join("payload")
+    run_tool(
+        sdk.jar.as_str(),
+        "Android APK payload",
+        [
+            "--update",
+            "--file",
+            base.as_str(),
+            "-C",
+            payload.as_str(),
+            "classes.dex",
+            "-C",
+            payload.as_str(),
+            "lib",
+        ],
+        120,
+    )?
+    let aligned = work.join("aligned.apk")
+    run_tool(
+        sdk.zipalign.as_str(),
+        "Android APK alignment",
+        ["-P", "16", "-f", "4", base.as_str(), aligned.as_str()],
+        120,
+    )?
+    let artifact = sign_apk(sdk, work, directory, aligned.as_str(), release)?
+    run_tool(sdk.zipalign.as_str(), "APK alignment verification", ["-c", "-P", "16", "4", artifact.as_str()], 60)?
+    Result.Ok(artifact)
+}
+
+priv fn adb(): Result<String, String> {
+    let sdk = sdk_root()?
+    let tools = Path.new(sdk.as_str()).join("platform-tools")
+    require_file(tool_path(tools.as_str(), "adb").as_str(), "Install Android SDK platform-tools to run an APK")
+}
+
+fn run_android(identifier: str, artifact: str, device: str): Result<(), String> {
+    let adb = adb()?
+    let mut install = Command.new(adb.as_str())
+    if !device.is_empty() {
+        install.arg("-s")
+        install.arg(device)
+    }
+    for arg in ["install", "-r", artifact] {
+        install.arg(arg)
+    }
+    wait_tool(install, "adb install", 120)?
+    let component = format("{identifier}/org.radish.host.RadishActivity")
+    let started = if device.is_empty() {
+        tool_output(adb.as_str(), "adb app launch", ["shell", "am", "start", "-W", "-n", component.as_str()])?
+    } else {
+        tool_output(
+            adb.as_str(),
+            "adb app launch",
+            ["-s", device, "shell", "am", "start", "-W", "-n", component.as_str()],
+        )?
+    }
+    // Activity Manager may report a failed launch in its output despite a successful shell status.
+    if !started.split("\n").any(|line| line.trim() == "Status: ok") {
+        return Result.Err(format("Android did not confirm the launch of {identifier}: {started}"))
+    }
+    println("Launched {identifier} on Android")
+    Result.Ok(())
+}
+
+fn android_doctor(sdk: &AndroidTools, platform: MobileTarget, work: &TempDir, archive: str): Result<(), String> {
+    run_tool(sdk.javac.as_str(), "Android JDK probe", ["-version"], 30)?
+    run_tool(
+        sdk.java.as_str(),
+        "Android D8 probe",
+        ["-cp", sdk.d8_jar.as_str(), "com.android.tools.r8.D8", "--version"],
+        30,
+    )?
+    run_tool(sdk.aapt2.as_str(), "Android aapt2 probe", ["version"], 30)?
+    let source = work.join("probe.c")
+    write_text(
+        source.as_str(),
+        "extern int radish_mobile_probe(void); int radish_host_probe(void) {{ return radish_mobile_probe(); }}\n",
+    )?
+    run_tool(
+        sdk.clang.as_str(),
+        "Android NDK link probe",
+        [
+            android_clang_target(platform).as_str(),
+            "-shared",
+            "-Wl,--no-undefined,-z,max-page-size=16384",
+            "-o",
+            work.join("probe.so").as_str(),
+            source.as_str(),
+            archive,
+            "-lm",
+            "-ldl",
+        ],
+        120,
+    )
+}
+
+test "Android labels preserve whitespace and XML delimiters" {
+    assert_eq(application_label(" Fish & Chips ").as_str(), "&quot; Fish &amp; Chips &quot;")?
+    assert_eq(application_label("' < \" \\").as_str(), "&quot;&apos; &lt; \\&quot; \\\\&quot;")?
+}

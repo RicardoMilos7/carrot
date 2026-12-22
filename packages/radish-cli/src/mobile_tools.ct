@@ -1,0 +1,146 @@
+//! Typed, bounded process and SDK helpers; never evaluate project text as a command.
+
+priv use std.fs
+priv use std.path.Path
+priv use std.time.Duration
+
+priv use subprocess.{Command, Stdio}
+priv use tempfile.TempDir
+
+priv use mobile_config.tool_path
+priv use project_config.read_text_bounded
+
+fn require_file(path: str, help: str): Result<String, String> {
+    let resolved = fs.canonicalize(path).map_err(|why| format("{help}: {path}: {why}"))?
+    match fs.metadata(resolved.as_str()) {
+        Result.Ok(info) if info.is_file() => Result.Ok(resolved),
+        _ => Result.Err(format("{help} (expected file {path})")),
+    }
+}
+
+fn make_dir(path: str): Result<String, String> {
+    fs.create_dir_all(path).map_err(|why| format("cannot create {path}: {why}"))?
+    Result.Ok(path.to_string())
+}
+
+fn write_text(path: str, text: str): Result<(), String> {
+    fs.write(path, text.as_bytes()).map_err(|why| format("cannot write {path}: {why}"))
+}
+
+fn copy_file(from: str, to: str): Result<(), String> {
+    let _ = fs.copy_file(from, to).map_err(|why| format("cannot copy {from} to {to}: {why}"))?
+    Result.Ok(())
+}
+
+fn wait_tool(mut_cmd: Command, purpose: str, seconds: u64): Result<(), String> {
+    let mut command = mut_cmd
+    command.stdin(Stdio.Null)
+    let mut child = command.spawn().map_err(|why| format("Cannot start {purpose}: {why}"))?
+    let status = child.wait_timeout(Duration.from_secs(seconds)).map_err(|why| format("{purpose}: {why}"))?
+    if status.success() {
+        Result.Ok(())
+    } else {
+        Result.Err(format("{purpose} failed (status {status.code:?})"))
+    }
+}
+
+fn run_tool<const N: usize>(program: str, purpose: str, argv: [str; N], seconds: u64): Result<(), String> {
+    let mut command = Command.new(program)
+    for arg in argv {
+        command.arg(arg)
+    }
+    wait_tool(command, purpose, seconds)
+}
+
+fn tool_output<const N: usize>(program: str, purpose: str, argv: [str; N]): Result<String, String> {
+    let capture = TempDir.new().map_err(|why| format("Cannot stage tool output: {why}"))?
+    let file = capture.join("stdout")
+    let mut command = Command.new(program)
+    for arg in argv {
+        command.arg(arg)
+    }
+    command.stdout(Stdio.File(file.clone()))
+    wait_tool(command, purpose, 30)?
+    let stdout = read_text_bounded(file.as_str(), 1024 * 1024)?
+    Result.Ok(stdout.trim().to_string())
+}
+
+fn locate_executable(program: str, configured_root: Option<String>): Result<String, String> {
+    match configured_root {
+        Option.Some(root) => {
+            let bin = Path.new(root.as_str()).join("bin")
+            let path = tool_path(bin.as_str(), program)
+            require_file(path.as_str(), "Missing tool in configured JDK")
+        }
+        Option.None => Result.Ok(program.to_string()),
+    }
+}
+
+fn unsigned_decimal(text: str): Option<u32> {
+    if text.is_empty() || text.len() > 9 {
+        return Option.None
+    }
+    let mut value: u32 = 0
+    for b in text.as_bytes() {
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        value = value * 10 + (b - 48) as u32
+    }
+    Option.Some(value)
+}
+
+priv fn sdk_version(name: str): Option<[u32; 4]> {
+    let mut parts: [u32; 4] = [0; 4]
+    let mut n: usize = 0
+    for part in name.split(".") {
+        if n == parts.len() {
+            return Option.None
+        }
+        parts[n] = unsigned_decimal(part)?
+        n += 1
+    }
+    if n < 2 {
+        Option.None
+    } else {
+        Option.Some(parts)
+    }
+}
+
+priv fn newer(current: [u32; 4], best: [u32; 4]): bool {
+    for i in 0..current.len() {
+        if current[i] != best[i] {
+            return current[i] > best[i]
+        }
+    }
+    false
+}
+
+/// Select the highest complete, stable version, not the lexicographically last.
+fn latest_sdk_dir(base: str, required: str): Result<String, String> {
+    let entries = fs.read_dir(base).map_err(|why| format("Cannot read SDK directory {base}: {why}"))?
+    let mut best: [u32; 4] = [0; 4]
+    let mut chosen = String.new()
+    for entry in entries.iter() {
+        let version = sdk_version(entry.as_str()) orelse continue
+        let child = Path.new(base).join(entry.as_str())
+        let candidate = child.join(required)
+        if fs.exists(candidate.as_str()) && (chosen.is_empty() || newer(version, best)) {
+            best = version
+            chosen = child.as_str().to_string()
+        }
+    }
+    if chosen.is_empty() {
+        Result.Err(format("No usable stable SDK version under {base}; expected {required}"))
+    } else {
+        Result.Ok(chosen)
+    }
+}
+
+test "SDK versions compare numerically and do not select preview releases" {
+    assert(newer(sdk_version("35.10.0").unwrap(), sdk_version("35.9.9").unwrap()))?
+    assert(!newer(sdk_version("29.12.0").unwrap(), sdk_version("30.0.0").unwrap()))?
+    assert(sdk_version("1000.0.0-rc3").is_none())?
+    assert_eq(unsigned_decimal("35"), Option.Some(35))?
+    assert(unsigned_decimal("4294967296").is_none())?
+}

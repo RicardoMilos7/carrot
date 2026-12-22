@@ -7,7 +7,9 @@ priv use std.time.Duration
 priv use subprocess.{Command, Stdio}
 priv use tempfile.TempDir
 
+priv use mobile_config.mobile_target
 priv use project_config.target_triple
+priv use project_mobile.mobile_doctor
 
 priv fn compiler_path(): String {
     match env.get("CARROT") {
@@ -43,6 +45,9 @@ fn utilities_info(target_name: str): Result<(), String> {
 fn utilities_doctor(target_name: str): Result<(), String> {
     let compiler_target = target_triple(target_name)?
     utilities_info(target_name)?
+    if let Option.Some(platform) = mobile_target(compiler_target) {
+        return mobile_doctor(platform, compiler_target)
+    }
     let compiler = compiler_path()
     let temp = TempDir.new().map_err(|why| format("Cannot make compiler probe directory: {why}"))?
     let source = temp.join("probe.ct")

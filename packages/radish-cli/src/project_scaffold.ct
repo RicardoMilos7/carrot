@@ -119,12 +119,17 @@ priv fn array_toml(items: [String]): String {
 }
 
 fn print_config(config: &ProjectConfig) {
+    let identifier = if config.default_identifier && config.target.ends_with("-android") {
+        config.identifier.replace("-", "_")
+    } else {
+        config.identifier.clone()
+    }
     println(
         "[app]\nname = {}\ntitle = {}\nversion = {}\nidentifier = {}",
         quote_toml(config.name.as_str()),
         quote_toml(config.title.as_str()),
         quote_toml(config.version.as_str()),
-        quote_toml(config.identifier.as_str()),
+        quote_toml(identifier.as_str()),
     )
     println(
         "\n[build]\nentry = {}\nout-dir = {}\ntarget = {}",
@@ -138,6 +143,7 @@ fn print_config(config: &ProjectConfig) {
         config.height,
         quote_toml(config.renderer.as_str()),
     )
+    println("\n[mobile]\nbuild-number = {}", config.mobile_build_number)
     println("\n[assets]\npaths = {}", array_toml(config.assets.as_slice()))
     println(
         "\n[dev]\nwatch = {}\ndebounce-ms = {}\nport = {}",

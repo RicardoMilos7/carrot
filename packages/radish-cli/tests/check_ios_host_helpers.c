@@ -2,7 +2,7 @@
  * Portable tests for the iOS host boundaries (no Apple SDK required).
  * cc -std=c11 -Wall -Wextra -Werror check_ios_host_helpers.c -lm -o check && ./check
  */
-#include "../mobile/ios/frame_checks.h"
+#include "../src/mobile/ios/frame_checks.h"
 
 #include <assert.h>
 

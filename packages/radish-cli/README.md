@@ -36,6 +36,77 @@ The [Radish CLI and radish.toml guide](https://ricardomilos7.github.io/carrot/ra
 covers the complete manifest schema, commands, platform requirements, and
 troubleshooting. Use `radish <command> --help` for the installed version.
 
+## Native Android and iOS
+
+The same `#[radish_app(model: Counter, message: Msg)]` entry builds for mobile
+and desktop. Native mobile builds do not run a browser or require a separate
+application project. The installed CLI has its native host templates built in.
+
+| Target | Result |
+| --- | --- |
+| `android` | `aarch64-linux-android`, arm64-v8a APK (Android 8 or later) |
+| `android-emulator` | `x86_64-linux-android`, x86_64 APK (also use `android` for ARM64 emulators) |
+| `ios-simulator` | `aarch64-apple-ios-sim`, Apple silicon iOS simulator app |
+| `ios` | `aarch64-apple-ios`, iPhone/iPad app (iOS 15 or later) |
+
+Set `[app].identifier` to a reverse-DNS name such as `org.example.counter`
+when distributing an app. Set `[mobile].build-number` to a positive integer
+from 1 through 9999 when you need a monotonically increasing package version.
+The default is 1. `[window].renderer` selects `auto`, `gpu`, or `software`;
+window width and height are desktop settings, not mobile window dimensions.
+
+### Android
+
+Install JDK 17 or newer, Android SDK Platform 35 or newer, recent SDK
+Build-Tools (including the `-P 16` zipalign option), and a matching Android NDK.
+Platform-Tools are needed only to install and launch. Set `ANDROID_HOME` to the
+SDK root and optionally set `JAVA_HOME` and `ANDROID_NDK_HOME` when you need a
+particular installed toolchain. Radish does not download tools or run Gradle.
+
+```sh
+radish doctor --target android
+radish build --target android
+radish dev --target android --device SERIAL_FROM_ADB_DEVICES
+```
+
+Omit `--device` when only one device is attached. For an x86-64 emulator,
+replace `android` with `android-emulator`. Output is
+`target/radish/aarch64-linux-android/debug/counter.apk` for the default output
+directory and app name `counter`. Debug builds sign with a project-local debug
+key under `target/radish`; `radish clean` preserves it so the next install can
+update the app. Mobile `dev` installs and launches once, without the desktop
+or browser watch loop.
+
+`radish bundle --target android` builds the release APK (unsigned by default).
+To sign with an existing key, set `RADISH_ANDROID_KEYSTORE`,
+`RADISH_ANDROID_KEY_ALIAS`, and `RADISH_ANDROID_STORE_PASSWORD`, plus
+`RADISH_ANDROID_KEY_PASSWORD` if different. Use your terminal's secure
+environment configuration rather than putting passwords into `radish.toml`.
+The CLI does not create a release signing key.
+
+### iOS
+
+Build from macOS with Xcode selected (including the iOS simulator runtime
+for launches). Boot a simulator in Xcode first.
+
+```sh
+radish doctor --target ios-simulator
+radish build --target ios-simulator
+radish dev --target ios-simulator
+```
+
+`--device` selects an explicit simulator UDID. A physical-device build uses
+`radish build --target ios` (unsigned by default). For a signed build, set
+`RADISH_IOS_SIGN_IDENTITY` to an installed signing identity and
+`RADISH_IOS_PROFILE` to a provisioning profile for the exact bundle identifier.
+Then run `radish dev --target ios --device ID_FROM_XCRUN_DEVICECTL` to build,
+install and launch. Radish never creates a certificate or provisions a device.
+There is no store submission or IPA export in these commands.
+
+`radish check --target ...` checks Carrot code without a native SDK.
+`radish doctor --target ...` compiles and links an SDK probe, but cannot tell
+you whether a device's GPU, keyboard or accessibility services work.
+
 ## Build a standalone annotated file
 
 A loose source file does not need a project manifest. Write
@@ -46,6 +117,8 @@ build it directly:
 radish app counter.ct counter --target native
 mkdir -p dist
 radish app counter.ct dist/counter.wasm --target wasm32-browser --release
+# To link your own Android host, generate only the native archive:
+radish app counter.ct dist/libradish_app.a --target android --release
 ```
 
 The model implements `App<Msg>`; the message type implements `Clone`.

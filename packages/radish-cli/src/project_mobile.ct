@@ -1,0 +1,201 @@
+//! Shared mobile project lifecycle: compile, assemble in private staging, publish, and launch.
+
+priv use std.fs
+priv use std.io.IoErrorKind
+priv use std.path.Path
+
+priv use tempfile.TempDir
+
+priv use app_build.{build_app_configured, invoke_carrot}
+priv use mobile_android.{android_doctor, android_tools, assemble_android, run_android}
+priv use mobile_config.{MobileTarget, check_mobile_identifier, variable}
+priv use mobile_ios.{assemble_ios, copy_mobile_assets, ios_doctor, ios_tools, run_ios}
+priv use mobile_tools.write_text
+priv use project_config.{ProjectConfig, read_text_bounded}
+
+priv const ABI: str = embed("mobile/radish_mobile.h")
+priv const APP_MARKER: str = ".radish-app-bundle"
+priv const APP_TOKEN: str = "radish-app-bundle-v1\n"
+
+fn mobile_identifier(config: &ProjectConfig, platform: MobileTarget): Result<String, String> {
+    let name = if config.default_identifier && platform.is_android() {
+        config.identifier.replace("-", "_")
+    } else {
+        config.identifier.clone()
+    }
+    check_mobile_identifier(name.as_str(), platform)?
+    Result.Ok(name)
+}
+
+priv fn compile(
+    config: &ProjectConfig,
+    source: str,
+    output: str,
+    target_name: str,
+    release: bool,
+    check: bool,
+    archiver: str,
+): Result<(), String> {
+    if config.entry.as_str() == "." {
+        invoke_carrot(source, source, output, target_name, release, check, archiver)
+    } else {
+        build_app_configured(source, output, target_name, release, check, Option.Some(config), archiver)
+    }
+}
+
+priv fn publish_apk(staged: str, artifact: str): Result<(), String> {
+    match fs.metadata(artifact) {
+        Result.Ok(info) if info.is_file() && !info.is_symlink() => {}
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => {}
+        _ => return Result.Err(format("APK output must be a regular file, not a link: {artifact}")),
+    }
+    fs.rename(staged, artifact).map_err(|why| format("Cannot publish APK {artifact}: {why}"))
+}
+
+priv fn publish_app(staged: str, artifact: str, directory: str): Result<(), String> {
+    let present = match fs.metadata(artifact) {
+        Result.Ok(info) if info.is_dir() && !info.is_symlink() => true,
+        Result.Err(why) if why.kind() == IoErrorKind.NotFound => false,
+        _ => return Result.Err(format("iOS app output must be a real app directory: {artifact}")),
+    }
+    if !present {
+        return fs.rename(staged, artifact).map_err(|why| format("Cannot publish iOS app {artifact}: {why}"))
+    }
+    let marker = Path.new(artifact).join(APP_MARKER)
+    if read_text_bounded(marker.as_str(), 64).unwrap_or(String.new()).as_str() != APP_TOKEN {
+        return Result.Err(format("Will not replace an app directory not created by Radish: {artifact}"))
+    }
+    // A previous signed bundle stays intact if a build fails or publication
+    // can't complete. Move it out of the way only after staging has succeeded.
+    let recovery = TempDir.new_in(directory).map_err(|why| format("Cannot stage iOS app replacement: {why}"))?
+    let previous = recovery.join("last.app")
+    fs.rename(artifact, previous.as_str()).map_err(|why| format("Cannot preserve previous iOS app: {why}"))?
+    if let Result.Err(why) = fs.rename(staged, artifact) {
+        if let Result.Err(restore) = fs.rename(previous.as_str(), artifact) {
+            let path = recovery.keep()
+            return Result.Err(
+                format(
+                    "Cannot publish new iOS app ({why}) or restore previous bundle ({restore}); retained previous app in {path}",
+                ),
+            )
+        }
+        return Result.Err(format("Cannot publish new iOS app: {why}"))
+    }
+    Result.Ok(())
+}
+
+fn build_mobile(
+    config: &ProjectConfig,
+    platform: MobileTarget,
+    source: str,
+    artifact: str,
+    target_name: str,
+    release: bool,
+    check: bool,
+): Result<String, String> {
+    let identifier = mobile_identifier(config, platform)?
+    if check {
+        compile(config, source, "", target_name, release, true, "")?
+        return Result.Ok(String.new())
+    }
+    let directory = Path.new(artifact).parent().ok_or_else(|| "Build output has no parent directory".to_string())?
+    let work = TempDir.new_in(directory.as_str()).map_err(|why| format("Cannot stage mobile build: {why}"))?
+    let archive = work.join("libradish_app.a")
+    write_text(work.join("radish_mobile.h").as_str(), ABI)?
+    if platform.is_android() {
+        let sdk = android_tools()?
+        compile(config, source, archive.as_str(), target_name, release, false, sdk.ar.as_str())?
+        copy_mobile_assets(config, work.join("assets").as_str())?
+        let signing_dir = Path.new(config.root.as_str()).join(config.out_dir.as_str())
+        let staged = assemble_android(
+            config,
+            &sdk,
+            platform,
+            identifier.as_str(),
+            &work,
+            signing_dir.as_str(),
+            archive.as_str(),
+            release,
+        )?
+        publish_apk(staged.as_str(), artifact)?
+    } else {
+        let sdk = ios_tools(platform)?
+        compile(config, source, archive.as_str(), target_name, release, false, sdk.ar.as_str())?
+        let staged = assemble_ios(
+            config,
+            &sdk,
+            platform,
+            identifier.as_str(),
+            &work,
+            archive.as_str(),
+            APP_MARKER,
+            APP_TOKEN,
+        )?
+        publish_app(staged.as_str(), artifact, directory.as_str())?
+    }
+    Result.Ok(artifact.to_string())
+}
+
+fn check_dev_target(platform: MobileTarget, release: bool, device: str): Result<(), String> {
+    if platform.is_android() {
+        if release && variable("RADISH_ANDROID_KEYSTORE").is_none() {
+            return Result.Err(
+                "radish dev needs a signed APK. Omit --release or set RADISH_ANDROID_KEYSTORE.".to_string(),
+            )
+        }
+    } else if !platform.is_simulator() {
+        if device.is_empty() {
+            return Result.Err(
+                "Set --device to the connected iPhone/iPad identifier from xcrun devicectl list devices".to_string(),
+            )
+        }
+        if variable("RADISH_IOS_SIGN_IDENTITY").is_none() || variable("RADISH_IOS_PROFILE").is_none() {
+            return Result.Err(
+                "Set RADISH_IOS_SIGN_IDENTITY and RADISH_IOS_PROFILE to run a physical iOS device app".to_string(),
+            )
+        }
+    }
+    Result.Ok(())
+}
+
+fn launch_mobile(config: &ProjectConfig, platform: MobileTarget, artifact: str, device: str): Result<(), String> {
+    let identifier = mobile_identifier(config, platform)?
+    if platform.is_android() {
+        run_android(identifier.as_str(), artifact, device)
+    } else {
+        run_ios(platform, identifier.as_str(), artifact, device)
+    }
+}
+
+fn mobile_doctor(platform: MobileTarget, target_name: str): Result<(), String> {
+    let work = TempDir.new().map_err(|why| format("Cannot stage mobile SDK probe: {why}"))?
+    let probe = work.join("probe.ct")
+    let archive = work.join("probe.a")
+    write_text(probe.as_str(), "c fn radish_mobile_probe(): i32 {{ 1971 }}\n")?
+    if platform.is_android() {
+        let sdk = android_tools()?
+        invoke_carrot(probe.as_str(), probe.as_str(), archive.as_str(), target_name, false, false, sdk.ar.as_str())?
+        android_doctor(&sdk, platform, &work, archive.as_str())?
+    } else {
+        let sdk = ios_tools(platform)?
+        invoke_carrot(probe.as_str(), probe.as_str(), archive.as_str(), target_name, false, false, sdk.ar.as_str())?
+        ios_doctor(&sdk, &work, archive.as_str())?
+    }
+    println("Compiler and native SDK can link {target_name}. No device, simulator or GPU was probed.")
+    Result.Ok(())
+}
+
+test "mobile publishing will not replace someone else's application bundle" {
+    let directory = TempDir.new().unwrap()
+    let destination = directory.join("demo.app")
+    let stage = directory.join("incoming.app")
+    fs.create_dir(destination.as_str()).unwrap()
+    fs.create_dir(stage.as_str()).unwrap()
+    let owner = Path.new(destination.as_str()).join(APP_MARKER)
+    assert(publish_app(stage.as_str(), destination.as_str(), directory.path()).is_err())?
+    assert(fs.exists(stage.as_str()))?
+    write_text(owner.as_str(), APP_TOKEN).unwrap()
+    publish_app(stage.as_str(), destination.as_str(), directory.path()).unwrap()
+    assert(!fs.exists(stage.as_str()))?
+    assert(!fs.exists(owner.as_str()))?
+}
