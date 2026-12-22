@@ -1,14 +1,9 @@
 // Background jobs (TN19): a `Job` is pushed to a `Queue`, stored by a `JobStore`, and run by a worker. Delivery is
 // at least once: a job whose worker dies, or outlives its lease, runs again, so a job must be safe to repeat.
 
-use std.atomic.{AtomicBool, AtomicI64}
 use std.marker.{Send, Sync}
-use std.random.Random
 use std.serialize.{Deserialize, Serialize}
 use std.sync.Mutex
-use std.time.Instant
-
-use json
 
 use app_state.AppState
 use clock.Clock

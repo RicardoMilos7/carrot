@@ -127,7 +127,7 @@ Events {
             }
         }
         if implements<T, Clone>() {
-            self.keep<T>(&event)
+            self.keep<T>(event)
         }
         match first {
             Option.Some(why) => Result.Err(Error.internal(why.as_str())),
@@ -135,17 +135,16 @@ Events {
         }
     }
 
-    priv fn keep<T: Clone>(&self, event: &T) {
+    priv fn keep<T: Clone>(&self, event: T) {
         if !self.recording.lock(|r|: bool { *r }) {
             return
         }
-        let copy = (*event).clone()
         self.history.lock(|map| {
             let mut kept = map.take<History<T>>() orelse History<T> { items: List<T>.new() }
             if kept.items.len() >= 1000 {
                 let _ = kept.items.remove(0)
             }
-            kept.items.push(copy)
+            kept.items.push(event)
             map.insert<History<T>>(kept)
         })
     }

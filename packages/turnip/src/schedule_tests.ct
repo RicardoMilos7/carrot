@@ -4,18 +4,12 @@ use std.channel.Channel
 use std.sync.Mutex
 use testing.TestClient
 
-use annotations.value
 use app.App
 use clock.Clock
 use container.Service
 use errors.Error
 use events.{Events, on_event}
-use jobs_queue.Queue
-use schedule.{Schedule, Scheduler, scheduled, start_scheduler}
-
-priv struct Counts : Service {
-    #[value("tag")] tag: String,
-}
+use schedule.{Schedule, Scheduler, scheduled}
 
 priv struct Log {
     lines: Mutex<List<String>>,

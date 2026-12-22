@@ -7,7 +7,7 @@ use app.App
 use clock.Clock
 use cookies_jar.CookieKeys
 use request.Request
-use storage.{LocalStorage, Storage, is_storage_key}
+use storage.{LocalStorage, is_storage_key}
 
 priv fn keys(): CookieKeys {
     CookieKeys.new("s".repeat(32).as_bytes())
@@ -65,7 +65,8 @@ test "a signed temporary URL works until it expires and only for its file" {
     let url = s.temporary_url("docs/a b.pdf", Duration.from_secs(60))?
     let plain = s.url("docs/a b.pdf")?
     assert(url.starts_with("/files/docs/a%20b.pdf?expires="), "{}", url)?
-    let app = App.new()
+    let app = App
+        .new()
         .provide<LocalStorage>(s)
         .get("/files/*path", |files: Shared<LocalStorage>, req: &Request| { files.get().serve(req) })
     let client = TestClient.new(app)
@@ -86,7 +87,8 @@ test "non-ASCII names are stored and served, and odd requests are refused withou
     assert(!is_storage_key("é".repeat(200).as_str()))?
     assert(is_storage_key("é.é"))?
     let url = s.temporary_url("é/\u{1F980}.é", Duration.from_secs(60))?
-    let app = App.new()
+    let app = App
+        .new()
         .provide<LocalStorage>(s)
         .get("/*path", |files: Shared<LocalStorage>, req: &Request| { files.get().serve(req) })
     let client = TestClient.new(app)

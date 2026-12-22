@@ -1,7 +1,7 @@
 // File storage for uploads: a `Storage` of values by key, on the local disk, with signed temporary URLs.
 
 use std.marker.{Send, Sync}
-use std.rw.{Read, Write}
+use std.rw.Read
 
 use http
 

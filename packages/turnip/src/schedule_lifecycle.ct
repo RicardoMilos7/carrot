@@ -1,7 +1,6 @@
 // Ties background work to the application (TN19): the services of the container, the `#[scheduled]` and `#[on_event]`
 // methods of its services, and starting and stopping with the server.
 
-use std.marker.{Send, Sync}
 use std.serialize.{Deserialize, Serialize}
 use testing.TestClient
 
@@ -157,22 +156,27 @@ fn register_background<T: Service>(r: &mut Resolver) {
                     let call: Fn(&p.Type): Result<(), String> = |event: &p.Type|: Result<(), String> {
                         outcome<m.Return>(held.get().{m.name}(event))
                     }
-                    if m.get<on_event>().unwrap().queued {
+                    // Only an event that serializes has a queued form, so the branch is chosen by its type.
+                    if implements<p.Type, Serialize>() && implements<p.Type, Deserialize>() {
+                        if m.get<on_event>().unwrap().queued {
+                            let queue = shared_of<Queue>(
+                                r,
+                                |_r: &mut Resolver|: Queue { Queue.memory(Clock.system()) },
+                            )
+                            queued_listener<p.Type>(
+                                &events,
+                                queue,
+                                format("event:{}:{}.{}", p.type_name, T.name, m.name),
+                                call,
+                            )
+                        } else {
+                            events.get().on<p.Type>(call)
+                        }
+                    } else {
                         const assert(
-                            implements<p.Type, Serialize>() && implements<p.Type, Deserialize>(),
+                            !m.get<on_event>().unwrap().queued,
                             "a queued event implements `Serialize` and `Deserialize`",
                         )
-                        let queue = shared_of<Queue>(
-                            r,
-                            |_r: &mut Resolver|: Queue { Queue.memory(Clock.system()) },
-                        )
-                        queued_listener<p.Type>(
-                            &events,
-                            queue,
-                            format("event:{}:{}.{}", p.type_name, T.name, m.name),
-                            call,
-                        )
-                    } else {
                         events.get().on<p.Type>(call)
                     }
                 }

@@ -149,8 +149,8 @@ TestEvents {
         let mut over = false
         loop {
             loop {
-                let end = match self.text.match_indices("\n\n").next() {
-                    Option.Some(found) => found.0,
+                let end = match self.text.find_str("\n\n") {
+                    Option.Some(at) => at,
                     Option.None => break,
                 }
                 let block = self.text.as_str()[0..end].to_string()

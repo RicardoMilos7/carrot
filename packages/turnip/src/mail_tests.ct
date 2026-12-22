@@ -6,7 +6,7 @@ use email
 
 use app.App
 use appconfig
-use mail.{Email, MailTransport, Mailer, SmtpSecurity, SmtpTransport}
+use mail.{Email, Mailer, SmtpSecurity, SmtpTransport}
 
 test "SMTP delivers to a server with blind copies only in the envelope" {
     let mut server = email.TestServer.start()?

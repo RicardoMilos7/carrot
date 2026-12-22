@@ -1,7 +1,7 @@
 // Pagination (TN20): `PageQuery` and `CursorQuery` read and bound the request's paging, and `Page<T>` and
 // `CursorPage<T>` answer with the items and `Link` headers.
 
-use std.cmp.{clamp, max, min}
+use std.cmp.{clamp, max}
 use std.serialize.Serialize
 
 use json
@@ -69,8 +69,8 @@ priv fn base_of(req: &Request, skip: str): String {
 /// and a value that is not a positive number is 400.
 ///
 /// ```
+/// use std.cmp.min
 /// let app = turnip.App.new().get("/items", |page: turnip.PageQuery| {
-///         use std.cmp.min
 ///         let all = [1, 2, 3].to_list()
 ///         // A page past the end is empty, so the start of the slice is bounded.
 ///         let from = min<u64>(page.offset(), all.len() as u64) as usize
@@ -133,7 +133,7 @@ PageQuery {
 /// `next`, and `last`.
 ///
 /// ```
-/// let app = turnip.App.new().get("/n", |page: turnip.PageQuery| { page.of<u32>([7].to_list(), 3) })
+/// let app = turnip.App.new().get("/n", |page: turnip.PageQuery| { page.of<u32>([7 as u32].to_list(), 3) })
 /// let response = turnip.TestClient.new(app).get("/n?per_page=1").send()
 /// assert(response.header("Link").unwrap().contains("rel=\"next\""))
 /// ```
@@ -218,7 +218,7 @@ Page<T> : IntoResponse where T: Serialize {
 ///             Option.None => 0,
 ///         }
 ///         // The cursor is the client's text, so it is bounded before it is added to.
-///         let from = if from > 1000 { 1000 } else { from }
+///         let from = if from > 1000 { 1000 as u32 } else { from }
 ///         q.of<u32>([from + 1, from + 2].to_list(), |n: &u32|: String { format("{}", n) })
 ///     })
 /// let _ = turnip.TestClient.new(app).get("/n?per_page=1").send().expect_status(200)

@@ -11,7 +11,7 @@ use redis
 use app.App
 use clock.Clock
 use errors.Error
-use jobs.{Job, JobContext, JobOptions, JobRecord, JobStore, MemoryJobStore}
+use jobs.{Job, JobContext, JobOptions, JobRecord, MemoryJobStore}
 use jobs_queue.{Queue, start_workers}
 use jobs_redis.RedisJobStore
 use mail.{Email, Mailer}

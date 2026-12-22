@@ -95,10 +95,7 @@ test "extreme and non-ASCII paging values answer, and never panic" {
     let _ = c.get("/n/after?after=_w").send().expect_status(400)
     let _ = c.get("/n/after?after=NDI5NDk2NzI5NQ").send().expect_status(200)
     let _ = c.get(format("/n/after?after={}", "A".repeat(4000)).as_str()).send().expect_status(400)
-    let odd = App.new()
-        .set("paging.max_per_page", huge)
-        .set("paging.default_per_page", "0")
-        .controller<Numbers>()
+    let odd = App.new().set("paging.max_per_page", huge).set("paging.default_per_page", "0").controller<Numbers>()
     let odd = TestClient.new(odd)
     assert(odd.get("/n").send().text().contains("\"per_page\":1,"))?
     let _ = odd.get(format("/n?page=1000000000&per_page={}", huge).as_str()).send().expect_status(200)

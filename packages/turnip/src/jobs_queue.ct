@@ -11,9 +11,7 @@ use json
 
 use app_state.AppState
 use clock.Clock
-use csrf.random_token
 use errors.Error
-
 use jobs.{Job, JobContext, JobOptions, JobRecord, JobStore, MemoryJobStore}
 
 // A lease lasts this long beyond the job's timeout, so a job that is only late is not run twice.
@@ -510,7 +508,7 @@ Queue {
 ///
 /// ```
 /// let q = Shared.new(turnip.Queue.memory(turnip.Clock.system()))
-/// turnip.jobs.start_workers(q.clone(), Option<Shared<turnip.AppState>>.None)
+/// turnip.jobs_queue.start_workers(q.clone(), Option<Shared<turnip.AppState>>.None)
 /// q.get().stop(Duration.from_secs(1))
 /// ```
 fn start_workers(queue: Shared<Queue>, app: Option<Shared<AppState>>) {

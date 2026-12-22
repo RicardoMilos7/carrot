@@ -12,7 +12,6 @@ use tls
 
 use app.App
 use appconfig.Profile
-use clock.Clock
 use container.Resolver
 use errors.Error
 use jobs.{Job, JobContext, JobOptions}
@@ -148,7 +147,7 @@ Email {
 /// ```
 /// use turnip.MailTransport
 /// let memory = turnip.MemoryTransport.new()
-/// memory.deliver(&turnip.Email.new("a@b.test", "s")).unwrap()
+/// memory.deliver(&turnip.Email.new("a@b.test", "s").from("x@b.test")).unwrap()
 /// assert_eq(memory.sent().len(), 1)
 /// ```
 interface MailTransport {
