@@ -3,13 +3,14 @@
 priv use std.fs
 priv use std.path.Path
 
+priv use semver.Version
+priv use subprocess.Command
+priv use tempfile.TempDir
+
 priv use mobile_config.{MobileTarget, fill_template, variable, xml_text}
 priv use mobile_tools.{copy_file, make_dir, require_file, run_tool, tool_output, wait_tool, write_text}
 priv use project_assets.{PROJECT_FILE_LIMIT, asset_paths, owned_path}
 priv use project_config.ProjectConfig
-priv use semver.Version
-priv use subprocess.Command
-priv use tempfile.TempDir
 
 priv const INFO: str = embed("mobile/ios/Info.plist")
 priv const HOST: str = embed("mobile/ios/main.m")

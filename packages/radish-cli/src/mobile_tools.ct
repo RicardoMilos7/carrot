@@ -4,10 +4,11 @@ priv use std.fs
 priv use std.path.Path
 priv use std.time.Duration
 
-priv use mobile_config.tool_path
-priv use project_config.read_text_bounded
 priv use subprocess.{Command, Stdio}
 priv use tempfile.TempDir
+
+priv use mobile_config.tool_path
+priv use project_config.read_text_bounded
 
 fn require_file(path: str, help: str): Result<String, String> {
     let resolved = fs.canonicalize(path).map_err(|why| format("{help}: {path}: {why}"))?
