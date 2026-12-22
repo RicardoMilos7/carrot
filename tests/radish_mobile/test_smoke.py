@@ -1,11 +1,29 @@
 """Tests for the smoke harness's screenshot and accessibility assertions."""
 
 from io import BytesIO
+import subprocess
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
-from smoke import android_bounds, android_landscape_window, android_rotation_commands, check_png, rendered_changes
+from smoke import (
+    android_bounds,
+    android_landscape_window,
+    android_rotation_commands,
+    check_png,
+    discover_android_rotation_commands,
+    rendered_changes,
+)
+
+
+MODERN_WM_HELP = (b"Window manager (window) commands:\r\n"
+                  b"  user-rotation [-d DISPLAY_ID] [free|lock] [rotation]\r\n"
+                  b"  fixed-to-user-rotation [-d DISPLAY_ID] [enabled|disabled|default\r\n"
+                  b"      |enabled_if_no_auto_rotation]\r\n")
+LEGACY_WM_HELP = (b"Window manager (window) commands:\n"
+                  b"  set-user-rotation [free|lock] [-d DISPLAY_ID] [rotation]\n"
+                  b"  set-fix-to-user-rotation [-d DISPLAY_ID] [enabled|disabled]\n")
 
 
 def png(color=None, *, x=0, y=0, size=(240, 240)):
@@ -52,12 +70,35 @@ class MobileSmokeAssertions(unittest.TestCase):
         self.assertIsNone(android_bounds(tree, "bad"))
 
     def test_selects_api_appropriate_rotation_commands(self):
-        self.assertEqual(android_rotation_commands("  user-rotation [-d DISPLAY_ID] [free|lock] [rotation]"),
+        self.assertEqual(android_rotation_commands(MODERN_WM_HELP.decode()),
                          ("user-rotation", "fixed-to-user-rotation"))
-        self.assertEqual(android_rotation_commands("  set-user-rotation [free|lock] [-d DISPLAY_ID] [rotation]"),
+        self.assertEqual(android_rotation_commands(LEGACY_WM_HELP.decode()),
                          ("set-user-rotation", None))
+        self.assertEqual(android_rotation_commands("  user-rotation [free|lock] [rotation]"),
+                         ("user-rotation", None))
         with self.assertRaisesRegex(RuntimeError, "rotation command"):
             android_rotation_commands("  rotation-config ignored")
+
+    def test_accepts_android_help_with_its_nonzero_shell_exit(self):
+        command = ("adb", "-s", "emulator-5554", "shell", "wm", "help")
+        for status, help_output, expected in (
+            (255, MODERN_WM_HELP, ("user-rotation", "fixed-to-user-rotation")),
+            (0, LEGACY_WM_HELP, ("set-user-rotation", None)),
+        ):
+            with self.subTest(status=status), patch("smoke.subprocess.run") as run:
+                run.return_value = subprocess.CompletedProcess(command, status, stdout=help_output)
+                self.assertEqual(discover_android_rotation_commands("emulator-5554"), expected)
+                run.assert_called_once_with(command, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, timeout=30)
+
+    def test_does_not_swallow_adb_errors(self):
+        with patch("smoke.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess((), 255, stdout=b"adb: device offline\n")
+            with self.assertRaisesRegex(RuntimeError, r"wm help exit 255.*device offline"):
+                discover_android_rotation_commands("emulator-5554")
+            run.return_value = subprocess.CompletedProcess((), 1, stdout=MODERN_WM_HELP)
+            with self.assertRaisesRegex(RuntimeError, r"help failed \(1\)"):
+                discover_android_rotation_commands("emulator-5554")
 
     def test_requires_the_fixture_window_not_just_a_rotated_display(self):
         def window(package, bounds):

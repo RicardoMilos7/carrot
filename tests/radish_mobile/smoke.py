@@ -90,12 +90,29 @@ def android_landscape_window(xml, width, height):
 
 
 def android_rotation_commands(help_text):
-    if re.search(r"^\s*user-rotation\b", help_text, flags=re.MULTILINE):
-        return "user-rotation", "fixed-to-user-rotation"
+    if re.search(r"^[ \t]*user-rotation[ \t]+\[", help_text, flags=re.MULTILINE):
+        fixed = "fixed-to-user-rotation" if re.search(
+            r"^[ \t]*fixed-to-user-rotation[ \t]+\[", help_text, flags=re.MULTILINE) else None
+        return "user-rotation", fixed
     # Android 10 uses the initial setter-only spelling.
-    if re.search(r"^\s*set-user-rotation\b", help_text, flags=re.MULTILINE):
+    if re.search(r"^[ \t]*set-user-rotation[ \t]+\[", help_text, flags=re.MULTILINE):
         return "set-user-rotation", None
     raise RuntimeError("The Android emulator does not support a WindowManager user rotation command")
+
+
+def discover_android_rotation_commands(device):
+    # AOSP's default shell help handler prints usage and returns -1, reported
+    # by adb as 255. Only tolerate that status for this read-only probe, and
+    # still require a recognized rotation command in the captured help.
+    result = subprocess.run(("adb", "-s", device, "shell", "wm", "help"),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    help_text = result.stdout.decode(errors="replace")
+    if result.returncode not in (0, 255):
+        raise RuntimeError(f"Android WindowManager help failed ({result.returncode}): {help_text.strip()}")
+    try:
+        return android_rotation_commands(help_text)
+    except RuntimeError as err:
+        raise RuntimeError(f"{err} (wm help exit {result.returncode}): {help_text.strip()}") from err
 
 
 def rendered_changes(before, after, rect):
@@ -145,7 +162,7 @@ def android(args, project):
     sdk = capture("shell", "getprop", "ro.build.version.sdk").strip()
     if not sdk.isdigit() or int(sdk) < 29:
         raise RuntimeError(f"Radish needs Android 10 (API 29) or newer; emulator reported {sdk!r}")
-    rotation, fixed = android_rotation_commands(capture("shell", "wm", "help").decode(errors="replace"))
+    rotation, fixed = discover_android_rotation_commands(args.device)
     previous = {}
     for key in ("user_rotation", "accelerometer_rotation"):
         value = capture("shell", "settings", "get", "system", key).decode().strip()

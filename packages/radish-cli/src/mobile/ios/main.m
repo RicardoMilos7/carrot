@@ -4,6 +4,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <TargetConditionals.h>
 #import <UIKit/UIKit.h>
 
 #include "../radish_mobile.h"
@@ -70,7 +71,7 @@ typedef NS_ENUM(NSInteger, RadishPresentation) {
 
 @interface RadishMetalPresenter : NSObject
 @property(nonatomic, strong, readonly) RadishMetalView *view;
-@property(nonatomic, copy) void (^presented)(void);
+@property(nonatomic, copy) void (^ready)(void);
 @property(nonatomic, copy) void (^failed)(void);
 - (instancetype)init;
 - (void)resize:(CGRect)bounds scale:(CGFloat)scale;
@@ -83,7 +84,7 @@ typedef NS_ENUM(NSInteger, RadishPresentation) {
     id<MTLRenderPipelineState> _pipeline;
     NSArray<RadishUpload *> *_uploads;
     NSUInteger _next;
-    BOOL _presentedOnce;
+    BOOL _readyOnce;
 }
 - (instancetype)init {
     if (!(self = [super init])) return nil;
@@ -142,6 +143,12 @@ typedef NS_ENUM(NSInteger, RadishPresentation) {
     ((CAMetalLayer *)_view.layer).drawableSize =
         CGSizeMake(ceil(bounds.size.width * scale), ceil(bounds.size.height * scale));
 }
+- (void)reportFrameReady {
+    // Both Metal callbacks marshal here, never touching UI state on Metal's thread.
+    if (_readyOnce) return;
+    _readyOnce = YES;
+    if (self.ready) self.ready();
+}
 - (RadishPresentation)present:(RadishMobileFrame)frame {
     RadishUpload *upload = nil;
     for (NSUInteger i = 0; i < _uploads.count; ++i) {
@@ -190,18 +197,16 @@ typedef NS_ENUM(NSInteger, RadishPresentation) {
     [encoder endEncoding];
 
     __weak RadishMetalPresenter *weakSelf = self;
-    if (!_presentedOnce) {
+    const BOOL awaitingReady = !_readyOnce;
+#if !TARGET_OS_SIMULATOR
+    if (awaitingReady) {
         [drawable addPresentedHandler:^(id<MTLDrawable> displayed) {
-            (void)displayed;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                RadishMetalPresenter *owner = weakSelf;
-                if (owner && !owner->_presentedOnce) {
-                    owner->_presentedOnce = YES;
-                    if (owner.presented) owner.presented();
-                }
-            });
+            if (displayed.presentedTime > 0) {
+                dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf reportFrameReady]; });
+            }
         }];
     }
+#endif
     [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         dispatch_semaphore_signal(upload.idle);
         if (completed.status == MTLCommandBufferStatusError) {
@@ -210,6 +215,14 @@ typedef NS_ENUM(NSInteger, RadishPresentation) {
                 if (owner.failed) owner.failed();
             });
         }
+#if TARGET_OS_SIMULATOR
+        // The Simulator SDK has no drawable-presented callback. The command
+        // must still render successfully; the smoke test captures the screen
+        // separately. Device builds instead wait for actual presentation.
+        else if (awaitingReady && completed.status == MTLCommandBufferStatusCompleted) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf reportFrameReady]; });
+        }
+#endif
     }];
     [command presentDrawable:drawable];
     [command commit];
@@ -389,7 +402,7 @@ static NSRange Difference(NSString *previous, NSString *present, NSRange *replac
         _metal = [RadishMetalPresenter new];
         if (_metal) {
             __weak RadishView *weakSelf = self;
-            _metal.presented = ^{ [weakSelf reportReady:@"Metal"]; };
+            _metal.ready = ^{ [weakSelf reportReady:@"Metal"]; };
             _metal.failed = ^{ [weakSelf metalFailed]; };
             [self addSubview:_metal.view];
         } else if (_requiresMetal) {

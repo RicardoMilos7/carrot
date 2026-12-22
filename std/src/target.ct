@@ -174,7 +174,7 @@ const env: Env = match os {
 /// )
 /// ```
 // lint: allow(non_screaming_case)
-const triple: str = __target_triple()
+const triple: str = CURRENT_TRIPLE
 
 /// The width of a pointer, and so of `isize` and `usize`, in bits.
 ///
@@ -264,6 +264,9 @@ const path_separator: char = if os == Os.Windows { '\\' } else { '/' }
 /// ```
 // lint: allow(non_screaming_case)
 const path_list_separator: char = if os == Os.Windows { ';' } else { ':' }
+
+// Keep the compiler intrinsic out of the public signature rendered by carrot doc.
+priv const CURRENT_TRIPLE: str = __target_triple()
 
 // The target's operating system and architecture, from the names the compiler gives them (`carrot_tir::target`).
 priv fn current_os(): Os {
