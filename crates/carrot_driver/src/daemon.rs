@@ -260,6 +260,10 @@ fn serve_stream(state: &mut Resident, input: &mut impl BufRead, output: &mut imp
     Ok(false)
 }
 
+#[cfg(windows)]
+#[path = "daemon/windows.rs"]
+mod local;
+
 #[cfg(unix)]
 mod local {
     use super::*;
@@ -468,7 +472,7 @@ pub(crate) fn try_check(args: &[String]) -> Option<ExitCode> {
     if std::env::var("CARROT_DAEMON").as_deref() != Ok("1") || crate::timings::is_active() {
         return None;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let target = match args {
             [target] => Path::new(target),
@@ -479,7 +483,16 @@ pub(crate) fn try_check(args: &[String]) -> Option<ExitCode> {
         if !target.is_absolute() || !crate::library::standalone_source(target) {
             return None;
         }
-        if target.canonicalize().ok()?.as_path() != target {
+        // Windows adds a verbatim prefix during canonicalization. Accept that mechanical
+        // change but no redirection, alias, case or diagnostic-spelling change.
+        let canonical = target.canonicalize().ok()?;
+        #[cfg(windows)]
+        let same = target.to_str().is_some()
+            && canonical.to_str().is_some()
+            && package::source_path_text(&canonical) == package::source_path_text(target);
+        #[cfg(not(windows))]
+        let same = canonical.as_path() == target;
+        if !same {
             return None;
         }
         let result = local::check_cli(target)?;
@@ -497,7 +510,7 @@ pub(crate) fn try_check(args: &[String]) -> Option<ExitCode> {
         }
         Some(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = args;
         None
@@ -510,11 +523,11 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             .map(|_| ExitCode::SUCCESS)
             .map_err(|e| e.to_string())
     } else {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             local::run(args)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Err("this platform currently supports `carrot daemon serve --stdio` only".into())
         }

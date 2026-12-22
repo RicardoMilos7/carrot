@@ -15,7 +15,7 @@ pub(super) struct OuterLocal {
     ty: Ty,
     mutable: bool,
     kind: LocalKind,
-    source: Option<Span>,
+    source: Option<std::rc::Rc<[Span]>>,
     call_kind: Option<FnKind>,
 }
 
@@ -40,11 +40,50 @@ impl FnCx<'_> {
     /// An owning use is discovered from the resolved parameter/field type, not from a spelling such as
     /// "spawn". A nested call on the same variable through a borrowed Fn bound therefore stays a borrow.
     pub(super) fn require_owned_local(&self, value: &tir::Expr, at: Span) {
-        if let tir::ExprKind::Local(id) = value.kind
-            && let Some(source) = self.closure_sources.get(&id)
-            && let Some(plan) = &self.capture_plan
-        {
-            plan.borrow_mut().entry(*source).or_insert(at);
+        let Some(plan) = &self.capture_plan else { return };
+        // A literal in an immediate owning position was checked with that expectation already.
+        if !matches!(value.kind, tir::ExprKind::Closure { .. }) {
+            self.visit_callback_sources(value, &mut |source| {
+                plan.borrow_mut().entry(source).or_insert(at);
+            });
+        }
+    }
+
+    /// Origins of the *value* (never the condition, pattern guard or an earlier statement).
+    /// A choice between two callback environments must promote both, without promoting unrelated callbacks.
+    pub(super) fn visit_callback_sources(&self, value: &tir::Expr, visit: &mut impl FnMut(Span)) {
+        use tir::ExprKind as K;
+        if !matches!(value.ty, Ty::Fn { .. }) {
+            return;
+        }
+        match &value.kind {
+            K::Local(id) => {
+                if let Some(sources) = self.closure_sources.get(id) {
+                    for &source in sources.iter() {
+                        visit(source);
+                    }
+                }
+            }
+            K::Closure { .. } => visit(value.span),
+            K::Block(b) => {
+                if let Some(tail) = &b.tail {
+                    self.visit_callback_sources(tail, visit);
+                }
+            }
+            K::If(_, yes, no) => {
+                if let Some(tail) = &yes.tail {
+                    self.visit_callback_sources(tail, visit);
+                }
+                if let Some(no) = no {
+                    self.visit_callback_sources(no, visit);
+                }
+            }
+            K::Match(_, arms) => {
+                for arm in arms {
+                    self.visit_callback_sources(&arm.body, visit);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -83,7 +122,7 @@ impl FnCx<'_> {
         let ctx = self.capture.as_ref()?;
         let outer = ctx.outer.iter().find(|o| o.name == name)?;
         let outer_id = outer.id;
-        let source = outer.source;
+        let source = outer.source.clone();
         let call_kind = outer.call_kind;
         let ty = outer.ty.clone();
         if let Some(index) = ctx.parents.iter().position(|p| *p == outer_id) {
@@ -98,10 +137,13 @@ impl FnCx<'_> {
             self.call_kinds.insert(local, kind);
         }
         if let Some(source) = source {
-            self.closure_sources.insert(local, source);
             if move_captures && let Some(plan) = &self.capture_plan {
-                plan.borrow_mut().entry(source).or_insert(span);
+                let mut plan = plan.borrow_mut();
+                for &at in source.iter() {
+                    plan.entry(at).or_insert(span);
+                }
             }
+            self.closure_sources.insert(local, source);
         }
         Some(mk(tir::ExprKind::Local(local), ty, span))
     }
@@ -169,7 +211,7 @@ impl FnCx<'_> {
                     ty: local.ty.clone(),
                     mutable: local.mutable,
                     kind: local.kind,
-                    source: self.closure_sources.get(id).copied(),
+                    source: self.closure_sources.get(id).cloned(),
                     call_kind: self.call_kinds.get(id).copied(),
                 });
             }

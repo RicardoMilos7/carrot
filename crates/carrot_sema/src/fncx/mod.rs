@@ -134,7 +134,7 @@ struct FnCx<'a> {
     /// Entries only for a body that contains an unannotated local closure (CL2).
     /// The plan is shared with nested closures; locals are scoped to this frame.
     capture_plan: Option<Rc<RefCell<HashMap<Span, Span>>>>,
-    closure_sources: HashMap<LocalId, Span>,
+    closure_sources: HashMap<LocalId, Rc<[Span]>>,
     /// A generic parameter is called at its declared capability, even when specialized for a stronger closure.
     call_kinds: HashMap<LocalId, tir::FnKind>,
     /// The enclosing loops, innermost last (see `LoopScope`).

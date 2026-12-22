@@ -159,6 +159,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "miniz_oxide",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

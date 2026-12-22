@@ -431,13 +431,13 @@ unavailable; there is no need to change system permissions to run a bench.
 
 ## Resident analysis service (experimental)
 
-On Unix, start a local analysis process with `carrot daemon start`, inspect a program with
+On Unix and Windows, start a local analysis process with `carrot daemon start`, inspect a program with
 `carrot daemon check path/to/app.ct`, inspect a package's test declarations with `carrot daemon test-check path/to/package`,
 and stop it with `carrot daemon stop`. JSON replies include diagnostics and body-reuse counts. The process refreshes source
 files and the dependency graph before each analysis; it checkpoints the last valid analysis on shutdown or switching
-workspaces. It runs no build scripts, executable programs or tests. On Windows,
+workspaces. It runs no build scripts, executable programs or tests.
 `carrot daemon serve --stdio` supports the same bounded JSON protocol for embedding. See QL16 in the query specification
-for the protocol and its current limitations. Set `CARROT_DAEMON=1` to opt in to ordinary Unix checks of absolute
+for the protocol and its current limitations. Set `CARROT_DAEMON=1` to opt in to ordinary Unix and Windows checks of absolute
 standalone files; unsupported options and absent or incompatible daemons fall back automatically. Package checks,
 build/run and test execution are unchanged at this stage.
 

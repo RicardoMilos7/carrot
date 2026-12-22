@@ -97,15 +97,14 @@ impl FnCx<'_> {
                         && ty.is_none()
                         && let tir::Pat::Binding(id, _) = &pat
                     {
-                        let source = match &init.kind {
-                            tir::ExprKind::Closure { .. } if matches!(source.kind, ast::ExprKind::Closure { .. }) => {
-                                Some(source.span)
+                        let mut sources = Vec::new();
+                        self.visit_callback_sources(&init, &mut |s| {
+                            if !sources.contains(&s) {
+                                sources.push(s);
                             }
-                            tir::ExprKind::Local(from) => self.closure_sources.get(from).copied(),
-                            _ => None,
-                        };
-                        if let Some(source) = source {
-                            self.closure_sources.insert(*id, source);
+                        });
+                        if !sources.is_empty() {
+                            self.closure_sources.insert(*id, sources.into());
                         }
                     }
                     let refutable = !self.exhaustive(&local_ty, &[&pat]);

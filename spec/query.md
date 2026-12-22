@@ -338,7 +338,11 @@ last workspace and uses the ordinary query budget. `stop` ends the service. Ther
 
 On Unix, `carrot daemon start`, `status`, `stop`, `serve`, `check PATH` and `test-check PATH` use a local
 socket in the owner-only `CARROT_HOME/daemon` directory. Multiple clients are served serially; malformed or oversized
-requests are refused. The stdio mode is portable, including Windows. With `CARROT_DAEMON=1`, ordinary Unix checks
+requests are refused. On Windows those same commands use a local, byte-mode named pipe scoped to the current
+user SID and canonical `CARROT_HOME`. Its protected access list allows only that SID, the kernel rejects remote clients,
+and the client checks the kernel-reported pipe owner before sending source paths or commands. Local read/write
+operations have deadlines. Unlike a socket file, the named endpoint disappears when the process exits.
+The stdio mode remains available for portable embedding. With `CARROT_DAEMON=1`, ordinary Unix and Windows checks
 of an absolute standalone source using baseline options can use the service; absent, stale or incompatible services,
 configuration and unsupported input fall back to the normal path. Package checks, LSP and build/run retain their
 existing paths at this stage. Watch inherits the opt-in environment for eligible check invocations. Projects requiring

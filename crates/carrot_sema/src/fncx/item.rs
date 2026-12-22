@@ -252,12 +252,26 @@ fn check_function_with(
         return (stub(item), Vec::new());
     }
     // Fast path: no stored closure means no extra compiler pass and no speculative state.
+    fn block_returns_literal(b: &ast::Block) -> bool {
+        matches!(b.stmts.last(), Some(ast::Stmt::Expr(e)) if returns_literal(e))
+    }
+    fn returns_literal(e: &ast::Expr) -> bool {
+        use ast::ExprKind as K;
+        match &e.kind {
+            K::Closure { .. } => true,
+            K::Block(b) | K::UnsafeBlock(b) => block_returns_literal(b),
+            K::If { then_block, else_expr, .. } | K::IfLet { then_block, else_expr, .. } => {
+                block_returns_literal(then_block) || else_expr.as_ref().is_some_and(|e| returns_literal(e))
+            }
+            K::Match(_, arms) => arms.iter().any(|a| returns_literal(&a.body)),
+            _ => false,
+        }
+    }
     struct Stored(bool);
     impl carrot_syntax::walk::Visit for Stored {
         fn stmt(&mut self, stmt: &ast::Stmt) {
             if !self.0 {
-                if matches!(stmt, ast::Stmt::Let { ty: None, init, .. } if matches!(init.kind, ast::ExprKind::Closure { .. }))
-                {
+                if matches!(stmt, ast::Stmt::Let { ty: None, init, .. } if returns_literal(init)) {
                     self.0 = true;
                 } else {
                     carrot_syntax::walk::walk_stmt(self, stmt);

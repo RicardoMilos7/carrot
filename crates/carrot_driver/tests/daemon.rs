@@ -127,3 +127,66 @@ fn ordinary_check_falls_back_when_daemon_unavailable() {
     assert_eq!(fallback.stdout, plain.stdout);
     assert_eq!(fallback.stderr, plain.stderr);
 }
+
+#[cfg(windows)]
+#[test]
+fn named_pipe_cli_lifecycle_concurrent_checks_edit_and_restart() {
+    let temp = Temp::new();
+    let src = temp.0.join("main.ct");
+    std::fs::write(&src, "fn answer(): i32 { 4 }\nfn main() { println(\"{answer()}\") }\n").unwrap();
+    // Always reap the daemon if an assertion fails, not just on the successful path.
+    struct Finally<'a>(&'a Path);
+    impl Drop for Finally<'_> {
+        fn drop(&mut self) {
+            let _ = cmd(self.0).args(["daemon", "stop"]).output();
+        }
+    }
+    let _stop = Finally(&temp.0);
+    let daemon = |arg| cmd(&temp.0).args(["daemon", arg]).output().unwrap();
+    let assert_ok =
+        |out: std::process::Output| assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!daemon("status").status.success(), "must not create a service on status");
+    assert_ok(daemon("start"));
+    assert_ok(daemon("start"));
+    assert_ok(daemon("status"));
+    let checks: Vec<_> = (0..3)
+        .map(|_| {
+            cmd(&temp.0)
+                .args(["daemon", "check"])
+                .arg(&src)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut warm = 0;
+    for child in checks {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let result = Json::parse(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(result.get("ok").as_bool(), Some(true));
+        warm += usize::from(result.get("reused_workspace").as_bool() == Some(true));
+    }
+    assert_eq!(warm, 2, "three clients share one serialized resident workspace");
+    let ordinary =
+        cmd(&temp.0).env("CARROT_DAEMON", "1").env("CARROT_TRACE_DAEMON", "1").arg("check").arg(&src).output().unwrap();
+    assert!(ordinary.status.success(), "{}", String::from_utf8_lossy(&ordinary.stderr));
+    assert!(
+        String::from_utf8_lossy(&ordinary.stderr).contains("daemon: analyzed resident workspace"),
+        "an ordinary Windows path should use the pipe, not silently fallback"
+    );
+    std::fs::write(&src, "fn answer(): i32 { \"bad\" }\nfn main() { println(\"{answer()}\") }\n").unwrap();
+    let edited = cmd(&temp.0).args(["daemon", "check"]).arg(&src).output().unwrap();
+    assert!(!edited.status.success());
+    assert_eq!(Json::parse(std::str::from_utf8(&edited.stdout).unwrap()).unwrap().get("ok").as_bool(), Some(false));
+    assert_ok(daemon("stop"));
+    // The last pipe handle disappears after stop. Do not race that cleanup with a restart.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while daemon("status").status.success() {
+        assert!(std::time::Instant::now() < end, "daemon left a live endpoint");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_ok(daemon("start"));
+    assert_ok(daemon("status"));
+}
