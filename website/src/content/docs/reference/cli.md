@@ -371,8 +371,8 @@ The complete behavior of each command is in the repository's specification:
 
 ## Smaller native or Wasm builds
 
-Use `carrot build --release -Os` to favor smaller code, or `-Oz` for LLVM's more
-aggressive size pipeline. Neither flag changes overflow checks, debug assertions, or
+Use `carrot build --release -Os` to favor smaller code, or `-Oz` for LLVM's stricter
+minimum-size function policy. Neither flag changes overflow checks, debug assertions, or
 the selected target. To keep a size build alongside a normal release:
 
 ```toml
@@ -391,3 +391,11 @@ If every machine you deploy to supports x86-64-v3, set
 `"generic"` (the default) for portable distributions. `"apple-m1"`
 is a named AArch64 baseline. The compiler checks the target architecture
 but does **not** check the CPU of the machine that eventually runs the binary.
+
+## Comparing remaining safety checks
+
+Use `carrot profile --static app.ct --json -o checks.json` to see which compiled functions still contain
+bounds, overflow, division or shift failure paths. This mode does **not** run the app. Add `--release` for the
+release pipeline, or `--max-checks 12` to fail a CI step above twelve surviving panic/check sites.
+Keep the target and profile identical when comparing. Zero sites in a function is not a proof of panic freedom:
+indirect calls and platform runtime routines are not analyzed. Spills without backend evidence appear as null.

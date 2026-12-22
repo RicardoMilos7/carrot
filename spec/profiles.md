@@ -68,7 +68,8 @@ A `[profile.<name>]` table accepts exactly these keys:
 | `panic` | `"abort"` | `abort` |
 
 `opt-level` maps to LLVM's default pipelines. Numeric levels are O0–O3; the strings `"s"` and `"z"`
-select Os (optimize for size) and Oz (optimize more aggressively for size). An unknown key, a value of the wrong type, an unsupported `opt-level`, and
+select Os (optimize for size) and Oz (optimize more aggressively for size). LLVM 23 uses its
+O2 pipeline plus function-level `optsize`/`minsize` to implement these modes. An unknown key, a value of the wrong type, an unsupported `opt-level`, and
 `panic = "unwind"` are errors reported at the entry's line. Every profile table the entry manifest writes is
 validated, not only the selected one, so a typo cannot hide in an unused profile; the first error in file order is
 reported. A package that names a profile that does not exist sees a usage error that lists the profiles available

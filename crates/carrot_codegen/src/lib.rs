@@ -43,6 +43,7 @@ mod platform;
 mod profrt;
 mod runtime;
 mod runtime_abi;
+mod safety_report;
 mod split;
 mod taskrt;
 
@@ -110,10 +111,14 @@ impl OptLevel {
         }
     }
 
-    /// LLVM's pass builder distinguishes the size pipelines even though target-machine
-    /// codegen has only the four speed levels. Cleanup still runs at level zero.
+    /// Since LLVM 23, `default<Os>` and `default<Oz>` are fatal errors. The supported
+    /// size pipelines use O2 plus optsize/minsize on definitions (see `add_codegen_attributes`).
     pub fn pipeline(self) -> String {
-        format!("default<O{}>", self.spelling())
+        let level = match self {
+            Self::Os | Self::Oz => "2",
+            _ => self.spelling(),
+        };
+        format!("default<O{level}>")
     }
 
     /// Whether anything optimizes.
@@ -162,6 +167,8 @@ pub struct Options {
     /// Also write the LLVM IR the backend sees, after the profile's optimization pipeline, as text
     /// (`--emit=llvm-ir-opt`, `carrot asm --llvm`).
     pub emit_opt_ir: Option<PathBuf>,
+    /// Inspect surviving codegen checks in the final optimized module, without running it.
+    pub safety_report: Option<PathBuf>,
     /// Also write the optimized module as LLVM bitcode (`--emit=llvm-bc`).
     pub emit_bitcode: Option<PathBuf>,
     /// Also write the program's assembly (`--emit=asm`, `carrot asm`). With debug information the text carries
@@ -217,6 +224,7 @@ impl Default for Options {
             jobs: 0,
             units: None,
             emit_opt_ir: None,
+            safety_report: None,
             emit_bitcode: None,
             emit_asm: None,
             asm_syntax: AsmSyntax::Default,
@@ -270,6 +278,7 @@ impl Options {
             && !(self.sanitize.instruments() || self.sanitize.needs_runtime())
             && self.emit_ir.is_none()
             && self.pgo_ir.is_none()
+            && self.safety_report.is_none()
             && self.emit_opt_ir.is_none()
             && self.emit_bitcode.is_none()
             && self.emit_asm.is_none()
@@ -621,6 +630,7 @@ pub(crate) fn prepare_module(
         || opts.instrument
         || opts.profile_cpu
         || opts.pgo_ir.is_some()
+        || opts.safety_report.is_some()
         || opts.emit_opt_ir.is_some()
         || opts.emit_bitcode.is_some()
         || opts.emit_asm.is_some();
@@ -682,6 +692,10 @@ pub(crate) fn prepare_module(
     }
     let started = std::time::Instant::now();
     emitted.objects = emit_single(&module, &machine, opts, object, cache, cache_key.as_ref())?;
+    if let Some(path) = &opts.safety_report {
+        std::fs::write(path, safety_report::report(&module, program, sources))
+            .map_err(|e| format!("cannot write static profile to {}: {e}", path.display()))?;
+    }
     emitted.unit_times = vec![started.elapsed()];
     Ok(PreparedModule::Done(emitted))
 }
@@ -716,6 +730,7 @@ fn new_codegen<'ctx, 'a>(
     cg.library_functions = opts.library_functions.clone();
     cg.import_library = opts.opt_level.optimized();
     cg.undefined_checks = opts.sanitize.undefined;
+    cg.static_profile = opts.safety_report.is_some();
     cg.sanitized = opts.sanitize.needs_runtime();
     Ok(cg)
 }

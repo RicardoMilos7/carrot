@@ -616,7 +616,7 @@ mod tests {
         for (spelling, level) in [("s", OptLevel::Os), ("z", OptLevel::Oz), ("2", OptLevel::O2)] {
             let from_cli = parse_opt_level(spelling).unwrap();
             assert_eq!(from_cli, level);
-            assert_eq!(level.pipeline(), format!("default<O{spelling}>"));
+            assert_eq!(level.pipeline(), "default<O2>");
             let mut profile = Profile::dev();
             let raw = if level == OptLevel::O2 { spelling.to_string() } else { format!("\"{spelling}\"") };
             apply(&mut profile, &entry("profile.dev", "opt-level", &raw, 1), None, "carrot.toml").unwrap();

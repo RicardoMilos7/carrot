@@ -1188,6 +1188,7 @@ fn driver_main() -> ExitCode {
         kinds: args.emit.clone(),
         asm_syntax: args.asm_syntax,
         skip_link: false,
+        safety_report: None,
     });
     let options = CompileOptions {
         profile: args.profile.clone(),
@@ -2973,6 +2974,7 @@ pub(crate) fn emit_program_cached(
         // One object file is what `--emit obj` promises.
         units: if emit.is_some_and(|e| e.wants(emit::EmitKind::Obj)) { Some(1) } else { env_codegen_units() },
         emit_opt_ir: artifact(emit::EmitKind::LlvmIrOpt),
+        safety_report: emit.and_then(|e| e.safety_report.clone()),
         emit_bitcode: artifact(emit::EmitKind::LlvmBc),
         emit_asm: artifact(emit::EmitKind::Asm),
         asm_syntax: emit.map_or(Default::default(), |e| e.asm_syntax),

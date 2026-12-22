@@ -104,3 +104,20 @@ text dump), symbolizes Carrot symbols, and emits the requested `--format` and te
 | `svg`, `folded`, `speedscope`, and `pprof` output formats validate structurally | PF6 |
 | `--bench <name>` and `--test <name>` profile a single bench or test | PF1 |
 | `--perf-data <file>` converts a perf capture into the same formats | PF7 |
+
+## PF8. Static codegen profile
+
+`carrot profile --static app.ct [--profile dev | --release] [--json] [-o report] [--max-checks N]`
+compiles without linking or executing the application. This is a separate mode, not a sampling run. By
+default it measures the development profile; use the same profile and target when comparing results.
+
+The version 1 JSON report counts **surviving failure calls in the optimized LLVM module**, not checks in
+source, executions, instruction latency, or a proof that a program cannot panic. Bounds, arithmetic overflow,
+division and shift guards are distinguished when their emitted call sites survive LLVM; merged or otherwise
+unclassified panic calls count under other panics. A site contributes to exactly one category. Inlining
+attributes a site to its final containing function; calls a proof or LLVM eliminated do not count.
+The total sums the per-function rows, with a second roll-up by source module. Runtime-library internals
+are excluded; generated entry and glue routines appear as generated code. Drop-glue calls are reported
+separately. Stack spills and backend optimization remarks remain null when not collected; an LLVM
+`alloca` is not a register spill. `--max-checks` exits 1 if the measured total exceeds the limit, after
+writing the report. Ordinary code generation contains no profile metadata or counters for this mode.

@@ -605,6 +605,23 @@ fn check_perf_data38(checker: &mut Checker, carrot: str, work: str) {
     }
 }
 
+/// Static inspection compiles without executing (the fixture would divide by zero).
+fn check_static38(checker: &mut Checker, carrot: str, work: str) {
+    let source = format("{}/static.ct", work)
+    write_text(source.as_str(), embed("programs/prof_static_checks.txt"))
+    let mut args = List<String>.from(["profile".to_string(), "--static".to_string(), "--json".to_string(), source])
+    let clean = run_command(carrot, &args, work, &List<String>.new(), "", 120)
+    checker.check(clean.code == Option.Some(0), format("static profile failed: {}", clean.stderr).as_str())
+    checker.check(clean.stdout.contains("\"stage\":\"optimized-llvm\""), "missing optimized profile")
+    checker.check(clean.stdout.contains("\"stack_spills\":null"), "uncollected spills must be null")
+    checker.check(clean.stdout.contains("carrot.probe"), "missing per-function profile")
+    args.push("--max-checks=0".to_string())
+    let limited = run_command(carrot, &args, work, &List<String>.new(), "", 120)
+    checker.check(limited.code == Option.Some(1), "zero check budget must fail")
+    checker.check(limited.stderr.contains("static check budget exceeded"), "budget diagnostic missing")
+    checker.check(limited.stdout == clean.stdout, "the report must not depend on the budget")
+}
+
 /// `check_profile` (issue #1348): `carrot profile` sampling backends and output formats. The Python
 /// original signalled failures with assertions; this port collects them as problems instead, keeping
 /// the same success line.
@@ -614,6 +631,7 @@ fn check_profile(_args: &List<String>): i32 {
     let mut checker = Checker.new()
     let work = temp_dir()
     let work_path = work.path().to_string()
+    check_static38(&mut checker, carrot.as_str(), work_path.as_str())
     check_hot_cold38(&mut checker, carrot.as_str(), work_path.as_str())
     check_duration38(&mut checker, carrot.as_str(), work_path.as_str())
     check_idle38(&mut checker, carrot.as_str(), work_path.as_str())

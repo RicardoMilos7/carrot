@@ -365,7 +365,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> GenResult<IntValue<'ctx>> {
         let t = x.get_type();
         let nonzero = self.builder.build_int_compare(IntPredicate::NE, y, t.const_zero(), "").map_err(llvm_err)?;
-        self.check(nonzero, "division by zero", span)?;
+        self.check_kind(nonzero, "division by zero", span, Some("carrot.safety.division"))?;
         let mut divisor = y;
         if i.signed() {
             let min = super::types::int_const(t, i.min());

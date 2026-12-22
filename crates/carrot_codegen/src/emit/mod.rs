@@ -141,6 +141,8 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// `--sanitize=undefined`: integer overflow panics in every profile, and every `CPtr` dereference checks that
     /// the pointer is not null and is aligned for its pointee (`spec/sanitizers.md`, SAN4).
     pub(crate) undefined_checks: bool,
+    /// Emit classification metadata for an opt-in static profile only.
+    pub(crate) static_profile: bool,
     /// A sanitizer runtime is linked (AddressSanitizer or ThreadSanitizer): it owns signal handling and crash
     /// reporting, so the runtime does not install its own stack guard (`spec/sanitizers.md`, SAN6).
     pub(crate) sanitized: bool,
@@ -359,6 +361,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             overflow_checks: flags.overflow_checks,
             package_flags: flags.packages,
             undefined_checks: false,
+            static_profile: false,
             sanitized: false,
             library: flags.library,
             library_code: flags.library_code,
