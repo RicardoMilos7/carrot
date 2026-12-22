@@ -221,7 +221,7 @@ impl FnSend {
 
     /// An erased closure stores exactly the guarantees required in its signature.
     pub fn marked(send: bool, sync: bool) -> FnSend {
-        FnSend { ok: send, sync_ok: sync, why: None, sync_why: None }
+        FnSend { retains_views: true, ok: send, sync_ok: sync, why: None, sync_why: None }
     }
 
     /// The same closure with its `Sync` answer: `None` when every capture is `Sync`, else the reason one is not.
