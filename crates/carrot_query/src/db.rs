@@ -210,6 +210,7 @@ pub struct Db {
     layout: Layout,
     pub(crate) check_cache: CheckCache,
     pub(crate) memory: crate::memory::MemoryCache,
+    pub(crate) ctfe: crate::ctfe::Cache,
     cancel: CancelHandle,
     budget: Budget,
     counters: Counters,
@@ -272,6 +273,7 @@ impl Db {
             layout: Layout { packages: Vec::new(), entry_package: workspace.entry_package, entry_module: 0 },
             check_cache,
             memory: crate::memory::MemoryCache::default(),
+            ctfe: Default::default(),
             cancel: CancelHandle::default(),
             budget: Budget::default(),
             counters: Counters::default(),
@@ -792,7 +794,10 @@ impl Db {
         let mut news = !edits.is_empty();
         let mut kept = self.kept.take();
         match &mut kept {
-            Some(kept) => news |= !kept.read_bodies(&mut self.check_cache, &mut self.memory, &edits, &self.sources),
+            Some(kept) => {
+                news |=
+                    !kept.read_bodies(&mut self.check_cache, &mut self.memory, &mut self.ctfe, &edits, &self.sources)
+            }
             None => news = true,
         }
 
@@ -876,15 +881,6 @@ impl Db {
         self.counters.memory_checked += self.last.memory_checked.len();
         self.counters.memory_reused += self.last.memory_reused;
         diags.absorb(memory);
-        // What the next process reuses is written before evaluation rewrites the program. A partial program left the
-        // memo alone, and the file too.
-        if let Some(path) = &self.options.keep_in
-            && cache_wanted
-            && !syntax_errors
-            && (news || self.check_cache.has_news() || !self.last.memory_checked.is_empty())
-        {
-            crate::keep::save(path, self, &program, kept.as_ref());
-        }
         self.poll()?;
         let mut diags = follow_on::retain_checked(diags, checked_from, &broken, &names, &self.sources);
 
@@ -898,8 +894,28 @@ impl Db {
             if target.is_wasm() {
                 self.gate_native_abi_assertions(&mut program, &parsed);
             }
-            carrot_interp::evaluate(&mut program, options, &mut diags);
+            if cache_wanted && let Some(shape) = self.check_cache.body_keys().program {
+                let mut memo = self.ctfe.revision(shape, options, self.budget.bodies);
+                carrot_interp::evaluate_with_memo(&mut program, options, &mut diags, Some(&mut memo));
+                self.last.const_hits = memo.hits;
+                self.last.const_misses = memo.misses;
+                self.last.const_stored = memo.writes;
+            } else {
+                carrot_interp::evaluate(&mut program, options, &mut diags);
+            }
             self.last.timings.const_eval = const_start.elapsed();
+        }
+        // Body/memory memos retain their original unrewritten payloads. Saving here also persists pure
+        // successful CTFE roots; keep::save uses the evaluated program only for declaration spans.
+        if let Some(path) = &self.options.keep_in
+            && cache_wanted
+            && !syntax_errors
+            && (news
+                || self.check_cache.has_news()
+                || !self.last.memory_checked.is_empty()
+                || self.last.const_stored != 0)
+        {
+            crate::keep::save(path, self, &program, kept.as_ref());
         }
         if !diags.has_errors() {
             carrot_check::cpu::check(&program, target, &mut diags);

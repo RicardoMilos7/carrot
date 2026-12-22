@@ -189,7 +189,8 @@ back to an earlier source compiles again.
 Tests: `carrot_test_driver check_target` (an edit to one function keeps the objects of other units, and the objects of the
 earlier build are gone).
 
-**TG16. Constant evaluation.** Evaluation results are not cached themselves (CE11): the front end always runs and its results are
+**TG16. Constant evaluation.** Object cache hits do not skip the front end. Eligible pure evaluation results can be reused by its
+query cache (QL14 in `spec/query.md`); evaluated results are
 in the module, so a result that changes changes the key of the units it reaches.
 
 ## Notes

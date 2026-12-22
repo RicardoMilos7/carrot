@@ -34,6 +34,12 @@ pub struct RevisionStats {
     pub memory_checked: Vec<String>,
     /// How many functions' move and borrow results were taken from the memo.
     pub memory_reused: usize,
+    /// Successful scalar CTFE evaluations replayed without running the interpreter.
+    pub const_hits: usize,
+    /// Interpreter roots evaluated afresh while the incremental memo was enabled.
+    pub const_misses: usize,
+    /// Successful roots stored in the bounded CTFE memo this revision.
+    pub const_stored: usize,
     /// Wall time of each front-end sub-phase in this revision.
     pub timings: PhaseTimings,
 }

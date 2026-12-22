@@ -429,17 +429,10 @@ impl LayoutCache {
         if let Some(&cached) = self.enums.get(&enum_id) {
             return cached;
         }
-        let ptr_size = 8u64;
         let variants = &program.enums[enum_id].variants;
-        let plain_heap =
-            |ty: &carrot_tir::Ty| matches!(ty, carrot_tir::Ty::Heap(_, alloc) if alloc.allocator_ty().is_none());
-        let is_niche = variants.len() == 2
-            && match (&variants[0].fields[..], &variants[1].fields[..]) {
-                (unit, [field]) | ([field], unit) => unit.is_empty() && plain_heap(&field.ty),
-                _ => false,
-            };
-        let layout = if is_niche {
-            (ptr_size, ptr_size, 1)
+        let layout = if let Some((_, payload)) = super::types::leading_heap_niche(program, enum_id) {
+            let fields: Vec<_> = variants[payload].fields.iter().map(|f| self.storage_layout(program, &f.ty)).collect();
+            Self::struct_layout(&fields)
         } else {
             let mut size = 0u64;
             let mut align = 1u64;

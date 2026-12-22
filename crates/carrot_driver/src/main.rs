@@ -1288,6 +1288,15 @@ fn build(args: &Args, options: &CompileOptions) -> ExitCode {
 }
 
 fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
+    // Keep the frontend, workspace resolution and target-specific output rules shared;
+    // only eligible checked programs may take the faster code emitter.
+    let compile_binary = |target: &Path,
+                          dir: &Path,
+                          out: Option<&Path>,
+                          options: &CompileOptions,
+                          bin: Option<&str>| {
+        compile_bin_with_policy(target, dir, out, options, bin, dev_backend::automatic_requested(args, options), false)
+    };
     if args.example.is_some() || args.examples {
         return build_examples(args, options);
     }
@@ -1322,7 +1331,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
         }
         if let Some(ref bin_name) = args.bin_target {
             set_one_shot(true);
-            return match compile_bin(&args.target, Path::new("."), args.output.as_deref(), options, Some(bin_name)) {
+            return match compile_binary(&args.target, Path::new("."), args.output.as_deref(), options, Some(bin_name)) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(code) => code,
             };
@@ -1342,7 +1351,9 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
                     }
                     for bin in &bins {
                         let output = (bins.len() == 1).then_some(args.output.as_deref()).flatten();
-                        if let Err(code) = compile_bin(&args.target, Path::new("."), output, options, Some(&bin.name)) {
+                        if let Err(code) =
+                            compile_binary(&args.target, Path::new("."), output, options, Some(&bin.name))
+                        {
                             return code;
                         }
                     }
@@ -1350,7 +1361,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
                 }
                 Ok(bins) if bins.len() == 1 => {
                     set_one_shot(true);
-                    return match compile_bin(
+                    return match compile_binary(
                         &args.target,
                         Path::new("."),
                         args.output.as_deref(),
@@ -1393,7 +1404,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
                 return ExitCode::from(1);
             }
             let result = if let Some(ref bin_name) = args.bin_target {
-                compile_bin(&member.dir, &out_dir, None, options, Some(bin_name))
+                compile_binary(&member.dir, &out_dir, None, options, Some(bin_name))
             } else if library::dir_is_library(&member.dir) {
                 compile(&member.dir, &out_dir, None, options)
             } else {
@@ -1450,7 +1461,8 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
             }
         } else {
             for bin in bins {
-                if let Err(code) = compile_bin(&member.dir, &out_dir, args.output.as_deref(), options, Some(&bin.name))
+                if let Err(code) =
+                    compile_binary(&member.dir, &out_dir, args.output.as_deref(), options, Some(&bin.name))
                 {
                     return code;
                 }

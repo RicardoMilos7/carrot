@@ -211,8 +211,8 @@ evaluation calls is not emitted. Code generation never sees a compile-time const
 ## CE11. Caching
 
 Because evaluation is pure (CE6) and bounded (CE8), its results are a function of the source files, the target, and
-the profile, so a build cache may key them on those inputs. The compiler does not cache evaluation results across
-builds; the object cache (`spec/target.md`, TG16) keys on the generated code, which already holds them.
+the profile, so a build cache may key them on those inputs. Eligible successful scalar results may be replayed across analyses or builds by QL14;
+failures and lazy reads that need to evaluate another constant are never replayed. Independently, the object cache (`spec/target.md`, TG16) keys on the generated code, which already holds them.
 
 ## CE12. `embed`
 

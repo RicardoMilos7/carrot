@@ -243,8 +243,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             // scratch's leftover bits.
             if self.llvm_ty(&inner).is_some() {
                 let payload = self.builder.build_extract_value(scratch, 1, "payload").map_err(llvm_err)?;
-                let null = self.cx.ptr_type(inkwell::AddressSpace::default()).const_null();
-                let chosen = self.builder.build_select(tag, payload, null.into(), "option.niche").map_err(llvm_err)?;
+                // Also valid for an aggregate payload carrying its own tail. Selecting a zero of *that*
+                // type prevents an uninitialized scratch payload from becoming observable for None.
+                let zero = payload.get_type().const_zero();
+                let chosen = self.builder.build_select(tag, payload, zero, "option.niche").map_err(llvm_err)?;
                 let pl = self.enum_payload_ptr(slot, a.id)?;
                 let vt = self.variant_ty(a.id, 1);
                 let p = self.builder.build_struct_gep(vt, pl, 0, "").map_err(llvm_err)?;

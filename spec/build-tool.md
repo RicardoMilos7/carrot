@@ -328,19 +328,19 @@ A driver built with the optional `cranelift` Cargo feature accepts `--backend cr
 `carrot build` and `carrot run`. `carrot run --jit` selects Cranelift and executes its machine code
 in a separate child process, without invoking the system linker. Neither flag silently falls back.
 An explicit `--backend llvm` uses LLVM. On x86-64 Linux, a feature-enabled driver tries Cranelift AOT for
-supported single-file dev builds without a backend flag. Scripts, packages, instrumented builds, and programs
+supported dev builds of standalone files and binary packages (including selected workspace binaries) without a backend flag. Scripts, packages requiring native libraries or build scripts, instrumented builds, and programs
 whose runtime behaviour cannot be preserved use LLVM; the fallback reuses the already checked program. The
 standalone run cache distinguishes this automatic policy from explicit LLVM and still skips recompiling an
 unchanged file. JIT is never selected automatically. Release builds
 remain LLVM-only.
 
-The experiment accepts a standalone Carrot source file and the unoptimized native dev profile.
+The experiment accepts a standalone Carrot source file or one binary package, with the unoptimized native dev profile. Package imports use the ordinary checked frontend.
 Explicit bare AOT is available in feature-enabled builds on native Linux and is a preview on
 native x86-64 and ARM64 macOS or native x86-64 Windows MSVC. JIT remains Linux-only.
 It supports scalar computation, structured control flow, scalar borrowing, direct calls and literal
 output. Explicit modes also support bounded local scalar arrays with literal indices, including copies
 and assignments between named locals of the same type. This does not add an aggregate calling
-convention or dynamic indexing. Packages, statics accessed at run time, most aggregates and runtime services, external
+convention or dynamic indexing. Statics accessed at run time, most aggregates and runtime services, external
 libraries and FFI, program arguments, instrumented builds, cross-compilation, and `carrot test --jit`
 are not part of this checkpoint. The same checked front end runs first in each mode. An unsupported
 program fails before execution or output-file replacement. Experimental panic diagnostics do not

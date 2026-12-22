@@ -685,3 +685,13 @@ By-value loads and stores use alignment 1 and never form a Carrot reference.
 CU1 also covers field reads in union patterns. Destructuring an owned packed
 record copies or moves its fields by value using their byte offsets. Borrowed
 patterns on packed records or unions are E0162; copy the record before matching.
+
+### Pointer niches in aggregate payloads
+
+A two-variant Carrot enum with a fieldless variant and a payload whose first word is the pointer of a
+non-null, global `Heap<T>` can store the fieldless variant as null. This applies through the leading
+field of an ordinary native struct/tuple or the first element of a nonempty array. The representation
+has the size and alignment of the full payload, not just of one pointer. No change is made to how C
+records and raw C pointers (which **can** be null) are represented. In particular `Some(null)` and
+`None` remain distinct. This is native compiler layout, not a byte serialization or stable external
+ABI. Rebuild compiled libraries with the same compiler, as for other private layouts.

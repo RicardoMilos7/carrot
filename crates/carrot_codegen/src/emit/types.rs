@@ -17,6 +17,36 @@ pub(super) fn int_const<'ctx>(t: IntType<'ctx>, v: i128) -> IntValue<'ctx> {
     }
 }
 
+/// Native enum payloads for which the all-zero first machine word is an unused bit pattern.
+/// A raw pointer may be null; an empty container may have no allocation. Neither is evidence.
+/// Transparent *leading* products preserve a real owning heap's non-null word without changing offsets.
+pub(super) fn leading_heap_niche(program: &carrot_tir::Program, enum_id: usize) -> Option<(usize, usize)> {
+    let variants = &program.enums[enum_id].variants;
+    let [a, b] = variants.as_slice() else { return None };
+    let (unit, payload, first) = match (&a.fields[..], &b.fields[..]) {
+        ([], [first, ..]) => (0, 1, &first.ty),
+        ([first, ..], []) => (1, 0, &first.ty),
+        _ => return None,
+    };
+    let mut ty = first;
+    // Iterative, and stop at indirection: recursive object graphs do not require recursive layout queries.
+    loop {
+        ty = match ty {
+            Ty::Heap(_, alloc) if alloc.allocator_ty().is_none() => return Some((unit, payload)),
+            Ty::Array(t, n) if *n > 0 => t,
+            Ty::Tuple(ts) => ts.first()?,
+            Ty::Struct(a) => {
+                let s = &program.structs[a.id];
+                if s.repr_c || s.is_union || s.packed.is_some() || s.lang.is_some() {
+                    return None;
+                }
+                &s.fields.first()?.ty
+            }
+            _ => return None,
+        };
+    }
+}
+
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
     pub(super) fn int_ty(&self, i: IntTy) -> IntType<'ctx> {
         match i {
@@ -152,22 +182,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.product_ty(&self.variant_tys(enum_id, variant))
     }
 
-    /// The niche layout of an enum (issue #1415): `Some((unit variant, payload variant))` when the enum has
-    /// exactly two variants, one without fields and one whose single field is a plain `Heap<_>` (a pointer,
-    /// no stored allocator). A live heap pointer is never null, so the pointer alone carries the tag:
-    /// null is the unit variant, non-null the payload variant, and the enum is one word instead of
-    /// tag-plus-word (16 bytes for `Option<Heap<T>>` becomes 8).
+    /// One unit and one payload with a proven non-null first pointer, in either variant order.
     pub(super) fn enum_niche(&self, enum_id: usize) -> Option<(usize, usize)> {
-        let variants = &self.program.enums[enum_id].variants;
-        if variants.len() != 2 {
-            return None;
-        }
-        let plain_heap = |ty: &Ty| matches!(ty, Ty::Heap(_, alloc) if alloc.allocator_ty().is_none());
-        match (&variants[0].fields[..], &variants[1].fields[..]) {
-            (unit, [field]) if unit.is_empty() && plain_heap(&field.ty) => Some((0, 1)),
-            ([field], unit) if unit.is_empty() && plain_heap(&field.ty) => Some((1, 0)),
-            _ => None,
-        }
+        leading_heap_niche(self.program, enum_id)
     }
 
     /// The tag of the enum value at `addr`, as an `i32` variant index: read from the tag word, or derived
@@ -221,10 +238,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     /// [`Codegen::enum_ty`], worked out from every variant's layout.
     fn enum_ty_uncached(&self, enum_id: usize) -> StructType<'ctx> {
-        if self.enum_niche(enum_id).is_some() {
-            // The heap pointer in a one-field struct: callers expect a struct type (field 0 is the pointer).
-            let ptr = self.cx.ptr_type(AddressSpace::default());
-            return self.cx.struct_type(&[ptr.into()], false);
+        if let Some((_, payload)) = self.enum_niche(enum_id) {
+            // Keep the *entire* payload, including alignment and tail fields. A null first word is the unit.
+            return self.variant_ty(enum_id, payload);
         }
         let tag = self.cx.i32_type().into();
         let mut size = 0u64;

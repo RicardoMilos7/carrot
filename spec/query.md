@@ -35,7 +35,7 @@ the compiler already computed.
 | `parse(file)` | the file's text | the syntax tree and its syntax diagnostics |
 | `type_check(item)` | the item's identity, the text of its declaration span, the declaration fingerprint, the pass chain | the typed function or constant, its diagnostics, its closures, its instantiation requests, and the registry changes it made |
 | memory checks of a body | the body cache entry it came from, the program fingerprint, the summaries of its callees | its return-origin summaries pass by pass, its moves and ownership events, and its diagnostics |
-| compile-time evaluation | none: the whole program | the evaluated program |
+| compile-time evaluation | declaration context, typed initializer/condition, executed function bodies, already-evaluated scalar constants, target and evaluation options | successful scalar value and the functions the interpreter ran |
 | `diagnostics()` | every file | every diagnostic, in the order the batch compiler reports them |
 
 **QL2. Granularity.** A file's parse is keyed by its text. A function or constant body is keyed by the text of its
@@ -67,7 +67,7 @@ full. `crates/carrot_query/tests/incremental.rs` shows a body edit checking that
 checking an unchanged caller again, and a kept error moving with its function; the equivalence test (QL4) compares
 every step with a fresh database.
 
-Compile-time evaluation (`carrot_interp`) is a whole-program pass on every analysis: it rewrites the program. It is
+Compile-time evaluation (`carrot_interp`) walks each accepted program to rewrite it. Eligible roots reuse results (QL14). It is
 measured by the benchmark (`QL9`), and it is cheap next to a cold analysis on the packages the tests use. It does not
 repeat the work for a library (`spec/ctlib.md`, CL11): a constant of `std` or an official package is evaluated only
 when an evaluation reads it, unless the caller sets `Options::every_const`, as the driver does for a command that
@@ -277,7 +277,7 @@ analysis.
 - **What is kept.** For the entry package and the dependencies that no library holds (`spec/ctlib.md`): the text and the
   syntax tree of each file, each checked function and constant body, and the results of its memory checks. The keys are
   the ones of QL2 and QL3, so a hit means what it means in one process. Libraries have their own cache (QL11, CL13), and
-  compile-time evaluation runs on every analysis (QL3).
+  eligible successful compile-time roots are kept too (QL14).
 - **Reuse.** A file whose text is the one its tree was made from is not parsed. For a file that changed, the old and the
   new text give the edit, and the kept bodies and results move across it: offsets in a body are relative to its
   declaration, and a body that the edit touches is dropped. A body that holds a line or a column number (a trace frame,
@@ -314,3 +314,11 @@ cargo test -p carrot_driver --test parity   every failing conformance test, libr
 cargo bench -p carrot_bench -- query        the keystroke benchmark
 cargo bench -p carrot_bench -- --smoke      the CI guard, including the incremental path
 ```
+
+
+**QL14. Pure compile-time results.** Incremental analysis may replay a successful scalar initializer or condition
+whose typed expression, evaluated callees and already-materialized inputs still match. Replay preserves the list of
+functions evaluated at compile time. Failed results, lazy reads that computed another constant during this evaluation,
+and closures are not memoized. Short evaluations may be rerun instead of stored. A changed target, overflow/assertion
+policy, or step budget cannot inherit a success from another context. When the query budget is exhausted or the
+incremental file is absent, damaged, or incompatible, normal interpretation is the fallback.

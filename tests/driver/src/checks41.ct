@@ -69,6 +69,26 @@ fn expect_count41(checker: &mut Checker, description: str, path: str, pattern: s
     }
 }
 
+/// Keep the assertion local to the function under test. Other reachable std
+/// functions may legitimately have the same instruction or a failing bounds check.
+fn named_ir_body41(ir: str, symbol: str): String {
+    let mut body = String.new()
+    let mut inside = false
+    for line in text_lines(ir).iter() {
+        if line.starts_with("define ") && line.contains(symbol) {
+            inside = true
+        }
+        if inside {
+            body.push_str(line.as_str())
+            body.push('\n')
+            if line.as_str() == "}" {
+                return body
+            }
+        }
+    }
+    String.new()
+}
+
 fn executable_in41(directory: str, stem: str): String {
     let plain = format("{}/{}", directory, stem)
     if is_file(plain.as_str()) {
@@ -244,8 +264,17 @@ fn check_codegen_opt(_args: &List<String>): i32 {
         write_text(format("{}/proof.ct", work_path).as_str(), src)
         if build41(&mut checker, carrot.as_str(), work_path.as_str(), "proof.ct", "proof.ll", "proof", "proof.ct") {
             let path = format("{}/proof.ll", work_path)
-            expect_count41(&mut checker, "widened signed multiply", path.as_str(), "mul nsw i32", 1)
-            expect_count41(&mut checker, "masked array index", path.as_str(), "bounds.fail", 0)
+            let ir = read_text(path.as_str())
+            let widened = named_ir_body41(ir.as_str(), "@carrot.widened(")
+            let masked = named_ir_body41(ir.as_str(), "@carrot.masked(")
+            checker.check(
+                widened.contains("mul nsw i32") && !widened.contains("with.overflow"),
+                "widened signed multiply retained a needless guard",
+            )
+            checker.check(
+                masked.len() > 0 && !masked.contains("bounds.fail"),
+                "masked array index retained a needless guard",
+            )
             checker.check(
                 run_output41(work_path.as_str(), "proof").as_str() == "-16256\n7",
                 "a proven operation produced the wrong result",

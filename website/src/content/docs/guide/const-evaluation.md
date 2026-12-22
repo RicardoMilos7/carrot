@@ -204,3 +204,11 @@ system can rebuild when one changes.
 | `E0240` | `embed` could not read its file, or the file is not valid UTF-8 |
 | `E0241` | An invalid `embed` call: a path that is not a literal, is absolute, or has `..`; an array of the wrong length |
 | `E0009` | A constant that depends on itself through calls |
+
+## Incremental checks
+
+Carrot can reuse a successful, nontrivial scalar initializer or condition when you edit an unrelated function.
+The memo checks the actual typed expression, called function bodies, and any already-evaluated scalar constants
+it read. Changing embedded bytes, the compilation target, overflow or assertion settings, or `--const-steps`
+cannot reuse an incompatible result. Short computations, closures, aggregate results, and errors use the
+ordinary interpreter. Deleting the incremental cache changes how much work is done, not the result.

@@ -119,7 +119,7 @@ pub(crate) fn run(
 
 /// Whether the package has a `build.ct` next to its manifest. A one-file target and the embedded standard
 /// library have no package directory and therefore no script.
-fn has_script(package: &PackageFiles) -> bool {
+pub(crate) fn has_script(package: &PackageFiles) -> bool {
     package.dir.as_ref().is_some_and(|dir| dir.join(BUILD_SCRIPT).is_file())
 }
 

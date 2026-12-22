@@ -559,3 +559,25 @@ fn canonical_runtime_small_result_propagation_matches_llvm() {
     assert_result(name, "canonical Cranelift AOT", &canonical, 0, expected);
     assert!(String::from_utf8_lossy(&canonical.stderr).contains("private canonical-runtime AOT probe"));
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn package_binaries_use_the_checked_graph_in_aot_and_jit() {
+    let tmp = Temp::new();
+    std::fs::create_dir_all(tmp.0.join("src")).unwrap();
+    std::fs::write(tmp.0.join("carrot.toml"), "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(tmp.0.join("src/main.ct"), AUTO_PROGRAM).unwrap();
+    for (mode, flags, marker) in [
+        ("auto", vec![], "Cranelift (automatic)"),
+        ("explicit", vec!["--backend=cranelift"], "phase Cranelift codegen:"),
+        ("jit", vec!["--jit"], "phase Cranelift JIT compile and run:"),
+    ] {
+        let run = output(tmp.driver().args(["run", "--offline", "-v"]).args(flags).arg("."));
+        assert_result("package", mode, &run, 0, b"automatic AOT\n");
+        if mode == "auto" {
+            assert!(String::from_utf8_lossy(&run.stderr).contains(marker));
+        } else {
+            assert_backend("package", mode, &run, Some(marker));
+        }
+    }
+}

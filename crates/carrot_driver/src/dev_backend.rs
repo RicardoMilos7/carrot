@@ -23,6 +23,18 @@ impl Backend {
     }
 }
 
+/// A package and a standalone file share the checked TIR frontend. Package
+/// eligibility is further checked *after* resolution, including every dependency.
+fn development_target(path: &std::path::Path) -> bool {
+    (path.is_dir() && path.join("carrot.toml").is_file())
+        || (path.extension().is_some_and(|ext| ext == "ct") && path.is_file())
+}
+
+#[cfg(feature = "cranelift")]
+fn needs_native_build(loaded: &crate::package::Workspace) -> bool {
+    loaded.packages.iter().any(|p| !p.link_libs.is_empty() || !p.rust.crates.is_empty() || crate::build::has_script(p))
+}
+
 /// Whether the caller may try default AOT selection. Keep the scripts and their existing cache on LLVM;
 /// the file cache mixes the policy into its content key before knowing whether this program qualifies.
 pub(crate) fn automatic_requested(args: &Args, options: &CompileOptions) -> bool {
@@ -35,11 +47,7 @@ pub(crate) fn automatic_requested(args: &Args, options: &CompileOptions) -> bool
         && !options.profile.opt_level.optimized()
         && options.profile.target_cpu == carrot_codegen::CpuBaseline::Generic
         && options.profile.packages.is_empty()
-        && args.target.extension().is_some_and(|extension| extension == "ct")
-        && args.target.is_file()
-        && matches!(args.scope, crate::workspace::Scope::Standalone)
-        && args.bin_target.is_none()
-        && !args.bins
+        && development_target(&args.target)
         && !args.lib_only
         && !args.tests
         && !args.all_targets
@@ -82,10 +90,9 @@ pub(crate) fn try_automatic(
     let entry = &loaded.packages[loaded.entry_package];
     let entry_file =
         loaded.packages[..loaded.entry_package].iter().map(|p| p.modules.len()).sum::<usize>() + loaded.entry_module;
-    if entry.dir.is_some()
-        || entry.modules.len() != 1
+    if (entry.dir.is_none() && entry.modules.len() != 1)
         || !program.build_inputs.is_empty()
-        || loaded.packages.iter().any(|package| !package.link_libs.is_empty())
+        || needs_native_build(loaded)
         || crate::scripts::is_script(&sources.get(carrot_diag::FileId(entry_file as u32)).text)
     {
         return Ok(false);
@@ -151,9 +158,7 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
     if args.release || !matches!(options.profile.name.as_str(), "dev") || options.profile.opt_level.optimized() {
         return cli::usage_error(&args.command, "Cranelift currently supports only the unoptimized dev profile");
     }
-    if args.target.extension().and_then(std::ffi::OsStr::to_str) != Some("ct")
-        || !args.target.is_file()
-        || args.bin_target.is_some()
+    if !development_target(&args.target)
         || args.bins
         || args.lib_only
         || args.tests
@@ -162,7 +167,10 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
         || args.examples
         || !matches!(args.scope, crate::workspace::Scope::Standalone)
     {
-        return cli::usage_error(&args.command, "the experimental Cranelift backend requires one standalone .ct file");
+        return cli::usage_error(
+            &args.command,
+            "the experimental Cranelift backend requires one .ct file or one binary package (select one target)",
+        );
     }
     if args.cross.is_some()
         || options.debug
@@ -185,18 +193,22 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
             "debug, cross, instrumentation, artifact and program-argument options are not supported by this experimental backend",
         );
     }
-    let text = match std::fs::read_to_string(&args.target) {
-        Ok(text) => text,
-        Err(error) => {
-            eprintln!("error: cannot read {}: {error}", args.target.display());
-            return ExitCode::from(1);
+    if args.target.is_file() {
+        let text = match std::fs::read_to_string(&args.target) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("error: cannot read {}: {error}", args.target.display());
+                return ExitCode::from(1);
+            }
+        };
+        if crate::scripts::is_script(&text) {
+            return cli::usage_error(
+                &args.command,
+                "the experimental Cranelift backend does not support scripts with manifests or shebangs",
+            );
         }
-    };
-    if crate::scripts::is_script(&text) {
-        return cli::usage_error(
-            &args.command,
-            "the experimental Cranelift backend does not support scripts with manifests or shebangs",
-        );
+    } else if crate::library::dir_is_library(&args.target) && args.bin_target.is_none() {
+        return cli::usage_error(&args.command, "Cranelift requires a binary package, not a library artifact");
     }
     #[cfg(feature = "cranelift")]
     {
@@ -229,8 +241,16 @@ fn execute(args: &Args, options: &CompileOptions) -> Result<ExitCode, ExitCode> 
 
     crate::set_one_shot(true);
     let options = &CompileOptions { run_build_scripts: false, ..options.clone() };
+    let opened =
+        crate::open_front_end(&args.target, options, &crate::SourceOverrides::new(), args.bin_target.as_deref())?;
+    if needs_native_build(&opened.loaded) {
+        return Err(cli::usage_error(
+            &args.command,
+            "this backend cannot link build scripts, native libraries or Rust interop",
+        ));
+    }
     let crate::FrontEnd { sources, mut program, diags, loaded, files, parsed, script_inputs, rust_libs, .. } =
-        crate::open_front_end(&args.target, options, &crate::SourceOverrides::new(), None)?.check(options)?;
+        opened.check(options)?;
     if diags.has_errors() {
         crate::report_errors("compile", &args.target, &diags, &sources, options.diagnostics, None);
         return Err(ExitCode::from(1));

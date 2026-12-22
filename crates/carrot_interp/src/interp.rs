@@ -146,6 +146,9 @@ pub(crate) struct Interp<'p, 'c> {
     models: HashMap<usize, Option<SharedOp>>,
     /// The same for the methods of `std`'s `List<T>`, `Map<K, V>`, and `ListIntoIter<T>`.
     list_models: HashMap<usize, Option<ListModel>>,
+    /// Only present while tracing an eligible root. A lazy read, aggregate input, or closure
+    /// makes this evaluation fall back: replay must not skip evaluation of another constant.
+    pub(crate) memo_reads: Option<std::collections::BTreeMap<usize, crate::memo::Scalar>>,
     /// The functions the evaluation ran.
     pub(crate) ran: BTreeSet<usize>,
 }
@@ -310,6 +313,7 @@ impl<'p, 'c> Interp<'p, 'c> {
             raw_memory: false,
             models: HashMap::new(),
             list_models: HashMap::new(),
+            memo_reads: None,
             ran: BTreeSet::new(),
         }
     }
@@ -555,6 +559,7 @@ impl<'p, 'c> Interp<'p, 'c> {
             K::Builtin(b, args) => self.builtin(*b, args, &e.ty, span)?,
             K::Method(m, args) => self.method(*m, args, &e.ty, span)?,
             K::Closure { closure, captures } => {
+                self.memo_reads = None;
                 let mut env = Vec::with_capacity(captures.len());
                 for c in captures {
                     let place = Expr { kind: K::Local(c.local), ty: c.ty.clone(), span };
@@ -784,6 +789,16 @@ impl<'p, 'c> Interp<'p, 'c> {
     }
 
     fn const_value(&mut self, id: usize, span: Span) -> R<Value> {
+        if let Some(reads) = &mut self.memo_reads {
+            if let ConstState::Done(v) = &self.consts[id]
+                && let Some(scalar) = crate::memo::Scalar::from_value(v)
+                && reads.len() < 256
+            {
+                reads.insert(id, scalar);
+            } else {
+                self.memo_reads = None;
+            }
+        }
         match &self.consts[id] {
             ConstState::Done(v) => return Ok(v.clone()),
             ConstState::Running => return Err(Fault::Cycle(id, span).into()),
@@ -1359,6 +1374,7 @@ impl<'p, 'c> Interp<'p, 'c> {
                 _ => return Err(Fault::Internal("calling a value that is not a closure".into(), span).into()),
             }
         };
+        self.memo_reads = None;
         let clos = &self.p.closures[index];
         let func = &clos.func;
         let mut slots: Vec<Slot> = func.locals.iter().map(|_| Slot::Val(Value::Moved)).collect();

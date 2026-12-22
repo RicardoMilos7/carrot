@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"ctincr\0\x01";
+const MAGIC: &[u8; 8] = b"ctincr\0\x02";
 
 /// How many builds in a row continue one table of strings. What an edit removes stays in the table, so after this many
 /// the bodies are checked again and the table starts anew.
@@ -41,16 +41,21 @@ impl Kept {
         &mut self,
         bodies: &mut CheckCache,
         memory: &mut MemoryCache,
+        ctfe: &mut crate::ctfe::Cache,
         edits: &[Edit],
         sources: &SourceMap,
     ) -> bool {
         let Some(pos) = self.bodies_pos.take() else { return false };
         let tail = &self.payload.as_slice()[pos..];
         let mut d = self.context.decoder(tail, self.payload.slice(pos..self.payload.len()));
-        let read = bodies.read(&mut d, edits, sources).and_then(|()| memory.read(&mut d, edits, sources));
+        let read = bodies
+            .read(&mut d, edits, sources)
+            .and_then(|()| memory.read(&mut d, edits, sources))
+            .and_then(|()| ctfe.read(&mut d));
         if read.is_err() {
             bodies.clear();
             memory.clear();
+            *ctfe = Default::default();
         }
         read.is_ok()
     }
@@ -137,6 +142,7 @@ pub(crate) fn save(path: &Path, db: &Db, program: &Program, kept: Option<&Kept>)
     }
     db.check_cache.write(&mut e);
     db.memory.write(&Places::of(program, db.check_cache.body_keys()), &mut e);
+    db.ctfe.write(&mut e);
     let payload = e.finish_table();
     let _ = carrot_sema::library::store(path, |staged| {
         use std::io::Write;
