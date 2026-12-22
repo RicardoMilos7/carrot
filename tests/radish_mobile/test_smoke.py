@@ -127,7 +127,7 @@ class MobileSmokeAssertions(unittest.TestCase):
 
             build = call("radish", "build", "--project", project, "--target", "ios-simulator", timeout=720)
             boot = call(*sim, "bootstatus", args.device, "-b", timeout=300)
-            install = call(*sim, "install", args.device, app, timeout=60)
+            install = call(*sim, "install", args.device, app, timeout=300)
             with patch("smoke.run", side_effect=build_bundle) as run:
                 install_ios_fixture(args, project, sim)
                 self.assertEqual(run.call_args_list, [build, boot, install])
