@@ -10,10 +10,9 @@ use carrot_ctlib::codec::{Decoder, Encoder};
 use carrot_ctlib::{LibraryData, LibraryFile, format};
 use carrot_diag::{FileId, SourceMap};
 use carrot_sha256::Sha256;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
 /// What a package is to the build that reads it.
@@ -218,6 +217,20 @@ pub fn content_hash(path: &str) -> Option<String> {
     std::fs::read(carrot_diag::resolve_portable(path)).ok().map(|bytes| carrot_sha256::hex(&bytes))
 }
 
+/// Whether library caching is disabled (`CARROT_NO_STD_CACHE=1`).
+pub fn is_disabled() -> bool {
+    std_cache::is_disabled()
+}
+
+/// Returns a per-key mutex used to serialize cold-cache checking of a library layer across threads in the same
+/// process, so concurrent compilations check and save each `(package, key)` once instead of racing (issue #2010).
+pub(crate) fn lock_key(key: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(map.entry(key.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
 /// The package sections of opened `.ctlib` files, shared across every database and thread in this process so
 /// repeated front-end runs (such as doc tests) read and keep each library once (issue #2009).
 fn packages() -> &'static RwLock<HashMap<String, carrot_ctlib::Library<'static>>> {
@@ -328,7 +341,10 @@ pub(crate) fn save(
 ) -> &'static [u8] {
     let state: &'static [u8] = Box::leak(state.into_boxed_slice());
     let file_name = format!("{}.ctlib", file_stem(&package.name, key));
-    let Some(path) = library_file(&file_name) else { return state };
+    let Some(path) = library_file(&file_name) else {
+        // Cache is disabled: do not retain unreachable entries in `memo()` (issue #2010).
+        return state;
+    };
     let mut modules = Vec::with_capacity(package.modules.len());
     for m in &package.modules {
         let file = sources.get(m.file);
@@ -436,17 +452,20 @@ fn bundle_file_name(std_key: &str) -> String {
     format!("official-{}.bundle", &std_key[..16.min(std_key.len())])
 }
 
-thread_local! {
-    static BUNDLES: RefCell<HashMap<String, Option<std::rc::Rc<Bundle>>>> = RefCell::new(HashMap::new());
+type BundleMap = HashMap<String, Option<Arc<Bundle>>>;
+
+fn bundles() -> &'static RwLock<BundleMap> {
+    static BUNDLES: OnceLock<RwLock<BundleMap>> = OnceLock::new();
+    BUNDLES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// The bundle of the official packages made by this compiler for the chain whose first key is `std_key`, when there
 /// is one and the library holding its state is there.
-pub fn bundle(std_key: &str) -> Option<std::rc::Rc<Bundle>> {
+pub fn bundle(std_key: &str) -> Option<Arc<Bundle>> {
     if std_cache::is_disabled() {
         return None;
     }
-    if let Some(known) = BUNDLES.with(|bundles| bundles.borrow().get(std_key).cloned()) {
+    if let Some(known) = bundles().read().unwrap_or_else(|e| e.into_inner()).get(std_key).cloned() {
         return known;
     }
     let read = || -> Option<Bundle> {
@@ -458,8 +477,8 @@ pub fn bundle(std_key: &str) -> Option<std::rc::Rc<Bundle>> {
             bundle
         })
     };
-    let bundle = read().map(std::rc::Rc::new);
-    BUNDLES.with(|bundles| bundles.borrow_mut().insert(std_key.to_string(), bundle.clone()));
+    let bundle = read().map(Arc::new);
+    bundles().write().unwrap_or_else(|e| e.into_inner()).insert(std_key.to_string(), bundle.clone());
     bundle
 }
 
@@ -540,5 +559,14 @@ mod tests {
         .unwrap();
         assert_eq!(ptr_from_other, Some(bytes.as_ptr() as usize));
         memo().write().unwrap_or_else(|e| e.into_inner()).remove(&key);
+
+        let lock_a = lock_key(&key);
+        let lock_b = std::thread::spawn({
+            let key = key.clone();
+            move || lock_key(&key)
+        })
+        .join()
+        .unwrap();
+        assert!(Arc::ptr_eq(&lock_a, &lock_b));
     }
 }

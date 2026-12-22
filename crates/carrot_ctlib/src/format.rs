@@ -501,8 +501,9 @@ impl LibraryFile {
     }
 
     /// The package itself (its modules, symbols, sources, and syntax trees), without the sections a compiler added.
-    /// The bytes are kept for the rest of the run, so a syntax tree read from them may leave its function bodies
-    /// encoded (CL8).
+    /// The bytes are leaked for the rest of the run so a syntax tree read from them may leave its function bodies
+    /// encoded (CL8). Prefer `carrot_sema::library::open_package` to share one cached buffer per `(package, key)`
+    /// across databases and threads (issues #2009, #2010).
     pub fn package(&mut self) -> Option<Library<'static>> {
         let own = self.table.entries.iter().filter(|e| tag::PACKAGE.contains(&e.tag));
         let end = own.map(|e| e.range().end).max()?.max(self.head.len());

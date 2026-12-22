@@ -251,8 +251,9 @@ struct Table {
 }
 
 /// The values that are kept for the whole run, by the address they were read from: reading the same bytes again finds
-/// the same value, so a process that reads a library many times keeps one of each.
-pub type Leaked = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, &'static dyn std::any::Any>>>;
+/// the same value, so a process that reads a library many times (and across threads) keeps one of each (issue #2010).
+pub type Leaked =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<usize, &'static (dyn std::any::Any + Send + Sync)>>>;
 
 /// A list written by [`Encoder::list`]: each part is found by its index.
 #[derive(Clone, Copy)]
@@ -369,15 +370,17 @@ impl Context {
     }
 
     /// The value that fills `bytes`, kept for the whole run and found again by the next read of the same bytes.
-    pub fn leak<T: Decode + 'static>(&self, bytes: &'static [u8]) -> &'static T {
+    pub fn leak<T: Decode + Send + Sync + 'static>(&self, bytes: &'static [u8]) -> &'static T {
         let address = bytes.as_ptr() as usize;
         let leaked = self.table.as_ref().map(|t| t.leaked.clone());
-        if let Some(found) = leaked.as_ref().and_then(|l| l.borrow().get(&address).copied()) {
+        if let Some(found) =
+            leaked.as_ref().and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).get(&address).copied())
+        {
             return found.downcast_ref().expect("the bytes at one address are one value");
         }
         let value: &'static T = Box::leak(Box::new(self.read(bytes, T::decode)));
         if let Some(leaked) = leaked {
-            leaked.borrow_mut().insert(address, value);
+            leaked.lock().unwrap_or_else(|e| e.into_inner()).insert(address, value);
         }
         value
     }
@@ -496,16 +499,18 @@ impl<'a> Decoder<'a> {
 
     /// A value that lives for the whole run, written as a byte string of its own. With a table, the value read from
     /// these bytes before is found again.
-    fn leak<T: 'static>(&mut self, read: impl FnOnce(&mut Decoder) -> DResult<T>) -> DResult<&'static T> {
+    fn leak<T: Send + Sync + 'static>(&mut self, read: impl FnOnce(&mut Decoder) -> DResult<T>) -> DResult<&'static T> {
         let bytes = self.bytes()?;
         let address = bytes.as_ptr() as usize;
         let leaked = self.table.as_ref().map(|t| t.leaked.clone());
-        if let Some(found) = leaked.as_ref().and_then(|l| l.borrow().get(&address).copied()) {
+        if let Some(found) =
+            leaked.as_ref().and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).get(&address).copied())
+        {
             return found.downcast_ref::<T>().ok_or(Error::Malformed("a kept value has another type"));
         }
         let value: &'static T = Box::leak(Box::new(self.inner(bytes, read)?));
         if let Some(leaked) = leaked {
-            leaked.borrow_mut().insert(address, value);
+            leaked.lock().unwrap_or_else(|e| e.into_inner()).insert(address, value);
         }
         Ok(value)
     }
@@ -917,7 +922,7 @@ impl<T: Encode + ?Sized> Encode for &T {
 
 /// A reference that lives for the whole run is decoded into a value of its own, which is leaked to give it that
 /// lifetime ([`Leaked`]).
-impl<T: Decode + 'static> Decode for &'static T {
+impl<T: Decode + Send + Sync + 'static> Decode for &'static T {
     fn decode(d: &mut Decoder) -> DResult<Self> {
         d.leak(T::decode)
     }

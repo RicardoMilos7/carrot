@@ -441,7 +441,7 @@ trait Snap<'t>: Sized {
     fn get(input: &mut In<'_, 't>) -> DResult<Self>;
 }
 
-impl<'t, T: Declaration + Encode + Decode + 'static> Snap<'t> for &'t T {
+impl<'t, T: Declaration + Encode + Decode + Send + Sync + 'static> Snap<'t> for &'t T {
     fn put(&self, out: &mut Out) {
         let key = (T::KIND, *self as *const T as usize);
         let n = match out.numbers.get(&key) {
@@ -940,11 +940,13 @@ pub(crate) fn load<'t>(
     d.at_end().then_some(sema)
 }
 
-/// What the reads of `bytes` with these `files` kept, so a process that checks many times keeps it once.
+/// What the reads of `bytes` with these `files` kept, shared across threads so parallel compilations decode and
+/// retain each library's snapshot entries once instead of once per worker thread (issue #2010).
 fn leaked(bytes: &'static [u8], files: Vec<FileId>) -> Leaked {
     type Reads = HashMap<(usize, Vec<FileId>), Leaked>;
-    thread_local!(static READS: RefCell<Reads> = RefCell::default());
-    READS.with(|reads| reads.borrow_mut().entry((bytes.as_ptr() as usize, files)).or_default().clone())
+    static READS: std::sync::OnceLock<std::sync::Mutex<Reads>> = std::sync::OnceLock::new();
+    let reads = READS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    reads.lock().unwrap_or_else(|e| e.into_inner()).entry((bytes.as_ptr() as usize, files)).or_default().clone()
 }
 
 fn read<'t>(

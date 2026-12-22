@@ -4,7 +4,7 @@
 //! test functions), applies one mutation at a time, emits a temporary test binary, and runs the test suite against
 //! it with a scaled timeout. A mutant that no test catches survives.
 
-use crate::{Args, CompileOptions, EntryMode, SourceOverrides, TempDir, TestFormat, emit_program, front_end};
+use crate::{Args, CompileOptions, EntryMode, SourceOverrides, TempDir, TestFormat, front_end};
 use carrot_diag::{SourceMap, Span, json_escape};
 use carrot_tir as tir;
 use std::collections::HashSet;
@@ -525,9 +525,22 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let libraries = crate::library_code::Libraries { checked: &fe.libraries, parsed: &fe.parsed };
     // Emit baseline binary and verify tests pass before mutating.
     let baseline_exe = tmp.path.join("baseline").with_extension(std::env::consts::EXE_EXTENSION);
-    if let Err(code) = emit_program(&program, &sources, "mutate_baseline", &baseline_exe, &options, &libs, &fe.loaded) {
+    if let Err(code) = crate::emit_program_cached(
+        &program,
+        &sources,
+        "mutate_baseline",
+        &baseline_exe,
+        &options,
+        &libs,
+        &fe.loaded,
+        None,
+        crate::Product::Program,
+        Some(&libraries),
+        None,
+    ) {
         return code;
     }
     let baseline_start = Instant::now();
@@ -583,8 +596,20 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             &mut saved,
         );
         let exe = tmp.path.join(format!("mutant_{mi}")).with_extension(std::env::consts::EXE_EXTENSION);
-        let built =
-            emit_program(&program, &sources, &format!("mutant_{mi}"), &exe, &options, &libs, &fe.loaded).is_ok();
+        let built = crate::emit_program_cached(
+            &program,
+            &sources,
+            &format!("mutant_{mi}"),
+            &exe,
+            &options,
+            &libs,
+            &fe.loaded,
+            None,
+            crate::Product::Program,
+            Some(&libraries),
+            None,
+        )
+        .is_ok();
         let mut ord_rev = 0usize;
         mutate_block(
             &option_ids,

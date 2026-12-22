@@ -457,8 +457,18 @@ fn library_rounds<'a>(
     let round_trip = std::env::var_os("CARROT_SNAPSHOT_ROUNDTRIP").is_some();
     while count < keys.len() {
         let (package, key) = (&packages[count], &keys[count]);
+        let _key_lock = (!library::is_disabled()).then(|| library::lock_key(key));
+        let _held = _key_lock.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if library::refused(&package.name, key) {
             break;
+        }
+        // Another thread may have checked and saved this layer while we waited for its lock (issue #2010).
+        if let Some(bytes) = library::load_state(&package.name, key)
+            && let Some(sema) = load(count + 1, bytes)
+        {
+            count += 1;
+            done = Some((sema, bytes));
+            continue;
         }
         let (before, bytes) = match done.take() {
             Some((sema, bytes)) => (sema, Some(bytes)),
@@ -574,6 +584,11 @@ fn run_rounds<'a>(
     diags: &mut Diagnostics,
     cache: &mut CheckCache,
 ) -> Option<Program> {
+    // When library caching is disabled, skip library rounds so we don't leak `CHCK` snapshots that nothing can reuse
+    // (issue #2010); single-round `run_check` reclaims all memory when dropped.
+    if library::is_disabled() && std::env::var_os("CARROT_SNAPSHOT_ROUNDTRIP").is_none() {
+        return None;
+    }
     let sema_start = std::time::Instant::now();
     let (reordered, new_index, chain) = libraries_first(packages, sources)?;
     let mut library_cache = cache.detached();
