@@ -250,10 +250,11 @@ struct Table {
     leaked: Leaked,
 }
 
-/// The values that are kept for the whole run, by the address they were read from: reading the same bytes again finds
-/// the same value, so a process that reads a library many times (and across threads) keeps one of each (issue #2010).
+/// The values kept for as long as any reader holds this handle, by the address they were read from: reading the same
+/// bytes again finds the same value, so parallel readers of a library share one decoded copy and free it when the
+/// last reader drops (issue #2010).
 pub type Leaked =
-    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<usize, &'static (dyn std::any::Any + Send + Sync)>>>;
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<dyn std::any::Any + Send + Sync>>>>;
 
 /// A list written by [`Encoder::list`]: each part is found by its index.
 #[derive(Clone)]
@@ -371,20 +372,21 @@ impl Context {
         self.try_read(bytes, read).expect("a part of a library decodes")
     }
 
-    /// The value that fills `bytes`, kept for the whole run and found again by the next read of the same bytes.
-    pub fn leak<T: Decode + Send + Sync + 'static>(&self, bytes: &SharedBytes) -> &'static T {
+    /// The value that fills `bytes`, shared through [`Leaked`] and found again by the next read of the same bytes.
+    pub fn get_shared<T: Decode + Send + Sync + 'static>(&self, bytes: &SharedBytes) -> std::sync::Arc<T> {
         let address = bytes.as_slice().as_ptr() as usize;
         let leaked = self.table.as_ref().map(|t| t.leaked.clone());
         if let Some(found) =
-            leaked.as_ref().and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).get(&address).copied())
+            leaked.as_ref().and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).get(&address).cloned())
         {
-            return found.downcast_ref().expect("the bytes at one address are one value");
+            return found.downcast::<T>().expect("the bytes at one address are one value");
         }
-        let value: &'static T = Box::leak(Box::new(self.read(bytes, T::decode)));
-        if let Some(leaked) = leaked {
-            leaked.lock().unwrap_or_else(|e| e.into_inner()).insert(address, value);
-        }
-        value
+        let value: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(self.read(bytes, T::decode));
+        let shared = match leaked {
+            Some(leaked) => leaked.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_insert(value).clone(),
+            None => value,
+        };
+        shared.downcast::<T>().expect("the bytes at one address are one value")
     }
 }
 
@@ -499,22 +501,26 @@ impl<'a> Decoder<'a> {
         if d.at_end() { Ok(value) } else { Err(Error::Malformed("trailing bytes after a value")) }
     }
 
-    /// A value that lives for the whole run, written as a byte string of its own. With a table, the value read from
+    /// A value shared through [`Leaked`], written as a byte string of its own. With a table, the value read from
     /// these bytes before is found again.
-    fn leak<T: Send + Sync + 'static>(&mut self, read: impl FnOnce(&mut Decoder) -> DResult<T>) -> DResult<&'static T> {
+    pub fn get_shared<T: Send + Sync + 'static>(
+        &mut self,
+        read: impl FnOnce(&mut Decoder) -> DResult<T>,
+    ) -> DResult<std::sync::Arc<T>> {
         let bytes = self.bytes()?;
         let address = bytes.as_ptr() as usize;
         let leaked = self.table.as_ref().map(|t| t.leaked.clone());
         if let Some(found) =
-            leaked.as_ref().and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).get(&address).copied())
+            leaked.as_ref().and_then(|l| l.lock().unwrap_or_else(|e| e.into_inner()).get(&address).cloned())
         {
-            return found.downcast_ref::<T>().ok_or(Error::Malformed("a kept value has another type"));
+            return found.downcast::<T>().map_err(|_| Error::Malformed("a kept value has another type"));
         }
-        let value: &'static T = Box::leak(Box::new(self.inner(bytes, read)?));
-        if let Some(leaked) = leaked {
-            leaked.lock().unwrap_or_else(|e| e.into_inner()).insert(address, value);
-        }
-        Ok(value)
+        let value: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(self.inner(bytes, read)?);
+        let shared = match leaked {
+            Some(leaked) => leaked.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_insert(value).clone(),
+            None => value,
+        };
+        shared.downcast::<T>().map_err(|_| Error::Malformed("a kept value has another type"))
     }
 
     /// A decoder over bytes backed by shared storage, so a part of the value may be left encoded and read on
@@ -900,14 +906,6 @@ impl<T: Encode + ?Sized> Encode for &T {
     fn encode(&self, e: &mut Encoder) {
         let part = e.apart(|e| (**self).encode(e));
         e.bytes(&part);
-    }
-}
-
-/// A reference that lives for the whole run is decoded into a value of its own, which is leaked to give it that
-/// lifetime ([`Leaked`]).
-impl<T: Decode + Send + Sync + 'static> Decode for &'static T {
-    fn decode(d: &mut Decoder) -> DResult<Self> {
-        d.leak(T::decode)
     }
 }
 
@@ -1547,6 +1545,29 @@ mod tests {
         let moved: Vec<Span> = context.anchored(FileId(1), 150).try_read(&part, Decode::decode).unwrap();
         assert_eq!(moved, [span(1, 170, 180), span(1, 140, 145), span(4, 7, 9), span(4, 20, 21), span(1, 0, 0)]);
         assert!(context.try_read(&part.slice(0..part.len() - 1), Vec::<Span>::decode).is_err());
+    }
+
+    #[test]
+    fn get_shared_deduplicates_and_releases_when_dropped() {
+        use std::sync::Arc;
+        let mut e = Encoder::with_table(FileId(0));
+        let value = "shared-value".to_string();
+        let part = e.apart(|e| value.encode(e));
+        e.bytes(&part);
+        let whole = SharedBytes::from_vec(e.finish_table());
+        let leaked = Leaked::default();
+        let weak = Arc::downgrade(&leaked);
+        let mut d = Decoder::with_table(&whole, FileId(0), std::rc::Rc::from([]), leaked.clone()).unwrap();
+        let first: Arc<String> = d.get_shared(Decode::decode).unwrap();
+        let context = d.context();
+        drop(d);
+        let mut d2 = Decoder::with_table(&whole, FileId(0), std::rc::Rc::from([]), leaked.clone()).unwrap();
+        let second: Arc<String> = d2.get_shared(Decode::decode).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let val_weak = Arc::downgrade(&first);
+        drop((first, second, d2, context, leaked));
+        assert!(weak.upgrade().is_none(), "Leaked table must drop when all handles drop");
+        assert!(val_weak.upgrade().is_none(), "decoded value must drop when Leaked table drops");
     }
 
     #[test]

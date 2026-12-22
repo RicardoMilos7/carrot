@@ -10,21 +10,15 @@ use carrot_tir::Ty;
 use std::ops::Deref;
 use std::rc::Rc;
 
-/// A generic alias declaration kept in [`Globals::generic_aliases`], avoiding `Box::leak` for freshly declared
-/// aliases so repeated front-end runs reclaim them with the database (issue #2009).
+/// A generic alias declaration kept in [`Globals::generic_aliases`], avoiding `Box::leak` so repeated front-end runs
+/// reclaim it with the database (issues #2009, #2010).
 #[derive(Clone)]
-pub(crate) enum AliasDecl {
-    Static(&'static ast::TypeAliasDecl),
-    Owned(Rc<ast::TypeAliasDecl>),
-}
+pub(crate) struct AliasDecl(pub(crate) Rc<ast::TypeAliasDecl>);
 
 impl Deref for AliasDecl {
     type Target = ast::TypeAliasDecl;
     fn deref(&self) -> &Self::Target {
-        match self {
-            AliasDecl::Static(decl) => decl,
-            AliasDecl::Owned(decl) => decl,
-        }
+        &self.0
     }
 }
 

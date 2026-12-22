@@ -486,7 +486,11 @@ impl<'t, T: Declaration + Encode + Decode + Send + Sync + 'static> Snap<'t> for 
                 if index >= input.decls.made[T::KIND].len() {
                     return Err(Error::Malformed("a declaration number is out of range"));
                 }
-                let decl: &'static T = input.decls.context.leak::<T>(&input.decls.made[T::KIND].get(index));
+                let decl = input.decls.context.get_shared::<T>(&input.decls.made[T::KIND].get(index));
+                // SAFETY: `input.decls` is kept alive in `Sema::snapshot_source` (the last field of `Sema<'t>`) and
+                // in every `LazyVec` closure created from this snapshot, so the `Arc<T>` inside `Table::leaked`
+                // outlives every `&'t T` stored in `Sema<'t>` without `Box::leak` (issue #2010).
+                let decl: &'t T = unsafe { &*std::sync::Arc::as_ptr(&decl) };
                 input.decls.made_ptrs.borrow_mut().entry((T::KIND, decl as *const T as usize)).or_insert(index);
                 Ok(decl)
             }
@@ -534,7 +538,10 @@ macro_rules! snap_part {
                 self.encode(&mut out.e);
             }
             fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
-                <&'static $t>::decode(input.d)
+                let value = input.d.get_shared::<$t>(Decode::decode)?;
+                // SAFETY: `Table::leaked` is kept alive by `Sema::snapshot_source` (the last field of `Sema<'t>`)
+                // and every `LazyVec` closure created from this snapshot (issue #2010).
+                Ok(unsafe { &*std::sync::Arc::as_ptr(&value) })
             }
         }
     )*};
@@ -550,7 +557,8 @@ impl Encode for crate::aliases::AliasDecl {
 
 impl Decode for crate::aliases::AliasDecl {
     fn decode(d: &mut Decoder) -> DResult<Self> {
-        <&'static ast::TypeAliasDecl>::decode(d).map(crate::aliases::AliasDecl::Static)
+        let bytes = d.bytes()?;
+        d.inner(bytes, Decode::decode).map(|v| crate::aliases::AliasDecl(Rc::new(v)))
     }
 }
 
@@ -564,7 +572,8 @@ impl Encode for crate::globals::ConstInit {
 
 impl Decode for crate::globals::ConstInit {
     fn decode(d: &mut Decoder) -> DResult<Self> {
-        <&'static ast::Expr>::decode(d).map(crate::globals::ConstInit::Static)
+        let bytes = d.bytes()?;
+        d.inner(bytes, Decode::decode).map(|v| crate::globals::ConstInit(Rc::new(v)))
     }
 }
 
@@ -575,7 +584,10 @@ impl<'t> Snap<'t> for &'t [ast::WherePred] {
         self.encode(&mut out.e);
     }
     fn get(input: &mut In<'_, '_, 't>) -> DResult<Self> {
-        Ok(<&'static Vec<ast::WherePred>>::decode(input.d)?.as_slice())
+        let value = input.d.get_shared::<Vec<ast::WherePred>>(Decode::decode)?;
+        // SAFETY: `Table::leaked` is kept alive by `Sema::snapshot_source` (the last field of `Sema<'t>`)
+        // and every `LazyVec` closure created from this snapshot (issue #2010).
+        Ok(unsafe { (*std::sync::Arc::as_ptr(&value)).as_slice() })
     }
 }
 
@@ -942,35 +954,37 @@ pub(crate) fn load<'t>(
     d.at_end().then_some(sema)
 }
 
-/// What the reads of `bytes` with these `files` kept, shared across threads so parallel compilations decode and
-/// retain each library's snapshot entries once instead of once per worker thread (issue #2010).
+/// What the reads of `bytes` with these `files` share while any reader is alive, across threads so parallel
+/// compilations decode each library's snapshot entries once and release them once every reader drops (issue #2010).
 ///
-/// Tracks a `Weak<[u8]>` for `Arc`-backed buffers so if a transient buffer (e.g. in tests) is dropped and a later
-/// allocation reuses its address, a fresh [`Leaked`] map is returned instead of colliding.
+/// Tracks `Weak` handles for both `Arc`-backed buffers and the [`Leaked`] table so dropped snapshots are reclaimed
+/// immediately and address reuse cannot collide with a stale entry.
 fn leaked(bytes: &carrot_diag::SharedBytes, files: Vec<FileId>) -> Leaked {
     use carrot_diag::SharedBytes;
-    type Entry = (Option<std::sync::Weak<[u8]>>, Leaked);
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    type WeakLeaked = Weak<Mutex<HashMap<usize, Arc<dyn std::any::Any + Send + Sync>>>>;
+    type Entry = (Option<Weak<[u8]>>, WeakLeaked);
     type Reads = HashMap<(usize, usize, Vec<FileId>), Entry>;
-    static READS: std::sync::OnceLock<std::sync::Mutex<Reads>> = std::sync::OnceLock::new();
-    let reads = READS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    static READS: OnceLock<Mutex<Reads>> = OnceLock::new();
+    let reads = READS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = reads.lock().unwrap_or_else(|e| e.into_inner());
     let (key, weak) = match bytes {
         SharedBytes::Static(s) => ((s.as_ptr() as usize, 0, files), None),
         SharedBytes::Arc { buf, start, .. } => {
-            ((std::sync::Arc::as_ptr(buf) as *const u8 as usize, *start, files), Some(std::sync::Arc::downgrade(buf)))
+            ((Arc::as_ptr(buf) as *const u8 as usize, *start, files), Some(Arc::downgrade(buf)))
         }
     };
     if let Some((prev_weak, existing)) = map.get(&key) {
-        let alive = match prev_weak {
-            None => true,
-            Some(w) => w.upgrade().is_some(),
-        };
-        if alive {
-            return existing.clone();
+        let buf_alive = prev_weak.as_ref().is_none_or(|w| w.upgrade().is_some());
+        if buf_alive && let Some(shared) = existing.upgrade() {
+            return shared;
         }
     }
+    map.retain(|_, (prev_weak, existing)| {
+        prev_weak.as_ref().is_none_or(|w| w.upgrade().is_some()) && existing.upgrade().is_some()
+    });
     let fresh = Leaked::default();
-    map.insert(key, (weak, fresh.clone()));
+    map.insert(key, (weak, Arc::downgrade(&fresh)));
     fresh
 }
 

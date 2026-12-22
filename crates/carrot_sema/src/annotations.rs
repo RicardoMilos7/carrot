@@ -240,7 +240,7 @@ impl<'t> Sema<'t> {
     /// A constant no program can name: a field default or an annotation's value.
     pub(crate) fn push_hidden_const(&mut self, decl: ast::ConstDecl, name: String, module: usize) -> ConstId {
         let id = ConstId(self.const_decls.len());
-        let init = crate::globals::ConstInit::Owned(std::rc::Rc::new(decl.value.clone()));
+        let init = crate::globals::ConstInit(std::rc::Rc::new(decl.value.clone()));
         // SAFETY: `self.arena` is the last field of `Sema` and outlives all references stored inside `self`.
         let decl = unsafe { self.arena.alloc_const(decl) };
         self.globals.const_tys.push(Ty::Error);

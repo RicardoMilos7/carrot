@@ -236,7 +236,7 @@ impl<'t> Sema<'t> {
                 let index = self.globals.generic_aliases.len();
                 self.globals.modules[module].types.insert(name.name.clone(), TypeName::GenericAlias(index));
                 // Keep an owned copy on the database instead of leaking it for the whole process (issue #2009).
-                let decl = crate::aliases::AliasDecl::Owned(std::rc::Rc::new(a.clone()));
+                let decl = crate::aliases::AliasDecl(std::rc::Rc::new(a.clone()));
                 self.globals.generic_aliases.push(crate::aliases::GenericAlias { module, decl });
             }
             ast::Item::TypeAlias(a) => {
@@ -536,7 +536,7 @@ impl<'t> Sema<'t> {
                         // Keep an owned copy on the database instead of leaking it for the whole process (issue #2009):
                         // array lengths and const arguments read the initializers of the constants they name
                         // (`crate::consteval`).
-                        let init = crate::globals::ConstInit::Owned(std::rc::Rc::new(c.value.clone()));
+                        let init = crate::globals::ConstInit(std::rc::Rc::new(c.value.clone()));
                         self.globals.const_inits.push((module, init));
                         self.const_decls.push(NamedSrc { decl: c, module });
                     }
@@ -546,7 +546,7 @@ impl<'t> Sema<'t> {
                     ast::Item::ConstAssert(a) => {
                         let name = format!("const assert@{}", a.span.lo);
                         let value = ast::Expr { kind: ast::ExprKind::ConstAssert(Box::new(a.clone())), span: a.span };
-                        let init = crate::globals::ConstInit::Owned(std::rc::Rc::new(value.clone()));
+                        let init = crate::globals::ConstInit(std::rc::Rc::new(value.clone()));
                         let decl = ast::ConstDecl {
                             is_priv: true,
                             kind: ast::ConstKind::Const,

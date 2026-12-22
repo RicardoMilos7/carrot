@@ -328,15 +328,18 @@ pub(crate) struct Sema<'t> {
     pub(crate) frozen: tir::LazyVec<'static, Option<FrozenBody>>,
     /// The closures the frozen bodies create, by the closure ids those bodies use: the first closures of every pass.
     pub(crate) frozen_closures: Vec<tir::Closure>,
-    /// The declarations and encoding context of the state this Sema was read from (CL12), so the next save copies what
-    /// was not made and keeps the numbering of the declarations the compiler made.
-    pub(crate) snapshot_source: Option<std::rc::Rc<crate::snapshot::Named<'t>>>,
     /// Synthetic AST nodes created during this `Sema` run (annotation values, default parameters, `const assert`,
     /// `where` predicate helpers, dummy/expanded tests, and derived impls), kept here instead of `Box::leak` so
     /// they are freed when `Sema` drops (issue #2009).
     ///
-    /// Must remain the last field so every field holding a reference into it drops before it does.
+    /// Must remain after every field that holds a reference into it.
     pub(crate) arena: AstArena,
+    /// The declarations and encoding context of the state this Sema was read from (CL12), so the next save copies what
+    /// was not made, keeps the numbering of the declarations the compiler made, and keeps decoded `Arc<T>` nodes alive
+    /// for every `&'t T` stored in this `Sema<'t>` without `Box::leak` (issue #2010).
+    ///
+    /// Must remain the last field so every field holding a reference into its `Leaked` table drops before it does.
+    pub(crate) snapshot_source: Option<std::rc::Rc<crate::snapshot::Named<'t>>>,
 }
 
 /// Owns synthetic AST nodes allocated during a single [`Sema`] run in stable heap boxes, avoiding `Box::leak`

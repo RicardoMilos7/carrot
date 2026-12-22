@@ -14,21 +14,15 @@ use std::cell::RefCell;
 use std::ops::Deref;
 use std::rc::Rc;
 
-/// A constant initializer expression kept in [`Globals::const_inits`], avoiding `Box::leak` for freshly declared
-/// constants so repeated front-end runs reclaim them with the database (issue #2009).
+/// A constant initializer expression kept in [`Globals::const_inits`], avoiding `Box::leak` so repeated front-end
+/// runs reclaim it with the database (issues #2009, #2010).
 #[derive(Clone)]
-pub(crate) enum ConstInit {
-    Static(&'static carrot_syntax::ast::Expr),
-    Owned(Rc<carrot_syntax::ast::Expr>),
-}
+pub(crate) struct ConstInit(pub(crate) Rc<carrot_syntax::ast::Expr>);
 
 impl Deref for ConstInit {
     type Target = carrot_syntax::ast::Expr;
     fn deref(&self) -> &Self::Target {
-        match self {
-            ConstInit::Static(expr) => expr,
-            ConstInit::Owned(expr) => expr,
-        }
+        &self.0
     }
 }
 
