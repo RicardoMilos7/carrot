@@ -254,7 +254,10 @@ priv fn parse_entry(tokens: &List<SourceToken>, start: usize): Result<(AppEntry,
 }
 
 priv fn reserved(name: str): bool {
-    name == "main" || name.starts_with("radish_web_") || name == "__carrot_radish_entry"
+    name == "main"
+        || name.starts_with("radish_web_")
+        || name.starts_with("radish_mobile_")
+        || name == "__carrot_radish_entry"
 }
 
 fn find_app(source: str): Result<AppEntry, String> {
@@ -275,7 +278,7 @@ fn find_app(source: str): Result<AppEntry, String> {
         }
         if depth == 0 && token == "fn" && reserved(at(&tokens, i + 1)) {
             return Result.Err(
-                "do not mix a generated Radish entry point with handwritten main or radish_web_* exports".to_string(),
+                "do not mix a generated Radish entry point with handwritten main, radish_web_* or radish_mobile_* exports".to_string(),
             )
         }
         if token == "{{" || token == "(" || token == "[" {
@@ -299,6 +302,7 @@ test "finds a top-level annotation and rejects a handwritten entry" {
     let entry = find_app(source).unwrap()
     assert_eq(entry.factory.as_str(), "start")?
     assert(find_app(format("{}\nfn main() {{}}", source).as_str()).is_err())?
+    assert(find_app(format("{}\nc fn radish_mobile_start(): i32 {{ 0 }}", source).as_str()).is_err())?
 }
 
 test "rejects malformed or duplicate annotations and invalid factories" {

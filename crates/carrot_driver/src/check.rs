@@ -283,7 +283,10 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
                     "--bin"
                 };
                 check_target_list(&args.target, &args.target, flag_word, &args, &options, started)
-            } else if args.lib_only && !has_library_target(&args.target) {
+            } else if args.lib_only
+                && !crate::library::standalone_source(&args.target)
+                && !has_library_target(&args.target)
+            {
                 eprintln!(
                     "error: {} has no library target to check with `--lib`: there is no src/lib.ct, no \
                      src/<package>.ct, and no `[lib]` table",

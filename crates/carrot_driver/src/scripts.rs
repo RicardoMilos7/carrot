@@ -197,7 +197,7 @@ fn build_and_run(
     options: &CompileOptions,
     automatic_cranelift: bool,
 ) -> ExitCode {
-    match compile_bin_with_policy(target, dir, Some(exe), options, None, automatic_cranelift) {
+    match compile_bin_with_policy(target, dir, Some(exe), options, None, automatic_cranelift, false) {
         Ok(_) => run_exe(exe, args),
         Err(code) => code,
     }

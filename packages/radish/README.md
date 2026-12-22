@@ -1,9 +1,15 @@
 ## Build and run an app
 
 Install the [Radish CLI](../radish-cli/) to create a project, develop with
-live reload, build for desktop and the browser, and bundle your app. See
+desktop/browser live reload, and build or bundle on desktop, browser, Android,
+and iOS. A mobile build packages the same annotated model as a native APK or
+iOS app, with no browser wrapper or handwritten mobile entry point. See
 the [CLI and `radish.toml` guide](https://ricardomilos7.github.io/carrot/radish/docs/cli/)
-for the project workflow and installation instructions.
+for the project workflow and installation instructions. The
+[mobile guide](https://ricardomilos7.github.io/carrot/radish/docs/mobile/)
+covers the SDKs and how to launch the [shared counter/form](examples/mobile-counter/src/main.ct).
+The Android Emulator and iOS Simulator checks are separate from physical-device
+GPU, keyboard, and accessibility verification.
 
 
 ## Check the core API documentation

@@ -87,10 +87,10 @@ created:
   %at8 = getelementptr %Reactor, ptr %r, i32 0, i32 8
   store ptr null, ptr %at8
   ; The wake descriptor is part of the epoll set, with a null token: an event with no wait is just a wakeup.
-  %ev = alloca [12 x i8], align 4
+  %ev = alloca [@EPOLL_EVENT_SIZE@ x i8], align 8
   store i32 1, ptr %ev
-  %datap = getelementptr i8, ptr %ev, i64 4
-  store ptr null, ptr %datap
+  %datap = getelementptr i8, ptr %ev, i64 @EPOLL_EVENT_DATA@
+  store ptr null, ptr %datap, align 4
   %reg = call i32 @epoll_ctl(i32 %epfd, i32 1, i32 %wake, ptr %ev)
   ret ptr %r
 }
@@ -108,10 +108,10 @@ entry:
   %wbit = shl i32 %write, 1
   %bits = or i32 %read, %wbit
   %oneshot = or i32 %bits, 1073741824
-  %ev = alloca [12 x i8], align 4
+  %ev = alloca [@EPOLL_EVENT_SIZE@ x i8], align 8
   store i32 %oneshot, ptr %ev
-  %datap = getelementptr i8, ptr %ev, i64 4
-  store ptr %wait, ptr %datap
+  %datap = getelementptr i8, ptr %ev, i64 @EPOLL_EVENT_DATA@
+  store ptr %wait, ptr %datap, align 4
   %r = call i32 @epoll_ctl(i32 %epfd, i32 1, i32 %fd32, ptr %ev)
   %ok = icmp eq i32 %r, 0
   br i1 %ok, label %done, label %exists
@@ -145,7 +145,7 @@ entry:
   %epfd = load i32, ptr %epfd_at
   %wake_at = getelementptr %Reactor, ptr %io, i32 0, i32 1
   %wake = load i32, ptr %wake_at
-  %events = alloca [768 x i8], align 8
+  %events = alloca [@EPOLL_EVENT_BUFFER@ x i8], align 8
   %timeout = trunc i64 %timeout_ms to i32
   %n = call i32 @epoll_wait(i32 %epfd, ptr %events, i32 64, i32 %timeout)
   %head = alloca ptr, align 8
@@ -159,10 +159,10 @@ loop:
   %more = icmp slt i64 %i_now, %ni
   br i1 %more, label %event, label %drain
 event:
-  %offset = mul i64 %i_now, 12
+  %offset = mul i64 %i_now, @EPOLL_EVENT_SIZE@
   %ev = getelementptr i8, ptr %events, i64 %offset
-  %datap = getelementptr i8, ptr %ev, i64 4
-  %wait = load ptr, ptr %datap
+  %datap = getelementptr i8, ptr %ev, i64 @EPOLL_EVENT_DATA@
+  %wait = load ptr, ptr %datap, align 4
   %is_wake = icmp eq ptr %wait, null
   br i1 %is_wake, label %woken, label %fired
 woken:
@@ -244,7 +244,7 @@ entry:
   br i1 %need, label %start, label %enqueue
 start:
   store i32 1, ptr %started_at
-  %ncpu = call i64 @sysconf(i32 84)
+  %ncpu = call i64 @sysconf(i32 @SC_NPROC@)
   %small = icmp slt i64 %ncpu, 2
   %two = select i1 %small, i64 2, i64 %ncpu
   %big = icmp sgt i64 %two, 4

@@ -17,6 +17,7 @@ priv use tempfile.TempFile
 error enum PreferencesError : Copy, Clone, Eq, Debug {
     InvalidIdentifier "Use a lower-case reverse-DNS application identifier, such as org.example.notes",
     MissingRoot "No absolute per-user storage directory is configured",
+    UnsupportedPlatform "Automatic mobile storage roots are not available; supply an app-private directory from the platform host",
 }
 
 /// Which kind of app-owned data determines the root and retention policy.
@@ -141,6 +142,7 @@ priv fn resolve_storage(system: Os, kind: StorageKind, id: str, configured: str,
             root.join("Library").join(subtree)
         }),
         Os.Windows => windows_root(configured),
+        Os.Android | Os.Ios => return Result.Err(PreferencesError.UnsupportedPlatform),
         Os.Wasi | Os.Browser => Option.None,
     }
     if let Option.Some(base) = root {
@@ -160,7 +162,8 @@ priv fn resolve_storage(system: Os, kind: StorageKind, id: str, configured: str,
 /// have at least two lower-case ASCII labels with optional internal hyphens.
 /// Linux prefers each absolute XDG root. macOS uses Library subdirectories.
 /// Windows configuration uses roaming AppData; data/cache use local AppData.
-/// A missing root never falls back to the working directory.
+/// A missing root never falls back to the working directory. On Android and
+/// iOS, use paths from the platform host for explicit reads and saves instead.
 fn storage_dir(app_id: str, kind: StorageKind = StorageKind.Config): Result<Path, PreferencesError> {
     let variable = match (os, kind) {
         (Os.Linux, StorageKind.Config) => "XDG_CONFIG_HOME",
@@ -171,7 +174,7 @@ fn storage_dir(app_id: str, kind: StorageKind = StorageKind.Config): Result<Path
         _ => "",
     }
     let configured = if variable.is_empty() { String.new() } else { env.get(variable) orelse String.new() }
-    let home = if os == Os.Windows { String.new() } else { env.get("HOME") orelse String.new() }
+    let home = if os == Os.Linux || os == Os.MacOs { env.get("HOME") orelse String.new() } else { String.new() }
     resolve_storage(os, kind, app_id, configured.as_str(), home.as_str())
 }
 
@@ -305,6 +308,17 @@ test "Radish settings use the host's absolute per-user config root without touch
     assert_eq(win.as_str(), "C:\\Users\\Zoë\\AppData\\Roaming\\org.example.tea-notes")?
     let unc = resolve_storage(Os.Windows, StorageKind.Config, app, "\\\\server\\share\\équipe", "").unwrap()
     assert_eq(unc.as_str(), "\\\\server\\share\\équipe\\org.example.tea-notes")?
+}
+
+test "Mobile storage never treats desktop roots as an app sandbox" {
+    for system in [Os.Android, Os.Ios] {
+        for kind in [StorageKind.Config, StorageKind.Data, StorageKind.Cache] {
+            let result = resolve_storage(system, kind, "org.example.notes", "/xdg", "/home/user")
+            assert_eq(result.err(), Option.Some(PreferencesError.UnsupportedPlatform))?
+        }
+        let invalid = resolve_storage(system, StorageKind.Config, "../bad", "/xdg", "/home/user")
+        assert_eq(invalid.err(), Option.Some(PreferencesError.InvalidIdentifier))?
+    }
 }
 
 test "Radish settings reject relative roots, invalid UNC roots and unsafe identifiers" {

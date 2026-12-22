@@ -1,0 +1,332 @@
+//! Build a native UIKit application bundle and launch it with Xcode's installed device tools.
+
+priv use std.fs
+priv use std.path.Path
+
+priv use semver.Version
+priv use subprocess.Command
+priv use tempfile.TempDir
+
+priv use mobile_config.{MobileTarget, fill_template, variable, xml_text}
+priv use mobile_tools.{copy_file, make_dir, require_file, run_tool, tool_output, wait_tool, write_text}
+priv use project_assets.{PROJECT_FILE_LIMIT, asset_paths, owned_path}
+priv use project_config.ProjectConfig
+
+priv const INFO: str = embed("mobile/ios/Info.plist")
+priv const HOST: str = embed("mobile/ios/main.m")
+priv const CHECKS: str = embed("mobile/ios/frame_checks.h")
+// Xcode's first SDK/tool lookup can be slow while simulator services start.
+priv const XCODE_DISCOVERY_SECONDS: u64 = 90
+
+struct IosTools {
+    sysroot: String,
+    triple: String,
+    clang: String,
+    ar: String,
+}
+
+priv fn resolve_ios_sdk(reported: str): Result<String, String> {
+    if !Path.new(reported).is_absolute() || reported.chars().any(|ch| ch.is_control()) {
+        return Result.Err("xcrun did not report an absolute iOS SDK path".to_string())
+    }
+    // Xcode can report its unversioned .sdk symlink. Carrot metadata uses
+    // lstat on Unix, so inspect the resolved directory rather than the link.
+    let actual = fs
+        .canonicalize(reported)
+        .map_err(|why| format("Cannot resolve the iOS SDK directory reported by xcrun ({reported}): {why}"))?
+    match fs.metadata(actual.as_str()) {
+        Result.Ok(info) if info.is_dir() => Result.Ok(actual),
+        _ => Result.Err(format("The iOS SDK path reported by xcrun is not a directory: {actual}")),
+    }
+}
+
+fn ios_tools(platform: MobileTarget): Result<IosTools, String> {
+    if target.os != Os.MacOs {
+        return Result.Err("Building iOS apps requires a macOS host with Xcode and its iOS SDK".to_string())
+    }
+    let sdk = if platform.is_simulator() { "iphonesimulator" } else { "iphoneos" }
+    let triple = if platform.is_simulator() { "arm64-apple-ios15.0-simulator" } else { "arm64-apple-ios15.0" }
+    let reported = tool_output(
+        "xcrun",
+        "Xcode iOS SDK discovery",
+        ["--sdk", sdk, "--show-sdk-path"],
+        XCODE_DISCOVERY_SECONDS,
+    )?
+    let sysroot = resolve_ios_sdk(reported.as_str())?
+    let clang = tool_output(
+        "xcrun",
+        "Xcode clang discovery",
+        ["--sdk", sdk, "--find", "clang"],
+        XCODE_DISCOVERY_SECONDS,
+    )?
+    let ar = tool_output(
+        "xcrun",
+        "Xcode archiver discovery",
+        ["--sdk", sdk, "--find", "ar"],
+        XCODE_DISCOVERY_SECONDS,
+    )?
+    Result.Ok(IosTools {
+        sysroot,
+        triple: triple.to_string(),
+        clang: require_file(clang.as_str(), "Missing Xcode SDK clang")?,
+        ar: require_file(ar.as_str(), "Missing Xcode SDK archiver")?,
+    })
+}
+
+priv fn version_core(text: str): Result<String, String> {
+    let v = Version.parse(text).map_err(|why| format("Invalid iOS bundle version: {why}"))?
+    Result.Ok(format("{}.{}.{}", v.major, v.minor, v.patch))
+}
+
+priv fn sign_ios(work: &TempDir, bundle: str, identifier: str, simulator: bool): Result<(), String> {
+    if simulator {
+        return run_tool("codesign", "iOS simulator ad-hoc signing", ["--force", "--sign", "-", bundle], 120)
+    }
+    let identity = variable("RADISH_IOS_SIGN_IDENTITY")
+    let profile = variable("RADISH_IOS_PROFILE")
+    let (identity, profile) = match (identity, profile) {
+        (Option.Some(identity), Option.Some(profile)) => (identity, profile),
+        (Option.None, Option.None) => {
+            println(
+                "Built an unsigned iOS device app. Supply RADISH_IOS_SIGN_IDENTITY and RADISH_IOS_PROFILE to sign it.",
+            )
+            return Result.Ok(())
+        }
+        _ => return Result.Err(
+            "Set both RADISH_IOS_SIGN_IDENTITY and RADISH_IOS_PROFILE to sign a device app".to_string(),
+        ),
+    }
+    require_file(profile.as_str(), "Cannot find RADISH_IOS_PROFILE")?
+    if identity.as_str() == "-" {
+        return Result.Err("An iOS device app needs a provisioning identity, not ad-hoc signing".to_string())
+    }
+    let decoded = work.join("provisioned.plist")
+    let entitlements = work.join("entitlements.plist")
+    run_tool(
+        "security",
+        "iOS provisioning profile decoding",
+        ["cms", "-D", "-i", profile.as_str(), "-o", decoded.as_str()],
+        60,
+    )?
+    run_tool(
+        "plutil",
+        "iOS entitlement extraction",
+        ["-extract", "Entitlements", "xml1", "-o", entitlements.as_str(), decoded.as_str()],
+        30,
+    )?
+    let profile_id = tool_output("plutil", "iOS application identifier check", [
+        "-extract",
+        "application-identifier",
+        "raw",
+        "-o",
+        "-",
+        entitlements.as_str(),
+    ])?
+    let suffix = format(".{identifier}")
+    if !profile_id.ends_with(suffix.as_str()) || profile_id.len() <= suffix.len() {
+        return Result.Err(
+            format(
+                "The provisioning profile must name the exact bundle ID {identifier}; wildcard profiles are not used automatically",
+            ),
+        )
+    }
+    let embedded = Path.new(bundle).join("embedded.mobileprovision")
+    copy_file(profile.as_str(), embedded.as_str())?
+    run_tool(
+        "codesign",
+        "iOS device signing",
+        [
+            "--force",
+            "--sign",
+            identity.as_str(),
+            "--entitlements",
+            entitlements.as_str(),
+            bundle,
+        ],
+        120,
+    )?
+    run_tool("codesign", "iOS device signature verification", ["--verify", "--strict", bundle], 60)
+}
+
+fn copy_mobile_assets(config: &ProjectConfig, directory: str): Result<(), String> {
+    let files = asset_paths(config.root.as_str(), config.assets.as_slice(), config.out_dir.as_str())?
+    let destination = Path.new(directory)
+    let mut total: u64 = 0
+    for file in files.iter() {
+        let file = file.as_str()
+        let path = owned_path(config.root.as_str(), file)?
+        let meta = fs.metadata(path.as_str()).map_err(|why| format("Cannot inspect app asset {file}: {why}"))?
+        if !meta.is_file()
+            || meta.is_symlink()
+            || meta.size > PROJECT_FILE_LIMIT
+            || total + meta.size > 512 * 1024 * 1024 {
+            return Result.Err(format("Mobile assets must be regular files, <=64 MiB each and <=512 MiB total: {file}"))
+        }
+        total += meta.size
+        let out = destination.join(file)
+        make_dir(out.parent().unwrap().as_str())?
+        copy_file(path.as_str(), out.as_str())?
+    }
+    Result.Ok(())
+}
+
+/// Assemble one signed simulator app or a device app that can be signed explicitly.
+fn assemble_ios(
+    config: &ProjectConfig,
+    sdk: &IosTools,
+    platform: MobileTarget,
+    identifier: str,
+    work: &TempDir,
+    archive: str,
+    owner_marker: str,
+    owner_token: str,
+): Result<String, String> {
+    let bundle = work.join(format("{}.app", config.name).as_str())
+    make_dir(bundle.as_str())?
+    let path = Path.new(bundle.as_str())
+    let title = xml_text(config.title.as_str())
+    let version = version_core(config.version.as_str())?
+    let number = format("{}", config.mobile_build_number)
+    let plist = fill_template(INFO, [
+        ("APPLICATION_ID", identifier),
+        ("APPLICATION_NAME", title.as_str()),
+        ("EXECUTABLE_NAME", config.name.as_str()),
+        ("APPLICATION_VERSION", version.as_str()),
+        ("APPLICATION_BUILD", number.as_str()),
+        ("APPLICATION_RENDERER", config.renderer.as_str()),
+        ("APPLICATION_PLATFORM", if platform.is_simulator() { "iPhoneSimulator" } else { "iPhoneOS" }),
+    ])
+    write_text(path.join("Info.plist").as_str(), plist.as_str())?
+    make_dir(work.join("ios").as_str())?
+    let source = work.join("ios/main.m")
+    write_text(source.as_str(), HOST)?
+    write_text(work.join("ios/frame_checks.h").as_str(), CHECKS)?
+    let exe = path.join(config.name.as_str())
+    let mut command = Command.new(sdk.clang.as_str())
+    command.env("SDKROOT", sdk.sysroot.as_str())
+    for arg in [
+        "-target",
+        sdk.triple.as_str(),
+        "-isysroot",
+        sdk.sysroot.as_str(),
+        "-fobjc-arc",
+        "-fblocks",
+        "-O2",
+        "-o",
+        exe.as_str(),
+        source.as_str(),
+        archive,
+        "-framework",
+        "UIKit",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "QuartzCore",
+        "-framework",
+        "Metal",
+        "-framework",
+        "CoreGraphics",
+        "-framework",
+        "CoreFoundation",
+    ] {
+        command.arg(arg)
+    }
+    wait_tool(command, "iOS native app link", 300)?
+    copy_mobile_assets(config, path.join("assets").as_str())?
+    write_text(path.join(owner_marker).as_str(), owner_token)?
+    sign_ios(work, bundle.as_str(), identifier, platform.is_simulator())?
+    Result.Ok(bundle)
+}
+
+fn run_ios(platform: MobileTarget, identifier: str, artifact: str, device: str): Result<(), String> {
+    if platform.is_simulator() {
+        let destination = if device.is_empty() { "booted" } else { device }
+        run_tool("xcrun", "iOS Simulator app install", ["simctl", "install", destination, artifact], 120)?
+        run_tool("xcrun", "iOS Simulator app launch", ["simctl", "launch", destination, identifier], 120)
+    } else {
+        if device.is_empty() {
+            return Result.Err(
+                "Set --device to the connected iPhone/iPad identifier from xcrun devicectl list devices".to_string(),
+            )
+        }
+        if variable("RADISH_IOS_SIGN_IDENTITY").is_none() || variable("RADISH_IOS_PROFILE").is_none() {
+            return Result.Err(
+                "Set RADISH_IOS_SIGN_IDENTITY and RADISH_IOS_PROFILE before installing a device app".to_string(),
+            )
+        }
+        run_tool(
+            "xcrun",
+            "iOS device app install",
+            ["devicectl", "device", "install", "app", "--device", device, artifact],
+            120,
+        )?
+        run_tool(
+            "xcrun",
+            "iOS device app launch",
+            ["devicectl", "device", "process", "launch", "--device", device, identifier],
+            120,
+        )
+    }
+}
+
+fn ios_doctor(sdk: &IosTools, work: &TempDir, archive: str): Result<(), String> {
+    let source = work.join("probe.m")
+    write_text(
+        source.as_str(),
+        "#import <UIKit/UIKit.h>\nextern int radish_mobile_probe(void);\nint main(void) {{ return radish_mobile_probe() - 1971; }}\n",
+    )?
+    run_tool(
+        sdk.clang.as_str(),
+        "iOS SDK link probe",
+        [
+            "-target",
+            sdk.triple.as_str(),
+            "-isysroot",
+            sdk.sysroot.as_str(),
+            "-fobjc-arc",
+            "-fblocks",
+            "-o",
+            work.join("probe").as_str(),
+            source.as_str(),
+            archive,
+            "-framework",
+            "UIKit",
+        ],
+        120,
+    )
+}
+
+test "iOS bundle versions use the numeric semver triplet" {
+    assert_eq(version_core("12.34.56-beta.1+build").unwrap().as_str(), "12.34.56")?
+    assert(version_core("1").is_err())?
+}
+
+test "iOS SDK discovery follows the directory symlink reported by a tool" {
+    if target.os != Os.Windows {
+        let work = TempDir.new().unwrap()
+        let root = work.join("Xcode Test.app/Contents/Developer/SDKs")
+        let path = Path.new(root.as_str())
+        let sdk = path.join("iPhoneSimulator26.2.sdk")
+        let alias = path.join("iPhoneSimulator.sdk")
+        make_dir(sdk.as_str()).unwrap()
+        run_tool("ln", "SDK alias fixture", ["-s", sdk.as_str(), alias.as_str()], 10).unwrap()
+        assert(fs.metadata(alias.as_str()).unwrap().is_symlink())?
+        assert(!fs.metadata(alias.as_str()).unwrap().is_dir())?
+        let reported = tool_output("printf", "SDK path fixture", ["%s\n", alias.as_str()]).unwrap()
+        assert_eq(
+            resolve_ios_sdk(reported.as_str()).unwrap(),
+            fs.canonicalize(sdk.as_str()).unwrap(),
+        )?
+        fs.remove_file(alias.as_str()).unwrap()
+        assert(resolve_ios_sdk(reported.as_str()).is_err())?
+    }
+}
+
+test "iOS SDK discovery rejects files, relative paths and multiple lines" {
+    let work = TempDir.new().unwrap()
+    let file = work.join("SDKSettings.json")
+    write_text(file.as_str(), "{{}}").unwrap()
+    assert(resolve_ios_sdk(file.as_str()).is_err())?
+    assert(resolve_ios_sdk("iPhoneSimulator.sdk").is_err())?
+    assert(resolve_ios_sdk(format("{}\nextra output", work.path()).as_str()).is_err())?
+}

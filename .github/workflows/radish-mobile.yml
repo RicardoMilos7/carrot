@@ -1,0 +1,264 @@
+name: Radish mobile
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/radish-mobile.yml'
+      - '.github/scripts/retry.sh'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'std/**'
+      - 'packages/radish/**'
+      - 'packages/radish-cli/**'
+      - 'packages/gpu/**'
+      - 'packages/fonts/**'
+      - 'packages/graphics/**'
+      - 'packages/images/**'
+      - 'packages/window/**'
+      - 'packages/window_handles/**'
+      - 'tests/radish_mobile/**'
+      - 'tests/check_mobile_compiler.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/radish-mobile.yml'
+      - '.github/scripts/retry.sh'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'std/**'
+      - 'packages/radish/**'
+      - 'packages/radish-cli/**'
+      - 'packages/gpu/**'
+      - 'packages/fonts/**'
+      - 'packages/graphics/**'
+      - 'packages/images/**'
+      - 'packages/window/**'
+      - 'packages/window_handles/**'
+      - 'tests/radish_mobile/**'
+      - 'tests/check_mobile_compiler.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: radish-mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARROT_PACKAGES: ${{ github.workspace }}/packages
+  CARROT: ${{ github.workspace }}/target/ci/carrot
+  PYTHONDONTWRITEBYTECODE: '1'
+  CARROT_JOBS: '2'
+  CARGO_BUILD_JOBS: '2'
+
+jobs:
+  emulator:
+    # Standard public runners only; don't consume paid minutes if visibility changes.
+    if: github.event.repository.visibility == 'public'
+    name: Android Emulator (x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Install compiler prerequisites
+        run: |
+          bash .github/scripts/retry.sh sudo apt-get update
+          curl -fsSL --retry 5 https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
+          bash .github/scripts/retry.sh sudo bash "$RUNNER_TEMP/llvm.sh" 23
+          bash .github/scripts/retry.sh sudo apt-get install -y llvm-23-dev libclang-23-dev libclang-rt-23-dev libpolly-23-dev lld libzstd-dev zlib1g-dev libssl-dev libsqlite3-dev python3-pil
+          rustup toolchain install
+      - name: Test the smoke harness
+        run: /usr/bin/python3 -m unittest discover -s tests/radish_mobile
+      - name: Install the matching Radish CLI and run the headless model test
+        run: |
+          cargo build --locked --profile ci -p carrot_driver
+          "$CARROT" install --path packages/radish-cli --offline --root "$RUNNER_TEMP/radish-cli" --no-modify-path
+          echo "RADISH=$RUNNER_TEMP/radish-cli/bin/radish" >> "$GITHUB_ENV"
+          "$CARROT" test --offline packages/radish/examples/mobile-counter
+      - name: Check the shared mobile bridge without a device
+        run: |
+          CARROT_HOME="$RUNNER_TEMP/radish-bridge-home" \
+            "$CARROT" test --offline --jobs 1 packages/radish/tests/mobile_bridge.ct
+      - name: Prepare the SDK and emulator
+        run: |
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image="system-images;android-35;google_apis;x86_64"
+          "$tools/sdkmanager" --install emulator "platforms;android-35" "build-tools;35.0.1" \
+            "ndk;30.0.16248370" "$image"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "ANDROID_AVD_HOME=$RUNNER_TEMP/radish-avds" >> "$GITHUB_ENV"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/radish-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "$tools/avdmanager" create avd --name radish_ci --package "$image" --device pixel_6
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - name: Check Android pixel conversion and UTF-16 bridging on the host
+        run: |
+          cli=packages/radish-cli
+          templates="$cli/src/mobile/android"
+          android_jar="$ANDROID_HOME/platforms/android-35/android.jar"
+          classes="$RUNNER_TEMP/radish-android-host-test"
+          mkdir -p "$classes"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -I"$templates" "$cli/tests/android/pixel_rows.c" \
+            -o "$classes/pixel-rows"
+          "$classes/pixel-rows"
+          javac -encoding UTF-8 -cp "$android_jar" -d "$classes" "$templates/"*.java \
+            "$cli/tests/android/RadishAndroidOffsetsTest.java"
+          java -cp "$classes:$android_jar" org.radish.host.RadishAndroidOffsetsTest
+      - name: Check mobile objects and Android NDK linkage
+        run: |
+          ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          python3 tests/check_mobile_compiler.py --carrot "$CARROT" --llvm-bin "$ndk_bin" --ndk "$ndk_bin"
+      - name: Build and verify the ARM64 APK for physical Android
+        run: |
+          fixture=packages/radish/examples/mobile-counter
+          "$RADISH" build --project "$fixture" --target android
+          apk="$fixture/target/radish/aarch64-linux-android/debug/mobile-counter.apk"
+          python3 packages/radish-cli/tests/check_android_apk.py "$apk" \
+            --build-tools "$ANDROID_HOME/build-tools/35.0.1" \
+            --application-id org.radish.mobilefixture --abi arm64-v8a --library libradish_host.so
+          # Publish the fixture APK only, never the build tree or debug signing key.
+          mkdir -p "$RUNNER_TEMP/radish-mobile-results"
+          cp "$apk" "$RUNNER_TEMP/radish-mobile-results/radish-mobile-counter-android-arm64-debug.apk"
+      - name: Boot the emulator and drive the installed native app
+        run: |
+          mkdir -p "$RUNNER_TEMP/radish-mobile-results"
+          "$ANDROID_HOME/emulator/emulator" -avd radish_ci -port 5554 -accel on -gpu swiftshader \
+            -no-snapshot -no-window -no-boot-anim -noaudio > "$RUNNER_TEMP/radish-mobile-results/emulator.log" 2>&1 &
+          emulator=$!
+          trap 'kill "$emulator" 2>/dev/null || true' EXIT
+          export ANDROID_SERIAL=emulator-5554
+          timeout 240 adb wait-for-device
+          for _ in {1..120}; do
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then
+              break
+            fi
+            sleep 2
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb shell settings put secure show_ime_with_hard_keyboard 1
+          /usr/bin/python3 tests/radish_mobile/smoke.py android --device "$ANDROID_SERIAL" --require-gpu \
+            --android-build-tools "$ANDROID_HOME/build-tools/35.0.1" --output "$RUNNER_TEMP/radish-mobile-results"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: radish-android-smoke
+          path: ${{ runner.temp }}/radish-mobile-results
+          if-no-files-found: ignore
+          retention-days: 7
+
+  simulator:
+    if: github.event.repository.visibility == 'public'
+    name: iOS Simulator (Apple Silicon)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Install the native compiler prerequisites
+        run: |
+          test "$(uname -m)" = arm64
+          brew install llvm@23 openssl@3
+          echo "LLVM_SYS_231_PREFIX=$(brew --prefix llvm@23)" >> "$GITHUB_ENV"
+          echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
+          echo "LIBRARY_PATH=$(brew --prefix openssl@3)/lib" >> "$GITHUB_ENV"
+          rustup toolchain install
+      - name: Install the matching Radish CLI and run the headless model test
+        run: |
+          cargo build --locked --profile ci -p carrot_driver
+          "$CARROT" install --path packages/radish-cli --offline --root "$RUNNER_TEMP/radish-cli" --no-modify-path
+          echo "RADISH=$RUNNER_TEMP/radish-cli/bin/radish" >> "$GITHUB_ENV"
+          "$CARROT" test --offline packages/radish/examples/mobile-counter
+      - name: Check the shared mobile bridge without a device
+        run: |
+          CARROT_HOME="$RUNNER_TEMP/radish-bridge-home" \
+            "$CARROT" test --offline --jobs 1 packages/radish/tests/mobile_bridge.ct
+      - name: Check iOS frame and text boundaries on the host
+        run: |
+          cli=packages/radish-cli
+          xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror -I"$cli/src/mobile/ios" \
+            "$cli/tests/check_ios_host_helpers.c" -o "$RUNNER_TEMP/radish-ios-helpers"
+          "$RUNNER_TEMP/radish-ios-helpers"
+      - name: Check mobile objects and Xcode linkage
+        run: |
+          python3 tests/check_mobile_compiler.py --carrot "$CARROT" --llvm-bin "$LLVM_SYS_231_PREFIX/bin" --xcode
+      - name: Build and launch the fixture in iOS Simulator
+        run: |
+          mkdir -p "$RUNNER_TEMP/radish-mobile-results"
+          xcrun --sdk iphonesimulator --show-sdk-version
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/radish-mobile-results/simulators.json"
+          # Pick a real preinstalled iPhone runtime instead of quietly skipping
+          # when a runner image changes. No signing identity is required here.
+          simulator=$(python3 -c '
+          import json, sys
+          devices = json.load(open(sys.argv[1]))["devices"]
+          runtimes = sorted(
+              (key for key in devices if ".iOS-" in key),
+              key=lambda key: tuple(map(int, key.rsplit(".iOS-", 1)[1].split("-"))),
+              reverse=True,
+          )
+          for runtime in runtimes:
+              for device in devices[runtime]:
+                  if device.get("isAvailable") and device["name"].startswith("iPhone"):
+                      print(device["udid"])
+                      sys.exit(0)
+          sys.exit("No iPhone Simulator runtime on the hosted runner")
+          ' "$RUNNER_TEMP/radish-mobile-results/simulators.json")
+          trap 'xcrun simctl shutdown "$simulator" || true' EXIT
+          # Apple Silicon simulators can present with Metal; not every VM
+          # exposes a device. Probe the actual runner and require Metal
+          # when present so a renderer regression cannot quietly fall back.
+          cat > "$RUNNER_TEMP/radish-metal-probe.m" <<'PROBE'
+          #import <CoreGraphics/CoreGraphics.h>
+          #import <Metal/Metal.h>
+          #include <stdio.h>
+          int main(void) {
+              @autoreleasepool {
+                  puts(MTLCreateSystemDefaultDevice() == nil ? "unavailable" : "available");
+              }
+          }
+          PROBE
+          xcrun --sdk macosx clang -fobjc-arc -framework CoreGraphics -framework Metal -framework Foundation \
+            "$RUNNER_TEMP/radish-metal-probe.m" -o "$RUNNER_TEMP/radish-metal-probe"
+          metal=()
+          if [[ "$("$RUNNER_TEMP/radish-metal-probe")" == available ]]; then
+            metal+=(--require-gpu)
+          else
+            echo "::notice::This runner exposes no Metal device; verifying native CoreGraphics presentation instead."
+          fi
+          python3 tests/radish_mobile/smoke.py ios --device "$simulator" --boot-ios "${metal[@]}" \
+            --output "$RUNNER_TEMP/radish-mobile-results"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: radish-ios-smoke
+          path: ${{ runner.temp }}/radish-mobile-results
+          if-no-files-found: ignore
+          retention-days: 7

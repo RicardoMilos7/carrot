@@ -16,6 +16,7 @@ struct ProjectConfig {
     name: String,
     title: String,
     identifier: String,
+    default_identifier: bool,
     version: String,
     entry: String,
     out_dir: String,
@@ -30,6 +31,7 @@ struct ProjectConfig {
     maintainer: Option<String>,
     depends: List<String>,
     assets: List<String>,
+    mobile_build_number: u32,
 }
 
 fn app_name(value: str): bool {
@@ -86,9 +88,13 @@ fn target_triple(target: str): Result<str, String> {
         "macos-aarch64" | "aarch64-apple-darwin" => Result.Ok("aarch64-apple-darwin"),
         "windows-x86_64" | "x86_64-pc-windows-msvc" => Result.Ok("x86_64-pc-windows-msvc"),
         "windows-aarch64" | "aarch64-pc-windows-msvc" => Result.Ok("aarch64-pc-windows-msvc"),
+        "android" | "android-aarch64" | "aarch64-linux-android" => Result.Ok("aarch64-linux-android"),
+        "android-emulator" | "android-x86_64" | "x86_64-linux-android" => Result.Ok("x86_64-linux-android"),
+        "ios" | "aarch64-apple-ios" => Result.Ok("aarch64-apple-ios"),
+        "ios-simulator" | "aarch64-apple-ios-sim" => Result.Ok("aarch64-apple-ios-sim"),
         _ => Result.Err(
             format(
-                "unsupported Radish target '{target}'; choose native, wasm32-browser, or a supported Linux/macOS/Windows target",
+                "unsupported Radish target '{target}'; choose native, a desktop triple, wasm32-browser, android, android-emulator, ios, or ios-simulator",
             ),
         ),
     }
@@ -142,7 +148,8 @@ priv fn path_value(entry: &toml.Entry, root_allowed: bool): Result<String, Strin
 priv fn valid_identifier(value: str): bool {
     let mut labels: usize = 0
     for label in value.split(".") {
-        if label.is_empty() || !label.as_bytes().iter().all(|b| alpha(b) || (b >= 48 && b <= 57) || b == 45) {
+        if label.is_empty()
+            || !label.as_bytes().iter().all(|b| alpha(b) || (b >= 48 && b <= 57) || b == 45 || b == 95) {
             return false
         }
         labels += 1
@@ -224,6 +231,7 @@ priv fn set_field(config: &mut ProjectConfig, section: str, entry: &toml.Entry):
             }
             config.renderer = value
         }
+        ("mobile", "build-number") => config.mobile_build_number = bounded_int(entry, 1, 9999)? as u32,
         ("assets", "paths") => config.assets = text_list(entry, true)?,
         ("dev", "watch") => config.watch = text_list(entry, true)?,
         ("dev", "debounce-ms") => config.debounce_ms = bounded_int(entry, 25, 10000)? as u64,
@@ -232,8 +240,12 @@ priv fn set_field(config: &mut ProjectConfig, section: str, entry: &toml.Entry):
         ("bundle", "depends") => config.depends = text_list(entry, false)?,
         ("bundle", "format") => {
             let value = string_value(entry)?
-            if value.as_str() != "archive" && value.as_str() != "deb" && value.as_str() != "zip" {
-                return Result.Err("expected archive, deb, or zip".to_string())
+            if value.as_str() != "archive"
+                && value.as_str() != "deb"
+                && value.as_str() != "zip"
+                && value.as_str() != "apk"
+                && value.as_str() != "app" {
+                return Result.Err("expected archive, deb, zip, apk, or app".to_string())
             }
             config.bundle_format = value
         }
@@ -254,6 +266,7 @@ priv fn parse_config(source: str, root: str, manifest: str): Result<ProjectConfi
         name: String.new(),
         title: String.new(),
         identifier: String.new(),
+        default_identifier: false,
         version: "0.1.0".to_string(),
         entry: "src/main.ct".to_string(),
         out_dir: "target/radish".to_string(),
@@ -268,6 +281,7 @@ priv fn parse_config(source: str, root: str, manifest: str): Result<ProjectConfi
         assets: List<String>.new(),
         maintainer: Option.None,
         depends: List<String>.new(),
+        mobile_build_number: 1,
     }
     for section in sections.iter() {
         let name = section.key.as_str()
@@ -276,7 +290,8 @@ priv fn parse_config(source: str, root: str, manifest: str): Result<ProjectConfi
             && name != "window"
             && name != "assets"
             && name != "dev"
-            && name != "bundle" {
+            && name != "bundle"
+            && name != "mobile" {
             return Result.Err(
                 format("{manifest}:{}:{}: unknown section [{name}]", section.key_span.line, section.key_span.column),
             )
@@ -305,6 +320,7 @@ priv fn parse_config(source: str, root: str, manifest: str): Result<ProjectConfi
         config.title = config.name.clone()
     }
     if config.identifier.is_empty() {
+        config.default_identifier = true
         let mut slug = String.new()
         for ch in config.name.as_str().chars() {
             if ch == '_' {

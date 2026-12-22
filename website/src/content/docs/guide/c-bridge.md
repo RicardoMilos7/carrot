@@ -281,8 +281,9 @@ compiler-specific types, or layout that you cannot express safely.
 C-compatible `: C` records can be passed and returned by value. Fields may be
 C scalars, pointers, nested C records, or arrays of these. Records with `Drop`,
 non-C records, and owning Carrot types remain E0162. The compiler handles register
-classification, homogeneous floating aggregates, and indirect results for each
-of the six supported targets.
+classification, homogeneous floating aggregates, and indirect results for the
+native target ABI. To call a Carrot export from a mobile SDK host, follow the
+[standalone library workflow](/reference/cli/#mobile-build-targets).
 
 A union initializes one Copy field. Reading a field requires `unsafe` and valid
 bytes for that interpretation. Writing a field changes the stored interpretation.

@@ -13,9 +13,11 @@ priv use subprocess.{Child, Command, Stdio}
 priv use tempfile.TempDir
 priv use watch.{Config, Event, WatchMode, Watcher}
 
+priv use mobile_config.mobile_target
 priv use project_assets.{PROJECT_FILE_LIMIT, local_relative, read_local_file, slash_path, within_dir}
 priv use project_build.build_project
 priv use project_config.{ProjectConfig, load_config, target_triple}
+priv use project_mobile.{check_dev_target, launch_mobile}
 priv use project_preview.{PreviewSite, live_page, make_preview}
 
 // This pointer is initialized on the CLI thread before any handlers are installed and never replaced.
@@ -312,9 +314,20 @@ priv fn watch_project(
 }
 
 /// Run a local, trusted project. Browser serving is bound exclusively to the IPv4 loopback address.
-fn dev_project(config_path: str, target: str, release: bool, port: Option<u16>): Result<(), String> {
+fn dev_project(config_path: str, target: str, release: bool, port: Option<u16>, device: str): Result<(), String> {
     let config = load_config(config_path)?
     let selected = if target.is_empty() { config.target.clone() } else { target_triple(target)?.to_string() }
+    if let Option.Some(platform) = mobile_target(selected.as_str()) {
+        if port.is_some() {
+            return Result.Err("A preview port is only used for wasm32-browser development".to_string())
+        }
+        check_dev_target(platform, release, device)?
+        let artifact = build_project(&config, selected.as_str(), release, false)?
+        return launch_mobile(&config, platform, artifact.as_str(), device)
+    }
+    if !device.is_empty() {
+        return Result.Err("--device is only used for Android or iOS development".to_string())
+    }
     let browser = selected == "wasm32-browser"
     if !browser && selected != "native" && selected.as_str() != triple {
         return Result.Err("Dev mode cannot launch a foreign desktop target; use radish build".to_string())

@@ -22,6 +22,10 @@ macOS uses Library/Application Support and Library/Caches. Windows uses roaming 
 for configuration and local AppData for data and cache. No missing or invalid root falls
 back to the current working directory.
 
+On Android and iOS, automatic path resolution returns `PreferencesError.UnsupportedPlatform`.
+Use an app-private directory supplied by the platform host for explicit reads and saves; neither
+`HOME` nor the current working directory identifies the app's storage container.
+
 Use `resolve_storage` for pure tests with explicit OS and root inputs. Use only paths your app
 owns when reading and writing settings. `save_atomic` syncs a same-directory temporary file
 and replaces the destination, but does not guarantee directory-entry durability on power

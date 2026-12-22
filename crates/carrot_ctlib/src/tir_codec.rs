@@ -174,6 +174,7 @@ crate::codec_enum!(Builtin {
     113 => Browser(f0),
     114 => CpuId,
     115 => Xgetbv,
+    116 => TargetTriple,
 });
 crate::codec_enum!(BrowserOp {
     0 => Call,
@@ -491,6 +492,9 @@ crate::codec_enum!(Os {
     2 => Windows,
     3 => Wasi,
     4 => Browser,
+    5 => Android,
+    6 => Ios,
+    7 => IosSimulator,
 });
 crate::codec_enum!(Arch {
     0 => X86_64,

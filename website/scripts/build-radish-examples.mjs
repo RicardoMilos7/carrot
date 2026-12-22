@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { radishAppCommand } from './radish-app-command.mjs';
+import { radishCliCommands } from './radish-app-command.mjs';
 import { examples } from '../src/components/radish/examples.ts';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
@@ -68,7 +68,7 @@ try {
         if (!hostModules.includes(entry)) throw new Error(`Required browser module is missing: ${entry}`);
     }
     for (const module of hostModules) copyModule(module, output);
-    const annotatedApp = radishAppCommand(carrot, repo, staging, environment);
+    const { app: annotatedApp } = radishCliCommands(carrot, repo, staging, environment);
     for (const example of examples) buildExample(example, output, annotatedApp);
     const artwork = ['orchard.png', 'pulse.svg'].map((name) => {
         const path = `asset-studio/${name}`;

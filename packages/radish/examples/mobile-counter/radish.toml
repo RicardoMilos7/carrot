@@ -1,0 +1,11 @@
+[app]
+name = "mobile-counter"
+title = "Radish counter and form"
+identifier = "org.radish.mobilefixture"
+version = "0.1.0"
+
+[build]
+entry = "src/main.ct"
+
+[window]
+renderer = "auto"

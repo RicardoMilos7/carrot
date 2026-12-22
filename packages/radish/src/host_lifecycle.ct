@@ -1,11 +1,27 @@
 //! An opt-in application lifecycle feed. Window focus, occlusion and visibility
 //! are deliberately not inputs: only a host observing the entire application
 //! can claim it is entering the background.
+/// Observed state of the complete application, independent of window focus.
+///
+/// ```
+/// # use radish.HostLifecycleState
+/// assert(HostLifecycleState.Foreground != HostLifecycleState.Background)
+/// ```
 enum HostLifecycleState : Copy, Clone, Eq, Debug {
     Foreground,
     Background,
 }
 
+/// A real application-wide transition. The first state observation is not
+/// an event; repeated observations of the same state do not deliver it again.
+///
+/// ```
+/// # use radish.{HostLifecycleEvent, HostLifecycleState, HostLifecycleSubscription}
+/// let mut host = HostLifecycleSubscription<HostLifecycleEvent>.new(true, |event| event)
+/// assert(host.observe(HostLifecycleState.Foreground).is_none())
+/// assert_eq(host.observe(HostLifecycleState.Background), Option.Some(HostLifecycleEvent.EnteredBackground))
+/// assert_eq(host.observe(HostLifecycleState.Foreground), Option.Some(HostLifecycleEvent.Resumed))
+/// ```
 enum HostLifecycleEvent : Copy, Clone, Eq, Debug {
     /// Best effort; the OS may suspend or terminate without an opportunity
     /// to checkpoint. Do not start mandatory work in this callback.

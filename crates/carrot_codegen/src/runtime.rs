@@ -541,7 +541,7 @@ pub(crate) fn define_library_init<'ctx>(
         b.build_call(init, &[], "").map_err(llvm_err)?;
     }
     b.build_return(None).map_err(llvm_err)?;
-    if carrot_tir::target::current().os == carrot_tir::target::Os::Linux {
+    if is_android(module) || carrot_tir::target::current().os == carrot_tir::target::Os::Linux {
         // On ELF the loader runs a shared library's constructors from `.init_array` only. LLVM puts
         // `llvm.global_ctors` in `.ctors` on this target: GNU ld folds that into `.init_array`, lld does not, and a
         // shared library's `.ctors` never runs. So the initializer's address goes in `.init_array` directly, and
@@ -1446,6 +1446,10 @@ fn finish_browser_entry<'ctx>(cx: &'ctx Context, module: &Module<'ctx>, entry: F
     Ok(())
 }
 
+fn is_android(module: &Module<'_>) -> bool {
+    module.get_triple().as_str().to_string_lossy().contains("-linux-android")
+}
+
 fn is_wasi(module: &Module<'_>) -> bool {
     let triple = module.get_triple();
     let triple = triple.as_str().to_bytes();
@@ -1463,6 +1467,7 @@ struct Gen<'ctx, 'a> {
     b: Builder<'ctx>,
     windows: bool,
     darwin: bool,
+    android: bool,
     wasi: bool,
     browser: bool,
     /// The platform's C structure offsets and system constants (`platform.rs`).
@@ -1545,15 +1550,23 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         profile_alloc: bool,
     ) -> Self {
         let wasi = is_wasi(module);
+        let android = is_android(module);
         Gen {
             cx,
             module,
             b: cx.create_builder(),
             windows,
             darwin,
+            android,
             wasi,
             browser: is_browser(module),
-            sys: if wasi { SysLayout::wasi() } else { SysLayout::new(windows, darwin, aarch64) },
+            sys: if wasi {
+                SysLayout::wasi()
+            } else if android {
+                SysLayout::android(aarch64)
+            } else {
+                SysLayout::new(windows, darwin, aarch64)
+            },
             aarch64,
             usize_ty,
             ptr_ty: cx.ptr_type(AddressSpace::default()),
@@ -1619,7 +1632,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             lock.set_initializer(&self.i32().const_zero());
             lock.set_linkage(Linkage::Internal);
         }
-        let h0 = self.base_helpers(!self.single_threaded_wasm())?;
+        // The bionic stack-trace APIs only exist from API 33. At our API 29 minimum,
+        // keep the panic message and let Android's normal crash reporting unwind the abort.
+        let h0 = self.base_helpers(!self.single_threaded_wasm() && !self.android)?;
         if self.profile_alloc {
             self.init_alloc_profiler()?;
         }
@@ -1990,9 +2005,15 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_int_sub(e, s, "").map_err(llvm_err)
     }
 
-    /// The address of the platform's `errno`: `__errno_location` on Linux and `__error` on macOS.
+    /// The address of the platform's thread-local `errno`.
     fn errno_ptr(&mut self) -> GenResult<PointerValue<'ctx>> {
-        let symbol = if self.darwin { "__error" } else { "__errno_location" };
+        let symbol = if self.darwin {
+            "__error"
+        } else if self.android {
+            "__errno"
+        } else {
+            "__errno_location"
+        };
         let getter = libc(self.module, symbol, self.ptr_ty.fn_type(&[], false));
         Ok(self.call(getter, &[])?.expect("the errno accessor returns a pointer").into_pointer_value())
     }
@@ -3106,6 +3127,15 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let void = self.cx.void_type();
         let f = self.function("carrot_rt_print_backtrace", void.fn_type(&[], false));
         if !walk_stack {
+            // Android still emits native debug information, even though its minimum API
+            // cannot do a libc backtrace. Keep the frame-table declaration for codegen.
+            if self.android {
+                self.module.add_function(
+                    "carrot_rt_frame_info",
+                    self.ptr_ty.fn_type(&[self.i64().into()], false),
+                    Some(Linkage::External),
+                );
+            }
             self.b.build_return(None).map_err(llvm_err)?;
         } else if self.windows {
             self.print_backtrace_windows(f)?;
@@ -3530,12 +3560,18 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_store(flags, i32_ty.const_zero()).map_err(llvm_err)?;
         self.call(sigaltstack, &[st.into(), ptr_ty.const_null().into()])?;
 
-        let (sa_flags_offset, onstack, reset, siginfo) =
-            if self.darwin { (12u64, 0x0001u64, 0x0004u64, 0x0040u64) } else { (136, 0x0800_0000, 0x8000_0000, 0x4) };
+        let (sa_handler_offset, sa_flags_offset, onstack, reset, siginfo) = if self.darwin {
+            (0, 12, 0x0001, 0x0004, 0x0040)
+        } else if self.android {
+            (8, 0, 0x0800_0000, 0x8000_0000, 0x4)
+        } else {
+            (0, 136, 0x0800_0000, 0x8000_0000, 0x4)
+        };
         // struct sigaction: zeroed, with the handler and SA_ONSTACK | SA_RESETHAND set at the platform's offsets.
         let act = self.b.build_alloca(self.usize_ty.array_type(19), "sigaction").map_err(llvm_err)?;
         self.call(memset, &[act.into(), i32_ty.const_zero().into(), usize_ty.const_int(152, false).into()])?;
-        self.b.build_store(act, handler.as_global_value().as_pointer_value()).map_err(llvm_err)?;
+        let sa_handler = self.offset(act, usize_ty.const_int(sa_handler_offset, false))?;
+        self.b.build_store(sa_handler, handler.as_global_value().as_pointer_value()).map_err(llvm_err)?;
         let sa_flags = self.offset(act, usize_ty.const_int(sa_flags_offset, false))?;
         self.b.build_store(sa_flags, i32_ty.const_int(onstack | reset | siginfo, false)).map_err(llvm_err)?;
         const SIGSEGV: u64 = 11;
@@ -6948,10 +6984,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             let nanos = self.b.build_int_add(whole, fraction, "").map_err(llvm_err)?;
             self.b.build_return(Some(&nanos)).map_err(llvm_err)?;
         } else {
-            #[cfg(unix)]
-            let monotonic = libc::CLOCK_MONOTONIC as u64;
-            #[cfg(not(unix))]
-            let monotonic = 1;
+            // Darwin uses 6, while glibc and bionic use 1. Never choose by the compiler's host.
+            let monotonic = if self.darwin { 6 } else { 1 };
+            self.b.build_store(buf, i64_ty.array_type(2).const_zero()).map_err(llvm_err)?;
             let id = self
                 .b
                 .build_select(is_real, i32_ty.const_zero(), i32_ty.const_int(monotonic, false), "")

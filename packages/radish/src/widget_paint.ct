@@ -129,33 +129,35 @@ fn paint_overlay<M>(frame: &mut DisplayList, atlas: &mut TextAtlas, theme: &Them
         let text = tree.nodes[index].element.hint.as_str()
         let size = theme.caption
         let scale = frame.device_scale()
-        let width = (tree.width - 16.0).min(320.0) * scale
+        let viewport = tree.content_viewport()
+        let floor = viewport.y + viewport.height
+        let width = (viewport.width - 16.0).min(320.0) * scale
         let below = anchor.y + anchor.height + 5.0
         let above = anchor.y - 5.0
-        let mut room = above.max(tree.height - below)
+        let mut room = (above - viewport.y).max(floor - below)
         let mut layout = TooltipLayout.measure(atlas, text, size * scale, width, (room - 10.0) * scale)
         if layout.count == 0 {
             // A control can fill the window. In that case overlap it rather than
             // losing the hint entirely, but never draw a partial line.
-            room = tree.height
+            room = viewport.height
             layout = TooltipLayout.measure(atlas, text, size * scale, width, (room - 10.0) * scale)
             if layout.count == 0 {
                 return
             }
         }
-        let w = (layout.width / scale + 16.0).ceil().min(tree.width)
+        let w = (layout.width / scale + 16.0).ceil().min(viewport.width)
         let h = (layout.height / scale + 10.0).ceil().min(room)
-        let x = (anchor.x + anchor.width * 0.5 - w * 0.5).max(0.0).min(tree.width - w)
-        let y = if below + h <= tree.height {
+        let x = (anchor.x + anchor.width * 0.5 - w * 0.5).max(viewport.x).min(viewport.x + viewport.width - w)
+        let y = if below + h <= floor {
             below
-        } else if above >= h || above >= tree.height - below {
-            (above - h).max(0.0)
+        } else if above - viewport.y >= h || above - viewport.y >= floor - below {
+            (above - h).max(viewport.y)
         } else {
-            tree.height - h
+            floor - h
         }
         tree.record_tooltip(index, Rect.new(x, y, w, h))
         frame.save()
-        frame.clip(0.0, 0.0, tree.width, tree.height)
+        frame.clip(viewport.x, viewport.y, viewport.width, viewport.height)
         frame.rect(x, y, w, h, theme.radius, theme.text)
         frame.clip(x + 4.0, y, (w - 8.0).max(0.0), h)
         let mut top = y + (h - layout.height / scale) * 0.5

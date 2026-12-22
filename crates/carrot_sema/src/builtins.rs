@@ -79,6 +79,7 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "__run" => Builtin::RunCommand,
         "__target_os" => Builtin::TargetOs,
         "__target_arch" => Builtin::TargetArch,
+        "__target_triple" => Builtin::TargetTriple,
         "__cpuid" => Builtin::CpuId,
         "__xgetbv" => Builtin::Xgetbv,
         "__debug_assertions" => Builtin::DebugAssertions,
@@ -232,7 +233,7 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
     let os_code = || Ty::Int(IntTy::I32);
     let ret = match b {
         Builtin::Panic | Builtin::Unreachable | Builtin::ProcessExit => Ty::Never,
-        Builtin::TargetOs | Builtin::TargetArch | Builtin::BuildProfile => Ty::Str,
+        Builtin::TargetOs | Builtin::TargetArch | Builtin::TargetTriple | Builtin::BuildProfile => Ty::Str,
         Builtin::DebugAssertions => Ty::Bool,
         Builtin::CpuId => Ty::Tuple(vec![Ty::Int(IntTy::U32); 4]),
         Builtin::Xgetbv => Ty::Int(IntTy::U64),
@@ -334,6 +335,7 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         | Builtin::Unreachable
         | Builtin::TargetOs
         | Builtin::TargetArch
+        | Builtin::TargetTriple
         | Builtin::DebugAssertions
         | Builtin::BuildProfile
         | Builtin::Entropy

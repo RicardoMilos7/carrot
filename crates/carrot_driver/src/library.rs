@@ -5,6 +5,7 @@
 //! library is written by `compile` (`main.rs`): its objects are archived or linked as a shared library, and
 //! `c-header` is written by the C-header export (`export.rs`).
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use carrot_diag::Code;
@@ -117,6 +118,11 @@ pub(crate) fn validate(package: &PackageFiles) -> Result<Option<Library>, Failur
     table(&package.lib, package.modules.iter().any(|module| module.path == ["main"]))
 }
 
+/// A standalone Carrot script, which `build --lib` can archive without a package manifest.
+pub(crate) fn standalone_source(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("ct")) && path.is_file()
+}
+
 /// Whether the package in `dir` has a `[lib]` table that makes it a library: a static or shared one, or an invalid one
 /// the driver reports. Such a package is checked, built, and tested as a library (`spec/library.md`, LB2 and LB3); a
 /// workspace build builds it without a `src/main.ct` (LB10).
@@ -129,7 +135,7 @@ pub(crate) fn dir_is_library(dir: &Path) -> bool {
 /// LB3): `NAME.lib` and `NAME.dll` on Windows, `libNAME.dylib` on macOS, `libNAME.so` elsewhere, and `libNAME.a` for a
 /// static library on Unix.
 pub(crate) fn file_name(kind: Kind, stem: &str) -> String {
-    match (kind, crate::platform::windows(), crate::platform::macos()) {
+    match (kind, crate::platform::windows(), crate::platform::darwin()) {
         (Kind::Static, true, _) => format!("{stem}.lib"),
         (Kind::Static, false, _) => format!("lib{stem}.a"),
         (Kind::Shared, true, _) => format!("{stem}.dll"),
