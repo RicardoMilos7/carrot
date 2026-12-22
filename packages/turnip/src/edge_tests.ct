@@ -310,18 +310,16 @@ test "stopping drains the request in progress and runs the stop hooks" {
         .start("127.0.0.1:0")
         .unwrap()
     let url = format("http://{}/slow", running.address)
-    let answered = Channel<String>.bounded(1)
-    let out = answered.clone()
-    let _ = spawn(|| {
+    let client = spawn(|| {
         let mut response = http.Client.new().get(url.as_str()).unwrap()
-        let _ = out.send(response.text().unwrap())
+        response.text().unwrap()
     })
     let waiting = Instant.now()
     while !started.get().load() && waiting.elapsed().as_secs() < 10 {
         sleep(Duration.from_millis(5))
     }
     running.stop()
-    assert_eq(answered.recv().unwrap().as_str(), "done")?
+    assert_eq(client.join().as_str(), "done")?
     assert(stopped.get().load())?
 }
 

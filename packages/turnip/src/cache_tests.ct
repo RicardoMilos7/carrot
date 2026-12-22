@@ -69,6 +69,11 @@ test "concurrent callers of one key load it once, and errors are not kept" {
     assert_eq(cache.remember<u32>("e", second(), || { Result.Ok(4) })?, 4)?
 }
 
+// Nothing can wait for a refresh, which runs in a task of its own; this gives it the time to end.
+priv fn refresh_ends() {
+    sleep(Duration.from_millis(500))
+}
+
 test "a stale value is answered while it is loaded again" {
     let clock = Clock.manual(0)
     let cache = Cache.memory(100, 10000, clock.clone())
@@ -86,6 +91,7 @@ test "a stale value is answered while it is loaded again" {
         tries += 1
     }
     assert_eq(cache.get<i64>("k"), Option<i64>.Some(1))?
+    refresh_ends()
 }
 
 test "the redis cache writes values with a ttl and deletes by tag" {
@@ -230,6 +236,6 @@ test "a refresh does not write back over an invalidation" {
         sleep(Duration.from_millis(1))
         tries += 1
     }
-    sleep(Duration.from_millis(50))
+    refresh_ends()
     assert(cache.get<u32>("k").is_none())?
 }
