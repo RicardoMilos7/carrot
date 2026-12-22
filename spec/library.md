@@ -50,7 +50,9 @@ unaffected.
 **LB3. Static and shared libraries.** A standalone Carrot source can also be archived with
 `carrot build --lib bridge.ct -o libbridge.a`. It keeps the script's original source-relative embeds and path
 dependencies and exports its C ABI definitions without requiring or emitting a process entry point. Use
-`carrot check --lib bridge.ct` to check such a source without linking or archiving. `kind = "static"` or `"shared"` makes `carrot build` (and `carrot build -p` and a
+`carrot check --lib bridge.ct` to check such a source without linking or archiving.
+
+For packages, `kind = "static"` or `"shared"` makes `carrot build` (and `carrot build -p` and a
 workspace build, LB10) write the artifact. Such a package is checked the way `carrot check --tests` checks a library
 (no `main` is required, and its tests are checked), `carrot check` and `carrot test` accept it, and `carrot test` runs
 its tests. `carrot run` refuses it with "has no entry point", since a library has nothing to run. A build writes the

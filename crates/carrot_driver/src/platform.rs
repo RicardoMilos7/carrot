@@ -9,9 +9,9 @@ pub(crate) fn windows() -> bool {
     target::current().os == Os::Windows
 }
 
-/// Whether the program is built for macOS.
-pub(crate) fn macos() -> bool {
-    target::current().os == Os::MacOs
+/// Whether the program uses Apple's Mach-O linker and file naming.
+pub(crate) fn darwin() -> bool {
+    matches!(target::current().os, Os::MacOs | Os::Ios | Os::IosSimulator)
 }
 
 /// Whether the program is built for Linux.

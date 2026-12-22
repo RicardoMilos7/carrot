@@ -105,7 +105,7 @@ fn build_mobile(
     if platform.is_android() {
         let sdk = android_tools()?
         compile(config, source, archive.as_str(), target_name, release, false, sdk.ar.as_str())?
-        copy_mobile_assets(config, work.join("assets").as_str())?
+        copy_mobile_assets(config, work.join("payload/assets").as_str())?
         let signing_dir = Path.new(config.root.as_str()).join(config.out_dir.as_str())
         let staged = assemble_android(
             config,

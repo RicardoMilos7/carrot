@@ -3961,7 +3961,7 @@ fn unix_link_args(
     }
     // A compiler driver for Windows links with `link.exe` or `lld-link`, which do it by default.
     if opts.drop_unused && !platform::windows() {
-        args.push(if platform::macos() { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" }.into());
+        args.push(if platform::darwin() { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" }.into());
     }
     if opts.lto {
         args.push("-flto".into());
@@ -3974,7 +3974,7 @@ fn unix_link_args(
     }
     if opts.strip {
         args.push("-s".into());
-        if platform::macos() {
+        if platform::darwin() {
             // `-s` removes the symbol table but Mach-O still exports every global function through the export
             // trie, and `nm` reports those names. A stripped executable needs to export only its entry point.
             args.push("-Wl,-exported_symbol,_main".into());
@@ -4362,7 +4362,7 @@ mod tests {
     fn unix_link_args_export_symbols_for_backtraces() {
         let dropping = LinkOptions { drop_unused: true, ..Default::default() };
         let args = as_strings(unix_link_args(&["a.o".into()], Path::new("a"), &[], &dropping, None));
-        let flag = if platform::macos() { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" };
+        let flag = if platform::darwin() { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" };
         assert_eq!(args.contains(&flag.to_string()), !platform::windows(), "{args:?}");
         let opts = LinkOptions { export_dynamic: true, ..Default::default() };
         let args = as_strings(unix_link_args(&[PathBuf::from("program.o")], Path::new("out"), &[], &opts, None));

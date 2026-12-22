@@ -44,8 +44,8 @@ application project. The installed CLI has its native host templates built in.
 
 | Target | Result |
 | --- | --- |
-| `android` | `aarch64-linux-android`, arm64-v8a APK (Android 8 or later) |
-| `android-emulator` | `x86_64-linux-android`, x86_64 APK (also use `android` for ARM64 emulators) |
+| `android` | `aarch64-linux-android`, arm64-v8a APK (Android 10 or later) |
+| `android-emulator` | `x86_64-linux-android`, x86_64 APK (Android 10+, use `android` for ARM64 emulators) |
 | `ios-simulator` | `aarch64-apple-ios-sim`, Apple silicon iOS simulator app |
 | `ios` | `aarch64-apple-ios`, iPhone/iPad app (iOS 15 or later) |
 

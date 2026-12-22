@@ -74,7 +74,7 @@ error names `CARROT_CC_<TRIPLE>` and `CARROT_SYSROOT_<TRIPLE>`, and an `--emit o
 The command line is:
 
 - `--target=<triple>` first. Mobile builds use the corresponding SDK-aware spelling for codegen and Clang:
-  `aarch64-unknown-linux-android26`, `x86_64-unknown-linux-android26`, `arm64-apple-ios15.0`, or
+  `aarch64-unknown-linux-android29`, `x86_64-unknown-linux-android29`, `arm64-apple-ios15.0`, or
   `arm64-apple-ios15.0-simulator`. The user-visible triple stays unchanged. Device and Simulator Mach-O objects
   cannot be substituted for each other, even though both are arm64 and report `target.Os.Ios`; Simulator reports
   `target.Env.Simulator`.
@@ -110,10 +110,10 @@ Carrot; run the executable on the target. For WASI `run` and `test`, see [WA5](w
 `carrot build --target <triple> --emit asm`.
 
 For Android apps, build a static library with `carrot build --lib` and link it into the host JNI shared
-library using Android NDK Clang (API 26 or higher). Bionic before API 33 lacks libc backtrace functions; panics emit
+library using Android NDK Clang (API 29 or higher, for native ELF thread-local storage). Bionic before API 33 lacks libc backtrace functions; panics emit
 their normal message and terminate, leaving the native trace to Android crash reporting. For iOS apps, link the
 static library into UIKit with the corresponding Xcode SDK and target; the minimum deployment version is iOS 15.
-Use `radish build --target android` or `radish build --target ios-sim` for the integrated SDK build.
+Use `radish build --target android` or `radish build --target ios-simulator` for the integrated SDK build.
 
 No toolchain is installed or located by the compiler. A cross link needs a clang driver, lld, and the target's
 sysroot, all supplied by the user (XC8).
@@ -125,3 +125,6 @@ sysroot, all supplied by the user (XC8).
   command line with a stand-in driver (XC8), the cache (XC9), and the usage errors (XC1).
 - `crates/carrot_tir/src/target.rs`, `crates/carrot_codegen/src/platform.rs`, and `crates/carrot_driver/src/platform.rs`:
   the triple table, the host's layout against the C headers, and the variable names.
+- `tests/check_mobile_compiler.py --carrot <path> --llvm-bin <path>` checks the four standalone mobile archives,
+  source-relative loading, C exports, and iOS device/Simulator object tags. Optional `--ndk <NDK LLVM bin path>`
+  and `--xcode` also link the corresponding SDK fixtures without claiming device execution.

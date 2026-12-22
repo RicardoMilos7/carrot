@@ -93,8 +93,8 @@ impl Target {
     /// The deployment minimums also apply to mobile app host code, so objects agree at the final SDK link.
     pub fn backend_triple(self) -> &'static str {
         match (self.os, self.arch) {
-            (Os::Android, Arch::Aarch64) => "aarch64-unknown-linux-android26",
-            (Os::Android, Arch::X86_64) => "x86_64-unknown-linux-android26",
+            (Os::Android, Arch::Aarch64) => "aarch64-unknown-linux-android29",
+            (Os::Android, Arch::X86_64) => "x86_64-unknown-linux-android29",
             (Os::Ios, Arch::Aarch64) => "arm64-apple-ios15.0",
             (Os::IosSimulator, Arch::Aarch64) => "arm64-apple-ios15.0-simulator",
             _ => self.triple(),

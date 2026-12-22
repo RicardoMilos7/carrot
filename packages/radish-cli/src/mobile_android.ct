@@ -30,7 +30,7 @@ priv const JNI: str = embed("mobile/android/radish_android.c")
 priv const PRESENT: str = embed("mobile/android/radish_android_present.c")
 priv const PRESENT_HEADER: str = embed("mobile/android/radish_android_present.h")
 priv const PIXELS_HEADER: str = embed("mobile/android/radish_android_pixels.h")
-priv const MIN_API: str = "26"
+priv const MIN_API: str = "29"
 priv const TARGET_API: str = "35"
 
 struct AndroidTools {
@@ -397,48 +397,51 @@ fn assemble_android(
     build_android_dex(sdk, work)?
     let base = work.join("base.apk")
     let version = format("{}", config.mobile_build_number)
-    let mut aapt = Command.new(sdk.aapt2.as_str())
-    for arg in [
-        "link",
-        "-I",
-        sdk.android_jar.as_str(),
-        "--manifest",
-        xml.as_str(),
-        "--min-sdk-version",
-        MIN_API,
-        "--target-sdk-version",
-        TARGET_API,
-        "--version-code",
-        version.as_str(),
-        "--version-name",
-        config.version.as_str(),
-        "-o",
-        base.as_str(),
-    ] {
-        aapt.arg(arg)
-    }
-    if fs.exists(work.join("assets").as_str()) {
-        aapt.arg("-A")
-        aapt.arg(work.join("assets").as_str())
-    }
-    wait_tool(aapt, "Android resource package", 120)?
-    let payload = work.join("payload")
     run_tool(
-        sdk.jar.as_str(),
-        "Android APK payload",
+        sdk.aapt2.as_str(),
+        "Android resource package",
         [
-            "--update",
-            "--file",
+            "link",
+            "-I",
+            sdk.android_jar.as_str(),
+            "--manifest",
+            xml.as_str(),
+            "--min-sdk-version",
+            MIN_API,
+            "--target-sdk-version",
+            TARGET_API,
+            "--version-code",
+            version.as_str(),
+            "--version-name",
+            config.version.as_str(),
+            "-o",
             base.as_str(),
-            "-C",
-            payload.as_str(),
-            "classes.dex",
-            "-C",
-            payload.as_str(),
-            "lib",
         ],
         120,
     )?
+    let payload = work.join("payload")
+    let mut package = Command.new(sdk.jar.as_str())
+    for arg in [
+        "--update",
+        "--file",
+        base.as_str(),
+        "-C",
+        payload.as_str(),
+        "classes.dex",
+        "-C",
+        payload.as_str(),
+        "lib",
+    ] {
+        package.arg(arg)
+    }
+    // Raw APK assets do not need resource IDs. Append them directly rather
+    // than applying AAPT2's default ignore globs to the user's asset list.
+    if fs.exists(work.join("payload/assets").as_str()) {
+        for arg in ["-C", payload.as_str(), "assets"] {
+            package.arg(arg)
+        }
+    }
+    wait_tool(package, "Android APK payload", 120)?
     let aligned = work.join("aligned.apk")
     run_tool(
         sdk.zipalign.as_str(),

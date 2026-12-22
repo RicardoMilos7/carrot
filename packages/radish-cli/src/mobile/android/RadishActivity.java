@@ -34,7 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /** Android's sole Activity, SurfaceView and main-loop adapter for a Radish app. */
-@SuppressWarnings("deprecation") // Android 26-29 require the legacy Insets/back paths.
+@SuppressWarnings("deprecation") // Android 10 needs the legacy Insets path; Android 10-12 need legacy Back.
 public final class RadishActivity extends Activity {
     private static final String TAG = "RadishMobile";
     static final int MOVE = 1, DOWN = 2, UP = 3, SCROLL = 4;
@@ -254,7 +254,7 @@ public final class RadishActivity extends Activity {
                 safeRight = insets.getStableInsetRight();
                 safeBottom = insets.getStableInsetBottom();
                 safeLeft = insets.getStableInsetLeft();
-                if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                if (insets.getDisplayCutout() != null) {
                     safeTop = Math.max(safeTop, insets.getDisplayCutout().getSafeInsetTop());
                     safeRight = Math.max(safeRight, insets.getDisplayCutout().getSafeInsetRight());
                     safeBottom = Math.max(safeBottom, insets.getDisplayCutout().getSafeInsetBottom());

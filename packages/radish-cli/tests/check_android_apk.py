@@ -58,13 +58,13 @@ def verify(apk, tools, application_id, expected_abis, library):
     def run(name, *args):
         return subprocess.check_output((tools / name, *args), text=True, encoding="utf-8")
 
-    run("apksigner", "verify", "--min-sdk-version", "26", str(apk))
+    run("apksigner", "verify", "--min-sdk-version", "29", str(apk))
     run("zipalign", "-c", "-P", "16", "4", str(apk))
     badging = run("aapt2", "dump", "badging", str(apk)).splitlines()
     if not any(row.startswith(f"package: name='{application_id}' ") for row in badging):
         raise ValueError("unexpected application ID")
     for scalar in (
-        "minSdkVersion:'26'",
+        "minSdkVersion:'29'",
         "targetSdkVersion:'35'",
     ):
         if scalar not in badging:

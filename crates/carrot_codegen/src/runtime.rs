@@ -1632,7 +1632,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             lock.set_initializer(&self.i32().const_zero());
             lock.set_linkage(Linkage::Internal);
         }
-        // The bionic stack-trace APIs only exist from API 33. At our API 26 minimum,
+        // The bionic stack-trace APIs only exist from API 33. At our API 29 minimum,
         // keep the panic message and let Android's normal crash reporting unwind the abort.
         let h0 = self.base_helpers(!self.single_threaded_wasm() && !self.android)?;
         if self.profile_alloc {
@@ -3127,6 +3127,15 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let void = self.cx.void_type();
         let f = self.function("carrot_rt_print_backtrace", void.fn_type(&[], false));
         if !walk_stack {
+            // Android still emits native debug information, even though its minimum API
+            // cannot do a libc backtrace. Keep the frame-table declaration for codegen.
+            if self.android {
+                self.module.add_function(
+                    "carrot_rt_frame_info",
+                    self.ptr_ty.fn_type(&[self.i64().into()], false),
+                    Some(Linkage::External),
+                );
+            }
             self.b.build_return(None).map_err(llvm_err)?;
         } else if self.windows {
             self.print_backtrace_windows(f)?;
@@ -7019,15 +7028,6 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             let at = self.offset(buf, self.usize_ty.const_int(4, false))?;
             let low = self.call(rand_s, &[at.into()])?.expect("rand_s returns a status").into_int_value();
             self.b.build_or(high, low, "").map_err(llvm_err)?
-        } else if self.android {
-            // getentropy was added in API 28. bionic offers arc4random_buf on both supported ABIs at API 26.
-            let fill = libc(
-                self.module,
-                "arc4random_buf",
-                self.cx.void_type().fn_type(&[ptr_ty.into(), self.usize_ty.into()], false),
-            );
-            self.call(fill, &[buf.into(), self.usize_ty.const_int(8, false).into()])?;
-            i32_ty.const_zero()
         } else {
             let getentropy =
                 libc(self.module, "getentropy", i32_ty.fn_type(&[ptr_ty.into(), self.usize_ty.into()], false));

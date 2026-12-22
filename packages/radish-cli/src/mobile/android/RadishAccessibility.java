@@ -2,7 +2,6 @@ package org.radish.host;
 
 import android.content.Context;
 import android.graphics.Rect;
-import android.os.Build;
 import android.os.Bundle;
 import android.view.MotionEvent;
 import android.view.View;
@@ -23,7 +22,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /** Projects framework semantics into Android virtual nodes, not a second view hierarchy. */
-@SuppressWarnings("deprecation") // obtain(view, id) also supports Android 26-32.
+@SuppressWarnings("deprecation") // obtain(view, id) also supports Android 29-32.
 final class RadishAccessibility extends AccessibilityNodeProvider {
     private static final int HOST = View.NO_ID;
     private static final int MAX_NODES = 8192;
@@ -342,7 +341,7 @@ final class RadishAccessibility extends AccessibilityNodeProvider {
         info.setChecked(n.checked);
         info.setSelected(n.selected);
         info.setScrollable(n.scrollable);
-        if (Build.VERSION.SDK_INT >= 28) info.setHeading("heading".equals(n.role));
+        info.setHeading("heading".equals(n.role));
         info.setPassword(n.secure);
         info.setEditable(n.editable);
         info.setMultiLine(n.multiline);
