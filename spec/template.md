@@ -79,7 +79,9 @@ struct TemplateError { name: String, line: usize, column: usize, message: String
   `in`, `not in`, `+`, `-`, `*`, `/` (always a float), `%`, `~` (join as text), unary `-`, parentheses, tests (`x is
   defined`, `undefined`, `none`, `string`, `number`, `list`, `map`, `empty`, `even`, `odd`, `true`, `false`, and `is not`),
   and filters `x | name(args)`, which bind tighter than every operator (`-5|abs` is `-(5|abs)`). `and` and `or` return an
-  operand, so `a or "default"` works. Integer arithmetic that overflows, a division by zero, and operands of the wrong
+  operand, so `a or "default"` works. `name(a, b)` calls a function that the program added with `Environment.function`;
+  a name that was not added, or an error from the function, fails the render at the call. There are no other calls.
+  Integer arithmetic that overflows, a division by zero, and operands of the wrong
   type are errors. The filters are `upper`, `lower`, `capitalize`, `title`, `trim`, `length`, `default`, `escape` (`e`), `safe`,
   `join`, `first`, `last`, `reverse`, `sort`, `replace`, `truncate`, `urlencode`, `json`, `string`, `keys`, `abs`, `int`,
   `float`, and `round`; an unknown filter and a wrong number of arguments are errors. Only `safe` and `escape` make
@@ -121,6 +123,10 @@ struct TemplateError { name: String, line: usize, column: usize, message: String
   of an expression is limited to 1000 nodes and its nesting (parentheses, `not`, filter arguments) to 100 levels, statements
   to 100 levels, and includes and `extends` to 32, and no template text can read past its buffer or loop forever
   (the language has no unbounded loop).
+
+A template that is added or preloaded renders without changing the environment (`render_loaded`), so tasks may share one.
+`render_block` renders one block of a template and what it extends, for a partial page, and `reads` lists the variables a
+loaded template reads.
 
 ## Contexts
 

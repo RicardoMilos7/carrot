@@ -22,7 +22,7 @@ struct NotesController : Controller {}
 NotesController {
     #[post("/:body")]
     fn create(&self, body: String, tx: Tx): Result<(), turnip.Error> {
-        let _ = tx.execute("INSERT INTO notes (body) VALUES (?)", [db.Value.from(body.as_str())])?
+        let _ = tx.execute("INSERT INTO notes (body) VALUES (?)", [db.Value.from(body.as_str())].to_list().as_slice())?
         if body.as_str() == "refused" {
             return Result.Err(turnip.Error.bad_request("refused after writing"))
         }
@@ -47,11 +47,11 @@ test "a transaction commits on success and rolls back on an error" {
             .controller<NotesController>(),
     )
     let database = client.resolve<Db>().unwrap()
-    assert_eq(client.post("/notes/kept").send().status(), 204)?
+    let _ = client.post("/notes/kept").send().expect_status(204)
     assert_eq(count(database.get()), 1)?
-    assert_eq(client.post("/notes/refused").send().status(), 400)?
+    let _ = client.post("/notes/refused").send().expect_status(400)
     assert_eq(count(database.get()), 1)?
-    assert_eq(client.get("/health/ready").send().status(), 200)?
+    let _ = client.get("/health/ready").send().expect_status(200)
 }
 
 test "a database without a url is a build problem" {
@@ -65,7 +65,7 @@ test "jobs live in a SQL table: claimed once, retried, buried, and revived" {
     let pool = db.Pool.new(sqlite.Options.new(url), db.PoolConfig.new())
     let store = SqlJobStore.new(Shared.new(Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)))
     store.migrate().unwrap()
-    let record = JobRecord.new("default", "K", "{}", 3, 10)
+    let record = JobRecord.new("default", "K", "{{}}", 3, 10)
     assert(store.push(&record).unwrap())?
     assert_eq(store.pending("default").unwrap(), 1)?
     let claimed = store.reserve("default", 20, 1000).unwrap().unwrap()
@@ -91,11 +91,11 @@ test "a unique key is queued once" {
     let pool = db.Pool.new(sqlite.Options.new(url), db.PoolConfig.new())
     let store = SqlJobStore.new(Shared.new(Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)))
     store.migrate().unwrap()
-    let mut record = JobRecord.new("default", "K", "{}", 3, 10)
-    record.unique_key = Option.Some("once".to_string())
+    let mut record = JobRecord.new("default", "K", "{{}}", 3, 10)
+    record.unique_key = "once".to_string()
     assert(store.push(&record).unwrap())?
-    let mut twin = JobRecord.new("default", "K", "{}", 3, 10)
-    twin.unique_key = Option.Some("once".to_string())
+    let mut twin = JobRecord.new("default", "K", "{{}}", 3, 10)
+    twin.unique_key = "once".to_string()
     assert(!store.push(&twin).unwrap())?
     assert_eq(store.pending("default").unwrap(), 1)?
 }
@@ -113,7 +113,7 @@ test "App.sql_jobs keeps the queue in the database" {
     let _ = queue.get().push_raw(
         "K",
         JobOptions.new(),
-        "{}",
+        "{{}}",
         Duration.from_millis(0),
         Option<String>.None,
     ).unwrap()

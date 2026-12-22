@@ -595,6 +595,19 @@ priv struct NonBlockingInner {
     closed: atomic.AtomicBool,
 }
 
+// Dropping the last clone stops the worker after it has written what is queued, so a sink that was never shut down does
+// not leave its task behind.
+NonBlockingInner : Drop {
+    fn drop(&mut self) {
+        self.tx.close()
+        let handle = self.worker.lock(|slot| { slot.take() })
+        match handle {
+            Option.Some(h) => { h.join() }
+            Option.None => {}
+        }
+    }
+}
+
 /// Asynchronous sink that offloads formatting and I/O to a background scheduler task.
 ///
 /// Records are enqueued with `try_send` so callers never block; if the bounded queue is full,

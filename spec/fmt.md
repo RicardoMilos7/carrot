@@ -54,6 +54,10 @@ let origin = Point {
 
 ## FM3: comments
 
+A doc comment written between a declaration's annotations and the declaration is moved above the annotations (DC1);
+any other comment in that gap moves with it, except `// lint:` comments. A file with a `// fmt:` directive is left as
+written there.
+
 A comment is attached to a token: a comment on the same line as the token before it, with a line break after it,
 **trails** that token; every other comment **leads** the token after it. The rules that follow from this:
 

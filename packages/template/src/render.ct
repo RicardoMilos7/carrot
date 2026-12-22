@@ -20,7 +20,13 @@ priv struct Run {
 
 /// Renders the template at index `index` of `env` with `ctx`.
 fn run(env: &Environment, index: usize, ctx: &Context): Result<String, TemplateError> {
-    let mut r = Run {
+    let mut r = start(env, ctx)
+    r.template(env, index)?
+    Result.Ok(r.out)
+}
+
+priv fn start(env: &Environment, ctx: &Context): Run {
+    Run {
         out: String.new(),
         state: HtmlState.new(),
         vars: ctx.vars.clone(),
@@ -29,8 +35,22 @@ fn run(env: &Environment, index: usize, ctx: &Context): Result<String, TemplateE
         strict: env.strict,
         depth: 0,
     }
-    r.template(env, index)?
-    Result.Ok(r.out)
+}
+
+/// Renders one block of the template at `index` (of the most derived template of its `extends` chain that has it).
+/// `None` when no template of the chain has the block.
+fn run_block(env: &Environment, index: usize, block: str, ctx: &Context): Result<Option<String>, TemplateError> {
+    let mut r = start(env, ctx)
+    let chain = r.chain_of(env, index)?
+    for t in chain.iter() {
+        if let Option.Some(b) = env.templates[t].block(block) {
+            let body = env.templates[t].nodes[b].body.clone()
+            r.chain = chain.clone()
+            r.nodes(env, t, &body)?
+            return Result.Ok(Option.Some(r.out.clone()))
+        }
+    }
+    Result.Ok(Option.None)
 }
 
 Run {
@@ -46,6 +66,19 @@ Run {
             )
         }
         let saved = self.chain.clone()
+        let chain = self.chain_of(env, index)?
+        let root = chain[chain.len() - 1]
+        self.chain = chain
+        self.depth += 1
+        let nodes = env.templates[root].root.clone()
+        let result = self.nodes(env, root, &nodes)
+        self.depth -= 1
+        self.chain = saved
+        result
+    }
+
+    // The template and what it extends, the most derived first.
+    priv fn chain_of(&self, env: &Environment, index: usize): Result<List<usize>, TemplateError> {
         let mut chain = List<usize>.new()
         chain.push(index)
         loop {
@@ -74,14 +107,7 @@ Run {
                 Option.None => break,
             }
         }
-        let root = chain[chain.len() - 1]
-        self.chain = chain
-        self.depth += 1
-        let nodes = env.templates[root].root.clone()
-        let result = self.nodes(env, root, &nodes)
-        self.depth -= 1
-        self.chain = saved
-        result
+        Result.Ok(chain)
     }
 
     priv fn nodes(&mut self, env: &Environment, tid: usize, ids: &List<usize>): Result<(), TemplateError> {
@@ -358,6 +384,16 @@ Run {
                 items.push(self.value(env, tid, arg)?)
             }
             return Result.Ok(Value.List(items))
+        }
+        if kind == ExKind.Call {
+            let mut args = List<Value>.new()
+            for arg in ex.args.iter() {
+                args.push(self.value(env, tid, arg)?)
+            }
+            return match env.call(ex.name.as_str(), &args) {
+                Result.Ok(v) => Result.Ok(v),
+                Result.Err(message) => Result.Err(self.fail(env, tid, pos, message.as_str())),
+            }
         }
         if kind == ExKind.Test {
             return self.test(env, tid, id)

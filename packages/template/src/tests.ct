@@ -200,3 +200,27 @@ fuzz render(data: [u8]) {
     let _ = template.render(text.as_str(), &ctx)
     let _ = template.render_html(text.as_str(), &ctx)
 }
+
+test "functions, block rendering, preload, and the lists a build step reads" {
+    let mut env = Environment.html()
+    env.function("url", |args: &List<Value>|: Result<Value, String> {
+        if args.len() != 1 {
+            return Result.Err("url takes one name".to_string())
+        }
+        Result.Ok(Value.Str("/p/{args[0].text()}"))
+    })
+    env.add("base", "<body>{{% block main %}}{{% endblock %}}</body>").unwrap()
+    env.add("page", "{{% extends \"base\" %}}{{% block main %}}<a href=\"{{{{ url(name) }}}}\">{{% include \"label\" %}}</a>{{% endblock %}}").unwrap()
+    env.add("label", "{{{{ name }}}}").unwrap()
+    env.preload("page").unwrap()
+    let ctx = Context.new().with("name", Value.str("a<b"))
+    assert_eq(env.render_loaded("page", &ctx).unwrap(), String.from("<body><a href=\"/p/a&lt;b\">a&lt;b</a></body>"))?
+    assert_eq(env.render_block("page", "main", &ctx).unwrap().unwrap(), String.from("<a href=\"/p/a&lt;b\">a&lt;b</a>"))?
+    assert(env.render_block("page", "nope", &ctx).unwrap().is_none())?
+    assert_eq(env.reads("page"), ["name"].iter().map(|s: str|: String { s.to_string() }).collect())?
+    env.add("bad", "\n{{{{ url(1, 2) }}}}").unwrap()
+    let failed = env.render_loaded("bad", &ctx).unwrap_err()
+    assert_eq(failed.line, 2)?
+    env.add("unknown", "{{{{ nope() }}}}").unwrap()
+    assert(env.render_loaded("unknown", &ctx).is_err())?
+}

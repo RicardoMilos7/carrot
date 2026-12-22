@@ -65,7 +65,8 @@ Use `csv.StreamReader` instead when the source is a file or pipe that you don't 
 
 ## Compression and archives
 
-- [`compress`](/api/compress/index.html) — encode or decode compressed streams or data buffers.
+- [`compress`](/api/compress/index.html) — encode or decode compressed streams or data buffers: gzip, Brotli,
+  Zstandard, and more. The gzip, Brotli, and Zstandard writers can flush mid-stream for streamed HTTP responses.
 - [`archive`](/api/archive/index.html) — work with archives such as ZIP, tar, and RAR. An archive groups entries;
   compression is a separate concern that `archive` can handle through `compress`.
 - [`checksum`](/api/checksum/index.html) — use checksums and non-cryptographic hashes for tasks like detecting accidental

@@ -326,3 +326,13 @@ test "zero-cost compile-time disabled path" {
 
     assert_eq(evaluated, 110)?
 }
+
+test "dropping a non-blocking sink writes what is queued and stops its task" {
+    let memory = MemorySink.new(FormatKind.Json)
+    {
+        let sink = NonBlockingSink.new(memory.clone(), 16)
+        let logger = Logger.with_sink(sink)
+        logger.info_event("queued").send()
+    }
+    assert_eq(memory.lines().len(), 1)?
+}

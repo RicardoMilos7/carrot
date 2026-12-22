@@ -1,0 +1,38 @@
+// Providers answer with members beyond the ones read here (discovery documents, token responses, ID tokens, and user
+// info all do), and a derived `Deserialize` refuses an unknown field (spec/serialization.md, SER6). So an answer is
+// read as a whole, cut down to the members a type declares, and read again as that type.
+
+use std.serialize.{Deserialize, Serialize, untagged}
+
+use json
+
+/// Any JSON value. A number is an `f64`, which prints a whole number without a fraction, so an `i64` member reads back;
+/// an `i64` variant before it would make a number like `2.5` unreadable.
+#[untagged]
+enum AnyValue : Clone, Serialize, Deserialize {
+    Null(Option<bool>),
+    Flag(bool),
+    Number(f64),
+    Text(String),
+    Items(List<AnyValue>),
+    Object(Map<String, AnyValue>),
+}
+
+/// The members of `object` named in the comma-separated `fields`, read as a `T`.
+fn pick<T: Deserialize>(object: &Map<String, AnyValue>, fields: str): Result<T, String> {
+    let mut kept = Map<String, AnyValue>.new()
+    for name in fields.split(",") {
+        let key = name.to_string()
+        if let Option.Some(value) = object.get(&key) {
+            kept.insert(key, (*value).clone())
+        }
+    }
+    let text = json.to_string(&kept).map_err(|e| { format("{}", e) })?
+    json.from_str<T>(text.as_str()).map_err(|e| { format("{}", e) })
+}
+
+/// `text` as a `T`, ignoring the members not named in `fields`.
+fn parse<T: Deserialize>(text: str, fields: str): Result<T, String> {
+    let object = json.from_str<Map<String, AnyValue>>(text).map_err(|e| { format("{}", e) })?
+    pick<T>(&object, fields)
+}

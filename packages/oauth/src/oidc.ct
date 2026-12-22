@@ -5,14 +5,19 @@ use std.time.SystemTime
 
 use crypto.{sha256, sha384, sha512}
 use http
-use json
 use jwt
 use jwt.{Algorithm, JwkSet, JwtError, Validation}
 
 use client.OAuthClient
 use errors.OAuthError
+use lenient
+use lenient.AnyValue
 use pkce.generate_nonce
 use types.AuthorizationRequest
+
+const METADATA_FIELDS: str = "issuer,authorization_endpoint,token_endpoint,userinfo_endpoint,jwks_uri,revocation_endpoint,device_authorization_endpoint,response_types_supported,subject_types_supported,id_token_signing_alg_values_supported,scopes_supported"
+const USERINFO_FIELDS: str = "sub,name,given_name,family_name,preferred_username,email,email_verified,picture,locale"
+const ID_TOKEN_FIELDS: str = "iss,sub,aud,exp,iat,nonce,auth_time,azp,at_hash,email,email_verified,name,preferred_username,picture"
 
 /// OpenID Connect Provider Metadata (OpenID Connect Discovery 1.0 Section 3).
 ///
@@ -224,7 +229,7 @@ fn discover_metadata_with_http(issuer_url: str, client: &http.Client): Result<Oi
     if status < 200 || status >= 300 {
         return Result.Err(OAuthError.Discovery(format("HTTP {}: {}", status, body)))
     }
-    let meta = match json.from_str<OidcProviderMetadata>(body.as_str()) {
+    let meta = match lenient.parse<OidcProviderMetadata>(body.as_str(), METADATA_FIELDS) {
         Result.Ok(m) => m,
         Result.Err(e) => return Result.Err(OAuthError.Discovery(format("invalid discovery JSON: {}", e))),
     }
@@ -486,7 +491,7 @@ OidcClient {
         validation.require_exp = true
         validation.iss = Option.Some(self.metadata.issuer.clone())
         validation.aud = Option.Some(self.oauth.client_id.clone())
-        let data = match jwt.decode_with_jwks<IdTokenClaims>(id_token, &jwks, &validation) {
+        let data = match jwt.decode_with_jwks<Map<String, AnyValue>>(id_token, &jwks, &validation) {
             Result.Ok(d) => d,
             Result.Err(first_err) => {
                 let should_refresh = match first_err {
@@ -498,7 +503,7 @@ OidcClient {
                     // Retry once after refreshing JWKS in case the provider rotated signing keys.
                     match self.fetch_jwks() {
                         Result.Ok(fresh_jwks) => {
-                            match jwt.decode_with_jwks<IdTokenClaims>(id_token, &fresh_jwks, &validation) {
+                            match jwt.decode_with_jwks<Map<String, AnyValue>>(id_token, &fresh_jwks, &validation) {
                                 Result.Ok(d) => d,
                                 Result.Err(e) => return Result.Err(OAuthError.IdToken(format("{}", e))),
                             }
@@ -510,8 +515,12 @@ OidcClient {
                 }
             }
         }
+        let claims = match lenient.pick<IdTokenClaims>(&data.claims, ID_TOKEN_FIELDS) {
+            Result.Ok(c) => c,
+            Result.Err(e) => return Result.Err(OAuthError.IdToken(e)),
+        }
         match expected_nonce {
-            Option.Some(exp_nonce) => match data.claims.nonce.clone() {
+            Option.Some(exp_nonce) => match claims.nonce.clone() {
                 Option.Some(actual) => {
                     if actual.as_str() != exp_nonce {
                         return Result.Err(OAuthError.NonceMismatch)
@@ -522,7 +531,7 @@ OidcClient {
             Option.None => {}
         }
         match access_token {
-            Option.Some(at) => match data.claims.at_hash.clone() {
+            Option.Some(at) => match claims.at_hash.clone() {
                 Option.Some(hash) => {
                     if !verify_at_hash(at, hash.as_str(), data.header.alg) {
                         return Result.Err(OAuthError.IdToken("at_hash mismatch".to_string()))
@@ -533,7 +542,7 @@ OidcClient {
             Option.None => {}
         }
         match max_age {
-            Option.Some(max_secs) => match data.claims.auth_time {
+            Option.Some(max_secs) => match claims.auth_time {
                 Option.Some(auth_time) => {
                     let current = match now {
                         Option.Some(t) => t,
@@ -549,7 +558,7 @@ OidcClient {
             }
             Option.None => {}
         }
-        Result.Ok(data.claims)
+        Result.Ok(claims)
     }
 
     /// Calls the provider's OIDC UserInfo endpoint with `Authorization: Bearer <access_token>`.
@@ -585,7 +594,7 @@ OidcClient {
         if status < 200 || status >= 300 {
             return Result.Err(OAuthError.Http(format("userinfo HTTP {}: {}", status, body)))
         }
-        match json.from_str<UserInfo>(body.as_str()) {
+        match lenient.parse<UserInfo>(body.as_str(), USERINFO_FIELDS) {
             Result.Ok(info) => Result.Ok(info),
             Result.Err(e) => Result.Err(OAuthError.InvalidResponse(format("invalid userinfo JSON: {}", e))),
         }

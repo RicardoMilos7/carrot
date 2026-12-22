@@ -37,9 +37,12 @@ usual complete developer view. The directive itself is not rendered.
 comment between them, is that declaration's documentation. Each line is the text after `///` and one optional space, and
 the lines are joined with newlines. `////` and longer runs are ordinary comments, so a separator line is never
 documentation. `// lint: allow(...)` lines may sit between the comment and its item and do not detach it. CRLF line
-endings are read the same way.
+endings are read the same way. A declaration's `#[...]` annotations are part of it: the comment may stand above them,
+between them and the declaration, or both (read in that order). `carrot fmt` moves it above them (`spec/fmt.md`, FM3).
+`carrot doc`, `carrot lsp`, the `missing_docs` lint, doc tests, and reflection's `doc` members read it the same way.
 Tests: `crates/carrot_syntax/src/docs.rs` (`a_run_of_lines_above_the_item`, `a_blank_line_or_plain_comment_detaches`,
-`a_suppression_comment_may_sit_between`, `crlf_lines`), `tests/doc/geometry`.
+`a_suppression_comment_may_sit_between`, `crlf_lines`, `annotations_are_part_of_the_declaration`), `tests/doc/geometry`,
+`tests/m21_reflect/annotation_docs`, `tests/fmt/annotation_docs`.
 
 **DC2. Which declaration it belongs to.** Only a declaration that is the first thing on its line takes the comment
 above it (modifiers such as `priv` may come before it), so in `x: i32, y: i32` only `x` has documentation. A comment

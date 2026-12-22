@@ -25,12 +25,12 @@ dependencies = []
 name = "compress"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:514b693840f927f33e73c010a240ea12ba793801b3ce6e1417430c964d87e22f"
+checksum = "sha256:82bba88caaf29e4e297b1a2e8209ace2a37ed501daf1d318680b829be8d716c8"
 dependencies = []
 
 [[package]]
 name = "crypto"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:27e831d19595db10d1f944314781a8b3054c73fe0b4d2087ea4b69f5deec90c5"
+checksum = "sha256:1958bbcf3b6ad0853e38b76a91ae37cb28492f252dc226eb54a4d2c53ff123bd"
 dependencies = []

@@ -8,8 +8,12 @@ use json
 use url
 
 use errors.OAuthError
+use lenient
 use pkce.{PkceChallenge, generate_state}
 use types.{AuthCallback, AuthorizationRequest, ClientAuth, DeviceAuthorizationResponse, TokenResponse, TokenTypeHint}
+
+const TOKEN_FIELDS: str = "access_token,token_type,expires_in,refresh_token,scope,id_token"
+const DEVICE_FIELDS: str = "device_code,user_code,verification_uri,verification_uri_complete,expires_in,interval"
 
 /// Extracts a top-level JSON string field by `key` from `body`, ignoring unrelated fields of any JSON type.
 priv fn extract_json_string_field(body: str, key: str): Option<String> {
@@ -495,7 +499,7 @@ OAuthClient {
         if status < 200 || status >= 300 {
             return Result.Err(parse_error_response(status, text.as_str()))
         }
-        match json.from_str<TokenResponse>(text.as_str()) {
+        match lenient.parse<TokenResponse>(text.as_str(), TOKEN_FIELDS) {
             Result.Ok(tok) => Result.Ok(tok),
             Result.Err(e) => Result.Err(OAuthError.InvalidResponse(format("invalid token response: {}", e))),
         }
@@ -518,7 +522,7 @@ OAuthClient {
         if status < 200 || status >= 300 {
             return Result.Err(parse_error_response(status, text.as_str()))
         }
-        match json.from_str<TokenResponse>(text.as_str()) {
+        match lenient.parse<TokenResponse>(text.as_str(), TOKEN_FIELDS) {
             Result.Ok(tok) => Result.Ok(tok),
             Result.Err(e) => Result.Err(OAuthError.InvalidResponse(format("invalid token response: {}", e))),
         }
@@ -542,7 +546,7 @@ OAuthClient {
         if status < 200 || status >= 300 {
             return Result.Err(parse_error_response(status, text.as_str()))
         }
-        match json.from_str<TokenResponse>(text.as_str()) {
+        match lenient.parse<TokenResponse>(text.as_str(), TOKEN_FIELDS) {
             Result.Ok(tok) => Result.Ok(tok),
             Result.Err(e) => Result.Err(OAuthError.InvalidResponse(format("invalid token response: {}", e))),
         }
@@ -569,7 +573,7 @@ OAuthClient {
         if status < 200 || status >= 300 {
             return Result.Err(parse_error_response(status, text.as_str()))
         }
-        match json.from_str<DeviceAuthorizationResponse>(text.as_str()) {
+        match lenient.parse<DeviceAuthorizationResponse>(text.as_str(), DEVICE_FIELDS) {
             Result.Ok(dev) => Result.Ok(dev),
             Result.Err(e) => {
                 Result.Err(OAuthError.InvalidResponse(format("invalid device authorization response: {}", e)))
@@ -592,7 +596,7 @@ OAuthClient {
         if status < 200 || status >= 300 {
             return Result.Err(parse_error_response(status, text.as_str()))
         }
-        match json.from_str<TokenResponse>(text.as_str()) {
+        match lenient.parse<TokenResponse>(text.as_str(), TOKEN_FIELDS) {
             Result.Ok(tok) => Result.Ok(tok),
             Result.Err(e) => Result.Err(OAuthError.InvalidResponse(format("invalid token response: {}", e))),
         }
