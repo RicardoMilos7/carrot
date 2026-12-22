@@ -743,6 +743,13 @@ impl<'a> Checker<'a> {
                     self.add_exclusive_access(&args[1]);
                     self.access_place(&args[0], Access::BorrowMut);
                     self.access_place(&args[1], Access::BorrowMut);
+                    if args[0].ty.is_second_class() {
+                        let n = self.loans.len();
+                        let left = self.source_loans(&args[0], n, n);
+                        let right = self.source_loans(&args[1], n, n);
+                        self.store(&args[0], &right, false);
+                        self.store(&args[1], &left, false);
+                    }
                 }
                 tir::Builtin::RawWrite => {
                     self.expr(&args[0], Mode::Use);
@@ -751,7 +758,12 @@ impl<'a> Checker<'a> {
                 tir::Builtin::Replace => {
                     self.add_exclusive_access(&args[0]);
                     self.access_place(&args[0], Access::BorrowMut);
+                    let start = self.loans.len();
                     self.expr(&args[1], Mode::Move);
+                    if args[1].ty.is_second_class() {
+                        let sources = self.source_loans(&args[1], start, self.loans.len());
+                        self.store(&args[0], &sources, false);
+                    }
                 }
                 // The text views the bytes it was made from, so the result keeps that view borrowed.
                 tir::Builtin::ViewAsText => {
@@ -821,7 +833,12 @@ impl<'a> Checker<'a> {
                         self.add_loan(&args[0], true);
                     }
                     for (i, arg) in args.iter().enumerate().skip(1) {
+                        let start = self.loans.len();
                         self.expr(arg, if m.owns_argument(i) { Mode::Move } else { Mode::Use });
+                        if m.stores_argument(i) && arg.ty.is_second_class() && args[0].ty.is_second_class() {
+                            let sources = self.source_loans(arg, start, self.loans.len());
+                            self.store(&args[0], &sources, false);
+                        }
                     }
                 } else if m.result_borrows_receiver() || *m == tir::Method::AsStr {
                     // The entry operations consume the entry, value, or closure they are given; their result is a

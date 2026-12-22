@@ -793,6 +793,21 @@ impl Method {
         }
     }
 
+    /// Intrinsic sequence or map writes whose receiver retains an input. An ordinary
+    /// Carrot method carries the same information in its inferred signature (RF5a).
+    pub fn stores_argument(self, index: usize) -> bool {
+        match self {
+            Method::Push
+            | Method::ListAppend
+            | Method::SliceFill
+            | Method::SliceCopyFromSlice
+            | Method::SliceCloneFromSlice => index == 1,
+            Method::ListInsert => index == 2,
+            Method::MapInsert | Method::MapGetOrInsert | Method::MapGetOr => index == 1 || index == 2,
+            _ => false,
+        }
+    }
+
     /// Whether the method changes its receiver, so the call borrows it exclusively.
     pub fn mutates_receiver(self) -> bool {
         matches!(

@@ -48,3 +48,18 @@ fn caller_is_rechecked_when_only_its_callees_store_effect_changes() {
     let restored = db.analyze().unwrap();
     assert_eq!(render(&db, &restored), "");
 }
+
+#[test]
+fn sibling_loans_survive_overwrite_but_exact_overwrite_releases_its_source() {
+    let siblings = report(include_str!("../../../tests/m06_conventions/holder_copied_sibling.ct"));
+    assert_eq!(siblings.matches("error[E0111]").count(), 2, "{siblings}");
+    for text in [
+        include_str!("../../../tests/m06_conventions/holder_transitive.ct"),
+        include_str!("../../../tests/m06_conventions/holder_method_element.ct"),
+    ] {
+        let diag = report(text);
+        assert!(diag.contains("error[E0111]"), "{diag}");
+        assert_eq!(diag.matches("error[").count(), 1, "{diag}");
+    }
+    assert_eq!(report(include_str!("../../../tests/m06_conventions/holder_positive.ct")), "");
+}

@@ -231,6 +231,8 @@ struct Analyzer<'a> {
     block_parent: Vec<Option<usize>>,
     /// The block whose statements are being analyzed.
     current_block: usize,
+    /// A conditional write is not a strong update on every incoming path.
+    conditional_depth: usize,
     /// The block each local is declared in. Borrowed parameters have none (they live for the whole call).
     local_block: Vec<Option<usize>>,
     /// The enclosing loops, innermost last: the label a jump may name and the joined origin of their `break`
@@ -266,6 +268,7 @@ impl<'a> Analyzer<'a> {
             report,
             block_parent: vec![None],
             current_block: 0,
+            conditional_depth: 0,
             local_block,
             loops: Vec::new(),
             pending_label: None,
@@ -290,7 +293,7 @@ impl<'a> Analyzer<'a> {
         let local = &self.f.locals[id.0];
         match local.kind {
             LocalKind::BorrowedParam => Origin::param_storage(self.param_index(id)),
-            LocalKind::OwnParam if local.ty.is_second_class() => Origin::param_storage(self.param_index(id)),
+            // An owned holder can carry caller views, but its *own storage* still dies at return.
             LocalKind::View => self.bindings[id.0].clone().unwrap_or_else(|| Origin::local(id)),
             _ => Origin::local(id),
         }
@@ -440,10 +443,29 @@ impl<'a> Analyzer<'a> {
             }
             _ => self.place_origin(place),
         };
+        let external = !owner.params.is_empty() || matches!(place.kind, K::Static(_));
+        self.store_at(
+            &owner,
+            origin,
+            external,
+            span,
+            (replacing && self.conditional_depth == 0 && self.loops.is_empty()).then_some(&place.kind),
+        );
+    }
+
+    fn store_at(
+        &mut self,
+        owner: &Origin,
+        origin: &Origin,
+        external: bool,
+        span: Span,
+        replacing: Option<&tir::ExprKind>,
+    ) {
+        use tir::ExprKind as K;
         for &dest in &owner.locals {
             let target = self.local_block[dest].unwrap_or(self.current_block);
             self.check_stored_view(origin, target, false, span);
-            if replacing && matches!(place.kind, K::Local(id) if id.0 == dest) {
+            if matches!(replacing, Some(K::Local(id)) if id.0 == dest) {
                 self.bindings[dest] = Some(origin.clone());
             } else {
                 self.bindings[dest].get_or_insert_with(Origin::default).join(origin);
@@ -451,7 +473,6 @@ impl<'a> Analyzer<'a> {
         }
         // Local/temporary data cannot be written to a caller's or static slot. A source
         // already provided by the caller is permitted: its origin travels in the signature.
-        let external = !owner.params.is_empty() || matches!(place.kind, K::Static(_));
         if external
             && origin.escapes()
             && let Some(diags) = self.report.as_deref_mut()
@@ -780,6 +801,24 @@ impl<'a> Analyzer<'a> {
                     origins.push(self.expr(arg));
                 }
                 match b {
+                    tir::Builtin::Swap if args[0].ty.is_second_class() => {
+                        self.store(&args[0], &origins[1], args[1].span, false);
+                        self.store(&args[1], &origins[0], args[0].span, false);
+                    }
+                    tir::Builtin::Replace if args[1].ty.is_second_class() => {
+                        self.store(&args[0], &origins[1], args[1].span, false);
+                    }
+                    // A safe abstraction such as List.push uses an unsafe write to owned
+                    // backing storage. Preserve parameter-to-parameter flow at that boundary.
+                    tir::Builtin::RawWrite if args[1].ty.is_second_class() => {
+                        let owner = self.place_origin(&args[0]);
+                        if !owner.params.is_empty() {
+                            self.store_at(&owner, &origins[1], true, args[1].span, None);
+                        }
+                    }
+                    _ => {}
+                }
+                match b {
                     // The old value comes out of the place, so a view result derives from it.
                     tir::Builtin::Replace => origins.into_iter().next().unwrap_or_default(),
                     // The text views the bytes it was made from.
@@ -831,6 +870,13 @@ impl<'a> Analyzer<'a> {
                 for (i, arg) in args.iter().enumerate() {
                     origins.push(if i == 0 && receiver_view { self.argument_storage(arg) } else { self.expr(arg) });
                 }
+                if args.first().is_some_and(|a| a.ty.is_second_class()) {
+                    for (i, arg) in args.iter().enumerate().skip(1) {
+                        if m.stores_argument(i) && arg.ty.is_second_class() {
+                            self.store(&args[0], &origins[i], arg.span, false);
+                        }
+                    }
+                }
                 match m {
                     // A view of the receiver, or a copy of it.
                     tir::Method::AsStr
@@ -861,10 +907,12 @@ impl<'a> Analyzer<'a> {
             K::Block(b) => self.block(b),
             K::If(cond, then, other) => {
                 self.expr(cond);
+                self.conditional_depth += 1;
                 let mut origin = self.block(then);
                 if let Some(other) = other {
                     origin.join(&self.expr(other));
                 }
+                self.conditional_depth -= 1;
                 origin
             }
             K::Labeled(label, inner) => {
@@ -946,6 +994,7 @@ impl<'a> Analyzer<'a> {
                 let origin =
                     if scrutinee.ty.is_second_class() { self.expr(scrutinee) } else { self.place_origin(scrutinee) };
                 let mut result = Origin::default();
+                self.conditional_depth += 1;
                 for arm in arms {
                     let parent = self.current_block;
                     let id = self.block_parent.len();
@@ -960,6 +1009,7 @@ impl<'a> Analyzer<'a> {
                     result.join(&self.expr(&arm.body));
                     self.current_block = parent;
                 }
+                self.conditional_depth -= 1;
                 result
             }
             K::Return(value) => {
