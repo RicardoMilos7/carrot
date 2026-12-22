@@ -2,7 +2,7 @@
 // and `Path<T>` share. A key given several times is a list.
 
 use std.reflect.TypeKind
-use std.serialize.{DeError, Deserialize, Deserializer}
+use std.serialize.{DeError, Deserialize, Deserializer, alias, deny_unknown_fields, flatten}
 
 use shapes.{IsOption, Sequence}
 use shapes_names.{Direction, field_wire_name}
@@ -87,6 +87,8 @@ priv enum Frame {
 /// ```
 struct PairsReader {
     priv entries: List<Entry>,
+    // Where each key is in `entries`, so that many keys are not searched one by one.
+    priv index: Map<String, usize>,
     priv stack: List<Frame>,
     // The value that the next scalar reads, as an entry and an index in it.
     priv current: Option<(usize, usize)>,
@@ -102,36 +104,33 @@ PairsReader {
     /// ```
     fn new(pairs: &List<(String, String)>): PairsReader {
         let mut entries = List<Entry>.new()
+        let mut index = Map<String, usize>.new()
         for (key, value) in pairs.iter() {
-            let mut found = false
-            for i in 0..entries.len() {
-                if entries[i].key.as_str() == key.as_str() {
-                    entries[i].values.push(value.clone())
-                    found = true
-                    break
-                }
-            }
-            if !found {
+            if index.contains_key(&key) {
+                let at = index.get(&key).map(|i| *i).unwrap_or(0)
+                entries[at].values.push(value.clone())
+            } else {
+                index.insert(key.clone(), entries.len())
                 let mut values = List<String>.new()
                 values.push(value.clone())
                 entries.push(Entry { key: key.clone(), values })
             }
         }
-        PairsReader { entries, stack: List<Frame>.new(), current: Option.None, key: String.new() }
+        PairsReader { entries, index, stack: List<Frame>.new(), current: Option.None, key: String.new() }
     }
 
     // Adds `key` without a value (`optional`) or with no values (a list), when the pairs do not have it.
     priv fn absent(&mut self, key: str, optional: bool) {
-        for entry in self.entries.iter() {
-            if entry.key.as_str() == key {
-                return
-            }
+        let name = key.to_string()
+        if self.index.contains_key(&name) {
+            return
         }
         let mut values = List<String>.new()
         if optional {
             values.push(String.new())
         }
-        self.entries.push(Entry { key: key.to_string(), values })
+        self.index.insert(name.clone(), self.entries.len())
+        self.entries.push(Entry { key: name, values })
     }
 
     priv fn take(&mut self): Result<String, DeError> {
@@ -364,7 +363,15 @@ fn from_pairs<T: Deserialize>(pairs: &List<(String, String)>): Result<T, DeError
     if T.kind == TypeKind.Struct {
         for f in T.fields {
             let name = field_wire_name<T>(f, Direction.Request)
-            if implements<f.Type, IsOption>() {
+            let mut aliased = false
+            for other in f.get_all<alias>() {
+                for pair in pairs.iter() {
+                    aliased = aliased || pair.0.as_str() == other.name
+                }
+            }
+            if aliased {
+                // Given under its other name: filling in `name` would give the field twice.
+            } else if implements<f.Type, IsOption>() {
                 reader.absent(name.as_str(), true)
             } else if implements<f.Type, Sequence>() {
                 reader.absent(name.as_str(), false)
@@ -372,4 +379,37 @@ fn from_pairs<T: Deserialize>(pairs: &List<(String, String)>): Result<T, DeError
         }
     }
     T.deserialize(&mut reader)
+}
+
+/// The pairs that are fields of `T`, under their wire names or an `#[alias]`. A query string or a form carries more
+/// than a handler reads (tracking parameters, a submit button), so the others are left out. Every pair is kept for a
+/// type that is not a struct, has a `#[flatten]` field, or is marked `#[deny_unknown_fields]`, which refuses them.
+///
+/// ```
+/// struct Page : Deserialize { page: u32 }
+/// let pairs = turnip.forms.form_pairs("page=2&utm_source=mail")
+/// assert_eq(turnip.forms.known_pairs<Page>(&pairs).len(), 1)
+/// ```
+fn known_pairs<T>(pairs: &List<(String, String)>): List<(String, String)> {
+    let mut names = Set<String>.new()
+    let mut all = true
+    if T.kind == TypeKind.Struct {
+        all = T.has<deny_unknown_fields>()
+        for f in T.fields {
+            if f.has<flatten>() {
+                all = true
+            }
+            names.insert(field_wire_name<T>(f, Direction.Request))
+            for other in f.get_all<alias>() {
+                names.insert(other.name.to_string())
+            }
+        }
+    }
+    let mut out = List<(String, String)>.new()
+    for pair in pairs.iter() {
+        if all || names.contains(&pair.0) {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    out
 }

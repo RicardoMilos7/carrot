@@ -6,29 +6,59 @@ use clock.Clock
 use errors.Error
 use statuses.Status
 
-/// Counts failures per key in a window; the table holds at most 10000 keys.
+// The most keys the table holds, and how many are dropped when all of them are in their window.
+priv const MAX_KEYS: usize = 10000
+priv const EVICTED: usize = 1000
+
+/// Counts tries per key in a window; the table holds at most 10000 keys. A try is counted before the password is
+/// checked, so tries running at the same time cannot all pass the limit, and a right password clears the count.
 ///
 /// ```
 /// use turnip.{Clock, LoginThrottle}
 /// let clock = Clock.manual(0)
 /// let throttle = LoginThrottle.new(2, 60).clock(clock.clone())
-/// throttle.failed("bob|1.2.3.4")
-/// throttle.failed("bob|1.2.3.4")
-/// assert_eq(throttle.check("bob|1.2.3.4").unwrap_err().status.code, 429)
-/// assert(throttle.check("alice|1.2.3.4").is_ok())
+/// assert(throttle.attempt("bob|1.2.3.4").is_ok())
+/// assert(throttle.attempt("bob|1.2.3.4").is_ok())
+/// assert_eq(throttle.attempt("bob|1.2.3.4").unwrap_err().status.code, 429)
+/// assert(throttle.attempt("alice|1.2.3.4").is_ok())
 /// clock.advance(60000)
-/// assert(throttle.check("bob|1.2.3.4").is_ok())
+/// assert(throttle.attempt("bob|1.2.3.4").is_ok())
 /// ```
 struct LoginThrottle : Clone {
     priv max: u32,
     priv window_secs: i64,
     priv clock: Clock,
-    // Failures and when the window of each key ends.
+    // Tries and when the window of each key ends.
     priv table: Shared<Mutex<Map<String, (u32, i64)>>>,
 }
 
+// Makes room for one more key: the expired go first, then those with the fewest tries, soonest to expire first.
+priv fn make_room(m: &mut Map<String, (u32, i64)>, now: i64) {
+    if m.len() < MAX_KEYS {
+        return
+    }
+    m.retain(|_k: &String, v: &(u32, i64)|: bool { v.1 > now })
+    if m.len() < MAX_KEYS {
+        return
+    }
+    let mut order = List<(u32, i64)>.new()
+    for (_, v) in m.iter() {
+        order.push((v.0, v.1))
+    }
+    order.sort()
+    let cut = order[EVICTED - 1]
+    let mut left = EVICTED
+    m.retain(|_k: &String, v: &(u32, i64)|: bool {
+        let go = left > 0 && (v.0 < cut.0 || (v.0 == cut.0 && v.1 <= cut.1))
+        if go {
+            left = left - 1
+        }
+        !go
+    })
+}
+
 LoginThrottle {
-    /// At most `max` failures per key in `window_secs`.
+    /// At most `max` tries per key in `window_secs`.
     ///
     /// ```
     /// let _ = turnip.LoginThrottle.new(5, 900)
@@ -53,20 +83,32 @@ LoginThrottle {
         t
     }
 
-    /// `Ok` if this key may try now, else 429 with `Retry-After`. Call it before checking the password.
+    /// Counts a try for `key` and answers `Ok` if it may go on, else 429 with `Retry-After`. Call it before checking
+    /// the password, and `succeeded` when the password was right.
     ///
     /// ```
-    /// assert(turnip.LoginThrottle.new(1, 1).check("k").is_ok())
+    /// let t = turnip.LoginThrottle.new(1, 60)
+    /// assert(t.attempt("k").is_ok())
+    /// assert(t.attempt("k").is_err())
     /// ```
-    fn check(&self, key: str): Result<(), Error> {
+    fn attempt(&self, key: str): Result<(), Error> {
         let now = self.clock.now_secs()
         let owned = key.to_string()
         let max = self.max
+        let window = self.window_secs
         let wait = self.table.get().lock(|m|: i64 {
-                match m.get(&owned) {
-                    Option.Some(v) => if v.0 >= max && v.1 > now { v.1 - now } else { 0 }
-                    Option.None => 0,
+                let (count, until) = match m.get(&owned) {
+                    Option.Some(v) => if v.1 > now { (v.0, v.1) } else { (0, now + window) }
+                    Option.None => (0, now + window),
                 }
+                if count >= max {
+                    return until - now
+                }
+                if !m.contains_key(&owned) {
+                    make_room(m, now)
+                }
+                m.insert(owned.clone(), (count + 1, until))
+                0
             })
         if wait == 0 {
             return Result.Ok(())
@@ -79,43 +121,27 @@ LoginThrottle {
         )
     }
 
-    /// Records a wrong password.
-    ///
-    /// ```
-    /// turnip.LoginThrottle.new(1, 1).failed("k")
-    /// ```
-    fn failed(&self, key: str) {
-        let now = self.clock.now_secs()
-        let owned = key.to_string()
-        let window = self.window_secs
-        self.table.get().lock(|m| {
-                let at = now
-                let (count, until) = match m.get(&owned) {
-                    Option.Some(v) => if v.1 > now { (v.0, v.1) } else { (0, now + window) }
-                    Option.None => (0, now + window),
-                }
-                if m.len() >= 10000 && !m.contains_key(&owned) {
-                    m.retain(|_k: &String, v: &(u32, i64)|: bool { v.1 > at })
-                    if m.len() >= 10000 {
-                        m.retain(|_k: &String, v: &(u32, i64)|: bool { v.0 >= 2 })
-                    }
-                }
-                m.insert(owned.clone(), (count + 1, until))
-            })
-    }
-
     /// Clears the count after a right password.
     ///
     /// ```
     /// let t = turnip.LoginThrottle.new(1, 60)
-    /// t.failed("k")
+    /// let _ = t.attempt("k")
     /// t.succeeded("k")
-    /// assert(t.check("k").is_ok())
+    /// assert(t.attempt("k").is_ok())
     /// ```
     fn succeeded(&self, key: str) {
         let owned = key.to_string()
         self.table.get().lock(|m| {
                 let _ = m.remove(&owned)
             })
+    }
+
+    /// How many keys are held.
+    ///
+    /// ```
+    /// assert_eq(turnip.LoginThrottle.new(1, 1).len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.table.get().lock(|m|: usize { m.len() })
     }
 }

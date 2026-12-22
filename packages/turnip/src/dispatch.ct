@@ -2,10 +2,12 @@
 // chain, and render errors. `Handler` implements `http.Handler`.
 
 use std.marker.{Send, Sync}
+use testing.{CsrfProbe}
 
 use http
 
 use app_state.{AppState, Table}
+use csrf.{csrf_token}
 use errors.Error
 use layer_cors.Cors
 use layers.{Chain, LayerCell, Next}
@@ -238,6 +240,9 @@ priv fn not_found(): Endpoint {
 
 // Runs the matched route (or the answer for an unmatched request) inside the layers.
 priv fn run(state: &AppState, req: &mut Request, found: Found, normalized: Option<String>): Response {
+    // The request of `TestClient.csrf` matches no route: it is answered inside the application's layers.
+    let probe = req.get<CsrfProbe>().is_some()
+    let found = if probe { Found.NotFound } else { found }
     match found {
         Found.Route { route, params } => {
             req.__matched(Option.Some(route), params, normalized)
@@ -273,6 +278,9 @@ priv fn run(state: &AppState, req: &mut Request, found: Found, normalized: Optio
                 Found.BadPath => Endpoint.respond(|_req: &Request|: Response {
                     Response.from_error(Error.bad_request("the path is not valid"))
                 }),
+                Found.NotFound if probe => Endpoint.respond(
+                    |req: &Request|: Response { Response.text((csrf_token(req) orelse String.new()).as_str()) },
+                ),
                 Found.NotFound => match state.fallback {
                     Option.Some(fallback) => {
                         let fallback = fallback.clone()
@@ -341,9 +349,21 @@ priv fn render_error(state: &AppState, req: &Request, response: Response): Respo
         )
     }
     if let Option.Some(hook) = state.on_error {
-        return (hook.call)(req, &failed)
+        if let Option.Some(answer) = (hook.call)(req, &failed) {
+            return answer
+        }
     }
-    if req.prefers_html() {
+    let mut login = String.new()
+    if failed.status.code == 401 && req.prefers_html() {
+        if let Option.Some(path) = state.login_page {
+            login = path.clone()
+        }
+    }
+    if login.len() > 0 {
+        response.set_status(Status.SEE_OTHER)
+        response.set_header("Location", login.as_str())
+        response.set_body(http.ServerBody.from_text(""))
+    } else if req.prefers_html() {
         let page = failed.problem_html(state.dev, request_id)
         response.set_body(http.ServerBody.from_text(page.as_str()))
         response.set_header("Content-Type", "text/html; charset=utf-8")

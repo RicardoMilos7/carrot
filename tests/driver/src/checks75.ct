@@ -34,6 +34,7 @@ use harness.{
     strip_cr,
     temp_dir,
     text_lines,
+    which,
     write_text,
 }
 use pkgcheck.tree_checksum
@@ -134,9 +135,27 @@ fn turnip_doc(run: &TurnipRun, checker: &mut Checker, k: usize, m: usize) {
     }
 }
 
+// The tests of every example, then each example built, started, and asked over HTTP.
 fn turnip_examples(run: &TurnipRun, checker: &mut Checker) {
-    let hello = format("{}/turnip/examples/hello", run.official)
-    run.expect(checker, words(["test", "-j", TEST_JOBS]), hello.as_str(), "the hello example")
+    for name in ["hello", "todo_api", "blog", "oauth_login", "chat", "uploads", "jobs_mail"] {
+        let example = format("{}/turnip/examples/{}", run.official, name)
+        run.expect(checker, words(["test", "-j", TEST_JOBS]), example.as_str(), format("the {} example", name).as_str())
+    }
+    let mut python = which("python3")
+    if python.is_empty() {
+        python = which("python")
+    }
+    if python.is_empty() {
+        checker.check(false, "python is needed for the smoke test of the examples")
+        return
+    }
+    let script = format("{}/tests/turnip/examples_smoke.py", run.root)
+    let items = List<String>.from([script])
+    let _ = turnip_ok(
+        checker,
+        turnip_tool(run, python.as_str(), items, run.work.as_str()),
+        "the smoke test of the examples",
+    )
 }
 
 fn turnip_fixtures(run: &TurnipRun, checker: &mut Checker) {

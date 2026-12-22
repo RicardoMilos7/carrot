@@ -68,7 +68,7 @@ Both strict and lenient modes reject:
 - Conflicting `Content-Length` and `Transfer-Encoding` headers in the same request (`400 Bad Request`).
 - Multiple `Content-Length` headers with differing values (`400 Bad Request`).
 - Invalid or negative `Content-Length` values (`400 Bad Request`).
-- Unsupported `Transfer-Encoding` codings (`501 Not Implemented` or `400 Bad Request`).
+- Unsupported `Transfer-Encoding` codings (`501 Not Implemented` or `400 Bad Request`). Only spaces and tabs are trimmed around header values and tokens, and tokens compare as ASCII, so `chunked` next to a no-break space is another coding.
 - Obsolete header line folding (`400 Bad Request`).
 
 ### HS6: Keep-Alive, `Expect: 100-continue`, Chunked, and Upgrade
@@ -110,7 +110,7 @@ Both strict and lenient modes reject:
 | `max_header_bytes` | 65536 | `431` |
 | `max_headers` | 128 | `431` |
 | `max_body_bytes` | 1048576 | `413`, before the body is read when `Content-Length` says so |
-| `header_read_timeout` | 10s | total time for one head, from its first byte: `408`. A new connection that sends nothing for this long is closed without an answer |
+| `header_read_timeout` | 10s | total time for one head: `408`. It runs from the accept of a new connection, or from the first byte of a later request on a kept connection, and the empty lines before the request line count: at most 8 are skipped, then `400`. A connection that sends nothing for this long is closed without an answer |
 | `body_read_timeout` | 30s | total time for a buffered body: `408` |
 | `idle_timeout` | 30s | a kept-alive connection with no next request is closed |
 | `write_timeout` | 10s | per write, not per response |

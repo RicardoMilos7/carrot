@@ -2,7 +2,7 @@
 
 use testing.TestClient
 
-use annotations.{body_limit, get, layer, post, routes, status}
+use annotations.{authenticated, body_limit, get, layer, post, routes, status}
 use app.App
 use container.Service
 use controller.Controller
@@ -102,4 +102,31 @@ test "a controller's routes carry their metadata" {
             assert_eq(route.def.controller.as_str(), "Open")?
         }
     }
+}
+
+struct Marked : Service {}
+
+Marked : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let mut response = next.run(req)
+        response.add_header("X-Trace", "marked")
+        response
+    }
+}
+
+#[routes("/ordered"), layer(Marked)]
+struct Ordered : Controller {}
+
+Ordered {
+    #[get("/me"), authenticated]
+    fn me(&self): str {
+        "me"
+    }
+}
+
+test "a controller's layer runs outside the annotation layers" {
+    // The `authenticated` annotation refuses inside the controller's layer, which still marks the answer.
+    let response = TestClient.new(App.bare().controller<Ordered>()).get("/ordered/me").send()
+    assert_eq(response.status, 401 as u16)?
+    assert_eq(response.header("X-Trace"), Option.Some("marked"))?
 }

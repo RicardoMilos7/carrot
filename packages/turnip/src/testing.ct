@@ -13,6 +13,9 @@ use dispatch.Handler
 use radix.same_bytes
 use request.Request
 
+// Marks the request `TestClient.csrf` sends. Only code can put it on a request.
+struct CsrfProbe : Clone {}
+
 /// Sends requests to an application. Cookies it sets are kept and sent back.
 ///
 /// ```
@@ -37,6 +40,26 @@ TestClient {
             Result.Ok(client) => client,
             Result.Err(e) => panic(format("{}", e)),
         }
+    }
+
+    /// The CSRF token of this client, for the `_csrf` field or the `X-CSRF-Token` header of a later request: the
+    /// application's layers run for a request that reaches no route, and the cookies they set are kept. Panics when
+    /// no `SessionLayer` or `Csrf` layer is on the whole application.
+    ///
+    /// ```
+    /// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
+    /// let app = turnip.App.new().layer(turnip.Csrf.new(keys)).post("/", || {})
+    /// let client = turnip.TestClient.new(app)
+    /// let token = client.csrf()
+    /// let _ = client.post("/").header("X-CSRF-Token", token.as_str()).send().expect_status(204)
+    /// ```
+    fn csrf(&self): String {
+        let response = self.get("/").__prepared(|req: &mut Request| { req.insert(CsrfProbe {}) }).send()
+        let token = response.text()
+        if token.len() == 0 {
+            panic("`TestClient.csrf`: no session or CSRF layer on the application gave a token")
+        }
+        token
     }
 
     /// `new` without the panic.
@@ -380,8 +403,7 @@ TestRequest {
             }
             http.ServerBody.Stream(stream) => {
                 // A `HEAD` response has no body to read.
-                if head_only {
-                } else if let Option.Some(source) = stream.take() {
+                if head_only {} else if let Option.Some(source) = stream.take() {
                     let mut source = source
                     while source.next(&mut body).unwrap() {}
                 }

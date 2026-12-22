@@ -449,6 +449,25 @@ Request {
         self.state.get().url_for(name, params)
     }
 
+    /// `url_for` for a handler: an unknown name or a missing parameter is an `Error` that says which, so `?` answers
+    /// 500 and logs it.
+    ///
+    /// ```
+    /// let app = turnip.App
+    ///     .new()
+    ///     .get("/posts/:id", |id: u64| {})
+    ///     .get("/go", |req: &turnip.Request| { req.path_to("posts.show", []) })
+    /// let _ = turnip.TestClient.new(app).get("/go").send().expect_status(500)
+    /// ```
+    fn path_to<const N: usize>(&self, name: str, params: [(str, str); N]): Result<String, Error> {
+        match self.url_for(name, params) {
+            Option.Some(path) => Result.Ok(path),
+            Option.None => Result.Err(
+                Error.internal(format("no path for the route `{}` with these parameters", name).as_str()),
+            ),
+        }
+    }
+
     /// The application state this request belongs to.
     ///
     /// ```

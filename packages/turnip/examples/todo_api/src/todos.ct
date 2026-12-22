@@ -92,15 +92,13 @@ struct TodoRepo : Service {
 
 TodoRepo {
     fn count(&self): Result<u64, Error> {
-        let rows = self.db.get().query("SELECT COUNT(*) AS n FROM todos", List<db.Value>.new().as_slice())?
+        let rows = self.db.get().query("SELECT COUNT(*) AS n FROM todos", List<db.Value>.new())?
         Result.Ok(rows.first()?.int_named("n")? as u64)
     }
 
     fn page(&self, sort: Sort, limit: u64, offset: u64): Result<List<Todo>, Error> {
         let sql = format("SELECT * FROM todos ORDER BY {} LIMIT ? OFFSET ?", sort.order_by())
-        let rows = self.db
-            .get()
-            .query(sql.as_str(), [db.Value.from(limit as i64), db.Value.from(offset as i64)].to_list().as_slice())?
+        let rows = self.db.get().query(sql.as_str(), [db.Value.from(limit as i64), db.Value.from(offset as i64)])?
         let mut out = List<Todo>.new()
         for row in rows.into_rows().into_iter() {
             out.push(todo_of(&row)?)
@@ -109,7 +107,7 @@ TodoRepo {
     }
 
     fn find(&self, id: i64): Result<Todo, Error> {
-        let rows = self.db.get().query("SELECT * FROM todos WHERE id = ?", [db.Value.from(id)].to_list().as_slice())?
+        let rows = self.db.get().query("SELECT * FROM todos WHERE id = ?", [db.Value.from(id)])?
         match rows.into_rows().into_iter().next() {
             Option.Some(row) => todo_of(&row),
             Option.None => Result.Err(Error.not_found("no such todo")),
@@ -119,9 +117,7 @@ TodoRepo {
     fn add(&self, input: &TodoInput): Result<Todo, Error> {
         let done = input.done orelse false
         let values = [db.Value.from(input.title.as_str()), db.Value.from(done)]
-        let result = self.db
-            .get()
-            .execute("INSERT INTO todos (title, done) VALUES (?, ?)", values.to_list().as_slice())?
+        let result = self.db.get().execute("INSERT INTO todos (title, done) VALUES (?, ?)", values)?
         self.find(result.last_insert_id orelse 0)
     }
 
@@ -134,11 +130,11 @@ TodoRepo {
             db.Value.from(version),
         ]
         let sql = "UPDATE todos SET title = ?, done = ?, version = version + 1 WHERE id = ? AND version = ?"
-        Result.Ok(self.db.get().execute(sql, values.to_list().as_slice())?.rows_affected == 1)
+        Result.Ok(self.db.get().execute(sql, values)?.rows_affected == 1)
     }
 
     fn remove(&self, id: i64): Result<bool, Error> {
-        let done = self.db.get().execute("DELETE FROM todos WHERE id = ?", [db.Value.from(id)].to_list().as_slice())?
+        let done = self.db.get().execute("DELETE FROM todos WHERE id = ?", [db.Value.from(id)])?
         Result.Ok(done.rows_affected == 1)
     }
 }

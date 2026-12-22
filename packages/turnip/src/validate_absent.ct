@@ -3,13 +3,53 @@
 // reflection and under their wire names, and the body is read again.
 
 use std.reflect.TypeKind
-use std.serialize.{DeError, Deserialize, flatten, skip, skip_deserializing}
+use std.serialize.{DeError, Deserialize, alias, deny_unknown_fields, flatten, skip, skip_deserializing}
 
 use json
 
+use app
 use errors.json_string
 use shapes.{Describe, IsBoxed, IsMap, IsOption, Sequence}
 use shapes_names.{Direction, field_wire_name}
+
+/// How deeply the arrays and objects of a JSON body may be nested. A deeper one is refused before it is read, since
+/// reading it takes stack for every level.
+///
+/// ```
+/// assert_eq(turnip.validate_absent.MAX_JSON_DEPTH, 64 as usize)
+/// ```
+const MAX_JSON_DEPTH: usize = 64
+
+// Whether `text` opens more than `MAX_JSON_DEPTH` arrays and objects inside each other. Brackets in strings do not
+// count; text that is not JSON is left for the parser to refuse.
+priv fn too_deep(text: str): bool {
+    let bytes = text.as_bytes()
+    let mut depth: usize = 0
+    let mut quoted = false
+    let mut escaped = false
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if quoted {
+            if escaped {
+                escaped = false
+            } else if c == 92 {
+                escaped = true
+            } else if c == 34 {
+                quoted = false
+            }
+        } else if c == 34 {
+            quoted = true
+        } else if c == 91 || c == 123 {
+            depth = depth + 1
+            if depth > MAX_JSON_DEPTH {
+                return true
+            }
+        } else if (c == 93 || c == 125) && depth > 0 {
+            depth = depth - 1
+        }
+    }
+    false
+}
 
 /// Reads `text` as `T`, taking an absent `Option` member for `None` at any depth.
 ///
@@ -21,39 +61,85 @@ use shapes_names.{Direction, field_wire_name}
 /// assert(turnip.read_json<P>("{{}}").is_err())
 /// ```
 fn read_json<T: Deserialize>(text: str): Result<T, DeError> {
-    let first = json.from_str<T>(text)
+    read_json_within<T>(text, app.HANDLER_STACK / 2)
+}
+
+/// `read_json` for a task whose stack has `stack` bytes to spare for nesting (`json.Parser.limit_stack`): a recursive
+/// type whose levels are large is refused before it can run past the stack, however shallow the text.
+///
+/// ```
+/// use std.serialize.Deserialize
+/// struct N : Deserialize { next: List<N> }
+/// assert(turnip.read_json_within<N>("{{\"next\":[{{\"next\":[]}}]}}", 1).is_err())
+/// ```
+fn read_json_within<T: Deserialize>(text: str, stack: usize): Result<T, DeError> {
+    read_json_limited<T>(text, false, stack)
+}
+
+/// `read_json`, which with `ignore` also leaves out the members a struct has no field for, at any depth (the setting
+/// `json.ignore_unknown_fields`). A `#[deny_unknown_fields]` struct still refuses them.
+///
+/// ```
+/// use std.serialize.Deserialize
+/// struct P : Deserialize { n: u32 }
+/// let text = "{{\"n\":1,\"extra\":2}}"
+/// assert(turnip.validate_absent.read_json_with<P>(text, false).is_err())
+/// assert_eq(turnip.validate_absent.read_json_with<P>(text, true).unwrap().n, 1)
+/// ```
+fn read_json_with<T: Deserialize>(text: str, ignore: bool): Result<T, DeError> {
+    read_json_limited<T>(text, ignore, app.HANDLER_STACK / 2)
+}
+
+// `read_json_with` within `stack` bytes of stack.
+fn read_json_limited<T: Deserialize>(text: str, ignore: bool, stack: usize): Result<T, DeError> {
+    if too_deep(text) {
+        return Result.Err(
+            DeError.new(format("arrays and objects are nested more than {} deep", MAX_JSON_DEPTH).as_str()),
+        )
+    }
+    let first = parse_within<T>(text, stack)
     let failed = match first {
         Result.Ok(value) => return Result.Ok(value),
         Result.Err(e) => e,
     }
-    if !failed.message.starts_with("missing field") {
+    let unknown = ignore && failed.message.starts_with("unknown field")
+    if !unknown && !failed.message.starts_with("missing field") {
         return Result.Err(failed)
     }
     let Result.Ok(document) = json.Document.parse(text) else {
         return Result.Err(failed)
     }
-    let filled = fill<T>((*document.root()).clone())
+    let filled = fill<T>((*document.root()).clone(), ignore)
     let mut again = String.new()
     write_value(&mut again, &filled)
-    json.from_str<T>(again.as_str())
+    parse_within<T>(again.as_str(), stack)
 }
 
-priv fn fill<T>(value: json.Value): json.Value {
+priv fn parse_within<T: Deserialize>(text: str, stack: usize): Result<T, DeError> {
+    let mut parser = json.Parser.new(text)
+    parser.limit_depth(MAX_JSON_DEPTH)
+    parser.limit_stack(stack)
+    let value = T.deserialize(&mut parser)?
+    parser.end()?
+    Result.Ok(value)
+}
+
+priv fn fill<T>(value: json.Value, ignore: bool): json.Value {
     if implements<T, Describe>() {
         value
     } else if implements<T, IsOption>() {
         match value {
             json.Value.Null => json.Value.Null,
-            else => fill<T.Inner>(value),
+            else => fill<T.Inner>(value, ignore),
         }
     } else if implements<T, IsBoxed>() {
-        fill<T.Inner>(value)
+        fill<T.Inner>(value, ignore)
     } else if implements<T, Sequence>() {
         match value {
             json.Value.Array(items) => {
                 let mut out = List<json.Value>.new()
                 for item in items.into_iter() {
-                    out.push(fill<T.Item>(item))
+                    out.push(fill<T.Item>(item, ignore))
                 }
                 json.Value.Array(out)
             }
@@ -64,7 +150,7 @@ priv fn fill<T>(value: json.Value): json.Value {
             json.Value.Object(members) => {
                 let mut out = List<(String, json.Value)>.new()
                 for (name, member) in members.into_iter() {
-                    out.push((name, fill<T.Value>(member)))
+                    out.push((name, fill<T.Value>(member, ignore)))
                 }
                 json.Value.Object(out)
             }
@@ -72,7 +158,7 @@ priv fn fill<T>(value: json.Value): json.Value {
         }
     } else if T.kind == TypeKind.Struct {
         match value {
-            json.Value.Object(members) => json.Value.Object(fill_fields<T>(members)),
+            json.Value.Object(members) => json.Value.Object(fill_fields<T>(members, ignore)),
             else => value,
         }
     } else {
@@ -80,8 +166,11 @@ priv fn fill<T>(value: json.Value): json.Value {
     }
 }
 
-priv fn fill_fields<T>(members: List<(String, json.Value)>): List<(String, json.Value)> {
+priv fn fill_fields<T>(members: List<(String, json.Value)>, ignore: bool): List<(String, json.Value)> {
     let mut out = members
+    if ignore {
+        out = known_members<T>(out)
+    }
     for f in T.fields {
         if !f.has<flatten>() && !f.has<skip>() && !f.has<skip_deserializing>() {
             let name = field_wire_name<T>(f, Direction.Request)
@@ -93,10 +182,31 @@ priv fn fill_fields<T>(members: List<(String, json.Value)>): List<(String, json.
             }
             if at < out.len() {
                 let (key, member) = out.remove(at)
-                out.insert(at, (key, fill<f.Type>(member)))
+                out.insert(at, (key, fill<f.Type>(member, ignore)))
             } else if implements<f.Type, IsOption>() {
                 out.push((name, json.Value.Null))
             }
+        }
+    }
+    out
+}
+
+priv fn known_members<T>(members: List<(String, json.Value)>): List<(String, json.Value)> {
+    let mut names = Set<String>.new()
+    let mut all = T.has<deny_unknown_fields>()
+    for f in T.fields {
+        if f.has<flatten>() {
+            all = true
+        }
+        names.insert(field_wire_name<T>(f, Direction.Request))
+        for other in f.get_all<alias>() {
+            names.insert(other.name.to_string())
+        }
+    }
+    let mut out = List<(String, json.Value)>.new()
+    for (name, member) in members.into_iter() {
+        if all || names.contains(&name) {
+            out.push((name, member))
         }
     }
     out

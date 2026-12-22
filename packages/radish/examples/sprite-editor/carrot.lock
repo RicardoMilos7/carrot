@@ -20,7 +20,7 @@ dependencies = []
 name = "compress"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:514b693840f927f33e73c010a240ea12ba793801b3ce6e1417430c964d87e22f"
+checksum = "sha256:82bba88caaf29e4e297b1a2e8209ace2a37ed501daf1d318680b829be8d716c8"
 dependencies = []
 
 [[package]]
@@ -34,7 +34,7 @@ dependencies = []
 name = "fonts"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:43e8776da3af6a8c2f8112070c3dd330ca68b2b5fc1c5c05aeee8a0079f75633"
+checksum = "sha256:795c17bec6061db378c2c97ef48a0b29de77cb475920a1152bb4c87c5616937d"
 dependencies = ["collections", "unicode"]
 
 [[package]]
@@ -111,7 +111,7 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:e639c9eff2b92cf96e67d161637564291a5febf5572bbb2b3bb8f914b7f179eb"
+checksum = "sha256:fb6b6aceff01320376207690c85f16f8fcdf146fbea82c4c91790ffe03b5ede5"
 dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]

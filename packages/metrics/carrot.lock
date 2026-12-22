@@ -27,14 +27,14 @@ dependencies = ["compress", "http", "protobuf"]
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:3cb1326fe83d503888ede07193631d6f086028307310d51f7eee96c14dc4463f"
+checksum = "sha256:20c6160fa467f95ab66d4d05170974af0d30b4a9428c9d493dbf9e07a5ff15bf"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:cd69ebc392d655a399de07bfe2ee5ebee27bfb6061f8c5bfd8e177b24a040047"
+checksum = "sha256:3002c0e94ddb46a2a0c6258777a9bc1c6855bd90b52f54eeb55c6034e12bbcd3"
 dependencies = []
 
 [[package]]

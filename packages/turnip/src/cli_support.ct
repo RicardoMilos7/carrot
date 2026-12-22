@@ -286,7 +286,7 @@ priv fn core_settings(): List<(String, String)> {
     out
 }
 
-priv const OPTIONAL_KEYS: [str; 9] = [
+priv const OPTIONAL_KEYS: [str; 10] = [
     "server.header_timeout_ms",
     "server.idle_timeout_ms",
     "server.write_timeout_ms",
@@ -294,6 +294,7 @@ priv const OPTIONAL_KEYS: [str; 9] = [
     "server.drain_timeout_ms",
     "server.tls.cert",
     "server.tls.key",
+    "server.http2",
     "server.trusted_proxies",
     "app.profile",
 ]

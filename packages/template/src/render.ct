@@ -260,6 +260,9 @@ Run {
     priv fn need(&self, env: &Environment, tid: usize, id: usize, v: Value): Result<Value, TemplateError> {
         match v {
             Value.Undefined(path) => {
+                if env.allows_missing(path.as_str()) {
+                    return Result.Ok(Value.Str(String.new()))
+                }
                 if self.strict {
                     return Result.Err(
                         self.fail(env, tid, env.templates[tid].exprs[id].pos, "undefined variable `{path}`"),

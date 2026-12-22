@@ -249,7 +249,8 @@ fn config_value<T>(resolver: &mut Resolver, asker: str, key: str): Option<T> {
         }
     } else if implements<T, FromParam>() {
         let Option.Some(text) = resolver.config.get().get(key) else {
-            resolver.problems.push(format("configuration key `{}` is not set, asked for by {}", key, asker))
+            let why = resolver.config.get().missing(key)
+            resolver.problems.push(format("{}; asked for by {}", why, asker))
             return Option.None
         }
         match T.from_param(text.as_str()) {

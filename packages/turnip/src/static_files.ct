@@ -57,6 +57,7 @@ struct StaticFiles : Clone {
     priv index_name: String,
     priv fallback_name: String,
     priv max_age_secs: u64,
+    priv hashed: bool,
     priv cache: Shared<FileCache>,
 }
 
@@ -89,6 +90,7 @@ StaticFiles {
             index_name: "index.html".to_string(),
             fallback_name: String.new(),
             max_age_secs: 0,
+            hashed: false,
             cache: Shared.new(FileCache.new(32 * 1024 * 1024, Duration.from_secs(1))),
         }
     }
@@ -144,7 +146,20 @@ StaticFiles {
         out
     }
 
-    /// How long a file without a hash in its name is fresh, 0 (revalidate each time) unless set.
+    /// For a bundler's output: a file whose name carries a content hash (8 to 64 hex digits with both a letter and a
+    /// digit, between `.` or `-`, as in `app.3f9a1c2b.js`) is cached for ever. Off unless asked, since a name like
+    /// `report-20240101.csv` can change.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.embedded().hashed_names()
+    /// ```
+    fn hashed_names(self): StaticFiles {
+        let mut out = self
+        out.hashed = true
+        out
+    }
+
+    /// How long a file not cached for ever is fresh, 0 (revalidate each time) unless set.
     ///
     /// ```
     /// let _ = turnip.StaticFiles.embedded().max_age(3600)
@@ -263,7 +278,7 @@ StaticFiles {
         let found = looked.plain.take()?
         let name = segments[segments.len() - 1].clone()
         let versioned = req.query("v") == Option.Some(found.tag.clone())
-        let cache = if versioned || has_hash(name.as_str()) {
+        let cache = if versioned || (self.hashed && has_hash(name.as_str())) {
             FOREVER.to_string()
         } else if name.ends_with(".html") {
             "no-cache".to_string()
@@ -625,8 +640,13 @@ priv fn is_plain_name(name: str): bool {
     !is_device(name)
 }
 
-// `CON`, `NUL.txt`, `com1 .log`: Windows opens a device for these in any directory.
-priv fn is_device(name: str): bool {
+/// Whether Windows opens a device for this file name in any directory: `CON`, `NUL.txt`, `com1 .log`, `CONIN$`.
+///
+/// ```
+/// assert(turnip.static_files.is_device("con .txt"))
+/// assert(!turnip.static_files.is_device("console.txt"))
+/// ```
+fn is_device(name: str): bool {
     let stem = match name.find('.') {
         Option.Some(dot) => name[0..dot],
         Option.None => name,
@@ -661,7 +681,8 @@ priv fn has_extension(path: str): bool {
     name.contains(".")
 }
 
-// Whether the name carries a content hash: a part of 8 to 64 hex digits, with a digit, between `.` or `-`.
+// Whether the name carries a content hash: a part of 8 to 64 hex digits, with a letter and a digit, between `.` or
+// `-`.
 priv fn has_hash(name: str): bool {
     let Option.Some(dot) = name.rfind('.') else {
         return false
@@ -670,7 +691,7 @@ priv fn has_hash(name: str): bool {
     for piece in name[0..dot].split(".") {
         for part in piece.split("-") {
             // The bare stem is not a hash.
-            if !first && part.len() >= 8 && part.len() <= 64 && is_hex_with_digit(part) {
+            if !first && part.len() >= 8 && part.len() <= 64 && is_hash(part) {
                 return true
             }
             first = false
@@ -679,16 +700,19 @@ priv fn has_hash(name: str): bool {
     false
 }
 
-priv fn is_hex_with_digit(text: str): bool {
+priv fn is_hash(text: str): bool {
     let mut digit = false
+    let mut letter = false
     for b in text.bytes() {
         if b >= 48 && b <= 57 {
             digit = true
-        } else if !((b >= 97 && b <= 102) || (b >= 65 && b <= 70)) {
+        } else if (b >= 97 && b <= 102) || (b >= 65 && b <= 70) {
+            letter = true
+        } else {
             return false
         }
     }
-    digit
+    digit && letter
 }
 
 // The `q` a client gives a coding in thousandths, 0 when it does not take it.

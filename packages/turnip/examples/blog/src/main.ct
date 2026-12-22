@@ -8,14 +8,9 @@ use turnip.{
     App,
     Authenticate,
     Identity,
-    Layer,
     LoginThrottle,
     MemorySessionStore,
-    Next,
     PasswordHasher,
-    Redirect,
-    Request,
-    Response,
     SessionGuard,
     SessionLayer,
     StaticFiles,
@@ -44,19 +39,6 @@ fn signed_in(id: str): Option<Identity> {
     Option.Some(Identity.new(id))
 }
 
-/// A browser that must sign in is sent to the sign-in page rather than shown a 401.
-struct SignInRedirect {}
-
-SignInRedirect : Layer {
-    fn handle(&self, req: &mut Request, next: &Next): Response {
-        let response = next.run(req)
-        if response.status().code == 401 && req.prefers_html() {
-            return Redirect.to("/login").to_response()
-        }
-        response
-    }
-}
-
 /// The pages' templates and assets are built into the program, so it runs from any folder.
 fn assets(): StaticFiles {
     StaticFiles.embedded().file("blog.css", embed("public/blog.css"))
@@ -79,7 +61,7 @@ fn app(): App {
         .new()
         .layer(SessionLayer.new(MemorySessionStore.new(10000)))
         .layer(Authenticate.new().guard<Identity, SessionGuard<Identity>>(SessionGuard<Identity>.new(signed_in)))
-        .layer(SignInRedirect {})
+        .login_redirect("/login") // A browser that must sign in is sent to the sign-in page rather than shown a 401.
         .views(views())
         .assets("/assets", assets())
         .database<sqlite.Options>(db.Dialect.Sqlite, connector)
@@ -100,7 +82,6 @@ fn main(): Result<()> {
 // ----- tests -------------------------------------------------------------------------------------------------------
 
 use crypto
-use turnip.TestResponse
 
 // A cheap hash for tests; `replace` puts it where the recommended one was.
 fn client(): TestClient {
@@ -108,15 +89,8 @@ fn client(): TestClient {
     TestClient.new(app().set("database.url", "test.db").replace(cheap))
 }
 
-// The token a page put in its form, which the next post sends back.
-fn token_of(page: &TestResponse): String {
-    let text = page.text()
-    let after = text.split("name=\"_csrf\" value=\"").nth(1).expect("the page has a form").to_string()
-    after.split("\"").nth(0).expect("the value is quoted").to_string()
-}
-
 fn sign_up(client: &TestClient, name: str) {
-    let token = token_of(&client.get("/signup").send().expect_status(200))
+    let token = client.csrf()
     let _ = client
         .post("/signup")
         .form(
@@ -133,7 +107,7 @@ fn sign_up(client: &TestClient, name: str) {
 }
 
 fn publish(client: &TestClient, title: str, body: str) {
-    let token = token_of(&client.get("/posts/new").send().expect_status(200))
+    let token = client.csrf()
     let _ = client
         .post("/posts")
         .form([("_csrf", token.as_str()), ("title", title), ("body", body)])
@@ -146,8 +120,8 @@ test "sign up, write, edit, and delete a post" {
     sign_up(&client, "ada")
     let _ = client.get("/").send().expect_contains("Welcome!").expect_contains("Sign out ada")
     publish(&client, "First", "<script>alert(1)</script>")
-    let shown = client.get("/posts/1").send().expect_contains("Published.").expect_contains("&lt;script&gt;")
-    let token = token_of(&shown)
+    let _ = client.get("/posts/1").send().expect_contains("Published.").expect_contains("&lt;script&gt;")
+    let token = client.csrf()
     let _ = client
         .post("/posts/1")
         .form([("_csrf", token.as_str()), ("title", "Second"), ("body", "new text")])
@@ -161,7 +135,7 @@ test "sign up, write, edit, and delete a post" {
 test "a failed validation brings the form back with what was typed" {
     let client = client()
     sign_up(&client, "ada")
-    let token = token_of(&client.get("/posts/new").send())
+    let token = client.csrf()
     let _ = client
         .post("/posts")
         .form([("_csrf", token.as_str()), ("title", ""), ("body", "kept text")])
@@ -182,10 +156,10 @@ test "only the author changes a post" {
     let ada = client()
     sign_up(&ada, "ada")
     publish(&ada, "Mine", "text")
-    let _ = ada.post("/logout").form([("_csrf", token_of(&ada.get("/").send()).as_str())]).send().expect_status(303)
+    let _ = ada.post("/logout").form([("_csrf", ada.csrf().as_str())]).send().expect_status(303)
     sign_up(&ada, "eve")
     let _ = ada.get("/posts/1/edit").send().expect_status(403)
-    let token = token_of(&ada.get("/posts/new").send())
+    let token = ada.csrf()
     let _ = ada.post("/posts/1/delete").form([("_csrf", token.as_str())]).send().expect_status(403)
     let _ = ada.get("/posts/1").send().expect_status(200)
 }
@@ -194,9 +168,9 @@ test "a visitor is sent to sign in, and a wrong password says nothing about the 
     let client = client()
     let _ = client.get("/posts/new").header("Accept", "text/html").send().expect_header("Location", "/login")
     sign_up(&client, "ada")
-    let _ = client.post("/logout").form([("_csrf", token_of(&client.get("/").send()).as_str())]).send()
+    let _ = client.post("/logout").form([("_csrf", client.csrf().as_str())]).send()
     for name in ["ada", "nobody"] {
-        let token = token_of(&client.get("/login").send())
+        let token = client.csrf()
         let _ = client
             .post("/login")
             .form([("_csrf", token.as_str()), ("username", name), ("password", "wrong password")])

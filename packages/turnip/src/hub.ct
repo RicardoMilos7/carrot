@@ -6,6 +6,9 @@ use std.sync.Mutex
 
 use db.DbError
 use redis
+use websocket.{CloseCode, Message}
+
+use ws.{Socket, SocketSender}
 
 /// What happens to a message for a member whose queue is full.
 ///
@@ -289,6 +292,46 @@ Member<T> where T: Send {
         match self.queue.try_recv() {
             TryRecv.Value(value) => Option.Some(value),
             TryRecv.Empty | TryRecv.Closed => Option.None,
+        }
+    }
+}
+
+Member<String> {
+    /// Connects this member to a socket until the client leaves: what the room publishes is sent to it as text, and
+    /// `on_text` is given each text message it sends. Neither direction polls. The member leaves the room on return.
+    ///
+    /// ```
+    /// fn chat(rooms: turnip.Hub<String>, socket: turnip.Socket) {
+    ///     let member = rooms.join("lobby")
+    ///     member.relay(socket, |text: String| {
+    ///         let _ = rooms.publish("lobby", text)
+    ///     })
+    /// }
+    /// ```
+    fn relay<F: FnMut(String)>(self, socket: Socket, on_text: F) {
+        let mut on_text = on_text
+        let (receiver, sender) = socket.split()
+        let mut receiver = receiver
+        let mut closer = sender.clone()
+        let queue = self.queue.clone()
+        let writer = spawn(|| { forward(self, sender) })
+        while let Option.Some(message) = receiver.recv() {
+            if let Message.Text(text) = message {
+                on_text(text)
+            }
+        }
+        // Ends the writer's wait for the next message.
+        queue.close()
+        closer.close(CloseCode.Normal, "bye")
+        writer.join()
+    }
+}
+
+priv fn forward(member: Member<String>, sender: SocketSender) {
+    let mut out = sender
+    while let Option.Some(text) = member.recv() {
+        if !out.send_text(text.as_str()) {
+            break
         }
     }
 }

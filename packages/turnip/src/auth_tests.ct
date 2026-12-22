@@ -318,14 +318,43 @@ test "too many wrong passwords wait, per key" {
     let clock = Clock.manual(0)
     let throttle = LoginThrottle.new(3, 60).clock(clock.clone())
     for _ in 0..3 {
-        assert(throttle.check("ana").is_ok())?
-        throttle.failed("ana")
+        assert(throttle.attempt("ana").is_ok())?
     }
-    let refused = throttle.check("ana").unwrap_err()
+    let refused = throttle.attempt("ana").unwrap_err()
     assert_eq(refused.status.code, 429)?
-    assert(throttle.check("bo").is_ok())?
+    assert(throttle.attempt("bo").is_ok())?
     clock.advance(60000)
-    assert(throttle.check("ana").is_ok())?
+    assert(throttle.attempt("ana").is_ok())?
+}
+
+test "tries running at once cannot pass the limit" {
+    let throttle = LoginThrottle.new(3, 60)
+    let mut tasks = List<JoinHandle<bool>>.new()
+    for _ in 0..40 {
+        let shared = throttle.clone()
+        tasks.push(spawn(|| {
+                let allowed = shared.attempt("ana").is_ok()
+                sleep(Duration.from_millis(100))
+                allowed
+            }))
+    }
+    let mut allowed: usize = 0
+    while let Option.Some(task) = tasks.pop() {
+        if task.join() {
+            allowed = allowed + 1
+        }
+    }
+    assert_eq(allowed, 3 as usize)?
+}
+
+test "the throttle table stays bounded when every key has several tries" {
+    let throttle = LoginThrottle.new(5, 60)
+    for i in 0..11000 {
+        let key = format("k{}", i)
+        let _ = throttle.attempt(key.as_str())
+        let _ = throttle.attempt(key.as_str())
+    }
+    assert(throttle.len() <= 10000, "{}", throttle.len())?
 }
 
 test "only paths of this application are safe redirects" {

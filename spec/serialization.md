@@ -650,6 +650,10 @@ unless the impl gives it a path through the error it returns. A format that want
 method for that shape; the format package's own tests pin its messages, the way the test format's messages are pinned
 here.
 
+A reader of nested input recurses once per level, so it bounds the depth: `json.Parser` refuses more than 100 nested
+arrays and objects. `Parser.limit_depth(n)` changes that, and `Parser.limit_stack(bytes)` also refuses a level that
+would take the reader's stack use past `bytes`, measured as it goes, for types whose `deserialize` needs large frames.
+
 ## SER16. Not yet
 
 These are deferred and are not to be implemented early:

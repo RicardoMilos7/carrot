@@ -18,6 +18,7 @@ use annotations.{
     put,
     query,
     route,
+    route_name,
     routes,
     value,
 }
@@ -459,7 +460,11 @@ interface Controller {
                 )
                 def.controller = Self.name.to_string()
                 def.handler_name = m.name.clone()
-                def.name = format("{}.{}", Self.name, m.name).to_lowercase()
+                def.name = if m.has<route_name>() {
+                    m.get<route_name>().unwrap().name.to_string()
+                } else {
+                    format("{}.{}", controller_name<Self>(), m.name)
+                }
                 def.doc = match m.doc {
                     Option.Some(d) => Option.Some(d),
                     Option.None => Option.None,
@@ -497,9 +502,10 @@ interface Controller {
                     slots.push(slot)
                 }
                 describe_response<m.Return>(&mut def.meta.response)
+                // Outside in (TN8): the controller's layers, then the declarative annotations, then the method's.
+                add_controller_layers<Self>(resolver, &mut def)
                 apply_annotations<Self>(&m, &mut def)
                 deps.check(&mut *resolver, who.as_str())
-                add_controller_layers<Self>(resolver, &mut def)
                 if m.has<layer>() {
                     let a = m.get<layer>().unwrap()
                     push_layer<a.kind.Type>(resolver, &mut def)
@@ -604,5 +610,27 @@ priv fn add_controller_layers<C>(resolver: &mut Resolver, def: &mut RouteDef) {
 priv fn push_layer<L: Layer + Service + Send + Sync>(resolver: &mut Resolver, def: &mut RouteDef) {
     if let Option.Some(cell) = build_layer<L>(resolver) {
         def.layers.push(cell)
+    }
+}
+
+// The first part of a controller's route names: `#[route_name]`, or its type's name in lower case, without the module
+// and a `Controller` ending.
+priv fn controller_name<C>(): String {
+    if C.has<route_name>() {
+        return C.get<route_name>().unwrap().name.to_string()
+    }
+    let whole = C.name.to_lowercase()
+    let mut from: usize = 0
+    for i in 0..whole.len() {
+        if whole.as_bytes()[i] == 46 {
+            from = i + 1
+        }
+    }
+    let short = whole.as_str()[from..whole.len()]
+    let short = short.strip_suffix("controller") orelse short
+    if short.len() == 0 {
+        "controller".to_string()
+    } else {
+        short.to_string()
     }
 }

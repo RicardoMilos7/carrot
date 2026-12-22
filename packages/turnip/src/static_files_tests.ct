@@ -18,7 +18,8 @@ priv fn site(): TestClient {
     fs.write("site/.env", "SECRET".as_bytes()).unwrap()
     fs.write("site/.git/config", "SECRET".as_bytes()).unwrap()
     fs.write("outside.txt", "OUTSIDE".as_bytes()).unwrap()
-    TestClient.new(App.bare().assets("/s", StaticFiles.dir("site")))
+    fs.write("site/report-20240101.csv", "d".as_bytes()).unwrap()
+    TestClient.new(App.bare().assets("/s", StaticFiles.dir("site").hashed_names()))
 }
 
 test "a file is served with its type and validators, and conditions are honoured" {
@@ -358,4 +359,17 @@ test "the kept files stay within the limit, and only real files spelled as they 
     let (off, without) = cached("kept-off", Duration.from_secs(60), 0)
     let _ = without.get("/s/a.txt").send().expect_status(200)
     assert_eq(off.__cache_usage(), (0 as usize, 0 as usize))?
+}
+
+test "a name with a date is not a content hash, and hashed names are opt-in" {
+    let client = site()
+    assert_eq(
+        client.get("/s/report-20240101.csv").send().header("Cache-Control"),
+        Option.Some("public, max-age=0, must-revalidate"),
+    )?
+    let plain = TestClient.new(App.bare().assets("/s", StaticFiles.embedded().file("app.3f9a1c2b.js", "js")))
+    assert_eq(
+        plain.get("/s/app.3f9a1c2b.js").send().header("Cache-Control"),
+        Option.Some("public, max-age=0, must-revalidate"),
+    )?
 }

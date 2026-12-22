@@ -2,7 +2,7 @@
 
 priv use errors.{HttpError, __io_failure}
 priv use headers.{Headers}
-priv use method.{Method}
+priv use method.{Method, __trim_ows}
 
 const MAX_HEAD_BYTES: usize = 65536
 const MAX_HEADERS: usize = 128
@@ -216,7 +216,7 @@ fn framing_of(method: &Method, status: u16, headers: &Headers): Result<Framing, 
             return Result.Err(__bad_response("the response has both Content-Length and Transfer-Encoding"))
         }
         let all = codings.join(",")
-        let last = all.as_str().rsplit_char(',').next().unwrap().trim()
+        let last = __trim_ows(all.as_str().rsplit_char(',').next().unwrap())
         if !last.eq_ignore_ascii_case("chunked") {
             return Result.Err(__bad_response("the Transfer-Encoding does not end in chunked"))
         }
@@ -229,7 +229,7 @@ fn framing_of(method: &Method, status: u16, headers: &Headers): Result<Framing, 
     let mut agreed: Option<u64> = Option.None
     for field in lengths.iter() {
         for piece in field.as_str().split_char(',') {
-            let n = __parse_length(piece.trim())?
+            let n = __parse_length(__trim_ows(piece))?
             match agreed {
                 Option.Some(first) => {
                     if first != n {
@@ -588,7 +588,7 @@ priv fn __parse_chunk_size(line: str): Result<u64, HttpError> {
         Option.Some(at) => line[0..at],
         Option.None => line,
     }
-    let digits = size_text.trim()
+    let digits = __trim_ows(size_text)
     if digits.len() == 0 {
         return Result.Err(HttpError.BadBody("a chunk size is missing".to_string()))
     }
@@ -843,11 +843,11 @@ fn request_framing_of(headers: &Headers): Result<Framing, HttpError> {
         let mut saw_chunked = false
         for raw in tes {
             for part in raw.split(",") {
-                let token = part.trim().to_lowercase()
+                let token = __trim_ows(part)
                 if token.len() == 0 {
                     continue
                 }
-                if token == "chunked" {
+                if token.eq_ignore_ascii_case("chunked") {
                     if saw_chunked {
                         return Result.Err(HttpError.InvalidRequest("duplicate chunked Transfer-Encoding".to_string()))
                     }
@@ -869,7 +869,7 @@ fn request_framing_of(headers: &Headers): Result<Framing, HttpError> {
         let mut expected: Option<u64> = Option.None
         for raw in cls {
             for part in raw.split(",") {
-                let n = __parse_length(part.trim())?
+                let n = __parse_length(__trim_ows(part))?
                 match expected {
                     Option.None => { expected = Option.Some(n) }
                     Option.Some(prev) => {

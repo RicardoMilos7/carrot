@@ -376,6 +376,27 @@ priv fn functions(env: &mut Environment, routes: Shared<RwLock<Routes>>, assets:
     })
 }
 
+// The literal first arguments of the `url_for` calls in a template.
+priv fn url_for_names(source: str): List<String> {
+    let mut out = List<String>.new()
+    let mut first = true
+    for part in source.split("url_for(") {
+        if first {
+            first = false
+            continue
+        }
+        let text = part.trim()
+        let mark = if text.starts_with("'") { '\'' } else { '"' }
+        let Option.Some(quoted) = text.strip_prefix(if mark == '"' { "\"" } else { "'" }) else {
+            continue
+        }
+        if let Option.Some(end) = quoted.find(mark) {
+            out.push(quoted[0..end].to_string())
+        }
+    }
+    out
+}
+
 // `url_for("users.show", "id", 3)`: the route's pattern with its parameters filled in, percent-encoded.
 priv fn url_of(routes: &Routes, args: &List<Value>): Result<Value, String> {
     if args.len() % 2 != 1 {
@@ -413,6 +434,22 @@ priv fn url_of(routes: &Routes, args: &List<Value>): Result<Value, String> {
 }
 
 ViewEngine {
+    // A problem for each `url_for` with a literal name that no route has. A name the template computes is checked
+    // when the page is rendered.
+    fn __unknown_routes(&self, names: &List<String>): List<String> {
+        self.cell.read(|cell| {
+            let mut problems = List<String>.new()
+            for (file, source) in cell.loaded.sources.iter() {
+                for wanted in url_for_names(source.as_str()).iter() {
+                    if !names.contains(&wanted) {
+                        problems.push(format("{}: no route is named `{}`", file, wanted))
+                    }
+                }
+            }
+            problems
+        })
+    }
+
     // Parses `sources` and checks that every template they name and every function they call exists.
     priv fn compile(
         &self,
@@ -421,6 +458,9 @@ ViewEngine {
         problems: &mut List<String>,
     ): Environment {
         let mut env = Environment.html()
+        // A form nobody has sent has no earlier input and no errors: `old.x` and `errors.x` are empty on it.
+        env.allow_missing("old")
+        env.allow_missing("errors")
         functions(&mut env, self.routes.clone(), self.assets.clone(), self.asset_prefix.as_str())
         for (name, source) in sources.iter() {
             if let Result.Err(e) = env.add(name.as_str(), source.as_str()) {

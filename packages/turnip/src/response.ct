@@ -7,6 +7,7 @@ use json
 
 use cookies.Cookie
 use errors.{Error, json_string}
+use handlers.{describe_response}
 use route_meta.ResponseMeta
 use shapes.{Schema, response_schema_of}
 use statuses.Status
@@ -420,6 +421,89 @@ Json<T> : IntoResponse where T: Serialize {
 
     fn describe_response(meta: &mut ResponseMeta) {
         meta.set("application/json", response_schema_of<T>())
+    }
+}
+
+/// A response of the kind `R` with a status or headers chosen by the handler. The OpenAPI schema stays `R`'s; a
+/// status that never changes is better said by `#[status]`, which the document shows.
+///
+/// ```
+/// use std.serialize.Serialize
+/// use turnip.{Json, Reply}
+/// struct P : Serialize { n: u32 }
+/// let app = turnip.App.new().post("/", || {
+///     Json(P { n: 1 }).status(turnip.Status.CREATED).header("Location", "/1")
+/// })
+/// let _ = turnip.TestClient.new(app).post("/").send().expect_status(201).expect_header("Location", "/1")
+/// ```
+struct Reply<R> {
+    priv inner: R,
+    priv chosen: Option<Status>,
+    priv extra: List<(String, String)>,
+}
+
+Json<T> where T: Serialize {
+    /// This body with another status.
+    ///
+    /// ```
+    /// let _ = turnip.Json(1).status(turnip.Status.CREATED)
+    /// ```
+    fn status(self, status: Status): Reply<Json<T>> {
+        Reply<Json<T>> { inner: self, chosen: Option.Some(status), extra: List<(String, String)>.new() }
+    }
+
+    /// This body with a header.
+    ///
+    /// ```
+    /// let _ = turnip.Json(1).header("Cache-Control", "no-store")
+    /// ```
+    fn header(self, name: str, value: str): Reply<Json<T>> {
+        let mut extra = List<(String, String)>.new()
+        extra.push((name.to_string(), value.to_string()))
+        Reply<Json<T>> { inner: self, chosen: Option.None, extra }
+    }
+}
+
+Reply<R> {
+    /// The status of the response.
+    ///
+    /// ```
+    /// let _ = turnip.Json(1).header("X-A", "b").status(turnip.Status.ACCEPTED)
+    /// ```
+    fn status(self, status: Status): Reply<R> {
+        let mut out = self
+        out.chosen = Option.Some(status)
+        out
+    }
+
+    /// Adds a header.
+    ///
+    /// ```
+    /// let _ = turnip.Json(1).status(turnip.Status.OK).header("X-A", "b")
+    /// ```
+    fn header(self, name: str, value: str): Reply<R> {
+        let mut out = self
+        out.extra.push((name.to_string(), value.to_string()))
+        out
+    }
+}
+
+Reply<R> : IntoResponse where R: IntoResponse {
+    fn to_response(self): Response {
+        let chosen = self.chosen
+        let extra = self.extra
+        let mut out = self.inner.to_response()
+        if let Option.Some(status) = chosen {
+            out.set_status(status)
+        }
+        for (name, value) in extra.iter() {
+            out.add_header(name.as_str(), value.as_str())
+        }
+        out
+    }
+
+    fn describe_response(meta: &mut ResponseMeta) {
+        describe_response<R>(meta)
     }
 }
 

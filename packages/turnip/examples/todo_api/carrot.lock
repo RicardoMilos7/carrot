@@ -90,7 +90,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:3cb1326fe83d503888ede07193631d6f086028307310d51f7eee96c14dc4463f"
+checksum = "sha256:20c6160fa467f95ab66d4d05170974af0d30b4a9428c9d493dbf9e07a5ff15bf"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -111,7 +111,7 @@ dependencies = []
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:cd69ebc392d655a399de07bfe2ee5ebee27bfb6061f8c5bfd8e177b24a040047"
+checksum = "sha256:3002c0e94ddb46a2a0c6258777a9bc1c6855bd90b52f54eeb55c6034e12bbcd3"
 dependencies = []
 
 [[package]]
@@ -228,7 +228,7 @@ dependencies = ["linux", "macos", "windows"]
 name = "template"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0d5d9029705c7c2eae65a486fd5226d0522ff2323c27b39e2907cb378236ea76"
+checksum = "sha256:46ba25c28c9a60df085a8ef3f14bca8463883df0028ca9dc21bb4f292af96574"
 dependencies = ["html", "json"]
 
 [[package]]
@@ -254,8 +254,8 @@ dependencies = []
 name = "turnip"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:405c603e5566c244fd384324f920b39283bc18c44ae738124f97a61a0ce5da5d"
-dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "tempfile", "template", "tls", "url", "uuid", "websocket"]
+checksum = "sha256:c32e43e571d54a5b460d799c298f606076a5c53689fc0e7c932a813a2d84d8f7"
+dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "sqlite", "tempfile", "template", "tls", "url", "uuid", "websocket"]
 
 [[package]]
 name = "unicode"

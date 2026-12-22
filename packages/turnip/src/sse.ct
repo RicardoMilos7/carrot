@@ -2,6 +2,7 @@
 // response with keep-alive comments. When the client goes away, or the server shuts down, the source is closed, so a
 // producer finds out by its next send.
 
+priv use app.{HANDLER_STACK}
 use std.marker.Send
 use std.serialize.Serialize
 
@@ -340,11 +341,11 @@ Sse {
         let channel = Channel<SseEvent>.bounded(16)
         let sender = SseSender { channel: channel.clone() }
         let done = channel.clone()
-        let task = spawn(|| {
+        let producer = task.spawn_with_stack(HANDLER_STACK, || {
             run(state, sender)
             done.close()
         })
-        Sse.new(Spawned { channel, task, joined: false })
+        Sse.new(Spawned { channel, task: producer, joined: false })
     }
 
     /// How long the stream may be silent before a comment keeps it open (15 seconds unless set).

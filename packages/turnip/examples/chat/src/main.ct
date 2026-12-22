@@ -12,7 +12,6 @@ use turnip.{
     Response,
     SlowPolicy,
     Socket,
-    SocketSender,
     Sse,
     SseEvent,
     SsePoll,
@@ -22,7 +21,6 @@ use turnip.{
     get,
     routes,
 }
-use websocket.{CloseCode, Message}
 
 const MAX_MESSAGE: usize = 500
 
@@ -58,34 +56,14 @@ fn checked(what: str, name: str): Result<(), Error> {
     Result.Ok(())
 }
 
-// Sends what is published in the room to one client, until it is gone.
-fn forward(member: Member<String>, sender: SocketSender) {
-    let mut out = sender
-    loop {
-        match member.recv_timeout(Duration.from_millis(200)) {
-            TryRecv.Value(text) => if !out.send_text(text.as_str()) { break }
-            TryRecv.Empty => if out.is_closed() { break }
-            TryRecv.Closed => break,
-        }
-    }
-}
-
 fn converse(rooms: Hub<String>, room: String, name: String, socket: Socket) {
     let member = rooms.join(room.as_str())
-    let (mut receiver, sender) = socket.split()
-    let mut closer = sender.clone()
-    let writer = spawn(|| forward(member, sender))
     say(&rooms, room.as_str(), name.as_str(), "joined")
-    while let Option.Some(message) = receiver.recv() {
-        match message {
-            Message.Text(text) => if text.len() > 0 && text.len() <= MAX_MESSAGE {
-                say(&rooms, room.as_str(), name.as_str(), text.as_str())
-            }
-            _ => {}
+    member.relay(socket, |text: String| {
+        if text.len() > 0 && text.len() <= MAX_MESSAGE {
+            say(&rooms, room.as_str(), name.as_str(), text.as_str())
         }
-    }
-    closer.close(CloseCode.Normal, "bye")
-    writer.join()
+    })
     say(&rooms, room.as_str(), name.as_str(), "left")
 }
 

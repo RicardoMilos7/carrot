@@ -22,6 +22,7 @@ use turnip.{
     matches_field,
     pattern,
     post,
+    route_name,
     routes,
 }
 
@@ -46,9 +47,7 @@ struct Accounts : Service {
 
 Accounts {
     fn stored_hash(&self, username: str): Result<Option<String>, Error> {
-        let rows = self.db
-            .get()
-            .query("SELECT hash FROM users WHERE name = ?", [db.Value.from(username)].to_list().as_slice())?
+        let rows = self.db.get().query("SELECT hash FROM users WHERE name = ?", [db.Value.from(username)])?
         match rows.into_rows().into_iter().next() {
             Option.Some(row) => Result.Ok(Option.Some(row.text_named("hash")?)),
             Option.None => Result.Ok(Option.None),
@@ -59,9 +58,7 @@ Accounts {
     fn create(&self, username: str, password: str): Result<bool, Error> {
         let hash = self.hasher.get().hash(password).map_err(|why| Error.internal(why.as_str()))?
         let values = [db.Value.from(username), db.Value.from(hash.as_str())]
-        let done = self.db
-            .get()
-            .execute("INSERT OR IGNORE INTO users (name, hash) VALUES (?, ?)", values.to_list().as_slice())?
+        let done = self.db.get().execute("INSERT OR IGNORE INTO users (name, hash) VALUES (?, ?)", values)?
         Result.Ok(done.rows_affected == 1)
     }
 
@@ -76,7 +73,7 @@ Accounts {
     }
 }
 
-#[routes("/")]
+#[routes("/"), route_name("accounts")]
 struct AccountPages : Controller {
     accounts: Shared<Accounts>,
     throttle: Shared<LoginThrottle>,
@@ -95,17 +92,17 @@ AccountPages {
             Result.Err(rejected) => {
                 flash.invalid(&rejected)
                 flash.keep_input(req)
-                return Result.Ok(Redirect.to("/signup"))
+                return Result.Ok(Redirect.to(req.path_to("accounts.signup_form", [])?.as_str()))
             }
         }
         if !self.accounts.get().create(input.username.as_str(), input.password.as_str())? {
             flash.error("That name is taken.")
             flash.keep_input(req)
-            return Result.Ok(Redirect.to("/signup"))
+            return Result.Ok(Redirect.to(req.path_to("accounts.signup_form", [])?.as_str()))
         }
         login(req, &Identity.new(input.username.as_str()))
         flash.success("Welcome!")
-        Result.Ok(Redirect.to("/"))
+        Result.Ok(Redirect.to(req.path_to("posts.index", [])?.as_str()))
     }
 
     #[get("/login")]
@@ -117,22 +114,21 @@ AccountPages {
     fn sign_in(&self, form: Form<SignIn>, flash: Flash, req: &Request): Result<Redirect, Error> {
         let name = form.value.username.as_str()
         let throttle = self.throttle.get()
-        throttle.check(name)?
+        throttle.attempt(name)?
         if !self.accounts.get().check(name, form.value.password.as_str())? {
-            throttle.failed(name)
             flash.error("Wrong name or password.")
             flash.keep_input(req)
-            return Result.Ok(Redirect.to("/login"))
+            return Result.Ok(Redirect.to(req.path_to("accounts.login_form", [])?.as_str()))
         }
         throttle.succeeded(name)
         login(req, &Identity.new(name))
         flash.success("Signed in.")
-        Result.Ok(Redirect.to("/"))
+        Result.Ok(Redirect.to(req.path_to("posts.index", [])?.as_str()))
     }
 
     #[post("/logout")]
-    fn sign_out(&self, req: &Request): Redirect {
+    fn sign_out(&self, req: &Request): Result<Redirect, Error> {
         logout(req)
-        Redirect.to("/")
+        Result.Ok(Redirect.to(req.path_to("posts.index", [])?.as_str()))
     }
 }

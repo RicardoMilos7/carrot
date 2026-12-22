@@ -177,14 +177,31 @@ test "a decompression bomb is refused at the expanded size" {
     client.post("/").header("Content-Encoding", "snappy").text("x").send().expect_status(415)
 }
 
+test "zstd and brotli bombs are refused too" {
+    let app = App.bare().layer(Decompress.new(1000)).post("/", |t: Text| { format("{}", t.value.len()) })
+    let client = TestClient.new(app)
+    for coding in ["br", "zstd"] {
+        let small = squeeze_as("a".repeat(900).as_str(), coding)
+        client.post("/").header("Content-Encoding", coding).bytes(small.as_slice()).send().expect_text("900")
+        let bomb = squeeze_as("a".repeat(20000000).as_str(), coding)
+        assert(bomb.len() < 100000, "{}", bomb.len())?
+        client.post("/").header("Content-Encoding", coding).bytes(bomb.as_slice()).send().expect_status(413)
+        client.post("/").header("Content-Encoding", coding).text("not packed").send().expect_status(400)
+    }
+}
+
 priv fn squeeze(text: str): List<u8> {
+    squeeze_as(text, "gzip")
+}
+
+priv fn squeeze_as(text: str, coding: str): List<u8> {
     let app = App
         .bare()
         .provide<String>(text.to_string())
         .layer(Compress.new().min_size(1))
         .get("/", |t: Shared<String>| { (*t.get()).clone() })
-    let response = TestClient.new(app).get("/").header("Accept-Encoding", "gzip").send()
-    response.body.clone()
+    let response = TestClient.new(app).get("/").header("Accept-Encoding", coding).send()
+    response.expect_header("Content-Encoding", coding).body.clone()
 }
 
 test "conditional requests answer 304 and 412" {
@@ -353,4 +370,40 @@ test "trace logs one line per request with the pattern and no secrets" {
     let line = lines[0].as_str()
     assert(line.contains("/users/:id") && line.contains("4bf92f3577b34da6a3ce929d0e0e4736"), "{line}")?
     assert(!line.contains("hunter") && !line.contains("/users/42"), "{line}")?
+}
+
+test "a Forwarded header from the client does not override what the proxy wrote" {
+    let app = App
+        .bare()
+        .set("server.trusted_proxies", "127.0.0.1")
+        .get("/", |who: ClientInfo| { format("{} {} {}", who.ip, who.scheme, who.host) })
+    let client = TestClient.new(app)
+    let _ = client
+        .get("/")
+        .header("Host", "a.test")
+        .header("Forwarded", "for=10.9.9.9;proto=https;host=evil.example")
+        .header("X-Forwarded-For", "203.0.113.9")
+        .send()
+        .expect_text("203.0.113.9 http a.test")
+    let standard = TestClient.new(
+        App
+            .bare()
+            .set("server.trusted_proxies", "127.0.0.1")
+            .set("server.forwarded_headers", "forwarded")
+            .get("/", |who: ClientInfo| { who.ip }),
+    )
+    let _ = standard
+        .get("/")
+        .header("Forwarded", "for=203.0.113.9")
+        .header("X-Forwarded-For", "10.9.9.9")
+        .send()
+        .expect_text("203.0.113.9")
+}
+
+test "a limit above one request a microsecond does not divide by zero" {
+    let rate = Rate.per_seconds(4294967295, 1)
+    let (decision, tat) = gcra(0, rate, 1000)
+    assert(decision.allowed)?
+    let (again, _) = gcra(tat, rate, 1000)
+    assert(again.allowed)?
 }

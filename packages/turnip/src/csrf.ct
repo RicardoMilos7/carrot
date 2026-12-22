@@ -2,6 +2,7 @@
 // `Origin` and `Sec-Fetch-Site` checks. The token travels in `X-CSRF-Token` or the form field `_csrf`.
 
 use std.encoding
+use std.sync.Mutex
 
 use crypto
 
@@ -11,6 +12,7 @@ use cookies_jar.CookieKeys
 use errors.Error
 use forms.form_pairs
 use layers.{Layer, Next}
+use multipart.{Multipart, ReadParts}
 use request.Request
 use response.Response
 use statuses.Status
@@ -64,24 +66,53 @@ fn is_unsafe(method: &http.Method): bool {
 
 /// The token sent with a request: the header, else the `_csrf` field of a form body.
 ///
+/// A `multipart/form-data` body is read and parsed here, within the multipart limits, so the handler never runs before
+/// the check; the `Multipart` extractor then takes the parts already read. A streamed body of a route that does not
+/// take `Multipart` is left alone, so such a route needs the header.
+///
 /// ```
-/// let req = turnip.Request.test("POST", "/", [("X-CSRF-Token", "t")])
-/// assert_eq(turnip.csrf.sent_token(&req), Option.Some("t".to_string()))
+/// let mut req = turnip.Request.test("POST", "/", [("X-CSRF-Token", "t")])
+/// assert_eq(turnip.csrf.sent_token(&mut req).unwrap(), Option.Some("t".to_string()))
 /// ```
-fn sent_token(req: &Request): Option<String> {
+fn sent_token(req: &mut Request): Result<Option<String>, Error> {
     if let Option.Some(value) = req.header("X-CSRF-Token") {
-        return Option.Some(value.to_string())
+        return Result.Ok(Option.Some(value.to_string()))
     }
-    if !(req.media_type() orelse "").eq_ignore_ascii_case("application/x-www-form-urlencoded") {
-        return Option.None
-    }
-    let text = String.from_utf8_lossy(req.body())
-    for (name, value) in form_pairs(text.as_str()).iter() {
-        if name.as_str() == FIELD {
-            return Option.Some(value.clone())
+    let kind = (req.media_type() orelse "").to_string()
+    if kind.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        let text = String.from_utf8_lossy(req.body())
+        for (name, value) in form_pairs(text.as_str()).iter() {
+            if name.as_str() == FIELD {
+                return Result.Ok(Option.Some(value.clone()))
+            }
         }
+        return Result.Ok(Option.None)
     }
-    Option.None
+    if !kind.eq_ignore_ascii_case("multipart/form-data") {
+        return Result.Ok(Option.None)
+    }
+    if let Option.Some(read) = req.get<ReadParts>() {
+        return Result.Ok(read.cell.get().lock(|m|: Option<String> {
+                    match *m {
+                        Option.Some(form) => form.field(FIELD),
+                        Option.None => Option.None,
+                    }
+                }))
+    }
+    let takes_parts = match req.route() {
+        Option.Some(def) => match def.meta.body {
+            Option.Some(body) => body.content_type.as_str() == "multipart/form-data",
+            Option.None => false,
+        }
+        Option.None => false,
+    }
+    if req.is_streamed() && !takes_parts {
+        return Result.Ok(Option.None)
+    }
+    let form = Multipart.from_request(&*req, "")?
+    let token = form.field(FIELD)
+    req.insert(ReadParts { cell: Shared.new(Mutex.new(Option.Some(form))) })
+    Result.Ok(token)
 }
 
 // The host of `scheme://host[:port]`.
@@ -93,7 +124,8 @@ priv fn authority(origin: str): str {
     }
 }
 
-/// Why a browser's request comes from another site, or `None`: an `Origin` that is neither this host nor in `trusted`,
+/// Why a browser's request comes from another site, or `None`: an `Origin` that is neither this host (with `https` when
+/// the request has it) nor in `trusted`,
 /// or `Sec-Fetch-Site: cross-site` without a trusted `Origin`. Requests without those headers (not from a browser)
 /// pass, and are left to the token.
 ///
@@ -115,7 +147,10 @@ fn cross_site(req: &Request, trusted: &List<String>): Option<String> {
         }
     }
     let info = client_info(req)
-    if !cross && authority(origin).eq_ignore_ascii_case(info.host.as_str()) {
+    // A page served over plain HTTP, which a network attacker can write, is not this `https` site. The other way round
+    // is let pass: behind a proxy that ends TLS and is not trusted, the request looks like plain HTTP.
+    let downgraded = info.scheme.as_str() == "https" && (origin.get(0, 7) orelse "").eq_ignore_ascii_case("http://")
+    if !cross && !downgraded && authority(origin).eq_ignore_ascii_case(info.host.as_str()) {
         return Option.None
     }
     Option.Some("the request comes from another origin".to_string())
@@ -277,7 +312,10 @@ Csrf : Layer {
             if let Option.Some(why) = cross_site(&*req, &self.trusted) {
                 return rejected(why.as_str())
             }
-            let sent = sent_token(&*req)
+            let sent = match sent_token(req) {
+                Result.Ok(sent) => sent,
+                Result.Err(refused) => return Response.from_error(refused),
+            }
             let ok = matching(&mine, &sent)
             if !ok {
                 return rejected("the CSRF token is missing or wrong")

@@ -497,6 +497,11 @@ Session {
             })
     }
 
+    // Why the store could not be asked, if it could not.
+    priv fn failure(&self): Option<String> {
+        self.state.get().lock(|s| { s.failed.clone() })
+    }
+
     // Saves what changed. `Ok` is the cookie to send, if any.
     priv fn commit(&self): Result<Option<Cookie>, String> {
         let store = self.store.get()
@@ -637,7 +642,15 @@ SessionLayer : Layer {
             if had_cookie {
                 let expected = session.get<String>(csrf.FIELD)
                 let live = session.is_live()
-                let ok = csrf.matching(&expected, &csrf.sent_token(&*req))
+                // Without the session there is no token to compare, so the request cannot be let through.
+                if let Option.Some(why) = session.failure() {
+                    return unavailable(why.as_str())
+                }
+                let sent = match csrf.sent_token(req) {
+                    Result.Ok(sent) => sent,
+                    Result.Err(refused) => return Response.from_error(refused),
+                }
+                let ok = csrf.matching(&expected, &sent)
                 if live && !ok {
                     return csrf.rejected("the CSRF token is missing or wrong")
                 }

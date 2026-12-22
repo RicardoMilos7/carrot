@@ -15,6 +15,7 @@ use request.Request
 use response.Response
 use route_meta.{ParamMeta, ParamSource}
 use statuses.Status
+use validate_absent.{read_json}
 
 // The two queues that stand for the connection when there is no socket (`TestRequest.websocket`).
 struct MemoryPeer {
@@ -559,7 +560,7 @@ priv fn parse<T: Deserialize>(message: Message): Result<T, Error> {
     let Message.Text(text) = message else {
         return Result.Err(Error.bad_request("expected a text message"))
     }
-    match json.from_str<T>(text.as_str()) {
+    match read_json<T>(text.as_str()) {
         Result.Ok(value) => Result.Ok(value),
         Result.Err(e) => Result.Err(Error.bad_request(format("{}", e).as_str())),
     }

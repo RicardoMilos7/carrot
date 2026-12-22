@@ -29,6 +29,36 @@ use request.Request
 use response.Response
 use route_meta.BodyPolicy
 
+/// What a query takes for its `?` parameters: an array, a `List`, or a slice of `db.Value`.
+///
+/// ```
+/// use db
+/// fn one(database: &turnip.Db, id: i64): Result<usize, db.DbError> {
+///     Result.Ok(database.query("SELECT * FROM notes WHERE id = ?", [db.Value.from(id)])?.len())
+/// }
+/// ```
+interface SqlParams {
+    fn __values(&self): List<Value>
+}
+
+[Value; N] : SqlParams {
+    fn __values(&self): List<Value> {
+        self.to_list()
+    }
+}
+
+[Value] : SqlParams {
+    fn __values(&self): List<Value> {
+        self.to_list()
+    }
+}
+
+List<Value> : SqlParams {
+    fn __values(&self): List<Value> {
+        (*self).clone()
+    }
+}
+
 /// A database of any `db` driver, behind a pool: `Shared<Db>` in the container after `App.database`. Its SQL writes
 /// parameters as `?` for every dialect.
 ///
@@ -103,9 +133,10 @@ Db {
     ///     Result.Ok(database.execute("DELETE FROM notes", List<db.Value>.new().as_slice())?.rows_affected)
     /// }
     /// ```
-    fn execute(&self, sql: str, params: [Value]): Result<ExecResult, DbError> {
+    fn execute<P: SqlParams>(&self, sql: str, params: P): Result<ExecResult, DbError> {
         let mut conn = self.connect()?
-        conn.execute(self.sql(sql).as_str(), params)
+        let values = params.__values()
+        conn.execute(self.sql(sql).as_str(), values.as_slice())
     }
 
     /// Runs a query.
@@ -116,9 +147,10 @@ Db {
     ///     Result.Ok(database.query("SELECT id FROM notes", List<db.Value>.new().as_slice())?.len())
     /// }
     /// ```
-    fn query(&self, sql: str, params: [Value]): Result<Rows, DbError> {
+    fn query<P: SqlParams>(&self, sql: str, params: P): Result<Rows, DbError> {
         let mut conn = self.connect()?
-        conn.query(self.sql(sql).as_str(), params)
+        let values = params.__values()
+        conn.query(self.sql(sql).as_str(), values.as_slice())
     }
 
     /// Whether a connection answers; the health check of `App.database`.
@@ -250,13 +282,14 @@ Tx {
     ///     Result.Ok(())
     /// }
     /// ```
-    fn execute(&self, sql: str, params: [Value]): Result<ExecResult, DbError> {
+    fn execute<P: SqlParams>(&self, sql: str, params: P): Result<ExecResult, DbError> {
         let text = placeholders(self.dialect, sql)
+        let values = params.__values()
         self.conn.get().lock(|held|: Result<ExecResult, DbError> {
                 if held.is_empty() {
                     return Result.Err(DbError.Closed)
                 }
-                held[0].execute(text.as_str(), params)
+                held[0].execute(text.as_str(), values.as_slice())
             })
     }
 
@@ -268,13 +301,14 @@ Tx {
     ///     Result.Ok(format("{}", tx.query("SELECT id FROM notes", List<db.Value>.new().as_slice())?.len()))
     /// }
     /// ```
-    fn query(&self, sql: str, params: [Value]): Result<Rows, DbError> {
+    fn query<P: SqlParams>(&self, sql: str, params: P): Result<Rows, DbError> {
         let text = placeholders(self.dialect, sql)
+        let values = params.__values()
         self.conn.get().lock(|held|: Result<Rows, DbError> {
                 if held.is_empty() {
                     return Result.Err(DbError.Closed)
                 }
-                held[0].query(text.as_str(), params)
+                held[0].query(text.as_str(), values.as_slice())
             })
     }
 
@@ -287,7 +321,7 @@ Tx {
     ///     Result.Ok(format("{}", row.is_some()))
     /// }
     /// ```
-    fn query_opt(&self, sql: str, params: [Value]): Result<Option<Row>, DbError> {
+    fn query_opt<P: SqlParams>(&self, sql: str, params: P): Result<Option<Row>, DbError> {
         let rows = self.query(sql, params)?
         if rows.is_empty() {
             return Result.Ok(Option.None)

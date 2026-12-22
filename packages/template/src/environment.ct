@@ -28,6 +28,8 @@ struct Environment {
     html: bool,
     /// An undefined variable is an error (the default); when off it prints as nothing.
     strict: bool,
+    // The variables `allow_missing` named.
+    priv optional: List<String>,
     /// A directory to read a template from when its name is not added: `dir/name`.
     dir: Option<String>,
     priv functions: List<Function>,
@@ -40,6 +42,7 @@ Environment {
             templates: List<Template>.new(),
             html: true,
             strict: true,
+            optional: List<String>.new(),
             dir: Option.None,
             functions: List<Function>.new(),
         }
@@ -51,6 +54,7 @@ Environment {
             templates: List<Template>.new(),
             html: false,
             strict: true,
+            optional: List<String>.new(),
             dir: Option.None,
             functions: List<Function>.new(),
         }
@@ -101,6 +105,33 @@ Environment {
             }
         }
         Result.Err("the function `{name}` is not defined")
+    }
+
+    /// Lets a strict environment read a missing member of the variable `name` as an empty string, as a form's earlier
+    /// input and its errors are read on a form nobody has sent. `is defined` and `default` still see it as missing.
+    ///
+    /// ```
+    /// # use template
+    /// let mut env = template.Environment.text()
+    /// env.allow_missing("old")
+    /// let ctx = template.Context.new().with("old", template.Value.Map(List<(String, template.Value)>.new()))
+    /// assert_eq(env.render_str("[{{{{ old.title }}}}]", &ctx).unwrap(), String.from("[]"))
+    /// ```
+    fn allow_missing(&mut self, name: str) {
+        self.optional.push(name.to_string())
+    }
+
+    // Whether `path`, as `old.title`, is a member of a variable that may be missing.
+    fn allows_missing(&self, path: str): bool {
+        for name in self.optional.iter() {
+            if path.starts_with(name.as_str()) && path.len() > name.len() {
+                let next = path.as_bytes()[name.len()]
+                if next == 46 || next == 91 {
+                    return true
+                }
+            }
+        }
+        false
     }
 
     /// Chooses whether an undefined variable is an error.

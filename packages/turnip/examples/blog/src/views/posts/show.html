@@ -7,7 +7,7 @@
   <p class="text">{{ post.body }}</p>
 </article>
 {% if user and user.id == post.author %}
-  <a href="/posts/{{ post.id }}/edit">Edit</a>
-  <form method="post" action="/posts/{{ post.id }}/delete">{{ csrf_field }}<button>Delete</button></form>
+  <a href="{{ url_for("posts.edit_form", "id", post.id) }}">Edit</a>
+  <form method="post" action="{{ url_for("posts.delete", "id", post.id) }}">{{ csrf_field }}<button>Delete</button></form>
 {% endif %}
 {% endblock %}

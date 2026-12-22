@@ -469,6 +469,12 @@ struct Parser {
     priv strict_integers: bool,
     priv enums: List<EnumFrame>,
     priv frames: List<ReaderFrame>,
+    priv max_depth: usize,
+    // 0 means the stack is not watched.
+    priv max_stack: usize,
+    // Where on the stack each open container was entered, and the most one level has taken so far.
+    priv marks: List<usize>,
+    priv step: usize,
 }
 
 Parser {
@@ -488,7 +494,69 @@ Parser {
             strict_integers: false,
             enums: List<EnumFrame>.new(),
             frames: List<ReaderFrame>.new(),
+            max_depth: 100,
+            max_stack: 0,
+            marks: List<usize>.new(),
+            step: 0,
         }
+    }
+
+    /// Refuses arrays and objects nested more than `depth` deep (100 unless set, like `Limits.default`).
+    ///
+    /// ```
+    /// # use json
+    /// let mut parser = json.Parser.new("[[[1]]]")
+    /// parser.limit_depth(2)
+    /// assert(List<List<List<i32>>>.deserialize(&mut parser).is_err())
+    /// ```
+    fn limit_depth(&mut self, depth: usize) {
+        self.max_depth = depth
+    }
+
+    /// Refuses a container when reading it would take the task's stack more than `bytes` below where the outermost one
+    /// was read. A level of a derived `Deserialize` can take hundreds of KiB in a debug build, so a depth limit alone
+    /// does not keep a recursive type inside a stack; what one level takes is measured as the input is read. Leave at
+    /// least as much again free below `bytes`. 0, the default, does not watch the stack.
+    ///
+    /// ```
+    /// # use json
+    /// let mut parser = json.Parser.new("[[1]]")
+    /// parser.limit_stack(1)
+    /// assert(List<List<i32>>.deserialize(&mut parser).is_err())
+    /// ```
+    fn limit_stack(&mut self, bytes: usize) {
+        self.max_stack = bytes
+    }
+
+    // Called before a container is opened.
+    priv fn enter(&mut self): Result<(), DeError> {
+        let depth = self.frames.len()
+        if depth >= self.max_depth {
+            return Result.Err(self.fail("arrays and objects are nested too deeply"))
+        }
+        if self.max_stack == 0 {
+            return Result.Ok(())
+        }
+        let marker: u8 = 0
+        let here = unsafe { (&marker as CPtr<u8>) as usize }
+        if depth < self.marks.len() {
+            self.marks[depth] = here
+        } else {
+            self.marks.push(here)
+        }
+        if depth == 0 {
+            return Result.Ok(())
+        }
+        // The stack grows down.
+        let above = self.marks[depth - 1]
+        if above > here && above - here > self.step {
+            self.step = above - here
+        }
+        let used = if self.marks[0] > here { self.marks[0] - here } else { 0 }
+        if used + self.step > self.max_stack {
+            return Result.Err(self.fail("arrays and objects are nested too deeply for the stack"))
+        }
+        Result.Ok(())
     }
 
     /// Checks that no non-whitespace text is left.
@@ -1053,6 +1121,7 @@ Parser : Deserializer {
 
     fn begin_seq(&mut self): Result<(), DeError> {
         self.expect_byte(91, "expected an array")?
+        self.enter()?
         self.frames.push(ReaderFrame { kind: 0, close: 93, first: true, names: List<String>.new() })
         Result.Ok(())
     }
@@ -1068,6 +1137,7 @@ Parser : Deserializer {
 
     fn begin_map(&mut self): Result<(), DeError> {
         self.expect_byte(123, "expected an object")?
+        self.enter()?
         self.frames.push(ReaderFrame { kind: 1, close: 125, first: true, names: List<String>.new() })
         Result.Ok(())
     }
@@ -1087,6 +1157,7 @@ Parser : Deserializer {
 
     fn begin_struct(&mut self, name: str): Result<(), DeError> {
         self.expect_byte(123, "expected an object")?
+        self.enter()?
         self.frames.push(ReaderFrame { kind: 1, close: 125, first: true, names: List<String>.new() })
         Result.Ok(())
     }
@@ -1141,6 +1212,7 @@ Parser : Deserializer {
             return Result.Err(self.fail("expected a variant name"))
         }
         self.pos = self.pos + 1
+        self.enter()?
         self.frames.push(ReaderFrame { kind: 1, close: 125, first: true, names: List<String>.new() })
         self.enums[i].object = true
         let name = self.read_string()?
@@ -1175,6 +1247,7 @@ Parser : Deserializer {
         }
         if arity > 1 {
             self.expect_byte(91, "expected an array")?
+            self.enter()?
             self.frames.push(ReaderFrame { kind: 0, close: 93, first: true, names: List<String>.new() })
         }
         Result.Ok(())

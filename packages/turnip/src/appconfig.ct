@@ -2,7 +2,8 @@
 // winning.
 
 use std.env
-use std.serialize.Deserialize
+use std.reflect.TypeKind
+use std.serialize.{Deserialize, default}
 
 use config
 use config.{ConfigLoader, ConfigNode, ConfigSchema, ConfigTree, Origin}
@@ -11,6 +12,7 @@ use dotenv
 use annotations.settings
 use multipart.MultipartLimits
 use params.FromParam
+use shapes.IsOption
 
 /// Which profile runs: `dev`, `test`, or `release`.
 ///
@@ -140,6 +142,8 @@ struct AppConfig {
     priv files: List<String>,
     priv dotenv: List<(String, String)>,
     priv code: List<(String, String)>,
+    // What `App.default_setting` gave: used where nothing else has the key.
+    priv fallbacks: List<(String, String)>,
     // What did not parse.
     priv problems: List<String>,
     // Whether process variables are read; `TestClient` can turn it off.
@@ -160,6 +164,7 @@ AppConfig {
             files: List<String>.new(),
             dotenv: List<(String, String)>.new(),
             code: List<(String, String)>.new(),
+            fallbacks: List<(String, String)>.new(),
             problems: List<String>.new(),
             use_env: false,
         }
@@ -272,6 +277,20 @@ AppConfig {
         self.multipart_limits()
     }
 
+    /// The value of `key` where nothing else gives one.
+    ///
+    /// ```
+    /// let mut config = turnip.AppConfig.empty()
+    /// config.set_default("mail.from", "a@example.test")
+    /// assert_eq(config.get("mail.from"), Option.Some("a@example.test".to_string()))
+    /// config.set("mail.from", "b@example.test")
+    /// assert_eq(config.get("mail.from"), Option.Some("b@example.test".to_string()))
+    /// ```
+    fn set_default(&mut self, key: str, value: str) {
+        self.fallbacks.push((key.to_string(), value.to_string()))
+        self.multipart_limits()
+    }
+
     priv fn lookup_text(&self, name: str): Option<String> {
         if self.use_env {
             if let Option.Some(value) = env.get(name) {
@@ -312,8 +331,41 @@ AppConfig {
     fn get(&self, key: str): Option<String> {
         match self.overridden(key) {
             Option.Some(value) => Option.Some(value),
-            Option.None => self.tree.get_str(key),
+            Option.None => match self.tree.get_str(key) {
+                Option.Some(value) => Option.Some(value),
+                Option.None => self.fallback(key),
+            }
         }
+    }
+
+    priv fn fallback(&self, key: str): Option<String> {
+        let mut found: Option<String> = Option.None
+        for (name, value) in self.fallbacks.iter() {
+            if name.as_str() == key {
+                found = Option.Some(value.clone())
+            }
+        }
+        found
+    }
+
+    /// Why `key` has no value, with every place it was looked for in.
+    ///
+    /// ```
+    /// let why = turnip.AppConfig.empty().missing("mail.from")
+    /// assert(why.contains("mail.from") && why.contains("`TURNIP_MAIL__FROM`") && why.contains("test profile"))
+    /// ```
+    fn missing(&self, key: str): String {
+        let mut places = String.new()
+        for file in self.files.iter() {
+            places.push_str(format("`{}`, ", file).as_str())
+        }
+        format(
+            "configuration key `{}` is not set in the {} profile: looked in {}the variable `{}` (also in `.env`), and `App.set` and `App.default_setting`",
+            key,
+            self.profile.name(),
+            places,
+            env_name(key),
+        )
     }
 
     /// `key` parsed as a `T`, or `default` when it is not set.
@@ -346,6 +398,20 @@ AppConfig {
         for (field, value) in overlay.iter() {
             vars.push((env_name(format("{}.{}", key, field).as_str()), value.clone()))
         }
+        for (name, value) in self.fallbacks.iter() {
+            let prefix = format("{}.", key)
+            if !name.starts_with(prefix.as_str()) || self.tree.get_str(name.as_str()).is_some() {
+                continue
+            }
+            let field = name.as_str()[prefix.len()..name.len()]
+            let mut given = false
+            for (other, _) in overlay.iter() {
+                given = given || other.as_str() == field
+            }
+            if !given {
+                vars.push((env_name(name.as_str()), value.clone()))
+            }
+        }
         let tree = if vars.len() == 0 { self.tree.clone() } else { self.build_tree(vars)? }
         let node = match tree.get(key) {
             Option.Some(node) => node,
@@ -353,8 +419,32 @@ AppConfig {
         }
         match ConfigTree.from_node(node).into<T>() {
             Result.Ok(value) => Result.Ok(value),
-            Result.Err(e) => Result.Err(format("configuration section `{}`: {}", key, e)),
+            Result.Err(e) => {
+                let absent = self.absent_fields<T>(key, &tree)
+                if absent.len() == 0 {
+                    Result.Err(format("configuration section `{}`: {}", key, e))
+                } else {
+                    Result.Err(absent)
+                }
+            }
         }
+    }
+
+    // `missing` for each field of `T` that has to be given and is not, or nothing.
+    priv fn absent_fields<T>(&self, key: str, tree: &ConfigTree): String {
+        let mut out = String.new()
+        if T.kind == TypeKind.Struct {
+            for f in T.fields {
+                let dotted = format("{}.{}", key, f.name)
+                if !implements<f.Type, IsOption>() && !f.has<default>() && tree.get(dotted.as_str()).is_none() {
+                    if out.len() > 0 {
+                        out.push_str("; ")
+                    }
+                    out.push_str(self.missing(dotted.as_str()).as_str())
+                }
+            }
+        }
+        out
     }
 
     priv fn multipart_limits(&mut self) {

@@ -3,7 +3,7 @@
 
     CARROT=path/to/carrot python3 tests/turnip/examples_smoke.py [example ...]
 
-Each example is built (debug, see RELEASE), started on a free port in an empty directory, asked for its main path and one
+Each example is built (debug), started on a free port in an empty directory, asked for its main path and one
 failure, and stopped by its pid. Only the standard library is used.
 """
 import base64
@@ -24,10 +24,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 EXAMPLES = os.path.join(ROOT, "packages", "turnip", "examples")
 
 
+HANDED_OUT = set()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port nothing listens on, and not one handed out before: Windows may give the same one twice."""
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port not in HANDED_OUT:
+            HANDED_OUT.add(port)
+            return port
 
 
 def check(condition, message):
@@ -290,18 +298,11 @@ def read(path):
         return f.read()[-3000:]
 
 
-# A debug build of `oauth_login` overflows the 256 KiB stack of the connection's task in `OAuthLogin.finish` ("panic:
-# stack overflow" on GET /callback), so it is built with --release until that is fixed.
-RELEASE = {"oauth_login"}
-
-
 def run(carrot, name, work):
     directory = os.path.join(work, name)
     os.makedirs(directory)
     binary = os.path.join(directory, name + (".exe" if os.name == "nt" else ""))
     command = [carrot, "build", os.path.join(EXAMPLES, name), "-o", binary]
-    if name in RELEASE:
-        command.append("--release")
     built = subprocess.run(command, capture_output=True, text=True, timeout=600)
     check(built.returncode == 0, f"build failed:\n{built.stdout}{built.stderr}")
     port = free_port()

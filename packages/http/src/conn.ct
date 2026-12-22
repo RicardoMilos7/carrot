@@ -86,6 +86,9 @@ priv fn __line_too_long(bytes: [u8], from: usize, limit: usize): bool {
     false
 }
 
+// How many empty lines before a request line are skipped.
+priv const __MAX_BLANK_LINES: usize = 8
+
 priv fn __after(timeout: Option<Duration>): Option<Instant> {
     match timeout {
         Option.Some(d) => Instant.now().checked_add(d),
@@ -143,19 +146,28 @@ Connection {
     fn read_head(&mut self, state: &__State, handled: usize): Head {
         let config = &state.config
         let mut scanned = self.start
-        let mut deadline: Option<Instant> = Option.None
+        // One deadline covers the whole head, the empty lines before it included, so that they cannot put it off. A
+        // connection kept open waits `idle_timeout` for the first byte of its next request.
+        let mut deadline = __after(if handled == 0 { config.header_read_timeout } else { config.idle_timeout })
+        let mut arrived = handled == 0
+        let mut skipped: usize = 0
         let mut started = false
         loop {
+            if self.pending() > 0 && !arrived {
+                arrived = true
+                deadline = __after(config.header_read_timeout)
+            }
             // RFC 9112 asks a server to skip empty lines before a request line.
             while self.pending() >= 2 && self.buf[self.start] == 13 && self.buf[self.start + 1] == 10 {
                 self.start = self.start + 2
                 scanned = self.start
+                skipped = skipped + 1
+            }
+            if skipped > __MAX_BLANK_LINES {
+                return Head.Refused(400, "too many empty lines before the request".to_string())
             }
             if self.pending() > 0 {
-                if !started {
-                    started = true
-                    deadline = __after(config.header_read_timeout)
-                }
+                started = true
                 let end = __head_end(self.buf.as_slice(), self.start, scanned, config.parse_mode)
                 scanned = self.buf.len()
                 if __line_too_long(self.buf.as_slice(), self.start, config.max_request_line) {
@@ -182,14 +194,7 @@ Connection {
             let before = self.start
             self.compact()
             scanned = scanned - before
-            let waiting = if started {
-                deadline
-            } else if handled == 0 {
-                __after(config.header_read_timeout)
-            } else {
-                __after(config.idle_timeout)
-            }
-            match self.fill(state, !started, waiting) {
+            match self.fill(state, !started, deadline) {
                 Result.Ok(0) => {
                     if !started {
                         return Head.Close

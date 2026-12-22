@@ -63,18 +63,26 @@ A handler that panics ends the process (`spec/tasks.md`, TK8). Run the server un
 
 A handler returns `()` (204), an `IntoResponse` type, `(Status, T)`, `Option<T>` (`None` is 404), or
 `Result<T, E>` with `E: IntoError`. `Error` is rendered as `application/problem+json`, or as a page for a client that
-prefers HTML. The cause of a 5xx is logged and shown only in the `dev` profile.
+prefers HTML. The cause of a 5xx is logged and shown only in the `dev` profile. `App.on_error` may return `Option.None`
+to keep that answer, and `App.login_redirect("/login")` sends a browser with a 401 there.
+
+`Json(item).status(Status.CREATED).header("Location", url)` sets a status or a header and keeps the OpenAPI schema.
+A controller `Posts` names its routes `posts.show` and so on (`#[route_name]` changes it); `req.path_to(name, params)`
+and the template function `url_for` build their paths.
+
+A query or a form leaves out the names it has no field for (`#[deny_unknown_fields]` refuses them); a JSON body refuses
+them unless `json.ignore_unknown_fields` is set.
 
 ## Configuration
 
 `turnip.toml`, `turnip.<profile>.toml`, `.env`, `TURNIP_*` variables (`TURNIP_SERVER__PORT`), and `App.set`, later
-winning. `spec/turnip.md` TN17 lists the keys. A `struct X : Settings` with `#[settings("mail")]` binds a section, and
+winning; `App.default_setting` gives a value they override. `spec/turnip.md` TN17 lists the keys. A `struct X : Settings` with `#[settings("mail")]` binds a section, and
 `#[value("mail.from")]` fills one field of a service or a controller.
 
 ## Testing
 
 `TestClient.new(app)` sends requests with no socket and keeps cookies. `app.replace<T>(fake)` puts a fake in the
-container, and `acting_as(user)` signs requests in. See `examples/hello`.
+container, `acting_as(user)` signs requests in, and `client.csrf()` gives a token for a form. See `examples/hello`.
 
 ## Layers, sessions, and sign-in
 

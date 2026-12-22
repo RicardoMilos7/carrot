@@ -1,6 +1,8 @@
 // `multipart/form-data` (RFC 7578), read as the body arrives: a file part larger than the memory threshold goes to a
 // temporary file, so an upload is never held whole in memory.
 
+use std.sync.Mutex
+
 use tempfile.TempFile
 
 use errors.Error
@@ -124,7 +126,7 @@ Part {
     /// part.save(path.as_str()).unwrap()
     /// assert_eq(io.read_to_string(path.as_str()).unwrap().as_str(), "x")
     /// ```
-    fn save(&mut self, path: str): Result<(), IoError> {
+    fn save(&self, path: str): Result<(), IoError> {
         match self.file {
             Option.Some(f) => fs.copy_file(f.path(), path).map(|_n: u64|: () {}),
             Option.None => fs.write(path, self.memory.as_slice()),
@@ -468,6 +470,11 @@ priv fn boundary_of(content_type: str): Option<String> {
     }
 }
 
+// The parts of a body the CSRF check had to read, kept for the `Multipart` extractor. A request is read once.
+struct ReadParts : Clone {
+    cell: Shared<Mutex<Option<Multipart>>>,
+}
+
 Multipart : FromRequest {
     fn from_request(req: &Request, _name: str): Result<Multipart, Error> {
         let kind = req.content_type() orelse ""
@@ -486,6 +493,11 @@ Multipart : FromRequest {
                     .new(Status.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Unsupported Media Type")
                     .with_detail("the body must be multipart/form-data"),
             )
+        }
+        if let Option.Some(read) = req.get<ReadParts>() {
+            if let Option.Some(form) = read.cell.get().lock(|m|: Option<Multipart> { m.take() }) {
+                return Result.Ok(form)
+            }
         }
         let limits = req.config().multipart
         let mut parser = MultipartParser.new(boundary.as_str(), limits)

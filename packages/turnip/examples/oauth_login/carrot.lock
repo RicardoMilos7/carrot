@@ -90,7 +90,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:3cb1326fe83d503888ede07193631d6f086028307310d51f7eee96c14dc4463f"
+checksum = "sha256:20c6160fa467f95ab66d4d05170974af0d30b4a9428c9d493dbf9e07a5ff15bf"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -111,7 +111,7 @@ dependencies = []
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:cd69ebc392d655a399de07bfe2ee5ebee27bfb6061f8c5bfd8e177b24a040047"
+checksum = "sha256:3002c0e94ddb46a2a0c6258777a9bc1c6855bd90b52f54eeb55c6034e12bbcd3"
 dependencies = []
 
 [[package]]
@@ -216,6 +216,13 @@ checksum = "sha256:27eeebbf818647a5cb4785ffa49ce28b2f34e75e805f8186a6c2fd9014bc0
 dependencies = []
 
 [[package]]
+name = "sqlite"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:85811bee133e0a6e0e73457d3fa6d75a860f32c4253a8f5c2614455ded4991bb"
+dependencies = ["db"]
+
+[[package]]
 name = "tempfile"
 version = "0.1.0"
 source = "official"
@@ -226,7 +233,7 @@ dependencies = ["linux", "macos", "windows"]
 name = "template"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0d5d9029705c7c2eae65a486fd5226d0522ff2323c27b39e2907cb378236ea76"
+checksum = "sha256:46ba25c28c9a60df085a8ef3f14bca8463883df0028ca9dc21bb4f292af96574"
 dependencies = ["html", "json"]
 
 [[package]]
@@ -247,8 +254,8 @@ dependencies = []
 name = "turnip"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:6ef8bf0b7fd6eb8511b6bb32bbbce5238d8ac97cf91a63078d6894e87fd5bac5"
-dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "tempfile", "template", "tls", "url", "uuid", "websocket"]
+checksum = "sha256:6e662f759c0cc9c7920390f9057a288af80e9f789fafcd938de7b65b871e024d"
+dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "sqlite", "tempfile", "template", "tls", "url", "uuid", "websocket"]
 
 [[package]]
 name = "unicode"

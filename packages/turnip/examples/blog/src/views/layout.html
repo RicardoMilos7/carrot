@@ -8,13 +8,13 @@
 </head>
 <body>
   <header>
-    <a href="/">Blog</a>
+    <a href="{{ url_for("posts.index") }}">Blog</a>
     {% if user %}
-      <a href="/posts/new">Write</a>
-      <form method="post" action="/logout">{{ csrf_field }}<button>Sign out {{ user.id }}</button></form>
+      <a href="{{ url_for("posts.new_form") }}">Write</a>
+      <form method="post" action="{{ url_for("accounts.sign_out") }}">{{ csrf_field }}<button>Sign out {{ user.id }}</button></form>
     {% else %}
-      <a href="/login">Sign in</a>
-      <a href="/signup">Sign up</a>
+      <a href="{{ url_for("accounts.login_form") }}">Sign in</a>
+      <a href="{{ url_for("accounts.signup_form") }}">Sign up</a>
     {% endif %}
   </header>
   <main>

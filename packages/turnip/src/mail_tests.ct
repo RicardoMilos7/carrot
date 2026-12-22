@@ -23,6 +23,14 @@ test "bad addresses and header injection are refused" {
     let mailer = Mailer.memory("a@b.test")
     assert(mailer.send(&Email.new("x", "s")).is_err())?
     assert(mailer.send(&Email.new("c@d.test", "s\r\nBcc: e@f.test")).is_err())?
+    for hostile in ["c@d.test\r\nBcc: e@f.test", "c@d.test\n", "Ana\r\nBcc: e@f.test <c@d.test>", "c@d.test\0"] {
+        assert(mailer.send(&Email.new(hostile, "s")).is_err())?
+        assert(mailer.send(&Email.new("c@d.test", "s").from(hostile)).is_err())?
+        assert(mailer.send(&Email.new("c@d.test", "s").reply_to(hostile)).is_err())?
+        assert(mailer.send(&Email.new("c@d.test", "s").cc(hostile)).is_err())?
+        assert(mailer.send(&Email.new("c@d.test", "s").bcc(hostile)).is_err())?
+        assert(mailer.send(&Email.new("c@d.test", hostile)).is_err())?
+    }
     assert(mailer.sent().is_empty())?
 }
 

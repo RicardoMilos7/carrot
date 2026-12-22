@@ -5,15 +5,17 @@ use testing.TestClient
 
 use annotations.{csrf_exempt, get, post, routes}
 use app.App
+use client.ClientInfo
 use clock.Clock
 use controller.Controller
 use cookies.Cookie
 use cookies_jar.CookieKeys
-use csrf.{Csrf, csrf_field}
+use csrf.{Csrf, cross_site, csrf_field}
+use multipart.Multipart
 use ratelimit.Rate
 use ratelimit_redis.RedisRateStore
 use request.Request
-use session.{Session, SessionChanges, SessionConfig, SessionLayer, SessionRecord}
+use session.{Session, SessionChanges, SessionConfig, SessionLayer, SessionRecord, SessionStore}
 use session_cookie.CookieSessionStore
 use session_memory.MemorySessionStore
 use session_redis.RedisSessionStore
@@ -381,4 +383,97 @@ test "the redis rate store runs the script and reads its four numbers" {
     })
     assert(seen[1].starts_with("EVALSHA "), "{}", seen[1])?
     assert(seen[1].ends_with(" 1 r:k 1000000 10000000 2"), "{}", seen[1])?
+}
+
+#[routes("/u")]
+struct Uploads : Controller {}
+
+Uploads {
+    #[post("/add")]
+    fn add(&self, form: Multipart, s: Session): String {
+        let n: i64 = (s.get<i64>("uploads") orelse 0) + 1
+        s.set("uploads", &n)
+        format("{} {}", n, form.field("title") orelse "".to_string())
+    }
+}
+
+test "the CSRF field of a multipart body is checked before the handler runs" {
+    let client = TestClient.new(
+        App
+            .bare()
+            .layer(SessionLayer.new(MemorySessionStore.new(10)))
+            .get("/token", |s: Session| { s.csrf_token() })
+            .controller<Uploads>(),
+    )
+    let token = client.get("/token").send().text()
+    client.post("/u/add").multipart([("title", "a")], [("f", "a.txt", "hi")]).send().expect_status(403)
+    client
+        .post("/u/add")
+        .multipart([("_csrf", "wrong"), ("title", "a")], [("f", "a.txt", "hi")])
+        .send()
+        .expect_status(403)
+    client
+        .post("/u/add")
+        .multipart([("title", "a"), ("_csrf", token.as_str())], [("f", "a.txt", "hi")])
+        .send()
+        .expect_status(200)
+        .expect_text("1 a")
+}
+
+struct Ran : Clone {
+    flag: Shared<AtomicBool>,
+}
+
+struct DownStore {}
+
+DownStore : SessionStore {
+    fn load(&self, _token: str): Result<Option<SessionRecord>, String> {
+        Result.Err("the store is down".to_string())
+    }
+
+    fn create(&self, _record: &SessionRecord, _ttl: i64): Result<String, String> {
+        Result.Err("the store is down".to_string())
+    }
+
+    fn update(&self, _token: str, _changes: &SessionChanges, _seen: i64, _ttl: i64): Result<Option<String>, String> {
+        Result.Err("the store is down".to_string())
+    }
+
+    fn delete(&self, _token: str): Result<(), String> {
+        Result.Err("the store is down".to_string())
+    }
+}
+
+test "an unreachable session store refuses a write instead of skipping the CSRF check" {
+    let ran = Shared<AtomicBool>.new(AtomicBool.new(false))
+    let client = TestClient.new(
+        App
+            .bare()
+            .layer(SessionLayer.new(DownStore {}))
+            .provide(Ran { flag: ran.clone() })
+            .post("/go", |seen: Shared<Ran>| { seen.get().flag.get().store(true) }),
+    )
+    client.post("/go").cookie("__Host-session", "x").send().expect_status(503)
+    assert(!ran.get().load())?
+}
+
+test "an http origin is another site to an https request" {
+    let trusted = List<String>.new()
+    let mut req = Request.test("POST", "/", [("Host", "a.test"), ("Origin", "http://a.test")])
+    assert(cross_site(&req, &trusted).is_none())?
+    req.insert(ClientInfo {
+        ip: "127.0.0.1".to_string(),
+        scheme: "https".to_string(),
+        host: "a.test".to_string(),
+        trusted_peer: false,
+    })
+    assert(cross_site(&req, &trusted).is_some())?
+    let mut secure = Request.test("POST", "/", [("Host", "a.test"), ("Origin", "https://a.test")])
+    secure.insert(ClientInfo {
+        ip: "127.0.0.1".to_string(),
+        scheme: "https".to_string(),
+        host: "a.test".to_string(),
+        trusted_peer: false,
+    })
+    assert(cross_site(&secure, &trusted).is_none())?
 }

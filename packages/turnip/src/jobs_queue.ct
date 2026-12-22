@@ -1,5 +1,6 @@
 // The queue of background jobs (TN19): registration of kinds, pushing, running with retries, and the workers.
 
+priv use app.{HANDLER_STACK}
 use std.atomic.{AtomicBool, AtomicI64}
 use std.marker.{Send, Sync}
 use std.random.Random
@@ -524,12 +525,9 @@ fn start_workers(queue: Shared<Queue>, app: Option<Shared<AppState>>) {
         for _ in 0..workers {
             let shared = queue.clone()
             let name = name.clone()
-            let app = match app {
-                Option.Some(state) => Option.Some(state.clone()),
-                Option.None => Option.None,
-            }
+            let app = app.clone()
             let _ = shared.get().loops.fetch_add(1)
-            let _ = spawn(|| {
+            let _ = task.spawn_with_stack(HANDLER_STACK, || {
                 while !shared.get().stopping.load() {
                     if !shared.get().work_one(name.as_str(), &app) {
                         sleep(Duration.from_millis(100))

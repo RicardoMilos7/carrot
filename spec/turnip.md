@@ -82,6 +82,14 @@ by implementing `FromRequest` or `FromParam`. A handler takes at most one parame
 wrong is still an error. A wrong `Content-Type` is 415 and malformed JSON is 400 with the line and column. An absent
 `Option` or `List` field of a `Query<T>` or `Form<T>` is `None` or empty.
 
+A query string and a form carry more than a handler reads, so a name `Query<T>` or `Form<T>` has no field (or `#[alias]`)
+for is left out; `#[deny_unknown_fields]` on `T` refuses it instead. A JSON body refuses an unknown member (400), as
+`spec/serialization.md` SER6 says, unless the setting `json.ignore_unknown_fields` is `true`, which leaves out the
+unknown members of structs at any depth (`#[deny_unknown_fields]` still refuses them).
+
+A form or a query string may have at most `forms.max_pairs` (1000) pairs; a form over it is 413 and a query string 400.
+Keys are indexed, so reading them takes time linear in their number.
+
 ## TN4. Request and response
 
 `Request` owns the parsed head and body (a streamed body is read on demand). Reads give views into it (`path()`, `header(name): Option<str>`, `param(name)`), so
@@ -89,7 +97,8 @@ a route that reads no header copies none. `Response` has a status, headers, and 
 a stream, or an upgrade.
 
 A handler returns `()` (204), a type implementing `IntoResponse` (`Response`, `String`, `Status`, `Json<T>`, `Html`,
-`Redirect`, `Stream`, `Bytes`, `Negotiated<T>`, `turnip.Error`, `FileResponse`, `Sse`, `ViewResponse`), `(Status, T)`, `Option<T>` (`None` is 404), and `Result<T, E>` for `E: IntoError`. `Negotiated<T>`
+`Redirect`, `Stream`, `Bytes`, `Negotiated<T>`, `turnip.Error`, `FileResponse`, `Sse`, `ViewResponse`, and `Reply<R>`,
+which `Json(x).status(s).header(n, v)` makes and which keeps `R`'s schema), `(Status, T)`, `Option<T>` (`None` is 404), and `Result<T, E>` for `E: IntoError`. `Negotiated<T>`
 answers JSON when `Accept` allows it, else 406. Another format is added by implementing `IntoResponse` for its own type.
 
 ## TN5. Errors
@@ -97,7 +106,9 @@ answers JSON when `Accept` allows it, else 406. Another format is added by imple
 `Error` carries a status, a stable `code`, a title, a detail, field errors, and a private cause. It is rendered as RFC 9457
 Problem Details (`application/problem+json`), or as an HTML page when the client prefers HTML. The cause of a 5xx is
 logged with the request ID and shown only in the `dev` profile. `?` converts `http.HttpError`, `DbError`, `IoError`,
-`json` errors, and `AnyError` (500). Users map their own with `IntoError`, or for the whole app with `App.on_error`.
+`json` errors, and `AnyError` (500). Users map their own with `IntoError`, or for the whole app with `App.on_error`,
+whose hook answers a `Response`, or an `Option<Response>` whose `None` keeps the usual answer. `App.login_redirect(path)`
+answers a 401 to a request that prefers HTML with a 303 to `path`, unless the hook answered.
 A handler that panics ends the process: a panic in any task stops the program (`spec/tasks.md`, TK8), and turnip cannot
 contain it. Return an `Error` for every failure that a request can cause, and run the server under a supervisor
 (systemd, a container restart policy, or a process manager) that starts it again.
@@ -111,12 +122,19 @@ nested routers, per-group layers, named routes, `url_for(name, params)`, host ro
 (`strict`, `redirect`, `ignore`; the key `router.trailing_slash`), and a fallback. A parameter is percent-decoded, and
 an encoded `/` (`%2F`) stays encoded, so it never splits a segment.
 
+A controller's route is named `<controller>.<method>`: the type's name in lower case without its module and a
+`Controller` ending, so `Posts.show` and `PostsController.show` are `posts.show`. `#[route_name("...")]` on the type
+replaces the first part and on a method the whole name. Two routes with one name stop the application at start-up, and
+so does a template that calls `url_for` with a literal name no route has. A handler looks a name up with
+`req.path_to(name, params)`, an `Error` (500) naming the route when there is none, or `req.url_for`, an `Option`.
+
 ## TN7. Dependency injection
 
 The container maps a type to one shared value. `App.provide(value)` registers a value (`provide<any I>(value)` registers
 it as an interface), `App.service<T>()` a `struct T : Service` whose fields are resolved by reflection, `App.factory(|r| ...)`
 anything else. A field or parameter `Shared<T>` is resolved by type; `#[value("mail.from")]` fields come from the
-configuration, and `struct X : Settings` with `#[settings("mail")]` binds a whole section. Everything is constructed in
+configuration, and `struct X : Settings` with `#[settings("mail")]` binds a whole section. A missing key stops the build
+with the key, the profile, the files, and the variable it was looked for in. Everything is constructed in
 `App.build`, so a request never looks anything up in the container by name. Request-scoped values go in
 `req.extensions()`, typed by their type. There is no global mutable state.
 
@@ -130,7 +148,7 @@ Layers wrap the app, a group, a controller, or one method: `App.layer(x)`, `#[la
 by the container; `#[layer(A, second: B, third: C)]` names up to three). The order is outside in, app to method, and a
 layer passes the request on with `next.run(req)`. Declarative forms: `#[timeout(ms: 500)]`,
 `#[rate_limit(limit: 60, per_seconds: 60)]`, `#[body_limit(bytes: ...)]`, `#[cache(seconds: 30)]`, `#[cors]`,
-`#[roles("admin")]`, `#[can("posts.edit")]`, `#[public]`. An annotation on the method overrides its controller's.
+`#[roles("admin")]`, `#[can("posts.edit")]`, `#[public]`. A controller's `#[layer]` types run outside every declarative annotation layer, the controller's and the method's, and a method's `#[layer]` inside them. An annotation on the method overrides its controller's.
 A route without layers pays nothing for them.
 
 ## TN9. Built-in layers (#691)
@@ -143,8 +161,10 @@ zstd, br), `Decompress`, `SecurityHeaders`, `RateLimit`, `ETag`, `CacheFor`, `Tr
 installs none. The body limit is not a layer of the default set: the server's `server.max_body_bytes` (1 MiB) holds for
 both, `#[body_limit]` changes it for a route, and `BodyLimit` adds a stricter one.
 
-- `X-Forwarded-*` and `Forwarded` are read right to left and only when the peer is in `server.trusted_proxies`; an incoming
-  `X-Request-Id` is kept only from such a peer and only if it is 8 to 128 characters of `[A-Za-z0-9-_.]`.
+- Forwarding headers are read right to left and only when the peer is in `server.trusted_proxies`. Exactly one family is
+  believed: `X-Forwarded-For`, `-Proto`, and `-Host`, or `Forwarded` when `server.forwarded_headers` is `forwarded`
+  (`TrustedProxies.read_forwarded`). The other is ignored, since a client can send whichever the proxy does not set. An
+  incoming `X-Request-Id` is kept only from such a peer and only if it is 8 to 128 characters of `[A-Za-z0-9-_.]`.
 - `Trace` reads and writes W3C `traceparent`, and logs one line per request (method, route pattern, status, time, request
   id, trace id, address; never the path, query, or headers) through a non-blocking sink, so workers do not queue on it. A
   full queue drops lines.
@@ -199,7 +219,10 @@ the later save wins for the same key. A destroyed session is not revived. A `Coo
 cannot revoke a cookie that was copied: it is good until it expires.
 
 CSRF: an unsafe method with a session cookie needs the session's token (`X-CSRF-Token` or the `_csrf` field) and must not
-come from another site (`Origin`, `Sec-Fetch-Site`). `Csrf` is the signed double-submit form for applications without
+come from another site (`Origin`, `Sec-Fetch-Site`; an `http://` origin is another site to an `https` request). A
+session store that cannot be read is 503, before the handler. Without the header, a `multipart/form-data` body is read and parsed
+whole, within the multipart limits, before the handler runs, and the `Multipart` extractor takes those parts; a route
+that streams the body another way can only be checked by the header. `Csrf` is the signed double-submit form for applications without
 sessions. `#[csrf_exempt]` opens a route; `csrf_field(req)` writes the hidden input.
 
 ## TN12. Authentication and authorization (#693)
@@ -213,7 +236,7 @@ go on methods and controllers, and a method's replace its controller's. `Gate` n
 `login` rotates the session and `logout` destroys it. `OAuthLogin` does the OIDC code flow with state (used once), nonce,
 PKCE, and a return path that must be this application's. `PasswordHasher` hashes with `crypto.password` (Argon2id) on an
 operating-system thread, at most a few at once, and says when to rehash. `RememberTokens` (selector and validator, only
-the hash kept, used once), `LoginThrottle`, `sign_url`/`verify_url`, and `issue_token`/`verify_token` (password reset,
+the hash kept, used once), `LoginThrottle` (`attempt` counts a try atomically before the password is checked, `succeeded` clears it; at most 10000 keys), `sign_url`/`verify_url`, and `issue_token`/`verify_token` (password reset,
 e-mail verification) complete the set. Secrets are compared in constant time.
 
 ## TN13. Pages and files (#694)
@@ -222,12 +245,14 @@ e-mail verification) complete the set. Secrets are compared in constant time.
 layouts, partials, and auto-escaping. Templates are checked when the app is built (a missing or broken one is an error with
 file and line), compiled once, and in the `dev` profile read again when a file changes. A page also reads `request`,
 `csrf_field`, `csrf_token`, `nonce`, `user`, `flash`, `errors`, `old`, the values of `Views.share`, and calls
-`url_for(route, name, value, ...)` and `asset(file)`; the view's own data wins. An htmx request (`HX-Request`, neither
+`url_for(route, name, value, ...)` and `asset(file)`; the view's own data wins. A member of `old` or `errors` that is
+not there, as on a form nobody has sent, reads as empty, so `old.title` and `{% if errors.title %}` need no guard (`is
+defined` and `default` still see it as missing). An htmx request (`HX-Request`, neither
 boosted nor restoring history) gets only the block `ViewResponse.partial` names.
 
 `StaticFiles.dir(path)` and `.embedded()`, registered with `App.assets(prefix, files)` or `App.spa(files)`: single and
 multiple `Range`s (at most 16; overlapping ones beyond the size give the whole file), `If-Range`, `ETag`,
-`Last-Modified`, conditional requests, immutable caching for hashed names and `?v=` URLs, precompressed `.br`, `.zst`, and
+`Last-Modified`, conditional requests, immutable caching for `?v=` URLs (from `url_of`) and, only after `hashed_names()`, for names a bundler gave a content hash (a date is not one), precompressed `.br`, `.zst`, and
 `.gz` siblings by q-value, index files, and a fallback page. A dot file, a Windows device name, a name with `:`, `\`, a
 trailing dot or space, and any path that resolves outside the root (symbolic links included) are not found. Files over
 64 KiB are streamed. Smaller files of a directory are kept in memory, `cache_bytes` in all (32 MiB by default, 0 for
@@ -245,7 +270,8 @@ halves (`Socket.split`). The `Origin` must be the request's host or an allowed o
 subprotocols, a message limit (1 MiB), pings (30 s), and an idle timeout (90 s) are set on the upgrade, and a server that
 shuts down closes with 1001. `Sse.channel`, `.iter`, and `.spawn(state, run)` stream events with keep-alive comments; a
 client that leaves ends a producer at its next send. `LastEventId` reads where to resume. `Hub<T>` is a broadcast with
-rooms, bounded queues, and `SlowPolicy` (drop oldest, drop newest, disconnect). `Broadcaster` fans out between servers;
+rooms, bounded queues, and `SlowPolicy` (drop oldest, drop newest, disconnect). `member.relay(socket, on_text)` connects
+a `Hub<String>` member to a WebSocket until the client leaves, waiting on neither side by polling. `Broadcaster` fans out between servers;
 `RedisBroadcaster` does it over Redis pub/sub.
 
 ## TN15. OpenAPI (#696)
@@ -264,21 +290,31 @@ serves.
 ## TN16. Testing (#697)
 
 `TestClient.new(app)` sends requests through the app with no socket: builders for JSON, forms, multipart, cookies, and
-a bearer token; a cookie jar; assertions that print the response when they fail; `app.replace<T>(fake)` for the
+a bearer token; a cookie jar; `client.csrf()`, a token the application's session or `Csrf` layer accepts; assertions that print the response when they fail; `app.replace<T>(fake)` for the
 container; `httpmock` for outbound calls. `acting_as(user)` signs every request in (TN12); `TestRequest.websocket()` and `.events()` drive TN14 without a socket.
 
 ## TN17. Configuration
 
 `App` reads, later wins: defaults, `turnip.toml`, `turnip.<profile>.toml`, `.env`, `TURNIP_*` environment variables, and
-code (`App.set(key, value)`). The variable for `server.port` is `TURNIP_SERVER__PORT`. Profiles are `dev`, `test`,
+code (`App.set(key, value)`). `App.default_setting(key, value)` gives a value in code that all of these override. The variable for `server.port` is `TURNIP_SERVER__PORT`. Profiles are `dev`, `test`,
 `release`: `App.profile`, else `TURNIP_PROFILE`, else `app.profile`, else `dev`. The keys of the core are
 `server.host`, `server.port`, `server.max_body_bytes`, `server.max_connections`, `server.max_requests_per_connection`,
 `server.header_timeout_ms`, `server.idle_timeout_ms`, `server.write_timeout_ms`, `server.body_timeout_ms`,
-`server.drain_timeout_ms`, `server.tls.cert`, `server.tls.key`, `router.trailing_slash`, `multipart.max_part_bytes`,
-`multipart.max_memory_bytes`, `multipart.max_parts`, and `health.enabled`. A setting that does not parse is a build
+`server.drain_timeout_ms`, `server.tls.cert`, `server.tls.key`, `server.http2`, `server.task_stack_bytes`, `server.trusted_proxies`,
+`server.forwarded_headers`, `forms.max_pairs`, `router.trailing_slash`, `multipart.max_part_bytes`,
+`multipart.max_memory_bytes`, `multipart.max_parts`, and `health.enabled`. `json.ignore_unknown_fields` is TN3's. A setting that does not parse is a build
 error.
 
 ## TN18. Operations
+
+Over TLS the server offers HTTP/2 and HTTP/1.1 by ALPN unless `server.http2` is `false`; without TLS it speaks HTTP/1.1
+only, unless `server.http2` is `true`, which serves HTTP/2 to a client that starts with its preface (`h2c` with prior
+knowledge). The request limits (header bytes and count, body size, timeouts) hold for both, and
+`server.max_requests_per_connection` is also the most streams of one HTTP/2 connection.
+
+The task of a request has a stack of `server.task_stack_bytes` (2 MiB). A JSON body nested deeper than 64 arrays and
+objects, or so deep that reading it would take more than half that stack, is 400; the same holds for WebSocket
+`recv_json`. Form and query decoding is flat.
 
 Graceful shutdown on SIGINT/SIGTERM (and Ctrl+C on Windows) with a drain deadline; `/health/live` and `/health/ready` with
 registered checks; `/metrics` when enabled; startup and shutdown hooks; TLS from the configuration; HTTP/2 when `http`
@@ -335,6 +371,7 @@ encoded, not signed, so a handler validates what it reads from it.
 
 **Files.** `Storage` (`LocalStorage`) puts, gets, deletes, and streams files under a directory. A key is checked, a
 path never leaves the directory (links included), writes are atomic, and `url` and `temporary_url` are signed.
+`LocalStorage.serve` answers a signed URL as a download, with `Range` and conditional requests as static files have them.
 
 ## TN21. Command line
 

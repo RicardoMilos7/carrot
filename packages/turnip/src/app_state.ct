@@ -212,16 +212,38 @@ priv fn add_after(list: &mut List<String>, existing: str, extra: str) {
     }
 }
 
+/// What an `on_error` hook answers: a `Response`, or an `Option<Response>` whose `None` asks for the usual answer.
+///
+/// ```
+/// use turnip.ErrorReply
+/// assert(turnip.Response.text("x").__reply().is_some())
+/// ```
+interface ErrorReply {
+    fn __reply(self): Option<Response>
+}
+
+Response : ErrorReply {
+    fn __reply(self): Option<Response> {
+        Option.Some(self)
+    }
+}
+
+Option<Response> : ErrorReply {
+    fn __reply(self): Option<Response> {
+        self
+    }
+}
+
 /// An `on_error` hook.
 ///
 /// ```
 /// let hook = turnip.ErrorHook {
-///     call: |_req: &turnip.Request, e: &turnip.Error|: turnip.Response { turnip.Response.new(e.status) },
+///     call: |_req: &turnip.Request, _e: &turnip.Error|: Option<turnip.Response> { Option.None },
 /// }
-/// assert_eq((hook.call)(&turnip.Request.test("GET", "/", []), &turnip.Error.not_found("")).status().code, 404)
+/// assert((hook.call)(&turnip.Request.test("GET", "/", []), &turnip.Error.not_found("")).is_none())
 /// ```
 struct ErrorHook {
-    call: Fn(&Request, &Error): Response,
+    call: Fn(&Request, &Error): Option<Response>,
 }
 
 unsafe ErrorHook : Send {}
@@ -242,6 +264,8 @@ struct AppState {
     layers: List<Shared<LayerCell>>,
     fallback: Option<Shared<Endpoint>>,
     on_error: Option<ErrorHook>,
+    /// Where an HTML request without a sign-in is sent (`App.login_redirect`).
+    login_page: Option<String>,
     trailing_slash: TrailingSlash,
     // The largest body of a route without its own limit.
     max_body: u64,
@@ -281,6 +305,7 @@ AppState {
             layers: List<Shared<LayerCell>>.new(),
             fallback: Option.None,
             on_error: Option.None,
+            login_page: Option.None,
             trailing_slash: TrailingSlash.Strict,
             max_body: 1048576,
             custom_bodies: false,

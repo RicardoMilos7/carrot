@@ -131,6 +131,29 @@ annotation options on fn {
     path: str,
 }
 
+/// The name `url_for` finds a route by, or on a controller the first part of its routes' names.
+///
+/// A controller's route is named `<controller>.<method>`, where `<controller>` is the type's name in lower case
+/// without a `Controller` ending: `Posts.show` and `PostsController.show` are both `posts.show`. Two routes with one
+/// name stop the application at start-up.
+///
+/// ```
+/// use turnip.{Controller, get, route_name}
+/// #[route_name("posts")]
+/// struct PostPages : Controller {}
+/// PostPages {
+///     #[get("/posts")]
+///     fn index(&self) {}
+///     #[get("/"), route_name("home")]
+///     fn front(&self) {}
+/// }
+/// let running = turnip.App.new().controller<PostPages>().start("127.0.0.1:0").unwrap()
+/// let _ = running.stop()
+/// ```
+annotation route_name on fn, struct {
+    name: str,
+}
+
 /// A route with any method, such as `TRACE` or a custom one: `#[route(method: "REPORT", path: "/")]`.
 ///
 /// ```

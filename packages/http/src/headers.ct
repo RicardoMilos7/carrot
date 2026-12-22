@@ -1,7 +1,7 @@
 // HTTP header fields and collections.
 
 priv use errors.{HttpError}
-priv use method.{__has_list_token, __is_token}
+priv use method.{__has_list_token, __is_token, __trim_ows}
 
 // ----- headers -------------------------------------------------------------------------------------------------
 
@@ -110,7 +110,7 @@ Headers {
                 return Result.Err(HttpError.InvalidHeader(format("the value of {} has a control character", name)))
             }
         }
-        Result.Ok(value.trim().to_string())
+        Result.Ok(__trim_ows(value).to_string())
     }
 
     /// Appends a field, after any with the same name.

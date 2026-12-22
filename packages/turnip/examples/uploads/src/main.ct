@@ -124,20 +124,12 @@ FileRoutes {
     /// Upload the form field `file`.
     #[post("/"), status(201), body_limit(bytes: 3145728)]
     fn upload(&self, form: Multipart): Result<Json<FileInfo>, Error> {
-        let mut form = form
-        let mut found: Option<usize> = Option.None
-        for i in 0..form.parts.len() {
-            if form.parts[i].name == "file" {
-                found = Option.Some(i)
-                break
-            }
-        }
-        let Option.Some(at) = found else {
+        let Option.Some(part) = form.part("file") else {
             return Result.Err(Error.bad_request("send the file in the form field `file`"))
         }
         // Staged in a temporary file, then copied into the store in blocks, so the whole file is never in memory.
         let staged = TempFile.new()?
-        form.parts[at].save(staged.path())?
+        part.save(staged.path())?
         let mut head = List<u8>.new()
         let mut peek = fs.File.open(staged.path())?
         let _ = peek.read(&mut head, 512)?
@@ -148,7 +140,7 @@ FileRoutes {
         let size = files.store.put_stream<fs.File>(format("files/{}", id).as_str(), &mut source, MAX_FILE_BYTES)?
         let info = FileInfo {
             id: format("{}", id),
-            name: display_name((form.parts[at].file_name.clone() orelse String.new()).as_str()),
+            name: display_name((part.file_name.clone() orelse String.new()).as_str()),
             content_type,
             size,
         }

@@ -8,7 +8,7 @@ provider in `src/provider.ct` signs "Ada" in without asking, so no account and n
 
 ```sh
 cd packages/turnip/examples/oauth_login
-carrot run --release .   # the application on 8080, the mock provider on the port of `oauth.issuer` (8081)
+carrot run .             # the application on 8080, the mock provider on the port of `oauth.issuer` (8081)
 carrot test .
 ```
 
@@ -21,9 +21,6 @@ curl -i -c jar -b jar '<the callback address>'                                  
 curl -b jar http://127.0.0.1:8080/me
 curl -i http://127.0.0.1:8080/me                                                     # 401 without the session
 ```
-
-**Known problem:** `carrot run .` without `--release` aborts with `panic: stack overflow` on `/callback`: finishing the
-sign-in needs more than the 256 KiB stack of a request's task in a debug build.
 
 ## A real provider
 

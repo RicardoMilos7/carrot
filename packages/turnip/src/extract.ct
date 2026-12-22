@@ -4,11 +4,12 @@ use std.serialize.Deserialize
 
 use http
 
+use app
 use container.{Dependencies}
 use cookies.Cookies
 use csrf
 use errors.Error
-use forms.{form_pairs, from_pairs}
+use forms.{form_pairs, from_pairs, known_pairs}
 use pattern
 use request.Request
 use response
@@ -17,7 +18,7 @@ use route_meta.{BodyPolicy, ParamMeta, ParamSource}
 use shapes.{Schema, schema_of}
 use statuses.Status
 use validate.check_request
-use validate_absent.read_json
+use validate_absent.read_json_limited
 
 /// A type a handler parameter can have: it reads itself from the request.
 ///
@@ -92,7 +93,11 @@ priv fn require_body(req: &Request, expected: str, json_like: bool): Result<(), 
     }
     let ok =
         kind.eq_ignore_ascii_case(expected)
-        || (json_like && kind.len() > 5 && (kind.get(kind.len() - 5, kind.len()) orelse "").eq_ignore_ascii_case("+json"))
+        || (
+            json_like
+                && kind.len() > 5
+                && (kind.get(kind.len() - 5, kind.len()) orelse "").eq_ignore_ascii_case("+json")
+        )
     if !ok {
         return Result.Err(unsupported(expected))
     }
@@ -103,6 +108,11 @@ priv fn unsupported(expected: str): Error {
     Error
         .new(Status.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Unsupported Media Type")
         .with_detail(format("the body must be {}", expected).as_str())
+}
+
+// The number of pairs a form or a query string may have: the setting `forms.max_pairs`, 1000 by default.
+priv fn max_pairs(req: &Request): usize {
+    req.config().get_as<usize>("forms.max_pairs", 1000) orelse 1000
 }
 
 priv fn invalid_body(reason: str): Error {
@@ -129,7 +139,10 @@ Json<T> : FromRequest where T: Deserialize {
             Result.Ok(t) => t,
             Result.Err(_) => return Result.Err(invalid_body("the body is not UTF-8")),
         }
-        match read_json<T>(text.as_str()) {
+        let ignore = req.config().get_as<bool>("json.ignore_unknown_fields", false).unwrap_or(false)
+        // Half of the connection task's stack is for nesting; the rest is for what runs around the reader.
+        let stack = req.config().get_as<usize>("server.task_stack_bytes", app.HANDLER_STACK).unwrap_or(0) / 2
+        match read_json_limited<T>(text.as_str(), ignore, stack) {
             Result.Ok(value) => {
                 check_request(req, &value)?
                 Result.Ok(Json<T> { value })
@@ -169,6 +182,20 @@ Form<T> : FromRequest where T: Deserialize {
         require_body(req, "application/x-www-form-urlencoded", false)?
         let bytes = req.read_body()?
         let text = String.from_utf8_lossy(bytes.as_slice())
+        let limit = max_pairs(req)
+        let mut count: usize = 0
+        for pair in text.as_str().split("&") {
+            if pair.len() != 0 {
+                count = count + 1
+            }
+        }
+        if count > limit {
+            return Result.Err(
+                Error
+                    .new(Status.PAYLOAD_TOO_LARGE, "too_many_fields", "Payload Too Large")
+                    .with_detail(format("a form may have at most {} fields", limit).as_str()),
+            )
+        }
         // The token of `csrf_field` is checked by the session or `Csrf` layer; it is not one of the form's values.
         let mut pairs = List<(String, String)>.new()
         for pair in form_pairs(text.as_str()) {
@@ -176,7 +203,8 @@ Form<T> : FromRequest where T: Deserialize {
                 pairs.push((pair.0.clone(), pair.1.clone()))
             }
         }
-        match from_pairs<T>(&pairs) {
+        let read = known_pairs<T>(&pairs)
+        match from_pairs<T>(&read) {
             Result.Ok(value) => {
                 check_request(req, &value)?
                 Result.Ok(Form<T> { value })
@@ -214,7 +242,16 @@ struct Query<T> {
 Query<T> : FromRequest where T: Deserialize {
     fn from_request(req: &Request, _name: str): Result<Query<T>, Error> {
         let pairs = req.query_pairs()
-        match from_pairs<T>(&pairs) {
+        let limit = max_pairs(req)
+        if pairs.len() > limit {
+            return Result.Err(
+                Error
+                    .new(Status.BAD_REQUEST, "invalid_query", "Bad Request")
+                    .with_detail(format("a query string may have at most {} parameters", limit).as_str()),
+            )
+        }
+        let read = known_pairs<T>(&pairs)
+        match from_pairs<T>(&read) {
             Result.Ok(value) => {
                 check_request(req, &value)?
                 Result.Ok(Query<T> { value })

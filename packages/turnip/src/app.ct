@@ -7,7 +7,7 @@ use http
 use log.NonBlockingSink
 use tls
 
-use app_state.{AppState, ErrorHook, Route, Table, TrailingSlash}
+use app_state.{AppState, ErrorHook, ErrorReply, Route, Table, TrailingSlash}
 use appconfig.{AppConfig, Profile}
 use cli_support
 use client.Proxies
@@ -28,6 +28,7 @@ use schedule_lifecycle.{register_background, register_cleanup, register_defaults
 use signals
 use statuses.Status
 use validate_engine.Patterns
+use view.{ViewEngine}
 
 /// Why an application could not be built: every problem found, not only the first.
 ///
@@ -68,7 +69,9 @@ struct App {
     priv eager: List<Fn(&mut Resolver)>,
     priv fallback: Option<Endpoint>,
     priv on_error: Option<ErrorHook>,
+    priv login_page: Option<String>,
     priv overrides: List<(String, String)>,
+    priv fallbacks: List<(String, String)>,
     priv profile: Option<Profile>,
     priv dir: String,
     priv checks: List<(String, Fn(): Result<(), String>)>,
@@ -106,7 +109,9 @@ App {
             eager: List<Fn(&mut Resolver)>.new(),
             fallback: Option.None,
             on_error: Option.None,
+            login_page: Option.None,
             overrides: List<(String, String)>.new(),
+            fallbacks: List<(String, String)>.new(),
             profile: Option.None,
             dir: ".".to_string(),
             checks: List<(String, Fn(): Result<(), String>)>.new(),
@@ -361,9 +366,26 @@ App {
     ///     .on_error(|_req: &turnip.Request, e: &turnip.Error|: turnip.Response { turnip.Response.new(e.status) })
     /// let _ = turnip.TestClient.new(app).get("/x").send().expect_status(404).expect_text("")
     /// ```
-    fn on_error(self, hook: Fn(&Request, &Error): Response): App {
+    fn on_error<R: ErrorReply>(self, hook: Fn(&Request, &Error): R): App {
         let mut app = self
-        app.on_error = Option.Some(ErrorHook { call: hook })
+        app.on_error = Option.Some(
+            ErrorHook { call: |req: &Request, failed: &Error|: Option<Response> { hook(req, failed).__reply() } },
+        )
+        app
+    }
+
+    /// Sends a browser that is not signed in to `path`: a 401 answering a request that prefers HTML becomes a 303.
+    /// Other clients still get the 401, and `on_error` comes first when it answers.
+    ///
+    /// ```
+    /// let app = turnip.App.new().login_redirect("/login").get("/me", || { turnip.Error.unauthorized("") })
+    /// let client = turnip.TestClient.new(app)
+    /// let _ = client.get("/me").header("Accept", "text/html").send().expect_header("Location", "/login")
+    /// let _ = client.get("/me").send().expect_status(401)
+    /// ```
+    fn login_redirect(self, path: str): App {
+        let mut app = self
+        app.login_page = Option.Some(path.to_string())
         app
     }
 
@@ -375,6 +397,22 @@ App {
     fn set(self, key: str, value: str): App {
         let mut app = self
         app.overrides.push((key.to_string(), value.to_string()))
+        app
+    }
+
+    /// A value in code for a configuration key, which the files, `.env`, the environment, and `set` override.
+    ///
+    /// ```
+    /// struct Greeting : Service {
+    ///     #[value("greeting.text")] text: String,
+    /// }
+    /// use turnip.{Service, value}
+    /// let app = turnip.App.new().service<Greeting>().default_setting("greeting.text", "hi")
+    /// assert(app.build().is_ok())
+    /// ```
+    fn default_setting(self, key: str, value: str): App {
+        let mut app = self
+        app.fallbacks.push((key.to_string(), value.to_string()))
         app
     }
 
@@ -476,6 +514,9 @@ App {
     fn build(self): Result<Handler, BuildError> {
         let mut app = self
         let mut config = AppConfig.load(app.dir.as_str(), app.profile)
+        for (key, value) in app.fallbacks.iter() {
+            config.set_default(key.as_str(), value.as_str())
+        }
         for (key, value) in app.overrides.iter() {
             config.set(key.as_str(), value.as_str())
         }
@@ -486,6 +527,9 @@ App {
                 problems.push(why)
                 1048576
             }
+        }
+        if let Result.Err(why) = config.get_as<bool>("json.ignore_unknown_fields", false) {
+            problems.push(why)
         }
         let trailing = match config.get("router.trailing_slash") {
             Option.Some(text) => match TrailingSlash.parse(text.as_str()) {
@@ -508,6 +552,17 @@ App {
                 }
             }
             Option.None => Proxies.none(),
+        }
+        let proxies = match config.get("server.forwarded_headers") {
+            Option.Some(name) => match name.as_str() {
+                "x-forwarded" => proxies,
+                "forwarded" => proxies.read_forwarded(),
+                _ => {
+                    problems.push(format("`server.forwarded_headers` is x-forwarded or forwarded, not `{}`", name))
+                    proxies
+                }
+            }
+            Option.None => proxies,
         }
         let tls = config.get("server.tls.cert").is_some()
         let log_sink = if app.defaults {
@@ -551,6 +606,7 @@ App {
             Option.None => Option.None,
         }
         state.on_error = mem.replace(&mut app.on_error, Option.None)
+        state.login_page = mem.replace(&mut app.login_page, Option.None)
         state.trailing_slash = trailing
         state.max_body = max_body
         state.max_body_of_all = max_body
@@ -571,6 +627,11 @@ App {
             add_route(&mut state, def, &mut problems)
         }
         state.container = resolver
+        if let Option.Some(engine) = state.container.values.get<Shared<ViewEngine>>() {
+            for p in engine.get().__unknown_routes(&names).iter() {
+                problems.push(p.clone())
+            }
+        }
         if problems.len() > 0 {
             return Result.Err(BuildError { problems })
         }
@@ -720,9 +781,17 @@ priv fn problem(message: String): StartError {
 priv fn server_config(config: &AppConfig): Result<http.ServerConfig, String> {
     let mut out = http.ServerConfig
         .new()
+        .task_stack_bytes(config.get_as<usize>("server.task_stack_bytes", HANDLER_STACK)?)
         .max_body_bytes(config.get_as<usize>("server.max_body_bytes", 1048576)?)
         .max_requests_per_conn(config.get_as<usize>("server.max_requests_per_connection", 1000000)?)
         .max_connections(config.get_as<usize>("server.max_connections", 10000)?)
+    // HTTP/2 applies the same limits to each request; a connection serves as many streams as it may requests.
+    let mut streams = http.Http2Limits.new()
+    let requests = config.get_as<usize>("server.max_requests_per_connection", 1000000)?
+    if requests < streams.max_streams_per_connection as usize {
+        streams.max_streams_per_connection = requests as u32
+    }
+    out = out.http2_limits(streams)
     if config.get("server.header_timeout_ms").is_some() {
         out = out.header_read_timeout(millis(config, "server.header_timeout_ms")?)
     }
@@ -747,13 +816,28 @@ priv fn server_config(config: &AppConfig): Result<http.ServerConfig, String> {
                 .map_err(
                     |e| { format("server.tls: {}", e) },
                 )?
-            out = out.tls(settings)
+            // By ALPN a client chooses HTTP/2 or HTTP/1.1.
+            out = if config.get_as<bool>("server.http2", true)? {
+                out.tls_http2(settings).map_err(|e| { format("server.tls: {}", e) })?
+            } else {
+                out.tls(settings)
+            }
         }
-        (Option.None, Option.None) => {}
+        // In clear text HTTP/2 is only for a client that already knows (`h2c`), so it is asked for.
+        (Option.None, Option.None) => out = out.http2(config.get_as<bool>("server.http2", false)?),
         else => return Result.Err("`server.tls.cert` and `server.tls.key` are set together".to_string()),
     }
     Result.Ok(out)
 }
+
+/// The stack of a task that runs application code: a request, a job, a scheduled run. A task's own 256 KiB is too
+/// little for it, since a derived `Deserialize` of a struct with many `Option` fields takes hundreds of KiB of stack
+/// in a debug build. It is address space; memory is taken only as it is used.
+///
+/// ```
+/// assert_eq(turnip.app.HANDLER_STACK, 2097152 as usize)
+/// ```
+const HANDLER_STACK: usize = 2097152
 
 // `0` means no timeout.
 priv fn millis(config: &AppConfig, key: str): Result<Option<Duration>, String> {

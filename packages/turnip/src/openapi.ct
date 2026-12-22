@@ -76,48 +76,18 @@ annotation deprecated on struct, fn
 /// ```
 annotation hidden on struct, fn
 
-/// An answer besides the successful one: `#[returns(status: 404, description: "no such user")]`. A second and a third
-/// one are `#[returns2(..)]` and `#[returns3(..)]`.
+/// An answer besides the successful one: `#[returns(status: 404, description: "no such user")]`, written once for
+/// each further answer.
 ///
 /// ```
 /// use turnip.{Controller, get, returns}
 /// struct C : Controller {}
 /// C {
-///     #[get("/:id"), returns(status: 404, description: "no such thing")]
+///     #[get("/:id"), returns(status: 404, description: "no such thing"), returns(status: 409)]
 ///     fn show(&self, id: u64) {}
 /// }
 /// ```
-annotation returns on fn {
-    status: u16,
-    description: str = "",
-}
-
-/// A second answer; see `returns`.
-///
-/// ```
-/// use turnip.{Controller, get, returns, returns2}
-/// struct C : Controller {}
-/// C {
-///     #[get("/"), returns(status: 404), returns2(status: 409, description: "taken")]
-///     fn list(&self) {}
-/// }
-/// ```
-annotation returns2 on fn {
-    status: u16,
-    description: str = "",
-}
-
-/// A third answer; see `returns`.
-///
-/// ```
-/// use turnip.{Controller, get, returns3}
-/// struct C : Controller {}
-/// C {
-///     #[get("/"), returns3(status: 429)]
-///     fn list(&self) {}
-/// }
-/// ```
-annotation returns3 on fn {
+annotation returns repeatable on fn {
     status: u16,
     description: str = "",
 }
@@ -148,13 +118,7 @@ fn apply_api<C>(m: &MethodInfo, def: &mut RouteDef) {
     } else if let Option.Some(a) = C.get<api_tag>() {
         facts.tag = a.name.to_string()
     }
-    if let Option.Some(a) = m.get<returns>() {
-        facts.returns.push((a.status, a.description.to_string()))
-    }
-    if let Option.Some(a) = m.get<returns2>() {
-        facts.returns.push((a.status, a.description.to_string()))
-    }
-    if let Option.Some(a) = m.get<returns3>() {
+    for a in m.get_all<returns>() {
         facts.returns.push((a.status, a.description.to_string()))
     }
     def.meta.facts.insert(facts)

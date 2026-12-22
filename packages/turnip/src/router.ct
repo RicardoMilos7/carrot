@@ -382,10 +382,7 @@ Router {
             let outer = concat(&this.layers, &p.layers)
             for mut def in mem.replace(&mut scratch.defs, List<RouteDef>.new()).into_iter() {
                 def.pattern = pattern.join_paths(p.prefix.as_str(), def.pattern.as_str())
-                def.host = match p.host {
-                    Option.Some(h) => Option.Some(h),
-                    Option.None => Option.None,
-                }
+                def.host = p.host.clone()
                 def.layers = concat(&outer, &def.layers)
                 out.push(def)
             }

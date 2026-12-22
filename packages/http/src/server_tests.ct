@@ -705,3 +705,43 @@ test "responses stay Send and Sync, so they can be stored and shared" {
     __shareable<ServerResponse>()
     __shareable<ServerRequest>()
 }
+
+test "empty lines before a request line neither renew the deadline nor go on forever" {
+    let server = start(quick())
+    // One empty line every 100 ms: the head is late all the same, and the connection is closed.
+    let mut stream = dial(server.addr.as_str())
+    stream.set_read_timeout(Option.Some(Duration.from_millis(100)))
+    let mut got = List<u8>.new()
+    let started = Instant.now()
+    let mut closed = false
+    while !closed && started.elapsed().as_secs() < 5 {
+        if stream.write_all("\r\n".as_bytes()).is_err() {
+            break
+        }
+        match stream.read(&mut got, 4096) {
+            Result.Ok(0) => closed = true,
+            _ => {}
+        }
+    }
+    assert(started.elapsed().as_millis() < 3000, "the connection outlived its deadline")?
+    // Many at once are refused.
+    let many = "\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n"
+    assert_eq(status_of(&send(server.addr.as_str(), many)), "400")?
+    finish(server)
+}
+
+test "only spaces and tabs are trimmed around header tokens" {
+    let server = start(quick())
+    // A no-break space is part of the coding, so it is not `chunked`; the next reader of the request may think so too.
+    for coding in ["chunked\u{a0}", "\u{a0}chunked", "chun\u{212a}ed"] {
+        let head = format("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: {}\r\n\r\n0\r\n\r\n", coding)
+        assert_eq(status_of(&send(server.addr.as_str(), head.as_str())), "501")?
+    }
+    let fine = "POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: \t CHUNKED \t\r\nConnection: close\r\n\r\n0\r\n\r\n"
+    assert_eq(status_of(&send(server.addr.as_str(), fine)), "200")?
+    let length = "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 1\u{a0}\r\n\r\nx"
+    assert_eq(status_of(&send(server.addr.as_str(), length)), "400")?
+    let expect = "POST / HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\u{a0}\r\nContent-Length: 1\r\n\r\nx"
+    assert_eq(status_of(&send(server.addr.as_str(), expect)), "417")?
+    finish(server)
+}

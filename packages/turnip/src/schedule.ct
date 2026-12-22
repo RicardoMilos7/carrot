@@ -1,5 +1,6 @@
 // Scheduled work (TN19): `#[scheduled]` methods of a service, run by the `Scheduler`.
 
+priv use app.{HANDLER_STACK}
 use std.atomic.{AtomicBool, AtomicI64}
 use std.marker.{Send, Sync}
 use std.random.Random
@@ -328,7 +329,7 @@ Scheduler {
             let entry = entry.clone()
             let active = self.active.clone()
             let _ = active.get().fetch_add(1)
-            let _ = spawn(|| {
+            let _ = task.spawn_with_stack(HANDLER_STACK, || {
                 run_entry(entry.get())
                 let _ = active.get().fetch_sub(1)
             })

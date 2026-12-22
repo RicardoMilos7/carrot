@@ -33,7 +33,6 @@ struct Metadata : Serialize {
     id_token_signing_alg_values_supported: List<String>,
 }
 
-// `Query<T>` refuses a field it does not have, so all that a client sends is listed.
 struct Authorize : Deserialize {
     response_type: String,
     scope: String,

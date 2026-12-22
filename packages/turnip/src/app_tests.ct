@@ -156,3 +156,23 @@ test "configuration files of the profile override the base one, and code overrid
     let message = format("{}", app().build().unwrap_err())
     assert(message.contains("turnip"), "{}", message)?
 }
+
+test "`on_error` may leave an error to the usual answer, and a browser's 401 goes to the login page" {
+    let app = App
+        .new()
+        .login_redirect("/login")
+        .get("/me", || { Error.unauthorized("sign in") })
+        .on_error(
+            |_req: &Request, failed: &Error|: Option<Response> {
+                if failed.status.code == 404 {
+                    Option.Some(Response.text("gone").with_status(failed.status))
+                } else {
+                    Option.None
+                }
+            },
+        )
+    let client = TestClient.new(app)
+    client.get("/nothing").send().expect_status(404).expect_text("gone")
+    client.get("/me").header("Accept", "text/html").send().expect_status(303).expect_header("Location", "/login")
+    client.get("/me").send().expect_status(401)
+}

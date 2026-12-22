@@ -25,7 +25,7 @@ dependencies = ["dns"]
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2feb8720dfeb5e8d630d0fc4a170e5ffe6fc6944795cb103cb0d6c41f4df6a88"
+checksum = "sha256:20c6160fa467f95ab66d4d05170974af0d30b4a9428c9d493dbf9e07a5ff15bf"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]

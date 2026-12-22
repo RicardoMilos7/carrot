@@ -52,6 +52,14 @@ interface RateStore {
     fn hit(&self, key: str, rate: Rate, now_ms: i64): Result<RateDecision, String>
 }
 
+priv fn max_i64(a: i64, b: i64): i64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
 /// One step of GCRA: `tat` is the stored "theoretical arrival time" in microseconds (0 for a new key). Returns the
 /// decision and the new value to store (the old one when denied).
 ///
@@ -68,7 +76,8 @@ interface RateStore {
 fn gcra(tat: i64, rate: Rate, now_ms: i64): (RateDecision, i64) {
     let now = now_ms * 1000
     let period = rate.period_ms * 1000
-    let step = period / rate.limit as i64
+    // More requests than microseconds in the period still cost one each.
+    let step = max_i64(period / rate.limit as i64, 1)
     let start = if tat > now { tat } else { now }
     let next = start + step
     if next - period > now {

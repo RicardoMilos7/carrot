@@ -5,8 +5,9 @@ use layers.{Layer, Next}
 use request.Request
 use response.Response
 
-/// Believes `Forwarded` and `X-Forwarded-*` from these addresses, for the layers and handlers inside it. The setting
-/// `server.trusted_proxies` does the same for the whole application, including the layers `App.new` installs.
+/// Believes `X-Forwarded-*` from these addresses (or `Forwarded`, after `read_forwarded`), for the layers and handlers
+/// inside it. The settings `server.trusted_proxies` and `server.forwarded_headers` do the same for the whole
+/// application, including the layers `App.new` installs.
 ///
 /// ```
 /// use turnip.{App, TestClient, TrustedProxies}
@@ -30,6 +31,15 @@ TrustedProxies {
             Result.Ok(proxies) => TrustedProxies { proxies },
             Result.Err(why) => panic(why),
         }
+    }
+
+    /// Reads `Forwarded` (RFC 7239) instead of `X-Forwarded-*`, for proxies that write it.
+    ///
+    /// ```
+    /// let _ = turnip.TrustedProxies.new("10.0.0.0/8").read_forwarded()
+    /// ```
+    fn read_forwarded(self): TrustedProxies {
+        TrustedProxies { proxies: self.proxies.read_forwarded() }
     }
 }
 

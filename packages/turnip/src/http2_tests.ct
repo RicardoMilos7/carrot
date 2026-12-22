@@ -1,0 +1,76 @@
+// HTTP/2 (TN18): offered over TLS by ALPN, in clear text only when `server.http2` asks, with the same request limits.
+
+use std.fs
+
+use http
+use tls.{ClientConfig, TrustStore}
+
+use app.App
+
+priv const CHAIN: str = embed("testdata/chain.pem")
+priv const KEY: str = embed("testdata/server.key")
+priv const ROOT: str = embed("testdata/root.pem")
+
+priv fn client(tls: bool): http.Client {
+    let mut client = http.Client.new()
+    if tls {
+        let mut trust = TrustStore.empty()
+        trust.add_pem(ROOT).unwrap()
+        let mut config = ClientConfig.with_trust(&trust).unwrap()
+        let mut protocols = List<String>.new()
+        protocols.push("h2".to_string())
+        config.alpn(&protocols).unwrap()
+        client.tls_config(config)
+    }
+    client.version = http.HttpVersion.Http2
+    client
+}
+
+priv fn hello(): App {
+    App
+        .new()
+        .set("server.max_body_bytes", "16")
+        .get("/", || { "hello".to_string() })
+        .post("/echo", |body: turnip.Text| { body.value.clone() })
+}
+
+priv fn check(base: str, client: &http.Client): Result<()> {
+    let mut response = client.send(&http.Request.get(base).unwrap()).unwrap()
+    assert_eq(response.minor, 2 as u8)?
+    assert_eq(response.text().unwrap().as_str(), "hello")?
+    let url = format("{}echo", base)
+    let request = http.Request
+        .post(url.as_str())
+        .unwrap()
+        .header("Content-Type", "text/plain")
+        .body_text("a".repeat(64).as_str())
+    let mut refused = client.send(&request).unwrap()
+    assert_eq(refused.status, 413 as u16)?
+    let _ = refused.text()
+    Result.Ok(())
+}
+
+test "HTTP/2 over TLS is offered by default" {
+    fs.write("h2-chain.pem", CHAIN.as_bytes()).unwrap()
+    fs.write("h2-server.key", KEY.as_bytes()).unwrap()
+    let running = hello()
+        .set("server.tls.cert", "h2-chain.pem")
+        .set("server.tls.key", "h2-server.key")
+        .start("127.0.0.1:0")
+        .unwrap()
+    let port = running.address.as_str().split(":").last().unwrap().to_string()
+    let base = format("https://localhost:{}/", port)
+    check(base.as_str(), &client(true))?
+    running.stop()
+}
+
+test "clear-text HTTP/2 is served only when asked for" {
+    let running = hello().set("server.http2", "true").start("127.0.0.1:0").unwrap()
+    let base = format("http://{}/", running.address)
+    check(base.as_str(), &client(false))?
+    running.stop()
+    let plain = hello().start("127.0.0.1:0").unwrap()
+    let base = format("http://{}/", plain.address)
+    assert(client(false).send(&http.Request.get(base.as_str()).unwrap()).is_err())?
+    plain.stop()
+}

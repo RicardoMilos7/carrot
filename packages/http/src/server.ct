@@ -28,6 +28,8 @@ struct ServerConfig : Clone {
     drain_timeout: Option<Duration>,
     busy_poll: Duration,
     date_header: bool,
+    /// The stack reserved for each connection's task, and for each HTTP/2 request's (spec/tasks.md, TK3).
+    task_stack_bytes: usize,
     /// Whether HTTP/2 is served as well (off by default; spec/http2.md).
     http2: bool,
     /// The limits of an HTTP/2 connection.
@@ -52,6 +54,7 @@ ServerConfig {
             drain_timeout: Option.Some(Duration.from_secs(30)),
             busy_poll: Duration.from_micros(100),
             date_header: true,
+            task_stack_bytes: 262144,
             http2: false,
             http2_limits: Http2Limits.new(),
         }
@@ -133,6 +136,20 @@ ServerConfig {
     fn date_header(self, on: bool): ServerConfig {
         let mut out = self
         out.date_header = on
+        out
+    }
+
+    /// The stack reserved for a connection's task, and for each HTTP/2 request's task, in bytes (the default is a
+    /// task's 256 KiB). A handler runs on it, so a server whose handlers build large values raises it. It is address
+    /// space: memory is taken only as the stack is used.
+    ///
+    /// ```
+    /// use http
+    /// assert_eq(http.ServerConfig.new().task_stack_bytes(1048576).task_stack_bytes, 1048576)
+    /// ```
+    fn task_stack_bytes(self, bytes: usize): ServerConfig {
+        let mut out = self
+        out.task_stack_bytes = bytes
         out
     }
 
@@ -416,8 +433,9 @@ Server {
             let count = open.clone()
             let _ = count.get().fetch_add(1)
             let peer_text = peer.to_string()
+            let stack = self.config.task_stack_bytes
             // The handle is dropped, which detaches the task: nothing grows with the connections served.
-            let _ = spawn(|| {
+            let _ = task.spawn_with_stack(stack, || {
                 __serve_connection(tcp, peer_text, shared.get(), h)
                 let _ = count.get().fetch_sub(1)
             })
