@@ -646,7 +646,7 @@ static NSRange Difference(NSString *previous, NSString *present, NSRange *replac
     if (!_composing || switching) {
         NSString *text = Text(_editorState[@"text"]);
         _editingScratch = _editingSecure || ![_editorState[@"text"] isKindOfClass:NSString.class]
-            || Yes(_editorState, @"truncated");
+            || !Yes(_editorState, @"textComplete");
         _syncEditor = YES;
         if (_editingScratch) {
             if (switching) SetEditorText(_editor, @"");
