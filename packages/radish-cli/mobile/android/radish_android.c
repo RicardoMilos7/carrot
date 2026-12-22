@@ -137,6 +137,7 @@ JNIEXPORT jint JNICALL Java_org_radish_host_RadishActivity_nativeFrame(
     if (!s || !s->started || !s->window || !s->resumed) return 0;
     RadishMobileFrame frame = {0};
     int32_t result = radish_mobile_frame(delta_ms, &frame);
+    if (result == RADISH_MOBILE_CLOSED) return -3; /* Distinguish an app exit from renderer failure. */
     if (result <= 0) return result;
     /* The shared runtime owns the frame; no call into it is allowed until
      * the presenter has copied/uploaded all pixels. */

@@ -29,7 +29,7 @@ final class RadishInputConnection extends BaseInputConnection {
     private boolean existingComposition;
     private String draft = "";
     private int batch, extractToken;
-    private boolean monitorExtractedText;
+    private boolean monitorExtractedText, selectionDirty;
 
     RadishInputConnection(RadishActivity.RadishSurface view, RadishAccessibility.Editor editor, EditorInfo info) {
         super(view, true);
@@ -66,7 +66,7 @@ final class RadishInputConnection extends BaseInputConnection {
 
     void update(RadishAccessibility.Editor editor, InputMethodManager keyboard) {
         if (!active() || editor.id != id || batch > 0) return;
-        boolean changed = complete != editor.complete || start != editor.start || end != editor.end
+        boolean changed = selectionDirty || complete != editor.complete || start != editor.start || end != editor.end
                 || !text.equals(editor.text);
         // A controlled input may normalize edits from the IME in update().
         // Accept its authoritative selection after each successful frame.
@@ -75,6 +75,7 @@ final class RadishInputConnection extends BaseInputConnection {
         text = editor.text;
         start = editor.start;
         end = editor.end;
+        selectionDirty = false;
         if (changed && keyboard != null && !secure) {
             keyboard.updateSelection(view, start, end, composingStart, candidateEnd());
             if (monitorExtractedText && complete) keyboard.updateExtractedText(view, extractToken, extracted());
@@ -214,6 +215,7 @@ final class RadishInputConnection extends BaseInputConnection {
         if (a == start && b == end) return true;
         if (view.event(RadishActivity.SELECT, id, 0, l, r, null) <= 0) return false;
         start = a; end = b;
+        selectionDirty = true;
         return true;
     }
 
@@ -241,18 +243,24 @@ final class RadishInputConnection extends BaseInputConnection {
             composingStart = Math.min(start, end);
             composingEnd = Math.max(start, end);
         }
-        if (complete && !select(composingStart, composingEnd)) return false;
+        if (complete && !select(composingStart, composingEnd)) {
+            clearComposition();
+            return false;
+        }
         existingComposition = false;
         draft = value;
+        selectionDirty = true;
         return view.event(RadishActivity.PREEDIT, 0, 0, 0, 0, draft) >= 0;
     }
 
     private boolean replace(int from, int to, String value, int cursor) {
         int l = utf8Offset(text, from), r = utf8Offset(text, to);
         if (l < 0 || r < l) return false;
+        if (from == to && value.isEmpty()) return true;
         if (view.event(RadishActivity.REPLACE, id, 0, l, r, value) <= 0) return false;
         text = text.substring(0, from) + value + text.substring(to);
         start = end = from + value.length();
+        selectionDirty = true;
         if (utf8Offset(text, text.length()) > RadishActivity.MAX_TEXT) {
             // The runtime deliberately does not publish offsets for oversized
             // fields. Use regular input until a complete snapshot is available.

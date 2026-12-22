@@ -28,6 +28,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.TextView;
+import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -58,6 +59,7 @@ public final class RadishActivity extends Activity {
     private static native byte[] nativeAccessibility(long token);
 
     private RadishSurface content;
+    private OnBackInvokedCallback backCallback;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -88,8 +90,9 @@ public final class RadishActivity extends Activity {
         content = new RadishSurface(this, handle);
         setContentView(content);
         if (Build.VERSION.SDK_INT >= 33) {
+            backCallback = this::onBackRequested;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::onBackRequested);
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
         }
     }
 
@@ -112,6 +115,10 @@ public final class RadishActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+            backCallback = null;
+        }
         if (content != null) content.close();
         super.onDestroy();
     }
@@ -259,6 +266,7 @@ public final class RadishActivity extends Activity {
         }
 
         void resume() {
+            if (token == 0) return;
             foreground = true;
             previousFrame = 0;
             dirtyMetrics = refresh = true;
@@ -290,7 +298,9 @@ public final class RadishActivity extends Activity {
 
         private void fail(String message) {
             close();
-            activity.runOnUiThread(() -> activity.showError(message));
+            new android.os.Handler(activity.getMainLooper()).post(() -> {
+                if (!activity.isFinishing() && !activity.isDestroyed()) activity.showError(message);
+            });
         }
 
         private void schedule() {
@@ -325,6 +335,11 @@ public final class RadishActivity extends Activity {
             double millis = previousFrame == 0 ? 0 : Math.max(0, nanos - previousFrame) / 1_000_000.0;
             previousFrame = nanos;
             int result = nativeFrame(token, millis);
+            if (result == -3) {
+                close();
+                activity.finish();
+                return;
+            }
             if (result < 0) {
                 fail("Radish could not present an Android frame. Try the software renderer.");
                 return;
@@ -373,7 +388,8 @@ public final class RadishActivity extends Activity {
 
         int event(int kind, double x, double y, int a, int b, String text) {
             if (!foreground || token == 0) return 0;
-            if (text != null && text.length() > MAX_TEXT) return -1;
+            if (text != null && (text.length() > MAX_TEXT ||
+                    RadishInputConnection.utf8Offset(text, text.length()) < 0)) return -1;
             byte[] bytes = text == null ? null : text.getBytes(StandardCharsets.UTF_8);
             if (bytes != null && bytes.length > MAX_TEXT) return -1;
             refresh = true;
@@ -399,6 +415,7 @@ public final class RadishActivity extends Activity {
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
+            if (e.getPointerCount() == 0) { cancelPointer(); return true; }
             int index = e.getActionIndex();
             int id = e.getPointerId(index);
             switch (e.getActionMasked()) {

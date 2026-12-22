@@ -1,7 +1,7 @@
 #include "radish_android_present.h"
+#include "radish_android_pixels.h"
 
 #include <android/log.h>
-#include <string.h>
 
 #define RADISH_LOG_TAG "RadishMobile"
 
@@ -150,38 +150,10 @@ static enum RadishAndroidPresentation present_software(RadishAndroidPresenter *p
                                                          uint32_t height, uint32_t stride) {
     ANativeWindow_Buffer dst = {0};
     if (ANativeWindow_lock(p->window, &dst, NULL) != 0) return RADISH_ANDROID_PRESENT_RETRY;
-    /* The render target can use a lower backing density than the surface.
-     * Validate the actual lock dimensions and scale in-place without
-     * allocating a second framebuffer. */
-    bool valid = dst.bits && dst.width > 0 && dst.height > 0 && dst.stride >= dst.width &&
+    bool valid = dst.width > 0 && dst.height > 0 && dst.stride >= dst.width &&
                  dst.format == WINDOW_FORMAT_RGBA_8888 &&
-                 (size_t)dst.stride <= SIZE_MAX / 4u / (uint32_t)dst.height;
-    if (valid) {
-        uint8_t *out = dst.bits;
-        size_t pitch = (size_t)dst.stride * 4u;
-        uint32_t cols = (uint32_t)dst.width, rows = (uint32_t)dst.height;
-        for (uint32_t row = 0; row < rows; ++row) {
-            uint32_t src_row = (uint32_t)((uint64_t)row * height / rows);
-            const uint8_t *src = rgba + (size_t)src_row * stride;
-            uint8_t *target = out + (size_t)row * pitch;
-            if (cols == width) {
-                memcpy(target, src, stride);
-            } else {
-                /* Fixed ratio, without a division per output pixel. */
-                uint32_t step = width / cols, extra = width % cols;
-                uint32_t x = 0, error = 0;
-                for (uint32_t col = 0; col < cols; ++col) {
-                    memcpy(target + (size_t)col * 4u, src + (size_t)x * 4u, 4);
-                    x += step;
-                    error += extra;
-                    if (error >= cols) {
-                        ++x;
-                        error -= cols;
-                    }
-                }
-            }
-        }
-    }
+                 radish_android_copy_rgba(dst.bits, (uint32_t)dst.width, (uint32_t)dst.height,
+                                          (uint32_t)dst.stride, rgba, width, height, stride);
     int posted = ANativeWindow_unlockAndPost(p->window);
     return valid && posted == 0 ? RADISH_ANDROID_PRESENT_SOFTWARE : RADISH_ANDROID_PRESENT_RETRY;
 }

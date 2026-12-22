@@ -337,7 +337,7 @@ final class RadishAccessibility extends AccessibilityNodeProvider {
         info.setFocused(n.id == inputFocus);
         info.setAccessibilityFocused(n.id == accessFocus);
         info.setFocusable(n.focusable);
-        info.setClickable(n.clickable);
+        info.setClickable(n.clickable || n.editable);
         info.setCheckable(n.checkable);
         info.setChecked(n.checked);
         info.setSelected(n.selected);
@@ -374,7 +374,7 @@ final class RadishAccessibility extends AccessibilityNodeProvider {
                     : AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS);
         }
         if (n.focusable && id != inputFocus) info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS);
-        if (n.clickable) info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+        if (n.clickable || n.editable) info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
         if (n.scrollable || n.adjustable) {
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
