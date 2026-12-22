@@ -201,6 +201,10 @@ archive of `std` also has the generated runtime and the task runtime. The object
 - A library's statics are the program's, whose static initializer sets them; the archives declare them.
 - A type's runtime identity in an `any` is a hash of the type, not its index in the program.
 
+The `.code` file begins with the full SHA-256 of the archive bytes. A missing, truncated, or mismatching
+archive is a cache miss: never link it. Installed distribution files are read-only; a rebuilt
+archive and manifest are written only into the user cache.
+
 The `.code` file beside an archive lists the functions it defines, the ones of earlier libraries it calls, the files it
 embeds, and the libraries whose private bodies it holds a copy of. An archive that no longer fits the libraries before it
 is made again. A library that does not compile on its own has a `.code` file that says so.

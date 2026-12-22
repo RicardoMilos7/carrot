@@ -69,6 +69,8 @@ impl Archives {
 /// What an archive holds and what it was made from besides its key, kept in a text file beside it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Manifest {
+    /// Digest of the bytes the linker will actually read, not just of their recipe.
+    archive_digest: String,
     /// The library functions the archive defines, and those of earlier libraries it uses.
     defines: Vec<String>,
     needs: Vec<String>,
@@ -87,7 +89,7 @@ struct Manifest {
 
 impl Manifest {
     fn render(&self) -> String {
-        let mut text = String::new();
+        let mut text = format!("sha256 {}\n", self.archive_digest);
         let pairs = |tag: char, list: &[(String, String)]| {
             list.iter().map(|(name, hash)| format!("{tag}{hash} {name}\n")).collect::<String>()
         };
@@ -107,8 +109,13 @@ impl Manifest {
     }
 
     fn parse(text: &str) -> Option<Manifest> {
-        let mut manifest = Manifest::default();
-        for line in text.lines() {
+        let mut lines = text.lines();
+        let digest = lines.next()?.strip_prefix("sha256 ")?;
+        if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')) {
+            return None;
+        }
+        let mut manifest = Manifest { archive_digest: digest.into(), ..Default::default() };
+        for line in lines {
             if line == "tasks" {
                 manifest.runs_tasks = true;
                 continue;
@@ -166,24 +173,56 @@ enum Lookup {
 /// The first line of the manifest of a library that does not compile on its own.
 const REFUSED: &str = "refused";
 
-fn lookup(stem: &str) -> Lookup {
-    let Some(text) = library::library_file(&format!("{stem}.code")).and_then(|path| std::fs::read_to_string(path).ok())
-    else {
-        return Lookup::Missing;
-    };
-    if text.starts_with(REFUSED) {
+/// Stream instead of reading a potentially very large official archive into compiler memory.
+fn archive_digest(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected an archive file"));
+    }
+    let mut hash = Sha256::new();
+    let mut bytes = vec![0; 64 * 1024];
+    loop {
+        match file.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&bytes[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hash.finish_hex())
+}
+
+fn lookup_at(path: &std::path::Path, stem: &str, writable: bool) -> Lookup {
+    let Some(text) = std::fs::read_to_string(path).ok() else { return Lookup::Missing };
+    if text == REFUSED {
         return Lookup::Refused;
     }
-    match (Manifest::parse(&text), library::library_file(&archive_name(stem, &text))) {
-        (Some(manifest), Some(path)) if path.is_file() => {
-            library::mark_used(&path);
-            if let Some(manifest_path) = library::library_file(&format!("{stem}.code")) {
-                library::mark_used(&manifest_path);
-            }
-            Lookup::Found(Stored { path, manifest })
-        }
-        _ => Lookup::Missing,
+    let Some(manifest) = Manifest::parse(&text) else { return Lookup::Missing };
+    let archive_path = path.with_file_name(archive_name(stem, &text));
+    if archive_digest(&archive_path).ok().as_ref() != Some(&manifest.archive_digest) {
+        return Lookup::Missing;
     }
+    if writable {
+        library::mark_used(&archive_path);
+        library::mark_used(path);
+    }
+    Lookup::Found(Stored { path: archive_path, manifest })
+}
+
+fn lookup(stem: &str) -> Lookup {
+    let Some((packaged, user)) = library::code_archive_paths(&format!("{stem}.code")) else { return Lookup::Missing };
+    if let Some(path) = packaged {
+        match lookup_at(&path, stem, false) {
+            Lookup::Missing => {}
+            found => return found,
+        }
+    }
+    lookup_at(&user, stem, true)
+}
+
+fn cache_destination(name: &str) -> Result<PathBuf, String> {
+    library::code_archive_paths(name).map(|(_, user)| user).ok_or_else(|| "the library cache is off".into())
 }
 
 /// The name of the archive the manifest `text` is of. Two builds can make different archives for one key at the same
@@ -236,13 +275,18 @@ fn store_archive(
     emitted: &carrot_codegen::Emitted,
 ) -> Result<Stored, String> {
     let store = |stem: &str, text: &str| {
-        let path = library::library_file(&format!("{stem}.code")).ok_or("the library cache is off")?;
+        let path = cache_destination(&format!("{stem}.code"))?;
         library::store(&path, |staged| std::fs::write(staged, text).map_err(|e| e.to_string()))
     };
     let bodies = emitted.compiled.iter().copied().chain(program.evaluated.iter().map(|f| f.0));
     let copied = checked.private_bodies(program, bodies, parsed);
     let embedded = program.build_inputs.iter();
+    let tmp = TempDir::new().map_err(|e| e.to_string())?;
+    let built = tmp.path.join(if platform::windows() { "library.lib" } else { "library.a" });
+    archive(&emitted.objects, &built)?;
+    let digest = archive_digest(&built).map_err(|e| e.to_string())?;
     let manifest = Manifest {
+        archive_digest: digest,
         needs: emitted.library_needs.clone(),
         uses: emitted.library_uses.clone(),
         exported: match platform::linux() {
@@ -260,9 +304,18 @@ fn store_archive(
         defines: emitted.library_functions.clone(),
     };
     let text = manifest.render();
-    let path = library::library_file(&archive_name(stem, &text)).ok_or("the library cache is off")?;
-    // The manifest goes last: an archive is used only when its manifest names it.
-    library::store(&path, |staged| archive(&emitted.objects, staged))?;
+    let path = cache_destination(&archive_name(stem, &text))?;
+    // The manifest goes last. Renaming avoids copying large objects when the
+    // temporary directory and cache share a filesystem.
+    library::store(&path, |staged| {
+        std::fs::rename(&built, staged)
+            .or_else(|_| std::fs::copy(&built, staged).map(|_| ()))
+            .map_err(|e| e.to_string())
+    })?;
+    // store() tolerates competing writers, but not a damaged object with a matching name.
+    if built.exists() && archive_digest(&path).ok().as_ref() != Some(&manifest.archive_digest) {
+        return Err("could not publish verified archive in the user cache".into());
+    }
     store(stem, &text)?;
     Ok(Stored { path, manifest })
 }
@@ -285,7 +338,7 @@ impl Libraries<'_> {
         let mut through = 0;
 
         let store_refused = |stem: &str| {
-            if let Some(path) = library::library_file(&format!("{stem}.code")) {
+            if let Ok(path) = cache_destination(&format!("{stem}.code")) {
                 let _ = library::store(&path, |staged| std::fs::write(staged, REFUSED).map_err(|e| e.to_string()));
             }
         };
@@ -704,9 +757,33 @@ mod tests {
     }
 
     #[test]
+    fn corrupted_or_legacy_code_archives_are_misses_not_link_inputs() {
+        let tmp = TempDir::new().unwrap();
+        let stem = "fixture";
+        let record = tmp.path.join("fixture.code");
+        let bytes = vec![0xa5; 140_000]; // exercise multiple streaming reads and a final partial block
+        let manifest = Manifest { archive_digest: carrot_sha256::hex(&bytes), ..Default::default() };
+        let text = manifest.render();
+        std::fs::write(&record, &text).unwrap();
+        assert!(matches!(lookup_at(&record, stem, false), Lookup::Missing));
+        let path = record.with_file_name(archive_name(stem, &text));
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(lookup_at(&record, stem, false), Lookup::Found(_)));
+        let mut corrupt = bytes.clone();
+        corrupt[70_099] ^= 0x40;
+        std::fs::write(&path, corrupt).unwrap();
+        assert!(matches!(lookup_at(&record, stem, false), Lookup::Missing));
+        std::fs::write(&path, &bytes[..17]).unwrap();
+        assert!(matches!(lookup_at(&record, stem, false), Lookup::Missing));
+        std::fs::write(&record, "+f\n").unwrap();
+        assert!(matches!(lookup_at(&record, stem, false), Lookup::Missing));
+    }
+
+    #[test]
     fn a_manifest_reads_back_and_fits_only_the_libraries_it_was_made_with() {
         let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
         let manifest = Manifest {
+            archive_digest: "4".repeat(64),
             defines: vec!["app.f".to_string(), "std.vec.List<(i32, str)>.push".to_string()],
             needs: vec!["std.vec.grow".to_string()],
             uses: vec![vec![1, 2], Vec::new()],

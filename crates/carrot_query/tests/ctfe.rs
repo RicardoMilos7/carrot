@@ -75,3 +75,21 @@ fn disk_hits_preserve_budget_failures_and_recover_from_damage() {
     assert!(recovered.stats().const_stored > 0);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_embedded_input_inside_a_called_helper_is_rehashed_even_without_a_source_edit() {
+    let dir = std::env::temp_dir().join(format!("carrot-ctfe-embed-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("carrot.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let src = SOURCE.replace("x = x + 2", "let data: [u8] = embed(\"weight.bin\")\n        x = x + data[0] as i32");
+    std::fs::write(dir.join("src/main.ct"), src).unwrap();
+    let payload = dir.join("src/weight.bin");
+    std::fs::write(&payload, [2]).unwrap();
+    let mut live = Db::open(&dir, Options::default()).unwrap();
+    assert_eq!(checked(&mut live).0, 20);
+    assert_eq!(checked(&mut live).0, 20);
+    assert!(live.stats().const_hits > 0);
+    std::fs::write(&payload, [4]).unwrap();
+    assert_eq!(checked(&mut live).0, 40);
+    std::fs::remove_dir_all(dir).unwrap();
+}

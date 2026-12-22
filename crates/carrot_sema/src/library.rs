@@ -124,6 +124,16 @@ pub fn library_file(file_name: &str) -> Option<PathBuf> {
     (!std_cache::is_disabled()).then(|| std_cache::find(&format!("libraries/{file_name}")))
 }
 
+/// Distribution candidate, if present, and an independent writable cache destination.
+pub fn code_archive_paths(name: &str) -> Option<(Option<PathBuf>, PathBuf)> {
+    if std_cache::is_disabled() {
+        return None;
+    }
+    let file = format!("libraries/{name}");
+    let packaged = std_cache::toolchain_dir().map(|dir| dir.join(&file)).filter(|p| p.is_file());
+    Some((packaged, std_cache::writable(&file)))
+}
+
 pub use std_cache::compiler_identity;
 
 /// The file of the library `package` stored under `key`, when there is a whole one.
@@ -138,6 +148,9 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Notes that the cache file at `path` was used, in its modification time, at most once a day. [`prune`] reads it.
 pub fn mark_used(path: &Path) {
+    if std_cache::toolchain_dir().is_some_and(|install| path.starts_with(install)) {
+        return;
+    }
     let age = std::fs::metadata(path).and_then(|meta| meta.modified()).ok().and_then(|time| time.elapsed().ok());
     if age.is_some_and(|age| age > DAY)
         && let Ok(file) = std::fs::File::options().append(true).open(path)

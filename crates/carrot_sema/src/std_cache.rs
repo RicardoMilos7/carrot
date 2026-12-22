@@ -58,7 +58,7 @@ pub fn compiler_identity() -> String {
 }
 
 /// Where a release keeps the files it was packaged with: `lib/carrot` beside the executable.
-fn toolchain_dir() -> Option<PathBuf> {
+pub(crate) fn toolchain_dir() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("lib").join("carrot"))
 }
 
@@ -101,6 +101,11 @@ pub(crate) fn find(file_name: &str) -> PathBuf {
     if let Some(packaged) = toolchain_dir().map(|dir| dir.join(file_name)).filter(|path| path.is_file()) {
         return packaged;
     }
+    writable(file_name)
+}
+
+/// Never publish rebuilt or repaired files into the installed distribution.
+pub(crate) fn writable(file_name: &str) -> PathBuf {
     match std::env::var_os("CARROT_STD_CACHE_DIR").filter(|dir| !dir.is_empty()) {
         Some(dir) => PathBuf::from(dir).join(file_name),
         None => cache_root().join("std").join(file_name),
