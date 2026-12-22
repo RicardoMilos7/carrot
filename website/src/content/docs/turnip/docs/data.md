@@ -16,7 +16,7 @@ fn connect(url: str): Result<sqlite.Options, String> {
 }
 
 fn add(tx: Tx): Result<String, Error> {
-    let _ = tx.execute("INSERT INTO notes (body) VALUES (?)", [db.Value.from("milk")].to_list().as_slice())?
+    let _ = tx.execute("INSERT INTO notes (body) VALUES (?)", [db.Value.from("milk")])?
     Result.Ok("saved".to_string())
 }
 
@@ -38,7 +38,8 @@ test "a note is saved" {
 
 `database<K>(dialect, connect)` reads `database.url` and `database.max_size` (10). It provides `Shared<Db>` and
 `Shared<Pool<K>>`, and adds the readiness check `database`. `Db` has `execute`, `query`, `connect`, `ping`, and
-`migrate`. Its SQL writes parameters as `?` for every dialect.
+`migrate`. Its SQL writes parameters as `?` for every dialect. The parameters are an array, a
+`List`, or a slice of `db.Value`.
 
 `App.migrate(migrations)` applies migrations when the app is built.
 
@@ -72,4 +73,5 @@ A cursor is encoded, not signed: check what you read from it.
 
 `LocalStorage.new(dir, base_url, keys)` implements `Storage`: `put`, `get`, `delete`, `size`, `url`, and
 `temporary_url`. Keys are checked, no path leaves the directory, and writes are atomic. `put_stream` limits the size,
-and `serve(req)` answers signed URLs.
+and `serve(req)` answers signed URLs as downloads, with
+`Range` and conditional requests.

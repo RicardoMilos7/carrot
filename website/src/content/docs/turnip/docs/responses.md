@@ -48,6 +48,7 @@ test "a missing item is a problem document" {
 | `Redirect` | `to` (303), `temporary` (307), `permanent` (308), `back(req)` |
 | `Bytes`, `Stream`, `Response` | what you build |
 | `Negotiated<T>` | JSON when `Accept` allows it, else 406 |
+| `Reply<Json<T>>` | JSON with its own status or headers |
 | `ViewResponse`, `Download`, `Sse` | [pages](/turnip/docs/views/) and [streams](/turnip/docs/realtime/) |
 | `Page<T>`, `CursorPage<T>` | [a page of results](/turnip/docs/data/) |
 
@@ -94,8 +95,58 @@ fn main(): Result<()> {
 }
 ```
 
-`App.on_error(hook)` replaces how every error is rendered. `App.fallback(answer)` answers requests that no route
-matches.
+## A status or a header on a JSON answer
+
+`Json(value).status(status)` and `.header(name, value)` change the answer and keep the schema in OpenAPI.
+
+```carrot
+use turnip.{App, Json, Reply, Status, TestClient}
+
+struct Item : Serialize {
+    id: u64,
+}
+
+fn create(): Reply<Json<Item>> {
+    Json(Item { id: 1 }).status(Status.CREATED).header("Location", "/items/1")
+}
+
+test "created, with its address" {
+    let client = TestClient.new(App.new().post("/items", create))
+    let _ = client.post("/items").send().expect_status(201).expect_header("Location", "/items/1")
+}
+```
+
+## The last word on errors
+
+`App.on_error(hook)` replaces how errors are rendered. The hook returns a `Response`, or an `Option<Response>` where
+`Option.None` keeps the usual answer. `App.login_redirect(path)` turns a 401 into a 303 to `path` when the request
+prefers HTML. Other clients still get the 401, and `on_error` comes first when it answers.
+
+```carrot
+use turnip.{App, Error, Request, Response, Status, TestClient}
+
+fn teapot(_req: &Request, failed: &Error): Option<Response> {
+    if failed.status == Status.NOT_FOUND {
+        Option.Some(Response.text("nothing here"))
+    } else {
+        Option.None
+    }
+}
+
+test "the hook answers some errors, and a browser is sent to sign in" {
+    let app = App
+        .new()
+        .on_error(teapot)
+        .login_redirect("/login")
+        .get("/me", || { Error.unauthorized("") })
+    let client = TestClient.new(app)
+    let _ = client.get("/x").send().expect_text("nothing here")
+    let _ = client.get("/me").header("Accept", "text/html").send().expect_header("Location", "/login")
+    let _ = client.get("/me").send().expect_status(401)
+}
+```
+
+`App.fallback(answer)` answers requests that no route matches.
 
 ## Panics
 

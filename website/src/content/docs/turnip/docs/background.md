@@ -77,6 +77,14 @@ with seconds first; checked while compiling) and `every_seconds`, plus `zone` (I
 `Events.emit(value)` calls every `#[on_event]` listener of that type and returns the first error. With
 `queued: true` the event goes through the queue instead. Tests move the clock and call `client.run_scheduled()`.
 
+A period (`every_seconds`) is measured in monotonic time, so changing the system clock does not move it. A cron
+expression follows the wall clock of its zone, including the change to and from summer time:
+
+| Cron expression | Time skipped by the change | Time repeated by the change |
+| --- | --- | --- |
+| names its hours (`30 2 * * *`) | runs once, right after the gap | runs once, the first time |
+| runs through the hours (`*` or `*/n`) | nothing is added | both passes run |
+
 ## Cache
 
 ```carrot

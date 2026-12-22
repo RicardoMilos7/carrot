@@ -39,7 +39,7 @@ with a `SessionConfig` (`idle_secs`, `absolute_secs`, `secure`, `same_site`, `tr
 
 | Store | Notes |
 | --- | --- |
-| `MemorySessionStore.new(max)` | in this process; lost on restart |
+| `MemorySessionStore.new(max)` | in this process; lost on restart. When full, sessions with nobody signed in are dropped first |
 | `RedisSessionStore.new(config, prefix)` | shared by every process |
 | `SqlSessionStore<K>.new(connector, dollar)` | the table `turnip_sessions` |
 | `CookieSessionStore.new(keys)` | the browser holds the data, sealed; nothing on the server |
@@ -61,7 +61,12 @@ value bound to the cookie's name. `previous(old)` keeps an older key valid while
 ## CSRF
 
 With `SessionLayer`, an unsafe request that carries the session cookie needs the session's token, in the
-`X-CSRF-Token` header or the `_csrf` form field, and must not come from another site (`Origin`, `Sec-Fetch-Site`).
+`X-CSRF-Token` header or the `_csrf` form field, and must not come from another site (`Origin`, `Sec-Fetch-Site`; an `http://` origin is another site to an `https`
+request). If the session store cannot be read, the answer is 503 and the handler does not run.
+
+Without the header, Turnip reads and parses the whole `multipart/form-data` body to find `_csrf`, within the multipart
+limits, before the handler runs. `Multipart` then takes those parts. A route that streams the body another way can
+only be checked by the header.
 A view gets the hidden input as `{{ csrf_field }}`; a handler calls `csrf_field(req)`.
 
 `#[csrf_exempt]` opens a route for another service, such as a webhook. An app without sessions can add

@@ -7,7 +7,16 @@ A controller is a struct whose annotated methods are routes. A function or closu
 too. Both use the same extractors, responses, and layers.
 
 ```carrot
-use turnip.{App, Controller, Json, TestClient, get, post, routes, status}
+use turnip.{
+    App,
+    Controller,
+    Json,
+    TestClient,
+    get,
+    post,
+    routes,
+    status,
+}
 
 struct Note : Serialize, Deserialize, Clone {
     text: String,
@@ -98,9 +107,52 @@ fn main(): Result<()> {
 
 ## Named routes
 
-`app.name("user")` names the route just registered. `req.url_for("user", [("id", "7")])` builds its path, percent
-encoded. It returns `None` when the name is unknown or a parameter is missing. Two routes with one name are refused
-when the app is built.
+A controller's route is named `<controller>.<method>`. The controller part is the type's name in lower case, without
+its module and a `Controller` ending: `Posts.show` and `PostsController.show` are both `posts.show`.
+`#[route_name("...")]` on the type replaces the first part, and on a method the whole name. A function route has no
+name until `app.name("user")` gives the last one a name.
+
+```carrot
+use turnip.{
+    App,
+    Controller,
+    Error,
+    Redirect,
+    Request,
+    TestClient,
+    get,
+    route_name,
+    routes,
+}
+
+#[routes("/posts"), route_name("posts")]
+struct PostPages : Controller {}
+
+PostPages {
+    #[get("/:id")]
+    fn show(&self, id: u64): String {
+        format("post {}", id)
+    }
+
+    #[get("/latest")]
+    fn latest(&self, req: &Request): Result<Redirect, Error> {
+        Result.Ok(Redirect.to(req.path_to("posts.show", [("id", "7")])?.as_str()))
+    }
+}
+
+test "a name builds the path" {
+    let client = TestClient.new(App.new().controller<PostPages>())
+    let _ = client.get("/posts/latest").send().expect_header("Location", "/posts/7")
+}
+```
+
+- `req.path_to(name, params)` gives the path, percent encoded. An unknown name or a missing parameter is an `Error`
+  that names the route, so `?` answers 500 and logs it.
+- `req.url_for(name, params)` does the same and returns an `Option`.
+- A template writes `{{ url_for("posts.show", "id", post.id) }}`. A literal name that no route has stops the
+  application at start-up. A name the template computes is checked when the page is rendered.
+
+Two routes with one name also stop the application at start-up.
 
 ## Trailing slashes
 

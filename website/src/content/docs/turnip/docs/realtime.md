@@ -80,3 +80,30 @@ fn main() {
 `SlowPolicy` is `DropOldest`, `DropNewest`, or `Disconnect`. `publish` never waits. A member leaves when dropped.
 Provide the hub to the app and take it as `Shared<Hub<String>>`. A `Hub` reaches one process;
 `RedisBroadcaster.start(config, prefix, hub)` reaches every server that shares a Redis.
+
+`member.relay(socket, on_text)` connects a member of a `Hub<String>` to a WebSocket. What the room publishes goes to
+the client, and `on_text` gets each text message from it. It returns when the client leaves, and then the member leaves
+the room.
+
+When the hub removes a member (`close_room`, or `SlowPolicy.Disconnect`), `relay` closes its socket with code 1008 and
+passes on nothing more from the client. In a loop of your own, close the socket when `member.recv()` returns `None`.
+
+```carrot
+use turnip.{App, Hub, SlowPolicy, Socket, State, WebSocketUpgrade}
+
+fn talk(rooms: Hub<String>, socket: Socket) {
+    let member = rooms.join("lobby")
+    member.relay(socket, |text: String| {
+        let _ = rooms.publish("lobby", text)
+    })
+}
+
+fn chat(ws: WebSocketUpgrade, rooms: State<Hub<String>>): turnip.Response {
+    let rooms = (*rooms.get()).clone()
+    ws.on_upgrade(|socket: Socket| { talk(rooms, socket) })
+}
+
+fn main(): Result<()> {
+    App.new().provide(Hub<String>.new(16, SlowPolicy.DropOldest)).get("/chat", chat).run()
+}
+```

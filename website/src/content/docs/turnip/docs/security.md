@@ -24,7 +24,9 @@ test "new apps send safe headers" {
 - Safe response headers and a CSP that blocks inline scripts and styles (`App.new`).
 - A 1 MiB request body limit and server timeouts for headers, bodies, and idle connections.
 - Templates that auto-escape.
-- Forwarding headers ignored unless the peer is in `server.trusted_proxies`.
+- Forwarding headers ignored unless the peer is in `server.trusted_proxies`, and then only one family of them
+  (`server.forwarded_headers`).
+- Limits on form and query pairs and on JSON depth.
 - Session cookies that are `__Host-`, `HttpOnly`, `Secure`, `SameSite=Lax`, and CSRF checks with `SessionLayer`.
 - Error causes hidden from clients outside `dev`.
 - Same-origin WebSocket.
@@ -33,7 +35,7 @@ test "new apps send safe headers" {
 ## Yours to do
 
 - Add `Authenticate` and access annotations. Nothing is protected until you say so.
-- Add `RateLimit` and `LoginThrottle` to sign-in routes.
+- Add `RateLimit` to sign-in routes, and call `LoginThrottle.attempt(req, name)` before checking a password.
 - Serve over HTTPS, or behind a proxy that does.
 - Validate input. A struct without `Validate` accepts whatever parses.
 - Keep `/metrics` and `/docs` off the public network if that matters to you.

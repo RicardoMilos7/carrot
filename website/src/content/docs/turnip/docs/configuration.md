@@ -21,7 +21,7 @@ port = 9000
 
 ## Sources, later wins
 
-1. Defaults.
+1. Turnip's defaults, then `App.default_setting(key, value)`.
 2. `turnip.toml`.
 3. `turnip.<profile>.toml`.
 4. `.env`.
@@ -29,14 +29,16 @@ port = 9000
 6. Code: `App.set(key, value)`.
 
 The files are read from the working directory, or from `App.config_dir`. The profile is `dev`, `test`, or `release`:
-`App.profile`, else `TURNIP_PROFILE`, else `app.profile`, else `dev`. A setting that does not parse is a build error.
+`App.profile`, else `TURNIP_PROFILE`, else `app.profile`, else the build decides: `dev` in a debug build (`carrot run`,
+`build`, `test`), `release` otherwise (`--release`). A setting that does not parse is a build error. A missing one that is needed also stops the build, and the
+message names the key, the profile, the files, and the variable it was looked for in.
 `turnip config` shows what is in effect and masks secrets.
 
 ## Server and routing
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `app.profile` | `dev` | the profile |
+| `app.profile` | by build: `dev` or `release` | the profile |
 | `server.host` | `127.0.0.1` | the address to listen on |
 | `server.port` | `8080` | the port |
 | `server.max_body_bytes` | `1048576` | largest request body |
@@ -52,6 +54,8 @@ The files are read from the working directory, or from `App.config_dir`. The pro
 | `server.task_stack_bytes` | `2097152` | stack of a task that runs a request |
 | `server.trusted_proxies` | none | CIDR blocks whose forwarding headers are believed |
 | `server.forwarded_headers` | `x-forwarded` | which headers: `x-forwarded` or `forwarded` |
+| `server.trust_forwarded_proto` | `true` | believe the forwarded scheme |
+| `server.trust_forwarded_host` | `false` | believe the forwarded host |
 | `forms.max_pairs` | `1000` | pairs in a form (else 413) or a query string (else 400) |
 | `json.ignore_unknown_fields` | `false` | accept unknown JSON fields |
 | `router.trailing_slash` | `strict` | `strict`, `redirect`, or `ignore` |

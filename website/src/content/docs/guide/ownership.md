@@ -49,6 +49,35 @@ You can assign a new value to a moved `let mut` binding. Assignment drops only w
 if the old value moved out, or the remaining fields if only part of it moved. Moving the replacement later does not
 change which values the assignment drops.
 
+### Moves inside a loop
+
+A loop body runs more than once, so it cannot move a value that was declared outside it, unless it gives the value back
+before the next pass. A closure built in the loop that takes the value counts too:
+
+```carrot fragment
+fn keep(text: String) {
+    println(text)
+}
+
+fn run(job: FnOnce()) {
+    job()
+}
+
+fn main() {
+    let name = String.from("report")
+    for _ in 0..2 {
+        run(|| { keep(name) })
+    }
+}
+```
+
+```text
+main.ct:12:13: error[E0104]: this value is moved in a previous loop iteration; reinitialize it
+    before the next one
+```
+
+Clone the value inside the loop, as in `let copy = name.clone()`, and let the closure take the copy.
+
 ## Copy types
 
 Some types are copied instead of moved, so the old name keeps working. Integers, floats, `bool`, `char`, tuples and arrays

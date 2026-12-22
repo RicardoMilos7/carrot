@@ -40,7 +40,7 @@ use turnip.{Controller, api_tag, get, returns, routes, summary}
 struct Users : Controller {}
 
 Users {
-    #[get("/:id"), api_tag("people"), summary("One user"), returns(status: 404, description: "no such user")]
+    #[get("/:id"), api_tag("people"), summary("One user"), returns(status: 404, description: "no such user"), returns(status: 410)]
     fn show(&self, id: u64): Option<String> {
         Option.None
     }

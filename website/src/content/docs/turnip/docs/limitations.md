@@ -29,5 +29,9 @@ fn main(): Result<()> {
 - **Types have no description in OpenAPI.** Reflection gives no doc comment of a type.
 - **Jobs are delivered at least once**, so `run` must be idempotent.
 - **`RedisJobStore` works with one Redis node.**
-- **A background job push is not part of the request's transaction.**
+- **Pushing a job is not part of a database transaction.**
+- **A debug build uses much more stack than a release build.** It may refuse nested JSON that a release build
+  accepts.
+- **Redis support is tested against scripted replies only,** not against a real server.
+- **The PostgreSQL and MySQL paths are untested.**
 - **The pagination cursor is encoded, not signed.**

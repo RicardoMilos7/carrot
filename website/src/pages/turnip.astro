@@ -19,6 +19,17 @@ const routes = Object.entries(openapi.paths as Record<string, Record<string, { o
 );
 const schema = { NewBook: openapi.components.schemas.NewBook };
 
+const repoExamples = 'https://github.com/RicardoMilos7/carrot/tree/main/packages/turnip/examples/';
+const examples = [
+	['hello', 'A controller, a function route, and a shared service.'],
+	['todo_api', 'A JSON CRUD API over SQLite with validation, paging, and OpenAPI.'],
+	['blog', 'Server-rendered pages with accounts, sessions, and CSRF.'],
+	['chat', 'Chat rooms over WebSocket, watched over server-sent events.'],
+	['uploads', 'File uploads with limits, safe storage, and ranged downloads.'],
+	['jobs_mail', 'A job that sends mail, an event, a schedule, and a cache.'],
+	['oauth_login', 'OpenID Connect sign-in against a mock provider.'],
+];
+
 const parts = [
 	['routing', 'Routing', 'Annotated controller methods, or plain functions and closures. Groups, named routes, host routing.'],
 	['extractors', 'Extractors', 'Path, query, header, cookie, JSON, form, and upload parameters, typed by the signature.'],
@@ -104,6 +115,7 @@ const parts = [
 						<tr><td>A parameter that is not an extractor</td><td>A dependency nobody provides</td></tr>
 						<tr><td>Two parameters that read the body</td><td>A cycle of dependencies</td></tr>
 						<tr><td>A validation rule for the wrong type</td><td>A setting that does not parse</td></tr>
+						<tr><td>A route method that is <code>priv</code> or generic</td><td>A template whose <code>url_for</code> names no route</td></tr>
 					</tbody>
 				</table>
 			</section>
@@ -135,6 +147,20 @@ const parts = [
 						<Code code={'use turnip.App\n\nfn main(): Result<()> {\n    App.new().get("/", || { "Hello, World!".to_string() }).run()\n}'} lang="carrot" />
 					</div>
 				</div>
+			</section>
+
+			<section class="tp-section" aria-labelledby="tp-examples">
+				<h2 id="tp-examples">Seven applications to read</h2>
+				<p>
+					Each has its own README and tests, in{' '}
+					<a href={repoExamples}>packages/turnip/examples</a>.{' '}
+					<a href={docs('examples')}>What each one shows</a>.
+				</p>
+				<dl class="tp-guide">
+					{examples.map(([name, text]) => (
+						<div><dt><a href={repoExamples + name}>{name}</a></dt><dd>{text}</dd></div>
+					))}
+				</dl>
 			</section>
 
 			<section class="tp-section tp-last" aria-labelledby="tp-links">

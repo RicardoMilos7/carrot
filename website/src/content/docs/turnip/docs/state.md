@@ -69,7 +69,8 @@ A dependency that nobody provides, or a cycle, is reported by `App.build`, which
 ## Configuration values and sections
 
 `#[value("mail.from")]` fills one field of a service or controller from the configuration. A `Settings` struct binds
-a whole section.
+a whole section. A missing key stops the build. The message names the key, the profile, the files, and the variable.
+`App.default_setting` gives a value in code that files and the environment override.
 
 ```carrot
 use turnip.{App, Service, Settings, settings, value}

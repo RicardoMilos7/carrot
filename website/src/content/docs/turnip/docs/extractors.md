@@ -80,6 +80,24 @@ A handler takes at most one parameter that consumes the body.
 `Option<E>` is `None` only when the value is absent. A value that is there and wrong is still an error.
 `Result<E, turnip.Error>` lets the handler take the rejection and decide.
 
+## Unknown fields and limits
+
+A query string and a form often carry more than a handler reads. `Query<T>` and `Form<T>` leave out a name that `T`
+has no field or `#[alias]` for. Put `#[deny_unknown_fields]` on `T` to refuse it instead.
+
+A JSON body refuses an unknown member with 400. The setting `json.ignore_unknown_fields = true` leaves unknown members
+of structs out, at any depth. `#[deny_unknown_fields]` still refuses them.
+
+| Limit | Answer |
+| --- | --- |
+| more than `forms.max_pairs` (1000) pairs in a form | 413 |
+| more than `forms.max_pairs` pairs in a query string | 400 |
+| JSON nested deeper than 64 arrays and objects | 400 |
+| JSON so deep that reading it would take over half the request's stack | 400 |
+
+A request runs on a stack of `server.task_stack_bytes` (2 MiB). The JSON limits also hold for WebSocket `recv_json`.
+A debug build uses much more stack than a release build, so it can refuse a body that a release build accepts.
+
 ## Your own parameter type
 
 Implement `FromParam` for a type read from text, such as an identifier.

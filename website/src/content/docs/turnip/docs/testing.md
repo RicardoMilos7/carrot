@@ -39,6 +39,21 @@ it with a fake implementation.
 `get`, `head`, `post`, `put`, `patch`, `delete`, and `request(method, target)` start a request. Add to it with
 `header`, `bearer`, `cookie`, `text`, `bytes`, `json`, `form`, or `multipart`, then call `send`.
 
+For a form or an unsafe request with sessions or `Csrf`, `client.csrf()` gives a token the application accepts. Send
+it as the `_csrf` field or the `X-CSRF-Token` header.
+
+```carrot
+use turnip.{App, CookieKeys, Csrf, TestClient}
+
+test "a post with the token passes" {
+    let keys = CookieKeys.new("k".repeat(32).as_bytes())
+    let client = TestClient.new(App.new().layer(Csrf.new(keys)).post("/", || {}))
+    let token = client.csrf()
+    let _ = client.post("/").send().expect_status(403)
+    let _ = client.post("/").header("X-CSRF-Token", token.as_str()).send().expect_status(204)
+}
+```
+
 ## Assertions
 
 `expect_status`, `expect_text`, `expect_contains`, `expect_header`, and `expect_json` print the whole response when

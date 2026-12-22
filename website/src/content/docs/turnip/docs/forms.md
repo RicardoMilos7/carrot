@@ -86,5 +86,8 @@ A part has `name`, `file_name`, and `content_type`, which the client chose: do n
 or `text()`, or write it with `save(path)`. The limits are the `multipart.*`
 [configuration keys](/turnip/docs/configuration/).
 
+With sessions, a form that uploads a file needs `{{ csrf_field }}` too. Turnip finds `_csrf` in a multipart body
+([CSRF](/turnip/docs/sessions/#csrf)).
+
 To keep uploads, use `LocalStorage`, which checks keys, writes atomically, and makes signed URLs.
 See [database and paging](/turnip/docs/data/).

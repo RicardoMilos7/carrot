@@ -50,4 +50,10 @@ requests have drained. On SIGINT, SIGTERM, or Ctrl+C the server stops accepting 
 
 ## TLS
 
-Set `server.tls.cert` and `server.tls.key` to PEM files. Both are needed. Over TLS the server offers HTTP/2 and HTTP/1.1, unless `server.http2` is `false`.
+Set `server.tls.cert` and `server.tls.key` to PEM files. Both are needed. 
+## HTTP/2
+
+Over TLS the server offers HTTP/2 and HTTP/1.1, and the client picks one by ALPN, unless `server.http2` is `false`.
+Without TLS it speaks only HTTP/1.1, unless `server.http2` is `true`; then it also serves HTTP/2 to a client that
+starts with the HTTP/2 preface (`h2c` with prior knowledge). The limits on headers, body size, and time hold for both.
+`server.max_requests_per_connection` also caps the streams of one HTTP/2 connection.

@@ -64,7 +64,7 @@ Keep HTTP in controllers and rules in services. Turnip does not require these na
 | `turnip dev` | build, run, and restart on every change (`--port`, `--release`, `-- <app arguments>`) |
 | `turnip routes` | list every route (`--json`) |
 | `turnip openapi` | print the OpenAPI document (`--out <file>`; `--check <file>` fails when the file is stale) |
-| `turnip config` | show the settings in effect and where each comes from |
+| `turnip config` | show the settings in effect and where each comes from; secrets are masked |
 | `turnip make <kind> <name>` | add a `controller`, `service`, `job`, `migration`, `layer`, or `test` |
 | `turnip migrate` | run `up`, `down`, `status`, `reset`, `verify`, `schema`, or `new <name>` |
 | `turnip build` | build an optimized executable (`--out <file>`, default `target/turnip/<name>`) |

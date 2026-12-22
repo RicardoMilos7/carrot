@@ -1,6 +1,6 @@
 // The Turnip documentation, in reading order: the sidebar, the previous/next links, and the checks use this list.
 export const turnipDocs = [
-	{ label: 'Start', pages: [['', 'Install and first app'], ['project', 'Project and CLI'], ['testing', 'Testing']] },
+	{ label: 'Start', pages: [['', 'Install and first app'], ['project', 'Project and CLI'], ['testing', 'Testing'], ['examples', 'Example applications']] },
 	{
 		label: 'Requests',
 		pages: [

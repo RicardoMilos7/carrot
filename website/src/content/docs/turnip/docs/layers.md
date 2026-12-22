@@ -32,7 +32,9 @@ test "the layer runs" {
 - `#[layer(T)]` on a controller or method: a `struct T : Service` that implements `Layer`. `#[layer(A, second: B,
   third: C)]` names up to three.
 
-The order is outside in: app, group, controller, method. A route without layers pays nothing for them.
+The order is outside in: app, group, controller, method. A controller's `#[layer]` types run outside every
+annotation layer, such as `rate_limit` or `timeout`, and a method's `#[layer]` types run inside them. A route without
+layers pays nothing for them.
 
 ## The defaults
 
@@ -56,10 +58,17 @@ The order is outside in: app, group, controller, method. A route without layers 
 | `Decompress.new(n)` | expands request bodies, at most `n` bytes |
 | `RateLimit.new(rate)` | 429 past the rate, by address, user, or header; memory or Redis |
 | `ETag {}` | `ETag` and 304 on `GET` and `HEAD` |
-| `TrustedProxies.new(cidrs)` | believe `X-Forwarded-*` from these addresses |
+| `TrustedProxies.new(cidrs)` | believe forwarding headers from these addresses |
 | `SessionLayer`, `Csrf`, `Authenticate` | [sessions](/turnip/docs/sessions/) and [sign-in](/turnip/docs/auth/) |
 
-`X-Forwarded-*` and `Forwarded` are read only from a peer listed in `server.trusted_proxies`.
+Forwarding headers are read only from a peer listed in `server.trusted_proxies`. Only one family is believed:
+`X-Forwarded-For`, `-Proto`, and `-Host`, or `Forwarded` when `server.forwarded_headers = "forwarded"` (on the layer,
+`read_forwarded()`). The other is ignored, because a client can send whichever your proxy does not set.
+
+- The forwarded scheme is believed. Turn that off with `server.trust_forwarded_proto = false`.
+- The forwarded host is **not** believed, because a forged one can end up in a link you send to somebody. Set
+  `server.trust_forwarded_host = true` if you need it. Without it, the proxy must pass the client's `Host` on. On the
+  layer these are `proto(false)` and `host(true)`.
 
 ```carrot
 use turnip.{App, Compress, Cors, Rate, RateLimit}
