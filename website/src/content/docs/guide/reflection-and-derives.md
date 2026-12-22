@@ -199,8 +199,9 @@ functions, and interfaces with `#[Name(...)]`:
   compile-time `if`) and at run time on `Type.fields` / `Type.variants`.
 - **Repeatable annotations**: `annotation Name repeatable` may be written several times on one declaration.
   `item.get<A>()` gives the first; `item.get_all<A>(): [A; N]` gives every one in the order written, with `N` 0 when
-  there is none. It needs a declaration known while compiling (a type, a function, or an item of an unrolled loop, also
-  in generic code and default methods), not a value read at run time:
+  there is none, on a declaration known while compiling (a type, a function, or an item of an unrolled loop, also in
+  generic code and default methods). On a value read at run time, such as a `&MethodInfo` parameter, the number is not
+  known, so `get_all` is only what a `for` loops over:
 
   ```carrot
   annotation returns repeatable on fn {

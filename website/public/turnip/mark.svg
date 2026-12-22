@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Turnip">
+  <path fill="#3f8a3a" d="M23 16C18 14 13 9 13 3c7 0 11 5 11 12Z"/>
+  <path fill="#6cb257" d="M25 16c1-7 5-11 12-11 0 6-4 11-12 12Z"/>
+  <path fill="#f7f2ea" stroke="#5b1248" stroke-width="2" d="M24 14c10 0 17 5.500 17 13 0 8-8 13-15 14l-2 6-2-6C15 40 7 35 7 27c0-7.500 7-13 17-13Z"/>
+  <path fill="#8a1c6b" d="M24 15c9.500 0 16 5 16 12-4-2-7 1.500-10-.500s-6 1.500-9-.500-7 2-13 .500c.500-7 6.500-11.500 16-11.500Z"/>
+</svg>

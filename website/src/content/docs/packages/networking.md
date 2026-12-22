@@ -7,6 +7,9 @@ Use `url` to construct and validate an address, then choose a client or protocol
 actually need to talk to. `http` is the starting point for ordinary requests and responses. Use `websocket` for
 a bidirectional socket, `grpc` for a protobuf RPC service, and `quic` when you specifically need QUIC or HTTP/3.
 
+For a web application with routing, validation, sessions, and OpenAPI on top of `http`, see the
+[Turnip web framework](/packages/turnip/).
+
 ## Build a request URL
 
 Set query values with the URL API so values are encoded independently of the address. This example does not make

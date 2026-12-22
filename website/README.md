@@ -150,6 +150,7 @@ src/content/docs/       the pages: getting-started, guide, coming-from, examples
 src/pages/index.astro   the landing page
 src/pages/api/          the API reference index (the generated sites are in public/api/)
 src/components/Layout.astro  navigation, search and document layout
+src/components/TurnipLayout.astro  Turnip's own layout; its pages are content/docs/turnip/, listed in data/turnip.ts
 src/pages/tui.astro     the terminal interface guide hub
 src/data/order.ts       reading order and TUI groups
 src/styles/theme.css    the theme (colour tokens for light and dark, headings, links, sidebar, asides)
