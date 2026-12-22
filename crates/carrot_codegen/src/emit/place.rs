@@ -130,8 +130,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let base_ptr = self.const_element_ptr(base, data)?;
                 let i = self.expr_mode(index, Mode::Use)?;
                 let i = self.need_int(i, &Ty::Int(IntTy::Usize));
-                let constant = matches!(index.kind, tir::ExprKind::Int(v) if v >= 0 && (v as u64) < len);
-                if !constant && !self.index_in_bounds(base, index) {
+                let bounded = super::proof::value(index).is_some_and(|r| r.below(i128::from(len)));
+                if !bounded && !self.index_in_bounds(base, index) {
                     self.bounds_check(i, self.usize_ty.const_int(len, false), e.span)?;
                 }
                 let (Some(base_ptr), Some(array_t)) = (base_ptr, self.llvm_ty(&base.ty)) else { return Ok(None) };
@@ -313,8 +313,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     let i = self.need_int(i, &Ty::Int(IntTy::Usize));
                     // A constant index in range needs no check, and neither does a loop index from
                     // `for i in 0..xs.len()` (issue #428).
-                    let constant = matches!(index.kind, tir::ExprKind::Int(v) if v >= 0 && (v as u64) < len);
-                    if !constant && !self.index_in_bounds(base, index) {
+                    let bounded = super::proof::value(index).is_some_and(|r| r.below(i128::from(len)));
+                    if !bounded && !self.index_in_bounds(base, index) {
                         self.bounds_check(i, self.usize_ty.const_int(len, false), e.span)?;
                     }
                     let (Some(base_ptr), Some(array_t)) = (base_ptr, self.llvm_ty(&base.ty)) else {

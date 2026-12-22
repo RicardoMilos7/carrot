@@ -178,3 +178,13 @@ parallelism rather than the meaning of the code.
 
 The unit tests in `crates/carrot_driver/src/profile.rs` cover the built-in table, inheritance, cycles, and the
 `opt-level` mapping without a compiler run.
+
+## Checked arithmetic and local range proofs
+
+A checked profile can omit a guard only if the compiler proves it cannot fail. For example,
+multiplying two `i8` values after widening both to `i32` cannot overflow `i32`. Similarly,
+`table[i & 7]` needs no dynamic bounds check when `table` is a fixed array of eight
+elements. The proof uses the target's integer widths and a bounded analysis of already
+evaluated expressions; it does not guess ranges for mutable locals. Division by zero,
+signed minimum divided by -1, invalid shifts, and out-of-range indices retain their
+normal checks whenever the corresponding condition cannot be ruled out.

@@ -26,6 +26,7 @@ mod panics;
 mod partition;
 mod pattern;
 mod place;
+mod proof;
 pub(crate) mod reach;
 mod scope;
 mod scripts;

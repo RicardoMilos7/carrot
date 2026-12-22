@@ -240,6 +240,20 @@ fn check_codegen_opt(_args: &List<String>): i32 {
     }
 
     {
+        let src: str = embed("programs/cg_proven_ranges.txt")
+        write_text(format("{}/proof.ct", work_path).as_str(), src)
+        if build41(&mut checker, carrot.as_str(), work_path.as_str(), "proof.ct", "proof.ll", "proof", "proof.ct") {
+            let path = format("{}/proof.ll", work_path)
+            expect_count41(&mut checker, "widened signed multiply", path.as_str(), "mul nsw i32", 1)
+            expect_count41(&mut checker, "masked array index", path.as_str(), "bounds.fail", 0)
+            checker.check(
+                run_output41(work_path.as_str(), "proof").as_str() == "-16256\n7",
+                "a proven operation produced the wrong result",
+            )
+        }
+    }
+
+    {
         let src: str = embed("programs/cg_bounds.txt")
         write_text(format("{}/bounds.ct", work_path).as_str(), src)
         if build41(&mut checker, carrot.as_str(), work_path.as_str(), "bounds.ct", "bounds.ll", "bounds", "bounds.ct") {
