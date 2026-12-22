@@ -2894,7 +2894,7 @@ fn target_table(section: &str) -> Option<Result<(Platform, TargetKind), String>>
     let kind_name = parts.next().unwrap_or("");
     if platform_name.is_empty() || kind_name.is_empty() || parts.next().is_some() {
         return Some(Err(format!(
-            "a target table is `[target.<platform>.<kind>]` with platform `windows`, `linux`, `macos`, `wasi`, `browser`, or `unix` \
+            "a target table is `[target.<platform>.<kind>]` with platform `windows`, `linux`, `macos`, `wasi`, `browser`, `android`, `ios`, or `unix` \
              and kind `dependencies`, `dev-dependencies`, `link`, or `foreign.<registry>`, found `[{section}]`"
         )));
     }
@@ -2944,11 +2944,15 @@ fn plain_platform(predicate: &str) -> Option<&'static str> {
         "macos" => Some("macos"),
         "wasi" => Some("wasi"),
         "browser" => Some("browser"),
+        "android" => Some("android"),
+        "ios" => Some("ios"),
         "unix" | "not(windows)" => Some("unix"),
         "target_os = \"linux\"" => Some("linux"),
         "target_os = \"macos\"" => Some("macos"),
         "target_os = \"wasi\"" => Some("wasi"),
         "target_os = \"browser\"" => Some("browser"),
+        "target_os = \"android\"" => Some("android"),
+        "target_os = \"ios\"" => Some("ios"),
         "target_os = \"windows\"" => Some("windows"),
         "target_family = \"unix\"" => Some("unix"),
         "target_family = \"windows\"" => Some("windows"),

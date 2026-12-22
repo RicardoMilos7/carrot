@@ -390,7 +390,8 @@ a dependency contributes. Tests: `carrot_test_driver check_features`.
 
 **PKG27. Target-specific dependencies.** A `[target.<platform>.<kind>]` table applies on the host the compiler runs on,
 which is the target it builds for (`std/src/target.ct`). `<platform>` is a plain unquoted name: `windows`, `linux`,
-`macos`, `wasi`, `browser`, or `unix` (Linux and macOS). `<kind>` is `dependencies`, `dev-dependencies`, or `link`. Other target headers
+`macos`, `wasi`, `browser`, `android`, `ios`, or `unix` (Linux, macOS, Android, and iOS). `<kind>` is
+`dependencies`, `dev-dependencies`, or `link`. Both iOS device and Simulator match `ios`. Other target headers
 (a quoted `[target.'cfg(...)'.<kind>]` table, a bare target triple, an unknown platform, or an unknown kind) are errors
 reported with their manifest line; a quoted table that names one of the platforms suggests the plain header to write.
 A dependency whose platform does not hold is not loaded, and its features and optional-ness do not matter (PKG30).
@@ -688,7 +689,7 @@ other line, comment, and blank line and the file's line endings, then re-resolve
 declared dependencies with the closest suggested (PKG58); an official package's error says to remove the `use`
 instead. A failed remove changes neither file. `carrot add` takes `--dev` (declare in `[dev-dependencies]`),
 `--target <platform>` (declare in `[target.<platform>.dependencies]`, or `[target.<platform>.dev-dependencies]` with
-`--dev`, for `windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`; an invalid or repeated target is a usage error
+`--dev`, for `windows`, `linux`, `macos`, `wasi`, `browser`, `android`, `ios`, or `unix`; an invalid or repeated target is a usage error
 and leaves both files unchanged),
 `--optional`, `--version <req>`, `--features <list>` (repeatable), and `--no-default-features`, for both
 `--path` and `--git` sources; the extras are written into the one inline table. `--dev` with `--optional` is an

@@ -127,6 +127,11 @@ impl SysLayout {
         }
     }
 
+    /// Android's LP64 bionic keeps the Linux stat/dirent and socket ABI, except addrinfo's pointer order.
+    pub(crate) fn android(aarch64: bool) -> SysLayout {
+        SysLayout { addrinfo_addr_offset: 32, ..Self::new(false, false, aarch64) }
+    }
+
     /// wasi-libc's wasm32 Preview 1 structures (verified with WASI SDK's C headers).
     pub(crate) fn wasi() -> SysLayout {
         SysLayout {

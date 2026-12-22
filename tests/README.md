@@ -173,8 +173,9 @@ The tests of the standard library and of the official packages live in their sou
 the tests of `List` are `test` items at the end of `std/src/list.ct`, the time types' are in `std/src/time.ct`, and the
 `regex` package's are in `packages/regex/src/regex.ct` (issues #940 and #941). A test's helpers are `priv`.
 `carrot_test_driver check_source_tests` copies `std/` and each `packages/<name>/` to a temporary directory and runs their `test`
-items with `carrot test`, in debug and with `--release`, under the checking allocator; it also fails when a test is
-not discovered. The doc examples are checked by `carrot_test_driver check_std_docs` and the package scripts instead.
+items with `carrot test`, in debug and with `--release`, under the checking allocator. It includes integration targets in
+`tests/<name>.ct` and `tests/<name>/main.ct` in the declaration count and fails when the run reports a different count.
+The doc examples are checked by `carrot_test_driver check_std_docs` and the package scripts instead.
 
 ```
 target/carrot_test_driver check_source_tests              # std and every official package that has tests

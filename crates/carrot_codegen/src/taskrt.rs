@@ -34,6 +34,7 @@ pub(crate) fn link<'ctx>(cx: &'ctx Context, module: &Module<'ctx>, triple: &str,
     let windows = triple.contains("windows");
     let darwin = triple.contains("darwin") || triple.contains("apple");
     let aarch64 = triple.starts_with("aarch64") || triple.starts_with("arm64");
+    let android = triple.contains("-linux-android");
     let mut text = if windows { WINDOWS_IR.to_string() } else { UNIX_IR.to_string() };
     if !windows {
         let (map_flags, ss_size, nproc) = if darwin {
@@ -41,7 +42,8 @@ pub(crate) fn link<'ctx>(cx: &'ctx Context, module: &Module<'ctx>, triple: &str,
             (0x1042u32, 8u32, 58u32)
         } else {
             // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK; { sp, flags, size }; _SC_NPROCESSORS_ONLN.
-            (0x24022, 16, 84)
+            // The Linux kernel constants match bionic, but _SC_NPROCESSORS_ONLN does not.
+            (0x24022, 16, if android { 97 } else { 84 })
         };
         text = text
             .replace("@MAP_FLAGS@", &map_flags.to_string())
@@ -51,13 +53,20 @@ pub(crate) fn link<'ctx>(cx: &'ctx Context, module: &Module<'ctx>, triple: &str,
     }
     link_text(cx, module, &text, "carrot_taskrt")?;
     let reactor = if windows {
-        IOCP_IR
+        IOCP_IR.to_string()
     } else if darwin {
-        KQUEUE_IR
+        KQUEUE_IR.to_string()
     } else {
+        // Linux and Android share the kernel epoll ABI: x86-64 uses a packed record;
+        // AArch64 needs a naturally aligned 64-bit token and a 16-byte stride.
+        let (size, data_offset) = if aarch64 { (16, 8) } else { (12, 4) };
         EPOLL_IR
+            .replace("@EPOLL_EVENT_SIZE@", &size.to_string())
+            .replace("@EPOLL_EVENT_DATA@", &data_offset.to_string())
+            .replace("@EPOLL_EVENT_BUFFER@", &(64 * size).to_string())
+            .replace("@SC_NPROC@", if android { "97" } else { "84" })
     };
-    link_text(cx, module, reactor, "carrot_reactor")?;
+    link_text(cx, module, &reactor, "carrot_reactor")?;
     if !windows {
         // The module has no other inline assembly, so setting it does not replace anything.
         module.set_inline_assembly(&switch_asm(darwin, aarch64, weak));

@@ -6,7 +6,7 @@
 //> layout: 64 little
 
 // Every fact of the `target` module is a constant (issue #398; spec/stdlib.md, "The compilation target"), and the
-// facts agree with each other on every one of the six targets (spec/cross-compilation.md, XC1).
+// facts agree with each other on the native targets (spec/cross-compilation.md, XC1).
 
 fn verdict(ok: bool): str {
     if ok {
@@ -21,24 +21,32 @@ fn main() {
     let unix = target.family == target.Family.Unix
     println("unix family: {verdict(unix != windows)}")
 
-    let arch = if target.arch == target.Arch.Aarch64 { "aarch64" } else { "x86_64" }
+    let arch = match target.arch {
+        target.Arch.X86_64 => "x86_64",
+        target.Arch.Aarch64 => "aarch64",
+        target.Arch.Wasm32 => "wasm32",
+    }
     let rest = match target.os {
         target.Os.Linux => "-unknown-linux-gnu",
         target.Os.MacOs => "-apple-darwin",
         target.Os.Windows => "-pc-windows-msvc",
-        target.Os.Wasi => "-unknown-wasi",
+        target.Os.Wasi => "-wasi",
         target.Os.Browser => "-unknown-unknown",
+        target.Os.Android => "-linux-android",
+        target.Os.Ios => if target.env == target.Env.Simulator { "-apple-ios-sim" } else { "-apple-ios" }
     }
     let vendor_ok = match target.vendor {
-        target.Vendor.Unknown => target.os == target.Os.Linux,
-        target.Vendor.Apple => target.os == target.Os.MacOs,
+        target.Vendor.Unknown => target.os != target.Os.MacOs && target.os != target.Os.Ios && !windows,
+        target.Vendor.Apple => target.os == target.Os.MacOs || target.os == target.Os.Ios,
         target.Vendor.Pc => windows,
     }
     let env_ok = match target.env {
         target.Env.Gnu => target.os == target.Os.Linux,
-        target.Env.None => target.os == target.Os.MacOs,
+        target.Env.None => target.os == target.Os.MacOs || target.os == target.Os.Ios || target.os == target.Os.Browser,
         target.Env.Msvc => windows,
         target.Env.Wasi => target.os == target.Os.Wasi,
+        target.Env.Android => target.os == target.Os.Android,
+        target.Env.Simulator => target.os == target.Os.Ios,
     }
     println("triple: {verdict(target.triple == "{arch}{rest}" && vendor_ok && env_ok)}")
 
@@ -48,8 +56,8 @@ fn main() {
         && target.dll_suffix ==
             (
                 match target.os {
-                    target.Os.Linux => ".so",
-                    target.Os.MacOs => ".dylib",
+                    target.Os.Linux | target.Os.Android => ".so",
+                    target.Os.MacOs | target.Os.Ios => ".dylib",
                     target.Os.Windows => ".dll",
                     target.Os.Wasi | target.Os.Browser => ".wasm",
                 }

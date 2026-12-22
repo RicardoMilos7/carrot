@@ -1,0 +1,198 @@
+//! Exercise the public bridge without importing every Radish library test.
+priv use std.encoding.from_utf8
+
+priv use radish.{
+    App,
+    Effect,
+    Element,
+    HostLifecycleEvent,
+    MobileBytes,
+    MobileFrame,
+    button,
+    column,
+    mobile_accessibility,
+    mobile_event,
+    mobile_frame,
+    mobile_resize,
+    mobile_stop,
+    mount_mobile,
+    slider,
+    text_input,
+}
+
+priv enum MobileTestMessage : Clone {
+    Count,
+    Field(String),
+    Secret(String),
+    Level(f64),
+}
+
+priv struct MobileTestModel {
+    count: i32,
+    field: String,
+    secret: String,
+    level: f64,
+}
+
+MobileTestModel : App<MobileTestMessage> {
+    fn view(&self): Element<MobileTestMessage> {
+        column([
+            button("Count: {self.count}").on_press(MobileTestMessage.Count).key("count").height(40.0),
+            text_input<MobileTestMessage>(self.field.as_str(), "Name")
+                .on_input(|value| MobileTestMessage.Field(value))
+                .height(40.0)
+                .key("name"),
+            text_input<MobileTestMessage>(self.secret.as_str(), "Password")
+                .on_input(|value| MobileTestMessage.Secret(value))
+                .height(40.0)
+                .password()
+                .key("secret"),
+            slider<MobileTestMessage>(if self.level > 0.75 { "Dragged" } else { "Level" }, self.level)
+                .on_change(|value| MobileTestMessage.Level(value))
+                .height(40.0)
+                .key("level"),
+        ])
+    }
+
+    fn update(&mut self, message: MobileTestMessage) {
+        match message {
+            MobileTestMessage.Count => { self.count += 1 }
+            MobileTestMessage.Field(value) => { self.field = value }
+            MobileTestMessage.Secret(value) => { self.secret = value }
+            MobileTestMessage.Level(value) => { self.level = value }
+        }
+    }
+
+    fn mobile_lifecycle(&mut self, event: HostLifecycleEvent): Effect<MobileTestMessage> {
+        match event {
+            HostLifecycleEvent.EnteredBackground => { self.count += 10 }
+            HostLifecycleEvent.Resumed => { self.count += 100 }
+        }
+        Effect<MobileTestMessage>.none()
+    }
+}
+
+priv fn fixture_model(): MobileTestModel {
+    MobileTestModel { count: 0, field: String.from("a🍓z"), secret: String.from("private secret"), level: 0.0 }
+}
+
+priv fn test_event(kind: i32, x: f64 = 0.0, y: f64 = 0.0, a: i32 = 0, b: i32 = 0, text: str = ""): i32 {
+    let bytes = text.as_bytes()
+    unsafe {
+        if bytes.is_empty() {
+            mobile_event(kind, x, y, a, b, CPtr.null(), 0)
+        } else {
+            mobile_event(kind, x, y, a, b, &bytes[0] as CPtr<u8>, bytes.len())
+        }
+    }
+}
+
+priv fn test_access(): String {
+    unsafe {
+        let mut out = MobileBytes { data: CPtr.null(), len: 0 }
+        assert_eq(mobile_accessibility(&mut out as CPtr<MobileBytes>), 1)
+        from_utf8(__slice_raw(out.data, out.len)).unwrap()
+    }
+}
+
+priv fn test_frame(): i32 {
+    unsafe {
+        let mut out = MobileFrame { rgba: CPtr.null(), width: 0, height: 0, stride: 0 }
+        mobile_frame(16.0, &mut out as CPtr<MobileFrame>)
+    }
+}
+
+test "mobile bridge paints a bounded retained viewport and redraws only when necessary" {
+    assert_eq(unsafe { mobile_resize(1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }, -2)?
+    assert_eq(unsafe { mobile_resize(8193.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0) }, -2)?
+    assert_eq(unsafe { mount_mobile<MobileTestModel, MobileTestMessage>(fixture_model(), 160.0, 160.0, 2.0) }, 0)?
+    assert_eq(unsafe { mount_mobile<MobileTestModel, MobileTestMessage>(fixture_model(), 160.0, 160.0, 2.0) }, -2)?
+    assert_eq(unsafe { mobile_resize(160.0, 180.0, 2.0, 12.0, 5.0, 9.0, 7.0, 30.0) }, 0)?
+    unsafe {
+        let mut out = MobileFrame { rgba: CPtr.null(), width: 0, height: 0, stride: 0 }
+        assert_eq(mobile_frame(0.0, &mut out as CPtr<MobileFrame>), 1)?
+        assert_eq((out.width, out.height, out.stride), (320 as u32, 360 as u32, 1280 as u32))?
+        assert(!out.rgba.is_null())?
+        assert_eq(*(out.rgba + 3), 255 as u8)?
+        assert_eq(mobile_frame(2.0, &mut out as CPtr<MobileFrame>), 0)?
+        assert(out.rgba.is_null())?
+    }
+    let snapshot = test_access()
+    assert(snapshot.contains("\"x\":7"))?
+    assert(snapshot.contains("\"y\":12"))?
+    // Rotation and keyboard changes update layout without rebuilding the app.
+    assert_eq(unsafe { mobile_resize(180.0, 160.0, 1.5, 0.0, 4.0, 7.0, 0.0, 0.0) }, 0)?
+    assert_eq(test_frame(), 1)?
+    assert_eq(test_event(21), 0)?
+    assert_eq(test_frame(), 1)?
+    unsafe { mobile_stop() }
+    unsafe { mobile_stop() }
+    assert_eq(test_frame(), -1)?
+}
+
+test "mobile input cancels pointer capture and preserves model across lifecycle" {
+    assert_eq(unsafe { mount_mobile<MobileTestModel, MobileTestMessage>(fixture_model(), 200.0, 180.0, 1.0) }, 0)?
+    assert_eq(test_frame(), 1)?
+    let _ = test_event(2, 20.0, 20.0)
+    assert_eq(test_event(25), 1)?
+    let _ = test_event(3, 20.0, 20.0)
+    let _ = test_frame()
+    assert(test_access().contains("Count: 0"))?
+    let _ = test_event(2, 20.0, 20.0)
+    let _ = test_event(3, 20.0, 20.0)
+    let _ = test_frame()
+    assert(test_access().contains("Count: 1"))?
+    assert_eq(test_event(18, a: 0), 1)?
+    assert_eq(test_event(18, a: 0), 0)?
+    assert_eq(test_frame(), 0)?
+    let _ = test_event(2, 20.0, 20.0)
+    let _ = test_event(3, 20.0, 20.0)
+    assert_eq(test_event(18, a: 1), 1)?
+    assert_eq(test_event(18, a: 1), 0)?
+    let _ = test_frame()
+    assert(test_access().contains("Count: 111"))?
+    assert_eq(test_event(20), 0)?
+    // Frame capture continues to drive the slider while the finger moves
+    // off its initial position, rather than routing the drag to focus.
+    let _ = test_event(2, 20.0, 140.0)
+    let _ = test_event(12, 180.0, 140.0)
+    let _ = test_event(3, 180.0, 140.0)
+    let _ = test_frame()
+    assert(test_access().contains("Dragged"))?
+    unsafe { mobile_stop() }
+}
+
+test "mobile IME edits byte ranges and never reveals password contents" {
+    assert_eq(unsafe { mount_mobile<MobileTestModel, MobileTestMessage>(fixture_model(), 220.0, 180.0, 1.0) }, 0)?
+    let _ = test_frame()
+    let _ = test_event(2, 20.0, 60.0)
+    let _ = test_event(3, 20.0, 60.0)
+    let _ = test_frame()
+    let base = test_access()
+    assert(base.contains("a🍓z"))?
+    // The column root, button, and name editor occupy the first three IDs.
+    assert_eq(test_event(22, 3.0, a: 2, b: 5), -2)? // middle of UTF-8 scalar
+    assert_eq(test_event(22, 3.0, a: 1, b: 5), 1)?
+    assert_eq(test_event(7, 4.0, text: "stale"), 0)?
+    assert_eq(test_event(8, 3.5, text: "invalid"), -2)?
+    let _ = test_event(8, 3.0, text: "か")
+    let _ = test_frame()
+    assert(test_access().contains("a🍓z"))?
+    assert_eq(test_event(23, 3.0, a: 1, b: 5, text: "か"), 1)?
+    let _ = test_frame()
+    assert(test_access().contains("aかz"))?
+    assert_eq(test_event(23, 3.0, a: 1, b: 4), 1)?
+    let _ = test_frame()
+    assert(test_access().contains("\"value\":\"az\""))?
+    let _ = test_event(2, 20.0, 100.0)
+    let _ = test_event(3, 20.0, 100.0)
+    let _ = test_frame()
+    let secret = test_access()
+    assert(secret.contains("\"secure\":true"))?
+    assert(!secret.contains("private secret"))?
+    assert_eq(test_event(23, 4.0, a: 0, b: 1, text: "_"), 0)?
+    assert_eq(test_event(20), 1)?
+    let _ = test_frame()
+    assert(test_access().contains("\"editing\":false"))?
+    unsafe { mobile_stop() }
+}

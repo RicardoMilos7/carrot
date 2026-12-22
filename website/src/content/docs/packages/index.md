@@ -25,8 +25,9 @@ Each page shows what the packages do, how to choose between them, and where to f
 
 Building a web application? Start with [Turnip](/turnip/) and its [documentation](/turnip/docs/).
 
-Building a desktop UI? Start with [Radish](/radish/) and its [own handbook](/radish/docs/), including the
-[Radish CLI](/radish/docs/cli/#install-the-cli). For exact signatures, type parameters, and error types,
+Building a desktop, browser, or native mobile UI? Start with [Radish](/radish/)
+and its [own handbook](/radish/docs/). Install the [Radish CLI](/radish/docs/cli/#install-the-cli)
+or follow [Android and iOS setup](/radish/docs/mobile/). For exact signatures, type parameters, and error types,
 use the [generated API reference](/api/). To measure an application change, see [benchmarking](/packages/benchmarks/).
 
 ## Add and import an official package

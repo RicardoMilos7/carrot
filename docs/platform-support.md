@@ -13,21 +13,41 @@ links. When a platform, a check, or a gap changes, update this page in the same 
 
 ## Support matrix
 
+Desktop rows describe compiler hosts. WebAssembly has its own preview rows, and
+native mobile build targets are listed separately below; neither is an installer
+for the compiler on those systems.
+
 | OS | Architecture | Target triple | Support | Evidence |
 | --- | --- | --- | --- | --- |
 | Linux | x86-64 | `x86_64-unknown-linux-gnu` | Tested | `linux` job on `ubuntu-24.04`: m01-m24 and s2_tasks, s2_channels, s2_shared, and s2_io in the debug and release profiles, every check script, LLVM 23 from apt.llvm.org, `cc` (gcc and glibc) linking, and lld as the automatically chosen linker |
 | macOS | arm64 | `aarch64-apple-darwin` | Tested | `macos` job on `macos-latest` (Apple Silicon): the same suite and scripts, Homebrew `llvm@23`, and Apple `cc` (clang and libSystem) linking |
 | Windows | x86-64 | `x86_64-pc-windows-msvc` | Tested | `windows` job on `windows-latest` (MSVC): the same suite and scripts, LLVM 23 from the official archive, `lld-link` or `link.exe` run directly, a `CARROT_CC=cl` rerun of m01 and m11, and a hello world linked with `LIB` and `INCLUDE` cleared |
 | Linux | arm64 | `aarch64-unknown-linux-gnu` | Untested | The compiler uses the host triple and `carrot_test_driver check_platform` recognizes the host, but no CI job runs the suite there |
-| macOS | x86-64 | `x86_64-apple-darwin` | Untested | Same: the `macos` job runs on Apple Silicon, and no job runs the suite on Intel |
+| macOS | x86-64 | `x86_64-apple-darwin` | Untested | Legacy cross target; Intel Macs are not officially supported compiler hosts. The `macos` job runs on Apple Silicon |
 | Windows | arm64 | `aarch64-pc-windows-msvc` | Untested | Same; the official LLVM 23 Windows archive that CI uses is x86-64, so a native arm64 LLVM build would come first |
 | WASI Preview 1 | wasm32 | `wasm32-wasi` | Preview target | [WASI conformance](../tests/wasm/README.md) runs portable programs and tests under Wasmtime in Linux CI; this is not a native host or full standard library port |
 | Browser | wasm32 | `wasm32-browser` | Preview target | [Browser conformance](../tests/wasm_browser_compiler/README.md) checks Node and headless Chromium on Linux; the freestanding module needs a JavaScript loader, not WASI |
 | other OS or 32-bit | — | — | Unsupported | `carrot_test_driver check_platform` reports a skip, and nothing in the build or the suite exercises it |
 
-The compiler targets the host it runs on unless `--target <triple>` names another of the six platforms above
-(`spec/cross-compilation.md`): `carrot build --target` writes that platform's object file and links it with a clang
-driver and sysroot the user supplies, and no CI job runs those six native cross-target artifacts directly. The separate WASI Preview 1 suite runs
+### Native mobile build targets
+
+| Target triple | App destination | SDK and artifact |
+| --- | --- | --- |
+| `aarch64-linux-android` | Android 10+ arm64-v8a device or ARM64 emulator | Android NDK and SDK; APK |
+| `x86_64-linux-android` | Android 10+ x86-64 emulator | Android NDK and SDK; APK |
+| `aarch64-apple-ios` | iOS 15+ arm64 device | Xcode iPhoneOS SDK; device .app with provisioning required for install |
+| `aarch64-apple-ios-sim` | iOS Simulator on an Apple Silicon Mac | Xcode iPhoneSimulator SDK and runtime; simulator .app |
+
+The [mobile workflow](../.github/workflows/radish-mobile.yml) separately checks
+standalone archive linkage, an audited ARM64 Android APK, and the shared Radish
+app in Android Emulator and iOS Simulator. These are the checks the workflow
+runs, not evidence that a specific revision passed them. The desktop compiler
+conformance columns below do not claim that the full standard library works in
+a mobile app sandbox. See [cross-compilation](../spec/cross-compilation.md) and
+the [Radish mobile guide](https://ricardomilos7.github.io/carrot/radish/docs/mobile/).
+
+The compiler targets the host it runs on unless `--target <triple>` names another platform:
+`carrot build --target` writes that platform's object file and links it with a Clang driver and sysroot the user supplies. The separate WASI Preview 1 suite runs
 the produced WebAssembly command under a WASI runtime; its capabilities and limitations are in
 [the WASI specification](../spec/wasm.md). The browser target instead uses a freestanding module and an ES module loader;
 see [the browser specification](../spec/wasm-browser.md) for available APIs and current restrictions. "Tested" means the full conformance suite (m01-m24 and the stage 2 folders) passes in the
@@ -148,8 +168,8 @@ than a hang, and `undefined` — the checks Carrot generates itself — still ru
 - **Linux arm64 and Windows arm64 are untested.** The driver uses the host triple and `carrot_test_driver check_platform`
   recognizes `aarch64`, so no code change is expected, but no job runs the suite there. Windows arm64 would also
   need an arm64 LLVM build; the official archive that CI uses ships x86-64 binaries.
-- **macOS x86-64 (Intel) is untested.** `macos-latest` is Apple Silicon, so the Intel path through the same
-  toolchain and libc is not exercised.
+- **Intel Mac hosts are not officially supported.** The legacy `x86_64-apple-darwin` cross target
+  is still recognized, but `macos-latest` is Apple Silicon and no Intel host behavior is verified.
 
 ### Untested libc assumptions
 

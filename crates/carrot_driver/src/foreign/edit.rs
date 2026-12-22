@@ -62,7 +62,7 @@ fn parse(argv: &[String], add: bool) -> Result<Option<Args>, String> {
                     args.target = Some(target);
                 } else {
                     return Err(format!(
-                        "unknown target `{raw}`: use a platform key (`windows`, `linux`, `macos`, `wasi`, `browser`, or `unix`) \
+                        "unknown target `{raw}`: use a platform key (`windows`, `linux`, `macos`, `wasi`, `browser`, `android`, `ios`, or `unix`) \
                          to select a `[target.<platform>.foreign.<registry>]` table, or a supported target triple to \
                          prepare bindings for that target"
                     ));

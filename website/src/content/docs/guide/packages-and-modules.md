@@ -204,7 +204,10 @@ c-header = "include/greet.h" # optional: a C header of the exported functions
   nothing to run.
 - A static or shared library must not have a `src/main.ct`. An invalid `[lib]` table is error E0265.
 
-A C program links the artifact like any other library. For a static library on Linux, add `-lm`. The
+A C program links the artifact like any other library. For a static library
+on Linux, add `-lm`. To compile one standalone Carrot source for an Android
+JNI or iOS UIKit host, use [`carrot build --lib` with the mobile target](/reference/cli/#mobile-build-targets)
+and link with that target's SDK. The
 [library specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/library.md) lists every rule.
 
 ## Features
@@ -250,9 +253,11 @@ features on the command line with `--features <list>`, `--no-default-features`, 
 
 ## Target-specific dependencies and libraries
 
-A target table applies only on one host platform. The platform is a plain name — `windows`, `linux`, `macos`,
-`wasi`, `browser`, or `unix` (Linux and macOS) — followed by the table kind: `dependencies`, `dev-dependencies`,
-`link`, or `foreign.<registry>` (`npm`, `pypi`, `crates`, or `maven`). For example a
+A target table applies to the selected build target, which need not be the
+compiler host. The platform is a plain name: `windows`, `linux`, `macos`,
+`wasi`, `browser`, `android`, `ios`, or `unix` (Linux, macOS, Android,
+and iOS). The table kind is `dependencies`, `dev-dependencies`, `link`,
+or `foreign.<registry>` (`npm`, `pypi`, `crates`, or `maven`). For example a
 package can link `advapi32` on Windows and `dl` on Unix:
 
 ```toml

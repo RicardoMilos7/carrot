@@ -20,6 +20,9 @@ downloads the current frame. The **Carrot source** tab shows the program
 compiled for that example and lets you copy or download it. All gallery apps
 use `#[radish_app(...)]`, including examples that use browser-only services.
 
+Native Android and iOS apps are a separate target, not a browser wrapper.
+See [Run on Android and iOS](../mobile/) to package the same model for a phone.
+
 ## Build and serve an app
 
 Start from the [browser counter source](https://github.com/RicardoMilos7/carrot/blob/main/packages/radish/browser-examples/counter.ct).

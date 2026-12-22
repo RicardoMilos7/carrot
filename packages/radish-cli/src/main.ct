@@ -23,6 +23,7 @@ priv struct DevArgs : Args, Deserialize {
     #[Arg(value_name: "TARGET", help: "Override the configured build target")] target: Option<String>,
     #[Arg(help: "Use the release profile")] release: bool,
     #[Arg(value_name: "PORT", help: "Override the loopback browser server port")] port: Option<u16>,
+    #[Arg(value_name: "ID", help: "Android device serial or iOS device/simulator identifier")] device: Option<String>,
 }
 
 priv struct ServeArgs : Args, Deserialize {
@@ -34,7 +35,7 @@ priv struct ServeArgs : Args, Deserialize {
 priv struct BundleArgs : Args, Deserialize {
     #[Arg(default: ".", value_name: "PATH", help: "Project directory or radish.toml path")] project: String,
     #[Arg(value_name: "TARGET", help: "Override the configured build target")] target: Option<String>,
-    #[Arg(choices: "archive,deb,zip", help: "Override the configured bundle format")] format: Option<String>,
+    #[Arg(choices: "archive,deb,zip,apk,app", help: "Override the configured bundle format")] format: Option<String>,
     #[Arg(value_name: "CONTACT", help: "Debian maintainer as Name <email>")] maintainer: Option<String>,
     #[Arg(value_name: "RELATION", help: "Literal Debian dependency; repeatable")] depends: List<String>,
 }
@@ -139,9 +140,8 @@ priv struct DistArgs : Args, Deserialize {
 
 priv struct AppArgs : Args, Deserialize {
     #[Positional(help: "Standalone annotated .ct application")] source: String,
-    #[Positional(help: "Executable or .wasm output path (ignored in --check mode)")] output: String,
-    #[Arg(default: "native", help: "Runtime target (native, wasm32-browser, or a supported desktop triple)")]
-    target: String,
+    #[Positional(help: "Executable, .wasm, or mobile .a output path (ignored in --check mode)")] output: String,
+    #[Arg(default: "native", help: "Runtime target (desktop, wasm32-browser, Android or iOS)")] target: String,
     #[Arg(help: "Build a release artifact")] release: bool,
     #[Arg(help: "Type-check without emitting an artifact")] check: bool,
 }
@@ -156,8 +156,8 @@ priv enum RadishCommand : Args, Deserialize {
     #[Command(about: "Add radish.toml to an existing project")] Init(InitArgs),
     #[Command(about: "Show the resolved Radish project configuration")] Config(ProjectArgs),
     #[Command(about: "Type-check the selected Radish project target")] Check(BuildArgs),
-    #[Command(about: "Build a Radish project for desktop or browser")] Build(BuildArgs),
-    #[Command(about: "Watch an app and reload successful builds")] Dev(DevArgs),
+    #[Command(about: "Build a Radish project for desktop, browser, Android or iOS")] Build(BuildArgs),
+    #[Command(about: "Watch a desktop/browser app or install and launch a mobile build")] Dev(DevArgs),
     #[Command(about: "Serve a watched browser app on loopback")] Serve(ServeArgs),
     #[Command(about: "Build and package a release artifact")] Bundle(BundleArgs),
     #[Command(about: "Show the selected Carrot and Radish environment")] Info(TargetArgs),
@@ -202,10 +202,13 @@ fn main() {
         Option.Some(RadishCommand.Build(options)) => compile_project(options, false),
         Option.Some(RadishCommand.Dev(options)) => {
             let target = options.target.unwrap_or(String.new())
-            required(dev_project(options.project.as_str(), target.as_str(), options.release, options.port))
+            let device = options.device.unwrap_or(String.new())
+            required(
+                dev_project(options.project.as_str(), target.as_str(), options.release, options.port, device.as_str()),
+            )
         }
         Option.Some(RadishCommand.Serve(options)) => {
-            required(dev_project(options.project.as_str(), "wasm32-browser", options.release, options.port))
+            required(dev_project(options.project.as_str(), "wasm32-browser", options.release, options.port, ""))
         }
         Option.Some(RadishCommand.Bundle(options)) => bundle(options),
         Option.Some(RadishCommand.Info(options)) => required(utilities_info(options.target.as_str())),

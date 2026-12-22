@@ -107,10 +107,11 @@ const backends = [
                     </div>
                 ))}
             </dl>
-            <p>In the browser, Radish tries WebGPU and falls back to Canvas 2D. A software Vulkan adapter can check shaders in CI, but it can’t measure hardware performance.</p>
+            <p>In the browser, Radish tries WebGPU and falls back to Canvas 2D. Android and iOS use the same retained view, with OpenGL ES or Metal presenting the software-rasterized frame. Software adapters and emulators are useful checks, not hardware performance measurements.</p>
             <div class="arch-links">
                 <a href={radish('docs/desktop/')}>Desktop guide ↗</a>
                 <a href={radish('docs/browser/')}>Browser guide ↗</a>
+                <a href={radish('docs/mobile/')}>Android and iOS guide ↗</a>
             </div>
         </section>
     </div>

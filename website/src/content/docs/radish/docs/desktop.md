@@ -20,8 +20,10 @@ system, with no runtime to install.
 ## Start an app
 
 A single model factory can start the app on desktop and in the
-[browser](../browser/). Set each target’s options in Carrot; neither target
-needs a handwritten entry point.
+[browser](../browser/). Those options are separate from
+[native Android and iOS](../mobile/): the same annotated factory can start the
+mobile model, but the mobile host gets its bounds from the OS. None of these
+paths needs a handwritten entry point.
 
 ```carrot no-run radish-app
 use radish.{App, BrowserOptions, BrowserRenderMode, DesktopConfig, Element, RenderMode, RunOptions, button, radish_app}

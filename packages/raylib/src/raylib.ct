@@ -623,6 +623,7 @@ Session {
     /// Caller is on the process main thread and exclusively owns raylib initialization.
     /// Load the platform raylib library on the exclusive application main thread.
     ///
+    /// Automatic system-library lookup is desktop-only.
     /// ```
     /// use raylib.{RayError, Session}
     /// fn example(): Result<Session, RayError> {
@@ -633,6 +634,11 @@ Session {
         let name = match os {
             Os.Windows => "raylib.dll",
             Os.MacOs => "libraylib.550.dylib",
+            Os.Android | Os.Ios => return Result.Err(
+                RayError.Library(
+                    "automatic desktop library loading is unavailable on Android and iOS".to_string(),
+                ),
+            ),
             _ => "libraylib.so.550",
         }
         Session.start(Library.open_system(name).map_err(library_error)?)

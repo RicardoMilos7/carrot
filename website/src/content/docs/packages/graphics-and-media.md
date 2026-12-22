@@ -43,6 +43,8 @@ fn main(): Result<()> {
 
 - [`gpu`](/api/gpu/index.html) — work with devices, buffers, textures, and render or compute pipelines.
   Start with the [GPU guide](/packages/gpu/) for provider setup and target requirements.
+- [`radish`](/api/radish/index.html) — build declarative app interfaces and test them headlessly.
+  The [Radish handbook](/radish/docs/) covers desktop, browser, and [native Android and iOS](/radish/docs/mobile/).
 - [`window`](/api/window/index.html) — create native windows and receive input, clipboard, or file-drop events.
   See [native windows](/packages/native-windows/) for event-loop and backend choices.
 - [`window_handles`](/api/window_handles/index.html) — pass platform window descriptors between libraries.

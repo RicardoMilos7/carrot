@@ -1,9 +1,9 @@
 ---
 title: Get started with Radish
-description: Build desktop and browser interfaces from declarative Carrot views, typed messages, retained layout, and headless rendering.
+description: Build desktop, browser, and mobile interfaces from declarative Carrot views, typed messages, retained layout, and headless rendering.
 ---
 
-Radish, imported as `radish`, builds desktop and browser interfaces from ordinary Carrot
+Radish, imported as `radish`, builds desktop, browser, and mobile interfaces from ordinary Carrot
 values. The application owns its model, a view describes the model, and a
 typed message is a request to update it. Native window handles, render
 resources, and focus belong to the runtime, not to the model.
@@ -38,9 +38,10 @@ navigation, and a native window as you need them.
 | [Radish CLI and configuration](./cli/) | Install the CLI, start a project, and see the command and configuration reference. |
 | [Run in the browser](./browser/) | Build WebAssembly, mount an app on a canvas, and grant browser services. |
 | [Run on the desktop](./desktop/) | Render modes, window backends, GPU providers, file dialogs, drag and drop, and app staging. |
+| [Run on Android and iOS](./mobile/) | Native app packaging, device setup, and testing the shared counter and form. |
 | [Connect to a service](./full-stack/) | Harvest Sync: a typed client, background HTTP requests, and SQLite. |
 | [Play and record audio](./audio/) | Music, sound effects, bounded microphone capture, and device enumeration. |
-| [Support status](./status/) | What automated checks cover and what still needs real desktop hardware. |
+| [Support status](./status/) | What automated checks cover and what still needs real devices. |
 
 ## Start with a view
 

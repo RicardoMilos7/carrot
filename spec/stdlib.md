@@ -40,7 +40,8 @@ language can express it; the issue named moves it), or **blocked** (it needs the
 | `Ty::Str`, `Ty::String` | stays | Literals, the pointer-and-length layout, and the implicit `String` to `str` conversion (IC1). `String` is revisited once `List` has moved (#1077). |
 | `Ty::Fn` | stays | Closures are compiler-generated values of the `Fn`/`FnMut`/`FnOnce` interfaces. |
 | `Ty::Ref`, `Ty::Slice`, `Ty::Array` | stays | Views and layouts the borrow checker reasons about; only the intrinsics among their methods stay in the compiler. |
-| `Ty::Tuple`, `Ty::Never`, `Ty::Param`, `Ty::Projection`, `Ty::TryFromError`, `Ty::FieldOf`, `Ty::Const`, `Ty::ConstStr`, `Ty::Error` | stays | Type-system forms, not library types. |
+| `Ty::Tuple`, `Ty::Never`, `Ty::Param`, `Ty::Projection`, `Ty::TryFromError`, `Ty::FieldOf`, `Ty::Const`, `Ty::Error` | stays | Type-system forms, not library types. |
+| `Ty::ConstStr` | stays | Compile-time `str` generic argument (CG10 in `spec/const-generics.md`), not a runtime string type. Its text is owned rather than interned in a process-wide table (#2010). |
 | `Ty::Struct`, `Ty::Enum` | stays | What `std` declares its own types with. |
 | `Ty::Any` | stays | A boxed value behind a vtable (`existentials.md`, AN1). |
 | `Ty::CPtr` | stays | The raw pointer every `std` collection is written over. |

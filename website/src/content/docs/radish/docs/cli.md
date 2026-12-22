@@ -1,6 +1,6 @@
 ---
 title: Radish CLI and radish.toml
-description: Install the Radish CLI, start a project, and configure desktop and browser builds.
+description: Install the Radish CLI, start a project, and configure desktop, browser, and mobile builds.
 ---
 
 Install the Radish CLI as the standard way to work on a Radish app. It
@@ -66,7 +66,8 @@ For a conventional multi-file Carrot package with its own `main`, set
 `entry = "."` to build the package normally. Manual entry points own
 startup, so manifest window defaults do not rewrite them. A manual browser
 entry also needs the [Radish host lifecycle exports](../browser/)
-if you want to use Radish's browser preview or bundle.
+if you want to use Radish's browser preview or bundle. Mobile builds require
+an annotated source entry; use a model factory instead of `entry = "."`.
 See the [desktop guide](../desktop/#start-an-app) for a complete annotated counter.
 
 Select an explicit project directory or `radish.toml` with `--project`.
@@ -99,6 +100,9 @@ width = 800
 height = 600
 renderer = "auto"
 
+[mobile]
+build-number = 1
+
 [assets]
 paths = []
 
@@ -116,18 +120,19 @@ depends = []
 | --- | --- |
 | `app.name` | Required portable app and output name (up to 64 bytes). Start with an ASCII letter; continue with ASCII letters, digits, underscores, or hyphens. |
 | `app.title` | Human-readable title; defaults to the name. |
-| `app.identifier` | Reverse-DNS application identifier; defaults to `org.radish.<slug>`, with the name lowercased and underscores replaced by hyphens. |
+| `app.identifier` | Reverse-DNS application identifier; defaults to `org.radish.<slug>`, with the name lowercased and separators normalized for the target. An Android default uses underscores rather than hyphens. For one explicit ID across both phones, use reverse-DNS labels of letters and digits that begin with a letter. |
 | `app.version` | Semantic version of the app, separate from the compiler version. |
 | `build.entry` | Annotated source file relative to the project, or `"."` for an existing Carrot package with a manual entry point. |
 | `build.target` | Default target when no CLI `--target` is given. |
 | `build.out-dir` | Project-relative root for generated output. |
-| `window.width`, `window.height` | Default logical window dimensions, from 1 through 8192 each. For a browser app these are CSS pixels. |
-| `window.renderer` | `auto`, `gpu`, or `software`. Browser GPU rendering still falls back when unavailable; software selects Canvas 2D. |
-| `assets.paths` | Project-relative files or directories for the development preview and bundles. Do not include symlinks or an output directory. |
+| `window.width`, `window.height` | Default logical window dimensions, from 1 through 8192 each. For a browser app these are CSS pixels. A mobile window gets its bounds from the OS. |
+| `window.renderer` | `auto`, `gpu`, or `software`. On the browser, software selects Canvas 2D. On mobile, `auto` tries OpenGL ES or Metal presentation and falls back; `gpu` requires the GPU presenter, and `software` bypasses it. |
+| `mobile.build-number` | Android version code and iOS bundle build number, from 1 through 9999. Increment this separately from `app.version` for mobile updates. |
+| `assets.paths` | Project-relative files or directories for the browser preview and desktop/mobile packaging. Do not include symlinks or an output directory. |
 | `dev.watch` | Extra project-relative paths to watch in development. |
 | `dev.debounce-ms` | Time to wait for edits to settle before rebuilding, from 25 through 10000 milliseconds. |
 | `dev.port` | Loopback port for the browser development server, from 1 through 65535. |
-| `bundle.format` | `archive` selects the portable format for the target; `zip` explicitly selects the browser or Windows archive; `deb` selects the Linux package. |
+| `bundle.format` | `archive` selects the default format for the target. Explicit forms are `zip` for browser/Windows archives, `deb` for Linux, `apk` for Android, and `app` for iOS. |
 | `bundle.maintainer` | Debian maintainer contact, such as `"Name <mail@example.org>"`. No default. |
 | `bundle.depends` | List of literal Debian dependencies. Defaults to an empty list. |
 
@@ -139,31 +144,37 @@ ignoring it.
 
 For annotated apps, `[window]` supplies defaults only when the annotation
 omits options for that target. A `DesktopConfig<Model, Msg>` provider
-continues to control native startup, and a `browser:` configuration
-function controls browser defaults. An embedding browser host can still
+continues to control desktop startup, and a `browser:` configuration
+function controls browser defaults. Neither is used by the mobile runner;
+mobile takes its renderer from `[window].renderer` and its geometry from the OS. An embedding browser host can still
 override the page's size or renderer. A command-line `--target` overrides
 `[build].target` for one command without editing the manifest.
 
-## Build for desktop or browser
+## Build for desktop, browser, or mobile
 
 ```sh
 radish build --release
 radish build --target wasm32-browser --release
+radish build --target android
+radish build --target ios-simulator
 ```
 
 A build prints its artifact path. Build output is grouped below
 `<out-dir>/<target>/<debug-or-release>/`. Executables use the app name,
 with `.exe` on Windows; a browser build emits `.wasm` and its matching
-`.mjs` loader. To test that the app compiles without producing a program,
+`.mjs` loader. A mobile build emits an APK or `.app` directory in that profile. To test that the app compiles without producing a program,
 use `radish check` with the same project and target flags.
 
 | Target | Build and test on |
 | --- | --- |
 | `native` | The current supported desktop host. |
 | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | 64-bit Linux. Cross-linking needs the matching compiler, libraries, and sysroot. |
-| `x86_64-apple-darwin`, `aarch64-apple-darwin` | Intel or Apple Silicon macOS. Native builds use the Apple toolchain; cross-linking needs a compatible SDK and linker. |
+| `aarch64-apple-darwin` | Apple Silicon macOS. Use an Apple toolchain, SDK, and linker. |
+| `x86_64-apple-darwin` | Legacy Intel macOS cross target. Intel Macs are not officially supported hosts. |
 | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | 64-bit Windows. Use the appropriate MSVC tools and Windows SDK or a Carrot-supported cross-linker. |
 | `wasm32-browser` | Serve to a browser. Use a Wasm linker and test the host, input, and renderer in a browser. |
+| `android`, `android-emulator` | Native ARM64 device or x86-64 Emulator APK. |
+| `ios`, `ios-simulator` | Native ARM64 device or Apple Silicon Simulator application bundle. |
 
 `web` is an alias for `wasm32-browser`. Desktop targets also accept
 `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`,
@@ -176,10 +187,9 @@ native providers, and the [browser guide](../browser/) for embedding.
 Cross-compiling does not establish that the program launches or works on
 the target machine.
 
-Radish does not expose native iOS or Android build targets. A browser
-artifact can be tested in a mobile browser, but that is not a native
-mobile package, app store upload, or proof of touch and accessibility
-behavior on devices.
+For Android and iOS SDK requirements, device selection, and signing,
+see [Run on Android and iOS](../mobile/). A browser build running on a phone
+is separate from these native mobile targets.
 
 ## Develop with live reload
 
@@ -200,7 +210,9 @@ Open the exact loopback URL that `radish serve` prints. The development
 server only exposes staged app files and is not for deployment. Pick a
 different `--port` if one is already in use. Stop with Ctrl+C; restart
 the CLI to switch targets or ports. For desktop dev, use a target the
-current machine can run.
+current machine can run. On [mobile](../mobile/), `dev` builds, installs,
+and launches on the selected emulator, simulator, or device without
+starting the live-reload loop; pass `--device` when needed.
 
 ## Bundle a release
 
@@ -218,6 +230,12 @@ host modules together. Set the server to serve `.wasm` as
 `application/wasm`; a `file:` URL is not a suitable test host.
 The browser preview and bundle accept up to 64 MiB per file and 512 MiB
 of input data. Only declare public assets; these files ship in the ZIP.
+
+`radish bundle --target android` and `radish bundle --target ios` build
+a release APK or `.app` in the release profile directory itself, not
+in a separate archive. Use the [mobile signing settings](../mobile/)
+for a device distribution build. These commands do not export an Android
+App Bundle, an IPA, or submit to either store.
 
 Desktop bundle output depends on the target: Windows uses ZIP, while
 Linux and macOS use compressed tar (including the macOS `.app` layout).
@@ -250,7 +268,7 @@ build wherever the command accepts it.
 | `radish config` | Validate and print the resolved configuration for `--project PATH`. |
 | `radish check` | Type-check without publishing output; accepts `--project PATH`, `--target TARGET`, and `--release`. |
 | `radish build` | Compile and print the artifact path; accepts `--project PATH`, `--target TARGET`, and `--release`. |
-| `radish dev` | Develop and rebuild after edits. Accepts `--project PATH`, `--target TARGET`, and `--release`; `--port PORT` applies only to browser development. |
+| `radish dev` | Develop and rebuild after edits. Accepts `--project PATH`, `--target TARGET`, and `--release`; `--port PORT` applies only to browser development. For mobile, build, install, and launch once; use `--device ID` to select the destination. |
 | `radish serve` | Develop with the browser target. Accepts `--project PATH`, `--release`, and `--port PORT`. |
 | `radish bundle` | Build and package a release; accepts `--project PATH`, `--target TARGET`, `--format FORMAT`, `--maintainer CONTACT`, and repeatable `--depends RELATION`. |
 | `radish app SOURCE OUTPUT` | Build an individual annotated source without a project manifest. Accepts `--target native\|wasm32-browser`, `--release`, and `--check`. The output directory must already exist. |
@@ -271,7 +289,9 @@ radish completions bash > radish.bash
 ```
 
 `doctor` compiles and links a minimal probe; it does not run it or
-verify a window, GPU, or an app's dependencies. `icon` writes PNGs at
+verify a window, GPU, or an app's dependencies. On mobile it checks the
+selected Android or Xcode SDK and links a native probe; use `dev` on an
+emulator, simulator, or device to test the app. `icon` writes PNGs at
 16, 32, 48, 64, 128, 192, 256, 512, and 1024 pixels. `icon.ico`
 packs the Windows sizes up to 256 px and `icon.icns` packs the macOS
 sizes from 128 to 1024 px.

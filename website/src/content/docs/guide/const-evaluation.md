@@ -56,6 +56,12 @@ fn platform(): str {
         "macOS"
     } else if target.os == target.Os.Windows {
         "Windows"
+    } else if target.os == target.Os.Android {
+        "Android"
+    } else if target.os == target.Os.Ios && target.env == target.Env.Simulator {
+        "iOS Simulator"
+    } else if target.os == target.Os.Ios {
+        "iOS"
     } else {
         "another system"
     }
@@ -68,7 +74,10 @@ fn main() {
 
 There is no special syntax: any other `if`, including one on a local or a call of your own function, is an ordinary
 run-time `if`. An `if let` is never a compile-time condition. Because both branches are checked, the code for every
-platform must compile on every platform.
+platform must compile on every platform. `target.os` and `target.env`
+describe the [build target](/reference/cli/#building-for-another-platform), not the
+computer running Carrot. In particular, both iOS device and Simulator report
+`target.Os.Ios`; only Simulator reports `target.Env.Simulator`.
 
 ## Compile-time assertions (`const assert`)
 

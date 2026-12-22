@@ -23,6 +23,7 @@ const guideCaptures = new Map([
     ['configured-window.png', { path: 'radish/docs/desktop/index.html', width: 840, height: 500 }],
     ['virtual-gallery.png', { path: 'radish/docs/data/index.html', width: 520, height: 360 }],
     ['raster-pdf-preview.png', { path: 'radish/docs/rendering/index.html', width: 510, height: 660 }],
+    ['mobile-counter-android.png', { path: 'radish/docs/mobile/index.html', width: 1080, height: 2400 }],
 ]);
 const captures = readdirSync(new URL('public/radish/', root)).filter((name) => name.endsWith('.png'));
 for (const name of captures) {

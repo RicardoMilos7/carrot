@@ -547,8 +547,8 @@ fn link_lib() -> Arg {
 /// `--target`: the platform to build for (`spec/cross-compilation.md`, XC1).
 fn target_triple() -> Arg {
     Arg::new("triple").long("target").value_name("triple").help(
-        "Build for another platform: wasm32-wasi, wasm32-browser, or x86_64/aarch64 with unknown-linux-gnu, \
-         apple-darwin, or pc-windows-msvc (spec/cross-compilation.md)",
+        "Build for another platform: wasm32-wasi, wasm32-browser, aarch64-apple-ios, aarch64-apple-ios-sim, \
+         or x86_64/aarch64 with unknown-linux-gnu, apple-darwin, pc-windows-msvc, or linux-android (spec/cross-compilation.md)",
     )
 }
 
@@ -605,7 +605,7 @@ fn build() -> Command {
             .args([
                 option("bin", "name", "Build only the named binary target (spec/build-tool.md, BT11)"),
                 flag("bins", "Build every binary target (the default when a package has several)"),
-                flag("lib", "Build only the library target: a `[lib]` package's artifact (BT11)"),
+                flag("lib", "Build a `[lib]` package artifact, or archive a standalone .ct file (BT11)"),
                 flag(
                     "all-targets",
                     "Build every target: the binaries, the examples, and a `[lib]` package's artifact (BT11)",
@@ -1282,7 +1282,7 @@ fn add() -> Command {
             option(
                 "target",
                 "platform|triple",
-                "Declare in [target.<platform>.dependencies] (or .dev-dependencies with --dev, or [target.<platform>.foreign.<registry>] with --foreign): windows, linux, macos, wasi, browser, or unix; with --foreign, a build target triple prepares bindings for that target",
+                "Declare in [target.<platform>.dependencies] (or .dev-dependencies with --dev, or [target.<platform>.foreign.<registry>] with --foreign): windows, linux, macos, wasi, browser, android, ios, or unix; with --foreign, a build target triple prepares bindings for that target",
             ),
             flag("offline", "With --foreign: prepare without downloading registry artifacts"),
             option("git", "url", "A git repository containing a package (at its root unless --subdir is set)"),

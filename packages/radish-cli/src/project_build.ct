@@ -7,7 +7,9 @@ priv use std.path.Path
 priv use std.target
 
 priv use app_build.{build_app_configured, invoke_carrot}
+priv use mobile_config.mobile_target
 priv use project_config.{ProjectConfig, portable_path, read_text_bounded, target_triple}
+priv use project_mobile.build_mobile
 
 priv const OUTPUT_MARKER: str = ".radish-generated"
 priv const OUTPUT_TOKEN: str = "radish-output-v1\n"
@@ -32,7 +34,9 @@ priv fn selected_target(config: &ProjectConfig, requested: str): Result<String, 
 fn artifact_path(config: &ProjectConfig, requested: str, release: bool): Result<String, String> {
     let target_name = selected_target(config, requested)?
     let profile = if release { "release" } else { "debug" }
-    let extension = if target_name.as_str() == "wasm32-browser" {
+    let extension = if let Option.Some(mobile) = mobile_target(target_name.as_str()) {
+        mobile.extension()
+    } else if target_name.as_str() == "wasm32-browser" {
         ".wasm"
     } else if target_name.ends_with("-windows-msvc") {
         ".exe"
@@ -124,16 +128,29 @@ fn build_project(config: &ProjectConfig, requested: str, release: bool, check: b
     let artifact = artifact_path(config, target.as_str(), release)?
     if !check {
         reserve_output(config, target.as_str(), release)?
-        refuse_special_output(artifact.as_str())?
+        if mobile_target(target.as_str()).is_none() {
+            refuse_special_output(artifact.as_str())?
+        }
         if target.as_str() == "wasm32-browser" {
             let loader = format("{}.mjs", artifact.as_str()[0..artifact.len() - 5])
             refuse_special_output(loader.as_str())?
         }
     }
+    if let Option.Some(platform) = mobile_target(target.as_str()) {
+        return build_mobile(config, platform, entry.as_str(), artifact.as_str(), target.as_str(), release, check)
+    }
     if config.entry.as_str() == "." {
-        invoke_carrot(entry.as_str(), entry.as_str(), artifact.as_str(), target.as_str(), release, check)?
+        invoke_carrot(entry.as_str(), entry.as_str(), artifact.as_str(), target.as_str(), release, check, "")?
     } else {
-        build_app_configured(entry.as_str(), artifact.as_str(), target.as_str(), release, check, Option.Some(config))?
+        build_app_configured(
+            entry.as_str(),
+            artifact.as_str(),
+            target.as_str(),
+            release,
+            check,
+            Option.Some(config),
+            "",
+        )?
     }
     if check {
         Result.Ok(String.new())

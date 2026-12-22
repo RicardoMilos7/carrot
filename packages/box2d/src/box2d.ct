@@ -586,6 +586,7 @@ World {
     /// designated thread, including calls made through other Box2D packages.
     /// Load the platform library and initialize the native implementation on the designated thread.
     ///
+    /// Automatic system-library lookup is desktop-only.
     /// ```
     /// use box2d
     /// fn start(): Result<box2d.World, box2d.BoxError> {
@@ -596,6 +597,11 @@ World {
         let name = match os {
             Os.Windows => "box2d.dll",
             Os.MacOs => "libbox2d.3.dylib",
+            Os.Android | Os.Ios => return Result.Err(
+                BoxError.Library(
+                    "automatic desktop library loading is unavailable on Android and iOS".to_string(),
+                ),
+            ),
             _ => "libbox2d.so.3",
         }
         World.start(Library.open_system(name).map_err(library_error)?, gravity)

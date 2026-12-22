@@ -8,6 +8,7 @@ priv use archive.ZipWriter
 priv use tempfile.{TempDir, TempFile}
 
 priv use distribution.{package_deb, package_stage}
+priv use mobile_config.mobile_target
 priv use project_assets.{PROJECT_FILE_LIMIT, asset_paths, read_local_file}
 priv use project_build.build_project
 priv use project_config.{ProjectConfig, target_triple}
@@ -73,6 +74,18 @@ fn bundle_project(
     depends: [String],
 ): Result<String, String> {
     let selected = if target.is_empty() { config.target.as_str() } else { target_triple(target)? }
+    if let Option.Some(platform) = mobile_target(selected) {
+        let expected = if platform.is_android() { "apk" } else { "app" }
+        let configured = config.bundle_format.as_str()
+        let requested = if format_name.is_empty() && configured != "archive" { configured } else { format_name }
+        if !requested.is_empty() && requested != expected {
+            return Result.Err(format("Format {requested} does not match {selected}; use {expected}"))
+        }
+        if maintainer.is_some() || !depends.is_empty() || config.maintainer.is_some() || !config.depends.is_empty() {
+            return Result.Err("Maintainer and depends options are only available for Debian bundles".to_string())
+        }
+        return build_project(config, selected, true, false)
+    }
     let package_format = if format_name.is_empty() { config.bundle_format.as_str() } else { format_name }
     let browser = selected == "wasm32-browser"
     let native = if browser { "" } else { desktop_target(if selected == "native" { triple } else { selected })? }

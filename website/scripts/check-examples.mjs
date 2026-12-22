@@ -4,7 +4,7 @@
 //      exit status must equal examples/<name>.status (0 when that file is absent). A program's
 //      standard input comes from examples/<name>.in when that file exists.
 //   2. snippets/*.ct: each program must compile and run without error.
-//   3. Native desktop examples are compiled without opening a window.
+//   3. Native examples are checked for their desktop or mobile targets without opening a window.
 //   4. The ```carrot code blocks in src/content/docs: each block must compile. A block without
 //      `fn main` or `#[radish_app]` gets an empty main appended, so a block of declarations is checked too. A block with
 //      `test` items is run with `carrot test`; Radish blocks execute with `run` (or `check` for
@@ -19,7 +19,7 @@ import { spawnSync } from 'node:child_process';
 import './check-site-example-sources.mjs';
 import './check-example-fences.mjs';
 import { carrotFences } from './example-fences.mjs';
-import { radishAppCommand } from './radish-app-command.mjs';
+import { radishCliCommands } from './radish-app-command.mjs';
 import { documentationSource, embeddedSources, hasRadishApp } from './site-example-sources.mjs';
 import { examples as radishCards } from '../src/components/radish/examples.ts';
 import { counterSource } from '../src/components/radish/architecture-example.ts';
@@ -86,7 +86,7 @@ const turnipTimeoutMs = 180_000;
 // outside the source tree so a nested target/ cannot invalidate the parent
 // package's checksum (or pollute a developer's checkout).
 const checkEnv = { ...process.env, CARROT_TARGET_DIR: join(workDir, 'target') };
-const checkRadishApp = radishAppCommand(carrot, resolve(root, '..'), workDir, checkEnv);
+const { app: checkRadishApp, checkProject: checkRadishProject } = radishCliCommands(carrot, resolve(root, '..'), workDir, checkEnv);
 function runCarrot(args, input, timeout = exampleTimeoutMs) {
 	return spawnSync(carrot, args, { env: checkEnv, encoding: 'utf8', input: input ?? '', timeout });
 }
@@ -146,8 +146,10 @@ const nativeExamples = listFiles(nativeExampleDir, (p) => extname(p) === '.ct');
 const websiteNative = new Set(nativeExamples);
 const headlessCapture = join(nativeExampleDir, 'radish-capture.ct');
 const radishExamples = join(root, '..', 'packages', 'radish', 'examples');
+const mobileCounter = join(radishExamples, 'mobile-counter');
 for (const entry of readdirSync(radishExamples, { withFileTypes: true })) {
 	const target = join(radishExamples, entry.name);
+	if (target === mobileCounter) continue;
 	if (entry.isFile() && extname(target) === '.ct') {
 		nativeExamples.push(target);
 	} else if (entry.isDirectory() && readOptional(join(target, 'carrot.toml')) !== undefined) {
@@ -162,6 +164,16 @@ for (const target of nativeExamples.sort()) {
 		? checkRadishApp(target, join(workDir, 'unused'), {check: true})
 		: runCarrot(['check', target]);
 	if (result.status !== 0) fail(relative(root, target), outputOf(result));
+	else pass();
+}
+
+// The mobile fixture's annotation needs a generated platform entry point.
+// Use its real project config and check device and emulator/simulator variants without SDKs.
+for (const target of ['android', 'android-emulator', 'ios', 'ios-simulator']) {
+	const label = `${relative(root, mobileCounter)} (${target})`;
+	if (!selected(label)) continue;
+	const result = checkRadishProject(mobileCounter, target);
+	if (result.status !== 0) fail(label, outputOf(result));
 	else pass();
 }
 

@@ -1,0 +1,161 @@
+//! Mobile target classification and safe substitutions shared by the SDK adapters.
+
+priv use std.env
+priv use std.path.Path
+
+enum MobileTarget : Copy, Eq {
+    AndroidArm,
+    AndroidX64,
+    IosDevice,
+    IosSimulator,
+}
+
+/// Classify only canonical compiler triples; aliases are resolved by target_triple.
+fn mobile_target(triple: str): Option<MobileTarget> {
+    match triple {
+        "aarch64-linux-android" => Option.Some(MobileTarget.AndroidArm),
+        "x86_64-linux-android" => Option.Some(MobileTarget.AndroidX64),
+        "aarch64-apple-ios" => Option.Some(MobileTarget.IosDevice),
+        "aarch64-apple-ios-sim" => Option.Some(MobileTarget.IosSimulator),
+        _ => Option.None,
+    }
+}
+
+MobileTarget {
+    fn is_android(self): bool {
+        self == MobileTarget.AndroidArm || self == MobileTarget.AndroidX64
+    }
+
+    fn is_simulator(self): bool {
+        self == MobileTarget.IosSimulator
+    }
+
+    fn extension(self): str {
+        if self.is_android() {
+            ".apk"
+        } else {
+            ".app"
+        }
+    }
+}
+
+fn variable(name: str): Option<String> {
+    match env.get(name) {
+        Option.Some(value) if !value.is_empty() => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+fn tool_path(root: str, file: str): String {
+    let path = Path.new(root).join(file)
+    if target.os == Os.Windows {
+        format("{path}.exe")
+    } else {
+        path.as_str().to_string()
+    }
+}
+
+priv fn letter(b: u8): bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+priv fn digit(b: u8): bool {
+    b >= 48 && b <= 57
+}
+
+/// Android application IDs require an ASCII-letter start in each label.
+/// Apple's bundle identifiers permit dashes, but not underscores.
+fn check_mobile_identifier(value: str, platform: MobileTarget): Result<(), String> {
+    let mut count: usize = 0
+    for part in value.split(".") {
+        let bytes = part.as_bytes()
+        if bytes.is_empty() {
+            return Result.Err("Mobile [app].identifier needs a reverse-DNS name".to_string())
+        }
+        let valid = if platform.is_android() {
+            letter(bytes[0]) && bytes.iter().all(|b| letter(b) || digit(b) || b == 95)
+        } else {
+            bytes.iter().all(|b| letter(b) || digit(b) || b == 45)
+        }
+        if !valid {
+            return Result.Err(
+                format(
+                    "Invalid [app].identifier '{value}' for this platform. Use a reverse-DNS ID such as org.example.counter.",
+                ),
+            )
+        }
+        count += 1
+    }
+    if count < 2 || value.len() > 255 {
+        return Result.Err("Mobile [app].identifier needs a reverse-DNS name (at most 255 bytes)".to_string())
+    }
+    Result.Ok(())
+}
+
+fn xml_text(value: str): String {
+    let mut out = String.new()
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Replace each static placeholder once: text supplied by an app is never itself a template.
+fn fill_template<const N: usize>(source: str, fields: [(str, str); N]): String {
+    let mut out = String.new()
+    let mut offset: usize = 0
+    loop {
+        let remaining = source[offset..source.len()]
+        let start =
+            remaining.find('@')
+            orelse {
+                out.push_str(remaining)
+                break
+            }
+        out.push_str(remaining[0..start])
+        let tail = remaining[start + 1..remaining.len()]
+        let mut consumed: usize = 0
+        for (name, value) in fields {
+            if tail.starts_with(name) && tail.len() > name.len() && tail.as_bytes()[name.len()] == 64 {
+                out.push_str(value)
+                consumed = name.len() + 1
+                break
+            }
+        }
+        if consumed == 0 {
+            out.push('@')
+        }
+        offset += start + 1 + consumed
+    }
+    out
+}
+
+test "mobile targets distinguish device, simulator and desktop ABI" {
+    assert(mobile_target("aarch64-apple-ios-sim").unwrap().is_simulator())?
+    assert(!mobile_target("aarch64-apple-ios").unwrap().is_simulator())?
+    assert(mobile_target("x86_64-linux-android").unwrap().is_android())?
+    assert(mobile_target("aarch64-apple-darwin").is_none())?
+    assert(mobile_target("wasm32-browser").is_none())?
+}
+
+test "ids follow platform rules and substituted text is not interpreted again" {
+    assert(check_mobile_identifier("org.example.carrot", MobileTarget.AndroidArm).is_ok())?
+    assert(check_mobile_identifier("org.9example.carrot", MobileTarget.AndroidArm).is_err())?
+    assert(check_mobile_identifier("org.example.carrot-app", MobileTarget.AndroidArm).is_err())?
+    assert(check_mobile_identifier("org.example.carrot-app", MobileTarget.IosDevice).is_ok())?
+    assert(check_mobile_identifier("org.example.carrot_app", MobileTarget.IosSimulator).is_err())?
+    let title = xml_text("Tom & \"Jerry\" <x> @ID@")
+    assert_eq(
+        fill_template(
+            "@NAME@ / @android:style/Theme / @ID@",
+            [("NAME", title.as_str()), ("ID", "org.example.app")],
+        ).as_str(),
+        "Tom &amp; &quot;Jerry&quot; &lt;x&gt; @ID@ / @android:style/Theme / org.example.app",
+    )?
+}

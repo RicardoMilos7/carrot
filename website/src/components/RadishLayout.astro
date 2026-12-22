@@ -49,6 +49,7 @@ const docGroups = [
         items: [
             { label: 'Run on the desktop', href: 'docs/desktop/', match: () => inDocs('/docs/desktop') },
             { label: 'Run in the browser', href: 'docs/browser/', match: () => inDocs('/docs/browser') },
+            { label: 'Run on Android and iOS', href: 'docs/mobile/', match: () => inDocs('/docs/mobile') },
             { label: 'Connect to a service', href: 'docs/full-stack/', match: () => inDocs('/docs/full-stack') },
         ],
     },
@@ -216,7 +217,7 @@ const tocHeadings = headings.filter((h: { depth: number; slug: string; text: str
                         <img src={fromRadish('mark.svg')} width="30" height="30" alt="" />
                         <div>
                             <strong>Radish</strong>
-                            <p>Desktop and browser UI for Carrot.</p>
+                            <p>Desktop, browser, and mobile UI for Carrot.</p>
                         </div>
                     </div>
                     <nav class="radish-footer-nav" aria-label="Radish footer">

@@ -160,6 +160,7 @@ State {
     /// Opens the versioned system library. No Lua standard libraries are registered.
     /// Open a platform Lua 5.4 library and create an empty VM.
     ///
+    /// Automatic system-library lookup is desktop-only.
     /// ```
     /// use lua.State
     /// if let Result.Ok(_vm) = State.open() {
@@ -169,6 +170,11 @@ State {
         let name = match os {
             Os.Windows => "lua54.dll",
             Os.MacOs => "liblua.5.4.dylib",
+            Os.Android | Os.Ios => return Result.Err(
+                LuaError.Library(
+                    "automatic desktop library loading is unavailable on Android and iOS".to_string(),
+                ),
+            ),
             _ => "liblua5.4.so.0",
         }
         let lib = Library.open_system(name).map_err(library_error)?
