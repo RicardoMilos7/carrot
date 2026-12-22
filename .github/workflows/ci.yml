@@ -34,7 +34,8 @@ jobs:
         part: [lint, unit, parity, build, bench, tools-lang, std-docs, tools-run, tools-build, tools-pkg-build,
                tools-pkg-src-debug, tools-pkg-src-release, tools-pkg-data, tools-pkg-runtime,
                tools-pkg-native, tools-pkg-net,
-               tools-inspect, ctlib, check, flags, debug-1, debug-2, release-1, release-2]
+               tools-inspect, ctlib, check, flags, debug-1, debug-2, release-1, release-2,
+               turnip, turnip-doc-1, turnip-doc-2, turnip-doc-3, turnip-doc-4]
     env:
       LLVM_SYS_231_PREFIX: /usr/lib/llvm-23
     steps:
@@ -843,9 +844,35 @@ jobs:
       - name: Check the args package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_args
-      - name: Check the turnip package
-        if: matrix.part == 'tools-pkg-net'
-        run: target/carrot_test_driver check_turnip
+      # One process for each part of the turnip checks: together they take most of an hour and each needs
+      # about 3.5 GB, so the `turnip` part runs everything but the doc tests and four parts share those.
+      - name: Check the turnip package (lib)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip lib
+      - name: Check the turnip package (fixtures)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip fixtures
+      - name: Check the turnip package (examples)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip examples
+      - name: Check the turnip package (pin)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip pin
+      - name: Check the turnip package (cli)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip cli
+      - name: Check the turnip package (doc 1/4)
+        if: matrix.part == 'turnip-doc-1'
+        run: target/carrot_test_driver check_turnip doc 1/4
+      - name: Check the turnip package (doc 2/4)
+        if: matrix.part == 'turnip-doc-2'
+        run: target/carrot_test_driver check_turnip doc 2/4
+      - name: Check the turnip package (doc 3/4)
+        if: matrix.part == 'turnip-doc-3'
+        run: target/carrot_test_driver check_turnip doc 3/4
+      - name: Check the turnip package (doc 4/4)
+        if: matrix.part == 'turnip-doc-4'
+        run: target/carrot_test_driver check_turnip doc 4/4
       - name: Check the link table
         if: matrix.part == 'tools-pkg-build'
         run: target/carrot_test_driver check_link
@@ -1067,7 +1094,8 @@ jobs:
         part: [lint, unit, parity, build, bench, tools-lang, std-docs, tools-run, tools-build, tools-pkg-build,
                tools-pkg-src-debug, tools-pkg-src-release, tools-pkg-data, tools-pkg-runtime,
                tools-pkg-native, tools-pkg-net,
-               tools-inspect, ctlib, check, flags, debug-1, debug-2, release-1, release-2]
+               tools-inspect, ctlib, check, flags, debug-1, debug-2, release-1, release-2,
+               turnip, turnip-doc-1, turnip-doc-2, turnip-doc-3, turnip-doc-4]
     steps:
       - uses: actions/checkout@v4
 
@@ -1762,9 +1790,35 @@ jobs:
       - name: Check the args package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_args
-      - name: Check the turnip package
-        if: matrix.part == 'tools-pkg-net'
-        run: target/carrot_test_driver check_turnip
+      # One process for each part of the turnip checks: together they take most of an hour and each needs
+      # about 3.5 GB, so the `turnip` part runs everything but the doc tests and four parts share those.
+      - name: Check the turnip package (lib)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip lib
+      - name: Check the turnip package (fixtures)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip fixtures
+      - name: Check the turnip package (examples)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip examples
+      - name: Check the turnip package (pin)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip pin
+      - name: Check the turnip package (cli)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip cli
+      - name: Check the turnip package (doc 1/4)
+        if: matrix.part == 'turnip-doc-1'
+        run: target/carrot_test_driver check_turnip doc 1/4
+      - name: Check the turnip package (doc 2/4)
+        if: matrix.part == 'turnip-doc-2'
+        run: target/carrot_test_driver check_turnip doc 2/4
+      - name: Check the turnip package (doc 3/4)
+        if: matrix.part == 'turnip-doc-3'
+        run: target/carrot_test_driver check_turnip doc 3/4
+      - name: Check the turnip package (doc 4/4)
+        if: matrix.part == 'turnip-doc-4'
+        run: target/carrot_test_driver check_turnip doc 4/4
       - name: Check the link table
         if: matrix.part == 'tools-pkg-build'
         run: target/carrot_test_driver check_link
@@ -1902,7 +1956,8 @@ jobs:
         part: [lint, unit, parity, build, bench, tools-lang, std-docs, tools-run, tools-build, tools-pkg-build,
                tools-pkg-src-debug, tools-pkg-src-release, tools-pkg-data, tools-pkg-runtime,
                tools-pkg-native, tools-pkg-net,
-               tools-inspect, ctlib, check, flags, debug-1, debug-2, release-1, release-2]
+               tools-inspect, ctlib, check, flags, debug-1, debug-2, release-1, release-2,
+               turnip, turnip-doc-1, turnip-doc-2, turnip-doc-3, turnip-doc-4]
     defaults:
       run:
         shell: bash
@@ -2676,9 +2731,35 @@ jobs:
       - name: Check the args package
         if: matrix.part == 'tools-pkg-native'
         run: target/carrot_test_driver check_args
-      - name: Check the turnip package
-        if: matrix.part == 'tools-pkg-net'
-        run: target/carrot_test_driver check_turnip
+      # One process for each part of the turnip checks: together they take most of an hour and each needs
+      # about 3.5 GB, so the `turnip` part runs everything but the doc tests and four parts share those.
+      - name: Check the turnip package (lib)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip lib
+      - name: Check the turnip package (fixtures)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip fixtures
+      - name: Check the turnip package (examples)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip examples
+      - name: Check the turnip package (pin)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip pin
+      - name: Check the turnip package (cli)
+        if: matrix.part == 'turnip'
+        run: target/carrot_test_driver check_turnip cli
+      - name: Check the turnip package (doc 1/4)
+        if: matrix.part == 'turnip-doc-1'
+        run: target/carrot_test_driver check_turnip doc 1/4
+      - name: Check the turnip package (doc 2/4)
+        if: matrix.part == 'turnip-doc-2'
+        run: target/carrot_test_driver check_turnip doc 2/4
+      - name: Check the turnip package (doc 3/4)
+        if: matrix.part == 'turnip-doc-3'
+        run: target/carrot_test_driver check_turnip doc 3/4
+      - name: Check the turnip package (doc 4/4)
+        if: matrix.part == 'turnip-doc-4'
+        run: target/carrot_test_driver check_turnip doc 4/4
       - name: Check the link table
         if: matrix.part == 'tools-pkg-build'
         run: target/carrot_test_driver check_link

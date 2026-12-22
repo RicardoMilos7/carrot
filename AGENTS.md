@@ -95,7 +95,8 @@ target/carrot_test_driver check_graphics          check the `graphics` official 
 target/carrot_test_driver check_window            check the `window` official package: window lifecycle, DPI, input events, clipboard, raw GPU handles, keycode vectors (tests/window), and its official pin
 target/carrot_test_driver check_x509              check the `x509` official package: OpenSSL-made fixtures (tests/x509), generated objects read back by OpenSSL, the implicit `use x509` load, and its official pin
 target/carrot_test_driver check_args              check the `args` official package: parse, derive, help, completion, and man-page fixtures (tests/args), exit statuses, shell syntax checks, the implicit `use args` load, and its official pin
-target/carrot_test_driver check_turnip            check the `turnip` official package: its tests in debug and release, the hello example, the compile-fail fixtures (tests/turnip), and its official pin (needs OpenSSL 3 to link)
+target/carrot_test_driver check_turnip            check the `turnip` official package and its command line; runs every part, or one:
+                                         `lib` (debug and release), `doc [k/4]`, `fixtures`, `examples`, `pin`, `cli` (needs OpenSSL 3 to link)
 target/carrot_test_driver check_link              check the `[link]` manifest table: a dependency's libraries reach the link by name, target tables, and the manifest errors
 target/carrot_test_driver check_tls               check the `tls` official package: test certificates, conformance program, declared OpenSSL symbols, README examples, the implicit `use tls` load, and its pin
 target/carrot_test_driver check_databases         check the database packages: their tests and scripted servers, the official pin, and the live tests in tests/db_live against real servers

@@ -7,14 +7,13 @@
 
 use std.env
 
-use db
+use config.{ConfigNode, ConfigValue}
 use db.{Connection, DbError, Dialect, run_migrate_cli}
 
 use app.{App, StartError}
 use app_state.AppState
 use appconfig.{AppConfig, env_name}
 use auth.Access
-use config.{ConfigNode, ConfigValue}
 use csrf.CsrfExempt
 use layers.LayerCell
 use multipart.MultipartLimits
@@ -253,8 +252,7 @@ priv fn migrate_of(app: App): Result<String> {
     let Option.Some(found) = resolver.resolve<Migrations>("turnip migrate") else {
         let mut why = resolver.problems.join("\n")
         if why.len() == 0 {
-            why = "the application provides no `turnip.Migrations`: add `.provide(Migrations.new(dialect, connect))`"
-                .to_string()
+            why = "the application provides no `turnip.Migrations`: add `.provide(Migrations.new(dialect, connect))`".to_string()
         }
         return Result.Err(failure(why))
     }

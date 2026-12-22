@@ -15,8 +15,9 @@ use std.target.{Os, os}
 use std.thread
 use std.time.{Duration, Instant}
 
-use checks2.copy_library
 use tempfile.TempDir
+
+use checks2.copy_library
 use harness.{
     Checker,
     ProcOut,
@@ -57,6 +58,9 @@ const DOC_SHARDS: usize = 16
 
 /// The tests each process compiles at once.
 const TEST_JOBS: str = "2"
+
+/// The doc tests each shard compiles at once: a warm one needs well under 1 GB.
+const DOC_JOBS: str = "4"
 
 /// The repository and a copy of its official packages for one part.
 struct TurnipRun {
@@ -123,7 +127,7 @@ fn turnip_doc(run: &TurnipRun, checker: &mut Checker, k: usize, m: usize) {
         println("doc tests, shard {}", shard)
         run.expect(
             checker,
-            words(["test", "--doc", "--shard", shard.as_str(), "-j", TEST_JOBS]),
+            words(["test", "--doc", "--shard", shard.as_str(), "-j", DOC_JOBS]),
             package.as_str(),
             format("doc-test shard {}", shard).as_str(),
         )
@@ -205,7 +209,6 @@ fn turnip_fixtures(run: &TurnipRun, checker: &mut Checker) {
             ).as_str(),
         )
     }
-
 }
 
 fn turnip_pin(run: &TurnipRun, checker: &mut Checker) {
@@ -240,7 +243,7 @@ fn turnip_pin(run: &TurnipRun, checker: &mut Checker) {
     )
     let plain = List<String>.from(["check".to_string(), ".".to_string()])
     let locked = List<String>.from(["check".to_string(), ".".to_string(), "--locked".to_string()])
-    let first = turnip_run(carrot.as_str(), plain.clone(), app.as_str(), work_path.as_str(), official.as_str())
+    let first = turnip_run(carrot.as_str(), plain, app.as_str(), work_path.as_str(), official.as_str())
     checker.check(
         first.code == Option.Some(0),
         format("an application did not check: {}", head_text(strip_cr(first.stderr.as_str()).as_str(), 600)).as_str(),
@@ -265,7 +268,6 @@ fn turnip_pin(run: &TurnipRun, checker: &mut Checker) {
             head_text(strip_cr(changed.stderr.as_str()).as_str(), 600),
         ).as_str(),
     )
-
 }
 
 fn turnip_usage(): i32 {
@@ -371,7 +373,10 @@ priv fn turnip_golden(run: &TurnipRun, checker: &mut Checker, name: str, found: 
         write_text(path.as_str(), found)
     }
     let expected = if is_file(path.as_str()) { strip_cr(read_text(path.as_str()).as_str()) } else { String.new() }
-    checker.check(expected.as_str() == found, format("{} differs from the golden file; found:\n{}", name, found).as_str())
+    checker.check(
+        expected.as_str() == found,
+        format("{} differs from the golden file; found:\n{}", name, found).as_str(),
+    )
 }
 
 priv fn turnip_cli(run: &TurnipRun, checker: &mut Checker) {
@@ -384,7 +389,6 @@ priv fn turnip_cli(run: &TurnipRun, checker: &mut Checker) {
         return
     }
     let work = run.work.clone()
-    let carrot = run.carrot.clone()
 
     let help = turnip_ok(checker, turnip_tool(run, tool.as_str(), words(["--help"]), work.as_str()), "turnip --help")
     turnip_golden(run, checker, "help.txt", help.as_str())
