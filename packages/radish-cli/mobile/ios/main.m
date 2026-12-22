@@ -310,7 +310,7 @@ static void SetEditorText(RadishEditor *editor, NSString *text) {
     else ((UITextView *)editor).text = text;
 }
 
-static NSInteger ByteOffset(NSString *text, NSInteger utf16) {
+static NSInteger RadishUTF8ByteOffset(NSString *text, NSInteger utf16) {
     if (utf16 < 0 || (NSUInteger)utf16 > text.length) return -1;
     // UITextInput does not ordinarily put a caret inside a surrogate pair;
     // reject such an offset instead of retargeting the replacement.
@@ -677,8 +677,8 @@ static NSRange Difference(NSString *previous, NSString *present, NSRange *replac
 - (void)selection:(RadishEditor *)editor forText:(NSString *)text {
     UITextRange *range = editor.selectedTextRange;
     if (!range) return;
-    NSInteger a = ByteOffset(text, [editor offsetFromPosition:editor.beginningOfDocument toPosition:range.start]);
-    NSInteger b = ByteOffset(text, [editor offsetFromPosition:editor.beginningOfDocument toPosition:range.end]);
+    NSInteger a = RadishUTF8ByteOffset(text, [editor offsetFromPosition:editor.beginningOfDocument toPosition:range.start]);
+    NSInteger b = RadishUTF8ByteOffset(text, [editor offsetFromPosition:editor.beginningOfDocument toPosition:range.end]);
     if (a >= 0 && a <= INT32_MAX && b >= 0 && b <= INT32_MAX) {
         [self send:RDSelect x:_editorID y:0 a:(int32_t)a b:(int32_t)b text:nil];
     }
@@ -701,8 +701,8 @@ static NSRange Difference(NSString *previous, NSString *present, NSRange *replac
                     NSMakeRange((NSUInteger)left, (NSUInteger)(right - left)) withString:@""];
                 NSRange replaced = Difference(_committed, base, &placeholder);
                 if ([_committed isEqualToString:base]) replaced = NSMakeRange((NSUInteger)left, 0);
-                NSInteger start = ByteOffset(_committed, (NSInteger)replaced.location);
-                NSInteger end = ByteOffset(_committed, (NSInteger)NSMaxRange(replaced));
+                NSInteger start = RadishUTF8ByteOffset(_committed, (NSInteger)replaced.location);
+                NSInteger end = RadishUTF8ByteOffset(_committed, (NSInteger)NSMaxRange(replaced));
                 if (start >= 0 && start <= INT32_MAX && end >= 0 && end <= INT32_MAX) {
                     [self send:RDSelect x:_editorID y:0 a:(int32_t)start b:(int32_t)end text:nil];
                 }
@@ -730,8 +730,8 @@ static NSRange Difference(NSString *previous, NSString *present, NSRange *replac
         if (![_committed isEqualToString:present]) {
             NSRange replacement;
             NSRange changed = Difference(_committed, present, &replacement);
-            NSInteger a = ByteOffset(_committed, (NSInteger)changed.location);
-            NSInteger b = ByteOffset(_committed, (NSInteger)NSMaxRange(changed));
+            NSInteger a = RadishUTF8ByteOffset(_committed, (NSInteger)changed.location);
+            NSInteger b = RadishUTF8ByteOffset(_committed, (NSInteger)NSMaxRange(changed));
             if (a >= 0 && a <= INT32_MAX && b >= 0 && b <= INT32_MAX) {
                 int32_t status = [self send:RDReplace x:_editorID y:0 a:(int32_t)a b:(int32_t)b
                                        text:[present substringWithRange:replacement]];
