@@ -126,7 +126,7 @@ pub(crate) fn check(
 }
 
 impl<'a> Checker<'a> {
-    fn error(&mut self, span: Span, loan: Option<(Span, bool)>) {
+    fn error(&mut self, span: Span, loan: Option<(Span, bool, bool)>) {
         if self.reported.contains(&span) {
             return;
         }
@@ -135,7 +135,7 @@ impl<'a> Checker<'a> {
         let error =
             self.diags.error(Code::BORROW_CONFLICT, span, "this access conflicts with a borrow that is still live");
         error.label(span, "conflicting access here");
-        if let Some((created, mutable)) = created
+        if let Some((created, mutable, _)) = created
             && created != span
         {
             error.label(
@@ -144,6 +144,9 @@ impl<'a> Checker<'a> {
             );
         }
         error.note_without_span("spec/memory-rules.md, RF2: a value cannot be accessed while exclusively borrowed, or mutated while borrowed");
+        if loan.is_some_and(|(_, mutable, pinned)| mutable && pinned) {
+            error.help("overlapping scoped workers need Shared with an atomic number/flag or a Mutex, rather than two exclusive borrows");
+        }
         error.help(crate::moves::TRACE_HELP);
     }
 
@@ -218,7 +221,7 @@ impl<'a> Checker<'a> {
     /// Checks an access to the place `e`, then evaluates the parts of it that are not the place itself (indices,
     /// calls under a field).
     fn access_place(&mut self, e: &tir::Expr, access: Access) {
-        let loan = self.conflict(e, access).map(|loan| (loan.span, loan.mutable));
+        let loan = self.conflict(e, access).map(|loan| (loan.span, loan.mutable, loan.pinned));
         if loan.is_some() {
             self.error(e.span, loan);
         }

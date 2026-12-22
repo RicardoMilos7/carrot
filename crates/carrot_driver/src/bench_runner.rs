@@ -63,6 +63,7 @@ struct BenchCase {
 /// One measured bench: its samples, or why it has none.
 struct Measurement {
     metrics: Option<Metrics>,
+    changes: Vec<String>,
     /// The iterations per sample; every sample of one bench shares the count.
     iters: Option<u64>,
     /// Each sample's total nanoseconds.
@@ -382,10 +383,13 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         }
         if let Some(old) = baseline.as_ref().and_then(|b| b.benches.get(&case.local)).and_then(|v| v.metrics)
             && let Some(now) = measurement.metrics
-            && let Some(limit) = args.fail_on_regression
-            && measurement.failure.is_none()
         {
-            measurement.failure = now.regressions(old, limit);
+            measurement.changes = now.changes(old);
+            if let Some(limit) = args.fail_on_regression
+                && measurement.failure.is_none()
+            {
+                measurement.failure = now.regressions(old, limit);
+            }
         }
         let stats = measurement.iters.and_then(|iters| statistics(&measurement.samples, iters));
         let compared = match (&baseline, stats) {
@@ -579,7 +583,16 @@ fn measure(
         if metrics.is_none() && failure.is_none() {
             failure = Some("missing or ambiguous operation counters".to_owned());
         }
-        return Ok(Measurement { metrics, iters: None, samples: vec![], failure, stdout, stderr, duration });
+        return Ok(Measurement {
+            changes: vec![],
+            metrics,
+            iters: None,
+            samples: vec![],
+            failure,
+            stdout,
+            stderr,
+            duration,
+        });
     };
     // The harness prints one line; a bench that prints is tolerated, so the last result line wins.
     let text = String::from_utf8_lossy(&stdout);
@@ -600,7 +613,7 @@ fn measure(
         }
         _ => (None, Vec::new()),
     };
-    Ok(Measurement { metrics: None, iters, samples: samples_read, failure, stdout, stderr, duration })
+    Ok(Measurement { changes: vec![], metrics: None, iters, samples: samples_read, failure, stdout, stderr, duration })
 }
 
 /// The numbers of one result line: the iteration count and each sample's total nanoseconds. `None` when the
@@ -717,6 +730,9 @@ fn print_human(
 ) {
     if let Some(m) = measurement.metrics {
         println!("  {}: {m}", case.display);
+    }
+    for change in &measurement.changes {
+        println!("  {change}");
     }
     if let Some(reason) = &measurement.failure {
         print_capture(&case.display, "stdout", &measurement.stdout);
@@ -846,6 +862,8 @@ fn bench_finished(
         None => push(&mut fields, "\"iters\":null,\"samples\":[]"),
     }
     if let Some(compared) = compared {
+        let changes = measurement.changes.iter().map(|s| json_str(s)).collect::<Vec<_>>().join(",");
+        push(&mut fields, &format!("\"metric_changes\":[{changes}]"));
         push(&mut fields, &format!("\"baseline\":{{{}}}", compared.json()));
     }
     match &measurement.failure {
@@ -904,8 +922,9 @@ fn save_baseline(dir: &Path, name: &str, measured: &[SavedBench<'_>]) -> Result<
         }
         let sample_list: Vec<String> = samples.iter().map(u64::to_string).collect();
         let counts = metrics.map_or(String::new(), |m| {
+            let hw = m.instructions.map_or(String::new(), |n| format!(",\"retired_instructions\":{n}"));
             format!(
-                ",\"metrics\":{{\"heap_allocs\":{},\"heap_bytes\":{},\"buffer_copies\":{}}}",
+                ",\"metrics\":{{\"heap_allocs\":{},\"heap_bytes\":{},\"buffer_copies\":{}{hw}}}",
                 m.allocs, m.bytes, m.copies
             )
         });
@@ -978,7 +997,17 @@ fn load_baseline(dir: &Path, name: &str) -> Result<Baseline, String> {
                     .and_then(|(_, v)| if let Json::Num(n) = v { Some(*n) } else { None })
                     .ok_or_else(|| format!("invalid {name} counter for `{local}`"))
             };
-            Some(Metrics { allocs: read("heap_allocs")?, bytes: read("heap_bytes")?, copies: read("buffer_copies")? })
+            let instructions = if counters.iter().any(|(k, _)| k == "retired_instructions") {
+                Some(read("retired_instructions")?)
+            } else {
+                None
+            };
+            Some(Metrics {
+                allocs: read("heap_allocs")?,
+                bytes: read("heap_bytes")?,
+                copies: read("buffer_copies")?,
+                instructions,
+            })
         } else {
             None
         };
@@ -1276,7 +1305,7 @@ mod tests {
             ..case_of("sum list")
         };
         let samples: [u64; 2] = [41_500, 41_800];
-        let counts = Some(Metrics { allocs: 0, bytes: 13, copies: 1 });
+        let counts = Some(Metrics { allocs: 0, bytes: 13, copies: 1, instructions: Some(0) });
         save_baseline(&dir, "nightly", [(&case, 1000u64, &samples[..], stats, counts)].as_slice())
             .expect("the baseline saves");
         let loaded = load_baseline(&dir, "nightly").expect("the baseline loads back");

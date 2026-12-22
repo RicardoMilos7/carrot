@@ -132,7 +132,10 @@ fn spawn<T: Send, F: FnOnce(): T + Send>(f: F): Thread<T> {
 /// the thread has told its handle it is done; consuming `f` in a call of its own means everything `f` owns is released
 /// before the handle can observe the result (a test's leak check runs as soon as `join` returns).
 priv fn call_once<T, F: FnOnce(): T>(f: F): T {
-    f()
+    // An owned concrete FnMut is a valid FnOnce. The local is writable for that specialization
+    // and drops on return, before the joiner can observe completion.
+    let mut run = f
+    run()
 }
 
 /// Releases the lock and the condition variable of a record whose last owner is done with it, then the record.

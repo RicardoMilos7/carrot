@@ -1,0 +1,11 @@
+//@ compile-fail
+
+struct Label { title: str }
+enum Entry { Text(Label) }
+
+fn main() {
+    let mut owner = String.from("one")
+    let entry = Entry.Text(Label { title: owner.as_str() })
+    owner = String.from("two") //~ E0111
+    match entry { Entry.Text(label) => println(label.title) }
+}

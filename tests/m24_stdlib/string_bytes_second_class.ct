@@ -1,10 +1,9 @@
-//@ compile-fail
+//@ run
+//> 65
 
-// `as_bytes` is a view of the string's storage, so it cannot be stored in a struct field.
-
-struct Holder {
-    bytes: [u8], //~ E0120
-}
-
+struct Header { bytes: [u8] }
 fn main() {
+    let input = String.from("A")
+    let h = Header { bytes: input.as_bytes() }
+    println(h.bytes[0].to_string())
 }

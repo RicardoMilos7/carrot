@@ -98,6 +98,8 @@ pub(crate) struct GenericAdt {
     /// Package-private: other packages cannot name it.
     pub is_priv: bool,
     pub is_enum: bool,
+    /// A declared field carries a view even when none of this template's arguments does (SC3).
+    pub contains_views: bool,
     pub params: Vec<String>,
     pub bounds: Vec<Vec<Bound>>,
     /// The default type of each parameter, when it was written (`struct Pool<A: Allocator = Global>`), as a

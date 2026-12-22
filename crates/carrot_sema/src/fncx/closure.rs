@@ -132,7 +132,7 @@ impl FnCx<'_> {
         self.locals[id.0].by_ref = !move_captures;
         let ctx = self.capture.as_mut().expect("a capture context is open");
         ctx.parents.push(parent);
-        ctx.captures.push(tir::Capture { local: id, mode, ty });
+        ctx.captures.push(tir::Capture { local: id, mode, ty, decided_by: None });
         id
     }
 
@@ -460,11 +460,27 @@ impl FnCx<'_> {
             );
         }
 
+        // A stored closure can own the view value itself but not its referent. Diagnose at the user's
+        // closure, before a generic instantiation in std obscures which capture caused the escape.
+        let escaped_view = deciding_use.and_then(|site| {
+            let capture = ctx.captures.iter().find(|c| c.ty.is_second_class())?;
+            let name = &child.locals[capture.local.0].name;
+            child
+                .diags
+                .error(
+                    Code::CLOSURE_ESCAPES,
+                    span,
+                    format!("this closure cannot own the borrowed capture `{name}` of type `{}`", capture.ty),
+                )
+                .note(site, "this use requires an owned closure")
+                .help("capture an owned value instead of a view, or use a scoped callback");
+            Some(())
+        });
         let captures: Vec<tir::Capture> = ctx
             .captures
             .iter()
             .zip(&modes)
-            .map(|(c, mode)| tir::Capture { local: c.local, mode: *mode, ty: c.ty.clone() })
+            .map(|(c, mode)| tir::Capture { local: c.local, mode: *mode, ty: c.ty.clone(), decided_by: deciding_use })
             .collect();
         let index = self.closures.borrow().len();
         let func = tir::Function {
@@ -490,11 +506,17 @@ impl FnCx<'_> {
             .parents
             .iter()
             .zip(&captures)
-            .map(|(parent, c)| tir::Capture { local: *parent, mode: c.mode, ty: c.ty.clone() })
+            .map(|(parent, c)| tir::Capture {
+                local: *parent,
+                mode: c.mode,
+                ty: c.ty.clone(),
+                decided_by: c.decided_by,
+            })
             .collect();
         // A closure with the wrong arity already reported E0004; giving it the expected type keeps the same
         // mistake from being reported again as a type mismatch by the enclosing position.
         let ty = match expect {
+            _ if escaped_view.is_some() => Ty::Error,
             Some(t @ Ty::Fn { .. }) if !arity_ok => t.clone(),
             _ => Ty::Fn { sig: std::sync::Arc::new(sig), kind, borrowed, send },
         };

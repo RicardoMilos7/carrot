@@ -7,6 +7,11 @@ fn main() {
     count = 17
     println("{count}")
 
+    let mut change = 0
+    let stored = || { change += 1 }
+    thread.spawn(stored).join()
+    println("{change}") //~ E0100
+
     let mut outside = 0
     for _i in 0..3 {
         task.spawn(|| { outside += 1 }).join() //~ E0104

@@ -12,8 +12,36 @@ pub(crate) const BEGIN: &str = "carrot.perf.scope.begin";
 pub(crate) const END: &str = "carrot.perf.scope.end";
 const KEYS: [&str; 3] = ["carrot.perf.allocs", "carrot.perf.bytes", "carrot.perf.copies"];
 
+/// A genuine hardware PMU event on the two supported native Linux ABIs. Refusals (e.g. perf_event_paranoid)
+/// are handled inside the helper without substituting a software count or asking for elevated permissions.
+fn link_pmu(m: &Module<'_>) -> Result<bool, String> {
+    let triple = m.get_triple();
+    let triple = triple.as_str().to_string_lossy();
+    if !triple.contains("linux") || triple.contains("android") {
+        return Ok(false);
+    }
+    let nr = if triple.starts_with("x86_64") {
+        "298"
+    } else if triple.starts_with("aarch64") {
+        "241"
+    } else {
+        return Ok(false);
+    };
+    let text = include_str!("perf_metrics/linux.ll").replace("@NR@", nr);
+    let buf = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range_copy(text.as_bytes(), "perf instructions");
+    let part = m.get_context().create_module_from_ir(buf).map_err(|e| e.to_string_lossy().to_string())?;
+    part.set_triple(&m.get_triple());
+    part.set_data_layout(&m.get_data_layout());
+    m.link_in_module(part).map_err(|e| e.to_string_lossy().to_string())?;
+    for name in ["carrot.perf.hw.begin", "carrot.perf.hw.end"] {
+        m.get_function(name).ok_or("missing PMU helper")?.set_linkage(Linkage::Internal);
+    }
+    Ok(true)
+}
+
 /// Scopes begin after process/static setup and finish immediately after the user function.
 pub(crate) fn declare(m: &Module<'_>) -> Result<(), String> {
+    let pmu = link_pmu(m)?;
     let cx = m.get_context();
     let i64t = cx.i64_type();
     let b = cx.create_builder();
@@ -25,13 +53,44 @@ pub(crate) fn declare(m: &Module<'_>) -> Result<(), String> {
     let end_block = cx.append_basic_block(end, "entry");
     let start = cx.const_string(PREFIX, false);
     let tail = cx.const_string(SUFFIX, false);
-    let frame_ty = cx
-        .struct_type(&[start.get_type().into(), i64t.into(), i64t.into(), i64t.into(), tail.get_type().into()], false);
+    let frame_ty = cx.struct_type(
+        &[
+            start.get_type().into(),
+            i64t.into(),
+            i64t.into(),
+            i64t.into(),
+            i64t.into(),
+            i64t.into(),
+            tail.get_type().into(),
+        ],
+        false,
+    );
     b.position_at_end(end_block);
+    let hw = if pmu {
+        Some(
+            b.build_call(m.get_function("carrot.perf.hw.end").expect("linked"), &[], "")
+                .map_err(|e| e.to_string())?
+                .try_as_basic_value()
+                .basic()
+                .expect("instruction pair")
+                .into_struct_value(),
+        )
+    } else {
+        None
+    };
     let frame = b.build_alloca(frame_ty, "metrics.frame").map_err(|e| e.to_string())?;
     let head = b.build_struct_gep(frame_ty, frame, 0, "").map_err(|e| e.to_string())?;
     b.build_store(head, start).map_err(|e| e.to_string())?;
-    let foot = b.build_struct_gep(frame_ty, frame, 4, "").map_err(|e| e.to_string())?;
+    for i in 0..2 {
+        let v = if let Some(pair) = hw {
+            b.build_extract_value(pair, i, "").map_err(|e| e.to_string())?.into_int_value()
+        } else {
+            i64t.const_zero()
+        };
+        let field = b.build_struct_gep(frame_ty, frame, 4 + i, "").map_err(|e| e.to_string())?;
+        b.build_store(field, v).map_err(|e| e.to_string())?;
+    }
+    let foot = b.build_struct_gep(frame_ty, frame, 6, "").map_err(|e| e.to_string())?;
     b.build_store(foot, tail).map_err(|e| e.to_string())?;
     for (i, key) in KEYS.iter().enumerate() {
         let g = m.add_global(i64t, None, key);
@@ -52,11 +111,14 @@ pub(crate) fn declare(m: &Module<'_>) -> Result<(), String> {
         b.build_store(dst, v).map_err(|e| e.to_string())?;
     }
     b.position_at_end(start_block);
+    if pmu {
+        b.build_call(m.get_function("carrot.perf.hw.begin").expect("linked"), &[], "").map_err(|e| e.to_string())?;
+    }
     b.build_return(None).map_err(|e| e.to_string())?;
     b.position_at_end(end_block);
     b.build_call(
         writer,
-        &[cx.i32_type().const_int(2, false).into(), frame.into(), usize_ty.const_int(48, false).into()],
+        &[cx.i32_type().const_int(2, false).into(), frame.into(), usize_ty.const_int(64, false).into()],
         "",
     )
     .map_err(|e| e.to_string())?;

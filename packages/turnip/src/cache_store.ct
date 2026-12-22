@@ -656,4 +656,3 @@ Cache {
 priv struct Refresh<T> {
     load: Fn(): Result<T, Error> + Send + Sync,
 }
-

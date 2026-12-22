@@ -170,3 +170,55 @@ fn main() {
     println("{pairs.len()} windows")
 }
 ```
+
+## Storing a callback or sending work to a task
+
+A stored closure owns its captures if a use in this function needs ownership. No `move` keyword is needed.
+A read-only `Copy` capture is snapshotted at the declaration. A moved `String` belongs to the callback.
+A closure that is only called locally (or passed to a generic `Fn`/`FnMut` parameter) still borrows.
+
+```carrot
+struct Job { run: Fn(): i32 + Send }
+
+fn main() {
+    let n = 41
+    let callback = || n + 1
+    let job = Job { run: callback }
+    println("{task.spawn(|| (job.run)()).join()}")
+}
+```
+
+Use `Fn() + Send + Sync` for a stored hook shared by callers on multiple threads. The compiler checks each
+capture before storing it. A plain `Fn()` erases those proofs; use a marker on the field rather than an unsafe
+declaration on the container. `FnMut` and `FnOnce` cannot be `Sync`.
+
+### Sharing a change with the caller
+
+An owning callback that writes a captured variable **moves** it, even an integer. It never silently updates
+an inaccessible copy. Pick the pattern that matches the work:
+
+```carrot
+fn main() {
+    // One scoped worker can borrow and change the original variable.
+    let mut total = 0
+    task.scope(|s| { s.spawn(|| { total += 1 }) })
+    assert_eq(total, 1)
+
+    // When only a result is needed, return it and join.
+    let mut count = 0
+    count = task.spawn(|| count + 1).join()
+    assert_eq(count, 1)
+
+    // Multiple writers of a number or flag: share an atomic.
+    let hits = Shared.new(AtomicI32.new(0))
+    let theirs = hits.clone()
+    task.spawn(|| { theirs.get().fetch_add(1) }).join()
+    assert_eq(hits.get().load(), 1)
+
+    // Multiple writers of structured state: share a mutex and mutate under the lock.
+    let state = Shared.new(Mutex.new(0))
+    let other = state.clone()
+    task.spawn(|| { other.get().lock(|v| { *v += 1 }) }).join()
+    assert_eq(state.get().lock(|v| *v), 1)
+}
+```

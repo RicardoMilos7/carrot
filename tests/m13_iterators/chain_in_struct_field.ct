@@ -1,8 +1,7 @@
-//@ compile-fail
+//@ run
 
-// A chain is second-class: it borrows its source, so it cannot become a struct field.
 struct Holder {
-    it: MapIter<[i32], i32, i32, Fn(i32): i32> //~ E0120
+    it: MapIter<[i32], i32, i32, Fn(i32): i32>
 }
 
 fn main() {}

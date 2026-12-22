@@ -150,7 +150,7 @@ Email {
 /// memory.deliver(&turnip.Email.new("a@b.test", "s").from("x@b.test")).unwrap()
 /// assert_eq(memory.sent().len(), 1)
 /// ```
-interface MailTransport {
+interface MailTransport requires Send + Sync {
     /// Delivers one mail.
     ///
     /// ```
@@ -168,9 +168,6 @@ interface MailTransport {
 struct MemoryTransport {
     priv kept: Mutex<List<Email>>,
 }
-
-unsafe MemoryTransport : Send {}
-unsafe MemoryTransport : Sync {}
 
 MemoryTransport {
     /// Nothing sent yet.
@@ -496,9 +493,6 @@ Mailer {
 priv struct SharedTransport {
     memory: Shared<MemoryTransport>,
 }
-
-unsafe SharedTransport : Send {}
-unsafe SharedTransport : Sync {}
 
 SharedTransport : MailTransport {
     fn deliver(&self, mail: &Email): Result<(), String> {

@@ -98,3 +98,29 @@ fn holder_liveness_follows_branches_and_iteration_backedges() {
     let err = report(include_str!("../../../tests/m06_conventions/holder_loop_carried.ct"));
     assert_eq!(err.matches("error[E0111]").count(), 1, "{err}");
 }
+
+#[test]
+fn concrete_field_origins_survive_types_aliases_and_nested_instantiation() {
+    for s in [
+        include_str!("../../../tests/m06_conventions/ref_in_struct_field.ct"),
+        include_str!("../../../tests/m06_conventions/ref_in_enum_variant.ct"),
+        include_str!("../../../tests/m06_conventions/str_in_struct_field.ct"),
+        include_str!("../../../tests/m06_conventions/option_ref_in_struct_field.ct"),
+        include_str!("../../../tests/m07_generics/view_instance_in_field.ct"),
+        include_str!("../../../tests/m13_iterators/chars_field.ct"),
+        include_str!("../../../tests/m13_iterators/chain_in_struct_field.ct"),
+        include_str!("../../../tests/m24_stdlib/iter_zip_in_struct_field.ct"),
+        include_str!("../../../tests/m24_stdlib/string_bytes_second_class.ct"),
+    ] {
+        assert_eq!(report(s), "", "{s}");
+    }
+    for (s, code) in [
+        (include_str!("../../../tests/m06_conventions/holder_concrete_escape.ct"), "E0122"),
+        (include_str!("../../../tests/m06_conventions/holder_concrete_conflict.ct"), "E0111"),
+        (include_str!("../../../tests/m06_conventions/holder_concrete_c_layout.ct"), "E0120"),
+    ] {
+        let diag = report(s);
+        assert!(diag.contains(code), "{diag}");
+        assert_eq!(diag.matches("error[").count(), 1, "{diag}");
+    }
+}

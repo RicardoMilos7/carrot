@@ -202,6 +202,8 @@ pub struct Capture {
     pub local: LocalId,
     pub mode: CaptureMode,
     pub ty: Ty,
+    /// A later use that required owning this capture at its declaration (CL2).
+    pub decided_by: Option<Span>,
 }
 
 /// A closure body and the capture record it takes.

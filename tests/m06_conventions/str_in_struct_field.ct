@@ -1,9 +1,10 @@
-//@ compile-fail
+//@ run
+//> ñ
 
-// A str is a view, so a parser cannot hold its input; it stores offsets instead.
-struct Parser {
-    input: str //~ E0120
-    pos: usize
+struct Parser { input: str, pos: usize }
+fn input(text: str): Parser { Parser { input: text, pos: 0 } }
+fn main() {
+    let text = String.from("ñ")
+    let p = input(text.as_str())
+    println(p.input[p.pos..p.input.len()])
 }
-
-fn main() {}

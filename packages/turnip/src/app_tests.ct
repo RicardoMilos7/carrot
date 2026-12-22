@@ -205,3 +205,16 @@ test "an IPv6 listener reports the actual loopback client to the handler" {
     assert_eq(response.text().unwrap().as_str(), "::1")?
     running.stop()
 }
+
+test "an error hook can share mutex-protected state across requests" {
+    let calls = Shared.new(Mutex.new(0))
+    let state = calls.clone()
+    let app = App.new().on_error(|_r: &Request, _e: &Error|: Option<Response> {
+            state.get().lock(|n| { *n += 1 })
+            Option.None
+        })
+    let client = TestClient.new(app)
+    client.get("/first-missing").send().expect_status(404)
+    client.get("/next-missing").send().expect_status(404)
+    assert_eq(calls.get().lock(|n| *n), 2)?
+}

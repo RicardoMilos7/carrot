@@ -10,3 +10,26 @@ test "an array and a List own their closures" {
     assert_eq(list[0](5), 3)?
     assert_eq(list[1](5), 7)?
 }
+
+struct Stored { f: Fn(): i32 }
+
+fn make_stored(explicit_return: bool): Fn(): i32 {
+    let n = 40
+    let f = || n + 2
+    if explicit_return { return f }
+    f
+}
+
+test "ownership propagates through return, field and list positions" {
+    let n = 42
+    let in_field = || n
+    let h = Stored { f: in_field }
+    assert_eq((h.f)(), 42)?
+    let in_list = || n
+    let mut list = List<Fn(): i32>.new()
+    list.push(in_list)
+    assert_eq(list[0](), 42)?
+    let a = make_stored(true)
+    let b = make_stored(false)
+    assert_eq((a(), b()), (42, 42))?
+}

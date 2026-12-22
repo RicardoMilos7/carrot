@@ -408,6 +408,10 @@ requested bytes and `--max-buffer-copies` limits nonempty copy operations. For b
 one invocation of a separate executable; they never include warmup or change the timed binary.
 Use `--format json` for named metrics; a metric that could not be collected is `null`, not zero.
 
+Native Linux x86-64/ARM64 can also report the measured thread’s retired user instructions in that probe.
+It uses an ordinary unprivileged hardware counter when permitted. Denied or multiplexed counts stay
+unavailable; there is no need to change system permissions to run a bench.
+
 ## Resident analysis service (experimental)
 
 On Unix, start a local analysis process with `carrot daemon start`, inspect a program with

@@ -436,7 +436,7 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0113 | Mutable use of an immutable place: a `mut` argument or `&mut` taken from an immutable binding |
 | E0114 | Missing `mut` marker at the call site for a `mut` parameter |
 | E0115 | `mut` marker on an argument whose parameter is not `mut` |
-| E0120 | Reference or view stored in a struct field, enum variant, or collection |
+| E0120 | Reference or view stored where no local owner can carry its lifetime (e.g. C layout or a channel) |
 | E0122 | Returned reference or view points to a local |
 | E0123 | A view stored in a binding, projected holder, or mutable out parameter would outlive its source (RT5; `m06_conventions/holder_{field_scope,call_scope,caller_escape}`) |
 | E0130 | Derive requirement not met (reported at the offending field or derive clause), or `Copy` written as an impl block instead of `: Copy` |

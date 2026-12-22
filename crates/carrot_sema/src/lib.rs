@@ -62,6 +62,7 @@ mod testutil;
 mod types;
 mod user_derives;
 mod validate;
+mod view_types;
 
 pub use cache::{BodyKeys, CheckCache, CheckStats, Edit};
 pub use exhaust::{missing_patterns, missing_patterns_in};

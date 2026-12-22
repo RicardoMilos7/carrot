@@ -138,6 +138,8 @@ enum Mode {
 struct Checker<'a> {
     env: Env<'a>,
     locals: &'a [tir::Local],
+    body: &'a tir::Block,
+    capture_moves: HashMap<(LocalId, Span), (Option<Span>, bool)>,
     diags: &'a mut Diagnostics,
     states: Vec<LocalState>,
     /// For each enclosing short-circuit RHS, the state on its skipped path of just the locals it changes.
@@ -176,6 +178,8 @@ pub(crate) fn check_function(
     let mut cx = Checker {
         env,
         locals: &f.locals,
+        body: &f.body,
+        capture_moves: HashMap::default(),
         diags,
         states: vec![LocalState::default(); f.locals.len()],
         skipped: Vec::new(),
@@ -358,6 +362,39 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Only consulted while explaining an error. On the common path no additional tree walk is needed.
+    fn spawn_at(&self, site: Span) -> Option<&'static str> {
+        use carrot_tir::visit::{self, Visit};
+        struct Find<'a> {
+            env: Env<'a>,
+            site: Span,
+            kind: Option<&'static str>,
+        }
+        impl Visit for Find<'_> {
+            fn expr(&mut self, e: &tir::Expr) {
+                if e.span.file != self.site.file || e.span.lo > self.site.lo || e.span.hi < self.site.hi {
+                    return;
+                }
+                if let tir::ExprKind::Call(f, args, _) = &e.kind
+                    && args.iter().any(|a| a.span == self.site)
+                    && let Some(f) = self.env.functions.get(f.0)
+                {
+                    self.kind = match f.name.split('<').next() {
+                        Some("std.task.spawn" | "std.task.spawn_with_stack") => Some("task"),
+                        Some("std.thread.spawn") => Some("thread"),
+                        _ => self.kind,
+                    };
+                }
+                if self.kind.is_none() {
+                    visit::walk_expr(self, e);
+                }
+            }
+        }
+        let mut find = Find { env: self.env, site, kind: None };
+        find.block(self.body);
+        find.kind
+    }
+
     /// Reports E0100 unless the place at `path` is fully initialized (including its parts).
     fn read_place(&mut self, root: LocalId, path: &[usize], span: Span) {
         let status = self.states[root.0].get(path);
@@ -377,8 +414,26 @@ impl<'a> Checker<'a> {
                         && !self.env.defs.is_copy(&self.locals[root.0].ty)
                         && self.env.defs.is_clone(&self.locals[root.0].ty)
                 });
+                let capture = moved_at.and_then(|at| self.capture_moves.get(&(root, at)).cloned());
+                let capture_help = capture.and_then(|(decided_by, written)| {
+                    if !written { return None; }
+                    if self.capture_moves.contains_key(&(root, span)) {
+                        return Some(shared_write_help(&self.locals[root.0].ty));
+                    }
+                    match self.spawn_at(decided_by.or(moved_at)?) {
+                        Some("task") => Some("use task.scope to borrow the variable, or return the new value and assign it after joining"),
+                        Some(_) => Some("use thread.scope to borrow the variable, or return the new value and assign it after joining"),
+                        None => Some("return the updated value from the closure and assign it, or reinitialize this variable first"),
+                    }
+                });
                 let error = self.error(Code::MOVED, span, format!("use of moved value `{name}`"));
                 error.label(span, "value used here after move");
+                if let Some((Some(site), _)) = capture {
+                    error.note(site, "this later use requires the closure to own its captures");
+                }
+                if let Some(help) = capture_help {
+                    error.help(help);
+                }
                 if declared.lo < declared.hi && declared != span {
                     error.note(declared, format!("`{name}` is declared here"));
                 }
@@ -393,7 +448,11 @@ impl<'a> Checker<'a> {
                         carrot_diag::Applicability::MaybeIncorrect,
                     );
                 }
-                error.note_without_span("spec/memory-rules.md, MV1: moving a non-Copy value transfers ownership");
+                if capture.is_some_and(|(_, written)| written) {
+                    error.note_without_span("spec/memory-rules.md, CL4: writing a captured variable moves it into an owning closure, even when it is Copy");
+                } else {
+                    error.note_without_span("spec/memory-rules.md, MV1: moving a non-Copy value transfers ownership");
+                }
                 error.help(TRACE_HELP);
             }
             Status::Maybe => {
@@ -963,6 +1022,8 @@ impl<'a> Checker<'a> {
                             if self.is_copy(&c.ty) && c.mode != tir::CaptureMode::MoveMut {
                                 self.read_place(c.local, &[], e.span);
                             } else {
+                                self.capture_moves
+                                    .insert((c.local, e.span), (c.decided_by, c.mode == tir::CaptureMode::MoveMut));
                                 self.move_place(c.local, &[], e.span);
                             }
                         }
@@ -1351,19 +1412,27 @@ impl<'a> Checker<'a> {
     /// back edge: where the body falls through, or where a `continue` goes on with the loop.
     fn check_loop_moves(&mut self, index: usize) {
         let lp = &self.loops[index];
-        let mut reports: Vec<(Vec<usize>, Span)> = Vec::new();
+        let mut reports: Vec<(LocalId, Span)> = Vec::new();
         for ((local, path), span) in &lp.moves {
             if self.states[*local].get(path) != Status::Init {
-                reports.push((path.clone(), *span));
+                reports.push((LocalId(*local), *span));
             }
         }
-        for (_, span) in reports {
-            self.error(
+        for (root, span) in reports {
+            let help = self
+                .capture_moves
+                .get(&(root, span))
+                .filter(|(_, written)| *written)
+                .map(|_| shared_write_help(&self.locals[root.0].ty));
+            let error = self.error(
                 Code::MOVED_IN_LOOP,
                 span,
                 "this value is moved in a previous loop iteration; reinitialize it before the next one",
-            )
-            .help(TRACE_HELP);
+            );
+            if let Some(help) = help {
+                error.help(help);
+            }
+            error.help(TRACE_HELP);
         }
     }
 
@@ -1801,5 +1870,14 @@ mod tests {
         b.reinit(&[0]);
         a.merge_with(&b);
         assert!(a.paths.is_empty(), "an initialized place needs no entry");
+    }
+}
+
+/// Several writers need shared storage: an atomic for integers/flags or a lock for larger values.
+fn shared_write_help(ty: &Ty) -> &'static str {
+    if matches!(ty, Ty::Int(_) | Ty::Bool) {
+        "for multiple writers, share an atomic number or flag in Shared; for a private copy, bind a fresh local per iteration"
+    } else {
+        "for multiple writers, use Shared<Mutex<T>>; for a private value, bind a fresh local per iteration"
     }
 }

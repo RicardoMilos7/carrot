@@ -1,6 +1,6 @@
 //@ run
 //@ keep-run: tasks and OS threads must execute a stored closure with the compiler-proved moved captures
-//> 41,42,42,3
+//> 41,42,42,3,42,42,42
 
 fn call(f: Fn(): i32): i32 { f() }
 
@@ -22,5 +22,19 @@ fn main() {
     let mut inc = || { local += 1 }
     inc()
     inc()
-    println("{first},{task_result},{thread_result},{local}")
+    let mine = "ok".to_string()
+    let nested = || mine.len() as i32 + 40
+    let wrapper = || nested()
+    let nested_result = task.spawn(wrapper).join()
+
+    let mut branch = 40
+    let in_branch = || branch + 2
+    branch = 70
+    let branch_result = if first == 41 { call(in_branch) } else { 0 }
+
+    let mut reset = 1
+    let stored_writer = || { reset += 1 }
+    task.spawn(stored_writer).join()
+    reset = 42
+    println("{first},{task_result},{thread_result},{local},{nested_result},{branch_result},{reset}")
 }

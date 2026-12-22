@@ -553,7 +553,7 @@ crate::codec_enum!(CaptureMode {
     2 => Move,
     3 => MoveMut,
 });
-crate::codec_struct!(Capture { local, mode, ty });
+crate::codec_struct!(Capture { local, mode, ty, decided_by });
 crate::codec_struct!(Closure { name, span, kind, sig, captures, func });
 crate::codec_struct!(Block { stmts, tail, close });
 crate::codec_enum!(CallConvention {

@@ -193,3 +193,12 @@ Each selected bench is timed normally, then invoked once in a fresh process for 
 and nonempty compiler buffer-copy counts. Budgets have the same inclusive per-invocation meaning as for
 `carrot test`. JSON exposes unavailable metrics, including retired instructions on unsupported hosts, as
 `null`, never zero. Measurements describe Carrot runtime requests, not allocator internals or foreign code.
+
+On native Linux x86-64/ARM64 the operation probe also tries the kernel hardware instructions event.
+It opens a disabled, close-on-exec counter for the calling thread only, excludes kernel and hypervisor
+instructions, enables it at the invocation boundary, then disables/reads/closes it on return. This count
+includes instrumentation in the probe, not setup or warmup; compare like profiles, machines and toolchains.
+Denied, unscheduled, incomplete, or multiplexed samples are unavailable rather than extrapolated.
+Counter-bearing baselines enable the probe on comparison. The JSON `metric_changes` lists differences;
+`--fail-on-regression N` checks count increases separately from timing noise, including zero-to-nonzero
+regressions. Only hardware counts available in both runs can be compared.

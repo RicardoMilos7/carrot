@@ -365,3 +365,14 @@ fn a_final_move_keeps_only_the_flags_needed_by_an_earlier_assignment() {
         assert!(moves.iter().filter(|m| m.local != "x").all(|m| m.always_moved));
     }
 }
+
+#[test]
+fn stored_closure_hover_distinguishes_owning_and_borrowing_captures() {
+    let source = "fn call(f: Fn(): i32): i32 { f() }\nfn main() {\n    let n = 1\n    let owned = || n\n    let borrowed = || n\n    let _a = call(owned)\n    let _b = borrowed()\n}\n";
+    let mut db = Db::from_files(&[("main.ct", source)], Default::default()).unwrap();
+    let a = db.analyze().unwrap();
+    assert_eq!(render(&db, &a), "");
+    assert_eq!(a.closure_owns_captures_at("main.ct", at(source, "let owned", 4)), Some(true));
+    assert_eq!(a.closure_owns_captures_at("main.ct", at(source, "let borrowed", 4)), Some(false));
+    assert_eq!(a.closure_owns_captures_at("main.ct", at(source, "let n", 4)), None);
+}

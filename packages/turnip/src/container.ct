@@ -134,6 +134,16 @@ Resolver {
     /// assert(r.resolve<u64>("t").is_none())
     /// ```
     fn resolve<T>(&mut self, asker: str): Option<Shared<T>> {
+        // A request-local type can never have been inserted in this server-wide map.
+        // Do not instantiate the factory/cache-write path for such a lookup.
+        if implements<T, Send>() && implements<T, Sync>() {
+            self.resolve_shareable<T>(asker)
+        } else {
+            Option.None
+        }
+    }
+
+    priv fn resolve_shareable<T: Send + Sync>(&mut self, asker: str): Option<Shared<T>> {
         if let Option.Some(found) = self.values.get<Shared<T>>() {
             return Option.Some(found)
         }

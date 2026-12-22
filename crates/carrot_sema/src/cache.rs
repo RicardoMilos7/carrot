@@ -292,6 +292,9 @@ struct Delta {
 /// The lengths of the registries and the shared closure list before an item is checked.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Mark {
+    asked: usize,
+    call_origins: usize,
+    value_queries: usize,
     requests: usize,
     ifaces: usize,
     uses: usize,
@@ -309,6 +312,9 @@ impl Mark {
     pub(crate) fn take(globals: &Globals, diags: &Diagnostics, closures: usize) -> Mark {
         let any = globals.any.borrow();
         Mark {
+            asked: globals.asked.borrow().len(),
+            call_origins: globals.call_origins.borrow().checkpoint(),
+            value_queries: globals.value_queries.borrow().len(),
             requests: globals.requests.borrow().len(),
             ifaces: any.ifaces.len(),
             uses: any.uses.len(),
@@ -325,7 +331,15 @@ impl Mark {
 
     /// Discard temporary work of a body rechecked with a stronger inferred closure capture mode. No
     /// unchecked function specialization, closure or diagnostic from the provisional pass may survive.
-    pub(crate) fn discard_capture_probe(&self, globals: &Globals, diags: &mut Diagnostics, closures: &mut Vec<tir::Closure>) {
+    pub(crate) fn discard_capture_probe(
+        &self,
+        globals: &Globals,
+        diags: &mut Diagnostics,
+        closures: &mut Vec<tir::Closure>,
+    ) {
+        globals.asked.borrow_mut().truncate(self.asked);
+        globals.call_origins.borrow_mut().discard_after(self.call_origins);
+        globals.value_queries.borrow_mut().truncate(self.value_queries);
         globals.requests.borrow_mut().truncate(self.requests);
         globals.allocator_requests.borrow_mut().truncate(self.allocator);
         globals.embedded.borrow_mut().truncate(self.embedded);

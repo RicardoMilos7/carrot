@@ -1,8 +1,9 @@
-//@ compile-fail
+//@ run
+//> 6
 
-// A type that contains a reference is second-class, so it cannot be a field either.
-struct Holder {
-    o: Option<&i32> //~ E0120
+struct Holder { o: Option<&i32> }
+fn main() {
+    let n: i32 = 6
+    let h = Holder { o: Option.Some(&n) }
+    println((*h.o.unwrap()).to_string())
 }
-
-fn main() {}

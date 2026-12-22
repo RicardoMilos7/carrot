@@ -421,26 +421,18 @@ place (E0113) and `into_iter` moves the collection (E0100); a chain is second-cl
 
 ## 8. Second-class types (SC)
 
-**SC1** A second-class value may be a local, a parameter, a return value, or a temporary. It cannot be stored.
-`CPtr<T>` is not second-class: it is a plain `Copy` value that may be stored, with `unsafe` (US) making every
-use of it unsafe; `CStr` is an alias for `CPtr<CChar>` (`stdlib.md`, issue #83).
+**SC1** A view (`&T`, `&mut T`, `str`, or a slice) may be a local, parameter, result, or a field of an
+ordinary Carrot struct or enum. Storing a view stores its origin; it never converts the view to ownership.
 
-**SC2 Forbidden positions (E0120).** A second-class type may not appear as: a struct field type, an enum payload type, a type argument
-of a stored-container type (`List`, `Map`, `Heap`, `Shared`, and the user generics that need a first-class parameter), a `const`
-type. Tuples, arrays, `Option`, and `Result` inherit second-class-ness from their parts and may hold them as locals.
+**SC2 Restricted positions (E0120).** C-layout structs and unions, shared or concurrent storage that can
+outlive its caller, and allocators cannot retain a borrowed value. A raw `CPtr<T>` is a plain `Copy` value;
+dereferencing it still requires `unsafe`. `CStr` is an alias for `CPtr<CChar>` (`stdlib.md`, issue #83).
 
-**SC3 Propagation.** A generic type instantiated with a second-class type is second-class. The check is applied
-at the forbidden positions above, so `Option<&i32>` is accepted as a local and rejected as a field. The same holds
-for a user generic (`Wrapper<&i32>`), and its own field may hold the view: the instance is what becomes second-class,
-so the field declaration is not itself E0120. The rule, then, is that a view cannot escape the function that borrowed
-it (RT, RF5), not that a struct can never hold a view: a struct generic over its source holds the view in a field and
-its instance stays second-class. A field whose declared type is a concrete view (`text: str`) is still E0120 (SC2).
-The standard library's `Chars<S>` is
-written this way (`struct Chars<S> { text: S, ... }`, `str.chars(self): Chars<str>`, issue #1083), as are the adapter
-instances over slices (`ZipIter<[i32], i32, [i32], i32>`).
-Tests: `ref_in_struct_field`, `ref_in_enum_variant`, `ref_in_collection`, `str_in_struct_field`, `option_ref_in_struct_field`
-(E0120); `option_of_reference_ok`, `m07_generics/view_instance_in_field` (E0120), `m07_generics/unit/src/view_instance_local`;
-`m13_iterators/chars_field` (E0120), `chars_escape` (E0122), `chars_mutate` (E0111), `m13_iterators/unit/src/chars_return.ct`.
+**SC3 Propagation.** Tuples, arrays, `Option`, `Result`, and user structs/enums carry the origins of the values
+they contain, transitively through fields, aliases, and generic arguments. For example, `struct Cursor { text:
+str, offset: usize }` requires neither an explicit lifetime nor a dummy type parameter. Returning a Cursor
+constructed from a local String is E0122; changing that String while its Cursor is still used is E0111.
+Views are checked by the compiler and add no runtime generation, flag, or owner pointer.
 
 ## 9. Drop (DR)
 
@@ -558,22 +550,28 @@ closure captures from the closure that encloses it, so a capture chain is allowe
 and `let`/pattern bindings are not captures. Using an unknown name is E0002 as usual.
 
 **CL2 Capture mode.** A closure captures by **borrow** when it is used where it does not have to outlive its
-definition: a local binding without a written closure type, an argument to a read-only or `mut` parameter, a call's
+definition: a local used only for calling/borrowing, an argument to a generic `Fn` or `FnMut` parameter, a call's
 callee, or a temporary. It captures by **move** when the context stores or returns it: a `let`/assignment with a
 written `Fn(...)` type, a struct or enum field, an array, tuple, `List`, or `Map` element with a known element type, a
 `return` expression, an `own` parameter, or any parameter whose type is a closure interface. In short, an owned
-closure type in an expected position selects move captures; otherwise captures borrow.
+closure type in an expected position or a generic `FnOnce` bound selects move captures; otherwise captures borrow.
+For an unannotated local, **any** such use in the same function (including an alias, a branch, or a nested
+capturing closure) selects owning captures at the original literal. Captures are taken when the literal is
+evaluated; they do not wait until this later use. The concrete closure retains its marker evidence (SH4).
 
 **CL3 Borrow captures.** A borrow capture is shared (`&T`) unless the body writes the captured place (an assignment,
 `&mut`, a `mut` argument, a mutating method, `swap`, or `replace`), in which case it is mutable (`&mut T`). Mutating
 a capture requires the captured binding to be mutable where it is declared. A closure with at least one borrow
 capture is **second-class** (SC2), and so is a closure that moves a second-class value (`str`, `&T`, a slice, or an
 aggregate containing one) into its record: that value still points at storage the closure does not own. A
-second-class closure may be a local, a parameter, a temporary, or an argument, but it cannot be stored in a field,
+second-class closure, including a stored closure whose moved-in capture still points into another frame, may be a local, a parameter, a temporary, or an argument, but it cannot be stored in a field,
 variant, or collection (E0120), and it cannot be returned or assigned where an owned closure type is expected
 (E0171). Storing it in a local that outlives one of its captured locals is E0123.
 
-**CL4 Move captures.** A move capture moves the captured place into the closure; a Copy capture is copied. Moving out
+**CL4 Move captures.** An owning closure copies a Copy capture it only reads. If it writes the captured variable
+or a field of it, the capture moves even when the variable is Copy. Using the source again is E0100 unless it was
+reinitialized. In a loop this also follows MV3; bind a fresh local per iteration for an intentional private copy.
+Writing through a raw pointer is not writing the pointer variable. Moving out
 of a read-only or `mut` parameter is E0101, so a closure that must outlive the call captures `own` parameters (or
 copies them into a local first). The closure value owns its captures: dropping the closure drops them, and moving the
 closure moves them. A closure with only move captures is a first-class owned value.
@@ -592,7 +590,7 @@ as if every closure parameter were `own`: a non-Copy argument is moved. A callee
 **CL7 Exclusivity and loans.** Creating a closure with borrow captures takes the same loans as `&`/`&mut` on each
 captured place. The loans are held by the closure value: they last until the closure's last use (RF2), so writing a
 captured place while the closure value is still used is E0111. An `FnMut` call borrows the closure exclusively for
-the call, so no other argument of that call may mention the closure place (EX1). A `Fn`/`FnMut` call does not move
+the call. A scoped task pins its loans until scope exit; two scoped writers need an atomic or a mutex. No other argument of that call may mention the closure place (EX1). A `Fn`/`FnMut` call does not move
 the closure value.
 
 **CL8 Returns, moves, and drops inside a closure body.** `return` inside a closure body returns from the closure, not
@@ -605,7 +603,7 @@ and the captures it still owns are destroyed, on the normal path and on an early
 captures are borrowed from the capture record for each ordinary call, so the body cannot move them out (E0101).
 
 **CL9 Closure types in signatures.** A closure interface written as a type is owned (`borrowed` is not part of its
-spelling and it is storable). A closure parameter that is a type parameter (`F` with an `Fn` bound) keeps the
+spelling and it is storable). `+ Send` and (only on `Fn`) `+ Sync` preserve exactly those proofs across erasure. They change no ABI, and apply to the closure, not to its return type. A closure parameter that is a type parameter (`F` with an `Fn` bound) keeps the
 concrete closure type after monomorphization, including whether it borrows; the callee then cannot store the
 parameter (SC2/E0120) or return it as an owned closure. Passing a borrowing closure where an owned closure interface
 is expected is E0171. When only a generic instance fails, because the closure it was given borrows,

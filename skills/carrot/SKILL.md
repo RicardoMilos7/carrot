@@ -172,6 +172,12 @@ parameter forms, the diagnostic table, and idiomatic fixes.
   `let t = owned.trim()`, or own the result (`make().trim().to_string()`).
 - **There is no `\x` or `\u` escape.** Escapes are `\n \r \t \\ \" \0`;
   build other characters from a number (`(27 as u32).to_char()`) or bytes.
+- A stored, unannotated closure owns its captures at creation if any use requires owning them (return, typed
+  field/parameter, task/thread spawn); a callback only called locally borrows. For stored cross-thread hooks,
+  declare `Fn(...): R + Send + Sync`; do not use unsafe marker impls around an unmarked callback.
+- If an owning callback writes a captured Copy variable, the source moves. Use `task.scope`/`thread.scope`
+  for one borrowing worker, return and join for a result, `Shared<AtomicI32>` for several numeric writers,
+  and `Shared<Mutex<T>>` for shared structured data. See the [complete examples](https://ricardomilos7.github.io/carrot/guide/closures-and-iterators/).
 - **An enum value used inside a closure must be `Copy`** (`E0101` otherwise):
   declare `enum Mode: Copy, Eq { ... }`.
 - **`carrot test` runs each test in a fresh, empty temporary directory**, not

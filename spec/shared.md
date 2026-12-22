@@ -119,6 +119,10 @@ inside the library code that uses it.
 Tests: `s2_shared/unit/src/send_derived` (accepted), `spawn_non_send`, `spawn_result_non_send`, `thread_non_send`,
 `channel_non_send`, `generic_send_bound`, `closure_annotation_not_send` (E0280); `s2_shared/unit/src/closure_fn_is_sync` (accepted), `closure_fnmut_not_sync`, `closure_capture_not_sync` (E0280).
 
+Closure-local capture inference (CL2) retains both marker proofs when the initializer is unannotated.
+A local with a plain written closure type still erases them. Prefer a marked callback field to an unsafe
+`Send`/`Sync` promise for its enclosing type: the checker must inspect each closure at conversion.
+
 ## SH5. Declaring them yourself: `unsafe` impl blocks (decision, issue #218)
 
 A type that holds a raw pointer is neither `Send` nor `Sync`, and so is a type whose safety rests on something the
