@@ -1,6 +1,6 @@
 // Storage (TN20): keys that would leave the store are refused, and signed URLs expire and cannot be changed.
 
-use std.rw.Cursor
+use std.rw.{Cursor, Read}
 use testing.TestClient
 
 use app.App
@@ -109,4 +109,36 @@ test "non-ASCII names are stored and served, and odd requests are refused withou
         let status = client.get(target).send().status
         assert(status == 403 || status == 404 || status == 400, "{}: {}", target, status)?
     }
+}
+
+// A body that gives some bytes and then stops with an error, as an upload that is cut off does.
+priv struct CutOff {
+    sent: bool,
+}
+
+CutOff : Read {
+    fn read(&mut self, buf: &mut List<u8>, _max: usize): Result<usize, IoError> {
+        if self.sent {
+            return Result.Err(IoError.UnexpectedEof)
+        }
+        self.sent = true
+        buf.push(1)
+        Result.Ok(1)
+    }
+}
+
+test "a put that fails leaves no temporary file" {
+    let s = store("s5", Clock.manual(0))
+    s.put("a/b", "x".as_bytes())?
+    assert(s.put("a", "y".as_bytes()).is_err())?
+    let mut two = Cursor.from_text("zz")
+    assert(s.put_stream<Cursor>("a", &mut two, 10).is_err())?
+    let mut cut = CutOff { sent: false }
+    assert(s.put_stream<CutOff>("c/d", &mut cut, 100).is_err())?
+    let mut long = Cursor.from_text("0123456789")
+    assert(s.put_stream<Cursor>("e", &mut long, 3).is_err())?
+    for name in fs.walk("s5").unwrap().iter() {
+        assert(!name.contains(".tmp-"), "{}", name)?
+    }
+    assert_eq(s.get("a/b")?.unwrap().len(), 1)?
 }

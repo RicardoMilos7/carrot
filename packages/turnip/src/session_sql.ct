@@ -136,7 +136,8 @@ where
         let text = json.to_string(&record).map_err(|e| { format("{}", e) })?
         let sql = self.sql("UPDATE turnip_sessions SET data = ?, expires = ? WHERE id = ?")
         let params = [Value.from(text), Value.from(seen + ttl), Value.from(key_of(token))].to_list()
-        if self.run(sql.as_str(), params)? == 0 {
+        // MySQL counts the rows that changed, so none may mean an update that changed nothing: ask whether it is there.
+        if self.run(sql.as_str(), params)? == 0 && self.load(token)?.is_none() {
             return Result.Ok(Option.None)
         }
         Result.Ok(Option.Some(token.to_string()))

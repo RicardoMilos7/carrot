@@ -8,7 +8,7 @@ use std.sync.Mutex
 use std.time.Instant
 
 use cron.Cron
-use datetime.TimeZone
+use datetime.{Disambiguation, TimeZone}
 
 use clock.Clock
 use shapes.IsResult
@@ -113,7 +113,8 @@ Schedule {
 }
 
 priv enum Rule {
-    Cron(Cron, TimeZone),
+    // The last field: whether the expression names its hours.
+    Cron(Cron, TimeZone, bool),
     Every(i64),
 }
 
@@ -121,6 +122,8 @@ priv struct Timing {
     // The time the rule gave, without jitter, so that jitter never accumulates.
     base: i64,
     next: i64,
+    // The wall time when the entry was last looked at, to notice a step back.
+    seen: i64,
 }
 
 priv struct Entry {
@@ -139,17 +142,73 @@ priv struct Entry {
 unsafe Entry : Send {}
 unsafe Entry : Sync {}
 
-// The first time after `now` the rule gives, counted from `base`; `None` when it has no further time.
+// The first time after `now` the rule gives, counted from `base`; `None` when it has no further time. A period is in
+// monotonic milliseconds, a cron expression in wall milliseconds.
 priv fn following(rule: &Rule, base: i64, now: i64): Option<i64> {
     match *rule {
         Rule.Every(ms) => Option.Some(base + ((if now > base { now - base } else { 0 }) / ms + 1) * ms),
-        Rule.Cron(expression, zone) => {
-            let from = if now > base { now } else { base }
-            match expression.next_after(from / 1000, &zone) {
+        Rule.Cron(expression, zone, fixed_hour) => {
+            let from = (if now > base { now } else { base }) / 1000
+            if fixed_hour {
+                let at = fixed_after(&expression, &zone, from)?
+                return Option.Some(at * 1000)
+            }
+            match expression.next_after(from, &zone) {
                 Result.Ok(at) => Option.Some(at * 1000),
                 Result.Err(_) => Option.None,
             }
         }
+    }
+}
+
+// The next run after `after` of an expression that names its hours, as cron does at a change of the clocks: a time
+// that does not exist runs once, right after the gap, and a time that happens twice runs the first time only.
+priv fn fixed_after(expression: &Cron, zone: &TimeZone, after: i64): Option<i64> {
+    let utc = TimeZone.utc()
+    let mut civil = after + zone.offset_at(after).offset_secs as i64
+    // More than the candidates of a repeated hour, one a second.
+    for _ in 0..8000 {
+        let Result.Ok(next) = expression.next_after(civil, &utc) else {
+            return Option.None
+        }
+        civil = next
+        let at = instant_of(zone, civil)?
+        if at > after {
+            return Option.Some(at)
+        }
+    }
+    Option.None
+}
+
+priv fn instant_of(zone: &TimeZone, civil: i64): Option<i64> {
+    let Result.Ok(early) = zone.resolve_local(civil, Disambiguation.Earlier) else {
+        return Option.None
+    }
+    let Result.Ok(usual) = zone.resolve_local(civil, Disambiguation.Compatible) else {
+        return Option.None
+    }
+    if early == usual {
+        return Option.Some(early)
+    }
+    // `civil` is in a gap, and the two are on either side of the change: the change itself is the time to run.
+    let low = if early < usual { early } else { usual }
+    let high = if early < usual { usual } else { early }
+    let (_, change) = zone.offset_span(low, high + 1)?
+    Option.Some(change)
+}
+
+// Whether the expression names its hours, rather than running through them all (`*`, `*/2`, `@hourly`).
+priv fn names_hours(expression: str): bool {
+    let mut fields = List<String>.new()
+    for field in expression.split(" ") {
+        if field.len() > 0 {
+            fields.push(field.to_string())
+        }
+    }
+    match fields.len() {
+        5 => !fields[1].starts_with("*"),
+        6 => !fields[2].starts_with("*"),
+        else => expression != "@hourly",
     }
 }
 
@@ -218,14 +277,15 @@ Scheduler {
                     ),
                 }
             }
-            Rule.Cron(expression, zone)
+            Rule.Cron(expression, zone, names_hours(schedule.cron.as_str()))
         } else {
             if schedule.every_ms <= 0 {
                 return Result.Err(format("scheduled `{}`: the period must be positive", name))
             }
             Rule.Every(schedule.every_ms)
         }
-        let now = self.clock.now_ms()
+        let wall = self.clock.now_ms()
+        let now = self.now_for(&rule)
         let Option.Some(base) = following(&rule, now, now) else {
             return Result.Err(format("scheduled `{}`: the expression never matches", name))
         }
@@ -237,7 +297,7 @@ Scheduler {
                 jitter_ms: schedule.jitter_ms,
                 overlap: schedule.overlap,
                 run,
-                timing: Mutex.new(Timing { base, next }),
+                timing: Mutex.new(Timing { base, next, seen: wall }),
                 running: AtomicI64.new(0),
                 runs: AtomicI64.new(0),
                 skipped: AtomicI64.new(0),
@@ -274,12 +334,34 @@ Scheduler {
         self.entries.lock(|list|: usize { list.len() })
     }
 
+    // The time the rule counts in: monotonic for a period, the wall clock for a cron expression.
+    priv fn now_for(&self, rule: &Rule): i64 {
+        match *rule {
+            Rule.Every(_) => self.clock.monotonic_ms(),
+            Rule.Cron(_, _, _) => self.clock.now_ms(),
+        }
+    }
+
     // The entries that are due, moved to their next time; an entry still running is counted as skipped.
     priv fn take_due(&self): List<Shared<Entry>> {
-        let now = self.clock.now_ms()
+        let wall = self.clock.now_ms()
         let mut due = List<Shared<Entry>>.new()
         for entry in self.all().iter() {
             let found = entry.get()
+            let now = self.now_for(&found.rule)
+            // A wall clock stepped back must not stop an expression that runs through the hours. One that names its
+            // hours is left alone, so that it does not run again for a time it already ran.
+            if let Rule.Cron(_, _, false) = found.rule {
+                found.timing.lock(|t| {
+                    if wall < t.seen {
+                        if let Option.Some(next) = following(&found.rule, wall, wall) {
+                            t.base = next
+                            t.next = next
+                        }
+                    }
+                    t.seen = wall
+                })
+            }
             let is_due = found.timing.lock(|t|: bool { t.next <= now })
             if !is_due {
                 continue
@@ -381,9 +463,15 @@ Scheduler {
     /// assert_eq(s.next_run("m"), Option.Some(60000))
     /// ```
     fn next_run(&self, name: str): Option<i64> {
-        match self.find(name) {
-            Option.Some(e) => Option.Some(e.get().timing.lock(|t|: i64 { t.next })),
-            Option.None => Option.None,
+        let Option.Some(e) = self.find(name) else {
+            return Option.None
+        }
+        let entry = e.get()
+        let next = entry.timing.lock(|t|: i64 { t.next })
+        match entry.rule {
+            // A period is counted in monotonic time: given as the wall time it falls on.
+            Rule.Every(_) => Option.Some(self.clock.now_ms() + (next - self.clock.monotonic_ms())),
+            Rule.Cron(_, _, _) => Option.Some(next),
         }
     }
 

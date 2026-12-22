@@ -2,6 +2,7 @@
 
 priv use app.{HANDLER_STACK}
 use std.atomic.{AtomicBool, AtomicI64}
+use std.cmp.clamp
 use std.marker.{Send, Sync}
 use std.random.Random
 use std.serialize.{Deserialize, Serialize}
@@ -17,6 +18,10 @@ use jobs.{Job, JobContext, JobOptions, JobRecord, JobStore, MemoryJobStore}
 
 // A lease lasts this long beyond the job's timeout, so a job that is only late is not run twice.
 priv const LEASE_MARGIN_MS: i64 = 30000
+
+// How long a job of an unknown kind waits, at least and at most.
+priv const UNKNOWN_WAIT_MS: i64 = 1000
+priv const UNKNOWN_MOST_MS: i64 = 60000
 
 priv struct StoreBox {
     store: any JobStore,
@@ -351,13 +356,25 @@ Queue {
                 return false
             }
         }
-        if record.attempts > record.max_attempts {
-            record.last_error = "the worker stopped before the job finished, on its last attempt".to_string()
-            self.bury(&record)
+        // A kind this worker does not know may be one a newer version of the application pushed: it waits for a worker
+        // that knows it, longer the longer it has waited, without using up its attempts.
+        let Option.Some(kind) = self.kind_of(record.kind.as_str()) else {
+            record.last_error = format("no job of kind `{}` is registered here", record.kind)
+            let wait = clamp<i64>((now - record.created_ms) / 2, UNKNOWN_WAIT_MS, UNKNOWN_MOST_MS)
+            record.run_at_ms = now + wait
+            eprintln(
+                "error: job {}: {}; it is kept and tried again in {} s",
+                record.id,
+                record.last_error,
+                wait / 1000,
+            )
+            if let Result.Err(why) = self.store.store.release(&record) {
+                eprintln("error: job store: {}", why)
+            }
             return true
         }
-        let Option.Some(kind) = self.kind_of(record.kind.as_str()) else {
-            record.last_error = format("no job of kind `{}` is registered", record.kind)
+        if record.attempts > record.max_attempts {
+            record.last_error = "the worker stopped before the job finished, on its last attempt".to_string()
             self.bury(&record)
             return true
         }

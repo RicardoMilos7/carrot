@@ -24,7 +24,9 @@ use app.App
 use container.{Dependencies, Resolver}
 use errors.Error
 use extract.FromRequest
+use layer_timeout.{Deadline, timed_out}
 use layers.{Layer, LayerCell, Next}
+use redact
 use request.Request
 use response.Response
 use route_meta.BodyPolicy
@@ -207,8 +209,9 @@ priv struct TxSlot : Clone {
 }
 
 /// The request's database transaction, begun when a handler first takes it and shared by every `Tx` of the request. It
-/// commits when the answer is a success or a redirect, and rolls back when it is an error. A handler that takes it needs
-/// a database (`App.database`), which `App.build` checks.
+/// commits only once the final answer is known to be a success or a redirect and the request's `Deadline` has not
+/// passed, and rolls back otherwise. A handler that takes it needs a database (`App.database`), which `App.build`
+/// checks.
 ///
 /// ```
 /// use db
@@ -330,30 +333,74 @@ Tx {
     }
 }
 
-// Ends the transaction of a request by its answer.
+// Holds the request's transaction. A failed answer of the handler rolls it back at once, so a layer that replaces the
+// failure, or runs the route again, cannot commit those writes. A success is left open for `end_transaction`.
 priv struct Transactions {}
 
 Transactions : Layer {
     fn handle(&self, req: &mut Request, next: &Next): Response {
-        let slot = TxSlot { conn: Shared.new(Mutex.new(List<any Connection>.new())) }
-        req.insert(slot.clone())
+        let slot = match req.get<TxSlot>() {
+            Option.Some(slot) => slot,
+            Option.None => {
+                let slot = TxSlot { conn: Shared.new(Mutex.new(List<any Connection>.new())) }
+                req.insert(slot.clone())
+                slot
+            }
+        }
         let response = next.run(req)
-        let Option.Some(mut conn) = slot.conn.get().lock(|held|: Option<any Connection> { held.pop() }) else {
+        if succeeded(&response) {
             return response
         }
-        if response.failure().is_none() && response.status().code < 400 {
-            match conn.commit() {
-                Result.Ok(_) => response,
-                Result.Err(why) => {
-                    let _ = conn.rollback()
-                    Response.from_error(Error.from(why))
-                }
-            }
-        } else {
-            if let Result.Err(why) = conn.rollback() {
-                eprintln("error: rollback failed: {}", why)
-            }
-            response
+        roll_back(&slot)
+        response
+    }
+}
+
+priv fn succeeded(response: &Response): bool {
+    response.failure().is_none() && response.status().code < 400
+}
+
+priv fn held_connection(slot: &TxSlot): Option<any Connection> {
+    slot.conn.get().lock(|held|: Option<any Connection> { held.pop() })
+}
+
+priv fn roll_back(slot: &TxSlot) {
+    if let Option.Some(mut conn) = held_connection(slot) {
+        if let Result.Err(why) = conn.rollback() {
+            eprintln("error: rollback failed: {}", why)
+        }
+    }
+}
+
+// The commit point, called once the answer is final: after every layer, rendering, and content negotiation. It commits
+// only a success whose deadline has not passed; a commit that fails, or a deadline that has, answers with that error
+// and leaves nothing written.
+fn end_transaction(req: &Request, response: Response): Response {
+    let Option.Some(slot) = req.get<TxSlot>() else {
+        return response
+    }
+    if !succeeded(&response) {
+        roll_back(&slot)
+        return response
+    }
+    let Option.Some(mut conn) = held_connection(&slot) else {
+        return response
+    }
+    let late = match req.get<Deadline>() {
+        Option.Some(deadline) => deadline.expired(),
+        Option.None => false,
+    }
+    if late {
+        if let Result.Err(why) = conn.rollback() {
+            eprintln("error: rollback failed: {}", why)
+        }
+        return Response.from_error(timed_out())
+    }
+    match conn.commit() {
+        Result.Ok(_) => response,
+        Result.Err(why) => {
+            let _ = conn.rollback()
+            Response.from_error(Error.from(why))
         }
     }
 }
@@ -413,7 +460,7 @@ App {
                 let connector = match (connect.get().connect)(url.as_str()) {
                     Result.Ok(c) => c,
                     Result.Err(why) => {
-                        r.problems.push(format("`database.url`: {}", why))
+                        r.problems.push(format("`database.url`: {}", redact.scrubbed(why.as_str())))
                         return Option.None
                     }
                 }

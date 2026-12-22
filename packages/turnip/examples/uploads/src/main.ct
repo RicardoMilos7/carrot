@@ -155,7 +155,8 @@ FileRoutes {
         let files = self.files.get()
         let info = files.info(id)?
         match Download.file(files.path(id).as_str()) {
-            Option.Some(file) => Result.Ok(file.named(info.name.as_str())),
+            // The type that was judged by the content, not the one the client's file name suggests.
+            Option.Some(file) => Result.Ok(file.named(info.name.as_str()).content_type(info.content_type.as_str())),
             Option.None => Result.Err(Error.not_found("no such file")),
         }
     }
@@ -239,4 +240,11 @@ test "too big, or not a form, is refused" {
 
 test "the page has the form" {
     let _ = client().get("/").send().expect_contains("multipart/form-data")
+}
+
+test "a download has the type judged at upload, whatever its name says" {
+    let client = client()
+    let info = upload(&client, "page.html", "just text").json<FileInfo>()
+    let url = format("/files/{}", info.id)
+    let _ = client.get(url.as_str()).send().expect_header("Content-Type", "text/plain")
 }

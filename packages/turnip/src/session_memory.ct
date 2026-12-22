@@ -5,6 +5,7 @@ use std.sync.Mutex
 
 use crypto
 
+use auth_guards.USER_KEY
 use csrf.random_token
 use session.{SessionChanges, SessionRecord, SessionStore}
 
@@ -23,8 +24,8 @@ fn key_of(token: str): String {
     encoding.hex_encode(digest.as_slice())
 }
 
-/// Sessions in this process, at most `max`: a full store forgets the expired ones, then the quarter closest to
-/// expiring. They are lost when the process ends and are not shared between processes.
+/// Sessions in this process, at most `max`: a full store forgets the expired ones, then, of the sessions nobody is
+/// signed in to, those closest to expiring, and a signed-in one only when there is no other. They are lost when the process ends and are not shared between processes.
 ///
 /// ```
 /// let store = turnip.MemorySessionStore.new(4)
@@ -61,18 +62,45 @@ MemorySessionStore {
     }
 }
 
+priv fn signed_in(e: &Entry): bool {
+    e.record.data.contains_key(&USER_KEY.to_string())
+}
+
+// Removes `count` of the entries that are, or are not, signed in, the closest to expiring first.
+priv fn evict(map: &mut Map<String, Entry>, users: bool, count: usize) {
+    let mut all = List<i64>.new()
+    for (_, e) in map.iter() {
+        if signed_in(e) == users {
+            all.push(e.expires)
+        }
+    }
+    if all.len() == 0 || count == 0 {
+        return
+    }
+    all.sort()
+    let cutoff = all[(if count < all.len() { count } else { all.len() }) - 1]
+    let mut left = count
+    map.retain(|_k: &String, e: &Entry|: bool {
+        let go = left > 0 && signed_in(e) == users && e.expires <= cutoff
+        if go {
+            left = left - 1
+        }
+        !go
+    })
+}
+
+// The expired go first, then a quarter of the store among the sessions nobody is signed in to. Signed-in users make way
+// only when there is no other session, and then one at a time, so a flood of new visitors signs nobody out.
 priv fn make_room(map: &mut Map<String, Entry>, now: i64, max: usize) {
     map.retain(|_k: &String, e: &Entry|: bool { e.expires > now })
     if map.len() < max {
         return
     }
-    let mut all = List<i64>.with_capacity(map.len())
-    for (_, e) in map.iter() {
-        all.push(e.expires)
+    evict(map, false, max / 4 + 1)
+    if map.len() >= max {
+        let over = map.len() - max + 1
+        evict(map, true, over)
     }
-    all.sort()
-    let cutoff = all[all.len() / 4]
-    map.retain(|_k: &String, e: &Entry|: bool { e.expires > cutoff })
 }
 
 MemorySessionStore : SessionStore {

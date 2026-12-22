@@ -1,6 +1,7 @@
 // Configuration (TN17): defaults, `turnip.toml`, `turnip.<profile>.toml`, `.env`, `TURNIP_*` variables, and code, later
 // winning.
 
+use std.build
 use std.env
 use std.reflect.TypeKind
 use std.serialize.{Deserialize, default}
@@ -12,6 +13,7 @@ use dotenv
 use annotations.settings
 use multipart.MultipartLimits
 use params.FromParam
+use redact
 use shapes.IsOption
 
 /// Which profile runs: `dev`, `test`, or `release`.
@@ -202,7 +204,8 @@ AppConfig {
                 }
             }
         }
-        out.profile = chosen orelse Profile.Dev
+        // Nothing said: the build decides, so that a release binary is never in `dev` by accident.
+        out.profile = chosen orelse if build.debug { Profile.Dev } else { Profile.Release }
         let over = format("{}/turnip.{}.toml", dir, out.profile.name())
         out.tree = out.read_tree(base.as_str(), Option.Some(over.as_str()))
         out.multipart_limits()
@@ -379,7 +382,9 @@ AppConfig {
         match self.get(key) {
             Option.Some(text) => match T.from_param(text.as_str()) {
                 Result.Ok(value) => Result.Ok(value),
-                Result.Err(why) => Result.Err(format("configuration key `{}`: {} (found `{}`)", key, why, text)),
+                Result.Err(why) => Result.Err(
+                    format("configuration key `{}`: {} (found `{}`)", key, why, redact.shown(key, text.as_str())),
+                ),
             }
             Option.None => Result.Ok(default),
         }
@@ -454,4 +459,10 @@ AppConfig {
         limits.max_parts = self.get_as<usize>("multipart.max_parts", limits.max_parts) orelse limits.max_parts
         self.multipart = limits
     }
+}
+
+test "without a setting the build decides the profile" {
+    let loaded = AppConfig.load("no-such-directory", Option.None)
+    let expected = if build.debug { Profile.Dev } else { Profile.Release }
+    assert_eq(loaded.profile, expected)?
 }

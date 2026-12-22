@@ -1,7 +1,7 @@
 // The clock layers and sessions read, which tests move by hand.
 
 use std.atomic.AtomicI64
-use std.time.SystemTime
+use std.time.{Instant, SystemTime}
 
 /// Milliseconds since the Unix epoch: the system's, or a value a test moves. Clones share a manual clock.
 ///
@@ -14,6 +14,9 @@ use std.time.SystemTime
 /// ```
 struct Clock : Clone {
     priv manual: Option<Shared<AtomicI64>>,
+    // A manual clock's elapsed time, which a step back of its wall time does not move.
+    priv steady: Option<Shared<AtomicI64>>,
+    priv started: Instant,
 }
 
 Clock {
@@ -23,7 +26,7 @@ Clock {
     /// assert(turnip.Clock.system().now_secs() > 1700000000)
     /// ```
     fn system(): Clock {
-        Clock { manual: Option.None }
+        Clock { manual: Option.None, steady: Option.None, started: Instant.now() }
     }
 
     /// A clock that stands at `start_ms` until `advance` moves it.
@@ -32,7 +35,11 @@ Clock {
     /// assert_eq(turnip.Clock.manual(2000).now_secs(), 2)
     /// ```
     fn manual(start_ms: i64): Clock {
-        Clock { manual: Option.Some(Shared.new(AtomicI64.new(start_ms))) }
+        Clock {
+            manual: Option.Some(Shared.new(AtomicI64.new(start_ms))),
+            steady: Option.Some(Shared.new(AtomicI64.new(start_ms))),
+            started: Instant.now(),
+        }
     }
 
     /// Now, in milliseconds.
@@ -56,7 +63,22 @@ Clock {
         self.now_ms() / 1000
     }
 
-    /// Moves a manual clock forward; the system's clock is not moved.
+    /// Milliseconds that only ever grow, for measuring intervals: a change of the system's time does not move them.
+    ///
+    /// ```
+    /// let c = turnip.Clock.manual(100)
+    /// c.advance(-50)
+    /// assert_eq((c.now_ms(), c.monotonic_ms()), (50, 100))
+    /// ```
+    fn monotonic_ms(&self): i64 {
+        match self.steady {
+            Option.Some(at) => at.get().load(),
+            Option.None => self.started.elapsed().as_millis() as i64,
+        }
+    }
+
+    /// Moves a manual clock; the system's clock is not moved. A negative `ms` is a step of the wall clock back, which
+    /// `monotonic_ms` does not follow.
     ///
     /// ```
     /// let c = turnip.Clock.manual(0)
@@ -66,6 +88,11 @@ Clock {
     fn advance(&self, ms: i64) {
         if let Option.Some(at) = self.manual {
             let _ = at.get().fetch_add(ms)
+        }
+        if ms > 0 {
+            if let Option.Some(at) = self.steady {
+                let _ = at.get().fetch_add(ms)
+            }
         }
     }
 }

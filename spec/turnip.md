@@ -105,7 +105,7 @@ answers JSON when `Accept` allows it, else 406. Another format is added by imple
 
 `Error` carries a status, a stable `code`, a title, a detail, field errors, and a private cause. It is rendered as RFC 9457
 Problem Details (`application/problem+json`), or as an HTML page when the client prefers HTML. The cause of a 5xx is
-logged with the request ID and shown only in the `dev` profile. `?` converts `http.HttpError`, `DbError`, `IoError`,
+logged with the request ID and shown only in the `dev` profile (never the default of a release build, TN17). `?` converts `http.HttpError`, `DbError`, `IoError`,
 `json` errors, and `AnyError` (500). Users map their own with `IntoError`, or for the whole app with `App.on_error`,
 whose hook answers a `Response`, or an `Option<Response>` whose `None` keeps the usual answer. `App.login_redirect(path)`
 answers a 401 to a request that prefers HTML with a 303 to `path`, unless the hook answered.
@@ -163,7 +163,11 @@ both, `#[body_limit]` changes it for a route, and `BodyLimit` adds a stricter on
 
 - Forwarding headers are read right to left and only when the peer is in `server.trusted_proxies`. Exactly one family is
   believed: `X-Forwarded-For`, `-Proto`, and `-Host`, or `Forwarded` when `server.forwarded_headers` is `forwarded`
-  (`TrustedProxies.read_forwarded`). The other is ignored, since a client can send whichever the proxy does not set. An
+  (`TrustedProxies.read_forwarded`). The other is ignored, since a client can send whichever the proxy does not set. The
+  scheme is believed unless `server.trust_forwarded_proto` is `false` (forging it changes only the forger's own request).
+  The host is not, unless `server.trust_forwarded_host` is `true`, since a forged one can end up in a link sent to
+  somebody else; with it off, the proxy must pass the client's `Host` on. An
+  IPv4 address a dual-stack socket reports as `::ffff:a.b.c.d` counts as, and is given as, `a.b.c.d`. An
   incoming `X-Request-Id` is kept only from such a peer and only if it is 8 to 128 characters of `[A-Za-z0-9-_.]`.
 - `Trace` reads and writes W3C `traceparent`, and logs one line per request (method, route pattern, status, time, request
   id, trace id, address; never the path, query, or headers) through a non-blocking sink, so workers do not queue on it. A
@@ -210,7 +214,7 @@ attributes. `CookieKeys` signs (HMAC-SHA-256) or seals (XChaCha20-Poly1305) a va
 rotates with `previous`.
 
 `SessionLayer` gives handlers a lazy `Session`: a request that does not touch it costs no store access and sets no cookie.
-Stores: `MemorySessionStore` (bounded), `CookieSessionStore`, `RedisSessionStore`, `SqlSessionStore` (`db`). The cookie is
+A session is stored only once something is in it. Stores: `MemorySessionStore` (bounded; when full, sessions nobody is signed in to are dropped before signed-in ones), `CookieSessionStore`, `RedisSessionStore`, `SqlSessionStore` (`db`). The cookie is
 `__Host-session`, `HttpOnly`, `Secure` (unless `SessionConfig` turns it off), `SameSite=Lax`, with a 256-bit random
 ID that stores keep only hashed. Idle and absolute expiry; `rotate`, `destroy`, `flash`.
 
@@ -233,10 +237,14 @@ guards' `WWW-Authenticate`; `Option<Auth<U>>` allows none. `#[authenticated]`, `
 go on methods and controllers, and a method's replace its controller's. `Gate` names permission rules;
 `who.authorize(resource, policy)` checks one resource.
 
+`LoginThrottle.attempt(req, name)` counts a try, atomically and before the password is checked, per name and client
+address (an IPv6 /64) and refuses past the limit, so strangers cannot lock an account. A much higher count per name
+alone only delays each try. `succeeded(req, name)` clears the first; the table holds at most 10000 keys.
+
 `login` rotates the session and `logout` destroys it. `OAuthLogin` does the OIDC code flow with state (used once), nonce,
 PKCE, and a return path that must be this application's. `PasswordHasher` hashes with `crypto.password` (Argon2id) on an
 operating-system thread, at most a few at once, and says when to rehash. `RememberTokens` (selector and validator, only
-the hash kept, used once), `LoginThrottle` (`attempt` counts a try atomically before the password is checked, `succeeded` clears it; at most 10000 keys), `sign_url`/`verify_url`, and `issue_token`/`verify_token` (password reset,
+the hash kept, used once), `LoginThrottle`, `sign_url`/`verify_url`, and `issue_token`/`verify_token` (password reset,
 e-mail verification) complete the set. Secrets are compared in constant time.
 
 ## TN13. Pages and files (#694)
@@ -271,7 +279,11 @@ subprotocols, a message limit (1 MiB), pings (30 s), and an idle timeout (90 s) 
 shuts down closes with 1001. `Sse.channel`, `.iter`, and `.spawn(state, run)` stream events with keep-alive comments; a
 client that leaves ends a producer at its next send. `LastEventId` reads where to resume. `Hub<T>` is a broadcast with
 rooms, bounded queues, and `SlowPolicy` (drop oldest, drop newest, disconnect). `member.relay(socket, on_text)` connects
-a `Hub<String>` member to a WebSocket until the client leaves, waiting on neither side by polling. `Broadcaster` fans out between servers;
+a `Hub<String>` member to a WebSocket until the client leaves, waiting on neither side by polling. A member the hub removes
+(`close_room`, `SlowPolicy.Disconnect`) has its socket closed with 1008: `relay` passes on nothing the client sends from
+then on, a socket that has been closed drops further messages and ends within a second, and `member.recv` returns `None`,
+which ends a producer feeding a stream. A handler that runs its own loop instead of `relay` closes its socket when
+`member.recv` returns `None`. `Broadcaster` fans out between servers;
 `RedisBroadcaster` does it over Redis pub/sub.
 
 ## TN15. OpenAPI (#696)
@@ -297,11 +309,13 @@ container; `httpmock` for outbound calls. `acting_as(user)` signs every request 
 
 `App` reads, later wins: defaults, `turnip.toml`, `turnip.<profile>.toml`, `.env`, `TURNIP_*` environment variables, and
 code (`App.set(key, value)`). `App.default_setting(key, value)` gives a value in code that all of these override. The variable for `server.port` is `TURNIP_SERVER__PORT`. Profiles are `dev`, `test`,
-`release`: `App.profile`, else `TURNIP_PROFILE`, else `app.profile`, else `dev`. The keys of the core are
+`release`: `App.profile`, else `TURNIP_PROFILE`, else `app.profile`, else the build decides: `dev` when the program is
+compiled with debug assertions (`std.build.debug`: `carrot run`, `build`, and `test`), `release` otherwise
+(`--release`, `bench`, and custom profiles without debug assertions). The keys of the core are
 `server.host`, `server.port`, `server.max_body_bytes`, `server.max_connections`, `server.max_requests_per_connection`,
 `server.header_timeout_ms`, `server.idle_timeout_ms`, `server.write_timeout_ms`, `server.body_timeout_ms`,
 `server.drain_timeout_ms`, `server.tls.cert`, `server.tls.key`, `server.http2`, `server.task_stack_bytes`, `server.trusted_proxies`,
-`server.forwarded_headers`, `forms.max_pairs`, `router.trailing_slash`, `multipart.max_part_bytes`,
+`server.forwarded_headers`, `server.trust_forwarded_proto`, `server.trust_forwarded_host`, `forms.max_pairs`, `router.trailing_slash`, `multipart.max_part_bytes`,
 `multipart.max_memory_bytes`, `multipart.max_parts`, and `health.enabled`. `json.ignore_unknown_fields` is TN3's. A setting that does not parse is a build
 error.
 
@@ -317,7 +331,7 @@ objects, or so deep that reading it would take more than half that stack, is 400
 `recv_json`. Form and query decoding is flat.
 
 Graceful shutdown on SIGINT/SIGTERM (and Ctrl+C on Windows) with a drain deadline; `/health/live` and `/health/ready` with
-registered checks; `/metrics` when enabled; startup and shutdown hooks; TLS from the configuration; HTTP/2 when `http`
+registered checks (a failing check is named; its message is shown only outside the `release` profile); `/metrics` when enabled; startup and shutdown hooks; TLS from the configuration; HTTP/2 when `http`
 serves it.
 
 ## TN19. Background work
@@ -327,7 +341,12 @@ a `Service` registered with `App.service`; it returns `()` or a `Result`. Exactl
 text is parsed while compiling (`cron`, five fields or six with seconds first); `zone` (an IANA name, `UTC` by default)
 is checked at `App.build`, with the method named. A run still going when the next is due makes that one be skipped
 unless `overlap: true`; `jitter_seconds` delays a run at random. An error is logged and counted, never fatal. Shutdown
-stops the scheduler and waits for running entries up to `server.drain_timeout_ms`. The scheduler reads the
+stops the scheduler and waits for running entries up to `server.drain_timeout_ms`.
+A period is measured in monotonic time, so a change of the system's clock does not move it. A cron expression follows
+the wall clock of its zone. One that names its hours (`30 2 * * *`) runs a time that the change to summer time skips
+once, right after the gap, and a time that the change back repeats once, the first time. One that runs through the hours
+(`*` or `*/n`) follows the clock: nothing is added for a skipped hour, both passes of a repeated one run, and a clock
+stepped back does not stop it. The scheduler reads the
 container's `Clock`, so tests move time and call `run_scheduled`. `scheduler.enabled = false` turns it off.
 
 **Jobs.** A job is a serializable type that also implements `Job`: `struct J : Serialize, Deserialize { .. }` and
@@ -335,7 +354,9 @@ container's `Clock`, so tests move time and call `run_scheduled`. `scheduler.ena
 struct's interface list). `App.job<J>()` registers it. `Queue` offers `push`, `push_later`, unique keys, named queues
 with their own concurrency, retries with exponential backoff and jitter, a timeout with a visibility lease, and a
 failed-job store with `retry` and `forget`. Delivery is **at least once**: a job whose lease runs out, or whose worker
-dies, runs again, so `run` must be idempotent. A push is not part of a request's `Tx`. Stores: memory,
+dies, runs again, so `run` must be idempotent. A push is not part of a request's `Tx`. A worker that reserves a kind it has not registered (a rolling deploy) keeps the job, gives
+the attempt back, logs it, and tries again after 1 to 60 s, longer the longer it has waited; it is never moved to the
+failed jobs, so a kind removed for good stays pending and logged. Stores: memory,
 `SqlJobStore` (PostgreSQL and MySQL claim with `FOR UPDATE SKIP LOCKED`, SQLite by compare-and-swap), and
 `RedisJobStore` (one Redis node). Workers run in the app unless `jobs.in_app = false`; `App.run_worker()` runs them in
 a process of its own.
@@ -346,6 +367,11 @@ listener of `E` and returns the first error. `#[on_event(queued: true)]` pushes 
 
 **Cache.** `Cache` over memory (bounded by entries and bytes, TTL, sharded) or Redis 7 (`RedisCache`), with
 `remember(key, ttl, f)` running one loader per key in a process, `remember_stale`, and invalidation by tag or prefix.
+The callers that waited for a load get its value or its error; the error is not kept, so the next call loads again. A
+value loaded while its key was set or invalidated (any tag invalidation counts for every load in progress) is given to
+its callers and not kept. This is per process: another process's invalidation in Redis is not seen by a load running
+here. A loader cannot be stopped, so one that panics ends the process (TK8) and one that outlives a `Timeout` still
+finishes.
 `cache.max_entries` and `cache.max_bytes` bound the memory cache. The `#[cache(seconds)]` annotation of TN9 only sets
 `Cache-Control`; it stores nothing.
 
@@ -362,8 +388,22 @@ application is built.
 
 There is no `#[transactional]`: reflection cannot hand a wrapped method the connection it must use, so SQL written in it
 could silently run outside the transaction. A handler takes `tx: Tx` instead. The request's first `Tx` begins the
-transaction, every `Tx` of the request shares it, and it commits when the answer has no failure and a status below 400
-and rolls back otherwise. A failed commit answers with that error.
+transaction, every `Tx` of the request shares it.
+
+**Commit rule.** A transaction commits only when the request's final answer is a success: no failure, a status below
+400, after every layer, after rendering (a view or a file that cannot be rendered is a failure), after a body failed to
+serialize, and after content negotiation (a 406 rolls back). It is the last step before the answer is handed to the
+server, so the client gets exactly one of "committed, and the success" or "rolled back, and an error":
+
+- a handler that fails, or answers 400 or above, is rolled back at once. A layer that replaces that answer, even by a
+  success, cannot commit its writes; a layer that runs the route again starts a new transaction;
+- a `Timeout` decides on the same task, before the commit: an answer it replaced by 503 is rolled back, and if the
+  `Deadline` passed after its decision (an outer layer was slow) the commit is not made and the answer is 503;
+- a commit that fails rolls back and answers with that error.
+
+Two things are outside the rule. A client that has gone away is not noticed before the commit, so it may never see a
+success that was committed (make such writes idempotent). A streamed body is produced after the commit: it cannot use
+the `Tx`, and a failure while sending it rolls nothing back.
 
 `PageQuery` (`page`, `per_page`, clamped to `paging.max_per_page`, 100; default `paging.default_per_page`, 20) with
 `Page<T>` answers items, total, and `Link` headers. `CursorQuery` with `CursorPage<T>` pages by cursor; the cursor is

@@ -7,8 +7,10 @@ use websocket
 use websocket.{CloseCode, Message}
 
 use app.App
-use hub.{Hub, SlowPolicy}
+use hub.{Hub, Member, SlowPolicy}
+use response.Response
 use sse.{LastEventId, Sse, SseEvent, SseSender}
+use sse_client.TestSocket
 use ws.{Socket, WebSocketUpgrade}
 
 test "events keep their fields, their lines, and a comment keeps a quiet stream open" {
@@ -266,4 +268,86 @@ test "hostile upgrade and event headers are answered, never a crash" {
         .expect_text(
             "é18446744073709551615",
         )
+}
+
+// The close a client is sent, after whatever text came before it.
+priv fn close_code(peer: &mut TestSocket): Option<CloseCode> {
+    while let Option.Some(message) = peer.recv() {
+        if let Message.Close(Option.Some(frame)) = message {
+            return Option.Some(frame.code)
+        }
+    }
+    Option.None
+}
+
+priv fn chat_room(ws: WebSocketUpgrade, rooms: Shared<Hub<String>>): Response {
+    let hub = (*rooms.get()).clone()
+    ws.on_upgrade(|socket: Socket| {
+        let member = hub.join("lobby")
+        member.relay(socket, |text: String| {
+            let _ = hub.publish("lobby", text)
+        })
+    })
+}
+
+test "a member removed from a room loses its socket, and what it sends afterwards reaches nobody" {
+    let hub = Hub<String>.new(4, SlowPolicy.Disconnect)
+    let client = TestClient.new(App.bare().provide(hub.clone()).get("/ws", chat_room))
+    let mut peer = client.get("/ws").websocket().unwrap()
+    peer.send_text("one")
+    assert_eq(peer.recv_text(), Option.Some("one".to_string()))?
+    hub.close_room("lobby")
+    let other = hub.join("lobby")
+    peer.send_text("still here")
+    assert_eq(close_code(&mut peer), Option.Some(CloseCode.PolicyViolation))?
+    peer.send_text("and here")
+    assert(
+        match other.recv_timeout(Duration.from_millis(300)) {
+            TryRecv.Empty => true,
+            else => false,
+        },
+    )?
+}
+
+test "a member too slow for its room is closed the same way" {
+    let hub = Hub<String>.new(1, SlowPolicy.Disconnect)
+    let client = TestClient.new(App.bare().provide(hub.clone()).get("/ws", chat_room))
+    let mut peer = client.get("/ws").websocket().unwrap()
+    peer.send_text("hello")
+    assert_eq(peer.recv_text(), Option.Some("hello".to_string()))?
+    // Faster than one writer can drain a queue of one, until the hub drops the member.
+    while hub.publish("lobby", "flood".to_string()) > 0 {}
+    assert_eq(close_code(&mut peer), Option.Some(CloseCode.PolicyViolation))?
+    peer.send_text("after")
+    let other = hub.join("lobby")
+    assert(
+        match other.recv_timeout(Duration.from_millis(300)) {
+            TryRecv.Empty => true,
+            else => false,
+        },
+    )?
+}
+
+test "an event stream fed by a member ends when the member is removed" {
+    let hub = Hub<String>.new(4, SlowPolicy.Disconnect)
+    let client = TestClient.new(
+        App
+            .bare()
+            .provide(hub.clone())
+            .get("/e", |rooms: Shared<Hub<String>>| {
+                Sse.spawn(rooms.get().join("lobby"), |member: Member<String>, tx: SseSender| {
+                    while let Option.Some(text) = member.recv() {
+                        if !tx.send(SseEvent.new(text.as_str())) {
+                            break
+                        }
+                    }
+                })
+            }),
+    )
+    let mut events = client.get("/e").events()
+    let _ = hub.publish("lobby", "one".to_string())
+    assert_eq(events.next().unwrap().data.as_str(), "one")?
+    hub.close_room("lobby")
+    assert_eq(hub.publish("lobby", "two".to_string()), 0)?
+    assert(events.next().is_none())?
 }

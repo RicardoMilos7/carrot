@@ -1,5 +1,7 @@
 // turnip's SQL session store over SQLite (spec/turnip.md, TN11); `check_turnip` runs it.
 
+use db
+use db.{Connection, Connector, DbError, ExecResult, Rows, Session}
 use sqlite
 use turnip.{SessionChanges, SessionRecord, SessionStore, SqlSessionStore}
 
@@ -28,4 +30,69 @@ test "sessions live in a SQL table and a deleted one stays deleted" {
     assert(store.update(token.as_str(), &changes, 30, 100).unwrap().is_none())?
     let _ = store.create(&record, 5).unwrap()
     assert_eq(store.sweep(1000).unwrap(), 1)?
+}
+
+// SQLite that counts changed rows as MySQL does: an UPDATE that changes nothing reports none.
+struct Unchanged {
+    inner: sqlite.Options,
+}
+
+struct Counting {
+    inner: sqlite.Database,
+}
+
+Unchanged : Connector {
+    type Conn = Counting
+
+    fn connect(&self): Result<Counting, DbError> {
+        Result.Ok(Counting { inner: self.inner.connect()? })
+    }
+}
+
+Counting : Session {
+    fn ping(&mut self): Result<(), DbError> {
+        self.inner.ping()
+    }
+
+    fn is_broken(&self): bool {
+        self.inner.is_broken()
+    }
+
+    fn reset(&mut self): Result<(), DbError> {
+        self.inner.reset()
+    }
+}
+
+Counting : Connection {
+    fn execute(&mut self, sql: str, params: [db.Value]): Result<ExecResult, DbError> {
+        let mut done = self.inner.execute(sql, params)?
+        if sql.starts_with("UPDATE") {
+            done.rows_affected = 0
+        }
+        Result.Ok(done)
+    }
+
+    fn query(&mut self, sql: str, params: [db.Value]): Result<Rows, DbError> {
+        self.inner.query(sql, params)
+    }
+
+    fn batch(&mut self, sql: str): Result<(), DbError> {
+        self.inner.batch(sql)
+    }
+
+    fn in_transaction(&self): bool {
+        self.inner.in_transaction()
+    }
+}
+
+test "an update the database counts as changing nothing keeps the session" {
+    let database = "file:turnip_unchanged?mode=memory&cache=shared"
+    let keep = sqlite.open(database).unwrap()
+    let store = SqlSessionStore<Unchanged>.new(Unchanged { inner: sqlite.Options.new(database) }, false)
+    store.migrate().unwrap()
+    let record = SessionRecord.new(10)
+    let token = store.create(&record, 100).unwrap()
+    assert(store.update(token.as_str(), &SessionChanges.new(), 10, 100).unwrap().is_some())?
+    store.delete(token.as_str()).unwrap()
+    assert(store.update(token.as_str(), &SessionChanges.new(), 10, 100).unwrap().is_none())?
 }

@@ -52,6 +52,8 @@ fn verify_url(keys: &CookieKeys, req: &Request, now: i64): bool {
 /// A token saying `subject` may do `purpose` until `expires`. `binding` is something that changes when it is used (the
 /// current password hash for a reset, the unverified address for a verification), which makes it single-use.
 ///
+/// The token carries two tags: one over the purpose, subject, and expiry, and one that also covers the binding.
+///
 /// ```
 /// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
 /// let t = turnip.issue_token(&keys, "reset", "user-1", 100, "old-hash")
@@ -62,22 +64,33 @@ fn verify_url(keys: &CookieKeys, req: &Request, now: i64): bool {
 /// ```
 fn issue_token(keys: &CookieKeys, purpose: str, subject: str, expires: i64, binding: str): String {
     let body = format("{}:{}", expires, subject)
-    let name = format("turnip.token.{}", purpose)
-    let value = format("{}{}", body, fingerprint(keys, binding))
-    let tag = keys.sign(name.as_str(), value.as_str())
-    let dot = tag.find('.').unwrap()
-    format("{}.{}", encoding.base64_url_encode(body.as_bytes()), tag[dot + 1..tag.len()])
+    format(
+        "{}.{}.{}",
+        encoding.base64_url_encode(body.as_bytes()),
+        tag_of(keys, format("turnip.token.{}", purpose).as_str(), body.as_str()),
+        tag_of(keys, format("turnip.binding.{}", purpose).as_str(), bound(body.as_str(), binding).as_str()),
+    )
 }
 
-// A keyed digest of the binding, which is never put in the token.
-priv fn fingerprint(keys: &CookieKeys, binding: str): String {
-    let tag = keys.sign("turnip.binding", binding)
-    let dot = tag.find('.').unwrap()
-    format("|{}", tag[dot + 1..tag.len()])
+// The tag of `value` under `name`, without the value `sign` puts in front of it.
+priv fn tag_of(keys: &CookieKeys, name: str, value: str): String {
+    let signed = keys.sign(name, value)
+    let dot = signed.find('.').unwrap()
+    signed[dot + 1..signed.len()].to_string()
+}
+
+// The body and the binding, with the body's length so that no byte can move from one to the other.
+priv fn bound(body: str, binding: str): String {
+    format("{}:{}{}", body.len(), body, binding)
+}
+
+priv fn right_tag(keys: &CookieKeys, name: str, value: str, tag: str): bool {
+    keys.verify(name, format("{}.{}", encoding.base64_url_encode(value.as_bytes()), tag).as_str()).is_some()
 }
 
 /// The subject of a token of this purpose that is not expired at `now` and whose binding (looked up by subject) still
-/// is what it was.
+/// is what it was. `binding` is only called for a token whose purpose, subject, and expiry this key signed, so it never
+/// sees a name a client made up.
 ///
 /// ```
 /// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
@@ -92,22 +105,30 @@ fn verify_token(
     binding: Fn(str): String,
 ): Option<String> {
     let dot = token.find('.')?
+    let rest = token[dot + 1..token.len()]
+    let second = rest.find('.')?
     let Result.Ok(bytes) = encoding.base64_url_decode(token[0..dot]) else {
         return Option.None
     }
     let Result.Ok(body) = String.from_utf8(bytes) else {
         return Option.None
     }
+    let name = format("turnip.token.{}", purpose)
+    if !right_tag(keys, name.as_str(), body.as_str(), rest[0..second]) {
+        return Option.None
+    }
     let colon = body.find(':')?
     let Result.Ok(expires) = i64.parse(body.as_str()[0..colon]) else {
         return Option.None
     }
+    if now > expires {
+        return Option.None
+    }
     let subject = body.as_str()[colon + 1..body.len()].to_string()
     let current = binding(subject.as_str())
-    let value = format("{}{}", body, fingerprint(keys, current.as_str()))
-    let name = format("turnip.token.{}", purpose)
-    let signed = format("{}.{}", encoding.base64_url_encode(value.as_bytes()), token[dot + 1..token.len()])
-    if keys.verify(name.as_str(), signed.as_str()).is_none() || now > expires {
+    let name = format("turnip.binding.{}", purpose)
+    let value = bound(body.as_str(), current.as_str())
+    if !right_tag(keys, name.as_str(), value.as_str(), rest[second + 1..rest.len()]) {
         return Option.None
     }
     Option.Some(subject)

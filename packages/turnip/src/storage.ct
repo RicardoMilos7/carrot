@@ -208,11 +208,11 @@ LocalStorage {
         let written = copy_bounded<R>(source, temp.as_str(), max)
         match written {
             Result.Ok(n) => {
-                fs.rename(temp.as_str(), path.as_str())?
+                publish(temp.as_str(), path.as_str())?
                 Result.Ok(n)
             }
             Result.Err(e) => {
-                let _ = fs.remove_file(temp.as_str())
+                discard(temp.as_str())
                 Result.Err(e)
             }
         }
@@ -275,6 +275,19 @@ LocalStorage {
     }
 }
 
+// Gives the finished temporary file its name; when that cannot be done, as over a directory, it is removed.
+priv fn publish(temp: str, path: str): Result<(), Error> {
+    if let Result.Err(e) = fs.rename(temp, path) {
+        discard(temp)
+        return Result.Err(Error.from(e))
+    }
+    Result.Ok(())
+}
+
+priv fn discard(temp: str) {
+    let _ = fs.remove_file(temp)
+}
+
 priv fn last_slash(path: str): Option<usize> {
     let bytes = path.as_bytes()
     let mut i = bytes.len()
@@ -313,11 +326,10 @@ LocalStorage : Storage {
         let temp = self.temp_beside(path.as_str())?
         let done = fs.write(temp.as_str(), data)
         if let Result.Err(e) = done {
-            let _ = fs.remove_file(temp.as_str())
+            discard(temp.as_str())
             return Result.Err(Error.from(e))
         }
-        fs.rename(temp.as_str(), path.as_str())?
-        Result.Ok(())
+        publish(temp.as_str(), path.as_str())
     }
 
     fn get(&self, key: str): Result<Option<List<u8>>, Error> {

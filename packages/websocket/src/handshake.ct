@@ -118,11 +118,34 @@ struct ServerHandshake : Clone, Debug {
     protocols: List<String>,
 }
 
+/// `text` without the spaces and tabs around it: the only whitespace HTTP allows around a header value or a list
+/// member (RFC 9110, 5.6.3). `str.trim` would also remove Unicode spaces, and so accept values HTTP does not.
+priv fn trim_ows(text: str): str {
+    let bytes = text.as_bytes()
+    let mut start = 0 as usize
+    let mut end = bytes.len()
+    while start < end && (bytes[start] == 32 || bytes[start] == 9) {
+        start += 1
+    }
+    while end > start && (bytes[end - 1] == 32 || bytes[end - 1] == 9) {
+        end -= 1
+    }
+    text[start..end]
+}
+
+test "only spaces and tabs are trimmed around a header value" {
+    assert_eq(trim_ows(" \t13\t "), "13")?
+    assert_eq(trim_ows(" \t"), "")?
+    assert_eq(trim_ows("\u{a0}13\u{2003}"), "\u{a0}13\u{2003}")?
+    assert(header_has_token("keep-alive ,\tUpgrade", "upgrade"))?
+    assert(!header_has_token("\u{a0}upgrade", "upgrade"))?
+}
+
 /// Checks whether a comma-separated HTTP header value contains a token (case-insensitive).
 priv fn header_has_token(value: str, token: str): bool {
     let want = token.to_lowercase()
     for part in value.split(",") {
-        if part.trim().to_lowercase() == want {
+        if trim_ows(part).to_lowercase() == want {
             return true
         }
     }
@@ -192,7 +215,7 @@ fn validate_server_response(head_bytes: [u8], handshake: &ClientHandshake): Resu
     }
     match head.headers.get("Sec-WebSocket-Accept") {
         Option.Some(val) => {
-            if val.trim() != handshake.expected_accept.as_str() {
+            if trim_ows(val) != handshake.expected_accept.as_str() {
                 return Result.Err(WsError.HandshakeFailed(format("Sec-WebSocket-Accept mismatch: got '{}'", val)))
             }
         }
@@ -206,7 +229,7 @@ fn validate_server_response(head_bytes: [u8], handshake: &ClientHandshake): Resu
         return Result.Ok(Option.None)
     }
     if selected.len() == 1 {
-        let protocol = selected[0].as_str().trim()
+        let protocol = trim_ows(selected[0].as_str())
         for offered in handshake.protocols.iter() {
             if offered.as_str() == protocol {
                 return Result.Ok(Option.Some(protocol.to_string()))
@@ -255,7 +278,7 @@ priv fn __check_upgrade_headers(headers: &Headers): Result<(String, List<String>
     }
     match headers.get("Sec-WebSocket-Version") {
         Option.Some(val) => {
-            if val.trim() != "13" {
+            if trim_ows(val) != "13" {
                 return Result.Err(WsError.HandshakeFailed(format("unsupported Sec-WebSocket-Version '{}'", val)))
             }
         }
@@ -263,7 +286,7 @@ priv fn __check_upgrade_headers(headers: &Headers): Result<(String, List<String>
     }
     let key = match headers.get("Sec-WebSocket-Key") {
         Option.Some(val) => {
-            let trimmed = val.trim()
+            let trimmed = trim_ows(val)
             if trimmed.is_empty() {
                 return Result.Err(WsError.HandshakeFailed("empty Sec-WebSocket-Key".to_string()))
             }
@@ -276,7 +299,7 @@ priv fn __check_upgrade_headers(headers: &Headers): Result<(String, List<String>
     match headers.get("Sec-WebSocket-Protocol") {
         Option.Some(val) => {
             for part in val.split(",") {
-                let p = part.trim()
+                let p = trim_ows(part)
                 if !p.is_empty() {
                     protocols.push(p.to_string())
                 }

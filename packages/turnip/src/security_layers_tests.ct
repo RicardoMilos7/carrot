@@ -407,3 +407,33 @@ test "a limit above one request a microsecond does not divide by zero" {
     let (again, _) = gcra(tat, rate, 1000)
     assert(again.allowed)?
 }
+
+priv fn scheme_and_host(who: ClientInfo): String {
+    format("{} {}", who.scheme, who.host)
+}
+
+test "a proxy's forwarded host is believed only when asked for, and the scheme unless refused" {
+    let plain = TestClient.new(App.bare().set("server.trusted_proxies", "127.0.0.1").get("/", scheme_and_host))
+    let _ = plain
+        .get("/")
+        .header("Host", "a.test")
+        .header("X-Forwarded-Host", "evil.test")
+        .header("X-Forwarded-Proto", "https")
+        .send()
+        .expect_text("https a.test")
+    let asked = TestClient.new(
+        App
+            .bare()
+            .set("server.trusted_proxies", "127.0.0.1")
+            .set("server.trust_forwarded_host", "true")
+            .set("server.trust_forwarded_proto", "false")
+            .get("/", scheme_and_host),
+    )
+    let _ = asked
+        .get("/")
+        .header("Host", "a.test")
+        .header("X-Forwarded-Host", "b.test")
+        .header("X-Forwarded-Proto", "https")
+        .send()
+        .expect_text("http b.test")
+}

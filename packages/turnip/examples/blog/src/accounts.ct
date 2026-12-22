@@ -114,13 +114,13 @@ AccountPages {
     fn sign_in(&self, form: Form<SignIn>, flash: Flash, req: &Request): Result<Redirect, Error> {
         let name = form.value.username.as_str()
         let throttle = self.throttle.get()
-        throttle.attempt(name)?
+        throttle.attempt(req, name)?
         if !self.accounts.get().check(name, form.value.password.as_str())? {
             flash.error("Wrong name or password.")
             flash.keep_input(req)
             return Result.Ok(Redirect.to(req.path_to("accounts.login_form", [])?.as_str()))
         }
-        throttle.succeeded(name)
+        throttle.succeeded(req, name)
         login(req, &Identity.new(name))
         flash.success("Signed in.")
         Result.Ok(Redirect.to(req.path_to("posts.index", [])?.as_str()))

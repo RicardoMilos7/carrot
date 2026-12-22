@@ -76,8 +76,24 @@ them unless `json.ignore_unknown_fields` is set.
 ## Configuration
 
 `turnip.toml`, `turnip.<profile>.toml`, `.env`, `TURNIP_*` variables (`TURNIP_SERVER__PORT`), and `App.set`, later
-winning; `App.default_setting` gives a value they override. `spec/turnip.md` TN17 lists the keys. A `struct X : Settings` with `#[settings("mail")]` binds a section, and
+winning; `App.default_setting` gives a value they override. Without `App.profile`, `TURNIP_PROFILE`, or `app.profile`,
+a build with debug assertions is `dev` and a release build is `release`, which shows no error causes. `spec/turnip.md` TN17 lists the keys. A `struct X : Settings` with `#[settings("mail")]` binds a section, and
 `#[value("mail.from")]` fills one field of a service or a controller.
+
+## Behind a proxy
+
+Set `server.trusted_proxies` to the proxy's address. The proxy must pass the client's `Host` on and set the address and
+scheme headers itself. nginx:
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+```
+
+Caddy's `reverse_proxy` does all of this by itself. `X-Forwarded-Host` is ignored unless
+`server.trust_forwarded_host = true`; set that only when the proxy overwrites it (nginx:
+`proxy_set_header X-Forwarded-Host $host;`).
 
 ## Testing
 
@@ -102,7 +118,8 @@ fn main(): Result<()> {
         .layer(SessionLayer.new(MemorySessionStore.new(10000)))
         .layer(Authenticate.new().guard<Identity, SessionGuard<Identity>>(SessionGuard<Identity>.new(user)))
         .post("/login", |req: &Request| {
-            // Check the password with `PasswordHasher` first, and throttle with `LoginThrottle`.
+            // Check the password with `PasswordHasher` first, and throttle with `LoginThrottle`
+            // (`attempt(req, name)`, then `succeeded(req, name)`).
             login(req, &Identity.new("ana"))
             "signed in".to_string()
         })

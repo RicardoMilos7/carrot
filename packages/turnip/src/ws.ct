@@ -499,7 +499,15 @@ SocketReceiver {
     fn recv(&mut self): Option<Message> {
         let mut heard = Instant.now()
         let step = Duration.from_millis(200)
+        // When this side closed: the peer's close is waited for a moment, and what else it sends is dropped.
+        let mut closed_at = Option<Instant>.None
         loop {
+            if self.sender.is_closed() {
+                match closed_at {
+                    Option.None => closed_at = Option.Some(Instant.now()),
+                    Option.Some(at) => if at.elapsed() >= Duration.from_secs(1) { return Option.None }
+                }
+            }
             let mut stopping = false
             let found = match self.wire.take() {
                 Option.Some(mut wire) => {
@@ -529,7 +537,7 @@ SocketReceiver {
             }
             match found {
                 Option.Some(message) => match message {
-                    Message.Text(_) | Message.Binary(_) => return Option.Some(message),
+                    Message.Text(_) | Message.Binary(_) => if !self.sender.is_closed() { return Option.Some(message) }
                     Message.Close(_) => return Option.None,
                     Message.Ping(_) | Message.Pong(_) => heard = Instant.now(),
                 }

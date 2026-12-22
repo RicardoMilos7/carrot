@@ -2,6 +2,7 @@
 
 use std.encoding
 use std.serialize.Serialize
+use std.time
 use testing.TestClient
 
 use crypto
@@ -18,6 +19,7 @@ use auth_password.PasswordHasher
 use auth_remember.{MemoryRememberStore, RememberTokens}
 use auth_throttle.LoginThrottle
 use auth_tokens.{issue_token, sign_url, verify_token, verify_url}
+use client.ClientInfo
 use clock.Clock
 use controller.Controller
 use cookies_jar.CookieKeys
@@ -314,17 +316,48 @@ test "a remember-me token is used once and a stolen one signs the user out" {
     assert(tokens.redeem(late.as_str()).is_none())?
 }
 
-test "too many wrong passwords wait, per key" {
+priv fn from_address(ip: str): Request {
+    let mut req = Request.test("POST", "/login", [])
+    req.insert(ClientInfo {
+        ip: ip.to_string(),
+        scheme: "http".to_string(),
+        host: "t".to_string(),
+        trusted_peer: false,
+    })
+    req
+}
+
+test "too many wrong passwords wait, per name and address" {
     let clock = Clock.manual(0)
     let throttle = LoginThrottle.new(3, 60).clock(clock.clone())
+    let attacker = from_address("203.0.113.9")
     for _ in 0..3 {
-        assert(throttle.attempt("ana").is_ok())?
+        assert(throttle.attempt(&attacker, "ana").is_ok())?
     }
-    let refused = throttle.attempt("ana").unwrap_err()
-    assert_eq(refused.status.code, 429)?
-    assert(throttle.attempt("bo").is_ok())?
+    assert_eq(throttle.attempt(&attacker, "ana").unwrap_err().status.code, 429)?
+    assert(throttle.attempt(&attacker, "bo").is_ok())?
+    // The owner, elsewhere, is not locked out.
+    assert(throttle.attempt(&from_address("198.51.100.7"), "ana").is_ok())?
+    // A whole IPv6 /64 is one address.
+    for host in ["2001:db8::1", "2001:db8::2", "2001:db8::3"] {
+        assert(throttle.attempt(&from_address(host), "ana").is_ok())?
+    }
+    assert(throttle.attempt(&from_address("2001:db8::ffff"), "ana").is_err())?
+    assert(throttle.attempt(&from_address("2001:db8:1::1"), "ana").is_ok())?
     clock.advance(60000)
-    assert(throttle.attempt("ana").is_ok())?
+    assert(throttle.attempt(&attacker, "ana").is_ok())?
+}
+
+test "a name tried from many addresses is slowed, not locked" {
+    let throttle = LoginThrottle.new(5, 60).slow_down(3, Duration.from_millis(300))
+    let started = time.Instant.now()
+    for i in 0..3 {
+        assert(throttle.attempt(&from_address(format("10.0.0.{}", i).as_str()), "ana").is_ok())?
+    }
+    assert(started.elapsed().as_millis() < 250)?
+    let slowed = time.Instant.now()
+    assert(throttle.attempt(&from_address("10.0.1.1"), "ana").is_ok())?
+    assert(slowed.elapsed().as_millis() >= 250)?
 }
 
 test "tries running at once cannot pass the limit" {
@@ -333,7 +366,7 @@ test "tries running at once cannot pass the limit" {
     for _ in 0..40 {
         let shared = throttle.clone()
         tasks.push(spawn(|| {
-                let allowed = shared.attempt("ana").is_ok()
+                let allowed = shared.attempt_key("ana").is_ok()
                 sleep(Duration.from_millis(100))
                 allowed
             }))
@@ -351,8 +384,8 @@ test "the throttle table stays bounded when every key has several tries" {
     let throttle = LoginThrottle.new(5, 60)
     for i in 0..11000 {
         let key = format("k{}", i)
-        let _ = throttle.attempt(key.as_str())
-        let _ = throttle.attempt(key.as_str())
+        let _ = throttle.attempt_key(key.as_str())
+        let _ = throttle.attempt_key(key.as_str())
     }
     assert(throttle.len() <= 10000, "{}", throttle.len())?
 }
@@ -479,4 +512,27 @@ test "sign-in checks state, uses it once, and returns only to a safe place" {
     let replayed = format("/cb?state={}&code=other-nonce", parameter(url.as_str(), "state"))
     client.get(replayed.as_str()).send().expect_status(401)
     running.stop()
+}
+
+priv fn counting(asked: Shared<AtomicUsize>): Fn(str): String {
+    |_subject: str|: String {
+        let _ = asked.get().fetch_add(1)
+        "hash-1".to_string()
+    }
+}
+
+test "the binding is not looked up for a token this key did not sign" {
+    let keys = CookieKeys.new(secret().as_bytes())
+    let token = issue_token(&keys, "reset", "u1", 100, "hash-1")
+    let asked = Shared<AtomicUsize>.new(AtomicUsize.new(0))
+    // Another subject or expiry under the old tags, another purpose, and a late token.
+    let parts = token.as_str().split(".").map(|p: str|: String { p.to_string() }).collect<List<String>>()
+    let forged = format("{}.{}.{}", encoding.base64_url_encode("100:admin".as_bytes()), parts[1], parts[2])
+    assert(verify_token(&keys, "reset", forged.as_str(), 10, counting(asked.clone())).is_none())?
+    assert(verify_token(&keys, "verify-email", token.as_str(), 10, counting(asked.clone())).is_none())?
+    assert(verify_token(&keys, "reset", token.as_str(), 101, counting(asked.clone())).is_none())?
+    assert(verify_token(&keys, "reset", "junk.junk.junk", 10, counting(asked.clone())).is_none())?
+    assert_eq(asked.get().load(), 0 as usize)?
+    assert(verify_token(&keys, "reset", token.as_str(), 10, counting(asked.clone())).is_some())?
+    assert_eq(asked.get().load(), 1 as usize)?
 }

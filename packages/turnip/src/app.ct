@@ -564,6 +564,15 @@ App {
             }
             Option.None => proxies,
         }
+        let mut proxies = proxies
+        match config.get_as<bool>("server.trust_forwarded_proto", true) {
+            Result.Ok(trusted) => proxies = proxies.proto(trusted),
+            Result.Err(why) => problems.push(why),
+        }
+        match config.get_as<bool>("server.trust_forwarded_host", false) {
+            Result.Ok(trusted) => proxies = proxies.host(trusted),
+            Result.Err(why) => problems.push(why),
+        }
         let tls = config.get("server.tls.cert").is_some()
         let log_sink = if app.defaults {
             let (layers, sink) = default_layers(config.profile)
@@ -593,7 +602,8 @@ App {
             add_openapi_routes(&mut defs, &info)
         }
         if health {
-            add_health(&mut defs, mem.replace(&mut app.checks, List<(String, Fn(): Result<(), String>)>.new()))
+            let causes = config.get().profile != Profile.Release
+            add_health(&mut defs, mem.replace(&mut app.checks, List<(String, Fn(): Result<(), String>)>.new()), causes)
         }
         for p in resolver.problems.iter() {
             problems.push(p.clone())
@@ -907,7 +917,7 @@ priv fn has_path(defs: &List<RouteDef>, path: str): bool {
 }
 
 // `/health/live` and `/health/ready`, unless the application has those paths.
-priv fn add_health(defs: &mut List<RouteDef>, checks: List<(String, Fn(): Result<(), String>)>) {
+priv fn add_health(defs: &mut List<RouteDef>, checks: List<(String, Fn(): Result<(), String>)>, causes: bool) {
     if !has_path(&*defs, "/health/live") {
         let live = Endpoint.respond(|_r: &Request|: Response {
             Response.json_text("{{\"status\":\"ok\"}}".to_string())
@@ -915,12 +925,12 @@ priv fn add_health(defs: &mut List<RouteDef>, checks: List<(String, Fn(): Result
         defs.push(RouteDef.new(http.Method.Get, "/health/live", live))
     }
     if !has_path(&*defs, "/health/ready") {
-        let ready = Endpoint.respond(|_r: &Request|: Response { readiness(&checks) })
+        let ready = Endpoint.respond(|_r: &Request|: Response { readiness(&checks, causes) })
         defs.push(RouteDef.new(http.Method.Get, "/health/ready", ready))
     }
 }
 
-priv fn readiness(checks: &List<(String, Fn(): Result<(), String>)>): Response {
+priv fn readiness(checks: &List<(String, Fn(): Result<(), String>)>, causes: bool): Response {
     let mut failed = String.new()
     for (name, check) in checks.iter() {
         match check() {
@@ -931,7 +941,8 @@ priv fn readiness(checks: &List<(String, Fn(): Result<(), String>)>): Response {
                 }
                 push_json_string(&mut failed, name.as_str())
                 failed.push(':')
-                push_json_string(&mut failed, why.as_str())
+                // A driver's message can hold a host or a path, which a production server does not tell a stranger.
+                push_json_string(&mut failed, if causes { why.as_str() } else { "unavailable" })
             }
         }
     }

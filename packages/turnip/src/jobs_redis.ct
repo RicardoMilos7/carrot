@@ -10,7 +10,7 @@ priv const PUSH: str = "if ARGV[4] ~= '' then if not redis.call('SET', KEYS[3], 
 
 priv const RESERVE: str = "local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 1) if #ids == 0 then return false end local job = ARGV[3] .. ids[1] local n = redis.call('HINCRBY', job, 'attempts', 1) redis.call('ZADD', KEYS[1], ARGV[2], ids[1]) local f = redis.call('HMGET', job, 'data', 'error') return {{f[1], n, f[2] or ''}}"
 
-priv const FINISH: str = "local f = redis.call('HMGET', KEYS[1], 'attempts', 'buried', 'unique') if f[1] ~= ARGV[2] or f[2] == '1' then return 0 end if ARGV[3] == 'extend' then redis.call('ZADD', KEYS[2], ARGV[4], ARGV[1]) return 1 end if ARGV[3] == 'retry' then redis.call('HSET', KEYS[1], 'error', ARGV[5]) redis.call('ZADD', KEYS[2], ARGV[4], ARGV[1]) return 1 end if f[3] and f[3] ~= '' then redis.call('DEL', f[3]) end redis.call('ZREM', KEYS[2], ARGV[1]) if ARGV[3] == 'bury' then redis.call('HSET', KEYS[1], 'buried', 1, 'error', ARGV[5], 'unique', '') redis.call('ZADD', KEYS[3], ARGV[4], ARGV[1]) return 1 end redis.call('DEL', KEYS[1]) return 1"
+priv const FINISH: str = "local f = redis.call('HMGET', KEYS[1], 'attempts', 'buried', 'unique') if f[1] ~= ARGV[2] or f[2] == '1' then return 0 end if ARGV[3] == 'extend' then redis.call('ZADD', KEYS[2], ARGV[4], ARGV[1]) return 1 end if ARGV[3] == 'release' then redis.call('HINCRBY', KEYS[1], 'attempts', -1) redis.call('HSET', KEYS[1], 'error', ARGV[5]) redis.call('ZADD', KEYS[2], ARGV[4], ARGV[1]) return 1 end if ARGV[3] == 'retry' then redis.call('HSET', KEYS[1], 'error', ARGV[5]) redis.call('ZADD', KEYS[2], ARGV[4], ARGV[1]) return 1 end if f[3] and f[3] ~= '' then redis.call('DEL', f[3]) end redis.call('ZREM', KEYS[2], ARGV[1]) if ARGV[3] == 'bury' then redis.call('HSET', KEYS[1], 'buried', 1, 'error', ARGV[5], 'unique', '') redis.call('ZADD', KEYS[3], ARGV[4], ARGV[1]) return 1 end redis.call('DEL', KEYS[1]) return 1"
 
 priv const REVIVE: str = "if not redis.call('ZSCORE', KEYS[2], ARGV[1]) then return 0 end redis.call('ZREM', KEYS[2], ARGV[1]) redis.call('HSET', KEYS[1], 'attempts', 0, 'buried', 0, 'error', '') redis.call('ZADD', KEYS[3], ARGV[2], ARGV[1]) return 1"
 
@@ -79,9 +79,10 @@ RedisJobStore {
 
     // The queue of a job, whose hash holds its data.
     priv fn queue_of(&self, id: str): Result<Option<JobRecord>, String> {
-        let reply = self.run(redis.cmd("HMGET").arg(self.job(id).as_str()).arg("data").arg("error"))?
+        let command = redis.cmd("HMGET").arg(self.job(id).as_str()).arg("data").arg("error").arg("attempts")
+        let reply = self.run(command)?
         let parts = reply.items()
-        if parts.len() != 2 {
+        if parts.len() != 3 {
             return Result.Ok(Option.None)
         }
         let Option.Some(data) = parts[0].text() else {
@@ -89,6 +90,8 @@ RedisJobStore {
         }
         let mut record = json.from_str<JobRecord>(data.as_str()).map_err(|e| format("{}", e))?
         record.last_error = parts[1].text() orelse String.new()
+        // The data is what was pushed; the count is kept beside it.
+        record.attempts = u32.parse((parts[2].text() orelse String.new()).as_str()) orelse 0
         Result.Ok(Option.Some(record))
     }
 }
@@ -146,6 +149,17 @@ RedisJobStore : JobStore {
             record.queue.as_str(),
             record.attempts,
             "retry",
+            record.run_at_ms,
+            record.last_error.as_str(),
+        )
+    }
+
+    fn release(&self, record: &JobRecord): Result<bool, String> {
+        self.finish(
+            record.id.as_str(),
+            record.queue.as_str(),
+            record.attempts,
+            "release",
             record.run_at_ms,
             record.last_error.as_str(),
         )

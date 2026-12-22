@@ -157,3 +157,57 @@ test "a failing listener does not stop the others and the error reaches the call
     assert_eq(failed.unwrap_err().cause, Option.Some("first".to_string()))?
     assert_eq(seen.get().all().as_str(), "second")?
 }
+
+// The minutes after `from_ms` at which `expression` runs in the next `hours` hours, ticking once a minute.
+priv fn runs(expression: str, from_ms: i64, hours: i64): String {
+    let clock = Clock.manual(from_ms)
+    let scheduler = Scheduler.new(clock.clone())
+    scheduler.add("x", Schedule.cron(expression).in_zone("Europe/Madrid"), || { Result.Ok(()) }).unwrap()
+    let mut out = List<String>.new()
+    for minute in 1..hours * 60 + 1 {
+        clock.advance(60000)
+        if scheduler.run_due() > 0 {
+            out.push(format("{}", minute))
+        }
+    }
+    out.join(",")
+}
+
+// 00:00 UTC on 2027-03-28, when Madrid's clocks go from 02:00 to 03:00 at 01:00 UTC.
+priv const SPRING: i64 = 1806192000000
+
+// 00:00 UTC on 2027-10-31, when Madrid's clocks go from 03:00 back to 02:00 at 01:00 UTC.
+priv const AUTUMN: i64 = 1824940800000
+
+test "a time the clocks skip runs once, right after the gap" {
+    assert_eq(runs("30 2 * * *", SPRING, 3).as_str(), "60")?
+    assert_eq(runs("0,30 2 * * *", SPRING, 3).as_str(), "60")?
+    // The next day it is at its own time again: 02:30 is 00:30 UTC.
+    assert_eq(runs("30 2 * * *", SPRING, 30).as_str(), "60,1470")?
+    // Through every hour, nothing is added for the hour that does not happen.
+    assert_eq(runs("0 * * * *", SPRING, 3).as_str(), "60,120,180")?
+}
+
+test "a time the clocks repeat runs once" {
+    assert_eq(runs("30 2 * * *", AUTUMN, 4).as_str(), "30")?
+    assert_eq(runs("30 2,3 * * *", AUTUMN, 4).as_str(), "30,150")?
+    // Through every hour, both passes of the repeated one are hours of their own.
+    assert_eq(runs("0 * * * *", AUTUMN, 3).as_str(), "60,120,180")?
+}
+
+test "a clock stepped back stops neither a period nor an hourly expression" {
+    let clock = Clock.manual(1000000000)
+    let scheduler = Scheduler.new(clock.clone())
+    scheduler.add("every", Schedule.every(Duration.from_secs(10)), || { Result.Ok(()) }).unwrap()
+    scheduler.add("often", Schedule.cron("* * * * *"), || { Result.Ok(()) }).unwrap()
+    clock.advance(60000)
+    assert_eq(scheduler.run_due(), 2)?
+    clock.advance(-3600000)
+    let _ = scheduler.run_due()
+    for _ in 0..10 {
+        clock.advance(60000)
+        let _ = scheduler.run_due()
+    }
+    assert_eq(scheduler.runs("every"), 11)?
+    assert(scheduler.runs("often") >= 10, "{}", scheduler.runs("often"))?
+}

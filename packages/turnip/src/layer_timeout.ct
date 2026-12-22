@@ -71,7 +71,7 @@ Deadline : FromRequest {
     }
 }
 
-priv fn timed_out(): Error {
+fn timed_out(): Error {
     Error.new(Status.SERVICE_UNAVAILABLE, "timeout", "Service Unavailable").with_detail("the request took too long")
 }
 

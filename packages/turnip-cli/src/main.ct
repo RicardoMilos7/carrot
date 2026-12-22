@@ -151,7 +151,7 @@ priv fn release(args: &BuildArgs): Result<(), String> {
         Option.None => format("target/turnip/{}", executable(project.name.as_str())),
     }
     build(&project, output.as_str(), true, false)?
-    println("Built {}. Run it with TURNIP_PROFILE=release.", output)
+    println("Built {}. It runs with the `release` profile unless TURNIP_PROFILE names another.", output)
     Result.Ok(())
 }
 

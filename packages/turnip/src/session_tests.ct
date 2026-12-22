@@ -477,3 +477,22 @@ test "an http origin is another site to an https request" {
     })
     assert(cross_site(&secure, &trusted).is_none())?
 }
+
+test "a flood of new sessions does not sign anybody out" {
+    let store = MemorySessionStore.new(40)
+    let mut tokens = List<String>.new()
+    for i in 0..20 {
+        let mut record = SessionRecord.new(i as i64)
+        record.data.insert("_user".to_string(), "\"ana\"".to_string())
+        tokens.push(store.create(&record, 1000).unwrap())
+    }
+    for i in 0..500 {
+        let mut record = SessionRecord.new(20 + i as i64)
+        record.data.insert("_csrf".to_string(), "\"t\"".to_string())
+        let _ = store.create(&record, 1000)
+    }
+    for token in tokens.iter() {
+        assert(store.load(token.as_str()).unwrap().is_some())?
+    }
+    assert(store.len() <= 40)?
+}

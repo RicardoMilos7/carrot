@@ -1,0 +1,375 @@
+// Where a `<script>` is in the JavaScript grammar, as far as it matters to a value written into it: code, a string, a
+// template literal and its `${}`, a comment, or a regular expression literal (spec/template.md, TP8). Where the grammar
+// cannot be told from the text before it, the state is lost and no value may be written until the script ends.
+
+/// The part of the JavaScript grammar the output is in.
+enum JsCtx : Copy, Clone, Eq, Debug {
+    Code,
+    // After a `/` that the next byte decides: a comment, a division, or a regular expression.
+    Slash,
+    LineComment,
+    BlockComment,
+    Text,
+    Template,
+    Regex,
+    Lost,
+}
+
+// Whether a `/` here starts a regular expression.
+priv enum Slash : Copy, Clone, Eq, Debug {
+    Regex,
+    Divide,
+    Unsure,
+}
+
+// What a `{` opened.
+priv enum Brace : Copy, Clone, Eq, Debug {
+    Block,
+    Object,
+    Substitution,
+    Unsure,
+}
+
+/// The state of a script as far as it has been written.
+struct JsState : Clone {
+    ctx: JsCtx,
+    // Inside a string, template, or regular expression, after a `\`.
+    escaped: bool,
+    // What made the state unknown.
+    lost: String,
+    priv quote: u8,
+    priv class: bool,
+    priv star: bool,
+    priv dollar: bool,
+    priv slash: Slash,
+    // What `slash` was before a `+` or `-`, for `++` and `--`.
+    priv before_sign: Slash,
+    priv word: String,
+    priv dotted: bool,
+    // The last token: a byte of punctuation, `w` for a word or value, or 0 at the start.
+    priv last: u8,
+    priv last_word: String,
+    priv line_start: bool,
+    priv dashes: u32,
+    priv braces: List<Brace>,
+    // For each open `(`, whether it follows `if`, `while`, `for`, `with`, or `switch`, after whose `)` comes a
+    // statement.
+    priv parens: List<bool>,
+}
+
+JsState {
+    /// The state at the start of a script.
+    fn new(): JsState {
+        JsState {
+            ctx: JsCtx.Code,
+            escaped: false,
+            lost: String.new(),
+            quote: 0,
+            class: false,
+            star: false,
+            dollar: false,
+            slash: Slash.Regex,
+            before_sign: Slash.Regex,
+            word: String.new(),
+            dotted: false,
+            last: 0,
+            last_word: String.new(),
+            line_start: true,
+            dashes: 0,
+            braces: List<Brace>.new(),
+            parens: List<bool>.new(),
+        }
+    }
+
+    /// Stops following: no value may be written until the script ends.
+    fn lose(&mut self, why: str) {
+        self.ctx = JsCtx.Lost
+        self.lost = why.to_string()
+    }
+
+    /// Notes that a value was written in code.
+    fn value_written(&mut self) {
+        self.word.clear()
+        self.slash = Slash.Divide
+        self.last = 119
+        self.last_word.clear()
+        self.line_start = false
+    }
+
+    /// Decides a pending `/` when a value comes next: after an operand it divides, and elsewhere the value would land in a
+    /// regular expression.
+    fn settle_slash(&mut self): Result<(), String> {
+        if self.ctx != JsCtx.Slash {
+            return Result.Ok(())
+        }
+        if self.slash != Slash.Divide {
+            return Result.Err(
+                String.from("cannot write a value here: it follows a `/` that may begin a regular expression"),
+            )
+        }
+        self.ctx = JsCtx.Code
+        self.slash = Slash.Regex
+        self.last = 47
+        Result.Ok(())
+    }
+
+    /// Follows one byte of the script.
+    fn step(&mut self, c: u8) {
+        let ctx = self.ctx
+        if ctx == JsCtx.Code {
+            self.code(c)
+        } else if ctx == JsCtx.Slash {
+            self.after_slash(c)
+        } else if ctx == JsCtx.LineComment {
+            if c == 10 || c == 13 {
+                self.ctx = JsCtx.Code
+                self.line_start = true
+            }
+        } else if ctx == JsCtx.BlockComment {
+            if self.star && c == 47 {
+                self.ctx = JsCtx.Code
+            }
+            self.star = c == 42
+        } else if ctx == JsCtx.Text {
+            if self.escaped {
+                // A `\` before CR LF continues the string over both.
+                self.escaped = c == 13
+            } else if c == 92 {
+                self.escaped = true
+            } else if c == self.quote {
+                self.ctx = JsCtx.Code
+                self.operand()
+            } else if c == 10 || c == 13 {
+                // A string cannot hold a line end, so this was no string.
+                self.ctx = JsCtx.Code
+                self.slash = Slash.Regex
+                self.last = 59
+                self.line_start = true
+            }
+        } else if ctx == JsCtx.Template {
+            if self.escaped {
+                self.escaped = false
+                self.dollar = false
+            } else if c == 92 {
+                self.escaped = true
+            } else if c == 96 {
+                self.ctx = JsCtx.Code
+                self.operand()
+            } else if c == 123 && self.dollar {
+                self.ctx = JsCtx.Code
+                self.braces.push(Brace.Substitution)
+                self.slash = Slash.Regex
+                self.last = 40
+                self.dollar = false
+            } else {
+                self.dollar = c == 36
+            }
+        } else if ctx == JsCtx.Regex {
+            if c == 10 || c == 13 {
+                self.lose("a `/` that did not end as a regular expression")
+            } else if self.escaped {
+                self.escaped = false
+            } else if c == 92 {
+                self.escaped = true
+            } else if c == 91 {
+                self.class = true
+            } else if c == 93 {
+                self.class = false
+            } else if c == 47 && !self.class {
+                self.ctx = JsCtx.Code
+                self.operand()
+            }
+        }
+    }
+
+    priv fn operand(&mut self) {
+        self.slash = Slash.Divide
+        self.last = 119
+        self.last_word.clear()
+        self.line_start = false
+    }
+
+    priv fn end_word(&mut self) {
+        if self.word.len() == 0 {
+            return
+        }
+        let word = self.word.clone()
+        self.word.clear()
+        self.slash = if !self.dotted && is_keyword_before_expression(word.as_str()) {
+            Slash.Regex
+        } else {
+            Slash.Divide
+        }
+        self.last = 119
+        self.last_word = if self.dotted { String.new() } else { word }
+        self.dotted = false
+    }
+
+    priv fn code(&mut self, c: u8) {
+        if is_word_byte(c) {
+            if c < 128 {
+                self.word.push((c as u32).to_char().unwrap())
+            } else {
+                self.word.push('?')
+            }
+            self.line_start = false
+            return
+        }
+        self.end_word()
+        if c == 32 || c == 9 || c == 12 {
+            return
+        }
+        if c == 10 || c == 13 {
+            self.line_start = true
+            return
+        }
+        // `-->` at the start of a line comments it out, as in old browsers.
+        if c == 45 {
+            self.dashes = if self.line_start || self.dashes > 0 { self.dashes + 1 } else { 0 }
+        } else {
+            if c == 62 && self.dashes >= 2 {
+                self.ctx = JsCtx.LineComment
+                self.dashes = 0
+                return
+            }
+            self.dashes = 0
+        }
+        self.line_start = self.line_start && c == 45
+        if c == 34 || c == 39 {
+            self.ctx = JsCtx.Text
+            self.quote = c
+            self.escaped = false
+        } else if c == 96 {
+            self.ctx = JsCtx.Template
+            self.escaped = false
+            self.dollar = false
+        } else if c == 47 {
+            self.ctx = JsCtx.Slash
+        } else if c == 123 {
+            let opened = self.opens()
+            self.braces.push(opened)
+            self.punct(c, Slash.Regex)
+        } else if c == 125 {
+            match self.braces.pop() {
+                Option.Some(Brace.Substitution) => {
+                    self.ctx = JsCtx.Template
+                    self.dollar = false
+                }
+                Option.Some(Brace.Block) => self.punct(c, Slash.Regex),
+                Option.Some(Brace.Object) => self.punct(c, Slash.Divide),
+                else => self.punct(c, Slash.Unsure),
+            }
+        } else if c == 40 {
+            let control =
+                self.last == 119
+                && (
+                    self.last_word.as_str() == "if"
+                        || self.last_word.as_str() == "while"
+                        || self.last_word.as_str() == "for"
+                        || self.last_word.as_str() == "with"
+                        || self.last_word.as_str() == "switch"
+                        || self.last_word.as_str() == "await"
+                )
+            self.parens.push(control)
+            self.punct(c, Slash.Regex)
+        } else if c == 41 {
+            match self.parens.pop() {
+                Option.Some(true) => self.punct(c, Slash.Regex),
+                Option.Some(false) => self.punct(c, Slash.Divide),
+                Option.None => self.punct(c, Slash.Unsure),
+            }
+        } else if c == 93 {
+            self.punct(c, Slash.Divide)
+        } else if c == 46 {
+            self.punct(c, Slash.Regex)
+            self.dotted = true
+        } else if c == 43 || c == 45 {
+            if self.last == c && self.before_sign == Slash.Divide {
+                // `x++` and `x--` leave an operand behind.
+                self.punct(0, Slash.Divide)
+            } else {
+                self.before_sign = self.slash
+                self.punct(c, Slash.Regex)
+            }
+        } else {
+            let arrow = c == 62 && self.last == 61
+            self.punct(if arrow { 59 as u8 } else { c }, Slash.Regex)
+        }
+    }
+
+    priv fn punct(&mut self, c: u8, slash: Slash) {
+        self.last = c
+        self.slash = slash
+        self.last_word.clear()
+        self.dotted = false
+    }
+
+    // Whether the `{` here opens a block, an object, or cannot be told.
+    priv fn opens(&self): Brace {
+        let last = self.last
+        if last == 0 || last == 59 || last == 123 || last == 125 || last == 41 {
+            Brace.Block
+        } else if last == 119 {
+            let word = self.last_word.as_str()
+            if word == "else" || word == "do" || word == "try" || word == "finally" {
+                Brace.Block
+            } else if is_keyword_before_expression(word) {
+                Brace.Object
+            } else {
+                Brace.Unsure
+            }
+        } else if last == 58 {
+            Brace.Unsure
+        } else {
+            Brace.Object
+        }
+    }
+
+    priv fn after_slash(&mut self, c: u8) {
+        if c == 47 {
+            self.ctx = JsCtx.LineComment
+        } else if c == 42 {
+            self.ctx = JsCtx.BlockComment
+            self.star = false
+        } else if self.slash == Slash.Divide {
+            self.ctx = JsCtx.Code
+            self.punct(47, Slash.Regex)
+            self.code(c)
+        } else if self.slash == Slash.Regex {
+            self.ctx = JsCtx.Regex
+            self.class = false
+            self.escaped = false
+            self.step(c)
+        } else {
+            self.lose("a `/` that may divide or begin a regular expression")
+        }
+    }
+}
+
+priv fn is_word_byte(c: u8): bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c >= 128
+}
+
+priv fn is_keyword_before_expression(word: str): bool {
+    for known in [
+        "return",
+        "typeof",
+        "instanceof",
+        "in",
+        "of",
+        "new",
+        "delete",
+        "void",
+        "throw",
+        "case",
+        "do",
+        "else",
+        "yield",
+        "await",
+    ] {
+        if word == known {
+            return true
+        }
+    }
+    false
+}

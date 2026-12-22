@@ -33,6 +33,24 @@ TrustedProxies {
         }
     }
 
+    /// Whether the forwarded scheme is believed (yes unless set), as `server.trust_forwarded_proto`.
+    ///
+    /// ```
+    /// let _ = turnip.TrustedProxies.new("10.0.0.0/8").proto(false)
+    /// ```
+    fn proto(self, trusted: bool): TrustedProxies {
+        TrustedProxies { proxies: self.proxies.proto(trusted) }
+    }
+
+    /// Whether the forwarded host is believed (no unless set), as `server.trust_forwarded_host`.
+    ///
+    /// ```
+    /// let _ = turnip.TrustedProxies.new("10.0.0.0/8").host(true)
+    /// ```
+    fn host(self, trusted: bool): TrustedProxies {
+        TrustedProxies { proxies: self.proxies.host(trusted) }
+    }
+
     /// Reads `Forwarded` (RFC 7239) instead of `X-Forwarded-*`, for proxies that write it.
     ///
     /// ```

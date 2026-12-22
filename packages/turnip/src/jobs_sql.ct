@@ -213,6 +213,20 @@ SqlJobStore : JobStore {
         Result.Ok(n == 1)
     }
 
+    fn release(&self, record: &JobRecord): Result<bool, String> {
+        let params = [
+            Value.Int(record.run_at_ms),
+            Value.from(record.last_error.as_str()),
+            Value.from(record.id.as_str()),
+            Value.Int(record.attempts as i64),
+        ].to_list()
+        let n = self.run(
+            "UPDATE turnip_jobs SET attempts = attempts - 1, run_at = ?, lease_until = 0, last_error = ? WHERE id = ? AND attempts = ? AND failed = 0",
+            params,
+        )?
+        Result.Ok(n == 1)
+    }
+
     fn bury(&self, record: &JobRecord): Result<bool, String> {
         let params = [
             Value.from(record.last_error.as_str()),

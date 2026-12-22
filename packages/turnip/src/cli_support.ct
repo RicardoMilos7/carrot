@@ -18,6 +18,7 @@ use csrf.CsrfExempt
 use layers.LayerCell
 use multipart.MultipartLimits
 use openapi.ApiInfo
+use redact
 use request.Request
 use response.push_json_string
 use route_meta.RouteDef
@@ -326,47 +327,6 @@ priv fn key_of_variable(name: str): Option<String> {
     Option.Some(name[7..name.len()].to_lowercase().replace("__", "."))
 }
 
-// Whether a value must not be printed.
-priv fn is_secret(key: str): bool {
-    // The one `key` that is a file's path.
-    if key == "server.tls.key" {
-        return false
-    }
-    let lower = key.to_lowercase()
-    for segment in lower.split(".") {
-        for word in ["secret", "password", "passwd", "token", "credential", "private", "apikey", "api_key"] {
-            if segment.contains(word) {
-                return true
-            }
-        }
-        if segment == "key" || segment == "keys" || segment.ends_with("_key") || segment.ends_with("_keys") {
-            return true
-        }
-    }
-    false
-}
-
-// The value as it may be shown: secrets hidden, and the password of a URL.
-priv fn shown(key: str, value: str): String {
-    if value.len() == 0 {
-        return String.new()
-    }
-    if is_secret(key) {
-        return "********".to_string()
-    }
-    if let Option.Some(scheme) = value.find_str("://") {
-        let start = scheme + 3
-        let rest = value[start..value.len()]
-        let end = rest.find('/') orelse rest.len()
-        if let Option.Some(at) = rest[0..end].rfind('@') {
-            if let Option.Some(colon) = rest[0..at].find(':') {
-                return format("{}:********{}", value[0..start + colon], value[start + at..value.len()])
-            }
-        }
-    }
-    value.to_string()
-}
-
 priv fn config_of(app: App): String {
     let mut config = AppConfig.load(app.dir.as_str(), app.profile)
     for (key, value) in app.overrides.iter() {
@@ -409,7 +369,7 @@ priv fn config_of(app: App): String {
         out.push_str("{{\"key\":")
         push_json_string(&mut out, key.as_str())
         out.push_str(",\"value\":")
-        push_json_string(&mut out, shown(key.as_str(), value.as_str()).as_str())
+        push_json_string(&mut out, redact.shown(key.as_str(), value.as_str()).as_str())
         out.push_str(",\"source\":")
         push_json_string(&mut out, source.as_str())
         out.push('}')
@@ -467,12 +427,15 @@ priv fn file_name(path: str): String {
 }
 
 test "secrets and URL passwords are masked" {
-    assert_eq(shown("app.secret_key", "abc").as_str(), "********")?
-    assert_eq(shown("mail.password", "p").as_str(), "********")?
-    assert_eq(shown("server.tls.key", "certs/key.pem").as_str(), "certs/key.pem")?
-    assert_eq(shown("database.url", "postgres://ana:pw@db:5432/x").as_str(), "postgres://ana:********@db:5432/x")?
-    assert_eq(shown("database.url", "postgres://db/x").as_str(), "postgres://db/x")?
-    assert_eq(shown("app.name", "monkey").as_str(), "monkey")?
+    assert_eq(redact.shown("app.secret_key", "abc").as_str(), "********")?
+    assert_eq(redact.shown("mail.password", "p").as_str(), "********")?
+    assert_eq(redact.shown("server.tls.key", "certs/key.pem").as_str(), "certs/key.pem")?
+    assert_eq(
+        redact.shown("database.url", "postgres://ana:pw@db:5432/x").as_str(),
+        "postgres://ana:********@db:5432/x",
+    )?
+    assert_eq(redact.shown("database.url", "postgres://db/x").as_str(), "postgres://db/x")?
+    assert_eq(redact.shown("app.name", "monkey").as_str(), "monkey")?
 }
 
 test "the effective settings name their sources" {

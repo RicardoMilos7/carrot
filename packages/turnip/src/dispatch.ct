@@ -8,6 +8,7 @@ use http
 
 use app_state.{AppState, Table}
 use csrf.{csrf_token}
+use data_db.end_transaction
 use errors.Error
 use layer_cors.Cors
 use layers.{Chain, LayerCell, Next}
@@ -324,6 +325,8 @@ priv fn finish(state: &AppState, req: &Request, response: Response): http.Server
             )
         }
     }
+    // Whatever can turn the answer into an error has run, so the transaction of a `Tx` ends here (TN20).
+    response = end_transaction(req, response)
     if response.failure().is_some() {
         response = render_error(state, req, response)
     }

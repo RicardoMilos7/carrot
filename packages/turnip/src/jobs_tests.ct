@@ -297,7 +297,50 @@ test "a stored payload that does not decode fails the job and never panics" {
     }
     let _ = queue.push_raw("é-unknown", JobOptions.new(), "é", Duration.from_millis(0), "").unwrap()
     assert_eq(queue.work_off(), 1)?
-    assert_eq(queue.failed().unwrap().len(), 6)?
+    // The unknown kind is not a failure: it waits.
+    assert_eq(queue.failed().unwrap().len(), 5)?
+    assert_eq(queue.pending("default").unwrap(), 1)?
+}
+
+test "a job of a kind this worker does not know waits for one that does, keeping its attempts" {
+    let clock = Clock.manual(0)
+    let store = MemoryJobStore.new()
+    let queue = Queue.new<MemoryJobStore>(store, clock.clone())
+    // An old worker: it serves the queue with the kinds it has.
+    queue.register<Flaky>()
+    let _ = queue.push_raw("newer", JobOptions.new().attempts(2), "x", Duration.from_millis(0), "").unwrap()
+    for _ in 0..5 {
+        assert_eq(queue.work_off(), 1)?
+        assert_eq(queue.work_off(), 0)?
+        clock.advance(60000)
+    }
+    assert(queue.failed().unwrap().is_empty())?
+    let ran = Shared.new(AtomicI64.new(0))
+    let seen = ran.clone()
+    queue.register_raw("newer", JobOptions.new(), |_p: str, c: &JobContext|: Result<(), Error> {
+        let _ = seen.get().fetch_add(c.attempt as i64)
+        Result.Ok(())
+    })
+    assert_eq(queue.work_off(), 1)?
+    assert_eq(ran.get().load(), 1)?
+}
+
+test "the redis job store reports the attempts of a failed job" {
+    let record = JobRecord.new("mail", "K", "{{}}", 3, 5)
+    let data = json.to_string(&record)?
+    let replies = [
+        "%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n".to_string(),
+        format("*1\r\n{}", bulk(record.id.as_str())),
+        format("*3\r\n{}{}{}", bulk(data.as_str()), bulk("boom"), bulk("3")),
+    ].to_list()
+    let seen = scripted(replies, |config: redis.Config| {
+        let failed = RedisJobStore.new(config, "j:").failed().unwrap()
+        assert_eq(failed.len(), 1)
+        assert_eq(failed[0].attempts, 3)
+        assert_eq(failed[0].last_error.as_str(), "boom")
+    })
+    assert(seen[2].starts_with("HMGET j:job:"), "{}", seen[2])?
+    assert(seen[2].ends_with("data error attempts"), "{}", seen[2])?
 }
 
 test "redis replies of the wrong shape or with non-ASCII data are errors or nothing" {

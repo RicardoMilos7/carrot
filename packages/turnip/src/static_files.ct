@@ -1162,6 +1162,8 @@ struct Download {
     priv path: String,
     priv name: String,
     priv inline: bool,
+    // The `Content-Type` to send; empty takes it from the name.
+    priv kind: String,
 }
 
 /// A download ready to be answered.
@@ -1186,6 +1188,7 @@ Download {
                 path: path.to_string(),
                 name: base_name(path).to_string(),
                 inline: false,
+                kind: String.new(),
             },
         )
     }
@@ -1202,6 +1205,7 @@ Download {
             path: String.new(),
             name,
             inline: false,
+            kind: String.new(),
         }
     }
 
@@ -1213,6 +1217,18 @@ Download {
     fn named(self, name: str): Download {
         let mut out = self
         out.name = base_name(name).to_string()
+        out
+    }
+
+    /// Sends this `Content-Type` instead of the one the name suggests: for a name that came from a client, give the type
+    /// that was checked when the file was taken.
+    ///
+    /// ```
+    /// let _ = turnip.Download.bytes("page.html", "a".as_bytes()).content_type("text/plain; charset=utf-8")
+    /// ```
+    fn content_type(self, kind: str): Download {
+        let mut out = self
+        out.kind = kind.to_string()
         out
     }
 
@@ -1228,6 +1244,14 @@ Download {
         out
     }
 
+    priv fn kind_of(&self): String {
+        if self.kind.len() > 0 {
+            self.kind.clone()
+        } else {
+            content_type(self.name.as_str())
+        }
+    }
+
     priv fn found(&self): Option<Found> {
         if self.path.len() == 0 {
             let asset = &self.files.files[0]
@@ -1237,13 +1261,15 @@ Download {
                     size: asset.data.get().len() as u64,
                     modified: Option.None,
                     tag: asset.tag.clone(),
-                    kind: content_type(self.name.as_str()),
+                    kind: self.kind_of(),
                     modified_text: String.new(),
                 },
             )
         }
         let meta = fs.metadata(self.path.as_str()).ok()?
-        Option.Some(found_on_disk(self.path.clone(), meta, self.name.as_str()))
+        let mut found = found_on_disk(self.path.clone(), meta, self.name.as_str())
+        found.kind = self.kind_of()
+        Option.Some(found)
     }
 }
 

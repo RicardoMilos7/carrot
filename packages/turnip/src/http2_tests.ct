@@ -74,3 +74,20 @@ test "clear-text HTTP/2 is served only when asked for" {
     assert(client(false).send(&http.Request.get(base.as_str()).unwrap()).is_err())?
     plain.stop()
 }
+
+test "server.http2 false leaves TLS with HTTP/1.1, and a value that is no boolean is refused" {
+    fs.write("h1-chain.pem", CHAIN.as_bytes()).unwrap()
+    fs.write("h1-server.key", KEY.as_bytes()).unwrap()
+    let running = hello()
+        .set("server.tls.cert", "h1-chain.pem")
+        .set("server.tls.key", "h1-server.key")
+        .set("server.http2", "false")
+        .start("127.0.0.1:0")
+        .unwrap()
+    let port = running.address.as_str().split(":").last().unwrap().to_string()
+    let base = format("https://localhost:{}/", port)
+    // This client offers only `h2`, which the server does not take.
+    assert(client(true).send(&http.Request.get(base.as_str()).unwrap()).is_err())?
+    running.stop()
+    assert(hello().set("server.http2", "maybe").start("127.0.0.1:0").is_err())?
+}

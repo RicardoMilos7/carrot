@@ -1,0 +1,309 @@
+// What may be printed of a setting (TN17): by key and by the look of the value, everything that is not known to be
+// harmless is masked.
+
+priv const MASK: str = "********"
+
+// Parameters of a connection string that are not secrets.
+priv const HARMLESS: [str; 13] = [
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "database",
+    "server",
+    "sslmode",
+    "ssl",
+    "tls",
+    "connect_timeout",
+    "timeout",
+    "application_name",
+    "charset",
+]
+
+priv const DATABASE_SCHEMES: [str; 8] = [
+    "postgres",
+    "postgresql",
+    "mysql",
+    "redis",
+    "rediss",
+    "mongodb",
+    "sqlserver",
+    "sqlite",
+]
+
+/// Whether the key names a secret, so that its value is never printed.
+///
+/// ```
+/// assert(turnip.redact.is_secret_key("mail.password"))
+/// assert(turnip.redact.is_secret_key("database.DSN"))
+/// assert(!turnip.redact.is_secret_key("server.tls.key"))
+/// assert(!turnip.redact.is_secret_key("server.port"))
+/// ```
+fn is_secret_key(key: str): bool {
+    // The one `key` that is a file's path.
+    if key == "server.tls.key" {
+        return false
+    }
+    let lower = key.to_lowercase()
+    for word in ["password", "passwd", "pwd", "secret", "token", "key", "auth", "credential", "dsn", "private"] {
+        if lower.contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+/// The value of `key` as it may be shown.
+///
+/// ```
+/// assert_eq(turnip.redact.shown("app.secret_key", "abc").as_str(), "********")
+/// let url = turnip.redact.shown("database.url", "postgres://ana:pw@db/x?password=pw")
+/// assert_eq(url.as_str(), "postgres://ana:********@db/x?password=********")
+/// let dsn = turnip.redact.shown("database.url", "host=db password=pw")
+/// assert_eq(dsn.as_str(), "host=db password=********")
+/// ```
+fn shown(key: str, value: str): String {
+    if value.len() == 0 {
+        return String.new()
+    }
+    if is_secret_key(key) {
+        return MASK.to_string()
+    }
+    if let Option.Some(at) = value.find_str("://") {
+        return shown_url(value[0..at], value[at + 3..value.len()])
+    }
+    if value.contains("=") {
+        return shown_pairs(value)
+    }
+    // `user:password@host` without a scheme.
+    if let Option.Some(at) = value.rfind('@') {
+        if value[0..at].contains(":") {
+            let host = value[at + 1..value.len()]
+            return if is_host_port(host) { format("{}@{}", MASK, host) } else { MASK.to_string() }
+        }
+    }
+    value.to_string()
+}
+
+/// A message of a driver or a parser with every quoted piece replaced, since it may quote the value it rejects.
+///
+/// ```
+/// let why = turnip.redact.scrubbed("the port \"pa\" is not a number")
+/// assert_eq(why.as_str(), "the port \"********\" is not a number")
+/// ```
+fn scrubbed(message: str): String {
+    let mut out = String.new()
+    let mut quoted = false
+    let mut escaped = false
+    for ch in message.chars() {
+        if !quoted {
+            out.push(ch)
+            if ch == '"' {
+                quoted = true
+                out.push_str(MASK)
+            }
+        } else if escaped {
+            escaped = false
+        } else if ch == '\\' {
+            escaped = true
+        } else if ch == '"' {
+            quoted = false
+            out.push(ch)
+        }
+    }
+    out
+}
+
+// Letters, digits, `.`, `_`, and `-`: a name with nothing hidden in it.
+priv fn is_plain(text: str): bool {
+    for b in text.bytes() {
+        let letter = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+        if !letter && !(b >= 48 && b <= 57) && b != 46 && b != 95 && b != 45 {
+            return false
+        }
+    }
+    true
+}
+
+// `host`, `host:port`, or `[v6]:port`.
+priv fn is_host_port(text: str): bool {
+    let (host, port) = if text.starts_with("[") {
+        let Option.Some(end) = text.find(']') else {
+            return false
+        }
+        if !text[1..end].bytes().all(|b| { is_hex(b) || b == 58 || b == 46 }) {
+            return false
+        }
+        ("", text[end + 1..text.len()])
+    } else {
+        match text.find(':') {
+            Option.Some(colon) => (text[0..colon], text[colon..text.len()]),
+            Option.None => (text, ""),
+        }
+    }
+    if !is_plain(host) {
+        return false
+    }
+    if port.len() == 0 {
+        return true
+    }
+    port.starts_with(":")
+        && port.len() > 1
+        && port.len() <= 6
+        && port[1..port.len()].bytes().all(|b| { b >= 48 && b <= 57 })
+}
+
+priv fn is_hex(b: u8): bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+// Where the first of `/`, `?`, `#`, and `;` is, or the end.
+priv fn first_delimiter(text: str): usize {
+    let bytes = text.as_bytes()
+    for i in 0..bytes.len() {
+        if bytes[i] == 47 || bytes[i] == 63 || bytes[i] == 35 || bytes[i] == 59 {
+            return i
+        }
+    }
+    bytes.len()
+}
+
+// Scheme, user, host, port, a database name, and harmless parameters; the rest is masked.
+priv fn shown_url(scheme: str, rest: str): String {
+    let lower = scheme.to_lowercase()
+    let database = DATABASE_SCHEMES.iter().any(|s| { s == lower.as_str() })
+    let mut out = format("{}://", scheme)
+    let mut tail = rest
+    if let Option.Some(at) = rest.rfind('@') {
+        let user_info = rest[0..at]
+        let cut = first_delimiter(user_info)
+        // An `@` after something that reads as a host belongs to the path or the query, and what the host is cannot be
+        // told.
+        if cut < user_info.len() && is_host_port(user_info[0..cut]) {
+            out.push_str(MASK)
+            return out
+        }
+        match user_info.find(':') {
+            Option.Some(colon) if database && is_plain(user_info[0..colon]) => {
+                out.push_str(user_info[0..colon])
+                out.push(':')
+            }
+            _ => {}
+        }
+        out.push_str(MASK)
+        out.push('@')
+        tail = rest[at + 1..rest.len()]
+    }
+    let end = first_delimiter(tail)
+    if !is_host_port(tail[0..end]) {
+        out.push_str(MASK)
+        return out
+    }
+    out.push_str(tail[0..end])
+    let after = tail[end..tail.len()]
+    let query_at = after.find('?') orelse after.len()
+    let path = after[0..query_at]
+    if path.len() > 0 {
+        if path == "/" || (database && path.starts_with("/") && is_plain(path[1..path.len()])) {
+            out.push_str(path)
+        } else {
+            out.push('/')
+            out.push_str(MASK)
+        }
+    }
+    if query_at < after.len() {
+        out.push('?')
+        let mut first = true
+        for pair in after[query_at + 1..after.len()].split("&") {
+            if !first {
+                out.push('&')
+            }
+            first = false
+            push_pair(&mut out, pair)
+        }
+    }
+    out
+}
+
+// One `name=value` of a connection string.
+priv fn push_pair(out: &mut String, pair: str) {
+    let Option.Some(eq) = pair.find('=') else {
+        out.push_str(MASK)
+        return
+    }
+    let name = pair[0..eq]
+    let value = pair[eq + 1..pair.len()]
+    let lower = name.to_lowercase()
+    if HARMLESS.iter().any(|h| { h == lower.as_str() })
+        && (value.len() == 0 || is_plain(value) || is_host_port(value)) {
+        out.push_str(pair)
+    } else if is_plain(name) && is_secret_key(name) {
+        out.push_str(name)
+        out.push('=')
+        out.push_str(MASK)
+    } else {
+        out.push_str(MASK)
+    }
+}
+
+// `host=db user=ana password=pw` and `Server=db;Password=pw`. A quoted value may hold the separators, so it masks all.
+priv fn shown_pairs(value: str): String {
+    if value.contains("\"") || value.contains("'") || value.contains("{{") {
+        return MASK.to_string()
+    }
+    let mut out = String.new()
+    let mut start: usize = 0
+    let bytes = value.as_bytes()
+    for i in 0..bytes.len() + 1 {
+        if i < bytes.len() && bytes[i] != 32 && bytes[i] != 59 && bytes[i] != 38 && bytes[i] != 63 && bytes[i] != 9 {
+            continue
+        }
+        if i > start {
+            push_pair(&mut out, value[start..i])
+        }
+        if i < bytes.len() {
+            out.push_str(value[i..i + 1])
+        }
+        start = i + 1
+    }
+    out
+}
+
+test "nothing secret in a connection string or under a secret name is shown" {
+    let table = [
+        ("database.url", "postgres://u:pa/ss@db/x", "postgres://u:********@db/x"),
+        ("database.url", "postgres://u:12/ss@db/x", "postgres://********"),
+        ("database.url", "postgres://u:p@ss@db:5432/x", "postgres://u:********@db:5432/x"),
+        ("database.url", "postgres://db/x?password=hunter2", "postgres://db/x?password=********"),
+        ("database.url", "postgres://db?password=a@b", "postgres://********"),
+        (
+            "database.url",
+            "postgres://db/x?sslmode=require&sslpassword=hunter2",
+            "postgres://db/x?sslmode=require&sslpassword=********",
+        ),
+        ("database.url", "postgres://db/x?hunter2", "postgres://db/x?********"),
+        ("database.url", "redis://:hunter2@cache:6379/0", "redis://:********@cache:6379/0"),
+        ("database.url", "host=db password=hunter2", "host=db password=********"),
+        ("database.url", "host=db user=ana pwd=hunter2 port=5", "host=db ******** pwd=******** port=5"),
+        ("database.url", "Server=db;Password=hunter 2;", "Server=db;Password=******** ********;"),
+        ("database.url", "host=db password='hunter 2'", "********"),
+        ("database.url", "password = hunter2", "******** ******** ********"),
+        ("app.blob", "aHVudGVyMg==", "********"),
+        ("app.site", "https://hooks.test/T0/hunter2", "https://hooks.test/********"),
+        ("app.site", "https://hunter2@github.test/repo", "https://********@github.test/********"),
+        ("app.site", "http://localhost:3000", "http://localhost:3000"),
+        ("app.relay", "ana:hunter2@mail.test:25", "********@mail.test:25"),
+        ("mail.from", "Ana <ana@a.test>", "Ana <ana@a.test>"),
+        ("app.auth", "hunter2", "********"),
+        ("app.pwd", "hunter2", "********"),
+        ("mail.passwd", "hunter2", "********"),
+        ("app.client_credential", "hunter2", "********"),
+        ("database.dsn", "hunter2", "********"),
+        ("app.private", "hunter2", "********"),
+        ("app.api_token", "hunter2", "********"),
+        ("app.name", "Shop", "Shop"),
+    ]
+    for (key, value, expected) in table {
+        assert_eq(shown(key, value).as_str(), expected, "{key}={value}")?
+    }
+}

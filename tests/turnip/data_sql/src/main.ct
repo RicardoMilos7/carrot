@@ -1,9 +1,32 @@
 // turnip's data layer and SQL job store over SQLite (spec/turnip.md, TN20); `check_turnip` runs it.
 
+use std.serialize.Serialize
+
 use db
 use db.{Pool, PoolConfig}
 use sqlite
-use turnip.{App, Controller, Db, JobOptions, JobRecord, JobStore, Queue, SqlJobStore, TestClient, Tx, post, routes}
+use turnip.{
+    App,
+    Clock,
+    Controller,
+    Db,
+    JobOptions,
+    JobRecord,
+    JobStore,
+    Layer,
+    Negotiated,
+    Next,
+    Queue,
+    Request,
+    Response,
+    SqlJobStore,
+    TestClient,
+    Timeout,
+    Tx,
+    ViewResponse,
+    post,
+    routes,
+}
 
 fn main() {
     println("run with `carrot test`")
@@ -82,7 +105,11 @@ test "jobs live in a SQL table: claimed once, retried, buried, and revived" {
     assert(store.bury(&failed).unwrap())?
     assert_eq(store.failed().unwrap().len(), 1)?
     assert(store.revive(failed.id.as_str(), 3000).unwrap())?
+    let mut skipped = store.reserve("default", 3000, 1000).unwrap().unwrap()
+    skipped.run_at_ms = 3000
+    assert(store.release(&skipped).unwrap())?
     let last = store.reserve("default", 3000, 1000).unwrap().unwrap()
+    assert_eq(last.attempts, skipped.attempts)?
     assert(store.complete(last.id.as_str(), last.attempts).unwrap())?
     assert_eq(store.pending("default").unwrap(), 0)?
 }
@@ -122,4 +149,133 @@ test "App.sql_jobs keeps the queue in the database" {
     let database = client.resolve<Db>().unwrap()
     let rows = database.get().query("SELECT kind FROM turnip_jobs", List<db.Value>.new().as_slice()).unwrap()
     assert_eq(rows.len(), 1)?
+}
+
+struct Out : Serialize {
+    value: f64,
+}
+
+fn put(tx: &Tx): Result<(), turnip.Error> {
+    let _ = tx.execute("INSERT INTO notes (body) VALUES (?)", [db.Value.from("x")].to_list().as_slice())?
+    Result.Ok(())
+}
+
+fn negotiated(tx: Tx): Result<Negotiated<Out>, turnip.Error> {
+    put(&tx)?
+    Result.Ok(Negotiated { value: Out { value: 1.0 } })
+}
+
+fn plain(tx: Tx): Result<String, turnip.Error> {
+    put(&tx)?
+    Result.Ok("ok".to_string())
+}
+
+fn missing_view(tx: Tx): Result<ViewResponse, turnip.Error> {
+    put(&tx)?
+    Result.Ok(ViewResponse.new("no-such-view"))
+}
+
+fn refused_status(tx: Tx): Result<Response, turnip.Error> {
+    put(&tx)?
+    Result.Ok(Response.new(turnip.Status { code: 500 }))
+}
+
+fn slow(clock: Shared<Clock>, tx: Tx): Result<String, turnip.Error> {
+    put(&tx)?
+    clock.get().advance(50)
+    Result.Ok("late".to_string())
+}
+
+// Turns every answer into a 502.
+struct Refuse {}
+
+Refuse : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let _ = next.run(req)
+        Response.from_error(turnip.Error.internal("refused by a layer"))
+    }
+}
+
+// Turns a failure into a success.
+struct Forgive {}
+
+Forgive : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let _ = next.run(req)
+        Response.text("forgiven")
+    }
+}
+
+// Spends time after the rest has answered.
+struct Dawdle {
+    clock: Clock,
+}
+
+Dawdle : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let response = next.run(req)
+        self.clock.advance(50)
+        response
+    }
+}
+
+fn notes_app(url: str): App {
+    App.new().set("database.url", url).database<sqlite.Options>(db.Dialect.Sqlite, connector).migrate(notes())
+}
+
+fn rows(client: &TestClient): i64 {
+    count(client.resolve<Db>().unwrap().get())
+}
+
+test "only the final answer decides whether a transaction commits" {
+    let url = "file:turnip_commit?mode=memory&cache=shared"
+    let keep = sqlite.open(url).unwrap()
+    let client = TestClient.new(
+        notes_app(url)
+            .get("/negotiated", negotiated)
+            .get("/view", missing_view)
+            .get("/status", refused_status)
+            .get("/plain", plain),
+    )
+    let _ = client.get("/negotiated").header("Accept", "text/html").send().expect_status(406)
+    assert_eq(rows(&client), 0)?
+    let _ = client.get("/view").send().expect_status(500)
+    assert_eq(rows(&client), 0)?
+    let _ = client.get("/status").send().expect_status(500)
+    assert_eq(rows(&client), 0)?
+    let _ = client.get("/negotiated").send().expect_status(200)
+    let _ = client.get("/plain").send().expect_status(200)
+    assert_eq(rows(&client), 2)?
+}
+
+test "a layer around the transaction can refuse it, and cannot save a failed one" {
+    let url = "file:turnip_layers?mode=memory&cache=shared"
+    let keep = sqlite.open(url).unwrap()
+    let refused = TestClient.new(notes_app(url).layer(Refuse {}).get("/plain", plain))
+    let _ = refused.get("/plain").send().expect_status(500)
+    assert_eq(rows(&refused), 0)?
+    let forgiven = TestClient.new(notes_app(url).layer(Forgive {}).get("/status", refused_status))
+    let _ = forgiven.get("/status").send().expect_status(200).expect_text("forgiven")
+    assert_eq(rows(&forgiven), 0)?
+}
+
+test "a request past its deadline is not committed" {
+    let url = "file:turnip_deadline?mode=memory&cache=shared"
+    let keep = sqlite.open(url).unwrap()
+    let clock = Clock.manual(0)
+    let client = TestClient.new(
+        notes_app(url).provide<Clock>(clock.clone()).layer(Timeout.ms(10).clock(clock.clone())).get("/slow", slow),
+    )
+    let _ = client.get("/slow").send().expect_status(503)
+    assert_eq(rows(&client), 0)?
+    // The timeout was satisfied, but an outer layer took the time that was left.
+    let outer = Clock.manual(0)
+    let late = TestClient.new(
+        notes_app(url)
+            .layer(Dawdle { clock: outer.clone() })
+            .layer(Timeout.ms(10).clock(outer.clone()))
+            .get("/plain", plain),
+    )
+    let _ = late.get("/plain").send().expect_status(503)
+    assert_eq(rows(&late), 0)?
 }

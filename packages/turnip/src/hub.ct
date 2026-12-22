@@ -299,6 +299,8 @@ Member<T> where T: Send {
 Member<String> {
     /// Connects this member to a socket until the client leaves: what the room publishes is sent to it as text, and
     /// `on_text` is given each text message it sends. Neither direction polls. The member leaves the room on return.
+    /// A member the hub removes (`close_room`, `SlowPolicy.Disconnect`) has its socket closed with 1008, and `on_text`
+    /// is not given what it sends from then on.
     ///
     /// ```
     /// fn chat(rooms: turnip.Hub<String>, socket: turnip.Socket) {
@@ -317,12 +319,15 @@ Member<String> {
         let writer = spawn(|| { forward(self, sender) })
         while let Option.Some(message) = receiver.recv() {
             if let Message.Text(text) = message {
-                on_text(text)
+                // Only the hub closes the queue while this loop runs.
+                if !queue.is_closed() {
+                    on_text(text)
+                }
             }
         }
-        // Ends the writer's wait for the next message.
-        queue.close()
+        // The close comes first, so the writer's own is not sent for a client that left.
         closer.close(CloseCode.Normal, "bye")
+        queue.close()
         writer.join()
     }
 }
@@ -331,9 +336,10 @@ priv fn forward(member: Member<String>, sender: SocketSender) {
     let mut out = sender
     while let Option.Some(text) = member.recv() {
         if !out.send_text(text.as_str()) {
-            break
+            return
         }
     }
+    out.close(CloseCode.PolicyViolation, "removed from the room")
 }
 
 Member<T> : Drop {

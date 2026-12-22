@@ -160,6 +160,9 @@ Environment {
     /// Parses `source` and adds it as `name`, replacing a template of that name.
     fn add(&mut self, name: str, source: str): Result<(), TemplateError> {
         let parsed = Template.parse(name, source)?
+        if self.html {
+            render.check_contexts(&parsed)?
+        }
         match self.index(name) {
             Option.Some(i) => self.templates[i] = parsed,
             Option.None => self.templates.push(parsed),

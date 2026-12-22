@@ -5,7 +5,7 @@ use context.HtmlState
 use environment.Environment
 use errors.TemplateError
 use filters
-use syntax.{ExKind, NodeKind}
+use syntax.{ExKind, NodeKind, Template}
 use value.{Context, Value}
 
 priv struct Run {
@@ -22,7 +22,50 @@ priv struct Run {
 fn run(env: &Environment, index: usize, ctx: &Context): Result<String, TemplateError> {
     let mut r = start(env, ctx)
     r.template(env, index)?
+    r.finish()
     Result.Ok(r.out)
+}
+
+// Refuses, before any value is known, a `{{ }}` where the script around it cannot be followed. The walk stops where the
+// context depends on another template or on which branch runs; rendering follows those from the output.
+fn check_contexts(t: &Template): Result<(), TemplateError> {
+    if t.parent.is_some() {
+        return Result.Ok(())
+    }
+    let mut state = HtmlState.new()
+    let _ = check_nodes(t, &t.root, &mut state)?
+    Result.Ok(())
+}
+
+// `false` when the walk has to stop.
+priv fn check_nodes(t: &Template, ids: &List<usize>, state: &mut HtmlState): Result<bool, TemplateError> {
+    for id in ids.iter() {
+        let node = t.nodes[id].clone()
+        if node.kind == NodeKind.Text {
+            state.advance(node.text.as_str())
+        } else if node.kind == NodeKind.Print {
+            if let Option.Some(message) = state.unwritable_script() {
+                return Result.Err(t.error(node.pos, message.as_str()))
+            }
+            let value = Value.Str(String.from("x"))
+            if state.escape(&value).is_err() {
+                return Result.Ok(false)
+            }
+        } else if node.kind == NodeKind.If || node.kind == NodeKind.For {
+            let mut body = (*state).clone()
+            let mut other = (*state).clone()
+            if !check_nodes(t, &node.body, &mut body)? || !check_nodes(t, &node.other, &mut other)? {
+                return Result.Ok(false)
+            }
+            if !body.same_context(&other) {
+                return Result.Ok(false)
+            }
+            *state = body
+        } else if node.kind == NodeKind.Include || node.kind == NodeKind.Block {
+            return Result.Ok(false)
+        }
+    }
+    Result.Ok(true)
 }
 
 priv fn start(env: &Environment, ctx: &Context): Run {
@@ -47,6 +90,7 @@ fn run_block(env: &Environment, index: usize, block: str, ctx: &Context): Result
             let body = env.templates[t].nodes[b].body.clone()
             r.chain = chain.clone()
             r.nodes(env, t, &body)?
+            r.finish()
             return Result.Ok(Option.Some(r.out.clone()))
         }
     }
@@ -54,6 +98,13 @@ fn run_block(env: &Environment, index: usize, block: str, ctx: &Context): Result
 }
 
 Run {
+    priv fn finish(&mut self) {
+        if self.html {
+            let tail: str = self.state.finish()
+            self.out.push_str(tail)
+        }
+    }
+
     priv fn fail(&self, env: &Environment, tid: usize, pos: usize, message: str): TemplateError {
         env.templates[tid].error(pos, message)
     }
@@ -122,10 +173,12 @@ Run {
     priv fn node(&mut self, env: &Environment, tid: usize, id: usize): Result<(), TemplateError> {
         let node = env.templates[tid].nodes[id].clone()
         if node.kind == NodeKind.Text {
-            self.out.push_str(node.text.as_str())
             if self.html {
+                let lead: str = self.state.lead(node.text.as_str())
+                self.out.push_str(lead)
                 self.state.advance(node.text.as_str())
             }
+            self.out.push_str(node.text.as_str())
         } else if node.kind == NodeKind.Print {
             let v = self.value(env, tid, node.expr)?
             if self.html {

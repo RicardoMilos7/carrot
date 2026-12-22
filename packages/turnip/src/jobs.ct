@@ -315,6 +315,14 @@ interface JobStore {
     /// ```
     fn retry(&self, record: &JobRecord): Result<bool, String>
 
+    /// `retry` for a job that was not run: the attempt `reserve` counted is given back.
+    ///
+    /// ```
+    /// use turnip.JobStore
+    /// assert(!turnip.MemoryJobStore.new().release(&turnip.JobRecord.new("q", "K", "", 1, 0)).unwrap())
+    /// ```
+    fn release(&self, record: &JobRecord): Result<bool, String>
+
     /// Keeps a job as failed, with `record.last_error`.
     ///
     /// ```
@@ -465,6 +473,22 @@ MemoryJobStore : JobStore {
         let done = self.kept.lock(|list|: bool {
             match held(&*list, record.id.as_str(), record.attempts) {
                 Option.Some(i) => {
+                    list[i].record.run_at_ms = record.run_at_ms
+                    list[i].record.last_error = record.last_error.clone()
+                    list[i].lease_until = 0
+                    true
+                }
+                Option.None => false,
+            }
+        })
+        Result.Ok(done)
+    }
+
+    fn release(&self, record: &JobRecord): Result<bool, String> {
+        let done = self.kept.lock(|list|: bool {
+            match held(&*list, record.id.as_str(), record.attempts) {
+                Option.Some(i) => {
+                    list[i].record.attempts -= 1
                     list[i].record.run_at_ms = record.run_at_ms
                     list[i].record.last_error = record.last_error.clone()
                     list[i].lease_until = 0
