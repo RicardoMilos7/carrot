@@ -6,7 +6,6 @@ use testing.TestClient
 use jwt
 
 use app.App
-use auth.Guard
 use auth_bearer.{BearerClaims, BearerGuard}
 use auth_guards.BasicGuard
 use cookies_jar.CookieKeys

@@ -3,11 +3,10 @@
 use std.atomic.AtomicI64
 use std.sync.Mutex
 
-use db
 use redis
 
 use cache_redis.RedisCache
-use cache_store.{Cache, CacheBackend, MemoryCache}
+use cache_store.{Cache, MemoryCache}
 use clock.Clock
 use errors.Error
 use jobs_tests
