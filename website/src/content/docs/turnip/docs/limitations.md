@@ -22,8 +22,9 @@ fn main(): Result<()> {
 ```
 
 - **Carrot is experimental.** So is its `crypto` package. Nothing here is for production.
-- **A panic in a handler ends the process.** Run the server under a supervisor.
-- **A timeout answers 503 but cannot stop the running handler.** What it already did stays done.
+- **A panic in a handler ends the process.** Run the server under a supervisor ([#2016](https://github.com/RicardoMilos7/carrot/issues/2016)).
+- **A timeout answers 503 but cannot stop the running handler.** What it already did stays done ([#2017](https://github.com/RicardoMilos7/carrot/issues/2017)).
+- **It listens on IPv4 only** ([#2018](https://github.com/RicardoMilos7/carrot/issues/2018)).
 - **Cookie-only sessions cannot be revoked one by one.** Use a server store when logging out must end a stolen session.
 - **A closure cannot return a view** (error E0171). Use a named function.
 - **Types have no description in OpenAPI.** Reflection gives no doc comment of a type.
@@ -33,5 +34,5 @@ fn main(): Result<()> {
 - **A debug build uses much more stack than a release build.** It may refuse nested JSON that a release build
   accepts.
 - **Redis support is tested against scripted replies only,** not against a real server.
-- **The PostgreSQL and MySQL paths are untested.**
+- **The PostgreSQL and MySQL paths are untested ([#2019](https://github.com/RicardoMilos7/carrot/issues/2019)).**
 - **The pagination cursor is encoded, not signed.**
