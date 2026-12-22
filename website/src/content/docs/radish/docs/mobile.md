@@ -183,7 +183,10 @@ rendering mode with any bug. GPU presentation, physical touch latency,
 system keyboard composition and real screen readers need device tests
 even when an emulator or simulator passes. Desktop and browser host
 services do not automatically carry over to mobile; check whether the
-mobile host supports a service before offering it in your app.
+mobile host supports a service before offering it in your app. In
+particular, desktop `preferences_dir` and `storage_dir` cannot discover
+a mobile sandbox: they report `PreferencesError.UnsupportedPlatform`
+rather than guessing from `HOME`.
 
 See the [support status](../status/) for the difference between
 configured automation and real hardware coverage.
