@@ -1,0 +1,13 @@
+//@ compile-fail
+
+struct Pair { left: i32, right: i32 }
+
+fn update(p: &mut Pair) { p.left = 9 }
+fn forward(p: &mut Pair) { update(p) }
+
+fn main() {
+    let mut p = Pair { left: 1, right: 2 }
+    let view = &p.left
+    forward(&mut p) //~ E0111
+    println(view.to_string())
+}

@@ -429,6 +429,9 @@ pub struct Signature {
     /// outward view store in this body, including stores performed by callees (RF5a).
     /// Sorted, deduplicated and serialized with the interface; absent entries do not borrow.
     pub view_stores: Vec<(usize, usize, bool)>,
+    /// Optional per-body access summary for exclusive aggregate parameters: parameter index,
+    /// field prefix, and whether it can be mutated. None means conservatively the entire value.
+    pub borrow_accesses: Option<Vec<(usize, Vec<usize>, bool)>>,
     /// `next` or `next_back` of an `unsafe` impl of `Iterator` or `DoubleEndedIterator`: the impl promises distinct
     /// items, so a mutable item returned through the iterator's view borrows the collection (RT6).
     pub distinct_items: bool,
@@ -452,6 +455,7 @@ impl Signature {
             ret_origins: Vec::new(),
             ret_through: false,
             view_stores: Vec::new(),
+            borrow_accesses: None,
             distinct_items: false,
             track_caller: false,
         }

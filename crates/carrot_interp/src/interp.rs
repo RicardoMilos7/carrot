@@ -564,7 +564,7 @@ impl<'p, 'c> Interp<'p, 'c> {
                 for c in captures {
                     let place = Expr { kind: K::Local(c.local), ty: c.ty.clone(), span };
                     let v = match c.mode {
-                        tir::CaptureMode::Move => {
+                        tir::CaptureMode::Move | tir::CaptureMode::MoveMut => {
                             let p = self.local_place(c.local.0);
                             let take = !self.is_copy(&c.ty);
                             self.read_place(&p, take, span)?
@@ -1516,7 +1516,7 @@ impl<'p, 'c> Interp<'p, 'c> {
                 let caps: Vec<(tir::CaptureMode, Ty)> =
                     self.p.closures[i].captures.iter().map(|c| (c.mode, c.ty.clone())).collect();
                 for (v, (mode, t)) in env.into_iter().zip(caps) {
-                    if mode == tir::CaptureMode::Move {
+                    if mode.owns() {
                         self.drop_value(v, &t, span)?;
                     }
                 }

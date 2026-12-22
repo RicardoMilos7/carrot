@@ -45,7 +45,7 @@ pub const URL_BASE: &str = "https://ricardomilos7.github.io/carrot";
 pub struct FileId(pub u32);
 
 /// A byte range in one source file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Span {
     pub file: FileId,
     pub lo: u32,

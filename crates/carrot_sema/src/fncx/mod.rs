@@ -131,6 +131,10 @@ struct FnCx<'a> {
     ret: Ty,
     /// Span of the function's return type annotation, when written.
     pub(super) ret_span: Option<Span>,
+    /// Entries only for a body that contains an unannotated local closure (CL2).
+    /// The plan is shared with nested closures; locals are scoped to this frame.
+    capture_plan: Option<Rc<RefCell<HashMap<Span, Span>>>>,
+    closure_sources: HashMap<LocalId, Span>,
     /// The enclosing loops, innermost last (see `LoopScope`).
     loops: Vec<LoopScope>,
     /// The `get_all` call a `for` is checking as its source (RFL18).
@@ -233,6 +237,8 @@ impl<'a> FnCx<'a> {
             or_frames: Vec::new(),
             ret,
             ret_span: None,
+            capture_plan: None,
+            closure_sources: HashMap::default(),
             loops: Vec::new(),
             looped_query: None,
             self_ty,

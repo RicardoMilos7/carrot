@@ -293,6 +293,13 @@ loans to the caller's destination; this includes method receivers. An unrelated 
 that cannot contain the source view does not retain its loans.
 Tests: `holder_setter`, `holder_generic_put`, `holder_put`, `holder_call_scope`.
 
+**RF5b Disjoint aggregate fields at a call.** A checked function summarizes reads and writes
+through an exclusive aggregate parameter as field prefixes, including the effects of its callees.
+A shared loan conflicts only with overlapping writes; an exclusive loan also conflicts with reads.
+Unknown access or indexing conservatively covers the whole place. The summary is part of the checked
+interface, so editing only a setter body can require rechecking its unchanged callers.
+Tests: `holder_mutation_sibling`, `holder_mutation_overlap`; query tests in `projected_view_stores`.
+
 **RF6 Reference parameters.** A parameter of type `&T` or `&mut T` is allowed. The call site passes `&x` or `&mut x`, with no `mut` marker. Inside the
 callee it is a reference like any other.
 Test: `m06_conventions/unit/src/reference_parameters`.

@@ -245,6 +245,43 @@ fn check_function_with(
     diags: &mut Diagnostics,
     infer: bool,
 ) -> (tir::Function, Vec<Ty>) {
+    // Fast path: no stored closure means no extra compiler pass and no speculative state.
+    struct Stored(bool);
+    impl carrot_syntax::walk::Visit for Stored {
+        fn stmt(&mut self, stmt: &ast::Stmt) {
+            if !self.0 {
+                if matches!(stmt, ast::Stmt::Let { ty: None, init, .. } if matches!(init.kind, ast::ExprKind::Closure { .. })) {
+                    self.0 = true;
+                } else {
+                    carrot_syntax::walk::walk_stmt(self, stmt);
+                }
+            }
+        }
+    }
+    use carrot_syntax::walk::Visit;
+    let mut stored = Stored(false);
+    stored.block(&sema.fn_items[index].decl.body);
+    if !stored.0 {
+        return check_function_pass(sema, index, closures, diags, infer, None);
+    }
+    let plan = std::rc::Rc::new(std::cell::RefCell::new(carrot_tir::FxHashMap::default()));
+    loop {
+        let n = plan.borrow().len();
+        let mark = crate::cache::Mark::take(&sema.globals, diags, closures.borrow().len());
+        let checked = check_function_pass(sema, index, closures.clone(), diags, infer, Some(plan.clone()));
+        if plan.borrow().len() == n { return checked; }
+        // Each retry permanently adds at least one deciding use. A use reached through a captured alias
+        // can promote its enclosing closure in turn, but there are only finitely many source literals.
+        mark.discard_capture_probe(&sema.globals, diags, &mut closures.borrow_mut());
+    }
+}
+
+type CapturePlan = std::rc::Rc<std::cell::RefCell<carrot_tir::FxHashMap<Span, Span>>>;
+
+fn check_function_pass(
+    sema: &Sema, index: usize, closures: std::rc::Rc<std::cell::RefCell<Vec<tir::Closure>>>,
+    diags: &mut Diagnostics, infer: bool, plan: Option<CapturePlan>
+) -> (tir::Function, Vec<Ty>) {
     let globals = &sema.globals;
     let item = &sema.fn_items[index];
     let sig = &globals.sigs[index];
@@ -282,6 +319,7 @@ fn check_function_with(
             AssertionScope::Build
         };
     }
+    cx.capture_plan = plan;
     cx.ret_span = f.ret.as_ref().map(|r| r.span);
     cx.origin = globals.instance_origins.get(&item.name).copied();
     cx.infer_returns = infer;

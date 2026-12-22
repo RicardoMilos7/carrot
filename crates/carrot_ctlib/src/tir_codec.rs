@@ -492,6 +492,7 @@ crate::codec_struct!(Signature {
     ret_origins,
     ret_through,
     view_stores,
+    borrow_accesses,
     distinct_items,
     track_caller
 });
@@ -548,6 +549,7 @@ crate::codec_enum!(CaptureMode {
     0 => Borrow,
     1 => BorrowMut,
     2 => Move,
+    3 => MoveMut,
 });
 crate::codec_struct!(Capture { local, mode, ty });
 crate::codec_struct!(Closure { name, span, kind, sig, captures, func });

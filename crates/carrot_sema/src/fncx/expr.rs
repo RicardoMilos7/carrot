@@ -22,6 +22,9 @@ impl FnCx<'_> {
             return error_expr(e.span);
         }
         let checked = self.expr_inner(e, expect);
+        if matches!(expect, Some(Ty::Fn { borrowed: false, .. })) {
+            self.require_owned_local(&checked, e.span);
+        }
         let union_read = !self.write_place
             && self.unsafe_depth == 0
             && matches!(&checked.kind, tir::ExprKind::Field(base, _) if matches!(&base.ty, Ty::Struct(a) if self.globals.structs[a.id].is_union));

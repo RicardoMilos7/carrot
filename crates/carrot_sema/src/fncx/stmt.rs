@@ -86,6 +86,16 @@ impl FnCx<'_> {
                         checked
                     });
                     let pat = self.pattern(pattern, &local_ty, true);
+                    if self.capture_plan.is_some() && ty.is_none() && let tir::Pat::Binding(id, _) = &pat {
+                        let source = match &init.kind {
+                            tir::ExprKind::Closure { .. } if matches!(source.kind, ast::ExprKind::Closure { .. }) => Some(source.span),
+                            tir::ExprKind::Local(from) => self.closure_sources.get(from).copied(),
+                            _ => None,
+                        };
+                        if let Some(source) = source {
+                            self.closure_sources.insert(*id, source);
+                        }
+                    }
                     let refutable = !self.exhaustive(&local_ty, &[&pat]);
                     if refutable && else_checked.is_none() {
                         self.report_non_exhaustive(

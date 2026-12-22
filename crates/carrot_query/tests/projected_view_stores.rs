@@ -76,3 +76,18 @@ fn the_inferred_union_keeps_both_sources_live_even_for_one_result_view() {
     let report = report(include_str!("../../../tests/m06_conventions/holder_multi_origin_conflicts.ct"));
     assert_eq!(report.matches("error[E0111]").count(), 2, "{report}");
 }
+
+#[test]
+fn transitive_mutation_summary_preserves_only_disjoint_borrows_and_invalidates_callers() {
+    let good = include_str!("../../../tests/m06_conventions/holder_mutation_sibling.ct");
+    let bad = include_str!("../../../tests/m06_conventions/holder_mutation_overlap.ct");
+    assert_eq!(report(good), "");
+    let err = report(bad);
+    assert_eq!(err.matches("error[E0111]").count(), 1, "{err}");
+    let mut db = Db::from_files(&[("main.ct", good)], Options::default()).unwrap();
+    let before = db.analyze().unwrap();
+    assert_eq!(render(&db, &before), "");
+    db.set_file("main.ct", &good.replace("p.right = 9", "p.left = 9"));
+    let changed = db.analyze().unwrap();
+    assert!(render(&db, &changed).contains("error[E0111]"));
+}

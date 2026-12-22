@@ -1,0 +1,14 @@
+//@ compile-fail
+
+fn main() {
+    let mut count = 0
+    task.spawn(|| { count += 1 }).join()
+    println("{count}") //~ E0100
+    count = 17
+    println("{count}")
+
+    let mut outside = 0
+    for _i in 0..3 {
+        task.spawn(|| { outside += 1 }).join() //~ E0104
+    }
+}

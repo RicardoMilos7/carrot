@@ -169,7 +169,9 @@ impl Globals {
                     }),
                     kind: crate::generics::ast_kind(*kind),
                     borrowed: false,
-                    send: carrot_tir::FnSend::marked(*send, *sync),
+                    // C function pointers always identify capture-free code. Use the same
+                    // pointee type as a named C function value, independently of erasure.
+                    send: if c { carrot_tir::FnSend::yes() } else { carrot_tir::FnSend::marked(*send, *sync) },
                 };
                 if c { Ty::CPtr(Box::new(value)) } else { value }
             }

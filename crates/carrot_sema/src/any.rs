@@ -153,6 +153,7 @@ impl Globals {
                 ret_origins: Vec::new(),
                 ret_through: false,
                 view_stores: Vec::new(),
+                borrow_accesses: None,
                 distinct_items: false,
                 track_caller: false,
             };

@@ -183,6 +183,35 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// At a resolved call the callee can only touch the fields its body/interface summary
+    /// identifies. A live exclusive loan still conflicts with a read of the same place.
+    fn access_argument(&mut self, arg: &tir::Expr, param: usize, accesses: Option<&crate::effects::Accesses>) {
+        if let Some(effects) = accesses
+            && matches!(arg.ty, Ty::Struct(_) | Ty::Tuple(_))
+            && let Some((root, mut path, direct)) = tir::place::tir_place(arg)
+        {
+            let prefix = path.len();
+            for (_, suffix, write) in effects.iter().filter(|(p, _, _)| *p == param) {
+                path.truncate(prefix);
+                if direct {
+                    path.extend_from_slice(suffix);
+                }
+                if let Some(loan) = self.loans.iter().find(|loan| {
+                    loan.root == root
+                        && (*write || loan.mutable)
+                        && (path.starts_with(&loan.path) || loan.path.starts_with(&path))
+                        && self.loan_live(loan, self.stmt)
+                }) {
+                    self.error(arg.span, Some((loan.span, loan.mutable)));
+                    break;
+                }
+            }
+            self.place_subexpr(arg);
+        } else {
+            self.access_place(arg, Access::BorrowMut);
+        }
+    }
+
     /// Checks an access to the place `e`, then evaluates the parts of it that are not the place itself (indices,
     /// calls under a field).
     fn access_place(&mut self, e: &tir::Expr, access: Access) {
@@ -687,7 +716,7 @@ impl<'a> Checker<'a> {
                             self.access_place(&place, Access::BorrowMut);
                             self.add_loan(&place, true);
                         }
-                        tir::CaptureMode::Move => self.access_place(&place, Access::Move),
+                        tir::CaptureMode::Move | tir::CaptureMode::MoveMut => self.access_place(&place, Access::Move),
                     }
                 }
             }
@@ -1243,7 +1272,7 @@ impl<'a> Checker<'a> {
                 // An exclusive borrow for the call (`mut` parameter or `mut self`). The exclusion between
                 // arguments of the same call is checked in sema (EX1).
                 self.add_exclusive_access(arg);
-                self.access_place(arg, Access::BorrowMut);
+                self.access_argument(arg, i, sig.borrow_accesses.as_ref());
             } else {
                 self.expr(arg, Mode::Use);
             }
@@ -1325,7 +1354,7 @@ impl Checker<'_> {
         match &task.kind {
             K::Closure { captures, .. } => {
                 for c in captures {
-                    if c.mode != tir::CaptureMode::Move && !self.outer.contains(&c.local) {
+                    if !c.mode.owns() && !self.outer.contains(&c.local) {
                         self.diags.error(
                             Code::CLOSURE_ESCAPES,
                             task.span,

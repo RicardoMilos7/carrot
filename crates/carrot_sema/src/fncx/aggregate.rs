@@ -910,6 +910,7 @@ impl FnCx<'_> {
             self.diags.error(Code::TYPE_MISMATCH, span, "cannot infer the element type of an empty array");
             return error_expr(span);
         };
+        for value in &checked { self.require_owned_local(value, value.span); }
         let ty = Ty::Array(Box::new(elem_ty), checked.len() as u64);
         mk(tir::ExprKind::Array(checked), ty, span)
     }

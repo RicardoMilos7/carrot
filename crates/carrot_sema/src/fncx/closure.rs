@@ -15,6 +15,7 @@ pub(super) struct OuterLocal {
     ty: Ty,
     mutable: bool,
     kind: LocalKind,
+    source: Option<Span>,
 }
 
 /// The state of one closure body being checked: where captures come from, which ones were found, and whether the
@@ -35,6 +36,17 @@ pub(super) struct CaptureCx {
 }
 
 impl FnCx<'_> {
+    /// An owning use is discovered from the resolved parameter/field type, not from a spelling such as
+    /// "spawn". A nested call on the same variable through a borrowed Fn bound therefore stays a borrow.
+    pub(super) fn require_owned_local(&self, value: &tir::Expr, at: Span) {
+        if let tir::ExprKind::Local(id) = value.kind
+            && let Some(source) = self.closure_sources.get(&id)
+            && let Some(plan) = &self.capture_plan
+        {
+            plan.borrow_mut().entry(*source).or_insert(at);
+        }
+    }
+
     pub(super) fn open_closure_return(&self) -> bool {
         self.capture.as_ref().is_some_and(|capture| capture.open_return)
     }
@@ -70,6 +82,7 @@ impl FnCx<'_> {
         let ctx = self.capture.as_ref()?;
         let outer = ctx.outer.iter().find(|o| o.name == name)?;
         let outer_id = outer.id;
+        let source = outer.source;
         let ty = outer.ty.clone();
         if let Some(index) = ctx.parents.iter().position(|p| *p == outer_id) {
             let local = ctx.captures[index].local;
@@ -79,6 +92,12 @@ impl FnCx<'_> {
         let parent_kind = outer.kind;
         let move_captures = ctx.move_captures;
         let local = self.declare_capture(name, ty.clone(), mutable, parent_kind, move_captures, outer_id, span);
+        if let Some(source) = source {
+            self.closure_sources.insert(local, source);
+            if move_captures && let Some(plan) = &self.capture_plan {
+                plan.borrow_mut().entry(source).or_insert(span);
+            }
+        }
         Some(mk(tir::ExprKind::Local(local), ty, span))
     }
 
@@ -145,6 +164,7 @@ impl FnCx<'_> {
                     ty: local.ty.clone(),
                     mutable: local.mutable,
                     kind: local.kind,
+                    source: self.closure_sources.get(id).copied(),
                 });
             }
         }
@@ -162,7 +182,8 @@ impl FnCx<'_> {
         span: Span,
     ) -> tir::Expr {
         let expected = self.expected_closure(expect);
-        let move_captures = expected.as_ref().is_some_and(|(_, _, own)| *own);
+        let deciding_use = self.capture_plan.as_ref().and_then(|p| p.borrow().get(&span).copied());
+        let move_captures = deciding_use.is_some() || expected.as_ref().is_some_and(|(_, _, own)| *own);
         let arity_ok = expected.as_ref().is_none_or(|(sig, _, _)| sig.params.len() == params.len());
 
         // Parameter types: written, or from the expected signature.
@@ -253,6 +274,7 @@ impl FnCx<'_> {
             self.sources,
             self.fn_name.clone(),
         );
+        child.capture_plan = self.capture_plan.clone();
         child.subst = subst;
         child.bounds = bounds;
         // The variable of an unrolled reflection loop stands for one item while compiling, so the closure reads the
@@ -349,7 +371,9 @@ impl FnCx<'_> {
         let usage = analyze(&block, &ctx.captures, child.globals);
         let mut modes = Vec::new();
         for (i, _) in ctx.captures.iter().enumerate() {
-            modes.push(if ctx.move_captures {
+            modes.push(if ctx.move_captures && usage.written_in_record[i] {
+                CaptureMode::MoveMut
+            } else if ctx.move_captures {
                 CaptureMode::Move
             } else if usage.mutated[i] {
                 CaptureMode::BorrowMut
@@ -362,7 +386,7 @@ impl FnCx<'_> {
             .captures
             .iter()
             .enumerate()
-            .any(|(i, c)| modes[i] == CaptureMode::Move && usage.moved[i] && !child.globals.is_copy(&c.ty))
+            .any(|(i, c)| modes[i].owns() && usage.moved[i] && !child.globals.is_copy(&c.ty))
         {
             FnKind::FnOnce
         } else if usage.mutated.iter().any(|m| *m) {
@@ -381,14 +405,13 @@ impl FnCx<'_> {
         // remainder), while an `Fn`/`FnMut` body borrows them from the record for the call.
         for (i, capture) in ctx.captures.iter().enumerate() {
             let local = &mut child.locals[capture.local.0];
-            let owned = modes[i] == CaptureMode::Move && body_kind == FnKind::FnOnce;
+            let owned = modes[i].owns() && body_kind == FnKind::FnOnce;
             local.kind = if owned { LocalKind::OwnParam } else { LocalKind::BorrowedParam };
             local.by_ref = !owned;
         }
         // A closure is second-class when it borrows a place, and also when a moved-in capture is itself a view
         // (`str`, `&T`, a slice): the record then holds a pointer to storage it does not own (CL3).
-        let borrowed =
-            modes.iter().any(|m| *m != CaptureMode::Move) || ctx.captures.iter().any(|c| c.ty.is_second_class());
+        let borrowed = modes.iter().any(|m| !m.owns()) || ctx.captures.iter().any(|c| c.ty.is_second_class());
         // Whether the closure may move to another task: each capture it moves must be `Send`, each one it only reads
         // must be `Sync` (a shared view of it crosses), and each one it writes must be `Send` (an exclusive view).
         let send = ctx
@@ -399,7 +422,7 @@ impl FnCx<'_> {
                 let sync = *mode == CaptureMode::Borrow;
                 let why = child.globals.marker_violation(&c.ty, sync, &child.bounds)?;
                 let (how, name) = match mode {
-                    CaptureMode::Move => ("moves", "Send"),
+                    CaptureMode::Move | CaptureMode::MoveMut => ("moves", "Send"),
                     CaptureMode::Borrow => ("borrows", "Sync"),
                     CaptureMode::BorrowMut => ("borrows mutably", "Send"),
                 };
@@ -628,6 +651,7 @@ impl FnCx<'_> {
 struct Usage {
     moved: Vec<bool>,
     mutated: Vec<bool>,
+    written_in_record: Vec<bool>,
 }
 
 /// Whether an expression is a capture of the closure being checked, by its root local.
@@ -643,8 +667,23 @@ fn capture_of(e: &tir::Expr, captures: &[tir::Capture]) -> Option<usize> {
 
 /// Walks the typed body once and records which captures it moves and which it writes. This is the sema-side
 /// classification that decides `Fn`/`FnMut`/`FnOnce`; the move checker later enforces the move rules themselves.
+fn writes_capture_storage(e: &tir::Expr) -> bool {
+    use tir::ExprKind as K;
+    match &e.kind {
+        K::Local(_) => true,
+        K::Field(base, _) | K::Index(base, _) | K::Deref(base) => writes_capture_storage(base),
+        // Writing through a pointer/reference changes its target, not the captured pointer.
+        // In particular a Copy raw pointer remains available in the enclosing frame.
+        _ => false,
+    }
+}
+
 fn analyze(block: &tir::Block, captures: &[tir::Capture], globals: &Globals) -> Usage {
-    let mut usage = Usage { moved: vec![false; captures.len()], mutated: vec![false; captures.len()] };
+    let mut usage = Usage {
+        moved: vec![false; captures.len()],
+        mutated: vec![false; captures.len()],
+        written_in_record: vec![false; captures.len()],
+    };
     walk_block(block, captures, globals, &mut usage);
     usage
 }
@@ -686,6 +725,7 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
     let mutated_place = |e: &tir::Expr, usage: &mut Usage| {
         if let Some(i) = capture_of(e, captures) {
             usage.mutated[i] = true;
+            usage.written_in_record[i] |= writes_capture_storage(e);
         }
     };
     match &e.kind {
@@ -815,8 +855,12 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
             for c in inner {
                 if let Some(i) = captures.iter().position(|outer| outer.local == c.local) {
                     match c.mode {
+                        CaptureMode::MoveMut => usage.moved[i] = true,
                         CaptureMode::Move if !globals.is_copy(&c.ty) => usage.moved[i] = true,
-                        CaptureMode::BorrowMut => usage.mutated[i] = true,
+                        CaptureMode::BorrowMut => {
+                            usage.mutated[i] = true;
+                            usage.written_in_record[i] = true;
+                        }
                         _ => {}
                     }
                 }

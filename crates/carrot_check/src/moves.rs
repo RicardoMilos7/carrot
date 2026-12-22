@@ -959,8 +959,8 @@ impl<'a> Checker<'a> {
                 let saved = self.move_dest.take();
                 for c in captures {
                     match c.mode {
-                        tir::CaptureMode::Move => {
-                            if self.is_copy(&c.ty) {
+                        tir::CaptureMode::Move | tir::CaptureMode::MoveMut => {
+                            if self.is_copy(&c.ty) && c.mode != tir::CaptureMode::MoveMut {
                                 self.read_place(c.local, &[], e.span);
                             } else {
                                 self.move_place(c.local, &[], e.span);

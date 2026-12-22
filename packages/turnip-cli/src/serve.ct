@@ -22,7 +22,10 @@ fn run(program: str, args: &List<String>, exit_on_stdin_close: bool): Result<(),
             command.arg(arg.as_str())
         }
         let started = Instant.now()
-        let mut child = command.spawn().map_err(|why| format("cannot start server {}: {}", path, why))?
+        let mut child = match command.spawn() {
+            Result.Ok(child) => child,
+            Result.Err(why) => return Result.Err(format("cannot start server {}: {}", path, why)),
+        }
         loop {
             if dev.stopping() {
                 dev.stop(&mut child)

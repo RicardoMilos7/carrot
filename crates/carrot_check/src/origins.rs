@@ -82,7 +82,7 @@ impl Origin {
 
 /// A function's return-origin summary after one pass of the fixpoint: the parameters it derives from, and whether it
 /// reaches them only through the views they hold (RT6).
-pub type Summary = (Vec<usize>, bool, Vec<(usize, usize, bool)>);
+pub type Summary = (Vec<usize>, bool, Vec<(usize, usize, bool)>, Option<crate::effects::Accesses>);
 
 /// Computes every signature's return origin, to a fixpoint, and gives the summary each function of `checked` had after
 /// each pass. `callees[k]` are the functions `checked[k]` calls; `replay[k]` is, for a function that and every function
@@ -103,19 +103,24 @@ pub(crate) fn fixpoint(
         let mut changed = false;
         for k in 0..checked.len() {
             let i = checked[k];
-            let (summary, through, stores) = match replay[k] {
+            let (summary, through, stores, accesses) = match replay[k] {
                 // What the earlier run found in this pass; past its last pass, the summary stayed what it was.
                 Some(earlier) => earlier[pass.min(earlier.len() - 1)].clone(),
                 None => {
-                    let summary = summarize(sigs, &functions[i]);
+                    let summary = summarize(sigs, i, &functions[i]);
                     history[k].push(summary.clone());
                     summary
                 }
             };
-            if sigs[i].ret_origins != summary || sigs[i].ret_through != through || sigs[i].view_stores != stores {
+            if sigs[i].ret_origins != summary
+                || sigs[i].ret_through != through
+                || sigs[i].borrow_accesses != accesses
+                || sigs[i].view_stores != stores
+            {
                 sigs[i].ret_origins = summary;
                 sigs[i].ret_through = through;
                 sigs[i].view_stores = stores;
+                sigs[i].borrow_accesses = accesses;
                 changed = true;
             }
         }
@@ -148,10 +153,15 @@ pub(crate) fn report(
 
 /// The return origin of `f` from the signatures as they are: its summary and whether it reaches its parameters only
 /// through the views they hold.
-fn summarize(sigs: &LazyVec<'static, Signature>, f: &tir::Function) -> Summary {
+fn summarize(sigs: &LazyVec<'static, Signature>, i: usize, f: &tir::Function) -> Summary {
     let mut analyzer = Analyzer::new(sigs, f, None);
     let origin = analyzer.body();
-    (origin.summary(), !origin.escapes() && origin.through_only(), analyzer.stores.into_iter().collect())
+    (
+        origin.summary(),
+        !origin.escapes() && origin.through_only(),
+        analyzer.stores.into_iter().collect(),
+        crate::effects::infer(sigs, &sigs[i], f),
+    )
 }
 
 /// The functions `f`'s body calls: the signatures its summary reads.
@@ -693,7 +703,7 @@ impl<'a> Analyzer<'a> {
                 let mut origin = Origin::default();
                 for c in captures {
                     match c.mode {
-                        tir::CaptureMode::Move => origin.join(&self.local_value(c.local)),
+                        tir::CaptureMode::Move | tir::CaptureMode::MoveMut => origin.join(&self.local_value(c.local)),
                         _ => origin.join(&self.local_storage(c.local)),
                     }
                 }

@@ -323,6 +323,33 @@ impl Mark {
         }
     }
 
+    /// Discard temporary work of a body rechecked with a stronger inferred closure capture mode. No
+    /// unchecked function specialization, closure or diagnostic from the provisional pass may survive.
+    pub(crate) fn discard_capture_probe(&self, globals: &Globals, diags: &mut Diagnostics, closures: &mut Vec<tir::Closure>) {
+        globals.requests.borrow_mut().truncate(self.requests);
+        globals.allocator_requests.borrow_mut().truncate(self.allocator);
+        globals.embedded.borrow_mut().truncate(self.embedded);
+        globals.fn_bounds.borrow_mut().truncate(self.fn_bounds);
+        globals.fn_bound_srcs.borrow_mut().retain(|(i, _, _, _)| *i < self.fn_bounds);
+        globals.sym_exprs.borrow_mut().truncate(self.sym_exprs);
+        let mut any = globals.any.borrow_mut();
+        any.ifaces.truncate(self.ifaces);
+        any.iface_index.retain(|_, i| *i < self.ifaces);
+        any.names.truncate(self.ifaces);
+        any.methods.truncate(self.ifaces);
+        any.supers.truncate(self.ifaces);
+        // Existing cached signatures may refer to a type or an interface created by the provisional pass.
+        any.methods.fill(None);
+        any.supers.fill(None);
+        any.uses.truncate(self.uses);
+        any.type_ids.truncate(self.type_ids);
+        any.type_id_index.retain(|_, i| *i < self.type_ids);
+        any.vtables.truncate(self.vtables);
+        any.vtable_index.retain(|_, i| *i < self.vtables);
+        diags.truncate(self.diags);
+        closures.truncate(self.closures);
+    }
+
     /// Whether the registries and diagnostics stayed identical since this mark was taken (closures excluded).
     pub(crate) fn registries_and_diags_unchanged(&self, globals: &Globals, diags: &Diagnostics) -> bool {
         let after = Mark::take(globals, diags, self.closures);
