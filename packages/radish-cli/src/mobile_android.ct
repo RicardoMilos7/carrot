@@ -349,10 +349,9 @@ fn assemble_android(
     archive: str,
     release: bool,
 ): Result<String, String> {
-    let label = application_label(config.title.as_str())
     let manifest = fill_template(MANIFEST, [
         ("APPLICATION_ID", identifier),
-        ("APPLICATION_NAME", label.as_str()),
+        ("APPLICATION_NAME", "@string/radish_app_name"),
         ("RENDERER", config.renderer.as_str()),
     ])
     make_dir(work.join("android").as_str())?
@@ -404,6 +403,27 @@ fn assemble_android(
         300,
     )?
     build_android_dex(sdk, work)?
+    // AAPT2 would keep the escape quotes as part of a raw attribute value.
+    // A string resource preserves the literal label without its quoting.
+    make_dir(work.join("res/values").as_str())?
+    let label = application_label(config.title.as_str())
+    let strings = format(
+        "<resources><string name=\"radish_app_name\" formatted=\"false\">{label}</string></resources>\n",
+    )
+    write_text(work.join("res/values/strings.xml").as_str(), strings.as_str())?
+    let compiled_resources = work.join("compiled-resources.zip")
+    run_tool(
+        sdk.aapt2.as_str(),
+        "Android string resources",
+        [
+            "compile",
+            "--dir",
+            work.join("res").as_str(),
+            "-o",
+            compiled_resources.as_str(),
+        ],
+        60,
+    )?
     let base = work.join("base.apk")
     let version = format("{}", config.mobile_build_number)
     run_tool(
@@ -425,6 +445,7 @@ fn assemble_android(
             config.version.as_str(),
             "-o",
             base.as_str(),
+            compiled_resources.as_str(),
         ],
         120,
     )?
