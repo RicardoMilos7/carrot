@@ -89,8 +89,10 @@ int32_t radish_mobile_event(int32_t kind, double x, double y, int32_t a, int32_t
 
 /* A UTF-8 JSON object {nodes,editing,editor} with stable (not array-index)
  * node/parent ids and clipped logical bounds. editor is null when no editor is
- * focused or {id,text,start,end,secure,multiline}; start/end are UTF-8 byte
- * offsets. For secure editors text is always empty and offsets are zero. */
+ * focused or {id,text,start,end,textComplete,secure,multiline}; start/end are
+ * UTF-8 byte offsets. Secure fields and fields longer than 65536 UTF-8 bytes
+ * are never returned as edit buffers: textComplete is false, text is empty,
+ * offsets are zero, and hosts should use commit/preedit/key events instead. */
 int32_t radish_mobile_accessibility(RadishMobileBytes *out);
 
 #ifdef __cplusplus
