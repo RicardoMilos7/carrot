@@ -18,14 +18,25 @@ static GLuint compile_shader(GLenum stage, const char *source) {
 }
 
 static GLuint create_program(void) {
-    static const char *vertex =
-        "attribute vec4 vertex; varying vec2 uv;"
+    static const char *vs_high =
+        "attribute vec4 vertex; varying highp vec2 uv;"
         "void main() { gl_Position = vec4(vertex.xy, 0.0, 1.0); uv = vertex.zw; }";
-    static const char *fragment =
-        "precision mediump float; varying vec2 uv; uniform sampler2D frame;"
+    static const char *fs_high =
+        "precision highp float; varying highp vec2 uv; uniform sampler2D frame;"
         "void main() { gl_FragColor = texture2D(frame, uv); }";
-    GLuint vs = compile_shader(GL_VERTEX_SHADER, vertex);
-    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fragment);
+    static const char *vs_medium =
+        "attribute vec4 vertex; varying mediump vec2 uv;"
+        "void main() { gl_Position = vec4(vertex.xy, 0.0, 1.0); uv = vertex.zw; }";
+    static const char *fs_medium =
+        "precision mediump float; varying mediump vec2 uv; uniform sampler2D frame;"
+        "void main() { gl_FragColor = texture2D(frame, uv); }";
+    /* Some ES 2 implementations require matching varying precisions at
+     * link. Prefer high precision UVs to preserve exact texel sampling on
+     * high-density displays; older GPUs can fall back to mediump. */
+    GLint range[2] = {0, 0}, precision = 0;
+    glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_HIGH_FLOAT, range, &precision);
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, precision > 0 ? vs_high : vs_medium);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, precision > 0 ? fs_high : fs_medium);
     GLuint program = 0;
     if (vs && fs) {
         program = glCreateProgram();
@@ -174,11 +185,13 @@ enum RadishAndroidPresentation radish_android_presenter_frame(
         };
         EGLint viewport_w = 0, viewport_h = 0;
         bool current = eglMakeCurrent(p->display, p->surface, p->surface, p->context);
-        if (current &&
+        bool sized = current &&
             eglQuerySurface(p->display, p->surface, EGL_WIDTH, &viewport_w) &&
-            eglQuerySurface(p->display, p->surface, EGL_HEIGHT, &viewport_h) &&
-            viewport_w > 0 && viewport_h > 0 &&
-            width <= (uint32_t)p->max_texture && height <= (uint32_t)p->max_texture) {
+            eglQuerySurface(p->display, p->surface, EGL_HEIGHT, &viewport_h);
+        // The window can temporarily be zero-sized during rotation. A
+        // short-lived drawable gap does not permanently switch renderers.
+        if (sized && (viewport_w <= 0 || viewport_h <= 0)) return RADISH_ANDROID_PRESENT_RETRY;
+        if (sized && width <= (uint32_t)p->max_texture && height <= (uint32_t)p->max_texture) {
             glViewport(0, 0, viewport_w, viewport_h);
             if (p->texture_width != width || p->texture_height != height) {
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)width, (GLsizei)height, 0,
