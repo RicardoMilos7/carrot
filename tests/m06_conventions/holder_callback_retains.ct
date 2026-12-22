@@ -1,0 +1,18 @@
+//@ compile-fail
+
+fn dispatch<F: FnMut(str): ()>(f: &mut F, value: str) { f(value) }
+fn main() {
+    // Both closures have the same visible signature, but only the second can
+    // save an invocation's input. They must not share the first effect summary.
+    let mut count: usize = 0
+    let mut read = |s: str| { count += s.len() }
+    dispatch(&mut read, "read")
+    let mut retained: str = ""
+    let mut owner = String.from("keep")
+    {
+        let mut save = |s: str| { retained = s }
+        dispatch(&mut save, owner.as_str())
+    }
+    owner = String.from("new") //~ E0111
+    println(retained)
+}

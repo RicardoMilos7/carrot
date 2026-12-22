@@ -690,7 +690,7 @@ crate::codec_enum!(FnKind {
     2 => FnOnce,
 });
 crate::codec_struct!(FnSig { variadic, params, ret });
-crate::codec_struct!(FnSend { ok, why, sync_ok, sync_why });
+crate::codec_struct!(FnSend { ok, why, sync_ok, sync_why, retains_views });
 crate::codec_enum!(Ty {
     0 => Unit,
     1 => Bool,

@@ -492,6 +492,12 @@ impl FnCx<'_> {
         });
         let mut send = send.with_sync(sync_why);
         send.sync_ok &= kind == FnKind::Fn;
+        // No storage in this capture record can hold an argument's view. In particular
+        // a generic filesystem visitor can read a reused path and increment a counter
+        // without keeping the path borrowed across successive invocations.
+        send.retains_views = borrowed
+            && param_tys.iter().any(Ty::is_second_class)
+            && ctx.captures.iter().any(|c| c.ty.is_second_class());
         let sig = FnSig { variadic: false, params: param_tys, ret: Box::new(ret_ty.clone()) };
         if let Some((_, expected_kind, _)) = &expected
             && !kind.at_least(*expected_kind)

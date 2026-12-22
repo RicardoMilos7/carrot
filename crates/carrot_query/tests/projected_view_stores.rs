@@ -176,3 +176,19 @@ fn loop_carried_return_origins_and_exclusive_field_reads() {
         assert_eq!(diag.matches("error[").count(), 1, "{diag}");
     }
 }
+
+#[test]
+fn stored_views_borrow_original_places_with_ordinary_abi_layout() {
+    assert_eq!(report(include_str!("../../../tests/m06_conventions/holder_layout.ct")), "");
+    let err = report(include_str!("../../../tests/m06_conventions/holder_sso_owner.ct"));
+    assert_eq!(err.matches("error[E0111]").count(), 2, "{err}");
+    assert_eq!(err.matches("error[").count(), 2, "{err}");
+}
+
+#[test]
+fn callbacks_specialize_on_whether_their_environment_can_retain_a_view() {
+    assert_eq!(report(include_str!("../../../tests/m06_conventions/holder_callback_buffer.ct")), "");
+    let err = report(include_str!("../../../tests/m06_conventions/holder_callback_retains.ct"));
+    assert_eq!(err.matches("error[E0111]").count(), 1, "{err}");
+    assert_eq!(err.matches("error[").count(), 1, "{err}");
+}

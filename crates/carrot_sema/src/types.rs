@@ -678,33 +678,25 @@ impl Globals {
             env.push((info.params[i].clone(), ty));
         }
         // Element views remain owned by their sources (SC3); validate the allocator independently.
-        if Some(g) == self.lang_map || Some(g) == self.lang_map_into_iter {
-            if let (Some(alloc), Some(arg)) = (resolved.get(2), args.get(2))
-                && *alloc != Ty::Error
-                && !self.ty_has_param(alloc)
-                && !self.is_allocator(alloc, &[])
-            {
-                diags.error(
-                    Code::NOT_AN_ALLOCATOR,
-                    arg.span,
-                    format!("`{alloc}` does not implement `Allocator`, so it cannot be a container's allocator"),
-                );
-                return Ty::Error;
-            }
-        }
-        if Some(g) == self.lang_list || Some(g) == self.lang_list_into_iter {
-            if let (Some(alloc), Some(arg)) = (resolved.get(1), args.get(1))
-                && *alloc != Ty::Error
-                && !self.ty_has_param(alloc)
-                && !self.is_allocator(alloc, &[])
-            {
-                diags.error(
-                    Code::NOT_AN_ALLOCATOR,
-                    arg.span,
-                    format!("`{alloc}` does not implement `Allocator`, so it cannot be a container's allocator"),
-                );
-                return Ty::Error;
-            }
+        let allocator = if Some(g) == self.lang_map || Some(g) == self.lang_map_into_iter {
+            Some(2)
+        } else if Some(g) == self.lang_list || Some(g) == self.lang_list_into_iter {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(i) = allocator
+            && let (Some(alloc), Some(arg)) = (resolved.get(i), args.get(i))
+            && *alloc != Ty::Error
+            && !self.ty_has_param(alloc)
+            && !self.is_allocator(alloc, &[])
+        {
+            diags.error(
+                Code::NOT_AN_ALLOCATOR,
+                arg.span,
+                format!("`{alloc}` does not implement `Allocator`, so it cannot be a container's allocator"),
+            );
+            return Ty::Error;
         }
         if !self.check_adt_bounds_upto(g, &resolved, args.len(), span, diags) {
             return Ty::Error;
@@ -1019,6 +1011,7 @@ pub(crate) fn fn_compatible(actual: &Ty, expected: &Ty) -> bool {
             asig == esig
                 && ab == eb
                 && ak.at_least(*ek)
+                && (!a.retains_views || e.retains_views)
                 && (!e.ok || a.ok)
                 && (!e.sync_ok || (*ak == carrot_tir::FnKind::Fn && a.sync_ok))
         }

@@ -816,7 +816,7 @@ impl<'a> Analyzer<'a> {
                     }
                     // A borrowed, mutable environment can retain a value in a captured
                     // caller slot. Never attach the source just to the closure's temporary.
-                    if *kind != tir::FnKind::Fn && callee.ty.is_second_class() {
+                    if *kind != tir::FnKind::Fn && callee.ty.closure_retains_views() {
                         self.store_at(
                             &environment,
                             &values[i],

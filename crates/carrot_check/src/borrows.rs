@@ -770,7 +770,13 @@ impl<'a> Checker<'a> {
                             self.access_place(&place, Access::BorrowMut);
                             self.add_loan(&place, true);
                         }
-                        tir::CaptureMode::Move | tir::CaptureMode::MoveMut => self.access_place(&place, Access::Move),
+                        tir::CaptureMode::Move => {
+                            // Putting Copy data (notably a shared reference) in a closure
+                            // reads its value, just like passing it by value to a function.
+                            let access = if self.is_copy(&c.ty) { Access::Read } else { Access::Move };
+                            self.access_place(&place, access);
+                        }
+                        tir::CaptureMode::MoveMut => self.access_place(&place, Access::Move),
                     }
                 }
             }
@@ -793,7 +799,7 @@ impl<'a> Checker<'a> {
                     if !src.ty.is_second_class() {
                         continue;
                     }
-                    if *kind != tir::FnKind::Fn && callee.ty.is_second_class() {
+                    if *kind != tir::FnKind::Fn && callee.ty.closure_retains_views() {
                         self.store(callee, &inputs[i], false);
                         if let K::Closure { captures, .. } = &callee.kind {
                             for c in captures {
