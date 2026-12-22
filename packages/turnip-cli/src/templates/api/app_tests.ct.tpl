@@ -7,8 +7,12 @@ use todo.Todo
 
 test "a todo is created, read, completed, and removed" {
     let client = TestClient.new(app())
-    client.post("/todos").text("{{}}").header("Content-Type", "application/json").send().expect_status(400)
-    client.post("/todos").header("Content-Type", "application/json").text("{{\"title\":\"Write tests\"}}").send()
+    client.post("/todos").header("Content-Type", "application/json").text("not json").send().expect_status(400)
+    client
+        .post("/todos")
+        .header("Content-Type", "application/json")
+        .text("{{\"title\":\"Write tests\"}}")
+        .send()
         .expect_status(201)
     client.get("/todos/1").send().expect_json(&Todo { id: 1, title: "Write tests".to_string(), done: false })
     client.post("/todos/1/done").send().expect_contains("\"done\":true")
@@ -18,13 +22,21 @@ test "a todo is created, read, completed, and removed" {
 
 test "a blank title is refused" {
     let client = TestClient.new(app())
-    client.post("/todos").header("Content-Type", "application/json").text("{{\"title\":\"  \"}}").send()
+    client
+        .post("/todos")
+        .header("Content-Type", "application/json")
+        .text("{{\"title\":\"  \"}}")
+        .send()
         .expect_status(422)
         .expect_contains("/title")
 }
 
 test "the store limit is a setting" {
     let client = TestClient.new(app().set("todos.max_items", "0"))
-    client.post("/todos").header("Content-Type", "application/json").text("{{\"title\":\"a\"}}").send()
+    client
+        .post("/todos")
+        .header("Content-Type", "application/json")
+        .text("{{\"title\":\"a\"}}")
+        .send()
         .expect_status(409)
 }

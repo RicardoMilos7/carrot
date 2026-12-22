@@ -128,12 +128,15 @@ priv fn under(root: str, path: str): bool {
     if !path.starts_with(root) {
         return false
     }
-    path.len() == root.len() || path[root.len()..path.len()].starts_with("/")
+    path.len() == root.len()
+        || path[root.len()..path.len()].starts_with("/")
         || path[root.len()..path.len()].starts_with("\\")
 }
 
 priv fn refused(key: str): Error {
-    Error.new(Status.BAD_REQUEST, "invalid_key", "Bad Request").with_detail(format("`{}` is not a storage key", key).as_str())
+    Error
+        .new(Status.BAD_REQUEST, "invalid_key", "Bad Request")
+        .with_detail(format("`{}` is not a storage key", key).as_str())
 }
 
 /// Files under one directory. A symbolic link that leads out of it is refused. Signed URLs are `base_url` followed by
@@ -363,7 +366,9 @@ FileSource : http.BodySource {
     fn next(&mut self, out: &mut List<u8>): Result<bool, http.HttpError> {
         match self.file.read(out, 65536) {
             Result.Ok(n) => Result.Ok(n > 0),
-            Result.Err(e) => Result.Err(http.HttpError.Io { op: "reading a stored file".to_string(), reason: format("{}", e) }),
+            Result.Err(e) => Result.Err(
+                http.HttpError.Io { op: "reading a stored file".to_string(), reason: format("{}", e) },
+            ),
         }
     }
 }
@@ -401,7 +406,9 @@ LocalStorage : Storage {
     fn size(&self, key: str): Result<Option<u64>, Error> {
         let path = self.path(key)?
         match fs.metadata(path.as_str()) {
-            Result.Ok(m) => Result.Ok(if m.kind == fs.FileKind.File { Option.Some(m.size as u64) } else { Option.None }),
+            Result.Ok(m) => Result.Ok(
+                if m.kind == fs.FileKind.File { Option.Some(m.size as u64) } else { Option.None },
+            ),
             Result.Err(_) => Result.Ok(Option.None),
         }
     }

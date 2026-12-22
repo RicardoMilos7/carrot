@@ -1,56 +1,40 @@
 // The `turnip` command line (spec/turnip.md, TN21).
 
-use std.env
-use std.fs
+use std.encoding
 use std.process
 
 use args.{Arg, Args, Command, Positional, Shell, Subcommand}
 use crypto
-use std.encoding
 
 use dev.Options
-use doctor.Check
 use project.{Project, ask, build, executable, find_project, read_file, write_file}
 
 struct NewArgs : Args, Deserialize {
-    #[Positional(help: "The project's directory, whose name is its package's")]
-    name: String,
-    #[Arg(default: "api", choices: "api,web,minimal", value_name: "NAME", help: "What to start from")]
-    template: String,
-    #[Arg(help: "Write into a directory that has files")]
-    force: bool,
+    #[Positional(help: "The project's directory, whose name is its package's")] name: String,
+    #[Arg(default: "api", choices: "api,web,minimal", value_name: "NAME", help: "What to start from")] template: String,
+    #[Arg(help: "Write into a directory that has files")] force: bool,
 }
 
 struct DevArgs : Args, Deserialize {
-    #[Arg(short: 'p', value_name: "PORT", help: "Listen on this port instead of the configured one")]
-    port: Option<u16>,
-    #[Arg(help: "Build with optimizations")]
-    release: bool,
-    #[Arg(help: "Stop when standard input ends (for scripts and editors)")]
-    exit_on_stdin_close: bool,
-    #[Positional(help: "Arguments of the application, after `--`")]
-    args: List<String>,
+    #[Arg(short: 'p', value_name: "PORT", help: "Listen on this port instead of the configured one")] port: Option<u16>,
+    #[Arg(help: "Build with optimizations")] release: bool,
+    #[Arg(help: "Stop when standard input ends (for scripts and editors)")] exit_on_stdin_close: bool,
+    #[Positional(help: "Arguments of the application, after `--`")] args: List<String>,
 }
 
 struct RoutesArgs : Args, Deserialize {
-    #[Arg(help: "Print the answer as JSON")]
-    json: bool,
+    #[Arg(help: "Print the answer as JSON")] json: bool,
 }
 
 struct OpenapiArgs : Args, Deserialize {
-    #[Arg(short: 'o', value_name: "FILE", help: "Write the document to FILE")]
-    out: Option<String>,
-    #[Arg(value_name: "FILE", help: "Fail, with the difference, when FILE is not the document")]
-    check: Option<String>,
+    #[Arg(short: 'o', value_name: "FILE", help: "Write the document to FILE")] out: Option<String>,
+    #[Arg(value_name: "FILE", help: "Fail, with the difference, when FILE is not the document")] check: Option<String>,
 }
 
 struct MakeArgs : Args, Deserialize {
-    #[Positional(choices: "controller,service,job,migration,layer,test", help: "What to write")]
-    kind: String,
-    #[Positional(help: "Its name, in any case")]
-    name: String,
-    #[Arg(help: "Overwrite files that exist")]
-    force: bool,
+    #[Positional(choices: "controller,service,job,migration,layer,test", help: "What to write")] kind: String,
+    #[Positional(help: "Its name, in any case")] name: String,
+    #[Arg(help: "Overwrite files that exist")] force: bool,
 }
 
 struct MigrateArgs : Args, Deserialize {
@@ -59,44 +43,30 @@ struct MigrateArgs : Args, Deserialize {
 }
 
 struct BuildArgs : Args, Deserialize {
-    #[Arg(short: 'o', value_name: "FILE", help: "Where to write the executable")]
-    out: Option<String>,
+    #[Arg(short: 'o', value_name: "FILE", help: "Where to write the executable")] out: Option<String>,
 }
 
 struct CompletionArgs : Args, Deserialize {
-    #[Positional(choices: "bash,zsh,fish,powershell", help: "The shell")]
-    shell: String,
+    #[Positional(choices: "bash,zsh,fish,powershell", help: "The shell")] shell: String,
 }
 
 enum Sub : Args, Deserialize {
-    #[Command(about: "Start a new project")]
-    New(NewArgs),
-    #[Command(about: "Build, run, and restart on every change")]
-    Dev(DevArgs),
-    #[Command(about: "List every route")]
-    Routes(RoutesArgs),
-    #[Command(about: "Print the OpenAPI document of the application")]
-    Openapi(OpenapiArgs),
-    #[Command(about: "Add a controller, service, job, migration, layer, or test")]
-    Make(MakeArgs),
-    #[Command(about: "Run database migrations")]
-    Migrate(MigrateArgs),
-    #[Command(about: "Show the settings in effect and where they come from")]
-    Config,
-    #[Command(about: "Build an optimized executable")]
-    Build(BuildArgs),
-    #[Command(about: "Print a new random application key")]
-    Key,
-    #[Command(about: "Check that the project can be built and run")]
-    Doctor,
-    #[Command(about: "Print a shell completion script")]
-    Completions(CompletionArgs),
+    #[Command(about: "Start a new project")] New(NewArgs),
+    #[Command(about: "Build, run, and restart on every change")] Dev(DevArgs),
+    #[Command(about: "List every route")] Routes(RoutesArgs),
+    #[Command(about: "Print the OpenAPI document of the application")] Openapi(OpenapiArgs),
+    #[Command(about: "Add a controller, service, job, migration, layer, or test")] Make(MakeArgs),
+    #[Command(about: "Run database migrations")] Migrate(MigrateArgs),
+    #[Command(about: "Show the settings in effect and where they come from")] Config,
+    #[Command(about: "Build an optimized executable")] Build(BuildArgs),
+    #[Command(about: "Print a new random application key")] Key,
+    #[Command(about: "Check that the project can be built and run")] Doctor,
+    #[Command(about: "Print a shell completion script")] Completions(CompletionArgs),
 }
 
 #[Command(name: "turnip", version: "0.1.0", about: "Create, run, and inspect turnip applications")]
 struct Cli : Args, Deserialize {
-    #[Subcommand]
-    command: Option<Sub>,
+    #[Subcommand] command: Option<Sub>,
 }
 
 priv fn here(): Result<Project, String> {
@@ -136,9 +106,7 @@ priv fn openapi(args: &OpenapiArgs): Result<(), String> {
             write_file(path.as_str(), document.as_str())?
             println("Wrote {}.", path)
         }
-        Option.None => if args.check.is_none() {
-            print("{}", document)
-        }
+        Option.None => if args.check.is_none() { print("{}", document) }
     }
     Result.Ok(())
 }
@@ -254,8 +222,19 @@ fn main() {
 
 test "the help lists every command" {
     let help = Cli.command().help()
-    for name in ["new", "dev", "routes", "openapi", "make", "migrate", "config", "build", "key", "doctor", "completions"]
-    {
+    for name in [
+        "new",
+        "dev",
+        "routes",
+        "openapi",
+        "make",
+        "migrate",
+        "config",
+        "build",
+        "key",
+        "doctor",
+        "completions",
+    ] {
         assert(help.contains(name))?
     }
 }

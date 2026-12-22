@@ -15,7 +15,8 @@ use appconfig.Profile
 use clock.Clock
 use container.Resolver
 use errors.Error
-use jobs.{Job, JobContext, JobOptions, Queue}
+use jobs.{Job, JobContext, JobOptions}
+use jobs_queue.Queue
 
 /// A mail to send. An empty `from` is the mailer's.
 ///
@@ -196,9 +197,7 @@ MemoryTransport : MailTransport {
     fn deliver(&self, mail: &Email): Result<(), String> {
         let _ = mail.message().map_err(|e| format("{}", e))?
         let copy = (*mail).clone()
-        self.kept.lock(|k| {
-                k.push(copy)
-            })
+        self.kept.lock(|k| { k.push(copy) })
         Result.Ok(())
     }
 }
@@ -430,8 +429,8 @@ Mailer {
         let name = name.to_string()
         let source = source.to_string()
         self.templates.lock(|env|: Result<(), String> {
-                env.add(name.as_str(), source.as_str()).map_err(|e| format("{}", e))
-            })
+            env.add(name.as_str(), source.as_str()).map_err(|e| format("{}", e))
+        })
     }
 
     /// The template `name` rendered with `data`.
@@ -446,8 +445,8 @@ Mailer {
     fn render<T: Serialize>(&self, name: str, data: &T): Result<String, Error> {
         let name = name.to_string()
         self.templates.lock(|env|: Result<String, Error> {
-                env.render_value<T>(name.as_str(), data).map_err(|e| Error.internal(format("{}", e).as_str()))
-            })
+            env.render_value<T>(name.as_str(), data).map_err(|e| Error.internal(format("{}", e).as_str()))
+        })
     }
 
     /// Sends `mail` now with the HTML body rendered from the template `name`.
@@ -594,13 +593,11 @@ App {
     /// ```
     fn mail(self): App {
         let mut app = self
-        app.setups.push(|r: &mut Resolver| {
-            r.factory<Mailer>(|r: &mut Resolver|: Option<Shared<Mailer>> {
-                    let mailer = configured(r)?
-                    let queue = r.resolve<Queue>("App.mail")?
-                    Option.Some(Shared.new(mailer.through(queue)))
-                })
-        })
+        app.setups.push(|r: &mut Resolver| { r.factory<Mailer>(|r: &mut Resolver|: Option<Shared<Mailer>> {
+                let mailer = configured(r)?
+                let queue = r.resolve<Queue>("App.mail")?
+                Option.Some(Shared.new(mailer.through(queue)))
+            }) })
         app.eager.push(|r: &mut Resolver| {
             let _ = r.resolve<Mailer>("the application")
         })
@@ -619,10 +616,10 @@ App {
         app.setups.push(|r: &mut Resolver| {
             let held = held.clone()
             r.factory<Mailer>(|r: &mut Resolver|: Option<Shared<Mailer>> {
-                    let mailer = held.get().lock(|m|: Option<Mailer> { mem.replace(m, Option.None) })?
-                    let queue = r.resolve<Queue>("App.mailer")?
-                    Option.Some(Shared.new(mailer.through(queue)))
-                })
+                let mailer = held.get().lock(|m|: Option<Mailer> { mem.replace(m, Option.None) })?
+                let queue = r.resolve<Queue>("App.mailer")?
+                Option.Some(Shared.new(mailer.through(queue)))
+            })
         })
         app.eager.push(|r: &mut Resolver| {
             let _ = r.resolve<Mailer>("the application")

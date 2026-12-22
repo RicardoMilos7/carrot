@@ -224,24 +224,8 @@ impl FnCx<'_> {
                 (true, None) => mk(tir::ExprKind::Variant(0, Vec::new()), result_ty.clone(), span),
             }
         };
-        // `get_all` gives an array, whose length is part of its type: the declaration has to be known here.
         if query == Query::GetAll {
-            let values: Vec<tir::Expr> = match self.annotation_subject(base, span)? {
-                Subject::Known(decl) => {
-                    let found = decl.map(|d| self.annotations_on(annotation, d)).unwrap_or_default();
-                    found.into_iter().map(|id| mk(tir::ExprKind::Const(id), value_ty.clone(), span)).collect()
-                }
-                Subject::Value(..) => {
-                    self.diags.error(
-                        Code::INVALID_ANNOTATION,
-                        span,
-                        "`get_all` needs a declaration known while compiling: the number of values is the array's length",
-                    );
-                    return Some(error_expr(span));
-                }
-            };
-            let ty = Ty::Array(Box::new(value_ty), values.len() as u64);
-            return Some(mk(tir::ExprKind::Array(values), ty, span));
+            return self.all_annotations(base, annotation, value_ty, span);
         }
         match self.annotation_subject(base, span)? {
             Subject::Known(decl) => {
@@ -249,29 +233,137 @@ impl FnCx<'_> {
                 Some(literal(found))
             }
             Subject::Value(info, decl_field) => {
-                // The arms list the uses declared so far. A library's body is kept, so the check remembers what it
-                // asked for and checks the library again with a program that writes more of them.
-                let declared = self.globals.annotation_uses.len();
-                let layer = self.globals.packages.len() - 1;
-                self.globals.value_queries.borrow_mut().push((annotation, declared, layer));
                 let mut arms: Vec<tir::Arm> = Vec::new();
-                let mut seen = Vec::new();
-                for u in self.globals.annotation_uses.iter().filter(|u| u.annotation == annotation) {
-                    if seen.contains(&u.decl) {
-                        continue;
-                    }
-                    seen.push(u.decl);
-                    arms.push(tir::Arm {
-                        pat: tir::Pat::Int(i128::from(u.decl)),
-                        guard: None,
-                        body: literal(Some(u.value)),
-                    });
+                for (decl, values) in self.annotations_by_declaration(annotation) {
+                    let body = literal(Some(values[0]));
+                    arms.push(tir::Arm { pat: tir::Pat::Int(i128::from(decl)), guard: None, body });
                 }
                 arms.push(tir::Arm { pat: tir::Pat::Wild, guard: None, body: literal(None) });
                 let decl = mk(tir::ExprKind::Field(info, decl_field), Ty::Int(IntTy::U64), span);
                 Some(mk(tir::ExprKind::Match(Box::new(decl), arms), result_ty, span))
             }
         }
+    }
+
+    /// `x.get_all<A>()` (RFL18): on a declaration the checker knows, the array `[A; N]` of its values in the order
+    /// written. On a value read at run time the number is not known while compiling, so it is only what a `for` loops
+    /// over: an `[Option<A>; K]`, `K` being the most any declaration carries, which [`Self::for_all_annotations`]
+    /// unwraps.
+    fn all_annotations(
+        &mut self,
+        base: &ast::Expr,
+        annotation: usize,
+        value_ty: Ty,
+        span: Span,
+    ) -> Option<tir::Expr> {
+        match self.annotation_subject(base, span)? {
+            Subject::Known(decl) => {
+                let found = decl.map(|d| self.annotations_on(annotation, d)).unwrap_or_default();
+                let values: Vec<tir::Expr> =
+                    found.into_iter().map(|id| mk(tir::ExprKind::Const(id), value_ty.clone(), span)).collect();
+                let ty = Ty::Array(Box::new(value_ty), values.len() as u64);
+                Some(mk(tir::ExprKind::Array(values), ty, span))
+            }
+            Subject::Value(info, decl_field) => {
+                if self.looped_query != Some(span) {
+                    self.diags.error(
+                        Code::INVALID_ANNOTATION,
+                        span,
+                        "on a value read at run time the number of values is not known while compiling, so `get_all` \
+                         works only as what a `for` loops over",
+                    );
+                    return Some(error_expr(span));
+                }
+                let uses = self.annotations_by_declaration(annotation);
+                let most = uses.iter().map(|(_, values)| values.len()).max().unwrap_or(0);
+                let option = self.globals.option_ty(value_ty.clone());
+                let ty = Ty::Array(Box::new(option.clone()), most as u64);
+                let array = |ids: &[tir::ConstId]| {
+                    let mut values = Vec::with_capacity(most);
+                    for &id in ids {
+                        let value = mk(tir::ExprKind::Const(id), value_ty.clone(), span);
+                        values.push(mk(tir::ExprKind::Variant(1, vec![(0, value)]), option.clone(), span));
+                    }
+                    values.resize_with(most, || mk(tir::ExprKind::Variant(0, Vec::new()), option.clone(), span));
+                    mk(tir::ExprKind::Array(values), ty.clone(), span)
+                };
+                let mut arms: Vec<tir::Arm> = uses
+                    .iter()
+                    .map(|(decl, ids)| tir::Arm {
+                        pat: tir::Pat::Int(i128::from(*decl)),
+                        guard: None,
+                        body: array(ids),
+                    })
+                    .collect();
+                arms.push(tir::Arm { pat: tir::Pat::Wild, guard: None, body: array(&[]) });
+                let decl = mk(tir::ExprKind::Field(info, decl_field), Ty::Int(IntTy::U64), span);
+                Some(mk(tir::ExprKind::Match(Box::new(decl), arms), ty, span))
+            }
+        }
+    }
+
+    /// The body of `for pattern in x.get_all<A>() { .. }` on a value read at run time, rewritten for the array of
+    /// options the query then gives: `if let Option.Some(pattern) = item { .. }`. `None` for every other loop.
+    pub(super) fn for_all_annotations(
+        &mut self,
+        pattern: &ast::Pattern,
+        iter: &ast::Expr,
+        body: &ast::Block,
+    ) -> Option<(ast::Pattern, ast::Block)> {
+        let ast::ExprKind::Call(callee, _) = &iter.kind else { return None };
+        let (base, Query::GetAll, Some(_)) = self.annotation_query_parts(callee, false)? else { return None };
+        // A declaration the checker knows gives the array of values itself.
+        if self.reflect_var(base).is_some()
+            || self.type_path(base).is_some()
+            || self.function_decl(base).is_some()
+            || self.qualified_type(base).is_some()
+        {
+            return None;
+        }
+        self.looped_query = Some(iter.span);
+        let span = pattern.span;
+        let ident = |name: &str| ast::Ident { name: name.to_string(), span };
+        let item = ident("__annotation");
+        let some = ast::Pattern {
+            kind: ast::PatternKind::TupleStruct(vec![ident("Option"), ident("Some")], vec![pattern.clone()]),
+            span,
+        };
+        let mut then_block = body.clone();
+        then_block.stmts.push(ast::Stmt::Expr(ast::Expr { kind: ast::ExprKind::Unit, span }));
+        let unwrapped = ast::ExprKind::IfLet {
+            pattern: some,
+            scrutinee: Box::new(ast::Expr {
+                kind: ast::ExprKind::Name { name: item.clone(), args: Vec::new() },
+                span,
+            }),
+            then_block,
+            else_expr: None,
+        };
+        let looped = ast::Block {
+            stmts: vec![ast::Stmt::Expr(ast::Expr { kind: unwrapped, span: body.span })],
+            span: body.span,
+        };
+        let pattern = ast::Pattern { kind: ast::PatternKind::Binding { name: item, mutable: false }, span };
+        Some((pattern, looped))
+    }
+
+    /// The uses of `annotation` written so far, by declaration, each in source order, for a look-up at run time. A
+    /// library's body is kept, so the check remembers what it asked for and checks the library again with a program
+    /// that writes more of them.
+    fn annotations_by_declaration(&mut self, annotation: usize) -> Vec<(u64, Vec<tir::ConstId>)> {
+        let declared = self.globals.annotation_uses.len();
+        let layer = self.globals.packages.len() - 1;
+        self.globals.value_queries.borrow_mut().push((annotation, declared, layer));
+        let mut found: Vec<(u64, Vec<tir::ConstId>)> = Vec::new();
+        let mut at = std::collections::HashMap::new();
+        for u in self.globals.annotation_uses.iter().filter(|u| u.annotation == annotation) {
+            let index = *at.entry(u.decl).or_insert_with(|| {
+                found.push((u.decl, Vec::new()));
+                found.len() - 1
+            });
+            found[index].1.push(u.value);
+        }
+        found
     }
 
     /// `has<A>()` on a declaration the checker knows, for the conditions of RFL11. `None` when the call is not one,

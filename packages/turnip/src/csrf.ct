@@ -87,7 +87,8 @@ fn sent_token(req: &Request): Option<String> {
 // The host of `scheme://host[:port]`.
 priv fn authority(origin: str): str {
     match origin.find('/') {
-        Option.Some(slash) => if origin.len() > slash + 2 { origin[slash + 2..origin.len()] } else { "" }
+        // `get`, not a slice: the header is the client's, and a slice inside a character panics.
+        Option.Some(slash) => origin.get(slash + 2, origin.len()) orelse "",
         Option.None => "",
     }
 }

@@ -8,8 +8,11 @@
 //> fn: f g
 //> type through a generic: a b c
 //> one: once 1
+//> read x: 1 2
+//> read y:
 
-// `get_all<A>()` is every value of `A` on a declaration, as an array in the order written (RFL18).
+// `get_all<A>()` is every value of `A` on a declaration, in the order written: an array where the declaration is known
+// while compiling, and what a `for` can loop over on a value read at run time (RFL18).
 
 annotation name repeatable {
     text: str,
@@ -55,6 +58,19 @@ fn names<T>(): String {
     out
 }
 
+// Not generic: `f` is read at run time, so the number of values is not part of any type. `break` and `continue`
+// are the loop's own.
+fn read(f: &FieldInfo) {
+    let mut out = String.new()
+    for v in f.get_all<num>() {
+        if v.n == 0 {
+            continue
+        }
+        out.push_str(format(" {}", v.n))
+    }
+    println("read {}:{out}", f.name)
+}
+
 fn main() {
     let all = S.get_all<name>()
     println("{}: {} {} {}", all.len(), all[0].text, all[1].text, all[2].text)
@@ -89,5 +105,9 @@ fn main() {
     println("type through a generic:{}", names<S>())
     for o in S.get_all<once>() {
         println("one: once {}", o.n)
+    }
+    let fields = S.fields
+    for i in 0..fields.len() {
+        read(&fields[i])
     }
 }

@@ -170,7 +170,8 @@ priv fn find(state: &AppState, req: &Request, path: str): Found {
 fn host_matches(pattern: str, host: str): bool {
     if pattern.starts_with("*.") {
         let suffix = pattern[1..pattern.len()]
-        return host.len() > suffix.len() && host[host.len() - suffix.len()..host.len()].eq_ignore_ascii_case(suffix)
+        return host.len() > suffix.len()
+            && (host.get(host.len() - suffix.len(), host.len()) orelse "").eq_ignore_ascii_case(suffix)
     }
     pattern.eq_ignore_ascii_case(host)
 }

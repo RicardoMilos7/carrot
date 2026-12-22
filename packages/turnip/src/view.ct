@@ -11,10 +11,9 @@ use template
 use template.{Context, Environment, Value}
 
 use app.App
-use app_state.{AppState, push_encoded}
+use app_state.push_encoded
 use auth.Identity
 use container.Resolver
-use csrf
 use csrf.{csrf_field, csrf_token}
 use errors.Error
 use flash.Flash
@@ -239,6 +238,7 @@ Views {
     /// data wins.
     ///
     /// ```
+    /// use template
     /// let _ = turnip.Views.dir("views").share("path", |req: &turnip.Request| {
     ///     Option.Some(template.Value.str(req.path()))
     /// })
@@ -352,13 +352,15 @@ priv fn find_name(env: &Environment, name: str): String {
         return name.to_string()
     }
     let with = format("{}.html", name)
-    if env.has_template(with.as_str()) { with } else { name.to_string() }
+    if env.has_template(with.as_str()) {
+        with
+    } else {
+        name.to_string()
+    }
 }
 
 priv fn functions(env: &mut Environment, routes: Shared<RwLock<Routes>>, assets: Option<StaticFiles>, prefix: str) {
-    env.function("url_for", |args: &List<Value>|: Result<Value, String> {
-        routes.get().read(|r| { url_of(r, args) })
-    })
+    env.function("url_for", |args: &List<Value>|: Result<Value, String> { routes.get().read(|r| { url_of(r, args) }) })
     let prefix = prefix.to_string()
     env.function("asset", |args: &List<Value>|: Result<Value, String> {
         if args.len() != 1 {
@@ -412,8 +414,12 @@ priv fn url_of(routes: &Routes, args: &List<Value>): Result<Value, String> {
 
 ViewEngine {
     // Parses `sources` and checks that every template they name and every function they call exists.
-    priv fn compile(&self, sources: &List<(String, String)>, required: &List<String>, problems: &mut List<String>):
-        Environment {
+    priv fn compile(
+        &self,
+        sources: &List<(String, String)>,
+        required: &List<String>,
+        problems: &mut List<String>,
+    ): Environment {
         let mut env = Environment.html()
         functions(&mut env, self.routes.clone(), self.assets.clone(), self.asset_prefix.as_str())
         for (name, source) in sources.iter() {
@@ -486,9 +492,7 @@ ViewEngine {
         }
         let env = self.compile(&sources, &List<String>.new(), &mut problems)
         let failed = problems.join("; ")
-        self.cell.write(|cell| {
-            cell.loaded = Loaded { env, sources: sources.clone(), failed: failed.clone() }
-        })
+        self.cell.write(|cell| { cell.loaded = Loaded { env, sources, failed } })
     }
 
     /// The page as text; an error says where the template is wrong.
@@ -499,7 +503,8 @@ ViewEngine {
         }
         self.fill_routes(req)
         let htmx = view.partial.len() > 0
-        let boosted = req.header("HX-Boosted") == Option.Some("true")
+        let boosted =
+            req.header("HX-Boosted") == Option.Some("true")
             || req.header("HX-History-Restore-Request") == Option.Some("true")
         let block = if view.block.len() > 0 {
             view.block.clone()
@@ -703,9 +708,7 @@ priv fn load_views(resolver: &mut Resolver, views: &Views) {
     for p in problems.iter() {
         resolver.problems.push(p.clone())
     }
-    engine.cell.write(|cell| {
-        cell.loaded = Loaded { env, sources: sources.clone(), failed: String.new() }
-    })
+    engine.cell.write(|cell| { cell.loaded = Loaded { env, sources, failed: String.new() } })
     resolver.values.insert(Shared<ViewEngine>.new(engine))
 }
 

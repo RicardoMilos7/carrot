@@ -36,12 +36,24 @@ struct Environment {
 Environment {
     /// An environment for HTML: every interpolation is escaped for its context (`spec/template.md`, TP8).
     fn html(): Environment {
-        Environment { templates: List<Template>.new(), html: true, strict: true, dir: Option.None, functions: List<Function>.new() }
+        Environment {
+            templates: List<Template>.new(),
+            html: true,
+            strict: true,
+            dir: Option.None,
+            functions: List<Function>.new(),
+        }
     }
 
     /// An environment for plain text: nothing is escaped.
     fn text(): Environment {
-        Environment { templates: List<Template>.new(), html: false, strict: true, dir: Option.None, functions: List<Function>.new() }
+        Environment {
+            templates: List<Template>.new(),
+            html: false,
+            strict: true,
+            dir: Option.None,
+            functions: List<Function>.new(),
+        }
     }
 
     /// Adds a function templates call as `name(a, b)`. Its `Err` fails the render at the call. A function of that

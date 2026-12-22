@@ -1091,3 +1091,32 @@ test "in-process subprotocol negotiation" {
     client.close(CloseCode.Normal, "bye").unwrap()
     let _ = server_task.join()
 }
+
+test "try_recv gives nothing when the read limit passes, and the connection goes on" {
+    let server = WsServer.bind("127.0.0.1:0").unwrap()
+    let addr = server.local_addr()
+    let go = Channel<bool>.bounded(1)
+    let told = go.clone()
+
+    let server_task = spawn(|| {
+        let mut ws = server.accept().unwrap()
+        let _ = told.recv()
+        ws.send_text("late").unwrap()
+        let _ = ws.recv()
+    })
+
+    let client = connect(format("ws://{}/", addr).as_str()).unwrap()
+    let (receiver, sender) = client.split()
+    let mut receiver = receiver
+    let mut sender = sender
+    receiver.set_read_timeout(Option.Some(Duration.from_millis(20)))
+    assert(receiver.try_recv().unwrap().is_none())?
+    let _ = go.send(true)
+    let mut got = Option<Message>.None
+    while got.is_none() {
+        got = receiver.try_recv().unwrap()
+    }
+    assert_eq(got, Option.Some(Message.Text("late".to_string())))?
+    sender.close(CloseCode.Normal, "done").unwrap()
+    let _ = server_task.join()
+}

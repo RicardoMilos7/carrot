@@ -65,7 +65,8 @@ Rooms<T> where T: Send {
 /// large message as `Shared<String>`.
 ///
 /// ```
-/// let hub = turnip.Hub<String>.new(8, turnip.SlowPolicy.DropOldest)
+/// use turnip.{Hub, SlowPolicy}
+/// let hub = Hub<String>.new(8, SlowPolicy.DropOldest)
 /// let ada = hub.join("lobby")
 /// assert_eq(hub.publish("lobby", "hi".to_string()), 1)
 /// assert_eq(ada.try_recv(), Option.Some("hi".to_string()))
@@ -84,7 +85,8 @@ Hub<T> where T: Send + Clone {
     /// A hub whose members each queue at most `capacity` messages (at least one).
     ///
     /// ```
-    /// let _ = turnip.Hub<u32>.new(16, turnip.SlowPolicy.Disconnect)
+    /// use turnip.{Hub, SlowPolicy}
+    /// let _ = Hub<u32>.new(16, SlowPolicy.Disconnect)
     /// ```
     fn new(capacity: usize, policy: SlowPolicy): Hub<T> {
         let rooms = Rooms<T> { names: List<String>.new(), seats: List<List<Seat<T>>>.new(), next: 0 }
@@ -98,7 +100,8 @@ Hub<T> where T: Send + Clone {
     /// A new member of `room`. It leaves when it is dropped.
     ///
     /// ```
-    /// let hub = turnip.Hub<u32>.new(1, turnip.SlowPolicy.DropNewest)
+    /// use turnip.{Hub, SlowPolicy}
+    /// let hub = Hub<u32>.new(1, SlowPolicy.DropNewest)
     /// {
     ///     let _member = hub.join("a")
     ///     assert_eq(hub.count("a"), 1)
@@ -110,26 +113,27 @@ Hub<T> where T: Send + Clone {
         let theirs = queue.clone()
         let name = room.to_string()
         let id = self.rooms.get().lock(|r: &mut Rooms<T>|: u64 {
-            r.next += 1
-            let id = r.next
-            let i = match r.index(name.as_str()) {
-                Option.Some(i) => i,
-                Option.None => {
-                    r.names.push(name.clone())
-                    r.seats.push(List<Seat<T>>.new())
-                    r.names.len() - 1
+                r.next += 1
+                let id = r.next
+                let i = match r.index(name.as_str()) {
+                    Option.Some(i) => i,
+                    Option.None => {
+                        r.names.push(name.clone())
+                        r.seats.push(List<Seat<T>>.new())
+                        r.names.len() - 1
+                    }
                 }
-            }
-            r.seats[i].push(Seat<T> { id, queue: theirs.clone() })
-            id
-        })
+                r.seats[i].push(Seat<T> { id, queue: theirs.clone() })
+                id
+            })
         Member<T> { rooms: self.rooms.clone(), room: room.to_string(), id, queue }
     }
 
     /// Queues `message` for every member of `room` and says for how many it was queued. It never waits.
     ///
     /// ```
-    /// let hub = turnip.Hub<u32>.new(1, turnip.SlowPolicy.DropNewest)
+    /// use turnip.{Hub, SlowPolicy}
+    /// let hub = Hub<u32>.new(1, SlowPolicy.DropNewest)
     /// assert_eq(hub.publish("empty", 1), 0)
     /// ```
     fn publish(&self, room: str, message: T): usize {
@@ -137,14 +141,14 @@ Hub<T> where T: Send + Clone {
         let wanted = name.clone()
         // Only the handles are copied under the lock.
         let seats = self.rooms.get().lock(|r: &mut Rooms<T>|: List<(u64, Channel<T>)> {
-            let mut out = List<(u64, Channel<T>)>.new()
-            if let Option.Some(i) = r.index(wanted.as_str()) {
-                for seat in r.seats[i].iter() {
-                    out.push((seat.id, seat.queue.clone()))
+                let mut out = List<(u64, Channel<T>)>.new()
+                if let Option.Some(i) = r.index(wanted.as_str()) {
+                    for seat in r.seats[i].iter() {
+                        out.push((seat.id, seat.queue.clone()))
+                    }
                 }
-            }
-            out
-        })
+                out
+            })
         let mut delivered: usize = 0
         for (id, queue) in seats.iter() {
             let mut waiting = message.clone()
@@ -181,22 +185,24 @@ Hub<T> where T: Send + Clone {
     /// How many members `room` has.
     ///
     /// ```
-    /// assert_eq(turnip.Hub<u32>.new(1, turnip.SlowPolicy.DropNewest).count("x"), 0)
+    /// use turnip.{Hub, SlowPolicy}
+    /// assert_eq(Hub<u32>.new(1, SlowPolicy.DropNewest).count("x"), 0)
     /// ```
     fn count(&self, room: str): usize {
         let name = room.to_string()
         self.rooms.get().lock(|r: &mut Rooms<T>|: usize {
-            match r.index(name.as_str()) {
-                Option.Some(i) => r.seats[i].len(),
-                Option.None => 0,
-            }
-        })
+                match r.index(name.as_str()) {
+                    Option.Some(i) => r.seats[i].len(),
+                    Option.None => 0,
+                }
+            })
     }
 
     /// The rooms that have members.
     ///
     /// ```
-    /// assert_eq(turnip.Hub<u32>.new(1, turnip.SlowPolicy.DropNewest).room_names().len(), 0)
+    /// use turnip.{Hub, SlowPolicy}
+    /// assert_eq(Hub<u32>.new(1, SlowPolicy.DropNewest).room_names().len(), 0)
     /// ```
     fn room_names(&self): List<String> {
         self.rooms.get().lock(|r: &mut Rooms<T>|: List<String> { r.names.clone() })
@@ -205,7 +211,8 @@ Hub<T> where T: Send + Clone {
     /// Removes every member of `room`: each reads what it has queued and then finds its queue closed.
     ///
     /// ```
-    /// let hub = turnip.Hub<u32>.new(1, turnip.SlowPolicy.DropNewest)
+    /// use turnip.{Hub, SlowPolicy}
+    /// let hub = Hub<u32>.new(1, SlowPolicy.DropNewest)
     /// let member = hub.join("x")
     /// hub.close_room("x")
     /// assert_eq(member.recv(), Option.None)
@@ -213,14 +220,14 @@ Hub<T> where T: Send + Clone {
     fn close_room(&self, room: str) {
         let name = room.to_string()
         self.rooms.get().lock(|r: &mut Rooms<T>| {
-            if let Option.Some(i) = r.index(name.as_str()) {
-                for seat in r.seats[i].iter() {
-                    seat.queue.close()
+                if let Option.Some(i) = r.index(name.as_str()) {
+                    for seat in r.seats[i].iter() {
+                        seat.queue.close()
+                    }
+                    let _ = r.seats.remove(i)
+                    let _ = r.names.remove(i)
                 }
-                let _ = r.seats.remove(i)
-                let _ = r.names.remove(i)
-            }
-        })
+            })
     }
 }
 
@@ -248,7 +255,8 @@ Member<T> where T: Send {
     /// Waits for the next message; `None` when the member was removed and its queue is empty.
     ///
     /// ```
-    /// let hub = turnip.Hub<u32>.new(2, turnip.SlowPolicy.DropNewest)
+    /// use turnip.{Hub, SlowPolicy}
+    /// let hub = Hub<u32>.new(2, SlowPolicy.DropNewest)
     /// let member = hub.join("a")
     /// let _ = hub.publish("a", 3)
     /// assert_eq(member.recv(), Option.Some(3))
@@ -260,7 +268,8 @@ Member<T> where T: Send {
     /// `recv` with a time limit.
     ///
     /// ```
-    /// let member = turnip.Hub<u32>.new(1, turnip.SlowPolicy.DropNewest).join("a")
+    /// use turnip.{Hub, SlowPolicy}
+    /// let member = Hub<u32>.new(1, SlowPolicy.DropNewest).join("a")
     /// assert(match member.recv_timeout(Duration.from_millis(1)) {
     ///     TryRecv.Empty => true,
     ///     else => false,
@@ -273,7 +282,8 @@ Member<T> where T: Send {
     /// The next message if one is queued.
     ///
     /// ```
-    /// assert(turnip.Hub<u32>.new(1, turnip.SlowPolicy.DropNewest).join("a").try_recv().is_none())
+    /// use turnip.{Hub, SlowPolicy}
+    /// assert(Hub<u32>.new(1, SlowPolicy.DropNewest).join("a").try_recv().is_none())
     /// ```
     fn try_recv(&self): Option<T> {
         match self.queue.try_recv() {
@@ -315,8 +325,10 @@ Hub<String> : Broadcaster {
 /// Members join the hub. While Redis cannot be reached nothing is delivered, and it reconnects.
 ///
 /// ```
-/// fn start(config: redis.Config): turnip.Hub<String> {
-///     let hub = turnip.Hub<String>.new(64, turnip.SlowPolicy.DropOldest)
+/// use redis
+/// use turnip.{Hub, SlowPolicy}
+/// fn start(config: redis.Config): Hub<String> {
+///     let hub = Hub<String>.new(64, SlowPolicy.DropOldest)
 ///     let _sender = turnip.RedisBroadcaster.start(config, "chat:", hub.clone())
 ///     hub
 /// }
@@ -335,7 +347,9 @@ RedisBroadcaster {
     /// Starts the subscription task and returns the publisher. Dropping it stops the task.
     ///
     /// ```
-    /// fn f(config: redis.Config, hub: turnip.Hub<String>): turnip.RedisBroadcaster {
+    /// use redis
+    /// use turnip.{Hub}
+    /// fn f(config: redis.Config, hub: Hub<String>): turnip.RedisBroadcaster {
     ///     turnip.RedisBroadcaster.start(config, "chat:", hub)
     /// }
     /// ```
@@ -344,10 +358,8 @@ RedisBroadcaster {
         let stopped = stop.clone()
         let listener = config.clone()
         let pattern = format("{}*", prefix)
-        let strip = prefix.len()
-        let _ = spawn(|| {
-            listen(listener, pattern, strip, hub, stopped)
-        })
+        let stem = prefix.to_string()
+        let _ = spawn(|| { listen(listener, pattern, stem, hub, stopped) })
         RedisBroadcaster {
             config,
             prefix: prefix.to_string(),
@@ -357,7 +369,7 @@ RedisBroadcaster {
     }
 }
 
-priv fn listen(config: redis.Config, pattern: String, strip: usize, hub: Hub<String>, stop: Shared<AtomicBool>) {
+priv fn listen(config: redis.Config, pattern: String, prefix: String, hub: Hub<String>, stop: Shared<AtomicBool>) {
     while !stop.get().load() {
         let mut patterns = List<String>.new()
         patterns.push(pattern.clone())
@@ -367,8 +379,8 @@ priv fn listen(config: redis.Config, pattern: String, strip: usize, hub: Hub<Str
                 while !stop.get().load() {
                     match client.next_message(Option.Some(Duration.from_millis(500))) {
                         Result.Ok(message) => {
-                            if message.channel.len() >= strip {
-                                let room: str = message.channel.as_str()[strip..message.channel.len()]
+                            // A prefix holding a `*` or `[` matches more than itself, so it is checked again.
+                            if let Option.Some(room) = message.channel.as_str().strip_prefix(prefix.as_str()) {
                                 let _ = hub.publish(room, message.text())
                             }
                         }
@@ -392,21 +404,21 @@ RedisBroadcaster : Broadcaster {
         let channel = format("{}{}", self.prefix, room)
         let config = self.config.clone()
         self.client.get().lock(|held: &mut Option<redis.Client>|: Result<(), String> {
-            if held.is_none() {
-                match redis.Client.connect(&config) {
-                    Result.Ok(client) => *held = Option.Some(client),
-                    Result.Err(e) => return Result.Err(format("{}", e)),
+                if held.is_none() {
+                    match redis.Client.connect(&config) {
+                        Result.Ok(client) => *held = Option.Some(client),
+                        Result.Err(e) => return Result.Err(format("{}", e)),
+                    }
                 }
-            }
-            let mut client = held.take().unwrap()
-            match client.publish(channel.as_str(), message) {
-                Result.Ok(_) => {
-                    *held = Option.Some(client)
-                    Result.Ok(())
+                let mut client = held.take().unwrap()
+                match client.publish(channel.as_str(), message) {
+                    Result.Ok(_) => {
+                        *held = Option.Some(client)
+                        Result.Ok(())
+                    }
+                    Result.Err(e) => Result.Err(format("{}", e)),
                 }
-                Result.Err(e) => Result.Err(format("{}", e)),
-            }
-        })
+            })
     }
 }
 

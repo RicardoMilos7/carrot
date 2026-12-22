@@ -1,11 +1,12 @@
 // Mail (TN19): the transports, the configuration, templates, and SMTP against `email`'s test server.
 
-use email
 use testing.TestClient
+
+use email
 
 use app.App
 use appconfig
-use mail.{Email, Mailer, SmtpSecurity, SmtpTransport, MailTransport}
+use mail.{Email, MailTransport, Mailer, SmtpSecurity, SmtpTransport}
 
 test "SMTP delivers to a server with blind copies only in the envelope" {
     let mut server = email.TestServer.start()?

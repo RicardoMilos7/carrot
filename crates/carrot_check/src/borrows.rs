@@ -518,24 +518,17 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Ends the loans a statement created that only bindings of its own inner scopes hold: an `if let` or `match`
-    /// arm, or a block's `let`, inside it. They are out of scope after it, also when it is nested and shares the
-    /// top-level index of the statements that follow it (RF2). A statement that stores into a view held outside
-    /// keeps them.
+    /// Ends the loans an expression statement of type `()` created that only bindings of its own inner scopes hold:
+    /// an `if let` or `match` arm, or a block's `let`, inside it. They are out of scope after it, also when it is
+    /// nested and shares the top-level index of the statements that follow it (RF2). A statement that stores into a
+    /// view held outside keeps them, and so does a `let`: what it binds is judged by the closed-read rule.
     fn end_scoped_loans(&mut self, stmt: &tir::Stmt, start: usize) {
-        if self.loans.len() == start {
+        let tir::Stmt::Expr(e) = stmt else { return };
+        if self.loans.len() == start || e.ty != Ty::Unit {
             return;
         }
         let mut inner = InnerBindings { locals: self.locals, bound: Vec::new(), stored: Vec::new() };
-        match stmt {
-            tir::Stmt::Let(_, init, else_block) => {
-                inner.expr(init);
-                if let Some(else_block) = else_block {
-                    inner.block(else_block);
-                }
-            }
-            tir::Stmt::Expr(e) => inner.expr(e),
-        }
+        inner.expr(e);
         let InnerBindings { bound, stored, .. } = inner;
         if stored.iter().any(|root| !bound.contains(root)) {
             return;

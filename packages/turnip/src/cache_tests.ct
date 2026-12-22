@@ -7,10 +7,10 @@ use db
 use redis
 
 use cache_redis.RedisCache
-use jobs_tests
 use cache_store.{Cache, CacheBackend, MemoryCache}
 use clock.Clock
 use errors.Error
+use jobs_tests
 
 priv fn second(): Duration {
     Duration.from_secs(1)
@@ -116,4 +116,26 @@ test "the redis cache writes values with a ttl and deletes by tag" {
     assert_eq(commands[2].as_str(), "SADD c:t:t c:v:a")?
     assert_eq(commands[5].as_str(), "SMEMBERS c:t:t")?
     assert_eq(commands[6].as_str(), "DEL c:v:a")?
+}
+
+test "a stored entry that is not one of the cache's is a miss, whatever it holds" {
+    let store = MemoryCache.new(10, 10000, Clock.manual(0))
+    let odd = [
+        "",
+        "é",
+        "é\né",
+        "\n",
+        "18446744073709551615\n1",
+        "9223372036854775807\n\"é\"x",
+        "-9223372036854775808\n",
+        "12\n\u{1F980}",
+    ]
+    for (n, text) in odd.iter().enumerate() {
+        let key = format("k{}é", n)
+        store.store(key.as_str(), text, 1000, List<String>.new().as_slice()).unwrap()
+    }
+    let cache = Cache.new<MemoryCache>(store, Clock.manual(0))
+    for n in 0..odd.len() {
+        assert(cache.get<u64>(format("k{}é", n).as_str()).is_none(), "{}", n)?
+    }
 }

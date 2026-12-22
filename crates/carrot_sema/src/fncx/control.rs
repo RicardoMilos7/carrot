@@ -356,6 +356,11 @@ impl FnCx<'_> {
             let kind = tir::ExprKind::ForRange { var, lo: Box::new(lo), hi: Box::new(hi), inclusive: *inclusive, body };
             return Self::with_label(label, mk(kind, Ty::Unit, span));
         }
+        let rewritten = self.for_all_annotations(pattern, iter, body);
+        let (pattern, body) = match &rewritten {
+            Some((pattern, body)) => (pattern, body),
+            None => (pattern, body),
+        };
         let iterable = self.expr(iter, None);
         // An `impl Interface` value iterates through its concrete value (`fncx/opaque.rs`).
         let mut iterable = self.open_opaque_for_loop(iterable);

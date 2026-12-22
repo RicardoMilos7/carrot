@@ -1,7 +1,7 @@
 //@ compile-fail
 
-// `get_all` needs the declaration while compiling, because the number of values is the array's length, and it takes
-// no arguments and an annotation that is in scope (RFL18).
+// `get_all` takes no arguments and an annotation that is in scope, and on a value read at run time it is only
+// what a `for` loops over (RFL18).
 
 annotation name repeatable {
     text: str,

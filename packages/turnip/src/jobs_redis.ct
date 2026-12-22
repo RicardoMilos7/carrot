@@ -53,9 +53,7 @@ RedisJobStore {
     priv fn script(&self, source: str, keys: List<String>, args: List<String>): Result<redis.Reply, String> {
         let script = redis.Script.new(source)
         let mut conn = self.pool.get().map_err(|e| format("{}", e))?
-        conn.conn()
-            .run_script(&script, keys.as_slice(), args.as_slice())
-            .map_err(|e: DbError| { format("{}", e) })
+        conn.conn().run_script(&script, keys.as_slice(), args.as_slice()).map_err(|e: DbError| { format("{}", e) })
     }
 
     // Ends or moves attempt `attempts` of job `id` of `queue`.

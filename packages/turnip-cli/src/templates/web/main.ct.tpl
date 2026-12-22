@@ -1,17 +1,16 @@
 use turnip.{App, MemorySessionStore, SessionLayer, StaticFiles, Views}
+
+use note_service.NoteService
 use note_store.NoteStore
 use notes_controller.Notes
-use note_service.NoteService
 
 // The templates and files are part of the program. In the `dev` profile templates are read again when they change.
 priv fn views(): Views {
-    Views
-        .embedded([
-            ("layout.html", embed("views/layout.html")),
-            ("index.html", embed("views/index.html")),
-        ])
-        .reload_from("src/views")
-        .assets("/assets", assets())
+    let pages = [
+        ("layout.html", embed("views/layout.html")),
+        ("index.html", embed("views/index.html")),
+    ]
+    Views.embedded(pages).reload_from("src/views").assets("/assets", assets())
 }
 
 priv fn assets(): StaticFiles {

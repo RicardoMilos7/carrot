@@ -3,15 +3,16 @@
 
 use std.channel.Channel
 use std.sync.Mutex
+use testing.TestClient
 
 use json
 use redis
-use testing.TestClient
 
 use app.App
 use clock.Clock
 use errors.Error
-use jobs.{Job, JobContext, JobOptions, JobRecord, JobStore, MemoryJobStore, Queue, start_workers}
+use jobs.{Job, JobContext, JobOptions, JobRecord, JobStore, MemoryJobStore}
+use jobs_queue.{Queue, start_workers}
 use jobs_redis.RedisJobStore
 use mail.{Email, Mailer}
 
@@ -54,11 +55,7 @@ priv fn attempts_of(client: &TestClient): List<u32> {
 }
 
 priv fn flaky_app(clock: Clock, fail_until: u32): TestClient {
-    let app = App
-        .new()
-        .provide(clock)
-        .provide(Attempts { seen: Mutex.new(List<u32>.new()), fail_until })
-        .job<Flaky>()
+    let app = App.new().provide(clock).provide(Attempts { seen: Mutex.new(List<u32>.new()), fail_until }).job<Flaky>()
     TestClient.new(app)
 }
 
@@ -159,9 +156,9 @@ test "workers started on the queue run jobs and stop drains them" {
     let done = Channel<u8>.bounded(8)
     let out = done.clone()
     queue.get().register_raw("k", JobOptions.new(), |_p: str, _c: &JobContext|: Result<(), Error> {
-        let _ = out.send(1)
-        Result.Ok(())
-    })
+            let _ = out.send(1)
+            Result.Ok(())
+        })
     queue.get().concurrency("default", 2)
     for _ in 0..3 {
         let _ = queue.get().push_raw("k", JobOptions.new(), "", Duration.from_millis(0), "")?
@@ -288,4 +285,36 @@ test "the redis job store sends its scripts and reads a reserved job back" {
     assert(seen[1].starts_with("EVALSHA "), "{}", seen[1])?
     assert(seen[2].contains(" 1 j:queue:mail 10 110 j:job:"), "{}", seen[2])?
     assert_eq(seen[3].as_str(), "ZCARD j:queue:mail")?
+}
+
+test "a stored payload that does not decode fails the job and never panics" {
+    let clock = Clock.manual(0)
+    let queue = Queue.memory(clock)
+    queue.register<Flaky>()
+    for payload in ["", "é", "{{\"id\":18446744073709551616}}", "{{\"id\":\"\u{1F980}\"}}", "{{"] {
+        let _ = queue.push_raw(Flaky.name, JobOptions.new().attempts(1), payload, Duration.from_millis(0), "é").unwrap()
+        assert_eq(queue.work_off(), 1)?
+    }
+    let _ = queue.push_raw("é-unknown", JobOptions.new(), "é", Duration.from_millis(0), "").unwrap()
+    assert_eq(queue.work_off(), 1)?
+    assert_eq(queue.failed().unwrap().len(), 6)?
+}
+
+test "redis replies of the wrong shape or with non-ASCII data are errors or nothing" {
+    let hello = "%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n".to_string()
+    for (reply, expected) in [
+        ("*1\r\n:1\r\n".to_string(), "none"),
+        ("*0\r\n".to_string(), "none"),
+        (":18\r\n".to_string(), "none"),
+        (format("*3\r\n{}:-1\r\n{}", bulk("é"), bulk("é")), "error"),
+    ] {
+        let seen = scripted([hello.clone(), reply.clone()].to_list(), |config: redis.Config| {
+            let got = RedisJobStore.new(config, "é:").reserve("é", 9223372036854000000, 1000)
+            match got {
+                Result.Ok(found) => assert(found.is_none() && expected == "none"),
+                Result.Err(_) => assert_eq(expected, "error"),
+            }
+        })
+        assert_eq(seen.len(), 2)?
+    }
 }

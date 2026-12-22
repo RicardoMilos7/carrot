@@ -3,6 +3,7 @@
 
 use std.marker.{Send, Sync}
 use std.serialize.{Deserialize, Serialize}
+use testing.TestClient
 
 use json
 
@@ -14,10 +15,10 @@ use container.{Resolver, Service}
 use dispatch.Handler
 use errors.Error
 use events.{Events, on_event}
-use jobs.{Job, JobContext, JobOptions, Queue, start_workers}
+use jobs.{Job, JobContext, JobOptions}
+use jobs_queue.{Queue, start_workers}
 use schedule.{Schedule, Scheduler, check_scheduled, outcome, scheduled, start_scheduler}
 use signals
-use testing.TestClient
 
 // The `Shared<T>` of the container, made with `make` when nothing provides one.
 priv fn shared_of<T>(r: &mut Resolver, make: Fn(&mut Resolver): T): Shared<T> {
@@ -131,17 +132,22 @@ fn register_background<T: Service>(r: &mut Resolver) {
                 }
                 let held = service.clone()
                 let name = format("{}.{}", T.name, m.name)
-                if let Result.Err(why) = scheduler.get().add(
-                    name.as_str(),
-                    spec,
-                    || { outcome<m.Return>(held.get().{m.name}()) },
-                ) {
+                if let Result.Err(why) = scheduler
+                    .get()
+                    .add(
+                        name.as_str(),
+                        spec,
+                        || { outcome<m.Return>(held.get().{m.name}()) },
+                    ) {
                     r.problems.push(why)
                 }
             }
         }
         if m.has<on_event>() {
-            const assert(m.receiver == Receiver.Ref && m.arity == 1, "an `#[on_event]` method is `fn name(&self, event: &E)`")
+            const assert(
+                m.receiver == Receiver.Ref && m.arity == 1,
+                "an `#[on_event]` method is `fn name(&self, event: &E)`",
+            )
             const assert(m.is_pub, "an `#[on_event]` method cannot be `priv`")
             if let Option.Some(service) = r.resolve<T>("the events") {
                 let events = shared_of<Events>(r, |_r: &mut Resolver|: Events { Events.new() })
@@ -160,7 +166,12 @@ fn register_background<T: Service>(r: &mut Resolver) {
                             r,
                             |_r: &mut Resolver|: Queue { Queue.memory(Clock.system()) },
                         )
-                        queued_listener<p.Type>(&events, queue, format("event:{}:{}.{}", p.type_name, T.name, m.name), call)
+                        queued_listener<p.Type>(
+                            &events,
+                            queue,
+                            format("event:{}:{}.{}", p.type_name, T.name, m.name),
+                            call,
+                        )
                     } else {
                         events.get().on<p.Type>(call)
                     }
@@ -177,25 +188,33 @@ priv fn queued_listener<E: Serialize + Deserialize>(
     kind: String,
     call: Fn(&E): Result<(), String>,
 ) {
-    queue.get().register_raw(
-        kind.as_str(),
-        JobOptions.new(),
-        |payload: str, _ctx: &JobContext|: Result<(), Error> {
-            match json.from_str<E>(payload) {
-                Result.Ok(event) => call(&event).map_err(|why| Error.internal(why.as_str())),
-                Result.Err(why) => Result.Err(Error.internal(format("the event does not decode: {}", why).as_str())),
-            }
-        },
-    )
-    events.get().on<E>(
-        |event: &E|: Result<(), String> {
-            let payload = json.to_string(event).map_err(|why| format("{}", why))?
-            match queue.get().push_raw(kind.as_str(), JobOptions.new(), payload.as_str(), Duration.from_millis(0), "") {
-                Result.Ok(_) => Result.Ok(()),
-                Result.Err(why) => Result.Err(format("{}", why)),
-            }
-        },
-    )
+    queue
+        .get()
+        .register_raw(
+            kind.as_str(),
+            JobOptions.new(),
+            |payload: str, _ctx: &JobContext|: Result<(), Error> {
+                match json.from_str<E>(payload) {
+                    Result.Ok(event) => call(&event).map_err(|why| Error.internal(why.as_str())),
+                    Result.Err(why) => Result.Err(
+                        Error.internal(format("the event does not decode: {}", why).as_str()),
+                    ),
+                }
+            },
+        )
+    events
+        .get()
+        .on<E>(
+            |event: &E|: Result<(), String> {
+                let payload = json.to_string(event).map_err(|why| format("{}", why))?
+                match queue
+                    .get()
+                    .push_raw(kind.as_str(), JobOptions.new(), payload.as_str(), Duration.from_millis(0), "") {
+                    Result.Ok(_) => Result.Ok(()),
+                    Result.Err(why) => Result.Err(format("{}", why)),
+                }
+            },
+        )
 }
 
 App {

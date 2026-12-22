@@ -3,6 +3,20 @@
 version = 1
 
 [[package]]
+name = "charset"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:f7c9f40c81600c4bc36cb97c6b6a32b6d754b26701740a9eb76f8ae740800140"
+dependencies = []
+
+[[package]]
+name = "compress"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:82bba88caaf29e4e297b1a2e8209ace2a37ed501daf1d318680b829be8d716c8"
+dependencies = []
+
+[[package]]
 name = "config"
 version = "0.1.0"
 source = "official"
@@ -10,10 +24,24 @@ checksum = "sha256:e703a2a76fc1da0058cd67ea2591c33dae37301819c3a019cb4ca8728a918
 dependencies = ["dotenv", "ini", "toml"]
 
 [[package]]
+name = "cron"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:f1c6d5fbc191feb22f239478a1e55e60e560935c8e222fb6ef385530bbe37bb3"
+dependencies = ["datetime"]
+
+[[package]]
 name = "crypto"
 version = "0.1.0"
 source = "official"
 checksum = "sha256:1958bbcf3b6ad0853e38b76a91ae37cb28492f252dc226eb54a4d2c53ff123bd"
+dependencies = []
+
+[[package]]
+name = "datetime"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:2cfbe6f8fe69a3af3d9c08a8230d94f52a9f2e3271e6042fa550f4141bc40ce8"
 dependencies = []
 
 [[package]]
@@ -24,6 +52,13 @@ checksum = "sha256:c6c4d9d3caf814f2e63c978b8205bfec91af112b60c9397948becb4a8ce32
 dependencies = ["crypto"]
 
 [[package]]
+name = "dbnet"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:d49f1c21af8e820b512131b0446073b4a49f92cdf2f94b0a8a830ffd4a8f4a28"
+dependencies = ["crypto", "db", "tls"]
+
+[[package]]
 name = "dotenv"
 version = "0.1.0"
 source = "official"
@@ -31,16 +66,44 @@ checksum = "sha256:1b6a40691d6b457e2e5be0e0d9709ab3b14970833fafadc83bb9e4e76c186
 dependencies = []
 
 [[package]]
+name = "email"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:a371f7de7f344d6a5c77845ef1f02264e67828082c7e3f09490676877cdc6fee"
+dependencies = ["datetime", "mime", "tls", "x509"]
+
+[[package]]
+name = "grpc"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:16bbaa567b7c410e49235cb041dc2e64c81aaa9b46a330b18d291fdb5d54ccff"
+dependencies = ["compress", "http", "protobuf"]
+
+[[package]]
 name = "hello"
 version = "0.1.0"
 dependencies = ["turnip"]
 
 [[package]]
+name = "html"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:226823169aa29f97372ea190267dc6d40222c0b3989030b46c84e55a952f7ccb"
+dependencies = []
+
+[[package]]
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:f787828e3852657fb9abc73935b9662226aa7ddcb99403e31207f0cdeb771546"
+checksum = "sha256:f41c9f8a6190f2008cb78c0df45b7ab4d76ffbe17b6cf841fe86f1b1c2b6b600"
 dependencies = ["proxy", "quic", "tls"]
+
+[[package]]
+name = "i18n"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:a120a79e1f3c136dcfc5f651c076daacbc74d98f939e9e1cfa062b582a4e97ff"
+dependencies = ["datetime", "unicode"]
 
 [[package]]
 name = "ini"
@@ -57,10 +120,24 @@ checksum = "sha256:cd69ebc392d655a399de07bfe2ee5ebee27bfb6061f8c5bfd8e177b24a040
 dependencies = []
 
 [[package]]
+name = "jwt"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:14a3ff9c548990d74ec02f6ee0dbd79c51b4c65093d5702fe1798b3cd717e554"
+dependencies = ["crypto", "json", "x509"]
+
+[[package]]
 name = "linux"
 version = "0.1.0"
 source = "official"
 checksum = "sha256:fcbc3e138a0f60ada078f2476a2a339cbba8b887217a8c15bc843bf55ca7a44a"
+dependencies = []
+
+[[package]]
+name = "log"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:5df1674851ddb4444a41297ee13f7c0dfd85ca6eab855addf9885f5c05f70f39"
 dependencies = []
 
 [[package]]
@@ -71,9 +148,37 @@ checksum = "sha256:2db8f287bc12648d55e8024656708af4002e30deeea3a514bbc83658492ed
 dependencies = []
 
 [[package]]
+name = "metrics"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:af2310cfcf3f42c35bc2ab41db76cc994a334ec4e0cba8a214d04ecb10b0e3b0"
+dependencies = ["grpc", "http", "log", "protobuf"]
+
+[[package]]
+name = "mime"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:8036bfc277fe9b72834adebdb59ec691ad179ba147ec8b2bb2de03c4649cb419"
+dependencies = ["tempfile"]
+
+[[package]]
+name = "oauth"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:faafc21037c47bd49ca4f3048b569d70e013deb8d6866654f89de6525b66b066"
+dependencies = ["crypto", "http", "json", "jwt", "url"]
+
+[[package]]
 name = "openssl_link"
 version = "0.1.0"
 dependencies = []
+
+[[package]]
+name = "protobuf"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:8a1da96c4c7dd14cfae1867a971dd2a41b6db8b1235ceb8e7699f8927e79090d"
+dependencies = ["json"]
 
 [[package]]
 name = "proxy"
@@ -97,11 +202,32 @@ checksum = "sha256:c59b9b7d0ed325d676700bf67a5b196ee78921f9c48154052db62e9f8a992
 dependencies = []
 
 [[package]]
+name = "redis"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:17a9046bf0fb1b63c1f6a9dcbee960f71a693c7080721f43ec150f1e6c9caab7"
+dependencies = ["crypto", "db", "dbnet"]
+
+[[package]]
+name = "regex"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:27eeebbf818647a5cb4785ffa49ce28b2f34e75e805f8186a6c2fd9014bc0d37"
+dependencies = []
+
+[[package]]
 name = "tempfile"
 version = "0.1.0"
 source = "official"
 checksum = "sha256:1b9502e007bdcdc3d34db6978d4e493ac647cf9175a75f09b8c1fc302b0b82a8"
 dependencies = ["linux", "macos", "windows"]
+
+[[package]]
+name = "template"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:0d5d9029705c7c2eae65a486fd5226d0522ff2323c27b39e2907cb378236ea76"
+dependencies = ["html", "json"]
 
 [[package]]
 name = "tls"
@@ -121,8 +247,22 @@ dependencies = []
 name = "turnip"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:f9a5ec491210a6f454da0b2450a127b2520dc5c746270f26aa0b6b0bea1a97b4"
-dependencies = ["config", "db", "dotenv", "http", "json", "tempfile", "tls", "uuid"]
+checksum = "sha256:cb9123d7c01c099e89452d24be26f15497c717933ba1e4b592f06ab1f2afefb8"
+dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "tempfile", "template", "tls", "url", "uuid", "websocket"]
+
+[[package]]
+name = "unicode"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:7cbd933aece6db69ba2c412b19199dd0fcfcbfd4a217f430a619ae4a18be5701"
+dependencies = []
+
+[[package]]
+name = "url"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:caf9524102930d21d4294b33adc58b3fc9c1f092d1f2d87e369be26cd400d388"
+dependencies = ["json"]
 
 [[package]]
 name = "uuid"
@@ -132,8 +272,22 @@ checksum = "sha256:2ef28afe0e3b4b8bc9be8502ef4eca4a112a3b8b5cf0617d2037bf9307bfd
 dependencies = ["crypto", "rand"]
 
 [[package]]
+name = "websocket"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:42db6ef91b3347a79461cd0947299cec6c8060fd29edbc38836826523f886384"
+dependencies = ["crypto", "http", "tls", "url"]
+
+[[package]]
 name = "windows"
 version = "0.1.0"
 source = "official"
 checksum = "sha256:b6c69298185ff7940027d32f442333df25fe87be8e7f4e6b2e3dbbe46f393eee"
 dependencies = []
+
+[[package]]
+name = "x509"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:e6a2f0453a426958ea120006ce54203c446a5c00c1a74bc9ae9438fc928fac34"
+dependencies = ["charset", "crypto"]

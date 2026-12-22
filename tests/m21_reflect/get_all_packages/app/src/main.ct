@@ -1,5 +1,5 @@
 //@ run
-//> show 404 409 429;plain;
+//> show 404 409 429; 404 409 429;plain;;
 
 use lib.{Answers, answer}
 

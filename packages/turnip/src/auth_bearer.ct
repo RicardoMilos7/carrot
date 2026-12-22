@@ -7,6 +7,7 @@ use jwt
 use jwt.{Algorithm, HttpJwksFetcher, JwksCache, Validation, VerifyingKey}
 
 use auth.Guard
+use auth_guards.credentials
 use clock.Clock
 use errors.Error
 use request.Request
@@ -229,11 +230,12 @@ BearerGuard<U> {
                 let Result.Ok(header) = jwt.jws_decode_header(token) else {
                     return Option.None
                 }
-                let kid = header.kid.clone()?
                 let set = cache.get().lock(|c|: Option<jwt.JwkSet> {
                         // A new `kid` refetches once: the issuer may have rotated its keys.
-                        if c.get_key(kid.as_str(), Option.Some(now)).is_err() {
-                            return Option.None
+                        if let Option.Some(kid) = header.kid.clone() {
+                            if c.get_key(kid.as_str(), Option.Some(now)).is_err() {
+                                return Option.None
+                            }
                         }
                         c.get_set(Option.Some(now)).ok()
                     })?
@@ -252,11 +254,10 @@ priv fn refused(): Error {
 
 BearerGuard<U> : Guard<U> {
     fn authenticate(&self, req: &Request): Result<Option<U>, Error> {
-        let header = req.header("Authorization") orelse ""
-        if header.len() < 7 || !header[0..7].eq_ignore_ascii_case("Bearer ") {
+        let Option.Some(token) = credentials(req, "Bearer") else {
             return Result.Ok(Option.None)
         }
-        let Option.Some(claims) = self.verify(header[7..header.len()].trim()) else {
+        let Option.Some(claims) = self.verify(token) else {
             return Result.Err(refused())
         }
         match (self.load)(&claims) {

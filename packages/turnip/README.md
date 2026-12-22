@@ -123,6 +123,74 @@ struct NewUser : Deserialize, Validate {
 `app.openapi(ApiInfo.new("Shop", "1.0.0"))` serves the OpenAPI 3.1 document at `/openapi.json` and a page at `/docs`
 (TN15 in `spec/turnip.md`).
 
+## Background work and data
+
+```carrot
+use db
+use sqlite
+use turnip.{Job, JobContext, Service, on_event, scheduled}
+
+struct Welcome : Serialize, Deserialize { user: u64 }
+Welcome : Job {
+    fn run(&self, ctx: &JobContext): Result<(), turnip.Error> { Result.Ok(()) }
+}
+
+struct SignedUp : Serialize, Deserialize { user: u64 }
+
+struct Accounts : Service {}
+Accounts {
+    #[scheduled(cron: "0 3 * * *")]
+    fn prune(&self) {}
+    #[on_event(queued: true)]
+    fn greet(&self, event: &SignedUp) {}
+}
+
+let app = turnip.App.new()
+    .set("database.url", ":memory:")
+    .database<sqlite.Options>(db.Dialect.Sqlite, |url: str|: Result<sqlite.Options, String> {
+        Result.Ok(sqlite.Options.new(url))
+    })
+    .sql_jobs()
+    .job<Welcome>()
+    .service<Accounts>()
+```
+
+Jobs are delivered at least once, so `run` must be idempotent. A handler that takes `turnip.Tx` commits on a success
+and rolls back on an error. `Cache`, `Mailer`, `Page<T>`, and `LocalStorage` are described in `spec/turnip.md`
+(TN19, TN20).
+
+## Pages, files, and real time
+
+```carrot
+use turnip.{App, Socket, Sse, SseEvent, SseSender, StaticFiles, View, Views, WebSocketUpgrade}
+
+struct Home : Serialize { name: String }
+
+let app = App.new()
+    .views(Views.dir("templates"))
+    .assets("/assets", StaticFiles.dir("public"))
+    .get("/", || { View("home", Home { name: "Ada".to_string() }) })
+    .get("/ws", |ws: WebSocketUpgrade| {
+        ws.on_upgrade(|socket: Socket| {
+            let mut socket = socket
+            while let Option.Some(message) = socket.recv() {
+                let _ = socket.send(message)
+            }
+        })
+    })
+    .get("/ticks", || {
+        Sse.spawn(3, |count: i32, tx: SseSender| {
+            for i in 0..count {
+                if !tx.send(SseEvent.new(format("{}", i).as_str())) {
+                    break
+                }
+            }
+        })
+    })
+```
+
+`Flash`, `Redirect.back`, `Download`, and `Hub<T>` are described in `spec/turnip.md` (TN13, TN14).
+
 ## Extending turnip
 
 | To add | Use |

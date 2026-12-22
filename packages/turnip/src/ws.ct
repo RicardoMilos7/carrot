@@ -1,7 +1,7 @@
 // WebSockets (TN14): a handler takes `ws: WebSocketUpgrade` and returns `ws.on_upgrade(...)`. The `Origin` is checked,
 // the handler has the connection to itself, a ping goes out while it is quiet, and a silent or slow peer is let go.
 
-use std.marker.{Send, Sync}
+use std.marker.Send
 use std.serialize.{Deserialize, Serialize}
 
 use http
@@ -171,9 +171,7 @@ WebSocketUpgrade {
             Option.Some(peer) => {
                 // No socket: the handler gets a task of its own, since the test client is this one.
                 let offered = peer.clone()
-                let task = spawn(|| {
-                    job.start(Socket.__memory(offered, idle), Duration.zero())
-                })
+                let task = spawn(|| { job.start(Socket.__memory(offered, idle), Duration.zero()) })
                 let _ = peer.handler.send(task)
                 let mut response = Response.new(Status { code: 101 })
                 if let Option.Some(name) = chosen(&self.request, &self.config.protocols) {
@@ -273,9 +271,7 @@ priv fn serve(socket: Socket, ping: Duration, run: FnOnce(Socket)) {
             spawn(|| {
                 loop {
                     match stopped.recv_timeout(ping) {
-                        TryRecv.Empty => if !sender.ping() {
-                            break
-                        }
+                        TryRecv.Empty => if !sender.ping() { break }
                         TryRecv.Value(_) | TryRecv.Closed => break,
                     }
                 }
@@ -339,12 +335,12 @@ struct SocketSender {
     priv closed: Shared<AtomicBool>,
 }
 
-SocketSender {
+SocketSender : Clone {
     /// Another handle to the same connection.
     ///
     /// ```
     /// fn two(sender: &turnip.SocketSender): turnip.SocketSender {
-    ///     sender.clone()
+    ///     (*sender).clone()
     /// }
     /// ```
     fn clone(&self): SocketSender {
@@ -358,11 +354,14 @@ SocketSender {
         }
         SocketSender { wire, memory, closed: self.closed.clone() }
     }
+}
 
+SocketSender {
     /// Sends a message; `false` when the connection is gone or closing. A peer that reads too slowly makes this wait
     /// up to the write timeout and then fail.
     ///
     /// ```
+    /// use websocket
     /// fn f(sender: &mut turnip.SocketSender, message: websocket.Message): bool {
     ///     sender.send(message)
     /// }
@@ -590,7 +589,13 @@ Socket {
     }
 
     fn __memory(peer: MemoryPeer, idle: Duration): Socket {
-        Socket.of(Option.None, Option.None, Option.Some(peer.to_server.clone()), Option.Some(peer.to_client.clone()), idle)
+        Socket.of(
+            Option.None,
+            Option.None,
+            Option.Some(peer.to_server.clone()),
+            Option.Some(peer.to_client.clone()),
+            idle,
+        )
     }
 
     priv fn of(
@@ -641,6 +646,7 @@ Socket {
     /// `SocketSender.send`.
     ///
     /// ```
+    /// use websocket
     /// fn f(socket: &mut turnip.Socket, message: websocket.Message) {
     ///     let _ = socket.send(message)
     /// }

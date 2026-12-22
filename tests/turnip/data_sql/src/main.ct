@@ -1,6 +1,7 @@
 // turnip's data layer and SQL job store over SQLite (spec/turnip.md, TN20); `check_turnip` runs it.
 
 use db
+use db.{Pool, PoolConfig}
 use sqlite
 use turnip.{App, Controller, Db, JobOptions, JobRecord, JobStore, Queue, SqlJobStore, TestClient, Tx, post, routes}
 
@@ -40,7 +41,8 @@ test "a transaction commits on success and rolls back on an error" {
     // Held open so the shared in-memory database outlives the pool's connections.
     let keep = sqlite.open(url).unwrap()
     let client = TestClient.new(
-        App.new()
+        App
+            .new()
             .set("database.url", url)
             .database<sqlite.Options>(db.Dialect.Sqlite, connector)
             .migrate(notes())
@@ -62,7 +64,7 @@ test "a database without a url is a build problem" {
 test "jobs live in a SQL table: claimed once, retried, buried, and revived" {
     let url = "file:turnip_jobs?mode=memory&cache=shared"
     let keep = sqlite.open(url).unwrap()
-    let pool = db.Pool.new(sqlite.Options.new(url), db.PoolConfig.new())
+    let pool = Pool.new(sqlite.Options.new(url), PoolConfig.new())
     let store = SqlJobStore.new(Shared.new(Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)))
     store.migrate().unwrap()
     let record = JobRecord.new("default", "K", "{{}}", 3, 10)
@@ -88,7 +90,7 @@ test "jobs live in a SQL table: claimed once, retried, buried, and revived" {
 test "a unique key is queued once" {
     let url = "file:turnip_unique?mode=memory&cache=shared"
     let keep = sqlite.open(url).unwrap()
-    let pool = db.Pool.new(sqlite.Options.new(url), db.PoolConfig.new())
+    let pool = Pool.new(sqlite.Options.new(url), PoolConfig.new())
     let store = SqlJobStore.new(Shared.new(Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)))
     store.migrate().unwrap()
     let mut record = JobRecord.new("default", "K", "{{}}", 3, 10)
@@ -104,19 +106,19 @@ test "App.sql_jobs keeps the queue in the database" {
     let url = "file:turnip_app_jobs?mode=memory&cache=shared"
     let keep = sqlite.open(url).unwrap()
     let client = TestClient.new(
-        App.new()
-            .set("database.url", url)
-            .database<sqlite.Options>(db.Dialect.Sqlite, connector)
-            .sql_jobs(),
+        App.new().set("database.url", url).database<sqlite.Options>(db.Dialect.Sqlite, connector).sql_jobs(),
     )
     let queue = client.resolve<Queue>().unwrap()
-    let _ = queue.get().push_raw(
-        "K",
-        JobOptions.new(),
-        "{{}}",
-        Duration.from_millis(0),
-        Option<String>.None,
-    ).unwrap()
+    let _ = queue
+        .get()
+        .push_raw(
+            "K",
+            JobOptions.new(),
+            "{{}}",
+            Duration.from_millis(0),
+            "",
+        )
+        .unwrap()
     let database = client.resolve<Db>().unwrap()
     let rows = database.get().query("SELECT kind FROM turnip_jobs", List<db.Value>.new().as_slice()).unwrap()
     assert_eq(rows.len(), 1)?

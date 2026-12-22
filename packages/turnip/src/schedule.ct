@@ -243,9 +243,7 @@ Scheduler {
                 failures: AtomicI64.new(0),
             },
         )
-        self.entries.lock(|list| {
-                list.push(entry)
-            })
+        self.entries.lock(|list| { list.push(entry) })
         Result.Ok(())
     }
 
@@ -258,12 +256,12 @@ Scheduler {
 
     priv fn all(&self): List<Shared<Entry>> {
         self.entries.lock(|list|: List<Shared<Entry>> {
-                let mut out = List<Shared<Entry>>.new()
-                for e in list.iter() {
-                    out.push(e.clone())
-                }
-                out
-            })
+            let mut out = List<Shared<Entry>>.new()
+            for e in list.iter() {
+                out.push(e.clone())
+            }
+            out
+        })
     }
 
     /// The number of entries.
@@ -287,14 +285,14 @@ Scheduler {
             }
             let jitter = self.delay(found.jitter_ms)
             found.timing.lock(|t| {
-                    match following(&found.rule, t.base, now) {
-                        Option.Some(base) => {
-                            t.base = base
-                            t.next = base + jitter
-                        }
-                        Option.None => t.next = i64.MAX,
+                match following(&found.rule, t.base, now) {
+                    Option.Some(base) => {
+                        t.base = base
+                        t.next = base + jitter
                     }
-                })
+                    Option.None => t.next = i64.MAX,
+                }
+            })
             if !found.overlap && found.running.load() > 0 {
                 let _ = found.skipped.fetch_add(1)
                 continue
@@ -405,9 +403,7 @@ Scheduler {
     /// assert_eq(s.len(), 0)
     /// ```
     fn clear(&self) {
-        self.entries.lock(|list| {
-                list.clear()
-            })
+        self.entries.lock(|list| { list.clear() })
     }
 
     /// Stops starting runs and waits, at most `drain`, for those going on.

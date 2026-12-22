@@ -40,7 +40,11 @@ fn carrot_program(): String {
 
 /// The file name of an executable called `name`.
 fn executable(name: str): String {
-    if os == Os.Windows { format("{}.exe", name) } else { name.to_string() }
+    if os == Os.Windows {
+        format("{}.exe", name)
+    } else {
+        name.to_string()
+    }
 }
 
 /// The value of `name` in the `[package]` table of a manifest.

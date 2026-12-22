@@ -30,7 +30,7 @@ priv fn prose(snake: str): String {
 priv fn controller_source(name: &Name): String {
     let type_name = name.plural_pascal.as_str()
     let prefix = prefix_of(name)
-    let many = prose(name.plural.as_str())
+    let _many = prose(name.plural.as_str())
     format(
         "use turnip.{{Controller, Json, get, routes}}\n\n/// The `{}` resource.\n#[routes(\"{}\")]\nstruct {} : Controller {{}}\n\n{} {{\n    /// Every {}.\n    #[get(\"/\")]\n    fn list(&self): Json<List<String>> {{\n        Json(List<String>.new())\n    }}\n}}\n\ntest \"GET {} answers\" {{\n    let client = turnip.TestClient.new(turnip.App.new().controller<{}>())\n    client.get(\"{}\").send().expect_status(200).expect_text(\"[]\")\n}}\n",
         prefix,
@@ -221,7 +221,7 @@ test "a registration goes into the chain of `app` once" {
         changed.as_str(),
         "use a.A\nuse turnip.App\n\nfn app(): App {{\n    App.new().controller<A>().get()\n}}\n",
     )?
-    assert_eq(with_registration(changed.as_str(), "use a.A", ".controller<A>()").unwrap(), changed.clone())?
+    assert_eq(with_registration(changed.as_str(), "use a.A", ".controller<A>()").unwrap(), changed)?
     assert(with_registration("fn main() {{}}\n", "use a.A", ".x()").is_none())?
 }
 

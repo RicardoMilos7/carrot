@@ -6,7 +6,8 @@
 
 use std.hash.Hasher
 use std.marker.{Send, Sync}
-use std.rw.{Seek, SeekFrom}
+use std.reactor.run_blocking
+use std.rw.SeekFrom
 
 use http
 use mime
@@ -16,6 +17,7 @@ use errors.Error
 use request.Request
 use response.{IntoResponse, Response}
 use route_meta.{Endpoint, RouteDef}
+use static_files_cache.{CachedEntry, CachedFile, FileCache, MAX_CACHED_FILE}
 use statuses.Status
 use view.Later
 
@@ -55,6 +57,7 @@ struct StaticFiles : Clone {
     priv index_name: String,
     priv fallback_name: String,
     priv max_age_secs: u64,
+    priv cache: Shared<FileCache>,
 }
 
 unsafe StaticFiles : Send {}
@@ -86,6 +89,7 @@ StaticFiles {
             index_name: "index.html".to_string(),
             fallback_name: String.new(),
             max_age_secs: 0,
+            cache: Shared.new(FileCache.new(32 * 1024 * 1024, Duration.from_secs(1))),
         }
     }
 
@@ -151,6 +155,37 @@ StaticFiles {
         out
     }
 
+    /// Keeps files of up to 64 KiB of the directory in memory, `bytes` in all (32 MiB unless set; 0 keeps none), and
+    /// drops the least recently used. A kept file is served without touching the disk until `revalidate_after` passed.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.dir("public").cache_bytes(8 * 1024 * 1024)
+    /// ```
+    fn cache_bytes(self, bytes: usize): StaticFiles {
+        let mut out = self
+        let every = out.cache.get().revalidate
+        out.cache = Shared.new(FileCache.new(bytes, every))
+        out
+    }
+
+    /// How long a kept file is served before the disk is asked whether it changed (1 second unless set; zero asks on
+    /// every request). A change is seen by the size and the modification time, which counts whole seconds.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.dir("public").revalidate_after(Duration.from_secs(5))
+    /// ```
+    fn revalidate_after(self, every: Duration): StaticFiles {
+        let mut out = self
+        let limit = out.cache.get().limit
+        out.cache = Shared.new(FileCache.new(limit, every))
+        out
+    }
+
+    // The number of files kept in memory and the bytes they are counted as.
+    fn __cache_usage(&self): (usize, usize) {
+        self.cache.get().usage()
+    }
+
     /// `prefix/name?v=<version>` for a file this serves, or `None`. A request with that version is cached for ever.
     ///
     /// ```
@@ -160,7 +195,7 @@ StaticFiles {
     /// ```
     fn url_of(&self, prefix: str, name: str): Option<String> {
         let segments = plain_segments(name)?
-        let found = self.locate(&segments)?
+        let found = self.look(&segments, false).plain?
         let mut out = prefix.to_string()
         for segment in segments.iter() {
             out.push('/')
@@ -187,7 +222,7 @@ StaticFiles {
                 if self.fallback_name.len() > 0 && !has_extension(path) {
                     let mut name = List<String>.new()
                     name.push(self.fallback_name.clone())
-                    if let Option.Some(found) = self.locate(&name) {
+                    if let Option.Some(found) = self.fetch(&name).plain {
                         return respond(req, found, "no-cache".to_string(), Response.new(Status.OK), true)
                     }
                 }
@@ -198,13 +233,21 @@ StaticFiles {
 
     priv fn find(&self, req: &Request, path: str): Option<Response> {
         let mut segments = plain_segments(path)?
-        let directory = segments.len() == 0 || path.ends_with("/")
-        if directory || self.is_directory(&segments) {
+        let mut looked = Option<Looked>.None
+        // A path that is empty or ends in `/` names a directory without asking.
+        let mut directory = true
+        if segments.len() > 0 && !path.ends_with("/") {
+            let seen = self.fetch(&segments)
+            directory = seen.directory
+            looked = Option.Some(seen)
+        }
+        if directory {
             if self.index_name.len() == 0 {
                 return Option.None
             }
             segments.push(self.index_name.clone())
-            if self.locate(&segments).is_none() {
+            let seen = self.fetch(&segments)
+            if seen.plain.is_none() {
                 return Option.None
             }
             // Relative links of an index page need the address to end in `/`.
@@ -214,8 +257,10 @@ StaticFiles {
                     Response.new(Status.MOVED_PERMANENTLY).with_header("Location", format("{}/", at).as_str()),
                 )
             }
+            looked = Option.Some(seen)
         }
-        let found = self.locate(&segments)?
+        let mut looked = looked?
+        let found = looked.plain.take()?
         let name = segments[segments.len() - 1].clone()
         let versioned = req.query("v") == Option.Some(found.tag.clone())
         let cache = if versioned || has_hash(name.as_str()) {
@@ -228,7 +273,7 @@ StaticFiles {
             "public, max-age=0, must-revalidate".to_string()
         }
         let mut response = Response.new(Status.OK)
-        let chosen = self.precompressed(req, &segments, &mut response)
+        let chosen = precompressed(req, name.as_str(), looked.siblings, &mut response)
         let served = match chosen {
             Option.Some(sibling) => sibling,
             Option.None => found,
@@ -236,119 +281,304 @@ StaticFiles {
         Option.Some(respond(req, served, cache, response, true))
     }
 
-    priv fn is_directory(&self, segments: &List<String>): bool {
-        let joined = joined_of(segments)
-        for asset in self.files.iter() {
-            let name = asset.name.as_str()
-            if name.len() > joined.len() && name.starts_with(joined.as_str()) && name[joined.len()..name.len()].starts_with("/") {
-                return true
-            }
+    // `look` with the compressed siblings, from memory when the files are small and already known.
+    priv fn fetch(&self, segments: &List<String>): Looked {
+        let cache = self.cache.get()
+        if cache.limit == 0 || self.root.len() == 0 {
+            return self.look(segments, true)
         }
-        if self.root.len() == 0 {
-            return false
+        let key = joined_of(segments)
+        if let Option.Some(entry) = cache.get(&key) {
+            return looked_of(entry)
         }
-        match self.resolve(segments) {
-            Option.Some((_, meta)) => meta.is_dir(),
-            Option.None => false,
-        }
+        let mut looked = self.look(segments, true)
+        self.keep(key, &mut looked)
+        looked
     }
 
-    // What the file system resolves the segments to, only when that lies below the root and no part of it is hidden.
-    priv fn resolve(&self, segments: &List<String>): Option<(String, fs.Metadata)> {
-        if self.root.len() == 0 {
-            return Option.None
+    // Reads and keeps what was found, when all of it is small, on disk, and spelled as the request spelled it.
+    priv fn keep(&self, key: String, looked: &mut Looked) {
+        if looked.directory || !looked.canonical {
+            return
         }
-        let joined = joined_of(segments)
-        let real = match fs.canonicalize(format("{}/{}", self.root, joined).as_str()) {
-            Result.Ok(real) => real,
-            Result.Err(_) => return Option.None,
+        let mut paths = List<String>.new()
+        let mut all = List<Option<Found>>.new()
+        all.push(looked.plain.take())
+        while looked.siblings.len() > 0 {
+            all.push(looked.siblings.remove(0))
         }
-        if real.len() > self.root.len() {
-            let below: str = real.as_str()[self.root.len()..real.len()]
-            let root_is_top = self.root.ends_with("/") || self.root.ends_with("\\")
-            if !real.starts_with(self.root.as_str())
-                || !(root_is_top || below.starts_with("/") || below.starts_with("\\"))
-            {
-                return Option.None
-            }
-            // A link, or a short name such as `ENV~1`, may resolve to a hidden file.
-            let parts = below.replace("\\", "/")
-            for part in parts.split("/") {
-                if part.starts_with(".") {
-                    return Option.None
+        let mut wanted = List<String>.new()
+        let mut fits = all[0].is_some()
+        for (i, entry) in all.iter().enumerate() {
+            paths.push(
+                if i == 0 {
+                    format("{}/{}", self.root, key)
+                } else {
+                    let (_, suffix) = CODINGS[i - 1]
+                    format("{}/{}{}", self.root, key, suffix)
+                },
+            )
+            let mut path = String.new()
+            if let Option.Some(found) = *entry {
+                match found.source {
+                    Source.Disk(on_disk) => path = on_disk.clone(),
+                    Source.Memory(_) => fits = false,
+                }
+                if found.size > MAX_CACHED_FILE {
+                    fits = false
                 }
             }
-        } else if real.as_str() != self.root.as_str() {
-            return Option.None
+            wanted.push(path)
         }
-        let meta = match fs.metadata(real.as_str()) {
-            Result.Ok(meta) => meta,
-            Result.Err(_) => return Option.None,
+        if fits {
+            let contents = run_blocking(|| { read_all_of(wanted) })
+            let mut kept = List<Option<CachedFile>>.new()
+            for (i, data) in contents.into_iter().enumerate() {
+                let mut file = Option<CachedFile>.None
+                let entry = &all[i]
+                if let Option.Some(found) = *entry {
+                    match data {
+                        Option.Some(data) if data.len() as u64 == found.size => {
+                            file = Option.Some(
+                                CachedFile {
+                                    data: Shared.new(data),
+                                    size: found.size,
+                                    modified: found.modified orelse 0,
+                                    tag: found.tag.clone(),
+                                    kind: found.kind.clone(),
+                                    modified_text: found.modified_text.clone(),
+                                },
+                            )
+                        }
+                        // It changed while it was read, so nothing is kept.
+                        else => fits = false,
+                    }
+                }
+                kept.push(file)
+            }
+            if fits {
+                if let Option.Some(plain) = kept.remove(0) {
+                    let entry = CachedEntry { plain, siblings: kept }
+                    let served = looked_of(entry.clone())
+                    self.cache.get().put(key, entry, paths)
+                    *looked = served
+                    return
+                }
+            }
         }
-        Option.Some((real, meta))
+        looked.plain = all.remove(0)
+        looked.siblings = all
     }
 
-    priv fn locate(&self, segments: &List<String>): Option<Found> {
+    // What the segments name, and, when asked for, the compressed siblings of it. The file system is asked in one job
+    // on the helper pool: each call on its own would be a round trip of its own.
+    priv fn look(&self, segments: &List<String>, with_siblings: bool): Looked {
         let joined = joined_of(segments)
+        let mut names = List<String>.new()
+        names.push(joined.clone())
+        if with_siblings {
+            for (_, suffix) in CODINGS {
+                names.push(format("{}{}", joined, suffix))
+            }
+        }
+        let mut directory = false
+        let mut canonical = true
         for asset in self.files.iter() {
-            if asset.name.as_str() == joined.as_str() {
+            let below: str = asset.name.as_str().strip_prefix(joined.as_str()) orelse ""
+            if below.starts_with("/") {
+                directory = true
+            }
+        }
+        let mut found = List<Option<Found>>.new()
+        let mut wanted = List<String>.new()
+        for name in names.iter() {
+            let embedded = self.embedded_file(name.as_str())
+            if embedded.is_none() && self.root.len() > 0 {
+                wanted.push(format("{}/{}", self.root, name))
+            } else {
+                wanted.push(String.new())
+            }
+            found.push(embedded)
+        }
+        if self.root.len() > 0 {
+            let on_disk = run_blocking(|| { stat_all(wanted) })
+            for (i, entry) in on_disk.into_iter().enumerate() {
+                let Option.Some((real, meta)) = entry else {
+                    continue
+                }
+                if !self.may_serve(real.as_str()) {
+                    continue
+                }
+                if !spelled_as(real.as_str(), self.root.as_str(), names[i].as_str()) {
+                    canonical = false
+                }
+                if i == 0 && meta.is_dir() {
+                    directory = true
+                }
+                if meta.is_file() {
+                    found[i] = Option.Some(found_on_disk(real, meta, names[i].as_str()))
+                }
+            }
+        }
+        let mut siblings = List<Option<Found>>.new()
+        while found.len() > 1 {
+            siblings.insert(0, found.pop().unwrap())
+        }
+        Looked { plain: found.pop().unwrap(), siblings, directory, canonical }
+    }
+
+    // Whether a resolved path lies below the root and no part of it is hidden.
+    priv fn may_serve(&self, real: str): bool {
+        // `strip_prefix`, since a link may lead anywhere and the root's length need not end a character there.
+        let Option.Some(below) = real.strip_prefix(self.root.as_str()) else {
+            return false
+        }
+        if below.len() == 0 {
+            return true
+        }
+        let root_is_top = self.root.ends_with("/") || self.root.ends_with("\\")
+        if !(root_is_top || below.starts_with("/") || below.starts_with("\\")) {
+            return false
+        }
+        // A link, or a short name such as `ENV~1`, may resolve to a hidden file.
+        let parts = below.replace("\\", "/")
+        for part in parts.split("/") {
+            if part.starts_with(".") {
+                return false
+            }
+        }
+        true
+    }
+
+    priv fn embedded_file(&self, name: str): Option<Found> {
+        for asset in self.files.iter() {
+            if asset.name.as_str() == name {
                 return Option.Some(
                     Found {
                         source: Source.Memory(asset.data.clone()),
                         size: asset.data.get().len() as u64,
                         modified: Option.None,
                         tag: asset.tag.clone(),
-                        kind: content_type(joined.as_str()),
+                        kind: content_type(name),
+                        modified_text: String.new(),
                     },
                 )
             }
         }
-        let (real, meta) = self.resolve(segments)?
-        if !meta.is_file() {
-            return Option.None
-        }
-        Option.Some(found_on_disk(real, meta, joined.as_str()))
+        Option.None
     }
+}
 
-    // The compressed sibling the client likes best. Ranges are of the plain file, so a range request gets none.
-    priv fn precompressed(&self, req: &Request, segments: &List<String>, response: &mut Response): Option<Found> {
-        let accept = req.header("Accept-Encoding") orelse ""
-        let ranged = req.header("Range").is_some()
-        let mut best = Option<Found>.None
-        let mut best_q = 0
-        let mut best_coding: str = ""
-        let mut siblings = false
-        for (coding, suffix) in [("br", ".br"), ("zstd", ".zst"), ("gzip", ".gz")] {
-            let mut sibling = List<String>.new()
-            for segment in segments.iter() {
-                sibling.push(segment.clone())
-            }
-            let Option.Some(last) = sibling.pop() else {
-                return Option.None
-            }
-            sibling.push(format("{}{}", last, suffix))
-            let Option.Some(found) = self.locate(&sibling) else {
-                continue
-            }
-            siblings = true
-            let q = quality_of(accept, coding)
-            if q > best_q && !ranged {
-                best_q = q
-                best_coding = coding
-                let mut found = found
-                found.kind = content_type(last.as_str())
-                found.tag = format("{}-{}", found.tag, coding)
-                best = Option.Some(found)
+priv struct Looked {
+    plain: Option<Found>,
+    // One entry for each of `CODINGS`.
+    siblings: List<Option<Found>>,
+    directory: bool,
+    // Every file found on disk is spelled as it was asked for, so the request's path can key the cache.
+    canonical: bool,
+}
+
+// The codings a sibling may have, best first, with its suffix.
+priv const CODINGS: [(str, str); 3] = [("br", ".br"), ("zstd", ".zst"), ("gzip", ".gz")]
+
+// Whether the resolved path spells the part below the root as `name` does.
+priv fn spelled_as(real: str, root: str, name: str): bool {
+    let below = (real.strip_prefix(root) orelse "").replace("\\", "/")
+    let below: str = below.as_str().strip_prefix("/") orelse below.as_str()
+    below == name
+}
+
+// The bytes of each path that is not empty.
+priv fn read_all_of(paths: List<String>): List<Option<List<u8>>> {
+    let mut out = List<Option<List<u8>>>.new()
+    for path in paths.iter() {
+        let mut data = Option<List<u8>>.None
+        if path.len() > 0 {
+            if let Result.Ok(bytes) = fs.read(path.as_str()) {
+                data = Option.Some(bytes)
             }
         }
-        if siblings {
-            response.add_header("Vary", "Accept-Encoding")
-        }
-        if best_coding.len() > 0 {
-            response.set_header("Content-Encoding", best_coding)
-        }
-        best
+        out.push(data)
     }
+    out
+}
+
+priv fn looked_of(entry: CachedEntry): Looked {
+    let mut siblings = List<Option<Found>>.new()
+    for sibling in entry.siblings.into_iter() {
+        let mut found = Option<Found>.None
+        if let Option.Some(file) = sibling {
+            found = Option.Some(found_in_memory(file))
+        }
+        siblings.push(found)
+    }
+    Looked { plain: Option.Some(found_in_memory(entry.plain)), siblings, directory: false, canonical: true }
+}
+
+priv fn found_in_memory(file: CachedFile): Found {
+    Found {
+        source: Source.Memory(file.data),
+        size: file.size,
+        modified: Option.Some(file.modified),
+        tag: file.tag,
+        kind: file.kind,
+        modified_text: file.modified_text,
+    }
+}
+
+// Resolves each path and reads what it is; an empty path and one that does not exist give `None`.
+priv fn stat_all(paths: List<String>): List<Option<(String, fs.Metadata)>> {
+    let mut out = List<Option<(String, fs.Metadata)>>.new()
+    for path in paths.iter() {
+        let mut entry = Option<(String, fs.Metadata)>.None
+        if path.len() > 0 {
+            if let Result.Ok(real) = fs.canonicalize(path.as_str()) {
+                if let Result.Ok(meta) = fs.metadata(real.as_str()) {
+                    entry = Option.Some((real, meta))
+                }
+            }
+        }
+        out.push(entry)
+    }
+    out
+}
+
+// The compressed sibling the client likes best. Ranges are of the plain file, so a range request gets none.
+priv fn precompressed(
+    req: &Request,
+    name: str,
+    siblings: List<Option<Found>>,
+    response: &mut Response,
+): Option<Found> {
+    let accept = req.header("Accept-Encoding") orelse ""
+    let ranged = req.header("Range").is_some()
+    let mut best = Option<Found>.None
+    let mut best_q = 0
+    let mut best_coding: str = ""
+    let mut present = false
+    for (i, entry) in siblings.into_iter().enumerate() {
+        let Option.Some(found) = entry else {
+            continue
+        }
+        let (coding, _) = CODINGS[i]
+        present = true
+        let q = quality_of(accept, coding)
+        if q > best_q && !ranged {
+            best_q = q
+            best_coding = coding
+            let mut found = found
+            found.kind = content_type(name)
+            found.tag = format("{}-{}", found.tag, coding)
+            best = Option.Some(found)
+        }
+    }
+    if present {
+        response.add_header("Vary", "Accept-Encoding")
+    }
+    if best_coding.len() > 0 {
+        response.set_header("Content-Encoding", best_coding)
+    }
+    best
 }
 
 priv fn joined_of(segments: &List<String>): String {
@@ -412,8 +642,10 @@ priv fn is_device(name: str): bool {
         return false
     }
     let rest = stem.as_str()[3..stem.len()]
-    rest == "¹" || rest == "²" || rest == "³" || (rest.len() == 1 && rest.bytes().next().unwrap() >= 48
-        && rest.bytes().next().unwrap() <= 57)
+    rest == "¹"
+        || rest == "²"
+        || rest == "³"
+        || (rest.len() == 1 && rest.bytes().next().unwrap() >= 48 && rest.bytes().next().unwrap() <= 57)
 }
 
 // A path of this application that may be put in `Location`.
@@ -489,7 +721,11 @@ priv fn content_type(name: str): String {
         essence.starts_with("text/")
         || essence.as_str() == "application/javascript"
         || essence.as_str() == "application/json"
-    if textual { format("{}; charset=utf-8", essence) } else { essence }
+    if textual {
+        format("{}; charset=utf-8", essence)
+    } else {
+        essence
+    }
 }
 
 priv enum Source {
@@ -503,6 +739,13 @@ priv struct Found {
     modified: Option<i64>,
     tag: String,
     kind: String,
+    modified_text: String,
+}
+
+priv fn http_date_text(at: i64): String {
+    let mut bytes = List<u8>.new()
+    http.write_http_date(&mut bytes, at)
+    String.from_utf8_lossy(bytes.as_slice())
 }
 
 priv fn found_on_disk(path: String, meta: fs.Metadata, name: str): Found {
@@ -512,6 +755,7 @@ priv fn found_on_disk(path: String, meta: fs.Metadata, name: str): Found {
         modified: Option.Some(meta.modified),
         tag: format("{:x}-{:x}", meta.size, meta.modified),
         kind: content_type(name),
+        modified_text: http_date_text(meta.modified),
     }
 }
 
@@ -650,16 +894,8 @@ priv fn respond(req: &Request, found: Found, cache: String, response: Response, 
     out.set_header("ETag", tag.as_str())
     out.set_header("Cache-Control", cache.as_str())
     out.set_header("X-Content-Type-Options", "nosniff")
-    let modified_text = match found.modified {
-        Option.Some(at) => {
-            let mut bytes = List<u8>.new()
-            http.write_http_date(&mut bytes, at)
-            String.from_utf8_lossy(bytes.as_slice())
-        }
-        Option.None => String.new(),
-    }
-    if modified_text.len() > 0 {
-        out.set_header("Last-Modified", modified_text.as_str())
+    if found.modified_text.len() > 0 {
+        out.set_header("Last-Modified", found.modified_text.as_str())
     }
     match precondition(req, tag.as_str(), found.modified) {
         Option.Some(304) => {
@@ -680,7 +916,7 @@ priv fn respond(req: &Request, found: Found, cache: String, response: Response, 
                 Option.Some(with) => if with.starts_with("\"") || with.starts_with("W/") {
                     with == tag.as_str()
                 } else {
-                    with == modified_text.as_str()
+                    with == found.modified_text.as_str()
                 }
                 Option.None => true,
             }
@@ -747,22 +983,26 @@ priv fn send(response: Response, source: Source, pieces: List<Piece>, head: bool
     let mut out = response
     let mut total: u64 = 0
     for piece in pieces.iter() {
-        total = total + match piece {
-            Piece.Text(text) => text.len() as u64,
-            Piece.File { start: _, length } => length,
+        total =
+            total +
+            match piece {
+                Piece.Text(text) => text.len() as u64,
+                Piece.File { start: _, length } => length,
+            }
+    }
+    let whole =
+        pieces.len() == 1
+        && match pieces[0] {
+            Piece.File { start, length: _ } => start == 0,
+            Piece.Text(_) => false,
         }
-    }
-    let whole = pieces.len() == 1 && match pieces[0] {
-        Piece.File { start, length: _ } => start == 0,
-        Piece.Text(_) => false,
-    }
     let borrowed = &source
     let shared: Option<Shared<List<u8>>> = match *borrowed {
         Source.Memory(data) => Option.Some(data.clone()),
         Source.Disk(_) => Option.None,
     }
     if let Option.Some(data) = shared {
-        if whole && total == data.get().len() as u64 {
+        if whole && !head && total == data.get().len() as u64 {
             out.set_body(http.ServerBody.Shared(http.SharedBytes { list: data }))
             return out
         }
@@ -776,13 +1016,13 @@ priv fn send(response: Response, source: Source, pieces: List<Piece>, head: bool
         total,
     }
     if total <= CHUNK as u64 && !head {
-        let mut bytes = List<u8>.with_capacity(total as usize)
-        loop {
-            match body.fill(&mut bytes) {
-                Result.Ok(true) => {}
-                Result.Ok(false) => break,
-                Result.Err(why) => return Response.from_error(Error.internal(why.as_str())),
-            }
+        let read = match body.source {
+            Source.Memory(_) => body.read_whole(),
+            Source.Disk(_) => run_blocking(|| { body.read_whole() }),
+        }
+        let bytes = match read {
+            Result.Ok(bytes) => bytes,
+            Result.Err(why) => return Response.from_error(Error.internal(why.as_str())),
         }
         out.set_body(http.ServerBody.Bytes(bytes))
         return out
@@ -804,6 +1044,13 @@ priv struct FileBody {
 unsafe FileBody : Send {}
 
 FileBody {
+    fn read_whole(self): Result<List<u8>, String> {
+        let mut body = self
+        let mut bytes = List<u8>.with_capacity(body.total as usize)
+        while body.fill(&mut bytes)? {}
+        Result.Ok(bytes)
+    }
+
     // Appends the next part of the body; `false` when nothing is left after it.
     fn fill(&mut self, out: &mut List<u8>): Result<bool, String> {
         if self.at >= self.pieces.len() {
@@ -967,6 +1214,7 @@ Download {
                     modified: Option.None,
                     tag: asset.tag.clone(),
                     kind: content_type(self.name.as_str()),
+                    modified_text: String.new(),
                 },
             )
         }
@@ -989,8 +1237,8 @@ priv fn base_name(path: str): str {
 /// The `Content-Disposition` value for a file name: an ASCII `filename`, and `filename*` when the name has more.
 ///
 /// ```
-/// assert_eq(turnip.static_files.disposition("attachment", "a\"b.txt"), "attachment; filename=\"a_b.txt\"; \
-/// filename*=UTF-8''a%22b.txt".to_string())
+/// let got = turnip.static_files.disposition("attachment", "a\"b.txt")
+/// assert_eq(got.as_str(), "attachment; filename=\"a_b.txt\"; filename*=UTF-8''a%22b.txt")
 /// ```
 fn disposition(kind: str, name: str): String {
     let mut plain = String.new()

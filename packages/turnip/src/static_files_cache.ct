@@ -1,0 +1,193 @@
+// The in-memory copies of small files that `StaticFiles` serves from (TN13). A key is the path below the root as the
+// file system spells it, so a client cannot fill the cache with other spellings of a file, and what does not exist is
+// never stored.
+
+use std.marker.{Send, Sync}
+use std.reactor.run_blocking
+
+// Larger files are streamed from the disk each time.
+const MAX_CACHED_FILE: u64 = 65536
+// Bounds the scan that finds the least recently used entry, and the cost of many tiny files.
+const MAX_ENTRIES: usize = 4096
+// What an entry costs besides its bytes.
+const OVERHEAD: usize = 512
+
+// One file as it is served: its bytes and the values its headers are made of.
+struct CachedFile : Clone {
+    data: Shared<List<u8>>,
+    size: u64,
+    modified: i64,
+    tag: String,
+    kind: String,
+    modified_text: String,
+}
+
+// A file with its compressed siblings, one entry for each coding.
+struct CachedEntry : Clone {
+    plain: CachedFile,
+    siblings: List<Option<CachedFile>>,
+}
+
+priv struct Stored {
+    entry: CachedEntry,
+    // The plain file and then each sibling, on disk.
+    paths: List<String>,
+    checked: Instant,
+    used: u64,
+    cost: usize,
+}
+
+priv struct Contents {
+    entries: Map<String, Stored>,
+    bytes: usize,
+    tick: u64,
+}
+
+priv enum Seen {
+    Miss,
+    Fresh(CachedEntry),
+    Stale(CachedEntry, List<String>),
+}
+
+struct FileCache {
+    priv contents: Mutex<Contents>,
+    limit: usize,
+    revalidate: Duration,
+}
+
+unsafe FileCache : Send {}
+unsafe FileCache : Sync {}
+
+FileCache {
+    fn new(limit: usize, revalidate: Duration): FileCache {
+        let contents = Contents { entries: Map<String, Stored>.new(), bytes: 0, tick: 0 }
+        FileCache { contents: Mutex.new(contents), limit, revalidate }
+    }
+
+    // The entry of `key` while it is current. One older than the revalidation time is checked against the disk first,
+    // and dropped when a file of it changed, appeared, or went.
+    fn get(&self, key: &String): Option<CachedEntry> {
+        let seen = self.contents.lock(|contents| {
+            contents.tick += 1
+            let tick = contents.tick
+            match contents.entries.get_mut(key) {
+                Option.None => Seen.Miss,
+                Option.Some(stored) => {
+                    stored.used = tick
+                    if stored.checked.elapsed() < self.revalidate {
+                        Seen.Fresh(stored.entry.clone())
+                    } else {
+                        Seen.Stale(stored.entry.clone(), stored.paths.clone())
+                    }
+                }
+            }
+        })
+        match seen {
+            Seen.Miss => Option.None,
+            Seen.Fresh(entry) => Option.Some(entry),
+            Seen.Stale(entry, paths) => {
+                let now = run_blocking(|| { stamps(paths) })
+                let current = same(&entry, &now)
+                self.contents.lock(|contents| {
+                    // Not an `else` of the lookup: the borrow of `get_mut` lasts through both of its branches.
+                    if !current {
+                        forget(contents, key)
+                    } else if let Option.Some(stored) = contents.entries.get_mut(key) {
+                        stored.checked = Instant.now()
+                    }
+                })
+                if current {
+                    Option.Some(entry)
+                } else {
+                    Option.None
+                }
+            }
+        }
+    }
+
+    // Keeps an entry, dropping the least recently used ones to stay within the limit. One that can never fit is not
+    // kept.
+    fn put(&self, key: String, entry: CachedEntry, paths: List<String>) {
+        let mut cost = OVERHEAD + entry.plain.data.get().len()
+        for sibling in entry.siblings.iter() {
+            if let Option.Some(file) = sibling {
+                cost += file.data.get().len()
+            }
+        }
+        if cost > self.limit {
+            return
+        }
+        self.contents.lock(|contents| {
+            // Two requests that missed together both arrive here; the later one replaces the earlier.
+            forget(contents, &key)
+            while contents.bytes + cost > self.limit || contents.entries.len() >= MAX_ENTRIES {
+                if !evict(contents) {
+                    break
+                }
+            }
+            contents.tick += 1
+            contents.bytes += cost
+            let stored = Stored { entry, paths, checked: Instant.now(), used: contents.tick, cost }
+            contents.entries.insert(key, stored)
+        })
+    }
+
+    // The number of entries and the bytes they are counted as.
+    fn usage(&self): (usize, usize) {
+        self.contents.lock(|contents| { (contents.entries.len(), contents.bytes) })
+    }
+}
+
+priv fn forget(contents: &mut Contents, key: &String) {
+    if let Option.Some(old) = contents.entries.remove(key) {
+        contents.bytes -= old.cost
+    }
+}
+
+priv fn evict(contents: &mut Contents): bool {
+    let mut oldest = Option<String>.None
+    let mut least = u64.MAX
+    for (key, stored) in contents.entries.iter() {
+        if stored.used < least {
+            least = stored.used
+            oldest = Option.Some((*key).clone())
+        }
+    }
+    let Option.Some(key) = oldest else {
+        return false
+    }
+    forget(contents, &key)
+    true
+}
+
+// The size and modification time of each path that is a file.
+priv fn stamps(paths: List<String>): List<Option<(u64, i64)>> {
+    let mut out = List<Option<(u64, i64)>>.new()
+    for path in paths.iter() {
+        let stamp = match fs.metadata(path.as_str()) {
+            Result.Ok(meta) => if meta.is_file() { Option.Some((meta.size, meta.modified)) } else { Option.None }
+            Result.Err(_) => Option.None,
+        }
+        out.push(stamp)
+    }
+    out
+}
+
+priv fn same(entry: &CachedEntry, now: &List<Option<(u64, i64)>>): bool {
+    let mut at: usize = 0
+    for stamp in now.iter() {
+        let kept: Option<(u64, i64)> = if at == 0 {
+            Option.Some((entry.plain.size, entry.plain.modified))
+        } else {
+            match entry.siblings[at - 1] {
+                Option.Some(file) => Option.Some((file.size, file.modified)),
+                Option.None => Option.None,
+            }
+        }
+        if kept != stamp {
+            return false
+        }
+        at += 1
+    }
+    true
+}

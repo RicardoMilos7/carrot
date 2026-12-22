@@ -1,10 +1,12 @@
 use turnip.{App, TestClient}
 
+priv fn hello(): String {
+    "Hello from __NAME__!".to_string()
+}
+
 /// The application, built the same way by `main` and by the tests.
 fn app(): App {
-    App
-        .new()
-        .get("/", || { "Hello from __NAME__!".to_string() })
+    App.new().get("/", hello)
 }
 
 fn main(): Result<()> {

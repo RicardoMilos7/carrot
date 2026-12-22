@@ -91,10 +91,10 @@ Events {
     fn on<T>(&self, call: Fn(&T): Result<(), String>) {
         let listener = Shared.new(Listener<T> { call })
         self.listeners.lock(|map| {
-                let mut found = map.take<Listeners<T>>() orelse Listeners<T> { list: List<Shared<Listener<T>>>.new() }
-                found.list.push(listener)
-                map.insert<Listeners<T>>(found)
-            })
+            let mut found = map.take<Listeners<T>>() orelse Listeners<T> { list: List<Shared<Listener<T>>>.new() }
+            found.list.push(listener)
+            map.insert<Listeners<T>>(found)
+        })
     }
 
     /// Keeps the emitted events for `emitted`; the app turns it on in the `test` profile. Only `Clone` types are kept.
@@ -141,13 +141,13 @@ Events {
         }
         let copy = (*event).clone()
         self.history.lock(|map| {
-                let mut kept = map.take<History<T>>() orelse History<T> { items: List<T>.new() }
-                if kept.items.len() >= 1000 {
-                    let _ = kept.items.remove(0)
-                }
-                kept.items.push(copy)
-                map.insert<History<T>>(kept)
-            })
+            let mut kept = map.take<History<T>>() orelse History<T> { items: List<T>.new() }
+            if kept.items.len() >= 1000 {
+                let _ = kept.items.remove(0)
+            }
+            kept.items.push(copy)
+            map.insert<History<T>>(kept)
+        })
     }
 
     /// The events of type `T` emitted since `record(true)`, oldest first.

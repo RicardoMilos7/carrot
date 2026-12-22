@@ -362,5 +362,9 @@ priv fn same_site_path(referer: str, host: str): Option<str> {
         let end = tail.find('#') orelse tail.len()
         path = tail[0..end]
     }
-    if safe_redirect(path) { Option.Some(path) } else { Option.None }
+    if safe_redirect(path) {
+        Option.Some(path)
+    } else {
+        Option.None
+    }
 }

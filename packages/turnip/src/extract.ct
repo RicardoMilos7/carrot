@@ -6,6 +6,7 @@ use http
 
 use container.{Dependencies}
 use cookies.Cookies
+use csrf
 use errors.Error
 use forms.{form_pairs, from_pairs}
 use pattern
@@ -91,7 +92,7 @@ priv fn require_body(req: &Request, expected: str, json_like: bool): Result<(), 
     }
     let ok =
         kind.eq_ignore_ascii_case(expected)
-        || (json_like && kind.len() > 5 && kind[kind.len() - 5..kind.len()].eq_ignore_ascii_case("+json"))
+        || (json_like && kind.len() > 5 && (kind.get(kind.len() - 5, kind.len()) orelse "").eq_ignore_ascii_case("+json"))
     if !ok {
         return Result.Err(unsupported(expected))
     }
@@ -168,7 +169,13 @@ Form<T> : FromRequest where T: Deserialize {
         require_body(req, "application/x-www-form-urlencoded", false)?
         let bytes = req.read_body()?
         let text = String.from_utf8_lossy(bytes.as_slice())
-        let pairs = form_pairs(text.as_str())
+        // The token of `csrf_field` is checked by the session or `Csrf` layer; it is not one of the form's values.
+        let mut pairs = List<(String, String)>.new()
+        for pair in form_pairs(text.as_str()) {
+            if pair.0.as_str() != csrf.FIELD {
+                pairs.push((pair.0.clone(), pair.1.clone()))
+            }
+        }
         match from_pairs<T>(&pairs) {
             Result.Ok(value) => {
                 check_request(req, &value)?
@@ -390,4 +397,16 @@ Shared<T> : FromRequest {
     fn requires(deps: &mut Dependencies) {
         deps.need<T>()
     }
+}
+
+test "a form ignores the CSRF token it was sent with" {
+    let mut req = Request.test("POST", "/", [("Content-Type", "application/x-www-form-urlencoded")])
+    let mut body = List<u8>.new()
+    body.extend_from_slice("_csrf=abc&n=2".as_bytes())
+    req.__set_body(body)
+    assert_eq(Form<CsrfProbe>.from_request(&req, "p").unwrap().value.n, 2)?
+}
+
+priv struct CsrfProbe : Deserialize {
+    n: u32,
 }

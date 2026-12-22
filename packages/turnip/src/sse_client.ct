@@ -1,13 +1,13 @@
 // The test client's side of WebSockets and server-sent events (TN16): no socket is opened.
 
 use std.serialize.{Deserialize, Serialize}
+use testing.{TestRequest, TestResponse}
 
 use http
 use json
 use websocket.Message
 
 use sse.SseEvent
-use testing.{TestRequest, TestResponse}
 use ws.MemoryPeer
 
 /// The other end of a WebSocket a handler serves. Dropping it closes the connection.
@@ -182,7 +182,7 @@ priv fn event_of(block: str): Option<SseEvent> {
             continue
         }
         let field = line[0..colon]
-        let mut value: str = if colon < line.len() { line[colon + 1..line.len()] } else { "" }
+        let value: str = if colon < line.len() { line[colon + 1..line.len()] } else { "" }
         let value: str = value.strip_prefix(" ") orelse value
         if field == "data" {
             if data {
@@ -198,7 +198,11 @@ priv fn event_of(block: str): Option<SseEvent> {
             event.retry_ms = u64.parse(value) orelse 0
         }
     }
-    if data || event.retry_ms > 0 { Option.Some(event) } else { Option.None }
+    if data || event.retry_ms > 0 {
+        Option.Some(event)
+    } else {
+        Option.None
+    }
 }
 
 TestRequest {

@@ -25,13 +25,19 @@ priv fn warn(text: String): Check {
     Check { ok: false, warning: true, text }
 }
 
+priv fn first_line(text: str): String {
+    let text = text.trim()
+    let end = text.find('\n') orelse text.len()
+    text[0..end].trim().to_string()
+}
+
 priv fn compiler(): Check {
     let program = carrot_program()
     let mut command = Command.new(program.as_str())
     command.arg("--version")
     match command.output() {
         Result.Ok(out) => if out.status.code() == Option.Some(0) {
-            passed(format("compiler: {}", out.stdout.trim()))
+            passed(format("compiler: {}", first_line(out.stdout.as_str())))
         } else {
             bad(format("`{} --version` failed", program))
         }

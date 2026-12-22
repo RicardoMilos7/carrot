@@ -1,5 +1,7 @@
 // The rules of the application, away from HTTP: the controller only translates requests and answers.
 
+use std.serialize.default
+
 use turnip.{Error, Service, Settings, settings}
 
 use todo.Todo
@@ -8,7 +10,12 @@ use todo_store.TodoStore
 /// The `[todos]` section of the configuration.
 #[settings("todos")]
 struct TodoSettings : Deserialize, Settings {
-    max_items: usize,
+    #[default("default_max_items")] max_items: usize,
+}
+
+// lint: allow(dead_code)
+priv fn default_max_items(): usize {
+    100
 }
 
 /// What can be done with todos.

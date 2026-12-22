@@ -2,10 +2,58 @@
 
 // Words that cannot name a module or a type.
 priv const RESERVED: [str; 52] = [
-    "as", "async", "await", "break", "c", "const", "continue", "crate", "else", "enum", "error", "extern", "false",
-    "fn", "for", "if", "impl", "in", "interface", "let", "loop", "match", "mod", "move", "mut", "own", "priv", "pub",
-    "return", "self", "static", "struct", "super", "test", "trait", "true", "type", "unsafe", "use", "where", "while",
-    "main", "std", "turnip", "get", "post", "put", "patch", "delete", "path", "query", "config",
+    "as",
+    "async",
+    "await",
+    "break",
+    "c",
+    "const",
+    "continue",
+    "crate",
+    "else",
+    "enum",
+    "error",
+    "extern",
+    "false",
+    "fn",
+    "for",
+    "if",
+    "impl",
+    "in",
+    "interface",
+    "let",
+    "loop",
+    "match",
+    "mod",
+    "move",
+    "mut",
+    "own",
+    "priv",
+    "pub",
+    "return",
+    "self",
+    "static",
+    "struct",
+    "super",
+    "test",
+    "trait",
+    "true",
+    "type",
+    "unsafe",
+    "use",
+    "where",
+    "while",
+    "main",
+    "std",
+    "turnip",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "path",
+    "query",
+    "config",
 ]
 
 priv fn is_reserved(word: str): bool {
@@ -73,8 +121,7 @@ priv fn pascal_of(parts: &List<String>): String {
 
 /// The plural of an English word, for the common endings.
 fn plural_of(word: str): String {
-    let vowel_before_y =
-        word.len() > 1 && "aeiou".contains(word[word.len() - 2..word.len() - 1]) && word.ends_with("y")
+    let vowel_before_y = word.len() > 1 && "aeiou".contains(word[word.len() - 2..word.len() - 1]) && word.ends_with("y")
     if word.ends_with("y") && word.len() > 1 && !vowel_before_y {
         return format("{}ies", word[0..word.len() - 1])
     }
@@ -91,8 +138,15 @@ priv fn is_plural(word: str): bool {
     if word.len() < 3 || !word.ends_with("s") {
         return false
     }
-    !(word.ends_with("ss") || word.ends_with("us") || word.ends_with("is") || word.ends_with("alias")
-        || word.ends_with("atlas") || word.ends_with("lens") || word.ends_with("gas"))
+    !(
+        word.ends_with("ss")
+            || word.ends_with("us")
+            || word.ends_with("is")
+            || word.ends_with("alias")
+            || word.ends_with("atlas")
+            || word.ends_with("lens")
+            || word.ends_with("gas")
+    )
 }
 
 /// Whether `text` can name a new package: a lower case identifier with `_`, not a reserved word.
@@ -130,7 +184,7 @@ fn parse_name(text: str, kind: str): Result<Name, String> {
     }
     let last = parts[parts.len() - 1].clone()
     let singular_parts = parts.clone()
-    let mut plural_parts = parts.clone()
+    let mut plural_parts = parts
     let plural_last = if kind == "controller" && is_plural(last.as_str()) { last } else { plural_of(last.as_str()) }
     plural_parts[plural_parts.len() - 1] = plural_last
     let snake = singular_parts.join("_")

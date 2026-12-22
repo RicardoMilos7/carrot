@@ -68,7 +68,8 @@ TraceContext {
         let version = text[0..2]
         let trace = text[3..35]
         let span = text[36..52]
-        let flags = text[53..55]
+        // The other fields end before a `-`; this one may end inside a character.
+        let flags = text.get(53, 55)?
         // Version 00 has exactly these four fields; a later one may add more after a `-`.
         if version == "ff" || (version == "00" && text.len() != 55) || (text.len() > 55 && bytes[55] != 45) {
             return Option.None

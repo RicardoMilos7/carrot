@@ -131,21 +131,22 @@ MemoryCache {
         (h % self.shards.len() as u64) as usize
     }
 
-    priv fn drop_matching(&self, matches: Fn(str, &List<String>): bool): u64 {
+    priv fn drop_matching(&self, needle: &String, by_tag: bool): u64 {
         let mut removed: u64 = 0
         for shard in self.shards.iter() {
             removed += shard.lock(|s|: u64 {
-                    let mut keys = List<String>.new()
-                    for (key, item) in s.items.iter() {
-                        if matches(key.as_str(), &item.tags) {
-                            keys.push((*key).clone())
-                        }
+                let mut keys = List<String>.new()
+                for (key, item) in s.items.iter() {
+                    let hit = if by_tag { item.tags.contains(needle) } else { key.starts_with(needle.as_str()) }
+                    if hit {
+                        keys.push((*key).clone())
                     }
-                    for key in keys.iter() {
-                        forget(s, &key)
-                    }
-                    keys.len() as u64
-                })
+                }
+                for key in keys.iter() {
+                    forget(s, &key)
+                }
+                keys.len() as u64
+            })
         }
         removed
     }
@@ -233,12 +234,12 @@ MemoryCache : CacheBackend {
 
     fn remove_tag(&self, tag: str): Result<u64, String> {
         let tag = tag.to_string()
-        Result.Ok(self.drop_matching(|_key: str, tags: &List<String>|: bool { tags.contains(&tag) }))
+        Result.Ok(self.drop_matching(&tag, true))
     }
 
     fn remove_prefix(&self, prefix: str): Result<u64, String> {
         let prefix = prefix.to_string()
-        Result.Ok(self.drop_matching(|key: str, _tags: &List<String>|: bool { key.starts_with(prefix.as_str()) }))
+        Result.Ok(self.drop_matching(&prefix, false))
     }
 }
 
@@ -332,7 +333,10 @@ Cache {
         }
         let until = self.clock.now_ms() + fresh.as_millis() as i64
         let stored = format("{}\n{}", until, text)
-        if let Result.Err(why) = self.backend.get().backend.store(key, stored.as_str(), total.as_millis() as i64, tags) {
+        if let Result.Err(why) = self.backend
+            .get()
+            .backend
+            .store(key, stored.as_str(), total.as_millis() as i64, tags) {
             eprintln("error: cache: {}", why)
         }
     }

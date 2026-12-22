@@ -1,22 +1,18 @@
 // Views and flash (TN13): layouts, shared values, reload, build-time checks, htmx fragments, and the redirect back.
 
 use std.serialize.{Deserialize, Serialize}
+use testing.TestClient
 
 use template.Value
 
 use app.App
-use app_state
 use appconfig.Profile
-use extract.Form
 use errors.Error
 use flash.Flash
-use layer_security.SecurityHeaders
 use request.Request
 use response.Redirect
 use session.{SessionConfig, SessionLayer}
 use session_memory.MemorySessionStore
-use static_files.StaticFiles
-use testing.TestClient
 use view.{View, ViewResponse, Views}
 
 struct Person : Serialize {
@@ -31,17 +27,14 @@ priv fn person(): Person {
 }
 
 test "a view renders with a layout, a partial, escaping, and the values pages share" {
-    let views = Views
-        .embedded([
+    let views = Views.embedded([
             ("layout.html", "<title>{{% block title %}}x{{% endblock %}}</title>{{% block body %}}{{% endblock %}}"),
             (
                 "users/show.html",
                 "{{% extends \"layout.html\" %}}{{% block body %}}{{% include \"parts/tags.html\" %}} at {{{{ request.path }}}} by {{{{ brand }}}} {{{{ url_for(\"user\", \"id\", 7) }}}}{{% endblock %}}",
             ),
             ("parts/tags.html", "{{% for t in tags %}}<i>{{{{ t }}}}</i>{{% endfor %}}"),
-        ])
-        .share("brand", |_req: &Request|: Option<Value> { Option.Some(Value.str("Turnip")) })
-        .require(["users/show"])
+        ]).share("brand", |_req: &Request|: Option<Value> { Option.Some(Value.str("Turnip")) }).require(["users/show"])
     let app = App
         .bare()
         .views(views)
@@ -61,9 +54,7 @@ test "a missing or broken template stops the application from being built, with 
     let missing = App
         .bare()
         .views(
-            Views
-                .embedded([("a.html", "\n\n{{% include \"gone.html\" %}}{{{{ nope(1) }}}}")])
-                .require(["index"]),
+            Views.embedded([("a.html", "\n\n{{% include \"gone.html\" %}}{{{{ nope(1) }}}}")]).require(["index"]),
         )
         .build()
     let why = format("{}", missing.err().unwrap())
@@ -195,5 +186,25 @@ test "redirect back stays in the application" {
     ] {
         let req = Request.test("POST", "/p", [("Host", "a.test"), ("Referer", referer)])
         assert_eq(Redirect.back(&req).location.as_str(), expected)?
+    }
+}
+
+test "a hostile Referer does not crash or leave the site" {
+    let app = App.bare().get("/b", |req: &Request| { Redirect.back(req) })
+    let client = TestClient.new(app)
+    for referer in [
+        "é",
+        "http://é",
+        "https://é/é",
+        "http://",
+        "https://testé/x",
+        "http://test/é#é",
+        "//é",
+        "/é",
+        "htté://test/",
+    ] {
+        let got = client.get("/b").header("Host", "test").header("Referer", referer).send()
+        let to = got.header("Location") orelse ""
+        assert(to.starts_with("/") && !to.starts_with("//"))?
     }
 }

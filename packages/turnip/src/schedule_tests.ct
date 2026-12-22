@@ -2,7 +2,6 @@
 
 use std.channel.Channel
 use std.sync.Mutex
-
 use testing.TestClient
 
 use annotations.value
@@ -11,12 +10,11 @@ use clock.Clock
 use container.Service
 use errors.Error
 use events.{Events, on_event}
-use jobs.{Queue}
+use jobs_queue.Queue
 use schedule.{Schedule, Scheduler, scheduled, start_scheduler}
 
 priv struct Counts : Service {
-    #[value("tag")]
-    tag: String,
+    #[value("tag")] tag: String,
 }
 
 priv struct Log {
@@ -87,7 +85,9 @@ test "a cron expression is read in its time zone, and jitter delays without drif
     scheduler.add("tokyo", Schedule.cron("0 3 * * *").in_zone("Asia/Tokyo"), || { Result.Ok(()) }).unwrap()
     assert_eq(scheduler.next_run("tokyo"), Option.Some(18 * 3600 * 1000))?
     let jittered = Scheduler.new(Clock.manual(0))
-    jittered.add("j", Schedule.every(Duration.from_secs(10)).jitter(Duration.from_secs(2)), || { Result.Ok(()) }).unwrap()
+    jittered
+        .add("j", Schedule.every(Duration.from_secs(10)).jitter(Duration.from_secs(2)), || { Result.Ok(()) })
+        .unwrap()
     let first = jittered.next_run("j").unwrap()
     assert(first >= 10000 && first <= 12000, "{}", first)?
     assert(scheduler.add("z", Schedule.cron("* * * * *").in_zone("Mars/Base"), || { Result.Ok(()) }).is_err())?
@@ -98,10 +98,13 @@ test "a run that is still going is skipped unless overlap is allowed, and stop w
     let gate = Channel<u8>.bounded(4)
     let scheduler = Shared.new(Scheduler.new(clock.clone()))
     let held = gate.clone()
-    scheduler.get().add("slow", Schedule.every(Duration.from_secs(1)), || {
-        let _ = held.recv()
-        Result.Ok(())
-    }).unwrap()
+    scheduler
+        .get()
+        .add("slow", Schedule.every(Duration.from_secs(1)), || {
+            let _ = held.recv()
+            Result.Ok(())
+        })
+        .unwrap()
     clock.advance(1000)
     assert_eq(scheduler.get().tick(), 1)?
     clock.advance(1000)

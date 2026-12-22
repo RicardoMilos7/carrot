@@ -1,0 +1,14 @@
+Profile: dev
+
+KEY                                 VALUE      SOURCE
+health.enabled                      true       default
+multipart.max_memory_bytes          1048576    default
+multipart.max_part_bytes            33554432   default
+multipart.max_parts                 128        default
+router.trailing_slash               strict     default
+server.host                         127.0.0.1  turnip.toml
+server.max_body_bytes               1048576    default
+server.max_connections              10000      default
+server.max_requests_per_connection  1000000    default
+server.port                         8080       turnip.toml
+todos.max_items                     100        turnip.toml

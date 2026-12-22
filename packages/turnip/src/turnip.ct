@@ -133,7 +133,7 @@ use layers.{Chain, Layer, LayerCell, Next}
 use multipart
 use multipart.{Multipart, MultipartLimits, MultipartParser, Part}
 use openapi
-use openapi.{ApiInfo, SecurityScheme, api_tag, deprecated, hidden, returns, summary}
+use openapi.{ApiInfo, SecurityScheme, api_tag, deprecated, hidden, returns, returns2, returns3, summary}
 use params
 use params.FromParam
 use pattern
@@ -206,7 +206,9 @@ use validate_messages.{ValidationMessages, accepted_languages}
 use events
 use events.{Events, on_event}
 use jobs
-use jobs.{Job, JobContext, JobOptions, JobRecord, JobStore, MemoryJobStore, Queue}
+use jobs.{Job, JobContext, JobOptions, JobRecord, JobStore, MemoryJobStore}
+use jobs_queue
+use jobs_queue.Queue
 use schedule
 use schedule.{Schedule, Scheduler, scheduled}
 use schedule_lifecycle

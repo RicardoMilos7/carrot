@@ -140,15 +140,18 @@ fn turnip_fixtures(run: &TurnipRun, checker: &mut Checker) {
     let carrot = run.carrot.clone()
     let work_path = run.work.clone()
     let official = run.official.clone()
-    // The SQL session store against SQLite (TN11), from a copy so no lockfile lands in the tree.
-    let sql = format("{}/sessions_sql", work_path)
-    for file in ["carrot.toml", "src/main.ct"] {
-        write_text(
-            format("{}/{}", sql, file).as_str(),
-            read_text(format("{}/sessions_sql/{}", fixtures, file).as_str()).as_str(),
-        )
+    // The SQL session store (TN11) and the data layer and SQL job store (TN20) against SQLite, each from a copy so no
+    // lockfile lands in the tree.
+    for (name, what) in [("sessions_sql", "the SQL session store"), ("data_sql", "the data layer and SQL job store")] {
+        let sql = format("{}/{}", work_path, name)
+        for file in ["carrot.toml", "src/main.ct"] {
+            write_text(
+                format("{}/{}", sql, file).as_str(),
+                read_text(format("{}/{}/{}", fixtures, name, file).as_str()).as_str(),
+            )
+        }
+        run.expect(checker, words(["test", "-j", TEST_JOBS]), sql.as_str(), what)
     }
-    run.expect(checker, words(["test", "-j", TEST_JOBS]), sql.as_str(), "the SQL session store")
 
     let invalid = [
         ("bad_path.ct", "E0222", "the path `/a/:` has a parameter without a name"),

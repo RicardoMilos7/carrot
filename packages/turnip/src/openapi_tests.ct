@@ -12,7 +12,7 @@ use app.App
 use auth.{Auth, Identity}
 use controller.Controller
 use extract.Query
-use openapi.{ApiInfo, SecurityScheme, api_tag, deprecated, hidden, returns, summary}
+use openapi.{ApiInfo, SecurityScheme, api_tag, deprecated, hidden, returns, returns2, summary}
 use response.Json
 use validate.Validate
 use validate_annotations.{email, items, length, not_blank, one_of, pattern, range, url}
@@ -80,7 +80,7 @@ Users {
     /// Show one user.
     ///
     /// The second paragraph says more.
-    #[get("/:id"), returns(status: 404, description: "no such user"), returns(status: 409)]
+    #[get("/:id"), returns(status: 404, description: "no such user"), returns2(status: 409)]
     fn show(&self, id: u64): Json<UserOut> {
         panic("never called")
     }

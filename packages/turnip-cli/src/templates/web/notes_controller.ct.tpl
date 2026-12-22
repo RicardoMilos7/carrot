@@ -1,4 +1,19 @@
-use turnip.{Controller, Error, Flash, Form, Redirect, Request, Validate, View, get, length, not_blank, post, routes}
+use turnip.{
+    Controller,
+    Error,
+    Flash,
+    Form,
+    Redirect,
+    Request,
+    Validate,
+    View,
+    ViewResponse,
+    get,
+    length,
+    not_blank,
+    post,
+    routes,
+}
 
 use note_service.NoteService
 
@@ -8,8 +23,7 @@ priv struct Page : Serialize {
 
 /// The form of the front page. Every rule is checked before the note is stored.
 struct NewNote : Deserialize, Validate {
-    #[not_blank, length(max: 200)]
-    text: String,
+    #[not_blank, length(max: 200)] text: String,
 }
 
 /// The front page and its form.
@@ -21,7 +35,7 @@ struct Notes : Controller {
 Notes {
     /// The notes and the form that adds one.
     #[get("/")]
-    fn index(&self): View {
+    fn index(&self): ViewResponse {
         View("index", Page { notes: self.service.get().list() })
     }
 

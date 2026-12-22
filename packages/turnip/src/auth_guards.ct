@@ -130,16 +130,16 @@ priv fn wrong(challenge: str): Error {
     Error.unauthorized("the credentials are not valid").with_header("WWW-Authenticate", challenge)
 }
 
-// The value after `scheme ` of `Authorization`, the scheme case-insensitive.
-priv fn credentials(req: &Request, scheme: str): Option<str> {
+/// The value after `scheme ` of `Authorization`, the scheme case-insensitive.
+fn credentials(req: &Request, scheme: str): Option<str> {
     let header = req.header("Authorization")?
-    if header.len() <= scheme.len() || !header[0..scheme.len()].eq_ignore_ascii_case(scheme) {
+    // `get`, not a slice: the header is the client's, and a slice inside a character panics.
+    let name = header.get(0, scheme.len())?
+    let rest = header.get(scheme.len(), header.len())?
+    if !name.eq_ignore_ascii_case(scheme) || !rest.starts_with(" ") {
         return Option.None
     }
-    if header.as_bytes()[scheme.len()] != 32 {
-        return Option.None
-    }
-    Option.Some(header[scheme.len() + 1..header.len()].trim())
+    Option.Some(rest.trim())
 }
 
 BasicGuard<U> : Guard<U> {

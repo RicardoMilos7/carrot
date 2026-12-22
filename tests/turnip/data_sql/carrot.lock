@@ -95,7 +95,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2feb8720dfeb5e8d630d0fc4a170e5ffe6fc6944795cb103cb0d6c41f4df6a88"
+checksum = "sha256:3cb1326fe83d503888ede07193631d6f086028307310d51f7eee96c14dc4463f"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -123,7 +123,7 @@ dependencies = []
 name = "jwt"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:94c88332bac6319b0dd4c6ffdc6c0fd9c9b34888efcac34476ca62fafaa0f88f"
+checksum = "sha256:0ab4b1ac67c787fe54df3bc3d3e611854e63f6fbbc83aed2138c48a9c0327914"
 dependencies = ["crypto", "json", "x509"]
 
 [[package]]
@@ -165,7 +165,7 @@ dependencies = ["tempfile"]
 name = "oauth"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:4eb6d149d6dca57df8064f85d6c4950683c714807ca595b0ac0425797ee31bc3"
+checksum = "sha256:ab41c020470425253066dd9349018b720e50aa4cb814980c7c565c8071a4deeb"
 dependencies = ["crypto", "http", "json", "jwt", "url"]
 
 [[package]]
@@ -233,7 +233,7 @@ dependencies = ["linux", "macos", "windows"]
 name = "template"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d5e0352fe38ce2f905cbdf6214bb52b29bdd199e99c6203acc2af045a5f70990"
+checksum = "sha256:0d5d9029705c7c2eae65a486fd5226d0522ff2323c27b39e2907cb378236ea76"
 dependencies = ["html", "json"]
 
 [[package]]
@@ -254,7 +254,7 @@ dependencies = []
 name = "turnip"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:dd3b784dfcc4dcdc0c18ad1a0f3f90bd96f4e01db437ec6beca5bfe8764c3e5d"
+checksum = "sha256:54e9f55fad027e51fa8bcfd1157a77c4715cfca6e84ba7a7a2645cfb5d3ee064"
 dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "tempfile", "template", "tls", "url", "uuid", "websocket"]
 
 [[package]]
@@ -282,7 +282,7 @@ dependencies = ["crypto", "rand"]
 name = "websocket"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:4233907f55154877971e58a753995ba8839d8617325d822a787b4eef1f8eced9"
+checksum = "sha256:42db6ef91b3347a79461cd0947299cec6c8060fd29edbc38836826523f886384"
 dependencies = ["crypto", "http", "tls", "url"]
 
 [[package]]

@@ -11,6 +11,5 @@ struct Todo : Serialize, Deserialize, Clone, Eq, Debug {
 
 /// The body of a request to create one. Every rule is checked before the handler runs.
 struct NewTodo : Deserialize, Validate {
-    #[not_blank, length(max: 200)]
-    title: String,
+    #[not_blank, length(max: 200)] title: String,
 }

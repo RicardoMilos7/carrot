@@ -1,0 +1,14 @@
+METHOD  PATH             HANDLER         NAME            GUARDS AND LAYERS
+GET     /docs            (function)      -               -
+GET     /docs/docs.css   (function)      -               -
+GET     /docs/docs.js    (function)      -               -
+GET     /health/live     (function)      -               -
+GET     /health/ready    (function)      -               -
+GET     /openapi.json    (function)      -               -
+GET     /todos           Todos.list      todos.list      -
+POST    /todos           Todos.create    todos.create    -
+DELETE  /todos/:id       Todos.remove    todos.remove    -
+GET     /todos/:id       Todos.show      todos.show      -
+POST    /todos/:id/done  Todos.complete  todos.complete  -
+
+Around every route: RequestId, Trace, SecurityHeaders, CatchErrors

@@ -196,15 +196,13 @@ test "columns line up and trailing spaces are dropped" {
 
 test "routes are sorted and their guards listed" {
     let answer = "{{\"app_layers\":[\"RequestId\"],\"routes\":[{{\"method\":\"POST\",\"path\":\"/b\",\"handler\":\"\",\"name\":\"\",\"host\":\"\",\"guards\":[],\"layers\":[]}},{{\"method\":\"GET\",\"path\":\"/a\",\"handler\":\"Users.list\",\"name\":\"users.list\",\"host\":\"\",\"guards\":[\"authenticated\"],\"layers\":[\"Timeout\"]}}]}}"
-    let expected =
-        "METHOD  PATH  HANDLER     NAME        GUARDS AND LAYERS\nGET     /a    Users.list  users.list  authenticated, Timeout\nPOST    /b    (function)  -           -\n\nAround every route: RequestId\n"
+    let expected = "METHOD  PATH  HANDLER     NAME        GUARDS AND LAYERS\nGET     /a    Users.list  users.list  authenticated, Timeout\nPOST    /b    (function)  -           -\n\nAround every route: RequestId\n"
     assert_eq(routes_table(&answer).unwrap().as_str(), expected)?
     assert(routes_table(&"nonsense").is_err())?
 }
 
 test "the settings table names the profile and the sources" {
-    let answer =
-        "{{\"profile\":\"dev\",\"problems\":[],\"settings\":[{{\"key\":\"server.port\",\"value\":\"8080\",\"source\":\"default\"}}]}}"
+    let answer = "{{\"profile\":\"dev\",\"problems\":[],\"settings\":[{{\"key\":\"server.port\",\"value\":\"8080\",\"source\":\"default\"}}]}}"
     let expected = "Profile: dev\n\nKEY          VALUE  SOURCE\nserver.port  8080   default\n"
     assert_eq(config_table(&answer).unwrap().as_str(), expected)?
 }

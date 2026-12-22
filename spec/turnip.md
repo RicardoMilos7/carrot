@@ -89,7 +89,7 @@ a route that reads no header copies none. `Response` has a status, headers, and 
 a stream, or an upgrade.
 
 A handler returns `()` (204), a type implementing `IntoResponse` (`Response`, `String`, `Status`, `Json<T>`, `Html`,
-`Redirect`, `Stream`, `Bytes`, `Negotiated<T>`, `turnip.Error`, and later `File`, `Sse`, `View`), `(Status, T)`, `Option<T>` (`None` is 404), and `Result<T, E>` for `E: IntoError`. `Negotiated<T>`
+`Redirect`, `Stream`, `Bytes`, `Negotiated<T>`, `turnip.Error`, `FileResponse`, `Sse`, `ViewResponse`), `(Status, T)`, `Option<T>` (`None` is 404), and `Result<T, E>` for `E: IntoError`. `Negotiated<T>`
 answers JSON when `Accept` allows it, else 406. Another format is added by implementing `IntoResponse` for its own type.
 
 ## TN5. Errors
@@ -218,16 +218,32 @@ e-mail verification) complete the set. Secrets are compared in constant time.
 
 ## TN13. Pages and files (#694)
 
-`View("users/show", ctx)` renders `template` with layouts and auto-escaping, reloading in `dev` and embedded in `release`.
-`StaticFiles.dir(path)` and `.embedded(...)`: `Range`, `ETag`, `Last-Modified`, conditional requests, immutable caching for
-hashed names, precompressed siblings, SPA fallback, dotfiles refused, and no path outside the root (symbolic links
-included). `Flash` carries messages to the next request.
+`View("users/show", data)` renders the template `users/show.html` of `App.views(Views.dir(..))` or `Views.embedded()`, with
+layouts, partials, and auto-escaping. Templates are checked when the app is built (a missing or broken one is an error with
+file and line), compiled once, and in the `dev` profile read again when a file changes. A page also reads `request`,
+`csrf_field`, `csrf_token`, `nonce`, `user`, `flash`, `errors`, `old`, the values of `Views.share`, and calls
+`url_for(route, name, value, ...)` and `asset(file)`; the view's own data wins. An htmx request (`HX-Request`, neither
+boosted nor restoring history) gets only the block `ViewResponse.partial` names.
+
+`StaticFiles.dir(path)` and `.embedded()`, registered with `App.assets(prefix, files)` or `App.spa(files)`: single and
+multiple `Range`s (at most 16; overlapping ones beyond the size give the whole file), `If-Range`, `ETag`,
+`Last-Modified`, conditional requests, immutable caching for hashed names and `?v=` URLs, precompressed `.br`, `.zst`, and
+`.gz` siblings by q-value, index files, and a fallback page. A dot file, a Windows device name, a name with `:`, `\`, a
+trailing dot or space, and any path that resolves outside the root (symbolic links included) are not found. Files over
+64 KiB are streamed. `Download.file`/`bytes` answers as an attachment with an RFC 6266 `Content-Disposition`.
+
+`Flash` keeps messages, field errors, and old input (never passwords, secrets, tokens, or the CSRF field) in the session
+for the next request. `Redirect.back(req)` follows the `Referer` only when it is a path or a URL of the request's host.
 
 ## TN14. Real time (#695)
 
-`WebSocketUpgrade` upgrades and runs a handler in its own task with separate send and receive halves; the `Origin` is
-checked. `Sse` streams events from a channel or iterator with keep-alives and `Last-Event-ID`. `Hub<T>` is a broadcast with
-rooms, bounded queues, and a policy for slow receivers.
+`ws: WebSocketUpgrade` with `on_upgrade` runs a handler in the connection's own task, with separate send and receive
+halves (`Socket.split`). The `Origin` must be the request's host or an allowed one (a request without it is accepted);
+subprotocols, a message limit (1 MiB), pings (30 s), and an idle timeout (90 s) are set on the upgrade, and a server that
+shuts down closes with 1001. `Sse.channel`, `.iter`, and `.spawn(state, run)` stream events with keep-alive comments; a
+client that leaves ends a producer at its next send. `LastEventId` reads where to resume. `Hub<T>` is a broadcast with
+rooms, bounded queues, and `SlowPolicy` (drop oldest, drop newest, disconnect). `Broadcaster` fans out between servers;
+`RedisBroadcaster` does it over Redis pub/sub.
 
 ## TN15. OpenAPI (#696)
 
@@ -239,12 +255,14 @@ doc comment; `#[summary]`, `#[api_tag]` (`#[tag]` is the serialization annotatio
 `#[returns(status:, description:)]`, written once for each further answer, adjust it. Types have no description, since
 reflection gives no doc comment of a type. Routes of one host only are left out. `/docs` serves a self-contained page
 (no outside resources, light and dark, search, a request form). `ApiInfo.at(path, docs)` moves or removes them.
+`turnip openapi --check <file>` fails with the difference when the committed file is not the document the application
+serves.
 
 ## TN16. Testing (#697)
 
 `TestClient.new(app)` sends requests through the app with no socket: builders for JSON, forms, multipart, cookies, and
 a bearer token; a cookie jar; assertions that print the response when they fail; `app.replace<T>(fake)` for the
-container; `httpmock` for outbound calls. `acting_as(user)` signs every request in (TN12); the WebSocket and SSE helpers come with TN14.
+container; `httpmock` for outbound calls. `acting_as(user)` signs every request in (TN12); `TestRequest.websocket()` and `.events()` drive TN14 without a socket.
 
 ## TN17. Configuration
 
@@ -265,22 +283,68 @@ serves it.
 
 ## TN19. Background work
 
-`#[scheduled(cron: "...")]` and `#[scheduled(every_seconds: 60)]` methods of a service (`cron`), no overlap by default.
-`struct J : Job, Serialize, Deserialize` with `Queue.push`, delays, retries with backoff, and a failed-job store (memory, SQL,
-Redis). `#[on_event]` methods and `Events.emit`. `Cache` (memory, Redis) with `remember(key, ttl, f)`, one loader per key.
-`Mailer` over `email` with templates.
+**Scheduling.** `#[scheduled(cron: "0 3 * * *")]` or `#[scheduled(every_seconds: 60)]` on a public `fn name(&self)` of
+a `Service` registered with `App.service`; it returns `()` or a `Result`. Exactly one of the two is given. The cron
+text is parsed while compiling (`cron`, five fields or six with seconds first); `zone` (an IANA name, `UTC` by default)
+is checked at `App.build`, with the method named. A run still going when the next is due makes that one be skipped
+unless `overlap: true`; `jitter_seconds` delays a run at random. An error is logged and counted, never fatal. Shutdown
+stops the scheduler and waits for running entries up to `server.drain_timeout_ms`. The scheduler reads the
+container's `Clock`, so tests move time and call `run_scheduled`. `scheduler.enabled = false` turns it off.
+
+**Jobs.** A job is a serializable type that also implements `Job`: `struct J : Serialize, Deserialize { .. }` and
+`J : Job { fn run(&self, ctx: &JobContext): Result<(), Error> }` (`Job` has a required method, so it cannot be in the
+struct's interface list). `App.job<J>()` registers it. `Queue` offers `push`, `push_later`, unique keys, named queues
+with their own concurrency, retries with exponential backoff and jitter, a timeout with a visibility lease, and a
+failed-job store with `retry` and `forget`. Delivery is **at least once**: a job whose lease runs out, or whose worker
+dies, runs again, so `run` must be idempotent. A push is not part of a request's `Tx`. Stores: memory,
+`SqlJobStore` (PostgreSQL and MySQL claim with `FOR UPDATE SKIP LOCKED`, SQLite by compare-and-swap), and
+`RedisJobStore` (one Redis node). Workers run in the app unless `jobs.in_app = false`; `App.run_worker()` runs them in
+a process of its own.
+
+**Events.** `#[on_event]` on a public `fn name(&self, event: &E)` of a service. `Events.emit(value)` calls every
+listener of `E` and returns the first error. `#[on_event(queued: true)]` pushes a job instead, and then `E` implements
+`Serialize` and `Deserialize`.
+
+**Cache.** `Cache` over memory (bounded by entries and bytes, TTL, sharded) or Redis 7 (`RedisCache`), with
+`remember(key, ttl, f)` running one loader per key in a process, `remember_stale`, and invalidation by tag or prefix.
+`cache.max_entries` and `cache.max_bytes` bound the memory cache. The `#[cache(seconds)]` annotation of TN9 only sets
+`Cache-Control`; it stores nothing.
+
+**Mail.** `Mailer` sends an `Email` through an SMTP (`email`), log, or memory transport, renders bodies with
+`template`, and `send_later` sends through the queue. `App.mail()` reads `mail.transport` (`smtp`, `log`, `memory`;
+memory under test, log in development, required in release), `mail.from`, `mail.host`, `mail.port`, `mail.tls`,
+`mail.username`, and `mail.password`.
 
 ## TN20. Data
 
-Turnip has no ORM. `Pool` from `db` is provided to the container, migrations run through the CLI or `App.migrate`,
-`#[transactional]` runs a method in a transaction that commits on success, and `Page<T>` with `PageQuery` handles
-pagination, including its `Link` headers.
+Turnip has no ORM. `App.database<K>(dialect, connect)` provides `Shared<Db>` and `Shared<Pool<K>>` from
+`database.url` (`database.max_size`, 10) with the readiness check `database`; `App.migrate` applies migrations when the
+application is built.
+
+There is no `#[transactional]`: reflection cannot hand a wrapped method the connection it must use, so SQL written in it
+could silently run outside the transaction. A handler takes `tx: Tx` instead. The request's first `Tx` begins the
+transaction, every `Tx` of the request shares it, and it commits when the answer has no failure and a status below 400
+and rolls back otherwise. A failed commit answers with that error.
+
+`PageQuery` (`page`, `per_page`, clamped to `paging.max_per_page`, 100; default `paging.default_per_page`, 20) with
+`Page<T>` answers items, total, and `Link` headers. `CursorQuery` with `CursorPage<T>` pages by cursor; the cursor is
+encoded, not signed, so a handler validates what it reads from it.
+
+**Files.** `Storage` (`LocalStorage`) puts, gets, deletes, and streams files under a directory. A key is checked, a
+path never leaves the directory (links included), writes are atomic, and `url` and `temporary_url` are signed.
 
 ## TN21. Command line
 
-The `turnip` binary (`packages/turnip-cli`): `new` (api, web, minimal), `dev` (rebuild and restart), `routes`, `openapi`,
-`make controller|service|job|migration|layer`, `migrate`, `build`. `routes` and `openapi` ask the built app, so they
-show what it really serves.
+The `turnip` binary (`packages/turnip-cli`): `new` (api, web, minimal), `dev` (rebuild and restart), `routes`,
+`openapi`, `make controller|service|job|migration|layer|test`, `migrate`, `config`, `build`, `key`, `doctor`,
+`completions`. `dev` keeps the running program serving until the next build succeeds. `make` never overwrites a file
+without `--force`.
+
+`routes`, `openapi`, `config`, and `migrate` ask the built application, so they show what it really serves: the
+environment variable `TURNIP_CLI` names the question, and `App.run` answers on standard output and returns without
+listening. It is read from the process environment only (not `.env`, settings files, `App.set`, or a request), and
+`dev` removes it. `migrate` needs the application to provide `Migrations`. `config` sees environment variables only for
+the keys it knows.
 
 ## TN22. Performance
 
@@ -299,7 +363,8 @@ static route has a budget of 10% throughput, checked by a benchmark.
 `docs_ui`, `appconfig`, `signals`,
 `testing`. Module names avoid the names of annotations and items (`layers` and not `layer`, `route_meta` and not
 `route`). Later modules: `layers/*`, `session/*`, `csrf`, `auth/*`, `view`, `static_files`, `flash`, `ws`, `sse`, `hub`,
-`schedule`, `jobs`, `events`, `cache`, `mail`, `paging`. Files stay below about 600 lines.
+`schedule`, `schedule_lifecycle`, `jobs`, `jobs_queue`, `jobs_sql`, `jobs_redis`, `events`, `cache_store`, `cache_redis`, `mail`,
+`data_db`, `paging`, `storage`. Files stay below about 600 lines.
 
 ## TN24. Security posture
 

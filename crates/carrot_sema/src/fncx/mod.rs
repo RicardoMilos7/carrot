@@ -133,6 +133,8 @@ struct FnCx<'a> {
     pub(super) ret_span: Option<Span>,
     /// The enclosing loops, innermost last (see `LoopScope`).
     loops: Vec<LoopScope>,
+    /// The `get_all` call a `for` is checking as its source (RFL18).
+    looped_query: Option<Span>,
     /// What `Self` means: the type of the enclosing method block.
     self_ty: Option<Ty>,
     /// The `self` parameter of the method being checked.
@@ -232,6 +234,7 @@ impl<'a> FnCx<'a> {
             ret,
             ret_span: None,
             loops: Vec::new(),
+            looped_query: None,
             self_ty,
             self_local: None,
             param_locals: Vec::new(),

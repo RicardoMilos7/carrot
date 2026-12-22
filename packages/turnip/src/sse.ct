@@ -2,8 +2,8 @@
 // response with keep-alive comments. When the client goes away, or the server shuts down, the source is closed, so a
 // producer finds out by its next send.
 
-use std.marker.{Send, Sync}
-use std.serialize.{Deserialize, Serialize}
+use std.marker.Send
+use std.serialize.Serialize
 
 use http
 use json
@@ -130,10 +130,12 @@ priv fn push_single_line(out: &mut String, value: str) {
 ///
 /// ```
 /// let next = turnip.SsePoll.Idle
-/// assert(match next {
-///     turnip.SsePoll.Idle => true,
-///     else => false,
-/// })
+/// assert(
+///     match next {
+///         turnip.SsePoll.Idle => true,
+///         else => false,
+///     },
+/// )
 /// ```
 enum SsePoll : Clone {
     Event(SseEvent),

@@ -1,3 +1,5 @@
+use std.serialize.default
+
 use turnip.{Service, Settings, settings}
 
 use note_store.NoteStore
@@ -5,7 +7,12 @@ use note_store.NoteStore
 /// The `[notes]` section of the configuration.
 #[settings("notes")]
 struct NoteSettings : Deserialize, Settings {
-    max_items: usize,
+    #[default("default_max_items")] max_items: usize,
+}
+
+// lint: allow(dead_code)
+priv fn default_max_items(): usize {
+    50
 }
 
 /// What can be done with notes.

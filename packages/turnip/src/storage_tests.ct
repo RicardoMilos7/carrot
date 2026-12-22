@@ -1,7 +1,6 @@
 // Storage (TN20): keys that would leave the store are refused, and signed URLs expire and cannot be changed.
 
 use std.rw.Cursor
-
 use testing.TestClient
 
 use app.App
@@ -34,8 +33,21 @@ test "a value is written, read, replaced, and deleted" {
 test "keys that would leave the store or name a device are refused" {
     let s = store("s2", Clock.manual(0))
     let bad = [
-        "", "/etc/passwd", "../x", "a/../../x", "a/./b", "a\\..\\b", "C:/x", ".env", "a//b", "a/b/", "nul", "COM1.txt",
-        "x.", "x ", "a\0b",
+        "",
+        "/etc/passwd",
+        "../x",
+        "a/../../x",
+        "a/./b",
+        "a\\..\\b",
+        "C:/x",
+        ".env",
+        "a//b",
+        "a/b/",
+        "nul",
+        "COM1.txt",
+        "x.",
+        "x ",
+        "a\0b",
     ]
     for key in bad {
         assert(!is_storage_key(key), "{}", key)?
@@ -53,8 +65,9 @@ test "a signed temporary URL works until it expires and only for its file" {
     let url = s.temporary_url("docs/a b.pdf", Duration.from_secs(60))?
     let plain = s.url("docs/a b.pdf")?
     assert(url.starts_with("/files/docs/a%20b.pdf?expires="), "{}", url)?
-    let held = Shared.new(s)
-    let app = App.new().get("/files/*path", |req: &Request| { held.get().serve(req) })
+    let app = App.new()
+        .provide<LocalStorage>(s)
+        .get("/files/*path", |files: Shared<LocalStorage>, req: &Request| { files.get().serve(req) })
     let client = TestClient.new(app)
     let ok = client.get(url.as_str()).send().expect_status(200).expect_text("pdf")
     let _ = ok.expect_header("Content-Type", "application/pdf").expect_header("X-Content-Type-Options", "nosniff")
@@ -64,4 +77,29 @@ test "a signed temporary URL works until it expires and only for its file" {
     let _ = client.get("/files/docs/a%20b.pdf").send().expect_status(403)
     clock.advance(120000)
     let _ = client.get(url.as_str()).send().expect_status(403)
+}
+
+test "non-ASCII names are stored and served, and odd requests are refused without a panic" {
+    let clock = Clock.manual(1000000)
+    let s = store("s4", clock.clone())
+    s.put("é/\u{1F980}.é", "x".as_bytes())?
+    assert(!is_storage_key("é".repeat(200).as_str()))?
+    assert(is_storage_key("é.é"))?
+    let url = s.temporary_url("é/\u{1F980}.é", Duration.from_secs(60))?
+    let app = App.new()
+        .provide<LocalStorage>(s)
+        .get("/*path", |files: Shared<LocalStorage>, req: &Request| { files.get().serve(req) })
+    let client = TestClient.new(app)
+    let _ = client.get(url.as_str()).send().expect_status(200)
+    for target in [
+        "/files",
+        "/f",
+        "/fil%C3%A9/x",
+        "/files/%FF?expires=18446744073709551615&signature=%C3%A9",
+        "/files/x?expires=%C3%A9",
+        "/files/x?signature=",
+    ] {
+        let status = client.get(target).send().status
+        assert(status == 403 || status == 404 || status == 400, "{}: {}", target, status)?
+    }
 }

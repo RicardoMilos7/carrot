@@ -3,11 +3,12 @@
 use db.{Connection, DbError, Dialect, Row, Value}
 
 use app.App
+use appconfig.Profile
 use clock.Clock
 use container.Resolver
-use appconfig.Profile
 use data_db.Db
-use jobs.{JobRecord, JobStore, Queue}
+use jobs.{JobRecord, JobStore}
+use jobs_queue.Queue
 
 priv const COLUMNS: str = "id, queue, kind, payload, attempts, max_attempts, run_at, unique_key, last_error, created"
 
@@ -15,13 +16,15 @@ priv const COLUMNS: str = "id, queue, kind, payload, attempts, max_attempts, run
 /// claims them with a compare-and-swap.
 ///
 /// ```
+/// use db
+/// use db.{Pool, PoolConfig}
 /// use sqlite
 /// use turnip.JobStore
-/// let pool = db.Pool.new(sqlite.Options.new(":memory:"), db.PoolConfig {
+/// let pool = Pool.new(sqlite.Options.new(":memory:"), PoolConfig {
 ///     max_size: 1,
 ///     idle_timeout: Option.None,
 ///     max_lifetime: Option.None,
-///     ..db.PoolConfig.new()
+///     ..PoolConfig.new()
 /// })
 /// let store = turnip.SqlJobStore.new(Shared.new(turnip.Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)))
 /// store.migrate().unwrap()
@@ -83,12 +86,14 @@ SqlJobStore {
         until: i64,
     ): Result<Option<JobRecord>, DbError> {
         let skip = if self.db.get().dialect == Dialect.Sqlite { "" } else { " FOR UPDATE SKIP LOCKED" }
-        let find = self.db.get().sql(
-            format(
-                "SELECT id, attempts FROM turnip_jobs WHERE queue = ? AND failed = 0 AND run_at <= ? AND lease_until <= ? ORDER BY run_at, created LIMIT 1{}",
-                skip,
-            ).as_str(),
-        )
+        let find = self.db
+            .get()
+            .sql(
+                format(
+                    "SELECT id, attempts FROM turnip_jobs WHERE queue = ? AND failed = 0 AND run_at <= ? AND lease_until <= ? ORDER BY run_at, created LIMIT 1{}",
+                    skip,
+                ).as_str(),
+            )
         let args = [Value.from(queue), Value.Int(now), Value.Int(now)].to_list()
         let due = conn.query(find.as_str(), args.as_slice())?
         if due.is_empty() {
@@ -97,9 +102,11 @@ SqlJobStore {
         let row = due.first()?
         let id = row.text(0)?
         let attempts = row.int(1)?
-        let take = self.db.get().sql(
-            "UPDATE turnip_jobs SET attempts = attempts + 1, lease_until = ? WHERE id = ? AND attempts = ? AND lease_until <= ?",
-        )
+        let take = self.db
+            .get()
+            .sql(
+                "UPDATE turnip_jobs SET attempts = attempts + 1, lease_until = ? WHERE id = ? AND attempts = ? AND lease_until <= ?",
+            )
         let args = [Value.Int(until), Value.from(id.as_str()), Value.Int(attempts), Value.Int(now)].to_list()
         let taken = conn.execute(take.as_str(), args.as_slice())?
         if taken.rows_affected != 1 {
@@ -151,10 +158,12 @@ SqlJobStore : JobStore {
             key,
             Value.Int(record.created_ms),
         ].to_list()
-        let inserted = self.db.get().execute(
-            "INSERT INTO turnip_jobs (id, queue, kind, payload, attempts, max_attempts, run_at, lease_until, unique_key, last_error, created, failed) VALUES (?, ?, ?, ?, 0, ?, ?, 0, ?, '', ?, 0)",
-            params.as_slice(),
-        )
+        let inserted = self.db
+            .get()
+            .execute(
+                "INSERT INTO turnip_jobs (id, queue, kind, payload, attempts, max_attempts, run_at, lease_until, unique_key, last_error, created, failed) VALUES (?, ?, ?, ?, 0, ?, ?, 0, ?, '', ?, 0)",
+                params.as_slice(),
+            )
         match inserted {
             Result.Ok(_) => Result.Ok(true),
             Result.Err(e) => if e.is_unique_violation() && record.unique_key.len() > 0 {
@@ -237,10 +246,13 @@ SqlJobStore : JobStore {
     }
 
     fn pending(&self, queue: str): Result<u64, String> {
-        let rows = self.db.get().query(
-            "SELECT COUNT(*) FROM turnip_jobs WHERE queue = ? AND failed = 0",
-            [Value.from(queue)].to_list().as_slice(),
-        ).map_err(|e| format("{}", e))?
+        let rows = self.db
+            .get()
+            .query(
+                "SELECT COUNT(*) FROM turnip_jobs WHERE queue = ? AND failed = 0",
+                [Value.from(queue)].to_list().as_slice(),
+            )
+            .map_err(|e| format("{}", e))?
         let row = rows.first().map_err(|e| format("{}", e))?
         Result.Ok(row.int(0).map_err(|e| format("{}", e))? as u64)
     }
@@ -250,6 +262,7 @@ App {
     /// Keeps the jobs of `Shared<Queue>` in the database of `App.database`, in the table `turnip_jobs`.
     ///
     /// ```
+    /// use db
     /// use sqlite
     /// let app = turnip.App.new()
     ///     .set("database.url", "jobs.db")
@@ -261,20 +274,18 @@ App {
     /// ```
     fn sql_jobs(self): App {
         let mut app = self
-        app.setups.push(|r: &mut Resolver| {
-            r.factory<Queue>(|r: &mut Resolver|: Option<Shared<Queue>> {
-                    let database = r.require<Db>("App.sql_jobs")?
-                    let store = SqlJobStore.new(database)
-                    if let Result.Err(why) = store.migrate() {
-                        r.problems.push(format("the jobs table: {}", why))
-                        return Option.None
-                    }
-                    let clock = r.resolve<Clock>("App.sql_jobs")?
-                    let queue = Queue.new(store, (*clock.get()).clone())
-                    queue.record(r.config.get().profile == Profile.Test)
-                    Option.Some(Shared.new(queue))
-                })
-        })
+        app.setups.push(|r: &mut Resolver| { r.factory<Queue>(|r: &mut Resolver|: Option<Shared<Queue>> {
+                let database = r.require<Db>("App.sql_jobs")?
+                let store = SqlJobStore.new(database)
+                if let Result.Err(why) = store.migrate() {
+                    r.problems.push(format("the jobs table: {}", why))
+                    return Option.None
+                }
+                let clock = r.resolve<Clock>("App.sql_jobs")?
+                let queue = Queue.new(store, (*clock.get()).clone())
+                queue.record(r.config.get().profile == Profile.Test)
+                Option.Some(Shared.new(queue))
+            }) })
         app.eager.push(|r: &mut Resolver| {
             let _ = r.resolve<Queue>("App.sql_jobs")
         })

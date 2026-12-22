@@ -3,15 +3,13 @@
 
 use std.channel.TryRecv
 use std.env
-use std.fs
 use std.io.stdin
-use std.rw.BufRead
 use std.target.{Os, os}
 use std.thread.spawn
 use std.time.{Duration, Instant}
 
 use subprocess.{Child, Command, Stdio}
-use watch.{Config, Event, WatchMode, Watcher}
+use watch.{Config, WatchMode, Watcher}
 
 use project.{Project, build, executable}
 
@@ -81,7 +79,11 @@ priv fn relative_to(root: str, path: str): String {
     let root = root.replace("\\", "/")
     let path = path.replace("\\", "/")
     let prefix = if root.ends_with("/") { root } else { format("{}/", root) }
-    if path.starts_with(prefix.as_str()) { path[prefix.len()..path.len()].to_string() } else { path }
+    if path.starts_with(prefix.as_str()) {
+        path[prefix.len()..path.len()].to_string()
+    } else {
+        path
+    }
 }
 
 priv fn start(project: &Project, program: str, options: &Options): Result<Child, String> {
