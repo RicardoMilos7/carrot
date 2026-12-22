@@ -1,6 +1,6 @@
 ---
 title: Radish CLI and radish.toml
-description: Install the Radish CLI, start a project, and configure desktop and browser builds.
+description: Install the Radish CLI, start a project, and configure desktop, browser, and mobile builds.
 ---
 
 Install the Radish CLI as the standard way to work on a Radish app. It
@@ -144,7 +144,7 @@ function controls browser defaults. An embedding browser host can still
 override the page's size or renderer. A command-line `--target` overrides
 `[build].target` for one command without editing the manifest.
 
-## Build for desktop or browser
+## Build for desktop, browser, or mobile
 
 ```sh
 radish build --release
@@ -164,6 +164,8 @@ use `radish check` with the same project and target flags.
 | `x86_64-apple-darwin`, `aarch64-apple-darwin` | Intel or Apple Silicon macOS. Native builds use the Apple toolchain; cross-linking needs a compatible SDK and linker. |
 | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | 64-bit Windows. Use the appropriate MSVC tools and Windows SDK or a Carrot-supported cross-linker. |
 | `wasm32-browser` | Serve to a browser. Use a Wasm linker and test the host, input, and renderer in a browser. |
+| `android`, `android-emulator` | Native ARM64 device or x86-64 Emulator APK. |
+| `ios`, `ios-simulator` | Native ARM64 device or Apple Silicon Simulator application bundle. |
 
 `web` is an alias for `wasm32-browser`. Desktop targets also accept
 `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`,
@@ -176,10 +178,9 @@ native providers, and the [browser guide](../browser/) for embedding.
 Cross-compiling does not establish that the program launches or works on
 the target machine.
 
-Radish does not expose native iOS or Android build targets. A browser
-artifact can be tested in a mobile browser, but that is not a native
-mobile package, app store upload, or proof of touch and accessibility
-behavior on devices.
+For Android and iOS SDK requirements, device selection, and signing,
+see [Run on Android and iOS](../mobile/). A browser build running on a phone
+is separate from these native mobile targets.
 
 ## Develop with live reload
 
@@ -200,7 +201,9 @@ Open the exact loopback URL that `radish serve` prints. The development
 server only exposes staged app files and is not for deployment. Pick a
 different `--port` if one is already in use. Stop with Ctrl+C; restart
 the CLI to switch targets or ports. For desktop dev, use a target the
-current machine can run.
+current machine can run. On [mobile](../mobile/), `dev` builds, installs,
+and launches on the selected emulator, simulator, or device without
+starting the live-reload loop; pass `--device` when needed.
 
 ## Bundle a release
 

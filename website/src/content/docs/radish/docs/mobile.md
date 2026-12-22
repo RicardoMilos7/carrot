@@ -1,0 +1,118 @@
+---
+title: Run Radish on Android and iOS
+description: Build and launch a native Radish app with the CLI, using the same model, update, and view as desktop.
+---
+
+The Radish CLI can package an annotated Carrot app as an Android APK or
+an iOS application. These are native hosts, not a WebView around the
+browser build. Keep the same `App` and `#[radish_app]` model factory. The
+host manages drawing, density, touch, app lifecycle, text input and the
+accessible tree.
+
+Start with the included counter and form in
+`packages/radish/examples/mobile-counter`. It includes a headless test for
+counting, Unicode text, submitting, and retaining the model through
+viewport changes. A headless test does not run either mobile host.
+
+## Set up the tools
+
+[Install the Radish CLI](../cli/#install-the-cli) from the same
+Carrot checkout as the app and official packages. Both commands below use
+the generated entry point from `[build].entry` in `radish.toml`; do not
+write a second `main`, an Android Activity, or an iOS view controller for
+this example.
+
+| CLI target | Canonical target | Artifact |
+| --- | --- | --- |
+| `android` | `aarch64-linux-android` | APK for an ARM64 Android device |
+| `android-emulator` | `x86_64-linux-android` | APK for an x86-64 Android Emulator |
+| `ios` | `aarch64-apple-ios` | Application bundle for an Apple device |
+| `ios-simulator` | `aarch64-apple-ios-sim` | Application bundle for iOS Simulator on Apple Silicon |
+
+Use the target that matches the device or emulator's processor, not the
+processor of your development computer. Build artifacts live under
+`target/radish/<canonical-target>/<debug-or-release>/` by default. Give
+the app a reverse-DNS identifier in `[app].identifier`; this becomes its
+Android application ID or iOS bundle ID.
+
+## Android
+
+Install JDK 17 or newer, Android SDK platform tools and build tools, an
+Android SDK platform at API 35 or newer, and the Android NDK. Set
+`ANDROID_HOME` to the SDK; set `JAVA_HOME` or `ANDROID_NDK_HOME` if you
+need to select a specific installed toolchain. The CLI uses the
+installed tools; it does not download the SDK. Connect an ARM64 Android
+26+ device that has already accepted USB debugging, or boot an emulator
+with the matching ABI.
+
+From the Carrot checkout:
+
+```sh
+radish doctor --target android
+radish build --target android --project packages/radish/examples/mobile-counter
+adb devices
+radish dev --target android --project packages/radish/examples/mobile-counter
+```
+
+For an x86-64 emulator substitute `android-emulator` for `android`.
+If more than one device is present, pass `--device SERIAL` to `dev`.
+A debug APK can be installed with `adb install -r <path-to-apk>` as well.
+Hot reload is not implied by `dev` on mobile; run it again after editing
+to rebuild and relaunch. Check distribution signing separately from a
+successful debug installation.
+
+## iOS Simulator
+
+Install and select Xcode on an Apple Silicon Mac, and install an iOS
+Simulator runtime through Xcode. Check for an available iPhone and use
+its UUID or boot it through Xcode:
+
+```sh
+radish doctor --target ios-simulator
+xcrun simctl list devices available
+xcrun simctl boot <simulator-uuid>
+xcrun simctl bootstatus <simulator-uuid> -b
+radish dev --target ios-simulator --device <simulator-uuid> \
+  --project packages/radish/examples/mobile-counter
+```
+
+Pass `--target ios` to build for a real device instead. Device signing
+and provisioning require a matching bundle identifier, an appropriate
+certificate and provisioning profile in Xcode, and a device configured
+for development. A Simulator build is not installable on an iPhone,
+and a Simulator launch is not a test of a signed device bundle or an
+App Store submission.
+
+## Validate the integration
+
+Test the shared example on both hosts before adapting it to your app:
+
+1. Launch in portrait. The counter reads **Count: 0**. Tap **Increment**
+   and check that both the drawn label and the accessibility value read
+   **Count: 1**.
+2. Tap **Guest name**. Enter `Zoë 🌱`, including a composed character and
+   an emoji. Confirm the software keyboard does not cover the field.
+   Test selection, backspace, and the keyboard's submit action. The
+   **Saved** label should show the submitted value.
+3. Dismiss the keyboard using the platform's control. On Android,
+   system Back while the keyboard is open should dismiss the keyboard
+   without losing the model. Rotate to landscape and back; the drawing
+   must remain sharp and the controls must stay clear of system bars or
+   a cutout. The draft and counter should survive rotation.
+4. Send the app to the background, then bring it back without killing
+   it. Check that the values remain and the surface draws again. A new
+   process starts with a new model; this example does not persist data.
+5. Turn on TalkBack or VoiceOver and navigate the labels, button and
+   editor. Check spoken names, editable status, focus order and button
+   activation. An accessibility-tree assertion does not verify how
+   an actual screen reader speaks or navigates the app.
+
+Capture the device model, OS version, orientation, display density and
+rendering mode with any bug. GPU presentation, physical touch latency,
+system keyboard composition and real screen readers need device tests
+even when an emulator or simulator passes. Desktop and browser host
+services do not automatically carry over to mobile; check whether the
+mobile host supports a service before offering it in your app.
+
+See the [support status](../status/) for the difference between
+configured automation and real hardware coverage.

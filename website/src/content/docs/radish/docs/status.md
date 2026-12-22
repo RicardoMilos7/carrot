@@ -26,6 +26,23 @@ not a claim that every provider was exercised on every target.
 | Accessibility | The headless suite checks Radish's semantic tree, names, focus and action routing. A controlled mock checks the AccessKit bridge on Linux; the pinned AccessKit provider itself is **opt-in**, not enabled in CI. | The pinned adapter and real screen readers on each target. |
 | Text | **Check Unicode segmentation vectors**, **Check Unicode bidirectional vectors** and **Check Unicode collation vectors** run their respective vector suites. **Check font fixtures** requires native shaping on Linux; the Linux GPU/native script requires its synthetic COLR v0/CPAL fixture on software Vulkan. This does not cover every font format or color emoji. | Your locale's fonts, color glyphs and input methods. |
 
+## Mobile verification
+
+The [Radish mobile workflow](https://github.com/RicardoMilos7/carrot/blob/main/.github/workflows/radish-mobile.yml)
+uses the same [counter/form app](../mobile/) on the two native hosts. An
+ARM64 APK is checked for packaging and a valid debug signature, not run
+on a physical Android device by CI. The Android emulator smoke checks the
+x86-64 APK's presentation, tap and text events, changed pixels,
+accessibility labels, background/restore and rotation. The iOS Simulator
+smoke installs the application and captures a screenshot after an
+acknowledged native frame. The simulator reports whether it used Metal
+or the software presentation path.
+
+These are checks configured for the hosted workflow, not evidence that
+a specific commit has passed. Real GPU drivers, software keyboard
+composition, safe-area layouts, device provisioning, TalkBack and
+VoiceOver should still be verified on your target devices.
+
 ## Run the optional native checks
 
 The headless window backend and the Xvfb check above do not exercise an
