@@ -45,8 +45,9 @@ Android SDK platform at API 35 or newer, and the Android NDK. Set
 `ANDROID_HOME` to the SDK; set `JAVA_HOME` or `ANDROID_NDK_HOME` if you
 need to select a specific installed toolchain. The CLI uses the
 installed tools; it does not download the SDK. Connect an ARM64 Android
-26+ device that has already accepted USB debugging, or boot an emulator
-with the matching ABI.
+10+ (API 29+) device that has already accepted USB debugging, or boot an emulator
+with the matching ABI. Android 10 is the runtime floor for the native
+thread-local storage Carrot uses. The hosted emulator tests API 35.
 
 From the Carrot checkout:
 
@@ -60,6 +61,10 @@ radish dev --target android --project packages/radish/examples/mobile-counter
 For an x86-64 emulator substitute `android-emulator` for `android`.
 If more than one device is present, pass `--device SERIAL` to `dev`.
 A debug APK can be installed with `adb install -r <path-to-apk>` as well.
+After the artifact audit passes, the [Radish mobile CI](https://github.com/RicardoMilos7/carrot/actions/workflows/radish-mobile.yml)
+includes the signed `radish-mobile-counter-android-arm64-debug.apk` in
+its seven-day `radish-android-smoke` artifact. This is the sample app,
+not a distribution build of your project.
 Hot reload is not implied by `dev` on mobile; run it again after editing
 to rebuild and relaunch.
 
@@ -92,9 +97,21 @@ install it. Set `RADISH_IOS_SIGN_IDENTITY` to a suitable installed
 signing identity and `RADISH_IOS_PROFILE` to the provisioning profile
 for the exact bundle identifier. For device `dev`, pass `--device`
 with the identifier from `xcrun devicectl list devices` and use a
-device configured for development. A Simulator build is not installable on an iPhone,
+device configured for development that the selected Xcode can manage.
+The binary's deployment minimum does not guarantee that every Xcode
+version can deploy to that OS. A Simulator build is not installable on an iPhone,
 and a Simulator launch is not a test of a signed device bundle or an
 App Store submission.
+
+## Package assets
+
+Set `[assets].paths` in `radish.toml` to copy project-relative files
+or directories into the mobile bundle. The relative path is preserved
+below `assets/` in the APK or inside the iOS `.app`. Bundled assets
+are not added to the app process's current working directory. To use
+a small file from the same Radish code on every platform, you can
+compile it in with Carrot's `embed` instead. Do not put credentials
+or private configuration in packaged assets.
 
 ## Validate the integration
 

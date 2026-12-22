@@ -39,7 +39,9 @@ acknowledged native frame. The simulator reports whether it used Metal
 or the software presentation path.
 
 These are checks configured for the hosted workflow, not evidence that
-a specific commit has passed. Real GPU drivers, software keyboard
+a specific commit has passed. Separate host-side checks verify the logical
+mobile event bridge, Android Unicode offsets and pixel conversion, and the
+iOS frame boundaries without starting either OS. Real GPU drivers, software keyboard
 composition, safe-area layouts, device provisioning, TalkBack and
 VoiceOver should still be verified on your target devices.
 
