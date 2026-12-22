@@ -418,6 +418,7 @@ pub(crate) fn generate<'ctx>(
     if is_browser(module) {
         crate::browserrt::link_heap(cx, module)?;
     }
+    crate::stringrt::link(module, usize_ty.get_bit_width())?;
     let mut g = Gen::new(cx, module, usize_ty, string_ty, windows, darwin, aarch64, checking, profile_alloc);
     g.generate()
 }
@@ -1118,7 +1119,7 @@ pub(crate) fn define_bench_main<'ctx>(
         b.position_at_end(report);
         let marker = bench_bytes(cx, module, "carrot.bench.marker", b"carrot-bench-result: ");
         bench_print_str(&b, rt.print, marker, b"carrot-bench-result: ".len(), false)?;
-        bench_print_num(cx, &b, rt, iters)?;
+        bench_print_num(cx, &b, module, rt, iters)?;
         let j_at = b.build_alloca(i64_ty, "j").map_err(llvm_err)?;
         b.build_store(j_at, i64_ty.const_zero()).map_err(llvm_err)?;
         let num_head = cx.append_basic_block(f, &format!("nums.{i}"));
@@ -1134,7 +1135,7 @@ pub(crate) fn define_bench_main<'ctx>(
         bench_print_str(&b, rt.print, space, 1, false)?;
         let slot = unsafe { b.build_in_bounds_gep(i64_ty, buf, &[j], "value") }.map_err(llvm_err)?;
         let value = b.build_load(i64_ty, slot, "sample").map_err(llvm_err)?.into_int_value();
-        bench_print_num(cx, &b, rt, value)?;
+        bench_print_num(cx, &b, module, rt, value)?;
         b.build_store(j_at, b.build_int_add(j, i64_ty.const_int(1, false), "").map_err(llvm_err)?).map_err(llvm_err)?;
         b.build_unconditional_branch(num_head).map_err(llvm_err)?;
         b.position_at_end(finish);
@@ -1261,13 +1262,14 @@ fn bench_print_str<'ctx>(
     newline: bool,
 ) -> GenResult<()> {
     let cx = b.get_insert_block().expect("positioned").get_context();
-    let (i32_ty, i64_ty) = (cx.i32_type(), cx.i64_type());
+    let i32_ty = cx.i32_type();
+    let usize_ty = print.get_type().get_param_types()[2].into_int_type();
     b.build_call(
         print,
         &[
             i32_ty.const_int(1, false).into(),
             ptr.into(),
-            i64_ty.const_int(len as u64, false).into(),
+            usize_ty.const_int(len as u64, false).into(),
             i32_ty.const_int(u64::from(newline), false).into(),
         ],
         "",
@@ -1281,16 +1283,26 @@ fn bench_print_str<'ctx>(
 fn bench_print_num<'ctx>(
     cx: &'ctx Context,
     b: &Builder<'ctx>,
+    module: &Module<'ctx>,
     rt: &Runtime<'ctx>,
     value: IntValue<'ctx>,
 ) -> GenResult<()> {
-    let (i32_ty, i64_ty, ptr_ty) = (cx.i32_type(), cx.i64_type(), cx.ptr_type(AddressSpace::default()));
-    let string_ty = cx.struct_type(&[ptr_ty.into(), i64_ty.into(), i64_ty.into()], false);
+    let (i32_ty, ptr_ty) = (cx.i32_type(), cx.ptr_type(AddressSpace::default()));
+    let usize_ty = rt.string_free.get_type().get_param_types()[1].into_int_type();
+    let string_ty = cx.struct_type(&[ptr_ty.into(), usize_ty.into(), usize_ty.into()], false);
     let out = b.build_alloca(string_ty, "num").map_err(llvm_err)?;
     b.build_call(rt.i64_to_string, &[value.into(), out.into()], "").map_err(llvm_err)?;
     let s = b.build_load(string_ty, out, "num").map_err(llvm_err)?.into_struct_value();
-    let ptr = b.build_extract_value(s, 0, "ptr").map_err(llvm_err)?;
-    let len = b.build_extract_value(s, 1, "len").map_err(llvm_err)?;
+    let heap_ptr = b.build_extract_value(s, 0, "raw.ptr").map_err(llvm_err)?;
+    let part = |name| -> GenResult<_> {
+        Ok(b.build_call(module.get_function(name).expect("String ABI"), &[out.into()], "num.part")
+            .map_err(llvm_err)?
+            .try_as_basic_value()
+            .basic()
+            .expect("String part"))
+    };
+    let ptr = part("carrot.sso.data")?;
+    let len = part("carrot.sso.len")?;
     let cap = b.build_extract_value(s, 2, "cap").map_err(llvm_err)?;
     b.build_call(
         rt.print,
@@ -1298,7 +1310,7 @@ fn bench_print_num<'ctx>(
         "",
     )
     .map_err(llvm_err)?;
-    b.build_call(rt.string_free, &[ptr.into(), cap.into()], "").map_err(llvm_err)?;
+    b.build_call(rt.string_free, &[heap_ptr.into(), cap.into()], "").map_err(llvm_err)?;
     Ok(())
 }
 
@@ -1671,7 +1683,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let alloc_string = self.alloc_string(&h0)?;
         let h = h0.with_alloc_string(alloc_string);
         let string_push_str = self.string_push_str(&h)?;
-        let string_push_char = self.string_push_char(string_push_str)?;
+        let value_push = self.string_value_push(&h)?;
+        let string_push_char = self.string_push_char(value_push, "carrot_rt_string_push_char")?;
         let (argc, argv) = self.define_argument_state()?;
         let argc_ty = self.i32();
         // The standard-input block buffer, shared by every read of standard input, and the last read error's
@@ -1703,7 +1716,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             let wsa = self.module.add_global(self.i32(), None, "carrot_rt_wsa");
             wsa.set_initializer(&self.i32().const_zero());
             wsa.set_linkage(Linkage::Internal);
-            self.net_functions(string_push_str, string_push_char)?;
+            let raw_char = self.string_push_char(string_push_str, "carrot_rt_buffer_push_char")?;
+            self.net_functions(string_push_str, raw_char)?;
         }
         let clock = self.clock()?;
         let udivrem128 = self.divrem128(false)?;
@@ -1750,7 +1764,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             string_free: self.string_free()?,
             string_new: self.string_new()?,
             string_clone: self.string_clone(&h)?,
-            string_push_str,
+            string_push_str: value_push,
             alloc,
             free,
             leak_check,
@@ -3639,12 +3653,93 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
     /// `alloc_string(out: *String, bytes, len: usize)`: a new `String` holding a copy of the bytes. An empty string
     /// does not allocate (null pointer, capacity 0).
-    fn alloc_string(&mut self, _h: &BaseHelpers<'ctx>) -> GenResult<FunctionValue<'ctx>> {
+    /// Decode from the original owner. In particular argv/env input may contain inline strings.
+    fn text_parts(&mut self, place: PointerValue<'ctx>) -> GenResult<(PointerValue<'ctx>, IntValue<'ctx>)> {
+        let data = self
+            .call(self.module.get_function("carrot.sso.data").expect("text ABI"), &[place.into()])?
+            .expect("data")
+            .into_pointer_value();
+        let len = self
+            .call(self.module.get_function("carrot.sso.len").expect("text ABI"), &[place.into()])?
+            .expect("len")
+            .into_int_value();
+        Ok((data, len))
+    }
+
+    /// The Carrot-owned String version of append. Raw runtime accumulators use the existing
+    /// heap-only append routine until they hand their result to the program.
+    fn string_value_push(&mut self, h: &Helpers<'ctx>) -> GenResult<FunctionValue<'ctx>> {
+        let f = self.function(
+            "carrot_rt_string_value_push",
+            self.cx.void_type().fn_type(&[self.ptr_ty.into(), self.ptr_ty.into(), self.usize_ty.into()], false),
+        );
+        let (s, src, count) = (Self::ptr_param(f, 0), Self::ptr_param(f, 1), Self::int_param(f, 2));
+        let (_, len) = self.text_parts(s)?;
+        let need = self.b.build_int_add(len, count, "required").map_err(llvm_err)?;
+        let fits = self.b.build_int_compare(IntPredicate::UGE, need, len, "").map_err(llvm_err)?;
+        let reserve = self.block(f, "reserve");
+        let append = self.block(f, "append");
+        let overflow = self.block(f, "overflow");
+        self.b.build_conditional_branch(fits, reserve, overflow).map_err(llvm_err)?;
+        self.b.position_at_end(reserve);
+        let alloc = self.fn_alloc.expect("heap").as_global_value().as_pointer_value();
+        let realloc = self.fn_realloc.expect("heap").as_global_value().as_pointer_value();
+        let status = self
+            .call(
+                self.module.get_function("carrot.sso.reserve").expect("text ABI"),
+                &[
+                    s.into(),
+                    need.into(),
+                    alloc.into(),
+                    realloc.into(),
+                    self.ptr_ty.const_null().into(),
+                    self.usize_ty.const_zero().into(),
+                ],
+            )?
+            .expect("status")
+            .into_int_value();
+        let ok = self.b.build_int_compare(IntPredicate::EQ, status, self.i32().const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(ok, append, overflow).map_err(llvm_err)?;
+        self.b.position_at_end(overflow);
+        self.write_const(h.write_all, 2, b"panic: String capacity overflow\n")?;
+        self.call(h.die, &[])?;
+        self.b.build_unreachable().map_err(llvm_err)?;
+        self.b.position_at_end(append);
+        let (ptr, _) = self.text_parts(s)?;
+        let cap = self
+            .call(self.module.get_function("carrot.sso.cap").expect("text ABI"), &[s.into()])?
+            .expect("cap")
+            .into_int_value();
+        // SAFETY (LLVM): successful reserve makes the destination valid for count bytes.
+        let tail = unsafe { self.b.build_gep(self.i8(), ptr, &[len], "tail") }.map_err(llvm_err)?;
+        self.b.build_memmove(tail, 1, src, 1, count).map_err(llvm_err)?;
+        self.call(
+            self.module.get_function("carrot.sso.setlen").expect("text ABI"),
+            &[s.into(), need.into(), cap.into()],
+        )?;
+        self.b.build_return(None).map_err(llvm_err)?;
+        Ok(f)
+    }
+
+    fn alloc_string(&mut self, h: &BaseHelpers<'ctx>) -> GenResult<FunctionValue<'ctx>> {
         let (usize_ty, ptr_ty) = (self.usize_ty, self.ptr_ty);
         let void = self.cx.void_type();
         let f = self
             .function("carrot_rt_alloc_string", void.fn_type(&[ptr_ty.into(), ptr_ty.into(), usize_ty.into()], false));
         let (out, bytes, len) = (Self::ptr_param(f, 0), Self::ptr_param(f, 1), Self::int_param(f, 2));
+        let tiny = self
+            .call(
+                self.module.get_function("carrot.sso.init").expect("text ABI"),
+                &[out.into(), bytes.into(), len.into(), len.into()],
+            )?
+            .expect("small flag")
+            .into_int_value();
+        let ready = self.block(f, "inline");
+        let heap = self.block(f, "heap");
+        self.b.build_conditional_branch(tiny, ready, heap).map_err(llvm_err)?;
+        self.b.position_at_end(ready);
+        self.b.build_return(None).map_err(llvm_err)?;
+        self.b.position_at_end(heap);
         let field = |i: u32| self.b.build_struct_gep(self.string_ty, out, i, "").map_err(llvm_err);
         let (ptr_field, len_field, cap_field) = (field(0)?, field(1)?, field(2)?);
         self.b.build_store(ptr_field, ptr_ty.const_null()).map_err(llvm_err)?;
@@ -3657,6 +3752,16 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_conditional_branch(empty, done, alloc).map_err(llvm_err)?;
 
         self.b.position_at_end(alloc);
+        let positive =
+            self.b.build_int_compare(IntPredicate::SGE, len, usize_ty.const_zero(), "addressable").map_err(llvm_err)?;
+        let valid = self.block(f, "addressable");
+        let invalid = self.block(f, "too.large");
+        self.b.build_conditional_branch(positive, valid, invalid).map_err(llvm_err)?;
+        self.b.position_at_end(invalid);
+        self.write_const(h.write_all, 2, b"panic: String capacity overflow\n")?;
+        self.call(h.die, &[])?;
+        self.b.build_unreachable().map_err(llvm_err)?;
+        self.b.position_at_end(valid);
         let p = self.call_rt_alloc(len)?;
         self.b.build_unconditional_branch(copy).map_err(llvm_err)?;
 
@@ -3679,7 +3784,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let done = self.block(f, "done");
         let empty = self
             .b
-            .build_int_compare(IntPredicate::EQ, Self::int_param(f, 1), usize_ty.const_zero(), "")
+            .build_int_compare(IntPredicate::SLE, Self::int_param(f, 1), usize_ty.const_zero(), "")
             .map_err(llvm_err)?;
         self.b.build_conditional_branch(empty, done, release).map_err(llvm_err)?;
         self.b.position_at_end(release);
@@ -3701,15 +3806,12 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
     /// `string_clone(dst: *String, src: *String)`: a new buffer holding a copy of `src`.
     fn string_clone(&mut self, h: &Helpers<'ctx>) -> GenResult<FunctionValue<'ctx>> {
-        let (usize_ty, ptr_ty) = (self.usize_ty, self.ptr_ty);
+        let ptr_ty = self.ptr_ty;
         let void = self.cx.void_type();
         let ty = void.fn_type(&[ptr_ty.into(), ptr_ty.into()], false);
         let f = self.function("carrot_rt_string_clone", ty);
         let src = Self::ptr_param(f, 1);
-        let ptr_field = self.b.build_struct_gep(self.string_ty, src, 0, "").map_err(llvm_err)?;
-        let len_field = self.b.build_struct_gep(self.string_ty, src, 1, "").map_err(llvm_err)?;
-        let bytes = self.b.build_load(ptr_ty, ptr_field, "").map_err(llvm_err)?;
-        let len = self.b.build_load(usize_ty, len_field, "").map_err(llvm_err)?;
+        let (bytes, len) = self.text_parts(src)?;
         self.call(h.alloc_string, &[Self::ptr_param(f, 0).into(), bytes.into(), len.into()])?;
         self.b.build_return(None).map_err(llvm_err)?;
         Ok(f)
@@ -5144,9 +5246,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     // ----- collections and the prelude -------------------------------------------------
 
     /// `string_push_char(s: *String, c: i32)`: appends one UTF-8 code point.
-    fn string_push_char(&mut self, push_str: FunctionValue<'ctx>) -> GenResult<FunctionValue<'ctx>> {
+    fn string_push_char(&mut self, push_str: FunctionValue<'ctx>, name: &str) -> GenResult<FunctionValue<'ctx>> {
         let ty = self.cx.void_type().fn_type(&[self.ptr_ty.into(), self.i32().into()], false);
-        let f = self.function("carrot_rt_string_push_char", ty);
+        let f = self.function(name, ty);
         let enc = self.buffer(4)?;
         let n = self.utf8_encode(f, Self::int_param(f, 1), enc)?;
         self.call(push_str, &[Self::ptr_param(f, 0).into(), enc.into(), n.into()])?;
@@ -6252,7 +6354,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
                 .build_select(is_link, i64_ty.const_int(KIND_LINK, false).into(), plain, "dir.kind")
                 .map_err(llvm_err)?;
             self.b.build_store(kind_out, code).map_err(llvm_err)?;
-            self.string_set(f, out, name, nlen)?;
+            self.string_set(out, name, nlen)?;
         } else {
             let readdir = libc(self.module, "readdir", ptr_ty.fn_type(&[ptr_ty.into()], false));
             let dir = self.b.build_int_to_ptr(handle, ptr_ty, "dir").map_err(llvm_err)?;
@@ -6300,7 +6402,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
                     .into_int_value();
             }
             self.b.build_store(kind_out, code).map_err(llvm_err)?;
-            self.string_set(f, out, name, nlen)?;
+            self.string_set(out, name, nlen)?;
         }
         self.b.build_return(Some(&i32_ty.const_zero())).map_err(llvm_err)?;
         Ok(f)
@@ -6326,43 +6428,21 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         Ok(f)
     }
 
-    /// Replaces the contents of the `String` at `out` with the `nlen` bytes at `name`, growing its buffer only when
-    /// they do not fit (to twice the old capacity, at least `nlen`, and at least 16 bytes). The builder is left after
-    /// the copy.
-    fn string_set(
-        &mut self,
-        f: FunctionValue<'ctx>,
-        out: PointerValue<'ctx>,
-        name: PointerValue<'ctx>,
-        nlen: IntValue<'ctx>,
-    ) -> GenResult<()> {
-        let (usize_ty, ptr_ty) = (self.usize_ty, self.ptr_ty);
-        let ptr_field = self.b.build_struct_gep(self.string_ty, out, 0, "string.ptr").map_err(llvm_err)?;
-        let len_field = self.b.build_struct_gep(self.string_ty, out, 1, "string.len").map_err(llvm_err)?;
-        let cap_field = self.b.build_struct_gep(self.string_ty, out, 2, "string.cap").map_err(llvm_err)?;
-        let cap = self.b.build_load(usize_ty, cap_field, "cap").map_err(llvm_err)?.into_int_value();
-        let short = self.b.build_int_compare(IntPredicate::ULT, cap, nlen, "short").map_err(llvm_err)?;
-        let grow = self.block(f, "string_set.grow");
-        let copy = self.block(f, "string_set.copy");
-        self.b.build_conditional_branch(short, grow, copy).map_err(llvm_err)?;
-
-        self.b.position_at_end(grow);
-        let doubled = self.b.build_int_mul(cap, usize_ty.const_int(2, false), "doubled").map_err(llvm_err)?;
-        let small = self.b.build_int_compare(IntPredicate::ULT, doubled, nlen, "").map_err(llvm_err)?;
-        let wide = self.b.build_select(small, nlen, doubled, "cap").map_err(llvm_err)?.into_int_value();
-        let sixteen = usize_ty.const_int(16, false);
-        let tiny = self.b.build_int_compare(IntPredicate::ULT, wide, sixteen, "").map_err(llvm_err)?;
-        let grown = self.b.build_select(tiny, sixteen, wide, "cap").map_err(llvm_err)?.into_int_value();
-        let old = self.b.build_load(ptr_ty, ptr_field, "ptr").map_err(llvm_err)?.into_pointer_value();
-        let fresh = self.call_rt_realloc(old, grown)?;
-        self.b.build_store(ptr_field, fresh).map_err(llvm_err)?;
-        self.b.build_store(cap_field, grown).map_err(llvm_err)?;
-        self.b.build_unconditional_branch(copy).map_err(llvm_err)?;
-
-        self.b.position_at_end(copy);
-        let data = self.b.build_load(ptr_ty, ptr_field, "ptr").map_err(llvm_err)?.into_pointer_value();
-        self.b.build_memcpy(data, 1, name, 1, nlen).map_err(llvm_err)?;
-        self.b.build_store(len_field, nlen).map_err(llvm_err)?;
+    /// Reuse a caller-owned String (including an inline owner) for a directory entry's name.
+    /// The OS owns the source bytes independently of the output. Keeping the old capacity lets
+    /// subsequent long path components reuse the same heap allocation.
+    fn string_set(&mut self, out: PointerValue<'ctx>, name: PointerValue<'ctx>, nlen: IntValue<'ctx>) -> GenResult<()> {
+        let cap = self
+            .call(self.module.get_function("carrot.sso.cap").expect("String ABI"), &[out.into()])?
+            .expect("capacity");
+        self.call(
+            self.module.get_function("carrot.sso.setlen").expect("String ABI"),
+            &[out.into(), self.usize_ty.const_zero().into(), cap.into()],
+        )?;
+        self.call(
+            self.module.get_function("carrot_rt_string_value_push").expect("String append"),
+            &[out.into(), name.into(), nlen.into()],
+        )?;
         Ok(())
     }
 
@@ -7375,10 +7455,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_conditional_branch(in_range, body, done).map_err(llvm_err)?;
         self.b.position_at_end(body);
         let elem = unsafe { self.b.build_in_bounds_gep(self.string_ty, list, &[i], "nul.elem") }.map_err(llvm_err)?;
-        let ptr_field = self.b.build_struct_gep(self.string_ty, elem, 0, "").map_err(llvm_err)?;
-        let len_field = self.b.build_struct_gep(self.string_ty, elem, 1, "").map_err(llvm_err)?;
-        let ptr = self.b.build_load(self.ptr_ty, ptr_field, "").map_err(llvm_err)?.into_pointer_value();
-        let len = self.b.build_load(usize_ty, len_field, "").map_err(llvm_err)?.into_int_value();
+        let (ptr, len) = self.text_parts(elem)?;
         let found = self.has_byte(ptr, len, 0)?;
         let prev = self.b.build_load(self.i8(), acc, "").map_err(llvm_err)?.into_int_value();
         let found = self.b.build_int_z_extend(found, self.i8(), "").map_err(llvm_err)?;
@@ -7756,10 +7833,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_conditional_branch(in_range, args_body, args_done).map_err(llvm_err)?;
         self.b.position_at_end(args_body);
         let elem = unsafe { self.b.build_in_bounds_gep(self.string_ty, args, &[i], "arg.elem") }.map_err(llvm_err)?;
-        let arg_ptr_field = self.b.build_struct_gep(self.string_ty, elem, 0, "").map_err(llvm_err)?;
-        let arg_len_field = self.b.build_struct_gep(self.string_ty, elem, 1, "").map_err(llvm_err)?;
-        let arg_ptr = self.b.build_load(ptr_ty, arg_ptr_field, "").map_err(llvm_err)?.into_pointer_value();
-        let arg_len = self.b.build_load(usize_ty, arg_len_field, "").map_err(llvm_err)?.into_int_value();
+        let (arg_ptr, arg_len) = self.text_parts(elem)?;
         let arg_c = self.cstring_of(arg_ptr, arg_len, malloc)?;
         let next_index = self.b.build_int_add(i, usize_ty.const_int(1, false), "").map_err(llvm_err)?;
         let slot = unsafe { self.b.build_in_bounds_gep(ptr_ty, argv, &[next_index], "") }.map_err(llvm_err)?;
@@ -7787,10 +7861,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_conditional_branch(in_range, env_body, env_done).map_err(llvm_err)?;
         self.b.position_at_end(env_body);
         let elem = unsafe { self.b.build_in_bounds_gep(self.string_ty, env, &[i], "env.elem") }.map_err(llvm_err)?;
-        let env_ptr_field = self.b.build_struct_gep(self.string_ty, elem, 0, "").map_err(llvm_err)?;
-        let env_len_field = self.b.build_struct_gep(self.string_ty, elem, 1, "").map_err(llvm_err)?;
-        let env_ptr = self.b.build_load(ptr_ty, env_ptr_field, "").map_err(llvm_err)?.into_pointer_value();
-        let entry_len = self.b.build_load(usize_ty, env_len_field, "").map_err(llvm_err)?.into_int_value();
+        let (env_ptr, entry_len) = self.text_parts(elem)?;
         let entry_c = self.cstring_of(env_ptr, entry_len, malloc)?;
         let slot = unsafe { self.b.build_in_bounds_gep(ptr_ty, envp, &[i], "") }.map_err(llvm_err)?;
         self.b.build_store(slot, entry_c).map_err(llvm_err)?;
@@ -8568,10 +8639,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_conditional_branch(in_range, pass1_body, measured).map_err(llvm_err)?;
         self.b.position_at_end(pass1_body);
         let elem = unsafe { self.b.build_in_bounds_gep(self.string_ty, env, &[i], "env.elem") }.map_err(llvm_err)?;
-        let ptr_field = self.b.build_struct_gep(self.string_ty, elem, 0, "").map_err(llvm_err)?;
-        let len_field = self.b.build_struct_gep(self.string_ty, elem, 1, "").map_err(llvm_err)?;
-        let text = self.b.build_load(ptr_ty, ptr_field, "").map_err(llvm_err)?.into_pointer_value();
-        let text_len = self.b.build_load(usize_ty, len_field, "").map_err(llvm_err)?.into_int_value();
+        let (text, text_len) = self.text_parts(elem)?;
         let wide = self.utf8_to_wide(text, text_len, units)?;
         let null = self.b.build_is_null(wide, "").map_err(llvm_err)?;
         let measured_ok = self.block(f, "env.pass1.add");
@@ -8608,10 +8676,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_conditional_branch(in_range, pass2_body, built).map_err(llvm_err)?;
         self.b.position_at_end(pass2_body);
         let elem = unsafe { self.b.build_in_bounds_gep(self.string_ty, env, &[i], "env.elem") }.map_err(llvm_err)?;
-        let ptr_field = self.b.build_struct_gep(self.string_ty, elem, 0, "").map_err(llvm_err)?;
-        let len_field = self.b.build_struct_gep(self.string_ty, elem, 1, "").map_err(llvm_err)?;
-        let text = self.b.build_load(ptr_ty, ptr_field, "").map_err(llvm_err)?.into_pointer_value();
-        let text_len = self.b.build_load(usize_ty, len_field, "").map_err(llvm_err)?.into_int_value();
+        let (text, text_len) = self.text_parts(elem)?;
         let wide = self.utf8_to_wide(text, text_len, units)?;
         let null = self.b.build_is_null(wide, "").map_err(llvm_err)?;
         let copied = self.block(f, "env.pass2.copy");

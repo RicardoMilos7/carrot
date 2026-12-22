@@ -3,11 +3,13 @@
 // `__alloc_count()` is the checking allocator's count of the blocks it has handed out (spec/allocators.md, AL9): a
 // test reads it before and after an operation to pin how many allocations the operation makes.
 
-test "one block per string" {
+test "short string construction and clone do not allocate" {
     let before = __alloc_count()
     let a = String.from("abc")
     let b = String.from("def")
-    assert_eq(__alloc_count() - before, 2)?
+    let cloned = a.clone()
+    assert_eq(__alloc_count() - before, 0)?
+    assert_eq(cloned.as_str(), "abc")?
     assert_eq(a.len() + b.len(), 6)?
 }
 
@@ -16,11 +18,11 @@ test "a reallocation is a fresh block and a free does not lower the count" {
     let before = __alloc_count()
     s.push_str("abcd")
     assert_eq(__alloc_count() - before, 0)?
-    s.push_str("e")
+    s.push_str("and enough more characters to exceed all inline capacity")
     assert_eq(__alloc_count() - before, 1)?
     {
-        let t = String.from("x")
-        assert_eq(t.len(), 1)?
+        let t = String.from("this independent owned string is also long enough")
+        assert_eq(t.len(), 49)?
     }
     assert_eq(__alloc_count() - before, 2)?
 }

@@ -206,3 +206,5 @@ keep the requested level; a name like `cold` alone does not classify anything. T
 partition depends on symbols, not worker count. Verbose output reports the actual level per
 unit. Single-module, LTO, archive, O0/O1 and size-oriented builds stay uniform. Leave this option
 off unless measuring your application shows a worthwhile compile-time / runtime tradeoff.
+
+At O0 without debugger instrumentation, an exclusive literal range filling a fixed byte array with a literal can lower to a bounded memset, including an empty or partial range. It never skips a source effect, a debugger step or a scheduler poll. A widened signed negation omits the overflow guard only when the operand excludes the signed minimum.

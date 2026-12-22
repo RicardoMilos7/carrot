@@ -1339,7 +1339,8 @@ fn str.bytes(self): [u8] {
     self.as_bytes()
 }
 
-/// The bytes as an owned list; the string is consumed.
+/// The bytes as an owned list; the string is consumed. A heap buffer transfers directly.
+/// Bytes stored inline in a short String are copied into the list’s own storage.
 ///
 /// ```
 /// let bytes = String.from("AB").into_bytes()

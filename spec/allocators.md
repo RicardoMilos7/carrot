@@ -319,3 +319,8 @@ Tests: `tests/profile_alloc/known_sites.ct` and `carrot_test_driver check_profil
 `E0270` (not an allocator), `E0271` (invalid type parameter default), and `E0272` (a stored-allocator container
 made with `new`) are the new diagnostics; `E0120` and `E0224` apply as they do elsewhere. The registry is
 `tests/README.md` and the user-facing reference is `docs/error-codes.md`.
+
+
+A short owned String may fit in its three-word value without using `Global`; `__alloc_count()` counts
+actual heap requests, not the number of logical String values. Explicit byte-list ownership conversions
+and growth past the inline threshold may allocate.

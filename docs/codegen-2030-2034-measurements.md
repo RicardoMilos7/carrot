@@ -70,3 +70,20 @@ was lowered**, with identical program output for all modes.
 The cache reduced codegen time versus the disabled candidate in both fixtures, but the
 128-function program took slightly *longer end to end* with the cache than without. These
 noisy results don't establish a general wall-time gain, so the feature remains opt-in.
+
+## Bounded byte fills at O0
+
+`crates/carrot_bench/fixtures/bounded_byte_fill.ct` fills bytes 1..255 of a
+256-byte local array and reads a varying byte 800,000 times. Both main
+(`e2687c6`) and the candidate printed `67487500`. On x86-64 Linux, seven
+alternating executable runs after one warm-up had a median of **435.3 ms on
+main vs 141.2 ms on the candidate (-67.6%)** at O0. This is a microbenchmark
+on a shared host, not a general application speedup. O2 was already lowering
+the loop: an experimental unconditional transform timed 4.7 vs 6.5 ms on
+these short runs and showed no reliable gain, so the explicit idiom is disabled
+for optimized builds. The usual range loop and all its checks remain for an
+effectful body, an unproved bound, or a loop that would poll.
+
+To reproduce, build the fixture with each driver using `build --backend llvm
+--offline -j1 ... -o ...` (and separately `--release`); alternate the produced
+executables, checking stdout on every sample.

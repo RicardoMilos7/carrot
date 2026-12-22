@@ -1,6 +1,6 @@
 //! Strings, string literals, and slices.
 
-use super::fallible::{TRY_OK, TRY_OUT_OF_MEMORY, TRY_OVERFLOW};
+use super::fallible::TRY_OK;
 use super::place::is_lvalue;
 use super::{Codegen, GenResult, Mode, llvm_err, undef};
 use carrot_diag::Span;
@@ -12,9 +12,7 @@ use inkwell::values::{BasicValueEnum, IntValue, PointerValue, StructValue};
 
 /// The three words of a `String` at a place: its fields and their loaded values.
 struct Text<'ctx> {
-    ptr_field: PointerValue<'ctx>,
-    len_field: PointerValue<'ctx>,
-    cap_field: PointerValue<'ctx>,
+    addr: PointerValue<'ctx>,
     data: PointerValue<'ctx>,
     len: IntValue<'ctx>,
     cap: IntValue<'ctx>,
@@ -55,6 +53,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     /// place is recorded as a temporary of the statement, so its buffer outlives the view until the statement
     /// ends and is freed then (DR5).
     pub(super) fn view_parts(&mut self, e: &'a tir::Expr) -> GenResult<(BasicValueEnum<'ctx>, BasicValueEnum<'ctx>)> {
+        if e.ty == Ty::String {
+            let addr = self.place_ptr(e)?.ok_or("String needs storage")?;
+            return self.parts_at(addr, &Ty::String);
+        }
         let ty = e.ty.clone();
         let lvalue = is_lvalue(e);
         let v = self.expr_mode(e, Mode::Use)?;
@@ -127,100 +129,82 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     // ----- capacity and editing (`spec/stdlib.md`, "String capacity and editing") -----
 
-    /// The three words of the `String` at `e`'s place. A temporary receiver is spilled first.
     fn text(&mut self, e: &'a tir::Expr) -> GenResult<Option<Text<'ctx>>> {
         let Some(addr) = self.place_ptr(e)? else { return Ok(None) };
-        let string_t = self.string_ty;
-        let ptr_field = self.builder.build_struct_gep(string_t, addr, 0, "s.ptr").map_err(llvm_err)?;
-        let len_field = self.builder.build_struct_gep(string_t, addr, 1, "s.len").map_err(llvm_err)?;
-        let cap_field = self.builder.build_struct_gep(string_t, addr, 2, "s.cap").map_err(llvm_err)?;
-        let data = self.builder.build_load(self.ptr_ty(), ptr_field, "").map_err(llvm_err)?.into_pointer_value();
-        let len = self.builder.build_load(self.usize_ty, len_field, "").map_err(llvm_err)?.into_int_value();
-        let cap = self.builder.build_load(self.usize_ty, cap_field, "").map_err(llvm_err)?.into_int_value();
-        Ok(Some(Text { ptr_field, len_field, cap_field, data, len, cap }))
+        Ok(Some(self.text_at(addr)?))
     }
-
+    fn text_at(&mut self, addr: PointerValue<'ctx>) -> GenResult<Text<'ctx>> {
+        let (data, len) = self.parts_at(addr, &Ty::String)?;
+        let cap = self
+            .builder
+            .build_call(self.module.get_function("carrot.sso.cap").expect("text ABI"), &[addr.into()], "")
+            .map_err(llvm_err)?
+            .try_as_basic_value()
+            .basic()
+            .expect("capacity")
+            .into_int_value();
+        Ok(Text { addr, data: data.into_pointer_value(), len: len.into_int_value(), cap })
+    }
     fn text_store(&mut self, t: &Text<'ctx>) -> GenResult<()> {
-        self.builder.build_store(t.ptr_field, t.data).map_err(llvm_err)?;
-        self.builder.build_store(t.len_field, t.len).map_err(llvm_err)?;
-        self.builder.build_store(t.cap_field, t.cap).map_err(llvm_err)?;
+        self.builder
+            .build_call(
+                self.module.get_function("carrot.sso.setlen").expect("text ABI"),
+                &[t.addr.into(), t.len.into(), t.cap.into()],
+                "",
+            )
+            .map_err(llvm_err)?;
         Ok(())
     }
-
-    /// Grows the buffer so it holds `needed` bytes: the larger of the current capacity plus half (and eight) or
-    /// exactly `needed`. A buffer that already fits is left alone.
-    fn text_grow(&mut self, t: &mut Text<'ctx>, needed: IntValue<'ctx>, span: Span) -> GenResult<()> {
-        let enough = self.builder.build_int_compare(IntPredicate::ULE, needed, t.cap, "").map_err(llvm_err)?;
-        let grow = self.new_block("text.grow");
-        let done = self.new_block("text.grow.end");
-        self.builder.build_conditional_branch(enough, done, grow).map_err(llvm_err)?;
-        self.builder.position_at_end(grow);
-        let half =
-            self.builder.build_right_shift(t.cap, self.usize_ty.const_int(1, false), false, "").map_err(llvm_err)?;
-        let extra = self.builder.build_int_add(half, self.usize_ty.const_int(8, false), "").map_err(llvm_err)?;
-        let grown = self.builder.build_int_add(t.cap, extra, "").map_err(llvm_err)?;
-        let too_small = self.builder.build_int_compare(IntPredicate::ULT, grown, needed, "").map_err(llvm_err)?;
-        let new_cap = self.builder.build_select(too_small, needed, grown, "").map_err(llvm_err)?.into_int_value();
-        let data = self.global_realloc(t.data, new_cap, Some(span))?;
-        self.builder.build_store(t.ptr_field, data).map_err(llvm_err)?;
-        self.builder.build_store(t.cap_field, new_cap).map_err(llvm_err)?;
-        self.builder.build_unconditional_branch(done).map_err(llvm_err)?;
-        self.builder.position_at_end(done);
-        // The two paths leave different words; read them back after the join.
-        t.data = self.builder.build_load(self.ptr_ty(), t.ptr_field, "").map_err(llvm_err)?.into_pointer_value();
-        t.cap = self.builder.build_load(self.usize_ty, t.cap_field, "").map_err(llvm_err)?.into_int_value();
+    fn reserve_text(
+        &mut self,
+        addr: PointerValue<'ctx>,
+        need: IntValue<'ctx>,
+        fallible: bool,
+        span: Span,
+    ) -> GenResult<IntValue<'ctx>> {
+        let saved = self.current_span;
+        self.current_span = Some(span);
+        let (site, size) = self.site();
+        self.current_span = saved;
+        let alloc = if fallible { self.rt.try_alloc } else { self.rt.alloc }.as_global_value().as_pointer_value();
+        let realloc = if fallible { self.rt.try_realloc } else { self.rt.realloc }.as_global_value().as_pointer_value();
+        Ok(self
+            .builder
+            .build_call(
+                self.module.get_function("carrot.sso.reserve").expect("text ABI"),
+                &[addr.into(), need.into(), alloc.into(), realloc.into(), site.into(), size.into()],
+                "",
+            )
+            .map_err(llvm_err)?
+            .try_as_basic_value()
+            .basic()
+            .expect("status")
+            .into_int_value())
+    }
+    fn text_grow(&mut self, t: &mut Text<'ctx>, need: IntValue<'ctx>, span: Span) -> GenResult<()> {
+        let status = self.reserve_text(t.addr, need, false, span)?;
+        let ok = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, status, self.cx.i32_type().const_int(TRY_OK, false), "")
+            .map_err(llvm_err)?;
+        self.check(ok, "String capacity overflow", span)?;
+        *t = self.text_at(t.addr)?;
         Ok(())
     }
-
-    /// `try_reserve(additional)` on a string (`spec/allocators.md`, AL11): grows the buffer the way `text_grow` does,
-    /// through the default allocator, and returns the status word. The string is unchanged unless the status is
-    /// `TRY_OK`.
     fn text_try_reserve(
         &mut self,
         t: &mut Text<'ctx>,
         additional: IntValue<'ctx>,
         span: Span,
     ) -> GenResult<IntValue<'ctx>> {
-        let usize_ty = self.usize_ty;
-        let i32_ty = self.cx.i32_type();
-        let status = self.alloca(i32_ty.into(), "try.status")?;
-        self.builder.build_store(status, i32_ty.const_int(TRY_OK, false)).map_err(llvm_err)?;
-        let needed = self.builder.build_int_add(t.len, additional, "try.needed").map_err(llvm_err)?;
-        let done = self.new_block("text.try.end");
-        let overflow = self.new_block("text.try.overflow");
-        let fits = self.new_block("text.try.fits");
-        let grow = self.new_block("text.try.grow");
-        let oom = self.new_block("text.try.oom");
-        let took = self.new_block("text.try.took");
-        let wrapped = self.builder.build_int_compare(IntPredicate::ULT, needed, t.len, "").map_err(llvm_err)?;
-        self.builder.build_conditional_branch(wrapped, overflow, fits).map_err(llvm_err)?;
-        self.builder.position_at_end(fits);
-        let enough = self.builder.build_int_compare(IntPredicate::ULE, needed, t.cap, "").map_err(llvm_err)?;
-        self.builder.build_conditional_branch(enough, done, grow).map_err(llvm_err)?;
-        self.builder.position_at_end(grow);
-        let half = self.builder.build_right_shift(t.cap, usize_ty.const_int(1, false), false, "").map_err(llvm_err)?;
-        let extra = self.builder.build_int_add(half, usize_ty.const_int(8, false), "").map_err(llvm_err)?;
-        let grown = self.builder.build_int_add(t.cap, extra, "").map_err(llvm_err)?;
-        let too_small = self.builder.build_int_compare(IntPredicate::ULT, grown, needed, "").map_err(llvm_err)?;
-        let new_cap = self.builder.build_select(too_small, needed, grown, "").map_err(llvm_err)?.into_int_value();
-        let data = self.global_try_realloc(t.data, new_cap, Some(span))?;
-        let refused = self.builder.build_is_null(data, "").map_err(llvm_err)?;
-        self.builder.build_conditional_branch(refused, oom, took).map_err(llvm_err)?;
-        self.builder.position_at_end(took);
-        self.builder.build_store(t.ptr_field, data).map_err(llvm_err)?;
-        self.builder.build_store(t.cap_field, new_cap).map_err(llvm_err)?;
-        self.builder.build_unconditional_branch(done).map_err(llvm_err)?;
-        self.builder.position_at_end(oom);
-        self.builder.build_store(status, i32_ty.const_int(TRY_OUT_OF_MEMORY, false)).map_err(llvm_err)?;
-        self.builder.build_unconditional_branch(done).map_err(llvm_err)?;
-        self.builder.position_at_end(overflow);
-        self.builder.build_store(status, i32_ty.const_int(TRY_OVERFLOW, false)).map_err(llvm_err)?;
-        self.builder.build_unconditional_branch(done).map_err(llvm_err)?;
-        self.builder.position_at_end(done);
-        // The success path wrote new words; read them back after the join.
-        t.data = self.builder.build_load(self.ptr_ty(), t.ptr_field, "").map_err(llvm_err)?.into_pointer_value();
-        t.cap = self.builder.build_load(usize_ty, t.cap_field, "").map_err(llvm_err)?.into_int_value();
-        Ok(self.builder.build_load(i32_ty, status, "").map_err(llvm_err)?.into_int_value())
+        let need = self.builder.build_int_add(t.len, additional, "").map_err(llvm_err)?;
+        let wraps = self.builder.build_int_compare(IntPredicate::ULT, need, t.len, "").map_err(llvm_err)?;
+        let total = self
+            .builder
+            .build_select(wraps, self.usize_ty.const_all_ones(), need, "")
+            .map_err(llvm_err)?
+            .into_int_value();
+        self.reserve_text(t.addr, total, true, span)
     }
 
     /// Panics with `message` unless byte offset `at` is a character boundary of the text at `data` (0, the length,
@@ -292,33 +276,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             Method::StringShrinkToFit => {
                 let Some(t) = self.text(&args[0])? else { return Ok(None) };
-                let empty = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, t.len, self.usize_ty.const_zero(), "")
+                let free = self.rt.free.as_global_value().as_pointer_value();
+                let resize = self.rt.realloc.as_global_value().as_pointer_value();
+                self.builder
+                    .build_call(
+                        self.module.get_function("carrot.sso.shrink").expect("text ABI"),
+                        &[t.addr.into(), free.into(), resize.into()],
+                        "",
+                    )
                     .map_err(llvm_err)?;
-                let clear = self.new_block("text.shrink.clear");
-                let resize = self.new_block("text.shrink.resize");
-                let done = self.new_block("text.shrink.end");
-                self.builder.build_conditional_branch(empty, clear, resize).map_err(llvm_err)?;
-                self.builder.position_at_end(clear);
-                self.builder.build_call(self.rt.string_free, &[t.data.into(), t.cap.into()], "").map_err(llvm_err)?;
-                self.builder.build_store(t.ptr_field, self.ptr_ty().const_null()).map_err(llvm_err)?;
-                self.builder.build_store(t.cap_field, self.usize_ty.const_zero()).map_err(llvm_err)?;
-                self.builder.build_unconditional_branch(done).map_err(llvm_err)?;
-                self.builder.position_at_end(resize);
-                let smaller = self.builder.build_int_compare(IntPredicate::ULT, t.len, t.cap, "").map_err(llvm_err)?;
-                let shrink = self.new_block("text.shrink.smaller");
-                let keep = self.new_block("text.shrink.keep");
-                self.builder.build_conditional_branch(smaller, shrink, keep).map_err(llvm_err)?;
-                self.builder.position_at_end(shrink);
-                // The buffer keeps its bytes; only the allocation shrinks.
-                let data = self.global_realloc(t.data, t.len, Some(span))?;
-                self.builder.build_store(t.ptr_field, data).map_err(llvm_err)?;
-                self.builder.build_store(t.cap_field, t.len).map_err(llvm_err)?;
-                self.builder.build_unconditional_branch(done).map_err(llvm_err)?;
-                self.builder.position_at_end(keep);
-                self.builder.build_unconditional_branch(done).map_err(llvm_err)?;
-                self.builder.position_at_end(done);
                 Ok(None)
             }
             Method::StringInsertStr => {

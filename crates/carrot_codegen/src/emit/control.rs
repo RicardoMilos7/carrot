@@ -8,6 +8,9 @@ use inkwell::basic_block::BasicBlock;
 use inkwell::values::{BasicValueEnum, FunctionValue, PointerValue};
 use inkwell::{AddressSpace, IntPredicate};
 
+/// Loop backedges between cooperative task polls.
+pub(super) const POLL_BUDGET: u64 = 4096;
+
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn loop_poll(&self, body: &tir::Block) -> Option<FunctionValue<'ctx>> {
         if self.safepoint_mode == SafepointMode::Disabled {
@@ -92,7 +95,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if let Some(poll) = poll {
             // Count back-edges in a local slot so LLVM can keep the counter in a register.
             let ty = self.cx.i32_type();
-            let budget = ty.const_int(4096, false);
+            let budget = ty.const_int(POLL_BUDGET, false);
             let counter = self.alloca(ty.into(), "safepoint.budget")?;
             self.entry_builder.build_store(counter, budget).map_err(llvm_err)?;
             let count = self.builder.build_load(ty, counter, "").map_err(llvm_err)?.into_int_value();
@@ -260,6 +263,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let lo_v = self.need_int(lo_v, &lo.ty);
         let hi_v = self.expr_mode(hi, Mode::Use)?;
         let hi_v = self.need_int(hi_v, &lo.ty);
+        if self.byte_fill_loop(var, lo, hi, inclusive, body, self.loop_poll(body).is_some())? {
+            return Ok(());
+        }
         // `for i in 0..xs.len()` gives `i` a range that proves `xs[i]` in bounds for the whole body (issue #428).
         let fact = match (&lo.kind, &hi.kind, var, inclusive) {
             (tir::ExprKind::Int(0), tir::ExprKind::Method(tir::Method::Len, args), Some(var), false) => {

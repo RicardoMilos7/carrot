@@ -764,11 +764,14 @@ fn split_off(mut self, byte_idx: usize): String            // the text from `byt
 fn repeat(self, count: usize): String                      // the text `count` times (see "Text helpers")
 ```
 
-The buffer operations keep the `String` layout: `{ ptr, len, cap }`. `with_capacity(n)` allocates `n` bytes and
-leaves the length at 0; `reserve(additional)` grows the buffer when the length plus `additional` does not fit, using
-the same growth as `push_str` (the larger of `capacity + capacity / 2 + 8` and the needed size); `shrink_to_fit`
-reallocates to the length (and frees the buffer when the string is empty). `capacity` may be larger than `len`, and
-its exact value is an implementation detail.
+An owned `String` occupies three target words. A new string of up to 23 UTF-8 bytes (11 on 32-bit
+targets) can keep its bytes in those words rather than allocating. Long strings and buffers adopted from
+`List<u8>` own a heap allocation. `as_str()` and `as_bytes()` borrow the actual owner without copying;
+transferring inline text into an independently owned byte list copies its bytes once. Neither internal
+representation is a C ABI. Rebuild native library artifacts with the same compiler.
+`with_capacity(n)` starts at length zero; growth beyond inline storage uses at least the requested size.
+`shrink_to_fit` retains every byte, reduces the reported capacity to its length and can release a small
+heap buffer. The exact spare capacity left by other operations is an implementation detail.
 
 Every byte index is a character boundary of the string. `insert`, `insert_str`, `remove`, `truncate`, `drain`,
 `replace_range`, and `split_off` panic with a message naming the operation when an index is out of range or not on a

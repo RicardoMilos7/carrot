@@ -64,6 +64,13 @@ def _read(addr, length):
 
 
 def _text(valobj):
+    if valobj.GetTypeName() == "String":
+        width = _member(valobj, "cap").GetByteSize()
+        words = [_member(valobj, key).GetValueAsUnsigned() for key in ("ptr", "len", "cap")]
+        if width and words[-1] >> (width * 8 - 1):
+            raw = b"".join(word.to_bytes(width, "little") for word in words)
+            n = raw[-1] & 127
+            return raw[:n] if n < len(raw) else b""
     return _read(_int(valobj, "ptr"), _int(valobj, "len"))
 
 

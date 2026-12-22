@@ -26,3 +26,21 @@ Do at least one baseline-versus-baseline run to assess noise, then compare paire
 than the fastest individual run. Phase timings can overlap when compilation runs in parallel. Do not treat
 a codegen-phase speedup as a runtime improvement; use `carrot bench benches/std` for runtime checks,
 and the matching conformance suites to check behavior.
+
+### Retained short strings
+
+`fixtures/short_string_retained.ct` keeps 400,000 separately owned short labels alive and reads them
+in a fixed permutation; neither compiler may skip storage or free each label inside the construction
+loop. Compile the same file with each compiler's release profile. On Linux, compare the prebuilt
+executables (CPU/wall time and peak resident memory) without including compilation:
+
+```sh
+python3 crates/carrot_bench/compare_programs.py ./old ./new \
+  crates/carrot_bench/fixtures/short_string_retained.stdout paired.json --rounds 9
+```
+
+On one shared x86-64 Linux runner (LLVM 23.1.9; main `e2687c6` versus the inline-string change),
+the medians for nine interleaved pairs were 22,400 → 11,648 KiB peak RSS and 22.75 → 11.94 ms CPU.
+The wall medians were 29.63 → 12.27 ms, but individual paired wall deltas ranged from −65.7% to
++4.6% under contention. These are measurements of this retained-short-label workload, not of all
+strings, generated programs or compiler throughput.

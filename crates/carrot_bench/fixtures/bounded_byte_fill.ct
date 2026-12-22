@@ -1,0 +1,10 @@
+fn byte_at(index: usize): u8 {
+    let mut bytes: [u8; 256] = [3; 256]
+    for i in 1..255 { bytes[i as usize] = 85 }
+    bytes[index & 255]
+}
+fn main() {
+    let mut total: u64 = 0
+    for i in 0..800000 { total += byte_at(i as usize) as u64 }
+    println("{total}")
+}

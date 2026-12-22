@@ -37,6 +37,14 @@ def _type_name(val):
 
 def _text(val, ptr_member="ptr", len_member="len"):
     """The bytes of a `str`, `String`, or buffer: the `ptr`/`len` members read through the inferior's memory."""
+    if _type_name(val) == "String":
+        width = int(val["cap"].type.sizeof)
+        words = [int(val[key]) for key in ("ptr", "len", "cap")]
+        if words[-1] >> (width * 8 - 1):
+            # The owner may be in registers; reconstruct bytes instead of assuming it has an address.
+            raw = b"".join((word % (1 << (width * 8))).to_bytes(width, "little") for word in words)
+            n = raw[-1] & 127
+            return raw[:n] if n < len(raw) else b""
     length = int(val[len_member])
     if length == 0:
         return b""

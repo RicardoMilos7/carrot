@@ -1,7 +1,7 @@
 //! LLVM code generation from the typed tree.
 //!
 //! Representation: integers are `iN` (`isize` and `usize` are pointer-sized), `char` is `i32`, `bool` is `i1`, `str`
-//! is `{ ptr, usize }`, `String` is `{ ptr, usize len, usize cap }`, `Heap<T>` is a `malloc`ed `ptr` to a `T`, arrays
+//! is `{ ptr, usize }`, `String` uses three words (inline UTF-8 or heap pointer/length/capacity), `Heap<T>` is a `malloc`ed `ptr` to a `T`, arrays
 //! are LLVM arrays, and `Option<T>` is `{ i1 is_some, T }`. Tuples and structs are LLVM structs with one member per
 //! field, in declaration order (a field without a value, such as `()`, is an empty struct, so member indices are
 //! field indices). An enum is `{ i32 tag, [N x iA] payload }`, where the payload is sized and aligned for the largest
@@ -47,6 +47,7 @@ mod runtime;
 mod runtime_abi;
 mod safety_report;
 mod split;
+mod stringrt;
 mod taskrt;
 
 pub use emit::library_code::library_defines;

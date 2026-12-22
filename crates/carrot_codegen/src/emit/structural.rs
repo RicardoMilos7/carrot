@@ -205,6 +205,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         addr: PointerValue<'ctx>,
         ty: &Ty,
     ) -> GenResult<(inkwell::values::BasicValueEnum<'ctx>, inkwell::values::BasicValueEnum<'ctx>)> {
+        if matches!(ty, Ty::String) {
+            let get = |name: &str| {
+                self.builder
+                    .build_call(self.module.get_function(name).expect("text ABI"), &[addr.into()], "")
+                    .map_err(llvm_err)
+                    .map(|call| call.try_as_basic_value().basic().expect("decoded field"))
+            };
+            return Ok((get("carrot.sso.data")?, get("carrot.sso.len")?));
+        }
         let t = self.llvm_ty(ty).expect("text has a type").into_struct_type();
         let ptr_ty = self.cx.ptr_type(inkwell::AddressSpace::default());
         let p = self.builder.build_struct_gep(t, addr, 0, "").map_err(llvm_err)?;

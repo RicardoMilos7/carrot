@@ -255,4 +255,18 @@ $ carrot test . --changed
 $ carrot watch test .
 ```
 
-With `--changed`, unchanged tests are **skipped**, not reported as new passes. Watch selects changed tests after the initial run. Human summaries distinguish executed and cached tests, and `--format json` includes the counts. Use an explicit name filter to debug one test, or set `CARROT_NO_VERDICT_CACHE=1` to execute all selected tests. Changing the compiler, target, profile or relevant environment requires a new pass.
+With `--changed`, unchanged tests are **skipped**, not reported as new passes. Watch selects changed tests after the initial run. Human summaries distinguish executed and cached tests, and `--format json` includes the counts. Use an explicit name filter to debug one test, or set `CARROT_NO_VERDICT_CACHE=1` to execute all selected tests. Changing the compiler, target, profile or relevant environment requires a new pass. Metrics and allocation-budget runs always execute the tests.
+
+
+## Pin a performance budget
+
+Use `carrot test --metrics` to see heap requests, requested bytes and generated buffer-copy operations
+for each native test. Add a limit such as `--max-heap-allocs 0` to catch a new allocation in a
+critical path. `carrot bench --metrics` measures wall time in the normal executable and counters in
+a separate instrumented executable so counting does not inflate the timing. A hardware instruction
+count can be unavailable (for example, in a restricted container); absence is not zero.
+
+To inspect generated code without running the application, use
+`carrot profile --static app.ct --release --json`. Its per-function check counts describe static
+**sites** surviving code generation, not how many times a branch was taken. A matching test exercises
+the input cases you care about; timing and static checks answer different questions.

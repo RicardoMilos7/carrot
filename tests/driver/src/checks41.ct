@@ -283,6 +283,25 @@ fn check_codegen_opt(_args: &List<String>): i32 {
     }
 
     {
+        let src: str = embed("programs/cg_byte_fill.txt")
+        write_text(format("{}/fill.ct", work_path).as_str(), src)
+        if build41(&mut checker, carrot.as_str(), work_path.as_str(), "fill.ct", "fill.ll", "fill", "fill.ct") {
+            let path = format("{}/fill.ll", work_path)
+            let ir = read_text(path.as_str())
+            let fill = named_ir_body41(ir.as_str(), "@carrot.fill(")
+            let ordinary = named_ir_body41(ir.as_str(), "@carrot.with_work(")
+            let neg = named_ir_body41(ir.as_str(), "@carrot.negate_wide(")
+            checker.check(
+                fill.contains("llvm.memset") && !fill.contains("for.cond"),
+                "proved byte fill did not become a bounded memset",
+            )
+            checker.check(ordinary.contains("for.cond"), "an effectful loop lost its early exit")
+            checker.check(neg.contains("sub nsw i32") && !neg.contains("with.overflow"), "proved negation retained a guard")
+            checker.check(run_output41(work_path.as_str(), "fill").as_str() == "3 85 85 3\n13 1 128", "partial or empty fill changed behavior")
+        }
+    }
+
+    {
         let src: str = embed("programs/cg_bounds.txt")
         write_text(format("{}/bounds.ct", work_path).as_str(), src)
         if build41(&mut checker, carrot.as_str(), work_path.as_str(), "bounds.ct", "bounds.ll", "bounds", "bounds.ct") {

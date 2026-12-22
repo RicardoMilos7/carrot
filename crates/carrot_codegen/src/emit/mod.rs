@@ -18,6 +18,7 @@ mod fallible;
 mod frames;
 mod function;
 mod glue;
+mod idiom;
 mod iterate;
 pub(crate) mod library_code;
 mod locals;

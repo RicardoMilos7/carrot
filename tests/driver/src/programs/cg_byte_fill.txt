@@ -1,0 +1,22 @@
+fn fill(index: usize): u8 {
+    let mut bytes: [u8; 64] = [3; 64]
+    for i in 1..63 { bytes[i as usize] = 85 }
+    for i in 63..63 { bytes[i as usize] = 9 }
+    bytes[index]
+}
+
+fn with_work(index: usize): u8 {
+    let mut bytes: [u8; 16] = [1; 16]
+    for i in 0..16 {
+        bytes[i as usize] = i as u8
+        if i == 13 { break }
+    }
+    bytes[index]
+}
+
+fn negate_wide(n: i8): i32 { -(n as i32) }
+
+fn main() {
+    println("{} {} {} {}", fill(0), fill(1), fill(62), fill(63))
+    println("{} {} {}", with_work(13), with_work(14), negate_wide(-128))
+}

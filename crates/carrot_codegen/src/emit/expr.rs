@@ -485,6 +485,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     (UnOp::Neg, Ty::Float(_)) => {
                         Some(self.builder.build_float_neg(v.into_float_value(), "").map_err(llvm_err)?.into())
                     }
+                    (UnOp::Neg, Ty::Int(i))
+                        if i.signed() && super::proof::value(operand).is_some_and(|r| r.excludes(i.min())) =>
+                    {
+                        Some(self.builder.build_int_nsw_neg(v.into_int_value(), "").map_err(llvm_err)?.into())
+                    }
                     (UnOp::Neg, Ty::Int(i)) => Some(self.negate(v.into_int_value(), *i, e.span)?.into()),
                     _ => None,
                 }
