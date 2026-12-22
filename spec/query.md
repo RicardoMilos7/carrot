@@ -73,8 +73,7 @@ repeat the work for a library (`spec/ctlib.md`, CL11): a constant of `std` or an
 when an evaluation reads it, unless the caller sets `Options::every_const`, as the driver does for a command that
 generates code. Neither do the memory checks: a library's bodies passed them when it was checked.
 
-The other documented limit: a declaration edit rechecks every body, because type and function ids are baked into the
-typed tree. A body edit rechecks one body.
+On a declaration edit, the strict cache still checks bodies containing untracked types, effects or resolution paths. The relocatable query in QL15 can instead reuse scalar code whose dependency evidence survives the edit; it never reuses a borrowed-return or mutation summary merely because a function name matches.
 
 ## Parity
 
@@ -322,7 +321,13 @@ and closures are not memoized. Short evaluations may be rerun instead of stored.
 policy, or step budget cannot inherit a success from another context. When the query budget is exhausted or the
 incremental file is absent, damaged, or incompatible, normal interpretation is the fallback.
 
-### Resident analysis protocol (QL14, initial implementation)
+**QL15. Stable function identities on declaration edits.** A plain non-generic free function whose body uses only scalar parameters, literals, scalar operations and local direct calls can keep its checked body when unrelated functions are added, removed or reordered. Its key covers its qualified identity and exact text, target/edition, the current signature of each direct call by name, and the surrounding package declarations. On replay each call's old numeric function slot is rebound to the slot that the same name resolves to now. Function and local source positions are relocated to the current declaration. No semantic diagnostics, appended registry entries, closures, embeds or recorded source-line values are replayed this way.
+
+The versioned, checksummed incremental file keeps a bounded table (up to 512 bodies of at most 32 KiB). Changing a signature invalidates bodies with an edge to it. When a declaration is complex (for example a type/impl/import change), or the body may depend on trait lookup, constants, an inferred borrow origin or a through-view mutation summary, the ordinary strict cache and full memory checks remain the fallback. A cache miss or corrupt record is not an error and cannot suppress a diagnostic.
+
+Checks: `carrot_query/tests/incremental.rs` (remap actual TIR call destinations, then introduce an incompatible callee); `carrot_query/tests/keep.rs` (same test across compiler processes); the generated fresh-equivalence suite.
+
+### Resident analysis protocol (QL16, initial implementation)
 
 `carrot daemon serve --stdio` accepts bounded UTF-8 JSON lines, one request and one reply per line. `hello`
 returns the compiler identity and protocol version. `analyze` requires that version, an absolute source/package

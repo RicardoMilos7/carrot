@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) struct Fp(u64, u64);
 
 impl Fp {
-    fn wide(self) -> u128 {
+    pub(crate) fn wide(self) -> u128 {
         (u128::from(self.0) << 64) | u128::from(self.1)
     }
 }
@@ -508,6 +508,8 @@ pub struct CheckCache {
     entries: HashMap<Fp, Entry>,
     /// The declaration fingerprint the entries were made under.
     declarations: Option<Fp>,
+    portable_domain: Option<Fp>,
+    portable: crate::portable_body::Store,
     generation: u64,
     stats: CheckStats,
     cancel: Option<Arc<AtomicBool>>,
@@ -525,6 +527,8 @@ impl CheckCache {
             enabled: true,
             entries: HashMap::default(),
             declarations: None,
+            portable_domain: None,
+            portable: Default::default(),
             generation: 0,
             stats: CheckStats::default(),
             cancel: None,
@@ -597,6 +601,8 @@ impl CheckCache {
 
     /// Forgets every body.
     pub fn clear(&mut self) {
+        self.portable_domain = None;
+        self.portable.evict(0);
         self.entries.clear();
         self.declarations = None;
     }
@@ -604,6 +610,11 @@ impl CheckCache {
     /// Keeps the `keep` most recently used bodies and forgets the rest. A run uses every body it needs, so after a
     /// run the entries it did not touch are the ones no revision of the program asks for any more.
     pub fn evict(&mut self, keep: usize) {
+        self.portable.evict(keep);
+        if keep == 0 {
+            self.entries.clear();
+            return;
+        }
         if self.entries.len() <= keep {
             return;
         }
@@ -869,6 +880,8 @@ impl CheckCache {
                 entries.insert(key, stored);
             }
         }
+        self.portable.read(d)?;
+        self.portable_domain = None;
         self.declarations = declarations;
         self.kept = Some(Kept { entries, context: d.context() });
         Ok(())
@@ -894,6 +907,7 @@ impl CheckCache {
                 None => Stored::write(e, entry.span, entry.located, |e| entry.put(e)),
             }
         }
+        self.portable.write(e);
     }
 
     /// Takes the body `key` names from what an earlier process kept into the entries of this one.
@@ -908,7 +922,7 @@ impl CheckCache {
     /// Starts a run: forgets the entries a different set of declarations made, and resets the counters. A run with
     /// the cache switched off stores and reads nothing, so it keeps the entries of the last run: they are valid again
     /// when the declarations of that run come back (a partial program's declarations differ only while it is partial).
-    pub(crate) fn begin(&mut self, declarations: impl FnOnce() -> Fp) {
+    pub(crate) fn begin(&mut self, declarations: impl FnOnce() -> Fp, domain: impl FnOnce() -> Fp) {
         self.generation += 1;
         self.stats = CheckStats::default();
         self.keys = BodyKeys::default();
@@ -916,6 +930,9 @@ impl CheckCache {
             return;
         }
         let declarations = declarations();
+        if self.portable_domain.is_none() || self.declarations != Some(declarations) {
+            self.portable_domain = Some(domain());
+        }
         if self.declarations != Some(declarations) {
             self.entries.clear();
             self.kept = None;
@@ -992,6 +1009,7 @@ pub(crate) struct ItemKey {
     pub(crate) name: String,
     /// A symbolic body's closures are discarded, so they neither occupy the shared list nor depend on it.
     pub(crate) symbolic: bool,
+    pub(crate) portable: Option<crate::portable_body::Key>,
 }
 
 type ClosureSink = std::rc::Rc<std::cell::RefCell<Vec<tir::Closure>>>;
@@ -1044,9 +1062,36 @@ impl CheckCache {
         globals.asked.borrow_mut().clear();
         globals.located.set(false);
         let mark = Mark::take(globals, diags, sink_len);
-        let value = live(diags);
-        self.stats.checked.push(key.name.clone());
+        let portable_key = if self.enabled { key.portable.as_ref().zip(self.portable_domain) } else { None };
+        let rebound =
+            portable_key.and_then(|(key_, domain)| self.portable.reuse(key_, domain, key.span, self.generation));
+        let cached = rebound.is_some();
+        let value = match rebound {
+            Some(f) => {
+                self.stats.reused += 1;
+                Value::Function(f)
+            }
+            None => {
+                self.stats.checked.push(key.name.clone());
+                live(diags)
+            }
+        };
         let delta = Delta::capture(globals, &mark);
+        if !cached
+            && let Some((portable, domain)) = portable_key
+            && let Value::Function(f) = &value
+            && !globals.impure.get()
+            && !globals.located.get()
+            && globals.embeds.borrow().is_empty()
+            && mark.diags == diags.len()
+            && mark.closures == sink.borrow().len()
+            && delta.is_invisible()
+            && delta.requests.is_empty()
+            && delta.calls.is_empty()
+            && delta.uses.is_empty()
+        {
+            self.portable.save(portable, domain, key.span, f, self.generation);
+        }
         let chain_out = if delta.is_invisible() {
             pass.chain
         } else {

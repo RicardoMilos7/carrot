@@ -20,6 +20,7 @@ impl Policy {
         let root = failed_file.and_then(Path::parent).and_then(Path::parent).map(|p| p.join("verdicts/v1"));
         let replay = !args.metrics
             && !args.failed
+            && args.shard.is_none()
             && !args.exact
             && args.filters.is_empty()
             && !args.verbose

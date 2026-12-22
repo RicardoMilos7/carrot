@@ -435,9 +435,11 @@ On Unix, start a local analysis process with `carrot daemon start`, inspect a pr
 `carrot daemon check path/to/app.ct`, inspect a package's test declarations with `carrot daemon test-check path/to/package`,
 and stop it with `carrot daemon stop`. JSON replies include diagnostics and body-reuse counts. The process refreshes source
 files and the dependency graph before each analysis; it checkpoints the last valid analysis on shutdown or switching workspaces. It runs no build scripts, executable programs or tests. On Windows,
-`carrot daemon serve --stdio` supports the same bounded JSON protocol for embedding. See QL14 in the query specification
+`carrot daemon serve --stdio` supports the same bounded JSON protocol for embedding. See QL16 in the query specification
 for the protocol and its current limitations; normal `carrot check`, watch and build/run are unchanged at this stage.
 
 ### Test verdicts
 
 `carrot test --changed` skips tests whose previous pass and transitive inputs are proven unchanged. Set `CARROT_NO_VERDICT_CACHE=1` to force execution. See [Warm tests and changed-only runs](/guide/testing/#warm-tests-and-changed-only-runs).
+
+When rechecking after an edit, the compiler can also reuse small scalar functions even after another function was added or moved. It rechecks a caller when a signature it uses changes. Bodies involving traits, borrows or other dependencies the compiler cannot prove unchanged still take the ordinary checking path.

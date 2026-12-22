@@ -209,3 +209,17 @@ fn an_error_in_an_instance_stays_at_the_call_that_makes_it() {
         assert!(diagnostics.contains(&format!("main.ct:{call}:")), "{diagnostics}");
     }
 }
+
+#[test]
+fn fresh_process_reuses_reordered_scalar_bodies_but_not_changed_signature() {
+    let dir = Dir::new("relocatable");
+    let a = "fn one(): i32 { 1 }";
+    let b = "fn call(): i32 { one() + 1 }";
+    let main = "fn main() {}";
+    let first = [a, b, main].join("\n");
+    run(&[("prog.ct", &first)], options(&dir.file()));
+    let edit = [main, "fn new_fun(): i32 { 9 }", b, a].join("\n");
+    let (db, text) = run(&[("prog.ct", &edit)], options(&dir.file()));
+    assert_eq!(text, "");
+    assert_eq!(checked(&db), ["prog.new_fun"]);
+}

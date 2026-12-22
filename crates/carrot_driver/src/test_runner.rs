@@ -578,12 +578,6 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             skipped: args.changed.then(|| "unchanged: matching verified pass".into()),
             ..Outcome::default()
         };
-        if let Some(stream) = &stream {
-            if !args.changed {
-                stream.test_started(planned);
-            }
-            stream.test_finished(planned, &outcome);
-        }
         prefilled[index] = Some(outcome);
     }
     let mut runnable: Vec<usize> = plan
@@ -592,7 +586,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         .enumerate()
         .filter(|(i, planned)| {
             !planned.ignored
-                && prefilled[*i].is_none()
+                && prefilled[*i].as_ref().is_none_or(|o| o.cached)
                 && matches!(planned.case.run, Run::Block { .. } | Run::DocExe(_) | Run::Replay { .. })
         })
         .map(|(index, _)| index)
@@ -1258,6 +1252,20 @@ fn execute(
                         }
                         outcomes.lock().unwrap()[plan_index] = Some(outcome);
                         continue;
+                    }
+                    // A replay travels through the same scheduler position as the child would.
+                    // This preserves declaration order in a one-worker JSON stream and fail-fast.
+                    {
+                        let recorded = outcomes.lock().unwrap();
+                        if let Some(cached) = recorded[plan_index].as_ref().filter(|o| o.cached) {
+                            if let Some(stream) = stream {
+                                if cached.skipped.is_none() {
+                                    stream.test_started(planned);
+                                }
+                                stream.test_finished(planned, cached);
+                            }
+                            continue;
+                        }
                     }
                     let locks = ResourceScheduler::locks_for(&planned.case);
                     scheduler.acquire(&locks);

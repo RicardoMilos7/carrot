@@ -232,3 +232,43 @@ fn main() {
     assert_eq!(after, render(&fresh, &fresh_analysis));
     assert_ne!(after, before);
 }
+
+#[test]
+fn scalar_queries_rebind_free_function_slots_and_recheck_signature_edges() {
+    let a = "fn plus(x: i32): i32 { x + 1 }";
+    let b = "fn twice(x: i32): i32 { plus(plus(x)) }";
+    let c = "fn keep(x: i32): i32 { x - 1 }";
+    let main = "fn main() {}";
+    let src = [a, b, c, main].join("\n");
+    let mut db = Db::from_files(&[("main.ct", &src)], Default::default()).unwrap();
+    db.analyze().unwrap();
+    let added = "fn added(x: i32): i32 { x * x }";
+    let shifted = [added, c, main, b, a].join("\n");
+    db.set_file("main.ct", &shifted);
+    let next = db.analyze().unwrap();
+    assert_eq!(render(&db, &next), "");
+    let checked_names = checked(&db);
+    assert_eq!(checked_names, ["main.added"], "{checked_names:?}");
+    let pr = next.program.unwrap();
+    let mut calls = Vec::new();
+    struct Calls<'a>(&'a mut Vec<usize>);
+    impl carrot_tir::visit::Visit for Calls<'_> {
+        fn expr(&mut self, e: &carrot_tir::Expr) {
+            if let carrot_tir::ExprKind::Call(f, ..) = e.kind {
+                self.0.push(f.0);
+            }
+            carrot_tir::visit::walk_expr(self, e);
+        }
+    }
+    use carrot_tir::visit::Visit;
+    let twice = pr.functions.iter().find(|f| f.name == "main.twice").unwrap();
+    Calls(&mut calls).block(&twice.body);
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|&id| pr.functions[id].name == "main.plus"));
+    db.set_file("main.ct", &shifted.replace("plus(x: i32): i32", "plus(x: i64): i64"));
+    let bad = db.analyze().unwrap();
+    assert!(bad.diagnostics.has_errors());
+    let after = checked(&db);
+    assert!(after.iter().any(|n| n == "main.plus") && after.iter().any(|n| n == "main.twice"), "{after:?}");
+    assert!(!after.iter().any(|n| n == "main.keep"), "{after:?}");
+}

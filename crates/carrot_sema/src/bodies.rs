@@ -94,6 +94,7 @@ impl Sema<'_> {
                 span: src.decl.span,
                 name,
                 symbolic: false,
+                portable: None,
             };
             let value = cache.run(&mut pass, &self.globals, &key, diags, &closures, |diags| {
                 Value::Const(check_const(
@@ -321,7 +322,7 @@ impl Sema<'_> {
             let live = |diags: &mut Diagnostics| Value::Function(check_function(self, i, sink.clone(), diags));
             // A declaration that is only found by name has no body to check and nothing to remember.
             let (value, key) = if item.check_body {
-                let key = self.item_key(item);
+                let key = self.item_key(i, item);
                 let value = cache.run(&mut pass, &self.globals, &key, body_diags, &sink, live);
                 (value, pass.last)
             } else {
@@ -699,7 +700,7 @@ impl Sema<'_> {
     }
 
     /// The cache key of a function: the item, what its type parameters stand for, and the text of its declaration.
-    fn item_key(&self, item: &FnItem<'_>) -> ItemKey {
+    fn item_key(&self, i: usize, item: &FnItem<'_>) -> ItemKey {
         let mut identity = Fingerprinter::new();
         (
             "fn",
@@ -713,9 +714,11 @@ impl Sema<'_> {
             item.is_exported,
         )
             .hash(&mut identity);
+        let text = self.text_fingerprint(item.decl.span);
         ItemKey {
             identity: identity.finish_fp(),
-            text: self.text_fingerprint(item.decl.span),
+            portable: crate::portable_body::Key::for_function(self, i, item, text),
+            text,
             span: item.decl.span,
             name: item.name.clone(),
             symbolic: item.symbolic,
