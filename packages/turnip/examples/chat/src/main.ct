@@ -1,0 +1,197 @@
+// Chat rooms over WebSocket, a read-only view of a room over Server-Sent Events, and a plain page as the client.
+// `carrot run packages/turnip/examples/chat`, then open http://127.0.0.1:8080 in two windows.
+
+use json
+use turnip.{
+    App,
+    Controller,
+    Error,
+    EventSource,
+    Hub,
+    Member,
+    Response,
+    SlowPolicy,
+    Socket,
+    SocketSender,
+    Sse,
+    SseEvent,
+    SsePoll,
+    StaticFiles,
+    TestClient,
+    WebSocketUpgrade,
+    get,
+    routes,
+}
+use websocket.{CloseCode, Message}
+
+const MAX_MESSAGE: usize = 500
+
+struct ChatMessage : Serialize, Deserialize {
+    from: String,
+    text: String,
+}
+
+fn say(rooms: &Hub<String>, room: str, from: str, text: str) {
+    let message = ChatMessage { from: from.to_string(), text: text.to_string() }
+    if let Result.Ok(encoded) = json.to_string(&message) {
+        let _ = rooms.publish(room, encoded)
+    }
+}
+
+// Room and user names are short words, so they can be shown and logged.
+fn valid_name(name: str): bool {
+    if name.len() == 0 || name.len() > 32 {
+        return false
+    }
+    for c in name.chars() {
+        if !(c.is_alphanumeric() || c == '-' || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+fn checked(what: str, name: str): Result<(), Error> {
+    if !valid_name(name) {
+        return Result.Err(Error.bad_request(format("a {} is 1 to 32 letters, digits, `-`, or `_`", what).as_str()))
+    }
+    Result.Ok(())
+}
+
+// Sends what is published in the room to one client, until it is gone.
+fn forward(member: Member<String>, sender: SocketSender) {
+    let mut out = sender
+    loop {
+        match member.recv_timeout(Duration.from_millis(200)) {
+            TryRecv.Value(text) => if !out.send_text(text.as_str()) { break }
+            TryRecv.Empty => if out.is_closed() { break }
+            TryRecv.Closed => break,
+        }
+    }
+}
+
+fn converse(rooms: Hub<String>, room: String, name: String, socket: Socket) {
+    let member = rooms.join(room.as_str())
+    let (mut receiver, sender) = socket.split()
+    let mut closer = sender.clone()
+    let writer = spawn(|| forward(member, sender))
+    say(&rooms, room.as_str(), name.as_str(), "joined")
+    while let Option.Some(message) = receiver.recv() {
+        match message {
+            Message.Text(text) => if text.len() > 0 && text.len() <= MAX_MESSAGE {
+                say(&rooms, room.as_str(), name.as_str(), text.as_str())
+            }
+            _ => {}
+        }
+    }
+    closer.close(CloseCode.Normal, "bye")
+    writer.join()
+    say(&rooms, room.as_str(), name.as_str(), "left")
+}
+
+// A room as a source of events: what a viewer who only listens gets.
+struct RoomFeed {
+    member: Member<String>,
+}
+
+RoomFeed : EventSource {
+    fn next_event(&mut self, wait: Duration): SsePoll {
+        match self.member.recv_timeout(wait) {
+            TryRecv.Value(text) => SsePoll.Event(SseEvent.new(text.as_str())),
+            TryRecv.Empty => SsePoll.Idle,
+            TryRecv.Closed => SsePoll.End,
+        }
+    }
+}
+
+#[routes("/rooms")]
+struct Rooms : Controller {
+    hub: Shared<Hub<String>>,
+}
+
+Rooms {
+    /// Join a room: every text sent is published to everyone in it.
+    #[get("/:room/socket")]
+    fn socket(&self, room: String, name: String, ws: WebSocketUpgrade): Result<Response, Error> {
+        checked("room", room.as_str())?
+        checked("name", name.as_str())?
+        let hub = (*self.hub.get()).clone()
+        let upgrade = ws.max_message_bytes(4096)
+        Result.Ok(upgrade.on_upgrade(|socket: Socket| converse(hub, room, name, socket)))
+    }
+
+    /// Watch a room without joining it.
+    #[get("/:room/events")]
+    fn events(&self, room: String): Result<Sse, Error> {
+        checked("room", room.as_str())?
+        Result.Ok(Sse.new(RoomFeed { member: self.hub.get().join(room.as_str()) }))
+    }
+}
+
+fn app(): App {
+    let page = StaticFiles
+        .embedded()
+        .file("index.html", embed("public/index.html"))
+        .file("chat.js", embed("public/chat.js"))
+    App
+        .new()
+        .provide(Hub<String>.new(64, SlowPolicy.DropOldest)) // A member too slow to keep up loses the oldest messages instead of slowing the room down.
+        .controller<Rooms>()
+        .spa(page)
+}
+
+fn main(): Result<()> {
+    app().run()
+}
+
+// ----- tests -------------------------------------------------------------------------------------------------------
+
+fn said(socket: &mut turnip.TestSocket): String {
+    let message = socket.recv_json<ChatMessage>().expect("a message")
+    format("{}: {}", message.from, message.text)
+}
+
+test "members of a room hear each other, and other rooms do not" {
+    let client = TestClient.new(app())
+    let mut ada = client.get("/rooms/lobby/socket?name=ada").websocket().expect("ada joins")
+    assert_eq(said(&mut ada), "ada: joined".to_string())?
+    let mut bob = client.get("/rooms/lobby/socket?name=bob").websocket().expect("bob joins")
+    assert_eq(said(&mut ada), "bob: joined".to_string())?
+    assert_eq(said(&mut bob), "bob: joined".to_string())?
+    let mut other = client.get("/rooms/other/socket?name=eve").websocket().expect("eve joins")
+    assert_eq(said(&mut other), "eve: joined".to_string())?
+    bob.send_text("hello")
+    assert_eq(said(&mut ada), "bob: hello".to_string())?
+    assert_eq(said(&mut bob), "bob: hello".to_string())?
+    bob.close()
+    assert_eq(said(&mut ada), "bob: left".to_string())?
+}
+
+test "a viewer sees the room without joining it" {
+    let client = TestClient.new(app())
+    let mut viewer = client.get("/rooms/lobby/events").events()
+    let mut ada = client.get("/rooms/lobby/socket?name=ada").websocket().expect("ada joins")
+    let first = viewer.next().expect("an event")
+    assert(first.data.contains("joined"))?
+    ada.send_text("<b>hi</b>")
+    assert(viewer.next().expect("an event").data.contains("<b>hi</b>"))?
+}
+
+test "a bad name or another site is refused" {
+    let client = TestClient.new(app())
+    let _ = client.get("/rooms/lobby/socket?name=a%20b").websocket().err().expect("refused").expect_status(400)
+    let _ = client.get("/rooms/lobby/socket").websocket().err().expect("refused").expect_status(400)
+    let _ = client
+        .get("/rooms/lobby/socket?name=ada")
+        .header("Origin", "https://evil.example")
+        .websocket()
+        .err()
+        .expect("refused")
+        .expect_status(403)
+}
+
+test "the page and its script are served" {
+    let client = TestClient.new(app())
+    let _ = client.get("/").send().expect_status(200).expect_contains("chat.js")
+    let _ = client.get("/chat.js").send().expect_status(200)
+}

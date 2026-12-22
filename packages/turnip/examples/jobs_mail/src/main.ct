@@ -1,0 +1,233 @@
+// Work outside the request: a sign-up queues a job that sends a mail, an event listener keeps an audit log, a scheduled
+// task sends a daily digest, and a count is cached.
+// Run it from this folder (`carrot run .`), then `curl -d '{"email":"a@example.test","name":"Ada"}' \
+// -H 'Content-Type: application/json' http://127.0.0.1:8080/signups` and watch the log.
+
+use std.sync.Mutex
+
+use turnip.{
+    App,
+    Cache,
+    Controller,
+    Email,
+    Error,
+    Events,
+    Job,
+    JobContext,
+    JobOptions,
+    Json,
+    Mailer,
+    Queue,
+    Service,
+    Status,
+    TestClient,
+    Validate,
+    email,
+    get,
+    length,
+    not_blank,
+    on_event,
+    post,
+    routes,
+    scheduled,
+    value,
+}
+
+struct Signup : Serialize, Deserialize, Validate {
+    #[email, length(max: 100)] email: String,
+    #[not_blank, length(max: 50)] name: String,
+}
+
+struct Stats : Serialize, Deserialize {
+    subscribers: u64,
+}
+
+/// Who signed up, and what happened. Both are in memory: a restart forgets them.
+struct Book {
+    emails: Mutex<List<String>>,
+    audit: Mutex<List<String>>,
+}
+
+Book {
+    fn new(): Book {
+        Book { emails: Mutex.new(List<String>.new()), audit: Mutex.new(List<String>.new()) }
+    }
+
+    /// `false` when the address is already there.
+    fn add(&self, email: str): bool {
+        let email = email.to_string()
+        self.emails.lock(|emails|: bool {
+            if emails.contains(&email) {
+                return false
+            }
+            emails.push(email.clone())
+            true
+        })
+    }
+
+    fn count(&self): u64 {
+        self.emails.lock(|emails|: u64 { emails.len() as u64 })
+    }
+}
+
+/// The job: it runs after the request has been answered, and is retried until the mail goes out.
+struct SendWelcome : Serialize, Deserialize {
+    email: String,
+    name: String,
+}
+
+SendWelcome : Job {
+    fn run(&self, ctx: &JobContext): Result<(), Error> {
+        let Option.Some(mailer) = ctx.resolve<Mailer>() else {
+            return Result.Err(Error.internal("there is no mailer"))
+        }
+        let text = format("Hello {},\n\nthank you for signing up.\n", self.name)
+        mailer.get().send(&Email.new(self.email.as_str(), "Welcome").text(text.as_str()))
+    }
+
+    fn options(): JobOptions {
+        JobOptions.new().attempts(5)
+    }
+
+    // The job is not queued twice for one address.
+    fn unique_key(&self): Option<String> {
+        Option.Some(self.email.clone())
+    }
+}
+
+/// Emitted when somebody signs up; anything that cares listens.
+struct SignedUp : Clone {
+    email: String,
+}
+
+struct Audit : Service {
+    book: Shared<Book>,
+}
+
+Audit {
+    #[on_event]
+    fn record(&self, event: &SignedUp) {
+        let line = format("signed up: {}", event.email)
+        self.book.get().audit.lock(|audit| { audit.push(line.clone()) })
+    }
+}
+
+/// Once a day, tells the owner how many subscribers there are.
+struct Digest : Service {
+    book: Shared<Book>,
+    mailer: Shared<Mailer>,
+    #[value("digest.to")] to: String,
+}
+
+Digest {
+    #[scheduled(every_seconds: 86400)]
+    fn send(&self): Result<(), Error> {
+        let text = format("{} subscribers.\n", self.book.get().count())
+        self.mailer.get().send(&Email.new(self.to.as_str(), "Daily digest").text(text.as_str()))
+    }
+}
+
+#[routes("/")]
+struct Newsletter : Controller {
+    book: Shared<Book>,
+    queue: Shared<Queue>,
+    events: Shared<Events>,
+    cache: Shared<Cache>,
+}
+
+Newsletter {
+    /// Sign up. The answer does not wait for the mail.
+    #[post("/signups")]
+    fn signup(&self, body: Json<Signup>): Result<Status, Error> {
+        let input = &body.value
+        if !self.book.get().add(input.email.as_str()) {
+            return Result.Err(Error.conflict("that address is already signed up"))
+        }
+        let _ = self.queue
+            .get()
+            .push<SendWelcome>(&SendWelcome { email: input.email.clone(), name: input.name.clone() })?
+        self.events.get().emit<SignedUp>(SignedUp { email: input.email.clone() })?
+        self.cache.get().remove("stats")
+        Result.Ok(Status.ACCEPTED)
+    }
+
+    /// The number of subscribers, counted at most every 30 seconds unless somebody signs up.
+    #[get("/stats")]
+    fn stats(&self): Result<Json<Stats>, Error> {
+        let book = self.book.clone()
+        let counted = self.cache
+            .get()
+            .remember<Stats>(
+                "stats",
+                Duration.from_secs(30),
+                || { Result.Ok(Stats { subscribers: book.get().count() }) },
+            )
+        Result.Ok(Json(counted?))
+    }
+}
+
+fn app(): App {
+    App.new().provide(Book.new()).mail().job<SendWelcome>().service<Audit>().service<Digest>().controller<Newsletter>()
+}
+
+fn main(): Result<()> {
+    app().run()
+}
+
+// ----- tests -------------------------------------------------------------------------------------------------------
+
+use turnip.Clock
+
+// In the test profile mail goes to memory. The tests run in an empty folder, so they give the settings themselves.
+fn configured(app: App): App {
+    app.set("mail.from", "hello@example.test").set("digest.to", "owner@example.test")
+}
+
+fn client(): TestClient {
+    TestClient.new(configured(app()))
+}
+
+fn ada(): Signup {
+    Signup { email: "ada@example.test".to_string(), name: "Ada".to_string() }
+}
+
+test "a sign-up queues the welcome mail and the job sends it" {
+    let client = client()
+    let _ = client.post("/signups").json(&ada()).send().expect_status(202)
+    let mailer = client.resolve<Mailer>().expect("a mailer")
+    assert_eq(mailer.get().sent().len(), 0)?
+    assert_eq(client.work_jobs(), 1)?
+    mailer.get().expect_sent(|mail: &Email|: bool { mail.to.contains(&"ada@example.test".to_string()) })
+}
+
+test "the event is heard, and a second sign-up is refused" {
+    let client = client()
+    let _ = client.post("/signups").json(&ada()).send().expect_status(202)
+    let _ = client.post("/signups").json(&ada()).send().expect_status(409)
+    let book = client.resolve<Book>().expect("the book")
+    assert_eq(book.get().audit.lock(|a|: usize { a.len() }), 1)?
+    assert_eq(client.work_jobs(), 1)?
+}
+
+test "the count is cached until somebody signs up" {
+    let client = client()
+    let _ = client.get("/stats").send().expect_contains("\"subscribers\":0")
+    let _ = client.post("/signups").json(&ada()).send()
+    let _ = client.get("/stats").send().expect_contains("\"subscribers\":1")
+}
+
+test "the digest goes out once a day" {
+    let clock = Clock.manual(0)
+    let client = TestClient.new(configured(app()).replace(clock.clone()))
+    let mailer = client.resolve<Mailer>().expect("a mailer")
+    assert_eq(client.run_scheduled(), 0)?
+    clock.advance(86400000)
+    assert_eq(client.run_scheduled(), 1)?
+    mailer.get().expect_sent(|mail: &Email|: bool { mail.subject == "Daily digest" })
+}
+
+test "bad input is refused" {
+    let client = client()
+    let bad = Signup { email: "not-an-address".to_string(), name: "".to_string() }
+    let _ = client.post("/signups").json(&bad).send().expect_status(422).expect_contains("/email")
+}

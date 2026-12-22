@@ -1,0 +1,13 @@
+{% extends "layout.html" %}
+{% block title %}{{ post.title }}{% endblock %}
+{% block body %}
+<article>
+  <h1>{{ post.title }}</h1>
+  <p class="byline">by {{ post.author }}</p>
+  <p class="text">{{ post.body }}</p>
+</article>
+{% if user and user.id == post.author %}
+  <a href="/posts/{{ post.id }}/edit">Edit</a>
+  <form method="post" action="/posts/{{ post.id }}/delete">{{ csrf_field }}<button>Delete</button></form>
+{% endif %}
+{% endblock %}

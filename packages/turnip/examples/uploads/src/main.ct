@@ -1,0 +1,250 @@
+// A file upload service: `multipart/form-data` read as it arrives, size and type limits, storage under generated names,
+// and downloads with `Range`. The names and types a client sends are never trusted.
+// Run it from this folder (`carrot run .`) and open http://127.0.0.1:8080.
+
+use crypto
+use json
+use mime
+use tempfile.TempFile
+use turnip.{
+    App,
+    Controller,
+    CookieKeys,
+    Download,
+    Error,
+    Json,
+    LocalStorage,
+    Multipart,
+    Resolver,
+    Status,
+    TestClient,
+    body_limit,
+    delete,
+    get,
+    post,
+    routes,
+    status,
+}
+use uuid.Uuid
+
+const MAX_FILE_BYTES: u64 = 2097152
+
+/// What is kept about a file, beside it.
+struct FileInfo : Serialize, Deserialize {
+    id: String,
+    name: String,
+    content_type: String,
+    size: u64,
+}
+
+/// The files. Their keys are made here: a client's file name is only a label.
+struct Files {
+    store: LocalStorage,
+    root: String,
+}
+
+Files {
+    fn info(&self, id: Uuid): Result<FileInfo, Error> {
+        let Option.Some(data) = self.store.get(format("meta/{}", id).as_str())? else {
+            return Result.Err(Error.not_found("no such file"))
+        }
+        let text = String.from_utf8(data).map_err(|_e| Error.internal("the file's record is not text"))?
+        json.from_str<FileInfo>(text.as_str()).map_err(|e| Error.internal(format("{}", e).as_str()))
+    }
+
+    fn path(&self, id: Uuid): String {
+        format("{}/files/{}", self.root, id)
+    }
+}
+
+fn open_files(resolver: &mut Resolver): Option<Shared<Files>> {
+    let dir = resolver.config.get().get("uploads.dir") orelse "uploads".to_string()
+    // Signs download links, which this example does not hand out, so a key per process is enough.
+    let keys = CookieKeys.new(crypto.random_bytes(32).as_slice())
+    match LocalStorage.new(dir.as_str(), "/files", keys) {
+        Result.Ok(store) => Option.Some(Shared.new(Files { store, root: dir })),
+        Result.Err(why) => {
+            resolver.problems.push(format("`uploads.dir`: {}", why))
+            Option.None
+        }
+    }
+}
+
+// The type is judged by the content, never by the name or the `Content-Type` the client sent. HTML and SVG are left
+// out: shown by a browser, they would run as pages of this site.
+fn allowed_type(data: [u8]): Result<String, Error> {
+    let kind = mime.sniff(data).essence()
+    let allowed = ["image/png", "image/jpeg", "image/gif", "application/pdf", "text/plain"]
+    for one in allowed {
+        if kind == one {
+            return Result.Ok(kind)
+        }
+    }
+    Result.Err(
+        Error
+            .new(Status.UNSUPPORTED_MEDIA_TYPE, "unsupported_type", "Unsupported Media Type")
+            .with_detail(
+                "only PNG, JPEG, GIF, PDF, and plain text files are kept",
+            ),
+    )
+}
+
+// A name to show and to offer back: the last part of what was sent, without control characters, never empty.
+fn display_name(sent: str): String {
+    let mut last = String.new()
+    for c in sent.chars() {
+        if c == '/' || c == '\\' {
+            last = String.new()
+        } else if !c.is_control() {
+            last.push(c)
+        }
+    }
+    let mut out = String.new()
+    for c in last.as_str().trim().chars() {
+        if out.len() >= 100 {
+            break
+        }
+        if out.len() > 0 || c != '.' {
+            out.push(c)
+        }
+    }
+    if out.len() == 0 {
+        "file".to_string()
+    } else {
+        out
+    }
+}
+
+#[routes("/files")]
+struct FileRoutes : Controller {
+    files: Shared<Files>,
+}
+
+FileRoutes {
+    /// Upload the form field `file`.
+    #[post("/"), status(201), body_limit(bytes: 3145728)]
+    fn upload(&self, form: Multipart): Result<Json<FileInfo>, Error> {
+        let mut form = form
+        let mut found: Option<usize> = Option.None
+        for i in 0..form.parts.len() {
+            if form.parts[i].name == "file" {
+                found = Option.Some(i)
+                break
+            }
+        }
+        let Option.Some(at) = found else {
+            return Result.Err(Error.bad_request("send the file in the form field `file`"))
+        }
+        // Staged in a temporary file, then copied into the store in blocks, so the whole file is never in memory.
+        let staged = TempFile.new()?
+        form.parts[at].save(staged.path())?
+        let mut head = List<u8>.new()
+        let mut peek = fs.File.open(staged.path())?
+        let _ = peek.read(&mut head, 512)?
+        let content_type = allowed_type(head.as_slice())?
+        let id = Uuid.v4()
+        let files = self.files.get()
+        let mut source = fs.File.open(staged.path())?
+        let size = files.store.put_stream<fs.File>(format("files/{}", id).as_str(), &mut source, MAX_FILE_BYTES)?
+        let info = FileInfo {
+            id: format("{}", id),
+            name: display_name((form.parts[at].file_name.clone() orelse String.new()).as_str()),
+            content_type,
+            size,
+        }
+        let record = json.to_string(&info).map_err(|e| Error.internal(format("{}", e).as_str()))?
+        files.store.put(format("meta/{}", id).as_str(), record.as_bytes())?
+        Result.Ok(Json(info))
+    }
+
+    /// Download a file, whole or in `Range`s. It is always offered as an attachment.
+    #[get("/:id")]
+    fn download(&self, id: Uuid): Result<Download, Error> {
+        let files = self.files.get()
+        let info = files.info(id)?
+        match Download.file(files.path(id).as_str()) {
+            Option.Some(file) => Result.Ok(file.named(info.name.as_str())),
+            Option.None => Result.Err(Error.not_found("no such file")),
+        }
+    }
+
+    /// What is known about a file.
+    #[get("/:id/info")]
+    fn info(&self, id: Uuid): Result<Json<FileInfo>, Error> {
+        Result.Ok(Json(self.files.get().info(id)?))
+    }
+
+    #[delete("/:id")]
+    fn remove(&self, id: Uuid): Result<(), Error> {
+        let files = self.files.get()
+        if !files.store.delete(format("files/{}", id).as_str())? {
+            return Result.Err(Error.not_found("no such file"))
+        }
+        let _ = files.store.delete(format("meta/{}", id).as_str())?
+        Result.Ok(())
+    }
+}
+
+fn app(): App {
+    App
+        .new()
+        .factory<Files>(open_files)
+        .controller<FileRoutes>()
+        .get("/", || { turnip.Html(embed("public/index.html")) })
+}
+
+fn main(): Result<()> {
+    app().run()
+}
+
+// ----- tests -------------------------------------------------------------------------------------------------------
+
+use turnip.TestResponse
+
+fn client(): TestClient {
+    TestClient.new(app().set("uploads.dir", "store").set("multipart.max_part_bytes", "2097152"))
+}
+
+fn upload(client: &TestClient, name: str, content: str): TestResponse {
+    client.post("/files").multipart([], [("file", name, content)]).send()
+}
+
+test "upload, download, a range, and delete" {
+    let client = client()
+    let info = upload(&client, "notes.txt", "hello, upload").expect_status(201).json<FileInfo>()
+    assert_eq(info.size, 13)?
+    assert_eq(info.content_type, "text/plain".to_string())?
+    let path = format("/files/{}", info.id)
+    let _ = client.get(path.as_str()).send().expect_status(200).expect_text("hello, upload").expect_contains("hello")
+    let _ = client.get(path.as_str()).header("Range", "bytes=7-12").send().expect_status(206).expect_text("upload")
+    let _ = client.delete(path.as_str()).send().expect_status(204)
+    let _ = client.get(path.as_str()).send().expect_status(404)
+}
+
+test "a hostile name is only a label" {
+    let client = client()
+    let info = upload(&client, "../../etc/passwd", "root").expect_status(201).json<FileInfo>()
+    assert_eq(info.name, "passwd".to_string())?
+    let other = upload(&client, "..\\..\\.hidden", "x").json<FileInfo>()
+    assert_eq(other.name, "hidden".to_string())?
+    assert(fs.exists(format("store/files/{}", info.id).as_str()))?
+    let _ = client.get("/files/..%2F..%2Fmeta").send().expect_status(404)
+}
+
+test "the content decides the type" {
+    let client = client()
+    let _ = upload(&client, "cat.png", "<html><script>alert(1)</script>").expect_status(415)
+    let _ = upload(&client, "x.svg", "<svg onload=x>").expect_status(415)
+}
+
+test "too big, or not a form, is refused" {
+    let client = client()
+    let big = "a".repeat(2097153)
+    let _ = upload(&client, "big.txt", big.as_str()).expect_status(413)
+    let _ = client.post("/files").text("x").send().expect_status(415)
+    let _ = client.post("/files").multipart([("other", "x")], []).send().expect_status(400)
+}
+
+test "the page has the form" {
+    let _ = client().get("/").send().expect_contains("multipart/form-data")
+}

@@ -1,0 +1,204 @@
+// The posts: anyone reads them, a signed-in user writes, and only the author changes one.
+
+use db
+use turnip.{
+    Auth,
+    Controller,
+    Db,
+    Error,
+    Flash,
+    Form,
+    Identity,
+    Redirect,
+    Request,
+    Service,
+    Validate,
+    View,
+    ViewResponse,
+    authenticated,
+    get,
+    length,
+    not_blank,
+    post,
+    routes,
+}
+
+struct Post : Serialize, Clone {
+    id: i64,
+    author: String,
+    title: String,
+    body: String,
+}
+
+struct PostInput : Serialize, Deserialize, Validate {
+    #[not_blank, length(max: 100)] title: String,
+    #[not_blank, length(max: 20000)] body: String,
+}
+
+struct IndexPage : Serialize {
+    posts: List<Post>,
+}
+
+struct ShowPage : Serialize {
+    post: Post,
+}
+
+struct FormPage : Serialize {
+    heading: String,
+    action: String,
+    post: PostInput,
+}
+
+fn post_of(row: &db.Row): Result<Post, Error> {
+    Result.Ok(
+        Post {
+            id: row.int_named("id")?,
+            author: row.text_named("author")?,
+            title: row.text_named("title")?,
+            body: row.text_named("body")?,
+        },
+    )
+}
+
+/// The storage of posts.
+struct PostRepo : Service {
+    db: Shared<Db>,
+}
+
+PostRepo {
+    fn all(&self): Result<List<Post>, Error> {
+        let rows = self.db.get().query("SELECT * FROM posts ORDER BY id DESC", List<db.Value>.new().as_slice())?
+        let mut out = List<Post>.new()
+        for row in rows.into_rows().into_iter() {
+            out.push(post_of(&row)?)
+        }
+        Result.Ok(out)
+    }
+
+    fn find(&self, id: i64): Result<Post, Error> {
+        let rows = self.db.get().query("SELECT * FROM posts WHERE id = ?", [db.Value.from(id)].to_list().as_slice())?
+        match rows.into_rows().into_iter().next() {
+            Option.Some(row) => post_of(&row),
+            Option.None => Result.Err(Error.not_found("no such post")),
+        }
+    }
+
+    fn add(&self, author: str, input: &PostInput): Result<i64, Error> {
+        let values = [
+            db.Value.from(author),
+            db.Value.from(input.title.as_str()),
+            db.Value.from(input.body.as_str()),
+        ]
+        let sql = "INSERT INTO posts (author, title, body) VALUES (?, ?, ?)"
+        let done = self.db.get().execute(sql, values.to_list().as_slice())?
+        Result.Ok(done.last_insert_id orelse 0)
+    }
+
+    fn update(&self, id: i64, input: &PostInput): Result<(), Error> {
+        let values = [
+            db.Value.from(input.title.as_str()),
+            db.Value.from(input.body.as_str()),
+            db.Value.from(id),
+        ]
+        let _ = self.db.get().execute("UPDATE posts SET title = ?, body = ? WHERE id = ?", values.to_list().as_slice())?
+        Result.Ok(())
+    }
+
+    fn remove(&self, id: i64): Result<(), Error> {
+        let _ = self.db.get().execute("DELETE FROM posts WHERE id = ?", [db.Value.from(id)].to_list().as_slice())?
+        Result.Ok(())
+    }
+}
+
+/// The rule of this example: only the author changes a post.
+fn is_author(who: &Identity, post: &Post): bool {
+    who.id == post.author
+}
+
+#[routes("/")]
+struct PostPages : Controller {
+    repo: Shared<PostRepo>,
+}
+
+PostPages {
+    #[get("/")]
+    fn index(&self): Result<ViewResponse, Error> {
+        Result.Ok(View("posts/index", IndexPage { posts: self.repo.get().all()? }))
+    }
+
+    #[get("/posts/new"), authenticated]
+    fn new_form(&self): ViewResponse {
+        let empty = PostInput { title: String.new(), body: String.new() }
+        View("posts/form", FormPage { heading: "New post".to_string(), action: "/posts".to_string(), post: empty })
+    }
+
+    #[post("/posts"), authenticated]
+    fn create(&self, form: Result<Form<PostInput>, Error>, who: Auth<Identity>, flash: Flash, req: &Request): Result<
+        Redirect,
+        Error,
+    > {
+        match form {
+            Result.Ok(f) => {
+                let id = self.repo.get().add(who.user.id.as_str(), &f.value)?
+                flash.success("Published.")
+                Result.Ok(Redirect.to(format("/posts/{}", id).as_str()))
+            }
+            Result.Err(rejected) => {
+                flash.invalid(&rejected)
+                flash.keep_input(req)
+                Result.Ok(Redirect.to("/posts/new"))
+            }
+        }
+    }
+
+    #[get("/posts/:id")]
+    fn show(&self, id: i64): Result<ViewResponse, Error> {
+        Result.Ok(View("posts/show", ShowPage { post: self.repo.get().find(id)? }))
+    }
+
+    #[get("/posts/:id/edit"), authenticated]
+    fn edit_form(&self, id: i64, who: Auth<Identity>): Result<ViewResponse, Error> {
+        let post = self.repo.get().find(id)?
+        who.authorize<Post>(&post, is_author)?
+        let page = FormPage {
+            heading: "Edit post".to_string(),
+            action: format("/posts/{}", id),
+            post: PostInput { title: post.title.clone(), body: post.body.clone() },
+        }
+        Result.Ok(View("posts/form", page))
+    }
+
+    #[post("/posts/:id"), authenticated]
+    fn update(
+        &self,
+        id: i64,
+        form: Result<Form<PostInput>, Error>,
+        who: Auth<Identity>,
+        flash: Flash,
+        req: &Request,
+    ): Result<Redirect, Error> {
+        let post = self.repo.get().find(id)?
+        who.authorize<Post>(&post, is_author)?
+        match form {
+            Result.Ok(f) => {
+                self.repo.get().update(id, &f.value)?
+                flash.success("Saved.")
+                Result.Ok(Redirect.to(format("/posts/{}", id).as_str()))
+            }
+            Result.Err(rejected) => {
+                flash.invalid(&rejected)
+                flash.keep_input(req)
+                Result.Ok(Redirect.to(format("/posts/{}/edit", id).as_str()))
+            }
+        }
+    }
+
+    #[post("/posts/:id/delete"), authenticated]
+    fn delete(&self, id: i64, who: Auth<Identity>, flash: Flash): Result<Redirect, Error> {
+        let post = self.repo.get().find(id)?
+        who.authorize<Post>(&post, is_author)?
+        self.repo.get().remove(id)?
+        flash.success("Deleted.")
+        Result.Ok(Redirect.to("/"))
+    }
+}

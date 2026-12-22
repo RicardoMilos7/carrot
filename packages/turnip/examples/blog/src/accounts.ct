@@ -1,0 +1,138 @@
+// Sign-up, sign-in, and sign-out.
+
+use db
+use turnip.{
+    Controller,
+    Db,
+    Error,
+    Flash,
+    Form,
+    Identity,
+    LoginThrottle,
+    PasswordHasher,
+    Redirect,
+    Request,
+    Service,
+    Validate,
+    ViewResponse,
+    get,
+    length,
+    login,
+    logout,
+    matches_field,
+    pattern,
+    post,
+    routes,
+}
+
+/// What the sign-up form sends.
+struct SignUp : Serialize, Deserialize, Validate, Clone {
+    #[pattern("^[a-z0-9_-]{{3,20}}$")] username: String,
+    #[length(min: 8, max: 128)] password: String,
+    #[matches_field("password")] confirm: String,
+}
+
+/// What the sign-in form sends.
+struct SignIn : Serialize, Deserialize, Validate {
+    #[length(max: 20)] username: String,
+    #[length(max: 128)] password: String,
+}
+
+/// The accounts: names and password hashes.
+struct Accounts : Service {
+    db: Shared<Db>,
+    hasher: Shared<PasswordHasher>,
+}
+
+Accounts {
+    fn stored_hash(&self, username: str): Result<Option<String>, Error> {
+        let rows = self.db
+            .get()
+            .query("SELECT hash FROM users WHERE name = ?", [db.Value.from(username)].to_list().as_slice())?
+        match rows.into_rows().into_iter().next() {
+            Option.Some(row) => Result.Ok(Option.Some(row.text_named("hash")?)),
+            Option.None => Result.Ok(Option.None),
+        }
+    }
+
+    /// `false` when the name is taken.
+    fn create(&self, username: str, password: str): Result<bool, Error> {
+        let hash = self.hasher.get().hash(password).map_err(|why| Error.internal(why.as_str()))?
+        let values = [db.Value.from(username), db.Value.from(hash.as_str())]
+        let done = self.db
+            .get()
+            .execute("INSERT OR IGNORE INTO users (name, hash) VALUES (?, ?)", values.to_list().as_slice())?
+        Result.Ok(done.rows_affected == 1)
+    }
+
+    /// Whether the password is right. An unknown name costs as much time as a wrong password.
+    fn check(&self, username: str, password: str): Result<bool, Error> {
+        let Option.Some(hash) = self.stored_hash(username)? else {
+            self.hasher.get().dummy_verify(password)
+            return Result.Ok(false)
+        }
+        let verified = self.hasher.get().verify(password, hash.as_str()).map_err(|why| Error.internal(why.as_str()))?
+        Result.Ok(verified.ok)
+    }
+}
+
+#[routes("/")]
+struct AccountPages : Controller {
+    accounts: Shared<Accounts>,
+    throttle: Shared<LoginThrottle>,
+}
+
+AccountPages {
+    #[get("/signup")]
+    fn signup_form(&self): ViewResponse {
+        ViewResponse.new("signup")
+    }
+
+    #[post("/signup")]
+    fn signup(&self, form: Result<Form<SignUp>, Error>, flash: Flash, req: &Request): Result<Redirect, Error> {
+        let input = match form {
+            Result.Ok(f) => f.value.clone(),
+            Result.Err(rejected) => {
+                flash.invalid(&rejected)
+                flash.keep_input(req)
+                return Result.Ok(Redirect.to("/signup"))
+            }
+        }
+        if !self.accounts.get().create(input.username.as_str(), input.password.as_str())? {
+            flash.error("That name is taken.")
+            flash.keep_input(req)
+            return Result.Ok(Redirect.to("/signup"))
+        }
+        login(req, &Identity.new(input.username.as_str()))
+        flash.success("Welcome!")
+        Result.Ok(Redirect.to("/"))
+    }
+
+    #[get("/login")]
+    fn login_form(&self): ViewResponse {
+        ViewResponse.new("login")
+    }
+
+    #[post("/login")]
+    fn sign_in(&self, form: Form<SignIn>, flash: Flash, req: &Request): Result<Redirect, Error> {
+        let name = form.value.username.as_str()
+        let throttle = self.throttle.get()
+        throttle.check(name)?
+        if !self.accounts.get().check(name, form.value.password.as_str())? {
+            throttle.failed(name)
+            flash.error("Wrong name or password.")
+            flash.keep_input(req)
+            return Result.Ok(Redirect.to("/login"))
+        }
+        throttle.succeeded(name)
+        login(req, &Identity.new(name))
+        flash.success("Signed in.")
+        Result.Ok(Redirect.to("/"))
+    }
+
+    #[post("/logout")]
+    fn sign_out(&self, req: &Request): Redirect {
+        logout(req)
+        Redirect.to("/")
+    }
+}

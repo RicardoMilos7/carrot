@@ -1,0 +1,214 @@
+// The todos: the model, the repository over SQLite, and the controller.
+
+use db
+use turnip.{
+    Controller,
+    Db,
+    Error,
+    FromParam,
+    Json,
+    Page,
+    PageQuery,
+    Request,
+    Service,
+    Status,
+    Validate,
+    check_preconditions,
+    delete,
+    encode_json,
+    etag_of,
+    get,
+    length,
+    not_blank,
+    post,
+    put,
+    routes,
+    status,
+}
+
+/// A stored todo. `version` grows with every change, so that the `ETag` changes too.
+struct Todo : Serialize, Deserialize, Clone {
+    id: i64,
+    title: String,
+    done: bool,
+    version: i64,
+}
+
+/// What a client sends to create or replace a todo.
+struct TodoInput : Serialize, Deserialize, Validate {
+    #[not_blank, length(max: 120)] title: String,
+    done: Option<bool>,
+}
+
+/// The orders the list can be asked for. Only these words reach the SQL.
+enum Sort : Copy, Clone, Eq {
+    Oldest,
+    Newest,
+    Title,
+}
+
+Sort {
+    fn order_by(self): str {
+        match self {
+            Sort.Oldest => "id",
+            Sort.Newest => "id DESC",
+            Sort.Title => "title, id",
+        }
+    }
+}
+
+Sort : FromParam {
+    fn from_param(text: str): Result<Sort, String> {
+        match text {
+            "oldest" => Result.Ok(Sort.Oldest),
+            "newest" => Result.Ok(Sort.Newest),
+            "title" => Result.Ok(Sort.Title),
+            _ => Result.Err("the sort is `oldest`, `newest`, or `title`".to_string()),
+        }
+    }
+}
+
+fn migrations(): List<db.Migration> {
+    let up = "CREATE TABLE todos (id INTEGER PRIMARY KEY, title TEXT NOT NULL, "
+    let rest = "done INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1)"
+    [db.Migration.new(1, "todos", format("{}{}", up, rest).as_str(), "DROP TABLE todos")].to_list()
+}
+
+fn todo_of(row: &db.Row): Result<Todo, Error> {
+    Result.Ok(
+        Todo {
+            id: row.int_named("id")?,
+            title: row.text_named("title")?,
+            done: row.int_named("done")? != 0,
+            version: row.int_named("version")?,
+        },
+    )
+}
+
+/// The storage of todos, built from the container: its `db` field is the application's database.
+struct TodoRepo : Service {
+    db: Shared<Db>,
+}
+
+TodoRepo {
+    fn count(&self): Result<u64, Error> {
+        let rows = self.db.get().query("SELECT COUNT(*) AS n FROM todos", List<db.Value>.new().as_slice())?
+        Result.Ok(rows.first()?.int_named("n")? as u64)
+    }
+
+    fn page(&self, sort: Sort, limit: u64, offset: u64): Result<List<Todo>, Error> {
+        let sql = format("SELECT * FROM todos ORDER BY {} LIMIT ? OFFSET ?", sort.order_by())
+        let rows = self.db
+            .get()
+            .query(sql.as_str(), [db.Value.from(limit as i64), db.Value.from(offset as i64)].to_list().as_slice())?
+        let mut out = List<Todo>.new()
+        for row in rows.into_rows().into_iter() {
+            out.push(todo_of(&row)?)
+        }
+        Result.Ok(out)
+    }
+
+    fn find(&self, id: i64): Result<Todo, Error> {
+        let rows = self.db.get().query("SELECT * FROM todos WHERE id = ?", [db.Value.from(id)].to_list().as_slice())?
+        match rows.into_rows().into_iter().next() {
+            Option.Some(row) => todo_of(&row),
+            Option.None => Result.Err(Error.not_found("no such todo")),
+        }
+    }
+
+    fn add(&self, input: &TodoInput): Result<Todo, Error> {
+        let done = input.done orelse false
+        let values = [db.Value.from(input.title.as_str()), db.Value.from(done)]
+        let result = self.db
+            .get()
+            .execute("INSERT INTO todos (title, done) VALUES (?, ?)", values.to_list().as_slice())?
+        self.find(result.last_insert_id orelse 0)
+    }
+
+    /// Replaces the todo only if it still has `version`: two clients cannot overwrite each other.
+    fn replace(&self, id: i64, version: i64, input: &TodoInput): Result<bool, Error> {
+        let values = [
+            db.Value.from(input.title.as_str()),
+            db.Value.from(input.done orelse false),
+            db.Value.from(id),
+            db.Value.from(version),
+        ]
+        let sql = "UPDATE todos SET title = ?, done = ?, version = version + 1 WHERE id = ? AND version = ?"
+        Result.Ok(self.db.get().execute(sql, values.to_list().as_slice())?.rows_affected == 1)
+    }
+
+    fn remove(&self, id: i64): Result<bool, Error> {
+        let done = self.db.get().execute("DELETE FROM todos WHERE id = ?", [db.Value.from(id)].to_list().as_slice())?
+        Result.Ok(done.rows_affected == 1)
+    }
+}
+
+/// The tag the `ETag` layer gives the JSON of this todo.
+fn tag_of(todo: &Todo): String {
+    etag_of(encode_json(todo).body_view())
+}
+
+fn changed_meanwhile(): Error {
+    Error
+        .new(Status { code: 412 }, "precondition_failed", "Precondition Failed")
+        .with_detail(
+            "the todo changed; read it again",
+        )
+}
+
+#[routes("/api/todos")]
+struct Todos : Controller {
+    repo: Shared<TodoRepo>,
+}
+
+Todos {
+    /// List todos, a page at a time.
+    #[get("/")]
+    fn list(&self, page: PageQuery, sort: Option<Sort>): Result<Page<Todo>, Error> {
+        let repo = self.repo.get()
+        let items = repo.page(sort orelse Sort.Oldest, page.limit(), page.offset())?
+        Result.Ok(page.of<Todo>(items, repo.count()?))
+    }
+
+    /// Fetch one todo. Its `ETag` is what `PUT` wants back in `If-Match`.
+    #[get("/:id")]
+    fn show(&self, id: i64): Result<Json<Todo>, Error> {
+        Result.Ok(Json(self.repo.get().find(id)?))
+    }
+
+    /// Create a todo.
+    #[post("/"), status(201)]
+    fn create(&self, body: Json<TodoInput>): Result<Json<Todo>, Error> {
+        Result.Ok(Json(self.repo.get().add(&body.value)?))
+    }
+
+    /// Replace a todo. `If-Match` is required, so a change made by someone else is never lost.
+    #[put("/:id")]
+    fn replace(&self, id: i64, body: Json<TodoInput>, req: &Request): Result<Json<Todo>, Error> {
+        let repo = self.repo.get()
+        let current = repo.find(id)?
+        if req.header("If-Match").is_none() {
+            return Result.Err(
+                Error
+                    .new(Status { code: 428 }, "precondition_required", "Precondition Required")
+                    .with_detail(
+                        "send the todo's ETag in If-Match",
+                    ),
+            )
+        }
+        check_preconditions(req, tag_of(&current).as_str())?
+        if !repo.replace(id, current.version, &body.value)? {
+            return Result.Err(changed_meanwhile())
+        }
+        Result.Ok(Json(repo.find(id)?))
+    }
+
+    /// Delete a todo.
+    #[delete("/:id")]
+    fn remove(&self, id: i64): Result<(), Error> {
+        if !self.repo.get().remove(id)? {
+            return Result.Err(Error.not_found("no such todo"))
+        }
+        Result.Ok(())
+    }
+}

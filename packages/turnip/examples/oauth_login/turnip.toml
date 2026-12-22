@@ -1,0 +1,8 @@
+# DEVELOPMENT VALUES for the mock provider in src/provider.ct. In the release profile the application refuses to start
+# with a `dev-only-` secret: set TURNIP_OAUTH__ISSUER, TURNIP_OAUTH__CLIENT_ID, TURNIP_OAUTH__CLIENT_SECRET, and
+# TURNIP_OAUTH__REDIRECT_URI to your provider's.
+[oauth]
+issuer = "http://127.0.0.1:8081"
+client_id = "example"
+client_secret = "dev-only-client-secret"
+redirect_uri = "http://127.0.0.1:8080/callback"

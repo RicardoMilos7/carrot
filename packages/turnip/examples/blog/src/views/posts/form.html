@@ -1,0 +1,12 @@
+{% extends "layout.html" %}
+{% block body %}
+<h1>{{ heading }}</h1>
+<form method="post" action="{{ action }}">
+  {{ csrf_field }}
+  <label>Title <input name="title" value="{{ old.title | default(post.title) }}"></label>
+  {% if errors.title is defined %}<p class="error">{{ errors.title }}</p>{% endif %}
+  <label>Text <textarea name="body" rows="10">{{ old.body | default(post.body) }}</textarea></label>
+  {% if errors.body is defined %}<p class="error">{{ errors.body }}</p>{% endif %}
+  <button>Save</button>
+</form>
+{% endblock %}
