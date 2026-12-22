@@ -1,0 +1,49 @@
+# Code generation: reproducible initial measurements
+
+These are **artifact and code-shape measurements**, not claims about application runtime or
+compiler wall time. Both executables were built on x86-64 Linux, using LLVM 23.1.9 and the
+same toolchain, link policy, and target. The baseline is main at `e2687c6`; the size-profile
+candidate is `369ff5d4`. Size depends on the platform and linker.
+
+## Size profiles (#2030)
+
+The `prof_ir.txt` compiler fixture sums 0 through 9 and prints `45`. All four builds
+produced that output. Stripped executable length (first column) includes file headers and
+data; `size`'s text count is reported separately. Smaller is better.
+
+| Build | File bytes | Text bytes | File size vs. main O2 |
+|---|---:|---:|---:|
+| main, release O2 | 17,512 | 13,593 | baseline |
+| candidate, release O2 | 17,512 | 13,593 | unchanged |
+| candidate, release Os | 15,504 | 11,786 | −11.47% |
+| candidate, release Oz | 15,512 | 11,809 | −11.42% |
+
+On this fixture Os beat Oz by eight file bytes. A more aggressive size heuristic is not a
+guarantee that every individual binary will be smaller. These numbers include the linked
+runtime, not just machine code for the loop. They do not justify changing the default.
+
+From a checkout, with `BASE` and `CANDIDATE` pointing to the appropriate compiler executables:
+
+```sh
+d=$(mktemp -d)
+cp tests/driver/src/programs/prof_ir.txt "$d/sum.ct"
+export CARROT_PACKAGES="$PWD/packages"
+CARROT_HOME="$d/base-home" "$BASE" build --release --strip -O2 "$d/sum.ct" -o "$d/main-O2"
+for opt in O2 Os Oz; do
+  CARROT_HOME="$d/new-home" "$CANDIDATE" build --release --strip "-$opt" "$d/sum.ct" -o "$d/new-$opt"
+done
+for exe in "$d/main-O2" "$d/new-O2" "$d/new-Os" "$d/new-Oz"; do
+  "$exe"; wc -c < "$exe"; size "$exe"
+done
+```
+
+## Explicitly proved checks (#2034)
+
+The `range_proofs` fixture in `tests/driver/src/checks41.ct` enables overflow checks.
+On main, `widened(a: i8, b: i8)` widens both operands to i32 and invokes the
+LLVM signed multiply-with-overflow intrinsic once. On the candidate it emits one
+plain `mul nsw i32` and no overflow intrinsic: all products fit. The fixed-array
+index `n & 7` no longer emits a bounds-failure block for an array of eight entries.
+Both binaries printed `-16256` then `7`. This is a count of the guard removed in
+each *named function*, not a claim that the rest of the program's guards went away.
+The tests also exercise cases that still must trap.
