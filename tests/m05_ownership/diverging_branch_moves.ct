@@ -1,0 +1,95 @@
+//@ run
+//@ keep-run: the whole program shows each branch form dropping its value once
+//> a
+//> 3
+//> 3
+//> 3
+//> a
+//> a
+//> 3
+//> nested
+//> 6
+//> 0
+
+// A move in a branch that does not reach the code after the statement is not seen there: `if let`, `if let` with
+// `else`, `while let`, and `match` bodies that end in `return`, `break`, or `continue` (spec/memory-rules.md, MV3).
+
+fn eat(s: String) {
+    println("{}", s)
+}
+
+fn get(some: bool): Option<String> {
+    if some {
+        Option.Some("x".to_string())
+    } else {
+        Option.None
+    }
+}
+
+fn if_let_return(a: String, some: bool): u64 {
+    if let Option.Some(_c) = get(some) {
+        eat(a)
+        return 0
+    }
+    a.len() as u64
+}
+
+fn if_let_else(a: String, some: bool): u64 {
+    if let Option.Some(_c) = get(some) {
+        eat(a)
+        return 0
+    } else {
+        println("{}", a.len())
+    }
+    a.len() as u64
+}
+
+fn else_leaves(a: String, some: bool) {
+    if let Option.Some(_c) = get(some) {
+        println("{}", a)
+    } else {
+        eat(a)
+        return
+    }
+    println("{}", a)
+}
+
+fn while_let_return(a: String, some: bool): u64 {
+    while let Option.Some(_c) = get(some) {
+        eat(a)
+        return 0
+    }
+    a.len() as u64
+}
+
+// The same inside other branches: a `return response` two levels down does not move `response` for the code after.
+fn nested(response: String, a: bool, b: bool): String {
+    if a {
+        if let Option.Some(_c) = get(b) {
+            return response
+        }
+    }
+    if a {
+        println("{}", response.len())
+    } else if let Option.Some(_c) = get(b) {
+        return response
+    } else {
+        if b {
+            if let Option.Some(_d) = get(b) {
+                return response
+            }
+        }
+    }
+    println("{}", response.len() - response.len())
+    response
+}
+
+fn main() {
+    if_let_return("a".to_string(), true)
+    println("{}", if_let_return("abc".to_string(), false))
+    println("{}", if_let_else("abc".to_string(), false))
+    else_leaves("a".to_string(), true)
+    println("{}", while_let_return("abc".to_string(), false))
+    println("{}", nested("nested".to_string(), true, true))
+    let _kept = nested("nested".to_string(), true, false)
+}

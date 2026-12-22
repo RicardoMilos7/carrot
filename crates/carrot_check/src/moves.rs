@@ -639,7 +639,10 @@ impl<'a> Checker<'a> {
     /// Opens a loop: the locals in scope now are the loop's outer locals, whose moves in the body the back edge
     /// checks (MV3).
     fn open_loop(&mut self, label: Option<&str>) {
-        let outer = self.outer_locals();
+        // Every local initialized by now exists before the loop. The scope frames do not hold all of them
+        // (parameters, a closure body's captures, the bindings of `if let`, `match`, and `for` patterns), and one
+        // left out would let an iteration use a value an earlier one already moved and dropped (MV3).
+        let outer = (0..self.locals.len()).filter(|&i| self.declared[i]).map(LocalId).collect();
         self.loops.push(LoopInfo { label: label.map(str::to_string), outer, exits: Vec::new(), moves: HashMap::new() });
     }
 
@@ -1064,16 +1067,24 @@ impl<'a> Checker<'a> {
                     if let Some(g) = &arm.guard {
                         self.expr(g, Mode::Use);
                     }
-                    self.expr(&arm.body, Mode::Move);
-                    self.end_scope(arm.body.span, arm.body.ty != Ty::Never);
+                    // The body of an `if let` or `while let` is a `()` block even when every path through it
+                    // leaves, so ask the block rather than its type.
+                    let falls = match &arm.body.kind {
+                        K::Block(b) => self.block(b, Mode::Move) && arm.body.ty != Ty::Never,
+                        _ => {
+                            self.expr(&arm.body, Mode::Move);
+                            arm.body.ty != Ty::Never
+                        }
+                    };
+                    self.end_scope(arm.body.span, falls);
                     // A binding of the arm is dropped at the end of the arm (MV8).
-                    if arm.body.ty != Ty::Never {
+                    if falls {
                         for id in arm_bindings.into_iter().rev() {
                             self.drop_event(id, arm.body.span);
                         }
                     }
                     // An arm that does not fall through contributes no state to the code after the match.
-                    if arm.body.ty != Ty::Never {
+                    if falls {
                         match &mut result {
                             Some(acc) => {
                                 for &i in &live {

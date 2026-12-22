@@ -412,9 +412,12 @@ Annotations are written before a declaration in `#[...]` lists (`#[A, B]` and `#
 - `get<A>()` gives the first `A` a declaration carries. `item.get_all<A>(): [A; N]` gives all of them, in the order they
   are written, and `N` is how many there are: 0 when it carries none, at most 1 unless `A` is `repeatable`. It takes the
   same items as `get<A>()` (types, fields, variants, methods, parameters, and functions), also in a generic body or an
-  interface's default method, where each instance has its own `N`. `N` is part of the type, so the declaration has to be
-  known while compiling: on a `FieldInfo`, `VariantInfo`, `MethodInfo`, or `MethodParamInfo` value read at run time,
-  `get_all` is E0236. In the check of a generic body itself, where the type is not known yet, the array is empty.
+  interface's default method, where each instance has its own `N`. In the check of a generic body itself, where the type
+  is not known yet, the array is empty.
+- On a `FieldInfo`, `VariantInfo`, `MethodInfo`, or `MethodParamInfo` value read at run time, `N` is not known while
+  compiling, so `get_all` works only as what a `for` loops over (`for a in m.get_all<A>() { ... }`); anywhere else it is
+  E0236. The loop binds each value of `A` in the order written, sees what every package writes (as `get` does), and
+  takes `break` and `continue` like any loop.
   Tests: `tests/m21_reflect/` `get_all`, `get_all_invalid`, `get_all_packages`.
 
 ## RFL20. Annotation fields that take a declaration (issue #1985)

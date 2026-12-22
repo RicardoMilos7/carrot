@@ -91,3 +91,22 @@ fn main() {
     positives()
     negatives()
 }
+
+// A `&mut` argument of a method called on an `any` value mutates it too.
+interface Source {
+    fn next(&mut self, out: &mut List<u8>)
+}
+
+struct One {}
+
+One: Source {
+    fn next(&mut self, out: &mut List<u8>) {
+        out.push(1)
+    }
+}
+
+fn read_any(source: &mut any Source): u64 {
+    let mut chunk = List<u8>.new()
+    source.next(&mut chunk)
+    chunk.len() as u64
+}

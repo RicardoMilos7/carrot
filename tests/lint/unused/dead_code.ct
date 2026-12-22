@@ -1,6 +1,8 @@
 // `priv` items that nothing else in the package uses (spec/lint.md LN19). Public items, `main`, names with a leading
 // underscore, and items that are used (even only by another unused item's neighbor) are not reported.
 
+use std.serialize.{Deserialize, default}
+
 priv fn never_called(x: i32): i32 { //~ L0010
     x
 }
@@ -90,4 +92,14 @@ fn main() {
     let h = Holder { value: 1 }
     let w = Wrapper { inner: Inner { value: 2 } }
     println("{} {} {} {}", exported(1), u.a, h.visible(), w.delegated())
+}
+
+// A serialization annotation names a function in a string (`spec/serialization.md`, SER17).
+struct Settings : Deserialize {
+    #[default("fallback_port")]
+    port: u16,
+}
+
+priv fn fallback_port(): u16 {
+    80
 }

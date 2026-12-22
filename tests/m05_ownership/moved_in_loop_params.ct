@@ -1,0 +1,162 @@
+//@ compile-fail
+
+// MV3 counts every place declared outside the loop: parameters and the values an `FnOnce` closure captured, not only
+// the loop's enclosing locals. A closure that moves such a value into its record moves it in every iteration (CL4).
+
+struct Item {
+    name: String,
+}
+
+interface Named {
+    fn size(&self): u64
+}
+
+Item: Named {
+    fn size(&self): u64 {
+        self.name.len() as u64
+    }
+}
+
+struct Holder {
+    f: Fn(): u64,
+}
+
+fn call(f: Fn(): u64): u64 {
+    f()
+}
+
+fn eat(s: String) {
+    println("{}", s)
+}
+
+fn function_value_in_for(m: Fn(): u64): u64 {
+    let mut n: u64 = 0
+    for _ in 0..3 {
+        n += call(|| { m() }) //~ E0104
+    }
+    n
+}
+
+fn string_in_while(s: String): u64 {
+    let mut n: u64 = 0
+    let mut i = 0
+    while i < 3 {
+        n += call(|| { s.len() as u64 }) //~ E0104
+        i += 1
+    }
+    n
+}
+
+fn list_in_loop(xs: List<u64>): u64 {
+    let mut n: u64 = 0
+    loop {
+        n += call(|| { xs.len() as u64 }) //~ E0104
+        if n > 10 {
+            break
+        }
+    }
+    n
+}
+
+fn struct_in_nested_block(b: Item): u64 {
+    let mut n: u64 = 0
+    for _ in 0..3 {
+        if n < 100 {
+            { n += call(|| { b.size() }) } //~ E0104
+        }
+    }
+    n
+}
+
+fn shared_in_match_arm(s: Shared<u64>): u64 {
+    let mut n: u64 = 0
+    for i in 0..3 {
+        match i {
+            0 => {}
+            _ => { n += call(|| { s.clone(); 1 }) }, //~ E0104
+        }
+    }
+    n
+}
+
+fn any_in_for(item: any Named): u64 {
+    let mut n: u64 = 0
+    for _ in 0..3 {
+        n += call(|| { item.size() }) //~ E0104
+    }
+    n
+}
+
+fn stored_in_struct(s: String): u64 {
+    let mut kept = List<Holder>.new()
+    for _ in 0..3 {
+        kept.push(Holder { f: || { s.len() as u64 } }) //~ E0104
+    }
+    kept.len() as u64
+}
+
+fn stored_in_list(s: String): u64 {
+    let mut kept = List<Fn(): u64>.new()
+    for _ in 0..3 {
+        kept.push(|| { s.len() as u64 }) //~ E0104
+    }
+    kept.len() as u64
+}
+
+fn spawned(s: String) {
+    for _ in 0..3 {
+        let h = thread.spawn(|| { println("{}", s) }) //~ E0104
+        h.join()
+    }
+}
+
+fn passed_on(s: String) {
+    for _ in 0..3 {
+        eat(s) //~ E0104
+    }
+}
+
+fn inside_an_owned_closure(s: String) {
+    let once: FnOnce() = || {
+        for _ in 0..3 {
+            eat(s) //~ E0104
+        }
+    }
+    once()
+}
+
+fn pattern_bindings(found: Option<String>, other: Option<String>) {
+    if let Option.Some(x) = found {
+        for _ in 0..3 {
+            eat(x) //~ E0104
+        }
+    }
+    match other {
+        Option.Some(y) => {
+            for _ in 0..3 {
+                eat(y) //~ E0104
+            }
+        },
+        Option.None => {},
+    }
+    for item in ["a".to_string()].to_list().into_iter() {
+        for _ in 0..3 {
+            eat(item) //~ E0104
+        }
+    }
+}
+
+fn main() {
+    pattern_bindings(Option.None, Option.None)
+    println("{}", function_value_in_for(|| { 1 }))
+    println("{}", string_in_while("a".to_string()))
+    println("{}", list_in_loop(List<u64>.new()))
+    println("{}", struct_in_nested_block(Item { name: "a".to_string() }))
+    println("{}", shared_in_match_arm(Shared.new(1)))
+    println("{}", any_in_for(Item { name: "a".to_string() }))
+    println("{}", stored_in_struct("a".to_string()))
+    println("{}", stored_in_list("a".to_string()))
+    spawned("a".to_string())
+    passed_on("a".to_string())
+    inside_an_owned_closure("a".to_string())
+}

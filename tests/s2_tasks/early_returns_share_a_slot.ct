@@ -1,4 +1,5 @@
 //@ run
+//@ keep-run: frame size shows only as a stack overflow of the whole program
 //> f29
 //> field 12
 

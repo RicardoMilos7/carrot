@@ -137,8 +137,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let (Some(base_ptr), Some(array_t)) = (base_ptr, self.llvm_ty(&base.ty)) else { return Ok(None) };
                 let zero = self.usize_ty.const_int(0, false);
                 // SAFETY (LLVM): the index was checked against the array length above.
-                let ptr = unsafe { self.builder.build_in_bounds_gep(array_t, base_ptr, &[zero, i], "") }
-                    .map_err(llvm_err)?;
+                let ptr =
+                    unsafe { self.builder.build_in_bounds_gep(array_t, base_ptr, &[zero, i], "") }.map_err(llvm_err)?;
                 Ok(Some(ptr))
             }
             _ => Ok(Some(data)),

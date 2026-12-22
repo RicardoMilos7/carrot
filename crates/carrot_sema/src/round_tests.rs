@@ -147,7 +147,8 @@ fn two_rounds_check_what_one_round_checks() {
 
     let sema = check_library(&packages, &f.sources, &mut cache).expect("the library checks");
     let mut two_diags = Diagnostics::default();
-    let two = program_round(sema, &packages, (1, 0), EntryMode::Build, &mut two_diags, &mut cache).expect("two rounds");
+    let two =
+        program_round(sema, &packages, (1, 0), EntryMode::Build, &mut two_diags, &mut cache).expect("two rounds").0;
     assert_eq!(errors(&two_diags), Vec::<String>::new());
     // The second round reaches the same bodies (the frozen ones included) and no others.
     assert_eq!(checked(&two), checked(&one));
@@ -203,7 +204,7 @@ fn a_snapshot_read_back_gives_the_program_the_state_that_wrote_it() {
     let sema = check_library(&packages, &f.sources, &mut cache).expect("the library checks");
     let bytes = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
     let mut diags = Diagnostics::default();
-    let direct = program_round(sema, &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("direct");
+    let direct = program_round(sema, &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("direct").0;
     assert_eq!(errors(&diags), Vec::<String>::new());
 
     let loaded = snapshot::load(&bytes, module_asts.clone(), files.clone(), EntryMode::Build, false, &f.sources)
@@ -211,7 +212,7 @@ fn a_snapshot_read_back_gives_the_program_the_state_that_wrote_it() {
     // What was read writes as many bytes again (a hash set may list its members in another order).
     assert_eq!(snapshot::save(&loaded).len(), bytes.len());
     let mut diags = Diagnostics::default();
-    let read = program_round(loaded, &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("read");
+    let read = program_round(loaded, &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("read").0;
     assert_eq!(errors(&diags), Vec::<String>::new());
     assert_eq!(format!("{read:?}"), format!("{direct:?}"));
 }
@@ -251,8 +252,9 @@ fn main() {
     let loaded = snapshot::load(&bytes, vec![&f.lib_ast], vec![f.lib_file], EntryMode::Build, false, &f.sources)
         .expect("the snapshot reads back");
     let mut diags = Diagnostics::default();
-    let program =
-        program_round(loaded, &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("the program checks");
+    let program = program_round(loaded, &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache)
+        .expect("the program checks")
+        .0;
     assert!(errors(&diags).is_empty(), "{:?}", errors(&diags));
     for (name, ty) in
         [("Form.echo", "Envelope<i32>"), ("Aliased.echo", "Envelope<i32>>"), ("Generic<bool>.echo", "Envelope<bool>")]
@@ -280,17 +282,17 @@ fn a_snapshot_reads_back_into_a_program_with_other_file_ids() {
     let bytes = carrot_diag::SharedBytes::from_vec(snapshot::save(&sema));
 
     let reader = files_after(3, &lib, MAIN);
+    let packages = packages(&reader);
     let loaded =
         snapshot::load(&bytes, vec![&reader.lib_ast], vec![reader.lib_file], EntryMode::Build, false, &reader.sources)
             .expect("the snapshot reads back");
     assert!(loaded.globals.distinct_item_fns.iter().all(|(file, _)| *file == reader.lib_file));
 
     // The program on top of it is the one this program's own library round gives, places included.
-    let packages = packages(&reader);
     let own = check_library(&packages, &reader.sources, &mut cache).expect("the library checks");
     let mut diags = Diagnostics::default();
-    let direct = program_round(own, &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("direct");
-    let read = program_round(loaded, &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("read");
+    let direct = program_round(own, &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("direct").0;
+    let read = program_round(loaded, &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("read").0;
     assert_eq!(errors(&diags), Vec::<String>::new());
     assert_eq!(format!("{read:?}"), format!("{direct:?}"));
 }
@@ -343,7 +345,7 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
     let mut program = |sema| {
         let mut diags = Diagnostics::default();
         let program =
-            program_round(sema, &wpackages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("the program");
+            program_round(sema, &wpackages, (1, 0), EntryMode::Build, &mut diags, &mut cache).expect("the program").0;
         assert_eq!(errors(&diags), Vec::<String>::new());
         format!("{program:?}")
     };
@@ -375,7 +377,8 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
         &mut diags,
         &mut cache,
     )
-    .expect("the reader's program");
+    .expect("the reader's program")
+    .0;
     assert_eq!(errors(&diags), Vec::<String>::new());
     let mut diags = Diagnostics::default();
     let read = program_round(
@@ -394,7 +397,8 @@ fn a_snapshot_with_copied_parts_reads_back_to_the_same_state() {
         &mut diags,
         &mut cache,
     )
-    .expect("the reader's program from the copied state");
+    .expect("the reader's program from the copied state")
+    .0;
     assert_eq!(errors(&diags), Vec::<String>::new());
     assert_eq!(format!("{read:?}"), format!("{own:?}"));
 
@@ -445,7 +449,8 @@ fn the_program_of_the_library_alone_has_every_function_a_program_takes_from_it()
     assert_eq!(errors(&diags), Vec::<String>::new());
     let mut diags = Diagnostics::default();
     let program = program_round(round(&mut cache), &packages, (1, 0), EntryMode::Build, &mut diags, &mut cache)
-        .expect("the program");
+        .expect("the program")
+        .0;
     assert_eq!(errors(&diags), Vec::<String>::new());
 
     let held = precompiled(&alone);
@@ -513,7 +518,8 @@ fn a_library_is_checked_on_top_of_the_one_before_it() {
     };
     let mut diags = Diagnostics::default();
     let program = program_round(chain(&mut cache), &packages, (2, 0), EntryMode::Build, &mut diags, &mut cache)
-        .expect("the program");
+        .expect("the program")
+        .0;
     assert_eq!(errors(&diags), Vec::<String>::new());
     assert_eq!(checked(&program), checked(&one));
 

@@ -92,11 +92,26 @@ impl Mentions {
         }
     }
 
-    /// `#[Name(args)]`: the annotation's name and what its arguments mention.
+    /// `#[Name(args)]`: the annotation's name and what its arguments mention, with the functions the
+    /// serialization annotations name in a string (`spec/serialization.md`, SER17).
     fn annotations(&mut self, list: &[Annotation]) {
         for a in list {
             self.add(&a.name.name);
             a.args.iter().for_each(|arg| self.expr(&arg.expr));
+            let names_functions = matches!(
+                a.name.name.as_str(),
+                "default" | "skip_serializing_if" | "serialize_with" | "deserialize_with" | "getter" | "with"
+            );
+            for arg in a.args.iter().filter(|_| names_functions) {
+                if let ExprKind::Str(path) = &arg.expr.kind {
+                    path.split('.').for_each(|name| self.add(name));
+                    // `with("m")` calls `m.serialize` and `m.deserialize`.
+                    if a.name.name == "with" {
+                        self.add("serialize");
+                        self.add("deserialize");
+                    }
+                }
+            }
         }
     }
 

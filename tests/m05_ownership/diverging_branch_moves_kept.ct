@@ -1,0 +1,79 @@
+//@ compile-fail
+
+// A move in a branch that can reach the code after the statement still counts there, also when only a nested path of
+// it leaves, and a `break` or `continue` carries the move to where the loop goes next (spec/memory-rules.md, MV2,
+// MV3).
+
+fn eat(s: String) {
+    println("{}", s)
+}
+
+fn get(): Option<String> {
+    Option.None
+}
+
+fn falls_through(a: String) {
+    if let Option.Some(_c) = get() {
+        eat(a)
+    }
+    println("{}", a) //~ E0100
+}
+
+fn nested_return_only(a: String, stop: bool) {
+    if let Option.Some(_c) = get() {
+        eat(a)
+        if stop {
+            return
+        }
+    }
+    println("{}", a) //~ E0100
+}
+
+fn else_moves(a: String) {
+    if let Option.Some(_c) = get() {
+        println("some")
+    } else {
+        eat(a)
+    }
+    println("{}", a) //~ E0100
+}
+
+fn break_carries(a: String) {
+    for _ in 0..3 {
+        if let Option.Some(_c) = get() {
+            eat(a)
+            break
+        }
+    }
+    println("{}", a) //~ E0100
+}
+
+fn continue_repeats(a: String) {
+    for _ in 0..3 {
+        if let Option.Some(_c) = get() {
+            eat(a) //~ E0104
+            continue
+        }
+    }
+}
+
+fn continue_from_a_match_arm(a: String) {
+    for _ in 0..1 {
+        match get() {
+            Option.Some(_c) => {
+                eat(a) //~ E0104
+                continue
+            },
+            Option.None => {},
+        }
+    }
+}
+
+fn main() {
+    falls_through("a".to_string())
+    nested_return_only("a".to_string(), true)
+    else_moves("a".to_string())
+    break_carries("a".to_string())
+    continue_repeats("a".to_string())
+    continue_from_a_match_arm("a".to_string())
+}

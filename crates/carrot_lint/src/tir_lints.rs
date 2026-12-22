@@ -554,10 +554,15 @@ impl An<'_> {
                     self.mark_mut(callee);
                 }
             }
-            K::AnyCall { recv, args, .. } => {
+            K::AnyCall { recv, params, args, .. } => {
                 self.expr(recv, false);
                 self.each(args);
                 self.mark_mut(recv);
+                for (p, a) in params.iter().zip(args) {
+                    if p.exclusive && !p.own {
+                        self.mark_mut(a);
+                    }
+                }
             }
             K::BoxAny { value: inner, .. }
             | K::AnyIs { value: inner, .. }
@@ -893,9 +898,8 @@ fn report(cx: &Ctx, info: &AstInfo, shared: Shared, out: &mut Vec<Finding>) {
     let text = |span: Span| cx.slice(span).to_string();
     for (k, state) in &shared.mut_bindings {
         let name_span = Span::new(k.0, k.1, k.2);
-        let in_reflection = info.reflected.iter().any(|(f, name)| {
-            f.file == k.0 && f.lo <= k.1 && k.2 <= f.hi && *name == state.name
-        });
+        let in_reflection =
+            info.reflected.iter().any(|(f, name)| f.file == k.0 && f.lo <= k.1 && k.2 <= f.hi && *name == state.name);
         if state.mutated || in_reflection {
             continue;
         }

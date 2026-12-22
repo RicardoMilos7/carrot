@@ -1,0 +1,58 @@
+//@ run
+//@ keep-run: the whole program shows the legal per-iteration captures drop once
+//> 9
+//> 9
+//> 3
+//> 7
+
+// The legal forms of a closure in a loop over a parameter: a clone for each iteration, a capture by borrow (a local
+// binding without a closure type), a parameter moved in the iteration that leaves the loop, and one put back before
+// the next iteration (spec/memory-rules.md, MV3, MV4, CL2).
+
+fn call(f: Fn(): u64): u64 {
+    f()
+}
+
+fn cloned(s: String): u64 {
+    let mut n: u64 = 0
+    for _ in 0..3 {
+        let copy = s.clone()
+        n += call(|| { copy.len() as u64 })
+    }
+    n
+}
+
+fn borrowed(s: String): u64 {
+    let mut n: u64 = 0
+    for _ in 0..3 {
+        let f = || { s.len() as u64 }
+        n += f()
+    }
+    n
+}
+
+fn moved_on_the_way_out(s: String): u64 {
+    for i in 0..3 {
+        if i == 1 {
+            return call(|| { s.len() as u64 })
+        }
+    }
+    0
+}
+
+fn refilled(mut_from: String): u64 {
+    let mut s = mut_from
+    let mut n: u64 = 0
+    for _ in 0..3 {
+        n += call(|| { s.len() as u64 })
+        s = "xx".to_string()
+    }
+    n
+}
+
+fn main() {
+    println("{}", cloned("abc".to_string()))
+    println("{}", borrowed("abc".to_string()))
+    println("{}", moved_on_the_way_out("abc".to_string()))
+    println("{}", refilled("abc".to_string()))
+}

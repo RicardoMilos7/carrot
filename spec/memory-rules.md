@@ -53,8 +53,13 @@ evaluate it and reach the next statement.
 Tests: `use_after_move`, `use_after_let_move`, `maybe_moved_branch`, `short_circuit_reinit` (all in `m05_ownership`).
 
 **MV3 Moves in loops.** A move of a place declared outside a loop, inside that loop, with no reinitialization before the
-next iteration, is E0104 at the move.
-Test: `m05_ownership/moved_in_loop`.
+next iteration, is E0104 at the move. Every place that exists when the loop starts counts: a local, a parameter, the
+binding of an enclosing pattern, and what a closure captured. A closure built in the loop that captures by move (CL2,
+CL4) moves the place in every iteration. A branch that cannot reach the code after its statement (it ends in `return`,
+`break`, or `continue` on every path, in `if`, `match`, `if let`, and `while let` alike) leaves no move state there; a
+`break` carries its state to the code after the loop.
+Tests: `m05_ownership/moved_in_loop`, `m05_ownership/moved_in_loop_params`, `m05_ownership/loop_closure_captures`, `m05_ownership/diverging_branch_moves`,
+`m05_ownership/diverging_branch_moves_kept`.
 
 **MV4 Reinitialization.** A moved binding declared `let mut` may be assigned again and is then initialized.
 Assigning to a place that is initialized drops the old value first (DR4). An immutable binding can be moved but not reassigned (MU1).
@@ -215,9 +220,6 @@ Tests: `m06_conventions/unit/src/references_basic`.
 **RF2 Liveness.** A borrow is live from where it is created to the last use of the reference or of any value derived
 from it. It is not tied to a scope. Stage 0 computes liveness per top-level statement, so a use anywhere inside a loop
 keeps the loan live for the whole loop; that is conservative, not a full CFG analysis.
-A loan held only by bindings of a scope inside an expression statement of type `()` (an `if let` or `match` arm, a
-block's `let`) ends with that statement, also when it is nested in a larger one, unless the statement stores a view into
-a binding outside (`m05_ownership/nested_block_borrow_ends`, `m05_ownership/nested_block_borrow_stored` (E0111)).
 For a plain boolean `if` whose condition consists only of known built-in reads, views, and scalar predicates,
 a temporary loan created in the condition and held by no binding or task ends once the **whole** condition
 has been evaluated, before either branch. This also applies to such an `if` inside a loop; it changes
@@ -585,7 +587,10 @@ captures are borrowed from the capture record for each ordinary call, so the bod
 spelling and it is storable). A closure parameter that is a type parameter (`F` with an `Fn` bound) keeps the
 concrete closure type after monomorphization, including whether it borrows; the callee then cannot store the
 parameter (SC2/E0120) or return it as an owned closure. Passing a borrowing closure where an owned closure interface
-is expected is E0171.
+is expected is E0171. When only a generic instance fails, because the closure it was given borrows,
+the error is at the call that passes the closure, with the use in the generic body as a second label (a body in `std`
+keeps its place and names the call beside it)
+(`m12_closures/closure_escapes_at_call`).
 
 **CL10 Not derived.** A closure value is never `Copy`, `Clone`, `Eq`, `Ord`, `Hash`, or `Default`; calling `clone` is
 E0002 and putting one in a derived comparison is E0130. A closure may be stored in a `List`, `Map`, `Heap`,

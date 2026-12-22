@@ -249,13 +249,7 @@ impl FnCx<'_> {
     /// written. On a value read at run time the number is not known while compiling, so it is only what a `for` loops
     /// over: an `[Option<A>; K]`, `K` being the most any declaration carries, which [`Self::for_all_annotations`]
     /// unwraps.
-    fn all_annotations(
-        &mut self,
-        base: &ast::Expr,
-        annotation: usize,
-        value_ty: Ty,
-        span: Span,
-    ) -> Option<tir::Expr> {
+    fn all_annotations(&mut self, base: &ast::Expr, annotation: usize, value_ty: Ty, span: Span) -> Option<tir::Expr> {
         match self.annotation_subject(base, span)? {
             Subject::Known(decl) => {
                 let found = decl.map(|d| self.annotations_on(annotation, d)).unwrap_or_default();
@@ -332,10 +326,7 @@ impl FnCx<'_> {
         then_block.stmts.push(ast::Stmt::Expr(ast::Expr { kind: ast::ExprKind::Unit, span }));
         let unwrapped = ast::ExprKind::IfLet {
             pattern: some,
-            scrutinee: Box::new(ast::Expr {
-                kind: ast::ExprKind::Name { name: item.clone(), args: Vec::new() },
-                span,
-            }),
+            scrutinee: Box::new(ast::Expr { kind: ast::ExprKind::Name { name: item.clone(), args: Vec::new() }, span }),
             then_block,
             else_expr: None,
         };
