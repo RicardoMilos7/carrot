@@ -49,3 +49,12 @@ checking expected compile failures); it is not the website's static snippet chec
 On Linux x86-64 at `5074f28d`, the integrated compiler and its matching source executed **247/247
 native Turnip package tests** with the pass cache disabled (111.4 s, peak RSS 2,060,988 KiB). This is
 one correctness run, not a before/after compiler benchmark.
+
+The [32 Linux shard receipts](linux-doctest-shards.tsv) cover **1,083/1,083 Turnip documentation
+examples**, with zero failures and zero ignored. Shards 1–7 ran with the debug-built compiler and
+source `5074f28dfa28` (238 cases); shards 8–32 ran with the optimized Cargo `ci` compiler and source
+`9e77200fd270` (845 cases). The complete ordered `--list --doc` output was byte-identical across
+those snapshots (SHA-256 `cbaf9708709309a4d355e79a8e86cd9be323bf86a52aa5291c3d8dfd9526c3a8`).
+The switch happened between shards, with no case counted twice. RSS in the receipt is the operating
+system's cumulative child-process high-water mark, **not** per-shard allocation. Different build
+profiles and concurrent verification make shard durations unsuitable for before/after speed claims.
