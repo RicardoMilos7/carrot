@@ -29,6 +29,10 @@ host need reproduction on an idle machine before making general performance prom
 | Reparse 126 generated built-in derives after an unrelated declaration edit | Parse phase | 42.58 ms | 27.00 ms | [Derive raw pairs](derive_cache/README.md) |
 | Validate 96 MiB of ASCII (main-to-branch) | Runtime CPU | 41.68 ms | 4.19 ms | [UTF-8 raw pairs](../ascii-dispatch/README.md) |
 | Validate 96 MiB of mixed UTF-8 (main-to-branch) | Runtime CPU | 51.05 ms | 50.30 ms | [UTF-8 raw pairs](../ascii-dispatch/README.md) |
+| Release size profile (stripped sum fixture O2 main → Os) | Executable size | 17,512 B | 15,504 B | [Code generation measurements](../../docs/codegen-2030-2034-measurements.md#size-profiles-2030) |
+| Proved fixed-array byte fill, O0 | Runtime wall | 435.30 ms | 141.20 ms | [Bounded fill](../../docs/codegen-2030-2034-measurements.md#bounded-byte-fills-at-o0) |
+| Proved disjoint fixed-array byte copy, O0 | Runtime wall | 765.99 ms | 246.40 ms | [Bounded copy](../../docs/codegen-2030-2034-measurements.md#disjoint-byte-array-copy-at-o0) |
+| Six eligible native runnable doc tests | Whole test-loop wall | 1381.73 ms | 1036.18 ms | [Doc test backend](../../docs/codegen-2030-2034-measurements.md#six-runnable-documentation-examples-2031) |
 
 [Stored-view and official package integration checks](ownership-acceptance.md) document separate native correctness
 and package type-check evidence.
@@ -37,7 +41,7 @@ and package type-check evidence.
 phase itself was 2.51 → 2.83 ms although far fewer bodies ran. The derive-cache sample improves parsing but did not improve total wall time versus its immediate pre-derive checkpoint. The small allocation benchmark had unchanged measured
 RSS. The IPv4 compatibility fixture is provided [here](ipv4/README.md); do not infer Internet or IPv6 throughput from
 it. Retention and cache hits are not a speedup unless the corresponding elapsed or CPU benchmark supports that claim.
-The IR and native backend experiments remain guarded where a parity proof is unavailable.
+The IR and native backend experiments remain guarded where a parity proof is unavailable; see the [four-unit IR cache comparisons](../../docs/codegen-2030-2034-measurements.md#editing-a-package-with-cached-unit-ir-2029) for the phase timings, hits and end-to-end tradeoff.
 
 To compare a final integrated compiler with main end to end, use the existing
 [Linux build comparison harness](../../crates/carrot_bench/compare_driver.py) and the

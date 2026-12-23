@@ -602,3 +602,85 @@ fn stdio_workspace_lru_shares_budget_refreshes_parked_sources_and_expires_cleanl
     drop(input);
     assert!(child.wait().unwrap().success());
 }
+
+/// Three roots force real disk restoration with a two-root LRU. A raw body from an old string
+/// table must not be copied into an unrelated new table when a restored revision is saved again.
+#[test]
+fn stdio_repeated_eviction_and_resave_match_fresh_typed_function_bodies() {
+    use carrot_query::{Db, EntryMode, Options};
+    let temp = Temp::new();
+    let roots = ["a", "b", "c"].map(|name| temp.0.join(name).join("main.ct"));
+    for file in &roots {
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+    }
+    let source = |which: usize, n: usize| {
+        let marker = 97 + which + n;
+        let mut s = format!("fn f0(x: i32): i32 {{ x + {marker} }}\n");
+        for i in 1..16 {
+            s += &format!("fn f{i}(x: i32): i32 {{ f{}(x) + 1 }}\n", i - 1);
+        }
+        s + "fn main() { println(\"{f15(1)}\") }\n"
+    };
+    let mut child = cmd(&temp.0)
+        .env("CARROT_STD_CACHE_BUILD_ID", carrot_query::library::compiler_identity().split_once(' ').unwrap().1)
+        .args(["daemon", "serve", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let hello = send(&mut input, &mut output, Json::obj().with("method", "hello").with("id", 1u32));
+    let msg = |method, path: &Path| {
+        Json::obj()
+            .with("id", 2u32)
+            .with("method", method)
+            .with("protocol", hello.get("protocol").clone())
+            .with("compiler", hello.get("compiler").clone())
+            .with("config", hello.at(&["result", "config"]).clone())
+            .with("path", path.to_str().unwrap())
+    };
+    for n in [0, 1, 1, 2, 2, 3] {
+        for (i, path) in roots.iter().enumerate() {
+            std::fs::write(path, source(i, n)).unwrap();
+            let reply = send(&mut input, &mut output, msg("analyze", path));
+            assert_eq!(reply.at(&["result", "ok"]).as_bool(), Some(true), "root {i} revision {n}: {reply:?}");
+            assert_eq!(reply.at(&["result", "reused_workspace"]).as_bool(), Some(false));
+        }
+    }
+    let path = &roots[2];
+    let cp = send(&mut input, &mut output, msg("checkpoint", path));
+    let key = cp.at(&["result", "key"]).as_str().expect("exported checkpoint");
+    let file = temp.0.join("cache/daemon").join(format!("{key}.ctincr"));
+    // Compare the actual decoded user function bodies to a fresh analysis. A wrong in-range
+    // string number cannot hide behind an apparently successful analysis with wrong names/code.
+    let bodies = |seed: bool| {
+        let options =
+            Options { mode: EntryMode::Build, every_const: true, lazy_methods: true, jobs: 1, ..Default::default() };
+        let mut db = Db::open(path, options).unwrap();
+        if seed {
+            assert!(db.seed_if_cold(&file));
+        }
+        let analyzed = db.analyze().unwrap();
+        assert!(!analyzed.diagnostics.has_errors());
+        let program = analyzed.program.unwrap();
+        let found: std::collections::BTreeMap<_, _> = program
+            .functions
+            .iter()
+            .filter_map(|f| {
+                let short = f.name.rsplit('.').next()?;
+                let n = short.strip_prefix('f')?.parse::<usize>().ok()?;
+                (n < 16).then(|| (n, format!("{:?}", &*f.code)))
+            })
+            .collect();
+        assert_eq!(found.len(), 16, "all fixture functions must be checked");
+        found
+    };
+    assert_eq!(bodies(true), bodies(false));
+    std::fs::write(path, source(2, 4).replace("x + 103", "x + \"bad\"")).unwrap();
+    let bad = send(&mut input, &mut output, msg("analyze", path));
+    assert_eq!(bad.at(&["result", "ok"]).as_bool(), Some(false), "{bad:?}");
+    assert!(bad.at(&["result", "diagnostics"]).as_str().unwrap().contains("E0003"));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}

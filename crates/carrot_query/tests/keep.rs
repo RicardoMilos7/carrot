@@ -223,3 +223,45 @@ fn fresh_process_reuses_reordered_scalar_bodies_but_not_changed_signature() {
     assert_eq!(text, "");
     assert_eq!(checked(&db), ["prog.new_fun"]);
 }
+
+#[test]
+fn restored_resident_checkpoints_keep_their_own_string_numbers_through_restart() {
+    fn answer(db: &Db, a: &carrot_query::Analysis) -> Vec<String> {
+        assert!(!a.diagnostics.has_errors(), "{}", render(db, a));
+        a.program
+            .as_ref()
+            .unwrap()
+            .functions
+            .iter()
+            .filter(|f| db.sources().get(f.span.file).path == "main.ct")
+            .map(|f| format!("{} {:?} {:?} {:?}", f.name, f.ret, f.locals.iter().collect::<Vec<_>>(), f.body.stmts))
+            .collect()
+    }
+    let dir = Dir::new("resident-strings");
+    let file = dir.file();
+    let mut source = String::from(
+        "struct Named { unusual_label: str }\nfn stable(): Named { Named { unusual_label: \"test anchor\" } }\nfn edited(): str { \"first spelling\" }\nfn main() { let named = stable()\n println(named.unusual_label)\n println(edited()) }\n",
+    );
+    for i in 0..6 {
+        let inputs = [("main.ct", source.as_str())];
+        let mut resident = Db::from_files(&inputs, Options::default()).unwrap();
+        if i != 0 {
+            assert!(resident.seed_if_cold(&file));
+        }
+        let a = resident.analyze().unwrap();
+        let mut cold = Db::from_files(&inputs, Options::default()).unwrap();
+        let fresh = cold.analyze().unwrap();
+        assert_eq!(answer(&resident, &a), answer(&cold, &fresh), "restore {i}");
+        if i != 0 {
+            assert!(
+                resident.stats().bodies_checked.iter().all(|n| !n.ends_with("stable")),
+                "unchanged body was needlessly lost at restart {i}: {:?}",
+                resident.stats().bodies_checked
+            );
+        }
+        assert!(resident.checkpoint_resident(&file, &a));
+        if i == 2 {
+            source = source.replace("first spelling", "a different interned spelling");
+        }
+    }
+}

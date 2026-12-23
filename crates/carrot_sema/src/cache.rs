@@ -21,7 +21,7 @@ use crate::consteval::ConstExpr;
 use crate::generics::Request;
 use crate::globals::Globals;
 use crate::stored::Stored;
-use carrot_ctlib::codec::{Context, DResult, Decode, Decoder, Encode, Encoder};
+use carrot_ctlib::codec::{DResult, Decode, Decoder, Encode, Encoder};
 use carrot_diag::{Diagnostic, Diagnostics, FileId, SourceMap, Span};
 use carrot_tir::{self as tir, AnyVTable, FnSig, FxHashMap as HashMap, FxHashSet as HashSet, Ty, visit};
 use std::hash::{Hash, Hasher};
@@ -499,7 +499,6 @@ struct Entry {
 /// The bodies an earlier process kept, still encoded, and what reads them.
 struct Kept {
     entries: HashMap<Fp, Stored>,
-    context: Context,
 }
 
 /// The cache of checked bodies a [`crate::check_cached`] run reads and fills.
@@ -866,9 +865,10 @@ impl CheckCache {
         let declarations: Option<Fp> = Decode::decode(d)?;
         let count = d.count()?;
         let mut entries = HashMap::with_capacity_and_hasher(count, Default::default());
+        let source = Rc::new(d.context());
         for _ in 0..count {
             let key = Fp::decode(d)?;
-            let mut stored = Stored::read(d)?;
+            let mut stored = Stored::read(d, &source)?;
             if stored.apply_edits(edits, sources) {
                 entries.insert(key, stored);
             }
@@ -876,7 +876,7 @@ impl CheckCache {
         self.portable.read(d)?;
         self.portable_domain = None;
         self.declarations = declarations;
-        self.kept = Some(Kept { entries, context: d.context() });
+        self.kept = Some(Kept { entries });
         Ok(())
     }
 
@@ -886,7 +886,7 @@ impl CheckCache {
     }
 
     /// Writes every body the last run used, for [`CheckCache::read`]. A body the run read and did not look into is
-    /// written as the bytes it was read from; `e` continues the table of that file.
+    /// written as the original bytes only if `e` continues that exact file's string table.
     pub fn write(&self, e: &mut Encoder) {
         self.declarations.encode(e);
         let mut used: Vec<(&Fp, &Entry)> =
@@ -895,9 +895,8 @@ impl CheckCache {
         e.uint(used.len() as u128);
         for (key, entry) in used {
             key.encode(e);
-            match &entry.stored {
-                Some(stored) => stored.rewrite(e),
-                None => Stored::write(e, entry.span, entry.located, |e| entry.put(e)),
+            if !entry.stored.as_ref().is_some_and(|s| s.try_rewrite(e)) {
+                Stored::write(e, entry.span, entry.located, |e| entry.put(e));
             }
         }
         self.portable.write(e);
@@ -907,7 +906,7 @@ impl CheckCache {
     fn take_kept(&mut self, key: Fp) {
         let Some(kept) = &mut self.kept else { return };
         let Some(stored) = kept.entries.remove(&key) else { return };
-        if let Some(entry) = stored.value(&kept.context, |d| Entry::get(d, stored.anchor())) {
+        if let Some(entry) = stored.value(|d| Entry::get(d, stored.anchor())) {
             self.entries.insert(key, Entry { stored: Some(stored), ..entry });
         }
     }
