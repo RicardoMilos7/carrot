@@ -144,14 +144,57 @@ fn contains_callback(body: &tir::Block) -> bool {
     find.0
 }
 
-/// Coldness follows observable control flow, never a user-defined name. The static initializer
-/// runs once; a leaf whose whole body is a panic cannot be a successful hot path.
-fn cold_leaf(body: &tir::Block) -> bool {
-    let candidate = match (body.stmts.as_slice(), body.tail.as_deref()) {
-        ([], Some(e)) | ([tir::Stmt::Expr(e)], None) => e,
-        _ => return false,
-    };
-    matches!(candidate.kind, tir::ExprKind::Builtin(tir::Builtin::Panic, _))
+/// A diagnostic path that cannot successfully return. Allow preparation (e.g. formatting a
+/// message) and exhaustive branches, but never classify by a name or by the mere presence of a
+/// panic. Earlier returns, escaping control flow and loops stay conservative.
+fn panic_path(block: &tir::Block) -> bool {
+    use tir::ExprKind as K;
+    use tir::visit::{Visit, walk_expr};
+    struct Straight(bool);
+    impl Visit for Straight {
+        fn expr(&mut self, e: &tir::Expr) {
+            self.0 &= !matches!(
+                e.kind,
+                K::Return(_)
+                    | K::Break { .. }
+                    | K::Continue(_)
+                    | K::While(..)
+                    | K::Loop(_)
+                    | K::ForRange { .. }
+                    | K::ForRangeValue { .. }
+                    | K::ForArray { .. }
+                    | K::ForSlice { .. }
+                    | K::ForMap { .. }
+            );
+            if self.0 {
+                walk_expr(self, e);
+            }
+        }
+    }
+    fn tail_panics(b: &tir::Block) -> bool {
+        b.tail
+            .as_deref()
+            .or_else(|| match b.stmts.last()? {
+                tir::Stmt::Expr(e) => Some(e),
+                tir::Stmt::Let(..) => None,
+            })
+            .is_some_and(terminal)
+    }
+    fn terminal(e: &tir::Expr) -> bool {
+        match &e.kind {
+            K::Builtin(tir::Builtin::Panic, _) => true,
+            K::Block(b) => tail_panics(b),
+            K::If(_, a, Some(b)) => tail_panics(a) && terminal(b),
+            K::Match(_, arms) => !arms.is_empty() && arms.iter().all(|a| terminal(&a.body)),
+            _ => false,
+        }
+    }
+    if !tail_panics(block) {
+        return false;
+    }
+    let mut straight = Straight(true);
+    straight.block(block);
+    straight.0
 }
 
 /// Keep unit zero (entry point and runtime exports) hot. Do not move anything unless
@@ -168,13 +211,32 @@ fn owners_by_tier(
         return (own, levels);
     }
     let hot_names: Vec<_> = names.iter().zip(cold).filter_map(|(name, &c)| (!c).then_some(name)).collect();
-    let hot = assign(&hot_names, units - 1);
-    let cold_unit = hot.iter().max().copied().unwrap_or(0) + 1;
-    let mut hot = hot.into_iter();
-    let own =
-        cold.iter().map(|&c| if c { cold_unit } else { hot.next().expect("one assignment per hot name") }).collect();
-    let mut levels = vec![level; cold_unit];
-    levels.push(crate::OptLevel::O1);
+    let cold_names: Vec<_> = names.iter().zip(cold).filter_map(|(name, &c)| c.then_some(name)).collect();
+    // One tiny panic leaf must not reserve several workers. Large sets of one-shot helpers should
+    // not serialize into a single huge shard either. Counts, never statement sizes or thread counts,
+    // decide the quota so same-shape body edits retain their symbols' buckets.
+    let cold_quota = units
+        .saturating_mul(cold_names.len())
+        .div_ceil(names.len())
+        .min(cold_names.len().div_ceil(32))
+        .clamp(1, units - 1);
+    let hot = assign(&hot_names, units - cold_quota);
+    let first_cold = hot.iter().max().copied().unwrap_or(0) + 1;
+    let cool = assign(&cold_names, cold_quota);
+    let cold_units = cool.iter().max().copied().unwrap_or(0) + 1;
+    let (mut h, mut c) = (hot.into_iter(), cool.into_iter());
+    let own = cold
+        .iter()
+        .map(|&cold| {
+            if cold {
+                first_cold + c.next().expect("one assignment per cold definition")
+            } else {
+                h.next().expect("one assignment per hot definition")
+            }
+        })
+        .collect();
+    let mut levels = vec![level; first_cold];
+    levels.resize(first_cold + cold_units, crate::OptLevel::O1);
     (own, levels)
 }
 
@@ -258,16 +320,23 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     };
     let names: Vec<String> = defined.iter().map(|&i| plan.symbol(i, &program.functions[i])).collect();
     let tiered = opts.cold_units && !archive && matches!(opts.opt_level, crate::OptLevel::O2 | crate::OptLevel::O3);
-    let cold: Vec<_> = defined
-        .iter()
-        .map(|&i| {
+    let cold = if tiered {
+        let mut seeds = vec![false; count];
+        for &i in &defined {
             let f = &program.functions[i];
-            tiered
-                && !f.exported
+            seeds[i] = !f.exported
                 && program.main.is_none_or(|id| id.0 != i)
-                && (program.static_init.is_some_and(|id| id.0 == i) || cold_leaf(&f.body))
-        })
-        .collect();
+                && (program.static_init.is_some_and(|id| id.0 == i) || panic_path(&f.body));
+        }
+        if seeds.contains(&true) {
+            let classified = selection.cold_dependencies(&seeds, &plan.reach);
+            defined.iter().map(|&i| classified[i]).collect()
+        } else {
+            vec![false; defined.len()]
+        }
+    } else {
+        vec![false; defined.len()]
+    };
     let (owners, levels) = owners_by_tier(&names, &cold, units, opts.opt_level);
     for (&i, c) in defined.iter().zip(cold) {
         if c {
@@ -277,6 +346,11 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     plan.levels = levels;
     for (&i, &unit) in defined.iter().zip(&owners) {
         plan.owner[i] = Some(unit);
+    }
+    if tiered && std::env::var_os("CARROT_TRACE_UNIT_TIERS").is_some() {
+        for (symbol, &unit) in names.iter().zip(&owners) {
+            eprintln!("unit-tier {} -O{} {symbol}", unit + 1, plan.unit_level(unit).spelling());
+        }
     }
     plan.units = owners.iter().copied().max().map_or(1, |last| last + 1);
     plan.ir_keys = crate::unit_ir::keys(program, sources, module, opts, &plan);
@@ -553,6 +627,40 @@ mod tests {
         let (owners, levels) = owners_by_tier(&names, &[false; 4], 3, crate::OptLevel::O2);
         assert_eq!(owners, assign(&names, 3));
         assert!(levels.iter().all(|l| *l == crate::OptLevel::O2));
+    }
+
+    #[test]
+    fn a_panic_must_dominate_every_successful_exit() {
+        let panic = || expr(ExprKind::Builtin(tir::Builtin::Panic, vec![]));
+        let both = || expr(ExprKind::If(Box::new(expr(ExprKind::Bool(true))), block(panic()), Some(Box::new(panic()))));
+        assert!(panic_path(&block(both())));
+        let mut prepared = block(both());
+        prepared.stmts.push(tir::Stmt::Expr(expr(ExprKind::Int(123))));
+        assert!(panic_path(&prepared));
+        prepared.stmts.push(tir::Stmt::Expr(expr(ExprKind::Return(None))));
+        assert!(!panic_path(&prepared));
+        assert!(!panic_path(&block(expr(ExprKind::If(Box::new(expr(ExprKind::Bool(true))), block(panic()), None)))));
+        let mut forever = block(panic());
+        forever.stmts.push(tir::Stmt::Expr(expr(ExprKind::Loop(block(expr(ExprKind::Unit))))));
+        assert!(!panic_path(&forever));
+    }
+
+    #[test]
+    fn cold_heavy_input_uses_multiple_buckets_that_do_not_depend_on_source_order() {
+        let names = (0..256).map(|i| format!("function{i}")).collect::<Vec<_>>();
+        let cold = (0..256).map(|i| i >= 128).collect::<Vec<_>>();
+        let (map, levels) = owners_by_tier(&names, &cold, 8, crate::OptLevel::O3);
+        assert_eq!(levels, [vec![crate::OptLevel::O3; 4], vec![crate::OptLevel::O1; 4]].concat());
+        for (i, &unit) in map.iter().enumerate() {
+            assert_eq!(levels[unit] == crate::OptLevel::O1, cold[i]);
+        }
+        let mut rev_names = names;
+        rev_names.reverse();
+        let mut rev_cold = cold;
+        rev_cold.reverse();
+        let (mut reversed, rev_levels) = owners_by_tier(&rev_names, &rev_cold, 8, crate::OptLevel::O3);
+        reversed.reverse();
+        assert_eq!((map, levels), (reversed, rev_levels));
     }
 
     #[test]
