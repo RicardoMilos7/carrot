@@ -175,3 +175,6 @@ fn main() {
         assert_eq!(canonical, llvm);
     }
 }
+
+#[path = "dev_backend_cases/native_doc.rs"]
+mod native_doc;

@@ -337,6 +337,9 @@ remain LLVM-only.
 The experiment accepts standalone sources, binary packages, workspace member selections and staged examples using the unoptimized native dev profile. For example, `carrot run -p app --example basic --jit` resolves imports from the same package and runs one isolated JIT child. `carrot build --workspace --backend cranelift` writes each selected binary in the usual shared target tree, and refuses a single `-o` for several outputs.
 Explicit bare AOT is available in feature-enabled builds on native Linux and is a preview on
 native x86-64 and ARM64 macOS or native x86-64 Windows MSVC. JIT remains Linux-only.
+These same native AOT hosts can opt into `carrot test --doc --backend cranelift`: it selects only the checked
+nontrapping runtime-parity subset. The normal doc runner still checks output and runs each example in its own child;
+unmarked selection outside Linux x86-64 remains LLVM, and strict selection refuses unsupported examples.
 It supports scalar computation, structured control flow, scalar borrowing, direct calls and literal
 output. Explicit modes also support bounded local scalar arrays with literal indices, including copies
 and assignments between named locals of the same type. This does not add an aggregate calling

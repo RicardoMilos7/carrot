@@ -892,3 +892,41 @@ fn direct_and_legacy_archive_policies_rebuild_parity_instead_of_reusing_the_wron
         }
     }
 }
+
+/// Building the runtime for distribution is different from building the throwaway executable:
+/// success with an alternate backend is not evidence that any package archives were emitted.
+#[cfg(all(feature = "cranelift", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn packaging_an_automatic_eligible_program_still_compiles_its_native_archives() {
+    let dir = TempDir::new("bundle-backend");
+    dir.write("packages/mark/carrot.toml", OFFICIAL[0].1);
+    dir.write("packages/mark/src/mark.ct", OFFICIAL[1].1);
+    dir.write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2027\"\n");
+    dir.write("app/src/main.ct", "use mark\n\nfn main() {\n    println(\"ready\")\n}\n");
+    let build = |bundle| {
+        let out = Command::new(env!("CARGO_BIN_EXE_carrot"))
+            .current_dir(&dir.0)
+            .args(["build", "--offline", "-j1", "-v", "app", "-o", "result"])
+            .env("CARROT_PACKAGES", dir.0.join("packages"))
+            .env("CARROT_TARGET_DIR", dir.0.join("target"))
+            .env("CARROT_HOME", dir.0.join("home"))
+            .env_remove("CARROT_STD_CACHE_DIR")
+            .env_remove("CARROT_NO_LIBRARY_CODE")
+            .env_remove("CARROT_NO_STD_CACHE")
+            .env("CARROT_MAKE_BUNDLE", if bundle { "1" } else { "0" })
+            .output()
+            .expect("run compiler");
+        let log = text(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        assert_eq!(run(&dir.0.join("result")), "ready\n");
+        log
+    };
+    let ordinary = build(false);
+    assert!(ordinary.contains("codegen backend: Cranelift (automatic)"), "{ordinary}");
+    assert!(dir.archives().is_empty(), "{ordinary}");
+    let packaged = build(true);
+    for name in ["std", "mark"] {
+        assert!(packaged.contains(&format!("phase library code `{name}`:")), "{packaged}");
+    }
+    assert!(dir.archives().len() >= 2, "{packaged}");
+}

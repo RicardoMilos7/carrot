@@ -115,6 +115,8 @@ staged compiler, working directory and cache, seeded with the same standard libr
 and compares shared cache files byte for byte with two fixed 64 KiB buffers before building an archive. A conflict
 still aborts the merge. The independent Linux reproducibility job deliberately uses
 `CARROT_RELEASE_PACKAGE_JOBS=1` to check that execution order does not change the release archive.
+The packager explicitly builds its archive seeds with LLVM: an eligible Cranelift dev executable
+can otherwise succeed without having produced the std or official native archives being packaged.
 
 The archive is uniform across platforms (`.tar.gz`, not `.zip`) so one packaging path and one installer shape cover
 all five. Its layout is:

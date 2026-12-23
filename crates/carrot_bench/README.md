@@ -67,3 +67,15 @@ Linux x86-64 runner, each row occupied 24 → 16 bytes, while the equivalent exp
 stayed 24 bytes. Over nine alternating pairs, peak RSS was 18,328 → 12,444 KiB (−32.1%); CPU
 medians were 19.97 → 16.55 ms (median paired change −18.3%, range −24.6% to −8.9%).
 The checksum was identical throughout. Already dense structs have no comparable space saving.
+
+### First build with shipped std/official archives (#2032)
+
+`python3 crates/carrot_bench/compare_shipped_archives.py /path/to/carrot results.json --rounds 5`
+compares two installations of the exact same compiler and real `semver` sources. Both have the
+same prechecked libraries; only one has the native archives. Each observation starts with a
+new, empty user and target cache, validates the SemVer result, requires a real codegen miss/hit
+for *both* std and semver in the expected mode, and verifies that the installed files did not
+change. On reproducible native linkers the executable must also match the source build byte for
+byte. Use `--release` for the Carrot release profile or `--direct` for the alternate archive policy.
+The output records all paired wall-clock samples, archive size, binary identity, and whether
+direct lowering actually ran. Do not compare a cold source build with an executable-cache hit.

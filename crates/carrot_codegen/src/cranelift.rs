@@ -722,8 +722,10 @@ pub fn emit_automatic_object(
     output: &Path,
     options: &CraneliftOptions,
 ) -> Result<(), String> {
-    if !native_linux() {
-        return Err("automatic experimental Cranelift AOT requires native Linux".into());
+    // This stricter parity subset is also used for explicitly requested native doc-test executables.
+    // The driver, not the emitter, chooses which hosts opt in automatically.
+    if !native_linux() && !native_apple_aot() && !native_windows_aot() {
+        return Err("Cranelift parity AOT requires a supported native host".into());
     }
     let ids = validate(program, options)?;
     check_automatic(program, options, &ids)?;

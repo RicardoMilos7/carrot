@@ -475,8 +475,9 @@ After a declaration edit, the compiler can reuse small functions that call named
 
 ### Choosing a backend for documentation tests
 
-`carrot test --doc --backend llvm` forces LLVM. On a feature-enabled Linux x86-64 compiler,
-`carrot test --doc --backend cranelift` builds supported uninstrumented O0 examples using Cranelift
-and reports unsupported examples rather than silently using LLVM. Without an override, unsupported
-examples and ordinary test dispatchers keep LLVM. Each runnable example still executes in its own
+`carrot test --doc --backend llvm` forces LLVM. On a compiler built with the Cranelift feature,
+`carrot test --doc --backend cranelift` builds eligible uninstrumented O0 examples on native Linux
+(x86-64/ARM64), macOS (including Apple silicon), and Windows MSVC x64
+and reports unsupported examples rather than silently using LLVM. Without an override, only native Linux x86-64
+tries this backend automatically. Unsupported examples and ordinary test dispatchers keep LLVM. Each runnable example still executes in its own
 child process with the usual output checks and timeout.

@@ -685,3 +685,6 @@ fn documentation_tests_use_the_checked_runtime_subset_and_real_runner() {
     assert!(!strict.status.success());
     assert!(String::from_utf8_lossy(&strict.stderr).contains("outside Cranelift's native O0"));
 }
+
+#[path = "dev_backend_cases/native_doc.rs"]
+mod native_doc;
