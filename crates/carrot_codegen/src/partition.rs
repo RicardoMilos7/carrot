@@ -18,7 +18,7 @@
 //!    that has it. The task runtime's context switch, which is assembly, is weak for the same reason.
 //!
 //! A build that reads the whole module (`-g` and its frame table, sanitizers and instrumentation, `--emit` of IR or
-//! bitcode, a library and the libraries' archives by default) keeps the one module and `split.rs`.
+//! bitcode, a standalone library or the explicit legacy archive route) keeps the one module and `split.rs`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -124,24 +124,6 @@ fn expressions(body: &tir::Block, limit: usize) -> usize {
     let mut count = Count(0, limit);
     count.block(body);
     count.0
-}
-
-/// C ABI wrappers generated on demand need a body in the callback's owning unit. Until the archive planner
-/// explicitly assigns those wrapper roots, keep the already tested whole-module ABI for any such archive.
-fn contains_callback(body: &tir::Block) -> bool {
-    use tir::visit::{Visit, walk_expr};
-    struct Find(bool);
-    impl Visit for Find {
-        fn expr(&mut self, e: &tir::Expr) {
-            self.0 |= matches!(e.kind, tir::ExprKind::CFunction { external: false, .. });
-            if !self.0 {
-                walk_expr(self, e);
-            }
-        }
-    }
-    let mut find = Find(false);
-    find.block(body);
-    find.0
 }
 
 /// A diagnostic path that cannot successfully return. Allow preparation (e.g. formatting a
@@ -264,12 +246,6 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     let mut defined = Vec::new();
     let mut size = 0;
     for (i, f) in program.functions.made() {
-        // Final-program C exports can still take the address of a private library callback.
-        // Check the wrapper guard before skipping their bodies for archive partitioning.
-        if archive && (f.exported || reach.functions[i] && !selection.is_library_leaf(i)) && contains_callback(&f.body)
-        {
-            return None;
-        }
         // The public C wrapper and its private Carrot body both belong to the executable.
         // The archive only declares them: do not assign or inline their bodies here.
         if archive && f.exported {
@@ -291,9 +267,6 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     }
     for (c, clos) in program.closures.iter().enumerate() {
         if reach.closures[c] {
-            if archive && contains_callback(&clos.func.body) {
-                return None;
-            }
             size += expressions(&clos.func.body, usize::MAX);
         }
     }
@@ -661,14 +634,6 @@ mod tests {
         let (mut reversed, rev_levels) = owners_by_tier(&rev_names, &rev_cold, 8, crate::OptLevel::O3);
         reversed.reverse();
         assert_eq!((map, levels), (reversed, rev_levels));
-    }
-
-    #[test]
-    fn archive_guard_distinguishes_internal_callbacks_from_extern_addresses() {
-        let external = expr(ExprKind::CFunction { id: 0, external: true });
-        let internal = expr(ExprKind::CFunction { id: 1, external: false });
-        assert!(!contains_callback(&block(external.clone())));
-        assert!(contains_callback(&block(expr(ExprKind::Array(vec![external, internal])))));
     }
 
     #[test]

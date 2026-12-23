@@ -223,8 +223,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         for (i, arg) in args.iter().enumerate().skip(1) {
             evaluated[i] = self.call_arg(callee, i, arg)?;
             if owns_param(callee, i) && super::expr::may_leave(place) {
-                let value = evaluated[i].and_then(|v| BasicValueEnum::try_from(v).ok());
-                held.extend(self.hold_argument(value, &arg.ty)?);
+                held.extend(self.hold_argument(evaluated[i], &arg.ty)?);
             }
         }
         let ptr = self.place_ptr(place)?;
@@ -236,10 +235,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             } else {
                 // The operator interfaces borrow `self` (OP8); a by-value receiver reads the place's value.
                 match (ptr, self.llvm_ty(&local.ty)) {
-                    (Some(ptr), Some(t)) => {
-                        let value = self.builder.build_load(t, ptr, "").map_err(llvm_err)?;
-                        Some(self.carrot_arg(value)?)
-                    }
+                    (Some(ptr), Some(t)) => Some(self.builder.build_load(t, ptr, "").map_err(llvm_err)?),
                     _ => None,
                 }
             };

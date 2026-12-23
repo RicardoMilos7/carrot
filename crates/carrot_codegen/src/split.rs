@@ -275,7 +275,10 @@ pub(crate) fn separate_functions(module: &Module<'_>, layer: usize) {
         if triple.contains("windows") {
             // `link.exe` leaves out sections only when they are COMDATs.
             let comdat = module.get_or_insert_comdat(&name);
-            comdat.set_selection_kind(match shared {
+            // A private C callback is already WeakODR in every member that takes its address.
+            // In particular, layer zero must not replace its coalescing COMDAT with NoDuplicates.
+            let coalesced = matches!(global.get_linkage(), Linkage::WeakODR | Linkage::LinkOnceODR);
+            comdat.set_selection_kind(match coalesced {
                 true => inkwell::comdat::ComdatSelectionKind::Any,
                 false => inkwell::comdat::ComdatSelectionKind::NoDuplicates,
             });

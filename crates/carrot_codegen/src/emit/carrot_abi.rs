@@ -8,9 +8,10 @@
 use super::{Codegen, GenResult, llvm_err};
 use carrot_tir::Ty;
 use inkwell::AddressSpace;
+use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::builder::Builder;
 use inkwell::types::BasicTypeEnum;
-use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum};
+use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, CallSiteValue};
 
 const MAX_FLAT_AGGREGATE_PARAMS: u32 = 4;
 
@@ -67,22 +68,42 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.carrot_arg_with_builders(&self.entry_builder, &self.builder, arg)
     }
 
-    /// The caller reserves a distinct slot per argument and shallow-stores the already
-    /// moved/copied value at its evaluation point. It must not drop this slot: the argument's
-    /// ordinary drop rules belong to the callee, not to the storage owner.
     pub(super) fn carrot_arg_with_builders(
         &self,
         allocas: &Builder<'ctx>,
         builder: &Builder<'ctx>,
         arg: BasicValueEnum<'ctx>,
     ) -> GenResult<BasicMetadataValueEnum<'ctx>> {
+        Ok(self.lower_carrot_arg(allocas, builder, arg)?.0)
+    }
+
+    /// The second result is the type of the fresh slot, and only exists if this call actually
+    /// allocated one. Ownership moves to the callee; the caller must not drop the slot.
+    pub(super) fn lower_carrot_arg(
+        &self,
+        allocas: &Builder<'ctx>,
+        builder: &Builder<'ctx>,
+        arg: BasicValueEnum<'ctx>,
+    ) -> GenResult<(BasicMetadataValueEnum<'ctx>, Option<BasicTypeEnum<'ctx>>)> {
         let ty = arg.get_type();
         if self.indirect_carrot_param(ty) {
             let slot = allocas.build_alloca(ty, "wasm.arg").map_err(llvm_err)?;
             builder.build_store(slot, arg).map_err(llvm_err)?;
-            Ok(slot.into())
+            Ok((slot.into(), Some(ty)))
         } else {
-            Ok(arg.into())
+            Ok((arg.into(), None))
+        }
+    }
+
+    /// Private Wasm by-value storage is an ABI-aligned, non-null alloca dedicated to one
+    /// argument. These facts apply only to the storage pointer, not to anything in the value:
+    /// two references inside a record may still alias. Ordinary borrow/pointer arguments and
+    /// external C/JS signatures do not acquire any such promise.
+    pub(super) fn annotate_fresh_slot(&self, call: CallSiteValue<'ctx>, index: u32, ty: BasicTypeEnum<'ctx>) {
+        let align = u64::from(self.target_data.get_abi_alignment(&ty));
+        for (name, value) in [("noalias", 0), ("nonnull", 0), ("align", align)] {
+            let attr = self.cx.create_enum_attribute(Attribute::get_named_enum_kind_id(name), value);
+            call.add_attribute(AttributeLoc::Param(index), attr);
         }
     }
 }

@@ -196,7 +196,35 @@ fn run(exe: &Path) -> String {
 fn exported_c_fn_in_a_library_dependency_is_defined_once() {
     let dir = TempDir::new("exported-library");
     dir.write("base/carrot.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
-    let mut module = String::from("c fn exported_answer(): i32 { 42 }\nfn scaled(n: i64): i64 { n * 2 }\n");
+    // Two archive providers and an export in the final executable must compare equal for the
+    // same private function. A different target remains distinct. The record also exercises
+    // an indirect/sret C ABI rather than just the scalar calling convention.
+    let mut module = String::from(
+        r#"
+        fn scaled(n: i64): i64 { n * 2 }
+        type Callback = c fn(i32): i32
+        struct Triple : C, Copy { a: i64, b: i64, c: i64 }
+        type Transform = c fn(Triple): Triple
+        priv c fn plus_one(n: i32): i32 { n + 1 }
+        priv c fn minus_one(n: i32): i32 { n - 1 }
+        priv c fn rotate(t: Triple): Triple { Triple { a: t.b, b: t.c, c: t.a } }
+        fn left(): Callback { unsafe { plus_one } }
+        fn right(): Callback { unsafe { plus_one } }
+        fn transform(): Transform { unsafe { rotate } }
+        c fn exported_answer(): i32 {
+            unsafe {
+                let f: Callback = plus_one
+                let other: Callback = minus_one
+                let l = left()
+                let r = right()
+                if (f as usize) != (l as usize) || (l as usize) != (r as usize) || (f as usize) == (other as usize) { return -10 }
+                let work = transform()
+                let rotated = work(Triple { a: 12, b: 41, c: 19 })
+                f(rotated.a as i32)
+            }
+        }
+    "#,
+    );
     // Force multiple actual archive members, not merely an opt-in whose planner returns one.
     for i in 0..80 {
         module.push_str(&format!("fn k{i}(n: i32): i32 {{\n    let mut a = n\n"));
@@ -216,8 +244,12 @@ fn exported_c_fn_in_a_library_dependency_is_defined_once() {
     );
     let exe = dir.0.join(if cfg!(windows) { "app.exe" } else { "app.out" });
     let build = |profile: &str, direct: bool| {
-        Command::new(env!("CARGO_BIN_EXE_carrot"))
-            .current_dir(&dir.0)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_carrot"));
+        cmd.env_remove("CARROT_DIRECT_ARCHIVES");
+        if !direct {
+            cmd.env("CARROT_DIRECT_ARCHIVES", "0");
+        }
+        cmd.current_dir(&dir.0)
             .env("CARROT_HOME", dir.0.join("home"))
             .env("CARROT_TARGET_DIR", dir.0.join("target"))
             .env_remove("CARROT_MAKE_BUNDLE")
@@ -225,7 +257,6 @@ fn exported_c_fn_in_a_library_dependency_is_defined_once() {
             .env_remove("CARROT_WHOLE_MODULE")
             .env_remove("CARROT_CODEGEN_UNITS")
             .env_remove("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES")
-            .env("CARROT_DIRECT_ARCHIVES", if direct { "1" } else { "0" })
             .args(["build", "--backend", "llvm", "--offline", "--profile", profile, "-v", "-j1", "app", "-o"])
             .arg(&exe)
             .output()
@@ -241,15 +272,6 @@ fn exported_c_fn_in_a_library_dependency_is_defined_once() {
             assert_eq!(run(&exe), "10 42 17\n");
         }
     }
-    // This export takes a private C pointer: its wrapper must come from the normal
-    // archive builder until the direct planner can place it in exactly one member.
-    let private = module.replace("c fn exported_answer(): i32 { 42 }", "type Callback = c fn(i32): i32\npriv c fn plus_one(n: i32): i32 { n + 1 }\nc fn exported_answer(): i32 { unsafe { let f: Callback = plus_one; f(41) } }");
-    dir.write("base/src/base.ct", &private);
-    let out = build("dev", true);
-    let log = text(&out.stderr);
-    assert!(out.status.success(), "{log}");
-    assert!(!log.contains("direct archive `base`") && !log.contains("not kept"), "{log}");
-    assert_eq!(run(&exe), "10 42 17\n");
 }
 
 #[test]

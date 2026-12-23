@@ -1,0 +1,31 @@
+// The owned packet must be dropped exactly once whether the call is entered or a
+// later argument returns early. The two ordinary reference arguments deliberately alias.
+struct Packet {
+    lanes: [i64; 8],
+    label: String,
+}
+
+Packet : Drop {
+    fn drop(&mut self) {
+        println("drop {}", self.label)
+    }
+}
+
+fn accept_slot(empty: (), packet: Packet, first: &i32, second: &i32, checked: i32): i64 {
+    packet.lanes[7] + (*first as i64) + (*second as i64) + (checked as i64)
+}
+
+fn later(ok: bool): Result<i32, i32> {
+    if ok { Result.Ok(5) } else { Result.Err(41) }
+}
+
+fn attempt(label: str, ok: bool): Result<i64, i32> {
+    let same = 2
+    let packet = Packet { lanes: [3; 8], label: String.from(label) }
+    Result.Ok(accept_slot((), packet, &same, &same, later(ok)?))
+}
+
+fn main() {
+    assert_eq(attempt("early", false), Result.Err(41))
+    assert_eq(attempt("entered", true), Result.Ok(12))
+}

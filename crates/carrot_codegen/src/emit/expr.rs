@@ -156,7 +156,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         callee: &'a tir::Function,
         i: usize,
         a: &'a tir::Expr,
-    ) -> GenResult<Option<BasicMetadataValueEnum<'ctx>>> {
+    ) -> GenResult<Option<BasicValueEnum<'ctx>>> {
         let Some(p) = callee.params.get(i) else { return Ok(None) };
         if callee.locals[p.0].by_ref || callee.locals[p.0].ref_param {
             let ptr = match self.place_ptr(a)? {
@@ -170,7 +170,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if self.llvm_ty(&callee.locals[p.0].ty).is_none() {
             return Ok(None);
         }
-        Ok(Some(self.carrot_arg(self.need(v, &callee.locals[p.0].ty))?))
+        Ok(Some(self.need(v, &callee.locals[p.0].ty)))
     }
 
     /// Makes an evaluated argument a temporary of the statement, so that leaving the function drops it, and returns
@@ -216,11 +216,24 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     pub(super) fn finish_call(
         &mut self,
         f: tir::FuncId,
-        evaluated: Vec<Option<BasicMetadataValueEnum<'ctx>>>,
+        evaluated: Vec<Option<BasicValueEnum<'ctx>>>,
         ret: &Ty,
     ) -> GenResult<Option<BasicValueEnum<'ctx>>> {
-        let values: Vec<BasicMetadataValueEnum> = evaluated.into_iter().flatten().collect();
+        // Keep real owned values until all arguments have evaluated: an intervening `?`
+        // drops the value, never the temporary pointer used by the private Wasm calling convention.
+        let mut values = Vec::with_capacity(evaluated.len());
+        let mut fresh_slots = Vec::new();
+        for arg in evaluated.into_iter().flatten() {
+            let (value, slot) = self.lower_carrot_arg(&self.entry_builder, &self.builder, arg)?;
+            if let Some(ty) = slot {
+                fresh_slots.push((values.len() as u32, ty));
+            }
+            values.push(value);
+        }
         let call = self.builder.build_call(self.functions[f.0], &values, "").map_err(llvm_err)?;
+        for (index, ty) in fresh_slots {
+            self.annotate_fresh_slot(call, index, ty);
+        }
         Ok(match self.llvm_ty(ret) {
             Some(_) => call.try_as_basic_value().basic(),
             None => None,
@@ -267,7 +280,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             K::Call(f, args, order) => {
                 let program = self.program;
                 let callee = &program.functions[f.0];
-                let mut evaluated: Vec<Option<BasicMetadataValueEnum>> = vec![None; args.len()];
+                let mut evaluated = vec![None; args.len()];
                 let order: Vec<usize> = carrot_tir::eval_order(args.len(), order).collect();
                 let mut held = Vec::new();
                 for (k, &i) in order.iter().enumerate() {
@@ -275,8 +288,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     // An argument the callee takes over is the caller's until the call: a later one that leaves the
                     // function (`?`) must not lose it.
                     if super::place::owns_param(callee, i) && order[k + 1..].iter().any(|&j| may_leave(&args[j])) {
-                        let value = evaluated[i].and_then(|v| BasicValueEnum::try_from(v).ok());
-                        held.extend(self.hold_argument(value, &args[i].ty)?);
+                        held.extend(self.hold_argument(evaluated[i], &args[i].ty)?);
                     }
                 }
                 self.release_arguments(held)?;
