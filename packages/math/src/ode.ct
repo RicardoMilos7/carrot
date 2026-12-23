@@ -1,0 +1,625 @@
+// Adaptive explicit Runge-Kutta (Dormand-Prince RK4(5)) ODE integration and event detection (issue #1875).
+
+/// Errors returned by adaptive ODE solvers.
+///
+/// ```
+/// # use math
+/// # use math.{OdeOptions, solve_ivp}
+/// let y0 = [1.0]
+/// let res = solve_ivp(&(|_t: f64, y: [f64]| List.from([-y[0]])), 2.0, 1.0, y0[0..1], OdeOptions.default())
+/// assert(res.is_err())
+/// ```
+error enum OdeError : Copy, Clone, Eq, Debug {
+    InvalidTimeSpan "integration end time must be greater than start time",
+    InvalidTolerance "tolerances must be finite and positive",
+    InvalidBudget "step and sample budgets must be positive",
+    DimensionMismatch "right-hand side returned a state vector with the wrong length",
+    StepSizeUnderflow "adaptive step size fell below minimum allowed step",
+    NonFiniteState "non-finite value encountered during integration",
+}
+
+/// Configuration for `solve_ivp` and `solve_ivp_with_event`.
+///
+/// ```
+/// # use math
+/// # use math.OdeOptions
+/// let opts = OdeOptions.default()
+/// assert(opts.rtol > 0.0)
+/// assert(opts.max_steps > 0)
+/// ```
+struct OdeOptions : Copy, Clone, Debug {
+    rtol: f64,
+    atol: f64,
+    max_steps: usize,
+    max_samples: usize,
+    min_step: f64,
+    max_step: f64,
+    initial_step: f64,
+}
+
+OdeOptions {
+    /// Returns deterministic default options for nonstiff adaptive integration.
+    ///
+    /// ```
+    /// # use math
+    /// # use math.OdeOptions
+    /// let opts = OdeOptions.default()
+    /// assert_eq(opts.max_steps, 10000)
+    /// ```
+    fn default(): OdeOptions {
+        OdeOptions {
+            rtol: 1e-6,
+            atol: 1e-9,
+            max_steps: 10000,
+            max_samples: 2048,
+            min_step: 1e-12,
+            max_step: 1.0,
+            initial_step: 0.0,
+        }
+    }
+}
+
+/// A single recorded time and state vector from an ODE trajectory.
+///
+/// ```
+/// # use math
+/// # use math.OdeSample
+/// let s = OdeSample { t: 0.0, y: List.from([1.0]) }
+/// assert_eq(s.t, 0.0)
+/// ```
+struct OdeSample : Clone, Debug {
+    t: f64,
+    y: List<f64>,
+}
+
+/// Step-control counters reported by an ODE integration run.
+///
+/// ```
+/// # use math
+/// # use math.OdeStats
+/// let st = OdeStats { accepted_steps: 1, rejected_steps: 0, rhs_evals: 7 }
+/// assert_eq(st.accepted_steps, 1)
+/// ```
+struct OdeStats : Copy, Clone, Eq, Debug {
+    accepted_steps: usize,
+    rejected_steps: usize,
+    rhs_evals: usize,
+}
+
+/// Termination reason for an adaptive ODE integration run.
+///
+/// ```
+/// # use math
+/// # use math.OdeStatus
+/// assert_eq(OdeStatus.Completed, OdeStatus.Completed)
+/// ```
+enum OdeStatus : Copy, Clone, Eq, Debug {
+    Completed,
+    TerminatedByEvent,
+    MaxStepsReached,
+}
+
+/// Trajectory samples, step statistics, and optional terminal event state.
+///
+/// ```
+/// # use math
+/// # use math.{OdeOptions, OdeStatus, solve_ivp}
+/// let y0 = [1.0]
+/// let sol = solve_ivp(&(|_t: f64, y: [f64]| List.from([-y[0]])), 0.0, 1.0, y0[0..1], OdeOptions.default()).unwrap()
+/// assert_eq(sol.status, OdeStatus.Completed)
+/// ```
+struct OdeSolution : Clone, Debug {
+    status: OdeStatus,
+    samples: List<OdeSample>,
+    stats: OdeStats,
+    event_time: Option<f64>,
+    event_state: Option<List<f64>>,
+}
+
+priv fn clone_slice(xs: [f64]): List<f64> {
+    let mut out = List<f64>.with_capacity(xs.len())
+    for x in xs {
+        out.push(x)
+    }
+    out
+}
+
+priv fn is_finite_list(xs: [f64]): bool {
+    for x in xs {
+        if !x.is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_options(t0: f64, t1: f64, options: OdeOptions): Result<(), OdeError> {
+    if !t0.is_finite() || !t1.is_finite() || !(t1 > t0) {
+        return Result.Err(OdeError.InvalidTimeSpan)
+    }
+    if !(options.rtol > 0.0 && options.rtol.is_finite()) || !(options.atol > 0.0 && options.atol.is_finite()) {
+        return Result.Err(OdeError.InvalidTolerance)
+    }
+    if options.max_steps == 0 || options.max_samples == 0 {
+        return Result.Err(OdeError.InvalidBudget)
+    }
+    if !(options.min_step > 0.0 && options.min_step.is_finite())
+        || !(options.max_step > 0.0 && options.max_step.is_finite()) {
+        return Result.Err(OdeError.InvalidBudget)
+    }
+    Result.Ok(())
+}
+
+// Dormand-Prince RK4(5) single step. Returns (y_next_5th, error_norm, rhs_evals_added).
+priv fn dopri5_step<F: Fn(f64, [f64]): List<f64>>(
+    rhs: &F,
+    t: f64,
+    y: [f64],
+    k1: [f64],
+    h: f64,
+    rtol: f64,
+    atol: f64,
+): Result<(List<f64>, List<f64>, f64), OdeError> {
+    let n = y.len()
+    let mut tmp = List<f64>.with_capacity(n)
+    let mut i: usize = 0
+    while i < n {
+        tmp.push(y[i] + h * (1.0 / 5.0) * k1[i])
+        i = i + 1
+    }
+    let k2 = rhs(t + h * (1.0 / 5.0), tmp.as_slice())
+    if k2.len() != n {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+
+    i = 0
+    while i < n {
+        tmp[i] = y[i] + h * ((3.0 / 40.0) * k1[i] + (9.0 / 40.0) * k2[i])
+        i = i + 1
+    }
+    let k3 = rhs(t + h * (3.0 / 10.0), tmp.as_slice())
+    if k3.len() != n {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+
+    i = 0
+    while i < n {
+        tmp[i] = y[i] + h * ((44.0 / 45.0) * k1[i] - (56.0 / 15.0) * k2[i] + (32.0 / 9.0) * k3[i])
+        i = i + 1
+    }
+    let k4 = rhs(t + h * (4.0 / 5.0), tmp.as_slice())
+    if k4.len() != n {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+
+    i = 0
+    while i < n {
+        tmp[i] =
+            y[i] +
+            h *
+                (
+                    (19372.0 / 6561.0) * k1[i] -
+                        (25360.0 / 2187.0) * k2[i] +
+                        (64448.0 / 6561.0) * k3[i] -
+                        (212.0 / 729.0) * k4[i]
+                )
+        i = i + 1
+    }
+    let k5 = rhs(t + h * (8.0 / 9.0), tmp.as_slice())
+    if k5.len() != n {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+
+    i = 0
+    while i < n {
+        tmp[i] =
+            y[i] +
+            h *
+                (
+                    (9017.0 / 3168.0) * k1[i] -
+                        (355.0 / 33.0) * k2[i] +
+                        (46732.0 / 5247.0) * k3[i] +
+                        (49.0 / 176.0) * k4[i] -
+                        (5103.0 / 18656.0) * k5[i]
+                )
+        i = i + 1
+    }
+    let k6 = rhs(t + h, tmp.as_slice())
+    if k6.len() != n {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+
+    let mut y_next = List<f64>.with_capacity(n)
+    i = 0
+    while i < n {
+        let v =
+            y[i] +
+            h *
+                (
+                    (35.0 / 384.0) * k1[i] +
+                        (500.0 / 1113.0) * k3[i] +
+                        (125.0 / 192.0) * k4[i] -
+                        (2187.0 / 6784.0) * k5[i] +
+                        (11.0 / 84.0) * k6[i]
+                )
+        y_next.push(v)
+        i = i + 1
+    }
+    if !is_finite_list(y_next.as_slice()) {
+        return Result.Err(OdeError.NonFiniteState)
+    }
+
+    let k7 = rhs(t + h, y_next.as_slice())
+    if k7.len() != n {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+
+    let mut err_sq = 0.0
+    i = 0
+    while i < n {
+        let err =
+            h *
+            (
+                (71.0 / 57600.0) * k1[i] -
+                    (71.0 / 16695.0) * k3[i] +
+                    (71.0 / 1920.0) * k4[i] -
+                    (17253.0 / 339200.0) * k5[i] +
+                    (22.0 / 525.0) * k6[i] -
+                    (1.0 / 40.0) * k7[i]
+            )
+        let scale = atol + rtol * y[i].abs().max(y_next[i].abs())
+        let ratio = err / scale
+        err_sq = err_sq + ratio * ratio
+        i = i + 1
+    }
+    let err_norm = if n == 0 { 0.0 } else { (err_sq / (n as f64)).sqrt() }
+    Result.Ok((y_next, k7, err_norm))
+}
+
+// Classical RK4 sub-step used to refine a bracketed event root inside an accepted step.
+priv fn rk4_advance<F: Fn(f64, [f64]): List<f64>>(rhs: &F, t: f64, y: [f64], dt: f64): Result<List<f64>, OdeError> {
+    let n = y.len()
+    let k1 = rhs(t, y)
+    if k1.len() != n {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+    let mut tmp = List<f64>.with_capacity(n)
+    let mut i: usize = 0
+    while i < n {
+        tmp.push(y[i] + 0.5 * dt * k1[i])
+        i = i + 1
+    }
+    let k2 = rhs(t + 0.5 * dt, tmp.as_slice())
+    if k2.len() != n {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+    i = 0
+    while i < n {
+        tmp[i] = y[i] + 0.5 * dt * k2[i]
+        i = i + 1
+    }
+    let k3 = rhs(t + 0.5 * dt, tmp.as_slice())
+    if k3.len() != n {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+    i = 0
+    while i < n {
+        tmp[i] = y[i] + dt * k3[i]
+        i = i + 1
+    }
+    let k4 = rhs(t + dt, tmp.as_slice())
+    if k4.len() != n {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+    let mut out = List<f64>.with_capacity(n)
+    i = 0
+    while i < n {
+        out.push(y[i] + (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]))
+        i = i + 1
+    }
+    Result.Ok(out)
+}
+
+priv fn push_bounded_sample(samples: &mut List<OdeSample>, max_samples: usize, sample: OdeSample) {
+    if samples.len() < max_samples {
+        samples.push(sample)
+    } else if max_samples > 0 {
+        // Keep the latest state in the final slot so the terminal point is always preserved.
+        samples[max_samples - 1] = sample
+    }
+}
+
+/// Integrates the initial-value problem `y' = rhs(t, y)` over `[t0, t1]` using adaptive Dormand-Prince RK4(5).
+///
+/// ```
+/// # use math
+/// # use math.{OdeOptions, OdeStatus, solve_ivp}
+/// let y0 = [1.0]
+/// let sol = solve_ivp(&(|_t: f64, y: [f64]| List.from([-y[0]])), 0.0, 1.0, y0[0..1]).unwrap()
+/// assert_eq(sol.status, OdeStatus.Completed)
+/// let last = &sol.samples[sol.samples.len() - 1]
+/// assert((last.y[0] - (-1.0).exp()).abs() < 1e-5)
+/// ```
+fn solve_ivp<F: Fn(f64, [f64]): List<f64>>(
+    rhs: &F,
+    t0: f64,
+    t1: f64,
+    y0: [f64],
+    options: OdeOptions = OdeOptions.default(),
+): Result<OdeSolution, OdeError> {
+    validate_options(t0, t1, options)?
+    if !is_finite_list(y0) {
+        return Result.Err(OdeError.NonFiniteState)
+    }
+
+    let mut t = t0
+    let mut y = clone_slice(y0)
+    let mut k1 = rhs(t, y.as_slice())
+    if k1.len() != y.len() {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+
+    let mut stats = OdeStats { accepted_steps: 0, rejected_steps: 0, rhs_evals: 1 }
+    let mut samples = List<OdeSample>.new()
+    push_bounded_sample(&mut samples, options.max_samples, OdeSample { t: t, y: y.clone() })
+
+    let span = t1 - t0
+    let mut h = if options.initial_step > 0.0 {
+        options.initial_step.min(options.max_step).min(span)
+    } else {
+        (span / 20.0).min(options.max_step).max(options.min_step)
+    }
+
+    while t < t1 {
+        if stats.accepted_steps + stats.rejected_steps >= options.max_steps {
+            return Result.Ok(OdeSolution {
+                status: OdeStatus.MaxStepsReached,
+                samples: samples,
+                stats: stats,
+                event_time: Option.None,
+                event_state: Option.None,
+            })
+        }
+        if t + h > t1 {
+            h = t1 - t
+        }
+        let (y_next, k7, err_norm) = dopri5_step(rhs, t, y.as_slice(), k1.as_slice(), h, options.rtol, options.atol)?
+        stats.rhs_evals = stats.rhs_evals + 6
+
+        if err_norm <= 1.0 {
+            t = t + h
+            y = y_next
+            k1 = k7
+            stats.accepted_steps = stats.accepted_steps + 1
+            push_bounded_sample(&mut samples, options.max_samples, OdeSample { t: t, y: y.clone() })
+
+            let factor = if err_norm == 0.0 { 5.0 } else { (0.9 * err_norm.powf(-0.2)).min(5.0).max(0.2) }
+            h = (h * factor).min(options.max_step).max(options.min_step)
+        } else {
+            stats.rejected_steps = stats.rejected_steps + 1
+            let factor = (0.9 * err_norm.powf(-0.2)).min(0.5).max(0.1)
+            let next_h = h * factor
+            if next_h < options.min_step {
+                return Result.Err(OdeError.StepSizeUnderflow)
+            }
+            h = next_h
+        }
+    }
+
+    Result.Ok(OdeSolution {
+        status: OdeStatus.Completed,
+        samples: samples,
+        stats: stats,
+        event_time: Option.None,
+        event_state: Option.None,
+    })
+}
+
+/// Integrates `y' = rhs(t, y)` over `[t0, t1]` and terminates when `event(t, y)` changes sign.
+///
+/// When a sign change occurs across an accepted step, the crossing time is refined with bisection
+/// and recorded in `OdeSolution.event_time` and `OdeSolution.event_state`.
+///
+/// ```
+/// # use math
+/// # use math.{OdeOptions, OdeStatus, solve_ivp_with_event}
+/// // y' = -1, y(0) = 0.5 crosses zero at t = 0.5
+/// let y0 = [0.5]
+/// let sol = solve_ivp_with_event(
+///     &(|_t: f64, _y: [f64]| List.from([-1.0])),
+///     &(|_t: f64, y: [f64]| y[0]),
+///     0.0,
+///     2.0,
+///     y0[0..1],
+/// ).unwrap()
+/// assert_eq(sol.status, OdeStatus.TerminatedByEvent)
+/// assert((sol.event_time.unwrap() - 0.5).abs() < 1e-6)
+/// ```
+fn solve_ivp_with_event<F: Fn(f64, [f64]): List<f64>, G: Fn(f64, [f64]): f64>(
+    rhs: &F,
+    event: &G,
+    t0: f64,
+    t1: f64,
+    y0: [f64],
+    options: OdeOptions = OdeOptions.default(),
+): Result<OdeSolution, OdeError> {
+    validate_options(t0, t1, options)?
+    if !is_finite_list(y0) {
+        return Result.Err(OdeError.NonFiniteState)
+    }
+
+    let mut t = t0
+    let mut y = clone_slice(y0)
+    let mut k1 = rhs(t, y.as_slice())
+    if k1.len() != y.len() {
+        return Result.Err(OdeError.DimensionMismatch)
+    }
+    let mut g_prev = event(t, y.as_slice())
+
+    let mut stats = OdeStats { accepted_steps: 0, rejected_steps: 0, rhs_evals: 1 }
+    let mut samples = List<OdeSample>.new()
+    push_bounded_sample(&mut samples, options.max_samples, OdeSample { t: t, y: y.clone() })
+
+    let span = t1 - t0
+    let mut h = if options.initial_step > 0.0 {
+        options.initial_step.min(options.max_step).min(span)
+    } else {
+        (span / 20.0).min(options.max_step).max(options.min_step)
+    }
+
+    while t < t1 {
+        if stats.accepted_steps + stats.rejected_steps >= options.max_steps {
+            return Result.Ok(OdeSolution {
+                status: OdeStatus.MaxStepsReached,
+                samples: samples,
+                stats: stats,
+                event_time: Option.None,
+                event_state: Option.None,
+            })
+        }
+        if t + h > t1 {
+            h = t1 - t
+        }
+        let (y_next, k7, err_norm) = dopri5_step(rhs, t, y.as_slice(), k1.as_slice(), h, options.rtol, options.atol)?
+        stats.rhs_evals = stats.rhs_evals + 6
+
+        if err_norm <= 1.0 {
+            let t_next = t + h
+            let g_next = event(t_next, y_next.as_slice())
+            stats.accepted_steps = stats.accepted_steps + 1
+
+            let crossed = (g_prev > 0.0 && g_next <= 0.0) || (g_prev < 0.0 && g_next >= 0.0)
+            if crossed {
+                let mut lo = 0.0
+                let mut hi = h
+                let mut g_lo = g_prev
+                let mut best_t = t_next
+                let mut best_y = y_next.clone()
+                let mut iter: usize = 0
+                while iter < 40 && (hi - lo) > 1e-12 * (1.0 + t.abs()) {
+                    let mid = 0.5 * (lo + hi)
+                    let y_mid = rk4_advance(rhs, t, y.as_slice(), mid)?
+                    stats.rhs_evals = stats.rhs_evals + 4
+                    let g_mid = event(t + mid, y_mid.as_slice())
+                    best_t = t + mid
+                    best_y = y_mid
+                    if g_mid == 0.0 {
+                        break
+                    }
+                    if (g_lo > 0.0 && g_mid <= 0.0) || (g_lo < 0.0 && g_mid >= 0.0) {
+                        hi = mid
+                    } else {
+                        lo = mid
+                        g_lo = g_mid
+                    }
+                    iter = iter + 1
+                }
+                push_bounded_sample(&mut samples, options.max_samples, OdeSample { t: best_t, y: best_y.clone() })
+                return Result.Ok(OdeSolution {
+                    status: OdeStatus.TerminatedByEvent,
+                    samples: samples,
+                    stats: stats,
+                    event_time: Option.Some(best_t),
+                    event_state: Option.Some(best_y),
+                })
+            }
+
+            t = t_next
+            y = y_next
+            k1 = k7
+            g_prev = g_next
+            push_bounded_sample(&mut samples, options.max_samples, OdeSample { t: t, y: y.clone() })
+
+            let factor = if err_norm == 0.0 { 5.0 } else { (0.9 * err_norm.powf(-0.2)).min(5.0).max(0.2) }
+            h = (h * factor).min(options.max_step).max(options.min_step)
+        } else {
+            stats.rejected_steps = stats.rejected_steps + 1
+            let factor = (0.9 * err_norm.powf(-0.2)).min(0.5).max(0.1)
+            let next_h = h * factor
+            if next_h < options.min_step {
+                return Result.Err(OdeError.StepSizeUnderflow)
+            }
+            h = next_h
+        }
+    }
+
+    Result.Ok(OdeSolution {
+        status: OdeStatus.Completed,
+        samples: samples,
+        stats: stats,
+        event_time: Option.None,
+        event_state: Option.None,
+    })
+}
+
+test "adaptive rk45 matches analytic exponential decay" {
+    let y0 = [2.0]
+    let sol = solve_ivp(&(|_t: f64, y: [f64]| List.from([-0.5 * y[0]])), 0.0, 4.0, y0[0..1])?
+    assert_eq(sol.status, OdeStatus.Completed)?
+    assert(sol.stats.accepted_steps > 0)?
+    let last = &sol.samples[sol.samples.len() - 1]
+    let expected = 2.0 * (-2.0).exp()
+    assert((last.y[0] - expected).abs() < 1e-6)?
+}
+
+test "adaptive rk45 matches harmonic oscillator and detects terminal event" {
+    // y0' = y1, y1' = -y0 with y(0) = [1, 0] => y(t) = [cos(t), -sin(t)]
+    let y0 = [1.0, 0.0]
+    let t_end = 3.141592653589793
+    let sol = solve_ivp(
+        &(|_t: f64, y: [f64]| List.from([y[1], -y[0]])),
+        0.0,
+        t_end,
+        y0[0..2],
+        OdeOptions {
+            rtol: 1e-8,
+            atol: 1e-10,
+            max_steps: 5000,
+            max_samples: 16,
+            min_step: 1e-12,
+            max_step: 0.5,
+            initial_step: 0.5,
+        },
+    )?
+    assert_eq(sol.status, OdeStatus.Completed)?
+    assert(sol.samples.len() <= 16)?
+    let last = &sol.samples[sol.samples.len() - 1]
+    assert((last.y[0] + 1.0).abs() < 1e-6)?
+    assert(last.y[1].abs() < 1e-6)?
+
+    // Event: first zero crossing of cos(t) at t = pi / 2.
+    let ev = solve_ivp_with_event(
+        &(|_t: f64, y: [f64]| List.from([y[1], -y[0]])),
+        &(|_t: f64, y: [f64]| y[0]),
+        0.0,
+        3.0,
+        y0[0..2],
+    )?
+    assert_eq(ev.status, OdeStatus.TerminatedByEvent)?
+    let pi_half = 1.5707963267948966
+    assert((ev.event_time.unwrap() - pi_half).abs() < 1e-6)?
+    let ev_y = ev.event_state.unwrap()
+    assert(ev_y[0].abs() < 1e-6)?
+    assert((ev_y[1] + 1.0).abs() < 1e-5)?
+}
+
+test "adaptive rk45 reports max steps reached and rejected steps" {
+    let y0 = [1.0]
+    let tight = solve_ivp(
+        &(|_t: f64, y: [f64]| List.from([-5.0 * y[0]])),
+        0.0,
+        2.0,
+        y0[0..1],
+        OdeOptions {
+            rtol: 1e-10,
+            atol: 1e-12,
+            max_steps: 2,
+            max_samples: 10,
+            min_step: 1e-12,
+            max_step: 1.0,
+            initial_step: 1.0,
+        },
+    )?
+    assert_eq(tight.status, OdeStatus.MaxStepsReached)?
+    assert(tight.stats.rejected_steps > 0)?
+}

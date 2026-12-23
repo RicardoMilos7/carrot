@@ -1,0 +1,763 @@
+//! Standard MIDI File (SMF 0 and SMF 1) reader, writer, and tempo map (issue #1877).
+//!
+//! Pure file-format support, intentionally separate from hardware MIDI I/O or audio synthesis.
+
+/// Errors returned when parsing or encoding a Standard MIDI File.
+///
+/// ```
+/// use midi
+/// let bad: [u8; 4] = [0, 0, 0, 0]
+/// assert(midi.MidiFile.from_bytes(bad[0..4]).is_err())
+/// ```
+error enum MidiError : Copy, Clone, Eq, Debug {
+    InvalidHeader "missing or malformed MThd header chunk",
+    UnsupportedFormat "only SMF format 0 and format 1 are supported",
+    UnsupportedDivision "SMPTE time division is not supported; use ticks per quarter note",
+    InvalidTrack "missing or malformed MTrk chunk",
+    InvalidVlq "malformed or overflowing variable-length quantity",
+    InvalidStatus "unexpected MIDI status byte or missing running status",
+    Truncated "unexpected end of MIDI data",
+    LimitExceeded "file exceeds configured track or event bounds",
+}
+
+/// Resource bounds for parsing untrusted Standard MIDI Files.
+///
+/// ```
+/// use midi
+/// let limits = midi.MidiLimits.default()
+/// assert(limits.max_events_per_track > 0)
+/// ```
+struct MidiLimits : Copy, Clone, Eq, Debug {
+    max_tracks: usize,
+    max_events_per_track: usize,
+    max_meta_bytes: usize,
+}
+
+MidiLimits {
+    /// Default bounds: 256 tracks, 250,000 events per track, 65,536 bytes per meta/SysEx event.
+    ///
+    /// ```
+    /// use midi
+    /// assert_eq(midi.MidiLimits.default().max_tracks, 256)
+    /// ```
+    fn default(): MidiLimits {
+        MidiLimits {
+            max_tracks: 256,
+            max_events_per_track: 250000,
+            max_meta_bytes: 65536,
+        }
+    }
+}
+
+/// SMF format type (0 = single track, 1 = synchronous multi-track).
+///
+/// ```
+/// use midi
+/// assert_eq(midi.SmfFormat.Format1, midi.SmfFormat.Format1)
+/// ```
+enum SmfFormat : Copy, Clone, Eq, Debug {
+    Format0,
+    Format1,
+}
+
+/// A decoded MIDI channel, meta, or SysEx event payload.
+///
+/// Unknown meta-events are preserved verbatim via `EventKind.Meta(meta_type, data)`.
+///
+/// ```
+/// use midi
+/// let ev = midi.EventKind.NoteOn(0, 60, 100)
+/// assert_eq(ev, midi.EventKind.NoteOn(0, 60, 100))
+/// ```
+enum EventKind : Clone, Eq, Debug {
+    NoteOff(u8, u8, u8),
+    NoteOn(u8, u8, u8),
+    PolyPressure(u8, u8, u8),
+    ControlChange(u8, u8, u8),
+    ProgramChange(u8, u8),
+    ChannelPressure(u8, u8),
+    PitchBend(u8, u16),
+    SetTempo(u32),
+    EndOfTrack,
+    Meta(u8, List<u8>),
+    SysEx(u8, List<u8>),
+}
+
+/// A single timed event within a MIDI track, carrying its delta time in ticks.
+///
+/// ```
+/// use midi
+/// let ev = midi.TrackEvent { delta_ticks: 480, kind: midi.EventKind.EndOfTrack }
+/// assert_eq(ev.delta_ticks, 480)
+/// ```
+struct TrackEvent : Clone, Eq, Debug {
+    delta_ticks: u32,
+    kind: EventKind,
+}
+
+/// One SMF track (`MTrk` chunk) containing ordered delta-timed events.
+///
+/// ```
+/// use midi
+/// let tr = midi.Track { events: List.from([midi.TrackEvent { delta_ticks: 0, kind: midi.EventKind.EndOfTrack }]) }
+/// assert_eq(tr.events.len(), 1)
+/// ```
+struct Track : Clone, Eq, Debug {
+    events: List<TrackEvent>,
+}
+
+/// A Standard MIDI File (SMF 0 or 1) with ticks-per-quarter-note division.
+///
+/// ```
+/// use midi
+/// let file = midi.MidiFile {
+///     format: midi.SmfFormat.Format0,
+///     ticks_per_quarter: 480,
+///     tracks: List.from([midi.Track { events: List.from([midi.TrackEvent { delta_ticks: 0, kind: midi.EventKind.EndOfTrack }]) }]),
+/// }
+/// let bytes = file.to_bytes()
+/// let parsed = midi.MidiFile.from_bytes(bytes.as_slice()).unwrap()
+/// assert_eq(parsed, file)
+/// ```
+struct MidiFile : Clone, Eq, Debug {
+    format: SmfFormat,
+    ticks_per_quarter: u16,
+    tracks: List<Track>,
+}
+
+/// One tempo segment starting at `tick` with `us_per_quarter` microseconds per quarter note.
+///
+/// ```
+/// use midi
+/// let c = midi.TempoChange { tick: 0, us_per_quarter: 500000 }
+/// assert_eq(c.us_per_quarter, 500000)
+/// ```
+struct TempoChange : Copy, Clone, Eq, Debug {
+    tick: u64,
+    us_per_quarter: u32,
+}
+
+/// Piecewise-constant tempo map for converting MIDI ticks to seconds and audio sample frames.
+///
+/// ```
+/// use midi
+/// let map = midi.TempoMap.from_changes(480, [midi.TempoChange { tick: 0, us_per_quarter: 500000 }][0..1])
+/// assert((map.tick_to_seconds(480) - 0.5).abs() < 1e-9)
+/// assert_eq(map.tick_to_sample(480, 48000), 24000)
+/// ```
+struct TempoMap : Clone, Eq, Debug {
+    ticks_per_quarter: u16,
+    changes: List<TempoChange>,
+}
+
+TempoMap {
+    /// Builds a sorted tempo map from tempo change points, defaulting to 120 BPM (`500000` us/qn) at tick 0.
+    ///
+    /// ```
+    /// use midi
+    /// let empty: [midi.TempoChange; 0] = []
+    /// let map = midi.TempoMap.from_changes(480, empty[0..0])
+    /// assert((map.tick_to_seconds(960) - 1.0).abs() < 1e-9)
+    /// ```
+    fn from_changes(ticks_per_quarter: u16, changes: [TempoChange]): TempoMap {
+        let mut sorted = List<TempoChange>.new()
+        for c in changes {
+            sorted.push(c)
+        }
+        // Stable insertion sort by tick.
+        let mut i: usize = 1
+        while i < sorted.len() {
+            let key = sorted[i]
+            let mut j = i
+            while j > 0 && sorted[j - 1].tick > key.tick {
+                sorted[j] = sorted[j - 1]
+                j = j - 1
+            }
+            sorted[j] = key
+            i = i + 1
+        }
+        // Collapse same-tick tempo changes (last wins) and ensure tick 0 has an entry.
+        let mut out = List<TempoChange>.new()
+        if sorted.len() == 0 || sorted[0].tick > 0 {
+            out.push(TempoChange { tick: 0, us_per_quarter: 500000 })
+        }
+        for c in sorted.iter() {
+            if out.len() > 0 && out[out.len() - 1].tick == c.tick {
+                out[out.len() - 1] = c
+            } else {
+                out.push(c)
+            }
+        }
+        TempoMap { ticks_per_quarter: ticks_per_quarter, changes: out }
+    }
+
+    /// Converts an absolute MIDI tick position to elapsed seconds.
+    ///
+    /// ```
+    /// use midi
+    /// let changes = [
+    ///     midi.TempoChange { tick: 0, us_per_quarter: 500000 },
+    ///     midi.TempoChange { tick: 480, us_per_quarter: 250000 },
+    /// ]
+    /// let map = midi.TempoMap.from_changes(480, changes[0..2])
+    /// assert((map.tick_to_seconds(960) - 0.75).abs() < 1e-9)
+    /// ```
+    fn tick_to_seconds(&self, tick: u64): f64 {
+        let tpq = self.ticks_per_quarter as f64
+        if tpq == 0.0 {
+            return 0.0
+        }
+        let mut seconds = 0.0
+        let mut i: usize = 0
+        while i < self.changes.len() {
+            let seg = self.changes[i]
+            if seg.tick >= tick {
+                break
+            }
+            let next_tick = if i + 1 < self.changes.len() && self.changes[i + 1].tick < tick {
+                self.changes[i + 1].tick
+            } else {
+                tick
+            }
+            let dticks = (next_tick - seg.tick) as f64
+            seconds = seconds + (dticks / tpq) * ((seg.us_per_quarter as f64) / 1000000.0)
+            i = i + 1
+        }
+        seconds
+    }
+
+    /// Converts an absolute MIDI tick position to a rounded sample index at `sample_rate` Hz.
+    ///
+    /// ```
+    /// use midi
+    /// let empty: [midi.TempoChange; 0] = []
+    /// let map = midi.TempoMap.from_changes(480, empty[0..0])
+    /// assert_eq(map.tick_to_sample(480, 44100), 22050)
+    /// ```
+    fn tick_to_sample(&self, tick: u64, sample_rate: u32): u64 {
+        let secs = self.tick_to_seconds(tick)
+        (secs * (sample_rate as f64)).round() as u64
+    }
+}
+
+priv fn read_u16_be(buf: [u8], pos: &mut usize): Result<u16, MidiError> {
+    let p = *pos
+    if p + 2 > buf.len() {
+        return Result.Err(MidiError.Truncated)
+    }
+    let v = ((buf[p] as u16) << 8) | (buf[p + 1] as u16)
+    *pos = p + 2
+    Result.Ok(v)
+}
+
+priv fn read_u32_be(buf: [u8], pos: &mut usize): Result<u32, MidiError> {
+    let p = *pos
+    if p + 4 > buf.len() {
+        return Result.Err(MidiError.Truncated)
+    }
+    let v = ((buf[p] as u32) << 24) | ((buf[p + 1] as u32) << 16) | ((buf[p + 2] as u32) << 8) | (buf[p + 3] as u32)
+    *pos = p + 4
+    Result.Ok(v)
+}
+
+priv fn read_vlq(buf: [u8], pos: &mut usize, end: usize): Result<u32, MidiError> {
+    let mut val: u32 = 0
+    let mut count: usize = 0
+    while true {
+        let p = *pos
+        if p >= end {
+            return Result.Err(MidiError.Truncated)
+        }
+        let b = buf[p]
+        *pos = p + 1
+        count = count + 1
+        if count > 4 {
+            return Result.Err(MidiError.InvalidVlq)
+        }
+        val = (val << 7) | ((b & 0x7f) as u32)
+        if (b & 0x80) == 0 {
+            return Result.Ok(val)
+        }
+    }
+    Result.Err(MidiError.InvalidVlq)
+}
+
+priv fn push_u16_be(out: &mut List<u8>, v: u16) {
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push((v & 0xff) as u8)
+}
+
+priv fn push_u32_be(out: &mut List<u8>, v: u32) {
+    out.push(((v >> 24) & 0xff) as u8)
+    out.push(((v >> 16) & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push((v & 0xff) as u8)
+}
+
+priv fn push_vlq(out: &mut List<u8>, value: u32) {
+    let mut buf: [u8; 4] = [0, 0, 0, 0]
+    let mut len: usize = 0
+    let mut v = value
+    buf[0] = (v & 0x7f) as u8
+    len = 1
+    v = v >> 7
+    while v > 0 {
+        buf[len] = ((v & 0x7f) as u8) | 0x80
+        len = len + 1
+        v = v >> 7
+    }
+    while len > 0 {
+        len = len - 1
+        out.push(buf[len])
+    }
+}
+
+priv fn read_byte(buf: [u8], pos: &mut usize, end: usize): Result<u8, MidiError> {
+    let p = *pos
+    if p >= end {
+        return Result.Err(MidiError.Truncated)
+    }
+    *pos = p + 1
+    Result.Ok(buf[p])
+}
+
+priv fn parse_track(buf: [u8], pos: &mut usize, end: usize, limits: MidiLimits): Result<Track, MidiError> {
+    let mut events = List<TrackEvent>.new()
+    let mut running_status: u8 = 0
+
+    while *pos < end {
+        if events.len() >= limits.max_events_per_track {
+            return Result.Err(MidiError.LimitExceeded)
+        }
+        let delta = read_vlq(buf, pos, end)?
+        let first = read_byte(buf, pos, end)?
+
+        let mut status: u8 = 0
+        let mut has_data0 = false
+        let mut data0: u8 = 0
+
+        if (first & 0x80) != 0 {
+            status = first
+            if status < 0xf0 {
+                running_status = status
+            } else {
+                running_status = 0
+            }
+        } else {
+            if running_status == 0 {
+                return Result.Err(MidiError.InvalidStatus)
+            }
+            status = running_status
+            has_data0 = true
+            data0 = first
+        }
+
+        if status == 0xff {
+            let meta_type = read_byte(buf, pos, end)?
+            let mlen = read_vlq(buf, pos, end)? as usize
+            if mlen > limits.max_meta_bytes {
+                return Result.Err(MidiError.LimitExceeded)
+            }
+            if *pos + mlen > end {
+                return Result.Err(MidiError.Truncated)
+            }
+            let start = *pos
+            *pos = start + mlen
+            if meta_type == 0x2f && mlen == 0 {
+                events.push(TrackEvent { delta_ticks: delta, kind: EventKind.EndOfTrack })
+            } else if meta_type == 0x51 && mlen == 3 {
+                let us = ((buf[start] as u32) << 16) | ((buf[start + 1] as u32) << 8) | (buf[start + 2] as u32)
+                events.push(TrackEvent { delta_ticks: delta, kind: EventKind.SetTempo(us) })
+            } else {
+                let mut payload = List<u8>.with_capacity(mlen)
+                let mut k: usize = 0
+                while k < mlen {
+                    payload.push(buf[start + k])
+                    k = k + 1
+                }
+                events.push(TrackEvent { delta_ticks: delta, kind: EventKind.Meta(meta_type, payload) })
+            }
+        } else if status == 0xf0 || status == 0xf7 {
+            let slen = read_vlq(buf, pos, end)? as usize
+            if slen > limits.max_meta_bytes {
+                return Result.Err(MidiError.LimitExceeded)
+            }
+            if *pos + slen > end {
+                return Result.Err(MidiError.Truncated)
+            }
+            let start = *pos
+            *pos = start + slen
+            let mut payload = List<u8>.with_capacity(slen)
+            let mut k: usize = 0
+            while k < slen {
+                payload.push(buf[start + k])
+                k = k + 1
+            }
+            events.push(TrackEvent { delta_ticks: delta, kind: EventKind.SysEx(status, payload) })
+        } else {
+            let hi = status & 0xf0
+            let ch = status & 0x0f
+            let d1 = if has_data0 { data0 } else { read_byte(buf, pos, end)? }
+            if hi == 0x80 {
+                let d2 = read_byte(buf, pos, end)?
+                events.push(TrackEvent { delta_ticks: delta, kind: EventKind.NoteOff(ch, d1, d2) })
+            } else if hi == 0x90 {
+                let d2 = read_byte(buf, pos, end)?
+                events.push(TrackEvent { delta_ticks: delta, kind: EventKind.NoteOn(ch, d1, d2) })
+            } else if hi == 0xa0 {
+                let d2 = read_byte(buf, pos, end)?
+                events.push(TrackEvent { delta_ticks: delta, kind: EventKind.PolyPressure(ch, d1, d2) })
+            } else if hi == 0xb0 {
+                let d2 = read_byte(buf, pos, end)?
+                events.push(TrackEvent { delta_ticks: delta, kind: EventKind.ControlChange(ch, d1, d2) })
+            } else if hi == 0xc0 {
+                events.push(TrackEvent { delta_ticks: delta, kind: EventKind.ProgramChange(ch, d1) })
+            } else if hi == 0xd0 {
+                events.push(TrackEvent { delta_ticks: delta, kind: EventKind.ChannelPressure(ch, d1) })
+            } else if hi == 0xe0 {
+                let d2 = read_byte(buf, pos, end)?
+                let bend = ((d2 as u16) << 7) | ((d1 & 0x7f) as u16)
+                events.push(TrackEvent { delta_ticks: delta, kind: EventKind.PitchBend(ch, bend) })
+            } else {
+                return Result.Err(MidiError.InvalidStatus)
+            }
+        }
+    }
+
+    Result.Ok(Track { events: events })
+}
+
+MidiFile {
+    /// Parses a Standard MIDI File (SMF 0 or 1) from raw bytes.
+    ///
+    /// Handles running status, multiple tracks, tempo meta-events, and preserves unknown
+    /// meta-events and SysEx payloads.
+    ///
+    /// ```
+    /// use midi
+    /// let mf = midi.MidiFile {
+    ///     format: midi.SmfFormat.Format1,
+    ///     ticks_per_quarter: 480,
+    ///     tracks: List.from([midi.Track { events: List.from([midi.TrackEvent { delta_ticks: 0, kind: midi.EventKind.EndOfTrack }]) }]),
+    /// }
+    /// let roundtrip = midi.MidiFile.from_bytes(mf.to_bytes().as_slice()).unwrap()
+    /// assert_eq(roundtrip.ticks_per_quarter, 480)
+    /// ```
+    fn from_bytes(bytes: [u8], limits: MidiLimits = MidiLimits.default()): Result<MidiFile, MidiError> {
+        if bytes.len() < 14 {
+            return Result.Err(MidiError.InvalidHeader)
+        }
+        // "MThd"
+        if bytes[0] != 77 || bytes[1] != 84 || bytes[2] != 104 || bytes[3] != 100 {
+            return Result.Err(MidiError.InvalidHeader)
+        }
+        let mut pos: usize = 4
+        let hdr_len = read_u32_be(bytes, &mut pos)? as usize
+        if hdr_len < 6 || pos + hdr_len > bytes.len() {
+            return Result.Err(MidiError.InvalidHeader)
+        }
+        let fmt_raw = read_u16_be(bytes, &mut pos)?
+        let format = if fmt_raw == 0 {
+            SmfFormat.Format0
+        } else if fmt_raw == 1 {
+            SmfFormat.Format1
+        } else {
+            return Result.Err(MidiError.UnsupportedFormat)
+        }
+        let ntracks = read_u16_be(bytes, &mut pos)? as usize
+        if ntracks > limits.max_tracks {
+            return Result.Err(MidiError.LimitExceeded)
+        }
+        let division = read_u16_be(bytes, &mut pos)?
+        if (division & 0x8000) != 0 || division == 0 {
+            return Result.Err(MidiError.UnsupportedDivision)
+        }
+        // Skip any extra header bytes beyond the standard 6 bytes.
+        pos = 8 + hdr_len
+
+        let mut tracks = List<Track>.with_capacity(ntracks)
+        let mut t: usize = 0
+        while t < ntracks {
+            if pos + 8 > bytes.len() {
+                return Result.Err(MidiError.Truncated)
+            }
+            // "MTrk"
+            if bytes[pos] != 77 || bytes[pos + 1] != 84 || bytes[pos + 2] != 114 || bytes[pos + 3] != 107 {
+                return Result.Err(MidiError.InvalidTrack)
+            }
+            pos = pos + 4
+            let trk_len = read_u32_be(bytes, &mut pos)? as usize
+            if pos + trk_len > bytes.len() {
+                return Result.Err(MidiError.Truncated)
+            }
+            let trk_end = pos + trk_len
+            tracks.push(parse_track(bytes, &mut pos, trk_end, limits)?)
+            pos = trk_end
+            t = t + 1
+        }
+
+        Result.Ok(MidiFile {
+            format: format,
+            ticks_per_quarter: division,
+            tracks: tracks,
+        })
+    }
+
+    /// Serializes this `MidiFile` to Standard MIDI File bytes.
+    ///
+    /// ```
+    /// use midi
+    /// let mf = midi.MidiFile {
+    ///     format: midi.SmfFormat.Format0,
+    ///     ticks_per_quarter: 480,
+    ///     tracks: List<midi.Track>.new(),
+    /// }
+    /// assert_eq(mf.to_bytes().len(), 14)
+    /// ```
+    fn to_bytes(&self): List<u8> {
+        let mut out = List<u8>.new()
+        // "MThd"
+        out.push(77)
+        out.push(84)
+        out.push(104)
+        out.push(100)
+        push_u32_be(&mut out, 6)
+        let fmt_num: u16 = match self.format {
+            SmfFormat.Format0 => 0,
+            SmfFormat.Format1 => 1,
+        }
+        push_u16_be(&mut out, fmt_num)
+        push_u16_be(&mut out, self.tracks.len() as u16)
+        push_u16_be(&mut out, self.ticks_per_quarter)
+
+        for track in self.tracks.iter() {
+            let mut body = List<u8>.new()
+            for ev in track.events.iter() {
+                push_vlq(&mut body, ev.delta_ticks)
+                match ev.kind {
+                    EventKind.NoteOff(ch, k, v) => {
+                        body.push(0x80 | (ch & 0x0f))
+                        body.push(k & 0x7f)
+                        body.push(v & 0x7f)
+                    }
+                    EventKind.NoteOn(ch, k, v) => {
+                        body.push(0x90 | (ch & 0x0f))
+                        body.push(k & 0x7f)
+                        body.push(v & 0x7f)
+                    }
+                    EventKind.PolyPressure(ch, k, v) => {
+                        body.push(0xa0 | (ch & 0x0f))
+                        body.push(k & 0x7f)
+                        body.push(v & 0x7f)
+                    }
+                    EventKind.ControlChange(ch, c, v) => {
+                        body.push(0xb0 | (ch & 0x0f))
+                        body.push(c & 0x7f)
+                        body.push(v & 0x7f)
+                    }
+                    EventKind.ProgramChange(ch, p) => {
+                        body.push(0xc0 | (ch & 0x0f))
+                        body.push(p & 0x7f)
+                    }
+                    EventKind.ChannelPressure(ch, v) => {
+                        body.push(0xd0 | (ch & 0x0f))
+                        body.push(v & 0x7f)
+                    }
+                    EventKind.PitchBend(ch, bend) => {
+                        body.push(0xe0 | (ch & 0x0f))
+                        body.push((bend & 0x7f) as u8)
+                        body.push(((bend >> 7) & 0x7f) as u8)
+                    }
+                    EventKind.SetTempo(us) => {
+                        body.push(0xff)
+                        body.push(0x51)
+                        body.push(3)
+                        body.push(((us >> 16) & 0xff) as u8)
+                        body.push(((us >> 8) & 0xff) as u8)
+                        body.push((us & 0xff) as u8)
+                    }
+                    EventKind.EndOfTrack => {
+                        body.push(0xff)
+                        body.push(0x2f)
+                        body.push(0)
+                    }
+                    EventKind.Meta(mt, data) => {
+                        body.push(0xff)
+                        body.push(mt)
+                        push_vlq(&mut body, data.len() as u32)
+                        for b in data.iter() {
+                            body.push(b)
+                        }
+                    }
+                    EventKind.SysEx(tag, data) => {
+                        body.push(tag)
+                        push_vlq(&mut body, data.len() as u32)
+                        for b in data.iter() {
+                            body.push(b)
+                        }
+                    }
+                }
+            }
+            // "MTrk"
+            out.push(77)
+            out.push(84)
+            out.push(114)
+            out.push(107)
+            push_u32_be(&mut out, body.len() as u32)
+            for b in body.iter() {
+                out.push(b)
+            }
+        }
+        out
+    }
+
+    /// Extracts a `TempoMap` from all `SetTempo` meta-events across tracks.
+    ///
+    /// ```
+    /// use midi
+    /// let mf = midi.MidiFile {
+    ///     format: midi.SmfFormat.Format0,
+    ///     ticks_per_quarter: 480,
+    ///     tracks: List.from([midi.Track {
+    ///         events: List.from([
+    ///             midi.TrackEvent { delta_ticks: 0, kind: midi.EventKind.SetTempo(500000) },
+    ///             midi.TrackEvent { delta_ticks: 480, kind: midi.EventKind.SetTempo(250000) },
+    ///             midi.TrackEvent { delta_ticks: 480, kind: midi.EventKind.EndOfTrack },
+    ///         ]),
+    ///     }]),
+    /// }
+    /// let map = mf.tempo_map()
+    /// assert((map.tick_to_seconds(960) - 0.75).abs() < 1e-9)
+    /// ```
+    fn tempo_map(&self): TempoMap {
+        let mut changes = List<TempoChange>.new()
+        for track in self.tracks.iter() {
+            let mut tick: u64 = 0
+            for ev in track.events.iter() {
+                tick = tick + (ev.delta_ticks as u64)
+                match ev.kind {
+                    EventKind.SetTempo(us) => changes.push(TempoChange { tick: tick, us_per_quarter: us }),
+                    _ => {}
+                }
+            }
+        }
+        TempoMap.from_changes(self.ticks_per_quarter, changes.as_slice())
+    }
+}
+
+test "smf 1 multi-track roundtrip preserves unknown metadata and tempo map" {
+    let custom_meta = List.from([0x41 as u8, 0x42, 0x43])
+    let conductor = Track {
+        events: List.from([
+            TrackEvent { delta_ticks: 0, kind: EventKind.SetTempo(500000) },
+            TrackEvent { delta_ticks: 0, kind: EventKind.Meta(0x7f, custom_meta) },
+            TrackEvent { delta_ticks: 480, kind: EventKind.SetTempo(250000) },
+            TrackEvent { delta_ticks: 480, kind: EventKind.EndOfTrack },
+        ]),
+    }
+    let notes = Track {
+        events: List.from([
+            TrackEvent { delta_ticks: 0, kind: EventKind.NoteOn(0, 60, 100) },
+            TrackEvent { delta_ticks: 480, kind: EventKind.NoteOff(0, 60, 64) },
+            TrackEvent { delta_ticks: 0, kind: EventKind.EndOfTrack },
+        ]),
+    }
+    let file = MidiFile {
+        format: SmfFormat.Format1,
+        ticks_per_quarter: 480,
+        tracks: List.from([conductor, notes]),
+    }
+
+    let bytes = file.to_bytes()
+    let parsed = MidiFile.from_bytes(bytes.as_slice())?
+    assert_eq(parsed, file)?
+
+    let map = parsed.tempo_map()
+    assert((map.tick_to_seconds(480) - 0.5).abs() < 1e-9)?
+    assert((map.tick_to_seconds(960) - 0.75).abs() < 1e-9)?
+    assert_eq(map.tick_to_sample(960, 48000), 36000)?
+}
+
+test "smf 0 running status and malformed length rejection" {
+    // Hand-built SMF 0 with running status (two NoteOn events sharing 0x90).
+    let raw: [u8; 32] = [
+        77,
+        84,
+        104,
+        100,
+        0,
+        0,
+        0,
+        6,
+        0,
+        0,
+        0,
+        1,
+        0x01,
+        0xe0,
+        77,
+        84,
+        114,
+        107,
+        0,
+        0,
+        0,
+        10,
+        0x00,
+        0x90,
+        60,
+        100,
+        0x40,
+        64,
+        90,
+        0x00,
+        0xff,
+        0x2f,
+    ]
+    // Missing trailing 0x00 length byte on EndOfTrack -> truncated.
+    assert_eq(MidiFile.from_bytes(raw[0..32]).unwrap_err(), MidiError.Truncated)?
+
+    // Fix track length to 11 and add the 0x00 length byte.
+    let valid: [u8; 33] = [
+        77,
+        84,
+        104,
+        100,
+        0,
+        0,
+        0,
+        6,
+        0,
+        0,
+        0,
+        1,
+        0x01,
+        0xe0,
+        77,
+        84,
+        114,
+        107,
+        0,
+        0,
+        0,
+        11,
+        0x00,
+        0x90,
+        60,
+        100,
+        0x40,
+        64,
+        90,
+        0x00,
+        0xff,
+        0x2f,
+        0x00,
+    ]
+    let mf = MidiFile.from_bytes(valid[0..33])?
+    assert_eq(mf.format, SmfFormat.Format0)?
+    assert_eq(mf.tracks[0].events.len(), 3)?
+    assert_eq(mf.tracks[0].events[0].kind, EventKind.NoteOn(0, 60, 100))?
+    assert_eq(mf.tracks[0].events[1].delta_ticks, 64)?
+    assert_eq(mf.tracks[0].events[1].kind, EventKind.NoteOn(0, 64, 90))?
+    assert_eq(mf.tracks[0].events[2].kind, EventKind.EndOfTrack)?
+}

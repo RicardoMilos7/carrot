@@ -64,6 +64,8 @@ struct CheckArgs {
     diagnostics: DiagnosticOptions,
     explain_ownership: bool,
     explain: bool,
+    /// `--emit-index <path>`: write a versioned semantic index JSON (issue #1892); `-` writes to stdout.
+    emit_index: Option<PathBuf>,
     function: Option<String>,
     /// `--format`: `human`/`text` or `json`, for `--print-instances` and `--explain-ownership`.
     format: Option<OwnershipFormat>,
@@ -157,6 +159,10 @@ fn parse(argv: &[String]) -> Result<CheckArgs, String> {
                     .filter(|n| *n > 0)
                     .ok_or_else(|| format!("`--const-steps` needs a positive number of steps, got `{value}`"))?;
                 args.const_steps = Some(steps);
+            }
+            "--emit-index" => {
+                let value = option_value(&mut it, inline, "--emit-index", "a path")?;
+                args.emit_index = Some(PathBuf::from(value));
             }
             _ if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
             _ if target.is_none() => target = Some(PathBuf::from(a)),
@@ -462,6 +468,7 @@ fn check_one_bin(
         && !args.print_instances
         && !args.explain_ownership
         && !args.explain
+        && args.emit_index.is_none()
         && !args.verbose
         && args.cross.is_none()
         && args.features.is_default()
@@ -481,15 +488,19 @@ fn check_one_bin(
     } else {
         crate::front_end_bin(target, options, &SourceOverrides::new(), bin)
     };
-    let front = match opened {
+    let mut front = match opened {
         Ok(front) => front,
         Err(code) => return code,
     };
     let stats = CheckStats { files: source_files(&front).count(), started };
-    // The JSON format ends with the check summary (CK12), so nothing may follow it on standard error: the trace of
-    // `--explain` is text, and the JSON diagnostics already carry its rule ID, help, and related locations.
+    // The JSON format ends with the check summary (CK12), so nothing may follow it on standard error.
+    // When `--explain` is passed with `--diagnostic-format json`, attach structured causal ownership traces
+    // (`ownership_trace`) to memory diagnostics (issue #1891); when omitted, base JSON is unchanged.
     let json = args.diagnostics.format == DiagnosticFormat::Json;
     if front.diags.has_errors() {
+        if args.explain && json {
+            attach_ownership_traces(&mut front);
+        }
         report_errors("check", label, &front.diags, &front.sources, &args.diagnostics, Some(stats));
         if args.explain && !json {
             explain_memory(&front);
@@ -503,6 +514,13 @@ fn check_one_bin(
     let shown = print_warnings(&front.diags, &front.sources, &args.diagnostics, options.report_clean);
     if json {
         eprint!("{}", check_summary_json(&front.diags, shown, args.diagnostics.error_limit, stats));
+    }
+    if let Some(ref index_path) = args.emit_index
+        && let Err(message) = emit_semantic_index(target, options, index_path)
+    {
+        eprintln!("error: {message}");
+        crate::forget_on_exit(front);
+        return ExitCode::from(1);
     }
     if args.print_instances {
         let program = front.program.as_ref().expect("no errors means checking produced a program");
@@ -945,6 +963,122 @@ fn trace_step(function: &Function, event: &carrot_tir::OwnershipEvent) -> Option
         carrot_tir::OwnershipEventKind::Clone { .. } => format!("cloned `{place}`"),
         _ => return None,
     })
+}
+
+fn event_kind_name(kind: &carrot_tir::OwnershipEventKind) -> &'static str {
+    match kind {
+        carrot_tir::OwnershipEventKind::Declare => "declare",
+        carrot_tir::OwnershipEventKind::Move { .. } => "move",
+        carrot_tir::OwnershipEventKind::Copy => "copy",
+        carrot_tir::OwnershipEventKind::BorrowRead => "borrow_read",
+        carrot_tir::OwnershipEventKind::BorrowMut => "borrow_mut",
+        carrot_tir::OwnershipEventKind::Clone { .. } => "clone",
+        carrot_tir::OwnershipEventKind::Drop { .. } => "drop",
+        _ => "event",
+    }
+}
+
+/// Attaches structured causal [`carrot_diag::OwnershipTrace`] data to memory-rule diagnostics (issue #1891).
+fn attach_ownership_traces(front: &mut FrontEnd) {
+    let Some(program) = front.program.as_ref() else { return };
+    for diagnostic in front.diags.iter_mut() {
+        let Some(rule) = memory_rule(diagnostic.code.0) else { continue };
+        let function = innermost(program, diagnostic.span);
+        let local = message_local(&diagnostic.message)
+            .map(str::to_string)
+            .or_else(|| function.and_then(|f| event_local_at(f, diagnostic.span)));
+        let mut steps = Vec::new();
+        let mut traced_spans = Vec::new();
+        let mut last_id: Option<String> = None;
+
+        if let (Some(function), Some(local_name)) = (function, local.as_deref()) {
+            for event in &function.memory.events {
+                if event.span.lo > diagnostic.span.lo {
+                    break;
+                }
+                if event.span == diagnostic.span && diagnostic.code.0 == "E0100" {
+                    continue;
+                }
+                let name = event.local.and_then(|id| function.locals.get(id.0)).map(|l| l.name.as_str());
+                if name != Some(local_name) {
+                    continue;
+                }
+                let Some(text) = trace_step(function, event) else { continue };
+                let id = format!("step-{}", steps.len() + 1);
+                steps.push(carrot_diag::OwnershipTraceStep {
+                    id: id.clone(),
+                    kind: event_kind_name(&event.kind).to_string(),
+                    symbol: Some(local_name.to_string()),
+                    message: text,
+                    span: Some(event.span),
+                    caused_by: last_id.clone(),
+                });
+                last_id = Some(id);
+                traced_spans.push(event.span);
+            }
+        }
+        for note in &diagnostic.notes {
+            if note.span.is_some_and(|span| traced_spans.contains(&span)) {
+                continue;
+            }
+            let id = format!("step-{}", steps.len() + 1);
+            steps.push(carrot_diag::OwnershipTraceStep {
+                id: id.clone(),
+                kind: "note".to_string(),
+                symbol: local.clone(),
+                message: note.message.clone(),
+                span: note.span,
+                caused_by: last_id.clone(),
+            });
+            last_id = Some(id);
+        }
+        let final_id = format!("step-{}", steps.len() + 1);
+        steps.push(carrot_diag::OwnershipTraceStep {
+            id: final_id,
+            kind: "error".to_string(),
+            symbol: local.clone(),
+            message: diagnostic.message.clone(),
+            span: Some(diagnostic.span),
+            caused_by: last_id,
+        });
+        diagnostic.ownership_trace = Some(carrot_diag::OwnershipTrace {
+            schema_version: 1,
+            rule: format!("spec/memory-rules.md {rule}"),
+            symbol: local,
+            steps,
+        });
+    }
+}
+
+/// Builds and writes a versioned semantic index JSON for `target` (issue #1892).
+fn emit_semantic_index(target: &Path, options: &CompileOptions, out_path: &Path) -> Result<(), String> {
+    let query_opts = carrot_query::Options {
+        mode: options.mode,
+        release: !options.profile.debug_assertions,
+        jobs: options.jobs,
+        ..Default::default()
+    };
+    let mut db = carrot_query::Db::open(target, query_opts).map_err(|e| e.to_string())?;
+    let analysis = db.analyze().map_err(|_| "semantic index analysis was cancelled".to_string())?;
+    let package_root = if target.is_dir() { Some(target) } else { target.parent() };
+    let package_name = target
+        .file_stem()
+        .or_else(|| target.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "package".to_string());
+    let index = carrot_query::index::build_index(&db, &analysis, &package_name, package_root);
+    let json_text = format!("{}\n", index.to_json());
+    if out_path == Path::new("-") {
+        print!("{json_text}");
+    } else {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
+        }
+        std::fs::write(out_path, json_text).map_err(|e| format!("cannot write `{}`: {e}", out_path.display()))?;
+    }
+    Ok(())
 }
 
 fn explain_memory(front: &FrontEnd) {

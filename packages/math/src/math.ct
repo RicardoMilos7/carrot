@@ -2,6 +2,7 @@ use dyn_matrix.DynMatrix
 use graphics.{GraphicsMathError, Mat4f, Quatf, Vec3f}
 use matrix.Matrix
 use num.{approx_eq, binomial, bisect, factorial, gcd, is_prime, lcm, lerp, mod_pow, poly_eval, simpson}
+use ode.{OdeError, OdeOptions, OdeSample, OdeSolution, OdeStats, OdeStatus, solve_ivp, solve_ivp_with_event}
 use signal.{
     CompensatedSum,
     Complex,
@@ -17,6 +18,7 @@ use signal.{
     real_fft,
     window,
 }
+use sparse.{CgOptions, CgReport, CsrMatrix, SparseError, Triplet, conjugate_gradient}
 use special.{gamma, ln_gamma}
 use stats.{
     correlation,

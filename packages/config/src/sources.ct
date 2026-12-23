@@ -670,7 +670,7 @@ priv fn parse_dotenv_source(text: str, source_name: str, is_file: bool): Result<
 /// # use config.sources.{parse_str}
 /// let node = parse_str("\"雪\"", Format.Json, "settings", false).unwrap()
 /// match node.value {
-///     ConfigValue.Str(s) => assert_eq(s.as_str(), "雪")?,
+///     ConfigValue.Str(s) => assert_eq(s.as_str(), "雪"),
 ///     _ => panic("expected a string"),
 /// }
 /// assert_eq(node.origin.source.as_str(), "settings")

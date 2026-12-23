@@ -1,0 +1,57 @@
+========================================
+Generic structs, functions, and where clauses
+========================================
+
+struct Box<T> {
+    value: T,
+}
+
+fn pair<A, B>(a: A, b: B): (A, B) where A: Clone {
+    (a, b)
+}
+
+----------------------------------------
+
+(source_file
+  (type_declaration
+    (identifier))
+  (identifier)
+  (block
+    (identifier)
+    (identifier))
+  (function_declaration
+    (identifier))
+  (identifier)
+  (identifier)
+  (parenthesized
+    (identifier)
+    (identifier)
+    (identifier)
+    (identifier))
+  (parenthesized
+    (identifier)
+    (identifier))
+  (identifier)
+  (identifier)
+  (block
+    (parenthesized
+      (identifier)
+      (identifier))))
+
+========================================
+Incomplete generic parameter list
+========================================
+
+struct Broken<T, {
+    x: i32,
+}
+
+----------------------------------------
+
+(source_file
+  (type_declaration
+    (identifier))
+  (identifier)
+  (block
+    (identifier)
+    (identifier)))

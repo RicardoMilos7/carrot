@@ -188,7 +188,7 @@ fn finish(cx: &Ctx, mut findings: Vec<Finding>) -> Diagnostics {
         if level == Level::Allow {
             continue;
         }
-        if suppressions.get(&finding.span.file).is_some_and(|s| s.covers(finding.lint, finding.span)) {
+        if suppressions.get_mut(&finding.span.file).is_some_and(|s| s.covers(finding.lint, finding.span)) {
             continue;
         }
         let code = carrot_diag::Code(finding.lint.code());
@@ -201,6 +201,12 @@ fn finish(cx: &Ctx, mut findings: Vec<Finding>) -> Diagnostics {
         }
         for fix in finding.fixes {
             d.suggest_safe(fix.span, fix.message, fix.replacement);
+        }
+    }
+    let current_version = env!("CARGO_PKG_VERSION");
+    for source in &cx.input.files {
+        if let Some(sup) = suppressions.get(&source.file) {
+            sup.report_expectations(current_version, &mut problems);
         }
     }
     for d in problems.into_vec() {
