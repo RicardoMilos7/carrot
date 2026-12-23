@@ -951,6 +951,80 @@ fn direct_and_legacy_archive_policies_rebuild_parity_instead_of_reusing_the_wron
     }
 }
 
+/// A changed library gets a new archive recipe. Its unchanged codegen members, unlike its
+/// input-dependent member, can be reused by an independent compiler process.
+#[test]
+fn edited_dependency_reuses_verified_members_and_repairs_corruption() {
+    let t = TempDir::new("backing-members");
+    t.write("base/carrot.toml", "[package]\nname=\"base\"\nversion=\"0.1.0\"\nedition=\"2027\"\n");
+    t.write(
+        "app/carrot.toml",
+        "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2027\"\n[dependencies]\nbase={path=\"../base\"}\n",
+    );
+    t.write("app/src/main.ct", "use base.k0\nfn main() { println(k0(17).to_string()) }\n");
+    let binary = t.0.join(if cfg!(windows) { "out.exe" } else { "out" });
+    let build = |delta: i32, home: &str| {
+        let mut m = String::new();
+        for i in 0..96 {
+            m.push_str(&format!("fn k{i}(n: i32): i32 {{\n    let mut a = n + {}\n", if i == 0 { delta } else { 0 }));
+            for k in 0..32 {
+                m.push_str(&format!("    a = a ^ {}\n", (i + k) % 32));
+            }
+            m.push_str("    a\n}\n");
+        }
+        t.write("base/src/base.ct", &m);
+        let out = Command::new(env!("CARGO_BIN_EXE_carrot"))
+            .current_dir(&t.0)
+            .env("CARROT_HOME", t.0.join(home))
+            .env("CARROT_TARGET_DIR", t.0.join(format!("{home}-target")))
+            .env("CARROT_TRACE_ARCHIVE_OBJECTS", "1")
+            .env_remove("CARROT_MAKE_BUNDLE")
+            .env_remove("CARROT_STD_CACHE_DIR")
+            .env_remove("CARROT_NO_LIBRARY_CODE")
+            .env_remove("CARROT_NO_STD_CACHE")
+            .env_remove("CARROT_DIRECT_ARCHIVES")
+            .env_remove("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES")
+            .env_remove("CARROT_WHOLE_MODULE")
+            .args(["build", "--offline", "--backend", "llvm", "-j1", "-v", "app", "-o"])
+            .arg(&binary)
+            .output()
+            .unwrap();
+        let log = text(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        assert!(log.contains("direct archive `base`"), "{log}");
+        assert_eq!(run(&binary), format!("{}\n", 17 + delta));
+        log.lines().filter_map(|line| line.strip_prefix("archive member hit ").map(str::to_string)).collect::<Vec<_>>()
+    };
+    assert!(build(0, "warm").is_empty());
+    let reused = build(1, "warm");
+    assert!(!reused.is_empty(), "private-body edit reused no archive member");
+    let archives = t.0.join("warm/cache/std/libraries");
+    let base_key = carrot_sha256::hex(b"base");
+    let entries = archives.join("archive-members-v1").join(&base_key[..16]);
+    let entry = entries.join(format!("{}.cobj", reused[0]));
+    let valid = fs::read(&entry).unwrap();
+    let mut broken = valid.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(&entry, broken).unwrap();
+    assert!(!build(2, "warm").contains(&reused[0]), "damaged object reached archive assembly");
+    assert_eq!(fs::read(&entry).unwrap(), valid, "valid bytes not republished");
+    assert!(build(2, "fresh").is_empty());
+    let fresh = fs::read_dir(t.0.join("fresh/cache/std/libraries"))
+        .unwrap()
+        .flatten()
+        .map(|f| f.path())
+        .find(|f| {
+            f.file_name().unwrap().to_string_lossy().starts_with("base-")
+                && matches!(f.extension().and_then(|e| e.to_str()), Some("a" | "lib"))
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read(archives.join(fresh.file_name().unwrap())).unwrap(),
+        fs::read(fresh).unwrap(),
+        "warm and fresh archive bytes differ"
+    );
+}
+
 /// Building the runtime for distribution is different from building the throwaway executable:
 /// success with an alternate backend is not evidence that any package archives were emitted.
 #[cfg(all(feature = "cranelift", target_os = "linux", target_arch = "x86_64"))]

@@ -163,6 +163,41 @@ mod tests {
     }
 
     #[test]
+    fn shared_archive_members_reject_swapped_corrupt_truncated_and_oversized_entries() {
+        let dir = scratch("archive-backing");
+        let cache = ObjectCache::archive_members(dir.join("backing"), "compiler".into());
+        let (key, wrong) = ("1".repeat(64), "2".repeat(64));
+        let source = dir.join("in.o");
+        let result = dir.join("out.o");
+        std::fs::write(&source, b"object").unwrap();
+        cache.store(&key, &source);
+        assert!(cache.fetch(&key, &result));
+        assert_eq!(std::fs::read(&result).unwrap(), b"object");
+        std::fs::copy(cache.path(&key, "cobj"), cache.path(&wrong, "cobj")).unwrap();
+        assert!(!cache.fetch(&wrong, &result));
+        assert!(!result.exists());
+        let path = cache.path(&key, "cobj");
+        let valid = std::fs::read(&path).unwrap();
+        let mut damaged = valid.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        for bad in [&damaged[..], &valid[..valid.len() - 1], &valid[..9], &[]] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(!cache.fetch(&key, &result));
+            assert!(!result.exists());
+        }
+        cache.store(&key, &source);
+        assert_eq!(std::fs::read(&path).unwrap(), valid);
+        std::fs::File::create(&source).unwrap().set_len(9 * 1024 * 1024).unwrap();
+        let large = "3".repeat(64);
+        cache.store(&large, &source);
+        assert!(!cache.fetch(&large, &result));
+        cache.prune(&HashSet::from([key.clone()]));
+        assert!(path.is_file());
+        assert!(!cache.path(&wrong, "cobj").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_unwritable_cache_is_a_miss() {
         let dir = scratch("blocked");
         std::fs::write(dir.join("objects"), "a file where the directory belongs").unwrap();
