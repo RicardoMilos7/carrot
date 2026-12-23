@@ -326,7 +326,21 @@ metadata-dependent computation (such as a record size), or an unaccounted callee
 policy, or step budget cannot inherit a success from another context. When the query budget is exhausted or the
 incremental file is absent, damaged, or incompatible, normal interpretation is the fallback.
 
+Built-in `Debug`, `Serialize` and `Deserialize` generate ordinary implementation source. A bounded
+query can reuse the parse of that exact generated text after unrelated declarations change, even
+across processes. It reattaches every generated span to the *current* derive site; attribute
+validation, name resolution, type checking and diagnostics still run on the current program.
+Another generated field, variant or serialization policy is another key, not a match. A derive with
+too little work to cache, an oversized impl, a saturated budget or incompatible `.ctincr` takes
+the normal parser. The table retains at most 128 entries / 1 MiB per database (source keys and trees
+combined), and a zero retention budget bypasses it. This is not a cache of arbitrary user macros.
+
 **QL15. Stable identities on declaration edits.** A plain non-generic free function can keep its checked body across unrelated additions, removals and reorderings: free functions, imports, scalar-field structs/enums, simple type aliases, constants and unannotated interface or implementation declarations. Its body may use scalar operations, direct calls (including import aliases), plain record field reads, simple locals, and named scalar literal constants. Entries cover the exact function text and qualified identity, package/edition/target, each resolved callee and its signature, each referenced literal constant, and the ownership, field/variant layout and visibility of each nominal type. An unqualified local binding additionally depends on its name not becoming a global constant pattern. On replay, function and constant slots and nominal types in every local, return and expression are rebound by qualified identity. Source positions are relocated to the current declaration.
+
+A free function that only forwards a named primitive reference also keeps its portable typed body.
+This preserves the type check, not the old return-origin or mutation summary: memory checking
+still propagates a changed callee summary through every affected forwarding call before accepting
+any caller's borrows. Opaque accesses and compound borrowed types take the strict path.
 
 The checksummed incremental file keeps up to 512 bodies of at most 32 KiB. Changed dependencies invalidate their consumers. When resolution may consult an untracked impl, derive, generated code, embedded file, non-literal constant, registry entry, or memory summary, the ordinary strict cache and full checks remain the fallback. No diagnostics, closures or source-line values are replayed through this path. An unavailable or corrupt proof is a miss, never an error or permission to ignore a diagnostic.
 

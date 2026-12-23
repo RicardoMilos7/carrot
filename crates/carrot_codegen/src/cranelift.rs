@@ -660,18 +660,18 @@ impl tir::visit::Visit for Automatic<'_> {
 }
 
 #[derive(Clone, Copy)]
-enum Output {
-    Object,
+enum Output<'a> {
+    Object(Option<&'a crate::ObjectCache>),
     Jit,
 }
 
-fn object_flags(output: Output, windows: bool) -> Result<settings::Flags, String> {
+fn object_flags(output: Output<'_>, windows: bool) -> Result<settings::Flags, String> {
     let mut flags = settings::builder();
     flags.set("opt_level", "none").map_err(|e| e.to_string())?;
     // Objects use PIC to work with the system linker's PIE default. The Cranelift JIT resolves its own
     // relocations and requires non-PIC code (`JITBuilder::new` uses the same setting).
     let is_pic = match output {
-        Output::Object => "true",
+        Output::Object(_) => "true",
         Output::Jit => "false",
     };
     flags.set("is_pic", is_pic).map_err(|e| e.to_string())?;
@@ -684,7 +684,7 @@ fn object_flags(output: Output, windows: bool) -> Result<settings::Flags, String
     Ok(settings::Flags::new(flags))
 }
 
-fn native_isa(output: Output) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+fn native_isa(output: Output<'_>) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     // A cached or copied object must not assume this machine's optional SIMD features. JIT code never leaves it.
     let isa = cranelift_native::builder_with_options(matches!(output, Output::Jit))
         .map_err(str::to_string)?
@@ -693,7 +693,7 @@ fn native_isa(output: Output) -> Result<cranelift_codegen::isa::OwnedTargetIsa, 
     if isa.frontend_config().pointer_type() != types::I64 {
         return Err("Cranelift host ISA does not match the checked 64-bit target".into());
     }
-    if matches!(output, Output::Object) && (native_apple_aot() || native_windows_aot()) {
+    if matches!(output, Output::Object(_)) && (native_apple_aot() || native_windows_aot()) {
         let target = tir::target::current().triple();
         if isa.triple().to_string() != target {
             return Err(format!("Cranelift host ISA `{}` does not match the Carrot target `{target}`", isa.triple()));
@@ -709,8 +709,7 @@ pub fn emit_object(
     output: &Path,
     options: &CraneliftOptions,
 ) -> Result<(), String> {
-    let ids = validate(program, options)?;
-    emit_validated_object(program, sources, output, options, &ids, false)
+    emit_cached_object(program, sources, output, options, false, None)
 }
 
 /// The default may select Cranelift only where its current runtime subset cannot change observable behaviour.
@@ -722,14 +721,24 @@ pub fn emit_automatic_object(
     output: &Path,
     options: &CraneliftOptions,
 ) -> Result<(), String> {
-    // This stricter parity subset is also used for explicitly requested native doc-test executables.
-    // The driver, not the emitter, chooses which hosts opt in automatically.
-    if !native_linux() && !native_apple_aot() && !native_windows_aot() {
-        return Err("Cranelift parity AOT requires a supported native host".into());
-    }
+    emit_cached_object(program, sources, output, options, true, None)
+}
+
+/// Emit a checked native AOT object, optionally reusing relocation-free functions under the
+/// provided target-local cache. Neither release LLVM nor JIT reads these bytes.
+pub fn emit_cached_object(
+    program: &Program,
+    sources: &SourceMap,
+    output: &Path,
+    options: &CraneliftOptions,
+    strict_parity: bool,
+    cache: Option<&crate::ObjectCache>,
+) -> Result<(), String> {
     let ids = validate(program, options)?;
-    check_automatic(program, options, &ids)?;
-    emit_validated_object(program, sources, output, options, &ids, false)
+    if strict_parity {
+        check_automatic(program, options, &ids)?;
+    }
+    emit_validated_object(program, sources, output, options, &ids, false, cache)
 }
 
 /// Private AOT probe: code for this checked program is produced only by Cranelift. Its small canonical
@@ -751,7 +760,7 @@ pub fn emit_canonical_process_objects(
     }
     let target = tir::target::current();
     let ids = validate_for_runtime(program, options, true)?;
-    emit_validated_object(program, sources, object, options, &ids, true)?;
+    emit_validated_object(program, sources, object, options, &ids, true, None)?;
     emit_runtime_support(support, target)
 }
 
@@ -789,11 +798,12 @@ fn emit_validated_object(
     options: &CraneliftOptions,
     ids: &[usize],
     canonical_runtime: bool,
+    cache: Option<&crate::ObjectCache>,
 ) -> Result<(), String> {
-    let builder = ObjectBuilder::new(native_isa(Output::Object)?, "carrot-cranelift", default_libcall_names())
+    let builder = ObjectBuilder::new(native_isa(Output::Object(cache))?, "carrot-cranelift", default_libcall_names())
         .map_err(|e| e.to_string())?;
     let mut module = ObjectModule::new(builder);
-    compile(program, sources, options, ids, &mut module, canonical_runtime, Output::Object)?;
+    compile(program, sources, options, ids, &mut module, canonical_runtime, Output::Object(cache))?;
     let bytes = module.finish().emit().map_err(|e| e.to_string())?;
     std::fs::write(output, bytes).map_err(|e| format!("cannot write `{}`: {e}", output.display()))
 }
@@ -874,7 +884,7 @@ fn compile<M: Module>(
     ids: &[usize],
     module: &mut M,
     canonical_runtime: bool,
-    output: Output,
+    output: Output<'_>,
 ) -> Result<FuncId, String> {
     let ptr = module.target_config().pointer_type();
     let runtime = if canonical_runtime {
@@ -916,6 +926,7 @@ fn compile<M: Module>(
     let mut context = module.make_context();
     let mut front = FunctionBuilderContext::new();
     let mut data_index = 0;
+    let mut leaf_hits = 0;
     for &id in ids {
         let f = &program.functions[id];
         context.func.signature = signature(module, program, f, canonical_runtime)?;
@@ -980,12 +991,22 @@ fn compile<M: Module>(
         }
         emit.builder.seal_all_blocks();
         emit.builder.finalize();
-        module.define_function(functions[id].unwrap(), &mut context).map_err(|e| e.to_string())?;
+        let func = functions[id].unwrap();
+        if let Output::Object(Some(cache)) = output {
+            leaf_hits += usize::from(crate::clif_leaf::define(cache, module, func, &mut context)?);
+        } else {
+            module.define_function(func, &mut context).map_err(|e| e.to_string())?;
+        }
         module.clear_context(&mut context);
+    }
+    if let Output::Object(Some(_)) = output
+        && std::env::var_os("CARROT_TRACE_CRANELIFT_CACHE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        eprintln!("Cranelift AOT cached leaves: {leaf_hits}/{}", ids.len());
     }
     let mut sig = module.make_signature();
     // Native Apple and Windows CRTs supply argc/argv; the bare preview cannot observe them.
-    let native_crt = matches!(output, Output::Object)
+    let native_crt = matches!(output, Output::Object(_))
         && (module.isa().triple().operating_system.is_like_darwin() || msvc_x64(module));
     if canonical_runtime || native_crt {
         sig.params.extend([AbiParam::new(types::I32), AbiParam::new(ptr)]);
@@ -1864,12 +1885,12 @@ mod tests {
         let ids = validate(&program, &options).unwrap();
         let isa = cranelift_codegen::isa::lookup("x86_64-pc-windows-msvc".parse().unwrap())
             .unwrap()
-            .finish(object_flags(Output::Object, true).unwrap())
+            .finish(object_flags(Output::Object(None), true).unwrap())
             .unwrap();
         let mut module =
             ObjectModule::new(ObjectBuilder::new(isa, "carrot-coff-test", default_libcall_names()).unwrap());
         assert_eq!(module.make_signature().call_conv, cranelift_codegen::isa::CallConv::WindowsFastcall);
-        let entry = compile(&program, &sources, &options, &ids, &mut module, false, Output::Object).unwrap();
+        let entry = compile(&program, &sources, &options, &ids, &mut module, false, Output::Object(None)).unwrap();
         let signature = &module.declarations().get_function_decl(entry).signature;
         assert_eq!(signature.params, [AbiParam::new(types::I32), AbiParam::new(types::I64)]);
         assert_eq!(signature.returns, [AbiParam::new(types::I32)]);
@@ -2019,7 +2040,7 @@ fn main() {
         let ids = validate(&program, &options).unwrap();
         let builder = ObjectBuilder::new(test_apple_x64_isa(), "carrot-test-macho", default_libcall_names()).unwrap();
         let mut module = ObjectModule::new(builder);
-        let entry = compile(&program, &sources, &options, &ids, &mut module, false, Output::Object).unwrap();
+        let entry = compile(&program, &sources, &options, &ids, &mut module, false, Output::Object(None)).unwrap();
         let signature = &module.declarations().get_function_decl(entry).signature;
         assert_eq!(signature.params, [AbiParam::new(types::I32), AbiParam::new(types::I64)]);
         assert_eq!(signature.returns, [AbiParam::new(types::I32)]);

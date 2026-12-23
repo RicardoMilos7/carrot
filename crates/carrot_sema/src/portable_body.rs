@@ -110,6 +110,12 @@ fn scalar(t: &tir::Ty) -> bool {
     matches!(t, tir::Ty::Unit | tir::Ty::Bool | tir::Ty::Char | tir::Ty::Int(_) | tir::Ty::Float(_))
 }
 
+/// A reference to a primitive has no declaration slot to relocate. Passing a named reference
+/// through a plain call does not bypass the separate return-origin/mutation summary fixpoint.
+fn scalar_reference(t: &tir::Ty) -> bool {
+    matches!(t, tir::Ty::Ref { inner, .. } if scalar(inner))
+}
+
 type Types = BTreeMap<(bool, Arc<str>), usize>;
 
 /// Relocate every accepted nominal type by *name*, even when the type table was reordered.
@@ -124,7 +130,7 @@ fn rebind_ty(t: &mut tir::Ty, types: &Types) -> bool {
                 false
             }
         }
-        other => scalar(other),
+        other => scalar(other) || scalar_reference(other),
     }
 }
 
@@ -152,7 +158,7 @@ fn hash_sig(s: &Sema<'_>, i: usize, h: &mut Fingerprinter) {
 fn types_for(s: &Sema<'_>, i: usize, types: &mut Types, h: &mut Fingerprinter) -> bool {
     let sig = &s.globals.sigs[i];
     for t in std::iter::once(&sig.ret).chain(sig.params.iter().map(|p| &p.ty)) {
-        if scalar(t) {
+        if scalar(t) || scalar_reference(t) {
             continue;
         }
         let (is_enum, a) = match t {
@@ -415,6 +421,7 @@ impl VisitMut for Remap<'_> {
             }
             K::Binary(_, a, b) if scalar(&a.ty) && scalar(&b.ty) => (),
             K::Unary(_, a) if scalar(&a.ty) => (),
+            K::DerefRef(value) if scalar_reference(&value.ty) && scalar(&e.ty) => (),
             K::Unit
             | K::Int(_)
             | K::Float(_)

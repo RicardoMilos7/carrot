@@ -520,6 +520,9 @@ impl FnCx<'_> {
             Some(k) => Ty::Array(Box::new(elem.clone()), k),
             None => Ty::Slice(Box::new(elem.clone())),
         };
+        // Even a by-value slice owns only its descriptor. A destructuring let, just like
+        // a match, reads its elements through a borrow; it never moves out their contents (AP9).
+        let owned = owned && length.is_some();
         let prefix: Vec<Pat> = prefix_elems.iter().map(|e| self.sub_pattern(Some(e), &elem, owned)).collect();
         let rest_pat = rest.map(|r| match &elems[r].kind {
             P::Rest(Some(name)) => {

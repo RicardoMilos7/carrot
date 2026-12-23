@@ -11,11 +11,6 @@ use carrot_tir::{
     Expr, ExprKind, Program, Ty,
     visit::{VisitMut, walk_expr_mut},
 };
-use std::{
-    io::{Read, Write},
-    path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
-};
 
 const MAGIC: &[u8; 8] = b"CTCGUIR2";
 const MAX_UNITS: usize = 16;
@@ -284,50 +279,11 @@ fn entry(c: &ObjectCache, index: usize) -> std::path::PathBuf {
 /// A malformed or truncated cache entry is not LLVM input. Only read fixed-size headers
 /// and bounded payloads from ordinary files. The digest covers the key together with the bytes.
 pub(crate) fn read(c: &ObjectCache, index: usize, key: &Key) -> Option<Vec<u8>> {
-    read_path(&entry(c, index), key)
-}
-
-fn read_path(path: &Path, key: &Key) -> Option<Vec<u8>> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let meta = f.metadata().ok()?;
-    const HEADER: usize = 8 + 32 + 32;
-    if !meta.is_file() || meta.len() <= HEADER as u64 || meta.len() > (HEADER + MAX_BYTES) as u64 {
-        return None;
-    }
-    let mut header = [0; HEADER];
-    f.read_exact(&mut header).ok()?;
-    if &header[..8] != MAGIC || &header[8..40] != key {
-        return None;
-    }
-    let mut b = Vec::with_capacity(meta.len() as usize - HEADER);
-    f.take((MAX_BYTES + 1) as u64).read_to_end(&mut b).ok()?;
-    let mut h = Sha256::new();
-    h.update(key);
-    h.update(&b);
-    (b.len() == meta.len() as usize - HEADER && h.finish()[..] == header[40..]).then_some(b)
+    crate::cache_record::read(&entry(c, index), MAGIC, MAX_BYTES, key)
 }
 
 pub(crate) fn write(c: &ObjectCache, index: usize, key: &Key, b: &[u8]) {
-    static SERIAL: AtomicUsize = AtomicUsize::new(0);
-    if b.is_empty() || b.len() > MAX_BYTES || std::fs::create_dir_all(&c.dir).is_err() {
-        return;
-    }
-    let name = entry(c, index);
-    let tmp = name.with_extension(format!("tmp-{}-{}", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed)));
-    let result = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        let mut h = Sha256::new();
-        h.update(key);
-        h.update(b);
-        for part in [&MAGIC[..], key, &h.finish(), b] {
-            f.write_all(part)?;
-        }
-        drop(f);
-        std::fs::rename(&tmp, &name)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
+    crate::cache_record::write(&entry(c, index), MAGIC, MAX_BYTES, key, b);
 }
 
 #[cfg(test)]

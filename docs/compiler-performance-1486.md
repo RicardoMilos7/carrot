@@ -255,3 +255,9 @@ Cranelift AOT** across nine alternating pinned Linux x64 warm edit-and-run pairs
 (−40.0% median paired), with similar peak process RSS. Both success and early
 return stdout matched LLVM exactly. Native macOS and Windows test sources
 reuse the fixture; execution awaits CI.
+
+### Optional AOT per-function backing (#2031)
+
+`python3 crates/carrot_bench/compare_cranelift_leaves.py /path/to/feature-enabled/carrot --pairs 5` edits one of 64 scalar helpers on every pair. Each helper contains ten bitwise branches, all 64 calls contribute to the asserted result, and both configurations must actually run codegen and the final linked executable. The two configurations alternate order; the cache receipt must show at least 63 reused leaves after each edit.
+
+On one shared Linux x86-64 host with a development compiler build (five pairs), the uncached/cache-on medians were **233.36/82.48 ms** for Cranelift codegen and **405.25/272.88 ms** for the whole edit/run. This is a deliberately leaf-heavy workload, not evidence that every package benefits. Relocation-bearing functions still compile and link normally; the cache stays off by default.

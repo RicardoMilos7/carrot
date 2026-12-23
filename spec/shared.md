@@ -212,11 +212,10 @@ m.get_mut(): &mut T             // `mut self`: nobody else can hold the mutex, s
 m.into_inner(): T               // takes the value out
 ```
 
-* **A closure instead of a guard.** `lock` does not return a guard value to keep. A view cannot be stored (the rule that
-  stops any view from outliving its owner), so a guard could not be a field or returned, and a closure gives the same
-  guarantee without a new kind of value: the exclusive view exists exactly while the closure runs, and the lock is
-  released when it returns. A lock cannot be forgotten and a view of the protected value cannot escape. The closure
-  cannot return a view into the value either (E0171); it returns an owned result.
+* **A closure instead of a guard.** `lock` does not return a guard value to keep. The closure may use the protected
+  value, but its exclusive access ends when the closure returns and the lock is released. The general ability to
+  store views in ordinary holders does not extend this boundary: the closure cannot put a protected borrow into
+  an outer holder or return a view into the protected value (E0171). It can return an owned result.
 * The closure's bound is `FnOnce`, so the captures of the closure move into it (`spec/memory-rules.md`, CL2). To use a
   non-`Copy` local both inside and outside a lock closure, keep a second `Shared` handle for the inside.
 * `Mutex<T>` is `Send` when `T` is `Send`, and `Sync` when `T` is `Send` (the mutex lets only one task at a time touch

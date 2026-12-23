@@ -35,6 +35,9 @@ mod alloccache;
 mod asciirt;
 mod browserrt;
 mod cache;
+mod cache_record;
+#[cfg(feature = "cranelift")]
+mod clif_leaf;
 mod cpu;
 mod unit_ir;
 pub use cpu::CpuBaseline;

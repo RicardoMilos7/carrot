@@ -165,3 +165,32 @@ fn a_new_record_layout_never_inherits_a_size_computation_from_the_old_declaratio
     assert_eq!(new.0, 80);
     assert_eq!(new, checked(&mut db(&edit, None, None)));
 }
+
+#[test]
+fn a_costly_compile_time_condition_replays_but_a_changed_build_fact_selects_a_new_branch() {
+    // Avoid the deliberate tiny-root threshold. Each read is of the same actually evaluated const,
+    // not a call (which would turn this into an ordinary runtime `if`, CE4).
+    let condition = vec!["FLAG == 1"; 24].join(" && ");
+    let source = format!(
+        "const FLAG: i32 = 1\nfn choose(): i32 {{ if {condition} {{ 101 }} else {{ 202 }} }}\nfn spare(): i32 {{ 9 }}\nfn main() {{}}\n"
+    );
+    let body = |db: &mut Db| {
+        let a = db.analyze().unwrap();
+        assert!(!a.diagnostics.has_errors(), "{}", a.diagnostics.render(db.sources()));
+        let p = a.program.unwrap();
+        let f = p.functions.iter().find(|f| f.name.ends_with(".choose")).unwrap();
+        format!("{:?}", f.body)
+    };
+    let mut warm = db(&source, None, None);
+    let yes = body(&mut warm);
+    assert!(warm.stats().const_stored > 0);
+    let edit = source.replace("{ 9 }", "{ 8 }");
+    warm.set_file("main.ct", &edit);
+    assert_eq!(body(&mut warm), yes);
+    assert!(warm.stats().const_hits > 0);
+    let changed = edit.replace("FLAG: i32 = 1", "FLAG: i32 = 0");
+    warm.set_file("main.ct", &changed);
+    let no = body(&mut warm);
+    assert_ne!(no, yes, "the CE4 branch must change");
+    assert_eq!(no, body(&mut db(&changed, None, None)));
+}

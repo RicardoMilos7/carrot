@@ -55,6 +55,8 @@ $ carrot run --backend cranelift hello.ct
 $ carrot run --jit hello.ct
 ```
 
+On a feature-enabled compiler, `CARROT_CRANELIFT_LEAF_CACHE=1 carrot build --backend cranelift` enables a bounded cache of unchanged, relocation-free native functions. It lives in the project's build directory and is never used by JIT or LLVM. Add `CARROT_TRACE_CRANELIFT_CACHE=1` to see how many functions were reused after an edit.
+
 The JIT runs in a child process and skips system linking. This is a limited dev-mode experiment,
 not selected automatically. A feature-enabled driver on x86-64 Linux can select Cranelift AOT by default
 for simple standalone dev programs. It uses LLVM when the program needs unsupported runtime behaviour.
@@ -294,6 +296,14 @@ complex declarations, dynamic dispatch or borrowed return values are checked aga
 `carrot build -v` shows how many function bodies were checked and how many were kept. `carrot clean` removes the kept
 files, and `CARROT_INCREMENTAL=0` turns them off for one command.
 
+`carrot check -v` shows how many built-in `Debug`, `Serialize` and `Deserialize` implementations
+were parsed or replayed when a file needed a fresh parse. A changed field or serialization setting
+that changes the generated code is a cache miss. An unchanged implementation still gets checked
+against the current field types, and diagnostics still point at the current derive, even if it moved.
+
+When an unrelated declaration changes, simple primitive-reference forwarding functions can also
+reuse their type checks. A change to what a callee borrows or mutates still rechecks its callers.
+
 ## Choosing the linker
 
 Carrot links with the fastest linker it finds:
@@ -442,8 +452,11 @@ unavailable; there is no need to change system permissions to run a bench.
 On Unix and Windows, start a local analysis process with `carrot daemon start`, inspect a program with
 `carrot daemon check path/to/app.ct`, inspect a package's test declarations with `carrot daemon test-check path/to/package`,
 and stop it with `carrot daemon stop`. JSON replies include diagnostics and body-reuse counts. The process refreshes source
-files and the dependency graph before each analysis; it checkpoints the last valid analysis on shutdown or switching
-workspaces. It runs no build scripts, executable programs or tests.
+files and the dependency graph before each analysis. It keeps two entry roots warm, so alternating between an
+app and a library does not discard the other project's analysis. A third root evicts the least recently used
+one; both roots share one checked-body budget. The daemon checkpoints successful revisions when switching
+roots or shutting down. An erroneous or cancelled recheck cannot advertise an old success. The daemon
+itself runs no build scripts, executable programs or tests.
 `carrot daemon serve --stdio` is available for tools that embed the compiler.
 
 To use the daemon for normal commands, set `CARROT_DAEMON=1` in the shell that runs Carrot:
@@ -470,7 +483,11 @@ See QL16 in the query specification for the protocol and its limits.
 
 ### Test verdicts
 
-`carrot test --changed` skips tests whose previous pass and transitive inputs are proven unchanged. Set `CARROT_NO_VERDICT_CACHE=1` to force execution. See [Warm tests and changed-only runs](/guide/testing/#warm-tests-and-changed-only-runs).
+`carrot test --changed` skips tests whose previous pass and transitive inputs are proven unchanged.
+With `CARROT_DAEMON=1`, eligible test results can be looked up in batches by the resident service. It verifies
+the same receipts as the standalone runner; deleting a receipt or failing the test prevents replay, even
+while the daemon stays up. Set `CARROT_NO_VERDICT_CACHE=1` to force execution. See
+[Warm tests and changed-only runs](/guide/testing/#warm-tests-and-changed-only-runs).
 
 After a declaration edit, the compiler can reuse small functions that call named functions, read scalar constants or project scalar fields from plain records. Adding a different record or moving a function does not by itself invalidate these bodies. Changing an imported function’s signature, a used field type or a used constant rechecks its consumers. Calls through traits, borrow summaries and other dependencies that cannot be proven unchanged still take the ordinary checking path.
 

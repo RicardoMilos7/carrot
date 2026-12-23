@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"ctincr\0\x06";
+const MAGIC: &[u8; 8] = b"ctincr\0\x08";
 
 /// How many builds in a row continue one table of strings. What an edit removes stays in the table, so after this many
 /// the bodies are checked again and the table starts anew.
@@ -82,6 +82,7 @@ fn read(payload: SharedBytes, db: &mut Db) -> DResult<Option<Kept>> {
         return Ok(None);
     }
     let same_program = String::decode(&mut d)? == db.identity;
+    let derives = crate::derives::Cache::read(&mut d)?;
     let mut files = Vec::new();
     for _ in 0..d.count()? {
         let path = String::decode(&mut d)?;
@@ -94,6 +95,7 @@ fn read(payload: SharedBytes, db: &mut Db) -> DResult<Option<Kept>> {
         };
         files.push((path, text, tree));
     }
+    db.derives = derives;
     let mut syntax = HashMap::new();
     for (path, text, tree) in files {
         let Some(slot) = db.slot_of(&path) else { continue };
@@ -124,6 +126,7 @@ pub(crate) fn save(path: &Path, db: &Db, program: &Program, kept: Option<&Kept>)
     continued.map_or(0, |kept| kept.generation + 1).encode(&mut e);
     compiler().encode(&mut e);
     db.identity.encode(&mut e);
+    db.derives.write(&mut e);
     let files = db.program_files();
     e.uint(files.len() as u128);
     for slot in files {

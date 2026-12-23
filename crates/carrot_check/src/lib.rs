@@ -197,7 +197,7 @@ pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut ear
     let replay: Vec<Option<&[origins::Summary]>> = (0..checked.len())
         .map(|k| replayed[k].then(|| fn_before[k].as_ref().map(|b| b.summaries.as_slice())).flatten())
         .collect();
-    let histories = origins::fixpoint(signatures, functions, &checked, &replay);
+    let histories = origins::fixpoint(signatures, functions, &checked, &replay, defs);
     for &i in &checked {
         functions[i].ret_origins = signatures[i].ret_origins.clone();
     }

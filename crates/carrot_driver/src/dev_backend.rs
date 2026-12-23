@@ -23,6 +23,22 @@ impl Backend {
     }
 }
 
+/// Keep the opt-in leaf cache next to the target's ordinary build artifacts so cleaning the
+/// project removes it also. No files are read or written by JIT, and a read-only cache is a miss.
+#[cfg(feature = "cranelift")]
+fn leaf_cache(target: &std::path::Path, options: &CompileOptions) -> Option<carrot_codegen::ObjectCache> {
+    let target = if target.is_file() { target.parent().unwrap_or(target) } else { target };
+    (std::env::var_os("CARROT_CRANELIFT_LEAF_CACHE").as_deref() == Some(std::ffi::OsStr::new("1"))).then(|| {
+        carrot_codegen::ObjectCache {
+            dir: carrot_query::workspace::target_dir(target)
+                .join("carrot")
+                .join(&options.profile.dir)
+                .join("objects/cranelift"),
+            identity: crate::build::compiler_fingerprint(),
+        }
+    })
+}
+
 /// A package and a standalone file share the checked TIR frontend. Package
 /// eligibility is further checked *after* resolution, including every dependency.
 fn development_target(path: &std::path::Path) -> bool {
@@ -172,7 +188,11 @@ pub(crate) fn try_automatic(
         debug_assertions: options.profile.debug_assertions,
     };
     let started = std::time::Instant::now();
-    if let Err(reason) = carrot_codegen::cranelift::emit_automatic_object(program, sources, &obj, &opts) {
+    let source = std::path::Path::new(&sources.get(carrot_diag::FileId(entry_file as u32)).path);
+    let cache = leaf_cache(entry.dir.as_deref().unwrap_or(source), options);
+    if let Err(reason) =
+        carrot_codegen::cranelift::emit_cached_object(program, sources, &obj, &opts, true, cache.as_ref())
+    {
         if options.verbose {
             eprintln!("codegen backend: LLVM (Cranelift not selected: {reason})");
         }
@@ -446,7 +466,8 @@ fn execute(args: &Args, options: &CompileOptions) -> Result<ExitCode, ExitCode> 
         }
         (vec![obj, support], crate::LinkOptions::program(options))
     } else {
-        cranelift::emit_object(&program, &sources, &obj, &opts).map_err(fail)?;
+        let cache = leaf_cache(&args.target, options);
+        cranelift::emit_cached_object(&program, &sources, &obj, &opts, false, cache.as_ref()).map_err(fail)?;
         (vec![obj], crate::LinkOptions::default())
     };
     if options.verbose {

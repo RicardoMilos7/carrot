@@ -22,6 +22,10 @@ host need reproduction on an idle machine before making general performance prom
 | Same padded records | Runtime CPU | 19.97 ms | 16.55 ms | [Record storage benchmark](../../crates/carrot_bench/README.md#packed-native-records-2035) |
 | Parse 16 MB JSON configuration input | Peak RSS | 32,280 KiB | 16,552 KiB | [Config raw pairs and fixed-compiler control](config/README.md) |
 | Same configuration fixture | Runtime CPU | 49.432 ms | 25.695 ms | [Config raw pairs and fixed-compiler control](config/README.md) |
+| Decode 48 long multilingual JSON strings (same-compiler scanner-only control) | Runtime CPU | 54.97 ms | 24.89 ms | [JSON raw pairs](../ascii-dispatch/README.md#json-reader) |
+| Same JSON workload vs main (combined changes) | Runtime CPU | 55.58 ms | 23.16 ms | [JSON raw pairs](../ascii-dispatch/README.md#json-reader) |
+| Edit one of 64 scalar helpers (optional Cranelift AOT backing on/off) | Codegen phase | 233.36 ms | 82.48 ms | [AOT fixture](../../docs/compiler-performance-1486.md#optional-aot-per-function-backing-2031) |
+| Same Cranelift edit/run | Whole CLI wall | 405.25 ms | 272.88 ms | [AOT fixture](../../docs/compiler-performance-1486.md#optional-aot-per-function-backing-2031) |
 
 [Stored-view and official package integration checks](ownership-acceptance.md) document separate native correctness
 and package type-check evidence.

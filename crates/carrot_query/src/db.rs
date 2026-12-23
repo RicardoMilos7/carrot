@@ -210,6 +210,7 @@ pub struct Db {
     layout: Layout,
     pub(crate) check_cache: CheckCache,
     pub(crate) memory: crate::memory::MemoryCache,
+    pub(crate) derives: crate::derives::Cache,
     pub(crate) ctfe: crate::ctfe::Cache,
     cancel: CancelHandle,
     budget: Budget,
@@ -273,6 +274,7 @@ impl Db {
             layout: Layout { packages: Vec::new(), entry_package: workspace.entry_package, entry_module: 0 },
             check_cache,
             memory: crate::memory::MemoryCache::default(),
+            derives: Default::default(),
             ctfe: Default::default(),
             cancel: CancelHandle::default(),
             budget: Budget::default(),
@@ -610,6 +612,7 @@ impl Db {
     pub fn set_budget(&mut self, budget: Budget) {
         self.check_cache.evict(budget.bodies);
         self.ctfe.trim(budget.bodies);
+        self.derives.evict(budget.bodies);
         self.budget = budget;
     }
 
@@ -665,6 +668,8 @@ impl Db {
 
     /// Forgets every memoized result. The inputs stay.
     pub fn forget(&mut self) {
+        self.ctfe = Default::default();
+        self.derives = Default::default();
         self.check_cache.clear();
         self.memory.clear();
         for file in &mut self.files {
@@ -741,7 +746,8 @@ impl Db {
             return parsed;
         }
         let mut diags = Diagnostics::default();
-        let ast = carrot_syntax::parse(id, &text, &mut diags);
+        let limit = if self.options.no_cache { 0 } else { self.budget.bodies };
+        let ast = self.derives.parse(id, &text, &mut diags, limit);
         self.counters.parses += 1;
         self.last.files_parsed.push(path);
         let parsed = Rc::new(Parsed { text, ast, diags: diags.into_vec() });
@@ -768,6 +774,8 @@ impl Db {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let slots: Vec<std::sync::Mutex<Option<(ast::File, Diagnostics)>>> =
                 texts.iter().map(|_| std::sync::Mutex::new(None)).collect();
+            let derives = &self.derives;
+            let limit = if self.options.no_cache { 0 } else { self.budget.bodies };
             std::thread::scope(|scope| {
                 for _ in 0..jobs {
                     scope.spawn(|| {
@@ -775,7 +783,7 @@ impl Db {
                             let index = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&(id, text)) = texts.get(index) else { break };
                             let mut diags = Diagnostics::default();
-                            let ast = carrot_syntax::parse(id, text, &mut diags);
+                            let ast = derives.parse(id, text, &mut diags, limit);
                             *slots[index].lock().expect("a parser thread panicked") = Some((ast, diags));
                         }
                     });
@@ -851,7 +859,11 @@ impl Db {
         }
 
         let parse_start = std::time::Instant::now();
+        let before = self.derives.counts();
         let parsed = self.parse_all()?;
+        let after = self.derives.counts();
+        self.last.derive_hits = after.0 - before.0;
+        self.last.derive_parses = after.1 - before.1;
         self.last.timings.parse = parse_start.elapsed();
         let mut diags = Diagnostics::default();
         for p in &parsed {

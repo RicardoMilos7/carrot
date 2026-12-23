@@ -386,3 +386,53 @@ fn a_return_origin_edit_updates_the_transitive_summary_cone() {
     assert!(render(&db, &next).contains("E0123"));
     same_as_fresh(&db, &next, &[("main.ct", &edited)]);
 }
+
+#[test]
+fn a_write_summary_change_propagates_through_forwarders_and_not_unrelated_bodies() {
+    let src = r#"struct Pair { x: i32, y: i32 }
+fn touch(p: &mut Pair) { p.x = 2 }
+fn forward(p: &mut Pair) { touch(p) }
+fn observe(): i32 {
+    let mut p = Pair { x: 1, y: 1 }
+    let kept = &p.y
+    forward(&mut p)
+    *kept
+}
+fn neutral(n: i32): i32 { n + 1 }
+fn main() { let n = observe() }
+"#;
+    let mut db = standalone(&[("main.ct", src)]);
+    let old = db.analyze().unwrap();
+    assert!(!old.diagnostics.has_errors(), "{}", render(&db, &old));
+    let edited = src.replace("p.x = 2", "p.y = 2");
+    db.set_file("main.ct", &edited);
+    let a = db.analyze().unwrap();
+    same_as_fresh(&db, &a, &[("main.ct", &edited)]);
+    assert!(render(&db, &a).contains("E0111"), "{}", render(&db, &a));
+    assert_eq!(checked(&db), ["main.touch"]);
+    assert_eq!(memory_checked(&db), ["main.forward", "main.observe", "main.touch"]);
+    db.set_file("main.ct", src);
+    let restored = db.analyze().unwrap();
+    assert_eq!(render(&db, &restored), render(&db, &old));
+}
+
+#[test]
+fn a_scalar_reference_forwarder_rebinds_over_a_declaration_edit_but_its_origin_does_not_go_stale() {
+    let source = ORIGINS
+        .replace(
+            "fn keep()",
+            "fn relay(a: &i32, b: &i32): &i32 { first(a,b) }\nfn neutral(n: i32): i32 { n + 1 }\nfn keep()",
+        )
+        .replace("first(&x, &y)", "relay(&x, &y)");
+    let mut db = standalone(&[("main.ct", &source)]);
+    let old = db.analyze().unwrap();
+    assert_eq!(render(&db, &old), "");
+    let edit = format!("fn inserted(): i32 {{ 1 }}\n{}", source.replace("    a\n", "    b\n"));
+    db.set_file("main.ct", &edit);
+    let result = db.analyze().unwrap();
+    same_as_fresh(&db, &result, &[("main.ct", &edit)]);
+    assert!(render(&db, &result).contains("E0123"));
+    assert!(checked(&db).iter().any(|name| name == "main.first"));
+    assert!(!checked(&db).iter().any(|name| name == "main.relay" || name == "main.neutral"), "{:?}", checked(&db));
+    assert!(memory_checked(&db).iter().any(|name| name == "main.relay"));
+}

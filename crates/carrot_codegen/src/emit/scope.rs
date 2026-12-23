@@ -1,6 +1,6 @@
 //! Statements, scopes, and temporaries: where values are dropped.
 
-use super::pattern::{collect_bindings, pattern_views};
+use super::pattern::{collect_bindings, pattern_moves, pattern_views};
 use super::place::{is_lvalue, is_place};
 use super::{Codegen, GenResult, Mode, TempSlot, llvm_err, undef};
 use carrot_tir::{self as tir, LocalKind, Pat, Ty};
@@ -40,7 +40,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 }
                 tir::Stmt::Let(pat, init, else_block) => {
                     let temporary = !is_place(init);
-                    let borrowed_place = is_lvalue(init) && pattern_views(pat);
+                    // A mixed pattern can move an owned field while viewing the external elements
+                    // behind another field's slice. Its move must still update the source flags.
+                    let borrowed_place = is_lvalue(init) && pattern_views(pat) && !pattern_moves(pat);
                     let place = if borrowed_place {
                         self.place_ptr(init)?
                     } else {

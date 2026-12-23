@@ -191,7 +191,9 @@ earlier build are gone).
 
 **TG16. Constant evaluation.** Object cache hits do not skip the front end. Eligible pure evaluation results can be reused by its
 query cache (QL14 in `spec/query.md`); evaluated results are
-in the module, so a result that changes changes the key of the units it reaches.
+in the module, so a result that changes changes the key of the units it reaches. The same bounded incremental file can retain successful built-in
+derive parses keyed by the exact generated code, without retaining diagnostics or trusting old
+source locations (QL14).
 
 ## Notes
 

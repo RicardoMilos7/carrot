@@ -114,6 +114,7 @@ pub(crate) fn fixpoint(
     functions: &LazyVec<'static, tir::Function>,
     checked: &[usize],
     replay: &[Option<&[Summary]>],
+    defs: tir::TypeDefs,
 ) -> Vec<Vec<Summary>> {
     let mut history: Vec<Vec<Summary>> = vec![Vec::new(); checked.len()];
     // The summary of one function can feed the next, so iterate until nothing changes.
@@ -125,7 +126,7 @@ pub(crate) fn fixpoint(
                 // What the earlier run found in this pass; past its last pass, the summary stayed what it was.
                 Some(earlier) => earlier[pass.min(earlier.len() - 1)].clone(),
                 None => {
-                    let summary = summarize(sigs, i, &functions[i]);
+                    let summary = summarize(sigs, i, &functions[i], defs);
                     history[k].push(summary.clone());
                     summary
                 }
@@ -165,7 +166,7 @@ pub(crate) fn report(
     crate::map(todo.len(), |k| {
         let f = &functions[todo[k]];
         let mut found = Diagnostics::default();
-        let mut a = Analyzer::new(sigs, f, Some(&mut found));
+        let mut a = Analyzer::new(sigs, f, defs, Some(&mut found));
         a.observed_drops = crate::liveness::observed_drops(f, defs);
         a.body();
         found.into_vec()
@@ -174,8 +175,8 @@ pub(crate) fn report(
 
 /// The return origin of `f` from the signatures as they are: its summary and whether it reaches its parameters only
 /// through the views they hold.
-fn summarize(sigs: &LazyVec<'static, Signature>, i: usize, f: &tir::Function) -> Summary {
-    let mut analyzer = Analyzer::new(sigs, f, None);
+fn summarize(sigs: &LazyVec<'static, Signature>, i: usize, f: &tir::Function, defs: tir::TypeDefs) -> Summary {
+    let mut analyzer = Analyzer::new(sigs, f, defs, None);
     let origin = analyzer.body();
     (
         origin.summary(),
@@ -216,13 +217,14 @@ pub(crate) fn check_closure(
     if func.symbolic || func.ret.is_second_class() {
         return;
     }
-    let mut analyzer = Analyzer::new(sigs, func, Some(diags));
+    let mut analyzer = Analyzer::new(sigs, func, defs, Some(diags));
     analyzer.observed_drops = crate::liveness::observed_drops(func, defs);
     analyzer.body();
 }
 
 struct Analyzer<'a> {
     sigs: &'a LazyVec<'static, Signature>,
+    defs: tir::TypeDefs<'a>,
     f: &'a tir::Function,
     /// The origin of every local that is not a borrowed parameter; borrowed parameters are computed from the
     /// signature, and view bindings inherit the origin of their scrutinee.
@@ -260,7 +262,12 @@ struct LoopOrigin {
 }
 
 impl<'a> Analyzer<'a> {
-    fn new(sigs: &'a LazyVec<'static, Signature>, f: &'a tir::Function, report: Option<&'a mut Diagnostics>) -> Self {
+    fn new(
+        sigs: &'a LazyVec<'static, Signature>,
+        f: &'a tir::Function,
+        defs: tir::TypeDefs<'a>,
+        report: Option<&'a mut Diagnostics>,
+    ) -> Self {
         let mut local_block = vec![None; f.locals.len()];
         for (i, local) in f.locals.iter().enumerate() {
             // An owned parameter lives until the function returns; a view of it kept in a local is fine, but
@@ -272,6 +279,7 @@ impl<'a> Analyzer<'a> {
         }
         Analyzer {
             sigs,
+            defs,
             f,
             bindings: vec![None; f.locals.len()],
             view_places: vec![None; f.locals.len()],
@@ -558,27 +566,68 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn bind_pattern(&mut self, pat: &Pat, origin: &Origin, place: &Origin, allow_temp: bool, span: Span) {
+    fn bind_pattern(
+        &mut self,
+        pat: &Pat,
+        ty: Option<&tir::Ty>,
+        origin: &Origin,
+        place: &Origin,
+        allow_temp: bool,
+        span: Span,
+    ) {
         match pat {
             Pat::Wild | Pat::Bool(_) | Pat::Int(_) | Pat::Char(_) | Pat::Str(_) | Pat::Range(..) => {}
             Pat::Binding(id, mode) => self.set_binding(*id, *mode, origin, place, allow_temp, span),
             Pat::At(id, mode, inner) => {
                 self.set_binding(*id, *mode, origin, place, allow_temp, span);
-                self.bind_pattern(inner, origin, place, allow_temp, span);
+                self.bind_pattern(inner, ty, origin, place, allow_temp, span);
             }
             Pat::Or(alts) => {
                 for alt in alts {
-                    self.bind_pattern(alt, origin, place, allow_temp, span);
+                    self.bind_pattern(alt, ty, origin, place, allow_temp, span);
                 }
             }
             Pat::Product(subs) | Pat::Variant(_, subs) => {
-                for sub in subs {
-                    self.bind_pattern(sub, origin, place, allow_temp, span);
+                for (i, sub) in subs.iter().enumerate() {
+                    let child = match ty {
+                        Some(tir::Ty::Tuple(ts)) => ts.get(i),
+                        Some(tir::Ty::Struct(a)) => self.defs.structs[a.id].fields.get(i).map(|field| &field.ty),
+                        Some(tir::Ty::Enum(a)) => match pat {
+                            Pat::Variant(variant, _) => self.defs.enums[a.id]
+                                .variants
+                                .get(*variant)
+                                .and_then(|v| v.fields.get(i))
+                                .map(|field| &field.ty),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    self.bind_pattern(sub, child, origin, place, allow_temp, span);
                 }
             }
             Pat::Slice { prefix, rest, suffix } => {
-                for sub in prefix.iter().chain(rest.as_deref()).chain(suffix) {
-                    self.bind_pattern(sub, origin, place, allow_temp, span);
+                // A fixed array stores its elements in place; a slice descriptor points at them
+                // somewhere else. Returning a view of one of those elements borrows the backing
+                // storage, not the current function's pointer/length parameter slot.
+                let element = match ty {
+                    Some(tir::Ty::Slice(t) | tir::Ty::Array(t, _)) => Some(t.as_ref()),
+                    _ => None,
+                };
+                let slice = matches!(ty, Some(tir::Ty::Slice(_)))
+                    || matches!(rest.as_deref(),
+                    Some(Pat::Binding(id, _)) if matches!(self.f.locals[id.0].ty, tir::Ty::Slice(_)));
+                let elements_place = if slice { origin } else { place };
+                for sub in prefix.iter().chain(suffix) {
+                    self.bind_pattern(sub, element, origin, elements_place, allow_temp, span);
+                }
+                if let Some(Pat::Binding(id, mode)) = rest.as_deref() {
+                    // A slice rest is a newly assembled descriptor even when the data it points
+                    // to belongs to the caller. Returning the slice is fine; returning &rest is not.
+                    if slice {
+                        self.set_binding(*id, *mode, origin, &Origin::local(*id), allow_temp, span);
+                    } else {
+                        self.set_binding(*id, *mode, origin, place, allow_temp, span);
+                    }
                 }
             }
         }
@@ -660,7 +709,7 @@ impl<'a> Analyzer<'a> {
                     }
                     // The binding outlives this statement, so a temporary source is too short-lived (RT5);
                     // the binding dies with the block, so a local of an inner block is fine.
-                    self.bind_pattern(pat, &origin, &place, false, init.span);
+                    self.bind_pattern(pat, Some(&init.ty), &origin, &place, false, init.span);
                 }
                 tir::Stmt::Expr(e) => {
                     self.expr(e);
@@ -1231,7 +1280,11 @@ impl<'a> Analyzer<'a> {
                 self.current_block = id;
                 // The scrutinee's temporaries live until the end of the loop statement, so a view bound by the
                 // pattern is valid for the body even when the scrutinee was a temporary.
-                self.bind_pattern(pat, &origin, storage, true, array.span);
+                let element = match &array.ty {
+                    tir::Ty::Slice(t) | tir::Ty::Array(t, _) => Some(t.as_ref()),
+                    _ => None,
+                };
+                self.bind_pattern(pat, element, &origin, storage, true, array.span);
                 self.repeat_origins(|a| {
                     a.block_body(body);
                 });
@@ -1256,7 +1309,7 @@ impl<'a> Analyzer<'a> {
                     self.current_block = id;
                     // An arm binding lives no longer than the match statement, whose temporaries are still
                     // alive, so a temporary scrutinee is fine here.
-                    self.bind_pattern(&arm.pat, &origin, &place, true, scrutinee.span);
+                    self.bind_pattern(&arm.pat, Some(&scrutinee.ty), &origin, &place, true, scrutinee.span);
                     if let Some(guard) = &arm.guard {
                         self.expr(guard);
                     }

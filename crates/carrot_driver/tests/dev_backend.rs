@@ -688,3 +688,54 @@ fn documentation_tests_use_the_checked_runtime_subset_and_real_runner() {
 
 #[path = "dev_backend_cases/native_doc.rs"]
 mod native_doc;
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn relocation_free_aot_leaf_cache_reuses_unedited_function_and_repairs_corruption() {
+    let tmp = Temp::new();
+    let source = tmp.0.join("leaves.ct");
+    let write = |v: i64| {
+        std::fs::write(&source, format!(
+            "fn left(n: i64): i64 {{ n ^ {v} }}\nfn right(n: i64): i64 {{ n | 512 }}\n\nfn main() {{\n    assert(left(5) == {})\n    assert(right(5) == 517)\n    println(\"leaves\")\n}}\n",
+            5 ^ v,
+        )).unwrap();
+    };
+    let run = |arg: &str| {
+        let out = tmp
+            .driver()
+            .env("CARROT_CRANELIFT_LEAF_CACHE", "1")
+            .env("CARROT_TRACE_CRANELIFT_CACHE", "1")
+            .args(["run", "--offline", arg, "-j1", "leaves.ct"])
+            .output()
+            .unwrap();
+        assert_result("leaves", arg, &out, 0, b"leaves\n");
+        let log = String::from_utf8_lossy(&out.stderr);
+        log.lines().find_map(|s| s.strip_prefix("Cranelift AOT cached leaves: ")).map(|pair| {
+            let (hits, total) = pair.split_once('/').unwrap();
+            (hits.parse::<usize>().unwrap(), total.parse::<usize>().unwrap())
+        })
+    };
+    write(19);
+    assert_eq!(run("--backend=cranelift"), Some((0, 4)));
+    assert_eq!(run("--backend=cranelift"), Some((2, 4)));
+    write(31);
+    assert_eq!(run("--backend=cranelift"), Some((1, 4)));
+    assert_eq!(run("--backend=cranelift"), Some((2, 4)));
+    assert_eq!(run("--backend=llvm"), None);
+    assert_eq!(run("--jit"), None);
+
+    let cache = tmp.0.join("target/carrot/debug/objects/cranelift");
+    let mut damaged = 0;
+    for file in std::fs::read_dir(cache).unwrap() {
+        let f = file.unwrap().path();
+        if f.extension().is_some_and(|ext| ext == "cgu") {
+            let mut bytes = std::fs::read(&f).unwrap();
+            *bytes.last_mut().unwrap() ^= 0x5a;
+            std::fs::write(f, bytes).unwrap();
+            damaged += 1;
+        }
+    }
+    assert!((2..=256).contains(&damaged));
+    assert_eq!(run("--backend=cranelift"), Some((0, 4)));
+    assert_eq!(run("--backend=cranelift"), Some((2, 4)));
+}

@@ -1064,6 +1064,13 @@ illustrative fragment, the `Drop` declaration with `...`, is marked as such in d
   E0123. Match/`if let`/`for` pattern bindings are exempt because their source lives to the end of the statement.
   RT5; `m06_conventions/unit/src/view_lifetime_ok.ct`, `m06_conventions/unit/src/view_of_earlier_local_ok.ct`,
   `view_outlives_temporary.ct`, `view_outlives_inner_local.ct`, `view_outlives_string.ct`.
+- **Stored and projected views (#2013, #2024).** RF2a/RF5a, RT5 and SC1–SC3 extend those checks to ordinary
+  holders; no lifetime annotations are used. See `m06_conventions/holder_{field,tuple,index,deref,setter,put,generic_put}`
+  for E0111, `holder_field_scope` for E0123, and `holder_positive` for legal retention, replacement and disjoint inputs.
+  `holder_cfg_last_use`, `holder_loop_carried` and `holder_observing_drop` cover liveness; `holder_mutation_sibling`
+  and `holder_mutation_overlap` distinguish disjoint and overlapping callees. In `array_patterns/slice_binding_origins`,
+  returning the local rest descriptor or bytes of a local owned field is E0122; returning a slice of the caller's
+  elements is legal (`array_patterns/unit/src/slice_view_elements`).
 - **Ranges are ordinary values.** `a..b` is `Range<T>`, `a..=b` is `RangeInclusive<T>`; the endpoints are integers
   of the same type, and the type is `Copy`, `Clone`, `Eq`, and droppable like a two-field struct. A stored range is
   evaluated once and iterated with `for i in r` without borrowing it. Issue #53; [standard library](../spec/stdlib.md),

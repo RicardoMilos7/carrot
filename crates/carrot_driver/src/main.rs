@@ -2405,6 +2405,9 @@ impl Opened {
             let t = stats.timings;
             if options.verbose {
                 eprintln!("  parse ({} files): {}", stats.files_parsed.len(), format_ms(t.parse));
+                if stats.derive_hits != 0 || stats.derive_parses != 0 {
+                    eprintln!("  derive impl parses: {} actual, {} replayed", stats.derive_parses, stats.derive_hits);
+                }
                 eprintln!("  resolve: {}", format_ms(t.resolve));
                 eprintln!(
                     "  check bodies ({} checked, {} cached): {}",

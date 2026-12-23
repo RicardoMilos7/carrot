@@ -349,6 +349,8 @@ are not part of this checkpoint. The same checked front end runs first in each m
 program fails before execution or output-file replacement. Experimental panic diagnostics do not
 provide LLVM's full source-level backtrace.
 
+For native Cranelift AOT builds, `CARROT_CRANELIFT_LEAF_CACHE=1` opts into reusing the machine code of individual unchanged leaves. Only relocation-free code without calls to named functions, trap metadata or stack maps is eligible. The key covers the compiler, target, ISA flags and complete lowered function; object symbols and the final link are regenerated. Cache files live below the normal target directory (`carrot/<profile>/objects/cranelift`), use at most 256 slots of 64 KiB plus headers, and are not read by JIT or LLVM. A missing, mismatched or damaged record recompiles the leaf. `CARROT_TRACE_CRANELIFT_CACHE=1` reports verified hits over all compiled program functions (not the percentage of build time saved). `crates/carrot_bench/compare_cranelift_leaves.py` measures a repeated single-function edit against an uncached control.
+
 The Linux x86-64 CI step reuses `cargo test --profile ci --locked -p carrot_driver --features cranelift --test dev_backend`.
 Its explicit parity cases run the same standalone source with LLVM, Cranelift AOT and JIT. Each mode must match
 the fixture's exact stdout and exit status and report only its own codegen or execution phase. The named
