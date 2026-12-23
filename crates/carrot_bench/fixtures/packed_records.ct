@@ -1,0 +1,20 @@
+// Allocate observable rows with a well-aligned field between two bytes; scan them in a permutation
+// after construction. The layout, not the language's field order or the workload, is the variable.
+struct Reading {
+    channel: u8,
+    source: u64,
+    flags: u8,
+}
+fn main() {
+    let count: usize = 750000
+    let mut rows: List<Reading> = List.with_capacity(count)
+    for i in 0..count {
+        rows.push(Reading { channel: (i % 31) as u8, source: i as u64, flags: (i % 7) as u8 })
+    }
+    let mut checksum: u64 = 0
+    for i in 0..count {
+        let row = &rows[(i * 65537) % count]
+        checksum = checksum + row.source + (row.channel as u64) + (row.flags as u64)
+    }
+    println("{}", checksum)
+}

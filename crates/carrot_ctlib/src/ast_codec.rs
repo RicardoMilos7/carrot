@@ -171,7 +171,7 @@ codec_enum!(TypeKind {
     0 => Path(v),
     1 => Any(v),
     2 => Impl(v),
-    3 => Fn { kind, params, ret },
+    3 => Fn { kind, params, ret, send, sync },
     4 => SelfType,
     5 => Projection(v),
     6 => Unit,

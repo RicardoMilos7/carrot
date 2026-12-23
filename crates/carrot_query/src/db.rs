@@ -210,6 +210,8 @@ pub struct Db {
     layout: Layout,
     pub(crate) check_cache: CheckCache,
     pub(crate) memory: crate::memory::MemoryCache,
+    pub(crate) derives: crate::derives::Cache,
+    pub(crate) ctfe: crate::ctfe::Cache,
     cancel: CancelHandle,
     budget: Budget,
     counters: Counters,
@@ -236,6 +238,9 @@ pub struct Analysis {
     pub(crate) partial: Option<Program>,
     /// The revision this analysis is of.
     pub revision: u64,
+    /// Revision numbers are local to each database. Its existing cancellation allocation is a
+    /// stable identity; a result may not checkpoint a different resident workspace at the same revision.
+    owner: CancelHandle,
     /// The path of every file of the program, in module order (the ids the diagnostics' spans carry).
     pub(crate) files: Vec<String>,
 }
@@ -272,6 +277,8 @@ impl Db {
             layout: Layout { packages: Vec::new(), entry_package: workspace.entry_package, entry_module: 0 },
             check_cache,
             memory: crate::memory::MemoryCache::default(),
+            derives: Default::default(),
+            ctfe: Default::default(),
             cancel: CancelHandle::default(),
             budget: Budget::default(),
             counters: Counters::default(),
@@ -466,8 +473,18 @@ impl Db {
     /// What the kept bodies depend on beside the texts of the program's own files: the options, the packages and the
     /// ids of their files, and the libraries, whose keys cover their texts.
     fn describe(&self) -> String {
-        let options = Options { jobs: 0, keep_in: None, ..self.options.clone() };
-        let described = format!("{options:?}\n{:?}\n{:?}\n{:?}", self.layout, self.paths(), self.library_chain().keys);
+        // Checking a program and building it agree on typed bodies and memory facts. The
+        // subsequent CTFE pass separately keys its receipts on every_const, profile and target
+        // and must still evaluate any additional constants needed for real code generation.
+        let options = Options { jobs: 0, keep_in: None, every_const: false, ..self.options.clone() };
+        let described = format!(
+            "{options:?}\n{}\n{:?}\n{:?}\n{:?}\n{:?}",
+            carrot_tir::target::current().triple(),
+            carrot_tir::profile::name(),
+            self.layout,
+            self.paths(),
+            self.library_chain().keys
+        );
         carrot_sha256::hex(described.as_bytes())
     }
 
@@ -593,8 +610,52 @@ impl Db {
         self.cancel.clone()
     }
 
+    /// Apply a reduced budget immediately, even when a client parks the database without another
+    /// analysis. A cancelled analysis can also reapply the bound before returning its database.
     pub fn set_budget(&mut self, budget: Budget) {
+        self.check_cache.evict(budget.bodies);
+        self.ctfe.trim(budget.bodies);
+        self.derives.evict(budget.bodies);
         self.budget = budget;
+    }
+
+    /// Seed a fresh long-lived database from the checked, versioned disk memo without switching
+    /// to the batch compiler's one-run cache policy. The ordinary memo validation is retained.
+    pub fn restore_resident(&mut self, path: &Path) {
+        if self.options.keep_in.is_none() {
+            self.seed_if_cold(path);
+        }
+    }
+
+    /// Imports a previous successful resident analysis into a newly opened frontend. Prefer a
+    /// valid ordinary batch memo when present. Source text, compiler, target, profile, options,
+    /// graph and library identities are still validated by the reader; an editor's unsaved
+    /// text wins over the disk snapshot. Never disturb an analysis already in progress.
+    pub fn seed_if_cold(&mut self, path: &Path) -> bool {
+        if self.revision != 0 || self.options.no_cache || self.kept.is_some() {
+            return false;
+        }
+        self.identity = self.describe();
+        self.kept = crate::keep::open(path, self);
+        self.kept.is_some()
+    }
+
+    /// Atomically checkpoint only a successful analysis of the current revision. A stale analysis,
+    /// partial syntax tree or erroneous program must not replace the previous usable memo.
+    pub fn checkpoint_resident(&mut self, path: &Path, analysis: &Analysis) -> bool {
+        if Arc::ptr_eq(&analysis.owner.0, &self.cancel.0)
+            && analysis.revision == self.revision
+            && !self.options.no_cache
+            && !analysis.diagnostics.has_errors()
+            // Revisions advance when analyzed. A file may already have a newer editor buffer,
+            // in which case this answer would put old typed bodies beside the new source.
+            && self.files.iter().all(|f| Arc::ptr_eq(&f.text, &f.analyzed) || f.text == f.analyzed)
+            && let Some(program) = &analysis.program
+        {
+            self.identity = self.describe();
+            return crate::keep::save(path, self, program, None);
+        }
+        false
     }
 
     /// What the last analysis did, query by query.
@@ -614,6 +675,8 @@ impl Db {
 
     /// Forgets every memoized result. The inputs stay.
     pub fn forget(&mut self) {
+        self.ctfe = Default::default();
+        self.derives = Default::default();
         self.check_cache.clear();
         self.memory.clear();
         for file in &mut self.files {
@@ -690,7 +753,8 @@ impl Db {
             return parsed;
         }
         let mut diags = Diagnostics::default();
-        let ast = carrot_syntax::parse(id, &text, &mut diags);
+        let limit = if self.options.no_cache { 0 } else { self.budget.bodies };
+        let ast = self.derives.parse(id, &text, &mut diags, limit);
         self.counters.parses += 1;
         self.last.files_parsed.push(path);
         let parsed = Rc::new(Parsed { text, ast, diags: diags.into_vec() });
@@ -717,6 +781,8 @@ impl Db {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let slots: Vec<std::sync::Mutex<Option<(ast::File, Diagnostics)>>> =
                 texts.iter().map(|_| std::sync::Mutex::new(None)).collect();
+            let derives = &self.derives;
+            let limit = if self.options.no_cache { 0 } else { self.budget.bodies };
             std::thread::scope(|scope| {
                 for _ in 0..jobs {
                     scope.spawn(|| {
@@ -724,7 +790,7 @@ impl Db {
                             let index = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&(id, text)) = texts.get(index) else { break };
                             let mut diags = Diagnostics::default();
-                            let ast = carrot_syntax::parse(id, text, &mut diags);
+                            let ast = derives.parse(id, text, &mut diags, limit);
                             *slots[index].lock().expect("a parser thread panicked") = Some((ast, diags));
                         }
                     });
@@ -792,12 +858,19 @@ impl Db {
         let mut news = !edits.is_empty();
         let mut kept = self.kept.take();
         match &mut kept {
-            Some(kept) => news |= !kept.read_bodies(&mut self.check_cache, &mut self.memory, &edits, &self.sources),
+            Some(kept) => {
+                news |=
+                    !kept.read_bodies(&mut self.check_cache, &mut self.memory, &mut self.ctfe, &edits, &self.sources)
+            }
             None => news = true,
         }
 
         let parse_start = std::time::Instant::now();
+        let before = self.derives.counts();
         let parsed = self.parse_all()?;
+        let after = self.derives.counts();
+        self.last.derive_hits = after.0 - before.0;
+        self.last.derive_parses = after.1 - before.1;
         self.last.timings.parse = parse_start.elapsed();
         let mut diags = Diagnostics::default();
         for p in &parsed {
@@ -876,15 +949,6 @@ impl Db {
         self.counters.memory_checked += self.last.memory_checked.len();
         self.counters.memory_reused += self.last.memory_reused;
         diags.absorb(memory);
-        // What the next process reuses is written before evaluation rewrites the program. A partial program left the
-        // memo alone, and the file too.
-        if let Some(path) = &self.options.keep_in
-            && cache_wanted
-            && !syntax_errors
-            && (news || self.check_cache.has_news() || !self.last.memory_checked.is_empty())
-        {
-            crate::keep::save(path, self, &program, kept.as_ref());
-        }
         self.poll()?;
         let mut diags = follow_on::retain_checked(diags, checked_from, &broken, &names, &self.sources);
 
@@ -898,8 +962,28 @@ impl Db {
             if target.is_wasm() {
                 self.gate_native_abi_assertions(&mut program, &parsed);
             }
-            carrot_interp::evaluate(&mut program, options, &mut diags);
+            if cache_wanted && let Some(shape) = self.check_cache.body_keys().program {
+                let mut memo = self.ctfe.revision(shape, options, self.budget.bodies);
+                carrot_interp::evaluate_with_memo(&mut program, options, &mut diags, Some(&mut memo));
+                self.last.const_hits = memo.hits;
+                self.last.const_misses = memo.misses;
+                self.last.const_stored = memo.writes;
+            } else {
+                carrot_interp::evaluate(&mut program, options, &mut diags);
+            }
             self.last.timings.const_eval = const_start.elapsed();
+        }
+        // Body/memory memos retain their original unrewritten payloads. Saving here also persists pure
+        // successful CTFE roots; keep::save uses the evaluated program only for declaration spans.
+        if let Some(path) = &self.options.keep_in
+            && cache_wanted
+            && !syntax_errors
+            && (news
+                || self.check_cache.has_news()
+                || !self.last.memory_checked.is_empty()
+                || self.last.const_stored != 0)
+        {
+            crate::keep::save(path, self, &program, kept.as_ref());
         }
         if !diags.has_errors() {
             carrot_check::cpu::check(&program, target, &mut diags);
@@ -944,7 +1028,14 @@ impl Db {
         drop(packages);
         self.check_cache.evict(self.budget.bodies);
         let (program, partial) = if syntax_errors { (None, Some(program)) } else { (Some(program), None) };
-        Ok(Analysis { diagnostics: diags, program, partial, revision: self.revision, files: self.paths() })
+        Ok(Analysis {
+            diagnostics: diags,
+            program,
+            partial,
+            revision: self.revision,
+            owner: self.cancel.clone(),
+            files: self.paths(),
+        })
     }
 
     /// These three bundled binding packages describe their native OS ABIs. The generated private unit assertions
@@ -957,8 +1048,11 @@ impl Db {
             .packages
             .iter()
             .filter(|p| p.library == Library::Bundled && matches!(p.name.as_str(), "linux" | "macos" | "windows"))
-            .flat_map(|p| &p.modules)
-            .filter(|m| self.sources.get(m.file).text.starts_with("// Generated by `carrot bindgen` from `"))
+            .flat_map(|p| {
+                p.modules
+                    .iter()
+                    .filter(move |m| generated_platform_binding(&self.sources.get(m.file).text, &p.name, &m.path))
+            })
             .flat_map(|m| &parsed[m.file.0 as usize].ast.items)
             .filter_map(|item| match item {
                 ast::Item::Const(c) if native_layout_assertion(c) => {
@@ -986,6 +1080,22 @@ impl Db {
     fn paths(&self) -> Vec<String> {
         self.files.iter().map(|f| f.path.clone()).collect()
     }
+}
+
+/// Checked-in OS bindings use two bindgen banners. The older one identifies its module instead
+/// of its C header: require its full name to match, not just a comment containing "bindgen".
+fn generated_platform_binding(source: &str, package: &str, path: &[String]) -> bool {
+    let Some(banner) = source.lines().next().and_then(|line| line.strip_prefix("// Generated by `carrot bindgen` "))
+    else {
+        return false;
+    };
+    let Some(banner) = banner.strip_suffix("`; do not edit.") else { return false };
+    if let Some(header) = banner.strip_prefix("from `") {
+        return !header.is_empty();
+    }
+    banner
+        .strip_prefix("for `")
+        .is_some_and(|module| module.split('.').eq(std::iter::once(package).chain(path.iter().map(String::as_str))))
 }
 
 /// Only the exact private, generated layout guards are inapplicable on the WASM ABI. Keep any unrelated
@@ -1275,7 +1385,22 @@ pub(crate) fn diff_edit(file: FileId, old: &str, new: &str) -> Edit {
 
 #[cfg(test)]
 mod tests {
-    use super::workers;
+    use super::{generated_platform_binding, workers};
+
+    #[test]
+    fn recognize_both_checked_in_bindgen_banners_without_trusting_another_module() {
+        let path = vec!["memory".to_owned()];
+        let legacy = "// Generated by `carrot bindgen` for `windows.memory`; do not edit.";
+        assert!(generated_platform_binding(legacy, "windows", &path));
+        assert!(generated_platform_binding(
+            "// Generated by `carrot bindgen` from `sdk/memory.h`; do not edit.\n",
+            "windows",
+            &path
+        ));
+        assert!(!generated_platform_binding(legacy, "macos", &path));
+        assert!(!generated_platform_binding(legacy, "windows", &["other".into()]));
+        assert!(!generated_platform_binding("// handwritten; size follows a documented SDK", "windows", &path));
+    }
 
     #[test]
     fn the_worker_count_respects_the_request_and_the_file_count() {

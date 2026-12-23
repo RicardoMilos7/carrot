@@ -59,7 +59,7 @@ cache (1024 entries by default) answers repeated questions without a network rou
 - `resolve(name)` queries both A and AAAA and returns `IpAddr` values ordered by `happy_eyeballs_order` (RFC 8305):
   the two families are interleaved starting with the family of the first address, keeping each family's order.
   `connect_tcp(name, port, timeout)` resolves, orders, and tries the IPv4 candidates with
-  `TcpStream.connect_timeout` (std sockets are IPv4-only, so IPv6 candidates are skipped).
+  `TcpStream.connect_timeout`. IPv4 and IPv6 candidates are both tried in alternating-family order.
 - Set `resolver.transport` to `Transport.Udp` (default), `Transport.Tcp`, `Transport.Tls { server_name, port }`
   (or `Transport.dot(server_name)` for port 853), or `Transport.Https { url, method }`
   (`Transport.doh(url)` for GET, `Transport.doh_post(url)` for POST per RFC 8484). DoH sends

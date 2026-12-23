@@ -55,24 +55,31 @@ $ carrot run --backend cranelift hello.ct
 $ carrot run --jit hello.ct
 ```
 
+On a feature-enabled compiler, `CARROT_CRANELIFT_LEAF_CACHE=1 carrot build --backend cranelift` enables a bounded cache of unchanged, relocation-free native functions. It lives in the project's build directory and is never used by JIT or LLVM. Add `CARROT_TRACE_CRANELIFT_CACHE=1` to see how many functions were reused after an edit.
+
 The JIT runs in a child process and skips system linking. This is a limited dev-mode experiment,
 not selected automatically. A feature-enabled driver on x86-64 Linux can select Cranelift AOT by default
 for simple standalone dev programs. It uses LLVM when the program needs unsupported runtime behaviour.
 `--backend llvm` pins LLVM, and release builds and tests still use LLVM.
 
-### Experimental direct library archives
+A baseline is a deployment requirement, not a feature probe on the developer's computer. For example, the
+standard library's UTF-8 validator skips a long initial ASCII run, and the JSON reader scans long string literals
+with guarded SIMD kernels on supported native machines. Short strings and targets without a verified ISA use a
+scalar path. No special profile is necessary. `generic` is the portable choice when distributing one binary.
 
-On native Linux, `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` opts eligible multi-member libraries into
-direct code generation. Each member is lowered from the checked program instead of reading the
+### Direct library archives
+
+On native desktop, Wasm, Android and iOS, eligible multi-member libraries use direct code generation. Each member is lowered from the checked program instead of reading the
 whole archive's LLVM bitcode. This targets fresh archive builds, not executable cache hits.
 
 ```console
-$ CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1 carrot build --release -v app.ct
+$ CARROT_DIRECT_ARCHIVES=0 carrot build --release -v app.ct
 ```
 
-The legacy path remains the default; cross builds, unsupported archives, and builds forced through
-the whole-module route keep it. The experiment uses separate archive cache keys. Verbose output
-names archives actually lowered directly.
+`CARROT_DIRECT_ARCHIVES=0`, as above, selects the older whole-module path. Desktop-to-desktop cross builds, archives
+with unsupported callback wrappers, and builds forced through the whole-module route always use it. The two paths have
+separate archive cache keys. Verbose output names archives actually lowered directly. Switching this setting invalidates the package executable cache,
+so a previous build cannot silently hide which path you are measuring.
 It can change how code is optimized, so benchmark runtime-sensitive applications before shipping them.
 
 ### Profiling allocations
@@ -177,6 +184,7 @@ Perfetto). `--timings-out <file>` overrides the output path. See `spec/build-too
 ```console
 $ carrot test .
 $ carrot test --list .
+$ carrot test . --changed
 ```
 
 ## Code quality and changes
@@ -280,11 +288,20 @@ Supported tables in `config.toml`: `[build]` (`target-dir`, `jobs`), `[net]` (`o
 
 A command that checks a package keeps what it checked under `target/carrot/incremental/`. The next `carrot check`,
 `build`, `run`, or `test` parses only the files that changed and checks only the functions that changed. There is nothing
-to start or configure, and no background process. Changing a declaration (a signature, a type, or an import) checks every
-function again.
+to start or configure, and no background process. When you add or reorder an unrelated function, simple functions and their directly imported calls can retain
+their checked bodies. A changed callee signature invalidates the callers that used it. Bodies that depend on
+complex declarations, dynamic dispatch or borrowed return values are checked again when declarations change.
 
 `carrot build -v` shows how many function bodies were checked and how many were kept. `carrot clean` removes the kept
 files, and `CARROT_INCREMENTAL=0` turns them off for one command.
+
+`carrot check -v` shows how many built-in `Debug`, `Serialize` and `Deserialize` implementations
+were parsed or replayed when a file needed a fresh parse. A changed field or serialization setting
+that changes the generated code is a cache miss. An unchanged implementation still gets checked
+against the current field types, and diagnostics still point at the current derive, even if it moved.
+
+When an unrelated declaration changes, simple primitive-reference forwarding functions can also
+reuse their type checks. A change to what a callee borrows or mutates still rechecks its callers.
 
 ## Choosing the linker
 
@@ -367,3 +384,135 @@ The complete behavior of each command is in the repository's specification:
 [lint](https://github.com/RicardoMilos7/carrot/blob/main/spec/lint.md), and
 [packages](https://github.com/RicardoMilos7/carrot/blob/main/spec/packages.md). The
 [language reference](/reference/language-spec/) lists every specification file.
+
+
+## Smaller native or Wasm builds
+
+Use `carrot build --release -Os` to favor smaller code, or `-Oz` for LLVM's stricter
+minimum-size function policy. Neither flag changes overflow checks, debug assertions, or
+the selected target. To keep a size build alongside a normal release:
+
+```toml
+[profile.compact]
+inherits = "release"
+opt-level = "z"
+```
+
+Build with `carrot build --profile compact`. Compare the stripped binaries on your
+actual target: optimizing for size may trade throughput for bytes.
+
+### Targeting a known machine
+
+If every machine you deploy to supports x86-64-v3, set
+`target-cpu = "x86-64-v3"` in the same profile table. Choose
+`"generic"` (the default) for portable distributions. `"apple-m1"`
+is a named AArch64 baseline. The compiler checks the target architecture
+but does **not** check the CPU of the machine that eventually runs the binary.
+
+### Inspecting experimental codegen-unit reuse
+
+For a native LLVM **package executable** compiled with library code inline, set
+`CARROT_UNIT_IR_CACHE=1` and `CARROT_TRACE_UNIT_IR=1` to see which directly lowered
+units reuse bitcode on a rebuild. A line such as `unit-ir hit 2` means unit 2
+skipped lowering, not that every stage of the build was cached. For example, changing `x + 12`
+to `x - 11` in a unit-local function with debug assertions off need not lower the other units. Release inlining,
+changed source locations and changes to shared types or flags can invalidate
+multiple units. Leave the feature unset for normal builds; archive/link builds
+aren't opted in by this setting.
+
+
+For a release profile, `cold-units = true` in its `[profile.<name>]` table opts into
+placing one-shot initialization and functions that only panic in a separate O1 unit.
+Multi-unit O2/O3 executable builds are eligible; other builds stay uniform.
+Use `carrot build --profile <name> -v` to see the level used by each unit.
+
+At O0, an uninstrumented build can also combine a statically in-bounds loop comparing two
+fixed byte arrays into a bulk comparison. The first two bytes still reject mismatches early,
+and extra effects or a dynamic bound keep the original loop. This does not change the result
+or skip return cleanup.
+
+A plain counted loop assembling or scattering every byte of a little-endian
+16/32/64-bit word can likewise become one unaligned operation at O0. The loop
+must prove every access and shift in range, preserve a nonzero accumulator, and
+not alias it with the bytes. A forward byte copy becomes a bulk move only when
+the direction preserves its results: a rightward overlapping copy still propagates
+bytes in source order. Debugger and sanitizer builds keep the original loops.
+
+## Comparing remaining safety checks
+
+Use `carrot profile --static app.ct --json -o checks.json` to see which compiled functions still contain
+bounds, overflow, division or shift failure paths. This mode does **not** run the app. Add `--release` for the
+release pipeline, or `--max-checks 12` to fail a CI step above twelve surviving panic/check sites.
+
+Save a comparison point with `carrot profile --static app.ct --json -o before.json`. After your change,
+`carrot profile --static app.ct --baseline before.json --max-extra-checks 0` allows fewer or the same
+number of checks, but exits unsuccessfully if the total increased. Use the same entry point; mismatched
+features, target or profile are rejected. Add `--json` to see which categories changed.
+
+Zero sites in a function is not a proof of panic freedom:
+indirect calls and platform runtime routines are not analyzed. Spills without backend evidence appear as null.
+
+
+To guard a hot path without relying on wall-clock timing, run `carrot test --max-heap-allocs 0`, or
+`carrot bench --metrics --save-baseline main` followed by `carrot bench --baseline main --fail-on-regression 5`.
+An allocation budget is per test or bench invocation, not the sum of the suite. `--max-heap-bytes` limits
+requested bytes and `--max-buffer-copies` limits nonempty copy operations. For benches, counters come from
+one invocation of a separate executable; they never include warmup or change the timed binary.
+Use `--format json` for named metrics; a metric that could not be collected is `null`, not zero.
+
+Native Linux x86-64/ARM64 can also report the measured thread’s retired user instructions in that probe.
+It uses an ordinary unprivileged hardware counter when permitted. Denied or multiplexed counts stay
+unavailable; there is no need to change system permissions to run a bench.
+
+## Resident analysis service (experimental)
+
+On Unix and Windows, start a local analysis process with `carrot daemon start`, inspect a program with
+`carrot daemon check path/to/app.ct`, inspect a package's test declarations with `carrot daemon test-check path/to/package`,
+and stop it with `carrot daemon stop`. JSON replies include diagnostics and body-reuse counts. The process refreshes source
+files and the dependency graph before each analysis. It keeps two entry roots warm, so alternating between an
+app and a library does not discard the other project's analysis. A third root evicts the least recently used
+one; both roots share one checked-body budget. The daemon checkpoints successful revisions when switching
+roots or shutting down. An erroneous or cancelled recheck cannot advertise an old success. The daemon
+itself runs no build scripts, executable programs or tests.
+`carrot daemon serve --stdio` is available for tools that embed the compiler.
+
+To use the daemon for normal commands, set `CARROT_DAEMON=1` in the shell that runs Carrot:
+```sh
+carrot daemon start
+export CARROT_DAEMON=1             # PowerShell: $env:CARROT_DAEMON = "1"
+carrot check . --offline
+carrot check . --tests
+carrot watch check . --no-clear
+carrot daemon stop
+```
+
+Source-only packages, including the current directory, and absolute standalone files can reuse warm
+type and ownership checks. `--release`, named profiles, test mode and lockfile rules still apply. Cross
+targets, nondefault features, build scripts, foreign generators and advanced reports fall back to
+the regular compiler. `watch check` can ask the daemon without launching a new compiler for each edit.
+
+When there is no up-to-date executable or normal package memo, `build`, `run` and `test` can start from an
+already-checked program's memo. They still compile and link normally, and `run` and `test` still execute
+locally. A clean check is **not** a passing test. The integrated `carrot lsp` can use the same startup hint
+while keeping unsaved editor buffers authoritative. A missing or incompatible daemon, a damaged memo or a
+different mode cannot make stale code pass. To see which path was used, set `CARROT_TRACE_DAEMON=1`.
+See QL16 in the query specification for the protocol and its limits.
+
+### Test verdicts
+
+`carrot test --changed` skips tests whose previous pass and transitive inputs are proven unchanged.
+With `CARROT_DAEMON=1`, eligible test results can be looked up in batches by the resident service. It verifies
+the same receipts as the standalone runner; deleting a receipt or failing the test prevents replay, even
+while the daemon stays up. Set `CARROT_NO_VERDICT_CACHE=1` to force execution. See
+[Warm tests and changed-only runs](/guide/testing/#warm-tests-and-changed-only-runs).
+
+After a declaration edit, the compiler can reuse small functions that call named functions, read scalar constants or project scalar fields from plain records. Adding a different record or moving a function does not by itself invalidate these bodies. Changing an imported function’s signature, a used field type or a used constant rechecks its consumers. Calls through traits, borrow summaries and other dependencies that cannot be proven unchanged still take the ordinary checking path.
+
+### Choosing a backend for documentation tests
+
+`carrot test --doc --backend llvm` forces LLVM. On a compiler built with the Cranelift feature,
+`carrot test --doc --backend cranelift` builds eligible uninstrumented O0 examples on native Linux
+(x86-64/ARM64), macOS (including Apple silicon), and Windows MSVC x64
+and reports unsupported examples rather than silently using LLVM. Without an override, only native Linux x86-64
+tries this backend automatically. Unsupported examples and ordinary test dispatchers keep LLVM. Each runnable example still executes in its own
+child process with the usual output checks and timeout.

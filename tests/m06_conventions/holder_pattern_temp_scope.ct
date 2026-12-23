@@ -1,0 +1,12 @@
+//@ compile-fail
+
+fn words(): List<String> {
+    List.from([String.from("local")])
+}
+fn main() {
+    let mut retained: str = ""
+    for line in words().iter() {
+        retained = line.as_str() //~ E0123
+    }
+    println(retained)
+}

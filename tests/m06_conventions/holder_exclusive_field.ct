@@ -1,0 +1,9 @@
+//@ compile-fail
+
+struct Editor { slot: &mut i32 }
+fn main() {
+    let mut n = 1
+    let edit = Editor { slot: &mut n }
+    println(n.to_string()) //~ E0111
+    *edit.slot = 3
+}

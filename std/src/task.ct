@@ -17,8 +17,8 @@ use marker.{Send, Sync}
 use option.take
 use reactor.{arm_waiter_timer, cancel_waiter_timer}
 use target.Os
+use thread.{thread_set_wait_end, thread_wait_end, tls_cleanup_current_thread}
 use thread.spawn as spawn_thread
-use thread.tls_cleanup_current_thread
 use time.{Duration, Instant}
 
 // The scheduler lives as long as the process, so its records come straight from the C allocator instead of the
@@ -102,6 +102,10 @@ priv struct Task : C {
     scope: CPtr<ScopeState>,
     /// The token of the innermost cancellable scope on this task, if any.
     cancellation: CPtr<CancellationToken>,
+    // A borrowed, stack-scoped diagnostic context. Only this task dereferences it; it never
+    // crosses a spawn. It follows the task rather than the OS thread when the task migrates.
+    diagnostic_context: CPtr<String>,
+    wait_end: u64,
     done: usize,
     /// The result is in the slot.
     stored: usize,
@@ -160,6 +164,7 @@ priv struct ScopeState : C {
     pending: usize,
     waiter: CPtr<Task>,
     cancellation: CPtr<CancellationToken>,
+    wait_end: u64,
 }
 
 // ---- configuration and start ---------------------------------------------------------------------------------
@@ -698,6 +703,8 @@ priv fn new_task(extra: usize): CPtr<Task> {
         (*t).waiter = CPtr.null()
         (*t).scope = CPtr.null()
         (*t).cancellation = CPtr.null()
+        (*t).diagnostic_context = CPtr.null()
+        (*t).wait_end = 0
         (*t).done = 0
         (*t).stored = 0
         (*t).detached = 0
@@ -1184,6 +1191,107 @@ fn current_cancellation_token(): Option<CancellationToken> {
     unsafe { token_at(active_cancellation()) }
 }
 
+/// Run `body` with a diagnostic label for this task. Nested scopes restore the outer
+/// label on return; ordinary operating-system threads and independently spawned tasks
+/// have no label. This does not install a panic handler or enable unwinding.
+///
+/// ```
+/// let label = "work-1".to_string()
+/// assert_eq(task.with_diagnostic_context(&label, || 4), 4)
+/// ```
+fn with_diagnostic_context<R, F: FnMut(): R>(label: &String, f: F): R {
+    let mut body = f
+    unsafe {
+        let w = current_worker()
+        if w.is_null() {
+            return body()
+        }
+        let t = (*w).current
+        let outer = (*t).diagnostic_context
+        // `label` is borrowed for this call and never passed to another task.
+        (*t).diagnostic_context = label as CPtr<String>
+        let value = body()
+        (*t).diagnostic_context = outer
+        value
+    }
+}
+
+/// Write the current task's diagnostic label to stderr between two strings. No
+/// locks, allocations or formatting are needed in an aborting task. Writes
+/// nothing when no context has been set.
+///
+/// ```
+/// task.write_diagnostic_context("work=", " ")
+/// ```
+fn write_diagnostic_context(prefix: str, suffix: str) {
+    unsafe {
+        let w = current_worker()
+        if w.is_null() {
+            return
+        }
+        let label = (*(*w).current).diagnostic_context
+        if !label.is_null() {
+            __stderr_write_bytes(prefix.as_bytes())
+            __stderr_write_bytes((*label).as_str().as_bytes())
+            __stderr_write_bytes(suffix.as_bytes())
+        }
+    }
+}
+
+// Absolute monotonic nanoseconds, or zero when no enclosing scope bounded a wait.
+priv fn wait_end_nanos(): u64 {
+    unsafe {
+        let w = current_worker()
+        if w.is_null() {
+            thread_wait_end()
+        } else {
+            (*(*w).current).wait_end
+        }
+    }
+}
+
+/// Remaining time in the current wait scope. Zero means expired; None means no deadline.
+///
+/// ```
+/// assert(task.wait_remaining().is_none())
+/// ```
+fn wait_remaining(): Option<Duration> {
+    let end = wait_end_nanos()
+    if end == 0 {
+        return Option.None
+    }
+    let now = __clock(1) as u64
+    Option.Some(Duration.from_nanos(if now < end { end - now } else { 0 }))
+}
+
+/// Cap blocking waits in `body` using monotonic time, without preempting computation.
+/// Nested scopes may only shorten the deadline. Scoped tasks inherit it; detached tasks do not.
+///
+/// ```
+/// let ready = task.with_wait_timeout(Duration.zero(), || { task.wait_remaining().unwrap().is_zero() })
+/// assert(ready)
+/// ```
+fn with_wait_timeout<R, F: FnMut(): R>(timeout: Duration, f: F): R {
+    let outer = wait_end_nanos()
+    let requested = (__clock(1) as u64).saturating_add(timeout.as_nanos()).max(1)
+    let end = if outer != 0 && outer < requested { outer } else { requested }
+    let mut body = f
+    unsafe {
+        let w = current_worker()
+        if w.is_null() {
+            thread_set_wait_end(end)
+            let result = body()
+            thread_set_wait_end(outer)
+            return result
+        }
+        let t = (*w).current
+        (*t).wait_end = end
+        let result = body()
+        (*t).wait_end = outer
+        result
+    }
+}
+
 priv fn active_cancellation(): CPtr<CancellationToken> {
     unsafe {
         let worker = current_worker()
@@ -1210,6 +1318,7 @@ priv fn run_scope<R, F: FnMut(Scope): R>(cancellation: CPtr<CancellationToken>, 
         (*state).pending = 0
         (*state).waiter = CPtr.null()
         (*state).cancellation = cancellation
+        (*state).wait_end = wait_end_nanos()
         let worker = current_worker()
         let caller = if worker.is_null() { CPtr<Task>.null() } else { (*worker).current }
         let mut previous: CPtr<CancellationToken> = CPtr.null()
@@ -1284,6 +1393,7 @@ priv fn spawn_scoped(state: CPtr<ScopeState>, stack: usize, body: FnOnce(): ()) 
         (*t).refs = 1
         (*t).scope = state
         (*t).cancellation = (*state).cancellation
+        (*t).wait_end = (*state).wait_end
         __mutex_lock((*s).state_lock)
         (*state).pending = (*state).pending + 1
         __mutex_unlock((*s).state_lock)

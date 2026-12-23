@@ -1,12 +1,15 @@
 //! Control flow: loops, `if`, and `match`.
 
-use super::pattern::{collect_bindings, pattern_moves};
+use super::pattern::{collect_bindings, pattern_moves, pattern_views};
 use super::place::is_lvalue;
 use super::{Codegen, GenResult, LoopTargets, Mode, SafepointMode, llvm_err};
 use carrot_tir::{self as tir, Pat, Ty};
 use inkwell::basic_block::BasicBlock;
 use inkwell::values::{BasicValueEnum, FunctionValue, PointerValue};
 use inkwell::{AddressSpace, IntPredicate};
+
+/// Loop backedges between cooperative task polls.
+pub(super) const POLL_BUDGET: u64 = 4096;
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn loop_poll(&self, body: &tir::Block) -> Option<FunctionValue<'ctx>> {
@@ -92,7 +95,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if let Some(poll) = poll {
             // Count back-edges in a local slot so LLVM can keep the counter in a register.
             let ty = self.cx.i32_type();
-            let budget = ty.const_int(4096, false);
+            let budget = ty.const_int(POLL_BUDGET, false);
             let counter = self.alloca(ty.into(), "safepoint.budget")?;
             self.entry_builder.build_store(counter, budget).map_err(llvm_err)?;
             let count = self.builder.build_load(ty, counter, "").map_err(llvm_err)?.into_int_value();
@@ -260,6 +263,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let lo_v = self.need_int(lo_v, &lo.ty);
         let hi_v = self.expr_mode(hi, Mode::Use)?;
         let hi_v = self.need_int(hi_v, &lo.ty);
+        if self.byte_loop(var, lo, hi, inclusive, body, self.loop_poll(body).is_some())? {
+            return Ok(());
+        }
         // `for i in 0..xs.len()` gives `i` a range that proves `xs[i]` in bounds for the whole body (issue #428).
         let fact = match (&lo.kind, &hi.kind, var, inclusive) {
             (tir::ExprKind::Int(0), tir::ExprKind::Method(tir::Method::Len, args), Some(var), false) => {
@@ -374,6 +380,59 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         })
     }
 
+    /// On exactly one edge `i < xs.len()` is proven. Restrict dynamic bounds and indices to
+    /// immutable directly named values: an `&mut` argument or reassignment inside the branch
+    /// must never make this fact stale. An array's type fixes its length even if its elements change.
+    fn guarded_index(
+        &self,
+        cond: &tir::Expr,
+        then: &tir::Block,
+        other: Option<&tir::Expr>,
+    ) -> Option<(bool, (tir::LocalId, tir::LocalId))> {
+        use tir::{BinOp as B, ExprKind as K};
+        let K::Binary(op, a, b) = &cond.kind else { return None };
+        let (truth, index, length) = match op {
+            B::Lt => (true, a, b),
+            B::Gt => (true, b, a),
+            B::Ge => (false, a, b),
+            B::Le => (false, b, a),
+            _ => return None,
+        };
+        let (K::Local(i), K::Method(tir::Method::Len, args)) = (&index.kind, &length.kind) else { return None };
+        let [base] = args.as_slice() else { return None };
+        let K::Local(xs) = base.kind else { return None };
+        // Older read-convention parameters point at the caller's slot. We can safely reuse a
+        // borrowed descriptor/index for the immediate, pure read with no intervening user code;
+        // a branch with arbitrary statements still requires an owned stable value.
+        fn tail(e: &tir::Expr) -> Option<&tir::Expr> {
+            if let K::Block(block) = &e.kind {
+                if !block.stmts.is_empty() {
+                    return None;
+                }
+                return tail(block.tail.as_deref()?);
+            }
+            Some(e)
+        }
+        let direct = if truth {
+            then.stmts.is_empty().then_some(then.tail.as_deref()).flatten().and_then(tail)
+        } else {
+            other.and_then(tail)
+        }
+        .is_some_and(|read| {
+            matches!(&read.kind, K::Index(base, idx)
+            if matches!(base.kind, K::Local(l) if l == xs) && matches!(idx.kind, K::Local(n) if n == *i))
+        });
+        let stable = |id: tir::LocalId| {
+            let l = &self.locals[id.0];
+            !l.mutable && (!l.by_ref || direct) && !l.ref_param
+        };
+        (index.ty == Ty::Int(tir::IntTy::Usize)
+            && length.ty == index.ty
+            && stable(*i)
+            && (matches!(base.ty, Ty::Array(..)) || (matches!(base.ty, Ty::Slice(_)) && stable(xs))))
+        .then_some((truth, (*i, xs)))
+    }
+
     pub(super) fn if_expr(
         &mut self,
         cond: &'a tir::Expr,
@@ -392,8 +451,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let merge = self.new_block("if.end");
         self.builder.build_conditional_branch(c, then_bb, else_bb).map_err(llvm_err)?;
 
+        let fact = self.guarded_index(cond, then, other);
         self.builder.position_at_end(then_bb);
+        if let Some((true, bounds)) = fact {
+            self.bounds_facts.push(bounds);
+        }
         let v = self.block(then, Mode::Move)?;
+        if matches!(fact, Some((true, _))) {
+            self.bounds_facts.pop();
+        }
         if let (Some(slot), Some(v)) = (result, v) {
             self.builder.build_store(slot, v).map_err(llvm_err)?;
         }
@@ -401,7 +467,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
         self.builder.position_at_end(else_bb);
         if let Some(other) = other {
+            if let Some((false, bounds)) = fact {
+                self.bounds_facts.push(bounds);
+            }
             let v = self.expr_mode(other, Mode::Move)?;
+            if matches!(fact, Some((false, _))) {
+                self.bounds_facts.pop();
+            }
             if let (Some(slot), Some(v)) = (result, v) {
                 self.builder.build_store(slot, v).map_err(llvm_err)?;
             }
@@ -424,7 +496,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         // A place scrutinee is matched in place: moving bindings take parts out of it (MV8). A temporary is
         // spilled; it is dropped at the end of the statement unless an arm moves parts out of it (which the
         // generated code cannot track), in which case its ownership passes to the bindings.
-        let direct = self.direct_place_ptr(scrutinee)?;
+        let direct = if super::place::is_lvalue(scrutinee) && arms.iter().any(|a| pattern_views(&a.pat)) {
+            self.place_ptr(scrutinee)?
+        } else {
+            self.direct_place_ptr(scrutinee)?
+        };
         let place = match direct {
             Some(ptr) => Some(ptr),
             None => {

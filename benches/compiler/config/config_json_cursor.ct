@@ -1,0 +1,17 @@
+// The leading JSON whitespace exercises cursor initialization and scanning without
+// a proportionally large result. Both the input and label are owned by the caller.
+use config.{ConfigValue, Format}
+use config.sources.{parse_str}
+
+fn main() {
+    let mut input = String.with_capacity(16_000_032)
+    for _ in 0..200_000 {
+        input.push_str("                                                                                ")
+    }
+    input.push_str("\"Bilbao\"")
+    let node = parse_str(input.as_str(), Format.Json, "bench", false).unwrap()
+    match node.value {
+        ConfigValue.Str(s) => println(s.as_str()),
+        _ => panic("expected a string"),
+    }
+}

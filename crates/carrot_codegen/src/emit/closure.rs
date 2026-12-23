@@ -19,7 +19,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .captures
             .iter()
             .map(|c| match c.mode {
-                CaptureMode::Move => self.storage_ty(&c.ty),
+                CaptureMode::Move | CaptureMode::MoveMut => self.storage_ty(&c.ty),
                 CaptureMode::Borrow | CaptureMode::BorrowMut => ptr.into(),
             })
             .collect();
@@ -77,7 +77,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let env = value.get_nth_param(0).expect("the destructor takes a record").into_pointer_value();
         let env_ty = self.closure_env_ty(clos);
         for (k, c) in clos.captures.iter().enumerate() {
-            if c.mode != CaptureMode::Move || !self.needs_drop(&c.ty) || self.llvm_ty(&c.ty).is_none() {
+            if !c.mode.owns() || !self.needs_drop(&c.ty) || self.llvm_ty(&c.ty).is_none() {
                 continue;
             }
             let field = self.builder.build_struct_gep(env_ty, env, k as u32, "").map_err(llvm_err)?;
@@ -164,7 +164,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 CaptureMode::Borrow | CaptureMode::BorrowMut => {
                     self.builder.build_load(ptr_ty, field, "").map_err(llvm_err)?.into_pointer_value()
                 }
-                CaptureMode::Move => field,
+                CaptureMode::Move | CaptureMode::MoveMut => field,
             };
             self.slots[c.local.0] = Some(slot);
         }
@@ -241,7 +241,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     let ptr = self.slots[c.local.0].unwrap_or_else(|| ptr_ty.const_null());
                     self.builder.build_store(field, ptr).map_err(llvm_err)?;
                 }
-                CaptureMode::Move => {
+                CaptureMode::Move | CaptureMode::MoveMut => {
                     if let Some(t) = self.llvm_ty(&c.ty) {
                         let Some(slot) = self.slots[c.local.0] else {
                             // A value-less capture (a unit local) stores nothing.

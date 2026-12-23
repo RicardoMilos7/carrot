@@ -1,0 +1,13 @@
+// Deterministic end-to-end parsing workload: 4.2 MiB of comments retained in the
+// resulting INI document. The single Unicode value checks that the parse completed.
+use ini
+
+fn main() {
+    let mut text = String.with_capacity(4_300_064)
+    for _ in 0..50_000 {
+        text.push_str("; this comment has enough bytes that copying it cannot use a short inline buffer: ñ\n")
+    }
+    text.push_str("city=Bilbao\n")
+    let document = ini.parse(text.as_str()).unwrap()
+    println(document.get("", "city").unwrap())
+}

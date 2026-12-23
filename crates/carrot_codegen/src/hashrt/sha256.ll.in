@@ -1,0 +1,27 @@
+declare <4 x i32> @llvm.bswap.v4i32(<4 x i32>)
+define internal void @carrot.hash.@K@.kernel(ptr %state, ptr %data, i64 %len) noinline nounwind "target-features"="@FEATURES@" {
+entry:
+  %high = getelementptr i8, ptr %state, i64 16
+  %abcd = load <4 x i32>, ptr %state, align 4
+  %efgh = load <4 x i32>, ptr %high, align 4
+  %x.in = shufflevector <4 x i32> %abcd, <4 x i32> %efgh, <4 x i32> <@ENTER_X@>
+  %y.in = shufflevector <4 x i32> %abcd, <4 x i32> %efgh, <4 x i32> <@ENTER_Y@>
+  br label %loop
+loop:
+  %at = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %x0 = phi <4 x i32> [ %x.in, %entry ], [ %x.out, %loop ]
+  %y0 = phi <4 x i32> [ %y.in, %entry ], [ %y.out, %loop ]
+  %block = getelementptr i8, ptr %data, i64 %at
+@ROUNDS@
+  %x.out = add <4 x i32> %x0, %x16
+  %y.out = add <4 x i32> %y0, %y16
+  %next = add i64 %at, 64
+  %more = icmp ult i64 %next, %len
+  br i1 %more, label %loop, label %done
+done:
+  %abcd.out = shufflevector <4 x i32> %x.out, <4 x i32> %y.out, <4 x i32> <@LEAVE_X@>
+  %efgh.out = shufflevector <4 x i32> %x.out, <4 x i32> %y.out, <4 x i32> <@LEAVE_Y@>
+  store <4 x i32> %abcd.out, ptr %state, align 4
+  store <4 x i32> %efgh.out, ptr %high, align 4
+  ret void
+}

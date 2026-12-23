@@ -17,12 +17,15 @@ The command defaults to `check`. Every other word is the command's own: a watche
 plain command takes (`--release`, `-o`, filters, `-- <program arguments>`, the diagnostics options, ...), and
 `--watch` and `--no-clear` are removed before the command sees them.
 
-**WT1. The same commands.** Each run is the `carrot` executable started as a child process with the command's
+**WT1. The same commands.** By default each run is the `carrot` executable started as a child process with the command's
 arguments, so a watched run prints exactly what the plain command prints, exits with the same status (which the watcher
 reports instead of exiting), and uses the cached and incremental builds when they exist (issue #243): there is no
 second code path to drift from the first. `carrot` exits with status 2 for a usage error: a missing or unknown target,
 a directory without `carrot.toml`, or `--no-clear` without `--watch` on a plain command. Otherwise it runs until it is
 interrupted.
+When `CARROT_DAEMON=1`, a watched `check` enters that same check command in the watcher process, without
+the one-shot memory policy. A compatible daemon answers eligible checks directly. If it is unavailable or
+the input needs the ordinary compiler, that frontend checks the edit and reports the same exit status.
 Tests: `carrot_test_driver check_watch` (the usage errors; every run).
 
 **WT2. What is watched.** For a package: every file under its directory, and the same for every path dependency
@@ -59,19 +62,9 @@ kills the program (it is not left running), builds again, and starts the new one
 watcher says `watch: the program exited with exit status <n>` and keeps waiting. A build that fails starts no program.
 Tests: `carrot_test_driver check_watch` (`watch run`: the first output, the restart).
 
-**WT7. `test` runs the changed modules first.** After a change, `carrot test` is run twice when it can be: first with a
-filter for each changed module and each module that imports one of them, directly or through others (`use` declarations
-are read from the source text; `use a.b.item` makes the module the importing one of `a.b`), written `<module>.`; the
-watcher says `watch: running the tests of <modules> first`. Then, if that run passed, the whole suite runs as it would
-without watching (so the first modules' tests run twice: a filter that excludes them cannot be written exactly). A
-failing first run is the result of the change and the whole suite does not run, so the failure is not buried. The first
-run after starting, and every run where the change cannot be mapped to modules, run the whole suite only: a change to
-anything but a `.ct` file under the package's own `src/` (the manifest, a build input, a path dependency, a new file the
-module list does not know), a change that reaches `src/main.ct` (the entry module's tests have no module prefix to
-filter by), a one-file target, and a command line that selects tests itself (`--filter`, a positional filter, `--exact`,
-`--shard`, `--failed`, `--list`, `--doc`, `--ignored`, `--workspace`).
-Tests: `carrot_test_driver check_watch` (`watch test`: the unsplit first run; an edit to `alpha` runs `alpha` and its dependent
-`beta` and not `gamma`, and then all three); `watch.rs` (the imports and the dependents).
+**WT7. Test only affected or unproven verdicts after an edit.** The first `carrot watch test` runs the full plan. After a change it performs one `carrot test --changed` pass. A still-valid passing verdict appears as skipped with a reason; the runner starts every changed or unproven test, including tests in otherwise unchanged modules. Deleting a receipt, changing the target/profile, or introducing a host effect cannot silently skip a test (see [test verdicts](test-runner.md)). With `CARROT_NO_VERDICT_CACHE=1`, watch retains the conservative module-priority pre-pass followed by the full suite. Explicit test filters and single-file runs remain available.
+
+Tests: `carrot_test_driver check_watch` (unsplit first run; editing a function in alpha reruns an alpha test and a beta test that calls it, not an unrelated gamma); `watch.rs` (imports and dependents for the cache-disabled fallback).
 
 ## Notes
 

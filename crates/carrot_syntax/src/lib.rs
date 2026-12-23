@@ -12,14 +12,25 @@ pub mod spans;
 pub mod token;
 pub mod walk;
 
-use carrot_diag::{Diagnostics, FileId};
+use carrot_diag::{Diagnostics, FileId, Span};
 
 /// Lexes and parses one source file. Errors go to `diags`; the returned tree holds whatever parsed.
 pub fn parse(file: FileId, text: &str, diags: &mut Diagnostics) -> ast::File {
+    parse_with_derives(file, text, diags, &mut |text, span| derive::parse_generated(file, text, span).0)
+}
+
+/// Parse a file using the supplied parser for the fully generated source of a built-in derive;
+/// ordinary source tokens, current attributes, and diagnostics never come from the derive memo.
+pub fn parse_with_derives(
+    file: FileId,
+    text: &str,
+    diags: &mut Diagnostics,
+    parse_derive: &mut dyn FnMut(&str, Span) -> ast::File,
+) -> ast::File {
     let lexed = lexer::lex(file, text, diags);
     let mut parsed = parser::parse_file(file, lexed, diags);
     error_item::lower_error_enums(&mut parsed, file, diags);
-    derive::expand_derives(&mut parsed, file, diags);
+    derive::expand_with(&mut parsed, diags, parse_derive);
     error_item::wrap_result_main(&mut parsed, file, diags);
     error_item::wrap_test_failures(&mut parsed, file, diags);
     parsed

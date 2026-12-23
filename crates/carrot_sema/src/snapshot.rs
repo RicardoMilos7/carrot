@@ -94,6 +94,7 @@ carrot_ctlib::codec_struct!(GenericAdt {
     module,
     is_priv,
     is_enum,
+    contains_views,
     params,
     bounds,
     defaults,

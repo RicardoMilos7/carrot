@@ -1,10 +1,14 @@
-// Reachability matters: portable code may gate a native service on target facts.
 use std.thread
+
+// Reachability matters: portable code may gate a native service on target facts.
+use mmap
 
 fn main() {
     if target.os != target.Os.Wasi {
         let handle = thread.spawn(|| 42)
         let _ = handle
+        // Its transitively loaded Win32 / Apple SDK layouts are not wasm32 layout assertions.
+        let _ = mmap.Mmap.open("never-opened-on-wasi.bin")
     }
     println("native branch omitted")
 }

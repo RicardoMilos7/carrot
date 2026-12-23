@@ -22,13 +22,13 @@ test "to_string_radix allocates once" {
     let small: i8 = -5
     before = __alloc_count()
     let five = small.to_string_radix(10)
-    assert_eq(__alloc_count() - before, 1)?
+    assert_eq(__alloc_count() - before, 0)?
     assert_eq(five.as_str(), "-5")?
 
     let zero: usize = 0
     before = __alloc_count()
     let z = zero.to_string_radix(36)
-    assert_eq(__alloc_count() - before, 1)?
+    assert_eq(__alloc_count() - before, 0)?
     assert_eq(z.as_str(), "0")?
 }
 
@@ -63,8 +63,9 @@ test "integer Display allocates only the formatter output" {
         let mut f = Formatter.new()
         let before = __alloc_count()
         values[i].fmt(&mut f)
-        // Digits live on the stack; only the formatter's output buffer allocates.
-        assert_eq(__alloc_count() - before, 1)?
+        // A 20-digit result needs a buffer on 32-bit; 64-bit keeps all three inline.
+        let heap: u64 = if i == 2 && String.size() <= 20 { 1 } else { 0 }
+        assert_eq(__alloc_count() - before, heap)?
         assert_eq("{values[i]} {values[i]:x}".as_str(), expected[i])?
         i = i + 1
     }

@@ -138,14 +138,14 @@ impl Globals {
                         None
                     } else {
                         Some(send.sync_why.as_deref().map(str::to_string).unwrap_or_else(|| {
-                            "a closure type written as an annotation does not say what its closure captures".to_string()
+                            "a closure type written as an annotation does not say what its closure captures; add `+ Sync` to an `Fn` type you control, or remove the local type annotation to preserve inferred markers".to_string()
                         }))
                     }
                 } else if send.ok {
                     None
                 } else {
                     Some(send.why.as_deref().map(str::to_string).unwrap_or_else(|| {
-                        "a closure type written as an annotation does not say what its closure captures".to_string()
+                        "a closure type written as an annotation does not say what its closure captures; add `+ Send` to a type you control, or remove the local type annotation to preserve inferred markers".to_string()
                     }))
                 }
             }

@@ -1,0 +1,12 @@
+//@ compile-fail
+
+fn put(dst: &mut str, value: str) { *dst = value }
+fn put_again(dst: &mut str, value: str) { put(dst, value) }
+
+fn main() {
+    let mut source = String.from("source")
+    let mut dst = ""
+    put_again(&mut dst, source.as_str())
+    source = String.from("other") //~ E0111
+    println(dst)
+}

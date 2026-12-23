@@ -1,0 +1,37 @@
+; FLS provides a destructor for threads not created by Carrot as well as native Carrot workers.
+@carrot_cache_key = internal global i32 -1
+declare dllimport i32 @FlsAlloc(ptr)
+declare dllimport ptr @FlsGetValue(i32)
+declare dllimport i32 @FlsSetValue(i32, ptr)
+
+define internal i32 @carrot_cache_make_key(ptr %dispose) {
+  %key = call i32 @FlsAlloc(ptr %dispose)
+  store atomic i32 %key, ptr @carrot_cache_key release, align 4
+  %ok = icmp ne i32 %key, -1
+  %result = zext i1 %ok to i32
+  ret i32 %result
+}
+
+define internal i32 @carrot_cache_associate(ptr %state) {
+  %key = load atomic i32, ptr @carrot_cache_key acquire, align 4
+  %result = call i32 @FlsSetValue(i32 %key, ptr %state)
+  ret i32 %result
+}
+
+; FLS values belong to the current fiber, not to the underlying OS thread. Never cache the
+; pointer in a separate thread-local variable: deleting a fiber could leave a dangling alias.
+define internal ptr @carrot_cache_current() {
+  %key = load atomic i32, ptr @carrot_cache_key acquire, align 4
+  %ok = icmp ne i32 %key, -1
+  br i1 %ok, label %get, label %none
+get:
+  %s = call ptr @FlsGetValue(i32 %key)
+  ret ptr %s
+none:
+  ret ptr null
+}
+
+; The OS destroys this FLS slot, or our main-exit hook already cleared it.
+define internal void @carrot_cache_detached() {
+  ret void
+}

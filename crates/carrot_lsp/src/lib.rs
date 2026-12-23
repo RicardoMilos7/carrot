@@ -46,6 +46,23 @@ pub mod rpc {
 pub use edit::{TOKEN_MODIFIERS, TOKEN_TYPES};
 pub use server::serve;
 
+type SeedLookup = fn(&std::path::Path) -> Option<std::path::PathBuf>;
+thread_local! {
+    static SEED: std::cell::Cell<Option<SeedLookup>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs the normal, synchronous stdio server with an optional hint for opening new projects.
+/// The provider supplies only a previously checked memo; editor text, lint semantics, and
+/// cancellation continue to belong to the editor's own database.
+pub fn serve_stdio_with_seed(lookup: SeedLookup) -> i32 {
+    SEED.with(|slot| {
+        let previous = slot.replace(Some(lookup));
+        let result = serve_stdio();
+        slot.set(previous);
+        result
+    })
+}
+
 /// Runs the server on the process's standard input and output. Returns the exit code.
 pub fn serve_stdio() -> i32 {
     serve(Box::new(std::io::stdin()), Box::new(std::io::stdout()))

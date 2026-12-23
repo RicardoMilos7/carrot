@@ -92,8 +92,12 @@ the compiler derives them from what the type is made of:
   closure cannot change its captures, so a shared view of the closure only reads them. An `FnMut` or `FnOnce`
   closure is never `Sync`. The closure expression decides both from the captures the compiler found, so a closure
   passed straight to `task.spawn` or a parallel adapter, or kept in a variable, carries its answer. A closure type
-  written as an annotation (`f: Fn(): i32`) says nothing about what the closure behind it captured, so it is neither
-  `Send` nor `Sync` (`s2_shared/closure_annotation_not_send`). A function used as a value is both.
+  with no written markers (`f: Fn(): i32`) erases both guarantees (`s2_shared/closure_annotation_not_send`).
+  Use `Fn(): i32 + Send + Sync` for a stored callback that may be both transferred and shared. Each promised marker
+  is checked at the conversion, with E0280 naming an offending capture. Only `Fn` may promise `Sync`. A value may
+  drop guarantees to fit a weaker callback type, but nested types (including lists) stay invariant. The guarantees
+  participate in type identity but not in value representation: no new vtable, handle, lock or runtime check is needed.
+  A function used as a value provides both guarantees.
 * A type parameter `T` is `Send` or `Sync` only through a bound, `fn run<T: Send>(own value: T)`; calling such a
   function with a type that is not is E0280 at the call (`s2_shared/generic_send_bound`).
 * `Shared<T>` follows SH2, `Mutex<T>` and `RwLock<T>` follow SH8 and SH10, and the atomics, `Channel<T>` (when `T` is
@@ -115,6 +119,10 @@ inside the library code that uses it.
 Tests: `s2_shared/unit/src/send_derived` (accepted), `spawn_non_send`, `spawn_result_non_send`, `thread_non_send`,
 `channel_non_send`, `generic_send_bound`, `closure_annotation_not_send` (E0280); `s2_shared/unit/src/closure_fn_is_sync` (accepted), `closure_fnmut_not_sync`, `closure_capture_not_sync` (E0280).
 
+Closure-local capture inference (CL2) retains both marker proofs when the initializer is unannotated.
+A local with a plain written closure type still erases them. Prefer a marked callback field to an unsafe
+`Send`/`Sync` promise for its enclosing type: the checker must inspect each closure at conversion.
+
 ## SH5. Declaring them yourself: `unsafe` impl blocks (decision, issue #218)
 
 A type that holds a raw pointer is neither `Send` nor `Sync`, and so is a type whose safety rests on something the
@@ -130,6 +138,9 @@ struct Wrapper<T> { cell: CPtr<u8>, value: T }
 unsafe Wrapper<T>: Send where T: Send { }     // the condition is a `where` clause
 ```
 
+* A wrapper around a shared callback should store a marked callback such as `Fn(): i32 + Send + Sync`.
+  Derivation then checks the other fields too. An unconditional unsafe impl hiding an unmarked callback does not
+  add the missing capture proof; use the marked field and verify the closure at registration instead.
 * Only `Send` and `Sync` are implemented this way. The block is empty, and `unsafe` is mandatory: the declaration is a
   promise, and the keyword says where to look when a data race appears.
 * An `unsafe` impl replaces the derivation for that type: the compiler no longer looks at the fields. For a generic
@@ -201,11 +212,10 @@ m.get_mut(): &mut T             // `mut self`: nobody else can hold the mutex, s
 m.into_inner(): T               // takes the value out
 ```
 
-* **A closure instead of a guard.** `lock` does not return a guard value to keep. A view cannot be stored (the rule that
-  stops any view from outliving its owner), so a guard could not be a field or returned, and a closure gives the same
-  guarantee without a new kind of value: the exclusive view exists exactly while the closure runs, and the lock is
-  released when it returns. A lock cannot be forgotten and a view of the protected value cannot escape. The closure
-  cannot return a view into the value either (E0171); it returns an owned result.
+* **A closure instead of a guard.** `lock` does not return a guard value to keep. The closure may use the protected
+  value, but its exclusive access ends when the closure returns and the lock is released. The general ability to
+  store views in ordinary holders does not extend this boundary: the closure cannot put a protected borrow into
+  an outer holder or return a view into the protected value (E0171). It can return an owned result.
 * The closure's bound is `FnOnce`, so the captures of the closure move into it (`spec/memory-rules.md`, CL2). To use a
   non-`Copy` local both inside and outside a lock closure, keep a second `Shared` handle for the inside.
 * `Mutex<T>` is `Send` when `T` is `Send`, and `Sync` when `T` is `Send` (the mutex lets only one task at a time touch

@@ -1,0 +1,11 @@
+//@ compile-fail
+
+fn main() {
+    let mut source = String.from("before")
+    let mut view: str = "first"
+    for _ in 0..2 {
+        source = String.from("next") //~ E0111
+        println(view)
+        view = source.as_str()
+    }
+}

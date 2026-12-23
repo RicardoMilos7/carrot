@@ -342,6 +342,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     return self.pat_bind(last, place, ty, base, path);
                 }
                 let done = self.new_block("pat.or.bind.end");
+                // Different alternatives can project a borrowed binding from different fields.
+                // The selected backing address, not a copy of the value, must reach the arm.
+                let mut views: Vec<_> = bindings
+                    .into_iter()
+                    .filter(|id| self.locals[id.0].kind == tir::LocalKind::View && self.slots[id.0].is_some())
+                    .map(|id| (id, Vec::new()))
+                    .collect();
                 for alt in rest {
                     let ok = self.pat_test(alt, place, ty)?;
                     let bind_bb = self.new_block("pat.or.bind");
@@ -350,13 +357,29 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     self.builder.position_at_end(bind_bb);
                     let mut alt_path = path.clone();
                     self.pat_bind(alt, place, ty, base, &mut alt_path)?;
+                    let from = self.builder.get_insert_block().expect("a bound alternative has a block");
+                    for (id, inputs) in &mut views {
+                        inputs.push((self.slots[id.0].expect("the matched view has storage"), from));
+                    }
                     self.builder.build_unconditional_branch(done).map_err(llvm_err)?;
                     self.builder.position_at_end(next);
                 }
                 let mut last_path = path.clone();
                 self.pat_bind(last, place, ty, base, &mut last_path)?;
+                let from = self.builder.get_insert_block().expect("a bound alternative has a block");
                 self.builder.build_unconditional_branch(done).map_err(llvm_err)?;
                 self.builder.position_at_end(done);
+                for (id, mut inputs) in views {
+                    inputs.push((self.slots[id.0].expect("the matched view has storage"), from));
+                    let joined = self
+                        .builder
+                        .build_phi(self.cx.ptr_type(inkwell::AddressSpace::default()), "pattern.view")
+                        .map_err(llvm_err)?;
+                    for (address, predecessor) in inputs {
+                        joined.add_incoming(&[(&address, predecessor)]);
+                    }
+                    self.slots[id.0] = Some(joined.as_basic_value().into_pointer_value());
+                }
                 Ok(())
             }
             _ => Ok(()),
@@ -490,7 +513,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         base: Option<&(tir::LocalId, Vec<usize>)>,
         path: &[usize],
     ) -> GenResult<()> {
-        if let (Some(slot), Some(ptr), Some(t)) = (self.slots[id.0], place, self.llvm_ty(ty)) {
+        if mode == tir::BindMode::View {
+            // A view aliases the scrutinee. A byte copy would make `as_str()` on a short inline
+            // String, or `&field` on an aggregate, point at the pattern temporary instead.
+            self.slots[id.0] = place.filter(|_| self.llvm_ty(ty).is_some());
+        } else if let (Some(slot), Some(ptr), Some(t)) = (self.slots[id.0], place, self.llvm_ty(ty)) {
             let v = self.builder.build_load(t, ptr, "").map_err(llvm_err)?;
             v.as_instruction_value().unwrap().set_alignment(1).map_err(|e| e.to_string())?;
             self.builder.build_store(slot, v).map_err(llvm_err)?;
@@ -532,12 +559,21 @@ pub(super) fn collect_bindings(pat: &Pat, out: &mut Vec<tir::LocalId>) {
 
 /// Whether a pattern takes any part of the scrutinee by move.
 pub(super) fn pattern_moves(pat: &Pat) -> bool {
+    pattern_binds_with(pat, tir::BindMode::Move)
+}
+
+/// Whether any binding aliases a subplace in the scrutinee rather than taking a value.
+pub(super) fn pattern_views(pat: &Pat) -> bool {
+    pattern_binds_with(pat, tir::BindMode::View)
+}
+
+fn pattern_binds_with(pat: &Pat, wanted: tir::BindMode) -> bool {
+    let has = |p: &Pat| pattern_binds_with(p, wanted);
     match pat {
-        Pat::Binding(_, mode) => *mode == tir::BindMode::Move,
-        Pat::At(_, mode, inner) => *mode == tir::BindMode::Move || pattern_moves(inner),
-        Pat::Or(alts) => alts.iter().any(pattern_moves),
-        Pat::Product(subs) | Pat::Variant(_, subs) => subs.iter().any(pattern_moves),
-        Pat::Slice { prefix, rest, suffix } => prefix.iter().chain(rest.as_deref()).chain(suffix).any(pattern_moves),
+        Pat::Binding(_, mode) => *mode == wanted,
+        Pat::At(_, mode, inner) => *mode == wanted || has(inner),
+        Pat::Or(alts) | Pat::Product(alts) | Pat::Variant(_, alts) => alts.iter().any(has),
+        Pat::Slice { prefix, rest, suffix } => prefix.iter().chain(rest.as_deref()).chain(suffix).any(has),
         _ => false,
     }
 }

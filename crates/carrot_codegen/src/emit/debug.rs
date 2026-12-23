@@ -12,6 +12,7 @@
 
 use super::Codegen;
 use carrot_diag::{FileId, Span};
+use carrot_tir::record_layout::SpareWord;
 use carrot_tir::{self as tir, Ty};
 use inkwell::basic_block::BasicBlock;
 use inkwell::context::Context;
@@ -436,7 +437,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let members: Vec<(String, Ty)> =
                     fields.iter().enumerate().map(|(i, ty)| (i.to_string(), ty.clone())).collect();
                 let name = Self::debug_name(ty);
-                self.debug_product(&name, &members)
+                self.debug_product(&name, &members, Some(ty))
             }
             Ty::Struct(adt) => {
                 let members: Vec<(String, Ty)> = self.program.structs[adt.id]
@@ -445,7 +446,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .map(|field| (field.name.clone(), field.ty.clone()))
                     .collect();
                 let name = Self::lang_debug_name(&adt.name);
-                self.debug_product(&name, &members)
+                self.debug_product(&name, &members, Some(ty))
             }
             // An enum is `{ tag: i32, payload }`, where the payload is a union with one member per variant, so a
             // debugger and the printers can name the active variant from the tag (`spec/debug.md`, DBG5).
@@ -462,7 +463,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     /// An enum's debug type: `{ tag: i32, payload: union { Variant_0, Variant_1, ... } }`. The payload's member
-    /// offset is where code generation puts it (the tag's four bytes rounded up to the payload's alignment), and
+    /// offset is where code generation puts it (the tag's four bytes rounded up to the payload's alignment), and a
+    /// niche enum has `niche_<pattern>` in the tag's place, and
     /// each union member is a struct with one named member per field, so a printer can read the tag, pick the
     /// member, and show the variant by name (`spec/debug.md`, DBG5).
     fn debug_enum(&mut self, adt: &carrot_tir::AdtRef) -> DIType<'ctx> {
@@ -485,7 +487,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         let mut members = Vec::new();
         for (variant, fields) in &variants {
-            let inner = self.debug_product(variant, fields);
+            // The full name: a debugger that reads a PDB takes two structs of one name and size for the same type.
+            let inner = self.debug_product(&format!("{name}.{variant}"), fields, None);
             let (size, align) = self.debug_layout(&fields.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
             let member = {
                 let db = self.debug.as_ref().expect("debug info is on");
@@ -520,15 +523,40 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 )
                 .as_type()
         };
-        // A niche layout (`enum_niche`) has no tag word: the pointer is the payload, at offset 0.
-        let niche = self.enum_niche(adt.id).is_some();
-        let tag_ty = self.debug_basic("i32", 32, DW_ATE_SIGNED);
+        // A niche layout (`enum_niche`) has no tag word: the payload is at offset 0, and the word inside it that
+        // tells the unit variant is a member of its own, named after the pattern it has then.
+        let niche = self.enum_niche(adt.id);
+        let (tag_name, tag_bits, tag_offset) = match &niche {
+            None => ("tag".to_string(), 32, 0),
+            Some(niche) => {
+                let bits = match niche.word {
+                    SpareWord::Bool => 8,
+                    SpareWord::Char | SpareWord::Tag(_) => 32,
+                    SpareWord::Size | SpareWord::Pointer => self.usize_ty.get_bit_width(),
+                };
+                (format!("niche_{}", niche.pattern()).replace('-', "m"), bits, niche.offset * 8)
+            }
+        };
+        let tag_ty = self.debug_basic(&format!("i{tag_bits}"), u64::from(tag_bits), DW_ATE_SIGNED);
         let tag = {
             let db = self.debug.as_ref().expect("debug info is on");
-            db.builder.create_member_type(scope, "tag", file, 0, 32, 32, 0, DIFlagsConstants::ZERO, tag_ty)
+            db.builder.create_member_type(
+                scope,
+                &tag_name,
+                file,
+                0,
+                u64::from(tag_bits),
+                tag_bits,
+                tag_offset,
+                DIFlagsConstants::ZERO,
+                tag_ty,
+            )
         };
-        let payload_offset =
-            if niche { 0 } else { 4u64.div_ceil(u64::from(payload_align.max(1))) * u64::from(payload_align.max(1)) };
+        let payload_offset = if niche.is_some() {
+            0
+        } else {
+            4u64.div_ceil(u64::from(payload_align.max(1))) * u64::from(payload_align.max(1))
+        };
         let payload = {
             let db = self.debug.as_ref().expect("debug info is on");
             db.builder.create_member_type(
@@ -545,7 +573,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         };
         let total = payload_offset + payload_size;
         let total = total.div_ceil(u64::from(payload_align.max(1))) * u64::from(payload_align.max(1));
-        let members = if niche { vec![payload.as_type()] } else { vec![tag.as_type(), payload.as_type()] };
+        let members = [tag.as_type(), payload.as_type()];
         let db = self.debug.as_ref().expect("debug info is on");
         db.builder
             .create_struct_type(
@@ -697,18 +725,19 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     /// A struct with one member per `(name, type)` pair, laid out field by field.
-    fn debug_product(&mut self, name: &str, fields: &[(String, Ty)]) -> DIType<'ctx> {
+    fn debug_product(&mut self, name: &str, fields: &[(String, Ty)], record: Option<&Ty>) -> DIType<'ctx> {
         let scope = self.debug_unit_scope();
         let file = self.debug_file_current();
         let mut members = Vec::new();
         let mut offset = 0u64;
         let mut struct_align = 1u32;
-        for (field_name, field_ty) in fields {
+        for (i, (field_name, field_ty)) in fields.iter().enumerate() {
             let ty = self.debug_type(field_ty);
             let (size, align) = self.debug_sizes(field_ty);
             let align = align.max(1);
             struct_align = struct_align.max(align);
-            offset = offset.div_ceil(u64::from(align)) * u64::from(align);
+            offset = record
+                .map_or_else(|| offset.next_multiple_of(u64::from(align)), |record| self.member_offset(record, i));
             let member = {
                 let db = self.debug.as_ref().expect("debug info is on");
                 db.builder.create_member_type(
@@ -726,7 +755,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             members.push(member.as_type());
             offset += size;
         }
-        let total = offset.div_ceil(u64::from(struct_align)) * u64::from(struct_align);
+        let total =
+            record.map_or_else(|| offset.next_multiple_of(u64::from(struct_align)), |r| self.layout_size(r, false));
+        let struct_align = record.map_or(struct_align, |r| self.layout_size(r, true) as u32);
         let db = self.debug.as_ref().expect("debug info is on");
         db.builder
             .create_struct_type(

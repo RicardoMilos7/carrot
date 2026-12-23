@@ -18,6 +18,7 @@ Commands:
   std          Serve the standard library's documentation on localhost
   bench        Build and measure the `bench` blocks of a file or package [alias: bn]
   watch        Rerun check, build, test, or run whenever the sources change [alias: w]
+  daemon       Run a resident local analysis service
   repl         Start an interactive session [alias: rp]
   debug        Build a program with debug info and start a debugger on it [alias: dbg]
   profile      Sample a program's CPU time and write a flame graph or profile

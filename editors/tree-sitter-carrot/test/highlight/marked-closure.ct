@@ -1,0 +1,5 @@
+type Hook = Fn(): i32 + Send + Sync
+//          ^ type.builtin
+//                    ^ operator
+//                      ^ type.builtin
+//                             ^ type.builtin

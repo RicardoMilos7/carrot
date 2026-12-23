@@ -8,7 +8,7 @@
 //! directory's checksum is verified against its key; a corrupt entry is removed so the caller can recover by
 //! re-fetching or restoring from a vendored copy.
 
-use crate::resolve::checksum;
+use crate::resolve::{CheckoutFiles, checksum};
 use carrot_query::lockfile::git_cache_dir;
 use std::path::{Path, PathBuf};
 
@@ -123,10 +123,7 @@ fn copy_tree(src: &Path, dst: &Path, top: bool) -> Result<(), String> {
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", src.display()))?;
         let name = entry.file_name();
-        if top && (name == ".git" || name == "target") {
-            continue;
-        }
-        if name == "carrot.lock" && (top || src.join("carrot.toml").is_file()) {
+        if CheckoutFiles::Current.skips(src, top, &name) {
             continue;
         }
         let from = entry.path();

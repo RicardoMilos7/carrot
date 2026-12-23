@@ -1,0 +1,26 @@
+//@ compile-fail
+
+// A binding from a borrowed value is a view of it (spec/memory-rules.md, MV8). `mut` on a view of a value that is only
+// borrowed for reading would write to the caller's value, so it is refused where it is written.
+struct Owner {
+    id: u64,
+    name: String,
+}
+
+fn rename(slot: &Option<Owner>) {
+    match *slot {
+        Option.Some(mut owner) => owner.name.push_str("!"), //~ E0005
+        Option.None => {}
+    }
+}
+
+fn each(owners: &List<Owner>) {
+    for mut owner in *owners { //~ E0005
+        owner.id = 0
+    }
+}
+
+fn main() {
+    rename(&Option.None)
+    each(&List.new())
+}

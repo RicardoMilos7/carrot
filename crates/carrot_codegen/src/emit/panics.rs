@@ -22,12 +22,35 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         ((ptr, len), i32_ty.const_int(u64::from(line), false), i32_ty.const_int(u64::from(col), false))
     }
 
+    /// Mark the actual fail call, not the source-level check: the optimizer can delete the whole failure path.
+    fn mark_guard(&self, kind: &str) -> GenResult<()> {
+        if self.static_profile {
+            let call = self
+                .builder
+                .get_insert_block()
+                .and_then(|block| block.get_last_instruction())
+                .ok_or("missing static-profile failure call")?;
+            call.set_metadata(self.cx.metadata_node(&[]), self.cx.get_kind_id(kind)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Calls the runtime's panic function and terminates the current block.
     pub(super) fn emit_panic(
         &mut self,
         msg_ptr: BasicValueEnum<'ctx>,
         msg_len: BasicValueEnum<'ctx>,
         span: Span,
+    ) -> GenResult<()> {
+        self.emit_panic_kind(msg_ptr, msg_len, span, None)
+    }
+
+    fn emit_panic_kind(
+        &mut self,
+        msg_ptr: BasicValueEnum<'ctx>,
+        msg_len: BasicValueEnum<'ctx>,
+        span: Span,
+        kind: Option<&str>,
     ) -> GenResult<()> {
         let (file, line, col) = self.location(span);
         let snip_text =
@@ -51,6 +74,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .build_call(self.rt.panic_ctx, &args, "")
             .map_err(llvm_err)?
             .set_tail_call_kind(LLVMTailCallKind::LLVMTailCallKindNoTail);
+        if let Some(kind) = kind {
+            self.mark_guard(kind)?;
+        }
         self.builder.build_unreachable().map_err(llvm_err)?;
         Ok(())
     }
@@ -65,8 +91,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         signed: bool,
         span: Span,
     ) -> GenResult<()> {
+        let kind = match verb {
+            "shift" => "carrot.safety.shift",
+            "divide" | "calculate the remainder" => "carrot.safety.division",
+            _ => "carrot.safety.overflow",
+        };
         if lhs.get_type().get_bit_width() > 64 {
-            return self.check(ok, &format!("attempt to {verb} with overflow"), span);
+            return self.check_kind(ok, &format!("attempt to {verb} with overflow"), span, Some(kind));
         }
         let fail = self.new_block("ovf.fail");
         let cont = self.new_block("ovf.ok");
@@ -108,6 +139,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .build_call(self.rt.panic_overflow, &args, "")
             .map_err(llvm_err)?
             .set_tail_call_kind(LLVMTailCallKind::LLVMTailCallKindNoTail);
+        self.mark_guard(kind)?;
         self.builder.build_unreachable().map_err(llvm_err)?;
         self.builder.position_at_end(cont);
         Ok(())
@@ -115,6 +147,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     /// Panics with `msg` unless `ok` holds.
     pub(super) fn check(&mut self, ok: IntValue<'ctx>, msg: &str, span: Span) -> GenResult<()> {
+        self.check_kind(ok, msg, span, None)
+    }
+
+    pub(super) fn check_kind(
+        &mut self,
+        ok: IntValue<'ctx>,
+        msg: &str,
+        span: Span,
+        kind: Option<&str>,
+    ) -> GenResult<()> {
         let pass = self.new_block("check.ok");
         let fail = self.new_block("check.fail");
         self.builder.build_conditional_branch(ok, pass, fail).map_err(llvm_err)?;
@@ -122,7 +164,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let m = self.str_literal(msg.as_bytes());
         let ptr = m.get_field_at_index(0).expect("str has a pointer");
         let len = m.get_field_at_index(1).expect("str has a length");
-        self.emit_panic(ptr, len, span)?;
+        self.emit_panic_kind(ptr, len, span, kind)?;
         self.builder.position_at_end(pass);
         Ok(())
     }

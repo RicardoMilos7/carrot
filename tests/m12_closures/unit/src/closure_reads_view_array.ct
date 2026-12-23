@@ -1,0 +1,33 @@
+// A closure that only reads a captured array or tuple of views has nowhere to keep its argument, so it may be given a
+// view of storage its caller holds exclusively (spec/memory-rules.md, RF5c).
+
+struct Frame {
+    shown: i32,
+}
+
+struct Terminal {
+    frame: Frame,
+}
+
+Terminal {
+    fn draw<F: FnMut(&mut Frame)>(&mut self, render: F): i32 {
+        let mut render = render
+        render(&mut self.frame)
+        self.frame.shown
+    }
+}
+
+test "a closure that reads a captured array of views takes an exclusive argument" {
+    let mut term = Terminal { frame: Frame { shown: 0 } }
+    let pages = ["first", "second"]
+    let titled = (pages[1], 1 as usize)
+    for round in 1..=2 {
+        let mut title = String.new()
+        let shown = term.draw(|frame: &mut Frame| {
+            title.push_str(if titled.1 == 1 { pages[1] } else { titled.0 })
+            frame.shown = frame.shown + 1
+        })
+        assert_eq(title.as_str(), "second")?
+        assert_eq(shown, round)?
+    }
+}

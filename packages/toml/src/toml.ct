@@ -358,7 +358,7 @@ priv struct Key {
 /// arena, and the table that the key/value lines being read go into (`current`). The document starts in the root table,
 /// which is node 0.
 priv struct Parser {
-    text: String,
+    text: str,
     pos: usize,
     line_starts: List<usize>,
     nodes: List<Node>,
@@ -366,7 +366,7 @@ priv struct Parser {
 }
 
 Parser {
-    /// A parser over `text`. The text is copied once.
+    /// A parser over borrowing `text`; only the final decoded tree owns its values.
     priv fn new(text: str): Parser {
         let mut starts = List<usize>.new()
         starts.push(0)
@@ -380,7 +380,7 @@ Parser {
         }
         let mut nodes = List<Node>.new()
         nodes.push(new_node(KIND_TABLE, ORIGIN_HEADER, zero_span()))
-        Parser { text: text.to_string(), pos: 0, line_starts: starts, nodes: nodes, current: 0 }
+        Parser { text: text, pos: 0, line_starts: starts, nodes: nodes, current: 0 }
     }
 
     /// Whether the input is exhausted.
@@ -2869,6 +2869,14 @@ priv struct Config : Serialize, Deserialize, Debug {
     backup: Option<Server>,
     weights: Map<String, i32>,
     note: char,
+}
+
+test "borrowed parser input and owned result have independent lifetimes" {
+    let mut source = String.from("title = \"Carrot\"\n")
+    let value = parse(source.as_str()).unwrap()
+    source.clear()
+    source.push_str("title = \"changed\"\n")
+    assert_eq(render(&value).unwrap().as_str(), "title = \"Carrot\"\n")?
 }
 
 test "toml" {

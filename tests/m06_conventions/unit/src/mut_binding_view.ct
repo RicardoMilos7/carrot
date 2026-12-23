@@ -1,0 +1,50 @@
+// A `mut` binding of a non-Copy part of a `&mut` value is a view that writes to it. One of a Copy part is a variable
+// of its own (spec/memory-rules.md, MV8).
+struct Owner {
+    id: u64,
+    name: String,
+}
+
+fn rename(slot: &mut Option<Owner>) {
+    match *slot {
+        Option.Some(mut owner) => {
+            owner.id = 9
+            owner.name.push_str("-renamed")
+        }
+        Option.None => {}
+    }
+}
+
+fn count(slot: &Option<i32>): i32 {
+    match *slot {
+        Option.Some(mut n) => {
+            n += 6
+            n
+        }
+        Option.None => 0,
+    }
+}
+
+fn both(pair: &mut (Owner, Owner)) {
+    match *pair {
+        (mut first, mut second) => {
+            first.id = 5
+            second.name.push_str("-pair")
+        }
+    }
+}
+
+test "a mut binding writes to a borrowed non-Copy part and copies a Copy one" {
+    let mut a = Option.Some(Owner { id: 1, name: "a".to_string() })
+    rename(&mut a)
+    let owner = a.unwrap()
+    assert_eq(owner.id, 9)?
+    assert_eq(owner.name, String.from("a-renamed"))?
+    let n = Option.Some(1)
+    assert_eq(count(&n), 7)?
+    assert_eq(n.unwrap(), 1)?
+    let mut pair = (Owner { id: 0, name: String.new() }, Owner { id: 0, name: "text".to_string() })
+    both(&mut pair)
+    assert_eq(pair.0.id, 5)?
+    assert_eq(pair.1.name, String.from("text-pair"))?
+}

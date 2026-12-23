@@ -33,7 +33,7 @@ priv fn set_stop() {
     unsafe { __atomic_store_u32(STOP as CPtr<u32>, 1) }
 }
 
-priv fn stopping(): bool {
+fn stopping(): bool {
     unsafe { __atomic_load_u32(STOP as CPtr<u32>) != 0 }
 }
 
@@ -104,7 +104,7 @@ priv fn start(project: &Project, program: str, options: &Options): Result<Child,
 }
 
 // Asks the program and everything it started to end, and kills them when they do not in three seconds.
-priv fn stop(child: &mut Child) {
+fn stop(child: &mut Child) {
     if child.interrupt().is_ok() && child.wait_timeout(Duration.from_secs(3)).is_ok() {
         return
     }
@@ -142,10 +142,10 @@ priv fn rebuild(project: &Project, options: &Options, running: &mut Option<Runni
     }
 }
 
-/// Runs until Ctrl+C (or the end of standard input, when asked).
-fn run(project: &Project, options: Options): Result<(), String> {
+// Installs the supervisor's shutdown flag before any child is started.
+fn monitor_stop(exit_on_stdin_close: bool) {
     install_handlers()
-    if options.exit_on_stdin_close {
+    if exit_on_stdin_close {
         let _ = spawn(|| {
             let mut input = stdin()
             loop {
@@ -157,6 +157,11 @@ fn run(project: &Project, options: Options): Result<(), String> {
             set_stop()
         })
     }
+}
+
+/// Runs until Ctrl+C (or the end of standard input, when asked).
+fn run(project: &Project, options: Options): Result<(), String> {
+    monitor_stop(options.exit_on_stdin_close)
     let watcher = Watcher
         .with_config(Config.default().with_debounce(Duration.zero()))
         .map_err(|e| { format("cannot watch files: {}", e) })?

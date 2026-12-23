@@ -260,6 +260,9 @@ fn ownership_notes(server: &Server, package: usize, path: &str, name: &str, decl
     let text = p.text(path).unwrap_or("");
     let index = LineIndex::new(text, server.encoding);
     let mut lines = Vec::new();
+    if let Some(owns) = analysis.closure_owns_captures_at(path, declared) {
+        lines.push(if owns { "- owns its captures" } else { "- borrows its captures" }.to_string());
+    }
     for event in &function.events {
         if event.local.as_deref() != Some(name) || event.at.lo < declared {
             continue;

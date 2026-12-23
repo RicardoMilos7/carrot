@@ -1,0 +1,35 @@
+; POSIX uses a 32-bit pthread_key_t on Linux/Android, but an unsigned long on Darwin.
+@carrot_cache_local = internal thread_local global ptr null
+@carrot_cache_key = internal global @KEY@ 0
+declare i32 @pthread_key_create(ptr, ptr)
+declare i32 @pthread_setspecific(@KEY@, ptr)
+
+define internal i32 @carrot_cache_make_key(ptr %dispose) {
+  %status = call i32 @pthread_key_create(ptr @carrot_cache_key, ptr %dispose)
+  %ok = icmp eq i32 %status, 0
+  %result = zext i1 %ok to i32
+  ret i32 %result
+}
+
+define internal i32 @carrot_cache_associate(ptr %state) {
+  %key = load @KEY@, ptr @carrot_cache_key
+  %status = call i32 @pthread_setspecific(@KEY@ %key, ptr %state)
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %set, label %done
+set:
+  store ptr %state, ptr @carrot_cache_local
+  br label %done
+done:
+  %result = zext i1 %ok to i32
+  ret i32 %result
+}
+
+define internal ptr @carrot_cache_current() {
+  %s = load ptr, ptr @carrot_cache_local
+  ret ptr %s
+}
+
+define internal void @carrot_cache_detached() {
+  store ptr null, ptr @carrot_cache_local
+  ret void
+}

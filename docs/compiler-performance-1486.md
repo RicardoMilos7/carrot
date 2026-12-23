@@ -255,3 +255,13 @@ Cranelift AOT** across nine alternating pinned Linux x64 warm edit-and-run pairs
 (−40.0% median paired), with similar peak process RSS. Both success and early
 return stdout matched LLVM exactly. Native macOS and Windows test sources
 reuse the fixture; execution awaits CI.
+
+### Optional AOT per-function backing (#2031)
+
+`python3 crates/carrot_bench/compare_cranelift_leaves.py /path/to/feature-enabled/carrot --pairs 5` edits one of 64 scalar helpers on every pair. Each helper contains ten bitwise branches, all 64 calls contribute to the asserted result, and both configurations must actually run codegen and the final linked executable. The two configurations alternate order; the cache receipt must show at least 63 reused leaves after each edit.
+
+On one shared Linux x86-64 host with a development compiler build (five pairs), the uncached/cache-on medians were **233.36/82.48 ms** for Cranelift codegen and **405.25/272.88 ms** for the whole edit/run. This is a deliberately leaf-heavy workload, not evidence that every package benefits. Relocation-bearing functions still compile and link normally; the cache stays off by default.
+
+#### Ordinary test blocks: current mixed-backend boundary
+
+This intentionally does not switch the ordinary test dispatcher to Cranelift. A Linux ELF probe with a pure `fn leaf(): i32 { 42 }` and an ordinary `test "actual ordinary block" { assert_eq(leaf(), 42)? }` passed with LLVM, while explicit `carrot test check.ct --backend cranelift` correctly refused it. A standalone Cranelift AOT program calling the same leaf from `fn main() { if leaf() == 42 { println("ok") } }` emitted local `t carrot.leaf` and `t carrot.main`, plus the strong `T main` process entry (`nm standalone`). Its AOT executable cannot serve as a linkable sidecar for the LLVM test harness: the leaf is not externally resolvable and the entry point conflicts. The current per-leaf cache stores machine-code bytes and alignment within an existing Cranelift object module, not independent ABI, symbol, relocation or unwind contracts. A future mixed-backend test path needs a genuine sidecar emitter, ownership and cache/relink contracts, and matching argument lowering (including edition 2027 references), error/panic/allocator behavior and test hooks. Do not waive these checks or relabel LLVM test runs as Cranelift runs.

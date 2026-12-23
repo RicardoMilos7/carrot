@@ -1,0 +1,12 @@
+//@ compile-fail
+
+fn broken(out: &mut str) {
+    let source = String.from("local")
+    *out = source.as_str() //~ E0123
+}
+
+fn main() {
+    let mut holder: str = ""
+    broken(&mut holder)
+    println(holder)
+}

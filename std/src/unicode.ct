@@ -586,6 +586,16 @@ fn str.eq_ignore_ascii_case(self, other: str): bool {
     bytes_eq_ignore_ascii_case(self.as_bytes(), other.as_bytes())
 }
 
+/// Keep the temporary iterator borrow inside this helper; the caller regains exclusive
+/// access to the owner before replacing it with the converted bytes.
+priv fn inline_ascii_case(text: str, capacity: usize, upper: bool): String {
+    let mut out = String.with_capacity(capacity)
+    for c in text.chars() {
+        out.push(if upper { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() })
+    }
+    out
+}
+
 /// Converts `A`-`Z` to `a`-`z` in place; every other byte is unchanged.
 ///
 /// ```
@@ -594,6 +604,14 @@ fn str.eq_ignore_ascii_case(self, other: str): bool {
 /// assert_eq(s, String.from("Äb"))
 /// ```
 fn String.make_ascii_lowercase(&mut self) {
+    // A short value can live inside its owner: moving it into List<u8> would have
+    // to allocate a separate buffer. Keep the exact capacity and leave non-ASCII
+    // scalars unchanged rather than transferring ownership to a list in this case.
+    if self.capacity() < String.size() {
+        let mut out = inline_ascii_case(self.as_str(), self.capacity(), false)
+        mem.swap(self, &mut out)
+        return
+    }
     if self.len() == 0 {
         return
     }
@@ -618,6 +636,14 @@ fn String.make_ascii_lowercase(&mut self) {
 /// assert_eq(s, String.from("äB"))
 /// ```
 fn String.make_ascii_uppercase(&mut self) {
+    // A short value can live inside its owner: moving it into List<u8> would have
+    // to allocate a separate buffer. Keep the exact capacity and leave non-ASCII
+    // scalars unchanged rather than transferring ownership to a list in this case.
+    if self.capacity() < String.size() {
+        let mut out = inline_ascii_case(self.as_str(), self.capacity(), true)
+        mem.swap(self, &mut out)
+        return
+    }
     if self.len() == 0 {
         return
     }

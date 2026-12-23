@@ -1,0 +1,35 @@
+//@ compile-fail
+
+// An argument that is already an error does not also make the generic type around it "need type arguments".
+use std.marker.Send
+
+struct Holder<T: Send> {
+    value: T,
+}
+
+fn hold<T: Send>(value: T): Holder<T> {
+    Holder { value: value }
+}
+
+struct Pair<T> {
+    first: T,
+}
+
+enum Tree<T> {
+    Leaf(T),
+}
+
+fn shared<K>(key: K) {
+    let _ = Shared.new(hold<K>(key)) //~ E0280
+}
+
+fn field(): i32 {
+    let _ = Pair { first: missing() } //~ E0002
+    let _ = Tree.Leaf(missing()) //~ E0002
+    0
+}
+
+fn main() {
+    shared(1)
+    println("{field()}")
+}

@@ -1,3 +1,4 @@
+priv use client.ClientInfo
 // Building the application (TN7, TN16, TN17) and the health endpoints.
 
 use std.fs
@@ -178,7 +179,42 @@ test "`on_error` may leave an error to the usual answer, and a browser's 401 goe
 }
 
 test "a failing check's message stays inside a release application" {
-    let down: Fn(): Result<(), String> = || { Result.Err("cannot reach db.internal:5432".to_string()) }
+    let down: Fn(): Result<(), String> + Send + Sync = || { Result.Err("cannot reach db.internal:5432".to_string()) }
     let client = TestClient.new(App.new().profile(Profile.Release).health_check("db", down))
     client.get("/health/ready").send().expect_status(503).expect_contains("\"db\":\"unavailable\"")
+}
+
+test "an IPv6 listener reports the actual loopback client to the handler" {
+    // Check OS availability independently of the Turnip path; do not skip a broken runner.
+    let probe = match TcpListener.bind("[::1]:0") {
+        Result.Ok(listener) => listener,
+        Result.Err(e) => {
+            if let Option.Some(code) = e.os_code() {
+                if code == 97 || code == 99 || code == 47 || code == 49 || code == 10047 || code == 10049 {
+                    println("SKIP IPv6 loopback unavailable: {}", e)
+                    return Result.Ok(())
+                }
+            }
+            panic(format("loopback bind failed: {}", e).as_str())
+        }
+    }
+    probe.close().unwrap()
+    let running = App.bare().get("/", |who: ClientInfo| { who.ip }).start("[::1]:0").unwrap()
+    let mut response = http.Client.new().get(format("http://{}/", running.address).as_str()).unwrap()
+    assert_eq(response.status, 200)?
+    assert_eq(response.text().unwrap().as_str(), "::1")?
+    running.stop()
+}
+
+test "an error hook can share mutex-protected state across requests" {
+    let calls = Shared.new(Mutex.new(0))
+    let state = calls.clone()
+    let app = App.new().on_error(|_r: &Request, _e: &Error|: Option<Response> {
+            state.get().lock(|n| { *n += 1 })
+            Option.None
+        })
+    let client = TestClient.new(app)
+    client.get("/first-missing").send().expect_status(404)
+    client.get("/next-missing").send().expect_status(404)
+    assert_eq(calls.get().lock(|n| *n), 2)?
 }

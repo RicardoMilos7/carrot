@@ -1,8 +1,13 @@
-//@ compile-fail
+//@ run
+//@ keep-run: The incremental frontend suite compiles this exact main separately; verify its native output too.
+//> 7
 
-enum Maybe {
-    Nothing
-    Some(&i32) //~ E0120
+enum Maybe { Nothing, Some(&i32) }
+fn main() {
+    let n: i32 = 7
+    let m = Maybe.Some(&n)
+    match m {
+        Maybe.Some(r) => println((*r).to_string()),
+        Maybe.Nothing => println("missing"),
+    }
 }
-
-fn main() {}

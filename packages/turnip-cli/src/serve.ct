@@ -1,0 +1,78 @@
+// Production restart-only supervision. The parent never accepts client sockets, so a panic
+// does not leave shared application state or descriptor ownership in an ambiguous state.
+use std.fs
+use std.time.{Duration, Instant}
+
+use subprocess.{Command, Stdio}
+
+// A process healthy for 30 seconds replenishes its restart budget. Failed starts back off
+// from 100 ms to 5 s; polling in bounded steps makes the cooldown interruptible.
+priv fn next_delay(delay: u64): u64 {
+    if delay < 2500 {
+        delay * 2
+    } else {
+        5000
+    }
+}
+
+fn run(program: str, args: &List<String>, exit_on_stdin_close: bool): Result<(), String> {
+    let path = fs.canonicalize(program).map_err(|why| format("cannot open server {}: {}", program, why))?
+    dev.monitor_stop(exit_on_stdin_close)
+    let mut delay: u64 = 100
+    while !dev.stopping() {
+        let mut command = Command.new(path.as_str())
+        command.stdin(Stdio.Null)
+        command.env_remove("TURNIP_CLI")
+        for arg in args.iter() {
+            command.arg(arg.as_str())
+        }
+        let started = Instant.now()
+        let mut child = match command.spawn() {
+            Result.Ok(child) => child,
+            Result.Err(why) => return Result.Err(format("cannot start server {}: {}", path, why)),
+        }
+        loop {
+            if dev.stopping() {
+                dev.stop(&mut child)
+                return Result.Ok(())
+            }
+            match child.try_wait() {
+                Result.Ok(Option.Some(status)) => {
+                    if status.success() {
+                        return Result.Ok(())
+                    }
+                    if started.elapsed().as_secs() >= 30 {
+                        delay = 100
+                    }
+                    eprintln(
+                        "turnip: server exited (code {:?}, signal {:?}); restarting in {} ms",
+                        status.code,
+                        status.signal,
+                        delay,
+                    )
+                    break
+                }
+                Result.Ok(Option.None) => sleep(Duration.from_millis(25)),
+                Result.Err(why) => {
+                    dev.stop(&mut child)
+                    return Result.Err(format("cannot wait for server: {}", why))
+                }
+            }
+        }
+        let since = Instant.now()
+        while !dev.stopping() && since.elapsed().as_millis() < delay {
+            sleep(Duration.from_millis(25))
+        }
+        delay = next_delay(delay)
+    }
+    Result.Ok(())
+}
+
+test "failed starts back off and cap without wrapping" {
+    let mut delay: u64 = 100
+    let series: [u64; 7] = [200, 400, 800, 1600, 3200, 5000, 5000]
+    for expected in series {
+        delay = next_delay(delay)
+        assert_eq(delay, expected)?
+    }
+}

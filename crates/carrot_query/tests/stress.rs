@@ -45,7 +45,8 @@ fn the_budget_evicts_bodies_and_the_next_analysis_is_still_right() {
     let full = db.remembered_bodies();
     assert!(full > 5, "the analyzed program should exceed the eviction budget: {full}");
     db.set_budget(Budget { bodies: 5 });
-    // A body edit runs an analysis, which evicts down to the budget at its end.
+    assert_eq!(db.remembered_bodies(), 5, "a parked database must shrink without a subsequent analysis");
+    // A body edit runs an analysis, which must keep the same bound at its end.
     db.set_file("math.ct", &replace(MATH, "a + b", "a + b + 0"));
     let analysis = db.analyze().unwrap();
     assert_eq!(render(&db, &analysis), "");

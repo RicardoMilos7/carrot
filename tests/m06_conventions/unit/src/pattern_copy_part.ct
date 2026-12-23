@@ -1,0 +1,70 @@
+// A binding of a Copy part of a borrowed value has the value the part had when the pattern matched, so a later write to
+// the matched value neither changes it nor conflicts with it. When a view of it leaves the arm, the view is of the
+// matched value itself (spec/memory-rules.md, MV8).
+struct Reader {
+    peeked: Option<i32>,
+    drag: Option<(usize, usize)>,
+}
+
+fn replace(reader: &mut Reader): i32 {
+    match reader.peeked {
+        Option.Some(byte) => {
+            reader.peeked = Option.Some(9)
+            byte
+        }
+        Option.None => 0,
+    }
+}
+
+fn part(value: &Option<i32>): Option<&i32> {
+    match *value {
+        Option.Some(x) => Option.Some(&x),
+        Option.None => Option.None,
+    }
+}
+
+fn double(n: &i32): i32 {
+    *n * 2
+}
+
+fn printed(reader: &mut Reader) {
+    if let Option.Some(byte) = reader.peeked {
+        reader.peeked = Option.None
+        if format("{byte} {reader.peeked.is_none()}") != "7 true" {
+            panic("unexpected value")
+        }
+    }
+}
+
+fn dragged(reader: &mut Reader): usize {
+    let Option.Some((from, to)) = reader.drag else {
+        return 0
+    }
+    reader.drag = Option.None
+    to - from
+}
+
+fn passed(reader: &mut Reader): i32 {
+    match reader.peeked {
+        Option.Some(byte) => {
+            reader.peeked = Option.None
+            double(&byte)
+        }
+        Option.None => 0,
+    }
+}
+
+test "a binding of a Copy part keeps the value it matched" {
+    let mut reader = Reader { peeked: Option.Some(1), drag: Option.Some((2, 5)) }
+    let old = replace(&mut reader)
+    assert_eq(old, 1)?
+    assert_eq(reader.peeked.unwrap(), 9)?
+    let value = Option.Some(5)
+    assert_eq(*part(&value).unwrap(), 5)?
+    reader.peeked = Option.Some(7)
+    printed(&mut reader)
+    assert_eq(dragged(&mut reader), 3)?
+    assert_eq(dragged(&mut reader), 0)?
+    reader.peeked = Option.Some(6)
+    assert_eq(passed(&mut reader), 12)?
+}

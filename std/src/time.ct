@@ -1132,6 +1132,15 @@ fn advance_virtual_time(d: Duration) {
 /// assert(true)
 /// ```
 fn sleep(d: Duration) {
+    // Browser/WASI code must not pull the native task runtime into otherwise portable time calls.
+    let mut d = d
+    if arch != Arch.Wasm32 {
+        if let Option.Some(left) = task.wait_remaining() {
+            if left < d {
+                d = left
+            }
+        }
+    }
     unsafe {
         if VIRTUAL_TIME_ACTIVE {
             VIRTUAL_CLOCK_NANOS = VIRTUAL_CLOCK_NANOS + d.nanos
@@ -1163,6 +1172,13 @@ fn sleep_until(deadline: Instant) {
         let remaining = deadline.duration_since(Instant.now())
         if remaining.is_zero() {
             return
+        }
+        if arch != Arch.Wasm32 {
+            if let Option.Some(left) = task.wait_remaining() {
+                if left.is_zero() {
+                    return
+                }
+            }
         }
         sleep(remaining)
     }

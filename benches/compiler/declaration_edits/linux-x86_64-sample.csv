@@ -1,0 +1,15 @@
+iteration,sample,compiler,wall_ms,check_bodies_ms,bodies_checked,bodies_cached
+0,warmup,baseline,3797.201,2.39,129,137
+0,warmup,candidate,3636.618,4.22,129,137
+1,warmup,candidate,64.496,2.94,1,266
+1,warmup,baseline,58.239,2.84,130,137
+2,measured,baseline,70.321,3.78,129,137
+2,measured,candidate,59.873,3.62,0,266
+3,measured,candidate,54.655,2.83,1,266
+3,measured,baseline,58.947,2.51,130,137
+4,measured,baseline,81.978,4.00,129,137
+4,measured,candidate,59.077,3.06,0,266
+5,measured,candidate,54.851,2.72,1,266
+5,measured,baseline,69.617,2.35,130,137
+6,measured,baseline,65.250,2.32,129,137
+6,measured,candidate,56.693,2.61,0,266

@@ -1,0 +1,12 @@
+//@ compile-fail
+
+struct Holder<V> { value: V }
+
+fn main() {
+    let mut holder = Holder<str> { value: "" }
+    {
+        let source = String.from("abc")
+        holder.value = source.as_str() //~ E0123
+    }
+    println(holder.value)
+}

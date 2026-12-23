@@ -53,6 +53,8 @@ pub(crate) struct Profile {
     /// `bench`, and the profile's own name for a custom one.
     pub(crate) dir: String,
     pub(crate) opt_level: OptLevel,
+    pub(crate) target_cpu: carrot_codegen::CpuBaseline,
+    pub(crate) cold_units: bool,
     /// Emit source-level debug information (`-g`) for this profile.
     pub(crate) debug: bool,
     /// Keep `debug_assert*` and the error trace frames.
@@ -93,16 +95,24 @@ impl Profile {
     /// The settings that change the generated code, as the build-script cache key spells them. Two profiles with
     /// the same settings share the key (so `dev` and `test` do not rerun a script for no reason).
     pub(crate) fn key(&self) -> String {
-        format!(
+        let mut key = format!(
             "opt={};debug={};debug-assertions={};overflow-checks={};panic={}",
-            self.opt_level.number(),
+            self.opt_level.spelling(),
             self.debug,
             self.debug_assertions,
             self.overflow_checks,
             match self.panic {
                 PanicStrategy::Abort => "abort",
             }
-        )
+        );
+        if self.target_cpu != carrot_codegen::CpuBaseline::Generic {
+            key.push_str(";target-cpu=");
+            key.push_str(self.target_cpu.spelling());
+        }
+        if self.cold_units {
+            key.push_str(";cold-units=true");
+        }
+        key
     }
 
     /// The overflow and debug-assertion settings that apply to `package`, falling back to the profile's.
@@ -125,23 +135,27 @@ pub(crate) enum Failure {
     Manifest(String),
 }
 
-/// The level a `-O` option names, `0` to `3` (`spec/profiles.md`, BP4). `-O2` and `-O 2` name the same level.
+/// Parse the CLI spelling, not a quoted TOML string. Size levels never change overflow
+/// checks or assertions: those belong to the independently resolved profile.
 pub(crate) fn parse_opt_level(value: &str) -> Result<OptLevel, String> {
-    value
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .and_then(OptLevel::from_number)
-        .ok_or_else(|| format!("`-O` needs an optimization level from 0 to 3, got `{}`", value.trim()))
+    let value = value.trim();
+    match value {
+        "s" => Some(OptLevel::Os),
+        "z" => Some(OptLevel::Oz),
+        _ => value.parse::<i64>().ok().and_then(OptLevel::from_number),
+    }
+    .ok_or_else(|| format!("`-O` needs an optimization level (0, 1, 2, 3, s, or z), got `{value}`"))
 }
 
 /// Records a `-O` option's level in `slot`. A second `-O` that names another level is a usage error, as
 /// `--release` with another `--profile` is (BP4); the same level twice is accepted.
 pub(crate) fn set_opt_level(slot: &mut Option<OptLevel>, level: OptLevel) -> Result<(), String> {
     match *slot {
-        Some(previous) if previous != level => {
-            Err(format!("`-O{}` conflicts with `-O{}`: give one optimization level", level.number(), previous.number()))
-        }
+        Some(previous) if previous != level => Err(format!(
+            "`-O{}` conflicts with `-O{}`: give one optimization level",
+            level.spelling(),
+            previous.spelling()
+        )),
         _ => {
             *slot = Some(level);
             Ok(())
@@ -162,6 +176,9 @@ pub(crate) fn resolve_for_command(
 ) -> Result<Profile, ExitCode> {
     match resolve(target, requested, default_name) {
         Ok(profile) => {
+            if let Err(message) = profile.target_cpu.check(carrot_tir::target::current().arch) {
+                return Err(cli::usage_error(command, &message));
+            }
             // `build.profile` and `build.profile_name` report it (`spec/const-eval.md`, CE4a).
             carrot_tir::profile::set(&profile.name);
             Ok(profile.with_opt_level(opt_level))
@@ -232,6 +249,8 @@ fn builtin(name: &str) -> Option<Profile> {
         name: name.to_string(),
         dir: dir_for(name).to_string(),
         opt_level,
+        target_cpu: Default::default(),
+        cold_units: false,
         debug,
         debug_assertions,
         overflow_checks,
@@ -386,7 +405,7 @@ fn apply(
             }
             // The program is linked as one binary, so these are properties of the whole build, not of a package
             // in it (`spec/profiles.md`, BP7).
-            "opt-level" | "debug" | "panic" => {
+            "opt-level" | "target-cpu" | "cold-units" | "debug" | "panic" => {
                 return Err(Failure::Manifest(format!(
                     "{}: `{}` is a setting of the whole build; `[{}]` can override only `overflow-checks` and \
                      `debug-assertions`",
@@ -423,14 +442,24 @@ fn apply(
     }
     match entry.key.as_str() {
         "inherits" => {}
+        "cold-units" => {
+            profile.cold_units =
+                parse_bool(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
+        }
+        "target-cpu" => {
+            let value = parse_string(&entry.value).map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
+            profile.target_cpu = carrot_codegen::CpuBaseline::parse(&value)
+                .map_err(|e| Failure::Manifest(format!("{}: {e}", where_())))?;
+        }
         "opt-level" => {
-            let number: i64 = entry
-                .value
-                .trim()
-                .parse()
-                .map_err(|_| Failure::Manifest(format!("{}: `opt-level` needs a number from 0 to 3", where_())))?;
-            profile.opt_level = OptLevel::from_number(number).ok_or_else(|| {
-                Failure::Manifest(format!("{}: `opt-level` is 0, 1, 2, or 3; got `{number}`", where_()))
+            let raw = entry.value.trim();
+            profile.opt_level = match raw {
+                "\"s\"" | "'s'" => Some(OptLevel::Os),
+                "\"z\"" | "'z'" => Some(OptLevel::Oz),
+                _ => raw.parse().ok().and_then(OptLevel::from_number),
+            }
+            .ok_or_else(|| {
+                Failure::Manifest(format!("{}: `opt-level` is 0, 1, 2, 3, \"s\", or \"z\"; got `{raw}`", where_()))
             })?;
         }
         "debug" => {
@@ -457,7 +486,7 @@ fn apply(
         }
         other => {
             return Err(Failure::Manifest(format!(
-                "{}: `{other}` is not a profile setting (`opt-level`, `debug`, `debug-assertions`, \
+                "{}: `{other}` is not a profile setting (`opt-level`, `target-cpu`, `cold-units`, `debug`, `debug-assertions`, \
                  `overflow-checks`, `panic`)",
                 where_()
             )));
@@ -502,6 +531,17 @@ mod tests {
 
     fn entry(section: &str, key: &str, value: &str, line: usize) -> package::ProfileEntry {
         package::ProfileEntry { section: section.to_string(), key: key.to_string(), value: value.to_string(), line }
+    }
+
+    #[test]
+    fn cold_units_are_opt_in_and_part_of_the_profile_key() {
+        let mut p = Profile::release();
+        let base = p.key();
+        assert!(!p.cold_units);
+        apply(&mut p, &entry("profile.release", "cold-units", "true", 1), None, "carrot.toml").unwrap();
+        assert!(p.cold_units);
+        assert_ne!(p.key(), base);
+        assert!(apply(&mut p, &entry("profile.release", "cold-units", "1", 1), None, "carrot.toml").is_err());
     }
 
     #[test]
@@ -566,12 +606,48 @@ mod tests {
     }
 
     #[test]
-    fn opt_levels_are_zero_to_three() {
+    fn numeric_opt_levels_are_zero_to_three() {
         assert_eq!(OptLevel::from_number(0), Some(OptLevel::None));
         assert_eq!(OptLevel::from_number(3), Some(OptLevel::O3));
         assert_eq!(OptLevel::from_number(4), None);
         assert_eq!(OptLevel::O3.pipeline(), "default<O3>");
         assert!(!OptLevel::None.optimized());
+    }
+
+    #[test]
+    fn cpu_baseline_is_an_inherited_whole_build_setting() {
+        let mut profile = Profile::release();
+        let portable_key = profile.key();
+        let arm = entry("profile.arm-hosts", "target-cpu", "\"apple-m1\"", 3);
+        apply(&mut profile, &arm, None, "carrot.toml").unwrap();
+        assert_eq!(profile.target_cpu.spelling(), "apple-m1");
+        assert_ne!(profile.key(), portable_key);
+        assert!(apply(&mut profile, &arm, Some("std"), "carrot.toml").is_err());
+        let host_guess = entry("profile.arm-hosts", "target-cpu", "\"native\"", 4);
+        assert!(apply(&mut profile, &host_guess, None, "carrot.toml").is_err());
+        let portable = entry("profile.arm-hosts", "target-cpu", "\"generic\"", 5);
+        apply(&mut profile, &portable, None, "carrot.toml").unwrap();
+        assert_eq!(profile.key(), portable_key);
+    }
+
+    #[test]
+    fn size_levels_select_separate_pipelines_and_cache_keys_without_changing_checks() {
+        let mut keys = std::collections::HashSet::new();
+        for (spelling, level) in [("s", OptLevel::Os), ("z", OptLevel::Oz), ("2", OptLevel::O2)] {
+            let from_cli = parse_opt_level(spelling).unwrap();
+            assert_eq!(from_cli, level);
+            assert_eq!(level.pipeline(), "default<O2>");
+            let mut profile = Profile::dev();
+            let raw = if level == OptLevel::O2 { spelling.to_string() } else { format!("\"{spelling}\"") };
+            apply(&mut profile, &entry("profile.dev", "opt-level", &raw, 1), None, "carrot.toml").unwrap();
+            assert_eq!(profile, Profile::dev().with_opt_level(Some(level)));
+            assert!(keys.insert(profile.key()));
+        }
+        for bad in ["s", "z", "\"2\"", "\"size\"", "\"Z\""] {
+            assert!(
+                apply(&mut Profile::dev(), &entry("profile.dev", "opt-level", bad, 1), None, "carrot.toml").is_err()
+            );
+        }
     }
 
     #[test]

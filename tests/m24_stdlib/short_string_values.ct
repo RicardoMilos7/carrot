@@ -1,0 +1,23 @@
+//@ carrot-test passed=2 failed=0
+// These exercise public semantics independently of whether a backend models physical allocation.
+struct Label { title: String }
+fn contents(label: &Label): str { label.title.as_str() }
+
+test "moving the owner before borrowing does not leave a pointer into its old storage" {
+    let source = String.from("milk 🦀")
+    let moved = Label { title: source }
+    assert_eq(contents(&moved), "milk 🦀")?
+    let other = moved.title.clone()
+    assert_eq(other.as_str(), contents(&moved))?
+}
+
+test "mutation around the heap boundary never splits a code point or loses embedded zero" {
+    let mut s = String.from("abc\0")
+    s.push('é')
+    s.push_str("012345678901234567890123456789")
+    s.replace_range(6, 36, "é")
+    assert_eq(s.as_str(), "abc\0éé")?
+    s.clear()
+    s.push('🦀')
+    assert_eq(s.as_str(), "🦀")?
+}

@@ -153,13 +153,16 @@ pub trait VisitMut {
     fn block(&mut self, b: &mut Block) {
         walk_block_mut(self, b);
     }
+    /// The pattern of a `let` or of a `match` arm.
+    fn pat(&mut self, _p: &mut Pat) {}
 }
 
 pub fn walk_block_mut<V: VisitMut + ?Sized>(v: &mut V, b: &mut Block) {
     for s in &mut b.stmts {
         match s {
-            Stmt::Let(_, init, other) => {
+            Stmt::Let(p, init, other) => {
                 v.expr(init);
+                v.pat(p);
                 if let Some(other) = other {
                     v.block(other);
                 }
@@ -266,6 +269,7 @@ pub fn walk_expr_mut<V: VisitMut + ?Sized>(v: &mut V, e: &mut Expr) {
         K::Match(scrutinee, arms) => {
             v.expr(scrutinee);
             for arm in arms {
+                v.pat(&mut arm.pat);
                 if let Some(g) = &mut arm.guard {
                     v.expr(g);
                 }

@@ -175,6 +175,11 @@ crate::codec_enum!(Builtin {
     114 => CpuId,
     115 => Xgetbv,
     116 => TargetTriple,
+    117 => AsciiPrefix,
+    118 => JsonStringPrefix,
+    119 => Sha256Blocks,
+    120 => Crc32Blocks,
+    121 => Crc32cBlocks,
 });
 crate::codec_enum!(BrowserOp {
     0 => Call,
@@ -294,6 +299,8 @@ crate::codec_enum!(RtOp {
     50 => NetPeerAddr,
     51 => NetLastPeer,
     52 => NetLastError,
+    53 => NetRecvFromAddr,
+    54 => NetName,
 });
 crate::codec_enum!(Method {
     0 => ToString,
@@ -485,7 +492,17 @@ crate::codec_enum!(ParamSurface {
     2 => RefMut,
     3 => Value,
 });
-crate::codec_struct!(Signature { params, ret, has_self, ret_origins, ret_through, distinct_items, track_caller });
+crate::codec_struct!(Signature {
+    params,
+    ret,
+    has_self,
+    ret_origins,
+    ret_through,
+    view_stores,
+    borrow_accesses,
+    distinct_items,
+    track_caller
+});
 crate::codec_enum!(Os {
     0 => Linux,
     1 => MacOs,
@@ -539,8 +556,9 @@ crate::codec_enum!(CaptureMode {
     0 => Borrow,
     1 => BorrowMut,
     2 => Move,
+    3 => MoveMut,
 });
-crate::codec_struct!(Capture { local, mode, ty });
+crate::codec_struct!(Capture { local, mode, ty, decided_by });
 crate::codec_struct!(Closure { name, span, kind, sig, captures, func });
 crate::codec_struct!(Block { stmts, tail, close });
 crate::codec_enum!(CallConvention {
@@ -677,7 +695,7 @@ crate::codec_enum!(FnKind {
     2 => FnOnce,
 });
 crate::codec_struct!(FnSig { variadic, params, ret });
-crate::codec_struct!(FnSend { ok, why, sync_ok, sync_why });
+crate::codec_struct!(FnSend { ok, why, sync_ok, sync_why, retains_views, observes_drop, held });
 crate::codec_enum!(Ty {
     0 => Unit,
     1 => Bool,

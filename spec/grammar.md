@@ -345,8 +345,12 @@ GenericArg    = Type
               | [ "-" ] INT | "true" | "false" | CHAR   (* a const argument: spec/const-generics.md, CG2 *)
               | STRING                                  (* a `str` const argument, CG10; not an interpolation *)
               | "{" Expr "}" ;
-ClosureType   = ( "Fn" | "FnMut" | "FnOnce" ) "(" [ Type { "," Type } [ "," ] ] ")" [ ":" Type ] ;
+ClosureType   = ( "Fn" | "FnMut" | "FnOnce" ) "(" [ Type { "," Type } [ "," ] ] ")" [ ":" Type ]
+                { "+" ( "Send" | "Sync" ) } ;
 ```
+
+Unparenthesized trailing markers belong to the outer closure, as in generic bounds. To return a marked callback, write
+`Fn(): (Fn(): i32 + Send)`. These suffixes do not change the syntax of `any I`; use an interface requirement there.
 
 `Fn`, `FnMut`, and `FnOnce` are compiler-known when written with a parameter list; a bare identifier with that
 spelling is still an ordinary type name. A closure type with no `: Type` returns `()`. The three names form a

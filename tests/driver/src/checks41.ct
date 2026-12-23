@@ -69,6 +69,26 @@ fn expect_count41(checker: &mut Checker, description: str, path: str, pattern: s
     }
 }
 
+/// Keep the assertion local to the function under test. Other reachable std
+/// functions may legitimately have the same instruction or a failing bounds check.
+fn named_ir_body41(ir: str, symbol: str): String {
+    let mut body = String.new()
+    let mut inside = false
+    for line in text_lines(ir).iter() {
+        if line.starts_with("define ") && line.contains(symbol) {
+            inside = true
+        }
+        if inside {
+            body.push_str(line.as_str())
+            body.push('\n')
+            if line.as_str() == "}}" {
+                return body
+            }
+        }
+    }
+    String.new()
+}
+
 fn executable_in41(directory: str, stem: str): String {
     let plain = format("{}/{}", directory, stem)
     if is_file(plain.as_str()) {
@@ -240,6 +260,130 @@ fn check_codegen_opt(_args: &List<String>): i32 {
     }
 
     {
+        let src: str = embed("programs/cg_proven_ranges.txt")
+        write_text(format("{}/proof.ct", work_path).as_str(), src)
+        if build41(&mut checker, carrot.as_str(), work_path.as_str(), "proof.ct", "proof.ll", "proof", "proof.ct") {
+            let path = format("{}/proof.ll", work_path)
+            let ir = read_text(path.as_str())
+            let widened = named_ir_body41(ir.as_str(), "@carrot.widened(")
+            let masked = named_ir_body41(ir.as_str(), "@carrot.masked(")
+            checker.check(
+                widened.contains("mul nsw i32") && !widened.contains("with.overflow"),
+                "widened signed multiply retained a needless guard",
+            )
+            checker.check(
+                masked.len() > 0 && !masked.contains("bounds.fail"),
+                "masked array index retained a needless guard",
+            )
+            checker.check(
+                run_output41(work_path.as_str(), "proof").as_str() == "-16256\n7",
+                "a proven operation produced the wrong result",
+            )
+        }
+    }
+
+    {
+        let src: str = embed("programs/cg_byte_fill.txt")
+        write_text(format("{}/fill.ct", work_path).as_str(), src)
+        if build41(&mut checker, carrot.as_str(), work_path.as_str(), "fill.ct", "fill.ll", "fill", "fill.ct") {
+            let path = format("{}/fill.ll", work_path)
+            let ir = read_text(path.as_str())
+            let fill = named_ir_body41(ir.as_str(), "@carrot.fill(")
+            let ordinary = named_ir_body41(ir.as_str(), "@carrot.with_work(")
+            let neg = named_ir_body41(ir.as_str(), "@carrot.negate_wide(")
+            checker.check(
+                fill.contains("llvm.memset") && !fill.contains("for.cond"),
+                "proved byte fill did not become a bounded memset",
+            )
+            let copied = named_ir_body41(ir.as_str(), "@carrot.copied(")
+            let offset = named_ir_body41(ir.as_str(), "@carrot.offset_copy(")
+            let guard = named_ir_body41(ir.as_str(), "@carrot.guarded(")
+            let inverse = named_ir_body41(ir.as_str(), "@carrot.inverse(")
+            let changed = named_ir_body41(ir.as_str(), "@carrot.changed(")
+            checker.check(
+                !guard.contains("bounds.fail") && !inverse.contains("bounds.fail"),
+                "an immutable dominated index retained a duplicate guard",
+            )
+            checker.check(changed.contains("bounds.fail"), "a mutable index incorrectly reused the old branch bound")
+            checker.check(
+                copied.contains("llvm.memcpy") && !copied.contains("for.cond"),
+                "a proved disjoint copy retained its byte loop",
+            )
+            checker.check(offset.contains("for.cond"), "an overlapping forward copy lost its loop semantics")
+            checker.check(ordinary.contains("for.cond"), "an effectful loop lost its early exit")
+            checker.check(
+                neg.contains("sub nsw i32") && !neg.contains("with.overflow"),
+                "proved negation retained a guard",
+            )
+            checker.check(
+                run_output41(work_path.as_str(), "fill").as_str() == "3 85 85 3\n13 1 128\n9 7 42 7 9 42\n7 0 3 91 5",
+                "byte loop changed behavior",
+            )
+        }
+    }
+
+    {
+        let src: str = embed("programs/cg_byte_compare.txt")
+        write_text(format("{}/compare.ct", work_path).as_str(), src)
+        if build41(&mut checker, carrot.as_str(), work_path.as_str(), "compare.ct", "compare.ll", "compare", "compare.ct") {
+            let ir = read_text(format("{}/compare.ll", work_path).as_str())
+            let fast = named_ir_body41(ir.as_str(), "@carrot.same(")
+            checker.check(
+                fast.contains("byte.equal") && fast.contains("@memcmp(") && !fast.contains("for.cond"),
+                "proved byte compare retained its per-byte loop",
+            )
+            for name in ["tiny", "shifted", "counted", "dynamic", "past_end"].iter() {
+                let body = named_ir_body41(ir.as_str(), format("@carrot.{}(", name).as_str())
+                checker.check(
+                    body.contains("for.cond") && !body.contains("byte.equal"),
+                    "an unproved or short byte comparison lost its loop",
+                )
+            }
+            checker.check(
+                run_output41(work_path.as_str(), "compare").as_str() ==
+                    "drop 1\ntrue\ndrop 2\nfalse\ndrop 3\nfalse\ndrop 4\ntrue\nfalse false true false 1",
+                "bulk equality changed mismatch position, return cleanup or side effects",
+            )
+        }
+    }
+
+    {
+        let src: str = embed("programs/cg_word_loops.txt")
+        write_text(format("{}/word.ct", work_path).as_str(), src)
+        if build41(&mut checker, carrot.as_str(), work_path.as_str(), "word.ct", "word.ll", "word", "word.ct") {
+            let ir = read_text(format("{}/word.ll", work_path).as_str())
+            for bits in [16, 32, 64].iter() {
+                let read = named_ir_body41(ir.as_str(), format("@carrot.load{}(", bits).as_str())
+                let write = named_ir_body41(ir.as_str(), format("@carrot.store{}(", bits).as_str())
+                checker.check(
+                    read.contains(format("le.word = load i{}, ptr %byte.span, align 1", bits).as_str()) &&
+                        !read.contains("for.cond"),
+                    "bounded little-endian accumulation retained a loop or overclaimed alignment",
+                )
+                checker.check(
+                    write.contains(format("store i{} %le.acc, ptr %byte.span, align 1", bits).as_str()) &&
+                        !write.contains("for.cond"),
+                    "bounded little-endian scatter retained a loop or overclaimed alignment",
+                )
+            }
+            for name in ["partial", "stride", "effects", "wrapped", "move_right"].iter() {
+                let body = named_ir_body41(ir.as_str(), format("@carrot.{}(", name).as_str())
+                checker.check(body.contains("for.cond"), "an unproved loop lost its checks, effects or copy order")
+            }
+            checker.check(
+                named_ir_body41(ir.as_str(), "@carrot.move_left(").contains("llvm.memmove") &&
+                    named_ir_body41(ir.as_str(), "@carrot.separated(").contains("llvm.memcpy"),
+                "proved affine byte moves did not use the correct overlap semantics",
+            )
+            checker.check(
+                run_output41(work_path.as_str(), "word").as_str() ==
+                    "1976943448883713 117768961 67305985 4\nword and overlap oracles passed",
+                "wide-loop endian, accumulator, bounds or overlap behavior changed",
+            )
+        }
+    }
+
+    {
         let src: str = embed("programs/cg_bounds.txt")
         write_text(format("{}/bounds.ct", work_path).as_str(), src)
         if build41(&mut checker, carrot.as_str(), work_path.as_str(), "bounds.ct", "bounds.ll", "bounds", "bounds.ct") {
@@ -384,6 +528,14 @@ fn check_codegen_opt(_args: &List<String>): i32 {
             if !describe.contains("switch i32") || describe.contains("icmp eq i32 %tag") {
                 checker.problems.push(
                     "wide match: describe does not dispatch on the tag with one switch (compare chain found)".to_string(),
+                )
+            }
+            checker.bump()
+            let bounded = describe.lines().any(|line| line.contains("load i32") && line.contains(", !range "))
+                && ir.contains("= !{{i32 0, i32 64}}")
+            if !bounded {
+                checker.problems.push(
+                    "wide match: the tag load does not say that a tag is below the 64 variants (!range)".to_string(),
                 )
             }
             checker.bump()

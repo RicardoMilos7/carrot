@@ -462,7 +462,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     if !self.needs_drop(fty) {
                         continue;
                     }
-                    let f = self.builder.build_struct_gep(st, addr, i as u32, "").map_err(llvm_err)?;
+                    let f =
+                        self.builder.build_struct_gep(st, addr, self.physical_index(ty, i), "").map_err(llvm_err)?;
                     self.drop_nested_value(f, fty)?;
                 }
                 Ok(())
@@ -474,7 +475,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     if !self.needs_drop(fty) {
                         continue;
                     }
-                    let f = self.builder.build_struct_gep(st, addr, i as u32, "").map_err(llvm_err)?;
+                    let f =
+                        self.builder.build_struct_gep(st, addr, self.physical_index(ty, i), "").map_err(llvm_err)?;
                     self.drop_nested_value(f, fty)?;
                 }
                 Ok(())
@@ -670,8 +672,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     if self.llvm_ty(fty).is_none() {
                         continue;
                     }
-                    let d = self.builder.build_struct_gep(st, dst, i as u32, "").map_err(llvm_err)?;
-                    let s = self.builder.build_struct_gep(st, src, i as u32, "").map_err(llvm_err)?;
+                    let d = self.builder.build_struct_gep(st, dst, self.physical_index(ty, i), "").map_err(llvm_err)?;
+                    let s = self.builder.build_struct_gep(st, src, self.physical_index(ty, i), "").map_err(llvm_err)?;
                     self.clone_value(d, s, fty)?;
                 }
                 Ok(())
@@ -826,10 +828,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> GenResult<()> {
         let et = self.enum_ty(id);
         let tag = self.load_tag(src, id)?;
-        if self.enum_niche(id).is_some() {
-            // No tag word to copy: null first (the unit variant), then a payload case overwrites it below.
-            let null = self.cx.ptr_type(AddressSpace::default()).const_null();
-            self.builder.build_store(dst, null).map_err(llvm_err)?;
+        if let Some(niche) = self.enum_niche(id) {
+            // No tag word to copy: the unit variant first, then a payload case overwrites it below.
+            self.store_niche_unit(dst, &niche)?;
         } else {
             let dst_tag_ptr = self.builder.build_struct_gep(et, dst, 0, "").map_err(llvm_err)?;
             self.builder.build_store(dst_tag_ptr, tag).map_err(llvm_err)?;
@@ -963,7 +964,7 @@ mod tests {
         );
         let cx = Context::create();
         let module = cx.create_module("allocator_glue");
-        let machine = crate::target_machine(crate::OptLevel::None).unwrap();
+        let machine = crate::target_machine(crate::OptLevel::None, crate::CpuBaseline::Generic).unwrap();
         let sources = carrot_diag::SourceMap::default();
         let flags = ProfileFlags {
             debug_assertions: true,
@@ -972,6 +973,7 @@ mod tests {
             packages: Vec::new(),
             library: false,
             profile_alloc: false,
+            small_cache: false,
             library_code: Default::default(),
         };
         let mut cg = Codegen::new(&cx, &module, &machine, &program, &sources, flags, None).unwrap();

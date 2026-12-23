@@ -87,29 +87,30 @@ pub fn vendor(dir: &Path) -> Result<Vendored, String> {
     Ok(Vendored { names, dir: vendor_dir })
 }
 
-/// Copies the files of the package at `source` into `target`, leaving out the top-level `.git` and `target`
-/// directories and package `carrot.lock` files exactly as the checksum does (PKG7), so a copy has the same
-/// checksum as its checkout.
+/// Copy only the files in the current package checksum (PKG7, PKG23).
 pub(crate) fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
-    copy_dir(source, target, true)
+    copy_dir(source, target, true, crate::resolve::CheckoutFiles::Current)
 }
 
-fn copy_dir(source: &Path, target: &Path, top: bool) -> Result<(), String> {
+/// Old vendor trees may contain tracked nested build output or lockfiles. Preserve these bytes
+/// when restoring a checkout so the resolver can verify either historical checksum *before* migration.
+pub(crate) fn restore_tree(source: &Path, target: &Path) -> Result<(), String> {
+    copy_dir(source, target, true, crate::resolve::CheckoutFiles::BeforeLockfiles)
+}
+
+fn copy_dir(source: &Path, target: &Path, top: bool, policy: crate::resolve::CheckoutFiles) -> Result<(), String> {
     std::fs::create_dir_all(target).map_err(|e| format!("cannot create {}: {e}", source_path_text(target)))?;
     let entries = std::fs::read_dir(source).map_err(|e| format!("cannot read {}: {e}", source_path_text(source)))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", source_path_text(source)))?;
         let name = entry.file_name();
-        if top && (name == ".git" || name == "target") {
-            continue;
-        }
-        if name == "carrot.lock" && (top || source.join("carrot.toml").is_file()) {
+        if policy.skips(source, top, &name) {
             continue;
         }
         let from = entry.path();
         let to = target.join(&name);
         if from.is_dir() {
-            copy_dir(&from, &to, false)?;
+            copy_dir(&from, &to, false, policy)?;
         } else {
             std::fs::copy(&from, &to).map_err(|e| format!("cannot copy {}: {e}", source_path_text(&from)))?;
         }

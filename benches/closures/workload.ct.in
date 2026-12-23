@@ -1,0 +1,20 @@
+// The harness only substitutes the callback declarations. All loop, capture and spawn work is identical.
+fn sum(callback: Fn(i64): i64, n: i64): i64 {
+    let mut total: i64 = 0
+    for i in 0..n {
+        total += callback(black_box(i))
+    }
+    total
+}
+
+fn on_worker<F: FnOnce(): i64 + Send>(job: F): i64 {
+    task.spawn<i64, F>(job).join()
+}
+
+fn main() {
+    let offset: i64 = black_box(17 as i64)
+    let local@LOCAL_TYPE@ = |x: i64|: i64 { x + offset }
+    let folded = sum(local, 10_000_000)
+    @WORKER@
+    println("{folded},{answer}")
+}

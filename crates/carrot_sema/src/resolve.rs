@@ -167,10 +167,11 @@ impl Sema<'_> {
                 .iter()
                 .map(|f| {
                     let ty = self.globals.resolve_type_bounded(&f.ty, None, &entry.subst, &entry.bounds, module, diags);
-                    // An instance of a generic type is second-class when an argument is (SC3), so its own field
-                    // may hold the view; the check applies where the instance is stored instead. An annotation's
-                    // value struct may hold `str` (its values are compile-time constants, RFL16).
-                    if entry.subst.is_empty() && !is_annotation {
+                    // Foreign-layout / union fields have no Carrot owner. For ordinary structs we must have
+                    // classified the holder before any signature copied its AdtRef; otherwise fail closed (SC3).
+                    if !is_annotation
+                        && (entry.decl.repr_c || entry.decl.is_union || !self.globals.struct_refs[id].second_class)
+                    {
                         check_storable(&ty, f.ty.span, "a struct field", diags);
                     }
                     tir::FieldDef { name: f.name.name.clone(), ty, span: f.name.span, is_priv: f.is_priv }
@@ -237,7 +238,7 @@ impl Sema<'_> {
                     let resolved =
                         self.globals.resolve_type_bounded(ty, None, &entry.subst, &entry.bounds, module, diags);
                     // See the struct field case above (SC3).
-                    if entry.subst.is_empty() {
+                    if !self.globals.enum_refs[id].second_class {
                         check_storable(&resolved, ty.span, "an enum variant field", diags);
                     }
                     tir::FieldDef { name, ty: resolved, span, is_priv }

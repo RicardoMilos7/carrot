@@ -1,3 +1,4 @@
+priv use std.net
 // The application (TN1, TN7, TN16, TN17): what you register, how it is checked and built, and how it runs.
 
 use std.anyerror
@@ -74,9 +75,9 @@ struct App {
     priv fallbacks: List<(String, String)>,
     priv profile: Option<Profile>,
     priv dir: String,
-    priv checks: List<(String, Fn(): Result<(), String>)>,
-    priv starts: List<Fn(): Result<(), String>>,
-    priv stops: List<Fn()>,
+    priv checks: List<(String, Fn(): Result<(), String> + Send + Sync)>,
+    priv starts: List<Fn(): Result<(), String> + Send + Sync>,
+    priv stops: List<Fn() + Send + Sync>,
     // Whether the layers of TN9 are installed (`new`, not `bare`).
     priv defaults: bool,
     // What the OpenAPI document says, when `openapi` was called.
@@ -114,16 +115,16 @@ App {
             fallbacks: List<(String, String)>.new(),
             profile: Option.None,
             dir: ".".to_string(),
-            checks: List<(String, Fn(): Result<(), String>)>.new(),
-            starts: List<Fn(): Result<(), String>>.new(),
-            stops: List<Fn()>.new(),
+            checks: List<(String, Fn(): Result<(), String> + Send + Sync)>.new(),
+            starts: List<Fn(): Result<(), String> + Send + Sync>.new(),
+            stops: List<Fn() + Send + Sync>.new(),
             defaults: false,
             api: Option.None,
         }
     }
 
     /// A value handlers and services take as `Shared<T>` or `State<T>`. It must be `Send + Sync`, which is checked at
-    /// compile time (an `any Interface` is taken on trust: its implementations must be safe to share).
+    /// compile time (an erased interface must require both markers).
     ///
     /// ```
     /// use turnip.State
@@ -132,7 +133,7 @@ App {
     /// ```
     fn provide<T>(self, value: T): App {
         const assert(
-            T.name.starts_with("any ") || (implements<T, Send>() && implements<T, Sync>()),
+            implements<T, Send>() && implements<T, Sync>(),
             "a provided value is shared between tasks, so it must be `Send + Sync`",
         )
         let mut app = self
@@ -150,7 +151,7 @@ App {
     ///     .get("/n", |n: State<i32>| { format("{}", *n.value.get()) })
     /// let _ = turnip.TestClient.new(app).get("/n").send().expect_text("7")
     /// ```
-    fn factory<T>(self, make: Fn(&mut Resolver): Option<Shared<T>>): App {
+    fn factory<T>(self, make: Fn(&mut Resolver): Option<Shared<T>> + Send + Sync): App {
         let mut app = self
         let make = Shared.new(make)
         app.setups.push(|r: &mut Resolver| {
@@ -352,7 +353,7 @@ App {
     ///     .fallback(|req: &turnip.Request|: turnip.Response { turnip.Response.text(req.path()) })
     /// let _ = turnip.TestClient.new(app).get("/anything").send().expect_text("/anything")
     /// ```
-    fn fallback(self, answer: Fn(&Request): Response): App {
+    fn fallback(self, answer: Fn(&Request): Response + Send + Sync): App {
         let mut app = self
         app.fallback = Option.Some(Endpoint.respond(answer))
         app
@@ -366,7 +367,7 @@ App {
     ///     .on_error(|_req: &turnip.Request, e: &turnip.Error|: turnip.Response { turnip.Response.new(e.status) })
     /// let _ = turnip.TestClient.new(app).get("/x").send().expect_status(404).expect_text("")
     /// ```
-    fn on_error<R: ErrorReply>(self, hook: Fn(&Request, &Error): R): App {
+    fn on_error<R: ErrorReply>(self, hook: Fn(&Request, &Error): R + Send + Sync): App {
         let mut app = self
         app.on_error = Option.Some(
             ErrorHook { call: |req: &Request, failed: &Error|: Option<Response> { hook(req, failed).__reply() } },
@@ -459,7 +460,7 @@ App {
     /// let app = turnip.App.new().health_check("db", || { Result.Err("down".to_string()) })
     /// let _ = turnip.TestClient.new(app).get("/health/ready").send().expect_status(503)
     /// ```
-    fn health_check(self, name: str, check: Fn(): Result<(), String>): App {
+    fn health_check(self, name: str, check: Fn(): Result<(), String> + Send + Sync): App {
         let mut app = self
         app.checks.push((name.to_string(), check))
         app
@@ -470,7 +471,7 @@ App {
     /// ```
     /// let app = turnip.App.new().on_start(|| { Result.Ok(()) })
     /// ```
-    fn on_start(self, hook: Fn(): Result<(), String>): App {
+    fn on_start(self, hook: Fn(): Result<(), String> + Send + Sync): App {
         let mut app = self
         app.starts.push(hook)
         app
@@ -481,7 +482,7 @@ App {
     /// ```
     /// let app = turnip.App.new().on_stop(|| { println("bye") })
     /// ```
-    fn on_stop(self, hook: Fn()): App {
+    fn on_stop(self, hook: Fn() + Send + Sync): App {
         let mut app = self
         app.stops.push(hook)
         app
@@ -608,7 +609,11 @@ App {
         }
         if health {
             let causes = config.get().profile != Profile.Release
-            add_health(&mut defs, mem.replace(&mut app.checks, List<(String, Fn(): Result<(), String>)>.new()), causes)
+            add_health(
+                &mut defs,
+                mem.replace(&mut app.checks, List<(String, Fn(): Result<(), String> + Send + Sync)>.new()),
+                causes,
+            )
         }
         for p in resolver.problems.iter() {
             problems.push(p.clone())
@@ -670,8 +675,8 @@ App {
             Option.Some(command) => return cli_support.answer(app, command.as_str()),
             Option.None => {}
         }
-        let starts = mem.replace(&mut app.starts, List<Fn(): Result<(), String>>.new())
-        let stops = mem.replace(&mut app.stops, List<Fn()>.new())
+        let starts = mem.replace(&mut app.starts, List<Fn(): Result<(), String> + Send + Sync>.new())
+        let stops = mem.replace(&mut app.stops, List<Fn() + Send + Sync>.new())
         let handler = app.build()?
         let config = handler.state.get().config.clone()
         let host = config.get().get("server.host") orelse "127.0.0.1".to_string()
@@ -682,7 +687,7 @@ App {
         }
         let server_config = server_config(config.get()).map_err(problem)?
         let log_sink = handler.state.get().log_sink.clone()
-        let addr = format("{}:{}", host, port)
+        let addr = listen_address(host.as_str(), port)
         let server = http.Server.with_config(addr.as_str(), server_config)?
         signals.install(server.shutdown_handle())
         let background = Handler { state: handler.state.clone() }
@@ -712,8 +717,8 @@ App {
     /// ```
     fn start(self, addr: str): Result<Running> {
         let mut app = self
-        let starts = mem.replace(&mut app.starts, List<Fn(): Result<(), String>>.new())
-        let stops = mem.replace(&mut app.stops, List<Fn()>.new())
+        let starts = mem.replace(&mut app.starts, List<Fn(): Result<(), String> + Send + Sync>.new())
+        let stops = mem.replace(&mut app.stops, List<Fn() + Send + Sync>.new())
         let handler = app.build()?
         for start in starts.iter() {
             start().map_err(problem)?
@@ -744,7 +749,7 @@ struct Running {
     address: String,
     shutdown: http.ShutdownHandle,
     priv serving: JoinHandle<()>,
-    priv stops: List<Fn()>,
+    priv stops: List<Fn() + Send + Sync>,
     priv log_sink: Option<NonBlockingSink>,
     priv background: Handler,
 }
@@ -790,25 +795,33 @@ priv fn problem(message: String): StartError {
     StartError { message }
 }
 
-// Refuses an IPv6 address with the reason: the sockets of `std.net` are IPv4 only (spec/io.md).
+// Host and port are separate config properties. Accept bracketed and unbracketed IPv6; never treat
+// a colon in a hostname as part of the numeric port.
+priv fn listen_address(host: str, port: u16): String {
+    if host.contains(":") && !host.starts_with("[") {
+        format("[{}]:{}", host, port)
+    } else {
+        format("{}:{}", host, port)
+    }
+}
+
 priv fn listen_host(host: str): Result<(), String> {
-    if host.contains(":") {
-        return Result.Err(
-            format(
-                "`server.host` is `{}`, but it takes an IPv4 address or a name, without a port; `0.0.0.0` is every interface",
-                host,
-            ),
-        )
+    if host.contains(":") || host.starts_with("[") || host.ends_with("]") {
+        if net.SocketAddr.parse(listen_address(host, 0).as_str()).is_err() {
+            return Result.Err(
+                format("invalid `server.host` '{}'; use an IPv4/IPv6 address or hostname, not a port", host),
+            )
+        }
     }
     Result.Ok(())
 }
 
-test "an IPv6 listen address is refused with the reason" {
-    for host in ["::", "[::1]", "127.0.0.1:80"] {
-        assert(listen_host(host).is_err())?
-    }
-    for host in ["0.0.0.0", "127.0.0.1", "localhost"] {
+test "listen host accepts both address families without conflating a port" {
+    for host in ["::", "::1", "[::1]", "fe80::1%12", "0.0.0.0", "127.0.0.1", "localhost"] {
         assert(listen_host(host).is_ok())?
+    }
+    for host in ["127.0.0.1:80", "[::1]:80", "[::1", "bad:hostname"] {
+        assert(listen_host(host).is_err())?
     }
 }
 
@@ -942,7 +955,11 @@ priv fn has_path(defs: &List<RouteDef>, path: str): bool {
 }
 
 // `/health/live` and `/health/ready`, unless the application has those paths.
-priv fn add_health(defs: &mut List<RouteDef>, checks: List<(String, Fn(): Result<(), String>)>, causes: bool) {
+priv fn add_health(
+    defs: &mut List<RouteDef>,
+    checks: List<(String, Fn(): Result<(), String> + Send + Sync)>,
+    causes: bool,
+) {
     if !has_path(&*defs, "/health/live") {
         let live = Endpoint.respond(|_r: &Request|: Response {
             Response.json_text("{{\"status\":\"ok\"}}".to_string())
@@ -955,7 +972,7 @@ priv fn add_health(defs: &mut List<RouteDef>, checks: List<(String, Fn(): Result
     }
 }
 
-priv fn readiness(checks: &List<(String, Fn(): Result<(), String>)>, causes: bool): Response {
+priv fn readiness(checks: &List<(String, Fn(): Result<(), String> + Send + Sync)>, causes: bool): Response {
     let mut failed = String.new()
     for (name, check) in checks.iter() {
         match check() {

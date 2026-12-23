@@ -62,14 +62,14 @@ Tests: `std/src/parallel.ct`, `stress`.
 
 ## PR3. Owned items and views (decision)
 
-`par_iter()` yields `&T`, a view. A view cannot be a list element (E0120) or outlive the call, so a consumer that keeps
-items (`collect`, `find`, `reduce`, `min_*`, `max_*`) exists only on pipelines whose items are owned values:
+`par_iter()` yields `&T`, a view. Although ordinary lists can hold tracked views (#2024), parallel consumer APIs that keep
+items (`collect`, `find`, `reduce`, `min_*`, `max_*`) retain their owned-value requirement:
 `par_into_iter`, `par_range`, `par_producer`, and adapters such as `map` that make owned items. `par_iter().collect()` is
 E0002 ("no method"); write `par_iter().map(|x| (*x).clone()).collect()` (so `T: Clone` is explicit) or `par_into_iter()`.
 `count`, `for_each`, `fold`, `any`, and `all` never keep an item, so they work on views.
 
 A `par_iter` or `par_iter_mut` pipeline views its list: it is second-class like a slice (`spec/memory-rules.md`, SC2), so
-the list cannot change while the pipeline is alive (E0111) and the pipeline cannot be stored in a field or collection.
+the list cannot change while the pipeline is alive (E0111); concurrent escape through an owned-only boundary is still forbidden.
 
 Tests: `s3_parallel/shared_pipeline_borrow` (E0111, E0002).
 

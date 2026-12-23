@@ -1,0 +1,81 @@
+//@ run
+//@ keep-run: pins the native layout, DWARF field map, CTFE offsets and language-visible order
+//> 16 24 48 16 24
+//> small:0:8 wide:1:0 tail:2:9
+//> 2 1311768467463790320 4 1311768467463790320
+//> true true true
+//> 16 16 42 0
+//> 123
+// A reordered product keeps source-order evaluation, patterns, comparison, reflection and drop.
+struct Tight : Copy, Clone, Eq, Ord, Hash {
+    small: u8,
+    wide: u64,
+    tail: u8,
+}
+struct Declared : C, Copy {
+    small: u8,
+    wide: u64,
+    tail: u8,
+}
+const ROW: Tight = Tight { small: 2, wide: 1311768467463790320, tail: 4 }
+type Triple = [Tight; 3]
+const ROWS: Triple = [ROW; 3]
+const COMPILE_SIZE: usize = Tight.size()
+const COMPILE_C: usize = Declared.size()
+struct Owner : Clone {
+    flag: u8,
+    object: Heap<i32>,
+    salt: u8,
+}
+enum Message : Clone {
+    Present(Owner),
+    Empty,
+}
+fn number(m: &Message): i32 {
+    match *m {
+        Message.Present(owner) => *owner.object + (owner.salt as i32),
+        Message.Empty => 0,
+    }
+}
+struct Mark {
+    n: u8,
+}
+Mark : Drop {
+    fn drop(&mut self) {
+        print("{}", self.n)
+    }
+}
+struct Sequence {
+    first: Mark,
+    second: Heap<Mark>,
+    third: Mark,
+}
+fn main() {
+    println("{} {} {} {} {}", Tight.size(), Declared.size(), Triple.size(), COMPILE_SIZE, COMPILE_C)
+    let f = Tight.fields
+    println(
+        "{}:{}:{} {}:{}:{} {}:{}:{}",
+        f[0].name,
+        f[0].index,
+        f[0].offset,
+        f[1].name,
+        f[1].index,
+        f[1].offset,
+        f[2].name,
+        f[2].index,
+        f[2].offset,
+    )
+    let Tight { small, wide, tail } = ROWS[1]
+    println("{} {} {} {}", small, wide, tail, ROWS[0].wide)
+    let low = Tight { small: 1, wide: 200, tail: 9 }
+    let high = Tight { small: 3, wide: 1, tail: 2 }
+    println("{} {} {}", low < high, ROW == ROW.clone(), ROW.hash() == ROW.clone().hash())
+    let full = Message.Present(Owner { flag: 2, object: Heap.new(40), salt: 2 })
+    let empty = Message.Empty
+    println("{} {} {} {}", Owner.size(), Message.size(), number(&full.clone()), number(&empty))
+    {
+        let seq = Sequence { first: Mark { n: 1 }, second: Heap.new(Mark { n: 2 }), third: Mark { n: 3 } }
+        let _ = &seq
+    }
+    println("")
+}

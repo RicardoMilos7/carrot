@@ -69,6 +69,7 @@ fn commands58(): List<String> {
         "std".to_string(),
         "bench".to_string(),
         "watch".to_string(),
+        "daemon".to_string(),
         "repl".to_string(),
         "debug".to_string(),
         "profile".to_string(),

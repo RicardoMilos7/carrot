@@ -1,0 +1,15 @@
+//@ compile-fail
+
+fn dispatch<F: FnMut(str): ()>(consumer: &mut F, value: str) { consumer(value) }
+fn main() {
+    let mut retained: str = ""
+    let mut owner = String.from("original")
+    {
+        let mut save = |value: str| { retained = value }
+        // A forwarding callback must preserve the retention effect as well as a nonretention proof.
+        let mut wrapped = |value: str| { save(value) }
+        dispatch(&mut wrapped, owner.as_str())
+    }
+    owner = String.from("replacement") //~ E0111
+    println(retained)
+}

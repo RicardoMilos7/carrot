@@ -622,6 +622,21 @@ impl Analysis {
 
     /// The ownership events of the innermost function or closure whose body contains a byte offset of `path`.
     pub fn ownership_at(&self, path: &str, offset: u32) -> Option<FunctionOwnership> {
+        self.function_at_offset(path, offset).map(|f| self.function_ownership(f))
+    }
+
+    /// The inferred capture mode of a closure-valued local at its exact declaration (not another binding
+    /// with the same spelling). Used by the language server; no source heuristics or new checks.
+    pub fn closure_owns_captures_at(&self, path: &str, declared: u32) -> Option<bool> {
+        let f = self.function_at_offset(path, declared)?;
+        let local = f.locals.iter().find(|l| l.span.lo == declared && l.span.hi > declared)?;
+        match &local.ty {
+            Ty::Fn { borrowed, .. } => Some(!borrowed),
+            _ => None,
+        }
+    }
+
+    fn function_at_offset(&self, path: &str, offset: u32) -> Option<&Function> {
         let program = self.program.as_ref()?;
         let file = self.file_id(path)?;
         let mut best: Option<&Function> = None;
@@ -640,7 +655,7 @@ impl Analysis {
                 best = Some(function);
             }
         }
-        best.map(|f| self.function_ownership(f))
+        best
     }
 
     /// Translates one function's typed events into the names and locations a tool shows.

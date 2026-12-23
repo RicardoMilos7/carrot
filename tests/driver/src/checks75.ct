@@ -176,6 +176,53 @@ fn turnip_fixtures(run: &TurnipRun, checker: &mut Checker) {
         run.expect(checker, words(["test", "-j", TEST_JOBS]), sql.as_str(), what)
     }
 
+    // One project: check every registration independently by its distinct captured local, without
+    // recompiling Turnip eighteen times. The source must never execute requests or callbacks.
+    let markers = format("{}/invalid_hook_markers", work_path)
+    write_text(
+        format("{}/carrot.toml", markers).as_str(),
+        "[package]\nname = \"hook_markers\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+    )
+    write_text(
+        format("{}/src/main.ct", markers).as_str(),
+        read_text(format("{}/invalid/hook_send_sync.ct", fixtures).as_str()).as_str(),
+    )
+    let marked = turnip_run(
+        carrot.as_str(),
+        words(["check", "--error-limit", "40", "."]),
+        markers.as_str(),
+        work_path.as_str(),
+        official.as_str(),
+    )
+    let diagnostics = turnip_flat(strip_cr(marked.stderr.as_str()).as_str())
+    checker.check(marked.code != Option.Some(0) && diagnostics.contains("E0280"), "unshareable hook compiled")
+    for capture in [
+        "error_db",
+        "health_db",
+        "start_db",
+        "stop_db",
+        "endpoint_db",
+        "fallback_db",
+        "gate_db",
+        "bearer_db",
+        "session_db",
+        "basic_db",
+        "cache_db",
+        "migrations_db",
+        "database_db",
+        "events_db",
+        "jobs_db",
+        "schedule_db",
+        "views_db",
+        "socket_pointer",
+    ] {
+        checker.check(
+            diagnostics.contains(format("captures `{}`", capture).as_str())
+                || diagnostics.contains(format("moves `{}`", capture).as_str()),
+            format("missing marker rejection for {}", capture).as_str(),
+        )
+    }
+
     let invalid = [
         ("bad_path.ct", "E0222", "the path `/a/:` has a parameter without a name"),
         ("missing_param.ct", "E0222", "has `:id` but no parameter is named `id`"),
@@ -440,6 +487,13 @@ priv fn turnip_cli(run: &TurnipRun, checker: &mut Checker) {
 
     turnip_questions(run, checker, tool.as_str(), format("{}/app_api", work).as_str())
     turnip_make(run, checker, tool.as_str(), format("{}/app_api", work).as_str())
+    let mut python = which("python3")
+    if python.is_empty() {
+        python = which("python")
+    }
+    let script = format("{}/tests/turnip/supervision.py", run.root)
+    let args = List<String>.from([script, tool.clone()])
+    let _ = turnip_ok(checker, turnip_tool(run, python.as_str(), args, work.as_str()), "serve supervision")
     turnip_dev(run, checker, tool.as_str(), format("{}/app_minimal", work).as_str())
 }
 

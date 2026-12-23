@@ -329,6 +329,9 @@ fn check_debug_printers(_args: &List<String>): i32 {
                 ("map", "{{\"a\": 1, \"b\": 2}}"),
                 ("opt", "Some(5)"),
                 ("none", "None"),
+                ("held", "Some(\"inside\")"),
+                ("absent", "None"),
+                ("nested", "Some(None)"),
                 ("res", "Ok(7)"),
                 ("shape", "Circle {{ radius = 1.5 }}"),
                 ("unit", "Square {{ side = 2 }}"),
@@ -388,6 +391,9 @@ fn check_debug_printers(_args: &List<String>): i32 {
                 ("map", ""),
                 ("opt", ""),
                 ("none", ""),
+                ("held", ""),
+                ("absent", ""),
+                ("nested", ""),
                 ("res", ""),
                 ("shape", ""),
                 ("unit", ""),
@@ -432,13 +438,16 @@ fn check_debug_printers(_args: &List<String>): i32 {
                 "(Map<String, i32>) map = {{\"a\": 1, \"b\": 2}}",
                 "(Option<i32>) opt = Some(5)",
                 "(Option<i32>) none = None",
+                "(Option<String>) held = Some(\"inside\")",
+                "(Option<String>) absent = None",
+                " nested = Some(None)",
                 "(Result<i32, String>) res = Ok(7)",
                 "(Shape) shape = Circle {{ radius = 1.5 }}",
                 "(Shape) unit = Square {{ side = 2 }}",
                 "(Heap<String>) owned = Heap(\"owned\")",
                 "(Shared<String>) shared = Shared(\"shared\") (strong 2)",
                 "(any Measured) boxed = any Block = {{side = 4}}",
-                "(Fn(i32): i32) step = closure {{ code, env, drop }}",
+                "(Fn(i32): i32 + Send + Sync) step = closure {{ code, env, drop }}",
                 "(Range<i32>) range = 0..10",
             ] {
                 checker.bump()
@@ -457,6 +466,16 @@ fn check_debug_printers(_args: &List<String>): i32 {
         let mut parsed_ok = false
         if is_file(natvis.as_str()) {
             let text = read_text(natvis.as_str())
+            // Reading ptr is correct only on the heap branch: for inline UTF-8 use the owner's
+            // address. The expandable children present logical values, not the packed data words.
+            for path in [
+                "Condition=\"carrotInline()\">{{(char*)&amp;ptr,[carrotLen()]s8}}",
+                "Condition=\"!carrotInline()\">{{(char*)ptr,[len]s8}}",
+                "Name=\"[len]\">carrotLen()",
+                "Name=\"[cap]\">carrotCap()",
+            ] {
+                checker.check(text.contains(path), "Natvis must choose the correct owned String representation")
+            }
             if text.contains("<AutoVisualizer") && text.contains("</AutoVisualizer>") {
                 parsed_ok = true
                 let mut from: usize = 0

@@ -1,0 +1,9 @@
+//@ compile-fail
+
+fn main() {
+    let mut source = String.from("abc")
+    let mut holder: [str; 2] = ["", ""]
+    holder[1] = source.as_str()
+    source = String.from("changed") //~ E0111
+    println(holder[1])
+}

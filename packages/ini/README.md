@@ -32,3 +32,8 @@ fn main() {
     println("{cfg.app}: {cfg.database.host}:{cfg.database.port}")
 }
 ```
+
+
+Parsing borrows the input through a forward-only UTF-8 line cursor. It does not allocate
+an intermediate string per input line; the returned document still owns its comments,
+entries, and values, so it remains usable after the input is dropped.

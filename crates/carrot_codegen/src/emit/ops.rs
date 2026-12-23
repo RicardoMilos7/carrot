@@ -79,6 +79,38 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             let v = self.builder.build_int_compare(pred, order, zero, "").map_err(llvm_err)?;
             return Ok(Some(v.into()));
         }
+        // The operands have already been evaluated exactly once, in source order. The
+        // proof uses their static value ranges only: no load, call, or trap is reordered.
+        if let Ty::Int(ty) = operand_ty
+            && let (Some(BasicValueEnum::IntValue(x)), Some(BasicValueEnum::IntValue(y))) = (lv, rv)
+        {
+            if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) && super::proof::no_wrap(*ty, op, l, r) {
+                let v = match (op, ty.signed()) {
+                    (BinOp::Add, true) => self.builder.build_int_nsw_add(x, y, ""),
+                    (BinOp::Add, false) => self.builder.build_int_nuw_add(x, y, ""),
+                    (BinOp::Sub, true) => self.builder.build_int_nsw_sub(x, y, ""),
+                    (BinOp::Sub, false) => self.builder.build_int_nuw_sub(x, y, ""),
+                    (_, true) => self.builder.build_int_nsw_mul(x, y, ""),
+                    (_, false) => self.builder.build_int_nuw_mul(x, y, ""),
+                }
+                .map_err(llvm_err)?;
+                return Ok(Some(v.into()));
+            }
+            if matches!(op, BinOp::Shl | BinOp::Shr)
+                && super::proof::value(r).is_some_and(|r| r.below(i128::from(ty.bits())))
+            {
+                return Ok(Some(self.shift_value(op, x, y, *ty)?.into()));
+            }
+            if matches!(op, BinOp::Div | BinOp::Rem)
+                && let Some(divisor) = super::proof::value(r)
+                && divisor.excludes(0)
+                && (!ty.signed()
+                    || divisor.excludes(-1)
+                    || super::proof::value(l).is_some_and(|r| r.excludes(ty.min())))
+            {
+                return Ok(Some(self.div_value(op, x, y, *ty)?.into()));
+            }
+        }
         self.arith_values(op, operand_ty, lv, rv, &r.ty, span)
     }
 
@@ -333,7 +365,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> GenResult<IntValue<'ctx>> {
         let t = x.get_type();
         let nonzero = self.builder.build_int_compare(IntPredicate::NE, y, t.const_zero(), "").map_err(llvm_err)?;
-        self.check(nonzero, "division by zero", span)?;
+        self.check_kind(nonzero, "division by zero", span, Some("carrot.safety.division"))?;
         let mut divisor = y;
         if i.signed() {
             let min = super::types::int_const(t, i.min());
@@ -354,6 +386,19 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.check_overflow(ok, what, x, Some(y), i.signed(), span)?;
             }
         }
+        self.div_value(op, x, divisor, i)
+    }
+
+    /// Both zero and signed MIN/-1 have been excluded (or the wrapping divisor
+    /// substituted) before entering, including in the 128-bit runtime path.
+    fn div_value(
+        &mut self,
+        op: BinOp,
+        x: IntValue<'ctx>,
+        divisor: IntValue<'ctx>,
+        i: IntTy,
+    ) -> GenResult<IntValue<'ctx>> {
+        let t = x.get_type();
         if t.get_bit_width() == 128 {
             // LLVM would call a compiler runtime for a 128-bit division; the runtime's own routine does it instead
             // (`spec/int128.md`, I128-3).
@@ -389,6 +434,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         // Unsigned comparison: a negative amount is huge and fails too.
         let ok = self.builder.build_int_compare(IntPredicate::ULT, y, limit, "").map_err(llvm_err)?;
         self.check_overflow(ok, "shift", x, Some(y), i.signed(), span)?;
+        self.shift_value(op, x, y, i)
+    }
+
+    /// Only called once the original shift amount is known below the width.
+    fn shift_value(&self, op: BinOp, x: IntValue<'ctx>, y: IntValue<'ctx>, i: IntTy) -> GenResult<IntValue<'ctx>> {
         let amount = self.builder.build_int_cast_sign_flag(y, x.get_type(), false, "").map_err(llvm_err)?;
         match op {
             BinOp::Shl => self.builder.build_left_shift(x, amount, ""),

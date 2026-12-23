@@ -110,8 +110,11 @@ logged with the request ID and shown only in the `dev` profile (never the defaul
 whose hook answers a `Response`, or an `Option<Response>` whose `None` keeps the usual answer. `App.login_redirect(path)`
 answers a 401 to a request that prefers HTML with a 303 to `path`, unless the hook answered.
 A handler that panics ends the process: a panic in any task stops the program (`spec/tasks.md`, TK8), and turnip cannot
-contain it. Return an `Error` for every failure that a request can cause, and run the server under a supervisor
-(systemd, a container restart policy, or a process manager) that starts it again.
+contain it. The restart-only decision (#2016) leaves TK8 unchanged. `turnip serve ./app` runs the built executable
+in one child, reaps and restarts it after an unsuccessful exit, and stops on a clean exit or on shutdown. Successive
+failures back off from 100 ms to 5 s; 30 s of uptime resets the delay. All in-flight connections and in-memory state
+belong to the failed child and are lost; no 500 or replay is promised. The default RequestId layer labels a task panic
+with the current request ID (not the last request seen by that worker thread). Return `Error` for recoverable failures.
 
 ## TN6. Router
 
@@ -173,8 +176,12 @@ both, `#[body_limit]` changes it for a route, and `BodyLimit` adds a stricter on
   id, trace id, address; never the path, query, or headers) through a non-blocking sink, so workers do not queue on it. A
   full queue drops lines.
 - `Metrics` labels by route pattern (`unmatched` otherwise) and normalises the method; `/metrics` serves the text format.
-- `Timeout` cannot stop a task, since tasks are cooperative. The handler gets a `Deadline` to check, and an answer that is
-  late is replaced by 503. What the handler already did stays done.
+- `Timeout` installs the innermost monotonic wait budget (#2017). Socket reads/writes, timer waits, channel receives and
+  waiting for a pooled connection use at most the remaining budget, including those reached from SQL, HTTP or cache calls.
+  A late response is 503. `Deadline.sleep(d)?` and `Deadline.receive(&ch)?` return ordinary errors. A CPU-only handler
+  still checks `Deadline.check()?`; work already committed is not undone. A partially read database stream is discarded,
+  not returned to the pool. Open database transactions roll back (on disconnect for a broken stream). Losing the client
+  alone is not a cancellation signal: HTTP/1 clients may half-close writes while waiting for an answer.
 - `Cors` refuses `*` together with credentials when it is built, answers preflights (the route's `#[cors]` too), and adds
   `Vary: Origin`.
 - `Compress` picks by `Accept-Encoding` q-values and skips small, already encoded, `no-transform`, and streamed answers
@@ -371,7 +378,9 @@ The callers that waited for a load get its value or its error; the error is not 
 value loaded while its key was set or invalidated (any tag invalidation counts for every load in progress) is given to
 its callers and not kept. This is per process: another process's invalidation in Redis is not seen by a load running
 here. A loader cannot be stopped, so one that panics ends the process (TK8) and one that outlives a `Timeout` still
-finishes.
+finishes. Stale hits schedule a refresh without making the request wait. After producers stop,
+`cache.wait_refreshes()` joins the already registered jobs without holding a lock while a loader runs. Call it
+from the shutdown path or a test, not from a loader belonging to the same cache.
 `cache.max_entries` and `cache.max_bytes` bound the memory cache. The `#[cache(seconds)]` annotation of TN9 only sets
 `Cache-Control`; it stores nothing.
 
@@ -415,7 +424,7 @@ path never leaves the directory (links included), writes are atomic, and `url` a
 
 ## TN21. Command line
 
-The `turnip` binary (`packages/turnip-cli`): `new` (api, web, minimal), `dev` (rebuild and restart), `routes`,
+The `turnip` binary (`packages/turnip-cli`): `new` (api, web, minimal), `dev` (rebuild and restart), `serve ./app` (supervise the built executable), `routes`,
 `openapi`, `make controller|service|job|migration|layer|test`, `migrate`, `config`, `build`, `key`, `doctor`,
 `completions`. `dev` keeps the running program serving until the next build succeeds. `make` never overwrites a file
 without `--force`.

@@ -605,6 +605,97 @@ fn check_perf_data38(checker: &mut Checker, carrot: str, work: str) {
     }
 }
 
+/// Static inspection compiles without executing (the fixture would divide by zero).
+fn check_static38(checker: &mut Checker, carrot: str, work: str) {
+    let source = format("{}/static.ct", work)
+    write_text(source.as_str(), embed("programs/prof_static_checks.txt"))
+    let mut args = List<String>.from(["profile".to_string(), "--static".to_string(), "--json".to_string(), source])
+    let clean = run_command(carrot, &args, work, &List<String>.new(), "", 120)
+    checker.check(clean.code == Option.Some(0), format("static profile failed: {}", clean.stderr).as_str())
+    checker.check(clean.stdout.contains("\"stage\":\"optimized-llvm\""), "missing optimized profile")
+    checker.check(clean.stdout.contains("\"stack_spills\":null"), "uncollected spills must be null")
+    checker.check(clean.stdout.contains("carrot.probe"), "missing per-function profile")
+    // Compare the same entry in three states. The empty body has no guard; the indexed/dividing
+    // body has at least one. Do not pin a numeric LLVM optimization result across toolchains.
+    let input = format("{}/prior-checks.json", work)
+    let no_envs = List<String>.new()
+    let mut comparing = args.clone()
+    comparing.push("--baseline".to_string())
+    comparing.push(input.clone())
+    comparing.push("--max-extra-checks=0".to_string())
+    write_text(input.as_str(), clean.stdout.as_str())
+    let equal = run_command(carrot, &comparing, work, &no_envs, "", 120)
+    checker.check(
+        equal.code == Option.Some(0) && equal.stdout.contains("\"baseline_delta\""),
+        "an unchanged report must satisfy a zero-increase budget",
+    )
+    let fixture = format("{}/static.ct", work)
+    write_text(fixture.as_str(), "fn main() {{}}\n")
+    let fewer = run_command(carrot, &comparing, work, &no_envs, "", 120)
+    checker.check(
+        fewer.code == Option.Some(0) && fewer.stdout.contains("\"checks\":-"),
+        "removed sites must be reported as a negative delta, not a budget violation",
+    )
+    let empty = run_command(carrot, &args, work, &no_envs, "", 120)
+    write_text(input.as_str(), empty.stdout.as_str())
+    write_text(fixture.as_str(), embed("programs/prof_static_checks.txt"))
+    let more = run_command(carrot, &comparing, work, &no_envs, "", 120)
+    checker.check(
+        more.code == Option.Some(1) && more.stderr.contains("static check regression"),
+        "a positive increase must fail the relative budget",
+    )
+    comparing.push("--release".to_string())
+    let different = run_command(carrot, &comparing, work, &no_envs, "", 120)
+    checker.check(
+        different.code == Option.Some(2) && different.stderr.contains("matching --static --json report"),
+        "different profiles must not yield a misleading delta",
+    )
+    args.push("--max-checks=0".to_string())
+    let limited = run_command(carrot, &args, work, &List<String>.new(), "", 120)
+    checker.check(limited.code == Option.Some(1), "zero check budget must fail")
+    checker.check(limited.stderr.contains("static check budget exceeded"), "budget diagnostic missing")
+    checker.check(limited.stdout == clean.stdout, "the report must not depend on the budget")
+}
+
+/// The same probe runs in both profiles. A zero budget still admits the neighboring allocation-free
+/// case; the failing body reports exactly the one eight-byte allocation, not setup or prior tests.
+fn check_operation_budgets38(checker: &mut Checker, carrot: str, work: str) {
+    let source = format("{}/metrics.ct", work)
+    write_text(source.as_str(), embed("programs/perf_metrics.ct.txt"))
+    for profile in ["dev", "release"] {
+        let args = List<String>.from([
+            "test".to_string(),
+            source.clone(),
+            "--profile".to_string(),
+            profile.to_string(),
+            "--format=json".to_string(),
+            "--max-heap-allocs=0".to_string(),
+            "--max-heap-bytes=7".to_string(),
+        ])
+        let result = run_command(carrot, &args, work, &List<String>.new(), "", 180)
+        checker.check(result.code == Option.Some(1), "an operation budget should fail the run")
+        checker.check(
+            result.stdout.contains("heap allocations: 1 (maximum 0); requested heap bytes: 8 (maximum 7)"),
+            "wrong allocation limits",
+        )
+        checker.check(result.stdout.contains("\"passed\":1,\"failed\":2"), "budget wasn't scoped to one test")
+        checker.check(result.stdout.contains("\"retired_instructions\":"), "missing metric availability")
+    }
+    let args = List<String>.from([
+        "bench".to_string(),
+        source,
+        "--format=json".to_string(),
+        "--warmup=1".to_string(),
+        "--sample-count=2".to_string(),
+        "--sample-time=1".to_string(),
+        "--max-heap-allocs=0".to_string(),
+    ])
+    let result = run_command(carrot, &args, work, &List<String>.new(), "", 180)
+    checker.check(result.code == Option.Some(1), "one-iteration bench operation budget should fail")
+    checker.check(result.stdout.contains("\"heap_allocs\":1,\"heap_bytes\":8"), "bench counter includes calibration")
+    checker.check(result.stdout.contains("\"measured\":1,\"failed\":1"), "bench budget didn't isolate the two bodies")
+}
+
 /// `check_profile` (issue #1348): `carrot profile` sampling backends and output formats. The Python
 /// original signalled failures with assertions; this port collects them as problems instead, keeping
 /// the same success line.
@@ -614,6 +705,8 @@ fn check_profile(_args: &List<String>): i32 {
     let mut checker = Checker.new()
     let work = temp_dir()
     let work_path = work.path().to_string()
+    check_static38(&mut checker, carrot.as_str(), work_path.as_str())
+    check_operation_budgets38(&mut checker, carrot.as_str(), work_path.as_str())
     check_hot_cold38(&mut checker, carrot.as_str(), work_path.as_str())
     check_duration38(&mut checker, carrot.as_str(), work_path.as_str())
     check_idle38(&mut checker, carrot.as_str(), work_path.as_str())

@@ -18,6 +18,7 @@ mod fallible;
 mod frames;
 mod function;
 mod glue;
+mod idiom;
 mod iterate;
 pub(crate) mod library_code;
 mod locals;
@@ -26,6 +27,7 @@ mod panics;
 mod partition;
 mod pattern;
 mod place;
+mod proof;
 pub(crate) mod reach;
 mod scope;
 mod scripts;
@@ -133,6 +135,7 @@ pub(crate) struct Codegen<'ctx, 'a> {
     debug_assertions: bool,
     /// Whether the profile optimizes; the debug metadata records it (`spec/profiles.md`).
     optimized: bool,
+    pub(crate) target_cpu: crate::CpuBaseline,
     /// Panic on integer overflow, unless a package's override turns it off (`spec/profiles.md`).
     overflow_checks: bool,
     /// Per-package overrides of the two flags above; the first whose directory prefixes a function's file wins.
@@ -140,6 +143,8 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// `--sanitize=undefined`: integer overflow panics in every profile, and every `CPtr` dereference checks that
     /// the pointer is not null and is aligned for its pointee (`spec/sanitizers.md`, SAN4).
     pub(crate) undefined_checks: bool,
+    /// Emit classification metadata for an opt-in static profile only.
+    pub(crate) static_profile: bool,
     /// A sanitizer runtime is linked (AddressSanitizer or ThreadSanitizer): it owns signal handling and crash
     /// reporting, so the runtime does not install its own stack guard (`spec/sanitizers.md`, SAN6).
     pub(crate) sanitized: bool,
@@ -150,10 +155,10 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// With [`crate::LibraryCode::Link`], the names of the functions the archive defines, and a flag per function
     /// of the program.
     pub(crate) library_functions: HashSet<String>,
-    library_owned: Vec<bool>,
+    library_owned: std::borrow::Cow<'a, [bool]>,
     /// Compile the small functions of other archives for the inliner, and which ones those are.
     pub(crate) import_library: bool,
-    library_imported: Vec<bool>,
+    library_imported: std::borrow::Cow<'a, [bool]>,
     /// The functions of the program whose bodies were compiled, by index.
     compiled: Vec<usize>,
     /// The functions and variables the runtime defines, by name.
@@ -206,7 +211,9 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// variants, so a wide enum that every variant's payload drops would otherwise cost the square of its width.
     glue_keys: std::cell::RefCell<HashMap<(bool, Ty), String>>,
     /// The LLVM layout of each enum, by id, made once: it is the widest of the variants' layouts (issue #1483).
+    record_shapes: std::cell::RefCell<HashMap<usize, std::rc::Rc<types::RecordShape<'ctx>>>>,
     enum_tys: std::cell::RefCell<HashMap<usize, inkwell::types::StructType<'ctx>>>,
+    enum_niches: std::cell::RefCell<HashMap<usize, Option<carrot_tir::record_layout::Niche>>>,
     pending_glue: Vec<(Glue, Ty, FunctionValue<'ctx>)>,
     /// Set while generating a glue body; restored when the body is done.
     context: Option<SavedContext<'ctx, 'a>>,
@@ -290,6 +297,7 @@ pub(crate) struct ProfileFlags {
     pub(crate) library: bool,
     /// Install the allocation-profiling tracking allocator (`carrot run --profile-alloc`).
     pub(crate) profile_alloc: bool,
+    pub(crate) small_cache: bool,
     pub(crate) library_code: crate::LibraryCode,
 }
 
@@ -328,12 +336,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         // A linked package can supply this C ABI hook for cleanup before the panic diagnostic.
         // Predeclare it so the runtime can call it before program bodies are emitted.
         // A function the program has not made is one it does not use (`spec/ctlib.md`, CL12).
-        if program
-            .functions
-            .made()
-            .any(|(_, f)| f.exported && f.name == "carrot_before_panic" && f.params.is_empty() && f.ret == Ty::Unit)
-        {
-            module.add_function("carrot_before_panic", cx.void_type().fn_type(&[], false), None);
+        for name in ["carrot_before_panic", "carrot_write_panic_context"] {
+            if program
+                .functions
+                .made()
+                .any(|(_, f)| f.exported && f.name == name && f.params.is_empty() && f.ret == Ty::Unit)
+            {
+                module.add_function(name, cx.void_type().fn_type(&[], false), None);
+            }
+        }
+        if flags.small_cache && !checking && usize_ty.get_bit_width() == 64 {
+            crate::alloccache::link(module, &triple)?;
         }
         let rt = runtime::generate(
             cx,
@@ -353,16 +366,18 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             sources,
             debug_assertions: flags.debug_assertions,
             optimized: flags.optimized,
+            target_cpu: crate::CpuBaseline::Generic,
             overflow_checks: flags.overflow_checks,
             package_flags: flags.packages,
             undefined_checks: false,
+            static_profile: false,
             sanitized: false,
             library: flags.library,
             library_code: flags.library_code,
             library_functions: HashSet::new(),
-            library_owned: Vec::new(),
+            library_owned: Default::default(),
             import_library: false,
-            library_imported: Vec::new(),
+            library_imported: Default::default(),
             compiled: Vec::new(),
             runtime_symbols: library_code::defined_symbols(module),
             builder: cx.create_builder(),
@@ -389,7 +404,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             flagged_drops: HashMap::new(),
             pending_flagged_drops: Vec::new(),
             glue_keys: Default::default(),
+            record_shapes: Default::default(),
             enum_tys: Default::default(),
+            enum_niches: Default::default(),
             pending_glue: Vec::new(),
             context: None,
             function: None,
