@@ -265,3 +265,54 @@ fn restored_resident_checkpoints_keep_their_own_string_numbers_through_restart()
         }
     }
 }
+
+#[test]
+fn editor_change_between_restore_and_analysis_cannot_publish_the_previous_syntax() {
+    let dir = Dir::new("edited-checkpoint-syntax");
+    let file = dir.file();
+    let old = "fn previous(): i32 { 4 }\nfn main() { let _ = previous() }\n";
+    let new = old.replace("previous", "replaced");
+    let mut first = Db::from_files(&[("main.ct", old)], options(&file)).unwrap();
+    let initial = first.analyze().unwrap();
+    assert!(!initial.diagnostics.has_errors(), "{}", render(&first, &initial));
+    drop(first);
+    // An editor has disk-backed files when opened, then supplies a newer buffer before checking.
+    let mut edited = Db::from_files(&[("main.ct", old)], options(&file)).unwrap();
+    assert!(edited.set_file("main.ct", &new));
+    let live = edited.analyze().unwrap();
+    assert!(!live.diagnostics.has_errors(), "{}", render(&edited, &live));
+    drop(edited);
+    let mut after = Db::from_files(&[("main.ct", &new)], options(&file)).unwrap();
+    let a = after.analyze().unwrap();
+    assert!(!a.diagnostics.has_errors(), "{}", render(&after, &a));
+    let names = a
+        .program
+        .as_ref()
+        .unwrap()
+        .functions
+        .iter()
+        .filter(|f| after.sources().get(f.span.file).path == "main.ct")
+        .map(|f| &f.name)
+        .collect::<Vec<_>>();
+    assert!(
+        names.iter().any(|n| n.ends_with("replaced")) && !names.iter().any(|n| n.ends_with("previous")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn an_unanalyzed_buffer_change_cannot_checkpoint_a_previous_result() {
+    let dir = Dir::new("resident-stale-buffer");
+    let file = dir.file();
+    let mut db = Db::from_files(&[("main.ct", "fn main() {}\n")], Options::default()).unwrap();
+    let initial = db.analyze().unwrap();
+    assert!(db.checkpoint_resident(&file, &initial));
+    let bytes = std::fs::read(&file).unwrap();
+    db.set_file("main.ct", "fn main() { unresolved_name() }\n");
+    assert!(!db.checkpoint_resident(&file, &initial), "an edited source cannot reuse the previous verdict");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    let invalid = db.analyze().unwrap();
+    assert!(invalid.diagnostics.has_errors());
+    assert!(!db.checkpoint_resident(&file, &invalid));
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+}

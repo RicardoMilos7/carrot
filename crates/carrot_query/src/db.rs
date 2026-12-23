@@ -643,6 +643,9 @@ impl Db {
         if analysis.revision == self.revision
             && !self.options.no_cache
             && !analysis.diagnostics.has_errors()
+            // Revisions advance when analyzed. A file may already have a newer editor buffer,
+            // in which case this answer would put old typed bodies beside the new source.
+            && self.files.iter().all(|f| Arc::ptr_eq(&f.text, &f.analyzed) || f.text == f.analyzed)
             && let Some(program) = &analysis.program
         {
             self.identity = self.describe();

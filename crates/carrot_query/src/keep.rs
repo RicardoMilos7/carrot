@@ -27,7 +27,7 @@ pub(crate) struct Kept {
     /// The backing `.ctincr` payload buffer, freed when `Kept` (and any lazy syntax/cache references) are dropped.
     payload: SharedBytes,
     /// The encoded tree of each file whose text is the one it was made from.
-    syntax: HashMap<String, SharedBytes>,
+    syntax: HashMap<String, (Arc<str>, SharedBytes)>,
     /// The byte offset in `payload` where the bodies begin, when they are of the same files under the same options.
     bodies_pos: Option<usize>,
     context: Context,
@@ -102,7 +102,7 @@ fn read(payload: SharedBytes, db: &mut Db) -> DResult<Option<Kept>> {
         if db.files[slot].text.as_bytes() == text {
             if let Some(tree) = tree {
                 db.load_syntax(FileId(slot as u32), tree.clone());
-                syntax.insert(path, tree);
+                syntax.insert(path, (db.files[slot].text.clone(), tree));
             }
         } else if same_program {
             db.files[slot].analyzed = Arc::from(&*String::from_utf8_lossy(text));
@@ -137,8 +137,10 @@ pub(crate) fn save(path: &Path, db: &Db, program: &Program, kept: Option<&Kept>)
         let parsed = file.parsed.as_ref().filter(|parsed| parsed.diags.is_empty());
         parsed.is_some().encode(&mut e);
         if let Some(parsed) = parsed {
-            match kept.and_then(|kept| kept.syntax.get(&file.path)) {
-                Some(tree) => e.bytes(tree),
+            // A buffer may have changed after `open` matched the on-disk source. Never publish
+            // its old encoded tree beside the new text, even when both declarations have equal length.
+            match kept.and_then(|kept| kept.syntax.get(&file.path)).filter(|(text, _)| Arc::ptr_eq(text, &file.text)) {
+                Some((_, tree)) => e.bytes(tree),
                 None => e.bytes(&carrot_ctlib::ast_codec::encode_file(FileId(slot as u32), &parsed.ast)),
             }
         }

@@ -298,6 +298,8 @@ analysis.
   the run that fixes it reuses what was kept. A file that cannot be written is not an error. After 256 runs that each
   continued the same file the bodies are checked again, which drops the strings that edits left behind.
 
+When an editor supplies a new buffer after a disk restore, a new checkpoint pairs its actual text with the newly parsed tree, never the older tree. A result from before an outstanding edit cannot overwrite a checkpoint. Restored body and ownership records may copy their encoded bytes only when the new writer continues the exact same string table; otherwise their values are re-encoded in the new table.
+
 Under `-v`, the `check bodies` line counts the bodies that were checked and the ones that were kept.
 
 Tests: `crates/carrot_query/tests/keep.rs` (each rule above), the equivalence test (QL4), and
