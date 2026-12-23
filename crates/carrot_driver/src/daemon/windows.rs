@@ -86,6 +86,11 @@ pub(super) fn checkpoint(target: &Path) -> Option<String> {
     exchange(&stream, request, Duration::from_secs(30)).ok()?.get("key").as_str().map(str::to_owned)
 }
 
+pub(super) fn verdicts(req: Json) -> Option<Json> {
+    let stream = Endpoint::new().ok()?.connect(Duration::from_millis(250)).ok()?;
+    exchange(&stream, req, Duration::from_secs(2)).ok()
+}
+
 pub(super) fn check_cli(target: &Path, options: &crate::CompileOptions) -> Option<Json> {
     let stream = Endpoint::new().ok()?.connect(Duration::from_millis(250)).ok()?;
     exchange(&stream, cli_request(message("analyze"), target, options), Duration::from_secs(120)).ok()

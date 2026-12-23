@@ -1,0 +1,13 @@
+// A compatible end-to-end workload: the same public validator, checked byte count and creation costs.
+fn main() {
+    let args = env.args()
+    let unit: str = if args.len() > 1 { "aé€🎉012345" } else { "1234567890abcdef" }
+    let text = unit.repeat(65536)
+    let mut total: usize = 0
+    for _ in 0..96 {
+        let end = black_box(text.len())
+        let bytes = text.as_bytes()
+        total += black_box(str.from_utf8(bytes[0..end]).unwrap().len())
+    }
+    println("{total}")
+}

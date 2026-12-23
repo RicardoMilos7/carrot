@@ -7,6 +7,8 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod verdicts;
+
 const MAX_REQUEST: u64 = 64 * 1024;
 const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 const PROTOCOL: u32 = 1;
@@ -53,6 +55,7 @@ fn config_stamp() -> String {
 #[derive(Default)]
 struct Resident {
     current: Option<Session>,
+    verdicts: verdicts::Ledger,
 }
 struct Session {
     identity: String,
@@ -337,6 +340,17 @@ impl Resident {
             return (base.with("error", "incompatible compiler or protocol"), false);
         }
         match method {
+            "verdicts" => {
+                // In particular, CARROT_TARGET_DIR must resolve identically in both processes.
+                // Never answer using another target's receipts, even when the source path matches.
+                if req.get("config").as_str() != Some(&config_stamp()) {
+                    return (base.with("error", "incompatible verdict configuration"), false);
+                }
+                match self.verdicts.evaluate(req) {
+                    Ok(rows) => (base.with("result", rows), false),
+                    Err(error) => (base.with("error", error), false),
+                }
+            }
             "checkpoint" => match self.checkpoint(req) {
                 Ok(result) => (base.with("result", result), false),
                 Err(error) => (base.with("error", error), false),
@@ -449,10 +463,19 @@ mod local {
     }
 
     fn exchange(path: &Path, req: Json) -> Result<Json, String> {
+        exchange_with_timeout(path, req, Duration::from_secs(120))
+    }
+
+    fn exchange_with_timeout(path: &Path, req: Json, timeout: Duration) -> Result<Json, String> {
+        let mut frame = req.to_text();
+        frame.push('\n');
+        if frame.len() as u64 > MAX_REQUEST {
+            return Err("daemon request exceeds the protocol limit".into());
+        }
         let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
-        stream.set_read_timeout(Some(Duration::from_secs(120))).map_err(|e| e.to_string())?;
-        stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
-        writeln!(stream, "{}", req.to_text()).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+        stream.set_write_timeout(Some(timeout.min(Duration::from_secs(10)))).map_err(|e| e.to_string())?;
+        stream.write_all(frame.as_bytes()).map_err(|e| e.to_string())?;
         let text = line(&mut io::BufReader::new(&stream), MAX_RESPONSE)
             .map_err(|e| e.to_string())?
             .ok_or("daemon closed connection")?;
@@ -478,6 +501,11 @@ mod local {
             .with("config", config_stamp())
             .with("path", package::source_path_text(target));
         exchange(&socket().ok()?, req).ok()?.get("key").as_str().map(str::to_owned)
+    }
+
+    pub(super) fn verdicts(req: Json) -> Option<Json> {
+        // Test execution may always read the same receipts locally instead of waiting for a busy daemon.
+        exchange_with_timeout(&socket().ok()?, req, Duration::from_secs(2)).ok()
     }
 
     pub(super) fn check_cli(target: &Path, options: &crate::CompileOptions) -> Option<Json> {
@@ -619,6 +647,41 @@ mod local {
 
 pub(crate) fn enabled() -> bool {
     cfg!(any(unix, windows)) && std::env::var("CARROT_DAEMON").as_deref() == Ok("1") && !crate::timings::is_active()
+}
+
+/// Probe one ordered batch of (test identity, cone/policy digest) in the optional resident ledger.
+/// Failure is distinct from a verified `false`: the caller may fall back to its ordinary disk lookup.
+/// Requests have no client-supplied output path and cannot manufacture or publish a passing verdict.
+pub(crate) fn probe_verdicts(root: &Path, entries: &[(&str, &str)]) -> Option<Vec<bool>> {
+    #[cfg(any(unix, windows))]
+    if enabled() && !entries.is_empty() && entries.len() <= crate::test_runner::verdicts::MAX_BATCH {
+        // JSON cannot represent non-UTF-8 OS paths losslessly; use the local receipt reader instead.
+        let root = root.canonicalize().ok()?;
+        root.to_str()?;
+        let rows = entries
+            .iter()
+            .map(|&(id, digest)| Json::Arr(vec![Json::Str(id.into()), Json::Str(digest.into())]))
+            .collect();
+        let request = Json::obj()
+            .with("id", 1u32)
+            .with("method", "verdicts")
+            .with("protocol", PROTOCOL)
+            .with("compiler", identity())
+            .with("config", config_stamp())
+            .with("path", package::source_path_text(&root))
+            .with("entries", Json::Arr(rows));
+        let Json::Arr(result) = local::verdicts(request)? else { return None };
+        if result.len() != entries.len() {
+            return None;
+        }
+        let hits: Vec<bool> = result.iter().map(Json::as_bool).collect::<Option<_>>()?;
+        if std::env::var("CARROT_TRACE_DAEMON").as_deref() == Ok("1") {
+            eprintln!("daemon: verified test verdict batch");
+        }
+        return Some(hits);
+    }
+    let _ = (root, entries);
+    None
 }
 
 /// Look up only a cache token from the authenticated local service; never accept an arbitrary

@@ -2,7 +2,11 @@
 //! all miss. Failure records cannot be mistaken for passes; cache I/O cannot fail the test run.
 
 use super::{Args, CompiledPackage, Planned, Run};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Fits below the daemon frame limit even when every digest is present.
+pub(crate) const MAX_BATCH: usize = 256;
 
 pub(super) struct Receipt {
     directory: PathBuf,
@@ -99,6 +103,42 @@ impl Policy {
     }
 }
 
+/// The server and standalone runner must validate the exact same bytes. In particular, a previously
+/// observed inode/timestamp/size is never itself evidence of a past pass. The two paths are derived
+/// only from a compile-verified digest and the runner's sharded receipt directory.
+pub(crate) struct ProofFiles {
+    marker: PathBuf,
+    receipt: PathBuf,
+    want: String,
+}
+
+impl ProofFiles {
+    pub(crate) fn new(directory: &Path, digest: &str) -> Self {
+        Self { marker: directory.join("current"), receipt: directory.join(digest), want: Receipt::content(digest) }
+    }
+
+    pub(crate) fn verified(&self) -> bool {
+        let matches = |path: &Path| {
+            let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+            if !meta.is_file() || meta.len() != self.want.len() as u64 {
+                return false;
+            }
+            let Ok(file) = std::fs::File::open(path) else { return false };
+            // Bound the read even if another runner replaced the file after the metadata check.
+            let mut observed = [0_u8; 128];
+            let mut reader = file.take((self.want.len() + 1) as u64);
+            let expected = self.want.as_bytes();
+            if expected.len() >= observed.len() {
+                return false;
+            }
+            reader.read_exact(&mut observed[..expected.len()]).is_ok()
+                && &observed[..expected.len()] == expected
+                && reader.read(&mut observed[..1]).is_ok_and(|n| n == 0)
+        };
+        matches(&self.marker) && matches(&self.receipt)
+    }
+}
+
 impl Receipt {
     fn content(digest: &str) -> String {
         format!("carrot-verdict 1 pass {digest}\n")
@@ -106,12 +146,7 @@ impl Receipt {
 
     pub fn hit(&self) -> bool {
         let Some(digest) = &self.digest else { return false };
-        let want = Self::content(digest);
-        let matches = |p: PathBuf| {
-            std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == want.len() as u64)
-                && std::fs::read(p).is_ok_and(|b| b == want.as_bytes())
-        };
-        matches(self.directory.join("current")) && matches(self.directory.join(digest))
+        ProofFiles::new(&self.directory, digest).verified()
     }
 
     pub fn pass(&self) {

@@ -12,7 +12,7 @@ mod mutate;
 mod report;
 pub(crate) mod select;
 pub(crate) mod snapshots;
-mod verdicts;
+pub(crate) mod verdicts;
 
 use crate::package::{self, Workspace};
 use crate::workspace;

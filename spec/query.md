@@ -360,6 +360,14 @@ inputs take the ordinary path. An absent, incompatible or refusing daemon is not
 With the opt-in enabled, watch checks issue those requests from the watch process without forking
 another compiler on every edit. Other watched commands still follow the ordinary build or test path.
 
+The optional `verdicts` method reads an ordered batch of up to 256 test-receipt keys for one absolute
+package/workspace path. Each key is a pair of lowercase 64-digit identity and policy/cone digests; the
+result contains exactly one boolean per pair, in input order. The compiler, protocol, and local configuration
+must agree (including `CARROT_TARGET_DIR`). It never runs tests or accepts a client-supplied passing result.
+A pass requires both the current marker and immutable receipt to still match on disk; a previous in-memory
+lookup cannot revive a revoked pass. The ordinary CLI persists each verdict immediately. An unavailable,
+incompatible, malformed, or timed-out reply falls back to the same local receipt lookup.
+
 A `checkpoint` request for the current root and compatible configuration returns a key, not an arbitrary
 filesystem path. Only a successful revision can be exported. The daemon writes it in its own versioned cache
 and writes each unchanged revision at most once while that entry remains present. Build, run and test prefer

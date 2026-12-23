@@ -266,7 +266,8 @@ or passed as `mut`. While a mutable borrow of `P` is live, an overlapping place 
 at all. Violation: E0111, reported at the conflicting access.
 For an explicit shared borrow through a single built-in index of an owned array or a standard Global-allocated
 List field, the loan keeps the owning container field prefix. This permits writes to a direct sibling field
-while the borrow is still live. The path still stops before the index: different elements and fields of
+while the borrow is still live, including calls proved to write only that sibling (RF5b). Replacing the
+whole receiver still conflicts. The path still stops before the index: different elements and fields of
 indexed elements are not treated as distinct. The exception does not apply to compiler-synthesized borrows
 (such as repeated positional format arguments) or through stored references, slices, heap or raw dereferences,
 or user-defined indexing. Whole-owner and same-container conflicts, index-expression checks and the separate
