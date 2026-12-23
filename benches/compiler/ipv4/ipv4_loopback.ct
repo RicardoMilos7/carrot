@@ -1,0 +1,48 @@
+//! Numeric IPv4 behavior shared by both compilers. Socket creation/lookup is timed
+//! for TCP churn; UDP measures the reused sockets and the peer address of every packet.
+
+fn main(): Result<()> {
+    let count_tcp: u64 = 512
+    let listener = net.TcpListener.bind("127.0.0.1:0")?
+    let address = listener.local_addr()?.to_text()
+    let mut buffer = List<u8>.with_capacity(1)
+    let mut tcp_sum: u64 = 0
+    let start_tcp = time.Instant.now()
+    for _ in 0..count_tcp {
+        let mut client = net.TcpStream.connect(address.as_str())?
+        let (mut server, peer) = listener.accept()?
+        assert_eq(peer.ip(), 2130706433)
+        assert(peer.port() > 0)
+        client.write_all("q".as_bytes())?
+        buffer.clear()
+        assert_eq(server.read(&mut buffer, 1)?, 1)
+        server.write_all(buffer.as_slice())?
+        buffer.clear()
+        assert_eq(client.read(&mut buffer, 1)?, 1)
+        tcp_sum = tcp_sum + buffer[0] as u64
+    }
+    let tcp_ns = start_tcp.elapsed().as_nanos()
+
+    let count_udp: u64 = 4096
+    let mut rx = net.UdpSocket.bind("127.0.0.1:0")?
+    let tx = net.UdpSocket.bind("127.0.0.1:0")?
+    let from = tx.local_addr()?
+    let target = rx.local_addr()?.to_text()
+    let mut udp_sum: u64 = 0
+    let start_udp = time.Instant.now()
+    for _ in 0..count_udp {
+        assert_eq(tx.send_to("u".as_bytes(), target.as_str())?, 1)
+        buffer.clear()
+        let (n, peer) = rx.recv_from(&mut buffer, 1)?
+        assert_eq(n, 1)
+        assert_eq(peer.ip(), from.ip())
+        assert_eq(peer.port(), from.port())
+        udp_sum = udp_sum + buffer[0] as u64
+    }
+    let udp_ns = start_udp.elapsed().as_nanos()
+    assert_eq(tcp_sum, count_tcp * 113)
+    assert_eq(udp_sum, count_udp * 117)
+    println("tcp,{count_tcp},{tcp_sum},{tcp_ns}")
+    println("udp,{count_udp},{udp_sum},{udp_ns}")
+    Result.Ok(())
+}

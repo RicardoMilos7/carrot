@@ -60,14 +60,17 @@ A `[profile.<name>]` table accepts exactly these keys:
 | Key | Values | Default |
 | --- | --- | --- |
 | `inherits` | a profile name (custom profiles only) | required for a custom profile |
-| `opt-level` | `0`, `1`, `2`, `3` | inherited |
+| `opt-level` | `0`, `1`, `2`, `3`, `"s"`, `"z"` | inherited |
+| `cold-units` | `true` or `false`: split one-shot initialization and panic-only leaves into a separate O1 unit | inherited; false by default |
+| `target-cpu` | `"generic"` or a supported named baseline (see [SIMD](simd.md)) | inherited; built-ins use `"generic"` |
 | `debug` | `true`, `false` | inherited |
 | `debug-assertions` | `true`, `false` | inherited |
 | `overflow-checks` | `true`, `false` | inherited |
 | `panic` | `"abort"` | `abort` |
 
-`opt-level` maps to LLVM's four levels: 0 runs no optimization pipeline, 1 is `O1`, 2 is `O2`, and 3 is `O3`.
-There is no `s` or `z` yet. An unknown key, a value of the wrong type, an unsupported `opt-level`, and
+`opt-level` maps to LLVM's default pipelines. Numeric levels are O0–O3; the strings `"s"` and `"z"`
+select Os (optimize for size) and Oz (optimize more aggressively for size). LLVM 23 uses its
+O2 pipeline plus function-level `optsize`/`minsize` to implement these modes. An unknown key, a value of the wrong type, an unsupported `opt-level`, and
 `panic = "unwind"` are errors reported at the entry's line. Every profile table the entry manifest writes is
 validated, not only the selected one, so a typo cannot hide in an unused profile; the first error in file order is
 reported. A package that names a profile that does not exist sees a usage error that lists the profiles available
@@ -86,10 +89,10 @@ The default is the profile the command's name suggests (BP1): `build` and `run` 
 `bench` uses `bench`, and the others use `dev`. `carrot watch` passes the arguments through, so it selects the
 same profile as the command it reruns.
 
-`-O<n>` sets the optimization level of one invocation: `-O0`, `-O1`, `-O2`, or `-O3`, or `-O <n>` (issue #289).
+`-O<n>` sets the optimization level of one invocation: `-O0`, `-O1`, `-O2`, `-O3`, `-Os`, or `-Oz`, or `-O <n>` (issue #289).
 It takes the commands `--profile` takes, and `carrot watch` passes it through. It replaces the `opt-level` of the
 selected profile, however the profile was chosen, and changes nothing else (BP5). `-O2` is the level `release` and
-`bench` use; it does not select them. A level outside 0 to 3 is a usage error, as is an `-O` with no level, and two
+`bench` use; it does not select them. An unknown level is a usage error, as is an `-O` with no level, and two
 `-O` options that name different levels, as `--release` with another `--profile` is. A repeated `-O` with the same
 level is accepted.
 
@@ -177,3 +180,60 @@ parallelism rather than the meaning of the code.
 
 The unit tests in `crates/carrot_driver/src/profile.rs` cover the built-in table, inheritance, cycles, and the
 `opt-level` mapping without a compiler run.
+
+## Checked arithmetic and local range proofs
+
+A checked profile can omit a guard only if the compiler proves it cannot fail. For example,
+multiplying two `i8` values after widening both to `i32` cannot overflow `i32`. Similarly,
+`table[i & 7]` needs no dynamic bounds check when `table` is a fixed array of eight
+elements. The proof uses the target's integer widths and a bounded analysis of already
+evaluated expressions; it does not guess ranges for mutable locals. Division by zero,
+signed minimum divided by -1, invalid shifts, and out-of-range indices retain their
+normal checks whenever the corresponding condition cannot be ruled out.
+
+The load of an enum's tag carries LLVM `!range` metadata with the number of variants, in every profile: safe code can
+store no other tag. `check_codegen_opt` checks it on a 64-variant enum.
+
+
+### Opting into cold units
+
+```toml
+[profile.compact-build]
+inherits = "release"
+cold-units = true
+```
+
+A multi-unit O2/O3 executable groups its non-exported static initializer and functions whose
+only expression is a panic into one O1 unit. Main, exported functions and all other definitions
+keep the requested level; a name like `cold` alone does not classify anything. The stable
+partition depends on symbols, not worker count. Verbose output reports the actual level per
+unit. Single-module, LTO, archive, O0/O1 and size-oriented builds stay uniform. Leave this option
+off unless measuring your application shows a worthwhile compile-time / runtime tradeoff.
+
+At O0 without debugger instrumentation, an exclusive literal range filling a fixed byte array with a literal can lower to a bounded memset, including an empty or partial range. The same bounds proof can turn a same-index byte copy between two distinct local array allocations into a single memcpy. Unknown aliases, out-of-bounds, and effectful loops retain their original ordering and guards. Neither rewrite skips a source effect, a debugger step or a scheduler poll. A widened signed negation omits the overflow guard only when the operand excludes the signed minimum.
+
+When an `if` edge proves `i < xs.len()`, checked indexing into that array or slice can omit a
+second check on that edge. This covers either operand order and the complementary `else` after
+`i >= xs.len()`. A mutable index, reference indirection or reassignable slice keeps the check.
+
+
+An uninstrumented O0 build can also recognize the specific loop
+`for i in lo..hi { if a[i] != b[i] { return false } }` over two fixed byte arrays.
+Both bounds must be integer literals, the full exclusive range must fit both arrays,
+and the loop must not lose a scheduler poll. For ranges of at least 16 bytes the first
+two comparisons still reject mismatches immediately; the suffix uses the target's
+existing `memcmp` ABI. Early return retains the original destruction order. Slices,
+offsets that differ, extra effects and unproved bounds retain ordinary code.
+
+O0 can collapse a counted little-endian gather or scatter into an unaligned
+16/32/64-bit operation only if its exclusive constant bounds prove one access to
+each consecutive byte, in range, with a matching shift of 0, 8, … on every lane.
+Every intermediate cast and integer operation is checked on the actual induction
+interval. The accumulator is ORed with the loaded word (not overwritten). The
+array and scalar must have demonstrably independent storage. This is not a
+rewrite of arbitrary unrolled byte expressions; a debugger, sanitizer, extra
+side effect, skip/partial/repeated lane, or possible wrap retains original code.
+
+The same affine proof recognizes fixed-array forward copies, including through a
+direct array reference. Disjoint spans use memcpy; a leftward overlap uses
+memmove. Rightward overlaps **retain sequential propagation**, not memmove.

@@ -33,8 +33,7 @@ use harness.{
     write_text,
 }
 
-/// The checksum of a package tree (PKG7): `sha256:` and the SHA-256 of every file's path, a NUL, its
-/// length, a NUL, and its bytes, by path (top-level `.git` and `target`, and package `carrot.lock` files excluded).
+/// Shared state for an isolated package-fixture invocation.
 struct PkgTestWork {
     carrot: String,
     root: String,
@@ -44,6 +43,26 @@ struct PkgTestWork {
     counter: AtomicUsize,
 }
 
+/// A target directory is generated only when it belongs to a package. A plain file named
+/// target, and data/target in a directory without a manifest, remain part of the checksum.
+fn in_nested_build_output(directory: str, rel: str): bool {
+    if !rel.contains("/target/") {
+        return false
+    }
+    let mut parent = parent_dir(rel)
+    while !parent.is_empty() {
+        if base_name(parent.as_str()).as_str() == "target" {
+            let root = join_path(directory, parent_dir(parent.as_str()).as_str())
+            if is_file(join_path(root.as_str(), "carrot.toml").as_str()) {
+                return true
+            }
+        }
+        parent = parent_dir(parent.as_str())
+    }
+    false
+}
+
+/// PKG7 reference checksum: source files by relative path, excluding generated lockfiles and package outputs.
 fn tree_checksum(directory: str): String {
     let mut files = List<String>.new()
     match fs.walk(directory) {
@@ -71,7 +90,7 @@ fn tree_checksum(directory: str): String {
                         }
                     }
                 }
-                if is_file(full.as_str()) && !skip_lock {
+                if is_file(full.as_str()) && !skip_lock && !in_nested_build_output(directory, rel.as_str()) {
                     files.push(rel)
                 }
             }

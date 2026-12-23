@@ -31,6 +31,56 @@ fn find(program: &tir::Program, name: &str) -> Option<usize> {
     program.functions.made().find(|(_, f)| f.name == name).map(|(i, _)| i)
 }
 
+/// WebAssembly cannot ship the native process/task runtime. Start a portable archive from
+/// closed scalar functions only; anything not in its manifest is still compiled normally
+/// when an actual app uses it. Do not inspect source names or assume a dependency is portable.
+fn wasm_archive_leaf(f: &tir::Function) -> bool {
+    use tir::visit::{Visit, walk_expr};
+    fn scalar(ty: &tir::Ty) -> bool {
+        matches!(
+            ty,
+            tir::Ty::Unit | tir::Ty::Never | tir::Ty::Bool | tir::Ty::Char | tir::Ty::Int(_) | tir::Ty::Float(_)
+        )
+    }
+    struct Leaf(bool);
+    impl Visit for Leaf {
+        fn expr(&mut self, e: &tir::Expr) {
+            use tir::ExprKind as K;
+            self.0 &= scalar(&e.ty)
+                && matches!(
+                    &e.kind,
+                    K::Unit
+                        | K::Bool(_)
+                        | K::Char(_)
+                        | K::Int(_)
+                        | K::Float(_)
+                        | K::Local(_)
+                        | K::Unary(..)
+                        | K::Binary(..)
+                        | K::Cast(_)
+                        | K::Assign(..)
+                        | K::CompoundAssign(..)
+                        | K::Block(_)
+                        | K::If(..)
+                        | K::While(..)
+                        | K::Loop(_)
+                        | K::Return(_)
+                        | K::Break { .. }
+                        | K::Continue(_)
+                );
+            if self.0 {
+                walk_expr(self, e);
+            }
+        }
+    }
+    if f.exported || f.symbolic || !f.body_checked || !scalar(&f.ret) || f.locals.iter().any(|l| !scalar(&l.ty)) {
+        return false;
+    }
+    let mut leaf = Leaf(true);
+    leaf.block(&f.body);
+    leaf.0
+}
+
 impl Selection<'_> {
     /// What the program's own bodies reach, without entering any body an archive defines. This chooses a bounded
     /// first layer of library inliner copies, independently of the final reachability through those copies.
@@ -62,6 +112,45 @@ impl Selection<'_> {
         }
     }
 
+    /// Recompute hot reachability with one-shot/panic roots as call barriers. A helper reached
+    /// through both paths stays hot. Any callback, vtable, destructor or closure can escape its
+    /// creator; root its targets independently, even if the value was constructed during init.
+    /// Nothing here affects which definitions are emitted: this selects optimization effort only.
+    pub(crate) fn cold_dependencies(&self, seeds: &[bool], full: &Reach) -> Vec<bool> {
+        let p = self.program;
+        let mut escape = Vec::new();
+        let mut closures = Vec::new();
+        let mut seen = HashSet::new();
+        for (i, f) in p.functions.made() {
+            if full.functions[i] && !self.is_library_leaf(i) {
+                walk_refs(p, &f.locals, &f.body, &mut escape, &mut closures, &mut seen, false);
+            }
+        }
+        // A closure constructed once can run on every frame. Its directly called helpers must not
+        // inherit coldness merely because the constructor was only reachable through a cold root.
+        for (i, c) in p.closures.iter().enumerate() {
+            if full.closures[i] {
+                refs_in(p, &c.func.locals, &c.func.body, &mut escape, &mut closures, &mut seen);
+            }
+        }
+        // Dispatchers and the implicit task-loop safepoint are called by generated runtime code.
+        escape.extend(p.main);
+        escape.extend(p.tests.iter().map(|t| t.func));
+        escape.extend(p.test_hooks.iter().map(|t| t.func));
+        escape.extend(p.benches.iter().map(|b| b.func));
+        escape.extend(p.fuzzes.iter().map(|f| f.func));
+        escape.extend(full.task_safepoint.map(tir::FuncId));
+        escape.sort_unstable_by_key(|id| id.0);
+        escape.dedup();
+        let mut protected = vec![false; p.functions.len()];
+        for id in &escape {
+            protected[id.0] = true;
+        }
+        let barriers: Vec<_> = (0..seeds.len()).map(|i| self.is_library_leaf(i) || seeds[i] && !protected[i]).collect();
+        let outside = self.reachable_from_roots(&barriers, &escape);
+        (0..seeds.len()).map(|i| full.functions[i] && !protected[i] && (seeds[i] || !outside.functions[i])).collect()
+    }
+
     /// Whether the program can start the scheduler of `std.task`, through the bodies of its libraries included.
     pub(crate) fn reaches_task_worker(&self) -> bool {
         self.worker_checked() && self.reachable_from(&[]).task_safepoint.is_some()
@@ -74,15 +163,25 @@ impl Selection<'_> {
 
     /// [`Codegen::reachable`], without entering the bodies of the functions flagged in `leaves`.
     fn reachable_from(&self, leaves: &[bool]) -> Reach {
+        self.reachable_from_roots(leaves, &[])
+    }
+
+    fn reachable_from_roots(&self, leaves: &[bool], extra_roots: &[tir::FuncId]) -> Reach {
         let program = self.program;
         let mut reachable = vec![false; program.functions.len()];
         let mut closures_reached = vec![false; program.closures.len()];
         let mut pending: Vec<usize> = Vec::new();
+        for &root in extra_roots {
+            mark(root, &mut reachable, &mut pending);
+        }
         // The library archive holds what the libraries' public functions reach (`spec/ctlib.md`, CL14). A private
         // function they do not reach may be another platform's, and name C functions this one lacks.
         if matches!(self.library_code, LibraryCode::Build { .. }) {
             for i in 0..program.functions.len() {
-                if self.is_own_library_function(i) && program.precompiled.as_ref().is_some_and(|p| !p.private[i]) {
+                if self.is_own_library_function(i)
+                    && program.precompiled.as_ref().is_some_and(|p| !p.private[i])
+                    && (!tir::target::current().is_wasm() || wasm_archive_leaf(&program.functions[i]))
+                {
                     mark(tir::FuncId(i), &mut reachable, &mut pending);
                 }
             }
@@ -124,7 +223,8 @@ impl Selection<'_> {
         // allocators of everything the libraries hold (`spec/ctlib.md`, CL11), not only what it uses.
         // A `blocking` extern call goes through the standard library's offload shim, which no expression names
         // (`spec/io.md`, IO4). It is only rooted when the program actually declares one.
-        if program.externs.iter().any(|e| e.blocking)
+        if !tir::target::current().is_wasm()
+            && program.externs.iter().any(|e| e.blocking)
             && let Some(shim) = find(program, "std.reactor.offload_blocking")
         {
             mark(tir::FuncId(shim), &mut reachable, &mut pending);
@@ -236,9 +336,24 @@ fn refs_in(
     closures: &mut Vec<usize>,
     seen: &mut HashSet<(bool, usize)>,
 ) {
+    walk_refs(program, locals, b, calls, closures, seen, true);
+}
+
+/// With `direct_calls = false`, follow the same executable expression/type rules, but record only
+/// targets whose lifetime need not match this call path (callbacks, glue, vtables and allocators).
+fn walk_refs(
+    program: &tir::Program,
+    locals: &[tir::Local],
+    b: &tir::Block,
+    calls: &mut Vec<tir::FuncId>,
+    closures: &mut Vec<usize>,
+    seen: &mut HashSet<(bool, usize)>,
+    direct_calls: bool,
+) {
     let wasm = tir::target::current().is_wasm();
     let mut walk = Walker {
         program,
+        direct_calls,
         out: calls,
         closures,
         seen,
@@ -257,6 +372,7 @@ fn refs_in(
 }
 
 struct Walker<'a> {
+    direct_calls: bool,
     program: &'a tir::Program,
     out: &'a mut Vec<tir::FuncId>,
     closures: &'a mut Vec<usize>,
@@ -357,7 +473,9 @@ impl Walker<'_> {
         self.note_ty(&e.ty);
         match &e.kind {
             K::Call(f, args, _) => {
-                self.out.push(*f);
+                if self.direct_calls {
+                    self.out.push(*f);
+                }
                 self.all(args);
             }
             K::Closure { closure, captures } => {

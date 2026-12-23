@@ -1,0 +1,23 @@
+//@ run
+//@ keep-run: The incremental frontend suite compiles this exact main separately; verify its native output too.
+//> live
+//> static
+//> 1
+
+fn add_count(xs: &mut List<i32>, name: str) {
+    xs.push(name.len() as i32)
+}
+
+fn main() {
+    let mut source = String.from("live")
+    let mut pair: (str, i32) = ("", 1)
+    pair.0 = source.as_str()
+    println(pair.0)
+    pair.0 = "static"
+    source = String.from("other")
+    println(pair.0)
+    let mut counts = List<i32>.new()
+    add_count(&mut counts, source.as_str())
+    source = String.from("done")
+    println(counts.len().to_string())
+}

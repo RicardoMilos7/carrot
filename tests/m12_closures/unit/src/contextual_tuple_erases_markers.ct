@@ -1,0 +1,37 @@
+// A tuple literal converts its callbacks into the written field type before the tuple is stored.
+// The named local's concrete Send/Sync capabilities do not become part of the unmarked list element.
+use std.marker.{Send, Sync}
+
+test "a freshly built tuple erases extra closure capabilities" {
+    let n: i32 = 40
+    let mut plain = List<(String, Fn(): i32)>.new()
+    plain.push(("local".to_string(), || n + 1))
+    let mut shared = List<(i32, (i32, Fn(): i32 + Send + Sync))>.new()
+    shared.push((0, (1, || 1)))
+    assert_eq((plain[0].1)() + ((shared[0].1).1)(), 42)?
+}
+
+struct Metrics { bonus: usize }
+
+fn visit_twice<F: FnMut(str): usize>(visitor: &mut F): usize {
+    let mut buffer = String.from("a")
+    let a = visitor(buffer.as_str())
+    buffer = String.from("bbb")
+    a + visitor(buffer.as_str())
+}
+
+fn with_metrics(stats: &Metrics): usize {
+    let mut count: usize = 0
+    let mut visit = |s: str|: usize {
+        count += s.len() + stats.bonus
+        count
+    }
+    let sum = visit_twice(&mut visit)
+    // The effect proof survives the &mut generic call. Destroying this closure does not read count.
+    count + sum
+}
+
+test "a callback can borrow non-view state and process short-lived input" {
+    let stats = Metrics { bonus: 1 }
+    assert_eq(with_metrics(&stats), 14)?
+}

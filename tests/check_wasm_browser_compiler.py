@@ -134,6 +134,32 @@ await fetch("/__result", {{method: "POST", body: JSON.stringify(result)}});
     return observed["text"]
 
 
+def caller_slot_contracts(carrot, node, profile, cwd, env):
+    """Check observable cleanup and the narrow LLVM contract on a fresh Wasm slot."""
+    source = FIXTURES / "slot_contracts.ct"
+    artifact = cwd / "slot_contracts.wasm"
+    ir = cwd / "slot_contracts.ll"
+    target = TARGET if profile else (*TARGET, "--emit-ir", ir)
+    build(carrot, Case(source, source), profile, artifact, target, cwd, env)
+    expected = (0, b"drop early\ndrop entered\n", b"")
+    compare("owned direct-call argument drops", run([node, "--", artifact.with_suffix(".mjs"), artifact],
+            cwd=cwd, env=env), expected)
+    if not profile:  # Release may inline the entire call.
+        lines = ir.read_text(encoding="utf-8").splitlines()
+        calls = [line for line in lines if "call i64 @carrot.accept_slot(" in line]
+        require(len(calls) == 1, "expected one unoptimized call to accept_slot")
+        args = calls[0].split("@carrot.accept_slot(", 1)[1].split(")", 1)[0].split(", ")
+        slots = [i for i, arg in enumerate(args) if "noalias" in arg.split()]
+        require(len(slots) == 1, f"only the fresh slot may be noalias: {args}")
+        index = slots[0]
+        attrs = args[index].split()
+        require("nonnull" in attrs and "align" in attrs and attrs[attrs.index("align") + 1] == "8",
+                f"missing actual non-null 8-byte packet alignment: {attrs}")
+        require(len(args) >= index + 3 and args[index + 1].split()[-1] == args[index + 2].split()[-1],
+                f"both ordinary references must name the same object: {args}")
+    return artifact
+
+
 def program_matrix(carrot, node, profile, cwd, env):
     modules = []
     for i, relative in enumerate(PROGRAMS):
@@ -156,6 +182,7 @@ def program_matrix(carrot, node, profile, cwd, env):
         build(carrot, Case(source, source), profile, artifact, TARGET, cwd, env)
         compare(name, run([node, "--", artifact.with_suffix(".mjs"), artifact], cwd=cwd, env=env), (0, stdout, b""))
         modules.append(artifact)
+    modules.append(caller_slot_contracts(carrot, node, profile, cwd, env))
     source = FIXTURES / "numeric.ct"
     numeric = Case(source, source)
     native = cwd / "numeric-native"

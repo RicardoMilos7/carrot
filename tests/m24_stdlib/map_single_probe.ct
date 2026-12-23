@@ -73,13 +73,22 @@ test "get_or_insert_with probes once on both paths" {
 
     let before_hit = eq_calls()
     let mut ran = false
+    // `FnOnce` owns its captures; move the exclusive view, not a copy of the flag.
+    let ran_on_hit = &mut ran
     let kept = m.get_or_insert_with(Key { id: 7 }, || {
-        ran = true
+        *ran_on_hit = true
         0
     })
     assert_eq(*kept, 71)?
     assert_eq(eq_calls() - before_hit, 1)?
     assert(!ran)?
+    let ran_on_miss = &mut ran
+    let fresh = m.get_or_insert_with(Key { id: 8 }, || {
+        *ran_on_miss = true
+        80
+    })
+    assert_eq(*fresh, 80)?
+    assert(ran)?
 
     let mut lonely = Map<Lonely, i32>.new()
     lonely.get_or_insert_with(Lonely { id: 1 }, || 1)

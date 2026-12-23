@@ -1,11 +1,15 @@
-//@ compile-fail
+//@ run
+//@ keep-run: The incremental frontend suite compiles this exact main separately; verify its native output too.
+//> 2
 
 struct Counter {
     n: i32
 }
 
-fn pick(a: &Counter, b: &Counter, first: bool): &i32 { //~ E0121
+fn pick(a: &Counter, b: &Counter, first: bool): &i32 {
     if first { &a.n } else { &b.n }
 }
 
-fn main() {}
+fn main() {
+    println("{*pick(&Counter { n: 1 }, &Counter { n: 2 }, false)}")
+}

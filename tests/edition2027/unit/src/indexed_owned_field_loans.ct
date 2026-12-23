@@ -8,6 +8,16 @@ struct Palette {
 }
 
 Palette {
+    fn set_cursor(&mut self, index: usize) {
+        self.cursor = index
+    }
+
+    fn point_through_method(&mut self, index: usize): i32 {
+        let entry = &self.commands[index]
+        self.set_cursor(index)
+        entry.id
+    }
+
     fn point_to(&mut self, index: usize): i32 {
         let entry = &self.commands[index]
         self.cursor = index
@@ -20,6 +30,8 @@ test "an owned list field stays borrowed across a direct sibling write" {
     let mut palette = Palette { commands, cursor: 0 }
     assert_eq(palette.point_to(1), 51)?
     assert_eq(palette.cursor, 1)?
+    assert_eq(palette.point_through_method(0), 40)?
+    assert_eq(palette.cursor, 0)?
 }
 
 struct InlineValues {

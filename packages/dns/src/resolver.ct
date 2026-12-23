@@ -313,15 +313,9 @@ Resolver {
 
     priv fn send_udp(&self, wire: &List<u8>, server: &ServerAddr): Result<DnsMessage, DnsError> {
         let server_text = server.to_text()
-        if server.host.contains(":") {
-            return Result.Err(DnsError.Io {
-                op: "query".to_string(),
-                server: server_text,
-                reason: "IPv6 nameservers are not supported by std sockets".to_string(),
-            })
-        }
         let target = server.socket_text()
-        let mut socket = match UdpSocket.bind("0.0.0.0:0") {
+        let source = if server.host.contains(":") { "[::]:0" } else { "0.0.0.0:0" }
+        let mut socket = match UdpSocket.bind(source) {
             Result.Ok(s) => s,
             Result.Err(failure) => return Result.Err(io_error("bind", server_text.as_str(), &failure)),
         }
@@ -344,13 +338,6 @@ Resolver {
 
     priv fn send_tcp(&self, wire: &List<u8>, server: &ServerAddr): Result<DnsMessage, DnsError> {
         let server_text = server.to_text()
-        if server.host.contains(":") {
-            return Result.Err(DnsError.Io {
-                op: "connect".to_string(),
-                server: server_text,
-                reason: "IPv6 nameservers are not supported by std sockets".to_string(),
-            })
-        }
         let target = server.socket_text()
         let mut tcp = match TcpStream.connect_timeout(target.as_str(), self.config.timeout) {
             Result.Ok(s) => s,
@@ -387,14 +374,8 @@ Resolver {
         server_name: str,
         port: u16,
     ): Result<DnsMessage, DnsError> {
-        let server_text = format("{}:{}", server.host, port)
-        if server.host.contains(":") {
-            return Result.Err(DnsError.Tls {
-                server: server_text,
-                reason: "IPv6 nameservers are not supported by std sockets".to_string(),
-            })
-        }
-        let target = format("{}:{}", server.host, port)
+        let server_text = ServerAddr.new(server.host.as_str(), port).to_text()
+        let target = ServerAddr.new(server.host.as_str(), port).to_text()
         let tcp = match TcpStream.connect_timeout(target.as_str(), self.config.timeout) {
             Result.Ok(s) => s,
             Result.Err(failure) => return Result.Err(io_error("connect", server_text.as_str(), &failure)),
@@ -780,7 +761,7 @@ Resolver {
     }
 
     /// Resolves `name` and connects a TCP stream to `port` in Happy Eyeballs order, giving each attempt at most
-    /// `timeout`. `std` sockets are IPv4-only, so IPv6 candidates are skipped; an IPv4 address is tried with
+    /// `timeout`. Both address families are tried with
     /// `TcpStream.connect_timeout`.
     ///
     /// ```carrot,no_run
@@ -792,30 +773,19 @@ Resolver {
     fn connect_tcp(&self, name: &DnsName, port: u16, timeout: Duration): Result<TcpStream, DnsError> {
         let addresses = self.resolve(name)?
         let mut last_error: Option<DnsError> = Option.None
-        let mut tried_v4 = false
         for addr in addresses.iter() {
-            match addr {
-                IpAddr.V4(v4) => {
-                    tried_v4 = true
-                    let target = format("{}:{}", v4.to_text(), port)
-                    match TcpStream.connect_timeout(target.as_str(), timeout) {
-                        Result.Ok(stream) => return Result.Ok(stream),
-                        Result.Err(failure) => { last_error = Option.Some(DnsError.Io {
-                                op: "connect".to_string(),
-                                server: target,
-                                reason: failure.kind().to_string(),
-                            }) }
-                    }
-                }
-                _ => {}
+            let target = match addr {
+                IpAddr.V4(ip) => format("{}:{}", ip.to_text(), port),
+                IpAddr.V6(ip) => format("[{}]:{}", ip.to_text(), port),
             }
-        }
-        if !tried_v4 {
-            return Result.Err(DnsError.Io {
-                op: "connect".to_string(),
-                server: name.to_text(),
-                reason: "only IPv6 addresses are available and std sockets are IPv4-only".to_string(),
-            })
+            match TcpStream.connect_timeout(target.as_str(), timeout) {
+                Result.Ok(stream) => return Result.Ok(stream),
+                Result.Err(failure) => { last_error = Option.Some(DnsError.Io {
+                        op: "connect".to_string(),
+                        server: target,
+                        reason: failure.kind().to_string(),
+                    }) }
+            }
         }
         match last_error {
             Option.Some(e) => Result.Err(e),

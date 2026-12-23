@@ -124,6 +124,16 @@ pub fn library_file(file_name: &str) -> Option<PathBuf> {
     (!std_cache::is_disabled()).then(|| std_cache::find(&format!("libraries/{file_name}")))
 }
 
+/// Distribution candidate, if present, and an independent writable cache destination.
+pub fn code_archive_paths(name: &str) -> Option<(Option<PathBuf>, PathBuf)> {
+    if std_cache::is_disabled() {
+        return None;
+    }
+    let file = format!("libraries/{name}");
+    let packaged = std_cache::toolchain_dir().map(|dir| dir.join(&file)).filter(|p| p.is_file());
+    Some((packaged, std_cache::writable(&file)))
+}
+
 pub use std_cache::compiler_identity;
 
 /// The file of the library `package` stored under `key`, when there is a whole one.
@@ -138,6 +148,9 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Notes that the cache file at `path` was used, in its modification time, at most once a day. [`prune`] reads it.
 pub fn mark_used(path: &Path) {
+    if std_cache::toolchain_dir().is_some_and(|install| path.starts_with(install)) {
+        return;
+    }
     let age = std::fs::metadata(path).and_then(|meta| meta.modified()).ok().and_then(|time| time.elapsed().ok());
     if age.is_some_and(|age| age > DAY)
         && let Ok(file) = std::fs::File::options().append(true).open(path)
@@ -393,6 +406,12 @@ pub(crate) fn save(
 /// Writes a file beside `path` with `write` and renames it into place, so a reader never sees half of it, and two
 /// builds that write the same file at once both leave a whole one.
 pub fn store(path: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    store_or_raced(path, write).map(|_| ())
+}
+
+/// Like `store`, but distinguishes publishing the new bytes (true) from keeping
+/// another writer's already-present file (false), so callers can verify that file.
+pub fn store_or_raced(path: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<bool, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static SERIAL: AtomicUsize = AtomicUsize::new(0);
     let parent = path.parent().ok_or("the cache has no directory")?;
@@ -405,10 +424,10 @@ pub fn store(path: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Re
     if result.is_err() {
         let _ = std::fs::remove_file(&staged);
         // On Windows a file another process has open cannot be replaced; it is the one this build would write.
-        return if path.is_file() { Ok(()) } else { result };
+        return if path.is_file() { Ok(false) } else { result.map(|_| true) };
     }
     prune(path);
-    Ok(())
+    Ok(true)
 }
 
 /// The official packages checked as one chain, so a program that uses any of them reads their libraries instead of

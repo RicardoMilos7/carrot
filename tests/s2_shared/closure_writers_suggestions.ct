@@ -1,0 +1,24 @@
+//@ compile-fail
+
+struct Pair : Copy {
+    n: i32,
+}
+fn take(f: FnMut()) { let mut g = f; g() }
+fn ordinary() {
+    let mut total = 0
+    take(|| { total += 1 })
+    println("{total}") //~ E0100
+}
+fn repeated() {
+    let mut pair = Pair { n: 1 }
+    task.spawn(|| { pair.n += 1 }).join()
+    task.spawn(|| { pair.n += 2 }).join() //~ E0100
+}
+fn scoped() {
+    let mut counter = 0
+    task.scope(|s| {
+        s.spawn(|| { counter += 1 })
+        s.spawn(|| { counter += 2 }) //~ E0111
+    })
+}
+fn main() {}

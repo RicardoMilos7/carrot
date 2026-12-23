@@ -1,0 +1,10 @@
+// The report is compiled, not run; this program would panic if the test executed it.
+fn probe(xs: [i32], n: usize, k: i32): i32 {
+    let v = xs[n]
+    (v / k) << k
+}
+fn main() {
+    let xs = [4, 8, 12]
+    let value = probe(xs[0..3], 0, 0)
+    println("{value}")
+}

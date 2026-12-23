@@ -104,7 +104,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                         continue;
                     }
                     let Some(v) = self.constant_data(field)? else { return Ok(None) };
-                    slots.push((*i as u32, v));
+                    slots.push((self.physical_index(&e.ty, *i), v));
                 }
             }
             _ => return Ok(None),
@@ -130,8 +130,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let base_ptr = self.const_element_ptr(base, data)?;
                 let i = self.expr_mode(index, Mode::Use)?;
                 let i = self.need_int(i, &Ty::Int(IntTy::Usize));
-                let constant = matches!(index.kind, tir::ExprKind::Int(v) if v >= 0 && (v as u64) < len);
-                if !constant && !self.index_in_bounds(base, index) {
+                let bounded = super::proof::value(index).is_some_and(|r| r.below(i128::from(len)));
+                if !bounded && !self.index_in_bounds(base, index) {
                     self.bounds_check(i, self.usize_ty.const_int(len, false), e.span)?;
                 }
                 let (Some(base_ptr), Some(array_t)) = (base_ptr, self.llvm_ty(&base.ty)) else { return Ok(None) };
@@ -223,8 +223,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         for (i, arg) in args.iter().enumerate().skip(1) {
             evaluated[i] = self.call_arg(callee, i, arg)?;
             if owns_param(callee, i) && super::expr::may_leave(place) {
-                let value = evaluated[i].and_then(|v| BasicValueEnum::try_from(v).ok());
-                held.extend(self.hold_argument(value, &arg.ty)?);
+                held.extend(self.hold_argument(evaluated[i], &arg.ty)?);
             }
         }
         let ptr = self.place_ptr(place)?;
@@ -236,10 +235,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             } else {
                 // The operator interfaces borrow `self` (OP8); a by-value receiver reads the place's value.
                 match (ptr, self.llvm_ty(&local.ty)) {
-                    (Some(ptr), Some(t)) => {
-                        let value = self.builder.build_load(t, ptr, "").map_err(llvm_err)?;
-                        Some(self.carrot_arg(value)?)
-                    }
+                    (Some(ptr), Some(t)) => Some(self.builder.build_load(t, ptr, "").map_err(llvm_err)?),
                     _ => None,
                 }
             };
@@ -313,8 +309,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     let i = self.need_int(i, &Ty::Int(IntTy::Usize));
                     // A constant index in range needs no check, and neither does a loop index from
                     // `for i in 0..xs.len()` (issue #428).
-                    let constant = matches!(index.kind, tir::ExprKind::Int(v) if v >= 0 && (v as u64) < len);
-                    if !constant && !self.index_in_bounds(base, index) {
+                    let bounded = super::proof::value(index).is_some_and(|r| r.below(i128::from(len)));
+                    if !bounded && !self.index_in_bounds(base, index) {
                         self.bounds_check(i, self.usize_ty.const_int(len, false), e.span)?;
                     }
                     let (Some(base_ptr), Some(array_t)) = (base_ptr, self.llvm_ty(&base.ty)) else {

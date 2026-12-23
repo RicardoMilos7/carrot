@@ -91,13 +91,15 @@ test "a mutable matrix subview prevents aliasing via its parent" {
     let _ = subview.set(0, 0, 5)
 }
 
-#[should_not_compile(code: "E0120")]
-test "matrix views cannot escape into a collection" {
+#[should_not_compile(code: "E0111")]
+test "a matrix view in a collection keeps its list borrowed" {
     let mut buffer = List.from([1, 2])
     let shape = Layout.compact(2, 1).unwrap()
     let view = MatrixViewMut<i32>.from_list(shape, &mut buffer).unwrap()
     let mut stored = List<MatrixViewMut<i32>>.new()
     stored.push(view)
+    buffer.push(3)
+    let _ = stored.len()
 }
 
 #[

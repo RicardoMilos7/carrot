@@ -23,6 +23,7 @@ mod iterate;
 mod literals;
 mod opaque;
 mod operators;
+mod part_copies;
 mod pattern;
 mod realtime;
 pub(crate) mod reflect;
@@ -128,9 +129,17 @@ struct FnCx<'a> {
     locals: Vec<tir::Local>,
     scopes: Vec<HashMap<String, LocalId>>,
     or_frames: Vec<OrFrame>,
+    /// Whether the borrowed place a pattern is being matched against may be changed (`spec/memory-rules.md`, MV8).
+    scrutinee_mutable: bool,
     ret: Ty,
     /// Span of the function's return type annotation, when written.
     pub(super) ret_span: Option<Span>,
+    /// Entries only for a body that contains an unannotated local closure (CL2).
+    /// The plan is shared with nested closures; locals are scoped to this frame.
+    capture_plan: Option<Rc<RefCell<HashMap<Span, Span>>>>,
+    closure_sources: HashMap<LocalId, Rc<[Span]>>,
+    /// A generic parameter is called at its declared capability, even when specialized for a stronger closure.
+    call_kinds: HashMap<LocalId, tir::FnKind>,
     /// The enclosing loops, innermost last (see `LoopScope`).
     loops: Vec<LoopScope>,
     /// The `get_all` call a `for` is checking as its source (RFL18).
@@ -231,8 +240,12 @@ impl<'a> FnCx<'a> {
             locals: Vec::new(),
             scopes: vec![HashMap::default()],
             or_frames: Vec::new(),
+            scrutinee_mutable: false,
             ret,
             ret_span: None,
+            capture_plan: None,
+            closure_sources: HashMap::default(),
+            call_kinds: HashMap::default(),
             loops: Vec::new(),
             looped_query: None,
             self_ty,
@@ -1004,7 +1017,12 @@ impl<'a> FnCx<'a> {
     /// checks its body again with `F` substituted, so a closure the bound does not allow is still rejected there.
     fn param_meets_fn(&self, found: &Ty, want: &Ty) -> bool {
         let Ty::Param(_) = found else { return false };
-        let Ty::Fn { sig: want_sig, kind: want_kind, borrowed: false, .. } = want else { return false };
+        let Ty::Fn { sig: want_sig, kind: want_kind, borrowed: false, send } = want else { return false };
+        if (send.ok && self.globals.marker_violation(found, false, &self.bounds).is_some())
+            || (send.sync_ok && self.globals.marker_violation(found, true, &self.bounds).is_some())
+        {
+            return false;
+        }
         self.globals
             .fn_call_sig(found, &self.bounds)
             .is_some_and(|(sig, kind)| sig == **want_sig && kind.at_least(*want_kind))
@@ -1036,6 +1054,17 @@ impl<'a> FnCx<'a> {
                 format!("this closure is `{}`, which is not usable where `{}` is expected", ak.name(), ek.name()),
             );
             return;
+        }
+        if let Ty::Fn { send, .. } = want {
+            for (required, sync, marker) in [(send.ok, false, "Send"), (send.sync_ok, true, "Sync")] {
+                if required && let Some(why) = self.globals.marker_violation(found, sync, &self.bounds) {
+                    let d = self.diags.error(Code::NOT_SEND, span, format!("this closure must be `{marker}`: {why}"));
+                    if let Some((at, note)) = origin {
+                        d.label(at, note);
+                    }
+                    return;
+                }
+            }
         }
         self.mismatch_with(span, want, found, origin);
     }
@@ -1267,7 +1296,9 @@ fn replace_infer(ty: &ast::Type, vars: &mut Vec<(String, Span)>) -> ast::Type {
             ast::TypeKind::Ref { mutable: *mutable, ty: Box::new(replace_infer(inner, vars)) }
         }
         ast::TypeKind::Tuple(ts) => ast::TypeKind::Tuple(ts.iter().map(|t| replace_infer(t, vars)).collect()),
-        ast::TypeKind::Fn { kind, params, ret } => ast::TypeKind::Fn {
+        ast::TypeKind::Fn { kind, params, ret, send, sync } => ast::TypeKind::Fn {
+            send: *send,
+            sync: *sync,
             kind: *kind,
             params: params.iter().map(|p| replace_infer(p, vars)).collect(),
             ret: ret.as_ref().map(|r| Box::new(replace_infer(r, vars))),

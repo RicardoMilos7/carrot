@@ -126,7 +126,10 @@ impl Globals {
                 let base = self.resolve_type_bounded(&p.self_ty, self_ty, subst, bounds, module, diags);
                 self.resolve_assoc_projection(base, p.iface.as_deref(), &p.name, subst, bounds, module, diags)
             }
-            ast::TypeKind::Fn { kind, params, ret } => {
+            ast::TypeKind::Fn { kind, params, ret, send, sync } => {
+                if *sync && !matches!(kind, ast::FnKind::Fn) {
+                    diags.error(Code::NOT_SEND, ty.span, "only an `Fn` closure can be shared with `+ Sync`");
+                }
                 let params = params
                     .iter()
                     .map(|p| self.resolve_type_bounded(p, self_ty, subst, bounds, module, diags))
@@ -166,7 +169,9 @@ impl Globals {
                     }),
                     kind: crate::generics::ast_kind(*kind),
                     borrowed: false,
-                    send: carrot_tir::FnSend::unknown(),
+                    // C function pointers always identify capture-free code. Use the same
+                    // pointee type as a named C function value, independently of erasure.
+                    send: if c { carrot_tir::FnSend::yes() } else { carrot_tir::FnSend::marked(*send, *sync) },
                 };
                 if c { Ty::CPtr(Box::new(value)) } else { value }
             }
@@ -672,49 +677,26 @@ impl Globals {
             resolved.push(ty.clone());
             env.push((info.params[i].clone(), ty));
         }
-        // A list holds its elements until it is dropped, so they must own their storage, and its allocator must be
-        // one. These are checked where the type is written, as for the other containers.
-        if Some(g) == self.lang_map || Some(g) == self.lang_map_into_iter {
-            for (i, what) in [(0, "a `Map` key"), (1, "a `Map` value")] {
-                if let (Some(ty), Some(arg)) = (resolved.get(i), args.get(i))
-                    && ty.is_second_class()
-                {
-                    check_storable(ty, arg.span, what, diags);
-                    return Ty::Error;
-                }
-            }
-            if let (Some(alloc), Some(arg)) = (resolved.get(2), args.get(2))
-                && *alloc != Ty::Error
-                && !self.ty_has_param(alloc)
-                && !self.is_allocator(alloc, &[])
-            {
-                diags.error(
-                    Code::NOT_AN_ALLOCATOR,
-                    arg.span,
-                    format!("`{alloc}` does not implement `Allocator`, so it cannot be a container's allocator"),
-                );
-                return Ty::Error;
-            }
-        }
-        if Some(g) == self.lang_list || Some(g) == self.lang_list_into_iter {
-            if let (Some(elem), Some(arg)) = (resolved.first(), args.first())
-                && elem.is_second_class()
-            {
-                check_storable(elem, arg.span, "a `List` element", diags);
-                return Ty::Error;
-            }
-            if let (Some(alloc), Some(arg)) = (resolved.get(1), args.get(1))
-                && *alloc != Ty::Error
-                && !self.ty_has_param(alloc)
-                && !self.is_allocator(alloc, &[])
-            {
-                diags.error(
-                    Code::NOT_AN_ALLOCATOR,
-                    arg.span,
-                    format!("`{alloc}` does not implement `Allocator`, so it cannot be a container's allocator"),
-                );
-                return Ty::Error;
-            }
+        // Element views remain owned by their sources (SC3); validate the allocator independently.
+        let allocator = if Some(g) == self.lang_map || Some(g) == self.lang_map_into_iter {
+            Some(2)
+        } else if Some(g) == self.lang_list || Some(g) == self.lang_list_into_iter {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(i) = allocator
+            && let (Some(alloc), Some(arg)) = (resolved.get(i), args.get(i))
+            && *alloc != Ty::Error
+            && !self.ty_has_param(alloc)
+            && !self.is_allocator(alloc, &[])
+        {
+            diags.error(
+                Code::NOT_AN_ALLOCATOR,
+                arg.span,
+                format!("`{alloc}` does not implement `Allocator`, so it cannot be a container's allocator"),
+            );
+            return Ty::Error;
         }
         if !self.check_adt_bounds_upto(g, &resolved, args.len(), span, diags) {
             return Ty::Error;
@@ -795,7 +777,6 @@ impl Globals {
         Some(match (name, args.len()) {
             ("Heap", 1) | ("Heap", 2) => {
                 let inner = self.resolve_type_bounded(&args[0], self_ty, subst, bounds, module, diags);
-                check_storable(&inner, args[0].span, "a `Heap` element", diags);
                 let alloc = self.container_alloc(args.get(1), subst, bounds, module, diags);
                 Ty::Heap(Box::new(inner), alloc)
             }
@@ -1023,10 +1004,56 @@ pub(crate) fn compatible(actual: &Ty, expected: &Ty) -> bool {
 /// provides (CL5). A closure value may be used where a weaker call capability is expected.
 pub(crate) fn fn_compatible(actual: &Ty, expected: &Ty) -> bool {
     match (actual, expected) {
-        (Ty::Fn { sig: asig, kind: ak, borrowed: ab, .. }, Ty::Fn { sig: esig, kind: ek, borrowed: eb, .. }) => {
-            asig == esig && ab == eb && ak.at_least(*ek)
+        (
+            Ty::Fn { sig: asig, kind: ak, borrowed: ab, send: a },
+            Ty::Fn { sig: esig, kind: ek, borrowed: eb, send: e },
+        ) => {
+            asig == esig
+                && ab == eb
+                && ak.at_least(*ek)
+                && (!a.retains_views || e.retains_views)
+                && (!a.observes_drop || e.observes_drop)
+                && (!e.ok || a.ok)
+                && (!e.sync_ok || (*ak == carrot_tir::FnKind::Fn && a.sync_ok))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod callback_effect_tests {
+    use super::*;
+    use carrot_tir::{FnKind, FnSend, FnSig};
+
+    fn callback(retains: bool, observes_drop: bool) -> Ty {
+        let mut send = FnSend::unknown();
+        send.retains_views = retains;
+        send.observes_drop = observes_drop;
+        Ty::Fn {
+            sig: FnSig { variadic: false, params: vec![Ty::Str], ret: Box::new(Ty::Unit) }.into(),
+            kind: FnKind::FnMut,
+            borrowed: true,
+            send,
+        }
+    }
+
+    #[test]
+    fn erased_callbacks_may_lose_precision_but_never_gain_a_nonretaining_or_drop_proof() {
+        for retains in [false, true] {
+            for observes in [false, true] {
+                let concrete = callback(retains, observes);
+                assert!(fn_compatible(&concrete, &callback(true, true)));
+                assert_eq!(fn_compatible(&concrete, &callback(false, true)), !retains);
+                assert_eq!(fn_compatible(&concrete, &callback(true, false)), !observes);
+            }
+        }
+        // Generic specialization must distinguish callbacks that share a visible signature.
+        let mut keys = std::collections::HashSet::new();
+        keys.insert(callback(true, false));
+        keys.insert(callback(false, true));
+        keys.insert(callback(true, true));
+        keys.insert(callback(false, false));
+        assert_eq!(keys.len(), 4);
     }
 }
 

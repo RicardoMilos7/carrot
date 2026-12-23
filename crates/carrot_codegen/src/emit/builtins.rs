@@ -1,6 +1,6 @@
 //! Built-in functions and the methods of the primitive types.
 
-use super::fallible::{TRY_OK, TRY_OUT_OF_MEMORY};
+use super::fallible::{TRY_OK, TRY_OUT_OF_MEMORY, TRY_OVERFLOW};
 use super::place::is_lvalue;
 use super::{Codegen, GenResult, Mode, llvm_err, undef};
 use carrot_diag::Span;
@@ -107,6 +107,56 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             // `__view_as_text(view)`: `[u8]` and `str` are the same pointer-and-length value.
             Builtin::ViewAsText => return self.expr_mode(&args[0], Mode::Use),
+            Builtin::AsciiPrefix | Builtin::JsonStringPrefix => {
+                let view = self.expr_mode(&args[0], Mode::Use)?.expect("a byte slice has a value").into_struct_value();
+                let ptr = self.builder.build_extract_value(view, 0, "bytes.ptr").map_err(llvm_err)?;
+                let len = self.builder.build_extract_value(view, 1, "bytes.len").map_err(llvm_err)?;
+                let mask = self.expr_mode(&args[1], Mode::Use)?.expect("a mask has a value");
+                let kernel = if b == Builtin::AsciiPrefix {
+                    crate::asciirt::Kernel::Ascii
+                } else {
+                    crate::asciirt::Kernel::JsonString
+                };
+                let f = crate::asciirt::get(self.module, self.target_cpu, kernel)?;
+                let call = self
+                    .builder
+                    .build_call(f, &[ptr.into(), len.into(), mask.into()], "byte.prefix")
+                    .map_err(llvm_err)?;
+                return Ok(call.try_as_basic_value().basic());
+            }
+            Builtin::Sha256Blocks | Builtin::Crc32Blocks | Builtin::Crc32cBlocks => {
+                let state = self.expr_mode(&args[0], Mode::Use)?.expect("a hash state has a value");
+                let slot = self.alloca(state.get_type(), "hash.state")?;
+                self.builder.build_store(slot, state).map_err(llvm_err)?;
+                let view = self.expr_mode(&args[1], Mode::Use)?.expect("a byte slice has a value").into_struct_value();
+                let ptr = self.builder.build_extract_value(view, 0, "bytes.ptr").map_err(llvm_err)?;
+                let len = self.builder.build_extract_value(view, 1, "bytes.len").map_err(llvm_err)?;
+                let allow = self.expr_mode(&args[2], Mode::Use)?.expect("a mask has a value");
+                let kernel = match b {
+                    Builtin::Sha256Blocks => crate::hashrt::Kernel::Sha256,
+                    Builtin::Crc32Blocks => crate::hashrt::Kernel::Crc32,
+                    _ => crate::hashrt::Kernel::Crc32c,
+                };
+                let f = crate::hashrt::get(self.module, kernel)?;
+                let call = self
+                    .builder
+                    .build_call(f, &[slot.into(), ptr.into(), len.into(), allow.into()], "hash.bytes")
+                    .map_err(llvm_err)?;
+                let took = call.try_as_basic_value().basic().expect("a hash kernel returns a length");
+                let state = self.builder.build_load(state.get_type(), slot, "hash.state").map_err(llvm_err)?;
+                let pair = self.llvm_ty(ty).expect("a tuple has a type").into_struct_type().get_undef();
+                let pair = self
+                    .builder
+                    .build_insert_value(pair, state, self.physical_index(ty, 0), "")
+                    .map_err(llvm_err)?
+                    .into_struct_value();
+                let pair = self
+                    .builder
+                    .build_insert_value(pair, took, self.physical_index(ty, 1), "hash.result")
+                    .map_err(llvm_err)?
+                    .into_struct_value();
+                return Ok(Some(pair.into()));
+            }
             // `__bytes_into_string(own bytes)`: `List<u8>` (Global) is `{ ptr, len, cap, {} }`; repack the first
             // three words as `String` (`{ ptr, len, cap }`) without copying the buffer.
             Builtin::BytesIntoString => {
@@ -114,6 +164,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let ptr = self.builder.build_extract_value(list, 0, "bytes.ptr").map_err(llvm_err)?;
                 let len = self.builder.build_extract_value(list, 1, "bytes.len").map_err(llvm_err)?;
                 let cap = self.builder.build_extract_value(list, 2, "bytes.cap").map_err(llvm_err)?;
+                let addressable = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::SGE,
+                        cap.into_int_value(),
+                        self.usize_ty.const_zero(),
+                        "String.addressable",
+                    )
+                    .map_err(llvm_err)?;
+                self.check(addressable, "String capacity overflow", span)?;
                 let s = self.string_ty.get_undef();
                 let s = self.builder.build_insert_value(s, ptr, 0, "").map_err(llvm_err)?.into_struct_value();
                 let s = self.builder.build_insert_value(s, len, 1, "").map_err(llvm_err)?.into_struct_value();
@@ -123,7 +183,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             // `__string_into_bytes(own s)`: `String` is `{ ptr, len, cap }`; repack into `List<u8>` (Global)
             // `{ ptr, len, cap, {} }` without copying the buffer.
             Builtin::StringIntoBytes => {
-                let s = self.expr_mode(&args[0], Mode::Move)?.expect("a string has a value").into_struct_value();
+                let owned = self.expr_mode(&args[0], Mode::Move)?.expect("String has a value");
+                let slot = self.alloca(self.string_ty.into(), "bytes.owner")?;
+                self.builder.build_store(slot, owned).map_err(llvm_err)?;
+                self.builder
+                    .build_call(
+                        self.module.get_function("carrot.sso.promote").expect("text ABI"),
+                        &[slot.into(), self.rt.alloc.as_global_value().as_pointer_value().into()],
+                        "",
+                    )
+                    .map_err(llvm_err)?;
+                let s = self.builder.build_load(self.string_ty, slot, "").map_err(llvm_err)?.into_struct_value();
                 let ptr = self.builder.build_extract_value(s, 0, "str.ptr").map_err(llvm_err)?;
                 let len = self.builder.build_extract_value(s, 1, "str.len").map_err(llvm_err)?;
                 let cap = self.builder.build_extract_value(s, 2, "str.cap").map_err(llvm_err)?;
@@ -275,14 +345,33 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let string_t = self.string_ty;
                 let slot = self.alloca(string_t.into(), "string.with_capacity")?;
                 self.builder.build_store(slot, self.string_ty.const_zero()).map_err(llvm_err)?;
-                let some = self
+                let tiny = self
                     .builder
-                    .build_int_compare(IntPredicate::UGT, capacity, self.usize_ty.const_zero(), "")
-                    .map_err(llvm_err)?;
+                    .build_call(
+                        self.module.get_function("carrot.sso.init").expect("text ABI"),
+                        &[
+                            slot.into(),
+                            self.ptr_ty().const_null().into(),
+                            self.usize_ty.const_zero().into(),
+                            capacity.into(),
+                        ],
+                        "",
+                    )
+                    .map_err(llvm_err)?
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("inline result")
+                    .into_int_value();
+                let some = self.builder.build_not(tiny, "heap").map_err(llvm_err)?;
                 let alloc = self.new_block("string.with_capacity.alloc");
                 let done = self.new_block("string.with_capacity.end");
                 self.builder.build_conditional_branch(some, alloc, done).map_err(llvm_err)?;
                 self.builder.position_at_end(alloc);
+                let fits = self
+                    .builder
+                    .build_int_compare(IntPredicate::SGE, capacity, self.usize_ty.const_zero(), "addressable")
+                    .map_err(llvm_err)?;
+                self.check(fits, "String capacity overflow", span)?;
                 let data = self.global_alloc(capacity, Some(span))?;
                 let ptr_field = self.builder.build_struct_gep(string_t, slot, 0, "s.ptr").map_err(llvm_err)?;
                 let cap_field = self.builder.build_struct_gep(string_t, slot, 2, "s.cap").map_err(llvm_err)?;
@@ -302,16 +391,41 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_store(slot, string_t.const_zero()).map_err(llvm_err)?;
                 let status = self.alloca(i32_ty.into(), "try.status")?;
                 self.builder.build_store(status, i32_ty.const_int(TRY_OK, false)).map_err(llvm_err)?;
-                let some = self
+                let tiny = self
                     .builder
-                    .build_int_compare(IntPredicate::UGT, capacity, self.usize_ty.const_zero(), "")
-                    .map_err(llvm_err)?;
+                    .build_call(
+                        self.module.get_function("carrot.sso.init").expect("text ABI"),
+                        &[
+                            slot.into(),
+                            self.ptr_ty().const_null().into(),
+                            self.usize_ty.const_zero().into(),
+                            capacity.into(),
+                        ],
+                        "",
+                    )
+                    .map_err(llvm_err)?
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("inline result")
+                    .into_int_value();
+                let some = self.builder.build_not(tiny, "heap").map_err(llvm_err)?;
                 let alloc = self.new_block("string.try.with_capacity.alloc");
                 let done = self.new_block("string.try.with_capacity.end");
                 let store = self.new_block("string.try.with_capacity.store");
                 let fail = self.new_block("string.try.with_capacity.oom");
                 self.builder.build_conditional_branch(some, alloc, done).map_err(llvm_err)?;
                 self.builder.position_at_end(alloc);
+                let fits = self
+                    .builder
+                    .build_int_compare(IntPredicate::SGE, capacity, self.usize_ty.const_zero(), "addressable")
+                    .map_err(llvm_err)?;
+                let valid = self.new_block("string.try.addressable");
+                let overflow = self.new_block("string.try.overflow");
+                self.builder.build_conditional_branch(fits, valid, overflow).map_err(llvm_err)?;
+                self.builder.position_at_end(overflow);
+                self.builder.build_store(status, i32_ty.const_int(TRY_OVERFLOW, false)).map_err(llvm_err)?;
+                self.builder.build_unconditional_branch(done).map_err(llvm_err)?;
+                self.builder.position_at_end(valid);
                 let data = self.global_try_alloc(capacity, Some(span))?;
                 let refused = self.builder.build_is_null(data, "").map_err(llvm_err)?;
                 self.builder.build_conditional_branch(refused, fail, store).map_err(llvm_err)?;
@@ -383,9 +497,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Builtin::RawDealloc => {
                 let p = self.expr_mode(&args[0], Mode::Use)?;
                 let p = self.need(p, &args[0].ty).into_pointer_value();
-                let _size = self.expr_mode(&args[1], Mode::Use)?;
+                let size = self.expr_mode(&args[1], Mode::Use)?;
+                let size = self.need_int(size, &Ty::Int(carrot_tir::IntTy::Usize));
                 let _align = self.expr_mode(&args[2], Mode::Use)?;
-                self.global_dealloc(p)?;
+                self.global_dealloc(p, size)?;
                 return Ok(None);
             }
             Builtin::Swap => {

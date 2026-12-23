@@ -1,0 +1,33 @@
+use std.alloc.Allocator
+use std.alloc.Global
+
+// Keep all four ordinary Global requests observable; run the process with and without the cache.
+fn churn(count: i32): usize {
+    let mut allocator = Global {}
+    let mut sum: usize = 0
+    for i in 0..count {
+        // SAFETY: all four requests are nonzero and the returned blocks are used only before their
+        // matching sized release. black_box prevents folding away an allocation/free pair.
+        unsafe {
+            let a = black_box(allocator.allocate(32, 8))
+            let b = black_box(allocator.allocate(64, 8))
+            let c = black_box(allocator.allocate(128, 8))
+            let d = black_box(allocator.allocate(256, 8))
+            assert(!a.is_null() && !b.is_null() && !c.is_null() && !d.is_null())
+            *a = (i & 255) as u8
+            *b = (i & 127) as u8
+            *c = (i & 63) as u8
+            *d = (i & 31) as u8
+            sum = sum + (*a as usize) + (*b as usize) + (*c as usize) + (*d as usize)
+            allocator.deallocate(d, 256, 8)
+            allocator.deallocate(c, 128, 8)
+            allocator.deallocate(b, 64, 8)
+            allocator.deallocate(a, 32, 8)
+        }
+    }
+    sum
+}
+
+fn main() {
+    println("{churn(3000000)}")
+}

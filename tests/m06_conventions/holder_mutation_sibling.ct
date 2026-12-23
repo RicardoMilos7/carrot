@@ -1,0 +1,15 @@
+//@ run
+//@ keep-run: The incremental frontend suite compiles this exact main separately; verify its native output too.
+//> 1
+
+struct Pair { left: i32, right: i32 }
+
+fn update(p: &mut Pair) { p.right = 9 }
+fn forward(p: &mut Pair) { update(p) }
+
+fn main() {
+    let mut p = Pair { left: 1, right: 2 }
+    let view = &p.left
+    forward(&mut p)
+    println(view.to_string())
+}

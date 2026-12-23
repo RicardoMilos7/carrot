@@ -1,0 +1,20 @@
+//@ run
+//@ keep-run: Check the native returned view as well as the frontend's direct/through signature.
+//> kept
+
+enum Mixed {
+    Both(str, String),
+}
+// A view already stored in the same pattern *can* outlive the aggregate itself.
+fn held_text(mixed: &Mixed): str {
+    match *mixed {
+        Mixed.Both(text, _) => text,
+    }
+}
+fn recover(value: str): str {
+    let local = Mixed.Both(value, String.from("owned"))
+    held_text(&local)
+}
+fn main() {
+    println(recover("kept"))
+}

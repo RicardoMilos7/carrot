@@ -483,7 +483,7 @@ interface ParallelIterator<T> requires Sync {
     }
 }
 
-/// A pipeline whose items are owned values, so a consumer may keep them: a view (`&T`) cannot be stored in a list, so a
+/// A pipeline whose items are owned values, so a parallel consumer may keep them; a
 /// pipeline over `par_iter()` becomes one after a `map` that makes owned items (spec/parallel.md, PR3).
 ///
 /// ```
@@ -1280,7 +1280,7 @@ where
 {}
 
 /// The items of a slice, by shared reference. The view is a type parameter (`V` is always `[T]`), so the pipeline is
-/// second-class like the slice: it cannot outlive or be stored beside the list it views, and the list cannot change
+/// view-bearing like the slice: it cannot outlive the list it views, and the list cannot change
 /// while the pipeline is alive (spec/parallel.md, PR3).
 ///
 /// ```

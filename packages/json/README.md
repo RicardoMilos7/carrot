@@ -10,6 +10,10 @@ let text = json.to_string(config)?
 let config = json.from_str(text.as_str())?
 ```
 
+The reader preserves UTF-8 string contents. Long literal runs without a quote, backslash, or unescaped ASCII
+control byte use a guarded native scanner when available, with scalar fallbacks including WebAssembly. This
+changes neither the JSON grammar nor error offsets, and needs no application-side CPU settings.
+
 ## Surface
 
 ```

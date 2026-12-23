@@ -12,6 +12,7 @@ mod mutate;
 mod report;
 pub(crate) mod select;
 pub(crate) mod snapshots;
+pub(crate) mod verdicts;
 
 use crate::package::{self, Workspace};
 use crate::workspace;
@@ -184,6 +185,8 @@ pub(super) struct SubtestOutcome {
 #[derive(Default)]
 struct Outcome {
     pub(super) passed: bool,
+    pub(super) cached: bool,
+    pub(super) executed: bool,
     pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
     pub(super) note: Option<String>,
@@ -198,6 +201,7 @@ struct Outcome {
     pub(super) repeat_summary: Option<String>,
     /// Dynamic subtests recorded during this test (#1229).
     pub(super) subtests: Vec<SubtestOutcome>,
+    pub(super) metrics: Option<crate::perf_metrics::Metrics>,
 }
 
 /// One compiled package: its test binary and the tests inside it.
@@ -205,6 +209,7 @@ struct CompiledPackage {
     name: String,
     exe: PathBuf,
     tests: Vec<TestEntry>,
+    proofs: Vec<Option<String>>,
     sites: Vec<Site>,
     /// `#[before_all]` / `#[after_all]` hooks in dispatcher order (`-(idx + 1)`, #1231).
     hooks: Vec<carrot_tir::TestHookEntry>,
@@ -302,6 +307,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let emit_metrics = crate::emit::Emit { runtime_metrics: true, ..Default::default() };
     let options = CompileOptions {
         profile: args.profile.clone(),
         debug: args.debug,
@@ -312,9 +318,9 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         pgo_generate: args.pgo_generate,
         pgo_use: args.pgo_use.as_deref(),
         emit_ir: args.emit_ir.as_deref(),
-        emit: None,
+        emit: args.metrics.then_some(&emit_metrics),
         check_only: false,
-        incremental: true,
+        incremental: !args.metrics,
         link_libs: &args.link_libs,
         mode: EntryMode::Test,
         diagnostics: &args.diagnostics,
@@ -357,6 +363,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                         name: package.name.clone(),
                         exe,
                         tests: built.tests,
+                        proofs: built.test_proofs,
                         sites: built.test_sites,
                         hooks: built.test_hooks,
                         replays,
@@ -387,6 +394,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                             name: format!("{}::tests::{}", package.name, int_test.name),
                             exe: int_exe,
                             tests: built.tests,
+                            proofs: built.test_proofs,
                             sites: built.test_sites,
                             hooks: built.test_hooks,
                             replays: Vec::new(),
@@ -536,11 +544,19 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         .map(|(index, _)| index)
         .collect();
     if !doc_indices.is_empty() {
-        let built =
-            match doc_tests::build(&binaries.path, &doc_indices, &plan.tests, &options, args.jobs, stream.as_ref()) {
-                Ok(built) => built,
-                Err(code) => return code,
-            };
+        let uninstrumented = CompileOptions { emit: None, ..options.clone() };
+        let built = match doc_tests::build(
+            &binaries.path,
+            &doc_indices,
+            &plan.tests,
+            &uninstrumented,
+            (args.backend, args.verbose),
+            args.jobs,
+            stream.as_ref(),
+        ) {
+            Ok(built) => built,
+            Err(code) => return code,
+        };
         for (index, built) in built {
             match built {
                 doc_tests::Built::Exe(exe) => plan.tests[index].case.run = Run::DocExe(exe),
@@ -548,13 +564,37 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             }
         }
     }
+    let policy = verdicts::Policy::new(args, record_path.as_deref());
+    let receipts: Vec<_> = plan.tests.iter().map(|p| policy.receipt(p, &compiled)).collect();
+    let hits = verdicts::verified_hits(
+        shared_dir(&workspace, args).as_deref(),
+        receipts.len(),
+        receipts.iter().enumerate().filter_map(|(i, receipt)| {
+            if plan.tests[i].ignored || prefilled[i].is_some() {
+                return None;
+            }
+            Some((i, receipt.as_ref()?))
+        }),
+    );
+    for (index, hit) in hits.into_iter().enumerate() {
+        if !hit {
+            continue;
+        }
+        let outcome = Outcome {
+            passed: true,
+            cached: true,
+            skipped: args.changed.then(|| "unchanged: matching verified pass".into()),
+            ..Outcome::default()
+        };
+        prefilled[index] = Some(outcome);
+    }
     let mut runnable: Vec<usize> = plan
         .tests
         .iter()
         .enumerate()
         .filter(|(i, planned)| {
             !planned.ignored
-                && prefilled[*i].is_none()
+                && prefilled[*i].as_ref().is_none_or(|o| o.cached)
                 && matches!(planned.case.run, Run::Block { .. } | Run::DocExe(_) | Run::Replay { .. })
         })
         .map(|(index, _)| index)
@@ -668,12 +708,24 @@ pub(crate) fn run(args: &Args) -> ExitCode {
     for updated in &settled.updated {
         eprintln!("note: updated {updated}");
     }
+    for (receipt, outcome) in receipts.iter().zip(&outcomes) {
+        let (Some(receipt), Some(outcome)) = (receipt.as_ref(), outcome.as_ref()) else { continue };
+        if !outcome.executed || outcome.not_run || outcome.skipped.is_some() {
+            continue;
+        }
+        if !outcome.passed || outcome.flaky {
+            receipt.revoke();
+        } else if outcome.stdout.is_empty() && outcome.stderr.is_empty() && outcome.subtests.is_empty() {
+            receipt.pass();
+        }
+    }
     let slow_ms = args.slow_ms.unwrap_or(DEFAULT_SLOW_MS);
     let summary = report::summarize(&plan, &outcomes, slow_ms, started.elapsed());
     // A snapshot file no test checked is stale, which only a run of every test of the selected packages can tell.
     let complete = args.filters.is_empty()
         && args.skip.is_empty()
         && !args.failed
+        && !args.changed
         && args.shard.is_none()
         && !args.ignored_only
         && !args.doc_only
@@ -1249,6 +1301,20 @@ fn execute_indices(
                         outcomes.lock().unwrap()[plan_index] = Some(outcome);
                         continue;
                     }
+                    // A replay travels through the same scheduler position as the child would.
+                    // This preserves declaration order in a one-worker JSON stream and fail-fast.
+                    {
+                        let recorded = outcomes.lock().unwrap();
+                        if let Some(cached) = recorded[plan_index].as_ref().filter(|o| o.cached) {
+                            if let Some(stream) = stream {
+                                if cached.skipped.is_none() {
+                                    stream.test_started(planned);
+                                }
+                                stream.test_finished(planned, cached);
+                            }
+                            continue;
+                        }
+                    }
                     let locks = ResourceScheduler::locks_for(&planned.case);
                     scheduler.acquire(&locks);
                     if let Some(stream) = stream {
@@ -1257,7 +1323,8 @@ fn execute_indices(
                     let res = run_with_policy(args, planned, capture_dir, shared_dir, run_seed, plan_index);
                     scheduler.release(&locks);
                     match res {
-                        Ok(outcome) => {
+                        Ok(mut outcome) => {
+                            outcome.executed = true;
                             if !outcome.passed && outcome.skipped.is_none() && !outcome.not_run {
                                 failures_seen.fetch_add(1, Ordering::Relaxed);
                             }
@@ -1500,7 +1567,12 @@ fn run_one(
             note = Some(format!("{count} soft assertion(s) failed"));
         }
     }
-    Ok(Outcome { passed: note.is_none(), stdout, stderr, note, duration, subtests, ..Outcome::default() })
+    let metrics =
+        if args.metrics && matches!(run, Run::Block { .. }) { crate::perf_metrics::take(&mut stderr) } else { None };
+    if note.is_none() && matches!(run, Run::Block { .. }) {
+        note = args.metric_limits.failure(metrics);
+    }
+    Ok(Outcome { passed: note.is_none(), stdout, stderr, note, duration, subtests, metrics, ..Outcome::default() })
 }
 
 /// Whether a fuzz replay passed: the target must finish on the input (FZ6). A panic or a sanitizer report is the
@@ -2089,6 +2161,7 @@ mod tests {
             exe: PathBuf::from(format!("{name}-bin")),
             tests,
             sites,
+            proofs: Vec::new(),
             hooks: Vec::new(),
             replays: Vec::new(),
         }

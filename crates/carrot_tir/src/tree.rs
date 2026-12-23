@@ -184,6 +184,15 @@ pub enum CaptureMode {
     BorrowMut,
     /// The value itself: a move capture, or a copy for a Copy type.
     Move,
+    /// The closure writes this by-value capture. Even a Copy source is consumed at capture time,
+    /// so changing a private copy cannot silently leave the outer variable unchanged (CL4).
+    MoveMut,
+}
+
+impl CaptureMode {
+    pub fn owns(self) -> bool {
+        matches!(self, Self::Move | Self::MoveMut)
+    }
 }
 
 /// One entry of a closure's capture record. In a [`Closure`] the local is the body's local for the capture; in an
@@ -193,6 +202,8 @@ pub struct Capture {
     pub local: LocalId,
     pub mode: CaptureMode,
     pub ty: Ty,
+    /// A later use that required owning this capture at its declaration (CL2).
+    pub decided_by: Option<Span>,
 }
 
 /// A closure body and the capture record it takes.

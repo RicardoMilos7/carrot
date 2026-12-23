@@ -27,3 +27,56 @@ Do at least one baseline-versus-baseline run to assess noise, then compare paire
 than the fastest individual run. Phase timings can overlap when compilation runs in parallel. Do not treat
 a codegen-phase speedup as a runtime improvement; use `carrot bench benches/std` for runtime checks,
 and the matching conformance suites to check behavior.
+
+### Retained short strings
+
+`fixtures/short_string_retained.ct` keeps 400,000 separately owned short labels alive and reads them
+in a fixed permutation; neither compiler may skip storage or free each label inside the construction
+loop. Compile the same file with each compiler's release profile. On Linux, compare the prebuilt
+executables (CPU/wall time and peak resident memory) without including compilation:
+
+```sh
+python3 crates/carrot_bench/compare_programs.py ./old ./new \
+  crates/carrot_bench/fixtures/short_string_retained.stdout paired.json --rounds 9
+```
+
+On one shared x86-64 Linux runner (LLVM 23.1.9; main `e2687c6` versus the inline-string change),
+the medians for nine interleaved pairs were 22,400 → 11,648 KiB peak RSS and 22.75 → 11.94 ms CPU.
+The wall medians were 29.63 → 12.27 ms, but individual paired wall deltas ranged from −65.7% to
++4.6% under contention. These are measurements of this retained-short-label workload, not of all
+strings, generated programs or compiler throughput.
+
+### Native small-block churn (#2035)
+
+Build `fixtures/global_small_churn.ct` with both compilers in `--release`, then use
+`compare_programs.py MAIN NEW fixtures/global_small_churn.stdout results.json --rounds 9`.
+Each process performs 12 million black-boxed `Global` requests and matching sized releases
+across four size classes. The compiler-generated program, not compilation or a C approximation,
+is timed. On x86-64 Linux against main e2687c6, the medians were 55.70 → 47.01 ms CPU and
+55.99 → 47.55 ms elapsed; the median paired CPU change was −18.5% (range −26.1% to +30.1%).
+Median measured peak RSS was unchanged (11,648 KiB). This is a short, controlled churn
+fixture, not a general application speedup. `CARROT_RT_NOCACHE=1` allows comparisons on one
+binary too. The native object tests separately verify actual system calls avoided, per-bin limits,
+thread-exit cleanup, transfers, realloc compatibility and guard/scrub behavior.
+
+### Packed native records (#2035)
+
+`fixtures/packed_records.ct` fills and reads 750,000 records, each with a wide field between two
+bytes. Link it with `--release` using each compiler and compare the binaries with
+`compare_programs.py` and `fixtures/packed_records.stdout`. Against main e2687c6 on the same
+Linux x86-64 runner, each row occupied 24 → 16 bytes, while the equivalent explicitly `: C` row
+stayed 24 bytes. Over nine alternating pairs, peak RSS was 18,328 → 12,444 KiB (−32.1%); CPU
+medians were 19.97 → 16.55 ms (median paired change −18.3%, range −24.6% to −8.9%).
+The checksum was identical throughout. Already dense structs have no comparable space saving.
+
+### First build with shipped std/official archives (#2032)
+
+`python3 crates/carrot_bench/compare_shipped_archives.py /path/to/carrot results.json --rounds 5`
+compares two installations of the exact same compiler and real `semver` sources. Both have the
+same prechecked libraries; only one has the native archives. Each observation starts with a
+new, empty user and target cache, validates the SemVer result, requires a real codegen miss/hit
+for *both* std and semver in the expected mode, and verifies that the installed files did not
+change. On reproducible native linkers the executable must also match the source build byte for
+byte. Use `--release` for the Carrot release profile or `--direct` for the alternate archive policy.
+The output records all paired wall-clock samples, archive size, binary identity, and whether
+direct lowering actually ran. Do not compare a cold source build with an executable-cache hit.

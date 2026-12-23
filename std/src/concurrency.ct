@@ -154,11 +154,8 @@ TaskGroup<T> : Drop {
 }
 
 priv struct Request {
-    run: FnOnce(): (),
+    run: FnOnce(): () + Send,
 }
-
-// submit only enqueues owned closures whose captures and results satisfy Send.
-unsafe Request : Send {}
 
 /// The result of one submitted job.
 ///
@@ -229,7 +226,7 @@ WorkerPool {
     fn submit<R: Send, F: FnOnce(): R + Send>(&self, work: F): Option<Job<R>> {
         let output = Channel<R>.bounded(1)
         let reply = output.clone()
-        let run: FnOnce(): () = || {
+        let run: FnOnce(): () + Send = || {
             let _ = reply.send(work())
         }
         if self.queue.send(Request { run: run }).is_ok() {

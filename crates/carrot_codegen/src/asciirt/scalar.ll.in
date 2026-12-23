@@ -1,0 +1,19 @@
+; The common scalar completion path reads only valid bytes, regardless of vector width or alignment.
+define internal @I@ @carrot.@K@.tail(ptr %data, @I@ %len, @I@ %start) nounwind memory(argmem: read) {
+entry:
+  br label %loop
+loop:
+  %i = phi @I@ [ %start, %entry ], [ %next, %advance ]
+  %end = icmp eq @I@ %i, %len
+  br i1 %end, label %done, label %check
+check:
+  %ptr = getelementptr i8, ptr %data, @I@ %i
+  %byte = load i8, ptr %ptr, align 1
+  @STOP@
+  br i1 %high, label %done, label %advance
+advance:
+  %next = add nuw @I@ %i, 1
+  br label %loop
+done:
+  ret @I@ %i
+}

@@ -131,3 +131,147 @@ TypeMap {
         }
     }
 }
+
+// Unlike request-local AnySlot, every concrete inhabitant of this box is shareable.
+priv interface ThreadSlot requires Send + Sync {
+    fn address(&self): CPtr<u8>
+}
+
+priv struct ThreadHeld<T> {
+    value: T,
+}
+
+ThreadHeld<T> : ThreadSlot where T: Send + Sync {
+    fn address(&self): CPtr<u8> {
+        unsafe { (&self.value) as CPtr<T> as CPtr<u8> }
+    }
+}
+
+/// One shareable value per type, for server state rather than request-local extensions.
+/// Erasure preserves Send and Sync: a plain TypeMap cannot be converted into a SharedTypeMap.
+///
+/// ```
+/// let mut map = turnip.SharedTypeMap.new()
+/// map.insert(7)
+/// assert_eq(map.get<i32>(), Option.Some(7))
+/// assert(!map.contains<bool>())
+/// ```
+struct SharedTypeMap {
+    priv slots: List<any ThreadSlot>,
+}
+
+SharedTypeMap {
+    /// An empty map; it allocates nothing.
+    ///
+    /// ```
+    /// assert(turnip.SharedTypeMap.new().is_empty())
+    /// ```
+    fn new(): SharedTypeMap {
+        SharedTypeMap { slots: List<any ThreadSlot>.new() }
+    }
+
+    /// Whether nothing was inserted.
+    ///
+    /// ```
+    /// assert(turnip.SharedTypeMap.new().is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.slots.len() == 0
+    }
+
+    priv fn find<T>(&self): Option<usize> {
+        if implements<T, Send>() && implements<T, Sync>() {
+            for i in 0..self.slots.len() {
+                if self.slots[i].is<ThreadHeld<T>>() {
+                    return Option.Some(i)
+                }
+            }
+        }
+        Option.None
+    }
+
+    /// Stores `value`, replacing one of the same type.
+    ///
+    /// ```
+    /// let mut map = turnip.SharedTypeMap.new()
+    /// map.insert(1)
+    /// map.insert(2)
+    /// assert_eq(map.get<i32>(), Option.Some(2))
+    /// ```
+    fn insert<T>(&mut self, value: T) {
+        // The concrete instance must meet both markers before it can enter the erased list.
+        const assert(implements<T, Send>() && implements<T, Sync>(), "a shared map value must be Send + Sync")
+        if implements<T, Send>() && implements<T, Sync>() {
+            match self.find<T>() {
+                Option.Some(i) => self.slots[i] = ThreadHeld<T> { value },
+                Option.None => self.slots.push(ThreadHeld<T> { value }),
+            }
+        }
+    }
+
+    /// Whether a `T` is stored.
+    ///
+    /// ```
+    /// assert(!turnip.SharedTypeMap.new().contains<i32>())
+    /// ```
+    fn contains<T>(&self): bool {
+        self.find<T>().is_some()
+    }
+
+    /// Removes and returns the stored `T`.
+    ///
+    /// ```
+    /// let mut map = turnip.SharedTypeMap.new()
+    /// map.insert(3)
+    /// assert_eq(map.take<i32>(), Option.Some(3))
+    /// assert(!map.contains<i32>())
+    /// ```
+    fn take<T>(&mut self): Option<T> {
+        let Option.Some(i) = self.find<T>() else {
+            return Option.None
+        }
+        if implements<T, Send>() && implements<T, Sync>() {
+            match self.slots.remove(i).downcast<ThreadHeld<T>>() {
+                Option.Some(held) => Option.Some(held.value),
+                Option.None => Option.None,
+            }
+        } else {
+            Option.None
+        }
+    }
+
+    /// A clone of the stored `T`.
+    ///
+    /// ```
+    /// let mut map = turnip.SharedTypeMap.new()
+    /// map.insert(String.from("a"))
+    /// assert_eq(map.get<String>().unwrap().as_str(), "a")
+    /// ```
+    fn get<T: Clone>(&self): Option<T> {
+        match self.find<T>() {
+            Option.Some(i) => {
+                // The box is checked to hold a `ThreadHeld<T>`, whose address is that of its only field.
+                let pointer = unsafe { self.slots[i].address() as CPtr<T> }
+                Option.Some(unsafe { (*pointer).clone() })
+            }
+            Option.None => Option.None,
+        }
+    }
+
+    /// Runs `f` on the stored `T` without cloning it, or returns `None`.
+    ///
+    /// ```
+    /// let mut map = turnip.SharedTypeMap.new()
+    /// map.insert(String.from("abc"))
+    /// assert_eq(map.with<String, usize>(|s: &String|: usize { s.len() }), Option.Some(3))
+    /// ```
+    fn with<T, R>(&self, f: Fn(&T): R): Option<R> {
+        match self.find<T>() {
+            Option.Some(i) => {
+                let pointer = unsafe { self.slots[i].address() as CPtr<T> }
+                Option.Some(f(unsafe { &*pointer }))
+            }
+            Option.None => Option.None,
+        }
+    }
+}

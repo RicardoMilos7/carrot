@@ -1,16 +1,11 @@
-//@ compile-fail
-// A generic instance with a view argument is second-class, so it cannot be stored in a field (SC3, issue #67).
+//@ run
+//@ keep-run: The incremental frontend suite compiles this exact main separately; verify its native output too.
+//> 3
 
-struct Wrapper<T> {
-    value: T
-}
-
-struct Outer {
-    w: Wrapper<&i32> //~ E0120
-}
-
+struct Wrapper<T> { value: T }
+struct Outer { w: Wrapper<&i32> }
 fn main() {
-    let n = 3
-    let w = Wrapper { value: &n }
-    println(w.value.to_string())
+    let n: i32 = 3
+    let outer = Outer { w: Wrapper { value: &n } }
+    println((*outer.w.value).to_string())
 }

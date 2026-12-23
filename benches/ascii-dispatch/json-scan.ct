@@ -1,0 +1,33 @@
+// Exercise the real package parser and ownership of its results, not just the scanning primitive.
+use json
+
+fn main() {
+    let args = env.args()
+    let mut total: usize = 0
+    if args.len() > 1 && args[1].as_str() == "short" {
+        // Thousands of short keys/values exercise the scalar prefix with lots of input still left.
+        let earlier = "\"xyz\",".repeat(8191)
+        let text = format("[{}\"xyz\"]", earlier)
+        for _ in 0..24 {
+            let end = black_box(text.len())
+            let values = json.from_str<List<String>>(text[0..end]).unwrap()
+            total += black_box(values.len() + values[0].len() + values[values.len() - 1].len())
+        }
+    } else if args.len() > 1 && args[1].as_str() == "escaped" {
+        let body = "a\\n".repeat(8192)
+        let text = format("\"{}\"", body)
+        for _ in 0..48 {
+            let end = black_box(text.len())
+            total += black_box(json.from_str<String>(text[0..end]).unwrap().len())
+        }
+    } else {
+        // 1 MiB per pass: raw non-ASCII UTF-8 is legal JSON text and must not stop the scan.
+        let body = "aé€🎉012345".repeat(65536)
+        let text = format("\"{}\"", body)
+        for _ in 0..48 {
+            let end = black_box(text.len())
+            total += black_box(json.from_str<String>(text[0..end]).unwrap().len())
+        }
+    }
+    println("{total}")
+}

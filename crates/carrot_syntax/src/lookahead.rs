@@ -118,6 +118,10 @@ fn type_list_end(toks: &[Token], open: usize) -> Option<usize> {
                     return None;
                 }
             }
+            // Closure guarantees may appear inside a generic argument, e.g. List<Fn() + Send>.
+            // Do not admit ordinary arithmetic as a type token.
+            TokenKind::Plus if matches!(kind_at(toks, i + 1), Some(TokenKind::Ident(n)) if n == "Send" || n == "Sync") =>
+                {}
             kind if is_type_token(kind) => {}
             _ => return None,
         }

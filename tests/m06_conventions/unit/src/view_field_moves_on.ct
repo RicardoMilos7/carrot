@@ -1,0 +1,25 @@
+// A view field can be replaced while a view read through it is still used: that one borrows the text, not the field
+// (spec/memory-rules.md, RF3).
+struct Scanner {
+    text: str,
+    word: str,
+}
+
+Scanner {
+    fn step(&mut self, n: usize) {
+        self.word = self.text[0..n]
+        self.text = self.text[n..self.text.len()]
+    }
+}
+
+test "a view field can be replaced beside a view read through it" {
+    let source = "one two".to_string()
+    let mut scanner = Scanner { text: source.as_str(), word: "" }
+    scanner.step(3)
+    let first = scanner.word
+    scanner.step(1)
+    scanner.step(3)
+    assert_eq(first, "one")?
+    assert_eq(scanner.word, "two")?
+    assert_eq(scanner.text.len(), 0)?
+}

@@ -1,0 +1,17 @@
+//@ compile-fail
+
+fn pick_later(a: str, b: str, count: i32): str {
+    let mut result = a
+    let mut i = 0
+    loop {
+        if i >= count { return result }
+        result = b
+        i += 1
+    }
+}
+fn main() {
+    let mut source = String.from("loop")
+    let view = pick_later("first", source.as_str(), 2)
+    source = String.from("bad") //~ E0111
+    println(view)
+}

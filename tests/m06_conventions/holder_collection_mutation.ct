@@ -1,0 +1,16 @@
+//@ compile-fail
+
+fn main() {
+    let mut owner = String.from("one")
+    let mut values = List<str>.new()
+    values.push(owner.as_str())
+    let popped = values.pop().unwrap()
+    owner = String.from("two") //~ E0111
+    println(popped)
+
+    let mut key = String.from("k")
+    let mut map = Map<str, i32>.new()
+    map.insert(key.as_str(), 2)
+    key = String.from("q") //~ E0111
+    println(map.len().to_string())
+}

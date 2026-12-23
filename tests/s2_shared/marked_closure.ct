@@ -1,0 +1,20 @@
+//@ run
+//@ keep-run: exercises two real tasks crossing a shared, erased callback boundary
+//> 42,42,42
+
+struct Reader {
+    read: Fn(): i32 + Send + Sync,
+}
+
+fn just_read(f: Fn(): i32): i32 { f() }
+
+fn main() {
+    // The box and tasks keep the actual callback long after the construction expression.
+    let both = Shared.new(Reader { read: || 42 })
+    let a = both.clone()
+    let b = both.clone()
+    let first = task.spawn(|| (a.get().read)())
+    let second = task.spawn(|| (b.get().read)())
+    let send_only: Fn(): i32 + Send = || 42
+    println("{first.join()},{second.join()},{just_read(send_only)}")
+}

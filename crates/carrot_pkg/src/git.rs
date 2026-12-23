@@ -170,7 +170,7 @@ pub fn restore(url: &str, commit: &str, vendored: &Path) -> Result<PathBuf, Stri
     std::fs::create_dir_all(&parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     let tmp = parent.join(format!(".tmp-restore-{commit}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    if let Err(e) = crate::vendor::copy_tree(vendored, &tmp) {
+    if let Err(e) = crate::vendor::restore_tree(vendored, &tmp) {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(format!("cannot restore {url} at {commit} from {}: {e}", vendored.display()));
     }

@@ -189,7 +189,7 @@ program), `s2_io/unit/src/blocking_identifier`, `s2_io/blocking_outside_extern`,
 `std/src/net.ct` provides:
 
 ```
-struct SocketAddr                            // an IPv4 address and a port; parse, to_text, ip, port, octets
+struct SocketAddr                            // an IP address, port and IPv6 scope; parse, to_text, ip_addr, port, scope_id
 struct TcpListener { fn bind(str), bind_with_backlog(str, usize), accept(): (TcpStream, SocketAddr), local_addr(), close() }
 struct TcpStream { fn connect(str), connect_timeout(str, Duration), read, write, peer_addr, local_addr, set_read_timeout,
                     set_write_timeout, set_nodelay, shutdown_read, shutdown_write, close }
@@ -242,10 +242,14 @@ fn lookup_host(host: str, port: u16): Result<List<SocketAddr>, IoError>
   `NetworkUnreachable`, and `HostUnreachable` (ERR11), and the code tables map the Unix `errno` values and the Winsock
   codes to them. A failure `std` detects itself (an unparsable address, a timeout) stores `os_code: Option.None`.
 
-Limits: **IPv4 only**. `SocketAddr` holds four bytes, `lookup_host` returns IPv4 addresses, and a name with only IPv6
-answers is `NotFound`. IPv6 is a later item; the address type and the primitives are shaped so it can be added
-without changing the socket surface. The additive `Ipv4Addr`, `Ipv6Addr`, `IpAddr`, and CIDR prefix value types in
-`std.net` (`spec/stdlib.md`, issue #1787) are pure address/prefix values and do not change these socket APIs.
+Sockets accept IPv4 and bracketed IPv6 endpoints, including numeric link-local scope IDs
+(`[fe80::1%12]:443`). A wildcard IPv6 listener is **IPv6-only** on every target: bind
+`[::]:port` and `0.0.0.0:port` separately to serve both families. `SocketAddr.ip_addr()`
+retains the family; its legacy `ip()` and `octets()` are IPv4-only. Numeric origins are
+never silently truncated or mapped to IPv4. A hostname can resolve to either family. A single
+named bind prefers a usable IPv4 result for compatibility, but also accepts IPv6-only names;
+UDP sends resolve names to the bound socket’s family. The empty bind host (`:0`) is an
+IPv4 wildcard; use `[::]:0` for the IPv6 wildcard.
 
 Tests: `std/src/net.ct` (`tcp echo`, issue #225: a server task, a client task, one echo; `tcp messages`: 200 messages
 each way; `tcp read timeout`, `tcp refused`, `scope borrows listener`, `connect timeout`, `udp exchange`),
@@ -256,7 +260,7 @@ each way; `tcp read timeout`, `tcp refused`, `scope borrows listener`, `connect 
 
 `lookup_host` runs `getaddrinfo` on the helper pool (`offload`). The resolver may take hundreds of milliseconds or
 block on a broken DNS server; running it on a worker would stall the pool. The primitive
-`__dns_lookup(host) -> Result<String, i32>` returns one `a.b.c.d` per line, and `std` builds the `List<SocketAddr>`
+`__dns_lookup(host) -> Result<String, i32>` returns one numeric IPv4 or IPv6 address per line, and `std` builds the `List<SocketAddr>`
 with the caller's port. The first address is the preferred one. A failure carries the resolver's code (`EAI_*` on
 Unix, `WSAHOST_NOT_FOUND` and friends on Windows), and an empty answer is `NotFound`. The primitive is impure: a
 Compile-time evaluation that reaches it is E0224.
@@ -405,3 +409,8 @@ socket`), and `s2_io/stress_connections` with `std.net` waiting through `wait_re
 | IO6 | `std/src/net.ct` (`lookup host parks`) |
 | IO7 | `std/src/time.ct`, `std/src/channel.ct` (`select watchdog`) |
 | IO9 | `std/src/reactor.ct` (the `wait ready` and `as raw fd` tests), `std/src/net.ct`, `s2_io/stress_connections` |
+
+An active task wait budget caps socket readiness waits, even when a stream was created without a timeout. It
+does not close the socket. A driver that abandoned a partially read protocol message must discard its connection:
+the database packages retire the stream and the pool may open a replacement. A libc name lookup, a blocking
+foreign call, a CPU loop or an already performed side effect cannot be undone by this mechanism.

@@ -56,7 +56,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 Ty::Struct(_) | Ty::Tuple(_) => {
                     let t = self.llvm_ty(&ty).expect("an aggregate has a type").into_struct_type();
                     let index = path[i];
-                    ptr = self.builder.build_struct_gep(t, ptr, index as u32, "").map_err(llvm_err)?;
+                    ptr =
+                        self.builder.build_struct_gep(t, ptr, self.physical_index(&ty, index), "").map_err(llvm_err)?;
                     ty = self.field_tys(&ty)[index].clone();
                     i += 1;
                 }

@@ -22,6 +22,12 @@ struct DevArgs : Args, Deserialize {
     #[Positional(help: "Arguments of the application, after `--`")] args: List<String>,
 }
 
+struct ServeArgs : Args, Deserialize {
+    #[Positional(help: "The already built server executable")] program: String,
+    #[Arg(help: "Stop when standard input ends (for scripts and editors)")] exit_on_stdin_close: bool,
+    #[Positional(help: "Arguments of the server, after `--`")] args: List<String>,
+}
+
 struct RoutesArgs : Args, Deserialize {
     #[Arg(help: "Print the answer as JSON")] json: bool,
 }
@@ -53,6 +59,7 @@ struct CompletionArgs : Args, Deserialize {
 enum Sub : Args, Deserialize {
     #[Command(about: "Start a new project")] New(NewArgs),
     #[Command(about: "Build, run, and restart on every change")] Dev(DevArgs),
+    #[Command(about: "Run a server and restart it after a failure")] Serve(ServeArgs),
     #[Command(about: "List every route")] Routes(RoutesArgs),
     #[Command(about: "Print the OpenAPI document of the application")] Openapi(OpenapiArgs),
     #[Command(about: "Add a controller, service, job, migration, layer, or test")] Make(MakeArgs),
@@ -196,6 +203,7 @@ priv fn dispatch(command: Sub): Result<(), String> {
                 exit_on_stdin_close: args.exit_on_stdin_close,
             },
         ),
+        Sub.Serve(args) => serve.run(args.program.as_str(), &args.args, args.exit_on_stdin_close),
         Sub.Routes(args) => routes(&args),
         Sub.Openapi(args) => openapi(&args),
         Sub.Make(args) => print_made(&make.make(&here()?, args.kind.as_str(), args.name.as_str(), args.force)?),
@@ -225,6 +233,7 @@ test "the help lists every command" {
     for name in [
         "new",
         "dev",
+        "serve",
         "routes",
         "openapi",
         "make",

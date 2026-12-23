@@ -162,7 +162,7 @@ impl FnCx<'_> {
             if pattern_has_binding(pattern) { self.own_scrutinee_temp(value) } else { (value, None) };
         let owned = self.owns_scrutinee(&scrutinee);
         self.scopes.push(Default::default());
-        let pat = self.pattern_on(pattern, written, &scrutinee.ty, owned);
+        let pat = self.pattern_on(pattern, written, &scrutinee, owned);
         // A pattern that always matches never ends the loop, so it is refused. `let ... else` refuses an `else` on
         // such a pattern the same way.
         if self.exhaustive(&scrutinee.ty, &[&pat]) {
@@ -472,6 +472,7 @@ impl FnCx<'_> {
             return Self::with_label(label, mk(kind, Ty::Unit, span));
         }
         // `for` borrows the collection, so its elements are read-only views.
+        self.scrutinee_mutable = false;
         let pat = self.pattern(pattern, &elem, false);
         if !self.exhaustive(&elem, &[&pat]) {
             self.report_non_exhaustive(
@@ -542,7 +543,7 @@ impl FnCx<'_> {
         for arm in arms {
             self.scopes.push(Default::default());
             let pat = match &arm.pattern {
-                Some(p) => self.pattern_on(p, written, &scrutinee.ty, owned),
+                Some(p) => self.pattern_on(p, written, &scrutinee, owned),
                 None => Pat::Wild,
             };
             let guard = arm.guard.as_ref().map(|g| {
@@ -805,7 +806,7 @@ impl FnCx<'_> {
             if pattern_has_binding(pattern) { self.own_scrutinee_temp(value) } else { (value, None) };
         let owned = self.owns_scrutinee(&scrutinee);
         self.scopes.push(Default::default());
-        let pat = self.pattern_on(pattern, written, &scrutinee.ty, owned);
+        let pat = self.pattern_on(pattern, written, &scrutinee, owned);
         let (then, other, ty) = match else_expr {
             Some(e) => {
                 let (then, then_ty) = self.block(then_block, expect);

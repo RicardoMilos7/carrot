@@ -89,6 +89,7 @@ name = "carrot_codegen"
 version = "0.11.0"
 dependencies = [
  "carrot_check",
+ "carrot_ctlib",
  "carrot_diag",
  "carrot_interp",
  "carrot_sema",
@@ -160,6 +161,7 @@ dependencies = [
  "crc32fast",
  "libc",
  "miniz_oxide",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

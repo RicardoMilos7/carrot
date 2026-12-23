@@ -19,6 +19,8 @@ on:
       - 'packages/window_handles/**'
       - 'tests/radish_mobile/**'
       - 'tests/check_mobile_compiler.py'
+      - 'tests/check_mobile_archives.py'
+      - 'tests/check_portable_archives.py'
   push:
     branches: [main]
     paths:
@@ -38,6 +40,8 @@ on:
       - 'packages/window_handles/**'
       - 'tests/radish_mobile/**'
       - 'tests/check_mobile_compiler.py'
+      - 'tests/check_mobile_archives.py'
+      - 'tests/check_portable_archives.py'
   workflow_dispatch:
 
 permissions:
@@ -128,6 +132,7 @@ jobs:
         run: |
           ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           python3 tests/check_mobile_compiler.py --carrot "$CARROT" --llvm-bin "$ndk_bin" --ndk "$ndk_bin"
+          python3 tests/check_mobile_archives.py --carrot "$CARROT" --llvm-bin "$ndk_bin" --ndk-bin "$ndk_bin"
       - name: Build and verify the ARM64 APK for physical Android
         run: |
           fixture=packages/radish/examples/mobile-counter
@@ -209,6 +214,7 @@ jobs:
       - name: Check mobile objects and Xcode linkage
         run: |
           python3 tests/check_mobile_compiler.py --carrot "$CARROT" --llvm-bin "$LLVM_SYS_231_PREFIX/bin" --xcode
+          python3 tests/check_mobile_archives.py --carrot "$CARROT" --llvm-bin "$LLVM_SYS_231_PREFIX/bin" --xcode
       - name: Build and launch the fixture in iOS Simulator
         run: |
           mkdir -p "$RUNNER_TEMP/radish-mobile-results"

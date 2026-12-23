@@ -1,4 +1,5 @@
-// SHA-224 and SHA-256 (FIPS 180-4), in pure Carrot. Not constant time with respect to the message length, which is
+// SHA-224 and SHA-256 (FIPS 180-4), in pure Carrot, except that whole blocks go to the CPU's SHA instructions when it
+// has them (`spec/cpu.md`, CPU6). Not constant time with respect to the message length, which is
 // public in every use here; the compression function has no secret-dependent branches or table lookups.
 
 priv static SHA256_K: [u32; 64] = [
@@ -185,10 +186,9 @@ Sha256 {
                 self.used = 0
             }
         }
-        while pos + 64 <= data.len() {
-            compress(&mut self.h, data[pos..pos + 64])
-            pos = pos + 64
-        }
+        let blocks = (data.len() - pos) / 64 * 64
+        compress(&mut self.h, data[pos..pos + blocks])
+        pos = pos + blocks
         while pos < data.len() {
             self.buf[self.used] = data[pos]
             self.used = self.used + 1
@@ -243,8 +243,22 @@ priv fn round(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, kw
     (d.wrapping_add(t1), t1.wrapping_add(s0).wrapping_add(majority))
 }
 
-// The compression function over one 64-byte block.
-priv fn compress(state: &mut [u32; 8], block: [u8]) {
+// The compression function over each 64-byte block of `blocks`.
+priv fn compress(state: &mut [u32; 8], blocks: [u8]) {
+    let (next, done) = __sha256_blocks(*state, blocks, 1)
+    *state = next
+    compress_portable(state, blocks[done..blocks.len()])
+}
+
+priv fn compress_portable(state: &mut [u32; 8], blocks: [u8]) {
+    let mut at: usize = 0
+    while at < blocks.len() {
+        compress_block(state, blocks[at..at + 64])
+        at = at + 64
+    }
+}
+
+priv fn compress_block(state: &mut [u32; 8], block: [u8]) {
     let chunk = block[0..64]
     let mut w: [u32; 64] = [0; 64]
     for t in 0..(16 as usize) {
@@ -416,6 +430,26 @@ test "an incremental hash equals the one-shot hash, however the input is split" 
         assert_eq(h.finish(), whole)?
     }
     assert_eq(whole.to_hex().as_str(), "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592")?
+}
+
+test "the CPU's instructions and the portable code give the same state" {
+    let mut data = List<u8>.new()
+    for i in 0..(1040 as usize) {
+        data.push((i * 7 + i / 5) as u8)
+    }
+    for count in 0..(17 as usize) {
+        for from in 0..(9 as usize) {
+            let blocks = data[from..from + count * 64]
+            let mut fast = Sha256.new().h
+            let mut plain = Sha256.new().h
+            compress(&mut fast, blocks)
+            compress_portable(&mut plain, blocks)
+            assert(fast == plain)?
+            let (same, none) = __sha256_blocks(fast, blocks, 0)
+            assert(same == plain)?
+            assert_eq(none, 0)?
+        }
+    }
 }
 
 test "the hasher's sizes" {

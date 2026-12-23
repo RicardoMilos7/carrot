@@ -10,7 +10,7 @@ use value.{Context, Value}
 
 priv struct Function {
     name: String,
-    call: Fn(&List<Value>): Result<Value, String>,
+    call: Fn(&List<Value>): Result<Value, String> + Send + Sync,
 }
 
 /// A set of named templates and the settings they are rendered with.
@@ -61,7 +61,8 @@ Environment {
     }
 
     /// Adds a function templates call as `name(a, b)`. Its `Err` fails the render at the call. A function of that
-    /// name is replaced.
+    /// name is replaced. Registered functions must be Send + Sync: compiled environments may render
+    /// on multiple tasks. Capture owned data or a Shared<Mutex<T>> for mutable state.
     ///
     /// ```
     /// # use template
@@ -71,7 +72,7 @@ Environment {
     /// })
     /// assert_eq(env.render_str("{{{{ twice(\"a\") }}}}", &template.Context.new()).unwrap(), String.from("aa"))
     /// ```
-    fn function(&mut self, name: str, call: Fn(&List<Value>): Result<Value, String>) {
+    fn function(&mut self, name: str, call: Fn(&List<Value>): Result<Value, String> + Send + Sync) {
         let added = Function { name: name.to_string(), call }
         for i in 0..self.functions.len() {
             if self.functions[i].name.as_str() == name {

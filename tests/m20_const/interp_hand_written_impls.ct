@@ -1,0 +1,114 @@
+//@ run
+//> 10112111 11141 952 true true
+//> 10112111 11141 952 true true
+
+// Compile-time evaluation calls the `Clone`, `Eq`, `Ord`, and `Hash` a type writes by hand, exactly as compiled code
+// does (spec/derives.md, issues #918 and #1191): each line is evaluated by the compiler, then by the program.
+
+struct Tag : Copy {
+    id: i32,
+}
+
+Tag : Clone {
+    fn clone(self): Tag {
+        Tag { id: self.id + 1 }
+    }
+}
+
+// Equal, and hashed, by `id` alone.
+struct Key {
+    id: i32,
+    note: i32,
+}
+
+Key : Eq {
+    fn eq(&self, other: &Key): bool {
+        self.id == other.id
+    }
+}
+
+Key : Hash {
+    fn hash_from(&self, state: u64): u64 {
+        self.id.hash_from(state)
+    }
+}
+
+// Larger numbers come first.
+struct Rank : Clone {
+    n: i32,
+}
+
+Rank : Ord {
+    fn lt(&self, other: &Rank): bool {
+        self.n > other.n
+    }
+}
+
+struct Pair : Eq {
+    left: Option<Key2>,
+    right: i32,
+}
+
+struct Key2 : Copy {
+    id: i32,
+    note: i32,
+}
+
+Key2 : Eq {
+    fn eq(self, other: Key2): bool {
+        self.id == other.id
+    }
+}
+
+fn cloned(): i32 {
+    let tags = List.from([Tag { id: 10 }, Tag { id: 20 }])
+    let copy = tags.clone()
+    let mut extended = List<Tag>.new()
+    extended.extend_from_slice(tags.as_slice())
+    let one = Option.Some(tags[0])
+    tags[0].clone().id + copy[1].id * 100 + extended[0].id * 10000 + one.clone().unwrap().id * 1000000
+}
+
+fn looked_up(): i32 {
+    let mut m = Map<Key, i32>.new()
+    m.insert(Key { id: 1, note: 5 }, 40)
+    m.insert(Key { id: 1, note: 6 }, 41)
+    let keys = List.from([Key { id: 7, note: 0 }])
+    let mut out = m.len() as i32 * 100
+    out = out + *m.get(&Key { id: 1, note: 9 }).unwrap()
+    if m.contains_key(&Key { id: 1, note: 10 }) && keys.contains(&Key { id: 7, note: 3 }) {
+        out = out + 1000
+    }
+    m.remove(&Key { id: 1, note: 11 })
+    if m.is_empty() {
+        out = out + 10000
+    }
+    out
+}
+
+fn sorted(): i32 {
+    let mut ranks = List.from([Rank { n: 2 }, Rank { n: 9 }, Rank { n: 5 }])
+    ranks.sort()
+    ranks[0].n * 100 + ranks[1].n * 10 + ranks[2].n
+}
+
+fn compared(): bool {
+    let a = Pair { left: Option.Some(Key2 { id: 1, note: 2 }), right: 3 }
+    let b = Pair { left: Option.Some(Key2 { id: 1, note: 4 }), right: 3 }
+    a == b && !(a != b) && Rank { n: 3 } < Rank { n: 1 }
+}
+
+fn hashed(): bool {
+    Key { id: 3, note: 1 }.hash() == Key { id: 3, note: 2 }.hash()
+}
+
+const CLONED: i32 = cloned()
+const LOOKED_UP: i32 = looked_up()
+const SORTED: i32 = sorted()
+const COMPARED: bool = compared()
+const HASHED: bool = hashed()
+
+fn main() {
+    println("{CLONED} {LOOKED_UP} {SORTED} {COMPARED} {HASHED}")
+    println("{cloned()} {looked_up()} {sorted()} {compared()} {hashed()}")
+}

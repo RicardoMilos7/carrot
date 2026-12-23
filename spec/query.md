@@ -35,7 +35,7 @@ the compiler already computed.
 | `parse(file)` | the file's text | the syntax tree and its syntax diagnostics |
 | `type_check(item)` | the item's identity, the text of its declaration span, the declaration fingerprint, the pass chain | the typed function or constant, its diagnostics, its closures, its instantiation requests, and the registry changes it made |
 | memory checks of a body | the body cache entry it came from, the program fingerprint, the summaries of its callees | its return-origin summaries pass by pass, its moves and ownership events, and its diagnostics |
-| compile-time evaluation | none: the whole program | the evaluated program |
+| compile-time evaluation | declaration context, typed initializer/condition, executed function bodies, already-evaluated supported constants, target and evaluation options | successful bounded value and the functions the interpreter ran |
 | `diagnostics()` | every file | every diagnostic, in the order the batch compiler reports them |
 
 **QL2. Granularity.** A file's parse is keyed by its text. A function or constant body is keyed by the text of its
@@ -67,14 +67,13 @@ full. `crates/carrot_query/tests/incremental.rs` shows a body edit checking that
 checking an unchanged caller again, and a kept error moving with its function; the equivalence test (QL4) compares
 every step with a fresh database.
 
-Compile-time evaluation (`carrot_interp`) is a whole-program pass on every analysis: it rewrites the program. It is
+Compile-time evaluation (`carrot_interp`) walks each accepted program to rewrite it. Eligible roots reuse results (QL14). It is
 measured by the benchmark (`QL9`), and it is cheap next to a cold analysis on the packages the tests use. It does not
 repeat the work for a library (`spec/ctlib.md`, CL11): a constant of `std` or an official package is evaluated only
 when an evaluation reads it, unless the caller sets `Options::every_const`, as the driver does for a command that
 generates code. Neither do the memory checks: a library's bodies passed them when it was checked.
 
-The other documented limit: a declaration edit rechecks every body, because type and function ids are baked into the
-typed tree. A body edit rechecks one body.
+On a declaration edit, the strict cache still checks bodies containing untracked types, effects or resolution paths. The relocatable query in QL15 can instead reuse scalar code whose dependency evidence survives the edit; it never reuses a borrowed-return or mutation summary merely because a function name matches.
 
 ## Parity
 
@@ -271,13 +270,13 @@ which hold everything else, are kept in `libraries/` in the same places, under k
 **QL13. The memo between processes** (issue #1487). `carrot build`, `run`, `check`, `test`, `bench`, `fuzz`, `debug`,
 and `lint` keep the memo in a file, so the next command checks only what an edit changed. The commands that only
 read a package (`fix`, `doc`, `expand`, `asm`, and `bloat`) neither read nor write it. `lint` also keeps its own
-module-level findings cache beside the memo (`spec/lint.md`, LN54). There is no daemon: a process reads the file,
+module-level findings cache beside the memo (`spec/lint.md`, LN54). The ordinary one-shot path reads the file,
 and replaces it when it is done. `Options::keep_in` names the file; the database then serves one analysis.
 
 - **What is kept.** For the entry package and the dependencies that no library holds (`spec/ctlib.md`): the text and the
   syntax tree of each file, each checked function and constant body, and the results of its memory checks. The keys are
   the ones of QL2 and QL3, so a hit means what it means in one process. Libraries have their own cache (QL11, CL13), and
-  compile-time evaluation runs on every analysis (QL3).
+  eligible successful compile-time roots are kept too (QL14).
 - **Reuse.** A file whose text is the one its tree was made from is not parsed. For a file that changed, the old and the
   new text give the edit, and the kept bodies and results move across it: offsets in a body are relative to its
   declaration, and a body that the edit touches is dropped. A body that holds a line or a column number (a trace frame,
@@ -300,6 +299,11 @@ and replaces it when it is done. `Options::keep_in` names the file; the database
   the run that fixes it reuses what was kept. A file that cannot be written is not an error. After 256 runs that each
   continued the same file the bodies are checked again, which drops the strings that edits left behind.
 
+When an editor supplies a new buffer after a disk restore, a new checkpoint pairs its actual text with the newly
+parsed tree, never the older tree. A result from another database or from before an outstanding edit cannot
+overwrite a checkpoint. Restored body and ownership records may copy their encoded bytes only when the new writer
+continues the exact same string table; otherwise their values are re-encoded in the new table.
+
 Under `-v`, the `check bodies` line counts the bodies that were checked and the ones that were kept.
 
 Tests: `crates/carrot_query/tests/keep.rs` (each rule above), the equivalence test (QL4), and
@@ -314,3 +318,88 @@ cargo test -p carrot_driver --test parity   every failing conformance test, libr
 cargo bench -p carrot_bench -- query        the keystroke benchmark
 cargo bench -p carrot_bench -- --smoke      the CI guard, including the incremental path
 ```
+
+
+**QL14. Pure compile-time results.** Incremental analysis may replay a successful bounded initializer or condition
+whose typed expression, evaluated callees and already-materialized inputs still match. Replay preserves the list of
+functions evaluated at compile time. Failed results, lazy reads that computed another constant during this evaluation,
+and closures are not memoized. Eligible values include scalars, text, tuples and records, enum variants, arrays,
+lists and insertion-ordered maps, with exact floating-point bits. Each retained value is limited to 16 KiB, 1,024
+nodes and 16 levels below the root; larger values or any value with a place, heap identity or iterator are interpreted.
+Already-materialized reads are verified by their exact encoded contents. After a declaration edit, a separate positive
+proof can reuse roots restricted to structural scalar/tuple/array operations and already-validated direct calls. A
+metadata-dependent computation (such as a record size), or an unaccounted callee, is always interpreted in the new context. Short evaluations may be rerun instead of stored. A changed target, overflow/assertion
+policy, or step budget cannot inherit a success from another context. When the query budget is exhausted or the
+incremental file is absent, damaged, or incompatible, normal interpretation is the fallback.
+
+Built-in `Debug`, `Serialize` and `Deserialize` generate ordinary implementation source. A bounded
+query can reuse the parse of that exact generated text after unrelated declarations change, even
+across processes. It reattaches every generated span to the *current* derive site; attribute
+validation, name resolution, type checking and diagnostics still run on the current program.
+Another generated field, variant or serialization policy is another key, not a match. A derive with
+too little work to cache, an oversized impl, a saturated budget or incompatible `.ctincr` takes
+the normal parser. The table retains at most 128 entries / 1 MiB per database (source keys and trees
+combined), and a zero retention budget bypasses it. This is not a cache of arbitrary user macros.
+
+**QL15. Stable identities on declaration edits.** A plain non-generic free function can keep its checked body across unrelated additions, removals and reorderings: free functions, imports, scalar-field structs/enums, simple type aliases, constants and unannotated interface or implementation declarations. Its body may use scalar operations, direct calls (including import aliases), plain record field reads, simple locals, and named scalar literal constants. Entries cover the exact function text and qualified identity, package/edition/target, each resolved callee and its signature, each referenced literal constant, and the ownership, field/variant layout and visibility of each nominal type. An unqualified local binding additionally depends on its name not becoming a global constant pattern. On replay, function and constant slots and nominal types in every local, return and expression are rebound by qualified identity. Source positions are relocated to the current declaration.
+
+A free function that only forwards a named primitive reference also keeps its portable typed body.
+This preserves the type check, not the old return-origin or mutation summary: memory checking
+still propagates a changed callee summary through every affected forwarding call before accepting
+any caller's borrows. Opaque accesses and compound borrowed types take the strict path.
+
+The checksummed incremental file keeps up to 512 bodies of at most 32 KiB. Changed dependencies invalidate their consumers. When resolution may consult an untracked impl, derive, generated code, embedded file, non-literal constant, registry entry, or memory summary, the ordinary strict cache and full checks remain the fallback. No diagnostics, closures or source-line values are replayed through this path. An unavailable or corrupt proof is a miss, never an error or permission to ignore a diagnostic.
+
+Checks: `carrot_query/tests/incremental.rs` (typed programs against fresh analysis across type/const slot renumbering, import retargeting, namespace collisions, signature/layout edits and transitive origin changes); `carrot_query/tests/keep.rs` (disk replay); generated fresh-equivalence suite.
+
+### Resident analysis protocol (QL16, initial implementation)
+
+`carrot daemon serve --stdio` accepts bounded UTF-8 JSON lines, one request and one reply per line. `hello`
+returns the compiler identity and protocol version. `analyze` requires that version, an absolute source/package
+path, and a request ID; `mode` selects `check` or `test` analysis (not execution). Replies report diagnostics,
+revision and parse/body reuse counters. Each request reloads the package graph, compares its structure, refreshes
+all disk source text, and rebuilds the database if module/package identity changes. A daemon retains the two
+most recently analyzed entry roots, with one graph/configuration per root. Switching roots checkpoints the
+previous successful revision and releases its complete typed output; eviction keeps the ordinary disk memo.
+`retain_bodies` (0–40000, default 40000) is the **combined** checked-body budget, divided between the resident
+databases. The result exposes `resident_workspaces` and `resident_bodies` counts. A parked graph is refreshed
+from disk before reuse; a failed/expired analysis stops that root from advertising its old checkpoint.
+`timeout_ms` (0–120000) cancels query execution cooperatively at compiler boundaries.
+Zero timeout declines analysis immediately; a timed-out request publishes no successful analysis. These limits
+are not hard process-memory or I/O deadlines. Each request starts with a fresh timer and budget, so a late
+cancellation cannot affect the next request. `stop` ends the service. There is no network listener.
+
+On Unix, `carrot daemon start`, `status`, `stop`, `serve`, `check PATH` and `test-check PATH` use a local
+socket in the owner-only `CARROT_HOME/daemon` directory. Multiple clients are served serially; malformed or oversized
+requests are refused. On Windows those same commands use a local, byte-mode named pipe scoped to the current
+user SID and canonical `CARROT_HOME`. Its protected access list allows only that SID, the kernel rejects remote clients,
+and the client checks the kernel-reported pipe owner before sending source paths or commands. Local read/write
+operations have deadlines. Unlike a socket file, the named endpoint disappears when the process exits.
+The stdio mode remains available for embedding. With `CARROT_DAEMON=1`, ordinary Unix and Windows
+`carrot check` accepts a source-only package (including `.`) or an absolute standalone file. The client
+resolves the selected profile, jobs, test mode and lockfile before asking the daemon. This includes
+`--tests`, `--lib`, `--locked`, `--offline`, and the default feature set. Explicit cross targets, workspace
+or binary selection, custom feature requests, special diagnostic reports, build scripts and foreign-tool
+inputs take the ordinary path. An absent, incompatible or refusing daemon is not a failed check.
+With the opt-in enabled, watch checks issue those requests from the watch process without forking
+another compiler on every edit. Other watched commands still follow the ordinary build or test path.
+
+The optional `verdicts` method reads an ordered batch of up to 256 test-receipt keys for one absolute
+package/workspace path. Each key is a pair of lowercase 64-digit identity and policy/cone digests; the
+result contains exactly one boolean per pair, in input order. The compiler, protocol, and local configuration
+must agree (including `CARROT_TARGET_DIR`). It never runs tests or accepts a client-supplied passing result.
+A pass requires both the current marker and immutable receipt to still match on disk; a previous in-memory
+lookup cannot revive a revoked pass. The ordinary CLI persists each verdict immediately. An unavailable,
+incompatible, malformed, or timed-out reply falls back to the same local receipt lookup.
+
+A `checkpoint` request for the current root and compatible configuration returns a key, not an arbitrary
+filesystem path. Only a successful revision can be exported. The daemon writes it in its own versioned cache
+and writes each unchanged revision at most once while that entry remains present. Build, run and test prefer
+existing local artifacts and package memos. If the ordinary compile would start cold and the daemon already
+analyzed this source-only program, its frontend can seed from that snapshot. Code generation, linking, executing
+a program, and deciding/executing tests still happen in their normal client paths. A handoff is not a test result.
+The integrated `carrot lsp` may likewise seed a new project database; unsaved buffers are applied locally
+and are never sent to the daemon. A differing mode can share matching syntax but not its checked bodies.
+The reader checks compiler identity, exact source text, target/profile and semantic shape before reuse.
+Changed text is rechecked, and damaged or missing state is an ordinary cold miss. `CARROT_INCREMENTAL=0`
+disables the on-disk handoff. The daemon also checkpoints on normal shutdown or when switching workspaces.

@@ -828,6 +828,12 @@ pub(crate) fn write_report(
 /// Entry point for `carrot profile` (`spec/profile.md`, PF1).
 pub(crate) fn run(rest: &[String]) -> ExitCode {
     let mut target: Option<PathBuf> = None;
+    let mut static_mode = false;
+    let mut static_json = false;
+    let mut max_checks = None;
+    let mut baseline: Option<PathBuf> = None;
+    let mut max_extra_checks = None;
+    let mut sampling_flag = None;
     let mut freq: u32 = 999;
     let mut format = OutputFormat::Svg;
     let mut output: Option<PathBuf> = None;
@@ -865,7 +871,40 @@ pub(crate) fn run(rest: &[String]) -> ExitCode {
                 .ok_or_else(|| crate::cli::usage_error("profile", &format!("`{flag}` requires a value")))
         };
         let key = a.split_once('=').map(|(k, _)| k).unwrap_or(a.as_str());
+        if matches!(key, "--freq" | "--format" | "--bench" | "--test" | "--perf-data") {
+            sampling_flag = Some(key);
+        }
         match key {
+            "--static" | "--json" => {
+                if a != key {
+                    return crate::cli::usage_error("profile", &format!("`{key}` takes no value"));
+                }
+                if key == "--static" {
+                    static_mode = true;
+                } else {
+                    static_json = true;
+                }
+            }
+            "--baseline" => {
+                baseline = match next_val(key, &mut i) {
+                    Ok(path) if !path.is_empty() => Some(PathBuf::from(path)),
+                    Ok(_) => return crate::cli::usage_error("profile", "`--baseline` needs a JSON report path"),
+                    Err(c) => return c,
+                };
+            }
+            "--max-checks" | "--max-extra-checks" => {
+                let v = match next_val(key, &mut i) {
+                    Ok(v) => v,
+                    Err(c) => return c,
+                };
+                match v.parse::<u64>() {
+                    Ok(n) if key == "--max-checks" => max_checks = Some(n),
+                    Ok(n) => max_extra_checks = Some(n),
+                    Err(_) => {
+                        return crate::cli::usage_error("profile", &format!("`{key}` needs a nonnegative integer"));
+                    }
+                };
+            }
             "--freq" => {
                 let v = match next_val("--freq", &mut i) {
                     Ok(v) => v,
@@ -981,6 +1020,21 @@ pub(crate) fn run(rest: &[String]) -> ExitCode {
         i += 1;
     }
 
+    if !static_mode && (static_json || max_checks.is_some() || baseline.is_some() || max_extra_checks.is_some()) {
+        return crate::cli::usage_error(
+            "profile",
+            "`--json`, `--max-checks`, `--baseline` and `--max-extra-checks` require `--static`",
+        );
+    }
+    if max_extra_checks.is_some() && baseline.is_none() {
+        return crate::cli::usage_error("profile", "`--max-extra-checks` requires `--baseline` to compare against");
+    }
+    if static_mode && (sampling_flag.is_some() || !program_args.is_empty()) {
+        return crate::cli::usage_error(
+            "profile",
+            "`--static` does not run the program and cannot use sampling options or program arguments",
+        );
+    }
     if bench.is_some() && test.is_some() {
         return crate::cli::usage_error("profile", "`--bench` and `--test` cannot be used together");
     }
@@ -1014,11 +1068,16 @@ pub(crate) fn run(rest: &[String]) -> ExitCode {
         (None, true) => Some("release".to_string()),
         (None, false) => None,
     };
-    let profile =
-        match crate::profile::resolve_for_command("profile", &target, requested.as_deref(), "profiling", opt_level) {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
+    let profile = match crate::profile::resolve_for_command(
+        "profile",
+        &target,
+        requested.as_deref(),
+        if static_mode { "dev" } else { "profiling" },
+        opt_level,
+    ) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
 
     let dir = match TempDir::new() {
         Ok(d) => d,
@@ -1034,19 +1093,21 @@ pub(crate) fn run(rest: &[String]) -> ExitCode {
     } else {
         crate::EntryMode::Build
     };
+    let static_path = dir.path.join("checks.json");
+    let emit = crate::emit::Emit { skip_link: true, safety_report: Some(static_path.clone()), ..Default::default() };
     let options = CompileOptions {
         profile,
-        debug: true,
+        debug: !static_mode,
         profile_alloc: false,
-        profile_cpu: true,
+        profile_cpu: !static_mode,
         strip: false,
         lto: false,
         pgo_generate: false,
         pgo_use: None,
         emit_ir: None,
-        emit: None,
+        emit: static_mode.then_some(&emit),
         check_only: false,
-        incremental: true,
+        incremental: !static_mode,
         link_libs: &[],
         mode,
         diagnostics: &diagnostics,
@@ -1062,6 +1123,24 @@ pub(crate) fn run(rest: &[String]) -> ExitCode {
         fuzz_target: None,
         verbose: false,
     };
+    if static_mode {
+        if let Err(code) = compile(&target, &dir.path, None, &options) {
+            return code;
+        }
+        return crate::static_profile::finish(
+            &static_path,
+            &options,
+            static_json,
+            output.as_deref(),
+            max_checks,
+            baseline.as_deref(),
+            max_extra_checks,
+        )
+        .unwrap_or_else(|msg| {
+            eprintln!("error: {msg}");
+            ExitCode::from(2)
+        });
+    }
     let (exe, run_args): (PathBuf, Vec<String>) = if let Some(ref bname) = bench {
         match resolve_bench_target(&target, &dir.path, &options, bname) {
             Ok((exe, index)) => (exe, vec![index.to_string(), "profile".to_string(), "500".to_string()]),

@@ -398,6 +398,8 @@ a missing registry cache makes that verification a note, unless `CARROT_DEPS_REQ
 every CI job sets, after `cargo build`). The policy and the review are
 [`docs/dependencies.md`](../docs/dependencies.md).
 
+E0121 was retired: RT3 now infers the full set of possible parameters even for a single returned view.
+
 ## Error codes
 
 The registry the tests use. The compiler adopts these numbers (or the tests are updated). Every code also has a
@@ -435,10 +437,9 @@ unassigned, stale, or owned by a milestone that has shipped.
 | E0113 | Mutable use of an immutable place: a `mut` argument or `&mut` taken from an immutable binding |
 | E0114 | Missing `mut` marker at the call site for a `mut` parameter |
 | E0115 | `mut` marker on an argument whose parameter is not `mut` |
-| E0120 | Reference or view stored in a struct field, enum variant, or collection |
-| E0121 | Returned reference or view derives from more than one parameter (reported at the signature) |
+| E0120 | Reference or view stored where no local owner can carry its lifetime (e.g. C layout or a channel) |
 | E0122 | Returned reference or view points to a local |
-| E0123 | A view stored in a binding outlives the storage it borrows from (a temporary or a local of an inner block) |
+| E0123 | A view stored in a binding, projected holder, or mutable out parameter would outlive its source (RT5; `m06_conventions/holder_{field_scope,call_scope,caller_escape}`) |
 | E0130 | Derive requirement not met (reported at the offending field or derive clause), or `Copy` written as an impl block instead of `: Copy` |
 | E0131 | A `Drop` implementation that is not exactly one method named `drop` |
 | E0140 | Interface implementation is missing a method (reported at the `impl` line) |
@@ -592,7 +593,7 @@ executable form. The design document leaves them open; where a rule says "deviat
    `spec/memory-rules.md` RF4.
 4. **String literals are static views.** A function may return a literal as `str` whatever its parameters are, in a
    tail expression, `return`, block, `if` branch, or `match` arm. A `str` constant whose value is a literal is static
-   too. Any other returned view or reference must derive from exactly one parameter.
+   too. Returned views or references can have multiple inferred input origins; storage owned by the returning frame cannot escape.
    `spec/memory-rules.md` RT1-RT4.
 5. **Pattern bindings** from a borrowed scrutinee are read-only places usable like plain values (no explicit `&`):
    assigning to one is E0005 and moving out of one is E0101. `*h` dereferences a `Heap<T>`; on an owned `Heap<T>`,
@@ -665,8 +666,8 @@ These extend the list above; they are settled in `spec/` and witnessed by the st
     __iter.next() { .Some(pattern) => body, .None => break } }`, keeps the stage 0 binding/drop/`break` semantics, and
     requires the pattern to match every item. The lazy adapters (`map`, `filter`, `take`, `skip`, `fold`, `count`,
     `any`, `all`, `find`, `to_list`) are default methods that allocate nothing, and the eager `List` methods borrow
-    the list and return owned results. A chain is second-class and may not be stored (E0120) or kept past a
-    temporary's statement (E0123). `spec/iterators.md` IT4-IT12, `tests/m13_iterators/`.
+    the list and return owned results. View-bearing chains keep their loans under SC1–SC3 and CL3; they cannot outlive a
+    temporary (E0123). `spec/iterators.md` IT4-IT12, `tests/m13_iterators/`.
 19. **Formatting is checked and lowered at compile time.** A string literal's `{...}` placeholders are part of the
     type-checked program: `{expr}` holds an expression evaluated where the string is, `{}` and `{n}` name the
     arguments of the enclosing `format`/`print`/`println`/`eprint`/`eprintln` call, and `{{`/`}}` are literal
@@ -959,7 +960,7 @@ m04_ m05_ m06_ m07_ m08_ m09_ m10_ m11_` prints them; fixtures outside those fol
 | `m03_typecheck` | 10 | inference from context, `as`, E0002/E0003/E0004/E0005/E0008 |
 | `m04_data` | 9 | structs, methods, tuples, aliases, enums, patterns, E0006 exhaustiveness |
 | `m05_ownership` | 18 | moves, reassignment, partial and conditional moves, drop order and flags, `Heap` |
-| `m06_conventions` | 43 | `mut`/`own`, exclusivity, borrows, views, return origins, E0120/E0121/E0122 |
+| `m06_conventions` | 43 | `mut`/`own`, exclusivity, borrows, views, return origins, E0120/E0122 |
 | `m07_generics` | 12 | monomorphization, bounds, interfaces, defaults, `requires`, derives, E0140/E0141/E0142 |
 | `m08_modules` | 6 | files and folders as modules, `use`, `priv` in and across packages, `c`, E0150/E0161 |
 | `m09_stdlib` | 15 | `Option`/`Result`/`?`, `String`, `List`, `Map`, file I/O, process and environment |
@@ -1064,12 +1065,20 @@ illustrative fragment, the `Drop` declaration with `...`, is marked as such in d
   E0123. Match/`if let`/`for` pattern bindings are exempt because their source lives to the end of the statement.
   RT5; `m06_conventions/unit/src/view_lifetime_ok.ct`, `m06_conventions/unit/src/view_of_earlier_local_ok.ct`,
   `view_outlives_temporary.ct`, `view_outlives_inner_local.ct`, `view_outlives_string.ct`.
+- **Stored and projected views (#2013, #2024).** RF2a/RF5a, RT5 and SC1–SC3 extend those checks to ordinary
+  holders; no lifetime annotations are used. See `m06_conventions/holder_{field,tuple,index,deref,setter,put,generic_put}`
+  for E0111, `holder_field_scope` for E0123, and `holder_positive` for legal retention, replacement and disjoint inputs.
+  `holder_cfg_last_use`, `holder_loop_carried` and `holder_observing_drop` cover liveness; `holder_mutation_sibling`
+  and `holder_mutation_overlap` distinguish disjoint and overlapping callees. In `array_patterns/slice_binding_origins`,
+  returning the local rest descriptor or bytes of a local owned field is E0122; returning a slice of the caller's
+  elements is legal (`array_patterns/unit/src/slice_view_elements`).
 - **Ranges are ordinary values.** `a..b` is `Range<T>`, `a..=b` is `RangeInclusive<T>`; the endpoints are integers
   of the same type, and the type is `Copy`, `Clone`, `Eq`, and droppable like a two-field struct. A stored range is
   evaluated once and iterated with `for i in r` without borrowing it. Issue #53; [standard library](../spec/stdlib.md),
   `m06_conventions/unit/src/range_values.ct`, `m06_conventions/unit/src/range_forms.ct`, `m06_conventions/unit/src/for_borrow_forms.ct`.
-- **Array and slice patterns are stage 1 (deviation).** The design lists arrays under destructuring; stage 0 matches
-  structs, enums, tuples, literals, and ranges. No test uses array patterns (issue #486).
+- **Array and slice patterns arrived in stage 1.** Stage 0 covered structs, enums, tuples, literals, and ranges;
+  [decision 39](../spec/array-patterns.md) added fixed and variable-length patterns, including the borrowed
+  rest binding. Their success and diagnostic fixtures are in `tests/array_patterns/`.
 - **No `pub`; a package's root re-exports, and every module is reachable (deviation).** The design allows `priv`
   on modules and checks that public signatures use public types. Carrot has no `pub` keyword: an item is public
   unless it is `priv`, and `pub` before an item is E0001 with an edit that deletes it (`pub_rejected`). A dependency's

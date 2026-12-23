@@ -1,0 +1,8 @@
+//@ compile-fail
+
+fn main() {
+    let owned = "view".to_string()
+    let slice = owned.as_str()
+    let f = || slice.len() //~ E0171
+    let _r = task.spawn(f).join()
+}

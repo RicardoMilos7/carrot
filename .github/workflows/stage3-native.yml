@@ -130,6 +130,9 @@ jobs:
           rustc -vV | tr -d '\r' | grep -Fx "host: $STAGE3_TARGET"
           cargo build --locked --profile ci -p carrot_driver
 
+      - name: Verify the native Windows resident daemon and its protected pipe
+        run: cargo test --locked --profile ci -p carrot_driver --bin carrot --test daemon -- named_pipe
+
       - name: Compare native CPU discovery with the operating system
         run: |
           set -euo pipefail

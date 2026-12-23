@@ -67,7 +67,8 @@ test "from_utf8_lossy allocates once for valid input and reserves for invalid" {
     let bad: [u8; 4] = [97, 98, 255, 99]
     before = __alloc_count()
     let lossy = String.from_utf8_lossy(bad[0..4])
-    assert_eq(__alloc_count() - before, 1)?
+    // Six bytes, including the replacement character, fit inline on both word sizes.
+    assert_eq(__alloc_count() - before, 0)?
     let lossy_bytes = lossy.as_bytes()
     assert_eq(lossy_bytes.len(), 6)?
     assert_eq(lossy_bytes[0], 97)?

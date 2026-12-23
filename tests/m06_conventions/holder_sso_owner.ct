@@ -1,0 +1,20 @@
+//@ compile-fail
+
+// A short String may be stored inline. A view of that String borrows the original
+// place just like a long one; copying its header into temporary storage is not a loan.
+struct Name { text: String, rank: i32 }
+struct Display { text: str }
+fn label(name: &Name): Display { Display { text: name.text.as_str() } }
+fn consume(owned: String): usize { owned.len() }
+
+fn main() {
+    let a = Name { text: String.from("a"), rank: 1 }
+    let display = label(&a)
+    let _ = consume(a.text) //~ E0111
+    println(display.text)
+
+    let mut b = Name { text: String.from("b"), rank: 2 }
+    let display2 = Display { text: b.text.as_str() }
+    b.text = String.from("c") //~ E0111
+    println(display2.text)
+}

@@ -194,11 +194,6 @@ fn needle48(text: str): List<u8> {
     out
 }
 
-fn no_args48(): [str] {
-    let one = [""]
-    one[0..0]
-}
-
 fn check_terminal48(checker: &mut Checker, binary: str, name: str) {
     let pair = match PtyPair.open() {
         Result.Ok(p) => p,
@@ -210,7 +205,9 @@ fn check_terminal48(checker: &mut Checker, binary: str, name: str) {
     let _ = pair.set_size(WinSize { rows: 6, cols: 32 })
     let original = modes48(&pair)
     let mut output = List<u8>.new()
-    let mut child = match pair.spawn(binary, no_args48()) {
+    // The empty slice still refers to its backing array; keep the array alive across spawn.
+    let no_args = [""]
+    let mut child = match pair.spawn(binary, no_args[0..0]) {
         Result.Ok(c) => c,
         Result.Err(e) => {
             checker.problems.push(format("could not spawn {} on a pty: {}", name, e))
@@ -345,7 +342,9 @@ fn exercise48(checker: &mut Checker, binary: str) {
     }
     let mut output = List<u8>.new()
     let _ = pair.set_size(WinSize { rows: 6, cols: 32 })
-    let mut child = match pair.spawn(binary, no_args48()) {
+    // The empty slice still refers to its backing array; keep the array alive across spawn.
+    let no_args = [""]
+    let mut child = match pair.spawn(binary, no_args[0..0]) {
         Result.Ok(c) => c,
         Result.Err(e) => {
             checker.problems.push(format("could not spawn operations on a pty: {}", e))

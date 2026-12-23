@@ -5,6 +5,7 @@ Usage: turnip [OPTIONS] [COMMAND]
 Commands:
   new          Start a new project
   dev          Build, run, and restart on every change
+  serve        Run a server and restart it after a failure
   routes       List every route
   openapi      Print the OpenAPI document of the application
   make         Add a controller, service, job, migration, layer, or test

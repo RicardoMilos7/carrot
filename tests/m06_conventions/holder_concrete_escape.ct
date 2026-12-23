@@ -1,0 +1,13 @@
+//@ compile-fail
+
+// All three declarations precede the concrete field that carries the origin.
+struct Bag<T> { title: Label, count: T }
+type Label = Text
+enum Wrapper { Label(Bag<i32>) }
+struct Text { value: str }
+
+fn bad(): Wrapper {
+    let owner = String.from("live")
+    Wrapper.Label(Bag { title: Text { value: owner.as_str() }, count: 1 }) //~ E0122
+}
+fn main() {}

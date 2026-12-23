@@ -141,7 +141,7 @@ partial moves and `Heap`, temporaries), `ownership_*` goldens, and the `--fn`/`-
 `carrot_test_driver check_check`.
 
 **CK11. `--explain`: the path to a memory error.** For each diagnostic of a memory code (E0100, E0101, E0103, E0104,
-E0110, E0111, E0121, E0122, E0123), the command prints a trace after the diagnostics, on standard error:
+E0110, E0111, E0122, E0123), the command prints a trace after the diagnostics, on standard error:
 
 ```
 trace for explain/E0111.ct:13:5: error[E0111]: this access conflicts with a borrow that is still live

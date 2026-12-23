@@ -55,7 +55,7 @@ language can express it; the issue named moves it), or **blocked** (it needs the
 | `Ty::RangeIter`, `Ty::Range` | moved | Done in #1017: `Range<T>`, `RangeInclusive<T>`, `RangeIter<T>`, and `RangeIterInclusive<T>` are ordinary `std` structs (lang items `Range`, `RangeInclusive`, `RangeIter`, `RangeIterInclusive`). A range literal builds the struct; the iterators step with the `__int_step(x, delta)` intrinsic, so they stop after the last value without overflowing; `for` over a range with a plain binding still lowers to a counted loop. |
 | `Ty::MapIntoIter` | moved | `struct MapIntoIter<K, V, A> { ptr, len, cap, pos, alloc }` in `std` (lang item `MapIntoIter`), a plain struct implementing `Iterator<(K, V)>` and `Drop`; `Map.into_iter`, `into_keys`, `into_values`, and `drain` produce it. |
 | `Ty::MapIter`, `Ty::MapIterMut`, `Ty::IterMut`, `Ty::SliceChunks`, `Ty::SliceWindows` | moved | Done in #1130, the `Chars` way (#1083): `MapEntries<S>`, `MapEntriesMut<S>`, `IterMut<S>`, `Chunks<S>`, `ChunksExact<S>`, and `Windows<S>` are ordinary `std` structs generic over the view of their source (`MapEntries<&Map<K, V>>`, `IterMut<&mut List<T>>`, `Chunks<[T]>`), so an instance is second-class (`memory-rules.md`, SC3) and keeps its source borrowed with no `CPtr` stored. Their items borrow the source, not the iterator (RT6); the mutable ones are `unsafe` impls, the promise that no element is yielded twice. `Map.iter`, `iter_mut`, and `List.iter_mut` are written in Carrot, `chunks`, `chunks_exact`, and `windows` are slice extension methods, and an array's `iter_mut()` builds an `IterMut<&mut [T; N]>` (lang item `IterMut`). `Ty` has no variant for any of them, and `__iter_mut_raw` is gone. |
-| `Ty::Chars` | removed | `str.chars()` and `String.chars()` return a `Chars<str>` (`std/src/text.ct`): an ordinary `std` struct generic over its text, `struct Chars<S> { text: S, front: usize, back: usize }`, with `Iterator<char>` and `DoubleEndedIterator<char>` written in Carrot (issue #1083). #1017 first made `chars()` return a `List<char>` copy, because a struct with a `str` field is E0120; a struct generic over its source may hold the view, and its `Chars<str>` instance is second-class (`memory-rules.md` SC3), so the iterator is lazy and allocates nothing. `to_char_list()` gives the list. |
+| `Ty::Chars` | removed | `str.chars()` returns the ordinary, lazy `Chars<str>` iterator in `std/src/text.ct`. It retains a checked view of its text and can itself be stored in a struct; `to_char_list()` collects an owned list. |
 
 Every type, function, and method the compiler provides is declared once, without a body, in `std/src/builtins.ct`
 (`fn List<T>.push(mut self, own x: T)`, `enum Option<T> { Some(T) None }`), each with its `///` documentation. The
@@ -789,11 +789,14 @@ fn split_off(mut self, byte_idx: usize): String            // the text from `byt
 fn repeat(self, count: usize): String                      // the text `count` times (see "Text helpers")
 ```
 
-The buffer operations keep the `String` layout: `{ ptr, len, cap }`. `with_capacity(n)` allocates `n` bytes and
-leaves the length at 0; `reserve(additional)` grows the buffer when the length plus `additional` does not fit, using
-the same growth as `push_str` (the larger of `capacity + capacity / 2 + 8` and the needed size); `shrink_to_fit`
-reallocates to the length (and frees the buffer when the string is empty). `capacity` may be larger than `len`, and
-its exact value is an implementation detail.
+An owned `String` occupies three target words. A new string of up to 23 UTF-8 bytes (11 on 32-bit
+targets) can keep its bytes in those words rather than allocating. Long strings and buffers adopted from
+`List<u8>` own a heap allocation. `as_str()` and `as_bytes()` borrow the actual owner without copying;
+transferring inline text into an independently owned byte list copies its bytes once. Neither internal
+representation is a C ABI. Rebuild native library artifacts with the same compiler.
+`with_capacity(n)` starts at length zero; growth beyond inline storage uses at least the requested size.
+`shrink_to_fit` retains every byte, reduces the reported capacity to its length and can release a small
+heap buffer. The exact spare capacity left by other operations is an implementation detail.
 
 Every byte index is a character boundary of the string. `insert`, `insert_str`, `remove`, `truncate`, `drain`,
 `replace_range`, and `split_off` panic with a message naming the operation when an index is out of range or not on a
@@ -1393,9 +1396,7 @@ and `MapValues` are the nameable iterator types, second-class because they view 
 `MapIntoValues` own the entries they have not handed out.
 
 `get_or(key, default)` is the read-only form of `get_or_insert`: it returns the value stored under `key`, storing
-`default` first when the key is absent. A read-only view of a caller's default that is not stored would need the
-result to derive from two parameters, which the return-origin rule does not allow (E0121), so the default is
-always stored. `get_or` keeps the map borrowed (shared) until the view's last use.
+`default` first when the key is absent. The default is moved into the map, so both outcomes return a view into its storage. `get_or` keeps the map borrowed (shared) until the view's last use.
 
 `remove_entry` moves the stored key and value out; `remove` drops the stored key and returns only the value.
 `retain` calls its predicate on a view of each entry and drops the ones it rejects, shifting the rest of the probe
@@ -2110,8 +2111,7 @@ order, issue #703). The decisions behind it:
   `max_by_key`, `PriorityHeap`, and `sort`; a type that implements `Eq` is accepted wherever `T: Eq` is. The compiler-implemented `List.sort`, `contains`, `dedup`, and the
   `Map`/`Set` lookups call the type's `lt` and `eq` (`derives.md`, issue #918); a hand-written-`eq` key must also
   derive `Hash`. Hand-written `Eq`/`Ord`/`Hash` stay E9000 under #402 (`Hash`: HS5).
-- A closure comparator or key function sees views of the values (`&T`), so the helpers return an owned `T`: `min`
-  and friends cannot be called on two `str` views (E0121, a view cannot come from two parameters); use `String`.
+- A closure comparator or key function sees views of the values (`&T`), so the helpers return a `T` by value. For a view-bearing `T`, the result may retain either input (RT3).
 
 Tests: `std/src/cmp.ct`,
 `reverse`, `m24_stdlib/cmp_float_has_no_cmp`, `m24_stdlib/cmp_needs_ord`.
@@ -2473,8 +2473,7 @@ struct UdpSocket {
 fn lookup_host(host: str, port: u16): Result<List<SocketAddr>, IoError>
 ```
 
-An address is `host:port`; port 0 asks the system for a free port, which `local_addr` reports. The sockets are
-IPv4 only. Every call looks blocking and parks the calling task (or blocks the calling thread); the reactor and the
+An address is `host:port`; port 0 asks the system for a free port, which `local_addr` reports. A numeric IPv6 endpoint is bracketed (for example `[::1]:8080`); IPv6 binds are IPv6-only across platforms. Every call looks blocking and parks the calling task (or blocks the calling thread); the reactor and the
 helper pool that make that work are `spec/io.md` IO1-IO9. A socket is `Send` and `Sync` because its state is in the
 kernel and its value is a descriptor; `TcpStream` and `UdpSocket` implement `Read`/`Write` where the interface
 applies. A failure is `IoError.Net { op, addr, kind, os_code }`, with the network kinds of ERR11.
@@ -2482,8 +2481,7 @@ applies. A failure is `IoError.Net { op, addr, kind, os_code }`, with the networ
 ### IP addresses and CIDR prefixes (`std.net`, issue #1787)
 
 Decision: the address and prefix values are **additive value types in `std.net`**, not a separate official package. They
-are pure values with no OS calls, DNS, or unbounded enumeration, and they do not change `SocketAddr` or any socket API
-(which stay IPv4 only for now).
+are pure values with no OS calls, DNS, or unbounded enumeration, and are also the family-aware representation used by `SocketAddr.ip_addr()`.
 
 ```
 struct Ipv4Addr: Copy, Clone, Eq, Hash {

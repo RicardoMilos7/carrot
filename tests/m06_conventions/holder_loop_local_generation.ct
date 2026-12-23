@@ -1,0 +1,25 @@
+//@ run
+//@ keep-run: Fresh loop-local allocations must produce the same parsed value on each backedge.
+//> 2
+
+fn fields(): usize {
+    let source = String.from("*1\r\n")
+    let mut total = 0 as usize
+    for _ in 0..2 {
+        let mut lines = List<String>.new()
+        for line in source.split("\r\n") {
+            lines.push(line.to_string())
+        }
+        let count = if lines[0].as_str().starts_with("*") {
+            usize.parse(lines[0].as_str().strip_prefix("*") orelse "") orelse 0
+        } else {
+            0 as usize
+        }
+        total = total + count
+    }
+    total
+}
+
+fn main() {
+    println("{fields()}")
+}

@@ -1,7 +1,7 @@
 //! LLVM code generation from the typed tree.
 //!
 //! Representation: integers are `iN` (`isize` and `usize` are pointer-sized), `char` is `i32`, `bool` is `i1`, `str`
-//! is `{ ptr, usize }`, `String` is `{ ptr, usize len, usize cap }`, `Heap<T>` is a `malloc`ed `ptr` to a `T`, arrays
+//! is `{ ptr, usize }`, `String` uses three words (inline UTF-8 or heap pointer/length/capacity), `Heap<T>` is a `malloc`ed `ptr` to a `T`, arrays
 //! are LLVM arrays, and `Option<T>` is `{ i1 is_some, T }`. Tuples and structs are LLVM structs with one member per
 //! field, in declaration order (a field without a value, such as `()`, is an empty struct, so member indices are
 //! field indices). An enum is `{ i32 tag, [N x iA] payload }`, where the payload is sized and aligned for the largest
@@ -31,17 +31,29 @@
 #[cfg(feature = "cranelift")]
 pub mod cranelift;
 
+mod alloccache;
+mod asciirt;
 mod browserrt;
 mod cache;
+mod cache_record;
+#[cfg(feature = "cranelift")]
+mod clif_leaf;
+mod cpu;
+mod hashrt;
+mod unit_ir;
+pub use cpu::CpuBaseline;
 mod emit;
 mod legalize;
 mod parallel;
 mod partition;
+pub mod perf_metrics;
 mod platform;
 mod profrt;
 mod runtime;
 mod runtime_abi;
+mod safety_report;
 mod split;
+mod stringrt;
 mod taskrt;
 
 pub use emit::library_code::library_defines;
@@ -58,20 +70,37 @@ use std::path::{Path, PathBuf};
 
 pub use split::{MAX_UNITS, UNIT_INSTRUCTIONS};
 
-/// Opt-in while direct lowering of library archive members is being benchmarked and verified. Separate archive
-/// cache entries keep it possible to measure and fall back without reusing the other implementation's objects.
+/// Independent archive-member lowering is the default for native, Wasm and mobile builds. A
+/// consuming build can still require whole-module codegen; a policy request never overrides that.
+/// The old experimental switch remains an alias, with the stable spelling taking precedence.
 pub fn direct_archives_requested() -> bool {
-    cfg!(target_os = "linux")
-        && !carrot_tir::target::is_cross()
-        && std::env::var_os("CARROT_WHOLE_MODULE").is_none()
-        && std::env::var_os("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES").as_deref() == Some(std::ffi::OsStr::new("1"))
+    let mode =
+        std::env::var_os("CARROT_DIRECT_ARCHIVES").or_else(|| std::env::var_os("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES"));
+    archive_policy(
+        carrot_tir::target::current(),
+        carrot_tir::target::Target::host(),
+        std::env::var_os("CARROT_WHOLE_MODULE").is_some(),
+        mode.as_deref(),
+    )
+}
+
+fn archive_policy(
+    target: carrot_tir::target::Target,
+    host: carrot_tir::target::Target,
+    whole: bool,
+    mode: Option<&std::ffi::OsStr>,
+) -> bool {
+    use carrot_tir::target::Os;
+    !whole
+        && mode.is_none_or(|value| value == "1")
+        && (target == host || target.is_wasm() || matches!(target.os, Os::Android | Os::Ios | Os::IosSimulator))
 }
 
 /// About this many instructions make one member of the library archive, and the most members it has.
 const LIBRARY_UNIT_INSTRUCTIONS: usize = 4_000;
 const MAX_LIBRARY_UNITS: usize = 64;
 
-/// The optimization level a build asks for (`spec/profiles.md`): LLVM's four. There is no `s` or `z` yet.
+/// The optimization level a build asks for (`spec/profiles.md`): numeric levels optimize for speed; `Os` and `Oz` optimize for size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OptLevel {
     /// No optimization pipeline.
@@ -80,6 +109,8 @@ pub enum OptLevel {
     O1,
     O2,
     O3,
+    Os,
+    Oz,
 }
 
 impl OptLevel {
@@ -94,20 +125,26 @@ impl OptLevel {
         }
     }
 
-    /// The level as a number, the way the profile cache key spells it.
-    pub fn number(self) -> u8 {
+    /// Canonical flag spelling. It is also stored in all LLVM pipeline and artifact keys.
+    pub fn spelling(self) -> &'static str {
         match self {
-            OptLevel::None => 0,
-            OptLevel::O1 => 1,
-            OptLevel::O2 => 2,
-            OptLevel::O3 => 3,
+            Self::None => "0",
+            Self::O1 => "1",
+            Self::O2 => "2",
+            Self::O3 => "3",
+            Self::Os => "s",
+            Self::Oz => "z",
         }
     }
 
-    /// The LLVM pass pipeline for the level. Level 0 is named too, because the always-on cleanup runs there as
-    /// well, so the IR the backend sees is the same shape in every profile.
+    /// Since LLVM 23, `default<Os>` and `default<Oz>` are fatal errors. The supported
+    /// size pipelines use O2 plus optsize/minsize on definitions (see `add_codegen_attributes`).
     pub fn pipeline(self) -> String {
-        format!("default<O{}>", self.number())
+        let level = match self {
+            Self::Os | Self::Oz => "2",
+            _ => self.spelling(),
+        };
+        format!("default<O{level}>")
     }
 
     /// Whether anything optimizes.
@@ -130,6 +167,10 @@ pub use cache::ObjectCache;
 pub struct Options {
     /// The optimization level (`spec/profiles.md`).
     pub opt_level: OptLevel,
+    /// Portable by default; a named CPU is an explicit minimum ISA for the whole program.
+    pub target_cpu: CpuBaseline,
+    /// Allow a separate O1 shard for proven one-shot/always-panicking functions in O2/O3 executables.
+    pub cold_units: bool,
     /// Keep `debug_assert*` (`spec/stdlib.md`).
     pub debug_assertions: bool,
     /// Panic on integer overflow (`spec/memory-rules.md`).
@@ -154,6 +195,10 @@ pub struct Options {
     /// Also write the LLVM IR the backend sees, after the profile's optimization pipeline, as text
     /// (`--emit=llvm-ir-opt`, `carrot asm --llvm`).
     pub emit_opt_ir: Option<PathBuf>,
+    /// Inspect surviving codegen checks in the final optimized module, without running it.
+    pub safety_report: Option<PathBuf>,
+    /// Collect deterministic runtime operation counts for test/bench probes only.
+    pub runtime_metrics: bool,
     /// Also write the optimized module as LLVM bitcode (`--emit=llvm-bc`).
     pub emit_bitcode: Option<PathBuf>,
     /// Also write the program's assembly (`--emit=asm`, `carrot asm`). With debug information the text carries
@@ -191,6 +236,8 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             opt_level: OptLevel::None,
+            target_cpu: CpuBaseline::Generic,
+            cold_units: false,
             debug_assertions: true,
             overflow_checks: true,
             package_flags: Vec::new(),
@@ -208,6 +255,8 @@ impl Default for Options {
             jobs: 0,
             units: None,
             emit_opt_ir: None,
+            safety_report: None,
+            runtime_metrics: false,
             emit_bitcode: None,
             emit_asm: None,
             asm_syntax: AsmSyntax::Default,
@@ -261,12 +310,14 @@ impl Options {
             && !(self.sanitize.instruments() || self.sanitize.needs_runtime())
             && self.emit_ir.is_none()
             && self.pgo_ir.is_none()
+            && !self.runtime_metrics
+            && self.safety_report.is_none()
             && self.emit_opt_ir.is_none()
             && self.emit_bitcode.is_none()
             && self.emit_asm.is_none()
             && program.fuzz_target.is_none()
             // The runtime calls this hook, and the archive's runtime was compiled without it.
-            && !program.functions.made().any(|(_, f)| f.exported && f.name == "carrot_before_panic")
+            && !program.functions.made().any(|(_, f)| f.exported && matches!(f.name.as_str(), "carrot_before_panic" | "carrot_write_panic_context"))
     }
 }
 
@@ -354,20 +405,21 @@ fn target_triple() -> Result<TargetTriple, String> {
 /// The target machine at the profile's optimization level. Native uses PIC, including COFF: a
 /// static relocation model makes LLVM address string constants with 32-bit absolute relocations
 /// (`IMAGE_REL_AMD64_ADDR32`), which the MSVC linker rejects without `/LARGEADDRESSAWARE:NO`.
-fn target_machine(level: OptLevel) -> Result<TargetMachine, String> {
+fn target_machine(level: OptLevel, cpu: CpuBaseline) -> Result<TargetMachine, String> {
+    cpu.check(carrot_tir::target::current().arch)?;
     let triple = target_triple()?;
     let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
     let level = match level {
         OptLevel::None => OptimizationLevel::None,
         OptLevel::O1 => OptimizationLevel::Less,
-        OptLevel::O2 => OptimizationLevel::Default,
+        OptLevel::O2 | OptLevel::Os | OptLevel::Oz => OptimizationLevel::Default,
         OptLevel::O3 => OptimizationLevel::Aggressive,
     };
     // A standalone WebAssembly module is linked statically. PIC would request the dynamic-linking
     // memory/table base convention, which a WASI command does not use.
     let reloc = if triple.as_str().to_bytes().starts_with(b"wasm32-") { RelocMode::Static } else { RelocMode::PIC };
     target
-        .create_target_machine(&triple, "generic", "", level, reloc, CodeModel::Default)
+        .create_target_machine(&triple, cpu.spelling(), "", level, reloc, CodeModel::Default)
         .ok_or_else(|| format!("LLVM cannot create a target machine for {}", triple.as_str().to_string_lossy()))
 }
 
@@ -390,6 +442,8 @@ pub fn resolve_jobs(jobs: usize) -> usize {
 pub struct Emitted {
     pub objects: Vec<PathBuf>,
     pub unit_times: Vec<std::time::Duration>,
+    /// Optimization levels of independently lowered units, in the same order as their durations.
+    pub unit_levels: Vec<OptLevel>,
     /// Archive members generated directly from TIR (zero for the legacy whole-module route).
     pub direct_archive_units: usize,
     /// With [`LibraryCode::Build`], the functions the objects define for a program, by name.
@@ -433,7 +487,7 @@ pub fn emit_object_timed(
     set_asm_syntax(opts.asm_syntax)?;
 
     if !carrot_tir::target::current().is_browser()
-        && let Some(plan) = partition::plan(program, opts)
+        && let Some(plan) = partition::plan(program, sources, module_name, opts)
     {
         return partition::emit(program, sources, module_name, object, opts, &plan);
     }
@@ -521,7 +575,7 @@ pub(crate) fn prepare_module(
     object: &Path,
     opts: &Options,
 ) -> Result<PreparedModule, String> {
-    let machine = target_machine(opts.opt_level)?;
+    let machine = target_machine(opts.opt_level, opts.target_cpu)?;
     let triple = target_triple()?;
 
     let context = Context::create();
@@ -540,6 +594,9 @@ pub(crate) fn prepare_module(
     if opts.profile_cpu && !opts.library {
         let triple_str = triple.as_str().to_string_lossy();
         profrt::link(&context, &module, &triple_str)?;
+    }
+    if opts.runtime_metrics {
+        perf_metrics::declare(&module)?;
     }
     cg.program()?;
     cg.finish_debug();
@@ -579,6 +636,9 @@ pub(crate) fn prepare_module(
         .map(|(_, f)| if f.exported { f.name.clone() } else { format!("carrot.{}", f.name) })
         .collect();
     legalize::legalize_large_aggregates(&module, &exported, &carrot);
+    if opts.runtime_metrics {
+        perf_metrics::instrument(&module, uses_checking_allocator(program))?;
+    }
     if opts.sanitize.address {
         runtime::define_asan_default_options(&context, &module)?;
     }
@@ -589,6 +649,7 @@ pub(crate) fn prepare_module(
         add_unwind_tables(&module, opts.profile_cpu);
     }
 
+    add_codegen_attributes(&module, opts.opt_level, opts.target_cpu);
     if let Some(path) = &opts.emit_ir {
         module.print_to_file(path).map_err(|e| e.to_string())?;
     }
@@ -610,6 +671,8 @@ pub(crate) fn prepare_module(
         || opts.instrument
         || opts.profile_cpu
         || opts.pgo_ir.is_some()
+        || opts.runtime_metrics
+        || opts.safety_report.is_some()
         || opts.emit_opt_ir.is_some()
         || opts.emit_bitcode.is_some()
         || opts.emit_asm.is_some();
@@ -628,7 +691,7 @@ pub(crate) fn prepare_module(
         split::separate_functions(&module, layer);
     }
     if units > 1 || library && !single {
-        let plan = split::prepare(&module, units, &opts.local_prefix);
+        let plan = split::prepare(&module, units, &opts.local_prefix, opts.target_cpu);
         if plan.units == 1 {
             // Small library archives still need the split policy (symbol naming, inliner imports and per-function
             // sections), but have no independent unit to send to another worker. Reuse this worker's module and
@@ -658,7 +721,7 @@ pub(crate) fn prepare_module(
     let cache = opts.object_cache.as_ref().filter(|_| !single);
     let cache_key = cache.map(|c| {
         let bitcode = module.write_bitcode_to_memory();
-        c.key(bitcode.as_slice(), opts.opt_level.number(), &triple.as_str().to_string_lossy())
+        c.key(bitcode.as_slice(), opts.opt_level.spelling(), &triple.as_str().to_string_lossy())
     });
     let cache_started = std::time::Instant::now();
     if let (Some(cache), Some(key)) = (cache, &cache_key)
@@ -671,6 +734,10 @@ pub(crate) fn prepare_module(
     }
     let started = std::time::Instant::now();
     emitted.objects = emit_single(&module, &machine, opts, object, cache, cache_key.as_ref())?;
+    if let Some(path) = &opts.safety_report {
+        std::fs::write(path, safety_report::report(&module, program, sources))
+            .map_err(|e| format!("cannot write static profile to {}: {e}", path.display()))?;
+    }
     emitted.unit_times = vec![started.elapsed()];
     Ok(PreparedModule::Done(emitted))
 }
@@ -698,13 +765,22 @@ fn new_codegen<'ctx, 'a>(
             packages: opts.package_flags.clone(),
             library: opts.library,
             profile_alloc: opts.profile_alloc,
+            // Static std archives are generated exclusively for executables (can_link_library_code
+            // rejects library outputs). Let the first archive own the executable's single heap state.
+            small_cache: !opts.library
+                && !opts.profile_alloc
+                && !opts.runtime_metrics
+                && !opts.sanitize.instruments()
+                && !opts.sanitize.needs_runtime(),
             library_code: opts.library_code,
         },
         debug,
     )?;
+    cg.target_cpu = opts.target_cpu;
     cg.library_functions = opts.library_functions.clone();
     cg.import_library = opts.opt_level.optimized();
     cg.undefined_checks = opts.sanitize.undefined;
+    cg.static_profile = opts.safety_report.is_some();
     cg.sanitized = opts.sanitize.needs_runtime();
     Ok(cg)
 }
@@ -778,6 +854,37 @@ fn emit_single(
         }
     }
     Ok(vec![object.to_path_buf()])
+}
+
+/// LLVM's size pass pipeline and its per-function instruction selection are separate. Mark only
+/// definitions we own (never promise anything about an external declaration). Keep `optnone`
+/// functions as-is; LLVM disallows combining that attribute with `optsize` or `minsize`.
+fn add_codegen_attributes(module: &Module<'_>, level: OptLevel, cpu: CpuBaseline) {
+    let size = matches!(level, OptLevel::Os | OptLevel::Oz);
+    if !size && cpu == CpuBaseline::Generic {
+        return;
+    }
+    let cx = module.get_context();
+    let target_cpu = cx.create_string_attribute("target-cpu", cpu.spelling());
+    let optnone = Attribute::get_named_enum_kind_id("optnone");
+    let optsize = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("optsize"), 0);
+    let minsize = cx.create_enum_attribute(Attribute::get_named_enum_kind_id("minsize"), 0);
+    for f in module.get_functions() {
+        if f.count_basic_blocks() == 0 {
+            continue;
+        }
+        // Persist the baseline in bitcode as well: external PGO and LTO tools otherwise
+        // reconstruct a generic target machine and can silently lose the setting.
+        if cpu != CpuBaseline::Generic {
+            f.add_attribute(AttributeLoc::Function, target_cpu);
+        }
+        if size && f.get_enum_attribute(AttributeLoc::Function, optnone).is_none() {
+            f.add_attribute(AttributeLoc::Function, optsize);
+            if level == OptLevel::Oz {
+                f.add_attribute(AttributeLoc::Function, minsize);
+            }
+        }
+    }
 }
 
 /// Opts every definition in to AddressSanitizer and ThreadSanitizer, which only instrument functions that carry
@@ -928,6 +1035,35 @@ fn add_unwind_tables(module: &Module<'_>, force_frame_pointers: bool) {
             if darwin || force_frame_pointers {
                 function.add_attribute(AttributeLoc::Function, frame_pointer);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod archive_policy_tests {
+    use super::archive_policy;
+    use carrot_tir::target::Target;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn default_and_overrides_apply_to_the_destination_not_the_build_machine() {
+        let linux = Target::parse("x86_64-unknown-linux-gnu").unwrap();
+        for (target, _) in Target::SUPPORTED {
+            assert!(archive_policy(target, target, false, None));
+            assert!(archive_policy(target, target, false, Some(OsStr::new("1"))));
+            for invalid_or_disabled in ["0", "", "typo"] {
+                assert!(!archive_policy(target, target, false, Some(OsStr::new(invalid_or_disabled))));
+            }
+            assert!(!archive_policy(target, target, true, Some(OsStr::new("1"))));
+            let portable = target == linux
+                || target.is_wasm()
+                || matches!(
+                    target.os,
+                    carrot_tir::target::Os::Android
+                        | carrot_tir::target::Os::Ios
+                        | carrot_tir::target::Os::IosSimulator
+                );
+            assert_eq!(archive_policy(target, linux, false, None), portable);
         }
     }
 }

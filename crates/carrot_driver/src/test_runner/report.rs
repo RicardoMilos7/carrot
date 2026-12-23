@@ -13,6 +13,8 @@ pub(super) const SCHEMA_VERSION: u32 = 1;
 /// The counts a run ends with.
 pub(super) struct Summary {
     pub(super) passed: usize,
+    pub(super) executed: usize,
+    pub(super) cached: usize,
     pub(super) failed: usize,
     pub(super) ignored: usize,
     pub(super) skipped: usize,
@@ -28,6 +30,8 @@ pub(super) struct Summary {
 pub(super) fn summarize(plan: &Plan, outcomes: &[Option<Outcome>], slow_ms: u64, duration: Duration) -> Summary {
     let mut summary = Summary {
         passed: 0,
+        executed: 0,
+        cached: 0,
         failed: 0,
         ignored: plan.ignored,
         skipped: 0,
@@ -39,6 +43,8 @@ pub(super) fn summarize(plan: &Plan, outcomes: &[Option<Outcome>], slow_ms: u64,
     };
     for (index, outcome) in outcomes.iter().enumerate() {
         let Some(outcome) = outcome else { continue };
+        summary.executed += usize::from(outcome.executed);
+        summary.cached += usize::from(outcome.cached);
         if outcome.not_run {
             summary.not_run += 1;
             continue;
@@ -95,6 +101,9 @@ pub(super) fn print_human(plan: &Plan, outcomes: &[Option<Outcome>], summary: &S
             }
             continue;
         }
+        if let Some(metrics) = outcome.metrics {
+            println!("metrics {display}: {metrics}");
+        }
         if outcome.flaky {
             print_output(label, display, outcome, at.as_deref());
             println!("FLAKY {display}");
@@ -136,6 +145,9 @@ fn summary_line(summary: &Summary) -> String {
     }
     if summary.filtered_out > 0 {
         line.push_str(&format!(", {} filtered out", summary.filtered_out));
+    }
+    if summary.cached > 0 {
+        line.push_str(&format!(" ({} executed, {} cached)", summary.executed, summary.cached));
     }
     line
 }
@@ -362,6 +374,7 @@ impl Stream {
             }
         }
         let duration = outcome.duration.as_millis();
+        let identity = format!("{identity},\"metrics\":{}", crate::perf_metrics::json(outcome.metrics));
         let stdout = quoted(&String::from_utf8_lossy(&outcome.stdout));
         let stderr = quoted(&String::from_utf8_lossy(&outcome.stderr));
         if outcome.not_run {
@@ -374,7 +387,8 @@ impl Stream {
             );
         } else if outcome.passed {
             let output = if self.verbose { format!(",\"stdout\":{stdout},\"stderr\":{stderr}") } else { String::new() };
-            println!("{{\"event\":\"test_passed\",{identity},\"duration_ms\":{duration}{output}}}");
+            let cached = if outcome.cached { ",\"cached\":true" } else { "" };
+            println!("{{\"event\":\"test_passed\",{identity},\"duration_ms\":{duration}{output}{cached}}}");
         } else {
             let reason = match outcome.note.as_deref() {
                 Some(note) if !note.is_empty() => quoted(note),
@@ -395,11 +409,13 @@ impl Stream {
             .collect();
         println!(
             "{{\"event\":\"suite_finished\",\"passed\":{},\"failed\":{},\"ignored\":{},\"filtered_out\":{},\
-             \"duration_ms\":{},\"slow\":[{}]}}",
+             \"executed\":{},\"cached\":{},\"duration_ms\":{},\"slow\":[{}]}}",
             summary.passed,
             summary.failed,
             summary.ignored,
             summary.filtered_out,
+            summary.executed,
+            summary.cached,
             summary.duration.as_millis(),
             slow.join(",")
         );
@@ -642,6 +658,8 @@ mod tests {
     fn the_summary_line_keeps_the_established_format() {
         let mut summary = Summary {
             passed: 2,
+            executed: 0,
+            cached: 0,
             failed: 1,
             ignored: 0,
             skipped: 0,

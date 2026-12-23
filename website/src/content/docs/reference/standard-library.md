@@ -17,6 +17,14 @@ what each area is for, and the type to start with.
 The generated reference for every item, with search, is available offline: `carrot std` serves it on `127.0.0.1` and
 prints the address (`carrot std --open` also opens a browser).
 
+## Native allocation
+
+Ordinary native apps reuse small `Global` blocks in a bounded thread-local cache. Run with
+`CARROT_RT_NOCACHE=1` to compare against libc directly, or `CARROT_RT_SCRUB=1` to clear each
+retained block. Libraries, WebAssembly, leak-checking tests and sanitized builds bypass it;
+explicit arenas and custom allocators keep their contracts. See the
+[allocator specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/allocators.md#al2a-bounded-native-small-blocks).
+
 ## Printing and input
 
 - **Output.** `println`, `print`, `eprintln`, `eprint`, and `format`. Each takes a literal with `{...}` placeholders. See

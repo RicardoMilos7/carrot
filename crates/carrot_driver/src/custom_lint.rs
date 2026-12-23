@@ -1012,7 +1012,7 @@ fn type_text(ty: &ast::Type, text: &str) -> String {
             .join("."),
         TypeKind::Any(inner) => format!("any {}", type_text(inner, text)),
         TypeKind::Impl(inner) => format!("impl {}", type_text(inner, text)),
-        TypeKind::Fn { kind, params, ret } => {
+        TypeKind::Fn { kind, params, ret, send, sync } => {
             let kind = match kind {
                 ast::FnKind::Fn => "Fn",
                 ast::FnKind::FnMut => "FnMut",
@@ -1022,7 +1022,9 @@ fn type_text(ty: &ast::Type, text: &str) -> String {
             };
             let ps: Vec<String> = params.iter().map(|t| type_text(t, text)).collect();
             let ret = ret.as_ref().map(|t| format!(": {}", type_text(t, text))).unwrap_or_default();
-            format!("{kind}({}){ret}", ps.join(", "))
+            let send = if *send { " + Send" } else { "" };
+            let sync = if *sync { " + Sync" } else { "" };
+            format!("{kind}({}){ret}{send}{sync}", ps.join(", "))
         }
         TypeKind::SelfType => "Self".to_string(),
         TypeKind::Projection(p) => match &p.iface {

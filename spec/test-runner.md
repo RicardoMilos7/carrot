@@ -612,3 +612,54 @@ example is an ordinary program with no dispatcher to return an error.
 - **Checked doc-test output (#1235):** trailing `// Output:` and `// Unordered output:` comments in doc tests checked against stdout and rendered as an Output panel by `carrot doc`.
 - **Test doubles decision (#1236):** Carrot chooses **Option 1** — hand-written fakes implementing interfaces directly, supported by `std.testing.Calls<Args>` (`record`, `assert_called_times`, `assert_called_with`) and `std.testing.Answers<Args, Ret>` (`on`, `push_sequence`, `answer`). Compiler-generated mocks (Option 2) remain a future upgrade if hand-written fakes become burdensome; runtime interface reflection / dynamic method synthesis (Option 3) is ruled out.
 
+
+### Opt-in operation budgets (#2036)
+
+`carrot test --metrics` instruments native test blocks. `--max-heap-allocs N`, `--max-heap-bytes N`
+and `--max-buffer-copies N` imply metrics; limits are inclusive and apply to one test body, in its own
+process. Counts reset just before calling that body, include joined child threads and exclude static setup
+and the final leak check. The checking allocator still reports leaks. A heap request means a successful
+Carrot Global allocation or reallocation, with bytes counting the requested size (not RSS); a buffer copy
+is a nonempty compiler/runtime memcpy or memmove request before target optimization. These are not counts
+of individual instructions, scalar moves, or allocations inside a foreign library. A body that never returns
+cannot produce a successful budget measurement. Interpreted tests and doc examples are not instrumented.
+
+## Proven passing verdicts and changed tests (#2028)
+
+On a package target, an ordinary successful block test with a verified side-effect-free call graph may
+be replayed instead of starting another child process. The runner fingerprints the test, transitive
+function bodies, materialized constants, compiler image, build profile, target, features and isolation
+environment. The cache under `target/carrot/verdicts/v1/` has a per-test last-pass marker and an
+immutable per-input receipt. Both must match; errors and corrupt/missing entries always run. A later
+failure revokes the last pass. Nothing from a failed, flaky, skipped or unexecuted test is published.
+
+This is a positive proof over typed code, not a blacklist of function names. It follows every function the
+test calls, every closure it creates, the methods behind each `any` it boxes, and the drop, clone, comparison
+and hash methods of every type it touches, `std`'s included, so tests of structs, enums, strings, collections and
+formatting are proven like tests of numbers. Raw memory is trusted only in the `std` built into the compiler.
+C calls, I/O, the environment, the clock, randomness, threads and tasks, statics, `unsafe` code and raw pointers
+outside `std`, snapshots, test hooks, native link inputs, properties, external fixtures and unproven operations
+must run. Explicit filters, sharding, debugging, seeds,
+repeat/replay, sanitizer, snapshot update/review, timing overrides, explicit `--backend` selection, operation metrics/budgets and `CARROT_NO_VERDICT_CACHE=1`
+force execution. A passing proof is not a replacement for rerunning tests on another target.
+
+`carrot test --changed` reports a proven unchanged test as *skipped*, not as a pass. Tests without an
+eligible matching pass run. An ordinary run still selects the full suite and counts replayed passes
+separately: `test result: 12 passed, 0 failed (2 executed, 10 cached)`. JSON suite summaries expose `executed` and `cached` counts. Watch can use this selector
+without starting every unchanged pure test on each subsequent change.
+
+With a running `carrot daemon start` and `CARROT_DAEMON=1`, the runner can ask the resident
+service to validate up to 256 proven test identities and input digests at a time. The daemon keeps
+bounded prepared records for one project; it checks both authoritative files on every hit so a
+standalone failure, deletion or corruption cannot be hidden by memory. A successful child writes
+through immediately rather than waiting for daemon shutdown. Stopping, restarting, changing the
+configured target directory or losing the connection never turns an unproven test into a pass.
+The ordinary runner still compiles and executes every test without a verified receipt.
+
+### Native doc-test backend selection
+
+Feature-enabled native Linux x86-64 builds may compile runnable O0 doc examples with Cranelift
+when their checked code meets the same runtime-parity rules as development programs. Ordinary
+test blocks, compile-fail/no-run checking, selection, timeouts, captured output and per-case
+process isolation keep their existing behavior. `carrot test --doc --backend llvm` disables the
+choice, and `--backend cranelift` rejects a runnable example outside the supported subset.

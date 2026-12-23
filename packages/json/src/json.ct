@@ -824,12 +824,19 @@ Parser {
         let bytes = self.text.as_bytes()
         let end = bytes.len()
         let mut at = self.pos
-        while at < end {
+        // A short key or value pays no dispatch cost. Once a plain run reaches 16 bytes,
+        // scan the remaining safe view for the same three JSON delimiter classes in bulk.
+        let prefix_end = if end - at > 32 { at + 16 } else { end }
+        while at < prefix_end {
             let b = bytes[at]
             if b == 34 || b == 92 || b < 32 {
-                break
+                self.pos = at
+                return
             }
-            at = at + 1
+            at += 1
+        }
+        if at < end {
+            at += __json_string_prefix(bytes[at..end], 3)
         }
         self.pos = at
     }

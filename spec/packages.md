@@ -124,13 +124,16 @@ a lockfile. Tests: `carrot_test_driver check_packages`, `resolve.rs` (`a_path_gr
 **PKG7. Pinning and the checksum.** A git dependency whose repository and reference the lockfile records builds
 that commit: it is checked out if the cache does not have it (fetching it if needed), and a moved branch changes
 nothing until the lockfile no longer pins it. The checksum is `sha256:` and the hexadecimal SHA-256 of every file of
-the checkout except the top-level `.git` and `target` directories (build-script output) and the `carrot.lock` of the
+the checkout except the top-level `.git` and `target`, the `target/` directory beside any nested `carrot.toml`
+(build output), and the `carrot.lock` of the
 package or of any nested package (generated metadata, not source; leaving it out means refreshing one lockfile does
-not change the checksums other lockfiles record for that package), in byte order of their `/`-separated relative
+not change the checksums other lockfiles record for that package). A `data/target/` without a sibling manifest,
+or a nested regular file named `target`, remains source. Included files are hashed in byte order of their `/`-separated relative
 paths, each contributing its path, a NUL, its length in decimal, a NUL, and its bytes. A checkout whose checksum
 differs from the lockfile's is an error, with or without `--locked`, that says to delete the checkout so it is fetched
-again. A lockfile written before this exclusion, whose checksum included the package's own `carrot.lock`, is still
-accepted for its pinned commit and is rewritten to the current checksum on the next build without `--locked`; with
+again. For an already pinned commit, Carrot also recognizes an exact checksum under either historical rule: including
+nested `target/` directories, or including both those directories and package lockfiles. The next unlocked build
+rewrites that pin to the current checksum; with
 `--locked` it is reported as out of date. Tests: `carrot_test_driver check_packages`, `crates/carrot_pkg/tests/git.rs`,
 `resolve.rs` (`checksums_cover_paths_and_contents_but_not_build_output`,
 `checksums_ignore_the_packages_own_top_level_lockfile`).
@@ -258,8 +261,8 @@ folder, so it does not depend on the real packages), `carrot_test_driver check_r
 
 **PKG17. Pinning an official package.** An official package is a package of the lockfile like any other, with
 `source = "official"` instead of a `git` origin, and a `checksum`: the SHA-256 of its files computed as PKG7 does,
-from the compiler's directory for it (leaving out the package's own `carrot.lock` and those of any nested packages,
-so refreshing one lockfile does not change the checksums in others). A graph with an official package has something to pin, so a build writes the
+from the compiler's directory for it. Building a nested example or refreshing its lockfile does not change this pin:
+`target/` and `carrot.lock` beside the example’s manifest are generated, not package source. A graph with an official package has something to pin, so a build writes the
 lockfile when there is none (PKG6). The files are not immutable the way a checkout is (a newer compiler brings
 newer packages), so a checksum that differs is not an error in itself: it is a difference like a changed version.
 A build without `--locked` rewrites the lockfile; `--locked` fails and says that the official package is not the
@@ -335,8 +338,8 @@ modification times change gives the same checksum).
 
 **PKG23. `carrot vendor`.** `carrot vendor [<dir>]` resolves the package's graph as a build does (writing
 `carrot.lock` when it is missing or out of date), then copies every git package of the lockfile in full into
-`<dir>/vendor/<name>/`: the files PKG7 hashes, that is everything except the top-level `.git` and `target` and
-package `carrot.lock` files. Each copy's checksum must equal the lockfile's before the command succeeds. Official packages are not copied, because they ship
+`<dir>/vendor/<name>/`: the files PKG7 hashes, excluding the top-level `.git` and `target` and
+package `target/` directories and `carrot.lock` files. Each copy's checksum must equal the lockfile's before the command succeeds. Official packages are not copied, because they ship
 with the compiler, and path packages are read where they are, as always. The directory `vendor/` is carrot's: the
 file `vendor/carrot-vendor.txt` lists the names it wrote (a header comment, then one name per line). A run removes the
 directories that file lists and writes the current set. A `vendor/<name>` directory that the file does not list is an

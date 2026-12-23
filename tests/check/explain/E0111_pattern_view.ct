@@ -1,0 +1,18 @@
+struct Entry {
+    name: String
+}
+
+fn replace(slot: &mut Option<Entry>) {
+    match *slot {
+        Option.Some(entry) => {
+            *slot = Option.None //~ E0111
+            println(entry.name)
+        }
+        Option.None => {}
+    }
+}
+
+fn main() {
+    let mut slot = Option.Some(Entry { name: "first".to_string() })
+    replace(&mut slot)
+}

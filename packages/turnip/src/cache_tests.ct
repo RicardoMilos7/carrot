@@ -69,29 +69,19 @@ test "concurrent callers of one key load it once, and errors are not kept" {
     assert_eq(cache.remember<u32>("e", second(), || { Result.Ok(4) })?, 4)?
 }
 
-// Nothing can wait for a refresh, which runs in a task of its own; this gives it the time to end.
-priv fn refresh_ends() {
-    sleep(Duration.from_millis(500))
-}
-
 test "a stale value is answered while it is loaded again" {
     let clock = Clock.manual(0)
     let cache = Cache.memory(100, 10000, clock.clone())
     let next = Shared.new(AtomicI64.new(0))
     let counter = next.clone()
-    let load: Fn(): Result<i64, Error> = ||: Result<i64, Error> { Result.Ok(counter.get().fetch_add(1)) }
+    let load: Fn(): Result<i64, Error> + Send + Sync = ||: Result<i64, Error> { Result.Ok(counter.get().fetch_add(1)) }
     assert_eq(cache.remember_stale<i64>("k", second(), second(), load)?, 0)?
     clock.advance(1500)
     let again = next.clone()
     let old = cache.remember_stale<i64>("k", second(), second(), || { Result.Ok(again.get().fetch_add(1)) })?
     assert_eq(old, 0)?
-    let mut tries = 0
-    while cache.get<i64>("k") != Option<i64>.Some(1) && tries < 1000 {
-        sleep(Duration.from_millis(1))
-        tries += 1
-    }
+    cache.wait_refreshes()
     assert_eq(cache.get<i64>("k"), Option<i64>.Some(1))?
-    refresh_ends()
 }
 
 test "the redis cache writes values with a ttl and deletes by tag" {
@@ -231,11 +221,7 @@ test "a refresh does not write back over an invalidation" {
         Result.Ok(2)
     })?
     assert_eq(old, 1)?
-    let mut tries = 0
-    while loading.get().load() < 2 && tries < 1000 {
-        sleep(Duration.from_millis(1))
-        tries += 1
-    }
-    refresh_ends()
+    cache.wait_refreshes()
+    assert_eq(loading.get().load(), 2)?
     assert(cache.get<u32>("k").is_none())?
 }

@@ -239,8 +239,8 @@ value into a plain `let` and use that.
 
 ## Views: str and slices
 
-`str` and `[T]` are views. They look at text or elements owned somewhere else, and they cannot be written as the type of
-a struct field or an enum payload, or returned from a function that has no owner for them. References follow the same rule. A function may return a view or a
+`str` and `[T]` point at storage owned elsewhere. They can be fields of ordinary structs and enums,
+as long as their owners outlive the holders. References follow the same rule. A function may return a view or a
 reference derived from one of its borrowed parameters:
 
 ```carrot
@@ -254,39 +254,28 @@ fn main() {
 }
 ```
 
-A function that returns a view must take it from exactly one borrowed parameter. Carrot has no lifetime annotations, so the
-checker reads one function at a time, from its signature alone. If the result could come from two parameters, the
-compiler does not know which one, and it refuses:
+A returned view may come from several inputs. Carrot infers which parameters contribute
+to the result; it keeps all of their sources borrowed until the last use of the result.
+There is no lifetime annotation or runtime bookkeeping.
 
-```carrot fragment
+```carrot
 fn pick(a: str, b: str): str {
-    if a.len() > b.len() {
-        a
-    } else {
-        b
-    }
+    if a.len() > b.len() { a } else { b }
+}
+
+fn main() {
+    let carrot = String.from("carrot")
+    let pea = String.from("pea")
+    println(pick(carrot.as_str(), pea.as_str()))
 }
 ```
 
-```text
-main.ct:1:1: error[E0121]: this returns views of more than one parameter (`a`,
-    `b`); a second-class result must derive from exactly one parameter
-  = note: main.ct:1:9: `a` is one of the sources of this result
-  = note: main.ct:1:17: `b` is one of the sources of this result
-  = help: run `carrot check --explain` to trace the path to this error
-error: could not compile main.ct (1 error)
-note: for an explanation of an error code, run `carrot explain <code>`
-```
-
-The fix is to return an owned `String`, which you build from the two inputs, or to take the inputs one at a time. A
-reference to a local variable, or to a parameter the function owns, cannot be returned at all, because the value is
-dropped when the function returns. The compiler reports that as E0122.
+A reference to a local variable, a temporary, or storage owned by a by-value parameter
+cannot be returned: that storage dies at return (E0122). Return an owned value instead.
 
 ## Cursors over borrowed input
 
-Carrot has no lifetimes, so a struct or an enum has no reference fields: `text: str` or `tokens: &List<Token>` in a
-declaration is error E0120. A lexer, a parser, or any other cursor keeps its *position*, takes the input as a parameter,
-and describes what it found with a span, a pair of offsets into that input:
+For a scanner whose results must outlive the scan, keep offsets (spans) into the input. The offsets themselves do not borrow the text:
 
 ```carrot
 struct Span: Copy, Clone {
@@ -329,16 +318,15 @@ fn main() {
 Spans and ids (an index into a `List`) are plain values: they can be stored, returned, and collected, and they do not
 keep the input borrowed.
 
-A generic struct can hold a view for a shorter job. `Cursor<str>` is then a view itself: it works as a local, a parameter,
-or a return value, but it cannot be stored in a field with that type or in a collection.
+For a cursor tied to its source, store the view directly. No lifetime annotation or generic type parameter is needed. The compiler prevents changing or dropping the source before the cursor’s last use.
 
 ```carrot
-struct Cursor<S> {
-    src: S
+struct Cursor {
+    src: str
     pos: usize
 }
 
-fn start(src: str): Cursor<str> {
+fn start(src: str): Cursor {
     Cursor { src: src, pos: 0 }
 }
 
@@ -426,4 +414,4 @@ share, put a `Mutex<T>` inside the `Shared`, as the [concurrency](/guide/concurr
 - A parameter `x: T` takes the value. `x: &T` borrows it, `x: &mut T` borrows it to change it, and the call writes the
   same `&` or `&mut`.
 - `&` and `&mut` borrow. A borrow is live until its last use, and a live borrow blocks conflicting access.
-- A function can return a view only of one borrowed parameter, and never of a local.
+- A function can return views from multiple borrowed inputs or static data, but never into its own local storage. Ordinary view-bearing fields and collections keep these source loans.

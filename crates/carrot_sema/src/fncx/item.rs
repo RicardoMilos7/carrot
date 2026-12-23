@@ -245,6 +245,70 @@ fn check_function_with(
     diags: &mut Diagnostics,
     infer: bool,
 ) -> (tir::Function, Vec<Ty>) {
+    // A package/API-only check leaves some bodies deliberately lazy (CK13). Do not decode a
+    // dependency body simply to look for closures that this invocation will never check.
+    let item = &sema.fn_items[index];
+    if !item.check_body || !item.decl.has_body {
+        return (stub(item), Vec::new());
+    }
+    // Fast path: no stored closure means no extra compiler pass and no speculative state.
+    fn block_returns_literal(b: &ast::Block) -> bool {
+        matches!(b.stmts.last(), Some(ast::Stmt::Expr(e)) if returns_literal(e))
+    }
+    fn returns_literal(e: &ast::Expr) -> bool {
+        use ast::ExprKind as K;
+        match &e.kind {
+            K::Closure { .. } => true,
+            K::Block(b) | K::UnsafeBlock(b) => block_returns_literal(b),
+            K::If { then_block, else_expr, .. } | K::IfLet { then_block, else_expr, .. } => {
+                block_returns_literal(then_block) || else_expr.as_ref().is_some_and(|e| returns_literal(e))
+            }
+            K::Match(_, arms) => arms.iter().any(|a| returns_literal(&a.body)),
+            _ => false,
+        }
+    }
+    struct Stored(bool);
+    impl carrot_syntax::walk::Visit for Stored {
+        fn stmt(&mut self, stmt: &ast::Stmt) {
+            if !self.0 {
+                if matches!(stmt, ast::Stmt::Let { ty: None, init, .. } if returns_literal(init)) {
+                    self.0 = true;
+                } else {
+                    carrot_syntax::walk::walk_stmt(self, stmt);
+                }
+            }
+        }
+    }
+    use carrot_syntax::walk::Visit;
+    let mut stored = Stored(false);
+    stored.block(&sema.fn_items[index].decl.body);
+    if !stored.0 {
+        return check_function_pass(sema, index, closures, diags, infer, None);
+    }
+    let plan = std::rc::Rc::new(std::cell::RefCell::new(carrot_tir::FxHashMap::default()));
+    loop {
+        let n = plan.borrow().len();
+        let mark = crate::cache::Mark::take(&sema.globals, diags, closures.borrow().len());
+        let checked = check_function_pass(sema, index, closures.clone(), diags, infer, Some(plan.clone()));
+        if plan.borrow().len() == n {
+            return checked;
+        }
+        // Each retry permanently adds at least one deciding use. A use reached through a captured alias
+        // can promote its enclosing closure in turn, but there are only finitely many source literals.
+        mark.discard_capture_probe(&sema.globals, diags, &mut closures.borrow_mut());
+    }
+}
+
+type CapturePlan = std::rc::Rc<std::cell::RefCell<carrot_tir::FxHashMap<Span, Span>>>;
+
+fn check_function_pass(
+    sema: &Sema,
+    index: usize,
+    closures: std::rc::Rc<std::cell::RefCell<Vec<tir::Closure>>>,
+    diags: &mut Diagnostics,
+    infer: bool,
+    plan: Option<CapturePlan>,
+) -> (tir::Function, Vec<Ty>) {
     let globals = &sema.globals;
     let item = &sema.fn_items[index];
     let sig = &globals.sigs[index];
@@ -282,6 +346,7 @@ fn check_function_with(
             AssertionScope::Build
         };
     }
+    cx.capture_plan = plan;
     cx.ret_span = f.ret.as_ref().map(|r| r.span);
     cx.origin = globals.instance_origins.get(&item.name).copied();
     cx.infer_returns = infer;
@@ -351,6 +416,8 @@ fn check_function_with(
     if item.symbolic {
         return (stub(item), candidates);
     }
+    let (mut body, mut locals) = (body, locals);
+    super::part_copies::copy_parts(&mut body, &mut locals, globals);
     let function = tir::Function {
         name: item.name.clone(),
         span: f.span,
@@ -399,6 +466,37 @@ impl FnCx<'_> {
             let owned = ps.own || ps.written == tir::ParamSurface::Value;
             let kind = if owned { LocalKind::OwnParam } else { LocalKind::BorrowedParam };
             let id = self.declare(name, ty, mutable, kind, name_span);
+            // The body of `fn once<F: FnOnce()>(f: F) { f() }` consumes f, even when F was
+            // instantiated with an FnMut. Looking only at the stronger concrete kind would instead
+            // demand a mutable binding and leave the capture record alive.
+            if let ast::ParamKind::Named { ty, .. } = &p.kind
+                && let ast::TypeKind::Path(path) = &ty.kind
+                && let [segment] = path.as_slice()
+                && segment.args.is_empty()
+                && let Some(bound_kind) = f
+                    .generics
+                    .iter()
+                    .filter(|g| g.name.name == segment.name.name)
+                    .flat_map(|g| &g.bounds)
+                    .chain(
+                        f.where_clause
+                            .iter()
+                            .filter(|w| {
+                                matches!(&w.ty.kind, ast::TypeKind::Path(p)
+                        if matches!(p.as_slice(), [seg] if seg.name.name == segment.name.name && seg.args.is_empty()))
+                            })
+                            .flat_map(|w| &w.bounds),
+                    )
+                    .find_map(|b| {
+                        if let ast::TypeKind::Fn { kind, .. } = b.kind {
+                            Some(crate::generics::ast_kind(kind))
+                        } else {
+                            None
+                        }
+                    })
+            {
+                self.call_kinds.insert(id, bound_kind);
+            }
             self.locals[id.0].by_ref = ps.by_ref && !ref_param;
             self.locals[id.0].ref_param = ref_param;
             self.param_locals.push(id);
@@ -423,7 +521,7 @@ impl FnCx<'_> {
 /// An instance made with a closure that borrows what it captures can fail where the generic body needs an owned
 /// closure (E0171). The body is right and the call is not, so those errors are reported at the call that brought the
 /// closure in, followed out through every generic function it was passed along, with the use in the body as a second
-/// label. In a body of `std` the call is only added as a label. Gives whether there was one.
+/// label. Gives whether there was one.
 fn move_closure_errors(sema: &Sema, item: &FnItem, diags: &mut Diagnostics, before: usize, mut call: Span) -> bool {
     let borrows = |item: &FnItem| item.subst.iter().any(|(_, ty)| matches!(ty, Ty::Fn { borrowed: true, .. }));
     if !borrows(item) || !diags.iter().skip(before).any(|d| d.code == Code::CLOSURE_ESCAPES) {
@@ -440,18 +538,25 @@ fn move_closure_errors(sema: &Sema, item: &FnItem, diags: &mut Diagnostics, befo
             _ => break,
         }
     }
+    let held = item.subst.iter().find_map(|(_, ty)| match ty {
+        Ty::Fn { borrowed: true, send, .. } => send.held.clone(),
+        _ => None,
+    });
     let tail: Vec<carrot_diag::Diagnostic> = diags.iter().skip(before).cloned().collect();
     diags.truncate(before);
     for mut d in tail {
-        // A body of `std` keeps its place, and the call is named beside it.
-        if d.code == Code::CLOSURE_ESCAPES && item.name.starts_with("std.") {
-            d.note(call, "in this instance, called from here");
-        } else if d.code == Code::CLOSURE_ESCAPES {
+        if d.code == Code::CLOSURE_ESCAPES {
             let used = d.span;
             d.span = call;
             d.labels.clear();
-            d.label(call, "this call passes a closure that borrows what it captures");
+            match &held {
+                Some(held) => d.label(call, format!("this call passes a closure that {held}")),
+                None => d.label(call, "this call passes a closure that borrows what it captures"),
+            };
             d.note(used, "the generic function needs an owned closure here");
+            if held.as_ref().is_some_and(|h| h.starts_with("holds")) {
+                d.help("capture an owned value (`to_string()`, `clone()`) instead of the view");
+            }
         }
         diags.push(d);
     }

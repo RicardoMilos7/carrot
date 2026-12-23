@@ -1,0 +1,28 @@
+//@ compile-fail
+
+// Calling a method with an exclusive receiver writes the capture: the closure borrows it exclusively and keeps
+// what it pushes.
+fn each<F: FnMut(str)>(s: str, f: &mut F) { f(s) }
+
+fn main() {
+    let mut text = String.from("first")
+    let mut out = List<str>.new()
+    let mut keep = |s: str| { out.push(s) }
+    keep(text.as_str())
+    text = String.from("second") //~ E0111
+    println(out.len().to_string())
+
+    let mut far = List<str>.new()
+    {
+        let inner = String.from("inner")
+        let mut keep = |s: str| { far.push(s) }
+        each(inner.as_str(), &mut keep) //~ E0123
+    }
+    println(far.len().to_string())
+
+    let mut numbers = List<i32>.new()
+    let mut add = |n: i32| { numbers.push(n) }
+    let view = &numbers //~ E0111
+    add(1)
+    println(view.len().to_string())
+}

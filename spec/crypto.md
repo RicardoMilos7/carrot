@@ -17,8 +17,9 @@ fixtures under `tests/crypto/` and by the `test` items of `packages/crypto/src/`
 
 Every algorithm is Carrot. The issue asked to decide native versus a C library, and this is the decision: no system
 library to find or link on any platform, no `unsafe`, no FFI, code that the checker and the test runner see, and an
-independent oracle (OpenSSL through Python) to test against. The costs are speed and the absence of hardware
-instructions. A program that needs them binds OpenSSL or libsodium with `carrot bindgen` (`spec/bindgen.md`).
+independent oracle (OpenSSL through Python) to test against. The cost is speed. SHA-256 uses the CPU's own instructions
+through the compiler when it has them (`spec/cpu.md`, CPU6); nothing else here does. A program that needs more binds
+OpenSSL or libsodium with `carrot bindgen` (`spec/bindgen.md`).
 Witnessed by `packages/crypto` having no `extern` declaration.
 
 ## CR2. Types

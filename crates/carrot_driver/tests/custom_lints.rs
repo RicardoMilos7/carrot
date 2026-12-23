@@ -168,7 +168,7 @@ fn custom_lint_sees_resolved_types_from_the_typed_tree() {
     write(&temp.path().join("carrot.toml"), &manifest("app"));
     write(
         &temp.path().join("src/main.ct"),
-        "type Count = u32\n\nstruct Rec {\n    id: Count\n}\n\nfn takes(n: Count): Count {\n    n\n}\n\nfn main() {\n    let r = Rec { id: 1 }\n    println(\"{}\", takes(r.id))\n}\n",
+        "type Count = u32\n\nstruct Rec {\n    id: Count\n}\n\nfn takes(n: Count): Count {\n    n\n}\n\nfn runs(job: Fn(): u32 + Send + Sync): u32 {\n    job()\n}\n\nfn main() {\n    let r = Rec { id: 1 }\n    println(\"{}\", takes(r.id))\n}\n",
     );
     write(
         &temp.path().join("lints/typed.ct"),
@@ -185,6 +185,9 @@ fn lint(package: &LintPackage): List<LintDiagnostic> {
                         "takes: {item.params[0].name} {item.params[0].type_name} -> {item.return_type:?}",
                     ),
                 )
+            }
+            if item.kind == LintItemKind.Function && item.name == "runs" {
+                out.push(LintDiagnostic.new(item.span.clone(), "runs: {item.params[0].type_name}"))
             }
             if item.kind == LintItemKind.Struct && item.name == "Rec" {
                 out.push(
@@ -206,6 +209,7 @@ fn lint(package: &LintPackage): List<LintDiagnostic> {
     let text = stderr(&out);
     assert!(text.contains("takes: n u32 -> Some(\"u32\")"), "resolved signature missing:\n{text}");
     assert!(text.contains("Rec: id u32"), "resolved field type missing:\n{text}");
+    assert!(text.contains("runs: Fn(): u32 + Send + Sync"), "closure markers missing:\n{text}");
 }
 
 #[test]

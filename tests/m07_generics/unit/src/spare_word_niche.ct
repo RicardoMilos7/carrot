@@ -1,0 +1,188 @@
+// An enum with one fieldless variant and one with fields needs no tag when a word of the fields has a bit pattern no
+// value has (spec/memory-rules.md, "Enums without a tag"). No value the program can make may read as the other variant.
+struct User: Clone, Debug, Eq {
+    id: u64,
+    name: String,
+}
+
+enum Level: Copy, Debug, Eq {
+    Low,
+    Mid,
+    High(u8),
+}
+
+struct Counted {
+    name: String,
+}
+
+enum Slot: Clone {
+    Used(u32, String),
+    Free,
+}
+
+interface Speak {
+    fn speak(&self): i32
+}
+
+struct Dog {
+    age: i32,
+}
+
+Dog: Speak {
+    fn speak(&self): i32 {
+        self.age
+    }
+}
+
+fn first_long(words: &List<String>): Option<&String> {
+    for i in 0..words.len() {
+        if words[i].len() > 3 {
+            return Option.Some(&words[i])
+        }
+    }
+    Option.None
+}
+
+fn rename(slot: &mut Option<User>) {
+    match *slot {
+        Option.Some(mut user) => {
+            user.name.push_str("a much longer name that moves to the heap")
+            user.id = u64.MAX
+        }
+        Option.None => {}
+    }
+}
+
+test "an option of a value with a spare word has the size of the value" {
+    assert_eq(Option<String>.size(), String.size())?
+    assert_eq(Option<List<i32>>.size(), List<i32>.size())?
+    assert_eq(Option<Map<i32, i32>>.size(), Map<i32, i32>.size())?
+    assert_eq(Option<User>.size(), User.size())?
+    assert_eq(Option<char>.size(), char.size())?
+    assert_eq(Option<bool>.size(), 1)?
+    assert_eq(Option<Option<bool>>.size(), 1)?
+    assert_eq(Option<Option<String>>.size(), String.size())?
+    assert_eq(Option<Level>.size(), Level.size())?
+    assert_eq(Option<&i32>.size(), usize.size())?
+    assert_eq(Option<str>.size(), str.size())?
+    assert_eq(Slot.size(), 4 as usize + 4 + String.size())?
+    // Every pattern of an integer and of a raw pointer is a value.
+    assert(Option<i32>.size() > i32.size())?
+    assert(Option<CPtr<i32>>.size() > CPtr<i32>.size())?
+}
+
+test "strings of every length keep their variant" {
+    let mut text = String.new()
+    for n in 0..70 {
+        let some = Option.Some(text.clone())
+        assert(some.is_some())?
+        assert_eq(some.unwrap().len(), n as usize)?
+        // The last byte of an inline string is its tag, and these bytes are as large as UTF-8 allows.
+        let wide: Option<String> = Option.Some(format("{text}\u{10FFFF}"))
+        assert(wide.is_some())?
+        text.push('x')
+    }
+    let none: Option<String> = Option.None
+    assert(none.is_none())?
+    assert(none.clone().is_none())?
+}
+
+test "the largest char and both bools are values" {
+    let top: Option<char> = Option.Some('\u{10FFFF}')
+    let zero: Option<char> = Option.Some('\u{0}')
+    let no_char: Option<char> = Option.None
+    assert(top == Option.Some('\u{10FFFF}') && zero.is_some() && no_char.is_none())?
+    let answers: List<Option<bool>> = List.from([Option.Some(true), Option.None, Option.Some(false)])
+    assert(answers[0] == Option.Some(true))?
+    assert(answers[1].is_none())?
+    assert(answers[2] == Option.Some(false))?
+}
+
+test "nested options keep every level apart" {
+    let outer: Option<Option<bool>> = Option.None
+    let inner: Option<Option<bool>> = Option.Some(Option.None)
+    let full: Option<Option<bool>> = Option.Some(Option.Some(false))
+    assert(outer != inner && inner != full && outer != full)?
+    let deep: Option<Option<Option<String>>> = Option.Some(Option.Some(Option.None))
+    let shallow: Option<Option<Option<String>>> = Option.Some(Option.None)
+    let absent: Option<Option<Option<String>>> = Option.None
+    assert(deep != shallow && shallow != absent && deep != absent)?
+    assert(deep.unwrap().unwrap().is_none())?
+}
+
+test "an enum with a tag lends its spare tags" {
+    let choices = [Option.Some(Level.Low), Option.Some(Level.Mid), Option.Some(Level.High(255)), Option.None]
+    assert(choices[0] == Option.Some(Level.Low))?
+    assert(choices[1] == Option.Some(Level.Mid))?
+    assert(choices[2] == Option.Some(Level.High(255)))?
+    assert(choices[3].is_none())?
+}
+
+test "a payload written in place keeps the variant" {
+    let mut slot: Option<User> = Option.None
+    assert(slot.is_none())?
+    slot = Option.Some(User { id: 1, name: "a".to_string() })
+    rename(&mut slot)
+    let user = slot.clone().unwrap()
+    assert_eq(user.id, u64.MAX)?
+    assert_eq(user.name.len(), 42)?
+    let taken = slot.take()
+    assert(taken.is_some() && slot.is_none())?
+    let mut items: Option<List<i32>> = Option.Some(List.new())
+    assert(items.is_some())?
+    if let Option.Some(mut list) = items {
+        list.push(7)
+        items = Option.Some(list)
+    }
+    assert_eq(items.unwrap().len(), 1)?
+}
+
+test "values without bytes are still values" {
+    let mut units: List<()> = List.with_capacity(usize.MAX)
+    units.push(())
+    let held: Option<List<()>> = Option.Some(units)
+    assert(held.is_some())?
+    assert_eq(held.unwrap().len(), 1)?
+    let empty: Option<str> = Option.Some("")
+    assert(empty.is_some())?
+}
+
+test "references, closures, and any values" {
+    let words: List<String> = List.from(["one".to_string(), "three".to_string()])
+    assert_eq(first_long(&words).unwrap().len(), 5)?
+    assert(first_long(&List.new()).is_none())?
+    let speaker: Option<any Speak> = Option.Some(Dog { age: 4 })
+    match speaker {
+        Option.Some(s) => assert_eq(s.speak(), 4)?,
+        Option.None => assert(false)?,
+    }
+    let nobody: Option<any Speak> = Option.None
+    assert(nobody.is_none())?
+}
+
+test "more than one field, with the fieldless variant last" {
+    let used = Slot.Used(u32.MAX, "text".to_string())
+    let slots: List<Slot> = List.from([used.clone(), Slot.Free, used])
+    let mut total: usize = 0
+    for slot in slots {
+        match slot {
+            Slot.Used(n, text) => {
+                assert_eq(n, u32.MAX)?
+                total += text.len()
+            }
+            Slot.Free => total += 100,
+        }
+    }
+    assert_eq(total, 108)?
+}
+
+test "maps of options" {
+    let mut m: Map<String, Option<String>> = Map.new()
+    m.insert("a".to_string(), Option.None)
+    m.insert("b".to_string(), Option.Some("v".to_string()))
+    assert(m.get(&"a".to_string()).unwrap().is_none())?
+    assert(m.get(&"b".to_string()).unwrap().is_some())?
+    assert(m.get(&"c".to_string()).is_none())?
+    let old = m.remove(&"a".to_string())
+    assert(old.is_some() && old.unwrap().is_none())?
+}

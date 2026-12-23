@@ -1,0 +1,15 @@
+//@ compile-fail
+
+struct Holder<V> { value: V }
+
+Holder<V> {
+    fn set(&mut self, value: V) { self.value = value }
+}
+
+fn main() {
+    let mut source = String.from("abc")
+    let mut holder = Holder<str> { value: "" }
+    holder.set(source.as_str())
+    source = String.from("changed") //~ E0111
+    println(holder.value)
+}

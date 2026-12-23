@@ -1,0 +1,20 @@
+//@ run
+//@ keep-run: Exercise specialization and native callback execution as well as the incremental frontend.
+//> 5
+
+// The caller of a generic visitor can reuse its temporary buffer: the visitor's
+// captures only count bytes; they have nowhere to store an invocation's view.
+fn each<F: FnMut(str): ()>(visit: &mut F) {
+    let mut buffer = String.from("ab")
+    visit(buffer.as_str())
+    buffer = String.from("xyz")
+    visit(buffer.as_str())
+}
+fn main() {
+    let mut count: usize = 0
+    {
+        let mut visit = |s: str| { count += s.len() }
+        each(&mut visit)
+    }
+    println(count.to_string())
+}

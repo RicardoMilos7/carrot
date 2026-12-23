@@ -3,7 +3,7 @@
 //! Collects per-unit compile and link timings (phases, front-end sub-phases, codegen units, cache hits, and generic
 //! monomorphization counts) and writes either a structured JSON report or a Chrome Trace Event Format file.
 
-use carrot_codegen::{CodegenWorkKind, CodegenWorkTiming, CompileJob, Emitted};
+use carrot_codegen::{CodegenWorkKind, CodegenWorkTiming, CompileJob, Emitted, OptLevel};
 use carrot_diag::{Json, json_escape};
 use carrot_tir::Program;
 use std::fmt::Write as _;
@@ -52,7 +52,8 @@ pub(crate) struct PhaseTiming {
     pub(crate) start: Duration,
     pub(crate) duration: Duration,
     pub(crate) subphases: Vec<SubPhaseTiming>,
-    pub(crate) codegen_units: Vec<Duration>,
+    /// Duration and actual LLVM policy of each emitted unit, in object order.
+    pub(crate) codegen_units: Vec<(Duration, OptLevel)>,
 }
 
 /// Grouped generic monomorphization counts for one compiled unit.
@@ -229,15 +230,16 @@ impl Session {
                 if !phase.codegen_units.is_empty() {
                     let total_units = phase.codegen_units.len();
                     out.push_str(",\"codegen_units\":[");
-                    for (ci, dur) in phase.codegen_units.iter().enumerate() {
+                    for (ci, (dur, level)) in phase.codegen_units.iter().enumerate() {
                         if ci > 0 {
                             out.push(',');
                         }
                         let _ = write!(
                             out,
-                            "{{\"index\":{},\"total\":{total_units},\"duration_ms\":{}}}",
+                            "{{\"index\":{},\"total\":{total_units},\"duration_ms\":{},\"opt_level\":\"{}\"}}",
                             ci + 1,
                             format_ms_num(*dur),
+                            level.spelling(),
                         );
                     }
                     out.push(']');
@@ -375,10 +377,11 @@ impl Session {
                     sub_ts = sub_ts.saturating_add(sub_dur);
                 }
                 let total_units = phase.codegen_units.len();
-                for (index, dur) in phase.codegen_units.iter().enumerate() {
+                for (index, (dur, level)) in phase.codegen_units.iter().enumerate() {
                     events.push(Json::obj([
                         ("name", Json::str(format!("codegen unit {} of {total_units}", index + 1))),
                         ("cat", Json::str("codegen_unit")),
+                        ("args", Json::obj([("opt_level", Json::str(level.spelling()))])),
                         ("ph", Json::str("X")),
                         ("ts", Json::Num(phase_ts)),
                         ("dur", Json::Num(micros(*dur))),
@@ -597,7 +600,10 @@ mod tests {
                     start: Duration::from_millis(25),
                     duration: Duration::from_millis(15),
                     subphases: Vec::new(),
-                    codegen_units: vec![Duration::from_millis(12), Duration::from_millis(10)],
+                    codegen_units: vec![
+                        (Duration::from_millis(12), OptLevel::O2),
+                        (Duration::from_millis(10), OptLevel::O1),
+                    ],
                 },
                 PhaseTiming {
                     name: "link",
@@ -631,6 +637,8 @@ mod tests {
         assert!(text.contains("\"profile\":\"debug\""));
         assert!(text.contains("\"name\":\"parse and check\""));
         assert!(text.contains("\"codegen_units\":[{\"index\":1,\"total\":2"));
+        assert!(text.contains("\"opt_level\":\"2\""));
+        assert!(text.contains("\"opt_level\":\"1\""));
         assert!(text.contains("\"total_functions\":2"));
         assert!(text.contains("\"id<i32>\""));
         assert!(text.contains("\"Box<i32>\""));

@@ -1,0 +1,21 @@
+//@ compile-fail
+
+// A value that holds a `&mut` stores into what the reference points to, which outlives the value.
+struct Writer { out: &mut List<str> }
+
+Writer {
+    fn add(&mut self, s: str) { self.out.push(s) }
+}
+
+fn main() {
+    let mut out = List<str>.new()
+    let mut text = String.from("first")
+    {
+        let mut w = Writer { out: &mut out }
+        w.add(text.as_str())
+        let inner = String.from("inner")
+        w.add(inner.as_str()) //~ E0123
+    }
+    text = String.from("second") //~ E0111
+    println(out.len().to_string())
+}

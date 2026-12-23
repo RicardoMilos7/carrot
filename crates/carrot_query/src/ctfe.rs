@@ -1,0 +1,261 @@
+//! Memoize successful interpreter roots, not individual operations. Fingerprint actual typed
+//! inputs (including bytes from `embed`) and the bodies that ran, not just syntax text.
+
+use carrot_ctlib::codec::{DResult, Decode, Decoder, Encode, Encoder};
+use carrot_ctlib::format::Error;
+use carrot_diag::Span;
+use carrot_interp::memo::{EvalInput, EvalMemo, EvalSite, Owned};
+use carrot_tir::visit::{Visit, walk_expr};
+use carrot_tir::{Expr, ExprKind as K, Program, Ty};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+type Hash = [u8; 32];
+type Context = ((String, String), u64, bool, bool, bool);
+const MAX_ENTRIES: usize = 512;
+const MAX_INPUTS: usize = 256;
+
+#[derive(Default)]
+pub(crate) struct Cache {
+    context: Option<Context>,
+    entries: BTreeMap<EvalSite, Entry>,
+}
+
+struct Entry {
+    shape: u128,
+    root: Hash,
+    functions: Vec<(usize, Hash)>,
+    reads: Vec<(usize, Hash)>,
+    value: Owned,
+}
+
+pub(crate) struct Revision<'a> {
+    cache: &'a mut Cache,
+    shape: u128,
+    functions: HashMap<usize, Hash>,
+    limit: usize,
+    pub hits: usize,
+    pub misses: usize,
+    pub writes: usize,
+}
+
+impl Cache {
+    pub fn revision(&mut self, shape: u128, opts: carrot_interp::Options, limit: usize) -> Revision<'_> {
+        let context = (
+            (carrot_tir::target::current().triple().to_owned(), carrot_tir::profile::name()),
+            opts.steps,
+            opts.overflow_checks,
+            opts.debug_assertions,
+            opts.every_const,
+        );
+        if self.context.as_ref() != Some(&context) {
+            self.context = Some(context);
+            self.entries.clear();
+        }
+        let limit = limit.min(MAX_ENTRIES);
+        self.trim(limit);
+        Revision { cache: self, shape, functions: HashMap::new(), limit, hits: 0, misses: 0, writes: 0 }
+    }
+
+    pub(crate) fn trim(&mut self, limit: usize) {
+        while self.entries.len() > limit {
+            self.entries.pop_last();
+        }
+    }
+
+    pub fn write(&self, e: &mut Encoder) {
+        self.context.encode(e);
+        e.uint(self.entries.len() as u128);
+        for (site, entry) in &self.entries {
+            site.encode(e);
+            entry.shape.encode(e);
+            entry.root.encode(e);
+            e.bytes(entry.value.as_bytes());
+            entry.functions.encode(e);
+            entry.reads.encode(e);
+        }
+    }
+
+    pub fn read(&mut self, d: &mut Decoder) -> DResult<()> {
+        let mut new = Self { context: Decode::decode(d)?, ..Self::default() };
+        for _ in 0..limited(d, MAX_ENTRIES)? {
+            let site = Decode::decode(d)?;
+            let shape = Decode::decode(d)?;
+            let root = Decode::decode(d)?;
+            let value = Owned::from_bytes(d.bytes()?).ok_or(Error::Malformed("invalid CTFE result"))?;
+            let mut functions = Vec::new();
+            for _ in 0..limited(d, MAX_INPUTS)? {
+                functions.push(Decode::decode(d)?);
+            }
+            let mut reads = Vec::new();
+            for _ in 0..limited(d, MAX_INPUTS)? {
+                reads.push(Decode::decode(d)?);
+            }
+            if new.entries.insert(site, Entry { shape, root, functions, reads, value }).is_some() {
+                return Err(Error::Malformed("duplicate CTFE entry"));
+            }
+        }
+        *self = new;
+        Ok(())
+    }
+}
+
+fn limited(d: &mut Decoder, limit: usize) -> DResult<usize> {
+    let count = d.count()?;
+    if count > limit { Err(Error::Malformed("oversized CTFE memo")) } else { Ok(count) }
+}
+
+fn fingerprint(anchor: Span, write: impl FnOnce(&mut Encoder)) -> Hash {
+    // Relative positions permit reuse after inserting text before the declaration. Values that
+    // embed a real source location include that literal independently of their diagnostic span.
+    let mut e = Encoder::by_content(anchor.file);
+    let bytes = e.anchored(anchor, write).0;
+    let mut sha = carrot_sha256::Sha256::new();
+    sha.update(&bytes);
+    sha.finish()
+}
+
+fn root_hash(input: &EvalInput<'_>) -> Hash {
+    fingerprint(input.expr.span, |e| {
+        input.locals.encode(e);
+        input.expr.encode(e);
+    })
+}
+
+fn value_hash(v: &Owned) -> Hash {
+    let mut hash = carrot_sha256::Sha256::new();
+    hash.update(v.as_bytes());
+    hash.finish()
+}
+
+fn function_hash(p: &Program, id: usize, hashes: &mut HashMap<usize, Hash>) -> Option<Hash> {
+    if let Some(hash) = hashes.get(&id) {
+        return Some(*hash);
+    }
+    let f = p.functions.get(id)?;
+    let hash = fingerprint(f.span, |e| {
+        f.name.encode(e);
+        f.params.encode(e);
+        f.ret.encode(e);
+        f.code.locals.encode(e);
+        f.code.body.encode(e);
+    });
+    hashes.insert(id, hash);
+    Some(hash)
+}
+
+/// On a declaration change the old declaration context no longer vouches for layout, fields,
+/// drop glue, vtables, method models, or generated code. A narrower positive proof may still
+/// establish that the exact TIR we just rehashed reads no such metadata. Every direct callee
+/// must itself be in the validated execution receipt; a modelled or unvisited call refuses.
+fn independent(input: &EvalInput<'_>, functions: &[(usize, Hash)]) -> bool {
+    fn ty(t: &Ty) -> bool {
+        match t {
+            Ty::Unit | Ty::Never | Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) => true,
+            Ty::Tuple(ts) => ts.iter().all(ty),
+            Ty::Array(t, _) => ty(t),
+            _ => false,
+        }
+    }
+    struct Proof<'a> {
+        ran: &'a [(usize, Hash)],
+        ok: bool,
+    }
+    impl Visit for Proof<'_> {
+        fn expr(&mut self, e: &Expr) {
+            if !self.ok {
+                return;
+            }
+            self.ok = ty(&e.ty)
+                && match &e.kind {
+                    K::Call(f, _, _) => self.ran.binary_search_by_key(&f.0, |(id, _)| *id).is_ok(),
+                    K::Unit
+                    | K::Bool(_)
+                    | K::Int(_)
+                    | K::Float(_)
+                    | K::Char(_)
+                    | K::Local(_)
+                    | K::Const(_)
+                    | K::Block(_)
+                    | K::If(..)
+                    | K::While(..)
+                    | K::Loop(_)
+                    | K::ForRange { .. }
+                    | K::Labeled(..)
+                    | K::Break { .. }
+                    | K::Continue(_)
+                    | K::Return(_)
+                    | K::Assign(..)
+                    | K::CompoundAssign(..)
+                    | K::Unary(..)
+                    | K::Binary(..)
+                    | K::Cast(_)
+                    | K::Tuple(_)
+                    | K::Array(_)
+                    | K::ArrayRepeat(..)
+                    | K::Field(..)
+                    | K::Index(..) => true,
+                    _ => false,
+                };
+            if self.ok {
+                walk_expr(self, e);
+            }
+        }
+        fn pat(&mut self, p: &carrot_tir::Pat) {
+            self.ok &= matches!(p, carrot_tir::Pat::Wild | carrot_tir::Pat::Binding(..));
+        }
+    }
+    let mut proof = Proof { ran: functions, ok: input.locals.iter().all(|l| ty(&l.ty)) };
+    proof.expr(input.expr);
+    for &(id, _) in functions {
+        if !proof.ok {
+            return false;
+        }
+        let Some(f) = input.program.functions.get(id) else { return false };
+        if f.symbolic || f.name.starts_with("std.") || !ty(&f.ret) || f.locals.iter().any(|l| !ty(&l.ty)) {
+            return false;
+        }
+        proof.block(&f.body);
+    }
+    proof.ok
+}
+
+impl EvalMemo for Revision<'_> {
+    fn lookup(
+        &mut self,
+        input: &EvalInput<'_>,
+        read: &dyn Fn(usize) -> Option<Owned>,
+    ) -> Option<(carrot_interp::Value, Vec<usize>)> {
+        let entry = self.cache.entries.get_mut(&input.site).filter(|entry| {
+            root_hash(input) == entry.root
+                && entry.reads.iter().all(|&(i, bits)| read(i).is_some_and(|v| value_hash(&v) == bits))
+                && entry
+                    .functions
+                    .iter()
+                    .all(|&(i, hash)| function_hash(input.program, i, &mut self.functions) == Some(hash))
+                && (entry.shape == self.shape || independent(input, &entry.functions))
+        });
+        if let Some(entry) = entry {
+            entry.shape = self.shape;
+            self.hits += 1;
+            return Some((entry.value.value()?, entry.functions.iter().map(|(i, _)| *i).collect()));
+        }
+        self.misses += 1;
+        None
+    }
+
+    fn remember(&mut self, input: &EvalInput<'_>, value: Owned, ran: &BTreeSet<usize>, reads: BTreeMap<usize, Owned>) {
+        if self.cache.entries.len() >= self.limit && !self.cache.entries.contains_key(&input.site) {
+            return;
+        }
+        let functions = ran
+            .iter()
+            .map(|&i| function_hash(input.program, i, &mut self.functions).map(|h| (i, h)))
+            .collect::<Option<Vec<_>>>();
+        let Some(functions) = functions else { return };
+        let reads = reads.into_iter().map(|(i, v)| (i, value_hash(&v))).collect();
+        self.cache
+            .entries
+            .insert(input.site, Entry { shape: self.shape, root: root_hash(input), functions, reads, value });
+        self.writes += 1;
+    }
+}

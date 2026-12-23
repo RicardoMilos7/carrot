@@ -1,0 +1,21 @@
+; This optional ISA is local to this function. Do not inline it into a generic or scalar caller.
+define internal i64 @carrot.@K@.@NAME@(ptr %data, i64 %len) noinline nounwind memory(argmem: read) "target-features"="@FEATURE@" {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %left = sub i64 %len, %i
+  %full = icmp uge i64 %left, @W@
+  br i1 %full, label %vector, label %tail
+vector:
+  %p = getelementptr i8, ptr %data, i64 %i
+  %v = load <@W@ x i8>, ptr %p, align 1
+  @CHECK@
+  br i1 %high, label %tail, label %advance
+advance:
+  %next = add nuw i64 %i, @W@
+  br label %loop
+tail:
+  %found = call i64 @carrot.@K@.tail(ptr %data, i64 %len, i64 %i)
+  ret i64 %found
+}

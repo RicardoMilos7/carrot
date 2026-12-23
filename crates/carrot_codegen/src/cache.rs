@@ -8,6 +8,8 @@
 //! units that define or inline it and no others. Everything is best-effort: a cache that cannot be read or written
 //! is a miss, never an error.
 
+mod backing;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -23,11 +25,27 @@ pub struct ObjectCache {
     /// The compiler's identity (version, commit, LLVM version, and its own file), so a different compiler never
     /// finds this compiler's objects.
     pub identity: String,
+    archive_members: bool,
 }
 
 impl ObjectCache {
+    /// The fast, build-directory-local object cache.
+    pub fn new(dir: PathBuf, identity: String) -> Self {
+        Self { dir, identity, archive_members: false }
+    }
+
+    /// The shared, digest-verified cache of the last build's members for a single package.
+    pub fn archive_members(dir: PathBuf, identity: String) -> Self {
+        Self { dir, identity, archive_members: true }
+    }
+
+    /// Shared native members must never be treated as project-local pre-lowering IR receipts.
+    pub fn is_archive_members(&self) -> bool {
+        self.archive_members
+    }
+
     /// The key of a module whose bitcode is `bitcode`, compiled at `level` for `triple`.
-    pub(crate) fn key(&self, bitcode: &[u8], level: u8, triple: &str) -> String {
+    pub(crate) fn key(&self, bitcode: &[u8], level: &str, triple: &str) -> String {
         let mut hash = carrot_sha256::Sha256::new();
         hash.update(format!("{FORMAT}\n{}\nopt {level}\ntriple {triple}\n", self.identity).as_bytes());
         hash.update(bitcode);
@@ -40,6 +58,13 @@ impl ObjectCache {
 
     /// Copies the cached object for `key` to `to`. False when there is none or it cannot be copied.
     pub(crate) fn fetch(&self, key: &str, to: &Path) -> bool {
+        if self.archive_members {
+            let hit = backing::fetch(&self.path(key, "cobj"), key, to);
+            if hit && std::env::var_os("CARROT_TRACE_ARCHIVE_OBJECTS").is_some_and(|v| v == "1") {
+                eprintln!("archive member hit {key}");
+            }
+            return hit;
+        }
         let ext = to.extension().and_then(|e| e.to_str()).unwrap_or("o");
         std::fs::copy(self.path(key, ext), to).is_ok()
     }
@@ -47,6 +72,10 @@ impl ObjectCache {
     /// Keeps the object at `from` as the object for `key`. It is written under a temporary name and renamed, so a
     /// build that is interrupted or runs beside another never leaves a half-written object under a key.
     pub(crate) fn store(&self, key: &str, from: &Path) {
+        if self.archive_members {
+            backing::store(&self.path(key, "cobj"), key, from);
+            return;
+        }
         let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("o");
         if std::fs::create_dir_all(&self.dir).is_err() {
             return;
@@ -66,7 +95,10 @@ impl ObjectCache {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_object = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "o" || e == "obj");
+            let is_object = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| if self.archive_members { e == "cobj" } else { e == "o" || e == "obj" });
             let key = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             if is_object && key.len() == 64 && !keep.contains(key) {
                 let _ = std::fs::remove_file(&path);
@@ -87,21 +119,25 @@ mod tests {
     }
 
     fn cache(dir: &Path) -> ObjectCache {
-        ObjectCache { dir: dir.join("objects"), identity: "test-compiler".to_string() }
+        ObjectCache::new(dir.join("objects"), "test-compiler".to_string())
     }
 
     #[test]
     fn the_key_depends_on_every_input() {
         let dir = scratch("key");
         let cache = cache(&dir);
-        let base = cache.key(b"module", 0, "x86_64-linux");
+        let base = cache.key(b"module", "0", "x86_64-linux");
         assert_eq!(base.len(), 64);
-        assert_eq!(base, cache.key(b"module", 0, "x86_64-linux"));
-        assert_ne!(base, cache.key(b"module!", 0, "x86_64-linux"));
-        assert_ne!(base, cache.key(b"module", 2, "x86_64-linux"));
-        assert_ne!(base, cache.key(b"module", 0, "aarch64-linux"));
+        assert_eq!(base, cache.key(b"module", "0", "x86_64-linux"));
+        assert_ne!(base, cache.key(b"module!", "0", "x86_64-linux"));
+        assert_ne!(base, cache.key(b"module", "2", "x86_64-linux"));
+        assert_ne!(base, cache.key(b"module", "0", "aarch64-linux"));
+        let mut keys = HashSet::new();
+        for level in ["0", "1", "2", "3", "s", "z"] {
+            assert!(keys.insert(cache.key(b"module", level, "x86_64-linux")));
+        }
         let other = ObjectCache { identity: "another-compiler".to_string(), ..cache.clone() };
-        assert_ne!(base, other.key(b"module", 0, "x86_64-linux"));
+        assert_ne!(base, other.key(b"module", "0", "x86_64-linux"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -123,6 +159,41 @@ mod tests {
         assert!(!cache.fetch(&dropped, &target), "an object outside the keep set is removed");
         assert!(cache.fetch(&kept, &target));
         assert!(cache.dir.join("notes.txt").exists(), "a file that is not an object is left alone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shared_archive_members_reject_swapped_corrupt_truncated_and_oversized_entries() {
+        let dir = scratch("archive-backing");
+        let cache = ObjectCache::archive_members(dir.join("backing"), "compiler".into());
+        let (key, wrong) = ("1".repeat(64), "2".repeat(64));
+        let source = dir.join("in.o");
+        let result = dir.join("out.o");
+        std::fs::write(&source, b"object").unwrap();
+        cache.store(&key, &source);
+        assert!(cache.fetch(&key, &result));
+        assert_eq!(std::fs::read(&result).unwrap(), b"object");
+        std::fs::copy(cache.path(&key, "cobj"), cache.path(&wrong, "cobj")).unwrap();
+        assert!(!cache.fetch(&wrong, &result));
+        assert!(!result.exists());
+        let path = cache.path(&key, "cobj");
+        let valid = std::fs::read(&path).unwrap();
+        let mut damaged = valid.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        for bad in [&damaged[..], &valid[..valid.len() - 1], &valid[..9], &[]] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(!cache.fetch(&key, &result));
+            assert!(!result.exists());
+        }
+        cache.store(&key, &source);
+        assert_eq!(std::fs::read(&path).unwrap(), valid);
+        std::fs::File::create(&source).unwrap().set_len(9 * 1024 * 1024).unwrap();
+        let large = "3".repeat(64);
+        cache.store(&large, &source);
+        assert!(!cache.fetch(&large, &result));
+        cache.prune(&HashSet::from([key.clone()]));
+        assert!(path.is_file());
+        assert!(!cache.path(&wrong, "cobj").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

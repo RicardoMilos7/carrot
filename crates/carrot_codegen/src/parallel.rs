@@ -149,7 +149,7 @@ where
     let mut states = Vec::with_capacity(jobs.len());
     let mut has_prepare = false;
     for (job_idx, job) in jobs.iter().enumerate() {
-        if let Some(plan) = partition::plan(job.program, job.opts) {
+        if let Some(plan) = partition::plan(job.program, job.sources, job.module_name, job.opts) {
             let paths: Vec<PathBuf> = (0..plan.units).map(|index| unit_path(&job.object, index)).collect();
             let units = plan.units;
             let data = Arc::new(PartitionData { plan, paths });
