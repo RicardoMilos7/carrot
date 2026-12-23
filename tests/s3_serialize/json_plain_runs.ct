@@ -1,0 +1,24 @@
+//@ carrot-test passed=2 failed=0
+use json
+
+test "mixed UTF-8 and escapes adjacent to vector boundaries decode exactly" {
+    for len in [0 as usize, 1, 15, 16, 17, 30, 31, 32, 33, 47, 48, 63, 64, 65, 127, 512] {
+        let prefix = "x".repeat(len)
+        let txt = format("\"{}🥕\\n\\\"\\\\é€\"", prefix)
+        let decoded = json.from_str<String>(txt.as_str()).unwrap()
+        let expected = format("{}🥕\n\"\\é€", prefix)
+        assert_eq(decoded.as_str(), expected.as_str())?
+        // Missing the final quote after valid UTF-8 must remain an error.
+        assert(json.from_str<String>(txt[0..txt.len() - 1]).is_err())?
+    }
+}
+
+test "every unescaped control is rejected after a long literal run" {
+    for control in 0..32 {
+        let mut text = "\"".to_string()
+        text.push_str("a".repeat(65).as_str())
+        text.push((control as u32).to_char().unwrap())
+        text.push('"')
+        assert(json.from_str<String>(text.as_str()).is_err())?
+    }
+}

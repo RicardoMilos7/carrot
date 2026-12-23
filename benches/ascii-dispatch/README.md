@@ -14,3 +14,23 @@ python3 benches/ascii-dispatch/measure.py --baseline /path/to/old/carrot \
 
 One warm-up per compiler and case is discarded. Compiler order alternates in each pair. The CSV keeps every
 sample's monotonic wall time and process CPU time (user + system); compare medians and ranges on the same host.
+
+Pass `--matrix` to add three more 1 MiB cases with the same checked byte count: all four-byte scalars,
+alternating ASCII/three-byte scalars, and fourteen ASCII bytes followed by a two-byte scalar.
+
+## JSON reader
+
+The JSON fixture exercises the public `json.from_str` API. It reads a 1 MiB multilingual string 48 times,
+24 arrays of 8,192 short strings, or 48 strings with 8,192 escaped newlines each. The harness verifies a
+distinct decoded-value checksum for each workload. Choose the **matching package tree for each compiler**:
+
+```sh
+python3 benches/ascii-dispatch/measure.py --fixture json --samples 21 \
+  --baseline /path/to/old/carrot --baseline-packages /old-checkout/packages \
+  --candidate /path/to/new/carrot --candidate-packages /new-checkout/packages > json.csv
+```
+
+To isolate the parser change from unrelated code generation and std changes, pass the **same new compiler**
+for both and still use the old/new package trees. CPU times include JSON decoding and allocations, not just
+quoted-string scans. Short strings and escaped inputs exercise the scalar prefix so a long-string improvement
+cannot conceal costs on more typical tokens.

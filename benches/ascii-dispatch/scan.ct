@@ -1,7 +1,17 @@
 // A compatible end-to-end workload: the same public validator, checked byte count and creation costs.
 fn main() {
     let args = env.args()
-    let unit: str = if args.len() > 1 { "aé€🎉012345" } else { "1234567890abcdef" }
+    let unit: str = if args.len() <= 1 {
+        "1234567890abcdef"
+    } else if args[1].as_str() == "unicode" {
+        "🎉🎉🎉🎉"
+    } else if args[1].as_str() == "alternating" {
+        "x€x€x€x€"
+    } else if args[1].as_str() == "mostly-ascii" {
+        "abcdefghijklmné"
+    } else {
+        "aé€🎉012345"
+    }
     let text = unit.repeat(65536)
     let mut total: usize = 0
     for _ in 0..96 {
