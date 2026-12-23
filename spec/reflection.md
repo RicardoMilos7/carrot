@@ -573,3 +573,18 @@ generic function that accepts handlers of any arity.
 
 Tests (RFL23-RFL26): `tests/m21_reflect/` `reflect_methods`, `reflect_methods_invalid`, `method_annotations`, `method_params`, `method_call`,
 `method_call_moves`, `method_generic`, `method_packages`, `fn_params`, `fn_params_generic_instance`, and the `_invalid` case of each.
+
+### Native field storage (#2035)
+
+A plain Carrot struct may place fields in memory in a different order than they were declared.
+Carrot compares candidate layouts using the **target's** field sizes and alignments. It keeps
+declaration order unless it can shrink the record or expose a valid leading non-null owning pointer
+without increasing its size. A two-variant unit/payload enum can use that pointer's null pattern
+instead of storing a separate tag. Raw pointers and empty buffers do not have this guarantee.
+`: C`, unions, packed records, tuples and runtime-defined records keep their specified order.
+
+`T.fields`, field indices, initializer evaluation, pattern names, serialized field order, derived
+comparison/hash and field destruction all still follow the source language. `FieldInfo.offset` is
+the actual byte offset and may decrease at the next field; do not infer offsets from source indices.
+Both compile-time reflection and native code use the same policy. Use `: C` for layouts a foreign
+ABI depends on rather than exposing an ordinary record's private bytes.

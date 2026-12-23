@@ -1030,7 +1030,7 @@ mod callback_effect_tests {
         send.retains_views = retains;
         send.observes_drop = observes_drop;
         Ty::Fn {
-            sig: FnSig { variadic: false, params: vec![Ty::Str], ret: Box::new(Ty::Unit) },
+            sig: FnSig { variadic: false, params: vec![Ty::Str], ret: Box::new(Ty::Unit) }.into(),
             kind: FnKind::FnMut,
             borrowed: true,
             send,

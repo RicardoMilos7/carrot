@@ -262,7 +262,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                         let mut child = path.to_vec();
                         child.push(i);
                         if cg.needs_drop(fty) || Self::has_inner_at(flags, &child) || Self::has_flag_at(flags, &child) {
-                            let p = cg.builder.build_struct_gep(t, addr, i as u32, "").map_err(llvm_err)?;
+                            let p =
+                                cg.builder.build_struct_gep(t, addr, cg.physical_index(ty, i), "").map_err(llvm_err)?;
                             cg.drop_at_flags(flags, &child, fty, p)?;
                         }
                     }
@@ -455,7 +456,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     if !self.needs_drop(fty) || below.iter().any(|path| path.is_empty()) {
                         continue;
                     }
-                    let p = self.builder.build_struct_gep(t, addr, i as u32, "").map_err(llvm_err)?;
+                    let p = self.builder.build_struct_gep(t, addr, self.physical_index(ty, i), "").map_err(llvm_err)?;
                     self.drop_unmoved_at(p, fty, &below)?;
                 }
                 Ok(())

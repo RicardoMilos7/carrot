@@ -57,3 +57,13 @@ Median measured peak RSS was unchanged (11,648 KiB). This is a short, controlled
 fixture, not a general application speedup. `CARROT_RT_NOCACHE=1` allows comparisons on one
 binary too. The native object tests separately verify actual system calls avoided, per-bin limits,
 thread-exit cleanup, transfers, realloc compatibility and guard/scrub behavior.
+
+### Packed native records (#2035)
+
+`fixtures/packed_records.ct` fills and reads 750,000 records, each with a wide field between two
+bytes. Link it with `--release` using each compiler and compare the binaries with
+`compare_programs.py` and `fixtures/packed_records.stdout`. Against main e2687c6 on the same
+Linux x86-64 runner, each row occupied 24 → 16 bytes, while the equivalent explicitly `: C` row
+stayed 24 bytes. Over nine alternating pairs, peak RSS was 18,328 → 12,444 KiB (−32.1%); CPU
+medians were 19.97 → 16.55 ms (median paired change −18.3%, range −24.6% to −8.9%).
+The checksum was identical throughout. Already dense structs have no comparable space saving.

@@ -319,7 +319,7 @@ pub(crate) fn hash(p: &Program, v: &Value, ty: &Ty, acc: u64) -> u64 {
     }
 }
 
-/// `Type.size()` and `Type.align()`: the C layout the code generator gives the type on a 64-bit target.
+/// `Type.size()` and `Type.align()`: the runtime layout for the selected target.
 pub(crate) fn layout(p: &Program, ty: &Ty) -> (u64, u64) {
     storage(p, ty).unwrap_or((0, 1))
 }
@@ -343,8 +343,13 @@ pub(crate) fn offset(p: &Program, ty: &Ty, index: usize) -> u64 {
         }
         _ => return 0,
     };
+    let order = match ty {
+        Ty::Struct(a) => carrot_tir::record_layout::field_order(&p.structs[a.id], &members),
+        _ => (0..members.len()).collect(),
+    };
     let mut at: u64 = 0;
-    for (i, &(size, al)) in members.iter().enumerate() {
+    for i in order {
+        let (size, al) = members[i];
         at = at.div_ceil(al) * al;
         if i == index {
             return at;
@@ -364,6 +369,7 @@ fn container(p: &Program, base: (u64, u64), alloc: &Alloc) -> (u64, u64) {
 
 /// The size and alignment of a type's runtime value, or `None` for a type without one.
 fn storage(p: &Program, ty: &Ty) -> Option<(u64, u64)> {
+    let word = u64::from(carrot_tir::target::current().pointer_width() / 8);
     Some(match ty {
         // A projection is resolved before code generation, so it never has a runtime value.
         Ty::Unit
@@ -383,11 +389,11 @@ fn storage(p: &Program, ty: &Ty) -> Option<(u64, u64)> {
         }
         Ty::Float(FloatTy::F32) => (4, 4),
         Ty::Float(FloatTy::F64) => (8, 8),
-        Ty::Str | Ty::Slice(_) | Ty::Any(_) => (16, 8),
-        Ty::Fn { .. } | Ty::String => (24, 8),
+        Ty::Str | Ty::Slice(_) | Ty::Any(_) => (word * 2, word),
+        Ty::Fn { .. } | Ty::String => (word * 3, word),
         // A container with a stored allocator carries its value after its buffer words (`spec/allocators.md`).
-        Ty::Heap(_, a) => container(p, (8, 8), a),
-        Ty::CPtr(_) | Ty::Ref { .. } => (8, 8),
+        Ty::Heap(_, a) => container(p, (word, word), a),
+        Ty::CPtr(_) | Ty::Ref { .. } => (word, word),
         Ty::Array(elem, n) => {
             let (size, align) = storage(p, elem)?;
             (size * n, align)
@@ -408,10 +414,20 @@ fn storage(p: &Program, ty: &Ty) -> Option<(u64, u64)> {
                 let align = fields.iter().map(|x| x.1).max().unwrap_or(1);
                 (size.next_multiple_of(align), align)
             } else {
-                product(&fields)
+                let order = carrot_tir::record_layout::field_order(r, &fields);
+                product(&order.iter().map(|&i| fields[i]).collect::<Vec<_>>())
             }
         }
         Ty::Enum(a) => {
+            if let Some((_, payload)) = carrot_tir::record_layout::leading_heap_niche(p, a.id, |id| {
+                let r = &p.structs[id];
+                let sizes: Vec<_> = r.fields.iter().map(|f| member(p, &f.ty)).collect();
+                carrot_tir::record_layout::field_order(r, &sizes)[0]
+            }) {
+                return Some(product(
+                    &p.enums[a.id].variants[payload].fields.iter().map(|f| member(p, &f.ty)).collect::<Vec<_>>(),
+                ));
+            }
             let mut size = 0;
             let mut align = 1;
             for v in &p.enums[a.id].variants {

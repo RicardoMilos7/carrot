@@ -74,8 +74,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let st = t.into_struct_type();
                 let mut acc = yes;
                 for (i, fty) in self.field_tys(ty).iter().enumerate() {
-                    let a = self.builder.build_struct_gep(st, l, i as u32, "").map_err(llvm_err)?;
-                    let b = self.builder.build_struct_gep(st, r, i as u32, "").map_err(llvm_err)?;
+                    let a = self.builder.build_struct_gep(st, l, self.physical_index(ty, i), "").map_err(llvm_err)?;
+                    let b = self.builder.build_struct_gep(st, r, self.physical_index(ty, i), "").map_err(llvm_err)?;
                     let eq = self.eq_at(a, b, fty)?;
                     acc = self.builder.build_and(acc, eq, "").map_err(llvm_err)?;
                 }
@@ -287,8 +287,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let st = t.into_struct_type();
                 let mut orders = Vec::new();
                 for (i, fty) in self.field_tys(ty).iter().enumerate() {
-                    let a = self.builder.build_struct_gep(st, l, i as u32, "").map_err(llvm_err)?;
-                    let b = self.builder.build_struct_gep(st, r, i as u32, "").map_err(llvm_err)?;
+                    let a = self.builder.build_struct_gep(st, l, self.physical_index(ty, i), "").map_err(llvm_err)?;
+                    let b = self.builder.build_struct_gep(st, r, self.physical_index(ty, i), "").map_err(llvm_err)?;
                     orders.push(self.cmp_at(a, b, fty)?);
                 }
                 self.first_difference(&orders)
@@ -568,7 +568,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let st = t.into_struct_type();
                 let mut acc = acc;
                 for (i, fty) in self.field_tys(ty).iter().enumerate() {
-                    let f = self.builder.build_struct_gep(st, ptr, i as u32, "").map_err(llvm_err)?;
+                    let f = self.builder.build_struct_gep(st, ptr, self.physical_index(ty, i), "").map_err(llvm_err)?;
                     acc = self.hash_at(f, fty, acc)?;
                 }
                 Ok(acc)

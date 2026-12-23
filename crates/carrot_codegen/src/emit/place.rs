@@ -104,7 +104,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                         continue;
                     }
                     let Some(v) = self.constant_data(field)? else { return Ok(None) };
-                    slots.push((*i as u32, v));
+                    slots.push((self.physical_index(&e.ty, *i), v));
                 }
             }
             _ => return Ok(None),

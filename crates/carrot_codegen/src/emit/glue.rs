@@ -462,7 +462,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     if !self.needs_drop(fty) {
                         continue;
                     }
-                    let f = self.builder.build_struct_gep(st, addr, i as u32, "").map_err(llvm_err)?;
+                    let f =
+                        self.builder.build_struct_gep(st, addr, self.physical_index(ty, i), "").map_err(llvm_err)?;
                     self.drop_nested_value(f, fty)?;
                 }
                 Ok(())
@@ -474,7 +475,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     if !self.needs_drop(fty) {
                         continue;
                     }
-                    let f = self.builder.build_struct_gep(st, addr, i as u32, "").map_err(llvm_err)?;
+                    let f =
+                        self.builder.build_struct_gep(st, addr, self.physical_index(ty, i), "").map_err(llvm_err)?;
                     self.drop_nested_value(f, fty)?;
                 }
                 Ok(())
@@ -670,8 +672,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     if self.llvm_ty(fty).is_none() {
                         continue;
                     }
-                    let d = self.builder.build_struct_gep(st, dst, i as u32, "").map_err(llvm_err)?;
-                    let s = self.builder.build_struct_gep(st, src, i as u32, "").map_err(llvm_err)?;
+                    let d = self.builder.build_struct_gep(st, dst, self.physical_index(ty, i), "").map_err(llvm_err)?;
+                    let s = self.builder.build_struct_gep(st, src, self.physical_index(ty, i), "").map_err(llvm_err)?;
                     self.clone_value(d, s, fty)?;
                 }
                 Ok(())

@@ -17,34 +17,12 @@ pub(super) fn int_const<'ctx>(t: IntType<'ctx>, v: i128) -> IntValue<'ctx> {
     }
 }
 
-/// Native enum payloads for which the all-zero first machine word is an unused bit pattern.
-/// A raw pointer may be null; an empty container may have no allocation. Neither is evidence.
-/// Transparent *leading* products preserve a real owning heap's non-null word without changing offsets.
-pub(super) fn leading_heap_niche(program: &carrot_tir::Program, enum_id: usize) -> Option<(usize, usize)> {
-    let variants = &program.enums[enum_id].variants;
-    let [a, b] = variants.as_slice() else { return None };
-    let (unit, payload, first) = match (&a.fields[..], &b.fields[..]) {
-        ([], [first, ..]) => (0, 1, &first.ty),
-        ([first, ..], []) => (1, 0, &first.ty),
-        _ => return None,
-    };
-    let mut ty = first;
-    // Iterative, and stop at indirection: recursive object graphs do not require recursive layout queries.
-    loop {
-        ty = match ty {
-            Ty::Heap(_, alloc) if alloc.allocator_ty().is_none() => return Some((unit, payload)),
-            Ty::Array(t, n) if *n > 0 => t,
-            Ty::Tuple(ts) => ts.first()?,
-            Ty::Struct(a) => {
-                let s = &program.structs[a.id];
-                if s.repr_c || s.is_union || s.packed.is_some() || s.lang.is_some() {
-                    return None;
-                }
-                &s.fields.first()?.ty
-            }
-            _ => return None,
-        };
-    }
+/// LLVM's physical product and its inverse declaration-index map. These are shared inside a
+/// module, so field access does not repeatedly sort fields or recurse through their layouts.
+pub(super) struct RecordShape<'ctx> {
+    ty: StructType<'ctx>,
+    logical_to_physical: Vec<u32>,
+    first: usize,
 }
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
@@ -111,7 +89,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     )
                     .into()
             }
-            Ty::Tuple(_) | Ty::Struct(_) => self.product_ty(&self.field_tys(ty)).into(),
+            Ty::Struct(a) => self.record_shape(a.id).ty.into(),
+            Ty::Tuple(ts) => self.product_ty(ts).into(),
             Ty::Enum(a) => self.enum_ty(a.id).into(),
         })
     }
@@ -165,6 +144,39 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.cx.struct_type(&members, false)
     }
 
+    fn record_shape(&self, id: usize) -> std::rc::Rc<RecordShape<'ctx>> {
+        if let Some(s) = self.record_shapes.borrow().get(&id) {
+            return s.clone();
+        }
+        let record = &self.program.structs[id];
+        let fields: Vec<_> = record.fields.iter().map(|f| self.storage_ty(&f.ty)).collect();
+        let sizes: Vec<_> = fields
+            .iter()
+            .map(|t| (self.target_data.get_abi_size(t), u64::from(self.target_data.get_abi_alignment(t))))
+            .collect();
+        let order = carrot_tir::record_layout::field_order(record, &sizes);
+        let mut logical_to_physical = vec![0; fields.len()];
+        for (physical, &logical) in order.iter().enumerate() {
+            logical_to_physical[logical] = physical as u32;
+        }
+        let types: Vec<_> = order.iter().map(|&i| fields[i]).collect();
+        let shape = std::rc::Rc::new(RecordShape {
+            ty: self.cx.struct_type(&types, false),
+            logical_to_physical,
+            first: order.first().copied().unwrap_or(0),
+        });
+        self.record_shapes.borrow_mut().insert(id, shape.clone());
+        shape
+    }
+
+    /// Convert a source field index only at the boundary that addresses or constructs LLVM storage.
+    pub(super) fn physical_index(&self, ty: &Ty, logical: usize) -> u32 {
+        match ty {
+            Ty::Struct(a) => self.record_shape(a.id).logical_to_physical[logical],
+            _ => logical as u32,
+        }
+    }
+
     /// The field types of a tuple or struct.
     pub(super) fn field_tys(&self, ty: &Ty) -> Vec<Ty> {
         match ty {
@@ -184,7 +196,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     /// One unit and one payload with a proven non-null first pointer, in either variant order.
     pub(super) fn enum_niche(&self, enum_id: usize) -> Option<(usize, usize)> {
-        leading_heap_niche(self.program, enum_id)
+        carrot_tir::record_layout::leading_heap_niche(self.program, enum_id, |id| self.record_shape(id).first)
     }
 
     /// The tag of the enum value at `addr`, as an `i32` variant index: read from the tag word, or derived
@@ -361,7 +373,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             .map_err(llvm_err);
         }
-        self.builder.build_struct_gep(t.into_struct_type(), ptr, index as u32, "").map_err(llvm_err)
+        self.builder.build_struct_gep(t.into_struct_type(), ptr, self.physical_index(ty, index), "").map_err(llvm_err)
     }
 
     pub(super) fn c_record_layout(&self, id: usize) -> (u64, u64, Vec<u64>) {
@@ -393,7 +405,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             return self.c_record_layout(a.id).2.get(index).copied().unwrap_or(0);
         }
         match self.llvm_ty(ty) {
-            Some(BasicTypeEnum::StructType(st)) => self.target_data.offset_of_element(&st, index as u32).unwrap_or(0),
+            Some(BasicTypeEnum::StructType(st)) => {
+                self.target_data.offset_of_element(&st, self.physical_index(ty, index)).unwrap_or(0)
+            }
             _ => 0,
         }
     }

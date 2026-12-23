@@ -28,7 +28,7 @@ use std::io::{self, Read, Seek, Write};
 pub const MAGIC: [u8; 8] = *b"CTLIB\x00\r\n";
 /// The layout of the records. A reader rejects any other version.
 // Stored-view summaries, closure markers and the native inline String ABI cannot mix with earlier archives.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 
 const HEADER_LEN: usize = 48;
 const SECTION_ENTRY_LEN: usize = 24;

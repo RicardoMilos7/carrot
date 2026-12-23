@@ -238,3 +238,11 @@ A leading dot is not always allowed:
 The rules are the same as for `Point { ... }`, so every check on a struct literal applies here too. The
 [target-typed initializers](https://github.com/RicardoMilos7/carrot/blob/main/spec/target-typing.md) specification lists
 each rule.
+
+
+## Field order and memory
+
+A declaration's order is the order that patterns, reflection and derived comparisons use. A plain
+Carrot struct may store fields in a different order to avoid padding: two bytes on either side of a
+`u64` can fit together after it. Use `Type.size()`, `Type.align()` and `Type.fields`'s `offset`
+for the actual target layout. Use a `: C` record if native code requires declaration order.

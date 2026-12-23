@@ -400,7 +400,9 @@ impl LayoutCache {
             Ty::Struct(a) => {
                 let fields: Vec<_> =
                     program.structs[a.id].fields.iter().map(|f| self.storage_layout(program, &f.ty)).collect();
-                Self::struct_layout(&fields)
+                let sizes: Vec<_> = fields.iter().map(|&(n, a, _)| (n, a)).collect();
+                let order = carrot_tir::record_layout::field_order(&program.structs[a.id], &sizes);
+                Self::struct_layout(&order.iter().map(|&i| fields[i]).collect::<Vec<_>>())
             }
             Ty::Enum(a) => self.enum_layout(program, a.id),
         })
@@ -430,7 +432,18 @@ impl LayoutCache {
             return cached;
         }
         let variants = &program.enums[enum_id].variants;
-        let layout = if let Some((_, payload)) = super::types::leading_heap_niche(program, enum_id) {
+        let layout = if let Some((_, payload)) = carrot_tir::record_layout::leading_heap_niche(program, enum_id, |id| {
+            let record = &program.structs[id];
+            let sizes: Vec<_> = record
+                .fields
+                .iter()
+                .map(|f| {
+                    let (n, a, _) = self.storage_layout(program, &f.ty);
+                    (n, a)
+                })
+                .collect();
+            carrot_tir::record_layout::field_order(record, &sizes)[0]
+        }) {
             let fields: Vec<_> = variants[payload].fields.iter().map(|f| self.storage_layout(program, &f.ty)).collect();
             Self::struct_layout(&fields)
         } else {

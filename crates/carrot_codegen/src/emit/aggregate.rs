@@ -108,7 +108,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let mut slots = Vec::new();
         for (i, v, fty) in values {
             if self.llvm_ty(fty).is_some() {
-                slots.push((i as u32, self.need(v, fty)));
+                slots.push((self.physical_index(ty, i), self.need(v, fty)));
             }
         }
         Ok(Some(self.build_aggregate(t, &slots)?))

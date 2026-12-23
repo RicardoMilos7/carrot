@@ -211,6 +211,7 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// variants, so a wide enum that every variant's payload drops would otherwise cost the square of its width.
     glue_keys: std::cell::RefCell<HashMap<(bool, Ty), String>>,
     /// The LLVM layout of each enum, by id, made once: it is the widest of the variants' layouts (issue #1483).
+    record_shapes: std::cell::RefCell<HashMap<usize, std::rc::Rc<types::RecordShape<'ctx>>>>,
     enum_tys: std::cell::RefCell<HashMap<usize, inkwell::types::StructType<'ctx>>>,
     pending_glue: Vec<(Glue, Ty, FunctionValue<'ctx>)>,
     /// Set while generating a glue body; restored when the body is done.
@@ -402,6 +403,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             flagged_drops: HashMap::new(),
             pending_flagged_drops: Vec::new(),
             glue_keys: Default::default(),
+            record_shapes: Default::default(),
             enum_tys: Default::default(),
             pending_glue: Vec::new(),
             context: None,

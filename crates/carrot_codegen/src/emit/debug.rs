@@ -436,7 +436,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let members: Vec<(String, Ty)> =
                     fields.iter().enumerate().map(|(i, ty)| (i.to_string(), ty.clone())).collect();
                 let name = Self::debug_name(ty);
-                self.debug_product(&name, &members)
+                self.debug_product(&name, &members, Some(ty))
             }
             Ty::Struct(adt) => {
                 let members: Vec<(String, Ty)> = self.program.structs[adt.id]
@@ -445,7 +445,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .map(|field| (field.name.clone(), field.ty.clone()))
                     .collect();
                 let name = Self::lang_debug_name(&adt.name);
-                self.debug_product(&name, &members)
+                self.debug_product(&name, &members, Some(ty))
             }
             // An enum is `{ tag: i32, payload }`, where the payload is a union with one member per variant, so a
             // debugger and the printers can name the active variant from the tag (`spec/debug.md`, DBG5).
@@ -485,7 +485,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         let mut members = Vec::new();
         for (variant, fields) in &variants {
-            let inner = self.debug_product(variant, fields);
+            let inner = self.debug_product(variant, fields, None);
             let (size, align) = self.debug_layout(&fields.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
             let member = {
                 let db = self.debug.as_ref().expect("debug info is on");
@@ -697,18 +697,19 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     /// A struct with one member per `(name, type)` pair, laid out field by field.
-    fn debug_product(&mut self, name: &str, fields: &[(String, Ty)]) -> DIType<'ctx> {
+    fn debug_product(&mut self, name: &str, fields: &[(String, Ty)], record: Option<&Ty>) -> DIType<'ctx> {
         let scope = self.debug_unit_scope();
         let file = self.debug_file_current();
         let mut members = Vec::new();
         let mut offset = 0u64;
         let mut struct_align = 1u32;
-        for (field_name, field_ty) in fields {
+        for (i, (field_name, field_ty)) in fields.iter().enumerate() {
             let ty = self.debug_type(field_ty);
             let (size, align) = self.debug_sizes(field_ty);
             let align = align.max(1);
             struct_align = struct_align.max(align);
-            offset = offset.div_ceil(u64::from(align)) * u64::from(align);
+            offset = record
+                .map_or_else(|| offset.next_multiple_of(u64::from(align)), |record| self.member_offset(record, i));
             let member = {
                 let db = self.debug.as_ref().expect("debug info is on");
                 db.builder.create_member_type(
@@ -726,7 +727,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             members.push(member.as_type());
             offset += size;
         }
-        let total = offset.div_ceil(u64::from(struct_align)) * u64::from(struct_align);
+        let total =
+            record.map_or_else(|| offset.next_multiple_of(u64::from(struct_align)), |r| self.layout_size(r, false));
+        let struct_align = record.map_or(struct_align, |r| self.layout_size(r, true) as u32);
         let db = self.debug.as_ref().expect("debug info is on");
         db.builder
             .create_struct_type(
