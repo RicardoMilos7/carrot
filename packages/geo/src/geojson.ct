@@ -1,0 +1,981 @@
+// Typed GeoJSON (RFC 7946) parsing, serialization, bounds, and Web Mercator projection (issue #1880).
+//
+// Positions are always validated `(longitude, latitude)` geographic coordinates (`Coordinate`), never
+// silently treated as ordinary Cartesian `(x, y)` pairs. Web Mercator projections enforce the WGS84
+// spherical Mercator latitude domain `|lat| <= 85.05112877980659` degrees and return `GeoError.Projection`
+// for polar coordinates outside that domain.
+
+use json.{Limits, Value, parse_document_with_limits}
+
+use geo.{Bounds, Coordinate, GeoError, Mercator, inverse_web_mercator, web_mercator}
+
+/// Resource bounds for parsing untrusted GeoJSON documents.
+///
+/// ```
+/// use geo
+/// let limits = geo.GeoJsonLimits.default()
+/// assert(limits.max_features > 0)
+/// ```
+struct GeoJsonLimits : Copy, Clone, Eq, Debug {
+    max_bytes: usize,
+    max_features: usize,
+    max_positions: usize,
+    max_depth: usize,
+}
+
+GeoJsonLimits {
+    /// Default bounds: 4 MiB, 50,000 features, 250,000 positions, nesting depth 64.
+    ///
+    /// ```
+    /// use geo
+    /// let limits = geo.GeoJsonLimits.default()
+    /// assert_eq(limits.max_depth, 64)
+    /// ```
+    fn default(): GeoJsonLimits {
+        GeoJsonLimits {
+            max_bytes: 4194304,
+            max_features: 50000,
+            max_positions: 250000,
+            max_depth: 64,
+        }
+    }
+}
+
+/// A validated WGS84 geographic position with optional altitude in meters.
+///
+/// GeoJSON encodes coordinates in `[longitude, latitude, (altitude)]` order; this type stores a
+/// validated `Coordinate` so longitude and latitude are never confused with Cartesian `(x, y)`.
+///
+/// ```
+/// use geo
+/// let p = geo.Position.new(40.7128, -74.006).unwrap()
+/// assert_eq(p.coordinate.latitude.degrees(), 40.7128)
+/// ```
+struct Position : Copy, Clone, Eq, Debug {
+    coordinate: Coordinate,
+    altitude: Option<f64>,
+}
+
+Position {
+    /// Constructs a validated `Position` from latitude and longitude degrees.
+    ///
+    /// ```
+    /// use geo
+    /// let p = geo.Position.new(51.5, -0.1).unwrap()
+    /// assert(p.altitude.is_none())
+    /// ```
+    fn new(latitude: f64, longitude: f64, altitude: Option<f64> = Option.None): Result<Position, GeoError> {
+        let coord = Coordinate.new(latitude, longitude)?
+        match altitude {
+            Option.Some(alt) => {
+                if !alt.is_finite() {
+                    return Result.Err(GeoError.Coordinate)
+                }
+            }
+            Option.None => {}
+        }
+        Result.Ok(Position { coordinate: coord, altitude: altitude })
+    }
+
+    /// Projects this WGS84 position to Web Mercator meters (`|lat| <= 85.05112877980659` degrees).
+    ///
+    /// ```
+    /// use geo
+    /// let p = geo.Position.new(0.0, 0.0).unwrap()
+    /// let m = p.to_web_mercator().unwrap()
+    /// assert_eq(m.x, 0.0)
+    /// ```
+    fn to_web_mercator(&self): Result<Mercator, GeoError> {
+        web_mercator(self.coordinate)
+    }
+
+    /// Converts a Web Mercator point back into a WGS84 `Position`.
+    ///
+    /// ```
+    /// use geo
+    /// let m = geo.Mercator { x: 0.0, y: 0.0 }
+    /// let p = geo.Position.from_web_mercator(m).unwrap()
+    /// assert_eq(p.coordinate.latitude.degrees(), 0.0)
+    /// ```
+    fn from_web_mercator(point: Mercator, altitude: Option<f64> = Option.None): Result<Position, GeoError> {
+        let coord = inverse_web_mercator(point)?
+        Result.Ok(Position { coordinate: coord, altitude: altitude })
+    }
+}
+
+/// A typed RFC 7946 GeoJSON geometry.
+///
+/// ```
+/// use geo
+/// let g = geo.Geometry.Point(geo.Position.new(0.0, 0.0).unwrap())
+/// assert_eq(g.kind_name(), "Point")
+/// ```
+enum Geometry : Clone, Eq, Debug {
+    Point(Position),
+    MultiPoint(List<Position>),
+    LineString(List<Position>),
+    MultiLineString(List<List<Position>>),
+    Polygon(List<List<Position>>),
+    MultiPolygon(List<List<List<Position>>>),
+    GeometryCollection(List<Geometry>),
+}
+
+/// A projected Web Mercator geometry corresponding to `Geometry`.
+///
+/// ```
+/// use geo
+/// let g = geo.Geometry.Point(geo.Position.new(0.0, 0.0).unwrap())
+/// let pg = g.project_web_mercator().unwrap()
+/// match pg {
+///     geo.ProjectedGeometry.Point(m) => assert_eq(m.x, 0.0),
+///     _ => assert(false),
+/// }
+/// ```
+enum ProjectedGeometry : Clone, Debug {
+    Point(Mercator),
+    MultiPoint(List<Mercator>),
+    LineString(List<Mercator>),
+    MultiLineString(List<List<Mercator>>),
+    Polygon(List<List<Mercator>>),
+    MultiPolygon(List<List<List<Mercator>>>),
+    GeometryCollection(List<ProjectedGeometry>),
+}
+
+/// A GeoJSON Feature preserving unknown properties in deterministic source order.
+///
+/// ```
+/// use geo
+/// let fc = geo.parse_geojson(r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[10.0,20.0]},"properties":{"name":"bench"}}]}"#).unwrap()
+/// assert_eq(fc.features.len(), 1)
+/// ```
+struct Feature : Clone, Eq, Debug {
+    id: Option<String>,
+    geometry: Option<Geometry>,
+    properties: List<(String, Value)>,
+    bbox: Option<List<f64>>,
+}
+
+Feature {
+    /// Looks up a preserved property by key.
+    ///
+    /// ```
+    /// use geo
+    /// let fc = geo.parse_geojson(r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":null,"properties":{"kind":"park"}}]}"#).unwrap()
+    /// assert_eq(fc.features[0].property("kind").unwrap().as_str(), Option.Some("park"))
+    /// ```
+    fn property(&self, key: str): Option<Value> {
+        for (k, v) in self.properties.iter() {
+            if k.as_str() == key {
+                return Option.Some(v.clone())
+            }
+        }
+        Option.None
+    }
+}
+
+/// A typed RFC 7946 GeoJSON FeatureCollection.
+///
+/// ```
+/// use geo
+/// let fc = geo.parse_geojson(r#"{"type":"FeatureCollection","features":[]}"#).unwrap()
+/// assert_eq(fc.features.len(), 0)
+/// ```
+struct FeatureCollection : Clone, Eq, Debug {
+    features: List<Feature>,
+    bbox: Option<List<f64>>,
+}
+
+priv fn object_field(entries: [(String, Value)], name: str): Option<Value> {
+    for (k, v) in entries {
+        if k.as_str() == name {
+            return Option.Some(v.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn value_as_f64(val: &Value): Result<f64, GeoError> {
+    match val.as_number() {
+        Option.Some(num) => {
+            match f64.parse(num.text()) {
+                Result.Ok(v) => {
+                    if v.is_finite() {
+                        Result.Ok(v)
+                    } else {
+                        Result.Err(GeoError.GeoJson)
+                    }
+                }
+                Result.Err(_) => Result.Err(GeoError.GeoJson),
+            }
+        }
+        Option.None => Result.Err(GeoError.GeoJson),
+    }
+}
+
+priv fn parse_position(val: &Value, positions_seen: &mut usize, max_positions: usize): Result<Position, GeoError> {
+    if *positions_seen >= max_positions {
+        return Result.Err(GeoError.GeoJson)
+    }
+    let arr = match val.as_array() {
+        Option.Some(a) => a,
+        Option.None => return Result.Err(GeoError.GeoJson),
+    }
+    if arr.len() < 2 || arr.len() > 3 {
+        return Result.Err(GeoError.GeoJson)
+    }
+    // RFC 7946: position array is [longitude, latitude, (altitude)].
+    let lon = value_as_f64(&arr[0])?
+    let lat = value_as_f64(&arr[1])?
+    let alt = if arr.len() == 3 { Option.Some(value_as_f64(&arr[2])?) } else { Option.None }
+    *positions_seen = *positions_seen + 1
+    Position.new(lat, lon, alt)
+}
+
+priv fn parse_position_list(
+    val: &Value,
+    min_len: usize,
+    positions_seen: &mut usize,
+    max_positions: usize,
+): Result<List<Position>, GeoError> {
+    let arr = match val.as_array() {
+        Option.Some(a) => a,
+        Option.None => return Result.Err(GeoError.GeoJson),
+    }
+    if arr.len() < min_len {
+        return Result.Err(GeoError.GeoJson)
+    }
+    let mut out = List<Position>.with_capacity(arr.len())
+    for item in arr.iter() {
+        out.push(parse_position(&item, positions_seen, max_positions)?)
+    }
+    Result.Ok(out)
+}
+
+priv fn parse_rings(
+    val: &Value,
+    positions_seen: &mut usize,
+    max_positions: usize,
+): Result<List<List<Position>>, GeoError> {
+    let arr = match val.as_array() {
+        Option.Some(a) => a,
+        Option.None => return Result.Err(GeoError.GeoJson),
+    }
+    let mut rings = List<List<Position>>.with_capacity(arr.len())
+    for ring_val in arr.iter() {
+        let ring = parse_position_list(&ring_val, 4, positions_seen, max_positions)?
+        let first = ring[0]
+        let last = ring[ring.len() - 1]
+        if first != last {
+            return Result.Err(GeoError.GeoJson)
+        }
+        rings.push(ring)
+    }
+    Result.Ok(rings)
+}
+
+priv fn parse_geometry_value(
+    val: &Value,
+    positions_seen: &mut usize,
+    max_positions: usize,
+    depth: usize,
+    max_depth: usize,
+): Result<Geometry, GeoError> {
+    if depth > max_depth {
+        return Result.Err(GeoError.GeoJson)
+    }
+    let entries = match *val {
+        Value.Object(items) => items.as_slice(),
+        _ => return Result.Err(GeoError.GeoJson),
+    }
+    let kind_val = match object_field(entries, "type") {
+        Option.Some(v) => v,
+        Option.None => return Result.Err(GeoError.GeoJson),
+    }
+    let kind = match kind_val.as_str() {
+        Option.Some(s) => s,
+        Option.None => return Result.Err(GeoError.GeoJson),
+    }
+    if kind == "GeometryCollection" {
+        let geoms_val = match object_field(entries, "geometries") {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(GeoError.GeoJson),
+        }
+        let arr = match geoms_val.as_array() {
+            Option.Some(a) => a,
+            Option.None => return Result.Err(GeoError.GeoJson),
+        }
+        let mut out = List<Geometry>.with_capacity(arr.len())
+        for g in arr.iter() {
+            out.push(parse_geometry_value(&g, positions_seen, max_positions, depth + 1, max_depth)?)
+        }
+        return Result.Ok(Geometry.GeometryCollection(out))
+    }
+
+    let coords_val = match object_field(entries, "coordinates") {
+        Option.Some(v) => v,
+        Option.None => return Result.Err(GeoError.GeoJson),
+    }
+
+    if kind == "Point" {
+        let p = parse_position(&coords_val, positions_seen, max_positions)?
+        return Result.Ok(Geometry.Point(p))
+    }
+    if kind == "MultiPoint" {
+        let pts = parse_position_list(&coords_val, 0, positions_seen, max_positions)?
+        return Result.Ok(Geometry.MultiPoint(pts))
+    }
+    if kind == "LineString" {
+        let pts = parse_position_list(&coords_val, 2, positions_seen, max_positions)?
+        return Result.Ok(Geometry.LineString(pts))
+    }
+    if kind == "MultiLineString" {
+        let arr = match coords_val.as_array() {
+            Option.Some(a) => a,
+            Option.None => return Result.Err(GeoError.GeoJson),
+        }
+        let mut lines = List<List<Position>>.with_capacity(arr.len())
+        for line_val in arr.iter() {
+            lines.push(parse_position_list(&line_val, 2, positions_seen, max_positions)?)
+        }
+        return Result.Ok(Geometry.MultiLineString(lines))
+    }
+    if kind == "Polygon" {
+        let rings = parse_rings(&coords_val, positions_seen, max_positions)?
+        return Result.Ok(Geometry.Polygon(rings))
+    }
+    if kind == "MultiPolygon" {
+        let arr = match coords_val.as_array() {
+            Option.Some(a) => a,
+            Option.None => return Result.Err(GeoError.GeoJson),
+        }
+        let mut polys = List<List<List<Position>>>.with_capacity(arr.len())
+        for poly_val in arr.iter() {
+            polys.push(parse_rings(&poly_val, positions_seen, max_positions)?)
+        }
+        return Result.Ok(Geometry.MultiPolygon(polys))
+    }
+    Result.Err(GeoError.GeoJson)
+}
+
+priv fn parse_bbox(entries: [(String, Value)]): Result<Option<List<f64>>, GeoError> {
+    match object_field(entries, "bbox") {
+        Option.None => Result.Ok(Option.None),
+        Option.Some(v) => {
+            let arr = match v.as_array() {
+                Option.Some(a) => a,
+                Option.None => return Result.Err(GeoError.GeoJson),
+            }
+            if arr.len() != 4 && arr.len() != 6 {
+                return Result.Err(GeoError.GeoJson)
+            }
+            let mut out = List<f64>.with_capacity(arr.len())
+            for item in arr.iter() {
+                out.push(value_as_f64(&item)?)
+            }
+            Result.Ok(Option.Some(out))
+        }
+    }
+}
+
+priv fn parse_feature_value(
+    val: &Value,
+    positions_seen: &mut usize,
+    limits: GeoJsonLimits,
+): Result<Feature, GeoError> {
+    let entries = match *val {
+        Value.Object(items) => items.as_slice(),
+        _ => return Result.Err(GeoError.GeoJson),
+    }
+    let kind_val = match object_field(entries, "type") {
+        Option.Some(v) => v,
+        Option.None => return Result.Err(GeoError.GeoJson),
+    }
+    if kind_val.as_str() != Option.Some("Feature") {
+        return Result.Err(GeoError.GeoJson)
+    }
+
+    let id: Option<String> = match object_field(entries, "id") {
+        Option.None => Option.None,
+        Option.Some(v) => {
+            match v {
+                Value.String(s) => Option.Some(s),
+                Value.Number(n) => Option.Some(String.from(n.text())),
+                _ => return Result.Err(GeoError.GeoJson),
+            }
+        }
+    }
+
+    let geometry: Option<Geometry> = match object_field(entries, "geometry") {
+        Option.None => return Result.Err(GeoError.GeoJson),
+        Option.Some(v) => {
+            if v.is_null() {
+                Option.None
+            } else {
+                Option.Some(parse_geometry_value(&v, positions_seen, limits.max_positions, 1, limits.max_depth)?)
+            }
+        }
+    }
+
+    let properties = match object_field(entries, "properties") {
+        Option.None => List<(String, Value)>.new(),
+        Option.Some(v) => {
+            if v.is_null() {
+                List<(String, Value)>.new()
+            } else {
+                match v {
+                    Value.Object(items) => items,
+                    _ => return Result.Err(GeoError.GeoJson),
+                }
+            }
+        }
+    }
+
+    let bbox = parse_bbox(entries)?
+    Result.Ok(Feature { id: id, geometry: geometry, properties: properties, bbox: bbox })
+}
+
+/// Parses a bounded RFC 7946 GeoJSON `FeatureCollection` document.
+///
+/// Validates all coordinates against WGS84 longitude/latitude bounds and preserves unknown
+/// feature properties in deterministic source order.
+///
+/// ```
+/// use geo
+/// let text = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-73.9654,40.7829]},"properties":{"name":"Central Park","acres":843}}]}"#
+/// let fc = geo.parse_geojson(text).unwrap()
+/// assert_eq(fc.features.len(), 1)
+/// assert_eq(fc.features[0].property("name").unwrap().as_str(), Option.Some("Central Park"))
+/// ```
+fn parse_geojson(input: str, limits: GeoJsonLimits = GeoJsonLimits.default()): Result<FeatureCollection, GeoError> {
+    let json_limits = Limits.new(
+        limits.max_bytes,
+        limits.max_depth + 8,
+        limits.max_positions * 4 + limits.max_features * 16 + 256,
+    )
+    let doc = match parse_document_with_limits(input, json_limits) {
+        Result.Ok(d) => d,
+        Result.Err(_) => return Result.Err(GeoError.GeoJson),
+    }
+    let root = doc.root()
+    let entries = match *root {
+        Value.Object(items) => items.as_slice(),
+        _ => return Result.Err(GeoError.GeoJson),
+    }
+    let kind_val = match object_field(entries, "type") {
+        Option.Some(v) => v,
+        Option.None => return Result.Err(GeoError.GeoJson),
+    }
+    if kind_val.as_str() != Option.Some("FeatureCollection") {
+        return Result.Err(GeoError.GeoJson)
+    }
+    let feats_val = match object_field(entries, "features") {
+        Option.Some(v) => v,
+        Option.None => return Result.Err(GeoError.GeoJson),
+    }
+    let feat_arr = match feats_val.as_array() {
+        Option.Some(a) => a,
+        Option.None => return Result.Err(GeoError.GeoJson),
+    }
+    if feat_arr.len() > limits.max_features {
+        return Result.Err(GeoError.GeoJson)
+    }
+
+    let mut positions_seen: usize = 0
+    let mut features = List<Feature>.with_capacity(feat_arr.len())
+    for item in feat_arr.iter() {
+        features.push(parse_feature_value(&item, &mut positions_seen, limits)?)
+    }
+    let bbox = parse_bbox(entries)?
+    Result.Ok(FeatureCollection { features: features, bbox: bbox })
+}
+
+priv fn collect_positions(geom: &Geometry, out: &mut List<Position>) {
+    match *geom {
+        Geometry.Point(p) => out.push(p),
+        Geometry.MultiPoint(pts) => {
+            for p in pts.iter() {
+                out.push(p)
+            }
+        }
+        Geometry.LineString(pts) => {
+            for p in pts.iter() {
+                out.push(p)
+            }
+        }
+        Geometry.MultiLineString(lines) => {
+            for line in lines.iter() {
+                for p in line.iter() {
+                    out.push(p)
+                }
+            }
+        }
+        Geometry.Polygon(rings) => {
+            for ring in rings.iter() {
+                for p in ring.iter() {
+                    out.push(p)
+                }
+            }
+        }
+        Geometry.MultiPolygon(polys) => {
+            for poly in polys.iter() {
+                for ring in poly.iter() {
+                    for p in ring.iter() {
+                        out.push(p)
+                    }
+                }
+            }
+        }
+        Geometry.GeometryCollection(geoms) => {
+            for g in geoms.iter() {
+                collect_positions(&g, out)
+            }
+        }
+    }
+}
+
+priv fn compute_bounds(positions: [Position]): Option<Bounds> {
+    if positions.len() == 0 {
+        return Option.None
+    }
+    let mut south = positions[0].coordinate.latitude.degrees()
+    let mut north = south
+    let mut lons = List<f64>.with_capacity(positions.len())
+    for p in positions {
+        let lat = p.coordinate.latitude.degrees()
+        if lat < south {
+            south = lat
+        }
+        if lat > north {
+            north = lat
+        }
+        lons.push(p.coordinate.longitude.degrees())
+    }
+    // Sort longitudes to find the largest cyclic gap and produce a minimal antimeridian-aware span.
+    let n = lons.len()
+    let mut i: usize = 0
+    while i < n {
+        let mut j = i + 1
+        while j < n {
+            if lons[j] < lons[i] {
+                let tmp = lons[i]
+                lons[i] = lons[j]
+                lons[j] = tmp
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    let mut max_gap = (lons[0] + 360.0) - lons[n - 1]
+    let mut west = lons[0]
+    let mut east = lons[n - 1]
+    i = 0
+    while i + 1 < n {
+        let gap = lons[i + 1] - lons[i]
+        if gap > max_gap {
+            max_gap = gap
+            west = lons[i + 1]
+            east = lons[i]
+        }
+        i = i + 1
+    }
+    Option.Some(Bounds { south: south, north: north, west: west, east: east })
+}
+
+priv fn project_positions(pts: [Position]): Result<List<Mercator>, GeoError> {
+    let mut out = List<Mercator>.with_capacity(pts.len())
+    for p in pts {
+        out.push(p.to_web_mercator()?)
+    }
+    Result.Ok(out)
+}
+
+Geometry {
+    /// Returns the RFC 7946 geometry type name.
+    ///
+    /// ```
+    /// use geo
+    /// let g = geo.Geometry.Point(geo.Position.new(0.0, 0.0).unwrap())
+    /// assert_eq(g.kind_name(), "Point")
+    /// ```
+    fn kind_name(&self): str {
+        match *self {
+            Geometry.Point(_) => "Point",
+            Geometry.MultiPoint(_) => "MultiPoint",
+            Geometry.LineString(_) => "LineString",
+            Geometry.MultiLineString(_) => "MultiLineString",
+            Geometry.Polygon(_) => "Polygon",
+            Geometry.MultiPolygon(_) => "MultiPolygon",
+            Geometry.GeometryCollection(_) => "GeometryCollection",
+        }
+    }
+
+    /// Computes an antimeridian-aware geographic bounding box for this geometry.
+    ///
+    /// ```
+    /// use geo
+    /// let g = geo.Geometry.LineString(List.from([
+    ///     geo.Position.new(0.0, 179.0).unwrap(),
+    ///     geo.Position.new(0.0, -179.0).unwrap(),
+    /// ]))
+    /// let b = g.bounds().unwrap()
+    /// assert_eq(b.west, 179.0)
+    /// assert_eq(b.east, -179.0)
+    /// ```
+    fn bounds(&self): Option<Bounds> {
+        let mut pts = List<Position>.new()
+        collect_positions(self, &mut pts)
+        compute_bounds(pts.as_slice())
+    }
+
+    /// Projects every coordinate of this geometry from WGS84 to Web Mercator meters.
+    ///
+    /// Returns `GeoError.Projection` if any position exceeds the polar domain limit
+    /// `|lat| <= 85.05112877980659` degrees.
+    ///
+    /// ```
+    /// use geo
+    /// let g = geo.Geometry.Point(geo.Position.new(89.0, 0.0).unwrap())
+    /// assert(g.project_web_mercator().is_err())
+    /// ```
+    fn project_web_mercator(&self): Result<ProjectedGeometry, GeoError> {
+        match *self {
+            Geometry.Point(p) => Result.Ok(ProjectedGeometry.Point(p.to_web_mercator()?)),
+            Geometry.MultiPoint(pts) => Result.Ok(ProjectedGeometry.MultiPoint(project_positions(pts.as_slice())?)),
+            Geometry.LineString(pts) => Result.Ok(ProjectedGeometry.LineString(project_positions(pts.as_slice())?)),
+            Geometry.MultiLineString(lines) => {
+                let mut out = List<List<Mercator>>.with_capacity(lines.len())
+                for line in lines.iter() {
+                    out.push(project_positions(line.as_slice())?)
+                }
+                Result.Ok(ProjectedGeometry.MultiLineString(out))
+            }
+            Geometry.Polygon(rings) => {
+                let mut out = List<List<Mercator>>.with_capacity(rings.len())
+                for ring in rings.iter() {
+                    out.push(project_positions(ring.as_slice())?)
+                }
+                Result.Ok(ProjectedGeometry.Polygon(out))
+            }
+            Geometry.MultiPolygon(polys) => {
+                let mut out = List<List<List<Mercator>>>.with_capacity(polys.len())
+                for poly in polys.iter() {
+                    let mut out_rings = List<List<Mercator>>.with_capacity(poly.len())
+                    for ring in poly.iter() {
+                        out_rings.push(project_positions(ring.as_slice())?)
+                    }
+                    out.push(out_rings)
+                }
+                Result.Ok(ProjectedGeometry.MultiPolygon(out))
+            }
+            Geometry.GeometryCollection(geoms) => {
+                let mut out = List<ProjectedGeometry>.with_capacity(geoms.len())
+                for g in geoms.iter() {
+                    out.push(g.project_web_mercator()?)
+                }
+                Result.Ok(ProjectedGeometry.GeometryCollection(out))
+            }
+        }
+    }
+}
+
+priv fn escape_json_str(out: &mut String, s: str) {
+    out.push('"')
+    for ch in s.chars() {
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push(ch)
+        }
+    }
+    out.push('"')
+}
+
+priv fn write_json_value(out: &mut String, val: &Value) {
+    match *val {
+        Value.Null => out.push_str("null"),
+        Value.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        Value.Number(n) => out.push_str(n.text()),
+        Value.String(s) => escape_json_str(out, s.as_str()),
+        Value.Array(items) => {
+            out.push('[')
+            let mut i: usize = 0
+            while i < items.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                write_json_value(out, &items[i])
+                i = i + 1
+            }
+            out.push(']')
+        }
+        Value.Object(entries) => {
+            out.push('{')
+            let mut i: usize = 0
+            while i < entries.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                let entry = &entries[i]
+                escape_json_str(out, entry.0.as_str())
+                out.push(':')
+                write_json_value(out, &entry.1)
+                i = i + 1
+            }
+            out.push('}')
+        }
+    }
+}
+
+priv fn write_position(out: &mut String, p: Position) {
+    out.push('[')
+    out.push_str(format("{},{}", p.coordinate.longitude.degrees(), p.coordinate.latitude.degrees()).as_str())
+    match p.altitude {
+        Option.Some(alt) => out.push_str(format(",{}", alt).as_str()),
+        Option.None => {}
+    }
+    out.push(']')
+}
+
+priv fn write_position_list(out: &mut String, pts: [Position]) {
+    out.push('[')
+    let mut i: usize = 0
+    while i < pts.len() {
+        if i > 0 {
+            out.push(',')
+        }
+        write_position(out, pts[i])
+        i = i + 1
+    }
+    out.push(']')
+}
+
+priv fn write_geometry(out: &mut String, geom: &Geometry) {
+    out.push_str(r#"{"type":"#)
+    escape_json_str(out, geom.kind_name())
+    match *geom {
+        Geometry.Point(p) => {
+            out.push_str(r#","coordinates":"#)
+            write_position(out, p)
+        }
+        Geometry.MultiPoint(pts) => {
+            out.push_str(r#","coordinates":"#)
+            write_position_list(out, pts.as_slice())
+        }
+        Geometry.LineString(pts) => {
+            out.push_str(r#","coordinates":"#)
+            write_position_list(out, pts.as_slice())
+        }
+        Geometry.MultiLineString(lines) => {
+            out.push_str(r#","coordinates":["#)
+            let mut i: usize = 0
+            while i < lines.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                write_position_list(out, lines[i].as_slice())
+                i = i + 1
+            }
+            out.push(']')
+        }
+        Geometry.Polygon(rings) => {
+            out.push_str(r#","coordinates":["#)
+            let mut i: usize = 0
+            while i < rings.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                write_position_list(out, rings[i].as_slice())
+                i = i + 1
+            }
+            out.push(']')
+        }
+        Geometry.MultiPolygon(polys) => {
+            out.push_str(r#","coordinates":["#)
+            let mut i: usize = 0
+            while i < polys.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                out.push('[')
+                let mut j: usize = 0
+                while j < polys[i].len() {
+                    if j > 0 {
+                        out.push(',')
+                    }
+                    write_position_list(out, polys[i][j].as_slice())
+                    j = j + 1
+                }
+                out.push(']')
+                i = i + 1
+            }
+            out.push(']')
+        }
+        Geometry.GeometryCollection(geoms) => {
+            out.push_str(r#","geometries":["#)
+            let mut i: usize = 0
+            while i < geoms.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                write_geometry(out, &geoms[i])
+                i = i + 1
+            }
+            out.push(']')
+        }
+    }
+    out.push('}')
+}
+
+FeatureCollection {
+    /// Computes an antimeridian-aware bounding box over every feature geometry in the collection.
+    ///
+    /// ```
+    /// use geo
+    /// let fc = geo.parse_geojson(r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"LineString","coordinates":[[179.5,1.0],[-179.5,-1.0]]},"properties":{}}]}"#).unwrap()
+    /// let b = fc.bounds().unwrap()
+    /// assert_eq(b.west, 179.5)
+    /// assert_eq(b.east, -179.5)
+    /// ```
+    fn bounds(&self): Option<Bounds> {
+        let mut pts = List<Position>.new()
+        for feat in self.features.iter() {
+            match feat.geometry {
+                Option.Some(g) => collect_positions(&g, &mut pts),
+                Option.None => {}
+            }
+        }
+        compute_bounds(pts.as_slice())
+    }
+
+    /// Serializes this `FeatureCollection` to deterministic RFC 7946 GeoJSON text, preserving all properties.
+    ///
+    /// ```
+    /// use geo
+    /// let fc = geo.parse_geojson(r#"{"type":"FeatureCollection","features":[]}"#).unwrap()
+    /// assert_eq(fc.to_json_string().as_str(), r#"{"type":"FeatureCollection","features":[]}"#)
+    /// ```
+    fn to_json_string(&self): String {
+        let mut out = String.new()
+        out.push_str(r#"{"type":"FeatureCollection","features":["#)
+        let mut i: usize = 0
+        while i < self.features.len() {
+            if i > 0 {
+                out.push(',')
+            }
+            let f = &self.features[i]
+            out.push_str(r#"{"type":"Feature""#)
+            match f.id {
+                Option.Some(id_str) => {
+                    out.push_str(r#","id":"#)
+                    escape_json_str(&mut out, id_str.as_str())
+                }
+                Option.None => {}
+            }
+            out.push_str(r#","geometry":"#)
+            match f.geometry {
+                Option.Some(g) => write_geometry(&mut out, &g),
+                Option.None => out.push_str("null"),
+            }
+            out.push_str(r#","properties":{"#)
+            let mut p: usize = 0
+            while p < f.properties.len() {
+                if p > 0 {
+                    out.push(',')
+                }
+                let prop = &f.properties[p]
+                escape_json_str(&mut out, prop.0.as_str())
+                out.push(':')
+                write_json_value(&mut out, &prop.1)
+                p = p + 1
+            }
+            out.push_str(r#"}}"#)
+            i = i + 1
+        }
+        out.push_str(r#"]}"#)
+        out
+    }
+}
+
+test "geojson park polygon, line, and antimeridian fixtures preserve unknown properties" {
+    let fixture = r#"{
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "park-1",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[-73.98, 40.76], [-73.95, 40.76], [-73.95, 40.80], [-73.98, 40.80], [-73.98, 40.76]]]
+                },
+                "properties": {
+                    "name": "Meadow Park",
+                    "area_ha": 341,
+                    "custom_tags": ["green", "public"]
+                }
+            },
+            {
+                "type": "Feature",
+                "id": "trail-1",
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-73.97, 40.77, 25.0], [-73.96, 40.79, 30.5]]
+                },
+                "properties": {
+                    "surface": "gravel",
+                    "lit": true
+                }
+            }
+        ]
+    }"#
+
+    let fc = parse_geojson(fixture)?
+    assert_eq(fc.features.len(), 2)?
+    assert_eq(fc.features[0].id, Option.Some(String.from("park-1")))?
+    assert_eq(fc.features[0].property("name").unwrap().as_str(), Option.Some("Meadow Park"))?
+    assert_eq(fc.features[0].property("area_ha").unwrap().as_number().unwrap().as_i64(), Option.Some(341))?
+    assert_eq(fc.features[1].property("lit").unwrap().as_bool(), Option.Some(true))?
+
+    // Round-trip preserves geometries and unknown properties.
+    let serialized = fc.to_json_string()
+    let reparsed = parse_geojson(serialized.as_str())?
+    assert_eq(reparsed, fc)?
+
+    // Web Mercator projection succeeds within domain.
+    let park_proj = fc.features[0].geometry.clone().unwrap().project_web_mercator()?
+    match park_proj {
+        ProjectedGeometry.Polygon(rings) => assert_eq(rings[0].len(), 5)?,
+        _ => assert(false)?,
+    }
+
+    // Antimeridian crossing line produces wrapped bounds [179.0, -179.0].
+    let anti = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"LineString","coordinates":[[179.0,-16.5],[-179.0,-16.8]]},"properties":{"route":"fiji"}}]}"#
+    let anti_fc = parse_geojson(anti)?
+    let bounds = anti_fc.bounds().unwrap()
+    assert_eq(bounds.west, 179.0)?
+    assert_eq(bounds.east, -179.0)?
+    assert(bounds.contains(Coordinate.new(-16.6, 180.0)?))?
+}
+
+test "geojson rejects invalid coordinates, polar mercator, and over-limit inputs" {
+    // Latitude > 90 must fail (never silently accepted as ordinary y).
+    let bad_lat = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0.0,95.0]},"properties":{}}]}"#
+    assert(parse_geojson(bad_lat).is_err())?
+
+    // Polar point is valid WGS84 GeoJSON, but Web Mercator rejects |lat| > 85.05112877980659.
+    let polar = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0.0,89.5]},"properties":{}}]}"#
+    let polar_fc = parse_geojson(polar)?
+    assert(polar_fc.features[0].geometry.clone().unwrap().project_web_mercator().is_err())?
+
+    // Bounded feature limit rejects excess features.
+    let tiny = GeoJsonLimits { max_bytes: 1024, max_features: 0, max_positions: 10, max_depth: 8 }
+    assert(parse_geojson(polar, tiny).is_err())?
+}

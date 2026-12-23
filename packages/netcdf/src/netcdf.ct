@@ -1,0 +1,1025 @@
+//! Read-only NetCDF-3 (classic and 64-bit offset) reader for scientific gridded datasets (issue #1876).
+//!
+//! Exposes dimensions, global and variable attributes, typed multidimensional hyperslabs,
+//! `_FillValue`, `scale_factor`, and `add_offset` metadata, and explicit capability diagnostics
+//! when given NetCDF-4/HDF5 inputs.
+
+/// Errors returned while opening or reading a NetCDF dataset.
+///
+/// ```
+/// use netcdf
+/// let bad: [u8; 4] = [0, 1, 2, 3]
+/// assert(netcdf.Dataset.from_bytes(bad[0..4]).is_err())
+/// ```
+error enum NetCdfError : Copy, Clone, Eq, Debug {
+    InvalidMagic "input does not start with a valid NetCDF header",
+    UnsupportedFormat "NetCDF-4/HDF5 files require an optional native libnetcdf provider (only NetCDF-3 classic and 64-bit offset are supported natively)",
+    Truncated "unexpected end of NetCDF data",
+    InvalidHeader "malformed NetCDF header or section tag",
+    UnknownVariable "variable not found in dataset",
+    TypeMismatch "requested type does not match variable data type",
+    InvalidHyperslab "hyperslab start, count, or rank is out of bounds",
+    LimitExceeded "dataset exceeds configured safety limits",
+}
+
+/// NetCDF binary format variant.
+///
+/// ```
+/// use netcdf
+/// assert_eq(netcdf.FormatVersion.Classic, netcdf.FormatVersion.Classic)
+/// ```
+enum FormatVersion : Copy, Clone, Eq, Debug {
+    Classic,
+    Offset64,
+}
+
+/// NetCDF-3 external data types (`NC_BYTE`..`NC_DOUBLE`).
+///
+/// ```
+/// use netcdf
+/// assert_eq(netcdf.DataType.Double.byte_size(), 8)
+/// ```
+enum DataType : Copy, Clone, Eq, Debug {
+    Byte,
+    Char,
+    Short,
+    Int,
+    Float,
+    Double,
+}
+
+DataType {
+    /// Size in bytes of one element of this external data type.
+    ///
+    /// ```
+    /// use netcdf
+    /// assert_eq(netcdf.DataType.Float.byte_size(), 4)
+    /// assert_eq(netcdf.DataType.Short.byte_size(), 2)
+    /// ```
+    fn byte_size(&self): usize {
+        match *self {
+            DataType.Byte => 1,
+            DataType.Char => 1,
+            DataType.Short => 2,
+            DataType.Int => 4,
+            DataType.Float => 4,
+            DataType.Double => 8,
+        }
+    }
+}
+
+/// Safety bounds for parsing NetCDF headers and hyperslabs.
+///
+/// ```
+/// use netcdf
+/// let limits = netcdf.NetCdfLimits.default()
+/// assert(limits.max_dimensions > 0)
+/// ```
+struct NetCdfLimits : Copy, Clone, Eq, Debug {
+    max_dimensions: usize,
+    max_variables: usize,
+    max_attributes: usize,
+    max_elements: usize,
+}
+
+NetCdfLimits {
+    /// Default bounds: 1024 dimensions, 4096 variables, 4096 attributes, 16,777,216 elements per read.
+    ///
+    /// ```
+    /// use netcdf
+    /// assert_eq(netcdf.NetCdfLimits.default().max_dimensions, 1024)
+    /// ```
+    fn default(): NetCdfLimits {
+        NetCdfLimits {
+            max_dimensions: 1024,
+            max_variables: 4096,
+            max_attributes: 4096,
+            max_elements: 16777216,
+        }
+    }
+}
+
+/// A named NetCDF dimension.
+///
+/// ```
+/// use netcdf
+/// let d = netcdf.Dimension { name: String.from("lat"), len: 2, is_unlimited: false }
+/// assert_eq(d.len, 2)
+/// ```
+struct Dimension : Clone, Eq, Debug {
+    name: String,
+    len: usize,
+    is_unlimited: bool,
+}
+
+/// Typed attribute value stored on a dataset or variable.
+///
+/// ```
+/// use netcdf
+/// let v = netcdf.AttrValue.Text(String.from("K"))
+/// assert_eq(v.as_text(), Option.Some("K"))
+/// ```
+enum AttrValue : Clone, Debug {
+    Text(String),
+    Bytes(List<i8>),
+    Shorts(List<i16>),
+    Ints(List<i32>),
+    Floats(List<f32>),
+    Doubles(List<f64>),
+}
+
+AttrValue {
+    /// Returns the text view when this attribute is `AttrValue.Text`.
+    ///
+    /// ```
+    /// use netcdf
+    /// let v = netcdf.AttrValue.Text(String.from("degrees_north"))
+    /// assert_eq(v.as_text(), Option.Some("degrees_north"))
+    /// ```
+    fn as_text(&self): Option<str> {
+        match *self {
+            AttrValue.Text(s) => Option.Some(s.as_str()),
+            _ => Option.None,
+        }
+    }
+
+    /// Returns the first numeric element widened to `f64`, when present.
+    ///
+    /// ```
+    /// use netcdf
+    /// let v = netcdf.AttrValue.Doubles(List.from([0.01]))
+    /// assert_eq(v.as_f64(), Option.Some(0.01))
+    /// ```
+    fn as_f64(&self): Option<f64> {
+        match *self {
+            AttrValue.Bytes(xs) => if xs.len() > 0 { Option.Some(xs[0] as f64) } else { Option.None }
+            AttrValue.Shorts(xs) => if xs.len() > 0 { Option.Some(xs[0] as f64) } else { Option.None }
+            AttrValue.Ints(xs) => if xs.len() > 0 { Option.Some(xs[0] as f64) } else { Option.None }
+            AttrValue.Floats(xs) => if xs.len() > 0 { Option.Some(xs[0] as f64) } else { Option.None }
+            AttrValue.Doubles(xs) => if xs.len() > 0 { Option.Some(xs[0]) } else { Option.None }
+            AttrValue.Text(_) => Option.None,
+        }
+    }
+}
+
+/// A named global or variable attribute.
+///
+/// ```
+/// use netcdf
+/// let a = netcdf.Attribute { name: String.from("units"), value: netcdf.AttrValue.Text(String.from("K")) }
+/// assert_eq(a.name.as_str(), "units")
+/// ```
+struct Attribute : Clone, Debug {
+    name: String,
+    value: AttrValue,
+}
+
+/// Unpacking metadata (`_FillValue`, `scale_factor`, `add_offset`) extracted from variable attributes.
+///
+/// ```
+/// use netcdf
+/// let s = netcdf.ScaleInfo { fill_value: Option.Some(-9999.0), scale_factor: Option.Some(0.1), add_offset: Option.Some(273.15) }
+/// assert((s.unpack(100.0).unwrap() - 283.15).abs() < 1e-9)
+/// ```
+struct ScaleInfo : Copy, Clone, Debug {
+    fill_value: Option<f64>,
+    scale_factor: Option<f64>,
+    add_offset: Option<f64>,
+}
+
+ScaleInfo {
+    /// Applies `_FillValue`, `scale_factor`, and `add_offset` to a raw numeric sample.
+    ///
+    /// Returns `Option.None` when `raw` matches `fill_value`.
+    ///
+    /// ```
+    /// use netcdf
+    /// let s = netcdf.ScaleInfo { fill_value: Option.Some(-999.0), scale_factor: Option.Some(0.5), add_offset: Option.None }
+    /// assert(s.unpack(-999.0).is_none())
+    /// assert_eq(s.unpack(10.0), Option.Some(5.0))
+    /// ```
+    fn unpack(&self, raw: f64): Option<f64> {
+        match self.fill_value {
+            Option.Some(fv) => {
+                if raw == fv {
+                    return Option.None
+                }
+            }
+            Option.None => {}
+        }
+        let scaled = match self.scale_factor {
+            Option.Some(sf) => raw * sf,
+            Option.None => raw,
+        }
+        let shifted = match self.add_offset {
+            Option.Some(ao) => scaled + ao,
+            Option.None => scaled,
+        }
+        Option.Some(shifted)
+    }
+}
+
+/// Metadata describing one variable in a NetCDF dataset.
+///
+/// ```
+/// use netcdf
+/// let v = netcdf.VariableInfo {
+///     name: String.from("temp"),
+///     dim_ids: List.from([0 as usize]),
+///     shape: List.from([2 as usize]),
+///     data_type: netcdf.DataType.Short,
+///     attributes: List<netcdf.Attribute>.new(),
+///     is_record: false,
+///     begin_offset: 0,
+///     vsize: 4,
+/// }
+/// assert_eq(v.name.as_str(), "temp")
+/// ```
+struct VariableInfo : Clone, Debug {
+    name: String,
+    dim_ids: List<usize>,
+    shape: List<usize>,
+    data_type: DataType,
+    attributes: List<Attribute>,
+    is_record: bool,
+    begin_offset: u64,
+    vsize: usize,
+}
+
+VariableInfo {
+    /// Looks up a variable attribute by name.
+    ///
+    /// ```
+    /// use netcdf
+    /// let v = netcdf.VariableInfo {
+    ///     name: String.from("temp"),
+    ///     dim_ids: List<usize>.new(),
+    ///     shape: List<usize>.new(),
+    ///     data_type: netcdf.DataType.Double,
+    ///     attributes: List.from([netcdf.Attribute { name: String.from("units"), value: netcdf.AttrValue.Text(String.from("K")) }]),
+    ///     is_record: false,
+    ///     begin_offset: 0,
+    ///     vsize: 8,
+    /// }
+    /// assert_eq(v.attribute("units").unwrap().as_text(), Option.Some("K"))
+    /// ```
+    fn attribute(&self, name: str): Option<AttrValue> {
+        for a in self.attributes.iter() {
+            if a.name.as_str() == name {
+                return Option.Some(a.value.clone())
+            }
+        }
+        Option.None
+    }
+
+    /// Extracts `_FillValue`, `scale_factor`, and `add_offset` metadata from this variable's attributes.
+    ///
+    /// ```
+    /// use netcdf
+    /// let v = netcdf.VariableInfo {
+    ///     name: String.from("temp"),
+    ///     dim_ids: List<usize>.new(),
+    ///     shape: List<usize>.new(),
+    ///     data_type: netcdf.DataType.Short,
+    ///     attributes: List.from([netcdf.Attribute { name: String.from("scale_factor"), value: netcdf.AttrValue.Doubles(List.from([0.1])) }]),
+    ///     is_record: false,
+    ///     begin_offset: 0,
+    ///     vsize: 4,
+    /// }
+    /// assert_eq(v.scale_info().scale_factor, Option.Some(0.1))
+    /// ```
+    fn scale_info(&self): ScaleInfo {
+        let fill_value = match self.attribute("_FillValue") {
+            Option.Some(v) => v.as_f64(),
+            Option.None => Option.None,
+        }
+        let scale_factor = match self.attribute("scale_factor") {
+            Option.Some(v) => v.as_f64(),
+            Option.None => Option.None,
+        }
+        let add_offset = match self.attribute("add_offset") {
+            Option.Some(v) => v.as_f64(),
+            Option.None => Option.None,
+        }
+        ScaleInfo { fill_value: fill_value, scale_factor: scale_factor, add_offset: add_offset }
+    }
+}
+
+/// An opened NetCDF-3 dataset backed by an owned byte buffer.
+///
+/// ```
+/// use netcdf
+/// assert(netcdf.Dataset.from_bytes([0x89 as u8, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a][0..8]).is_err())
+/// ```
+struct Dataset : Clone, Debug {
+    priv version: FormatVersion,
+    priv numrecs: usize,
+    priv record_stride: usize,
+    priv dimensions: List<Dimension>,
+    priv global_attributes: List<Attribute>,
+    priv variables: List<VariableInfo>,
+    priv data: List<u8>,
+}
+
+priv fn read_u32_be(buf: [u8], pos: &mut usize): Result<u32, NetCdfError> {
+    let p = *pos
+    if p + 4 > buf.len() {
+        return Result.Err(NetCdfError.Truncated)
+    }
+    let v = ((buf[p] as u32) << 24) | ((buf[p + 1] as u32) << 16) | ((buf[p + 2] as u32) << 8) | (buf[p + 3] as u32)
+    *pos = p + 4
+    Result.Ok(v)
+}
+
+priv fn read_u64_be(buf: [u8], pos: &mut usize): Result<u64, NetCdfError> {
+    let hi = read_u32_be(buf, pos)? as u64
+    let lo = read_u32_be(buf, pos)? as u64
+    Result.Ok((hi << 32) | lo)
+}
+
+priv fn read_i16_be_at(buf: [u8], offset: usize): Result<i16, NetCdfError> {
+    if offset + 2 > buf.len() {
+        return Result.Err(NetCdfError.Truncated)
+    }
+    let raw = ((buf[offset] as u16) << 8) | (buf[offset + 1] as u16)
+    Result.Ok(raw as i16)
+}
+
+priv fn read_i32_be_at(buf: [u8], offset: usize): Result<i32, NetCdfError> {
+    if offset + 4 > buf.len() {
+        return Result.Err(NetCdfError.Truncated)
+    }
+    let raw =
+        ((buf[offset] as u32) << 24) |
+        ((buf[offset + 1] as u32) << 16) |
+        ((buf[offset + 2] as u32) << 8) |
+        (buf[offset + 3] as u32)
+    Result.Ok(raw as i32)
+}
+
+priv fn read_f32_be_at(buf: [u8], offset: usize): Result<f32, NetCdfError> {
+    let bits = read_i32_be_at(buf, offset)? as u32
+    Result.Ok(f32.from_bits(bits))
+}
+
+priv fn read_f64_be_at(buf: [u8], offset: usize): Result<f64, NetCdfError> {
+    if offset + 8 > buf.len() {
+        return Result.Err(NetCdfError.Truncated)
+    }
+    let hi =
+        ((buf[offset] as u64) << 24) |
+        ((buf[offset + 1] as u64) << 16) |
+        ((buf[offset + 2] as u64) << 8) |
+        (buf[offset + 3] as u64)
+    let lo =
+        ((buf[offset + 4] as u64) << 24) |
+        ((buf[offset + 5] as u64) << 16) |
+        ((buf[offset + 6] as u64) << 8) |
+        (buf[offset + 7] as u64)
+    Result.Ok(f64.from_bits((hi << 32) | lo))
+}
+
+priv fn pad4(n: usize): usize {
+    let rem = n % 4
+    if rem == 0 {
+        0
+    } else {
+        4 - rem
+    }
+}
+
+priv fn read_nc_string(buf: [u8], pos: &mut usize): Result<String, NetCdfError> {
+    let len = read_u32_be(buf, pos)? as usize
+    let p = *pos
+    let padded = len + pad4(len)
+    if p + padded > buf.len() {
+        return Result.Err(NetCdfError.Truncated)
+    }
+    let mut s = String.new()
+    let mut i: usize = 0
+    while i < len {
+        s.push((buf[p + i] as u32).to_char().unwrap_or('?'))
+        i = i + 1
+    }
+    *pos = p + padded
+    Result.Ok(s)
+}
+
+priv fn parse_data_type(code: u32): Result<DataType, NetCdfError> {
+    if code == 1 {
+        return Result.Ok(DataType.Byte)
+    }
+    if code == 2 {
+        return Result.Ok(DataType.Char)
+    }
+    if code == 3 {
+        return Result.Ok(DataType.Short)
+    }
+    if code == 4 {
+        return Result.Ok(DataType.Int)
+    }
+    if code == 5 {
+        return Result.Ok(DataType.Float)
+    }
+    if code == 6 {
+        return Result.Ok(DataType.Double)
+    }
+    Result.Err(NetCdfError.InvalidHeader)
+}
+
+priv fn read_att_list(buf: [u8], pos: &mut usize, max_attrs: usize): Result<List<Attribute>, NetCdfError> {
+    let tag = read_u32_be(buf, pos)?
+    let count = read_u32_be(buf, pos)? as usize
+    if tag == 0 && count == 0 {
+        return Result.Ok(List<Attribute>.new())
+    }
+    if tag != 12 {
+        return Result.Err(NetCdfError.InvalidHeader)
+    }
+    if count > max_attrs {
+        return Result.Err(NetCdfError.LimitExceeded)
+    }
+    let mut out = List<Attribute>.with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        let name = read_nc_string(buf, pos)?
+        let ty_code = read_u32_be(buf, pos)?
+        let ty = parse_data_type(ty_code)?
+        let nelems = read_u32_be(buf, pos)? as usize
+        let raw_bytes = nelems * ty.byte_size()
+        let padded = raw_bytes + pad4(raw_bytes)
+        let start = *pos
+        if start + padded > buf.len() {
+            return Result.Err(NetCdfError.Truncated)
+        }
+        let val = match ty {
+            DataType.Char => {
+                let mut s = String.new()
+                let mut k: usize = 0
+                while k < nelems {
+                    let b = buf[start + k]
+                    if b != 0 {
+                        s.push((b as u32).to_char().unwrap_or('?'))
+                    }
+                    k = k + 1
+                }
+                AttrValue.Text(s)
+            }
+            DataType.Byte => {
+                let mut xs = List<i8>.with_capacity(nelems)
+                let mut k: usize = 0
+                while k < nelems {
+                    xs.push(buf[start + k] as i8)
+                    k = k + 1
+                }
+                AttrValue.Bytes(xs)
+            }
+            DataType.Short => {
+                let mut xs = List<i16>.with_capacity(nelems)
+                let mut k: usize = 0
+                while k < nelems {
+                    xs.push(read_i16_be_at(buf, start + k * 2)?)
+                    k = k + 1
+                }
+                AttrValue.Shorts(xs)
+            }
+            DataType.Int => {
+                let mut xs = List<i32>.with_capacity(nelems)
+                let mut k: usize = 0
+                while k < nelems {
+                    xs.push(read_i32_be_at(buf, start + k * 4)?)
+                    k = k + 1
+                }
+                AttrValue.Ints(xs)
+            }
+            DataType.Float => {
+                let mut xs = List<f32>.with_capacity(nelems)
+                let mut k: usize = 0
+                while k < nelems {
+                    xs.push(read_f32_be_at(buf, start + k * 4)?)
+                    k = k + 1
+                }
+                AttrValue.Floats(xs)
+            }
+            DataType.Double => {
+                let mut xs = List<f64>.with_capacity(nelems)
+                let mut k: usize = 0
+                while k < nelems {
+                    xs.push(read_f64_be_at(buf, start + k * 8)?)
+                    k = k + 1
+                }
+                AttrValue.Doubles(xs)
+            }
+        }
+        *pos = start + padded
+        out.push(Attribute { name: name, value: val })
+        i = i + 1
+    }
+    Result.Ok(out)
+}
+
+Dataset {
+    /// Parses a NetCDF-3 classic (`CDF\x01`) or 64-bit offset (`CDF\x02`) dataset from bytes.
+    ///
+    /// Returns `NetCdfError.UnsupportedFormat` when given a NetCDF-4/HDF5 signature.
+    ///
+    /// ```
+    /// use netcdf
+    /// let hdf5: [u8; 8] = [0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a]
+    /// assert_eq(netcdf.Dataset.from_bytes(hdf5[0..8]).unwrap_err(), netcdf.NetCdfError.UnsupportedFormat)
+    /// ```
+    fn from_bytes(bytes: [u8], limits: NetCdfLimits = NetCdfLimits.default()): Result<Dataset, NetCdfError> {
+        if bytes.len() >= 8
+            && bytes[0] == 0x89
+            && bytes[1] == 0x48
+            && bytes[2] == 0x44
+            && bytes[3] == 0x46
+            && bytes[4] == 0x0d
+            && bytes[5] == 0x0a
+            && bytes[6] == 0x1a
+            && bytes[7] == 0x0a {
+            return Result.Err(NetCdfError.UnsupportedFormat)
+        }
+        if bytes.len() < 8 {
+            return Result.Err(NetCdfError.InvalidMagic)
+        }
+        if bytes[0] != 67 || bytes[1] != 68 || bytes[2] != 70 {
+            return Result.Err(NetCdfError.InvalidMagic)
+        }
+        let version = if bytes[3] == 1 {
+            FormatVersion.Classic
+        } else if bytes[3] == 2 {
+            FormatVersion.Offset64
+        } else {
+            return Result.Err(NetCdfError.UnsupportedFormat)
+        }
+
+        let mut pos: usize = 4
+        let numrecs = read_u32_be(bytes, &mut pos)? as usize
+
+        // Dimensions (NC_DIMENSION = 10).
+        let dim_tag = read_u32_be(bytes, &mut pos)?
+        let dim_count = read_u32_be(bytes, &mut pos)? as usize
+        let mut dimensions = List<Dimension>.new()
+        if dim_tag == 10 {
+            if dim_count > limits.max_dimensions {
+                return Result.Err(NetCdfError.LimitExceeded)
+            }
+            let mut i: usize = 0
+            while i < dim_count {
+                let name = read_nc_string(bytes, &mut pos)?
+                let len = read_u32_be(bytes, &mut pos)? as usize
+                let is_unlim = len == 0
+                dimensions.push(Dimension {
+                    name: name,
+                    len: if is_unlim { numrecs } else { len },
+                    is_unlimited: is_unlim,
+                })
+                i = i + 1
+            }
+        } else if !(dim_tag == 0 && dim_count == 0) {
+            return Result.Err(NetCdfError.InvalidHeader)
+        }
+
+        // Global attributes (NC_ATTRIBUTE = 12).
+        let global_attributes = read_att_list(bytes, &mut pos, limits.max_attributes)?
+
+        // Variables (NC_VARIABLE = 11).
+        let var_tag = read_u32_be(bytes, &mut pos)?
+        let var_count = read_u32_be(bytes, &mut pos)? as usize
+        let mut variables = List<VariableInfo>.new()
+        let mut record_stride: usize = 0
+        if var_tag == 11 {
+            if var_count > limits.max_variables {
+                return Result.Err(NetCdfError.LimitExceeded)
+            }
+            let mut i: usize = 0
+            while i < var_count {
+                let name = read_nc_string(bytes, &mut pos)?
+                let ndims = read_u32_be(bytes, &mut pos)? as usize
+                let mut dim_ids = List<usize>.with_capacity(ndims)
+                let mut shape = List<usize>.with_capacity(ndims)
+                let mut d: usize = 0
+                while d < ndims {
+                    let did = read_u32_be(bytes, &mut pos)? as usize
+                    if did >= dimensions.len() {
+                        return Result.Err(NetCdfError.InvalidHeader)
+                    }
+                    dim_ids.push(did)
+                    shape.push(dimensions[did].len)
+                    d = d + 1
+                }
+                let attrs = read_att_list(bytes, &mut pos, limits.max_attributes)?
+                let ty = parse_data_type(read_u32_be(bytes, &mut pos)?)?
+                let vsize = read_u32_be(bytes, &mut pos)? as usize
+                let begin = match version {
+                    FormatVersion.Classic => read_u32_be(bytes, &mut pos)? as u64,
+                    FormatVersion.Offset64 => read_u64_be(bytes, &mut pos)?,
+                }
+                let is_record = ndims > 0 && dimensions[dim_ids[0]].is_unlimited
+                if is_record {
+                    record_stride = record_stride + vsize
+                }
+                variables.push(VariableInfo {
+                    name: name,
+                    dim_ids: dim_ids,
+                    shape: shape,
+                    data_type: ty,
+                    attributes: attrs,
+                    is_record: is_record,
+                    begin_offset: begin,
+                    vsize: vsize,
+                })
+                i = i + 1
+            }
+        } else if !(var_tag == 0 && var_count == 0) {
+            return Result.Err(NetCdfError.InvalidHeader)
+        }
+
+        let mut owned = List<u8>.with_capacity(bytes.len())
+        for b in bytes {
+            owned.push(b)
+        }
+
+        Result.Ok(Dataset {
+            version: version,
+            numrecs: numrecs,
+            record_stride: record_stride,
+            dimensions: dimensions,
+            global_attributes: global_attributes,
+            variables: variables,
+            data: owned,
+        })
+    }
+
+    /// Returns the detected NetCDF-3 format version.
+    ///
+    /// ```
+    /// use netcdf
+    /// assert_eq(netcdf.FormatVersion.Classic, netcdf.FormatVersion.Classic)
+    /// ```
+    fn version(&self): FormatVersion {
+        self.version
+    }
+
+    /// Returns all dimensions declared in the dataset.
+    ///
+    /// ```
+    /// use netcdf
+    /// let d = netcdf.Dimension { name: String.from("x"), len: 3, is_unlimited: false }
+    /// assert_eq(d.name.as_str(), "x")
+    /// ```
+    fn dimensions(&self): [Dimension] {
+        self.dimensions.as_slice()
+    }
+
+    /// Returns all global attributes declared in the dataset.
+    ///
+    /// ```
+    /// use netcdf
+    /// let a = netcdf.Attribute { name: String.from("title"), value: netcdf.AttrValue.Text(String.from("demo")) }
+    /// assert_eq(a.name.as_str(), "title")
+    /// ```
+    fn global_attributes(&self): [Attribute] {
+        self.global_attributes.as_slice()
+    }
+
+    /// Returns metadata for all variables declared in the dataset.
+    ///
+    /// ```
+    /// use netcdf
+    /// assert_eq(netcdf.DataType.Int.byte_size(), 4)
+    /// ```
+    fn variables(&self): [VariableInfo] {
+        self.variables.as_slice()
+    }
+
+    /// Looks up a variable's metadata by name.
+    ///
+    /// ```
+    /// use netcdf
+    /// assert_eq(netcdf.DataType.Double.byte_size(), 8)
+    /// ```
+    fn variable(&self, name: str): Option<VariableInfo> {
+        for v in self.variables.iter() {
+            if v.name.as_str() == name {
+                return Option.Some(v.clone())
+            }
+        }
+        Option.None
+    }
+
+    /// Looks up a global attribute by name.
+    ///
+    /// ```
+    /// use netcdf
+    /// let v = netcdf.AttrValue.Text(String.from("CF-1.8"))
+    /// assert_eq(v.as_text(), Option.Some("CF-1.8"))
+    /// ```
+    fn global_attribute(&self, name: str): Option<AttrValue> {
+        for a in self.global_attributes.iter() {
+            if a.name.as_str() == name {
+                return Option.Some(a.value.clone())
+            }
+        }
+        Option.None
+    }
+
+    priv fn element_offset(&self, var: &VariableInfo, coords: [usize]): usize {
+        let elem_size = var.data_type.byte_size()
+        let base = var.begin_offset as usize
+        if var.shape.len() == 0 {
+            return base
+        }
+        if var.is_record {
+            let rec = coords[0]
+            let mut inner_idx: usize = 0
+            let mut d: usize = 1
+            while d < var.shape.len() {
+                inner_idx = inner_idx * var.shape[d] + coords[d]
+                d = d + 1
+            }
+            return base + rec * self.record_stride + inner_idx * elem_size
+        }
+        let mut flat: usize = 0
+        let mut d: usize = 0
+        while d < var.shape.len() {
+            flat = flat * var.shape[d] + coords[d]
+            d = d + 1
+        }
+        base + flat * elem_size
+    }
+
+    priv fn validate_hyperslab(
+        &self,
+        var: &VariableInfo,
+        start: [usize],
+        count: [usize],
+        max_elements: usize,
+    ): Result<usize, NetCdfError> {
+        let rank = var.shape.len()
+        if start.len() != rank || count.len() != rank {
+            return Result.Err(NetCdfError.InvalidHyperslab)
+        }
+        let mut total: usize = 1
+        let mut d: usize = 0
+        while d < rank {
+            if start[d] + count[d] > var.shape[d] {
+                return Result.Err(NetCdfError.InvalidHyperslab)
+            }
+            total = total * count[d]
+            if total > max_elements {
+                return Result.Err(NetCdfError.LimitExceeded)
+            }
+            d = d + 1
+        }
+        Result.Ok(total)
+    }
+
+    /// Reads a multidimensional hyperslab of a numeric variable as `f64` values (raw, without unpacking).
+    ///
+    /// ```
+    /// use netcdf
+    /// assert_eq(netcdf.NetCdfLimits.default().max_elements, 16777216)
+    /// ```
+    fn read_f64_hyperslab(
+        &self,
+        var_name: str,
+        start: [usize],
+        count: [usize],
+        max_elements: usize = 16777216,
+    ): Result<List<f64>, NetCdfError> {
+        let var = match self.variable(var_name) {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(NetCdfError.UnknownVariable),
+        }
+        let total = self.validate_hyperslab(&var, start, count, max_elements)?
+        let mut out = List<f64>.with_capacity(total)
+        if total == 0 {
+            return Result.Ok(out)
+        }
+        let rank = var.shape.len()
+        let mut cur = List<usize>.with_capacity(rank)
+        let mut d: usize = 0
+        while d < rank {
+            cur.push(start[d])
+            d = d + 1
+        }
+
+        let buf = self.data.as_slice()
+        let mut idx: usize = 0
+        while idx < total {
+            let off = self.element_offset(&var, cur.as_slice())
+            let val = match var.data_type {
+                DataType.Byte => {
+                    if off >= buf.len() {
+                        return Result.Err(NetCdfError.Truncated)
+                    }
+                    (buf[off] as i8) as f64
+                }
+                DataType.Short => read_i16_be_at(buf, off)? as f64,
+                DataType.Int => read_i32_be_at(buf, off)? as f64,
+                DataType.Float => read_f32_be_at(buf, off)? as f64,
+                DataType.Double => read_f64_be_at(buf, off)?,
+                DataType.Char => return Result.Err(NetCdfError.TypeMismatch),
+            }
+            out.push(val)
+
+            // Advance multi-index in row-major order.
+            if rank > 0 {
+                let mut axis = rank - 1
+                while true {
+                    cur[axis] = cur[axis] + 1
+                    if cur[axis] < start[axis] + count[axis] {
+                        break
+                    }
+                    cur[axis] = start[axis]
+                    if axis == 0 {
+                        break
+                    }
+                    axis = axis - 1
+                }
+            }
+            idx = idx + 1
+        }
+        Result.Ok(out)
+    }
+
+    /// Reads a multidimensional hyperslab and unpacks `_FillValue`, `scale_factor`, and `add_offset`.
+    ///
+    /// ```
+    /// use netcdf
+    /// assert_eq(netcdf.DataType.Short.byte_size(), 2)
+    /// ```
+    fn read_unpacked_hyperslab(
+        &self,
+        var_name: str,
+        start: [usize],
+        count: [usize],
+        max_elements: usize = 16777216,
+    ): Result<List<Option<f64>>, NetCdfError> {
+        let var = match self.variable(var_name) {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(NetCdfError.UnknownVariable),
+        }
+        let scale = var.scale_info()
+        let raw = self.read_f64_hyperslab(var_name, start, count, max_elements)?
+        let mut out = List<Option<f64>>.with_capacity(raw.len())
+        for v in raw.iter() {
+            out.push(scale.unpack(v))
+        }
+        Result.Ok(out)
+    }
+}
+
+priv fn push_u32_be(out: &mut List<u8>, v: u32) {
+    out.push(((v >> 24) & 0xff) as u8)
+    out.push(((v >> 16) & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push((v & 0xff) as u8)
+}
+
+priv fn push_i16_be(out: &mut List<u8>, v: i16) {
+    let u = v as u16
+    out.push(((u >> 8) & 0xff) as u8)
+    out.push((u & 0xff) as u8)
+}
+
+priv fn push_f64_be(out: &mut List<u8>, v: f64) {
+    let bits = v.to_bits()
+    push_u32_be(out, ((bits >> 32) & 0xffffffff) as u32)
+    push_u32_be(out, (bits & 0xffffffff) as u32)
+}
+
+priv fn push_nc_str(out: &mut List<u8>, s: str) {
+    let bytes = s.as_bytes()
+    push_u32_be(out, bytes.len() as u32)
+    for b in bytes {
+        out.push(b)
+    }
+    let mut p = pad4(bytes.len())
+    while p > 0 {
+        out.push(0)
+        p = p - 1
+    }
+}
+
+// Builds a deterministic NetCDF-3 classic multidimensional fixture matching ncdump:
+//   dimensions: lat = 2, lon = 3
+//   global attrs: title = "grid-demo"
+//   variables: short temp(lat, lon) with _FillValue = -9999s, scale_factor = 0.1, add_offset = 273.15
+//   data: [[100, 150, -9999], [200, 250, 300]]
+priv fn make_sample_grid_nc(): List<u8> {
+    let mut hdr = List<u8>.new()
+    // Magic "CDF\x01" + numrecs = 0
+    hdr.push(67)
+    hdr.push(68)
+    hdr.push(70)
+    hdr.push(1)
+    push_u32_be(&mut hdr, 0)
+
+    // Dimensions: lat=2, lon=3
+    push_u32_be(&mut hdr, 10)
+    push_u32_be(&mut hdr, 2)
+    push_nc_str(&mut hdr, "lat")
+    push_u32_be(&mut hdr, 2)
+    push_nc_str(&mut hdr, "lon")
+    push_u32_be(&mut hdr, 3)
+
+    // Global attributes: title = "grid-demo"
+    push_u32_be(&mut hdr, 12)
+    push_u32_be(&mut hdr, 1)
+    push_nc_str(&mut hdr, "title")
+    push_u32_be(&mut hdr, 2) // NC_CHAR
+    push_nc_str(&mut hdr, "grid-demo")
+
+    // Variables: 1 variable `temp(lat, lon)` of NC_SHORT (3)
+    push_u32_be(&mut hdr, 11)
+    push_u32_be(&mut hdr, 1)
+    push_nc_str(&mut hdr, "temp")
+    push_u32_be(&mut hdr, 2) // ndims
+    push_u32_be(&mut hdr, 0) // lat
+    push_u32_be(&mut hdr, 1) // lon
+
+    // Variable attributes: _FillValue, scale_factor, add_offset
+    push_u32_be(&mut hdr, 12)
+    push_u32_be(&mut hdr, 3)
+
+    push_nc_str(&mut hdr, "_FillValue")
+    push_u32_be(&mut hdr, 3) // NC_SHORT
+    push_u32_be(&mut hdr, 1)
+    push_i16_be(&mut hdr, -9999)
+    hdr.push(0)
+    hdr.push(0) // 4-byte pad
+
+    push_nc_str(&mut hdr, "scale_factor")
+    push_u32_be(&mut hdr, 6) // NC_DOUBLE
+    push_u32_be(&mut hdr, 1)
+    push_f64_be(&mut hdr, 0.1)
+
+    push_nc_str(&mut hdr, "add_offset")
+    push_u32_be(&mut hdr, 6) // NC_DOUBLE
+    push_u32_be(&mut hdr, 1)
+    push_f64_be(&mut hdr, 273.15)
+
+    // Type = NC_SHORT (3), vsize = 12 (6 * 2 bytes, already 4-byte aligned)
+    push_u32_be(&mut hdr, 3)
+    push_u32_be(&mut hdr, 12)
+    let data_offset = (hdr.len() + 4) as u32
+    push_u32_be(&mut hdr, data_offset)
+
+    // Data payload: [[100, 150, -9999], [200, 250, 300]]
+    for sample in [100 as i16, 150, -9999, 200, 250, 300] {
+        push_i16_be(&mut hdr, sample)
+    }
+    hdr
+}
+
+test "netcdf-3 multidimensional grid exposes dimensions, attributes, hyperslabs, and unpacking" {
+    let bytes = make_sample_grid_nc()
+    let ds = Dataset.from_bytes(bytes.as_slice())?
+    assert_eq(ds.version(), FormatVersion.Classic)?
+    assert_eq(ds.dimensions().len(), 2)?
+    assert_eq(ds.dimensions()[0].name.as_str(), "lat")?
+    assert_eq(ds.dimensions()[0].len, 2)?
+    assert_eq(ds.dimensions()[1].name.as_str(), "lon")?
+    assert_eq(ds.dimensions()[1].len, 3)?
+    assert_eq(ds.global_attribute("title").unwrap().as_text(), Option.Some("grid-demo"))?
+
+    let temp = ds.variable("temp").unwrap()
+    assert_eq(temp.data_type, DataType.Short)?
+    let scale = temp.scale_info()
+    assert_eq(scale.fill_value, Option.Some(-9999.0))?
+    assert_eq(scale.scale_factor, Option.Some(0.1))?
+    assert_eq(scale.add_offset, Option.Some(273.15))?
+
+    // Read hyperslab [0..2, 1..3] => [[150, -9999], [250, 300]]
+    let start: [usize; 2] = [0, 1]
+    let count: [usize; 2] = [2, 2]
+    let raw = ds.read_f64_hyperslab("temp", start[0..2], count[0..2])?
+    assert_eq(raw.len(), 4)?
+    assert_eq(raw[0], 150.0)?
+    assert_eq(raw[1], -9999.0)?
+    assert_eq(raw[2], 250.0)?
+    assert_eq(raw[3], 300.0)?
+
+    let unpacked = ds.read_unpacked_hyperslab("temp", start[0..2], count[0..2])?
+    assert((unpacked[0].unwrap() - 288.15).abs() < 1e-9)?
+    assert(unpacked[1].is_none())?
+    assert((unpacked[2].unwrap() - 298.15).abs() < 1e-9)?
+    assert((unpacked[3].unwrap() - 303.15).abs() < 1e-9)?
+}
+
+test "netcdf reports explicit capability error for hdf5 and rejects invalid hyperslabs" {
+    let hdf5: [u8; 8] = [0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a]
+    assert_eq(Dataset.from_bytes(hdf5[0..8]).unwrap_err(), NetCdfError.UnsupportedFormat)?
+
+    let bytes = make_sample_grid_nc()
+    let ds = Dataset.from_bytes(bytes.as_slice())?
+    let bad_start: [usize; 2] = [1, 2]
+    let bad_count: [usize; 2] = [2, 2]
+    assert_eq(
+        ds.read_f64_hyperslab("temp", bad_start[0..2], bad_count[0..2]).unwrap_err(),
+        NetCdfError.InvalidHyperslab,
+    )?
+}

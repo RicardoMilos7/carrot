@@ -252,21 +252,16 @@ pub(crate) fn lint_once(
         let cache_path = overrides.is_empty().then(|| lint_cache_file(target, &front, options)).flatten();
         let context = format!("edition:{:?}", front.loaded.packages[front.loaded.entry_package].edition);
         let cache = cache_path.as_deref().map(|path| carrot_lint::Cache { path, context: &context });
-        lints = carrot_lint::run_cached(&input, cache.as_ref());
-        // Custom lints are compiled and run separately from the built-in findings cache (spec/lint.md, LN52).
-        if !scripts.is_empty() {
-            match crate::custom_lint::run_all(&front, &entry, &input, &scripts, options) {
-                Ok(custom) => {
-                    for d in custom.into_vec() {
-                        lints.push(d);
-                    }
-                }
-                Err(message) => {
-                    eprintln!("error: {message}");
-                    return Err(ExitCode::from(1));
-                }
-            }
-        }
+        // Custom lints are compiled and run apart from the built-in findings cache (spec/lint.md, LN52).
+        let custom = if scripts.is_empty() {
+            Vec::new()
+        } else {
+            crate::custom_lint::run_all(&front, &entry, &input, &scripts, options).map_err(|message| {
+                eprintln!("error: {message}");
+                ExitCode::from(1)
+            })?
+        };
+        lints = carrot_lint::run_cached(&input, cache.as_ref(), custom);
     }
     Ok(Outcome { front, entry, lints })
 }

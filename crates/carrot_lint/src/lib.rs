@@ -146,14 +146,17 @@ impl Ctx<'_> {
 pub fn run(input: &Input) -> Diagnostics {
     let mut findings: Vec<Finding> = Vec::new();
     collect_findings(input, None, &mut findings);
-    finish_findings(input, findings)
+    finish_findings(input, findings, Vec::new())
 }
 
 /// Like [`run`], reusing the findings of the built-in lints kept for each module in `cache` (`spec/lint.md`, LN54).
 /// The diagnostics are the same as [`run`]'s, including their order, levels, suppressions, and unknown-lint
 /// diagnostics. A cache that is missing, damaged, or of another compiler or configuration is ignored.
-pub fn run_cached(input: &Input, cache: Option<&Cache>) -> Diagnostics {
-    cache::run_cached(input, cache)
+///
+/// `custom` holds the custom lints' findings, which are never cached. One pass finishes them with the built-in
+/// ones, so a suppression or expectation comment is read, matched, and reported once.
+pub fn run_cached(input: &Input, cache: Option<&Cache>, custom: Vec<NamedFinding>) -> Diagnostics {
+    cache::run_cached(input, cache, custom)
 }
 
 /// Runs the enabled lints over the active modules and adds their raw findings, before configuration and suppression
@@ -209,13 +212,13 @@ pub(crate) fn collect_findings(input: &Input, active: Option<&HashSet<FileId>>, 
 }
 
 /// Applies the configuration and the suppression comments to raw findings and builds the diagnostics.
-pub(crate) fn finish_findings(input: &Input, findings: Vec<Finding>) -> Diagnostics {
+pub(crate) fn finish_findings(input: &Input, findings: Vec<Finding>, custom: Vec<NamedFinding>) -> Diagnostics {
     let cx = Ctx::new(input, None);
-    finish(&cx, findings)
+    finish(&cx, findings, custom)
 }
 
 /// Applies the configuration and the suppression comments and builds the diagnostics.
-fn finish(cx: &Ctx, mut findings: Vec<Finding>) -> Diagnostics {
+fn finish(cx: &Ctx, mut findings: Vec<Finding>, mut custom: Vec<NamedFinding>) -> Diagnostics {
     let mut diags = Diagnostics::default();
     let mut suppressions: HashMap<FileId, suppress::Suppressions> = HashMap::new();
     let mut problems = Diagnostics::default();
@@ -235,7 +238,7 @@ fn finish(cx: &Ctx, mut findings: Vec<Finding>) -> Diagnostics {
         if level == Level::Allow {
             continue;
         }
-        if suppressions.get(&finding.span.file).is_some_and(|s| s.covers(finding.lint, finding.span)) {
+        if suppressions.get_mut(&finding.span.file).is_some_and(|s| s.covers(finding.lint, finding.span)) {
             continue;
         }
         let code = carrot_diag::Code(finding.lint.code());
@@ -248,6 +251,34 @@ fn finish(cx: &Ctx, mut findings: Vec<Finding>) -> Diagnostics {
         }
         for fix in finding.fixes {
             d.suggest_safe(fix.span, fix.message, fix.replacement);
+        }
+    }
+    // A custom finding's code is its lint name (custom lints have no registry code).
+    custom.sort_by(|a, b| {
+        (a.span.file.0, a.span.lo, a.span.hi, &a.lint).cmp(&(b.span.file.0, b.span.lo, b.span.hi, &b.lint))
+    });
+    custom.dedup_by(|a, b| a.lint == b.lint && a.span == b.span);
+    for finding in custom {
+        let Some(level) = cx.input.config.custom_level(&finding.lint) else { continue };
+        if level == Level::Allow {
+            continue;
+        }
+        if suppressions.get_mut(&finding.span.file).is_some_and(|s| s.covers_name(&finding.lint, finding.span)) {
+            continue;
+        }
+        let code = intern_custom_code(&finding.lint);
+        let d = match level {
+            Level::Deny => diags.error(code, finding.span, finding.message),
+            _ => diags.warning(code, finding.span, finding.message),
+        };
+        for note in finding.notes {
+            d.note_without_span(note);
+        }
+    }
+    let current_version = env!("CARGO_PKG_VERSION");
+    for source in &cx.input.files {
+        if let Some(sup) = suppressions.get(&source.file) {
+            sup.report_expectations(current_version, &mut problems);
         }
     }
     for d in problems.into_vec() {
@@ -263,44 +294,6 @@ fn intern_custom_code(name: &str) -> carrot_diag::Code {
     let mut codes = CODES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
     let code = *codes.entry(name.to_string()).or_insert_with(|| Box::leak(name.to_string().into_boxed_str()));
     carrot_diag::Code(code)
-}
-
-/// Turns custom-lint findings into diagnostics with the same levels and suppression comments as built-in lints.
-/// The finding's code is its lint name (custom lints have no registry code).
-pub fn finish_named(input: &Input, mut findings: Vec<NamedFinding>) -> Diagnostics {
-    let cx = Ctx::new(input, None);
-    let mut diags = Diagnostics::default();
-    let mut suppressions: HashMap<FileId, suppress::Suppressions> = HashMap::new();
-    let mut problems = Diagnostics::default();
-    for source in &input.files {
-        let text = cx.text(source.file);
-        suppressions.insert(
-            source.file,
-            suppress::read_with_config(source.file, text, source.ast, input.config, &mut problems),
-        );
-    }
-    findings.sort_by(|a, b| {
-        (a.span.file.0, a.span.lo, a.span.hi, &a.lint).cmp(&(b.span.file.0, b.span.lo, b.span.hi, &b.lint))
-    });
-    findings.dedup_by(|a, b| a.lint == b.lint && a.span == b.span);
-    for finding in findings {
-        let Some(level) = input.config.custom_level(&finding.lint) else { continue };
-        if level == Level::Allow {
-            continue;
-        }
-        if suppressions.get(&finding.span.file).is_some_and(|s| s.covers_name(&finding.lint, finding.span)) {
-            continue;
-        }
-        let code = intern_custom_code(&finding.lint);
-        let d = match level {
-            Level::Deny => diags.error(code, finding.span, finding.message),
-            _ => diags.warning(code, finding.span, finding.message),
-        };
-        for note in finding.notes {
-            d.note_without_span(note);
-        }
-    }
-    diags
 }
 
 /// The fixes a set of diagnostics offers: the machine-applicable suggestions, each a group of edits that apply

@@ -532,7 +532,7 @@ fn deserialize_node<T: Deserialize>(root: &ConfigNode): Result<T, ConfigError> {
         Result.Ok(v) => Result.Ok(v),
         Result.Err(err) => {
             let path = match de.fail_path {
-                Option.Some(p) => Option.Some(p.clone()),
+                Option.Some(p) => Option.Some(p),
                 Option.None => {
                     let cur = de.current_path()
                     if cur.len() > 0 {
@@ -545,7 +545,7 @@ fn deserialize_node<T: Deserialize>(root: &ConfigNode): Result<T, ConfigError> {
                 }
             }
             let origin = match de.fail_origin {
-                Option.Some(o) => Option.Some(o.clone()),
+                Option.Some(o) => Option.Some(o),
                 Option.None => de.last_origin.clone(),
             }
             Result.Err(ConfigError {

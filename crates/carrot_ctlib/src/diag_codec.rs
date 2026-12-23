@@ -1,7 +1,9 @@
 //! The codec of diagnostics: what a body reported when it was checked is kept with it on disk (`spec/query.md`, QL13).
 
 use crate::codec::{DResult, Decode, Decoder, Encode, Encoder};
-use carrot_diag::{Applicability, Code, Diagnostic, Edit, Label, Note, Severity, Suggestion};
+use carrot_diag::{
+    Applicability, Code, Diagnostic, Edit, Label, Note, OwnershipTrace, OwnershipTraceStep, Severity, Suggestion,
+};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -41,7 +43,20 @@ crate::codec_struct!(Note { span, message });
 crate::codec_struct!(Label { span, message });
 crate::codec_struct!(Edit { span, replacement });
 crate::codec_struct!(Suggestion { message, edits, applicability });
-crate::codec_struct!(Diagnostic { code, severity, span, message, notes, suggestions, labels, help, children });
+crate::codec_struct!(OwnershipTraceStep { id, kind, symbol, message, span, caused_by });
+crate::codec_struct!(OwnershipTrace { schema_version, rule, symbol, steps });
+crate::codec_struct!(Diagnostic {
+    code,
+    severity,
+    span,
+    message,
+    notes,
+    suggestions,
+    labels,
+    help,
+    children,
+    ownership_trace,
+});
 
 #[cfg(test)]
 mod tests {

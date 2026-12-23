@@ -10,7 +10,7 @@
 //! executed only by `carrot lint` (and `carrot fix`), after the built-in findings have been computed.
 
 use crate::{CompileOptions, EntryMode, FrontEnd};
-use carrot_diag::{Diagnostics, FileId, SourceMap, Span};
+use carrot_diag::{FileId, SourceMap, Span};
 use carrot_lint::{Input, NamedFinding};
 use carrot_syntax::ast::{self, Item, ParamKind, TypeKind, VariantKind};
 use carrot_syntax::walk::{self, Visit};
@@ -372,14 +372,14 @@ fn resolve_span(
     Ok(Span::new(file, lo as u32, hi as u32))
 }
 
-/// Runs every custom lint whose configured level is not `allow` and returns its findings as diagnostics.
+/// Runs every custom lint whose configured level is not `allow` and returns its findings.
 pub(crate) fn run_all(
     front: &FrontEnd,
     entry: &[(FileId, Vec<String>)],
     input: &Input<'_>,
     scripts: &[LintScript],
     options: &CompileOptions,
-) -> Result<Diagnostics, String> {
+) -> Result<Vec<NamedFinding>, String> {
     let active: Vec<&LintScript> = scripts
         .iter()
         .filter(|script| {
@@ -387,13 +387,13 @@ pub(crate) fn run_all(
         })
         .collect();
     if active.is_empty() {
-        return Ok(Diagnostics::default());
+        return Ok(Vec::new());
     }
     let mut findings = Vec::new();
     for script in active {
         findings.extend(run_script(front, entry, options, script)?);
     }
-    Ok(carrot_lint::finish_named(input, findings))
+    Ok(findings)
 }
 
 // ----- reflection metadata -----------------------------------------------------------------------------------------

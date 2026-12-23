@@ -1,4 +1,6 @@
-//! Geographic angles, WGS84 distances and projections.
+//! Geographic angles, WGS84 distances, projections, and typed GeoJSON.
+
+use geojson.{Feature, FeatureCollection, GeoJsonLimits, Geometry, Position, ProjectedGeometry, parse_geojson}
 
 priv const A: f64 = 6378137.0
 priv const F: f64 = 1.0 / 298.257223563
@@ -22,6 +24,7 @@ error enum GeoError : Eq, Debug {
     Geohash "invalid geohash character or precision",
     Distance "invalid distance",
     NoConvergence "Vincenty's inverse formula did not converge",
+    GeoJson "invalid or out-of-bounds GeoJSON document",
 }
 
 /// Model choice for `distance`: a WGS84 ellipsoid or IUGG mean-radius sphere.

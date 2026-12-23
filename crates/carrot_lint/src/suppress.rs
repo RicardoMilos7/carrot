@@ -14,40 +14,143 @@ use crate::walk::{Visit, for_each_fn, item_span, walk_block, walk_expr};
 use carrot_diag::{Diagnostics, FileId, Span};
 use carrot_syntax::ast::*;
 
-/// One suppression: the lints it names (`None` means `all`) and the byte range it covers.
+/// One suppression or expectation: the lints it names (`all` means every lint), the byte range it covers,
+/// and optional expectation metadata (`is_expect`, `reason`, `until`, fulfillment tracking; issue #1911).
 struct Rule {
     lints: Vec<String>,
     all: bool,
     lo: u32,
     hi: u32,
+    is_expect: bool,
+    comment_span: Span,
+    reason: Option<String>,
+    until: Option<String>,
+    /// Tracks which lints in `lints` (or any lint when `all`) were actually matched by a finding.
+    matched: Vec<bool>,
+    matched_any: bool,
 }
 
-/// The suppressions of one file.
+/// The suppressions and expectations of one file.
 #[derive(Default)]
 pub struct Suppressions {
     rules: Vec<Rule>,
 }
 
 impl Suppressions {
-    /// Whether a diagnostic of `lint` whose primary span is `span` is suppressed.
-    pub fn covers(&self, lint: Lint, span: Span) -> bool {
+    /// Whether a diagnostic of `lint` whose primary span is `span` is suppressed or fulfilled by an `expect`.
+    pub fn covers(&mut self, lint: Lint, span: Span) -> bool {
         self.covers_name(lint.name(), span)
     }
 
-    /// Whether a diagnostic of the named lint (built-in or custom) whose primary span is `span` is suppressed.
-    pub fn covers_name(&self, name: &str, span: Span) -> bool {
-        self.rules.iter().any(|r| {
-            (r.all || r.lints.iter().any(|lint| lint == name)) && span.lo >= r.lo && span.lo < r.hi.max(r.lo + 1)
-        })
+    /// [`Self::covers`] by name, for a built-in or a custom lint. Records fulfillment on the matching `expect`
+    /// rule (innermost matching rule first for nested scopes).
+    pub fn covers_name(&mut self, name: &str, span: Span) -> bool {
+        let mut best_idx: Option<usize> = None;
+        let mut best_len: u32 = u32::MAX;
+        for (i, r) in self.rules.iter().enumerate() {
+            let matches_lint = r.all || r.lints.iter().any(|l| l == name);
+            let in_range = span.lo >= r.lo && span.lo < r.hi.max(r.lo + 1);
+            if matches_lint && in_range {
+                let len = r.hi.saturating_sub(r.lo);
+                if len <= best_len {
+                    best_len = len;
+                    best_idx = Some(i);
+                }
+            }
+        }
+        if let Some(idx) = best_idx {
+            let r = &mut self.rules[idx];
+            r.matched_any = true;
+            if let Some(pos) = r.lints.iter().position(|l| l == name) {
+                r.matched[pos] = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Reports unfulfilled (stale) and version-expired `// lint: expect(...)` directives (issue #1911).
+    pub fn report_expectations(&self, current_version: &str, diags: &mut Diagnostics) {
+        for r in &self.rules {
+            if !r.is_expect {
+                continue;
+            }
+            let reason_suffix = match &r.reason {
+                Some(reason) if !reason.is_empty() => format!(" (reason: \"{reason}\")"),
+                _ => String::new(),
+            };
+            if let Some(until) = &r.until
+                && version_expired(current_version, until)
+            {
+                let d = diags.warning(
+                    EXPIRED_EXPECT_CODE,
+                    r.comment_span,
+                    format!(
+                        "lint expectation expired at version `{until}` (current: `{current_version}`){reason_suffix}"
+                    ),
+                );
+                d.help("resolve the underlying lint and remove the expired expectation, or renew `until` with an updated reason");
+            }
+            if r.all {
+                if !r.matched_any {
+                    let d = diags.warning(
+                        UNFULFILLED_EXPECT_CODE,
+                        r.comment_span,
+                        format!("unfulfilled lint expectation for `all`: no lint was emitted{reason_suffix}"),
+                    );
+                    d.suggest_safe(r.comment_span, "remove stale lint expectation", "");
+                }
+            } else {
+                for (lint, &hit) in r.lints.iter().zip(r.matched.iter()) {
+                    if !hit {
+                        let d = diags.warning(
+                            UNFULFILLED_EXPECT_CODE,
+                            r.comment_span,
+                            format!("unfulfilled lint expectation for `{}`: lint was not emitted{reason_suffix}", lint),
+                        );
+                        if r.lints.len() == 1 {
+                            d.suggest_safe(r.comment_span, "remove stale lint expectation", "");
+                        } else {
+                            d.help(format!(
+                                "remove `{}` from this expectation while keeping the reason for remaining lints",
+                                lint
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-/// A suppression comment found in a gap.
+/// Parses a `major.minor.patch` version triple for expiration checks.
+fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = v.trim().split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").split('-').next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Returns true when `current >= until`.
+fn version_expired(current: &str, until: &str) -> bool {
+    match (parse_semver_triple(current), parse_semver_triple(until)) {
+        (Some(cur), Some(exp)) => cur >= exp,
+        _ => false,
+    }
+}
+
+/// A suppression or expectation comment found in a gap.
 struct Comment {
     /// Byte offset of the comment's first character.
     lo: usize,
+    /// Byte offset of the comment's end.
+    hi: usize,
     lints: Vec<String>,
     file_wide: bool,
+    is_expect: bool,
+    reason: Option<String>,
+    until: Option<String>,
 }
 
 /// Reads the suppressions of `file`. Names that are not lints become warnings in `problems`.
@@ -84,6 +187,7 @@ pub fn read_with_config(
     let nodes = node_spans(ast);
     let mut rules = Vec::new();
     for comment in comments {
+        let comment_span = Span::new(file, comment.lo as u32, comment.hi as u32);
         let mut lints = Vec::new();
         let mut all = false;
         for name in &comment.lints {
@@ -94,12 +198,22 @@ pub fn read_with_config(
             } else if config.is_custom(name) {
                 lints.push(name.clone());
             } else {
-                let at = Span::new(file, comment.lo as u32, comment.lo as u32 + 1);
                 problems.warning(
                     UNKNOWN_LINT_CODE,
-                    at,
+                    comment_span,
                     format!("unknown lint `{name}` in a suppression comment (`carrot lint --list` shows every lint)"),
                 );
+            }
+        }
+        if comment.is_expect {
+            let missing_reason = comment.reason.as_deref().is_none_or(|r| r.trim().is_empty());
+            if missing_reason {
+                let d = problems.warning(
+                    MISSING_REASON_CODE,
+                    comment_span,
+                    "lint expectation requires a non-empty `reason = \"...\"`",
+                );
+                d.help("explain why this lint is expected, e.g. `// lint: expect(unused_variables, reason = \"...\")`");
             }
         }
         let (lo, hi) = if comment.file_wide {
@@ -109,13 +223,31 @@ pub fn read_with_config(
         } else {
             next_unit(text, comment.lo, &nodes)
         };
-        rules.push(Rule { lints, all, lo, hi });
+        let matched = vec![false; lints.len()];
+        rules.push(Rule {
+            lints,
+            all,
+            lo,
+            hi,
+            is_expect: comment.is_expect,
+            comment_span,
+            reason: comment.reason,
+            until: comment.until,
+            matched,
+            matched_any: false,
+        });
     }
     Suppressions { rules }
 }
 
 /// The code of the warning for an unknown lint name; it is not one of the configurable lints.
 pub const UNKNOWN_LINT_CODE: carrot_diag::Code = carrot_diag::Code("L0000");
+/// The code for an unfulfilled (stale) `// lint: expect(...)` directive (issue #1911).
+pub const UNFULFILLED_EXPECT_CODE: carrot_diag::Code = carrot_diag::Code("L0000");
+/// The code for a version-expired `// lint: expect(..., until = "...")` directive (issue #1911).
+pub const EXPIRED_EXPECT_CODE: carrot_diag::Code = carrot_diag::Code("L0000");
+/// The code for an `// lint: expect(...)` directive missing a required `reason = "..."` (issue #1911).
+pub const MISSING_REASON_CODE: carrot_diag::Code = carrot_diag::Code("L0000");
 
 /// Finds the suppression comments in `text[from..to]`, which holds only whitespace and comments.
 fn scan_gap(text: &str, from: usize, to: usize, out: &mut Vec<Comment>) {
@@ -124,36 +256,123 @@ fn scan_gap(text: &str, from: usize, to: usize, out: &mut Vec<Comment>) {
     while i + 1 < to {
         if bytes[i] == b'/' && bytes[i + 1] == b'/' {
             let end = text[i..to].find('\n').map_or(to, |n| i + n);
-            parse_comment(&text[i + 2..end], i, out);
+            parse_comment(&text[i + 2..end], i, end, out);
             i = end;
         } else if bytes[i] == b'/' && bytes[i + 1] == b'*' {
             let end = text[i + 2..to].find("*/").map_or(to, |n| i + 2 + n);
-            parse_comment(&text[i + 2..end], i, out);
-            i = (end + 2).min(to);
+            let hi = (end + 2).min(to);
+            parse_comment(&text[i + 2..end], i, hi, out);
+            i = hi;
         } else {
             i += 1;
         }
     }
 }
 
-fn parse_comment(body: &str, lo: usize, out: &mut Vec<Comment>) {
+fn split_args_preserving_quotes(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escape = false;
+    for ch in input.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            cur.push(ch);
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+            continue;
+        }
+        if ch == ',' && !in_quotes {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    parts
+}
+
+fn unquote(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') { s[1..s.len() - 1].to_string() } else { s.to_string() }
+}
+
+fn find_closing_paren(s: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escape = false;
+    for (idx, ch) in s.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == ')' && !in_quotes {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn parse_comment(body: &str, lo: usize, hi: usize, out: &mut Vec<Comment>) {
     // `///` doc comments carry one more slash.
     let body = body.trim_start_matches('/').trim();
     let Some(rest) = body.strip_prefix("lint:") else { return };
     let rest = rest.trim();
-    let (file_wide, rest) = match rest.strip_prefix("allow-file") {
-        Some(r) => (true, r),
-        None => match rest.strip_prefix("allow") {
-            Some(r) => (false, r),
-            None => return,
-        },
+    let (file_wide, is_expect, rest) = if let Some(r) = rest.strip_prefix("allow-file") {
+        (true, false, r)
+    } else if let Some(r) = rest.strip_prefix("allow") {
+        (false, false, r)
+    } else if let Some(r) = rest.strip_prefix("expect-file") {
+        (true, true, r)
+    } else if let Some(r) = rest.strip_prefix("expect") {
+        (false, true, r)
+    } else {
+        return;
     };
     let rest = rest.trim_start();
     let Some(rest) = rest.strip_prefix('(') else { return };
-    let Some(close) = rest.find(')') else { return };
-    let lints: Vec<String> = rest[..close].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let Some(close) = find_closing_paren(rest) else { return };
+    let mut lints = Vec::new();
+    let mut reason = None;
+    let mut until = None;
+    for part in split_args_preserving_quotes(&rest[..close]) {
+        if let Some((k, v)) = part.split_once('=') {
+            let key = k.trim();
+            if key == "reason" {
+                reason = Some(unquote(v));
+                continue;
+            }
+            if key == "until" {
+                until = Some(unquote(v));
+                continue;
+            }
+        }
+        lints.push(part);
+    }
     if !lints.is_empty() {
-        out.push(Comment { lo, lints, file_wide });
+        out.push(Comment { lo, hi, lints, file_wide, is_expect, reason, until });
     }
 }
 
@@ -276,7 +495,7 @@ mod tests {
     #[test]
     fn a_comment_on_its_own_line_covers_the_next_item() {
         let src = "// lint: allow(dead_code)\nfn first() {\n    let a = 1\n}\nfn second() {\n    let b = 2\n}\n";
-        let (s, _) = rules(src);
+        let (mut s, _) = rules(src);
         assert!(s.covers(Lint::DeadCode, at(src, "let a")));
         assert!(!s.covers(Lint::DeadCode, at(src, "let b")));
         assert!(!s.covers(Lint::UnusedMut, at(src, "let a")));
@@ -285,7 +504,7 @@ mod tests {
     #[test]
     fn a_trailing_comment_covers_its_line() {
         let src = "fn f() {\n    let a = 1 // lint: allow(unused_variables)\n    let b = 2\n}\n";
-        let (s, _) = rules(src);
+        let (mut s, _) = rules(src);
         assert!(s.covers(Lint::UnusedVariables, at(src, "a = 1")));
         assert!(!s.covers(Lint::UnusedVariables, at(src, "b = 2")));
     }
@@ -293,7 +512,7 @@ mod tests {
     #[test]
     fn a_file_comment_covers_everything_and_all_names_every_lint() {
         let src = "// lint: allow-file(non_snake_case)\nfn f() {}\n// lint: allow(all)\nfn g() {}\n";
-        let (s, _) = rules(src);
+        let (mut s, _) = rules(src);
         assert!(s.covers(Lint::NonSnakeCase, at(src, "f()")));
         assert!(!s.covers(Lint::DeadCode, at(src, "f()")));
         assert!(s.covers(Lint::DeadCode, at(src, "g()")));
@@ -302,7 +521,7 @@ mod tests {
     #[test]
     fn a_marker_inside_a_string_is_not_a_comment() {
         let src = "fn f() {\n    let s = \"// lint: allow(all)\"\n    let t = 1\n}\n";
-        let (s, d) = rules(src);
+        let (mut s, d) = rules(src);
         assert!(!s.covers(Lint::DeadCode, at(src, "let t")));
         assert!(d.is_empty());
     }
@@ -317,8 +536,57 @@ mod tests {
     #[test]
     fn a_match_arm_comment_covers_that_arm() {
         let src = "fn f(x: i32) {\n    match x {\n        1 => {}\n        // lint: allow(else_on_local_enum)\n        else => {}\n    }\n}\n";
-        let (s, _) = rules(src);
+        let (mut s, _) = rules(src);
         assert!(s.covers(Lint::ElseOnLocalEnum, at(src, "else =>")));
         assert!(!s.covers(Lint::ElseOnLocalEnum, at(src, "1 =>")));
+    }
+
+    #[test]
+    fn reasoned_expect_handles_satisfied_stale_expired_nested_and_missing_reason() {
+        // Satisfied expectation with future expiration emits no diagnostics.
+        let src_ok = "// lint: expect(unused_variables, reason = \"FFI placeholder\", until = \"99.0.0\")\nfn f() {\n    let a = 1\n}\n";
+        let (mut s, mut d) = rules(src_ok);
+        assert!(d.is_empty());
+        assert!(s.covers(Lint::UnusedVariables, at(src_ok, "let a")));
+        s.report_expectations("0.11.0", &mut d);
+        assert!(d.is_empty());
+
+        // Stale (unfulfilled) expectation emits warning with safe removal suggestion.
+        let src_stale = "// lint: expect(dead_code, reason = \"old shim\")\nfn live() {}\n";
+        let (s, mut d) = rules(src_stale);
+        s.report_expectations("0.11.0", &mut d);
+        assert_eq!(d.len(), 1);
+        let stale_diag = d.iter().next().unwrap();
+        assert!(stale_diag.message.contains("unfulfilled lint expectation"));
+        assert!(stale_diag.message.contains("old shim"));
+        assert!(!stale_diag.suggestions.is_empty());
+
+        // Expired expectation emits expiration diagnostic citing reason.
+        let src_exp = "// lint: expect(unused_variables, reason = \"remove after 0.10\", until = \"0.10.0\")\nfn f() {\n    let a = 1\n}\n";
+        let (mut s, mut d) = rules(src_exp);
+        assert!(s.covers(Lint::UnusedVariables, at(src_exp, "let a")));
+        s.report_expectations("0.11.0", &mut d);
+        assert_eq!(d.len(), 1);
+        assert!(d.iter().next().unwrap().message.contains("expired at version `0.10.0`"));
+
+        // Missing reason is rejected.
+        let (_, d) = rules("// lint: expect(dead_code)\nfn f() {}\n");
+        assert_eq!(d.len(), 1);
+        assert!(d.iter().next().unwrap().message.contains("requires a non-empty `reason"));
+
+        // Nested expectations: inner fulfills inner, leaving outer unfulfilled if only inner fires.
+        let src_nested = "// lint: expect(unused_variables, reason = \"outer\")\nfn f() {\n    // lint: expect(unused_variables, reason = \"inner\")\n    let a = 1\n}\n";
+        let (mut s, mut d) = rules(src_nested);
+        assert!(s.covers(Lint::UnusedVariables, at(src_nested, "let a")));
+        s.report_expectations("0.11.0", &mut d);
+        assert_eq!(d.len(), 1);
+        assert!(d.iter().next().unwrap().message.contains("outer"));
+
+        // Trailing explanatory prose with parentheses after `allow(...)` must not confuse the parser.
+        let src_note =
+            "fn f() {\n    // lint: allow(unused_mut): calling FnMut needs mut (#1158)\n    let mut x = 1\n}\n";
+        let (mut s, d) = rules(src_note);
+        assert!(d.is_empty(), "unexpected diagnostics: {:?}", d.iter().map(|x| &x.message).collect::<Vec<_>>());
+        assert!(s.covers(Lint::UnusedMut, at(src_note, "let mut x")));
     }
 }

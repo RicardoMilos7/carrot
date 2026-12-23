@@ -381,7 +381,8 @@ run at all: its script is not compiled or executed. Custom lints are not in `car
 `crates/carrot_lint/src/registry.rs` (`custom_lints_have_levels_like_builtin_lints`).
 
 **LN50. Suppression comments.** `// lint: allow(<name>)`, `// lint: allow-file(<name>)`, `all`, and trailing
-suppression comments recognize custom lint names as well as built-in names (LN6-LN8). A suppressed custom finding is
+suppression comments recognize custom lint names as well as built-in names (LN6-LN8), and so do `expect` comments,
+which are matched against built-in and custom findings together. A suppressed custom finding is
 not reported; a comment naming a custom lint does not also produce `L0000`. A custom lint can only report a span in a
 source file of the entry package using the exact `LintSpan` in the model. Tests:
 `crates/carrot_driver/tests/custom_lints.rs` (`custom_lint_reports_golden_diagnostic_and_honors_levels`).
@@ -397,8 +398,8 @@ The exit status is 1 when a custom lint at `deny` reports a finding or when a sc
 warnings. Tests: `crates/carrot_driver/tests/custom_lints.rs` (golden diagnostic output, denied level, and the
 failure test).
 
-**LN52. Execution and failures.** After the built-in findings are computed (and obtained from the built-in lint cache
-when one is usable), the driver writes each active script into a private temporary package with a generated
+**LN52. Execution and failures.** Before the built-in findings are computed (or obtained from the built-in lint
+cache), the driver writes each active script into a private temporary package with a generated
 reflection module and driver, compiles it in the current profile, runs it with the entry package directory as
 `argv[1]` and a report path as `argv[2]` (also `CARROT_LINT_REPORT`, `CARROT_MANIFEST_DIR`, `CARROT_PROFILE`, and
 `CARROT`), and reads the structured report. `CARROT_INCREMENTAL=0` and the built-in findings cache never cache or

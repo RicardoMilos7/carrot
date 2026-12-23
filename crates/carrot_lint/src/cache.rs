@@ -13,7 +13,7 @@
 //! same sorted order as a run with no cache.
 
 use crate::mentions::Mentions;
-use crate::{Finding, Fix, Input, Lint, Source};
+use crate::{Finding, Fix, Input, Lint, NamedFinding, Source};
 use carrot_diag::{Diagnostics, FileId, Span};
 use carrot_sha256::Sha256;
 use carrot_syntax::ast::{Item, Type, TypeKind};
@@ -57,9 +57,11 @@ struct Entry {
     findings: Vec<Finding>,
 }
 
-pub(crate) fn run_cached(input: &Input, cache: Option<&Cache>) -> Diagnostics {
+pub(crate) fn run_cached(input: &Input, cache: Option<&Cache>, custom: Vec<NamedFinding>) -> Diagnostics {
     let Some(cache) = cache else {
-        return crate::run(input);
+        let mut findings = Vec::new();
+        crate::collect_findings(input, None, &mut findings);
+        return crate::finish_findings(input, findings, custom);
     };
     let digest = header_digest(input, cache.context);
     let raw = std::fs::read(cache.path).ok();
@@ -155,7 +157,7 @@ pub(crate) fn run_cached(input: &Input, cache: Option<&Cache>) -> Diagnostics {
         all.extend(leftover);
     }
 
-    let diagnostics = crate::finish_findings(input, all);
+    let diagnostics = crate::finish_findings(input, all, custom);
     // Write the new cache when it differs from what was there. Failure is not an error.
     let bytes = encode(&digest, &entries);
     if raw.as_deref() != Some(bytes.as_slice()) {

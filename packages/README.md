@@ -211,7 +211,12 @@ Stage 3 packages and extensions:
 
 - [`units`](units/README.md), [`graph`](graph/README.md), [`probabilistic`](probabilistic/README.md), and
   [`geo`](geo/README.md) cover dimension-checked quantities, graph traversal and paths, mergeable sketches, and
-  geographic distances and projections. [`math`](math/README.md) also has streaming statistics and FFT routines.
+  geographic distances, projections, and typed GeoJSON (issue #1880). [`math`](math/README.md) also has streaming
+  statistics, FFT routines, CSR sparse matrices with conjugate gradient (issue #1874), and adaptive RK4(5) ODE
+  integration with event detection (issue #1875).
+- [`netcdf`](netcdf/README.md) reads NetCDF-3 classic and 64-bit offset gridded datasets with typed hyperslabs and
+  `_FillValue`/`scale_factor`/`add_offset` metadata (issue #1876); [`midi`](midi/README.md) reads and writes Standard
+  MIDI Files (SMF 0 and 1) with tempo maps and tick-to-sample conversions (issue #1877).
 - [`cron`](cron/README.md), [`state_machine`](state_machine/README.md), and [`test_support`](test_support/README.md)
   add clock-driven scheduling, typed transition tables, model-based checks, and structured snapshot helpers.
 - [`jsonrpc`](jsonrpc/README.md) provides bounded messages and framing. [`httpmock`](httpmock/README.md) is a

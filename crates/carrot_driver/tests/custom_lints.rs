@@ -395,3 +395,20 @@ fn lint(package: &LintPackage): List<LintDiagnostic> {
     assert_eq!(outside.status.code(), Some(1), "stderr:\n{}", stderr(&outside));
     assert!(stderr(&outside).contains("which is not one of the package's source files"), "{}", stderr(&outside));
 }
+
+#[test]
+fn custom_lint_expectations_are_matched_once() {
+    let temp = TempDir::new("expect");
+    public_docs_package(temp.path());
+    write(
+        &temp.path().join("src/main.ct"),
+        "// lint: expect(public_docs, reason = \"documented later\")\nstruct Hidden { value: i32 }\n\n// lint: expect(public_docs, no_such_lint, reason = \"stale\")\nfn main() {\n    let h = Hidden { value: 1 }\n    println(\"{}\", h.value)\n}\n",
+    );
+
+    let out = lint(temp.path(), &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{}", stderr(&out));
+    let text = stderr(&out);
+    assert!(!text.contains("warning[public_docs]"), "the expected finding was reported:\n{text}");
+    assert_eq!(text.matches("unfulfilled lint expectation for `public_docs`").count(), 1, "{text}");
+    assert_eq!(text.matches("unknown lint `no_such_lint`").count(), 1, "{text}");
+}

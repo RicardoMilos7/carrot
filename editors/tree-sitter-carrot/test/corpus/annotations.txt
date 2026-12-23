@@ -1,0 +1,44 @@
+========================================
+Annotation declarations and usages
+========================================
+
+annotation Tag on struct, field {
+    name: str,
+}
+
+#[Tag(name: "primary")]
+struct Item {
+    #[Tag(name: "id")]
+    id: u64,
+}
+
+----------------------------------------
+
+(source_file
+  (annotation_declaration
+    (identifier)
+    (identifier)
+    (target_clause
+      (identifier)
+      (identifier)
+      (identifier)))
+  (block
+    (identifier)
+    (identifier))
+  (annotation_list
+    (annotation
+      (identifier)
+      (annotation_arguments
+        (argument_name)
+        (string))))
+  (type_declaration
+    (identifier))
+  (block
+    (annotation_list
+      (annotation
+        (identifier)
+        (annotation_arguments
+          (argument_name)
+          (string))))
+    (identifier)
+    (identifier)))

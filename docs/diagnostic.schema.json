@@ -32,6 +32,7 @@
         "related": { "type": "array", "items": { "$ref": "#/$defs/related" } },
         "children": { "type": "array", "items": { "$ref": "#/$defs/child" } },
         "suggestions": { "type": "array", "items": { "$ref": "#/$defs/suggestion" } },
+        "ownership_trace": { "$ref": "#/$defs/ownership_trace" },
         "rendered": { "type": "string", "minLength": 1 }
       }
     },
@@ -179,6 +180,32 @@
       "properties": {
         "span": { "$ref": "#/$defs/location" },
         "replacement": { "type": "string" }
+      }
+    },
+    "ownership_trace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "rule", "symbol", "steps"],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "rule": { "type": "string" },
+        "symbol": { "type": ["string", "null"] },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "symbol", "message", "span", "caused_by"],
+            "properties": {
+              "id": { "type": "string" },
+              "kind": { "type": "string" },
+              "symbol": { "type": ["string", "null"] },
+              "message": { "type": "string" },
+              "span": { "oneOf": [{ "$ref": "#/$defs/location" }, { "type": "null" }] },
+              "caused_by": { "type": ["string", "null"] }
+            }
+          }
+        }
       }
     }
   }

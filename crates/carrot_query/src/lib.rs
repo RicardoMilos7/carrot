@@ -18,6 +18,7 @@ mod db;
 mod derives;
 pub mod features;
 mod follow_on;
+pub mod index;
 mod keep;
 pub mod lockfile;
 mod memory;

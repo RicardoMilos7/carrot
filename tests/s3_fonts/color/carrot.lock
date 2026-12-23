@@ -116,7 +116,7 @@ dependencies = ["html"]
 name = "math"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:bff4332b62dcf4f048f01a8874f4a63d23f93f73a564e739ebdf381268ba6101"
+checksum = "sha256:35dd5bcafb6e2ea194205f577e1dab098bced17cd56054ce495ded1fa3692a22"
 dependencies = []
 
 [[package]]

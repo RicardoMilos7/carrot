@@ -109,7 +109,7 @@ fn build_schema<T>(): ConfigSchema {
             let child = f.Type.__config_schema()
             schema.merge_nested(key_name.as_str(), &child)
         } else {
-            schema.all_paths.push(key_name.clone())
+            schema.all_paths.push(key_name)
         }
     }
 
@@ -136,5 +136,9 @@ interface Config {
 
     fn watch(): Result<ConfigWatcher<Self>, ConfigError> {
         Self.loader().watch()
+    }
+
+    fn json_schema(): String {
+        schema.json_schema<Self>()
     }
 }

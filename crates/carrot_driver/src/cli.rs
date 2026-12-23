@@ -48,6 +48,7 @@ pub(crate) fn route(argv: &[String]) -> Route {
             }
             Route::Command(canonical(name))
         }
+        "repro" | "task" | "compile-fail" => Route::Command(first.to_string()),
         word => Route::Exit(unknown(word)),
     }
 }

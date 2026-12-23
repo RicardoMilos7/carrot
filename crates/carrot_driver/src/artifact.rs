@@ -219,6 +219,274 @@ pub(crate) struct FastHit {
     pub(crate) warnings: String,
 }
 
+/// Structured reason why a build did not hit the executable cache (issue #1890).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CacheMissReason {
+    CacheDisabled,
+    MissingFingerprint,
+    MissingOutput,
+    FormatChanged,
+    ToolchainChanged,
+    HostChanged,
+    ProfileChanged,
+    OptionsChanged,
+    LockfileUpdated,
+    ManifestChanged,
+    SourceChanged,
+    BuildInputChanged,
+    ArtifactDigestChanged,
+}
+
+impl CacheMissReason {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            CacheMissReason::CacheDisabled => "cache_disabled",
+            CacheMissReason::MissingFingerprint => "missing_fingerprint",
+            CacheMissReason::MissingOutput => "missing_output",
+            CacheMissReason::FormatChanged => "format_changed",
+            CacheMissReason::ToolchainChanged => "toolchain_changed",
+            CacheMissReason::HostChanged => "host_changed",
+            CacheMissReason::ProfileChanged => "profile_changed",
+            CacheMissReason::OptionsChanged => "options_changed",
+            CacheMissReason::LockfileUpdated => "lockfile_updated",
+            CacheMissReason::ManifestChanged => "manifest_changed",
+            CacheMissReason::SourceChanged => "source_changed",
+            CacheMissReason::BuildInputChanged => "build_input_changed",
+            CacheMissReason::ArtifactDigestChanged => "artifact_digest_changed",
+        }
+    }
+}
+
+/// Opt-in explanation of an executable cache lookup (issue #1890).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CacheExplanation {
+    pub(crate) hit: bool,
+    pub(crate) reason: Option<CacheMissReason>,
+    pub(crate) detail: String,
+}
+
+impl CacheExplanation {
+    pub(crate) fn hit(stem: &str) -> Self {
+        CacheExplanation { hit: true, reason: None, detail: format!("cached binary `{stem}` is fresh") }
+    }
+
+    pub(crate) fn miss(reason: CacheMissReason, detail: impl Into<String>) -> Self {
+        CacheExplanation { hit: false, reason: Some(reason), detail: detail.into() }
+    }
+
+    pub(crate) fn to_text(&self) -> String {
+        if self.hit {
+            format!("cache: hit ({})\n", self.detail)
+        } else {
+            let code = self.reason.as_ref().map_or("unknown", CacheMissReason::code);
+            format!("cache: rebuild [{code}] {}\n", self.detail)
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> carrot_diag::Json {
+        carrot_diag::Json::obj([
+            ("schema_version", carrot_diag::Json::Num(1)),
+            ("hit", carrot_diag::Json::Bool(self.hit)),
+            ("reason", self.reason.as_ref().map_or(carrot_diag::Json::Null, |r| carrot_diag::Json::str(r.code()))),
+            ("detail", carrot_diag::Json::str(self.detail.as_str())),
+        ])
+    }
+}
+
+pub(crate) type FastHitResult = Option<Result<FastHit, (PathBuf, std::io::Error)>>;
+
+/// Opt-in diagnostic version of [`try_fast_hit_bin`] that explains why a rebuild is needed (issue #1890).
+/// Never includes secret environment values.
+pub(crate) fn explain_fast_hit_bin(
+    target: &Path,
+    options: &CompileOptions,
+    bin: Option<&str>,
+    automatic: bool,
+) -> (FastHitResult, CacheExplanation) {
+    if !target.is_dir() || !target.join("carrot.toml").is_file() {
+        return (None, CacheExplanation::miss(CacheMissReason::CacheDisabled, "target is not a package directory"));
+    }
+    if carrot_tir::target::is_cross()
+        || options.mode != EntryMode::Build
+        || options.debug
+        || options.profile.debug
+        || options.emit.is_some()
+        || options.emit_ir.is_some()
+        || options.emit_deps.is_some()
+        || options.pgo_use.is_some()
+        || options.const_steps.is_some()
+        || options.locked
+        || crate::library::dir_is_library(target)
+    {
+        return (
+            None,
+            CacheExplanation::miss(CacheMissReason::CacheDisabled, "build mode or flags bypass the fast binary cache"),
+        );
+    }
+    let Ok(package_dir) = target.canonicalize() else {
+        return (None, CacheExplanation::miss(CacheMissReason::ManifestChanged, "could not canonicalize package dir"));
+    };
+    let Ok(manifest_text) = std::fs::read_to_string(package_dir.join("carrot.toml")) else {
+        return (None, CacheExplanation::miss(CacheMissReason::ManifestChanged, "could not read carrot.toml"));
+    };
+    let Ok(parsed_manifest) = crate::package::parse_manifest_text(&manifest_text, &package_dir.join("carrot.toml"))
+    else {
+        return (None, CacheExplanation::miss(CacheMissReason::ManifestChanged, "could not parse carrot.toml"));
+    };
+    let stem = bin.map(str::to_string).unwrap_or(parsed_manifest.name);
+    let dir = carrot_query::workspace::target_dir(&package_dir).join("carrot").join(&options.profile.dir).join("bin");
+    let fp_path = dir.join(format!("{stem}.fingerprint"));
+    let exe_path = dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
+
+    let Ok(text) = std::fs::read_to_string(&fp_path) else {
+        return (
+            None,
+            CacheExplanation::miss(CacheMissReason::MissingFingerprint, format!("no fingerprint for `{stem}`")),
+        );
+    };
+    if let Ok(lock_dir) = carrot_query::workspace::lock_dir(&package_dir) {
+        let lock_path = lock_dir.join("carrot.lock");
+        if lock_path.is_file()
+            && let (Ok(lm), Ok(fm)) = (
+                std::fs::metadata(&lock_path).and_then(|m| m.modified()),
+                std::fs::metadata(&fp_path).and_then(|m| m.modified()),
+            )
+            && lm > fm
+        {
+            return (
+                None,
+                CacheExplanation::miss(CacheMissReason::LockfileUpdated, "carrot.lock is newer than fingerprint"),
+            );
+        }
+    }
+    let mut lines = text.lines();
+    if lines.next() != Some(FORMAT) {
+        return (None, CacheExplanation::miss(CacheMissReason::FormatChanged, "fingerprint format version changed"));
+    }
+    if lines.next() != Some(format!("compiler {}", compiler_fingerprint()).as_str()) {
+        return (None, CacheExplanation::miss(CacheMissReason::ToolchainChanged, "compiler binary or version changed"));
+    }
+    if lines.next() != Some(format!("host {} {}", std::env::consts::OS, std::env::consts::ARCH).as_str()) {
+        return (None, CacheExplanation::miss(CacheMissReason::HostChanged, "host OS or architecture changed"));
+    }
+    if lines.next() != Some(format!("profile {}", options.profile.dir).as_str()) {
+        return (None, CacheExplanation::miss(CacheMissReason::ProfileChanged, "build profile directory changed"));
+    }
+    if lines.next() != Some("kind bin") || lines.next() != Some(format!("name {stem}").as_str()) {
+        return (None, CacheExplanation::miss(CacheMissReason::OptionsChanged, "target kind or binary name changed"));
+    }
+    if lines.next() != Some(format!("settings {}", options.profile.key()).as_str()) {
+        return (
+            None,
+            CacheExplanation::miss(CacheMissReason::ProfileChanged, "profile optimization settings changed"),
+        );
+    }
+    let expected_opts = format!(
+        "options strip={} lto={} pgo-generate={} sanitize={}",
+        options.strip,
+        options.lto,
+        options.pgo_generate,
+        sanitizer_names(options.sanitize)
+    );
+    if lines.next() != Some(expected_opts.as_str()) {
+        return (None, CacheExplanation::miss(CacheMissReason::OptionsChanged, "build flags changed"));
+    }
+    if lines.next() != Some(format!("features {}", feature_key(&options.features)).as_str()) {
+        return (None, CacheExplanation::miss(CacheMissReason::OptionsChanged, "selected features changed"));
+    }
+    for over in &options.profile.packages {
+        let expected = format!(
+            "package {} overflow-checks={:?} debug-assertions={:?}",
+            over.package, over.overflow_checks, over.debug_assertions
+        );
+        if lines.next() != Some(expected.as_str()) {
+            return (
+                None,
+                CacheExplanation::miss(CacheMissReason::ProfileChanged, "package override settings changed"),
+            );
+        }
+    }
+    for lib in options.link_libs {
+        if lines.next() != Some(format!("link-lib {lib}").as_str()) {
+            return (None, CacheExplanation::miss(CacheMissReason::OptionsChanged, "link libraries changed"));
+        }
+    }
+    let mut artifact_hash: Option<&str> = None;
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("manifest ") {
+            if let Some((hash, rel)) = rest.split_once(' ')
+                && digest(&resolve_rel(&package_dir, rel)) != hash
+            {
+                return (
+                    None,
+                    CacheExplanation::miss(CacheMissReason::ManifestChanged, format!("manifest `{rel}` changed")),
+                );
+            }
+        } else if let Some(rest) = line.strip_prefix("source ") {
+            if let Some((hash, rel)) = rest.split_once(' ')
+                && digest(&resolve_rel(&package_dir, rel)) != hash
+            {
+                return (
+                    None,
+                    CacheExplanation::miss(CacheMissReason::SourceChanged, format!("source file `{rel}` changed")),
+                );
+            }
+        } else if let Some(rest) = line.strip_prefix("dir ") {
+            if let Some((hash, rel)) = rest.split_once(' ')
+                && dir_bd_digest(&resolve_rel(&package_dir, rel)) != hash
+            {
+                return (
+                    None,
+                    CacheExplanation::miss(CacheMissReason::SourceChanged, format!("directory `{rel}` changed")),
+                );
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("input ")
+            .or_else(|| line.strip_prefix("build-script "))
+            .or_else(|| line.strip_prefix("rust-lib "))
+        {
+            if let Some((hash, rel)) = rest.split_once(' ') {
+                let p = if line.starts_with("rust-lib ") { PathBuf::from(rel) } else { resolve_rel(&package_dir, rel) };
+                if p.is_dir() || digest(&p) != hash {
+                    return (
+                        None,
+                        CacheExplanation::miss(
+                            CacheMissReason::BuildInputChanged,
+                            format!("build input `{rel}` changed"),
+                        ),
+                    );
+                }
+            }
+        } else if let Some(hash) = line.strip_prefix("artifact ") {
+            artifact_hash = Some(hash);
+        }
+    }
+    if !exe_path.is_file() {
+        return (
+            None,
+            CacheExplanation::miss(
+                CacheMissReason::MissingOutput,
+                format!("cached executable for `{stem}` is missing"),
+            ),
+        );
+    }
+    if let Some(recorded) = artifact_hash
+        && let Ok(bytes) = std::fs::read(&exe_path)
+        && carrot_sha256::hex(&bytes) != recorded
+    {
+        return (
+            None,
+            CacheExplanation::miss(CacheMissReason::ArtifactDigestChanged, "cached executable digest mismatch"),
+        );
+    }
+    let res = try_fast_hit_bin(target, options, bin, automatic);
+    if res.is_some() {
+        (res, CacheExplanation::hit(&stem))
+    } else {
+        (None, CacheExplanation::miss(CacheMissReason::OptionsChanged, "cached warnings or metadata changed"))
+    }
+}
+
 /// Checks whether a cacheable `build` or `run` of a package directory is already fresh before running the front end
 /// (`spec/target.md`, TG4). Returns `Some(Ok(hit))` only when every input recorded in `<name>.fingerprint` —
 /// compiler identity, settings, options, features, manifests, `src/` directory listings, source files, build inputs,
