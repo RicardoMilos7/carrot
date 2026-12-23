@@ -31,6 +31,7 @@
 #[cfg(feature = "cranelift")]
 pub mod cranelift;
 
+mod asciirt;
 mod browserrt;
 mod cache;
 mod cpu;
@@ -746,6 +747,7 @@ fn new_codegen<'ctx, 'a>(
         },
         debug,
     )?;
+    cg.target_cpu = opts.target_cpu;
     cg.library_functions = opts.library_functions.clone();
     cg.import_library = opts.opt_level.optimized();
     cg.undefined_checks = opts.sanitize.undefined;

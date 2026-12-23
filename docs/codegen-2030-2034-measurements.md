@@ -87,3 +87,16 @@ effectful body, an unproved bound, or a loop that would poll.
 To reproduce, build the fixture with each driver using `build --backend llvm
 --offline -j1 ... -o ...` (and separately `--release`); alternate the produced
 executables, checking stdout on every sample.
+
+### Disjoint byte-array copy at O0
+
+The checked O0 backend copies a proved exclusive constant range between distinct local
+`[u8; N]` stack allocations with one LLVM memcpy. It leaves an offset or possibly
+aliasing copy alone; a forward overlapping copy is **not** equivalent to a memmove.
+On Linux x86-64, building `crates/carrot_bench/fixtures/bounded_byte_copy.ct` with
+`build --backend llvm -j1` on main (`e2687c6`) and the candidate produced the same
+`13487500` checksum over 800,000 calls. After one warmup, seven alternating-order runs
+had medians **765.99 ms** (main) and **246.40 ms** (candidate), **67.8% less time**.
+All candidate samples were faster, but this is an O0 fixed-array loop measurement
+on a shared worker, not a release or compiler-wide claim. `check_codegen_opt` checks
+the emitted IR and exact output of partial, empty and self-overlapping loops.

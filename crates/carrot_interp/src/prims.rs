@@ -799,8 +799,14 @@ impl<'p> Interp<'p, '_> {
             Builtin::HeapNew => Value::Heap(Box::new(self.eval(&args[0], Mode::Move)?)),
             // The barrier exists for the optimizer; at compile time it is the identity (`spec/bench.md`, BN9).
             Builtin::BlackBox => self.eval(&args[0], Mode::Move)?,
-            // The unchecked bytes-to-text cast keeps the bytes: the interpreter has already checked them when
-            // `std` calls it through `str.from_utf8`.
+            // The interpreter always uses the same bounded scalar semantics, independent of host instructions.
+            Builtin::AsciiPrefix => {
+                let n = self.peek(&args[0], |v| v.elems().iter().take_while(|b| b.int() < 128).count())?;
+                self.eval(&args[1], Mode::Use)?;
+                self.charge(n as u64, span)?;
+                Value::Int(n as i128)
+            }
+            // The unchecked bytes-to-text cast keeps the bytes: std validates the view first.
             Builtin::ViewAsText => {
                 let bytes = self.peek(&args[0], |v| v.elems().iter().map(|b| b.int() as u8).collect::<Vec<u8>>())?;
                 Value::Str(Rc::from(bytes))

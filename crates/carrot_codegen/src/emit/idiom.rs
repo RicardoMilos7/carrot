@@ -3,12 +3,30 @@
 
 use super::{Codegen, GenResult, llvm_err};
 use carrot_tir::{self as tir, ExprKind as K, IntTy, Ty};
+use inkwell::values::{BasicValue, InstructionOpcode, PointerValue};
+
+fn same_index(e: &tir::Expr, var: tir::LocalId) -> bool {
+    if e.ty != Ty::Int(IntTy::Usize) {
+        return false;
+    }
+    let kind = match &e.kind {
+        K::Cast(inner) => &inner.kind,
+        other => other,
+    };
+    matches!(kind, K::Local(i) if *i == var)
+}
+
+/// The pointer must be the allocation itself, not a loaded pointer, parameter, borrowed
+/// projection, or phi. Distinct LLVM stack allocations cannot overlap during their lifetimes.
+fn is_stack_array(p: PointerValue<'_>) -> bool {
+    p.as_instruction_value().is_some_and(|v| v.get_opcode() == InstructionOpcode::Alloca)
+}
 
 impl<'ctx> Codegen<'ctx, '_> {
-    /// Recognize exactly a constant byte fill of a known-in-bounds range of a
+    /// Recognize exactly a byte copy or constant fill of a known-in-bounds range of a
     /// fixed array. The range expressions have already been evaluated. Do not
     /// speculate loads or skip an effectful body, including a zero-trip loop.
-    pub(super) fn byte_fill_loop(
+    pub(super) fn byte_loop(
         &self,
         var: Option<tir::LocalId>,
         lo: &tir::Expr,
@@ -35,51 +53,60 @@ impl<'ctx> Codegen<'ctx, '_> {
         };
         let K::Assign(place, value) = &assignment.kind else { return Ok(false) };
         let K::Index(base, index) = &place.kind else { return Ok(false) };
-        let (K::Local(array), Ty::Array(elem, len), K::Int(byte)) = (&base.kind, &base.ty, &value.kind) else {
-            return Ok(false);
-        };
+        let (K::Local(array), Ty::Array(elem, len)) = (&base.kind, &base.ty) else { return Ok(false) };
         if **elem != Ty::Int(IntTy::U8)
             || value.ty != **elem
             || hi > *len
-            || u8::try_from(*byte).is_err()
-            || index.ty != Ty::Int(IntTy::Usize)
             || i128::from(hi) > IntTy::Usize.max()
+            || !same_index(index, var)
         {
             return Ok(false);
         }
-        // A direct cast of the induction variable is exact throughout [lo, hi).
-        // Reject offsets, coercion chains, and calls, even if they look equivalent.
-        let index = match &index.kind {
-            K::Cast(inner) => &inner.kind,
-            other => other,
-        };
-        if !matches!(index, K::Local(i) if *i == var) {
-            return Ok(false);
+        let Some(dest) = self.slots[array.0] else { return Ok(false) };
+        enum Op<'c> {
+            Fill(u8),
+            Copy(PointerValue<'c>),
         }
+        let op = match &value.kind {
+            K::Int(n) => match u8::try_from(*n) {
+                Ok(b) => Op::Fill(b),
+                Err(_) => return Ok(false),
+            },
+            K::Index(src, ix) => {
+                let (K::Local(local), Ty::Array(elem, src_len)) = (&src.kind, &src.ty) else { return Ok(false) };
+                if **elem != Ty::Int(IntTy::U8) || hi > *src_len || !same_index(ix, var) {
+                    return Ok(false);
+                }
+                let Some(source) = self.slots[local.0] else { return Ok(false) };
+                if source == dest || !is_stack_array(source) || !is_stack_array(dest) {
+                    return Ok(false);
+                }
+                Op::Copy(source)
+            }
+            _ => return Ok(false),
+        };
         if count == 0 {
             return Ok(true);
         }
-        let Some(mut ptr) = self.slots[array.0] else { return Ok(false) };
-        if lo != 0 {
-            // SAFETY (LLVM): count > 0 and lo + count <= the allocation's fixed byte length.
-            ptr = unsafe {
-                self.builder.build_in_bounds_gep(
-                    self.cx.i8_type(),
-                    ptr,
-                    &[self.usize_ty.const_int(lo, false)],
-                    "fill.start",
-                )
+        let at_start = |p, name| {
+            if lo == 0 {
+                return Ok(p);
             }
-            .map_err(llvm_err)?;
+            // SAFETY (LLVM): count > 0 and lo + count <= the allocation's fixed byte length.
+            unsafe {
+                self.builder.build_in_bounds_gep(self.cx.i8_type(), p, &[self.usize_ty.const_int(lo, false)], name)
+            }
+            .map_err(llvm_err)
+        };
+        let dest = at_start(dest, "byte.dest")?;
+        let size = self.usize_ty.const_int(count, false);
+        match op {
+            Op::Fill(byte) => {
+                self.builder.build_memset(dest, 1, self.cx.i8_type().const_int(u64::from(byte), false), size)
+            }
+            Op::Copy(source) => self.builder.build_memcpy(dest, 1, at_start(source, "byte.source")?, 1, size),
         }
-        self.builder
-            .build_memset(
-                ptr,
-                1,
-                self.cx.i8_type().const_int(*byte as u64, false),
-                self.usize_ty.const_int(count, false),
-            )
-            .map_err(llvm_err)?;
+        .map_err(llvm_err)?;
         Ok(true)
     }
 }

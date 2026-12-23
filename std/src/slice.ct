@@ -408,6 +408,17 @@ fn [T].is_sorted_by<F: FnMut(&T, &T): Ordering>(self, f: F): bool {
     true
 }
 
+/// The number of initial ASCII bytes (0 through 127). Returns the whole length if all bytes are ASCII.
+/// This scan does not interpret UTF-8 or read beyond the view.
+///
+/// ```
+/// assert_eq(bytes_ascii_prefix("carrot🥕".as_bytes()), 6)
+/// assert_eq(bytes_ascii_prefix("".as_bytes()), 0)
+/// ```
+fn bytes_ascii_prefix(bytes: [u8]): usize {
+    __ascii_prefix(bytes, 3)
+}
+
 /// Whether every byte is in the ASCII range (`0..128`).
 ///
 /// ```
@@ -415,14 +426,7 @@ fn [T].is_sorted_by<F: FnMut(&T, &T): Ordering>(self, f: F): bool {
 /// assert(!bytes_is_ascii("é".as_bytes()))
 /// ```
 fn bytes_is_ascii(bytes: [u8]): bool {
-    let mut i: usize = 0
-    while i < bytes.len() {
-        if bytes[i] >= 128 {
-            return false
-        }
-        i = i + 1
-    }
-    true
+    bytes_ascii_prefix(bytes) == bytes.len()
 }
 
 /// A copy of `bytes` with `A-Z` lowered to `a-z`.

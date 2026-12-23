@@ -1,0 +1,12 @@
+// A tuple literal converts its callbacks into the written field type before the tuple is stored.
+// The named local's concrete Send/Sync capabilities do not become part of the unmarked list element.
+use std.marker.{Send, Sync}
+
+test "a freshly built tuple erases extra closure capabilities" {
+    let n: i32 = 40
+    let mut plain = List<(String, Fn(): i32)>.new()
+    plain.push(("local".to_string(), || n + 1))
+    let mut shared = List<(i32, (i32, Fn(): i32 + Send + Sync))>.new()
+    shared.push((0, (1, || 1)))
+    assert_eq((plain[0].1)() + ((shared[0].1).1)(), 42)?
+}

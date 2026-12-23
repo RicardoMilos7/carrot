@@ -7,6 +7,7 @@
 use anyerror.Error
 use fmt.{Debug, Display, Formatter}
 use mem.take
+use slice.bytes_ascii_prefix
 use unicode.to_char
 
 /// What went wrong while decoding.
@@ -57,7 +58,13 @@ priv fn utf8_error_at(data: [u8]): Option<usize> {
     while i < n {
         let b = data[i]
         if b < 128 {
-            i = i + 1
+            // Enter the tuned scanner only on an ASCII run. A single ASCII character between two
+            // multibyte characters and a tiny tail keep the cheap one-byte path.
+            if n - i >= 32 && data[i + 1] < 128 {
+                i = i + bytes_ascii_prefix(data[i..n])
+            } else {
+                i = i + 1
+            }
             continue
         }
         if b >= 194 && b <= 223 {

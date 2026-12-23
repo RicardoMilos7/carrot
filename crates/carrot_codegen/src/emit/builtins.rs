@@ -107,6 +107,18 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             // `__view_as_text(view)`: `[u8]` and `str` are the same pointer-and-length value.
             Builtin::ViewAsText => return self.expr_mode(&args[0], Mode::Use),
+            Builtin::AsciiPrefix => {
+                let view = self.expr_mode(&args[0], Mode::Use)?.expect("a byte slice has a value").into_struct_value();
+                let ptr = self.builder.build_extract_value(view, 0, "bytes.ptr").map_err(llvm_err)?;
+                let len = self.builder.build_extract_value(view, 1, "bytes.len").map_err(llvm_err)?;
+                let mask = self.expr_mode(&args[1], Mode::Use)?.expect("a mask has a value");
+                let f = crate::asciirt::get(self.module, self.target_cpu)?;
+                let call = self
+                    .builder
+                    .build_call(f, &[ptr.into(), len.into(), mask.into()], "ascii.prefix")
+                    .map_err(llvm_err)?;
+                return Ok(call.try_as_basic_value().basic());
+            }
             // `__bytes_into_string(own bytes)`: `List<u8>` (Global) is `{ ptr, len, cap, {} }`; repack the first
             // three words as `String` (`{ ptr, len, cap }`) without copying the buffer.
             Builtin::BytesIntoString => {

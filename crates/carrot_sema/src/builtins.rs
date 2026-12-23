@@ -81,6 +81,7 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "__target_arch" => Builtin::TargetArch,
         "__target_triple" => Builtin::TargetTriple,
         "__cpuid" => Builtin::CpuId,
+        "__ascii_prefix" => Builtin::AsciiPrefix,
         "__xgetbv" => Builtin::Xgetbv,
         "__debug_assertions" => Builtin::DebugAssertions,
         "__build_profile" => Builtin::BuildProfile,
@@ -239,6 +240,7 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         Builtin::Panic | Builtin::Unreachable | Builtin::ProcessExit => Ty::Never,
         Builtin::TargetOs | Builtin::TargetArch | Builtin::TargetTriple | Builtin::BuildProfile => Ty::Str,
         Builtin::DebugAssertions => Ty::Bool,
+        Builtin::AsciiPrefix => Ty::Int(IntTy::Usize),
         Builtin::CpuId => Ty::Tuple(vec![Ty::Int(IntTy::U32); 4]),
         Builtin::Xgetbv => Ty::Int(IntTy::U64),
         Builtin::StringNew
@@ -471,6 +473,9 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
             ParamSig::plain(Ty::Int(IntTy::I32)),
             ParamSig::plain(Ty::Bool),
         ],
+        Builtin::AsciiPrefix => {
+            vec![ParamSig::plain(Ty::Slice(Box::new(Ty::Int(IntTy::U8)))), ParamSig::plain(Ty::Int(IntTy::U32))]
+        }
         Builtin::CpuId => vec![ParamSig::plain(Ty::Int(IntTy::U32)); 2],
         Builtin::Xgetbv => vec![ParamSig::plain(Ty::Int(IntTy::U32))],
         Builtin::FloatFromBits(FloatTy::F32) => vec![ParamSig::plain(Ty::Int(IntTy::U32))],

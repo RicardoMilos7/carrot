@@ -295,9 +295,22 @@ fn check_codegen_opt(_args: &List<String>): i32 {
                 fill.contains("llvm.memset") && !fill.contains("for.cond"),
                 "proved byte fill did not become a bounded memset",
             )
+            let copied = named_ir_body41(ir.as_str(), "@carrot.copied(")
+            let offset = named_ir_body41(ir.as_str(), "@carrot.offset_copy(")
+            checker.check(
+                copied.contains("llvm.memcpy") && !copied.contains("for.cond"),
+                "a proved disjoint copy retained its byte loop",
+            )
+            checker.check(offset.contains("for.cond"), "an overlapping forward copy lost its loop semantics")
             checker.check(ordinary.contains("for.cond"), "an effectful loop lost its early exit")
-            checker.check(neg.contains("sub nsw i32") && !neg.contains("with.overflow"), "proved negation retained a guard")
-            checker.check(run_output41(work_path.as_str(), "fill").as_str() == "3 85 85 3\n13 1 128", "partial or empty fill changed behavior")
+            checker.check(
+                neg.contains("sub nsw i32") && !neg.contains("with.overflow"),
+                "proved negation retained a guard",
+            )
+            checker.check(
+                run_output41(work_path.as_str(), "fill").as_str() == "3 85 85 3\n13 1 128\n9 7 42 7 9 42",
+                "byte loop changed behavior",
+            )
         }
     }
 

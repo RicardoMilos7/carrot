@@ -141,3 +141,19 @@ executables rather than invoking the compiler for each run. On the Linux x86-64
 runner, seven alternating process launches with 200 AVX2 queries per process
 returned identical results; median elapsed time including process startup was
 34.1 ms without caching and 1.53 ms with caching.
+
+## CPU5. Guarded standard-library text scanning
+
+`std.slice.bytes_ascii_prefix(bytes)` returns the count of leading ASCII bytes. The compile-time interpreter and
+Wasm use a scalar scan. Native code links small private kernels on demand. The generic scalar tail handles short
+inputs and reads no byte outside the view. Text validation skips ASCII runs using the same operation; its
+Unicode rules and reported error offsets do not change.
+
+The guard caches a process-wide atomic feature mask; a concurrent or reentrant caller during initialization
+uses the scalar path without waiting. x86-64 always permits its architectural SSE2 baseline. AVX2 is only a
+candidate with an explicit x86-64-v3/v4 deployment promise or Windows' system-wide processor-feature flag.
+It additionally requires CPUID XSAVE, OSXSAVE, AVX, XCR0 XMM/YMM state and AVX2. A CPUID sample from one core
+is **not** enough to certify an entire heterogeneous Linux machine; a generic Linux build therefore stays
+with SSE2 regardless of the build machine. ARM64 uses the system's Advanced SIMD indication (Linux/Android
+HWCAP, Windows processor-feature query, or Apple's arm64 ABI). Each vector kernel has a local LLVM feature
+attribute and is not inlined into the dispatcher. Missing evidence always selects the narrower path.

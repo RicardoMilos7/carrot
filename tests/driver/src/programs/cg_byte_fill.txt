@@ -14,9 +14,25 @@ fn with_work(index: usize): u8 {
     bytes[index]
 }
 
+fn copied(i: usize): u8 {
+    let mut src: [u8; 64] = [7; 64]
+    let mut dest: [u8; 70] = [9; 70]
+    src[15] = 42
+    for k in 5..60 { dest[k as usize] = src[k as usize] }
+    dest[i]
+}
+
+fn offset_copy(i: usize): u8 {
+    let mut buf: [u8; 64] = [8; 64]
+    buf[0] = 42
+    for k in 1..60 { buf[k as usize] = buf[(k - 1) as usize] }
+    buf[i]
+}
+
 fn negate_wide(n: i8): i32 { -(n as i32) }
 
 fn main() {
     println("{} {} {} {}", fill(0), fill(1), fill(62), fill(63))
     println("{} {} {}", with_work(13), with_work(14), negate_wide(-128))
+    println("{} {} {} {} {} {}", copied(4), copied(5), copied(15), copied(59), copied(60), offset_copy(59))
 }

@@ -85,4 +85,7 @@ and `cortex-a72`. Wasm accepts only `generic`. A named baseline is validated aga
 the selected target, not the host. Native build scripts retain a generic host baseline.
 
 Different baselines do not share compiled artifacts. This setting promises support on
-the deployment machine; it does not select kernels by probing the host at runtime.
+the deployment machine; it does not select kernels by probing the host at runtime. Independent of that setting, a few
+stdlib functions may guard optional private kernels on the *running* machine. For the first such kernel, read
+[CPU5: standard-library text scanning](cpu.md#cpu5-guarded-standard-library-text-scanning).
+User-written `Simd` operations do not perform this dispatch.

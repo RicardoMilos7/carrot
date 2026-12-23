@@ -175,6 +175,7 @@ crate::codec_enum!(Builtin {
     114 => CpuId,
     115 => Xgetbv,
     116 => TargetTriple,
+    117 => AsciiPrefix,
 });
 crate::codec_enum!(BrowserOp {
     0 => Call,

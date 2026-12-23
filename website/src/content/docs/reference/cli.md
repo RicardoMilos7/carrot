@@ -60,6 +60,10 @@ not selected automatically. A feature-enabled driver on x86-64 Linux can select 
 for simple standalone dev programs. It uses LLVM when the program needs unsupported runtime behaviour.
 `--backend llvm` pins LLVM, and release builds and tests still use LLVM.
 
+A baseline is a deployment requirement, not a feature probe on the developer's computer. For example, the
+standard library's UTF-8 validator already skips long ASCII runs with a guarded SIMD scan on supported native
+machines; no special profile is necessary. `generic` is the portable choice when distributing one binary.
+
 ### Experimental direct library archives
 
 On native Linux, `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` opts eligible multi-member libraries into

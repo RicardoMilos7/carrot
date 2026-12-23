@@ -135,6 +135,7 @@ pub(crate) struct Codegen<'ctx, 'a> {
     debug_assertions: bool,
     /// Whether the profile optimizes; the debug metadata records it (`spec/profiles.md`).
     optimized: bool,
+    pub(crate) target_cpu: crate::CpuBaseline,
     /// Panic on integer overflow, unless a package's override turns it off (`spec/profiles.md`).
     overflow_checks: bool,
     /// Per-package overrides of the two flags above; the first whose directory prefixes a function's file wins.
@@ -359,6 +360,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             sources,
             debug_assertions: flags.debug_assertions,
             optimized: flags.optimized,
+            target_cpu: crate::CpuBaseline::Generic,
             overflow_checks: flags.overflow_checks,
             package_flags: flags.packages,
             undefined_checks: false,

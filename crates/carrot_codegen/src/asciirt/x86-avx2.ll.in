@@ -1,0 +1,32 @@
+; The caller has already established an OS-wide or explicit deployment guarantee. Check this CPU and OS state
+; too, before touching YMM registers. Missing leaves, OSXSAVE, XCR0 state or AVX2 select the SSE2 baseline.
+define internal i32 @carrot.ascii.probe() noinline nounwind {
+entry:
+  @PLATFORM@
+check:
+  %r0 = call {i32,i32,i32,i32} asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}"(i32 0, i32 0)
+  %max = extractvalue {i32,i32,i32,i32} %r0, 0
+  %leaves = icmp uge i32 %max, 7
+  br i1 %leaves, label %cpu, label %fallback
+cpu:
+  %r1 = call {i32,i32,i32,i32} asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}"(i32 1, i32 0)
+  %ecx = extractvalue {i32,i32,i32,i32} %r1, 2
+  %bits = and i32 %ecx, 469762048
+  %safe = icmp eq i32 %bits, 469762048
+  br i1 %safe, label %os, label %fallback
+os:
+  %xr = call {i32,i32} asm sideeffect "xgetbv", "={ax},={dx},{cx},~{dirflag},~{fpsr},~{flags}"(i32 0)
+  %xcr0 = extractvalue {i32,i32} %xr, 0
+  %state = and i32 %xcr0, 6
+  %saved = icmp eq i32 %state, 6
+  br i1 %saved, label %feature, label %fallback
+feature:
+  %r7 = call {i32,i32,i32,i32} asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}"(i32 7, i32 0)
+  %ebx = extractvalue {i32,i32,i32,i32} %r7, 1
+  %b = and i32 %ebx, 32
+  %avx2 = icmp ne i32 %b, 0
+  %mask = select i1 %avx2, i32 7, i32 5
+  ret i32 %mask
+fallback:
+  ret i32 5
+}

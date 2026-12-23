@@ -263,7 +263,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let lo_v = self.need_int(lo_v, &lo.ty);
         let hi_v = self.expr_mode(hi, Mode::Use)?;
         let hi_v = self.need_int(hi_v, &lo.ty);
-        if self.byte_fill_loop(var, lo, hi, inclusive, body, self.loop_poll(body).is_some())? {
+        if self.byte_loop(var, lo, hi, inclusive, body, self.loop_poll(body).is_some())? {
             return Ok(());
         }
         // `for i in 0..xs.len()` gives `i` a range that proves `xs[i]` in bounds for the whole body (issue #428).

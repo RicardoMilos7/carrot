@@ -249,7 +249,19 @@ impl FnCx<'_> {
                         }
                     })
                     .collect();
-                let ty = Ty::Tuple(checked.iter().map(|e| e.ty.clone()).collect());
+                // A tuple literal constructs new storage. Each callback is converted at that field boundary:
+                // keep its written capability, not the literal's extra marker or retention proofs. Already-formed
+                // containers remain invariant; the child expression still carries its concrete capture evidence.
+                let ty = Ty::Tuple(
+                    checked
+                        .iter()
+                        .zip(&expects)
+                        .map(|(item, want)| match want {
+                            Some(want) if crate::types::fn_compatible(&item.ty, want) => want.clone(),
+                            _ => item.ty.clone(),
+                        })
+                        .collect(),
+                );
                 mk(tir::ExprKind::Tuple(checked), ty, span)
             }
             K::StructLit(path, type_args, fields, base) => {

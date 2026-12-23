@@ -1,0 +1,37 @@
+//@ carrot-test passed=2 failed=0
+// Test at the std surface as well as forced narrower lanes. Masks may only disable a detected feature.
+use std.slice.{bytes_ascii_prefix, bytes_is_ascii}
+
+test "ASCII prefix considers only the bytes inside an unaligned view" {
+    let mut data: [u8; 128] = [127; 128]
+    for len in [0 as usize, 1, 15, 16, 31, 32, 33, 47, 63, 64, 65, 87] {
+        let start: usize = 3
+        data[start + len] = 255 // immediately beyond the view; never part of its answer
+        assert_eq(bytes_ascii_prefix(data[start..start + len]), len)?
+        assert(bytes_is_ascii(data[start..start + len]))?
+        for high in 0..len {
+            data[start + high] = 128
+            let bytes = data[start..start + len]
+            assert_eq(bytes_ascii_prefix(bytes), high)?
+            assert_eq(__ascii_prefix(bytes, 0), high)?
+            assert_eq(__ascii_prefix(bytes, 2), high)?
+            assert(!bytes_is_ascii(bytes))?
+            data[start + high] = 127
+        }
+        data[start + len] = 127
+    }
+}
+
+test "UTF-8 reports the first invalid sequence after a long ASCII run" {
+    let text = "a".repeat(71) // built at run time, so the public validator actually scans bytes
+    let mut bytes = text.to_utf8()
+    bytes.push(226)
+    bytes.push(130)
+    bytes.push(172)
+    bytes.push(255)
+    match str.from_utf8(bytes.as_slice()) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(e) => assert_eq(e, Utf8Error.Invalid { index: 74 })?,
+    }
+    assert_eq(bytes_ascii_prefix(bytes.as_slice()), 71)?
+}
