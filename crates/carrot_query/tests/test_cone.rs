@@ -32,3 +32,34 @@ fn does_not_skip_setup_or_statics_on_an_apparently_empty_test() {
     assert_eq!(cones("#[before_each]\nfn observe() { println(\"setup\") }\ntest \"plain\" {}"), [None]);
     assert_eq!(cones("static mut STATE: i32 = 0\ntest \"plain\" {}"), [None]);
 }
+
+#[test]
+fn transitively_observed_host_services_and_unsafe_blocks_never_receive_a_proof() {
+    // Analyze the ordinary typed program without performing any of these effects on the test host.
+    let results = cones(
+        r#"
+use std.env
+use std.fs
+use std.net
+use std.thread
+use std.time.SystemTime
+fn host_clock(): i64 { SystemTime.now().unix_secs() }
+fn host_env() { let _ = env.get("A_HOST_VALUE") }
+fn host_file() { let _ = fs.read("not-a-real-fixture") }
+fn host_socket() { let _ = net.TcpListener.bind("127.0.0.1:0") }
+fn host_thread() { let mut h = thread.spawn(|| { 1 })
+    let _ = h.join() }
+fn opaque(): i32 { unsafe { 1 } }
+test "clock" { assert(host_clock() > 0)? }
+test "env" { host_env() }
+test "file" { host_file() }
+test "socket" { host_socket() }
+test "thread" { host_thread() }
+test "unsafe" { assert(opaque() == 1)? }
+test "independent" { assert(1 == 1)? }
+"#,
+    );
+    assert_eq!(results.len(), 7);
+    assert!(results[..6].iter().all(Option::is_none), "{results:?}");
+    assert!(results[6].is_some(), "{results:?}");
+}

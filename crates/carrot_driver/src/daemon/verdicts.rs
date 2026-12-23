@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 const CAPACITY: usize = 1024;
 
-/// At most one active output directory, like the resident analysis database. Switching projects
-/// drops prepared entries; restarting the service lazily restores them from the package receipts.
+/// One active receipt directory, independently of the bounded set of warm analysis workspaces.
+/// Switching test outputs drops prepared paths; future probes lazily restore them from disk.
 #[derive(Default)]
 pub(super) struct Ledger {
     root: Option<PathBuf>,
