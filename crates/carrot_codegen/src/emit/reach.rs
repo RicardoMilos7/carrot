@@ -31,6 +31,56 @@ fn find(program: &tir::Program, name: &str) -> Option<usize> {
     program.functions.made().find(|(_, f)| f.name == name).map(|(i, _)| i)
 }
 
+/// WebAssembly cannot ship the native process/task runtime. Start a portable archive from
+/// closed scalar functions only; anything not in its manifest is still compiled normally
+/// when an actual app uses it. Do not inspect source names or assume a dependency is portable.
+fn wasm_archive_leaf(f: &tir::Function) -> bool {
+    use tir::visit::{Visit, walk_expr};
+    fn scalar(ty: &tir::Ty) -> bool {
+        matches!(
+            ty,
+            tir::Ty::Unit | tir::Ty::Never | tir::Ty::Bool | tir::Ty::Char | tir::Ty::Int(_) | tir::Ty::Float(_)
+        )
+    }
+    struct Leaf(bool);
+    impl Visit for Leaf {
+        fn expr(&mut self, e: &tir::Expr) {
+            use tir::ExprKind as K;
+            self.0 &= scalar(&e.ty)
+                && matches!(
+                    &e.kind,
+                    K::Unit
+                        | K::Bool(_)
+                        | K::Char(_)
+                        | K::Int(_)
+                        | K::Float(_)
+                        | K::Local(_)
+                        | K::Unary(..)
+                        | K::Binary(..)
+                        | K::Cast(_)
+                        | K::Assign(..)
+                        | K::CompoundAssign(..)
+                        | K::Block(_)
+                        | K::If(..)
+                        | K::While(..)
+                        | K::Loop(_)
+                        | K::Return(_)
+                        | K::Break { .. }
+                        | K::Continue(_)
+                );
+            if self.0 {
+                walk_expr(self, e);
+            }
+        }
+    }
+    if f.exported || f.symbolic || !f.body_checked || !scalar(&f.ret) || f.locals.iter().any(|l| !scalar(&l.ty)) {
+        return false;
+    }
+    let mut leaf = Leaf(true);
+    leaf.block(&f.body);
+    leaf.0
+}
+
 impl Selection<'_> {
     /// What the program's own bodies reach, without entering any body an archive defines. This chooses a bounded
     /// first layer of library inliner copies, independently of the final reachability through those copies.
@@ -82,7 +132,10 @@ impl Selection<'_> {
         // function they do not reach may be another platform's, and name C functions this one lacks.
         if matches!(self.library_code, LibraryCode::Build { .. }) {
             for i in 0..program.functions.len() {
-                if self.is_own_library_function(i) && program.precompiled.as_ref().is_some_and(|p| !p.private[i]) {
+                if self.is_own_library_function(i)
+                    && program.precompiled.as_ref().is_some_and(|p| !p.private[i])
+                    && (!tir::target::current().is_browser() || wasm_archive_leaf(&program.functions[i]))
+                {
                     mark(tir::FuncId(i), &mut reachable, &mut pending);
                 }
             }
@@ -124,7 +177,8 @@ impl Selection<'_> {
         // allocators of everything the libraries hold (`spec/ctlib.md`, CL11), not only what it uses.
         // A `blocking` extern call goes through the standard library's offload shim, which no expression names
         // (`spec/io.md`, IO4). It is only rooted when the program actually declares one.
-        if program.externs.iter().any(|e| e.blocking)
+        if !tir::target::current().is_browser()
+            && program.externs.iter().any(|e| e.blocking)
             && let Some(shim) = find(program, "std.reactor.offload_blocking")
         {
             mark(tir::FuncId(shim), &mut reachable, &mut pending);
@@ -236,7 +290,7 @@ fn refs_in(
     closures: &mut Vec<usize>,
     seen: &mut HashSet<(bool, usize)>,
 ) {
-    let wasm = tir::target::current().is_wasm();
+    let wasm = tir::target::current().is_browser();
     let mut walk = Walker {
         program,
         out: calls,

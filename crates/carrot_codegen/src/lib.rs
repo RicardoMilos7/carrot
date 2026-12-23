@@ -69,11 +69,12 @@ use std::path::{Path, PathBuf};
 
 pub use split::{MAX_UNITS, UNIT_INSTRUCTIONS};
 
-/// Opt-in while direct lowering of library archive members is being benchmarked and verified. Separate archive
-/// cache entries keep it possible to measure and fall back without reusing the other implementation's objects.
+/// Direct lowering is still opt-in while the target/ABI parity matrix is incomplete. Native
+/// desktop targets are covered by paired runtime CI; unsupported cross/mobile targets use the
+/// existing whole-module archive builder. `CARROT_WHOLE_MODULE` always takes precedence.
 pub fn direct_archives_requested() -> bool {
-    cfg!(target_os = "linux")
-        && !carrot_tir::target::is_cross()
+    let target = carrot_tir::target::current();
+    (!carrot_tir::target::is_cross() || target.is_browser())
         && std::env::var_os("CARROT_WHOLE_MODULE").is_none()
         && std::env::var_os("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES").as_deref() == Some(std::ffi::OsStr::new("1"))
 }

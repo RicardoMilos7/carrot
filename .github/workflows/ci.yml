@@ -436,6 +436,7 @@ jobs:
         run: |
           python3 tests/check_wasm_browser.py
           python3 tests/check_wasm_browser_compiler.py --carrot target/ci/carrot
+          python3 tests/check_portable_archives.py --target wasm32-browser --carrot target/ci/carrot
 
       # `carrot bindgen` through libclang and `carrot bindgen --export` (issues #244-#248, #475, #476, #663):
       # the golden modules, the generated code compiled and run, the wrappers built with the system C compiler,
@@ -957,8 +958,10 @@ jobs:
 
       # Programs built with the checked and compiled libraries against the same programs built from source
       # (spec/ctlib.md, CL18, issue #1490): diagnostics, the conformance suite, and the official packages' tests.
-      - name: Check the compiled libraries
+      - name: Check compiled libraries against source with direct archive lowering
         if: matrix.part == 'ctlib'
+        env:
+          CARROT_EXPERIMENTAL_DIRECT_ARCHIVES: '1'
         run: target/carrot_test_driver check_ctlib
 
       - name: Check host target
@@ -1899,8 +1902,10 @@ jobs:
 
       # Programs built with the checked and compiled libraries against the same programs built from source
       # (spec/ctlib.md, CL18, issue #1490): diagnostics, the conformance suite, and the official packages' tests.
-      - name: Check the compiled libraries
+      - name: Check compiled libraries against source with direct archive lowering
         if: matrix.part == 'ctlib'
+        env:
+          CARROT_EXPERIMENTAL_DIRECT_ARCHIVES: '1'
         run: target/carrot_test_driver check_ctlib
 
       # The LLVM target machine, isize/usize width, and generated object must follow the arm64 host.
@@ -2840,8 +2845,10 @@ jobs:
 
       # Programs built with the checked and compiled libraries against the same programs built from source
       # (spec/ctlib.md, CL18, issue #1490): diagnostics, the conformance suite, and the official packages' tests.
-      - name: Check the compiled libraries
+      - name: Check compiled libraries against source with direct archive lowering
         if: matrix.part == 'ctlib'
+        env:
+          CARROT_EXPERIMENTAL_DIRECT_ARCHIVES: '1'
         run: target/carrot_test_driver check_ctlib
 
       - name: Check host target

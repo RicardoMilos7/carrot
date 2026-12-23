@@ -1075,8 +1075,9 @@ illustrative fragment, the `Drop` declaration with `...`, is marked as such in d
   of the same type, and the type is `Copy`, `Clone`, `Eq`, and droppable like a two-field struct. A stored range is
   evaluated once and iterated with `for i in r` without borrowing it. Issue #53; [standard library](../spec/stdlib.md),
   `m06_conventions/unit/src/range_values.ct`, `m06_conventions/unit/src/range_forms.ct`, `m06_conventions/unit/src/for_borrow_forms.ct`.
-- **Array and slice patterns are stage 1 (deviation).** The design lists arrays under destructuring; stage 0 matches
-  structs, enums, tuples, literals, and ranges. No test uses array patterns (issue #486).
+- **Array and slice patterns arrived in stage 1.** Stage 0 covered structs, enums, tuples, literals, and ranges;
+  [decision 39](../spec/array-patterns.md) added fixed and variable-length patterns, including the borrowed
+  rest binding. Their success and diagnostic fixtures are in `tests/array_patterns/`.
 - **No `pub`; a package's root re-exports, and every module is reachable (deviation).** The design allows `priv`
   on modules and checks that public signatures use public types. Carrot has no `pub` keyword: an item is public
   unless it is `priv`, and `pub` before an item is E0001 with an edit that deletes it (`pub_rejected`). A dependency's

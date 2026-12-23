@@ -313,3 +313,5 @@ When comparing experimental direct archive lowering with the legacy path, the pa
 fingerprint includes the selected archive policy, inline/whole-module override and forced codegen
 unit count. Changing the policy therefore actually rebuilds/relinks even when no source changed;
 unchanged inputs under the same policy may still hit the ordinary executable cache.
+
+On `wasm32-browser`, a library archive is allowed to be partial. It roots only checked scalar functions whose bodies provably need no other library function or external service. Each emitted symbol is named in the manifest; the application compiles reached bodies not in that manifest. The std archive supplies the target's existing runtime, not a native thread or process shim. The normal Wasm capability checker remains in force. `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` requests direct multi-member lowering on native desktop hosts and the browser target; instrumented, whole-module, one-member and unsupported ABI cases keep their existing route. Offline source fallback and cache cleanup are unchanged.

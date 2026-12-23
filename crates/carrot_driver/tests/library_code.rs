@@ -860,12 +860,11 @@ fn shared_codegen_timings_reports_archive_and_program_workers() {
 /// Exercise a real package fingerprint as well as native archive members. An early executable
 /// hit used to hide a change of archive mode, making an apparently green comparison meaningless.
 #[test]
-#[cfg(target_os = "linux")]
 fn direct_and_legacy_archive_policies_rebuild_parity_instead_of_reusing_the_wrong_executable() {
     let t = TempDir::new("direct-parity");
     t.write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2027\"\n");
     t.write("app/src/main.ct", PROGRAM);
-    let exe = t.0.join("result");
+    let exe = t.0.join(if cfg!(windows) { "result.exe" } else { "result" });
     for profile in ["dev", "release"] {
         for (direct, fresh) in [(false, false), (true, false), (true, true), (false, false)] {
             let out = Command::new(env!("CARGO_BIN_EXE_carrot"))
