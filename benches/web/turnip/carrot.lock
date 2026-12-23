@@ -25,7 +25,7 @@ dependencies = []
 name = "config"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:e703a2a76fc1da0058cd67ea2591c33dae37301819c3a019cb4ca8728a9187d7"
+checksum = "sha256:379a8e0ec358dfece4a43ef60c926c36a8dd0d17f7d1a206d525c23a5214a306"
 dependencies = ["dotenv", "ini", "toml"]
 
 [[package]]
@@ -53,7 +53,7 @@ dependencies = []
 name = "db"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:c6c4d9d3caf814f2e63c978b8205bfec91af112b60c9397948becb4a8ce324f4"
+checksum = "sha256:a06e200f6fcf9fc1f2d276906b450f34687edbe9e8990f3f607eece588d2adfb"
 dependencies = ["crypto"]
 
 [[package]]
@@ -95,7 +95,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:928a996644911beb757a1c1ad9838c5b96182602dae33d3c5ec0ecc555ff3775"
+checksum = "sha256:5ae18cb33ac20811fcf6c29de4c12c501ee1cea168dd22e41adcb58228c0fb48"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -109,7 +109,7 @@ dependencies = ["datetime", "unicode"]
 name = "ini"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:915fb100dba80e78c91049e47cf517b8d55f53bfd3ade794b1afd4258014591b"
+checksum = "sha256:5062b3bd405538bcbe4588f2e1bb3b29adf78afd9adfd4f6372e7af7acc41b89"
 dependencies = []
 
 [[package]]
@@ -233,7 +233,7 @@ dependencies = ["linux", "macos", "windows"]
 name = "template"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:9f32b1ab4e071abaa6fb5bf2eac6fb972481fc7f0f9ba6deaa78a4b4bf38c52a"
+checksum = "sha256:7792a1e01fc1c444b06de08e2cf645b67b15a2f65aea3c0ea0b6268680b9d790"
 dependencies = ["html", "json"]
 
 [[package]]
@@ -247,14 +247,14 @@ dependencies = ["openssl_link"]
 name = "toml"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0cb8d0892352ec862a4281efc9e390ebc5912304acdd452531e1c0689633db6a"
+checksum = "sha256:a269b19d96163cc3246df715e4c541f5d0af69d2a0be33d793da8096036fe203"
 dependencies = []
 
 [[package]]
 name = "turnip"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b952c190a0528628bed7c9c58af3f52b2acc50727006eff72d1caa83bc377ea4"
+checksum = "sha256:dc468f59fc45920c8ea127771d747e5b1e2d163954e71f48aca37c14b6b8f4ed"
 dependencies = ["compress", "config", "cron", "crypto", "datetime", "db", "dotenv", "email", "http", "i18n", "json", "jwt", "log", "metrics", "mime", "oauth", "redis", "regex", "sqlite", "tempfile", "template", "tls", "url", "uuid", "websocket"]
 
 [[package]]

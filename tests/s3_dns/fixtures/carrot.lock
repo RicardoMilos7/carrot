@@ -13,7 +13,7 @@ dependencies = []
 name = "dns"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:9b3da2d2bba09f3b9c0c457304ed31b6157ac1f4acc07ca8557cbf6d09149b1f"
+checksum = "sha256:3362fd9462ad3559e9823053d90aa06875c884016ab2983f2fcea3783c91b5c9"
 dependencies = ["http", "tls"]
 
 [[package]]
@@ -25,7 +25,7 @@ dependencies = ["dns"]
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:928a996644911beb757a1c1ad9838c5b96182602dae33d3c5ec0ecc555ff3775"
+checksum = "sha256:5ae18cb33ac20811fcf6c29de4c12c501ee1cea168dd22e41adcb58228c0fb48"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]

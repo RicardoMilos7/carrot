@@ -41,7 +41,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:928a996644911beb757a1c1ad9838c5b96182602dae33d3c5ec0ecc555ff3775"
+checksum = "sha256:5ae18cb33ac20811fcf6c29de4c12c501ee1cea168dd22e41adcb58228c0fb48"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -135,7 +135,7 @@ dependencies = ["openssl_link"]
 name = "toml"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0cb8d0892352ec862a4281efc9e390ebc5912304acdd452531e1c0689633db6a"
+checksum = "sha256:a269b19d96163cc3246df715e4c541f5d0af69d2a0be33d793da8096036fe203"
 dependencies = []
 
 [[package]]

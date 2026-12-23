@@ -18,6 +18,10 @@ host need reproduction on an idle machine before making general performance prom
 | Parse 4.25 MB INI document (Turnip source baseline) | Peak RSS | 24,732 KiB | 19,100 KiB | [INI raw pairs](ini/README.md) |
 | Parse 4.25 MB TOML document | Peak RSS | 9,660 KiB | 8,960 KiB | [TOML raw pairs](toml/README.md) |
 | Same TOML document | Runtime CPU | 8.235 ms | 7.478 ms | [TOML raw pairs](toml/README.md) |
+| Retain 750,000 ordinary padded records | Peak RSS | 18,328 KiB | 12,444 KiB | [Record storage benchmark](../../crates/carrot_bench/README.md#packed-native-records-2035) |
+| Same padded records | Runtime CPU | 19.97 ms | 16.55 ms | [Record storage benchmark](../../crates/carrot_bench/README.md#packed-native-records-2035) |
+| Parse 16 MB JSON configuration input | Peak RSS | 32,280 KiB | 16,552 KiB | [Config raw pairs and fixed-compiler control](config/README.md) |
+| Same configuration fixture | Runtime CPU | 49.432 ms | 25.695 ms | [Config raw pairs and fixed-compiler control](config/README.md) |
 
 **Limits and negative results:** CTFE cold interpretation is not proven faster; the declaration fixture's body-check
 phase itself was 2.51 → 2.83 ms although far fewer bodies ran. The small allocation benchmark had unchanged measured

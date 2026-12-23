@@ -41,7 +41,7 @@ dependencies = []
 name = "ini"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:915fb100dba80e78c91049e47cf517b8d55f53bfd3ade794b1afd4258014591b"
+checksum = "sha256:5062b3bd405538bcbe4588f2e1bb3b29adf78afd9adfd4f6372e7af7acc41b89"
 dependencies = []
 
 [[package]]
@@ -116,7 +116,7 @@ dependencies = ["linux", "macos", "windows"]
 name = "toml"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0cb8d0892352ec862a4281efc9e390ebc5912304acdd452531e1c0689633db6a"
+checksum = "sha256:a269b19d96163cc3246df715e4c541f5d0af69d2a0be33d793da8096036fe203"
 dependencies = []
 
 [[package]]

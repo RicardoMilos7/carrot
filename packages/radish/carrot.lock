@@ -137,7 +137,7 @@ dependencies = ["linux", "macos", "windows"]
 name = "toml"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0cb8d0892352ec862a4281efc9e390ebc5912304acdd452531e1c0689633db6a"
+checksum = "sha256:a269b19d96163cc3246df715e4c541f5d0af69d2a0be33d793da8096036fe203"
 dependencies = []
 
 [[package]]
