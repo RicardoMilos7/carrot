@@ -102,6 +102,36 @@ fn edit_arithmetic_inside_a_local_reuses_unchanged_units_and_matches_fresh_objec
 }
 
 #[test]
+fn branch_and_call_edits_with_debug_snippets_reuse_only_other_owners() {
+    let dir = Fixture(std::env::temp_dir().join(format!("carrot-unit-ir-source-{}", std::process::id())));
+    fs::create_dir_all(dir.0.join("src")).unwrap();
+    fs::write(dir.0.join("carrot.toml"), "[package]\nname=\"snippets\"\nversion=\"0.1.0\"\nedition=\"2027\"\n")
+        .unwrap();
+    let src = dir.0.join("src/main.ct");
+    let text = |choose: &str| {
+        let mut s = String::from("// compiler generated zero spans also point to this line\n");
+        s.push_str("fn aa(x: i32): i32 { x + 1 }\nfn bb(x: i32): i32 { x + 2 }\n");
+        s.push_str(&format!("fn branch(n: i32): i32 {{ if n < 3 {{ {choose}(n) }} else {{ bb(n) }} }}\n"));
+        s.push_str("fn main() { let v = aa(0) + bb(0) + branch(1)\n println(\"{v}\") }\n");
+        s
+    };
+    fs::write(&src, text("bb")).unwrap();
+    build(&dir.0, "1", "6");
+    fs::remove_dir_all(dir.0.join("target")).unwrap();
+    fs::write(&src, text("aa")).unwrap();
+    build(&dir.0, "1", "5");
+    fs::write(&src, text("bb")).unwrap();
+    let hit = build(&dir.0, "8", "6");
+    assert_eq!(hit.matches("unit-ir lower ").count(), 1, "{hit}");
+    assert!(hit.contains("unit-ir hit "), "{hit}");
+    let target = dir.0.join("target");
+    let cached = keys(&target);
+    fs::remove_dir_all(&target).unwrap();
+    build(&dir.0, "1", "6");
+    assert_eq!(cached, keys(&target), "editing a called function must agree with fresh object bytes and names");
+}
+
+#[test]
 fn release_cold_shard_preserves_initialization_and_calls_at_a_different_level() {
     let dir = Fixture(std::env::temp_dir().join(format!("carrot-unit-tiers-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();

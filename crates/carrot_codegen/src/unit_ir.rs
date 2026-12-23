@@ -1,18 +1,14 @@
-//! Optional cache directly before unit lowering (#2029). The first format is deliberately
-//! conservative: shared TIR, source snippets, and inliner inputs invalidate every affected unit.
-//! Single-line scalar expressions without external dependencies can change inside an owned body
-//! without re-lowering unrelated units.
+//! Lowered-unit cache (#2029). Every function contributes a caller-visible declaration
+//! fingerprint; a body belongs to its owning unit, unless codegen may import or inline it.
+//! LLVM always emits a complete module per unit, never a partial function object.
 
 use crate::{LibraryCode, ObjectCache, Options, partition::Plan};
 use carrot_ctlib::codec::{Encode, Encoder};
 use carrot_diag::{FileId, SourceMap, Span};
 use carrot_sha256::Sha256;
-use carrot_tir::{
-    Expr, ExprKind, Program, Ty,
-    visit::{VisitMut, walk_expr_mut},
-};
+use carrot_tir::{Function, Program};
 
-const MAGIC: &[u8; 8] = b"CTCGUIR3";
+const MAGIC: &[u8; 8] = b"CTCGUIR4";
 const MAX_UNITS: usize = 16;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 type Key = [u8; 32];
@@ -35,10 +31,142 @@ pub(crate) fn keys(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: 
     compute(p, src, name, o, plan)
 }
 
+/// Hash an item and collect *every* source interval in its deterministic encoding. The
+/// CTLIB encoder tracks spans in nested closures, default arguments and lazy bodies too.
+/// File IDs are real compiler IDs; the sentinel only tells the encoder not to rebase offsets.
+fn with_sources<T: Encode + ?Sized>(h: &mut Sha256, out: &mut SourceReads, value: &T) {
+    if !out.snippets {
+        typed(h, value);
+        return;
+    }
+    const SENTINEL: FileId = FileId(u32::MAX);
+    let anchor = Span::new(SENTINEL, 0, 0);
+    let (bytes, spans) = Encoder::new(SENTINEL).anchored(anchor, |e| value.encode(e));
+    part(h, &bytes);
+    out.covered.extend(spans.into_iter().filter(|s| s.file != SENTINEL));
+}
+
+struct SourceReads {
+    snippets: bool,
+    covered: Vec<Span>,
+}
+
+impl SourceReads {
+    fn new(snippets: bool) -> Self {
+        Self { snippets, covered: Vec::new() }
+    }
+
+    /// The panic reporter sees the entire line, not just the expression. Merge overlapping
+    /// intervals before hashing so code spanning several functions or files stays linear.
+    fn finish(mut self, h: &mut Sha256, src: &SourceMap) -> Option<()> {
+        self.covered.sort_unstable_by_key(|s| (s.file.0, s.lo, s.hi));
+        let mut ranges: Vec<(FileId, usize, usize)> = Vec::new();
+        for s in self.covered {
+            if s.file.0 as usize >= src.len() {
+                return None;
+            }
+            let file = src.get(s.file);
+            if file.path.starts_with("<std>") {
+                continue;
+            }
+            let (lo, hi) = (s.lo as usize, s.hi as usize);
+            if lo > hi || hi > file.text.len() || !file.text.is_char_boundary(lo) || !file.text.is_char_boundary(hi) {
+                return None;
+            }
+            let (start, _) = file.line_byte_range(file.line_col(s.lo).0);
+            let (end, _) = file.line_byte_range(file.line_col(s.hi).0.saturating_add(1));
+            if let Some((id, _, prev)) = ranges.last_mut()
+                && *id == s.file
+                && start <= *prev
+            {
+                *prev = (*prev).max(end);
+            } else {
+                ranges.push((s.file, start, end));
+            }
+        }
+        typed(h, &ranges.len());
+        for (id, start, end) in ranges {
+            typed(h, &id);
+            typed(h, &start);
+            part(h, src.get(id).text.as_bytes().get(start..end)?);
+        }
+        Some(())
+    }
+}
+
+/// Any lowering operation may ask for the file/line/Unicode column of a TIR byte offset.
+/// The location map is identical iff the length, LF byte positions and UTF-8 continuation
+/// byte positions are identical. Its digest is shared; printable source is not. Embedded
+/// std source comes from the executable whose identity is already in the key.
+fn source_map(shared: &mut Sha256, src: &SourceMap, snippets: bool) {
+    typed(shared, &src.len());
+    for (_, file) in src.iter() {
+        part(shared, file.path.as_bytes());
+        part(shared, carrot_diag::portable_path(&file.path).as_bytes());
+        typed(shared, &file.text.len());
+        if file.path.starts_with("<std>") {
+            continue;
+        }
+        let mut locations = Sha256::new();
+        for (i, &byte) in file.text.as_bytes().iter().enumerate() {
+            if byte == b'\n' || byte & 0xc0 == 0x80 {
+                locations.update(&(i as u64).to_le_bytes());
+                locations.update(&[u8::from(byte == b'\n')]);
+            }
+        }
+        part(shared, &locations.finish());
+        // Generated zero spans (which are deliberately omitted by the codec) locate line one.
+        if snippets {
+            part(shared, file.text.lines().next().unwrap_or("").as_bytes());
+        }
+    }
+}
+
+/// Every declaration a different unit may call, including reference-parameter lowering.
+/// The remaining code and ownership facts are serialized into the body's consumer(s).
+fn declaration(h: &mut Sha256, f: &Function) {
+    let Function {
+        name,
+        span,
+        params,
+        ret,
+        ret_origins,
+        symbolic,
+        exported,
+        internal,
+        body_checked,
+        memory_checked,
+        no_const_conds,
+        code: _,
+        memory: _,
+    } = f;
+    typed(h, name);
+    typed(h, &span.file);
+    typed(h, params);
+    typed(h, ret);
+    typed(h, ret_origins);
+    part(
+        h,
+        &[
+            *symbolic as u8,
+            *exported as u8,
+            *internal as u8,
+            *body_checked as u8,
+            *memory_checked as u8,
+            *no_const_conds as u8,
+        ],
+    );
+    for p in params {
+        let local = &f.locals[p.0];
+        typed(h, &local.ty);
+        part(h, &[local.by_ref as u8, local.ref_param as u8, local.mutable as u8]);
+        typed(h, &local.kind);
+    }
+}
+
 fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -> Option<Vec<Key>> {
     let c = o.object_cache.as_ref()?;
     let triple = crate::target_triple().ok()?;
-    // Archive and link modes additionally return function/dependency summaries: never skip those.
     if plan.units > MAX_UNITS
         || o.library_code != LibraryCode::Inline
         || o.library
@@ -47,8 +175,10 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
     {
         return None;
     }
+    let snippets = o.debug_assertions || o.package_flags.iter().any(|f| f.debug_assertions);
     let mut shared = Sha256::new();
-    let mut private: Vec<_> = (0..plan.units).map(|_| Sha256::new()).collect();
+    let mut common = SourceReads::new(snippets);
+    let mut private: Vec<_> = (0..plan.units).map(|_| (Sha256::new(), SourceReads::new(snippets))).collect();
     part(&mut shared, MAGIC);
     for s in [
         &c.identity[..],
@@ -66,15 +196,15 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
         &[u8::from(o.debug_assertions), u8::from(o.overflow_checks), u8::from(o.profile_alloc), u8::from(o.cold_units)],
     );
     typed(&mut shared, &o.package_flags.len());
-    for flags in &o.package_flags {
-        part(&mut shared, flags.dir.as_os_str().as_encoded_bytes());
-        part(&mut shared, &[u8::from(flags.debug_assertions), u8::from(flags.overflow_checks)]);
+    for f in &o.package_flags {
+        part(&mut shared, f.dir.as_os_str().as_encoded_bytes());
+        part(&mut shared, &[u8::from(f.debug_assertions), u8::from(f.overflow_checks)]);
     }
     let mut symbols: Vec<_> = o.library_functions.iter().collect();
     symbols.sort_unstable();
     typed(&mut shared, &symbols.len());
-    for sym in symbols {
-        part(&mut shared, sym.as_bytes());
+    for s in symbols {
+        part(&mut shared, s.as_bytes());
     }
     typed(&mut shared, &plan.owner);
     typed(&mut shared, &plan.small);
@@ -82,9 +212,6 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
     typed(&mut shared, &plan.reach.functions);
     typed(&mut shared, &plan.reach.closures);
     typed(&mut shared, &plan.reach.task_safepoint);
-    // Enumerate the inputs: a new field in Program must be accounted for. The precompiled
-    // layer identities protect entries not materialized in this invocation. Hash made entries
-    // as well, since checking or instantiation may have changed them since they were loaded.
     let Program {
         functions,
         closures,
@@ -112,7 +239,7 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
         bundled_consts,
         extra_consts,
     } = p;
-    macro_rules! fields { ($($f:expr),+) => { $( typed(&mut shared, $f); )+ }; }
+    macro_rules! fields { ($($f:expr),+) => { $( with_sources(&mut shared, &mut common, $f); )+ }; }
     fields!(
         closures,
         consts,
@@ -143,7 +270,7 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
             let mut count = 0;
             for (i, entry) in $t.made() {
                 typed(&mut shared, &i);
-                typed(&mut shared, entry);
+                with_sources(&mut shared, &mut common, entry);
                 count += 1;
             }
             if count != $t.len() && precompiled.is_none() {
@@ -156,126 +283,48 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
     table!(signatures);
     typed(&mut shared, &functions.len());
     typed(&mut shared, &functions.made().count());
-    let mut normalized = Vec::<Span>::new();
-    let no_snippets = !o.debug_assertions && o.package_flags.iter().all(|f| !f.debug_assertions);
     let mut count = 0;
     for (i, f) in functions.made() {
         count += 1;
         typed(&mut shared, &i);
-        // A small definition can be copied into an optimized caller, and a CTFE result can reach
-        // another function. Never hide those definitions from the shared digest. Preserve the full
-        // TIR shape, source layout and library effects outside the accepted pure subexpressions.
-        if no_snippets
-            && let Some(unit) = plan.owner[i]
+        // Any inlinable definition may also be consumed by another unit. Constants, closures,
+        // static initialization, generic substitutions, compiler-generated and archive-owned
+        // definitions remain on the common side unless ownership is unambiguous. Reachability,
+        // signatures, layouts, vtables and inliner eligibility always enter the common proof.
+        if let Some(unit) = plan.owner[i]
+            && !f.exported
+            && !f.symbolic
+            && !f.internal
             && (!o.opt_level.optimized() || !plan.small[i])
-            && !evaluated.iter().any(|id| id.0 == i)
+            && !p.evaluated.iter().any(|id| id.0 == i)
+            && p.precompiled.as_ref().is_none_or(|p| p.owner(i).is_none())
             && !src.get(f.span.file).path.starts_with("<std>")
         {
-            let mut canonical = f.clone();
-            let before = normalized.len();
-            typed(&mut private[unit], &i);
-            OwnedScalars { src, private: &mut private[unit], normalized: &mut normalized }.block(&mut canonical.body);
-            // Frames the successful substitutions distinctly from genuine zero literals.
-            typed(&mut shared, &normalized[before..].to_vec());
-            typed(&mut shared, &canonical);
+            declaration(&mut shared, f);
+            let (hash, reads) = &mut private[unit];
+            typed(hash, &i);
+            with_sources(hash, reads, f);
         } else {
-            typed(&mut shared, f);
+            with_sources(&mut shared, &mut common, f);
         }
     }
     if count != functions.len() && precompiled.is_none() {
         return None;
     }
-    normalized.sort_by_key(|s| (s.file.0, s.lo, s.hi));
-    // A default argument or a compiler-generated node can reuse source from another checked
-    // expression. Coalesce only touching/overlapping spans of printable bytes: all of their
-    // owners already hash the original subtrees, and the shared source still retains their width.
-    let mut ranges: Vec<Span> = Vec::new();
-    for span in normalized {
-        if let Some(last) = ranges.last_mut()
-            && last.file == span.file
-            && span.lo <= last.hi
-        {
-            last.hi = last.hi.max(span.hi);
-        } else {
-            ranges.push(span);
-        }
-    }
-    typed(&mut shared, &src.len());
-    let mut spans = ranges.iter().peekable();
-    for (id, file) in src.iter() {
-        part(&mut shared, file.path.as_bytes());
-        part(&mut shared, carrot_diag::portable_path(&file.path).as_bytes());
-        // The driver obtains embedded std text from the executable whose identity is
-        // already in the key; disk std overrides have ordinary file paths.
-        if file.path.starts_with("<std>") {
-            typed(&mut shared, &file.text.len());
-            while spans.next_if(|s| s.file == id).is_some() {}
-            continue;
-        }
-        let bytes = file.text.as_bytes();
-        let mut start = 0;
-        while let Some(s) = spans.next_if(|s| s.file == id) {
-            part(&mut shared, bytes.get(start..s.lo as usize)?);
-            typed(&mut shared, &(s.hi - s.lo));
-            start = s.hi as usize;
-        }
-        part(&mut shared, bytes.get(start..)?);
-    }
+    source_map(&mut shared, src, snippets);
+    common.finish(&mut shared, src)?;
     let digest = shared.finish();
-    Some(
-        private
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut h)| {
-                part(&mut h, &digest);
-                typed(&mut h, &i);
-                part(&mut h, plan.unit_level(i).spelling().as_bytes());
-                h.finish()
-            })
-            .collect(),
-    )
-}
-
-/// No global reads, calls, control flow, aggregate layout or references. The containing function
-/// alone uses the values of these operators, even though its parameter types and the remainder of
-/// its body still participate in shared metadata. The serialization retains overflow/cast types.
-fn independent_scalar(e: &Expr) -> bool {
-    if !matches!(e.ty, Ty::Int(_) | Ty::Bool) {
-        return false;
-    }
-    match &e.kind {
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) => true,
-        ExprKind::Unary(_, value) | ExprKind::Cast(value) => independent_scalar(value),
-        ExprKind::Binary(_, left, right) => independent_scalar(left) && independent_scalar(right),
-        _ => false,
-    }
-}
-
-struct OwnedScalars<'a> {
-    src: &'a SourceMap,
-    private: &'a mut Sha256,
-    normalized: &'a mut Vec<Span>,
-}
-
-impl VisitMut for OwnedScalars<'_> {
-    fn expr(&mut self, e: &mut Expr) {
-        if matches!(e.kind, ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Unary(..) | ExprKind::Binary(..) | ExprKind::Cast(_))
-            && independent_scalar(e)
-            && let Some(raw) = self.src.get(e.span.file).text.get(e.span.lo as usize..e.span.hi as usize)
-            && !raw.is_empty()
-            // Equal byte length preserves line, Unicode column and source offsets elsewhere. For
-            // multiline or Unicode expressions recurse: eligible individual children may still hit.
-            && raw.bytes().all(|c| c == b' ' || c.is_ascii_graphic())
-        {
-            typed(self.private, e);
-            part(self.private, raw.as_bytes());
-            self.normalized.push(e.span);
-            // Hash-only placeholder; the program sent to LLVM is never modified.
-            e.kind = ExprKind::Int(0);
-        } else {
-            walk_expr_mut(self, e);
-        }
-    }
+    private
+        .into_iter()
+        .enumerate()
+        .map(|(i, (mut h, reads))| {
+            reads.finish(&mut h, src)?;
+            part(&mut h, &digest);
+            typed(&mut h, &i);
+            part(&mut h, plan.unit_level(i).spelling().as_bytes());
+            Some(h.finish())
+        })
+        .collect()
 }
 
 fn entry(c: &ObjectCache, index: usize) -> std::path::PathBuf {
