@@ -128,7 +128,9 @@ fn inspect(p: &Program, sources: &SourceMap, f: &Function) -> Option<(Hash, Edge
     // they do not call user code. A replaced std, a user homonym, or a new routine is not trusted.
     let standard = match f.name.as_str() {
         "std.assert.test_assert" => Some("<std>/assert.ct"),
-        "std.anyerror.error_at" => Some("<std>/anyerror.ct"),
+        // Debug attaches a source frame; optimized builds select the equivalent untraced value
+        // constructor. Neither calls into the user error. Both are pinned to the embedded std.
+        "std.anyerror.error_at" | "std.anyerror.error_plain" => Some("<std>/anyerror.ct"),
         "std.fmt.Formatter.new"
         | "std.fmt.Formatter.finish"
         | "std.fmt.Formatter.write_str"

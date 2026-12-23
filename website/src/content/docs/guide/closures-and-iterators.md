@@ -171,6 +171,21 @@ fn main() {
 }
 ```
 
+`cycle()` restarts a clonable iterator. A cycle over a slice keeps borrowing the original array;
+it does not copy the elements on every lap. Bound an otherwise infinite cycle with `take`, or zip
+it with a finite iterator:
+
+```carrot
+fn main() {
+    let samples = [1, 2, 3]
+    for value in samples.iter().step_by(2).cycle().take(4) {
+        println("{value}")
+    }
+}
+```
+
+This prints `1`, `3`, `1`, `3` on separate lines.
+
 ## Storing a callback or sending work to a task
 
 A stored closure owns its captures if a use in this function needs ownership. No `move` keyword is needed.

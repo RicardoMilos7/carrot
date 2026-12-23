@@ -1012,40 +1012,39 @@ impl<'a> Analyzer<'a> {
             }
             K::Call(f, args, _) => {
                 let sig = &self.sigs[f.0];
-                let through = sig.ret_through;
-                let borrowed: Vec<bool> = sig.params.iter().map(|p| !p.own).collect();
-                let mut storages = Vec::with_capacity(args.len());
+                // A returning borrow and a view stored for a caller are independent routes.
+                // An adapter may copy views held by its iterator into another field of itself
+                // and still return a scalar. Its caller does not borrow the iterator's own slot.
+                let mut result = Origin::default();
+                let mut carried = Vec::with_capacity(args.len());
                 for (i, arg) in args.iter().enumerate() {
-                    // A callee that may return a view of a borrowed argument's own storage (a struct that holds
-                    // views and owned data) borrows the argument's place, not only what its views borrow (RT6).
-                    let aggregate = arg.ty.is_second_class() && !is_view(&arg.ty);
-                    if aggregate && !through && borrowed.get(i).copied().unwrap_or(false) {
-                        let mut origin = self.place_origin(arg);
-                        origin.join(&self.expr(arg));
-                        storages.push(origin);
-                    } else {
-                        storages.push(self.argument_storage(arg));
+                    let returned = sig.ret.is_second_class() && sig.ret_origins.contains(&i);
+                    if returned
+                        && !sig.ret_through
+                        && arg.ty.is_second_class()
+                        && !is_view(&arg.ty)
+                        && sig.params.get(i).is_some_and(|p| !p.own)
+                    {
+                        // A returned view can also reach the borrowed parameter's own storage (RT6).
+                        // Do not mix that extra place into the value a through-store propagates.
+                        result.join(&self.place_origin(arg));
                     }
+                    let value = self.argument_storage(arg);
+                    if returned {
+                        result.join(&value);
+                    }
+                    carried.push(value);
                 }
-                // The signature also describes non-returning paths for views: a setter may have
-                // stored an input in a caller-provided destination even when the result is unit.
-                for &(dest, source, direct) in &self.sigs[f.0].view_stores {
+                for &(dest, source, direct) in &sig.view_stores {
                     let (Some(place), Some(arg)) = (args.get(dest), args.get(source)) else { continue };
-                    let origin = if direct { self.place_origin(arg) } else { storages[source].clone() };
-                    self.store(place, &origin, arg.span, false);
-                }
-                let sig = &self.sigs[f.0];
-                if !sig.ret.is_second_class() {
-                    return Origin::temp();
-                }
-                // Static (no origin), or the union of the storage of every argument the result derives from.
-                let mut origin = Origin::default();
-                for &index in &sig.ret_origins {
-                    if let Some(storage) = storages.get(index) {
-                        origin.join(storage);
+                    if direct {
+                        let origin = self.place_origin(arg);
+                        self.store(place, &origin, arg.span, false);
+                    } else {
+                        self.store(place, &carried[source], arg.span, false);
                     }
                 }
-                origin
+                if sig.ret.is_second_class() { result } else { Origin::temp() }
             }
             K::Builtin(b, args) => {
                 let mut origins = Vec::with_capacity(args.len());

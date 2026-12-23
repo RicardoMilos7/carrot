@@ -294,8 +294,11 @@ Tests: `m06_conventions/unit/src/return_ref_single_source` (`*first_mut(mut p) =
 
 **RF5a Out parameters.** A call that can store an argument's views into a mutable holder transfers their
 loans to the caller's destination; this includes method receivers. An unrelated mutable scalar or collection
-that cannot contain the source view does not retain its loans.
-Tests: `holder_setter`, `holder_generic_put`, `holder_put`, `holder_call_scope`.
+that cannot contain the source view does not retain its loans. Return and store provenance are independent: when a wrapper
+copies an argument's existing view into a caller-provided destination, it transfers the view's source,
+not the argument's own slot. A direct reference to the argument's storage still borrows that storage.
+A scalar result does not change either rule (e.g. advancing a `cycle` of a borrowed iterator).
+Tests: `holder_setter`, `holder_generic_put`, `holder_put`, `holder_call_scope`, `m24_stdlib/iter_cycle_view_chains`.
 
 **RF5b Disjoint aggregate fields at a call.** A checked function summarizes reads and writes
 through an exclusive aggregate parameter as field prefixes, including the effects of its callees.

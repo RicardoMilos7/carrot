@@ -35,11 +35,12 @@ fn run(package: &Path, args: &[&str], env: &[(&str, &str)], ok: bool) -> String 
     text.into()
 }
 
+#[track_caller]
 fn counts(text: &str, executed: u32, cached: u32) {
     let summary = text.lines().find(|line| line.contains("\"suite_finished\"")).expect(text);
     assert!(
         summary.contains(&format!("\"executed\":{executed},")) && summary.contains(&format!("\"cached\":{cached},")),
-        "{text}"
+        "expected {executed} executed, {cached} cached; actual report: {text}"
     );
 }
 
@@ -239,4 +240,39 @@ fn stdio_daemon_replays_and_revokes_passes_written_by_real_runner_processes() {
         drop(input);
         assert!(child.wait().unwrap().success());
     }
+}
+
+#[test]
+fn embedded_bytes_materialized_constants_and_isolation_environment_invalidate_only_eligible_passes() {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let project = Project(std::env::temp_dir().join(format!("carrot-verdict-input-{}-{t}", std::process::id())));
+    let pkg = &project.0;
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("carrot.toml"), "[package]\nname=\"proof_inputs\"\nedition=\"2027\"\n").unwrap();
+    let src = pkg.join("src/main.ct");
+    let fixture = pkg.join("src/weight.bin");
+    let text = concat!(
+        "const OFFSET: i32 = 1\n",
+        "fn byte(): i32 { let bytes: [u8] = embed(\"weight.bin\")\n bytes[0] as i32 }\n",
+        "test \"input\" { assert(byte() + OFFSET > 0)? }\n",
+        "test \"unrelated\" { assert(7 == 7)? }\n"
+    );
+    fs::write(&src, text).unwrap();
+    fs::write(&fixture, [2]).unwrap();
+    counts(&run(pkg, &[], &[], true), 2, 0);
+    counts(&run(pkg, &[], &[], true), 0, 2);
+    fs::write(&fixture, [3]).unwrap(); // no Carrot source or timestamp receipt changes are needed
+    counts(&run(pkg, &["--changed"], &[], true), 1, 1);
+    fs::write(&src, text.replace("OFFSET: i32 = 1", "OFFSET: i32 = 2")).unwrap();
+    counts(&run(pkg, &["--changed"], &[], true), 1, 1);
+    // PATH is part of the actual isolated child environment. Append a previously nonexistent tool
+    // directory without removing any linker or host tools; do not mutate process-global settings.
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let changed = std::env::join_paths(std::env::split_paths(&paths).chain([pkg.join("no-tools-here")])).unwrap();
+    let changed = changed.to_str().unwrap();
+    counts(&run(pkg, &[], &[("PATH", changed)], true), 2, 0);
+    counts(&run(pkg, &[], &[("PATH", changed)], true), 0, 2);
+    counts(&run(pkg, &["--seed", "42"], &[("PATH", changed)], true), 2, 0);
+    counts(&run(pkg, &["--release"], &[("PATH", changed)], true), 2, 0);
+    counts(&run(pkg, &["--release"], &[("PATH", changed)], true), 0, 2);
 }
