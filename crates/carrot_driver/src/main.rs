@@ -3157,7 +3157,12 @@ pub(crate) fn emit_program_cached(
             start: cg_start,
             duration: cg_elapsed,
             subphases: Vec::new(),
-            codegen_units: emitted.unit_times,
+            codegen_units: emitted
+                .unit_times
+                .into_iter()
+                .enumerate()
+                .map(|(i, time)| (time, emitted.unit_levels.get(i).copied().unwrap_or(options.profile.opt_level)))
+                .collect(),
         });
     }
     if emit.is_some_and(|e| e.wants(emit::EmitKind::Obj)) {

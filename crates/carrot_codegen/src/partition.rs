@@ -64,6 +64,11 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// The LLVM pipeline selected for this unit, including a lower-tier cold shard.
+    pub(crate) fn unit_level(&self, index: usize) -> crate::OptLevel {
+        self.levels[index]
+    }
+
     /// The symbol of function `index`.
     pub(crate) fn symbol(&self, index: usize, f: &tir::Function) -> String {
         if f.exported {
@@ -425,7 +430,7 @@ pub(crate) fn emit_unit(
     path: &Path,
     info: &mut UnitInfo,
 ) -> Result<Option<String>, String> {
-    let level = plan.levels[index];
+    let level = plan.unit_level(index);
     info.level = Some(level);
     let machine = crate::target_machine(level, opts.target_cpu)?;
     let context = Context::create();
