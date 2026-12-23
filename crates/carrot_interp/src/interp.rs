@@ -146,9 +146,9 @@ pub(crate) struct Interp<'p, 'c> {
     models: HashMap<usize, Option<SharedOp>>,
     /// The same for the methods of `std`'s `List<T>`, `Map<K, V>`, and `ListIntoIter<T>`.
     list_models: HashMap<usize, Option<ListModel>>,
-    /// Only present while tracing an eligible root. A lazy read, aggregate input, or closure
+    /// Only present while tracing an eligible root. A lazy read, unsupported input, or closure
     /// makes this evaluation fall back: replay must not skip evaluation of another constant.
-    pub(crate) memo_reads: Option<std::collections::BTreeMap<usize, crate::memo::Scalar>>,
+    pub(crate) memo_reads: Option<std::collections::BTreeMap<usize, crate::memo::Owned>>,
     /// The functions the evaluation ran.
     pub(crate) ran: BTreeSet<usize>,
 }
@@ -789,13 +789,18 @@ impl<'p, 'c> Interp<'p, 'c> {
     }
 
     fn const_value(&mut self, id: usize, span: Span) -> R<Value> {
-        if let Some(reads) = &mut self.memo_reads {
+        if let Some(reads) = &mut self.memo_reads
+            && !reads.contains_key(&id)
+        {
             if let ConstState::Done(v) = &self.consts[id]
-                && let Some(scalar) = crate::memo::Scalar::from_value(v)
                 && reads.len() < 256
+                && let Some(value) = crate::memo::Owned::from_value(v)
+                && value.as_bytes().len() + reads.values().map(|r| r.as_bytes().len()).sum::<usize>() <= 32 * 1024
             {
-                reads.insert(id, scalar);
+                reads.insert(id, value);
             } else {
+                // In particular a pending constant must be evaluated normally: a hit must not
+                // skip its step usage or miss diagnostics and reached callees.
                 self.memo_reads = None;
             }
         }

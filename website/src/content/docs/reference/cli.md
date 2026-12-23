@@ -438,7 +438,7 @@ and stop it with `carrot daemon stop`. JSON replies include diagnostics and body
 files and the dependency graph before each analysis; it checkpoints the last valid analysis on shutdown or switching
 workspaces. It runs no build scripts, executable programs or tests.
 `carrot daemon serve --stdio` supports the same bounded JSON protocol for embedding. See QL16 in the query specification
-for the protocol and its current limitations. Set `CARROT_DAEMON=1` to opt in to ordinary Unix and Windows checks of absolute
+for the protocol, optional analysis timeout (`timeout_ms`) and retained-body budget (`retain_bodies`). Set `CARROT_DAEMON=1` to opt in to ordinary Unix and Windows checks of absolute
 standalone files; unsupported options and absent or incompatible daemons fall back automatically. Package checks,
 build/run and test execution are unchanged at this stage.
 

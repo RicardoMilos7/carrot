@@ -367,7 +367,9 @@ pub(crate) fn command() -> Command {
             // Measure, iterate, and explore.
             bench(),
             watch(),
-            Command::new("daemon").about("Run a resident local analysis service").override_usage("carrot daemon start|status|stop|serve [--stdio]|check PATH|test-check PATH"),
+            Command::new("daemon")
+                .about("Run a resident local analysis service")
+                .override_usage("carrot daemon start|status|stop|serve [--stdio]|check PATH|test-check PATH"),
             repl(),
             debug(),
             profile_cmd(),

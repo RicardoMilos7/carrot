@@ -67,6 +67,18 @@ fn stdio_reuses_database_refreshes_source_and_rejects_mismatched_client() {
     std::fs::write(&src, "fn answer(): i32 { 2 }\nfn main() { println(\"{answer()}\") }\n").unwrap();
     let repaired = send(&mut input, &mut output, request(5u32, compiler));
     assert_eq!(repaired.at(&["result", "ok"]).as_bool(), Some(true), "{repaired:?}");
+    let invalid = send(&mut input, &mut output, request(7u32, compiler).with("retain_bodies", 40001u32));
+    assert!(invalid.get("error").as_str().unwrap().contains("retain_bodies"));
+    let cancelled = send(&mut input, &mut output, request(8u32, compiler).with("timeout_ms", 0u32));
+    assert_eq!(cancelled.get("error").as_str(), Some("analysis deadline exceeded"));
+    let bounded = send(
+        &mut input,
+        &mut output,
+        request(9u32, compiler).with("timeout_ms", 120000u32).with("retain_bodies", 0u32),
+    );
+    assert_eq!(bounded.at(&["result", "ok"]).as_bool(), Some(true), "{bounded:?}");
+    let recovered = send(&mut input, &mut output, request(10u32, compiler));
+    assert_eq!(recovered.at(&["result", "ok"]).as_bool(), Some(true), "{recovered:?}");
     let done = send(
         &mut input,
         &mut output,

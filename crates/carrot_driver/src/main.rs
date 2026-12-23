@@ -18,8 +18,8 @@ mod clean;
 mod cli;
 mod completions;
 mod cpu_profile;
-mod debug;
 mod daemon;
+mod debug;
 mod dev_backend;
 mod doc;
 mod emit;
@@ -1108,7 +1108,9 @@ fn driver_main() -> ExitCode {
         "fmt" => return fmt::run(rest),
         "daemon" => return daemon::run(rest),
         "check" if !watch::asks_for_watch(rest) => {
-            if let Some(code) = daemon::try_check(rest) { return code; }
+            if let Some(code) = daemon::try_check(rest) {
+                return code;
+            }
             set_one_shot(true);
             return check::run(rest);
         }

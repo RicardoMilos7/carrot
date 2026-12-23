@@ -2,7 +2,7 @@
 //! graph from disk before reusing a database. This initial protocol deliberately analyzes code only: build
 //! scripts, code generation and running programs stay in the normal CLI path.
 use carrot_lsp::json::Json;
-use carrot_query::{Analysis, Db, EntryMode, Options, package};
+use carrot_query::{Analysis, Budget, Db, EntryMode, Options, package};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -98,8 +98,53 @@ fn shape(path: &Path, mode: EntryMode, release: bool, workspace: &package::Works
     sha.finish_hex()
 }
 
+/// A client may reduce retention and request a cooperative deadline. Never let a client grow
+/// the default resident budget, or let its timer cancel a later request. The deadline covers
+/// query execution (not manifest loading or source I/O), and is polled at compiler boundaries.
+fn analyze_limited(db: &mut Db, timeout: Option<u32>, bodies: u32) -> Result<Analysis, String> {
+    db.set_budget(Budget { bodies: bodies as usize });
+    let Some(ms) = timeout else { return db.analyze().map_err(|e| e.to_string()) };
+    let cancel = db.cancel_handle();
+    if ms == 0 {
+        return Err("analysis deadline exceeded".into());
+    }
+    let expired = std::thread::scope(|scope| {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let timer_cancel = cancel.clone();
+        let timer = scope.spawn(move || {
+            if wait.recv_timeout(std::time::Duration::from_millis(u64::from(ms)))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                timer_cancel.cancel();
+                true
+            } else {
+                false
+            }
+        });
+        let result = db.analyze();
+        let _ = done.send(());
+        (result, timer.join().expect("deadline timer does not panic"))
+    });
+    cancel.reset();
+    if expired.1 { Err("analysis deadline exceeded".into()) } else { expired.0.map_err(|e| e.to_string()) }
+}
+
+fn request_limit(req: &Json, key: &str, max: u32) -> Result<Option<u32>, String> {
+    match req.get(key) {
+        Json::Null => Ok(None),
+        value => value
+            .as_u32()
+            .filter(|n| *n <= max)
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be an integer between 0 and {max}")),
+    }
+}
+
 impl Resident {
     fn analyze(&mut self, req: &Json) -> Result<Json, String> {
+        let timeout = request_limit(req, "timeout_ms", 120_000)?;
+        let max_bodies = Budget::default().bodies as u32;
+        let bodies = request_limit(req, "retain_bodies", max_bodies)?.unwrap_or(max_bodies);
         let path = PathBuf::from(req.get("path").as_str().ok_or("path is required")?);
         if !path.is_absolute() {
             return Err("analysis path must be absolute".into());
@@ -175,7 +220,7 @@ impl Resident {
                 db.set_file(&file, &text);
             }
         }
-        let analysis = db.analyze().map_err(|e| e.to_string())?;
+        let analysis = analyze_limited(db, timeout, bodies)?;
         let stats = db.stats();
         let mut response = Json::obj()
             .with("ok", !analysis.diagnostics.has_errors())

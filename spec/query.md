@@ -35,7 +35,7 @@ the compiler already computed.
 | `parse(file)` | the file's text | the syntax tree and its syntax diagnostics |
 | `type_check(item)` | the item's identity, the text of its declaration span, the declaration fingerprint, the pass chain | the typed function or constant, its diagnostics, its closures, its instantiation requests, and the registry changes it made |
 | memory checks of a body | the body cache entry it came from, the program fingerprint, the summaries of its callees | its return-origin summaries pass by pass, its moves and ownership events, and its diagnostics |
-| compile-time evaluation | declaration context, typed initializer/condition, executed function bodies, already-evaluated scalar constants, target and evaluation options | successful scalar value and the functions the interpreter ran |
+| compile-time evaluation | declaration context, typed initializer/condition, executed function bodies, already-evaluated supported constants, target and evaluation options | successful bounded value and the functions the interpreter ran |
 | `diagnostics()` | every file | every diagnostic, in the order the batch compiler reports them |
 
 **QL2. Granularity.** A file's parse is keyed by its text. A function or constant body is keyed by the text of its
@@ -314,10 +314,13 @@ cargo bench -p carrot_bench -- --smoke      the CI guard, including the incremen
 ```
 
 
-**QL14. Pure compile-time results.** Incremental analysis may replay a successful scalar initializer or condition
+**QL14. Pure compile-time results.** Incremental analysis may replay a successful bounded initializer or condition
 whose typed expression, evaluated callees and already-materialized inputs still match. Replay preserves the list of
 functions evaluated at compile time. Failed results, lazy reads that computed another constant during this evaluation,
-and closures are not memoized. Short evaluations may be rerun instead of stored. A changed target, overflow/assertion
+and closures are not memoized. Eligible values include scalars, text, tuples and records, enum variants, arrays,
+lists and insertion-ordered maps, with exact floating-point bits. Each retained value is limited to 16 KiB, 1,024
+nodes and 16 levels below the root; larger values or any value with a place, heap identity or iterator are interpreted.
+Already-materialized reads are verified by their exact encoded contents. Short evaluations may be rerun instead of stored. A changed target, overflow/assertion
 policy, or step budget cannot inherit a success from another context. When the query budget is exhausted or the
 incremental file is absent, damaged, or incompatible, normal interpretation is the fallback.
 
@@ -334,7 +337,11 @@ returns the compiler identity and protocol version. `analyze` requires that vers
 path, and a request ID; `mode` selects `check` or `test` analysis (not execution). Replies report diagnostics,
 revision and parse/body reuse counters. Each request reloads the package graph, compares its structure, refreshes
 all disk source text, and rebuilds the database if module/package identity changes. A daemon retains only the
-last workspace and uses the ordinary query budget. `stop` ends the service. There is no network listener.
+last workspace and uses the ordinary query budget. Optional `retain_bodies` (0–40000) reduces the memo budget
+for that request, and `timeout_ms` (0–120000) cancels query execution cooperatively at compiler boundaries.
+Zero timeout declines analysis immediately; a timed-out request publishes no successful analysis. These limits
+are not hard process-memory or I/O deadlines. Each request starts with a fresh timer and budget, so a late
+cancellation cannot affect the next request. `stop` ends the service. There is no network listener.
 
 On Unix, `carrot daemon start`, `status`, `stop`, `serve`, `check PATH` and `test-check PATH` use a local
 socket in the owner-only `CARROT_HOME/daemon` directory. Multiple clients are served serially; malformed or oversized

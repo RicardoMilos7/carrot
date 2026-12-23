@@ -376,12 +376,12 @@ fn eval_query(
 ) -> Result<Value, (Fault, Vec<(String, Span)>)> {
     if let Some(cache) = memo {
         let read = |id| match consts.get(id)? {
-            ConstState::Done(v) => memo::Scalar::from_value(v),
+            ConstState::Done(v) => memo::Owned::from_value(v),
             _ => None,
         };
         if let Some((v, used)) = cache.lookup(&input, &read) {
             ran.extend(used);
-            return Ok(v.value());
+            return Ok(v);
         }
     }
     let mut it = Interp::new(input.program, consts, opts.steps, opts.overflow_checks, opts.debug_assertions);
@@ -391,7 +391,7 @@ fn eval_query(
     if it.steps >= 32
         && it.ran.len() <= 256
         && let (Some(cache), Ok(v), Some(reads)) = (memo, &result, it.memo_reads)
-        && let Some(value) = memo::Scalar::from_value(v)
+        && let Some(value) = memo::Owned::from_value(v)
     {
         cache.remember(&input, value, &it.ran, reads);
     }

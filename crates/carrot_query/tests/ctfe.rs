@@ -93,3 +93,40 @@ fn an_embedded_input_inside_a_called_helper_is_rehashed_even_without_a_source_ed
     assert_eq!(checked(&mut live).0, 40);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn aggregate_outputs_and_reads_survive_disk_replay_but_not_changed_elements() {
+    // PAIR is consumed by a separate expensive root. A cache that only validates the
+    // dependency's name or shape would retain the wrong sum after just element 1 changes.
+    let src = r#"
+fn pair(weight: i32): [i32; 2] {
+    let mut value: i32 = 0
+    for _i in 0..50 { value = value + weight }
+    [value, value + 1]
+}
+const PAIR: [i32; 2] = pair(2)
+fn from_pair(): i32 {
+    let mut sum: i32 = 0
+    for _i in 0..50 { sum = sum + PAIR[1] }
+    sum
+}
+const TOTAL: i32 = from_pair()
+fn main() { const assert(TOTAL > 0) }
+"#;
+    let dir = std::env::temp_dir().join(format!("carrot-ctfe-aggregate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = Some(dir.join("app.ctincr"));
+    let mut first = db(src, cache.clone(), None);
+    let initial = checked(&mut first);
+    assert_eq!(initial.0, 5050);
+    assert!(first.stats().const_stored >= 2, "{:?}", first.stats());
+    let mut warm = db(src, cache.clone(), None);
+    assert_eq!(checked(&mut warm), initial);
+    assert!(warm.stats().const_hits >= 2, "{:?}", warm.stats());
+    let edit = src.replace("[value, value + 1]", "[value, value + 2]");
+    let mut changed = db(&edit, cache, None);
+    let new = checked(&mut changed);
+    assert_eq!(new.0, 5100);
+    assert_eq!(new, checked(&mut db(&edit, None, None)));
+    std::fs::remove_dir_all(dir).unwrap();
+}

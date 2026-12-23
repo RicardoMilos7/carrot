@@ -207,8 +207,9 @@ system can rebuild when one changes.
 
 ## Incremental checks
 
-Carrot can reuse a successful, nontrivial scalar initializer or condition when you edit an unrelated function.
-The memo checks the actual typed expression, called function bodies, and any already-evaluated scalar constants
+Carrot can reuse a successful, nontrivial initializer or condition when you edit an unrelated function.
+The memo checks the actual typed expression, called function bodies, and the contents of any already-evaluated constants
 it read. Changing embedded bytes, the compilation target, overflow or assertion settings, or `--const-steps`
-cannot reuse an incompatible result. Short computations, closures, aggregate results, and errors use the
-ordinary interpreter. Deleting the incremental cache changes how much work is done, not the result.
+cannot reuse an incompatible result. Scalars, text, records, arrays, lists, maps and variants can be reused
+when their complete values fit within the cache limit. A result containing a reference to a place, a closure,
+an iterator or a heap allocation is interpreted again, as are short computations and failures. Deleting the incremental cache changes how much work is done, not the result.
