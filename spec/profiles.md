@@ -207,7 +207,7 @@ partition depends on symbols, not worker count. Verbose output reports the actua
 unit. Single-module, LTO, archive, O0/O1 and size-oriented builds stay uniform. Leave this option
 off unless measuring your application shows a worthwhile compile-time / runtime tradeoff.
 
-At O0 without debugger instrumentation, an exclusive literal range filling a fixed byte array with a literal can lower to a bounded memset, including an empty or partial range. The same bounds proof can turn a same-index byte copy between two distinct local array allocations into a single memcpy. Aliased, offset, out-of-bounds, and effectful loops retain their original ordering and guards. Neither rewrite skips a source effect, a debugger step or a scheduler poll. A widened signed negation omits the overflow guard only when the operand excludes the signed minimum.
+At O0 without debugger instrumentation, an exclusive literal range filling a fixed byte array with a literal can lower to a bounded memset, including an empty or partial range. The same bounds proof can turn a same-index byte copy between two distinct local array allocations into a single memcpy. Unknown aliases, out-of-bounds, and effectful loops retain their original ordering and guards. Neither rewrite skips a source effect, a debugger step or a scheduler poll. A widened signed negation omits the overflow guard only when the operand excludes the signed minimum.
 
 When an `if` edge proves `i < xs.len()`, checked indexing into that array or slice can omit a
 second check on that edge. This covers either operand order and the complementary `else` after
@@ -221,3 +221,16 @@ and the loop must not lose a scheduler poll. For ranges of at least 16 bytes the
 two comparisons still reject mismatches immediately; the suffix uses the target's
 existing `memcmp` ABI. Early return retains the original destruction order. Slices,
 offsets that differ, extra effects and unproved bounds retain ordinary code.
+
+O0 can collapse a counted little-endian gather or scatter into an unaligned
+16/32/64-bit operation only if its exclusive constant bounds prove one access to
+each consecutive byte, in range, with a matching shift of 0, 8, … on every lane.
+Every intermediate cast and integer operation is checked on the actual induction
+interval. The accumulator is ORed with the loaded word (not overwritten). The
+array and scalar must have demonstrably independent storage. This is not a
+rewrite of arbitrary unrolled byte expressions; a debugger, sanitizer, extra
+side effect, skip/partial/repeated lane, or possible wrap retains original code.
+
+The same affine proof recognizes fixed-array forward copies, including through a
+direct array reference. Disjoint spans use memcpy; a leftward overlap uses
+memmove. Rightward overlaps **retain sequential propagation**, not memmove.

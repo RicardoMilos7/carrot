@@ -18,7 +18,7 @@ fn same_index(e: &tir::Expr, var: tir::LocalId) -> bool {
 
 /// The pointer must be the allocation itself, not a loaded pointer, parameter, borrowed
 /// projection, or phi. Distinct LLVM stack allocations cannot overlap during their lifetimes.
-fn is_stack_array(p: PointerValue<'_>) -> bool {
+fn is_stack_slot(p: PointerValue<'_>) -> bool {
     p.as_instruction_value().is_some_and(|v| v.get_opcode() == InstructionOpcode::Alloca)
 }
 
@@ -37,7 +37,163 @@ fn readable_bytes(expr: &tir::Expr, var: tir::LocalId, end: u64) -> Option<tir::
     (expr.ty == Ty::Int(IntTy::U8) && **elem == expr.ty && end <= *len && same_index(index, var)).then_some(*local)
 }
 
+/// A pure induction expression with constant stride. Check the first and last *executed*
+/// iteration in every intermediate integer type; monotonicity then proves that ordinary
+/// checked arithmetic and casts cannot trap or wrap on any intermediate iteration.
+fn affine(e: &tir::Expr, var: tir::LocalId, lo: u64, hi: u64, fuel: &mut usize) -> Option<(i128, i128)> {
+    use tir::BinOp as B;
+    *fuel = fuel.checked_sub(1)?;
+    let Ty::Int(ty) = e.ty else { return None };
+    if lo >= hi || ty == IntTy::U128 {
+        return None;
+    }
+    let (a, step) = match &e.kind {
+        K::Local(i) if *i == var => (i128::from(lo), 1),
+        K::Int(n) => (*n, 0),
+        K::Cast(x) => affine(x, var, lo, hi, fuel)?,
+        K::Binary(op @ (B::Add | B::Sub | B::Mul), x, y) => {
+            let (a, m) = affine(x, var, lo, hi, fuel)?;
+            let (b, n) = affine(y, var, lo, hi, fuel)?;
+            match op {
+                B::Add => (a.checked_add(b)?, m.checked_add(n)?),
+                B::Sub => (a.checked_sub(b)?, m.checked_sub(n)?),
+                B::Mul if n == 0 => (a.checked_mul(b)?, m.checked_mul(b)?),
+                B::Mul if m == 0 => (a.checked_mul(b)?, n.checked_mul(a)?),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let last = a.checked_add(step.checked_mul(i128::from(hi - lo - 1))?)?;
+    (step >= 0 && a >= ty.min() && last <= ty.max()).then_some((a, step))
+}
+
+#[derive(Clone, Copy)]
+struct ByteSpan {
+    id: tir::LocalId,
+    start: u64,
+    /// An actual immutable function-parameter reference binding, not a local ref/view or projection.
+    param_ref: bool,
+}
+
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
+    /// An exact stride-one span within one initialized array, not a raw-pointer access.
+    fn byte_span(&self, e: &tir::Expr, var: tir::LocalId, lo: u64, hi: u64) -> Option<ByteSpan> {
+        let K::Index(base, ix) = &e.kind else { return None };
+        let Ty::Array(elem, len) = &base.ty else { return None };
+        if e.ty != Ty::Int(IntTy::U8) || **elem != e.ty || ix.ty != Ty::Int(IntTy::Usize) {
+            return None;
+        }
+        let (id, param_ref) = match &base.kind {
+            K::Local(id) => (*id, false),
+            K::DerefRef(reference)
+                if let K::Local(id) = reference.kind
+                    && self.locals[id.0].ref_param
+                    && !self.locals[id.0].mutable =>
+            {
+                (id, true)
+            }
+            _ => return None,
+        };
+        let (start, 1) = affine(ix, var, lo, hi, &mut 12)? else { return None };
+        let start = u64::try_from(start).ok()?;
+        let end = start.checked_add(hi - lo)?;
+        (end <= *len && i128::from(end) <= IntTy::Isize.max()).then_some(ByteSpan { id, start, param_ref })
+    }
+
+    fn span_pointer(&self, span: ByteSpan) -> GenResult<PointerValue<'ctx>> {
+        let mut ptr = self.slots[span.id.0].expect("fixed byte array or reference has storage");
+        if span.param_ref {
+            ptr = self
+                .builder
+                .build_load(self.cx.ptr_type(inkwell::AddressSpace::default()), ptr, "byte.array")
+                .map_err(llvm_err)?
+                .into_pointer_value();
+        }
+        // SAFETY (LLVM): byte_span proves every byte including the last is inside this array.
+        unsafe {
+            self.builder.build_in_bounds_gep(
+                self.cx.i8_type(),
+                ptr,
+                &[self.usize_ty.const_int(span.start, false)],
+                "byte.span",
+            )
+        }
+        .map_err(llvm_err)
+    }
+
+    /// Prove disjoint storage: two different allocations or an allocation and an
+    /// incoming argument. A locally formed view/capture is not proof.
+    fn independent_word(&self, bytes: ByteSpan, scalar: tir::LocalId) -> bool {
+        let (Some(a), Some(w)) = (self.slots[bytes.id.0], self.slots[scalar.0]) else { return false };
+        let incoming = |p: PointerValue<'ctx>| self.current_fn().get_param_iter().any(|arg| arg == p);
+        a != w
+            && ((is_stack_slot(w) && (bytes.param_ref || is_stack_slot(a) || incoming(a)))
+                || (!bytes.param_ref && is_stack_slot(a) && incoming(w)))
+    }
+
+    /// Replace the *counted* little-endian accumulation/scatter loop, not an already
+    /// unrolled straight-line expression. The latter can regress when reading a recently
+    /// updated byte. Exactly one input/output byte and one shift per lane; no other effects.
+    fn word_loop(&self, var: tir::LocalId, lo: u64, hi: u64, body: &tir::Block) -> GenResult<bool> {
+        use tir::BinOp as B;
+        if self.target_data.get_byte_ordering() != inkwell::targets::ByteOrdering::LittleEndian {
+            return Ok(false);
+        }
+        let Some(stmt) = only_expr(body) else { return Ok(false) };
+        let (write, word, bytes, shift) = match &stmt.kind {
+            K::CompoundAssign(B::BitOr, word, rhs) | K::Assign(word, rhs) if matches!(word.kind, K::Local(_)) => {
+                let rhs = if matches!(stmt.kind, K::Assign(..)) {
+                    let K::Binary(B::BitOr, old, rhs) = &rhs.kind else { return Ok(false) };
+                    if !matches!((&word.kind,&old.kind),(K::Local(a),K::Local(b)) if a == b) {
+                        return Ok(false);
+                    }
+                    rhs
+                } else {
+                    rhs
+                };
+                let K::Binary(B::Shl, byte, shift) = &rhs.kind else { return Ok(false) };
+                if rhs.ty != word.ty || byte.ty != word.ty {
+                    return Ok(false);
+                }
+                let K::Cast(byte) = &byte.kind else { return Ok(false) };
+                (false, word, byte, shift)
+            }
+            K::Assign(bytes, rhs) if rhs.ty == Ty::Int(IntTy::U8) => {
+                let K::Cast(shifted) = &rhs.kind else { return Ok(false) };
+                let K::Binary(B::Shr, word, shift) = &shifted.kind else { return Ok(false) };
+                if shifted.ty != word.ty {
+                    return Ok(false);
+                }
+                (true, word, bytes, shift)
+            }
+            _ => return Ok(false),
+        };
+        let (K::Local(word_id), Ty::Int(ty @ (IntTy::U16 | IntTy::U32 | IntTy::U64))) = (&word.kind, &word.ty) else {
+            return Ok(false);
+        };
+        if hi - lo != u64::from(ty.bits() / 8) || affine(shift, var, lo, hi, &mut 12) != Some((0, 8)) {
+            return Ok(false);
+        }
+        let Some(span) = self.byte_span(bytes, var, lo, hi) else { return Ok(false) };
+        if !self.independent_word(span, *word_id) {
+            return Ok(false);
+        }
+        let word_slot = self.slots[word_id.0].expect("scalar slot");
+        let p = self.span_pointer(span)?;
+        let ty = self.int_ty(*ty);
+        let word = self.builder.build_load(ty, word_slot, "le.acc").map_err(llvm_err)?.into_int_value();
+        if write {
+            self.builder.build_store(p, word).map_err(llvm_err)?.set_alignment(1).map_err(|e| e.to_string())?;
+        } else {
+            let value = self.builder.build_load(ty, p, "le.word").map_err(llvm_err)?.into_int_value();
+            value.as_instruction_value().expect("LLVM load").set_alignment(1).map_err(|e| e.to_string())?;
+            let result = self.builder.build_or(word, value, "le.accumulated").map_err(llvm_err)?;
+            self.builder.build_store(word_slot, result).map_err(llvm_err)?;
+        }
+        Ok(true)
+    }
+
     /// Recognize exactly an early return on unequal bytes in a nonempty exclusive,
     /// statically in-bounds range. The unchanged mismatch block performs all usual
     /// return cleanup. No evaluated expressions, drop, user comparison or poll is lost.
@@ -149,64 +305,55 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if polls && count >= super::control::POLL_BUDGET {
             return Ok(false);
         }
-        if self.byte_compare_loop(var, lo, hi, count, body)? {
+        if (matches!(count, 2 | 4 | 8) && self.word_loop(var, lo, hi, body)?)
+            || self.byte_compare_loop(var, lo, hi, count, body)?
+        {
+            return Ok(true);
+        }
+        // A literal empty range never evaluates the body, even if an index there would trap.
+        if count == 0 {
             return Ok(true);
         }
         let Some(assignment) = only_expr(body) else { return Ok(false) };
         let K::Assign(place, value) = &assignment.kind else { return Ok(false) };
-        let K::Index(base, index) = &place.kind else { return Ok(false) };
-        let (K::Local(array), Ty::Array(elem, len)) = (&base.kind, &base.ty) else { return Ok(false) };
-        if **elem != Ty::Int(IntTy::U8)
-            || value.ty != **elem
-            || hi > *len
-            || i128::from(hi) > IntTy::Usize.max()
-            || !same_index(index, var)
-        {
-            return Ok(false);
-        }
-        let Some(dest) = self.slots[array.0] else { return Ok(false) };
-        enum Op<'c> {
-            Fill(u8),
-            Copy(PointerValue<'c>),
-        }
-        let op = match &value.kind {
-            K::Int(n) => match u8::try_from(*n) {
-                Ok(b) => Op::Fill(b),
-                Err(_) => return Ok(false),
-            },
-            K::Index(src, ix) => {
-                let (K::Local(local), Ty::Array(elem, src_len)) = (&src.kind, &src.ty) else { return Ok(false) };
-                if **elem != Ty::Int(IntTy::U8) || hi > *src_len || !same_index(ix, var) {
-                    return Ok(false);
-                }
-                let Some(source) = self.slots[local.0] else { return Ok(false) };
-                if source == dest || !is_stack_array(source) || !is_stack_array(dest) {
-                    return Ok(false);
-                }
-                Op::Copy(source)
-            }
-            _ => return Ok(false),
-        };
-        if count == 0 {
+        let Some(dst) = self.byte_span(place, var, lo, hi) else { return Ok(false) };
+        let size = self.usize_ty.const_int(count, false);
+        if let K::Int(byte) = value.kind {
+            let Ok(byte) = u8::try_from(byte) else { return Ok(false) };
+            self.builder
+                .build_memset(self.span_pointer(dst)?, 1, self.cx.i8_type().const_int(u64::from(byte), false), size)
+                .map_err(llvm_err)?;
             return Ok(true);
         }
-        let at_start = |p, name| {
-            if lo == 0 {
-                return Ok(p);
+        let Some(src) = self.byte_span(value, var, lo, hi) else { return Ok(false) };
+        let (Some(a), Some(b)) = (self.slots[dst.id.0], self.slots[src.id.0]) else { return Ok(false) };
+        let overlaps = if dst.param_ref == src.param_ref && a == b {
+            // Ordered byte assignment shifts left like memmove. A rightward overlapping
+            // shift instead propagates the earlier stored bytes: memmove would be wrong.
+            if dst.start == src.start {
+                return Ok(true);
             }
-            // SAFETY (LLVM): count > 0 and lo + count <= the allocation's fixed byte length.
-            unsafe {
-                self.builder.build_in_bounds_gep(self.cx.i8_type(), p, &[self.usize_ty.const_int(lo, false)], name)
+            if src.start < dst.start && dst.start - src.start < count {
+                return Ok(false);
             }
-            .map_err(llvm_err)
+            dst.start < src.start && src.start - dst.start < count
+        } else {
+            // Distinct *locals* aren't enough: two parameters/views could alias. Require at
+            // least one non-forwarded stack allocation and prove the other is independent.
+            let owned = |s: ByteSpan, p| !s.param_ref && is_stack_slot(p);
+            let input = |s: ByteSpan, p: PointerValue<'ctx>| {
+                s.param_ref || self.current_fn().get_param_iter().any(|arg| arg == p)
+            };
+            if a == b || !(owned(dst, a) && (owned(src, b) || input(src, b)) || owned(src, b) && input(dst, a)) {
+                return Ok(false);
+            }
+            false
         };
-        let dest = at_start(dest, "byte.dest")?;
-        let size = self.usize_ty.const_int(count, false);
-        match op {
-            Op::Fill(byte) => {
-                self.builder.build_memset(dest, 1, self.cx.i8_type().const_int(u64::from(byte), false), size)
-            }
-            Op::Copy(source) => self.builder.build_memcpy(dest, 1, at_start(source, "byte.source")?, 1, size),
+        let (dst, src) = (self.span_pointer(dst)?, self.span_pointer(src)?);
+        if overlaps {
+            self.builder.build_memmove(dst, 1, src, 1, size)
+        } else {
+            self.builder.build_memcpy(dst, 1, src, 1, size)
         }
         .map_err(llvm_err)?;
         Ok(true)

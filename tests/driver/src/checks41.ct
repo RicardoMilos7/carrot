@@ -348,6 +348,42 @@ fn check_codegen_opt(_args: &List<String>): i32 {
     }
 
     {
+        let src: str = embed("programs/cg_word_loops.txt")
+        write_text(format("{}/word.ct", work_path).as_str(), src)
+        if build41(&mut checker, carrot.as_str(), work_path.as_str(), "word.ct", "word.ll", "word", "word.ct") {
+            let ir = read_text(format("{}/word.ll", work_path).as_str())
+            for bits in [16, 32, 64].iter() {
+                let read = named_ir_body41(ir.as_str(), format("@carrot.load{}(", bits).as_str())
+                let write = named_ir_body41(ir.as_str(), format("@carrot.store{}(", bits).as_str())
+                checker.check(
+                    read.contains(format("le.word = load i{}, ptr %byte.span, align 1", bits).as_str()) &&
+                        !read.contains("for.cond"),
+                    "bounded little-endian accumulation retained a loop or overclaimed alignment",
+                )
+                checker.check(
+                    write.contains(format("store i{} %le.acc, ptr %byte.span, align 1", bits).as_str()) &&
+                        !write.contains("for.cond"),
+                    "bounded little-endian scatter retained a loop or overclaimed alignment",
+                )
+            }
+            for name in ["partial", "stride", "effects", "wrapped", "move_right"].iter() {
+                let body = named_ir_body41(ir.as_str(), format("@carrot.{}(", name).as_str())
+                checker.check(body.contains("for.cond"), "an unproved loop lost its checks, effects or copy order")
+            }
+            checker.check(
+                named_ir_body41(ir.as_str(), "@carrot.move_left(").contains("llvm.memmove") &&
+                    named_ir_body41(ir.as_str(), "@carrot.separated(").contains("llvm.memcpy"),
+                "proved affine byte moves did not use the correct overlap semantics",
+            )
+            checker.check(
+                run_output41(work_path.as_str(), "word").as_str() ==
+                    "1976943448883713 117768961 67305985 4\nword and overlap oracles passed",
+                "wide-loop endian, accumulator, bounds or overlap behavior changed",
+            )
+        }
+    }
+
+    {
         let src: str = embed("programs/cg_bounds.txt")
         write_text(format("{}/bounds.ct", work_path).as_str(), src)
         if build41(&mut checker, carrot.as_str(), work_path.as_str(), "bounds.ct", "bounds.ll", "bounds", "bounds.ct") {

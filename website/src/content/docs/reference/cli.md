@@ -432,6 +432,13 @@ fixed byte arrays into a bulk comparison. The first two bytes still reject misma
 and extra effects or a dynamic bound keep the original loop. This does not change the result
 or skip return cleanup.
 
+A plain counted loop assembling or scattering every byte of a little-endian
+16/32/64-bit word can likewise become one unaligned operation at O0. The loop
+must prove every access and shift in range, preserve a nonzero accumulator, and
+not alias it with the bytes. A forward byte copy becomes a bulk move only when
+the direction preserves its results: a rightward overlapping copy still propagates
+bytes in source order. Debugger and sanitizer builds keep the original loops.
+
 ## Comparing remaining safety checks
 
 Use `carrot profile --static app.ct --json -o checks.json` to see which compiled functions still contain
