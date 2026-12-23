@@ -212,4 +212,6 @@ The memo checks the actual typed expression, called function bodies, and the con
 it read. Changing embedded bytes, the compilation target, overflow or assertion settings, or `--const-steps`
 cannot reuse an incompatible result. Scalars, text, records, arrays, lists, maps and variants can be reused
 when their complete values fit within the cache limit. A result containing a reference to a place, a closure,
-an iterator or a heap allocation is interpreted again, as are short computations and failures. Deleting the incremental cache changes how much work is done, not the result.
+an iterator or a heap allocation is interpreted again, as are short computations and failures.
+Changing one constant need not recompute independent numeric constants; a computation that reads the layout
+of a changed record, however, runs again before its value can be used. Deleting the incremental cache changes how much work is done, not the result.

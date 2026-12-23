@@ -320,7 +320,9 @@ functions evaluated at compile time. Failed results, lazy reads that computed an
 and closures are not memoized. Eligible values include scalars, text, tuples and records, enum variants, arrays,
 lists and insertion-ordered maps, with exact floating-point bits. Each retained value is limited to 16 KiB, 1,024
 nodes and 16 levels below the root; larger values or any value with a place, heap identity or iterator are interpreted.
-Already-materialized reads are verified by their exact encoded contents. Short evaluations may be rerun instead of stored. A changed target, overflow/assertion
+Already-materialized reads are verified by their exact encoded contents. After a declaration edit, a separate positive
+proof can reuse roots restricted to structural scalar/tuple/array operations and already-validated direct calls. A
+metadata-dependent computation (such as a record size), or an unaccounted callee, is always interpreted in the new context. Short evaluations may be rerun instead of stored. A changed target, overflow/assertion
 policy, or step budget cannot inherit a success from another context. When the query budget is exhausted or the
 incremental file is absent, damaged, or incompatible, normal interpretation is the fallback.
 

@@ -130,3 +130,38 @@ fn main() { const assert(TOTAL > 0) }
     assert_eq!(new, checked(&mut db(&edit, None, None)));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn editing_one_constant_retains_only_independent_pure_roots_across_processes() {
+    // All four expensive roots run on a cold check. Changing A must invalidate both the
+    // use of A and the use of its result; the unrelated branch still hits after restarting.
+    let src = SOURCE.replace("const TOTAL: i32 = scale(BASE)", "const A: i32 = 3\nconst LEFT: i32 = scale(A * 10)\nconst RIGHT: i32 = scale(BASE * 4)\nconst TOTAL: i32 = scale(LEFT + RIGHT)");
+    let dir = std::env::temp_dir().join(format!("carrot-ctfe-partial-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = Some(dir.join("app.ctincr"));
+    let mut first = db(&src, cache.clone(), None);
+    assert_eq!(checked(&mut first).0, 280);
+    // Keep source widths and declaration slots stable: only the value of A changed, not its name or type.
+    let edit = src.replace("A: i32 = 3", "A: i32 = 5");
+    let mut warm = db(&edit, cache, None);
+    let value = checked(&mut warm);
+    assert_eq!(value.0, 360);
+    assert_eq!(value, checked(&mut db(&edit, None, None)));
+    assert!(warm.stats().const_hits >= 1, "{:?}", warm.stats());
+    assert!(warm.stats().const_stored >= 2, "{:?}", warm.stats());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_new_record_layout_never_inherits_a_size_computation_from_the_old_declarations() {
+    let source = SOURCE
+        .replace("const BASE: i32 = 10", "struct Record { field: i32 }\nconst BASE: i32 = 10")
+        .replace("x = x + 2", "x = x + Record.size() as i32");
+    let mut live = db(&source, None, None);
+    assert_eq!(checked(&mut live).0, 40);
+    let edit = source.replace("field: i32", "field: i64");
+    live.set_file("main.ct", &edit);
+    let new = checked(&mut live);
+    assert_eq!(new.0, 80);
+    assert_eq!(new, checked(&mut db(&edit, None, None)));
+}
