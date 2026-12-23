@@ -294,3 +294,95 @@ fn imported_signature_and_record_layout_edges_are_checked() {
     assert!(bad.diagnostics.has_errors());
     assert!(checked(&db).iter().any(|n| n == "geom.x_of"));
 }
+
+/// Exact fresh typed program (including all referenced IDs and anchored spans), not just an empty
+/// diagnostic list. No std in these programs, so formatting the full program stays small.
+fn same_as_fresh(db: &Db, result: &carrot_query::Analysis, files: &[(&str, &str)]) {
+    let mut fresh_db = standalone(files);
+    let fresh = fresh_db.analyze().unwrap();
+    assert_eq!(render(db, result), render(&fresh_db, &fresh));
+    assert_eq!(format!("{:?}", result.program), format!("{:?}", fresh.program));
+}
+
+#[test]
+fn nominal_and_literal_constant_ids_rebind_without_stale_field_or_value_edges() {
+    let declarations = "struct Point { x: i32 }\nenum State { A, B(i32) }\nconst FACTOR: i32 = 3";
+    let functions = "fn projected(p: Point): i32 { let n = p.x\n n + FACTOR }\nfn echo(s: State): State { s }\nfn neutral(x: i32): i32 { x + 1 }\nfn main() {}";
+    let before = format!("{declarations}\n{functions}");
+    let mut db = standalone(&[("main.ct", &before)]);
+    let first = db.analyze().unwrap();
+    assert_eq!(render(&db, &first), "");
+    let added = "struct Unrelated { other: bool }\nenum Other { Ready }\nconst UNUSED: bool = true\ninterface Marker { fn mark(&self): i32 }";
+    let after = format!("{added}\n{before}");
+    db.set_file("main.ct", &after);
+    let second = db.analyze().unwrap();
+    assert_eq!(render(&db, &second), "");
+    same_as_fresh(&db, &second, &[("main.ct", &after)]);
+    for name in ["main.projected", "main.echo", "main.neutral"] {
+        assert!(!checked(&db).iter().any(|f| f == name), "{name}: {:?}", checked(&db));
+    }
+    let different = after.replace("FACTOR: i32 = 3", "FACTOR: i32 = 5");
+    db.set_file("main.ct", &different);
+    let changed = db.analyze().unwrap();
+    same_as_fresh(&db, &changed, &[("main.ct", &different)]);
+    assert!(checked(&db).iter().any(|f| f == "main.projected"), "{:?}", checked(&db));
+    assert!(!checked(&db).iter().any(|f| f == "main.echo"), "{:?}", checked(&db));
+
+    let bad = different.replace("Point { x: i32 }", "Point { x: bool }");
+    db.set_file("main.ct", &bad);
+    let error = db.analyze().unwrap();
+    assert!(error.diagnostics.has_errors());
+    same_as_fresh(&db, &error, &[("main.ct", &bad)]);
+}
+
+#[test]
+fn retargeted_aliases_recheck_consumers_but_not_unrelated_functions() {
+    let main = "use left.f as chosen\nuse left.VALUE as base\nfn read(x: i32): i32 { chosen(x) + base }\nfn keep(x: i32): i32 { x - 1 }\nfn main() {}";
+    let left = "fn f(x: i32): i32 { x+1 }\nconst VALUE: i32 = 2";
+    let right = "fn f(x: i32): i32 { x+3 }\nconst VALUE: i32 = 4";
+    let files = |m| [("main.ct", m), ("left.ct", left), ("right.ct", right)];
+    let mut db = standalone(&files(main));
+    let initial = db.analyze().unwrap();
+    assert_eq!(render(&db, &initial), "");
+    let changed = main.replace("left.", "right.");
+    db.set_file("main.ct", &changed);
+    let next = db.analyze().unwrap();
+    same_as_fresh(&db, &next, &files(&changed));
+    // Constant initializers are ordinary strict-cache queries; among functions only the
+    // consumer of the two retargeted imports needs a new body.
+    assert_eq!(checked(&db), ["left.VALUE", "main.read", "right.VALUE"]);
+}
+
+#[test]
+fn introducing_a_global_with_a_lexical_binding_name_cannot_hide_a_diagnostic() {
+    let src = "fn use_local(): i32 { let n = 2\n n + 4 }\nfn keep(x: i32): i32 { x }\nfn main() {}";
+    let mut db = standalone(&[("main.ct", src)]);
+    let first = db.analyze().unwrap();
+    assert_eq!(render(&db, &first), "");
+    let edited = format!("const n: i32 = 42\n{src}");
+    db.set_file("main.ct", &edited);
+    let next = db.analyze().unwrap();
+    same_as_fresh(&db, &next, &[("main.ct", &edited)]);
+    assert!(checked(&db).iter().any(|s| s == "main.use_local"), "{:?}", checked(&db));
+    assert!(!checked(&db).iter().any(|s| s == "main.keep"), "{:?}", checked(&db));
+}
+
+#[test]
+fn a_return_origin_edit_updates_the_transitive_summary_cone() {
+    let orig = ORIGINS
+        .replace(
+            "fn keep()",
+            "fn forward(a: &i32, b: &i32): &i32 { first(a,b) }\nfn neutral(n: i32): i32 { n + 1 }\nfn keep()",
+        )
+        .replace("first(&x, &y)", "forward(&x, &y)");
+    let mut db = standalone(&[("main.ct", &orig)]);
+    let old = db.analyze().unwrap();
+    assert_eq!(render(&db, &old), "");
+    let edited = replace(&orig, "    a\n", "    b\n");
+    db.set_file("main.ct", &edited);
+    let next = db.analyze().unwrap();
+    assert_eq!(checked(&db), ["main.first"]);
+    assert_eq!(memory_checked(&db), ["main.first", "main.forward", "main.keep"]);
+    assert!(render(&db, &next).contains("E0123"));
+    same_as_fresh(&db, &next, &[("main.ct", &edited)]);
+}

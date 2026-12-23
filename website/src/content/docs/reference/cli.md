@@ -451,7 +451,7 @@ build/run and test execution are unchanged at this stage.
 
 `carrot test --changed` skips tests whose previous pass and transitive inputs are proven unchanged. Set `CARROT_NO_VERDICT_CACHE=1` to force execution. See [Warm tests and changed-only runs](/guide/testing/#warm-tests-and-changed-only-runs).
 
-When rechecking after an edit, the compiler can also reuse small scalar functions even after another function was added or moved. It rechecks a caller when a signature it uses changes. Bodies involving traits, borrows or other dependencies the compiler cannot prove unchanged still take the ordinary checking path.
+After a declaration edit, the compiler can reuse small functions that call named functions, read scalar constants or project scalar fields from plain records. Adding a different record or moving a function does not by itself invalidate these bodies. Changing an imported function’s signature, a used field type or a used constant rechecks its consumers. Calls through traits, borrow summaries and other dependencies that cannot be proven unchanged still take the ordinary checking path.
 
 ### Choosing a backend for documentation tests
 
