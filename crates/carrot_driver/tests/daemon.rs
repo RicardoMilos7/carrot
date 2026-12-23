@@ -264,3 +264,125 @@ fn ordinary_package_checks_preserve_cli_semantics() {
     let normal = cmd(&temp.0).current_dir(&pkg).args(["check", ".", "--offline"]).output().unwrap();
     check(&["--offline"], normal.status.success(), false);
 }
+
+/// Exercise the strict request against a real resident process even on hosts that permit pipes
+/// but no socket listener. The standalone driver is the diagnostic oracle, not a golden snippet.
+#[test]
+fn stdio_package_profile_and_test_mode_match_the_standalone_frontend() {
+    let temp = Temp::new();
+    let pkg = temp.0.join("app");
+    let source = pkg.join("src/main.ct");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(pkg.join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+        .unwrap();
+    let write = |text| std::fs::write(&source, text).unwrap();
+    write("fn value(): i32 { 4 }\nfn main() { println(\"{value()}\") }\ntest \"works\" { assert(value() == 4) }\n");
+    let mut child =
+        cmd(&temp.0).args(["daemon", "serve", "--stdio"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let hello = send(&mut input, &mut output, Json::obj().with("method", "hello").with("id", 1u32));
+    let compiler = hello.get("compiler").as_str().unwrap();
+    let request = |mode: &str, profile: &str| {
+        Json::obj()
+            .with("method", "analyze")
+            .with("id", 2u32)
+            .with("protocol", hello.get("protocol").clone())
+            .with("compiler", compiler)
+            .with("strict_cli", true)
+            .with("path", pkg.to_str().unwrap())
+            .with("config", hello.at(&["result", "config"]).clone())
+            .with("target", hello.at(&["result", "target"]).clone())
+            .with("mode", mode)
+            .with("profile", profile)
+            .with("release", profile == "release")
+            .with("debug_assertions", profile != "release")
+            .with("overflow_checks", profile != "release")
+            .with("color", false)
+            .with("width", 80u32)
+            .with("hyperlinks", false)
+            .with("jobs", 1u32)
+    };
+    let mut compare = |mode: &str, profile: &str| {
+        let mut command = cmd(&temp.0);
+        command
+            .current_dir(&pkg)
+            .args(["check", ".", "--profile", profile, "--offline", "--color", "never", "--width", "80"])
+            .env_remove("CARROT_DAEMON");
+        if mode == "test" {
+            command.arg("--tests");
+        }
+        let plain = command.output().unwrap();
+        let reply = send(&mut input, &mut output, request(mode, profile));
+        let result = reply.get("result");
+        assert_eq!(
+            result.get("ok").as_bool(),
+            Some(plain.status.success()),
+            "resident: {reply:?}; CLI: {}",
+            String::from_utf8_lossy(&plain.stderr)
+        );
+        let mut want = result.get("human").as_str().unwrap().to_string();
+        if !plain.status.success() {
+            let count = result.get("errors").as_u32().unwrap();
+            let plural = if count == 1 { "" } else { "s" };
+            want.push_str(&format!("error: could not check . ({count} error{plural})\nnote: for an explanation of an error code, run `carrot explain <code>`\n"));
+        }
+        assert_eq!(want.as_bytes(), plain.stderr, "{mode:?} {profile:?}: {}", String::from_utf8_lossy(&plain.stderr));
+        result.clone()
+    };
+    assert_eq!(compare("check", "dev").get("reused_workspace").as_bool(), Some(false));
+    assert_eq!(compare("check", "dev").get("files_parsed").as_u32(), Some(0));
+    write("fn main() {}\ntest \"broken\" { let n: i32 = \"not a number\" }\n");
+    assert_eq!(compare("test", "release").get("ok").as_bool(), Some(false));
+    assert_eq!(compare("check", "dev").get("ok").as_bool(), Some(true));
+    write("fn main() { let n: i32 = \"also broken\" }\n");
+    assert_eq!(compare("check", "dev").get("ok").as_bool(), Some(false));
+    std::fs::write(pkg.join("build.ct"), "fn main() {}\n").unwrap();
+    let refused = send(&mut input, &mut output, request("check", "dev"));
+    assert!(refused.get("error").as_str().is_some_and(|s| s.contains("standalone")), "{refused:?}");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+/// Even without a compatible daemon, a watch check reuses the ordinary frontend and observes
+/// every edit. Crucially its fallback never selects the one-shot ("forget on exit") memory policy.
+#[test]
+#[cfg(any(unix, windows))]
+fn opted_in_watch_check_recovers_after_a_failed_edit() {
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let temp = Temp::new();
+    let source = temp.0.join("watch.ct");
+    let log = temp.0.join("watch.log");
+    std::fs::write(&source, "fn main() {}\n").unwrap();
+    let child = cmd(&temp.0)
+        .env("CARROT_DAEMON", "1")
+        .args(["watch", "check", "--no-clear"])
+        .arg(&source)
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let _kill = Kill(child);
+    let read = |needle: &str, count: usize| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            let text = std::fs::read_to_string(&log).unwrap();
+            if text.matches(needle).count() >= count {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "never saw {needle}: {text}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    read("watch: waiting for changes", 1);
+    std::fs::write(&source, "fn main() { let n: i32 = \"broken\" }\n").unwrap();
+    read("watch: check failed with exit status 1", 1);
+    std::fs::write(&source, "fn main() { println(\"fixed\") }\n").unwrap();
+    read("watch: check finished", 2);
+}

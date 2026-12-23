@@ -81,7 +81,7 @@ fn named_ir_body41(ir: str, symbol: str): String {
         if inside {
             body.push_str(line.as_str())
             body.push('\n')
-            if line.as_str() == "}" {
+            if line.as_str() == "}}" {
                 return body
             }
         }

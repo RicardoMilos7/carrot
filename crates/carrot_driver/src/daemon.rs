@@ -22,13 +22,28 @@ fn config_stamp() -> String {
         "CARROT_HOME",
         "CARROT_PACKAGES",
         "CARROT_CONFIG",
+        "CARROT_STD_CACHE_DIR",
+        "CARROT_TARGET_DIR",
         "CARROT_NO_STD_CACHE",
         "CARROT_STD_CACHE_BUILD_ID",
-        "CARROT_TARGET_DIR",
+        "CARROT_NO_STD_ROUND",
+        "CARROT_SNAPSHOT_ROUNDTRIP",
+        "CARROT_MAKE_BUNDLE",
         "CARROT_JOBS",
+        "CARROT_INCREMENTAL",
     ] {
         let value = std::env::var_os(key);
-        let text = format!("{key}={value:?}");
+        let mut text = format!("{key}={value:?}");
+        // The same relative spelling in two processes with different working directories does not
+        // designate the same package, config, or cache. Make that case a clean fallback.
+        if matches!(
+            key,
+            "CARROT_HOME" | "CARROT_PACKAGES" | "CARROT_CONFIG" | "CARROT_STD_CACHE_DIR" | "CARROT_TARGET_DIR"
+        ) && let Some(path) = value.as_deref().filter(|v| !v.is_empty()).map(Path::new)
+            && path.is_relative()
+        {
+            text.push_str(&format!(":{:?}", std::env::current_dir()));
+        }
         sha.update(&(text.len() as u64).to_le_bytes());
         sha.update(text.as_bytes());
     }
@@ -282,7 +297,12 @@ impl Resident {
         let base = Json::obj().with("id", id).with("protocol", PROTOCOL).with("compiler", version.clone());
         let method = req.get("method").as_str().unwrap_or("");
         if method == "hello" {
-            return (base.with("result", Json::obj().with("ok", true)), false);
+            // Embedders can negotiate strict CLI parity without guessing a server's option stamp.
+            let info = Json::obj()
+                .with("ok", true)
+                .with("config", config_stamp())
+                .with("target", carrot_tir::target::current().triple());
+            return (base.with("result", info), false);
         }
         if req.get("protocol").as_u32() != Some(PROTOCOL) || req.get("compiler").as_str() != Some(&version) {
             return (base.with("error", "incompatible compiler or protocol"), false);

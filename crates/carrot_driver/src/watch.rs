@@ -339,6 +339,24 @@ impl Plan {
 
     /// Runs `carrot <command> <args>` to the end and reports how it finished.
     fn child(&self, exe: &Path, command: &str, args: &[String]) -> bool {
+        // A watch process already contains the driver. Parse ordinary check options here so eligible
+        // reruns go straight to the resident endpoint instead of spawning a throwaway compiler.
+        // On refusal the same check entry point falls back, without one-shot AST/TIR leaks.
+        // Informational flags are handled by the top-level CLI before check::run; keep that path.
+        if command == "check"
+            && crate::daemon::enabled()
+            && !args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"))
+        {
+            let code = crate::check::run(args);
+            if code == ExitCode::SUCCESS {
+                eprintln!("watch: {command} finished");
+                return true;
+            }
+            // check returns either 1 (failed check) or 2 (usage).
+            let status = if code == ExitCode::from(2) { 2 } else { 1 };
+            eprintln!("watch: {command} failed with exit status {status}");
+            return false;
+        }
         match Command::new(exe).arg(command).args(args).status() {
             Ok(status) => {
                 if status.success() {
