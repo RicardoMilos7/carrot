@@ -392,10 +392,10 @@ mod tests {
 
     #[test]
     fn only_a_complete_matching_bounded_entry_reaches_llvm() {
-        let c = ObjectCache {
-            dir: std::env::temp_dir().join(format!("carrot-unit-ir-test-{}", std::process::id())),
-            identity: "compiler".into(),
-        };
+        let c = ObjectCache::new(
+            std::env::temp_dir().join(format!("carrot-unit-ir-test-{}", std::process::id())),
+            "compiler".into(),
+        );
         let key = [47; 32];
         write(&c, 1, &key, b"bitcode");
         assert_eq!(read(&c, 1, &key).as_deref(), Some(&b"bitcode"[..]));

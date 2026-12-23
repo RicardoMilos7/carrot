@@ -8,6 +8,8 @@
 //! units that define or inline it and no others. Everything is best-effort: a cache that cannot be read or written
 //! is a miss, never an error.
 
+mod backing;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -23,9 +25,25 @@ pub struct ObjectCache {
     /// The compiler's identity (version, commit, LLVM version, and its own file), so a different compiler never
     /// finds this compiler's objects.
     pub identity: String,
+    archive_members: bool,
 }
 
 impl ObjectCache {
+    /// The fast, build-directory-local object cache.
+    pub fn new(dir: PathBuf, identity: String) -> Self {
+        Self { dir, identity, archive_members: false }
+    }
+
+    /// The shared, digest-verified cache of the last build's members for a single package.
+    pub fn archive_members(dir: PathBuf, identity: String) -> Self {
+        Self { dir, identity, archive_members: true }
+    }
+
+    /// Shared native members must never be treated as project-local pre-lowering IR receipts.
+    pub fn is_archive_members(&self) -> bool {
+        self.archive_members
+    }
+
     /// The key of a module whose bitcode is `bitcode`, compiled at `level` for `triple`.
     pub(crate) fn key(&self, bitcode: &[u8], level: &str, triple: &str) -> String {
         let mut hash = carrot_sha256::Sha256::new();
@@ -40,6 +58,13 @@ impl ObjectCache {
 
     /// Copies the cached object for `key` to `to`. False when there is none or it cannot be copied.
     pub(crate) fn fetch(&self, key: &str, to: &Path) -> bool {
+        if self.archive_members {
+            let hit = backing::fetch(&self.path(key, "cobj"), key, to);
+            if hit && std::env::var_os("CARROT_TRACE_ARCHIVE_OBJECTS").is_some_and(|v| v == "1") {
+                eprintln!("archive member hit {key}");
+            }
+            return hit;
+        }
         let ext = to.extension().and_then(|e| e.to_str()).unwrap_or("o");
         std::fs::copy(self.path(key, ext), to).is_ok()
     }
@@ -47,6 +72,10 @@ impl ObjectCache {
     /// Keeps the object at `from` as the object for `key`. It is written under a temporary name and renamed, so a
     /// build that is interrupted or runs beside another never leaves a half-written object under a key.
     pub(crate) fn store(&self, key: &str, from: &Path) {
+        if self.archive_members {
+            backing::store(&self.path(key, "cobj"), key, from);
+            return;
+        }
         let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("o");
         if std::fs::create_dir_all(&self.dir).is_err() {
             return;
@@ -66,7 +95,10 @@ impl ObjectCache {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_object = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "o" || e == "obj");
+            let is_object = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| if self.archive_members { e == "cobj" } else { e == "o" || e == "obj" });
             let key = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             if is_object && key.len() == 64 && !keep.contains(key) {
                 let _ = std::fs::remove_file(&path);
@@ -87,7 +119,7 @@ mod tests {
     }
 
     fn cache(dir: &Path) -> ObjectCache {
-        ObjectCache { dir: dir.join("objects"), identity: "test-compiler".to_string() }
+        ObjectCache::new(dir.join("objects"), "test-compiler".to_string())
     }
 
     #[test]

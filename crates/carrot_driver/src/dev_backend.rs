@@ -29,13 +29,13 @@ impl Backend {
 fn leaf_cache(target: &std::path::Path, options: &CompileOptions) -> Option<carrot_codegen::ObjectCache> {
     let target = if target.is_file() { target.parent().unwrap_or(target) } else { target };
     (std::env::var_os("CARROT_CRANELIFT_LEAF_CACHE").as_deref() == Some(std::ffi::OsStr::new("1"))).then(|| {
-        carrot_codegen::ObjectCache {
-            dir: carrot_query::workspace::target_dir(target)
+        carrot_codegen::ObjectCache::new(
+            carrot_query::workspace::target_dir(target)
                 .join("carrot")
                 .join(&options.profile.dir)
                 .join("objects/cranelift"),
-            identity: crate::build::compiler_fingerprint(),
-        }
+            crate::build::compiler_fingerprint(),
+        )
     })
 }
 

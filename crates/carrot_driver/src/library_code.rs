@@ -440,6 +440,39 @@ impl Libraries<'_> {
                 }
             };
             let object = dir.path.join(if platform::windows() { "library.obj" } else { "library.o" });
+            // The archive key contains the full source hash; member keys instead include the
+            // exact per-unit bitcode. A stable *link-local* namespace lets unrelated units
+            // survive a private-body edit. Duplicate names keep their unique archive prefix.
+            let duplicate = layers.iter().enumerate().any(|(i, other)| i != index && other.package == layer.package);
+            let share = !duplicate
+                && (index > 0 || std::env::var_os("CARROT_STD").is_some())
+                && carrot_codegen::direct_archives_requested()
+                && !library::make_bundle()
+                && std::env::var_os("CARROT_STD_CACHE_DIR").is_none();
+            // Naming must not depend on writable cache availability: a shipped archive and a
+            // source build under another installation must remain reproducible.
+            let namespace = if duplicate {
+                stem.clone()
+            } else {
+                library::file_stem(
+                    &layer.package,
+                    &hash_parts(["archive-namespace-v1", &layer.package, &layer.interface]),
+                )
+            };
+            let object_cache = share
+                .then(|| {
+                    let root = cache_destination("archive-members-v1").ok()?;
+                    let package_key = carrot_sha256::hex(layer.package.as_bytes());
+                    let identity = hash_parts([
+                        "archive-member-v1",
+                        fingerprint.as_str(),
+                        flags.as_str(),
+                        cpu,
+                        carrot_tir::target::current().triple(),
+                    ]);
+                    Some(carrot_codegen::ObjectCache::archive_members(root.join(&package_key[..16]), identity))
+                })
+                .flatten();
             let options = carrot_codegen::Options {
                 opt_level: opts.opt_level,
                 target_cpu: opts.target_cpu,
@@ -448,7 +481,8 @@ impl Libraries<'_> {
                 jobs: opts.jobs,
                 library_code: LibraryCode::Build { checking, layer: before.len() },
                 library_functions: functions,
-                local_prefix: format!("carrot.lib.{stem}"),
+                local_prefix: format!("carrot.lib.{namespace}"),
+                object_cache,
                 ..Default::default()
             };
             let defines: HashSet<String> = carrot_codegen::library_defines(&program, &options).into_iter().collect();

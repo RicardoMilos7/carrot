@@ -2827,7 +2827,7 @@ fn write_executable(
         // build does.
         return emit(output, None, None);
     };
-    let objects = carrot_codegen::ObjectCache { dir: plan.objects.clone(), identity: build::compiler_fingerprint() };
+    let objects = carrot_codegen::ObjectCache::new(plan.objects.clone(), build::compiler_fingerprint());
     if let Err(code) = emit(&staged, Some(objects), warnings.is_empty().then_some(&plan)) {
         let _ = std::fs::remove_file(&staged);
         return Err(code);
