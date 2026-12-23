@@ -1357,7 +1357,11 @@ priv fn bind_candidates(host: str, port: u16): Result<List<SocketAddr>, IoError>
 
 // Runtime uses bits 0..15 as the network port, bit 16 selects AF_INET6 for getaddrinfo.
 priv fn resolved_port(host: str, port: u16): i32 {
-    if host.contains(":") {
+    socket_port(port, host.contains(":"))
+}
+
+priv fn socket_port(port: u16, v6: bool): i32 {
+    if v6 {
         65536 + (port as i32)
     } else {
         port as i32
@@ -1402,7 +1406,8 @@ priv fn parse_v4(text: str): Option<Ipv4Addr> {
     Option.Some(Ipv4Addr.new(octets[0], octets[1], octets[2], octets[3]))
 }
 
-/// Splits `host:port` at the last colon. An empty host is the wildcard address for `bind`.
+/// Splits an unbracketed host or validated bracketed IPv6 endpoint from its ASCII port.
+/// An empty host is the wildcard address for `bind`.
 priv fn split_addr(text: str): Option<(str, u16)> {
     let mut start: usize = 0
     let at = if text.len() > 0 && text.as_bytes()[0] == 91 {
@@ -1431,18 +1436,15 @@ priv fn split_addr(text: str): Option<(str, u16)> {
         return Option.None
     }
     let port_text = text[at + 1..text.len()]
-    if port_text.len() == 0 {
+    if port_text.len() == 0 || port_text.len() > 5 {
         return Option.None
     }
     let mut port: u32 = 0
-    let mut digits: usize = 0
-    for c in port_text.chars() {
-        let d = c as u32
-        if d < 48 || d > 57 || digits >= 5 {
+    for d in port_text.bytes() {
+        if d < 48 || d > 57 {
             return Option.None
         }
-        port = port * 10 + (d - 48)
-        digits = digits + 1
+        port = port * 10 + (d - 48) as u32
     }
     if port > 65535 {
         return Option.None
@@ -2217,22 +2219,23 @@ UdpSocket {
             Option.Some(pair) => pair,
             Option.None => return Result.Err(net_invalid("send", addr)),
         }
-        if host.contains(":") || Ipv4Addr.parse(host).is_some() {
-            return self.send_number(data, addr, host, port)
+        let v6 = addr.as_bytes()[0] == 91
+        if v6 || Ipv4Addr.parse(host).is_some() {
+            return self.send_number(data, addr, host, socket_port(port, v6))
         }
         let family = self.local_addr()?.ip_addr().is_v6()
         let found = lookup_host(host, port)?
         for address in found.iter() {
             if address.ip_addr().is_v6() == family {
-                return self.send_number(data, addr, address.host_text().as_str(), port)
+                return self.send_number(data, addr, address.host_text().as_str(), socket_port(port, family))
             }
         }
         Result.Err(net_invalid("send", addr))
     }
 
-    priv fn send_number(&self, data: [u8], addr: str, host: str, port: u16): Result<usize, IoError> {
+    priv fn send_number(&self, data: [u8], addr: str, host: str, runtime_port: i32): Result<usize, IoError> {
         unsafe {
-            let n = __net_send_to(self.fd, data, host, resolved_port(host, port))
+            let n = __net_send_to(self.fd, data, host, runtime_port)
             if n >= 0 {
                 return Result.Ok(n as usize)
             }
@@ -2392,6 +2395,14 @@ priv fn ipv6_missing(failure: &IoError): bool {
     match failure.os_code() {
         Option.Some(code) => code == 97 || code == 99 || code == 47 || code == 49 || code == 10047 || code == 10049,
         Option.None => false,
+    }
+}
+
+test "numeric socket ports accept at most five ASCII digits on both families" {
+    assert_eq(SocketAddr.parse("127.0.0.1:00080").unwrap().port(), 80)?
+    assert_eq(SocketAddr.parse("[::1]:65535").unwrap().port(), 65535)?
+    for bad in ["127.0.0.1:", "127.0.0.1:000080", "127.0.0.1:65536", "127.0.0.1:𑁦", "[::1]:２", "[::1]:80a"] {
+        assert(SocketAddr.parse(bad).is_err())?
     }
 }
 
