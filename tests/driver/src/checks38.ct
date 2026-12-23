@@ -615,6 +615,41 @@ fn check_static38(checker: &mut Checker, carrot: str, work: str) {
     checker.check(clean.stdout.contains("\"stage\":\"optimized-llvm\""), "missing optimized profile")
     checker.check(clean.stdout.contains("\"stack_spills\":null"), "uncollected spills must be null")
     checker.check(clean.stdout.contains("carrot.probe"), "missing per-function profile")
+    // Compare the same entry in three states. The empty body has no guard; the indexed/dividing
+    // body has at least one. Do not pin a numeric LLVM optimization result across toolchains.
+    let input = format("{}/prior-checks.json", work)
+    let no_envs = List<String>.new()
+    let mut comparing = args.clone()
+    comparing.push("--baseline".to_string())
+    comparing.push(input.clone())
+    comparing.push("--max-extra-checks=0".to_string())
+    write_text(input.as_str(), clean.stdout.as_str())
+    let equal = run_command(carrot, &comparing, work, &no_envs, "", 120)
+    checker.check(
+        equal.code == Option.Some(0) && equal.stdout.contains("\"baseline_delta\""),
+        "an unchanged report must satisfy a zero-increase budget",
+    )
+    let fixture = format("{}/static.ct", work)
+    write_text(fixture.as_str(), "fn main() {{}}\n")
+    let fewer = run_command(carrot, &comparing, work, &no_envs, "", 120)
+    checker.check(
+        fewer.code == Option.Some(0) && fewer.stdout.contains("\"checks\":-"),
+        "removed sites must be reported as a negative delta, not a budget violation",
+    )
+    let empty = run_command(carrot, &args, work, &no_envs, "", 120)
+    write_text(input.as_str(), empty.stdout.as_str())
+    write_text(fixture.as_str(), embed("programs/prof_static_checks.txt"))
+    let more = run_command(carrot, &comparing, work, &no_envs, "", 120)
+    checker.check(
+        more.code == Option.Some(1) && more.stderr.contains("static check regression"),
+        "a positive increase must fail the relative budget",
+    )
+    comparing.push("--release".to_string())
+    let different = run_command(carrot, &comparing, work, &no_envs, "", 120)
+    checker.check(
+        different.code == Option.Some(2) && different.stderr.contains("matching --static --json report"),
+        "different profiles must not yield a misleading delta",
+    )
     args.push("--max-checks=0".to_string())
     let limited = run_command(carrot, &args, work, &List<String>.new(), "", 120)
     checker.check(limited.code == Option.Some(1), "zero check budget must fail")

@@ -432,7 +432,13 @@ Use `carrot build --profile <name> -v` to see the level used by each unit.
 Use `carrot profile --static app.ct --json -o checks.json` to see which compiled functions still contain
 bounds, overflow, division or shift failure paths. This mode does **not** run the app. Add `--release` for the
 release pipeline, or `--max-checks 12` to fail a CI step above twelve surviving panic/check sites.
-Keep the target and profile identical when comparing. Zero sites in a function is not a proof of panic freedom:
+
+Save a comparison point with `carrot profile --static app.ct --json -o before.json`. After your change,
+`carrot profile --static app.ct --baseline before.json --max-extra-checks 0` allows fewer or the same
+number of checks, but exits unsuccessfully if the total increased. Use the same entry point; mismatched
+features, target or profile are rejected. Add `--json` to see which categories changed.
+
+Zero sites in a function is not a proof of panic freedom:
 indirect calls and platform runtime routines are not analyzed. Spills without backend evidence appear as null.
 
 

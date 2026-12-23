@@ -26,12 +26,13 @@ host need reproduction on an idle machine before making general performance prom
 | Same JSON workload vs main (combined changes) | Runtime CPU | 55.58 ms | 23.16 ms | [JSON raw pairs](../ascii-dispatch/README.md#json-reader) |
 | Edit one of 64 scalar helpers (optional Cranelift AOT backing on/off) | Codegen phase | 233.36 ms | 82.48 ms | [AOT fixture](../../docs/compiler-performance-1486.md#optional-aot-per-function-backing-2031) |
 | Same Cranelift edit/run | Whole CLI wall | 405.25 ms | 272.88 ms | [AOT fixture](../../docs/compiler-performance-1486.md#optional-aot-per-function-backing-2031) |
+| Reparse 126 generated built-in derives after an unrelated declaration edit | Parse phase | 42.58 ms | 27.00 ms | [Derive raw pairs](derive_cache/README.md) |
 
 [Stored-view and official package integration checks](ownership-acceptance.md) document separate native correctness
 and package type-check evidence.
 
 **Limits and negative results:** CTFE cold interpretation is not proven faster; the declaration fixture's body-check
-phase itself was 2.51 → 2.83 ms although far fewer bodies ran. The small allocation benchmark had unchanged measured
+phase itself was 2.51 → 2.83 ms although far fewer bodies ran. The derive-cache sample improves parsing but did not improve total wall time versus its immediate pre-derive checkpoint. The small allocation benchmark had unchanged measured
 RSS. The IPv4 compatibility fixture is provided [here](ipv4/README.md); do not infer Internet or IPv6 throughput from
 it. Retention and cache hits are not a speedup unless the corresponding elapsed or CPU benchmark supports that claim.
 The IR and native backend experiments remain guarded where a parity proof is unavailable.

@@ -825,48 +825,14 @@ pub(crate) fn write_report(
     Ok(out_path)
 }
 
-/// Report stable, countable IR sites without linking or executing the application.
-fn finish_static(path: &Path, json: bool, output: Option<&Path>, max: Option<u64>) -> Result<ExitCode, String> {
-    let report = std::fs::read_to_string(path).map_err(|e| format!("cannot read static profile: {e}"))?;
-    let parsed = carrot_lsp::json::Json::parse(&report)?;
-    let total = parsed.get("total");
-    let field =
-        |key| total.get(key).as_u32().map(u64::from).ok_or_else(|| format!("invalid static profile count `{key}`"));
-    let checks = field("checks")?;
-    let text = if json {
-        report
-    } else {
-        format!(
-            "Static profile: {checks} remaining panic/check sites ({} bounds, {} overflow, {} division, {} shift, {} other); {} drop-glue calls.\n",
-            field("bounds")?,
-            field("overflow")?,
-            field("division")?,
-            field("shift")?,
-            field("other_panics")?,
-            field("drop_calls")?
-        )
-    };
-    if let Some(output) = output {
-        std::fs::write(output, text).map_err(|e| format!("cannot write `{}`: {e}", output.display()))?;
-    } else {
-        print!("{text}");
-    }
-    if let Some(max) = max
-        && checks > max
-    {
-        eprintln!("static check budget exceeded: {checks} remaining sites (maximum {max})");
-        Ok(ExitCode::FAILURE)
-    } else {
-        Ok(ExitCode::SUCCESS)
-    }
-}
-
 /// Entry point for `carrot profile` (`spec/profile.md`, PF1).
 pub(crate) fn run(rest: &[String]) -> ExitCode {
     let mut target: Option<PathBuf> = None;
     let mut static_mode = false;
     let mut static_json = false;
     let mut max_checks = None;
+    let mut baseline: Option<PathBuf> = None;
+    let mut max_extra_checks = None;
     let mut sampling_flag = None;
     let mut freq: u32 = 999;
     let mut format = OutputFormat::Svg;
@@ -919,14 +885,24 @@ pub(crate) fn run(rest: &[String]) -> ExitCode {
                     static_json = true;
                 }
             }
-            "--max-checks" => {
+            "--baseline" => {
+                baseline = match next_val(key, &mut i) {
+                    Ok(path) if !path.is_empty() => Some(PathBuf::from(path)),
+                    Ok(_) => return crate::cli::usage_error("profile", "`--baseline` needs a JSON report path"),
+                    Err(c) => return c,
+                };
+            }
+            "--max-checks" | "--max-extra-checks" => {
                 let v = match next_val(key, &mut i) {
                     Ok(v) => v,
                     Err(c) => return c,
                 };
                 match v.parse::<u64>() {
-                    Ok(n) => max_checks = Some(n),
-                    Err(_) => return crate::cli::usage_error("profile", "`--max-checks` needs a nonnegative integer"),
+                    Ok(n) if key == "--max-checks" => max_checks = Some(n),
+                    Ok(n) => max_extra_checks = Some(n),
+                    Err(_) => {
+                        return crate::cli::usage_error("profile", &format!("`{key}` needs a nonnegative integer"));
+                    }
                 };
             }
             "--freq" => {
@@ -1044,8 +1020,14 @@ pub(crate) fn run(rest: &[String]) -> ExitCode {
         i += 1;
     }
 
-    if !static_mode && (static_json || max_checks.is_some()) {
-        return crate::cli::usage_error("profile", "`--json` and `--max-checks` require `--static`");
+    if !static_mode && (static_json || max_checks.is_some() || baseline.is_some() || max_extra_checks.is_some()) {
+        return crate::cli::usage_error(
+            "profile",
+            "`--json`, `--max-checks`, `--baseline` and `--max-extra-checks` require `--static`",
+        );
+    }
+    if max_extra_checks.is_some() && baseline.is_none() {
+        return crate::cli::usage_error("profile", "`--max-extra-checks` requires `--baseline` to compare against");
     }
     if static_mode && (sampling_flag.is_some() || !program_args.is_empty()) {
         return crate::cli::usage_error(
@@ -1145,7 +1127,16 @@ pub(crate) fn run(rest: &[String]) -> ExitCode {
         if let Err(code) = compile(&target, &dir.path, None, &options) {
             return code;
         }
-        return finish_static(&static_path, static_json, output.as_deref(), max_checks).unwrap_or_else(|msg| {
+        return crate::static_profile::finish(
+            &static_path,
+            &options,
+            static_json,
+            output.as_deref(),
+            max_checks,
+            baseline.as_deref(),
+            max_extra_checks,
+        )
+        .unwrap_or_else(|msg| {
             eprintln!("error: {msg}");
             ExitCode::from(2)
         });

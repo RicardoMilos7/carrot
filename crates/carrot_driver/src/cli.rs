@@ -1660,6 +1660,8 @@ fn profile_cmd() -> Command {
                 flag("static", "Report remaining safety sites in optimized LLVM IR without running the program"),
                 flag("json", "Write the versioned static profile as JSON (requires --static)"),
                 option("max-checks", "count", "Fail if the static profile has more remaining panic/check sites"),
+                option("baseline", "report.json", "Compare static site counts with a saved --static --json report"),
+                option("max-extra-checks", "count", "Fail above this increase in remaining checks over --baseline"),
                 option("freq", "hz", "Sampling frequency in Hz (default 999, range 1..=100000)"),
                 option("format", "fmt", "Output format: svg (default), folded, speedscope, or pprof"),
                 option("output", "file", "Output file path (short: -o)").short('o'),

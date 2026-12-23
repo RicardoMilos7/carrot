@@ -53,6 +53,7 @@ mod rust_interop;
 mod sanitize;
 mod scripts;
 mod serve;
+mod static_profile;
 mod targets;
 mod test_runner;
 mod timings;

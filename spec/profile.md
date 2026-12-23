@@ -121,3 +121,12 @@ are excluded; generated entry and glue routines appear as generated code. Drop-g
 separately. Stack spills and backend optimization remarks remain null when not collected; an LLVM
 `alloca` is not a register spill. `--max-checks` exits 1 if the measured total exceeds the limit, after
 writing the report. Ordinary code generation contains no profile metadata or counters for this mode.
+
+To compare two revisions, save the first report (`carrot profile --static app.ct --json -o before.json`).
+After editing or changing compilers, run `carrot profile --static app.ct --baseline before.json --max-extra-checks 0`.
+The report gives the signed change in remaining check sites. In JSON, `baseline_delta` includes separate changes
+for bounds, overflow, division, shifts, other panics, total checks and calls to drop glue. Unavailable spills
+aren't compared as zero. A threshold of zero permits equal or fewer checks; the relative and absolute budgets
+can be combined. Target triples, feature selections, and effective build settings (including package overrides) must match.
+Use the same source entry in both revisions. Malformed or mismatched reports are errors, not a new
+zero baseline. Do not write the comparison to its own input baseline.
