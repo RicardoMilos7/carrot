@@ -3,14 +3,18 @@ use carrot_lsp::json::Json;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
+        // The clock alone repeats: macOS counts microseconds, and the tests start together.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let count = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let base = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
-        let path = base.join(format!("carrot-daemon-{}-{nonce}", std::process::id()));
+        let path = base.join(format!("carrot-daemon-{}-{nonce}-{count}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         // macOS /tmp and Windows short-name temporary directories may be aliases. A normal
         // (non-verbatim) path to the *actual* source must reach the service so a fallback cannot
