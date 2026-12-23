@@ -113,7 +113,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
             "-O" => {
                 let value = match inline {
                     Some(value) => value.to_string(),
-                    None => rest.next().cloned().ok_or("`-O` needs an optimization level from 0 to 3")?,
+                    None => rest.next().cloned().ok_or("`-O` needs an optimization level (0, 1, 2, 3, s, or z)")?,
                 };
                 crate::profile::set_opt_level(&mut parsed.opt_level, crate::profile::parse_opt_level(&value)?)?;
             }

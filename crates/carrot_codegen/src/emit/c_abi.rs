@@ -375,16 +375,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let f = &self.program.functions[id];
         let params: Vec<_> = f.params.iter().map(|p| f.locals[p.0].ty.clone()).collect();
         let abi = self.c_abi(&params, &f.ret, false);
-        let library_owned = self.library_owned.get(id).copied().unwrap_or(false);
-        let other_unit = self.partition.and_then(|(plan, unit)| (plan.owner[id] != Some(unit)).then_some(unit));
-        // A public `c fn` has one plain C symbol; its owner unit emits the wrapper for every unit.
-        // A private callback only needs an address in the unit taking it, so a non-owner unit gets its own
-        // local wrapper instead of waiting for an owner unit that may never take the callback's address.
-        let name = match (f.exported, library_owned, other_unit) {
-            (true, _, _) => f.name.clone(),
-            (false, false, Some(unit)) => format!("carrot.c.callback.{}.u{}", f.name, unit),
-            _ => format!("carrot.c.callback.{}", f.name),
-        };
+        let other_unit = self.partition.is_some_and(|(plan, unit)| plan.owner[id] != Some(unit));
+        // A public export has one strong owner in the final program. For a private callback the
+        // address may be taken in any executable/archive member, including in a consumer that
+        // only sees the Carrot body's declaration. Give every user an identical weak thunk,
+        // named for the logical function (not the unit). The linker coalesces them to one address.
+        let name = if f.exported { f.name.clone() } else { format!("carrot.c.callback.{}", f.name) };
         let export =
             self.module.get_function(&name).unwrap_or_else(|| self.module.add_function(&name, abi.function, None));
         self.c_declaration_attrs(export, &params, &f.ret, false);
@@ -397,11 +393,23 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if f.exported && matches!(self.library_code, crate::LibraryCode::Build { .. }) {
             return Ok(export);
         }
-        if library_owned || export.count_basic_blocks() > 0 {
+        if export.count_basic_blocks() > 0 {
             return Ok(export);
         }
-        if f.exported && other_unit.is_some() {
+        if f.exported && other_unit {
             return Ok(export);
+        }
+        if !f.exported {
+            let global = export.as_global_value();
+            // WeakODR (rather than discardable LinkOnceODR): in the legacy split the selected
+            // owner may have no local references even when a different member takes the address.
+            global.set_linkage(inkwell::module::Linkage::WeakODR);
+            global.set_visibility(inkwell::GlobalVisibility::Hidden);
+            if self.windows {
+                let group = self.module.get_or_insert_comdat(&name);
+                group.set_selection_kind(inkwell::comdat::ComdatSelectionKind::Any);
+                global.set_comdat(group);
+            }
         }
         let b = self.cx.create_builder();
         b.position_at_end(self.cx.append_basic_block(export, "entry"));

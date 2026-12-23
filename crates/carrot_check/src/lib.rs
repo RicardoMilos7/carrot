@@ -4,6 +4,8 @@
 
 mod borrows;
 pub mod cpu;
+mod effects;
+mod liveness;
 mod moves;
 mod origins;
 pub mod wasm;
@@ -103,6 +105,37 @@ impl Outcome {
     }
 }
 
+/// Whether code that holds a value of this type can store a view through it, into storage the value does not own: it
+/// reaches a `&mut` place that can hold views, or a closure that keeps what it is given (memory-rules.md, RF5a).
+pub(crate) fn can_store_view(defs: TypeDefs, ty: &carrot_tir::Ty) -> bool {
+    use carrot_tir::Ty;
+    fn go(defs: TypeDefs, ty: &Ty, seen: &mut Vec<(bool, usize)>) -> bool {
+        match ty {
+            Ty::Ref { mutable: true, inner } if inner.is_second_class() => true,
+            Ty::Ref { inner, .. } | Ty::Slice(inner) | Ty::Array(inner, _) | Ty::Heap(inner, _) | Ty::CPtr(inner) => {
+                go(defs, inner, seen)
+            }
+            Ty::Tuple(items) => items.iter().any(|t| go(defs, t, seen)),
+            Ty::Struct(adt) if adt.second_class => {
+                let key = (true, adt.id);
+                !seen.contains(&key) && {
+                    seen.push(key);
+                    defs.structs[adt.id].fields.iter().any(|f| go(defs, &f.ty, seen))
+                }
+            }
+            Ty::Enum(adt) if adt.second_class => {
+                let key = (false, adt.id);
+                !seen.contains(&key) && {
+                    seen.push(key);
+                    defs.enums[adt.id].variants.iter().flat_map(|v| &v.fields).any(|f| go(defs, &f.ty, seen))
+                }
+            }
+            _ => ty.closure_retains_views(),
+        }
+    }
+    go(defs, ty, &mut Vec::new())
+}
+
 /// What a caller knows from an earlier run of [`check_bodies_reusing`] on the same program: a program whose
 /// signatures, types, and function and closure numbering are those of that run, and in which only some bodies may
 /// differ.
@@ -135,6 +168,7 @@ pub struct Run {
 /// functions, and computed for the rest, which gives the fixpoint a full run gives (`origins::fixpoint`).
 pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut earlier: Option<Earlier<'_>>) -> Run {
     let Bodies { functions, closures, consts, structs, enums, signatures, any_ifaces } = bodies;
+    let defs = TypeDefs { structs, enums };
     let checked: Vec<usize> = functions.made().filter(|(_, f)| to_check(f)).map(|(i, _)| i).collect();
     let open: Vec<usize> = (0..closures.len()).filter(|&c| to_check(&closures[c].func)).collect();
     let keep = earlier.is_some();
@@ -194,7 +228,7 @@ pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut ear
     let replay: Vec<Option<&[origins::Summary]>> = (0..checked.len())
         .map(|k| replayed[k].then(|| fn_before[k].as_ref().map(|b| b.summaries.as_slice())).flatten())
         .collect();
-    let histories = origins::fixpoint(signatures, functions, &checked, &replay);
+    let histories = origins::fixpoint(signatures, functions, &checked, &replay, defs);
     for &i in &checked {
         functions[i].ret_origins = signatures[i].ret_origins.clone();
     }
@@ -203,8 +237,18 @@ pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut ear
         Some(e) => checked
             .iter()
             .map(|&i| {
-                let now = (&signatures[i].ret_origins, signatures[i].ret_through);
-                (i, (e.summary)(i).is_some_and(|(origins, through)| (&origins, through) == now))
+                let now = (
+                    &signatures[i].ret_origins,
+                    signatures[i].ret_through,
+                    &signatures[i].view_stores,
+                    &signatures[i].borrow_accesses,
+                );
+                (
+                    i,
+                    (e.summary)(i).is_some_and(|(origins, through, stores, accesses)| {
+                        (&origins, through, &stores, &accesses) == now
+                    }),
+                )
             })
             .collect(),
         None => Default::default(),
@@ -218,7 +262,7 @@ pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut ear
 
     let mut origin_found = {
         let todo: Vec<usize> = fn_todo.iter().map(|&k| checked[k]).collect();
-        origins::report(signatures, functions, enums, &todo).into_iter()
+        origins::report(signatures, functions, &todo, defs).into_iter()
     };
     let mut fn_out: Vec<Outcome> = Vec::with_capacity(checked.len());
     for k in 0..checked.len() {
@@ -241,7 +285,6 @@ pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut ear
         })
         .collect();
 
-    let defs = TypeDefs { structs, enums };
     let moved = {
         let shared = (Env { defs, sigs: signatures, any_ifaces, functions }, &*closures);
         let fns = map(fn_todo.len(), |n| {
@@ -282,7 +325,7 @@ pub fn check_bodies_reusing(bodies: Bodies<'_>, diags: &mut Diagnostics, mut ear
             let mut diags = Diagnostics::default();
             let outer: Vec<_> = closure.captures.iter().map(|c| c.local).collect();
             let events = borrows::check(&closure.func, env, &outer, &mut diags);
-            origins::check_closure(&closure.func, env.sigs, &mut diags);
+            origins::check_closure(&closure.func, env.sigs, env.defs, &mut diags);
             (events, diags)
         });
         (fns, cls)

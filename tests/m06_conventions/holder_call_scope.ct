@@ -1,0 +1,14 @@
+//@ compile-fail
+
+struct Holder<V> { value: V }
+
+fn put<V>(slot: &mut Holder<V>, value: V) { slot.value = value }
+
+fn main() {
+    let mut holder = Holder<str> { value: "" }
+    {
+        let source = String.from("abc")
+        put(&mut holder, source.as_str()) //~ E0123
+    }
+    println(holder.value)
+}

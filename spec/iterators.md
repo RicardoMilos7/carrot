@@ -166,7 +166,7 @@ asks for it.
 | `min_by_key` / `max_by_key` `<K: Ord, F: FnMut(&T): K>(mut self, own f: F)` | `Option<T>` | the same, ordered by a key |
 | `try_fold<A, E, F: FnMut(A, T): Result<A, E>>(mut self, own init: A, own f: F)` | `Result<A, E>` | folds until `f` returns an `Result.Err`, which ends the fold and is returned; the rest of the items are not visited |
 | `try_for_each<E, F: FnMut(T): Result<(), E>>(mut self, own f: F)` | `Result<(), E>` | calls `f` on every item until it returns an `Result.Err` |
-| `to_list(mut self)` | `List<T>` | collects the remaining items; a chain over borrowed items gives a second-class list of views, which cannot be stored |
+| `to_list(mut self)` | `List<T>` | collects the remaining items; a list of borrowed items retains their source loans |
 | `collect<C: FromIterator<T>>(own self)` | `C` | builds any collection that implements `FromIterator<T>`; the expected type names `C` (IT17) |
 
 The lazy adapters and consumers of IT9, IT13, and the item-bound consumers below apply directly to any `Iterable` as
@@ -221,8 +221,7 @@ range, an array, a list, or a string can use `.rev()` directly (IT10), or `.iter
 
 **Several sources in one result (RT3a).** `zip` and `chain` return a chain over two views, so the return origin of a
 function is a set of parameters, not one (`memory-rules.md`, RT3a): the result of a call derives from the storage of
-each argument in the set, and both stay borrowed while the result is live. A result that is a view itself (`&T`,
-`str`, `[T]`, or an `Option` of one) still derives from exactly one parameter (RT3). An adapter that takes `own` iterators
+each argument in the set, and both stay borrowed while the result is live. A result that is a view itself (`&T`, `str`, `[T]`, or an `Option` of one) may also have an inferred origin set (RT3). An adapter that takes `own` iterators
 as arguments is not rejected by the exclusivity rule when its receiver is a chain computed in the same call, so
 `xs.iter().zip(xs.iter().skip(1))` is allowed: both are shared views of the same list.
 
@@ -366,10 +365,8 @@ evaluates `r` once and has the same no-overflow behavior.
 
 **IT12 Second-class chains.** A chain borrows its source: its adapter types are generic instances parameterized by
 the source's view type (and a closure may be second-class too), so the chain is second-class (`memory-rules.md`,
-SC3). It may be a local, a parameter, a temporary, or an argument; it cannot be a struct field, an enum payload, a
-`List`/`Map`/`Heap` element, or a `const` (E0120), and a chain over a temporary cannot be stored in a local (E0123).
-Returning a chain from a function is allowed when it derives from view-typed parameters (RT2): from exactly one for
-`iter()`/`into_iter()` and most adapters, and from several for `zip` and `chain` (RT3a). The loans a chain holds last as long as the chain value
+SC3). A plain view-bearing adapter can be held under SC1–SC3; adapters containing borrowing closures also obey CL3. A chain
+over a temporary cannot outlive that temporary (E0123). Returning a chain derives its sources from the inferred origin set (RT2–RT3a). The loans a chain holds last as long as the chain value
 (CL7/RF2): while a chain over a collection is live and used, the collection cannot be written or moved.
 
 **IT15 Mutable iteration (issue #709).** A loop can write every element of a collection in place. Decisions:

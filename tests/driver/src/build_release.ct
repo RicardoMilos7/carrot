@@ -4,6 +4,7 @@ use std.thread
 
 use compress.gzip
 use crypto.{sha256}
+
 // Release packager (issues #452-#456, #1446): builds, smoke-tests, packages, and checksums one
 // Carrot compiler release archive. Successor to `tests/build_release.py`.
 
@@ -619,6 +620,7 @@ fn std_libraries_br(binary: str, stage: str, llvm_dll: str, target: str, package
     )
     write_text(format("{}/main.ct", work).as_str(), "fn main() {{\n    println(\"std\")\n}}\n")
     write_text(format("{}/main_test.ct", work).as_str(), "test \"std\" {{\n    assert_eq(1, 1)?\n}}\n")
+    // The seed must emit library archives even when this compiler can build a trivial main with Cranelift.
     // `ZERO_AR_DATE` keeps the time out of the archives macOS's `ar` writes.
     let envs = List<String>.from([
         format("CARROT_STD_CACHE_DIR={}", library_dir),
@@ -626,7 +628,11 @@ fn std_libraries_br(binary: str, stage: str, llvm_dll: str, target: str, package
         "ZERO_AR_DATE=1".to_string(),
     ])
     eprintln("compiling the standard library")
-    for line in ["build main.ct -o main", "build --release main.ct -o main", "test main_test.ct"] {
+    for line in [
+        "build --backend=llvm main.ct -o main",
+        "build --backend=llvm --release main.ct -o main",
+        "test main_test.ct",
+    ] {
         if !compile_libraries_br(compiler.as_str(), line, work.as_str(), &envs, 300) {
             return String.new()
         }
@@ -659,7 +665,11 @@ fn std_libraries_br(binary: str, stage: str, llvm_dll: str, target: str, package
     let mut bundle_envs = bundle_env_br(stage, packages)
     eprintln("compiling the official packages ({} workers)", workers)
     if workers == 1 {
-        for line in ["build bundle.ct -o bundle", "build --release bundle.ct -o bundle", "test bundle_test.ct"] {
+        for line in [
+            "build --backend=llvm bundle.ct -o bundle",
+            "build --backend=llvm --release bundle.ct -o bundle",
+            "test bundle_test.ct",
+        ] {
             if !compile_libraries_br(compiler.as_str(), line, work.as_str(), &bundle_envs, 3600) {
                 return String.new()
             }
@@ -692,14 +702,20 @@ fn std_libraries_br(binary: str, stage: str, llvm_dll: str, target: str, package
     let optimized = thread.spawn(|| {
         compile_libraries_br(
             release_compiler.as_str(),
-            "build --release bundle.ct -o bundle",
+            "build --backend=llvm --release bundle.ct -o bundle",
             release_work.as_str(),
             &release_envs,
             3600,
         )
     })
     let checked =
-        compile_libraries_br(compiler.as_str(), "build bundle.ct -o bundle", work.as_str(), &bundle_envs, 3600)
+        compile_libraries_br(
+            compiler.as_str(),
+            "build --backend=llvm bundle.ct -o bundle",
+            work.as_str(),
+            &bundle_envs,
+            3600,
+        )
         && compile_libraries_br(compiler.as_str(), "test bundle_test.ct", work.as_str(), &bundle_envs, 3600)
     // Always reap the optimized subprocess before the staging directory can be dropped, even on failure.
     let optimized_ok = optimized.join()

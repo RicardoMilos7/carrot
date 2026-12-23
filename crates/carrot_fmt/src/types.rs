@@ -35,6 +35,11 @@ impl Fmt<'_> {
                         parts.push(space());
                         parts.push(self.ty()?);
                     }
+                    while self.at(&TokenKind::Plus)
+                        && matches!(self.nth(1), TokenKind::Ident(marker) if marker == "Send" || marker == "Sync")
+                    {
+                        parts.extend([space(), self.tok_doc(), space(), self.tok_doc()]);
+                    }
                     return Ok(concat(parts));
                 }
                 self.type_path()

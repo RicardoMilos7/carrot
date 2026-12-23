@@ -9,7 +9,7 @@
 //! with it, and an error must disappear when its cause does.
 //!
 //! `CARROT_EQUIV_FILES` and `CARROT_EQUIV_STEPS` scale the run (default 12 programs of 5 edits; CI runs more in
-//! release).
+//! release). A release harness uses the optimized Carrot profile, including its overflow and assertion policy.
 
 use carrot_query::{Analysis, Db, Options};
 use std::fmt::Write as _;
@@ -168,7 +168,14 @@ fn scaled(name: &str, default: usize) -> usize {
 fn an_edited_database_answers_like_a_fresh_one() {
     let files = scaled("CARROT_EQUIV_FILES", 12);
     let steps = scaled("CARROT_EQUIV_STEPS", 5);
-    let options = Options::default();
+    // The optimized harness should exercise Carrot's actual release semantics too, rather than
+    // only running a faster Rust binary that still tests dev-profile assertions and overflow.
+    let options = if cfg!(debug_assertions) {
+        Options::default()
+    } else {
+        carrot_tir::profile::set("release");
+        Options { release: true, debug_assertions: false, overflow_checks: false, ..Options::default() }
+    };
     let dir = std::env::temp_dir().join(format!("carrot-equiv-{}", std::process::id()));
     let keeping = Options { keep_in: Some(dir.join("app.ctincr")), ..options.clone() };
     for (n, path) in corpus(files).iter().enumerate() {

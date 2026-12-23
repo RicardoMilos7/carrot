@@ -532,6 +532,7 @@ pub(super) fn build(
     doc: &[usize],
     tests: &[super::Planned],
     options: &CompileOptions,
+    backend: (Option<crate::dev_backend::Backend>, bool),
     jobs: Option<usize>,
     stream: Option<&super::report::Stream>,
 ) -> Result<Vec<(usize, Built)>, ExitCode> {
@@ -544,7 +545,7 @@ pub(super) fn build(
         let super::Run::Doc(example) = &tests[plan_index].case.run else {
             unreachable!("a doc index points at a doc test")
         };
-        let built = build_one(root, plan_index, example, options, per_compile)?;
+        let built = build_one(root, plan_index, example, options, per_compile, backend)?;
         // A decided test never starts a process, so its two events are emitted here; one that will run reports its
         // start when the runner starts the process.
         if let (Some(stream), Built::Done(outcome)) = (stream, &built) {
@@ -643,6 +644,7 @@ fn build_one(
     example: &DocExample,
     options: &CompileOptions,
     per_compile: usize,
+    backend: (Option<crate::dev_backend::Backend>, bool),
 ) -> Result<Built, ExitCode> {
     let started = Instant::now();
     let dir = root.join("doc").join(format!("doctest-{slot}"));
@@ -675,7 +677,7 @@ fn build_one(
         jobs: per_compile,
         sanitize: options.sanitize,
         fuzz_target: None,
-        verbose: false,
+        verbose: backend.1,
     };
     let FrontEnd {
         loaded,
@@ -729,6 +731,13 @@ fn build_one(
     }
     let checked = checked.expect("no errors means checking produced a program");
     let exe = dir.join("program").with_extension(crate::platform::exe_extension());
+    if rust_libs.is_empty() && crate::dev_backend::try_doc(backend.0, &checked, &sources, &loaded, &exe, &doc_options)?
+    {
+        return Ok(Built::Exe(exe));
+    }
+    if backend.0 == Some(crate::dev_backend::Backend::Cranelift) {
+        return Err(crate::cli::usage_error("test", "explicit Cranelift doc tests cannot link Rust imports"));
+    }
     let libs = crate::library_code::Libraries { checked: &libraries, parsed: &parsed };
     crate::emit_program_cached(
         &checked,

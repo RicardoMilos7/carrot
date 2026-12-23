@@ -18,8 +18,7 @@ and reference types (`&T`, `&mut T`, RF6), which are allowed as parameters but u
 one idea cost every reader: a signature has to be read twice (convention and type), a returned view's origin rule
 (RT2) lists both, and the closure, `any`, and interface rules each repeat the convention table. The decision is to
 keep one spelling, the reference type, and make the bare parameter mean what a bare `let` means: the value is owned.
-This is the model a Rust reader already knows, minus lifetime annotations: references stay second-class, so the
-checker stays local to one function body (no lifetimes, no references in struct or enum fields).
+This is the model a Rust reader already knows, minus lifetime annotations: references now carry inferred origins (#2024), so the checker stays local to one function body plus summaries, with no lifetime annotations.
 
 ## The rules
 
@@ -50,14 +49,11 @@ receiver as the method declares, with no marker, as today (CV4): `c.bump()` borr
 place, `c.len()` borrows it shared, and `c.into_iter()` moves it. A receiver that is already a reference is reborrowed.
 An extension method (`fn List<T>.first(&self)`) and an interface method spell their receivers the same way.
 
-**BP5 No reference fields.** References stay second-class (SC1-SC3): a struct field, an enum payload, an array or
-collection element of a concrete type, and a `static` may not be a reference or a view (E0120), exactly as today. A
-generic type instantiated with a view (`Option<&T>`, `Chars<str>`) keeps the rules of SC3 and RT6. Nothing in this
-decision adds lifetime annotations, and the checker stays local to one function body.
-
-This is final for cursor-shaped code too (issue #1413): a lexer, a parser, or a pass over a table gets no lifetimes,
-no reference fields, and no new view type. It takes its input as a parameter and records positions as ids and spans.
-The generic instance of SC3 (`Cursor<str>`) stays as it is, a second-class value that cannot be stored.
+**BP5 Stored reference fields (#2024).** This rule supersedes the former no-stored-views decision in #1413 and #1074.
+References and views can be fields, enum payloads, or ordinary collection elements under SC1–SC3. A holder carries
+its inferred loans, and the sources remain borrowed until the last use of the holder or its derived views. C layout,
+shared/concurrent ownership, and other owned-only boundaries retain their restrictions. A cursor can store its input
+view directly, with no new syntax or lifetime annotation; offsets remain useful when positions need independent lifetimes.
 
 **BP6 `str` and `[T]`.** `str` and `[T]` are already borrowed view types: second-class, `Copy`, and written without
 `&` (RF4); `String` and `List<T>` (or an array) are the owned forms. They keep their spelling: `s: str` is a borrowed
@@ -68,9 +64,8 @@ argument does not move, and it stays the only implicit conversion. `std` APIs th
 read a sequence take `[T]`, as today; the migration rewrites a read-only `String` or `List<T>` parameter to `&String`
 or `&List<T>` mechanically, and narrowing such a signature to `str` or `[T]` is a separate, reviewed change.
 
-**BP7 Returned references.** The origin rule keeps its shape: a returned view must derive from exactly one parameter
-whose type is a reference or a view, or from `&self`/`&mut self` (RT1-RT6). An owned parameter (`x: T`, `self`) is
-dropped at return, so a view derived from one is E0122, as `own` is today.
+**BP7 Returned references.** The inferred origin set may include static data and multiple input views, including views held by aggregates (RT1–RT6).
+Storage owned by a by-value parameter (`x: T`, `self`) is dropped at return, so returning a view into that storage is E0122.
 
 **BP8 Generic code.** A type parameter follows the same rules: `fn first<T>(xs: &List<T>): &T` borrows,
 `fn keep<T>(x: T)` owns. A bound's methods are called with the receivers BP4 gives them.

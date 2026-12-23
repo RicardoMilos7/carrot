@@ -727,7 +727,7 @@ struct Point { x: i32 }
         let Item::Fn(apply) = &file.items[0] else { unreachable!() };
         let ParamKind::Named { ty, .. } = &apply.params[0].kind else { unreachable!() };
         assert!(
-            matches!(&ty.kind, TypeKind::Fn { kind: FnKind::Fn, params, ret } if params.len() == 1 && ret.is_some())
+            matches!(&ty.kind, TypeKind::Fn { kind: FnKind::Fn, params, ret, .. } if params.len() == 1 && ret.is_some())
         );
         let Item::Fn(twice) = &file.items[1] else { unreachable!() };
         assert!(matches!(

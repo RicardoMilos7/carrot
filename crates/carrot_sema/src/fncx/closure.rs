@@ -15,6 +15,8 @@ pub(super) struct OuterLocal {
     ty: Ty,
     mutable: bool,
     kind: LocalKind,
+    source: Option<std::rc::Rc<[Span]>>,
+    call_kind: Option<FnKind>,
 }
 
 /// The state of one closure body being checked: where captures come from, which ones were found, and whether the
@@ -35,6 +37,56 @@ pub(super) struct CaptureCx {
 }
 
 impl FnCx<'_> {
+    /// An owning use is discovered from the resolved parameter/field type, not from a spelling such as
+    /// "spawn". A nested call on the same variable through a borrowed Fn bound therefore stays a borrow.
+    pub(super) fn require_owned_local(&self, value: &tir::Expr, at: Span) {
+        let Some(plan) = &self.capture_plan else { return };
+        // A literal in an immediate owning position was checked with that expectation already.
+        if !matches!(value.kind, tir::ExprKind::Closure { .. }) {
+            self.visit_callback_sources(value, &mut |source| {
+                plan.borrow_mut().entry(source).or_insert(at);
+            });
+        }
+    }
+
+    /// Origins of the *value* (never the condition, pattern guard or an earlier statement).
+    /// A choice between two callback environments must promote both, without promoting unrelated callbacks.
+    pub(super) fn visit_callback_sources(&self, value: &tir::Expr, visit: &mut impl FnMut(Span)) {
+        use tir::ExprKind as K;
+        if !matches!(value.ty, Ty::Fn { .. }) {
+            return;
+        }
+        match &value.kind {
+            K::Local(id) => {
+                if let Some(sources) = self.closure_sources.get(id) {
+                    for &source in sources.iter() {
+                        visit(source);
+                    }
+                }
+            }
+            K::Closure { .. } => visit(value.span),
+            K::Block(b) => {
+                if let Some(tail) = &b.tail {
+                    self.visit_callback_sources(tail, visit);
+                }
+            }
+            K::If(_, yes, no) => {
+                if let Some(tail) = &yes.tail {
+                    self.visit_callback_sources(tail, visit);
+                }
+                if let Some(no) = no {
+                    self.visit_callback_sources(no, visit);
+                }
+            }
+            K::Match(_, arms) => {
+                for arm in arms {
+                    self.visit_callback_sources(&arm.body, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn open_closure_return(&self) -> bool {
         self.capture.as_ref().is_some_and(|capture| capture.open_return)
     }
@@ -70,6 +122,8 @@ impl FnCx<'_> {
         let ctx = self.capture.as_ref()?;
         let outer = ctx.outer.iter().find(|o| o.name == name)?;
         let outer_id = outer.id;
+        let source = outer.source.clone();
+        let call_kind = outer.call_kind;
         let ty = outer.ty.clone();
         if let Some(index) = ctx.parents.iter().position(|p| *p == outer_id) {
             let local = ctx.captures[index].local;
@@ -79,6 +133,18 @@ impl FnCx<'_> {
         let parent_kind = outer.kind;
         let move_captures = ctx.move_captures;
         let local = self.declare_capture(name, ty.clone(), mutable, parent_kind, move_captures, outer_id, span);
+        if let Some(kind) = call_kind {
+            self.call_kinds.insert(local, kind);
+        }
+        if let Some(source) = source {
+            if move_captures && let Some(plan) = &self.capture_plan {
+                let mut plan = plan.borrow_mut();
+                for &at in source.iter() {
+                    plan.entry(at).or_insert(span);
+                }
+            }
+            self.closure_sources.insert(local, source);
+        }
         Some(mk(tir::ExprKind::Local(local), ty, span))
     }
 
@@ -113,7 +179,7 @@ impl FnCx<'_> {
         self.locals[id.0].by_ref = !move_captures;
         let ctx = self.capture.as_mut().expect("a capture context is open");
         ctx.parents.push(parent);
-        ctx.captures.push(tir::Capture { local: id, mode, ty });
+        ctx.captures.push(tir::Capture { local: id, mode, ty, decided_by: None });
         id
     }
 
@@ -145,6 +211,8 @@ impl FnCx<'_> {
                     ty: local.ty.clone(),
                     mutable: local.mutable,
                     kind: local.kind,
+                    source: self.closure_sources.get(id).cloned(),
+                    call_kind: self.call_kinds.get(id).copied(),
                 });
             }
         }
@@ -162,7 +230,8 @@ impl FnCx<'_> {
         span: Span,
     ) -> tir::Expr {
         let expected = self.expected_closure(expect);
-        let move_captures = expected.as_ref().is_some_and(|(_, _, own)| *own);
+        let deciding_use = self.capture_plan.as_ref().and_then(|p| p.borrow().get(&span).copied());
+        let move_captures = deciding_use.is_some() || expected.as_ref().is_some_and(|(_, _, own)| *own);
         let arity_ok = expected.as_ref().is_none_or(|(sig, _, _)| sig.params.len() == params.len());
 
         // Parameter types: written, or from the expected signature.
@@ -253,6 +322,7 @@ impl FnCx<'_> {
             self.sources,
             self.fn_name.clone(),
         );
+        child.capture_plan = self.capture_plan.clone();
         child.subst = subst;
         child.bounds = bounds;
         // The variable of an unrolled reflection loop stands for one item while compiling, so the closure reads the
@@ -349,7 +419,9 @@ impl FnCx<'_> {
         let usage = analyze(&block, &ctx.captures, child.globals);
         let mut modes = Vec::new();
         for (i, _) in ctx.captures.iter().enumerate() {
-            modes.push(if ctx.move_captures {
+            modes.push(if ctx.move_captures && usage.written_in_record[i] {
+                CaptureMode::MoveMut
+            } else if ctx.move_captures {
                 CaptureMode::Move
             } else if usage.mutated[i] {
                 CaptureMode::BorrowMut
@@ -362,7 +434,7 @@ impl FnCx<'_> {
             .captures
             .iter()
             .enumerate()
-            .any(|(i, c)| modes[i] == CaptureMode::Move && usage.moved[i] && !child.globals.is_copy(&c.ty))
+            .any(|(i, c)| modes[i].owns() && usage.moved[i] && !child.globals.is_copy(&c.ty))
         {
             FnKind::FnOnce
         } else if usage.mutated.iter().any(|m| *m) {
@@ -381,14 +453,13 @@ impl FnCx<'_> {
         // remainder), while an `Fn`/`FnMut` body borrows them from the record for the call.
         for (i, capture) in ctx.captures.iter().enumerate() {
             let local = &mut child.locals[capture.local.0];
-            let owned = modes[i] == CaptureMode::Move && body_kind == FnKind::FnOnce;
+            let owned = modes[i].owns() && body_kind == FnKind::FnOnce;
             local.kind = if owned { LocalKind::OwnParam } else { LocalKind::BorrowedParam };
             local.by_ref = !owned;
         }
         // A closure is second-class when it borrows a place, and also when a moved-in capture is itself a view
         // (`str`, `&T`, a slice): the record then holds a pointer to storage it does not own (CL3).
-        let borrowed =
-            modes.iter().any(|m| *m != CaptureMode::Move) || ctx.captures.iter().any(|c| c.ty.is_second_class());
+        let borrowed = modes.iter().any(|m| !m.owns()) || ctx.captures.iter().any(|c| c.ty.is_second_class());
         // Whether the closure may move to another task: each capture it moves must be `Send`, each one it only reads
         // must be `Sync` (a shared view of it crosses), and each one it writes must be `Send` (an exclusive view).
         let send = ctx
@@ -399,7 +470,7 @@ impl FnCx<'_> {
                 let sync = *mode == CaptureMode::Borrow;
                 let why = child.globals.marker_violation(&c.ty, sync, &child.bounds)?;
                 let (how, name) = match mode {
-                    CaptureMode::Move => ("moves", "Send"),
+                    CaptureMode::Move | CaptureMode::MoveMut => ("moves", "Send"),
                     CaptureMode::Borrow => ("borrows", "Sync"),
                     CaptureMode::BorrowMut => ("borrows mutably", "Send"),
                 };
@@ -419,7 +490,54 @@ impl FnCx<'_> {
                 child.locals[c.local.0].name, c.ty
             ))
         });
-        let send = send.with_sync(sync_why);
+        let mut send = send.with_sync(sync_why);
+        send.sync_ok &= kind == FnKind::Fn;
+        // A read-only binding containing a view into an owned object is not a place to *store* an
+        // incoming view. Even an &mut File can change the file but not retain a borrowed buffer. If its
+        // reference slot can be rebound, or if the pointee itself holds views, keep the conservative effect.
+        send.retains_views = borrowed
+            && param_tys.iter().any(Ty::is_second_class)
+            && ctx.captures.iter().zip(&modes).enumerate().any(|(i, (c, mode))| {
+                if !c.ty.is_second_class() {
+                    return false;
+                }
+                // A wrapper that merely invokes a concrete callback inherits its checked effect.
+                // The callback may have a mutable environment (e.g. a counting sort key) without
+                // having anywhere to save the wrapper's input. Do not extend this proof to a
+                // captured callback used as a value, or to erased/potentially retaining callbacks.
+                if !usage.used_as_value[i] && matches!(c.ty, Ty::Fn { .. }) && !c.ty.closure_retains_views() {
+                    return false;
+                }
+                if matches!(mode, CaptureMode::Borrow | CaptureMode::Move) && !read_only_value_stores_views(&c.ty) {
+                    return false;
+                }
+                // Writing through a captured `&mut` leaves the slot of the reference alone (`to.write(data)`).
+                if matches!(mode, CaptureMode::Borrow | CaptureMode::Move) || !usage.written_in_record[i] {
+                    match &c.ty {
+                        Ty::Str => return false,
+                        Ty::Ref { inner, .. } | Ty::Slice(inner) => return inner.is_second_class(),
+                        _ => {}
+                    }
+                }
+                true
+            });
+        // Merely freeing a capture record never dereferences its borrowed fields. Only destructors of
+        // *owned* captures can do that. Keep this proof on the type so passing &mut F to a generic
+        // function does not make the loan live until the end of scope; unsafe replacements cannot be
+        // justified by borrowing an erased (potentially observing) closure as this precise type.
+        send.observes_drop = ctx
+            .captures
+            .iter()
+            .zip(&modes)
+            .any(|(c, mode)| mode.owns() && child.globals.defs().observes_views_on_drop(&c.ty));
+        send.held = ctx.captures.iter().zip(&modes).find_map(|(c, mode)| {
+            let name = &child.locals[c.local.0].name;
+            match mode {
+                _ if c.ty.is_second_class() => Some(format!("holds the view `{name}` of type `{}`", c.ty).into()),
+                CaptureMode::Borrow | CaptureMode::BorrowMut => Some(format!("borrows `{name}`").into()),
+                _ => None,
+            }
+        });
         let sig = FnSig { variadic: false, params: param_tys, ret: Box::new(ret_ty.clone()) };
         if let Some((_, expected_kind, _)) = &expected
             && !kind.at_least(*expected_kind)
@@ -436,12 +554,30 @@ impl FnCx<'_> {
             );
         }
 
+        // A stored closure can own the view value itself but not its referent. Diagnose at the user's
+        // closure, before a generic instantiation in std obscures which capture caused the escape.
+        let escaped_view = deciding_use.and_then(|site| {
+            let capture = ctx.captures.iter().find(|c| c.ty.is_second_class())?;
+            let name = &child.locals[capture.local.0].name;
+            child
+                .diags
+                .error(
+                    Code::CLOSURE_ESCAPES,
+                    span,
+                    format!("this closure cannot own the borrowed capture `{name}` of type `{}`", capture.ty),
+                )
+                .note(site, "this use requires an owned closure")
+                .help("capture an owned value instead of a view, or use a scoped callback");
+            Some(())
+        });
         let captures: Vec<tir::Capture> = ctx
             .captures
             .iter()
             .zip(&modes)
-            .map(|(c, mode)| tir::Capture { local: c.local, mode: *mode, ty: c.ty.clone() })
+            .map(|(c, mode)| tir::Capture { local: c.local, mode: *mode, ty: c.ty.clone(), decided_by: deciding_use })
             .collect();
+        let (mut block, mut locals) = (block, child.locals);
+        super::part_copies::copy_parts(&mut block, &mut locals, self.globals);
         let index = self.closures.borrow().len();
         let func = tir::Function {
             name: format!("closure.{index}"),
@@ -456,7 +592,7 @@ impl FnCx<'_> {
             memory_checked: false,
             no_const_conds: false,
             memory: Default::default(),
-            code: tir::Code::new(child.locals, block).into(),
+            code: tir::Code::new(locals, block).into(),
         };
         let closure =
             tir::Closure { name: func.name.clone(), span, kind, sig: sig.clone(), captures: captures.clone(), func };
@@ -466,15 +602,30 @@ impl FnCx<'_> {
             .parents
             .iter()
             .zip(&captures)
-            .map(|(parent, c)| tir::Capture { local: *parent, mode: c.mode, ty: c.ty.clone() })
+            .map(|(parent, c)| tir::Capture {
+                local: *parent,
+                mode: c.mode,
+                ty: c.ty.clone(),
+                decided_by: c.decided_by,
+            })
             .collect();
         // A closure with the wrong arity already reported E0004; giving it the expected type keeps the same
         // mistake from being reported again as a type mismatch by the enclosing position.
         let ty = match expect {
+            _ if escaped_view.is_some() => Ty::Error,
             Some(t @ Ty::Fn { .. }) if !arity_ok => t.clone(),
             _ => Ty::Fn { sig: std::sync::Arc::new(sig), kind, borrowed, send },
         };
         mk(tir::ExprKind::Closure { closure: index, captures: expr_captures }, ty, span)
+    }
+
+    fn value_call_sig(&self, callee: &tir::Expr) -> Option<(FnSig, FnKind)> {
+        let (sig, kind) = self.globals.fn_call_sig(&callee.ty, &self.bounds)?;
+        let effective = match &callee.kind {
+            tir::ExprKind::Local(id) => self.call_kinds.get(id).copied().unwrap_or(kind),
+            _ => kind,
+        };
+        Some((sig, effective))
     }
 
     /// Checks a call whose callee is a closure value. A callee whose type is a type parameter needs an `Fn`-family
@@ -536,7 +687,7 @@ impl FnCx<'_> {
                 span,
             );
         }
-        let Some((sig, kind)) = self.globals.fn_call_sig(&callee.ty, &self.bounds) else {
+        let Some((sig, kind)) = self.value_call_sig(&callee) else {
             let found = callee.ty.clone();
             if matches!(found, Ty::Param(_)) {
                 self.diags.error(
@@ -592,7 +743,7 @@ impl FnCx<'_> {
     /// are no AST arguments to check, so only the arity and the `FnMut` receiver rule apply (CL6).
     pub(super) fn closure_call_typed(&mut self, callee: tir::Expr, args: Vec<tir::Expr>, span: Span) -> tir::Expr {
         let callee = self.auto_deref(callee);
-        let Some((sig, kind)) = self.globals.fn_call_sig(&callee.ty, &self.bounds) else {
+        let Some((sig, kind)) = self.value_call_sig(&callee) else {
             self.diags.error(
                 Code::TYPE_MISMATCH,
                 span,
@@ -627,6 +778,9 @@ impl FnCx<'_> {
 struct Usage {
     moved: Vec<bool>,
     mutated: Vec<bool>,
+    written_in_record: Vec<bool>,
+    /// Seen outside the direct callee position of a closure call (including nested captures).
+    used_as_value: Vec<bool>,
 }
 
 /// Whether an expression is a capture of the closure being checked, by its root local.
@@ -642,8 +796,24 @@ fn capture_of(e: &tir::Expr, captures: &[tir::Capture]) -> Option<usize> {
 
 /// Walks the typed body once and records which captures it moves and which it writes. This is the sema-side
 /// classification that decides `Fn`/`FnMut`/`FnOnce`; the move checker later enforces the move rules themselves.
+fn writes_capture_storage(e: &tir::Expr) -> bool {
+    use tir::ExprKind as K;
+    match &e.kind {
+        K::Local(_) => true,
+        K::Field(base, _) | K::Index(base, _) | K::Deref(base) => writes_capture_storage(base),
+        // Writing through a pointer/reference changes its target, not the captured pointer.
+        // In particular a Copy raw pointer remains available in the enclosing frame.
+        _ => false,
+    }
+}
+
 fn analyze(block: &tir::Block, captures: &[tir::Capture], globals: &Globals) -> Usage {
-    let mut usage = Usage { moved: vec![false; captures.len()], mutated: vec![false; captures.len()] };
+    let mut usage = Usage {
+        moved: vec![false; captures.len()],
+        mutated: vec![false; captures.len()],
+        written_in_record: vec![false; captures.len()],
+        used_as_value: vec![false; captures.len()],
+    };
     walk_block(block, captures, globals, &mut usage);
     usage
 }
@@ -685,6 +855,7 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
     let mutated_place = |e: &tir::Expr, usage: &mut Usage| {
         if let Some(i) = capture_of(e, captures) {
             usage.mutated[i] = true;
+            usage.written_in_record[i] |= writes_capture_storage(e);
         }
     };
     match &e.kind {
@@ -705,7 +876,12 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
                 walk(value, captures, globals, usage, Mode::Move);
             }
         }
-        K::Local(_) => moved_place(e, globals, usage),
+        K::Local(_) => {
+            if let Some(i) = capture_of(e, captures) {
+                usage.used_as_value[i] = true;
+                usage.moved[i] |= mode == Mode::Move && !globals.is_copy(&e.ty);
+            }
+        }
         // The base may be a call: a user `Index`/`IndexMut` is lowered to one, and the call's conventions decide
         // whether the captured receiver is mutated (`spec/operators.md`, OP10).
         K::Field(base, _) | K::Deref(base) | K::PtrDeref(base) | K::DerefRef(base) => {
@@ -750,7 +926,9 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
             let sig = globals.sigs.get(f.0);
             for (i, a) in args.iter().enumerate() {
                 let param = sig.and_then(|s| s.params.get(i));
-                if param.is_some_and(|p| p.mut_param) {
+                // A `mut` parameter is marked at the call; an exclusive receiver (`out.push(x)`) is not, and
+                // writes the capture just the same (CL3).
+                if param.is_some_and(|p| p.exclusive && !p.own) {
                     mutated_place(a, usage);
                 }
                 let mode = if param.is_some_and(|p| p.own) { Mode::Move } else { Mode::Use };
@@ -763,7 +941,14 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
             if *kind == FnKind::FnMut {
                 mutated_place(callee, usage);
             }
-            walk(callee, captures, globals, usage, callee_mode);
+            if matches!(callee.kind, K::Local(_)) {
+                // Invoking a captured callback is not an alias/rebind/escape of its environment.
+                if let Some(i) = capture_of(callee, captures) {
+                    usage.moved[i] |= callee_mode == Mode::Move && !globals.is_copy(&callee.ty);
+                }
+            } else {
+                walk(callee, captures, globals, usage, callee_mode);
+            }
             for a in args {
                 walk(a, captures, globals, usage, Mode::Move);
             }
@@ -813,9 +998,14 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
             // borrow writes them. It may be called later, so any mutation is attributed to this body too.
             for c in inner {
                 if let Some(i) = captures.iter().position(|outer| outer.local == c.local) {
+                    usage.used_as_value[i] = true;
                     match c.mode {
+                        CaptureMode::MoveMut => usage.moved[i] = true,
                         CaptureMode::Move if !globals.is_copy(&c.ty) => usage.moved[i] = true,
-                        CaptureMode::BorrowMut => usage.mutated[i] = true,
+                        CaptureMode::BorrowMut => {
+                            usage.mutated[i] = true;
+                            usage.written_in_record[i] = true;
+                        }
                         _ => {}
                     }
                 }
@@ -1260,4 +1450,16 @@ pub(super) fn bound_hint(globals: &Globals, bounds: &[crate::generics::Bound]) -
         }),
         _ => None,
     })
+}
+
+/// Whether a view could be stored through a value that is itself only read: behind a reference or a slice to something
+/// that holds views. An array or a tuple that is only read offers no place of its own.
+fn read_only_value_stores_views(ty: &Ty) -> bool {
+    match ty {
+        Ty::Str => false,
+        Ty::Ref { inner, .. } | Ty::Slice(inner) => inner.is_second_class(),
+        Ty::Array(element, _) => read_only_value_stores_views(element),
+        Ty::Tuple(parts) => parts.iter().any(read_only_value_stores_views),
+        ty => ty.is_second_class(),
+    }
 }

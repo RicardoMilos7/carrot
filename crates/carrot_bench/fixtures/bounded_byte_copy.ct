@@ -1,0 +1,17 @@
+fn byte_at(index: usize, seed: u8): u8 {
+    let mut source: [u8; 256] = [17; 256]
+    let mut destination: [u8; 260] = [3; 260]
+    source[73] = seed
+    for i in 1..255 {
+        destination[i as usize] = source[i as usize]
+    }
+    destination[index & 255]
+}
+
+fn main() {
+    let mut total: u64 = 0
+    for i in 0..800000 {
+        total += byte_at(i as usize, (i & 63) as u8) as u64
+    }
+    println("{total}")
+}

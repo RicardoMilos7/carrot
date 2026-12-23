@@ -23,6 +23,12 @@ fn main() {
 A function that only reads text takes a `str`. A `String` is passed to it as is, because a `String` can be viewed as a
 `str` without copying. A literal such as `"lit"` is a `str`.
 
+Small owned strings can keep their UTF-8 bytes directly in the owner: up to 23 bytes on 64-bit targets
+or 11 on 32-bit targets. Beyond that, the same type grows onto the heap. This is measured in **bytes**,
+not characters, and is not an ABI to reproduce in C. `as_str()` borrows without copying either way;
+finish using that view before you mutate or move its owner. For a NUL-terminated pointer to pass to C,
+use an owned `CString` for the duration of the call instead of treating a `String` as a C buffer.
+
 ## Building text
 
 | To | Use |
@@ -181,3 +187,10 @@ fn main() {
     println("point {Point { x: 3, y: 4 }}")
 }
 ```
+
+## Inspecting strings in a Windows debug build
+
+Build with `carrot build -g` on MSVC. In Visual Studio or WinDbg, the embedded Natvis formatter
+shows the UTF-8 text of an owning `String` whether it fits inline or lives on the heap. Expand the
+value to see its logical byte length and capacity; the raw three-word storage is not always a pointer,
+length and capacity.

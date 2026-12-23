@@ -1,0 +1,5 @@
+//@ compile-fail
+
+struct Text { value: str }
+struct Foreign : C { data: Text } //~ E0120
+fn main() {}

@@ -36,8 +36,10 @@ priv fn make_crc32_table(): [u32; 2048] {
 priv static CRC32_TABLE: [u32; 2048] = make_crc32_table()
 
 priv fn crc32_update(crc: u32, data: [u8]): u32 {
-    let mut c = crc ^ 0xFFFFFFFF
-    let mut i: usize = 0
+    // The CPU's own instructions take the start of longer data when it has them (`spec/cpu.md`, CPU6).
+    let (start, done) = __crc32_blocks(crc ^ 0xFFFFFFFF, data, 2)
+    let mut c = start
+    let mut i = done
     let n = data.len()
     while i + 8 <= n {
         let a =
@@ -168,8 +170,9 @@ priv static CRC32C_TABLE: [u32; 2048] = make_crc32c_table()
 /// assert_eq(crc32c("123456789".as_bytes()), 0xE3069283)
 /// ```
 fn crc32c(data: [u8]): u32 {
-    let mut c: u32 = 0xFFFFFFFF
-    let mut i: usize = 0
+    let (start, done) = __crc32c_blocks(0xFFFFFFFF, data, 4)
+    let mut c = start
+    let mut i = done
     let n = data.len()
     while i + 8 <= n {
         let a =

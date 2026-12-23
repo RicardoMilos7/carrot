@@ -24,6 +24,7 @@ mod consteval;
 mod consts;
 mod declare;
 mod derives;
+mod portable_body;
 mod test_expand;
 use carrot_tir::exhaust;
 mod extensions;
@@ -62,6 +63,7 @@ mod testutil;
 mod types;
 mod user_derives;
 mod validate;
+mod view_types;
 
 pub use cache::{BodyKeys, CheckCache, CheckStats, Edit};
 pub use exhaust::{missing_patterns, missing_patterns_in};
@@ -336,7 +338,10 @@ fn run_check<'a>(
 ) -> Option<Program> {
     let sema_start = std::time::Instant::now();
     let entry = (entry_package, entry_module);
-    cache.begin(|| cache::declaration_fingerprint(&[], packages, lazy_methods, entry, mode, traces, sources));
+    cache.begin(
+        || cache::declaration_fingerprint(&[], packages, lazy_methods, entry, mode, traces, sources),
+        || portable_body::domain(&[], packages, lazy_methods, entry, mode, traces, sources),
+    );
     let mut sema = Sema::new(packages, entry_package, entry_module, mode, traces, sources);
     sema.lazy_methods = lazy_methods;
     sema.declare_all(diags);
@@ -600,7 +605,10 @@ fn run_rounds<'a>(
         let mut library_cache = cache.detached();
         let (sema, count) = library_rounds(&reordered, &chain, layers, traces, sources, memory, &mut library_cache)?;
         let (keys, rest) = (&chain.keys[..count], &reordered[count..]);
-        cache.begin(|| cache::declaration_fingerprint(keys, rest, true, entry, mode, traces, sources));
+        cache.begin(
+            || cache::declaration_fingerprint(keys, rest, true, entry, mode, traces, sources),
+            || portable_body::domain(keys, rest, true, entry, mode, traces, sources),
+        );
         let mut round_diags = Diagnostics::default();
         let (r, stale) = program_round(sema, &reordered, entry, mode, &mut round_diags, cache)?;
         match stale {

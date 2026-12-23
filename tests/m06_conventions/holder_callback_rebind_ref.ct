@@ -1,0 +1,15 @@
+//@ compile-fail
+// In contrast to reading through a shared &Counter, reassigning the *reference slot* can retain an input.
+struct Counter { value: i32 }
+fn accept<F: FnMut(&Counter): ()>(consumer: &mut F, source: &Counter) { consumer(source) }
+fn main() {
+    let first = Counter { value: 1 }
+    let mut stored = &first
+    let mut second = Counter { value: 2 }
+    {
+        let mut retain = |v: &Counter| { stored = v }
+        accept(&mut retain, &second)
+    }
+    second.value = 3 //~ E0111
+    println(stored.value.to_string())
+}

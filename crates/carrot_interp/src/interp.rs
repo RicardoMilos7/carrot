@@ -138,6 +138,8 @@ pub(crate) struct Interp<'p, 'c> {
     pub(crate) out: Output,
     pub(crate) fault_trace: Vec<(String, Span)>,
     drop_cache: HashMap<Ty, bool>,
+    /// Whether a type holds one with a hand-written `Clone`, `Eq`, `Ord`, or `Hash` (`structural.rs`).
+    pub(crate) by_hand_cache: HashMap<Ty, bool>,
     /// The C heap the run models: `carrot test --interpret` (`spec/test-runner.md`, IN1). Elsewhere the allocation
     /// builtins stay impure, because constant evaluation is pure (CE6).
     pub(crate) mem: Memory,
@@ -146,6 +148,9 @@ pub(crate) struct Interp<'p, 'c> {
     models: HashMap<usize, Option<SharedOp>>,
     /// The same for the methods of `std`'s `List<T>`, `Map<K, V>`, and `ListIntoIter<T>`.
     list_models: HashMap<usize, Option<ListModel>>,
+    /// Only present while tracing an eligible root. A lazy read, unsupported input, or closure
+    /// makes this evaluation fall back: replay must not skip evaluation of another constant.
+    pub(crate) memo_reads: Option<std::collections::BTreeMap<usize, crate::memo::Owned>>,
     /// The functions the evaluation ran.
     pub(crate) ran: BTreeSet<usize>,
 }
@@ -169,6 +174,8 @@ enum SharedOp {
 pub(crate) enum ListModel {
     Builtin(Builtin),
     Method(Method),
+    /// `List.eq`, which `==` calls.
+    ListEq,
 }
 
 impl<'p, 'c> Interp<'p, 'c> {
@@ -242,10 +249,11 @@ impl<'p, 'c> Interp<'p, 'c> {
                 "swap_remove" => ListModel::Method(Method::ListSwapRemove),
                 "append" => ListModel::Method(Method::ListAppend),
                 "split_off" => ListModel::Method(Method::ListSplitOff),
-                "drain" => ListModel::Method(Method::ListDrain),
+                "drain" | "drain_inclusive" => ListModel::Method(Method::ListDrain),
                 "extend_from_slice" => ListModel::Method(Method::ListExtendFromSlice),
                 "contains" => ListModel::Method(Method::ListContains),
                 "sort" => ListModel::Method(Method::ListSort),
+                "eq" => ListModel::ListEq,
                 _ => return self.no_list_model(f),
             })
         } else if (name.starts_with("std.list.ListIntoIter<")
@@ -306,10 +314,12 @@ impl<'p, 'c> Interp<'p, 'c> {
             out,
             fault_trace: Vec::new(),
             drop_cache: HashMap::new(),
+            by_hand_cache: HashMap::new(),
             mem: Memory::default(),
             raw_memory: false,
             models: HashMap::new(),
             list_models: HashMap::new(),
+            memo_reads: None,
             ran: BTreeSet::new(),
         }
     }
@@ -555,11 +565,12 @@ impl<'p, 'c> Interp<'p, 'c> {
             K::Builtin(b, args) => self.builtin(*b, args, &e.ty, span)?,
             K::Method(m, args) => self.method(*m, args, &e.ty, span)?,
             K::Closure { closure, captures } => {
+                self.memo_reads = None;
                 let mut env = Vec::with_capacity(captures.len());
                 for c in captures {
                     let place = Expr { kind: K::Local(c.local), ty: c.ty.clone(), span };
                     let v = match c.mode {
-                        tir::CaptureMode::Move => {
+                        tir::CaptureMode::Move | tir::CaptureMode::MoveMut => {
                             let p = self.local_place(c.local.0);
                             let take = !self.is_copy(&c.ty);
                             self.read_place(&p, take, span)?
@@ -784,6 +795,21 @@ impl<'p, 'c> Interp<'p, 'c> {
     }
 
     fn const_value(&mut self, id: usize, span: Span) -> R<Value> {
+        if let Some(reads) = &mut self.memo_reads
+            && !reads.contains_key(&id)
+        {
+            if let ConstState::Done(v) = &self.consts[id]
+                && reads.len() < 256
+                && let Some(value) = crate::memo::Owned::from_value(v)
+                && value.as_bytes().len() + reads.values().map(|r| r.as_bytes().len()).sum::<usize>() <= 32 * 1024
+            {
+                reads.insert(id, value);
+            } else {
+                // In particular a pending constant must be evaluated normally: a hit must not
+                // skip its step usage or miss diagnostics and reached callees.
+                self.memo_reads = None;
+            }
+        }
         match &self.consts[id] {
             ConstState::Done(v) => return Ok(v.clone()),
             ConstState::Running => return Err(Fault::Cycle(id, span).into()),
@@ -1033,8 +1059,13 @@ impl<'p, 'c> Interp<'p, 'c> {
         match pat {
             Pat::Wild | Pat::Bool(_) | Pat::Int(_) | Pat::Char(_) | Pat::Str(_) | Pat::Range(..) => Ok(()),
             Pat::Binding(id, mode) => {
-                let v = self.read_place(p, take && *mode == BindMode::Move, span)?;
-                self.frame().slots[id.0] = Slot::Val(v);
+                // A `mut` view writes to the matched value itself (MV8).
+                let writes = *mode == BindMode::View && self.frame().locals[id.0].mutable;
+                self.frame().slots[id.0] = if writes {
+                    Slot::Alias(p.clone())
+                } else {
+                    Slot::Val(self.read_place(p, take && *mode == BindMode::Move, span)?)
+                };
                 self.frame().scope.push(id.0);
                 Ok(())
             }
@@ -1146,6 +1177,11 @@ impl<'p, 'c> Interp<'p, 'c> {
             return match op {
                 ListModel::Builtin(b) => self.builtin(b, args, ret, span),
                 ListModel::Method(m) => self.method(m, args, ret, span),
+                ListModel::ListEq => {
+                    let a = self.eval(&args[0], Mode::Use)?;
+                    let b = self.eval(&args[1], Mode::Use)?;
+                    Ok(Value::Bool(self.eq_values(&a, &b, &args[0].ty, span)?))
+                }
             };
         }
         let func = &self.p.functions[f.0];
@@ -1260,7 +1296,7 @@ impl<'p, 'c> Interp<'p, 'c> {
 
     /// Runs a body in a new frame; returns its value and the final slots. Owned parameters still holding a value
     /// are dropped when it returns (DR3).
-    fn run(
+    pub(crate) fn run(
         &mut self,
         name: &'p str,
         locals: &'p [Local],
@@ -1359,6 +1395,7 @@ impl<'p, 'c> Interp<'p, 'c> {
                 _ => return Err(Fault::Internal("calling a value that is not a closure".into(), span).into()),
             }
         };
+        self.memo_reads = None;
         let clos = &self.p.closures[index];
         let func = &clos.func;
         let mut slots: Vec<Slot> = func.locals.iter().map(|_| Slot::Val(Value::Moved)).collect();
@@ -1500,7 +1537,7 @@ impl<'p, 'c> Interp<'p, 'c> {
                 let caps: Vec<(tir::CaptureMode, Ty)> =
                     self.p.closures[i].captures.iter().map(|c| (c.mode, c.ty.clone())).collect();
                 for (v, (mode, t)) in env.into_iter().zip(caps) {
-                    if mode == tir::CaptureMode::Move {
+                    if mode.owns() {
                         self.drop_value(v, &t, span)?;
                     }
                 }

@@ -1,0 +1,48 @@
+//@ compile-fail
+
+// The caller reads a stored view after the call, so the callee cannot change its source after the store.
+fn put(out: &mut str, list: &mut List<String>) {
+    *out = list[0].as_str()
+    list.clear() //~ E0111
+}
+
+fn grow(out: &mut List<str>, text: &mut String) {
+    out.push(text.as_str())
+    text.push_str("more") //~ E0111
+}
+
+struct Names { all: List<str> }
+
+Names {
+    fn add(&mut self, list: &mut List<String>) {
+        self.all.push(list[0].as_str())
+        list[0] = String.from("other") //~ E0111
+    }
+}
+
+struct Writer { out: &mut List<str> }
+
+Writer {
+    fn add(&mut self, s: str) { self.out.push(s) }
+}
+
+fn through_a_local(out: &mut List<str>, list: &mut List<String>) {
+    let mut w = Writer { out: &mut *out }
+    w.add(list[0].as_str())
+    list.clear() //~ E0111
+}
+
+fn in_a_loop(out: &mut List<str>, list: &mut List<String>) {
+    for _ in 0..2 {
+        list.clear() //~ E0111
+        list.push(String.from("x")) //~ E0111
+        out.push(list[0].as_str())
+    }
+}
+
+fn main() {
+    let mut out: str = ""
+    let mut list = List<String>.new()
+    put(&mut out, &mut list)
+    println(out)
+}

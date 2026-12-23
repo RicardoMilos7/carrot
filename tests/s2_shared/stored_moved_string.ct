@@ -1,0 +1,11 @@
+//@ compile-fail
+
+fn consume(f: Fn(): usize): usize {
+    f()
+}
+fn main() {
+    let owned = "text".to_string()
+    let stored = || owned.len()
+    println("{owned}") //~ E0100
+    let _r = consume(stored)
+}

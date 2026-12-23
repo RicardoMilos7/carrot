@@ -6,9 +6,10 @@
 use crate::Edit;
 use carrot_ctlib::codec::{Context, DResult, Decode, Decoder, Encode, Encoder};
 use carrot_diag::{FileId, SharedBytes, SourceMap, Span};
+use std::rc::Rc;
 
 /// One value kept for a body.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Stored {
     /// Where the body's declaration starts now.
     anchor: Span,
@@ -17,6 +18,8 @@ pub struct Stored {
     /// Whether the value holds a line or a column number.
     located: bool,
     bytes: SharedBytes,
+    /// All rows read together share this context. Raw string numbers only mean something in this table.
+    source: Rc<Context>,
 }
 
 impl Stored {
@@ -27,12 +30,16 @@ impl Stored {
     }
 
     /// Writes this record again, into a file whose table continues the one it was read with.
-    pub fn rewrite(&self, e: &mut Encoder) {
+    pub fn try_rewrite(&self, e: &mut Encoder) -> bool {
+        if !e.can_copy(&self.source) {
+            return false;
+        }
         put(e, self.anchor, &self.covered, self.located, &self.bytes);
+        true
     }
 
     /// Reads a record, leaving its value encoded.
-    pub fn read(d: &mut Decoder) -> DResult<Stored> {
+    pub fn read(d: &mut Decoder, source: &Rc<Context>) -> DResult<Stored> {
         let file = FileId(u32::decode(d)?);
         let (lo, hi) = Decode::decode(d)?;
         let covered: Vec<(u32, u32, u32)> = Decode::decode(d)?;
@@ -40,7 +47,7 @@ impl Stored {
         let located = bool::decode(d)?;
         let raw = d.bytes()?;
         let bytes = d.lazy_slice(raw).ok_or(carrot_ctlib::format::Error::Malformed("a record needs shared bytes"))?;
-        Ok(Stored { anchor: Span::new(file, lo, hi), covered, located, bytes })
+        Ok(Stored { anchor: Span::new(file, lo, hi), covered, located, bytes, source: Rc::clone(source) })
     }
 
     /// Moves the record across `edits`; `false` when one of them touches it. `sources` is the new text.
@@ -72,8 +79,8 @@ impl Stored {
     }
 
     /// The value, with its spans where the declaration is now. `None` if the bytes are not one.
-    pub fn value<T>(&self, context: &Context, read: impl FnOnce(&mut Decoder) -> DResult<T>) -> Option<T> {
-        context.anchored(self.anchor.file, self.anchor.lo).try_read(&self.bytes, read).ok()
+    pub fn value<T>(&self, read: impl FnOnce(&mut Decoder) -> DResult<T>) -> Option<T> {
+        self.source.anchored(self.anchor.file, self.anchor.lo).try_read(&self.bytes, read).ok()
     }
 }
 

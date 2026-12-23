@@ -1554,9 +1554,9 @@ impl Parser<'_> {
     }
 
     pub(super) fn bounds(&mut self) -> PResult<Vec<Type>> {
-        let mut bounds = vec![self.ty()?];
+        let mut bounds = vec![self.ty_with_markers(false)?];
         while self.eat(&TokenKind::Plus) {
-            bounds.push(self.ty()?);
+            bounds.push(self.ty_with_markers(false)?);
         }
         Ok(bounds)
     }

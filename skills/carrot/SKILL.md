@@ -106,7 +106,7 @@ Do not assume Rust syntax. Carrot differs in these core ways:
   standard error and the program exits with a failure status.
 - **Tests** are top-level `test "name" { ... }` blocks using `assert(...)` /
   `assert_eq(a, b)?`. Attributes go before the test: `#[should_panic]`.
-- **References are second-class** and there is no `&str` or `&[T]` to write:
+- **Borrowed views** use `&T`, `&mut T`, `str` and `[T]`; there is no need to write `&str` or `&[T]`:
   `str` and `[T]` are the borrowed view types.
 
 ## Ownership, Borrowing, and Memory Rules
@@ -137,12 +137,11 @@ only—with **no lifetime annotations**.
 3. **Lexical borrows (`&x`, `&mut x`):** A borrow is live until its last use.
    Multiple readers are allowed; a `&mut` borrow or write is rejected while any
    borrow is still live (`E0111`).
-4. **Views (`str`, `[T]`, `&T`):** Second-class. Cannot be stored in structs,
-   enums, or collections (`E0120`), cannot be returned from a local or an owned
+4. **Views (`str`, `[T]`, `&T`):** May be fields of ordinary structs/enums or elements of local collections, but not C layouts or channels (`E0120`);
+   they cannot be returned from a local or an owned
    parameter (`E0122`), cannot outlive a temporary (`E0123`: bind the owner to
-   a `let` first), and a function returning a view must derive it from **at
-   most one** borrowed parameter (`E0121`). Return an owned `String` or
-   `List<T>` when combining inputs.
+   a `let` first), and a function returning a view may borrow
+   from several parameters: the caller keeps every possible source live until the last use.
 5. **Heap & shared ownership:** Use `Heap.new(val)` (`Heap<T>`) for single
    heap values and recursive types; use `Shared.new(val)` (`Shared<T>`) for
    reference-counted sharing (with `Mutex<T>` or `RwLock<T>` for mutation).
@@ -173,6 +172,12 @@ parameter forms, the diagnostic table, and idiomatic fixes.
   `let t = owned.trim()`, or own the result (`make().trim().to_string()`).
 - **There is no `\x` or `\u` escape.** Escapes are `\n \r \t \\ \" \0`;
   build other characters from a number (`(27 as u32).to_char()`) or bytes.
+- A stored, unannotated closure owns its captures at creation if any use requires owning them (return, typed
+  field/parameter, task/thread spawn); a callback only called locally borrows. For stored cross-thread hooks,
+  declare `Fn(...): R + Send + Sync`; do not use unsafe marker impls around an unmarked callback.
+- If an owning callback writes a captured Copy variable, the source moves. Use `task.scope`/`thread.scope`
+  for one borrowing worker, return and join for a result, `Shared<AtomicI32>` for several numeric writers,
+  and `Shared<Mutex<T>>` for shared structured data. See the [complete examples](https://ricardomilos7.github.io/carrot/guide/closures-and-iterators/).
 - **An enum value used inside a closure must be `Copy`** (`E0101` otherwise):
   declare `enum Mode: Copy, Eq { ... }`.
 - **`carrot test` runs each test in a fresh, empty temporary directory**, not
@@ -198,7 +203,9 @@ Run commands against a single `.ct` file or a package directory (`.`, containing
   add `--tests` to check `test` blocks too)
 - **Build & run:** `carrot run .` / `carrot build .` (`--release`, `-o <out>`)
 - **Test & bench:** `carrot test .` (leaks fail tests automatically),
-  `carrot test . <filter>`, `carrot bench .`
+  `carrot test . <filter>`, `carrot bench .`. Use `carrot test . --max-heap-allocs 0` to enforce
+  a zero-allocation budget per native test, or `carrot bench . --metrics` to count operations
+  without instrumenting the timed executable.
 - **Format & lint:** `carrot fmt .` (single canonical style, no options; run it
   after every edit, before `carrot fmt --check .`), `carrot lint . --fix`,
   `carrot fix .` (applies compiler + linter safe fixes)

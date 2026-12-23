@@ -1,0 +1,30 @@
+define internal i32 @carrot.hash.probe() noinline nounwind {
+entry:
+  %r0 = call {i32,i32,i32,i32} asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}"(i32 0, i32 0)
+  %max = extractvalue {i32,i32,i32,i32} %r0, 0
+  %r1 = call {i32,i32,i32,i32} asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}"(i32 1, i32 0)
+  %ecx = extractvalue {i32,i32,i32,i32} %r1, 2
+  ; PCLMULQDQ (bit 1) and SSE4.1 (19); SSE4.2 (20); SSSE3 (9) and SSE4.1 for the SHA kernel's shuffles.
+  %clmul.bits = and i32 %ecx, 524290
+  %clmul = icmp eq i32 %clmul.bits, 524290
+  %sse42.bits = and i32 %ecx, 1048576
+  %sse42 = icmp ne i32 %sse42.bits, 0
+  %shuffle.bits = and i32 %ecx, 524800
+  %shuffle = icmp eq i32 %shuffle.bits, 524800
+  %crc = select i1 %clmul, i32 10, i32 8
+  %crcc = select i1 %sse42, i32 4, i32 0
+  %crcs = or i32 %crc, %crcc
+  %leaf7 = icmp uge i32 %max, 7
+  %ask = and i1 %leaf7, %shuffle
+  br i1 %ask, label %extended, label %done
+extended:
+  %r7 = call {i32,i32,i32,i32} asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx},~{dirflag},~{fpsr},~{flags}"(i32 7, i32 0)
+  %ebx = extractvalue {i32,i32,i32,i32} %r7, 1
+  %sha.shifted = lshr i32 %ebx, 29
+  %sha = and i32 %sha.shifted, 1
+  br label %done
+done:
+  %s = phi i32 [ 0, %entry ], [ %sha, %extended ]
+  %mask = or i32 %crcs, %s
+  ret i32 %mask
+}

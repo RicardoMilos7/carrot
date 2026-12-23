@@ -26,8 +26,9 @@ The issue asked to decide native versus a C library. Every algorithm here is wri
 then works on every platform the compiler does with no system library to find or link (OpenSSL is not on Windows
 by default); it needs no `unsafe` and no FFI; the code is ordinary Carrot that the checker, the formatter, and the
 test runner see; and a known-answer test against OpenSSL (through Python, in `carrot_test_driver regen_crypto`) gives an
-independent oracle. The price is speed (see Performance) and the absence of hardware instructions (AES-NI, SHA
-extensions). A program that needs those can bind OpenSSL or libsodium through `carrot bindgen`.
+independent oracle. The price is speed (see Performance). SHA-256 uses the CPU's own instructions when it has them
+(`spec/cpu.md`, CPU6), but there is no AES-NI or vectorized ChaCha20. A program that needs those can bind OpenSSL or
+libsodium through `carrot bindgen`.
 
 ## Surface
 
@@ -155,7 +156,8 @@ Measured on one machine (WSL on an ordinary x86-64 desktop; yours will differ), 
 
 | operation | time |
 | --- | --- |
-| SHA-256 | about 180 MB/s |
+| SHA-256, portable code | about 180 MB/s |
+| SHA-256 with the CPU's instructions (Windows, Ryzen 7 5800X3D) | about 1,850 MB/s |
 | SHA-512 of 1 MB | 14 ms |
 | HMAC-SHA-256 of 1 KB messages | about 140 MB/s |
 | ChaCha20-Poly1305 of 1 KB messages | about 150 MB/s |
@@ -165,9 +167,9 @@ Measured on one machine (WSL on an ordinary x86-64 desktop; yours will differ), 
 | Ed25519 sign / verify | 3.0 ms / 2.6 ms |
 | PBKDF2-HMAC-SHA-256, 10,000 iterations | 33 ms |
 
-A debug build is 5 to 15 times slower. This is well below OpenSSL, which uses hardware instructions (SHA extensions,
-AES-NI, vectorized ChaCha20). A new password hash at the recommended 600,000 PBKDF2 rounds takes about two seconds in
-a release build, so run it off the request path.
+A debug build is 5 to 15 times slower. Apart from SHA-256 this is well below OpenSSL, which uses AES-NI and vectorized
+ChaCha20. The HMAC-SHA-256 and PBKDF2 rows were measured with the portable SHA-256, where a new password hash at the
+recommended 600,000 PBKDF2 rounds takes about two seconds in a release build, so run it off the request path.
 
 ## Not here
 

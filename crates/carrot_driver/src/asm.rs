@@ -134,7 +134,7 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         Err(message) => return crate::cli::usage_error("asm", &message),
     };
     let kind = if args.llvm { EmitKind::LlvmIrOpt } else { EmitKind::Asm };
-    let emit = Emit { kinds: vec![kind], asm_syntax: args.syntax, skip_link: true };
+    let emit = Emit { kinds: vec![kind], asm_syntax: args.syntax, skip_link: true, ..Default::default() };
     let options = CompileOptions {
         profile: if args.debug_profile { Profile::dev() } else { Profile::release() },
         // The line table is what the source lines come from; the IR is clearer without the metadata.

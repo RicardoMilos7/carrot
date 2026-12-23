@@ -30,9 +30,13 @@ For Carrot-to-Carrot calls on this target, a large by-value aggregate
 argument occupies one Wasm scalar parameter: the address of a private
 slot for the moved or copied value. Small aggregates can still pass
 directly. The indirect representation does not borrow the caller's
-original value or change which function drops an owned value. It is
-private to the browser target and does not change `js fn`, C, WASI, or
-native calling conventions (#2005).
+original value. A later argument that returns early with `?` still drops
+the already-evaluated owned value in the caller; after the call starts,
+the callee takes over. On direct calls the compiler can mark this fresh
+slot non-null, disjoint, and naturally aligned, without claiming that
+ordinary borrowed arguments point at different objects. Both browser
+and WASI use this private Carrot-to-Carrot convention; JS, C, WASI host
+imports and native calling conventions do not change (#2005).
 
 ## Runtime and interoperation
 

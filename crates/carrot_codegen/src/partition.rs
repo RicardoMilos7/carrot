@@ -18,7 +18,7 @@
 //!    that has it. The task runtime's context switch, which is assembly, is weak for the same reason.
 //!
 //! A build that reads the whole module (`-g` and its frame table, sanitizers and instrumentation, `--emit` of IR or
-//! bitcode, a library and the libraries' archives by default) keeps the one module and `split.rs`.
+//! bitcode, a standalone library or the explicit legacy archive route) keeps the one module and `split.rs`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -47,6 +47,11 @@ const UNIT_STACK: usize = 256 << 20;
 /// How the program is split into units, which every unit reads.
 pub(crate) struct Plan {
     pub(crate) units: usize,
+    /// Per-unit pre-lowering content keys when this build enables their cache.
+    ir_keys: Option<crate::unit_ir::Keys>,
+    pub(crate) library_owned: Vec<bool>,
+    pub(crate) library_imported: Vec<bool>,
+    levels: Vec<crate::OptLevel>,
     /// The unit that defines each function of the program, by index: `None` for one no unit defines (nothing
     /// reaches it, or a library's archive has it).
     pub(crate) owner: Vec<Option<usize>>,
@@ -61,6 +66,11 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// The actual LLVM optimization tier after hot/cold ownership is settled; part of each IR key.
+    pub(crate) fn unit_level(&self, index: usize) -> crate::OptLevel {
+        self.levels[index]
+    }
+
     /// The symbol of function `index`.
     pub(crate) fn symbol(&self, index: usize, f: &tir::Function) -> String {
         if f.exported {
@@ -118,27 +128,105 @@ fn expressions(body: &tir::Block, limit: usize) -> usize {
     count.0
 }
 
-/// C ABI wrappers generated on demand need a body in the callback's owning unit. Until the archive planner
-/// explicitly assigns those wrapper roots, keep the already tested whole-module ABI for any such archive.
-fn contains_callback(body: &tir::Block) -> bool {
+/// A diagnostic path that cannot successfully return. Allow preparation (e.g. formatting a
+/// message) and exhaustive branches, but never classify by a name or by the mere presence of a
+/// panic. Earlier returns, escaping control flow and loops stay conservative.
+fn panic_path(block: &tir::Block) -> bool {
+    use tir::ExprKind as K;
     use tir::visit::{Visit, walk_expr};
-    struct Find(bool);
-    impl Visit for Find {
+    struct Straight(bool);
+    impl Visit for Straight {
         fn expr(&mut self, e: &tir::Expr) {
-            self.0 |= matches!(e.kind, tir::ExprKind::CFunction { external: false, .. });
-            if !self.0 {
+            self.0 &= !matches!(
+                e.kind,
+                K::Return(_)
+                    | K::Break { .. }
+                    | K::Continue(_)
+                    | K::While(..)
+                    | K::Loop(_)
+                    | K::ForRange { .. }
+                    | K::ForRangeValue { .. }
+                    | K::ForArray { .. }
+                    | K::ForSlice { .. }
+                    | K::ForMap { .. }
+            );
+            if self.0 {
                 walk_expr(self, e);
             }
         }
     }
-    let mut find = Find(false);
-    find.block(body);
-    find.0
+    fn tail_panics(b: &tir::Block) -> bool {
+        b.tail
+            .as_deref()
+            .or_else(|| match b.stmts.last()? {
+                tir::Stmt::Expr(e) => Some(e),
+                tir::Stmt::Let(..) => None,
+            })
+            .is_some_and(terminal)
+    }
+    fn terminal(e: &tir::Expr) -> bool {
+        match &e.kind {
+            K::Builtin(tir::Builtin::Panic, _) => true,
+            K::Block(b) => tail_panics(b),
+            K::If(_, a, Some(b)) => tail_panics(a) && terminal(b),
+            K::Match(_, arms) => !arms.is_empty() && arms.iter().all(|a| terminal(&a.body)),
+            _ => false,
+        }
+    }
+    if !tail_panics(block) {
+        return false;
+    }
+    let mut straight = Straight(true);
+    straight.block(block);
+    straight.0
+}
+
+/// Keep unit zero (entry point and runtime exports) hot. Do not move anything unless
+/// there are both hot and cold definitions and enough units for each.
+fn owners_by_tier(
+    names: &[String],
+    cold: &[bool],
+    units: usize,
+    level: crate::OptLevel,
+) -> (Vec<usize>, Vec<crate::OptLevel>) {
+    if units < 2 || !cold.contains(&true) || !cold.contains(&false) {
+        let own = assign(names, units);
+        let levels = vec![level; own.iter().max().map_or(1, |n| n + 1)];
+        return (own, levels);
+    }
+    let hot_names: Vec<_> = names.iter().zip(cold).filter_map(|(name, &c)| (!c).then_some(name)).collect();
+    let cold_names: Vec<_> = names.iter().zip(cold).filter_map(|(name, &c)| c.then_some(name)).collect();
+    // One tiny panic leaf must not reserve several workers. Large sets of one-shot helpers should
+    // not serialize into a single huge shard either. Counts, never statement sizes or thread counts,
+    // decide the quota so same-shape body edits retain their symbols' buckets.
+    let cold_quota = units
+        .saturating_mul(cold_names.len())
+        .div_ceil(names.len())
+        .min(cold_names.len().div_ceil(32))
+        .clamp(1, units - 1);
+    let hot = assign(&hot_names, units - cold_quota);
+    let first_cold = hot.iter().max().copied().unwrap_or(0) + 1;
+    let cool = assign(&cold_names, cold_quota);
+    let cold_units = cool.iter().max().copied().unwrap_or(0) + 1;
+    let (mut h, mut c) = (hot.into_iter(), cool.into_iter());
+    let own = cold
+        .iter()
+        .map(|&cold| {
+            if cold {
+                first_cold + c.next().expect("one assignment per cold definition")
+            } else {
+                h.next().expect("one assignment per hot definition")
+            }
+        })
+        .collect();
+    let mut levels = vec![level; first_cold];
+    levels.resize(first_cold + cold_units, crate::OptLevel::O1);
+    (own, levels)
 }
 
 /// The plan for `program`, or `None` when it is compiled as one module: the build reads the whole module, or the
 /// program is one unit's size.
-pub(crate) fn plan(program: &Program, opts: &Options) -> Option<Plan> {
+pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &Options) -> Option<Plan> {
     if !eligible(opts) {
         return None;
     }
@@ -160,9 +248,10 @@ pub(crate) fn plan(program: &Program, opts: &Options) -> Option<Plan> {
     let mut defined = Vec::new();
     let mut size = 0;
     for (i, f) in program.functions.made() {
-        if archive && (f.exported || reach.functions[i] && !selection.is_library_leaf(i) && contains_callback(&f.body))
-        {
-            return None;
+        // The public C wrapper and its private Carrot body both belong to the executable.
+        // The archive only declares them: do not assign or inline their bodies here.
+        if archive && f.exported {
+            continue;
         }
         if !reach.functions[i] || selection.is_library_leaf(i) || imported.get(i).copied().unwrap_or(false) {
             continue;
@@ -180,9 +269,6 @@ pub(crate) fn plan(program: &Program, opts: &Options) -> Option<Plan> {
     }
     for (c, clos) in program.closures.iter().enumerate() {
         if reach.closures[c] {
-            if archive && contains_callback(&clos.func.body) {
-                return None;
-            }
             size += expressions(&clos.func.body, usize::MAX);
         }
     }
@@ -197,13 +283,62 @@ pub(crate) fn plan(program: &Program, opts: &Options) -> Option<Plan> {
     if units < 2 {
         return None;
     }
-    let mut plan = Plan { units, owner: vec![None; count], small, local, reach, prefix: opts.local_prefix.clone() };
+    let mut plan = Plan {
+        units,
+        ir_keys: None,
+        library_owned: owned,
+        library_imported: imported,
+        levels: Vec::new(),
+        owner: vec![None; count],
+        small,
+        local,
+        reach,
+        prefix: opts.local_prefix.clone(),
+    };
     let names: Vec<String> = defined.iter().map(|&i| plan.symbol(i, &program.functions[i])).collect();
-    let owners = assign(&names, units);
+    let tiered = opts.cold_units && !archive && matches!(opts.opt_level, crate::OptLevel::O2 | crate::OptLevel::O3);
+    let cold = if tiered {
+        let mut seeds = vec![false; count];
+        for &i in &defined {
+            let f = &program.functions[i];
+            seeds[i] = !f.exported
+                && program.main.is_none_or(|id| id.0 != i)
+                && (program.static_init.is_some_and(|id| id.0 == i) || panic_path(&f.body));
+        }
+        if seeds.contains(&true) {
+            // The plan owns the flags now, so the selection reads them from there.
+            let selection = Selection {
+                program,
+                library_code: opts.library_code,
+                library: opts.library,
+                owned: &plan.library_owned,
+                imported: &plan.library_imported,
+            };
+            let classified = selection.cold_dependencies(&seeds, &plan.reach);
+            defined.iter().map(|&i| classified[i]).collect()
+        } else {
+            vec![false; defined.len()]
+        }
+    } else {
+        vec![false; defined.len()]
+    };
+    let (owners, levels) = owners_by_tier(&names, &cold, units, opts.opt_level);
+    for (&i, c) in defined.iter().zip(cold) {
+        if c {
+            plan.small[i] = false;
+        }
+    }
+    plan.levels = levels;
     for (&i, &unit) in defined.iter().zip(&owners) {
         plan.owner[i] = Some(unit);
     }
+    if tiered && std::env::var_os("CARROT_TRACE_UNIT_TIERS").is_some() {
+        for (symbol, &unit) in names.iter().zip(&owners) {
+            eprintln!("unit-tier {} -O{} {symbol}", unit + 1, plan.unit_level(unit).spelling());
+        }
+    }
     plan.units = owners.iter().copied().max().map_or(1, |last| last + 1);
+    plan.ir_keys = crate::unit_ir::keys(program, sources, module, opts, &plan);
     Some(plan)
 }
 
@@ -211,6 +346,7 @@ pub(crate) fn plan(program: &Program, opts: &Options) -> Option<Plan> {
 #[derive(Default)]
 pub(crate) struct UnitInfo {
     pub(crate) compiled: Vec<usize>,
+    pub(crate) level: Option<crate::OptLevel>,
     pub(crate) library_functions: Vec<String>,
     pub(crate) library_needs: Vec<String>,
     pub(crate) runs_tasks: bool,
@@ -286,6 +422,7 @@ pub(crate) fn finalize(
             .unwrap_or(((Err("a codegen unit was not compiled".to_string()), Duration::ZERO), UnitInfo::default()));
         keys.extend(result?);
         emitted.unit_times.push(took);
+        emitted.unit_levels.push(info.level.unwrap_or(opts.opt_level));
         compiled.extend(info.compiled);
         defines.extend(info.library_functions);
         needs.extend(info.library_needs);
@@ -294,6 +431,13 @@ pub(crate) fn finalize(
     }
     if let Some(cache) = &opts.object_cache {
         cache.prune(&keys);
+        if !matches!(opts.library_code, LibraryCode::Build { .. }) {
+            crate::unit_ir::prune_slots(
+                cache,
+                emitted.objects.len(),
+                crate::unit_ir::Limits::configured(emitted.objects.len()),
+            );
+        }
     }
     if opts.library_code != LibraryCode::Inline {
         emitted.compiled = compiled.into_iter().collect();
@@ -352,8 +496,68 @@ pub(crate) fn emit_unit(
     path: &Path,
     info: &mut UnitInfo,
 ) -> Result<Option<String>, String> {
-    let machine = crate::target_machine(opts.opt_level)?;
+    let level = plan.unit_level(index);
+    info.level = Some(level);
+    let cached = plan.ir_keys.as_ref().and_then(|k| opts.object_cache.as_ref().map(|c| (c, &k.entries[index])));
+    let limits = plan.ir_keys.as_ref().map(|k| k.limits).unwrap_or_default();
+    let mut receipt = cached
+        .and_then(|(c, key)| crate::unit_ir::receipt::load(c, index, key, program.functions.len(), limits.receipt));
+    let mut corrupt = None;
+    if let Some((c, r)) = opts.object_cache.as_ref().zip(receipt.as_ref()) {
+        match r.fetch(c, path) {
+            crate::unit_ir::receipt::Fetch::Hit => {
+                let r = receipt.take().expect("a validated receipt just matched");
+                *info = r.info;
+                info.level = Some(level);
+                if std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
+                    eprintln!("unit-ir hit {index} (verified object)");
+                }
+                return Ok(Some(r.original));
+            }
+            crate::unit_ir::receipt::Fetch::Damaged => {
+                corrupt = Some(r.original.clone());
+            }
+            crate::unit_ir::receipt::Fetch::Missing => {}
+        }
+    }
+    let machine = crate::target_machine(level, opts.target_cpu)?;
     let context = Context::create();
+    if let Some((c, key)) = cached
+        && let Some(bytes) = crate::unit_ir::read(c, index, key, limits.bitcode)
+        && let original = c.key(&bytes, level.spelling(), &machine.get_triple().as_str().to_string_lossy())
+        // A linked job needs the exact same auxiliary outputs as fresh lowering. A stale
+        // manifest, mismatched object key, or absent summary forces a normal rebuild.
+        && (opts.library_code == LibraryCode::Inline || receipt.as_ref().is_some_and(|r| r.original == original))
+        && let Ok(module) = inkwell::module::Module::parse_bitcode_from_buffer(
+            &inkwell::memory_buffer::MemoryBuffer::create_from_memory_range(&bytes, module_name), &context,
+        )
+        && module.get_triple() == machine.get_triple()
+        && module.verify().is_ok()
+    {
+        if let Some(r) = receipt.take() {
+            *info = r.info;
+            info.level = Some(level);
+        }
+        if std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
+            eprintln!("unit-ir hit {index} (bitcode)");
+        }
+        return publish_cached(
+            c,
+            index,
+            key,
+            &module,
+            &machine,
+            level,
+            path,
+            original,
+            corrupt.as_deref(),
+            info,
+            limits.receipt,
+        );
+    }
+    if cached.is_some() && std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
+        eprintln!("unit-ir lower {index}");
+    }
     let module = context.create_module(module_name);
     module.set_triple(&machine.get_triple());
     module.set_data_layout(&machine.get_target_data().get_data_layout());
@@ -378,6 +582,7 @@ pub(crate) fn emit_unit(
     let carrot: std::collections::HashSet<String> = program.functions.made().map(|(i, f)| plan.symbol(i, f)).collect();
     crate::legalize::legalize_large_aggregates(&module, &exported, &carrot);
     crate::add_unwind_tables(&module, false);
+    crate::add_codegen_attributes(&module, level, opts.target_cpu);
     module
         .run_passes(
             crate::cleanup_passes(opts.library_code, import_library),
@@ -393,7 +598,52 @@ pub(crate) fn emit_unit(
             .verify()
             .map_err(|e| format!("LLVM verification of codegen unit {index} failed:\n{}", e.to_string_lossy()))?;
     }
-    crate::split::compile_unit(&module, &machine, opts.opt_level, path, opts.object_cache.as_ref())
+    if let Some((c, key)) = cached {
+        let buffer = module.write_bitcode_to_memory();
+        let bytes = buffer.as_slice();
+        crate::unit_ir::write(c, index, key, bytes, limits.bitcode);
+        let original = c.key(bytes, level.spelling(), &machine.get_triple().as_str().to_string_lossy());
+        return publish_cached(
+            c,
+            index,
+            key,
+            &module,
+            &machine,
+            level,
+            path,
+            original,
+            corrupt.as_deref(),
+            info,
+            limits.receipt,
+        );
+    }
+    crate::split::compile_unit(&module, &machine, level, path, opts.object_cache.as_ref())
+}
+
+/// Never feed a known-damaged object back through the ordinary unchecked object fast path.
+/// If replacement is blocked, the staged object is still a valid fresh build.
+#[allow(clippy::too_many_arguments)]
+fn publish_cached(
+    c: &crate::ObjectCache,
+    index: usize,
+    key: &[u8; 32],
+    module: &inkwell::module::Module<'_>,
+    machine: &inkwell::targets::TargetMachine,
+    level: crate::OptLevel,
+    path: &Path,
+    original: String,
+    corrupt: Option<&str>,
+    info: &UnitInfo,
+    receipt_limit: usize,
+) -> Result<Option<String>, String> {
+    if corrupt == Some(&original) {
+        crate::split::compile_unit_keyed(module, machine, level, path, None, None)?;
+        c.store(&original, path);
+    } else {
+        crate::split::compile_unit_keyed(module, machine, level, path, Some(c), Some(original.clone()))?;
+    }
+    crate::unit_ir::receipt::store(c, index, key, &original, path, info, receipt_limit);
+    Ok(Some(original))
 }
 
 #[cfg(test)]
@@ -415,11 +665,52 @@ mod tests {
     }
 
     #[test]
-    fn archive_guard_distinguishes_internal_callbacks_from_extern_addresses() {
-        let external = expr(ExprKind::CFunction { id: 0, external: true });
-        let internal = expr(ExprKind::CFunction { id: 1, external: false });
-        assert!(!contains_callback(&block(external.clone())));
-        assert!(contains_callback(&block(expr(ExprKind::Array(vec![external, internal])))));
+    fn cold_definitions_are_separate_from_hot_entry_and_symbol_hash_is_stable() {
+        let names = ["main", "panic", "tiny", "init"].map(String::from);
+        let cold = [false, true, false, true];
+        let (owners, levels) = owners_by_tier(&names, &cold, 3, crate::OptLevel::O3);
+        assert_eq!(owners[1], owners[3]);
+        assert_eq!(levels[owners[1]], crate::OptLevel::O1);
+        assert_eq!(levels[owners[0]], crate::OptLevel::O3);
+        assert_eq!(levels[owners[2]], crate::OptLevel::O3);
+        assert_eq!(owners_by_tier(&names, &cold, 3, crate::OptLevel::O3), (owners, levels));
+        let (owners, levels) = owners_by_tier(&names, &[false; 4], 3, crate::OptLevel::O2);
+        assert_eq!(owners, assign(&names, 3));
+        assert!(levels.iter().all(|l| *l == crate::OptLevel::O2));
+    }
+
+    #[test]
+    fn a_panic_must_dominate_every_successful_exit() {
+        let panic = || expr(ExprKind::Builtin(tir::Builtin::Panic, vec![]));
+        let both = || expr(ExprKind::If(Box::new(expr(ExprKind::Bool(true))), block(panic()), Some(Box::new(panic()))));
+        assert!(panic_path(&block(both())));
+        let mut prepared = block(both());
+        prepared.stmts.push(tir::Stmt::Expr(expr(ExprKind::Int(123))));
+        assert!(panic_path(&prepared));
+        prepared.stmts.push(tir::Stmt::Expr(expr(ExprKind::Return(None))));
+        assert!(!panic_path(&prepared));
+        assert!(!panic_path(&block(expr(ExprKind::If(Box::new(expr(ExprKind::Bool(true))), block(panic()), None)))));
+        let mut forever = block(panic());
+        forever.stmts.push(tir::Stmt::Expr(expr(ExprKind::Loop(block(expr(ExprKind::Unit))))));
+        assert!(!panic_path(&forever));
+    }
+
+    #[test]
+    fn cold_heavy_input_uses_multiple_buckets_that_do_not_depend_on_source_order() {
+        let names = (0..256).map(|i| format!("function{i}")).collect::<Vec<_>>();
+        let cold = (0..256).map(|i| i >= 128).collect::<Vec<_>>();
+        let (map, levels) = owners_by_tier(&names, &cold, 8, crate::OptLevel::O3);
+        assert_eq!(levels, [vec![crate::OptLevel::O3; 4], vec![crate::OptLevel::O1; 4]].concat());
+        for (i, &unit) in map.iter().enumerate() {
+            assert_eq!(levels[unit] == crate::OptLevel::O1, cold[i]);
+        }
+        let mut rev_names = names;
+        rev_names.reverse();
+        let mut rev_cold = cold;
+        rev_cold.reverse();
+        let (mut reversed, rev_levels) = owners_by_tier(&rev_names, &rev_cold, 8, crate::OptLevel::O3);
+        reversed.reverse();
+        assert_eq!((map, levels), (reversed, rev_levels));
     }
 
     #[test]

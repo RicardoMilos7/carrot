@@ -45,6 +45,31 @@ pub(crate) fn cached_kind(
     }
 }
 
+/// The same checked package can be linked by two different backend policies.
+/// Explicit LLVM must never reuse an automatic Cranelift executable, or vice versa.
+fn backend_settings(options: &CompileOptions, automatic: bool) -> String {
+    let mut settings = options.profile.key();
+    if automatic {
+        settings.push_str(";backend=auto-cranelift");
+    }
+    // These can select different object/link recipes without changing the source. Both the
+    // pre-frontend executable hit and private-library relink cache read this fingerprint. A
+    // ready executable built by one lowering policy must not mask selecting the other one.
+    if carrot_codegen::direct_archives_requested() {
+        settings.push_str(";direct-archives=1");
+    }
+    if std::env::var_os("CARROT_NO_LIBRARY_CODE").is_some() {
+        settings.push_str(";inline-libraries=1");
+    }
+    if std::env::var_os("CARROT_WHOLE_MODULE").is_some() {
+        settings.push_str(";whole-module=1");
+    }
+    if let Some(n) = crate::env_codegen_units() {
+        settings.push_str(&format!(";codegen-units={n}"));
+    }
+    settings
+}
+
 /// One cacheable build: where its executable is kept and the fingerprint it must match.
 pub(crate) struct Plan {
     /// The cached executable, `<dir>/<name><EXE_SUFFIX>`.
@@ -74,6 +99,7 @@ impl Plan {
 
     /// The plan for a build of the entry package, or `None` when the build is not cached (TG2). The inputs are the
     /// checked program's: the files the front end read, its build inputs, and the Rust shim libraries it links.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn for_build(
         loaded: &Workspace,
         files: &[(PathBuf, bool)],
@@ -82,6 +108,7 @@ impl Plan {
         rust_libs: &[String],
         warnings: &str,
         options: &CompileOptions,
+        automatic: bool,
     ) -> Option<Plan> {
         // A build for another platform is not cached: its executable cannot be told from the host's by the
         // fingerprint's inputs, and the object cache (keyed by the triple) already saves the codegen
@@ -101,8 +128,18 @@ impl Plan {
         let package_dir = package_dir?.canonicalize().ok()?;
         let dir =
             carrot_query::workspace::target_dir(&package_dir).join("carrot").join(&options.profile.dir).join(kind);
-        let body =
-            fingerprint_body(loaded, files, sources, build_inputs, rust_libs, warnings, options, &package_dir, kind);
+        let body = fingerprint_body(
+            loaded,
+            files,
+            sources,
+            build_inputs,
+            rust_libs,
+            warnings,
+            options,
+            &package_dir,
+            kind,
+            automatic,
+        );
         let mut plan = Plan::new(dir, &loaded.stem, body);
         plan.warnings = warnings.to_string();
         Some(plan)
@@ -190,6 +227,7 @@ pub(crate) fn try_fast_hit_bin(
     target: &Path,
     options: &CompileOptions,
     bin: Option<&str>,
+    automatic: bool,
 ) -> Option<Result<FastHit, (PathBuf, std::io::Error)>> {
     if !target.is_dir()
         || !target.join("carrot.toml").is_file()
@@ -250,7 +288,7 @@ pub(crate) fn try_fast_hit_bin(
     if lines.next()? != format!("name {stem}") {
         return None;
     }
-    if lines.next()? != format!("settings {}", options.profile.key()) {
+    if lines.next()? != format!("settings {}", backend_settings(options, automatic)) {
         return None;
     }
     let expected_opts = format!(
@@ -403,6 +441,7 @@ fn fingerprint_body(
     options: &CompileOptions,
     package_dir: &Path,
     kind: &str,
+    automatic: bool,
 ) -> String {
     let mut lines = vec![
         FORMAT.to_string(),
@@ -411,7 +450,7 @@ fn fingerprint_body(
         format!("profile {}", options.profile.dir),
         format!("kind {kind}"),
         format!("name {}", loaded.stem),
-        format!("settings {}", options.profile.key()),
+        format!("settings {}", backend_settings(options, automatic)),
         format!(
             "options strip={} lto={} pgo-generate={} sanitize={}",
             options.strip,

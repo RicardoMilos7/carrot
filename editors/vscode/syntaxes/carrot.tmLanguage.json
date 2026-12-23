@@ -158,6 +158,8 @@
           "name": "support.type.primitive.carrot",
           "match": "\\b(bool|char|str|f32|f64|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize)\\b"
         },
+        { "name": "support.type.closure.carrot", "match": "\\b(Fn|FnMut|FnOnce)\\b" },
+        { "name": "support.type.marker.carrot", "match": "\\b(Send|Sync)\\b" },
         { "name": "entity.name.type.carrot", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
       ]
     },

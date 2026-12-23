@@ -198,9 +198,8 @@ The default is 10,000,000 steps per `const` and per compile-time condition; `car
 The interpreter drops values where compiled code does (`spec/memory-rules.md` DR1-DR10): owned locals at the end of
 their scope in reverse declaration order, the old value of an assigned place, `own` parameters at the end of the
 callee, the temporaries of a statement at its end, and the elements removed by `clear`. A user `Drop`
-implementation runs at those points. A moved value is not dropped. Because evaluation has no output and a value with a
-`Drop` implementation cannot hold a reference (E0120), a drop is observable at compile time only through a panic or
-the steps it consumes.
+implementation runs at those points. A moved value is not dropped. Compile-time evaluation has no external output:
+the ordinary rules for calls, mutations and panics during evaluation also apply to a destructor body.
 
 ## CE10. What is generated
 
@@ -211,8 +210,8 @@ evaluation calls is not emitted. Code generation never sees a compile-time const
 ## CE11. Caching
 
 Because evaluation is pure (CE6) and bounded (CE8), its results are a function of the source files, the target, and
-the profile, so a build cache may key them on those inputs. The compiler does not cache evaluation results across
-builds; the object cache (`spec/target.md`, TG16) keys on the generated code, which already holds them.
+the profile, so a build cache may key them on those inputs. Eligible successful scalar results may be replayed across analyses or builds by QL14;
+failures and lazy reads that need to evaluate another constant are never replayed. Independently, the object cache (`spec/target.md`, TG16) keys on the generated code, which already holds them.
 
 ## CE12. `embed`
 

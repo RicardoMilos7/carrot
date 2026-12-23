@@ -408,3 +408,12 @@ FC6. Real-time callbacks must avoid allocation, printing, locking, waiting, TLS
 initialization, and scheduler operations. Preallocate state and use appropriate
 atomics or a preallocated nonblocking queue. This is a timing responsibility,
 not a compile-time guarantee.
+
+## Scoped wait budgets (#2017)
+
+`task.with_wait_timeout(duration, body)` sets an absolute monotonic deadline for blocking waits in the current
+task (or the calling OS thread). It survives worker migration and is inherited by scoped tasks, not detached work.
+Nested budgets choose the earliest deadline, and a normal return restores the original. `task.wait_remaining()`
+is `None` outside a scope, not a zero timeout. Expiry is cooperative, not preemption or unwinding: destructors
+still run normally. Within a wait scope, a timer can return early and an empty channel receive can expire.
+`recv_timeout` distinguishes expiry (`Empty`) from a closed channel, where `recv` returns `None` for either.

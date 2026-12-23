@@ -38,6 +38,7 @@ use inkwell::memory_buffer::MemoryBuffer;
 use inkwell::module::{Linkage, Module};
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::FileType;
+use inkwell::values::AsValueRef;
 use inkwell::values::FunctionValue;
 
 use crate::{LibraryCode, ObjectCache, OptLevel};
@@ -105,6 +106,7 @@ fn instruction_count(function: FunctionValue<'_>) -> usize {
 /// What every unit needs to know about the split: who owns each function, and which functions are small enough to
 /// import.
 pub(crate) struct Plan {
+    cpu: crate::CpuBaseline,
     pub(crate) units: usize,
     owners: HashMap<Vec<u8>, usize>,
     small: HashSet<Vec<u8>>,
@@ -125,7 +127,7 @@ pub(crate) fn measure(module: &Module<'_>) -> (usize, usize) {
 }
 
 /// Prepares `module` for splitting into `units` units (steps 1-3 above) and returns the plan.
-pub(crate) fn prepare(module: &Module<'_>, units: usize, prefix: &str) -> Plan {
+pub(crate) fn prepare(module: &Module<'_>, units: usize, prefix: &str, cpu: crate::CpuBaseline) -> Plan {
     let mut anonymous = 0usize;
     let mut rename = |name: &[u8]| -> String {
         if name.is_empty() {
@@ -173,7 +175,7 @@ pub(crate) fn prepare(module: &Module<'_>, units: usize, prefix: &str) -> Plan {
         owners.insert(name, *unit);
     }
     let units = assigned.iter().copied().max().map_or(1, |last| last + 1);
-    Plan { units, owners, small }
+    Plan { units, owners, small, cpu }
 }
 
 /// The path of unit `index`'s object: `object` itself for the first, `<stem>.<index>.<ext>` for the others.
@@ -207,7 +209,7 @@ pub(crate) fn emit_units(
     prefix: &str,
     library_code: LibraryCode,
 ) -> Result<(Vec<PathBuf>, Vec<Duration>), String> {
-    let plan = prepare(module, units, prefix);
+    let plan = prepare(module, units, prefix, crate::CpuBaseline::Generic);
     let bitcode = module.write_bitcode_to_memory();
     let bitcode = bitcode.as_slice();
     let paths: Vec<PathBuf> = (0..plan.units).map(|index| unit_path(object, index)).collect();
@@ -263,6 +265,9 @@ pub(crate) fn emit_units(
 pub(crate) fn separate_functions(module: &Module<'_>, layer: usize) {
     let triple = module.get_triple();
     let triple = triple.as_str().to_string_lossy();
+    let windows = triple.contains("windows");
+    let mach_o = triple.contains("darwin") || triple.contains("apple");
+    let wasm = triple.contains("wasm");
     let defined = |f: &FunctionValue<'_>| f.count_basic_blocks() > 0 && f.get_linkage() != Linkage::AvailableExternally;
     for function in module.get_functions().filter(defined) {
         let global = function.as_global_value();
@@ -271,16 +276,22 @@ pub(crate) fn separate_functions(module: &Module<'_>, layer: usize) {
         if shared {
             global.set_linkage(Linkage::WeakODR);
         }
-        if triple.contains("windows") {
-            // `link.exe` leaves out sections only when they are COMDATs.
+        if !windows && !mach_o {
+            global.set_section(Some(&format!(".text.{name}")));
+        }
+        if !mach_o && !wasm {
+            // `link.exe` leaves out sections only when they are COMDATs. In ELF, LLVM gives the jump tables of a
+            // function a section of their own only when the function is in a group: in the member's one `.rodata`
+            // they name every function that has one, and the linker keeps them all.
             let comdat = module.get_or_insert_comdat(&name);
-            comdat.set_selection_kind(match shared {
+            // A private C callback is already WeakODR in every member that takes its address.
+            // In particular, layer zero must not replace its coalescing COMDAT with NoDuplicates.
+            let coalesced = matches!(global.get_linkage(), Linkage::WeakODR | Linkage::LinkOnceODR);
+            comdat.set_selection_kind(match coalesced {
                 true => inkwell::comdat::ComdatSelectionKind::Any,
                 false => inkwell::comdat::ComdatSelectionKind::NoDuplicates,
             });
             global.set_comdat(comdat);
-        } else if !triple.contains("darwin") && !triple.contains("apple") {
-            global.set_section(Some(&format!(".text.{name}")));
         }
     }
 }
@@ -300,7 +311,7 @@ pub(crate) fn emit_unit(
     let context = Context::create();
     let buffer = MemoryBuffer::create_from_memory_range(bitcode, "carrot-unit");
     let module = Module::parse_bitcode_from_buffer(&buffer, &context).map_err(|e| e.to_string())?;
-    let machine = crate::target_machine(level)?;
+    let machine = crate::target_machine(level, plan.cpu)?;
     isolate_unit(&module, plan, index, level, library_code, &machine)?;
     compile_unit(&module, &machine, level, path, cache)
 }
@@ -331,6 +342,9 @@ pub(crate) fn isolate_unit(
         if owner == index {
             continue;
         }
+        // What is only here to be inlined, or turns into a declaration, is no longer a member of a COFF group.
+        // SAFETY: the function is a live value of `module`, and a null group is how LLVM removes it from one.
+        unsafe { inkwell::llvm_sys::comdat::LLVMSetComdat(function.as_value_ref(), std::ptr::null_mut()) };
         if level.optimized() && plan.small.contains(name) {
             imports.push(function);
         } else {
@@ -388,8 +402,22 @@ pub(crate) fn compile_unit(
     let key = cache.map(|c| {
         let unit = module.write_bitcode_to_memory();
         let triple = module.get_triple();
-        c.key(unit.as_slice(), level.number(), &triple.as_str().to_string_lossy())
+        c.key(unit.as_slice(), level.spelling(), &triple.as_str().to_string_lossy())
     });
+    compile_unit_keyed(module, machine, level, path, cache, key)
+}
+
+/// A bitcode-cache hit must use the key of the original bytes. LLVM may choose
+/// a different internal numbering when it reserializes the parsed module, despite
+/// emitting exactly the same object.
+pub(crate) fn compile_unit_keyed(
+    module: &Module<'_>,
+    machine: &inkwell::targets::TargetMachine,
+    level: OptLevel,
+    path: &Path,
+    cache: Option<&ObjectCache>,
+    key: Option<String>,
+) -> Result<Option<String>, String> {
     if let (Some(cache), Some(key)) = (cache, &key)
         && cache.fetch(key, path)
     {
@@ -423,7 +451,7 @@ mod tests {
             define available_externally i64 @inliner(i64 %v) { %r = add i64 %v, 3 ret i64 %r }\n\
             define internal ptr @literal() { ret ptr @text }\n\
             define i64 @answer() { %s = load i64, ptr @state %r = call i64 @inliner(i64 %s) %p = call ptr @literal() ret i64 %r }\n";
-        for level in [OptLevel::None, OptLevel::O1, OptLevel::O3] {
+        for level in [OptLevel::None, OptLevel::O1, OptLevel::O3, OptLevel::Os, OptLevel::Oz] {
             for library_code in [
                 LibraryCode::Inline,
                 LibraryCode::Build { checking: false, layer: 0 },
@@ -432,10 +460,10 @@ mod tests {
                 let context = Context::create();
                 let module =
                     context.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir, "one-unit")).unwrap();
-                let machine = crate::target_machine(level).unwrap();
+                let machine = crate::target_machine(level, crate::CpuBaseline::Generic).unwrap();
                 module.set_triple(&crate::target_triple().unwrap());
                 module.set_data_layout(&machine.get_target_data().get_data_layout());
-                let plan = prepare(&module, 1, "carrot.cgu");
+                let plan = prepare(&module, 1, "carrot.cgu", crate::CpuBaseline::Generic);
                 assert_eq!(plan.units, 1);
                 let bitcode = module.write_bitcode_to_memory();
                 let copied_context = Context::create();

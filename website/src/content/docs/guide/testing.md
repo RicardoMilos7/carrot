@@ -244,3 +244,64 @@ On failure, the runner tries shorter lists and simpler values. An option can
 shrink to `None`; a result keeps its `Ok` or `Err` branch. String prefixes end
 at a Unicode character boundary. Replay the printed seed with `--seed`, or
 keep a failing seed in the test's `regressions/` directory.
+
+## Warm tests and changed-only runs
+
+`carrot test .` still reports the full selected suite. For a test with a proven, unchanged passing result, it can reuse the pass without launching a process. For example, a test that calls a pure arithmetic helper with `assert(helper(2) == 4)?` depends on that helper too: changing it invalidates the result even if the test itself did not change. Tests that need the filesystem, a clock, the network, native libraries, hooks or an operation the compiler cannot prove pure still run every time.
+
+```console
+$ carrot test .
+$ carrot test . --changed
+$ carrot watch test .
+```
+
+With `--changed`, unchanged tests are **skipped**, not reported as new passes. Watch selects changed tests after the initial run. Human summaries distinguish executed and cached tests, and `--format json` includes the counts. Use an explicit name filter to debug one test, or set `CARROT_NO_VERDICT_CACHE=1` to execute all selected tests. Changing the compiler, target, profile or relevant environment requires a new pass. Explicit backend checks (for example `carrot test --backend llvm`), metrics and allocation-budget runs always execute the tests.
+
+If you already use `carrot daemon start` with `CARROT_DAEMON=1`, ordinary and changed-only runs share the same verified pass records with the daemon. A pass is saved immediately, so restarting the daemon loses no results. A failed test in a standalone run revokes the same record; the next daemon-backed run has to execute it again.
+
+
+## Pin a performance budget
+
+Use `carrot test --metrics` to see heap requests, requested bytes and generated buffer-copy operations
+for each native test. Add a limit such as `--max-heap-allocs 0` to catch a new allocation in a
+critical path. `carrot bench --metrics` measures wall time in the normal executable and counters in
+a separate instrumented executable so counting does not inflate the timing. A hardware instruction
+count can be unavailable (for example, in a restricted container); absence is not zero.
+
+For example, consider a package with one test and one bench of the same operation:
+
+```carrot
+fn squared(value: i64): i64 {
+    value * value
+}
+
+fn main() {
+    println("{}", squared(6))
+}
+
+test "square stays on the stack" {
+    assert_eq(squared(6), 36)?
+}
+
+bench "square" {
+    black_box(squared(black_box(6 as i64)))
+}
+```
+
+```sh
+carrot test . --max-heap-allocs 0
+carrot bench . --metrics --save-baseline original
+# After editing the package, on the same host and with the same profile:
+carrot bench . --baseline original --fail-on-regression 5 --format json
+```
+
+The first command fails if the test body requests even one heap allocation. The second saves
+`target/carrot/bench/original.json` in the package. The third automatically collects the same
+operation metrics. For example, an allocation count changing from `0` to `1` fails even if the
+two wall times are indistinguishable. A saved `"retired_instructions": null` is **not** an
+instruction budget of zero: the comparison skips that counter unless both runs measured it.
+
+To inspect generated code without running the application, use
+`carrot profile --static app.ct --release --json`. Its per-function check counts describe static
+**sites** surviving code generation, not how many times a branch was taken. A matching test exercises
+the input cases you care about; timing and static checks answer different questions.

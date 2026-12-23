@@ -1,0 +1,20 @@
+//@ compile-fail
+
+// A closure written as the argument stores into what it captured, like one kept in a variable.
+fn each<F: FnMut(str)>(s: str, f: F) {
+    let mut f = f
+    f(s)
+}
+
+fn main() {
+    let mut list = List<String>.new()
+    list.push(String.from("first"))
+    let mut out: str = ""
+    each(list[0].as_str(), |s: str| { out = s })
+    list.clear() //~ E0111
+    println(out)
+
+    let mut all = List<str>.new()
+    each(String.from("temporary").as_str(), |s: str| { all.push(s) }) //~ E0123
+    println(all.len().to_string())
+}

@@ -23,13 +23,13 @@ Palette {
         *id
     }
 
-    fn change_cursor(&mut self) {
-        self.cursor = 0
+    fn reset_everything(&mut self) {
+        *self = Palette { commands: List<Entry>.new(), cursor: 0 }
     }
 
     fn whole_receiver_still_overlaps(&mut self, index: usize): i32 {
         let entry = &self.commands[index]
-        self.change_cursor() //~ E0111
+        self.reset_everything() //~ E0111
         entry.id
     }
 }

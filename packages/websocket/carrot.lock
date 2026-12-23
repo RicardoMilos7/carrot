@@ -6,21 +6,21 @@ version = 1
 name = "crypto"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:1958bbcf3b6ad0853e38b76a91ae37cb28492f252dc226eb54a4d2c53ff123bd"
+checksum = "sha256:6ecfe5274a66e6e8423b55e65a312650ed8fcbabedf105dc617a5314d4f6aa57"
 dependencies = []
 
 [[package]]
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:928a996644911beb757a1c1ad9838c5b96182602dae33d3c5ec0ecc555ff3775"
+checksum = "sha256:5ae18cb33ac20811fcf6c29de4c12c501ee1cea168dd22e41adcb58228c0fb48"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:046114d35da6b5b3f2b9b1fc6a2be8a4cfa513924d454739354e688501e1fcac"
+checksum = "sha256:e08c0f121c65516e9e91ce279e3d651affed08d1cdc117e8b0d8a94e019bca68"
 dependencies = []
 
 [[package]]

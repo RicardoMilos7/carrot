@@ -402,13 +402,16 @@ jobs:
           tar -xJf "$runtime.tar.xz"
           {
             echo "CARROT_CC_WASM32_WASI=$install_dir/$sdk/bin/clang"
+            echo "CARROT_AR=$install_dir/$sdk/bin/llvm-ar"
             echo "CARROT_SYSROOT_WASM32_WASI=$install_dir/$sdk/share/wasi-sysroot"
             echo "CARROT_WASI_RUNNER=$install_dir/$runtime/wasmtime"
           } >> "$GITHUB_ENV"
 
       - name: Verify native and WASI parity
         if: matrix.part == 'tools-build' && runner.arch == 'X64'
-        run: python3 tests/check_wasm.py --carrot target/ci/carrot
+        run: |
+          python3 tests/check_wasm.py --carrot target/ci/carrot
+          python3 tests/check_portable_archives.py --target wasm32-wasi --carrot target/ci/carrot
 
       # Browser WebAssembly (#1530) uses the SDK's wasm-ld but no WASI sysroot.
       - name: Install pinned Node for browser WebAssembly tests
@@ -440,6 +443,7 @@ jobs:
         run: |
           python3 tests/check_wasm_browser.py
           python3 tests/check_wasm_browser_compiler.py --carrot target/ci/carrot
+          python3 tests/check_portable_archives.py --target wasm32-browser --carrot target/ci/carrot
 
       # `carrot bindgen` through libclang and `carrot bindgen --export` (issues #244-#248, #475, #476, #663):
       # the golden modules, the generated code compiled and run, the wrappers built with the system C compiler,
@@ -853,6 +857,9 @@ jobs:
       - name: Check the turnip package (lib)
         if: matrix.part == 'turnip'
         run: target/carrot_test_driver check_turnip lib
+      - name: Exercise Turnip SQL and Redis stores on live Linux services
+        if: matrix.part == 'turnip'
+        run: bash .github/scripts/turnip-live-stores.sh target/ci/carrot
       - name: Check the turnip package (fixtures)
         if: matrix.part == 'turnip'
         run: target/carrot_test_driver check_turnip fixtures
@@ -958,8 +965,10 @@ jobs:
 
       # Programs built with the checked and compiled libraries against the same programs built from source
       # (spec/ctlib.md, CL18, issue #1490): diagnostics, the conformance suite, and the official packages' tests.
-      - name: Check the compiled libraries
+      - name: Check compiled libraries against source with direct archive lowering
         if: matrix.part == 'ctlib'
+        env:
+          CARROT_DIRECT_ARCHIVES: '1'
         run: target/carrot_test_driver check_ctlib
 
       - name: Check host target
@@ -1904,8 +1913,10 @@ jobs:
 
       # Programs built with the checked and compiled libraries against the same programs built from source
       # (spec/ctlib.md, CL18, issue #1490): diagnostics, the conformance suite, and the official packages' tests.
-      - name: Check the compiled libraries
+      - name: Check compiled libraries against source with direct archive lowering
         if: matrix.part == 'ctlib'
+        env:
+          CARROT_DIRECT_ARCHIVES: '1'
         run: target/carrot_test_driver check_ctlib
 
       # The LLVM target machine, isize/usize width, and generated object must follow the arm64 host.
@@ -2849,8 +2860,10 @@ jobs:
 
       # Programs built with the checked and compiled libraries against the same programs built from source
       # (spec/ctlib.md, CL18, issue #1490): diagnostics, the conformance suite, and the official packages' tests.
-      - name: Check the compiled libraries
+      - name: Check compiled libraries against source with direct archive lowering
         if: matrix.part == 'ctlib'
+        env:
+          CARROT_DIRECT_ARCHIVES: '1'
         run: target/carrot_test_driver check_ctlib
 
       - name: Check host target

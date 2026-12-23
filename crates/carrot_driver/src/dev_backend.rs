@@ -23,6 +23,34 @@ impl Backend {
     }
 }
 
+/// Keep the opt-in leaf cache next to the target's ordinary build artifacts so cleaning the
+/// project removes it also. No files are read or written by JIT, and a read-only cache is a miss.
+#[cfg(feature = "cranelift")]
+fn leaf_cache(target: &std::path::Path, options: &CompileOptions) -> Option<carrot_codegen::ObjectCache> {
+    let target = if target.is_file() { target.parent().unwrap_or(target) } else { target };
+    (std::env::var_os("CARROT_CRANELIFT_LEAF_CACHE").as_deref() == Some(std::ffi::OsStr::new("1"))).then(|| {
+        carrot_codegen::ObjectCache::new(
+            carrot_query::workspace::target_dir(target)
+                .join("carrot")
+                .join(&options.profile.dir)
+                .join("objects/cranelift"),
+            crate::build::compiler_fingerprint(),
+        )
+    })
+}
+
+/// A package and a standalone file share the checked TIR frontend. Package
+/// eligibility is further checked *after* resolution, including every dependency.
+fn development_target(path: &std::path::Path) -> bool {
+    (path.is_dir() && path.join("carrot.toml").is_file())
+        || (path.extension().is_some_and(|ext| ext == "ct") && path.is_file())
+}
+
+#[cfg(feature = "cranelift")]
+fn needs_native_build(loaded: &crate::package::Workspace) -> bool {
+    loaded.packages.iter().any(|p| !p.link_libs.is_empty() || !p.rust.crates.is_empty() || crate::build::has_script(p))
+}
+
 /// Whether the caller may try default AOT selection. Keep the scripts and their existing cache on LLVM;
 /// the file cache mixes the policy into its content key before knowing whether this program qualifies.
 pub(crate) fn automatic_requested(args: &Args, options: &CompileOptions) -> bool {
@@ -33,17 +61,13 @@ pub(crate) fn automatic_requested(args: &Args, options: &CompileOptions) -> bool
         && !args.release
         && options.profile.name == "dev"
         && !options.profile.opt_level.optimized()
+        && options.profile.target_cpu == carrot_codegen::CpuBaseline::Generic
         && options.profile.packages.is_empty()
-        && args.target.extension().is_some_and(|extension| extension == "ct")
-        && args.target.is_file()
-        && matches!(args.scope, crate::workspace::Scope::Standalone)
-        && args.bin_target.is_none()
-        && !args.bins
+        && !carrot_query::library::make_bundle()
+        && development_target(&args.target)
         && !args.lib_only
         && !args.tests
         && !args.all_targets
-        && args.example.is_none()
-        && !args.examples
         && args.cross.is_none()
         && !options.debug
         && !options.profile.debug
@@ -67,10 +91,79 @@ pub(crate) fn automatic_requested(args: &Args, options: &CompileOptions) -> bool
             .all(|name| std::env::var_os(name).is_none())
 }
 
+/// Doc examples are checked programs with real executable entry points. Keep eligibility tied to
+/// uninstrumented native O0, and let the existing semantic/runtime gate inspect the checked TIR.
+/// A doc compile-fail/no-run case never reaches the backend.
+#[cfg(feature = "cranelift")]
+fn doc_profile(options: &CompileOptions) -> bool {
+    matches!(options.profile.name.as_str(), "test" | "dev")
+        && !options.profile.opt_level.optimized()
+        && options.profile.target_cpu == carrot_codegen::CpuBaseline::Generic
+        && options.profile.packages.is_empty()
+        && !options.debug
+        && !options.profile.debug
+        && !options.strip
+        && !options.lto
+        && !options.pgo_generate
+        && options.pgo_use.is_none()
+        && !options.sanitize.instruments()
+        && !options.sanitize.needs_runtime()
+        && options.link_libs.is_empty()
+        && options.const_steps.is_none()
+        && !carrot_tir::target::is_cross()
+        && ["CARROT_CODEGEN_UNITS", "CARROT_WHOLE_MODULE", "CARROT_VERIFY_IR"]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none())
+}
+
+/// Keep package test dispatch, process isolation, timeout, filtering and doc-output verification in
+/// the normal runner. Only swap the backend that produces one checked doc example's executable.
+#[cfg(feature = "cranelift")]
+pub(crate) fn try_doc(
+    backend: Option<Backend>,
+    program: &carrot_tir::Program,
+    sources: &carrot_diag::SourceMap,
+    loaded: &crate::package::Workspace,
+    output: &std::path::Path,
+    options: &CompileOptions,
+) -> Result<bool, ExitCode> {
+    // Only Linux x86-64 selects automatically; other supported native AOT hosts must opt in.
+    let try_backend = backend == Some(Backend::Cranelift)
+        || (backend.is_none() && cfg!(all(target_os = "linux", target_arch = "x86_64")));
+    if try_backend && doc_profile(options) && try_automatic(program, sources, loaded, output, options)? {
+        return Ok(true);
+    }
+    if backend == Some(Backend::Cranelift) {
+        return Err(cli::usage_error(
+            "test",
+            "this doc example is outside Cranelift's native O0 runtime-parity subset; use --backend llvm",
+        ));
+    }
+    Ok(false)
+}
+
+#[cfg(not(feature = "cranelift"))]
+pub(crate) fn try_doc(
+    backend: Option<Backend>,
+    _: &carrot_tir::Program,
+    _: &carrot_diag::SourceMap,
+    _: &crate::package::Workspace,
+    _: &std::path::Path,
+    _: &CompileOptions,
+) -> Result<bool, ExitCode> {
+    if backend == Some(Backend::Cranelift) {
+        return Err(cli::usage_error(
+            "test",
+            "Cranelift doc tests require a compiler built with the cranelift feature",
+        ));
+    }
+    Ok(false)
+}
+
 /// Reuses the normal checked frontend. `false` means the caller can still compile that same TIR with LLVM;
 /// no program has run, and no requested output has been touched. Once object emission succeeds, link/copy
 /// failures are ordinary build errors, not a reason to run a second linker or program.
-#[cfg(all(feature = "cranelift", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(feature = "cranelift")]
 pub(crate) fn try_automatic(
     program: &carrot_tir::Program,
     sources: &carrot_diag::SourceMap,
@@ -81,10 +174,9 @@ pub(crate) fn try_automatic(
     let entry = &loaded.packages[loaded.entry_package];
     let entry_file =
         loaded.packages[..loaded.entry_package].iter().map(|p| p.modules.len()).sum::<usize>() + loaded.entry_module;
-    if entry.dir.is_some()
-        || entry.modules.len() != 1
+    if (entry.dir.is_none() && entry.modules.len() != 1)
         || !program.build_inputs.is_empty()
-        || loaded.packages.iter().any(|package| !package.link_libs.is_empty())
+        || needs_native_build(loaded)
         || crate::scripts::is_script(&sources.get(carrot_diag::FileId(entry_file as u32)).text)
     {
         return Ok(false);
@@ -96,7 +188,11 @@ pub(crate) fn try_automatic(
         debug_assertions: options.profile.debug_assertions,
     };
     let started = std::time::Instant::now();
-    if let Err(reason) = carrot_codegen::cranelift::emit_automatic_object(program, sources, &obj, &opts) {
+    let source = std::path::Path::new(&sources.get(carrot_diag::FileId(entry_file as u32)).path);
+    let cache = leaf_cache(entry.dir.as_deref().unwrap_or(source), options);
+    if let Err(reason) =
+        carrot_codegen::cranelift::emit_cached_object(program, sources, &obj, &opts, true, cache.as_ref())
+    {
         if options.verbose {
             eprintln!("codegen backend: LLVM (Cranelift not selected: {reason})");
         }
@@ -119,7 +215,7 @@ pub(crate) fn try_automatic(
     Ok(true)
 }
 
-#[cfg(not(all(feature = "cranelift", target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(feature = "cranelift"))]
 pub(crate) fn try_automatic(
     _program: &carrot_tir::Program,
     _sources: &carrot_diag::SourceMap,
@@ -135,6 +231,9 @@ fn canonical_runtime_requested() -> bool {
 }
 
 pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], child: bool) -> ExitCode {
+    if options.profile.target_cpu != carrot_codegen::CpuBaseline::Generic {
+        return cli::usage_error(&args.command, "a named target-cpu requires the LLVM backend");
+    }
     if args.jit && canonical_runtime_requested() {
         return cli::usage_error(&args.command, "the private canonical-runtime experiment is AOT-only");
     }
@@ -147,18 +246,8 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
     if args.release || !matches!(options.profile.name.as_str(), "dev") || options.profile.opt_level.optimized() {
         return cli::usage_error(&args.command, "Cranelift currently supports only the unoptimized dev profile");
     }
-    if args.target.extension().and_then(std::ffi::OsStr::to_str) != Some("ct")
-        || !args.target.is_file()
-        || args.bin_target.is_some()
-        || args.bins
-        || args.lib_only
-        || args.tests
-        || args.all_targets
-        || args.example.is_some()
-        || args.examples
-        || !matches!(args.scope, crate::workspace::Scope::Standalone)
-    {
-        return cli::usage_error(&args.command, "the experimental Cranelift backend requires one standalone .ct file");
+    if !development_target(&args.target) || args.lib_only || args.tests || args.all_targets {
+        return cli::usage_error(&args.command, "Cranelift requires a native source, binary package or example target");
     }
     if args.cross.is_some()
         || options.debug
@@ -181,18 +270,20 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
             "debug, cross, instrumentation, artifact and program-argument options are not supported by this experimental backend",
         );
     }
-    let text = match std::fs::read_to_string(&args.target) {
-        Ok(text) => text,
-        Err(error) => {
-            eprintln!("error: cannot read {}: {error}", args.target.display());
-            return ExitCode::from(1);
+    if args.target.is_file() {
+        let text = match std::fs::read_to_string(&args.target) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("error: cannot read {}: {error}", args.target.display());
+                return ExitCode::from(1);
+            }
+        };
+        if crate::scripts::is_script(&text) {
+            return cli::usage_error(
+                &args.command,
+                "the experimental Cranelift backend does not support scripts with manifests or shebangs",
+            );
         }
-    };
-    if crate::scripts::is_script(&text) {
-        return cli::usage_error(
-            &args.command,
-            "the experimental Cranelift backend does not support scripts with manifests or shebangs",
-        );
     }
     #[cfg(feature = "cranelift")]
     {
@@ -208,7 +299,18 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
                 }
             };
         }
-        execute(args, options).unwrap_or_else(|code| code)
+        let selected = match selected_targets(args, options) {
+            Ok(selected) => selected,
+            Err(error) => return error,
+        };
+        crate::set_one_shot(selected.len() == 1);
+        for target in &selected {
+            let code = execute(target, options).unwrap_or_else(|code| code);
+            if code != ExitCode::SUCCESS {
+                return code;
+            }
+        }
+        ExitCode::SUCCESS
     }
     #[cfg(not(feature = "cranelift"))]
     {
@@ -218,15 +320,112 @@ pub(crate) fn dispatch(args: &Args, options: &CompileOptions, argv: &[String], c
     }
 }
 
+/// Resolve the same checked packages, named binaries and staged examples that the
+/// ordinary frontend builds. Resolve *all* outputs before compiling any of them,
+/// so a multi-target `-o` never leaves a partially overwritten executable.
+#[cfg(feature = "cranelift")]
+fn selected_targets(args: &Args, options: &CompileOptions) -> Result<Vec<Args>, ExitCode> {
+    use crate::{
+        targets::{self, TargetKind},
+        workspace::Scope,
+    };
+    let error = |message: String| {
+        eprintln!("error: {message}");
+        ExitCode::from(1)
+    };
+    let is_build = args.command == "build";
+    let workspace = matches!(args.scope, Scope::Members { .. });
+    let dirs = match &args.scope {
+        Scope::Standalone => vec![(&args.target, true)],
+        Scope::Members { members, named, .. } => {
+            if !is_build && members.len() != 1 {
+                return Err(cli::usage_error("run", "select one workspace package with `-p`"));
+            }
+            members.iter().map(|m| (&m.dir, named.contains(&m.name))).collect()
+        }
+    };
+    let mut selected = Vec::new();
+    for (dir, required) in dirs {
+        let mut single = args.clone();
+        single.scope = Scope::Standalone;
+        single.target = dir.clone();
+        let target_root = carrot_query::workspace::target_dir(dir).join("carrot").join(&options.profile.dir);
+        let mut push = |mut target: Args, folder: &str, name: &str| {
+            if is_build && target.output.is_none() {
+                let out = target_root.join(folder);
+                std::fs::create_dir_all(&out).map_err(|e| error(format!("cannot create {}: {e}", out.display())))?;
+                target.output = Some(out.join(name).with_extension(crate::platform::exe_extension()));
+            }
+            selected.push(target);
+            Ok::<(), ExitCode>(())
+        };
+        if args.example.is_some() || args.examples {
+            let examples = if let Some(name) = &args.example {
+                vec![targets::find_by_name(dir, TargetKind::Example, name).map_err(error)?]
+            } else {
+                targets::discover(dir, TargetKind::Example)
+            };
+            for example in &examples {
+                let mut ex = single.clone();
+                ex.target = targets::stage_wrapper(dir, example, &target_root.join("targets")).map_err(error)?;
+                ex.example = None;
+                ex.examples = false;
+                push(ex, "examples", &example.name)?;
+            }
+        } else if (workspace || args.bins) && dir.is_dir() {
+            let mut bins = crate::package_bin_targets(dir).map_err(error)?;
+            if let Some(name) = &args.bin_target {
+                bins.retain(|bin| &bin.name == name);
+            }
+            if bins.is_empty() {
+                if required || args.bin_target.is_some() {
+                    return Err(error(format!("{} has no selected binary target", dir.display())));
+                }
+                continue;
+            }
+            if !is_build && bins.len() > 1 {
+                return Err(cli::usage_error("run", "select one binary with `--bin <name>`"));
+            }
+            for bin in bins {
+                let mut named = single.clone();
+                named.bin_target = Some(bin.name.clone());
+                push(named, "bin", &bin.name)?;
+            }
+        } else {
+            if args.bin_target.is_none() && crate::library::dir_is_library(dir) {
+                return Err(cli::usage_error(
+                    &args.command,
+                    "Cranelift requires a binary package, not a library artifact",
+                ));
+            }
+            selected.push(single);
+        }
+    }
+    if selected.is_empty() {
+        return Err(error("no selected binary or example target".into()));
+    }
+    if selected.len() > 1 && args.output.is_some() {
+        return Err(cli::usage_error("build", "`-o` names one file: select one package, binary or example"));
+    }
+    Ok(selected)
+}
+
 #[cfg(feature = "cranelift")]
 fn execute(args: &Args, options: &CompileOptions) -> Result<ExitCode, ExitCode> {
     use carrot_codegen::cranelift;
     use std::{path::Path, time::Instant};
 
-    crate::set_one_shot(true);
     let options = &CompileOptions { run_build_scripts: false, ..options.clone() };
+    let opened =
+        crate::open_front_end(&args.target, options, &crate::SourceOverrides::new(), args.bin_target.as_deref())?;
+    if needs_native_build(&opened.loaded) {
+        return Err(cli::usage_error(
+            &args.command,
+            "this backend cannot link build scripts, native libraries or Rust interop",
+        ));
+    }
     let crate::FrontEnd { sources, mut program, diags, loaded, files, parsed, script_inputs, rust_libs, .. } =
-        crate::open_front_end(&args.target, options, &crate::SourceOverrides::new(), None)?.check(options)?;
+        opened.check(options)?;
     if diags.has_errors() {
         crate::report_errors("compile", &args.target, &diags, &sources, options.diagnostics, None);
         return Err(ExitCode::from(1));
@@ -267,7 +466,8 @@ fn execute(args: &Args, options: &CompileOptions) -> Result<ExitCode, ExitCode> 
         }
         (vec![obj, support], crate::LinkOptions::program(options))
     } else {
-        cranelift::emit_object(&program, &sources, &obj, &opts).map_err(fail)?;
+        let cache = leaf_cache(&args.target, options);
+        cranelift::emit_cached_object(&program, &sources, &obj, &opts, false, cache.as_ref()).map_err(fail)?;
         (vec![obj], crate::LinkOptions::default())
     };
     if options.verbose {

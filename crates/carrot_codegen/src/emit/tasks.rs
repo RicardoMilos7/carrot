@@ -79,6 +79,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             RtOp::NetRecv => "carrot_rt_net_recv",
             RtOp::NetSendTo => "carrot_rt_net_send_to",
             RtOp::NetRecvFrom => "carrot_rt_net_recv_from",
+            RtOp::NetRecvFromAddr => "carrot_rt_net_recv_from_addr",
+            RtOp::NetName => "carrot_rt_net_name",
             RtOp::NetClose => "carrot_rt_net_close",
             RtOp::NetShutdown => "carrot_rt_net_shutdown",
             RtOp::NetError => "carrot_rt_net_error",
@@ -111,7 +113,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             match op {
                 // The socket buffer is the caller's list: the runtime appends to it after growing it
                 // (`spec/io.md`, IO5), exactly like the file primitives.
-                RtOp::NetRecv | RtOp::NetRecvFrom if i == 1 => {
+                RtOp::NetRecv | RtOp::NetRecvFrom | RtOp::NetRecvFromAddr if i == 1 => {
                     let Some(ptr) = self.place_ptr(arg)? else {
                         return Err("the socket read buffer is not a place".into());
                     };

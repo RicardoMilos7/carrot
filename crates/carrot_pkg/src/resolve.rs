@@ -190,12 +190,11 @@ pub fn differences(old: Option<&Lockfile>, new: &Lockfile) -> Vec<String> {
                 show(&locked.checksum)
             ));
         } else if package.git.is_some() && locked.checksum != package.checksum {
-            // A lockfile written before PKG7 left the package's own carrot.lock out of the checksum still matches
-            // its commit; the next unlocked build records the new checksum.
+            // Exact historical digest already verified during resolution; migrate it only on an unlocked build.
             let show = |checksum: &Option<String>| checksum.clone().unwrap_or_else(|| "none".to_string());
             reasons.push(format!(
-                "`{}` has checksum {} but carrot.lock records {}; the lockfile was written before a package's own \
-                 carrot.lock was left out of the checksum",
+                "`{}` has checksum {} but carrot.lock records {}; the lockfile was written before generated package \
+                 metadata was left out of the checksum",
                 package.name,
                 show(&package.checksum),
                 show(&locked.checksum)
@@ -811,27 +810,44 @@ impl Walker<'_> {
     }
 }
 
-/// `sha256:<hex>` of a package's files: every file under `dir` except the top-level `.git` and `target`
-/// directories (build output), nested generated foreign caches, and the `carrot.lock` of this or any nested package (generated metadata,
-/// not source), in byte order of their `/`-separated relative paths, each hashed as its path, a NUL, its length in
-/// decimal, a NUL, and its bytes (PKG7, PKG17).
+/// `sha256:<hex>` of the package's source (PKG7, PKG17). Exclude top-level `.git` and `target`,
+/// each package's `carrot.lock` and `target/` directory, and generated foreign caches. Hash sorted
+/// relative paths separated by `/`, each followed by NUL, decimal byte length, NUL, and contents.
 pub fn checksum(dir: &Path) -> Result<String, String> {
-    checksum_files(dir, false)
+    checksum_files(dir, CheckoutFiles::Current)
 }
 
-/// Whether `expected` is `sum` or the checksum an older carrot computed with the package's own top-level
-/// `carrot.lock` included (PKG7). Such a lockfile still matches its pinned commit and is rewritten to the current
-/// checksum on the next unlocked build.
+/// Match historical rules only when their digest of the *actual* checkout equals the pin; a stale
+/// checksum must not let an ordinary source modification through.
 fn checksum_matches_legacy(dir: &Path, expected: &str, sum: &str) -> Result<bool, String> {
-    if expected == sum {
-        return Ok(true);
-    }
-    Ok(checksum_files(dir, true)? == expected)
+    Ok(expected == sum
+        || checksum_files(dir, CheckoutFiles::BeforeNestedTargets)? == expected
+        || checksum_files(dir, CheckoutFiles::BeforeLockfiles)? == expected)
 }
 
-fn checksum_files(dir: &Path, include_lockfile: bool) -> Result<String, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckoutFiles {
+    Current,
+    BeforeNestedTargets,
+    BeforeLockfiles,
+}
+
+impl CheckoutFiles {
+    /// Share the definition of generated metadata with content-cache and vendor tree copies.
+    pub(crate) fn skips(self, dir: &Path, top: bool, name: &std::ffi::OsStr) -> bool {
+        if top && (name == ".git" || name == "target") {
+            return true;
+        }
+        if name == "carrot.lock" {
+            return self != Self::BeforeLockfiles && (top || dir.join("carrot.toml").is_file());
+        }
+        self == Self::Current && name == "target" && dir.join("carrot.toml").is_file() && dir.join(name).is_dir()
+    }
+}
+
+fn checksum_files(dir: &Path, policy: CheckoutFiles) -> Result<String, String> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
-    collect_files(dir, "", include_lockfile, &mut files)?;
+    collect_files(dir, "", policy, &mut files)?;
     files.sort();
     let mut hasher = Sha256::new();
     for (relative, path) in files {
@@ -848,7 +864,7 @@ fn checksum_files(dir: &Path, include_lockfile: bool) -> Result<String, String> 
 fn collect_files(
     dir: &Path,
     prefix: &str,
-    include_lockfile: bool,
+    policy: CheckoutFiles,
     files: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
     if carrot_query::package::foreign_cache::cache_owner(dir).is_some_and(|owner| owner.join("carrot.toml").is_file()) {
@@ -857,17 +873,15 @@ fn collect_files(
     let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", source_path_text(dir)))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", source_path_text(dir)))?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if prefix.is_empty() && (name == ".git" || name == "target") {
+        let name = entry.file_name();
+        if policy.skips(dir, prefix.is_empty(), &name) {
             continue;
         }
-        if !include_lockfile && name == "carrot.lock" && (prefix.is_empty() || dir.join("carrot.toml").is_file()) {
-            continue;
-        }
+        let name = name.to_string_lossy().into_owned();
         let relative = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
         let path = entry.path();
         if path.is_dir() {
-            collect_files(&path, &relative, include_lockfile, files)?;
+            collect_files(&path, &relative, policy, files)?;
         } else {
             files.push((relative, path));
         }
@@ -1161,6 +1175,31 @@ mod tests {
     }
 
     #[test]
+    fn nested_package_build_output_is_not_source_but_ordinary_targets_are() {
+        let s = Scratch::new("sum-nested-target");
+        let dir = s.package("lib", "[package]\nname = \"lib\"\n");
+        let example = dir.join("examples/a");
+        fs::create_dir_all(&example).unwrap();
+        fs::write(example.join("carrot.toml"), "[package]\nname = \"a\"\n").unwrap();
+        let initial = checksum(&dir).unwrap();
+        fs::create_dir_all(example.join("target/debug")).unwrap();
+        fs::write(example.join("target/debug/example"), b"built").unwrap();
+        assert_eq!(checksum(&dir).unwrap(), initial);
+        fs::create_dir_all(dir.join("data/target")).unwrap();
+        fs::write(dir.join("data/target/coordinates"), b"source").unwrap();
+        assert_ne!(checksum(&dir).unwrap(), initial);
+        let copied = s.0.join("vendor");
+        crate::vendor::copy_tree(&dir, &copied).unwrap();
+        assert!(!copied.join("examples/a/target").exists());
+        assert_eq!(fs::read(copied.join("data/target/coordinates")).unwrap(), b"source");
+        assert_eq!(checksum(&copied).unwrap(), checksum(&dir).unwrap());
+        // A regular file called target is not the package's output directory.
+        let prior = checksum(&copied).unwrap();
+        fs::write(copied.join("examples/a/target"), "source data").unwrap();
+        assert_ne!(checksum(&copied).unwrap(), prior);
+    }
+
+    #[test]
     fn checksums_ignore_the_packages_own_top_level_lockfile() {
         let s = Scratch::new("sum-lock");
         let dir = s.package("lib", "[package]\nname = \"lib\"\n");
@@ -1181,7 +1220,7 @@ mod tests {
         fs::write(dir.join("src").join("carrot.lock"), "version = 1\n").unwrap();
         assert_ne!(checksum(&dir).unwrap(), first);
         // The pre-PKG7 checksum that included the top-level lockfile is still recognized for pinned checkouts.
-        let legacy = checksum_files(&dir, true).unwrap();
+        let legacy = checksum_files(&dir, CheckoutFiles::BeforeLockfiles).unwrap();
         assert!(legacy != checksum(&dir).unwrap());
         assert!(checksum_matches_legacy(&dir, &legacy, &checksum(&dir).unwrap()).unwrap());
         assert!(!checksum_matches_legacy(&dir, "sha256:bad", &checksum(&dir).unwrap()).unwrap());

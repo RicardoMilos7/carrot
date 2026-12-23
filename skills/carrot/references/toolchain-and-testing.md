@@ -107,6 +107,23 @@ Test attributes go before the test, as `#[...]`:
 `carrot check . --tests` type-checks the `test` blocks without running them; a
 plain `carrot check .` or `carrot build .` skips them.
 
+### Performance budgets
+
+Use `carrot test . --metrics` to discover an existing test's allocation count, requested bytes
+(not peak memory), and nonempty buffer-copy count. `--max-heap-allocs N`, `--max-heap-bytes N`,
+and `--max-buffer-copies N` each enforce an **inclusive limit per test**, not a suite-wide total.
+
+For an ongoing comparison run these in a package directory, not on a single `.ct` file:
+
+```sh
+carrot bench . --metrics --save-baseline before
+carrot bench . --baseline before --fail-on-regression 5 --format json
+```
+
+The baseline enables the counter probe automatically. It measures **one body invocation** in a
+separate executable, not the timed loop; hardware instruction counts are `null` when unavailable.
+Never treat `null` as zero or publish a timing change without a representative workload.
+
 ## Testing and Fixtures
 
 Each test runs in **its own process, in a fresh, empty temporary directory**

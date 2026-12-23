@@ -279,3 +279,93 @@ test "a request past its deadline is not committed" {
     let _ = late.get("/plain").send().expect_status(503)
     assert_eq(rows(&late), 0)?
 }
+
+// A boundary on a task or thread releases ordinary stack-owned resources on error; nothing kills the handler.
+struct MarkDrop {
+    count: Shared<AtomicU64>,
+}
+
+MarkDrop : Drop {
+    fn drop(&mut self) {
+        let _ = self.count.get().fetch_add(1)
+    }
+}
+
+fn wait_handler(deadline: turnip.Deadline, count: Shared<AtomicU64>, tx: Tx): Result<String, turnip.Error> {
+    let _mark = MarkDrop { count }
+    put(&tx)?
+    deadline.sleep(Duration.from_secs(30))?
+    Result.Ok("must not reach".to_string())
+}
+
+test "real timer timeout drops the handler state and rolls back its transaction" {
+    let url = "file:turnip_real_timeout?mode=memory&cache=shared"
+    let keep = sqlite.open(url).unwrap()
+    let client = TestClient.new(
+        notes_app(url).provide(AtomicU64.new(0)).get("/slow", wait_handler).layer(Timeout.ms(50)),
+    )
+    let clock = Instant.now()
+    for _ in 0..4 {
+        let _ = client.get("/slow").send().expect_status(503)
+    }
+    assert_eq(client.resolve<AtomicU64>().unwrap().get().load(), 4)?
+    assert(clock.elapsed() < Duration.from_secs(8))?
+    assert_eq(rows(&client), 0)?
+}
+
+test "waiting for a full pool expires without permanently reserving a connection" {
+    let pool = Pool.new(sqlite.Options.new(":memory:"), PoolConfig { max_size: 1, ..PoolConfig.new() })
+    let checked_out = pool.get().unwrap()
+    let before = Instant.now()
+    for _ in 0..10 {
+        assert(task.with_wait_timeout(Duration.from_millis(5), || pool.get().is_err()))?
+    }
+    assert(before.elapsed() < Duration.from_secs(5))?
+    drop(checked_out)
+    assert_eq(pool.status().idle, 1)?
+    assert(pool.get().is_ok())?
+}
+
+fn silent_peer_handler(count: Shared<AtomicU64>): Result<String, turnip.Error> {
+    let _mark = MarkDrop { count }
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let mut socket = TcpStream.connect(listener.local_addr().unwrap().to_text().as_str()).unwrap()
+    let _peer = listener.accept().unwrap()
+    let mut body = List<u8>.new()
+    socket.read(&mut body, 1).map_err(|why| turnip.Error.internal(why.to_string().as_str()))?
+    Result.Ok("unexpected bytes".to_string())
+}
+
+fn exhausted_pool_handler(count: Shared<AtomicU64>, pool: Shared<Pool<sqlite.Options>>): Result<String, turnip.Error> {
+    let _mark = MarkDrop { count }
+    let _first = pool.get().get()?
+    let _second = pool.get().get()?
+    Result.Ok("unexpected extra connection".to_string())
+}
+
+test "real requests waiting on a silent peer or exhausted pool return 503 and drop their guards" {
+    let client = TestClient.new(
+        App
+            .bare()
+            .provide(AtomicU64.new(0))
+            .provide(Pool.new(sqlite.Options.new(":memory:"), PoolConfig { max_size: 1, ..PoolConfig.new() }))
+            .layer(Timeout.ms(75))
+            .get("/socket", silent_peer_handler)
+            .get("/pool", exhausted_pool_handler),
+    )
+    let begin = Instant.now()
+    for _ in 0..4 {
+        let _ = client.get("/socket").send().expect_status(503)
+        let _ = client.get("/pool").send().expect_status(503)
+    }
+    assert_eq(client.resolve<AtomicU64>().unwrap().get().load(), 8)?
+    let pool = client.resolve<Pool<sqlite.Options>>().unwrap()
+    // A connection still checked out at expiry is discarded rather than reset on a stale
+    // stream. Its capacity must be released so this request-independent borrower can proceed.
+    assert_eq(pool.get().status().open, 0)?
+    let fresh = pool.get().get().unwrap()
+    assert_eq(pool.get().status().open, 1)?
+    drop(fresh)
+    assert_eq(pool.get().status().idle, 1)?
+    assert(begin.elapsed() < Duration.from_secs(10))?
+}

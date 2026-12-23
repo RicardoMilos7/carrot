@@ -19,6 +19,11 @@ LLVM lowering, and calls where the WASI libc ABI uses pointer-sized
 integers. A native build keeps its existing 64-bit layout. WebAssembly has
 linear memory and no implicit access to the host's address space.
 
+A portable dependency can include native bindings without using them. Windows and Apple SDK
+pointer-layout assertions describe those native ABIs, not wasm32. They must not mask a reachable
+memory-map call's E0313 at the call site. Application layout assertions still use the real 32-bit
+target layout; a generated-looking source comment does not make an application a native SDK.
+
 ## Runtime and commands
 
 WA3. The portable core covers ordinary Carrot values and collections,

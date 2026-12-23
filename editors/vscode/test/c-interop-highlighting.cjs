@@ -41,5 +41,14 @@ const oniguruma = require('vscode-oniguruma');
       `${JSON.stringify(line)} at ${column}: ${token.scopes.join(' ')}`);
   }
   console.log(`C interop TextMate highlighting: ${cases.length} assertions passed`);
+  const marked = 'type Hook = Fn(): i32 + Send + Sync';
+  const markedTokens = grammar.tokenizeLine(marked, textmate.INITIAL).tokens;
+  for (const [part, scope] of [['Fn', 'support.type.closure.carrot'], ['i32', 'support.type.primitive.carrot'],
+                               ['+', 'keyword.operator.carrot'], ['Send', 'support.type.marker.carrot'],
+                               ['Sync', 'support.type.marker.carrot']]) {
+    const i = marked.indexOf(part);
+    assert(markedTokens.find(t => t.startIndex <= i && i < t.endIndex).scopes.includes(scope), part);
+  }
+  console.log('Marked callback TextMate highlighting: 5 assertions passed');
   registry.dispose();
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,0 +1,99 @@
+// The first/last bytes around every unaligned span must be untouched. Nonzero seeds
+// distinguish accumulation from overwriting; both assignment forms occur in real code.
+fn load16(b: [u8; 10], seed: u16): u16 {
+    let mut x = seed
+    for i in 0..2 { x |= (b[(i+1) as usize] as u16) << ((i*8) as u16) }
+    x
+}
+fn load32(b: [u8; 10], seed: u32): u32 {
+    let mut x = seed
+    for i in 1..5 { x = x | ((b[i as usize] as u32) << (((i-1)*8) as u32)) }
+    x
+}
+fn load64(b: [u8; 10], seed: u64): u64 {
+    let mut x = seed
+    for i in 0..8 { x |= (b[(1+i) as usize] as u64) << ((8*i) as u64) }
+    x
+}
+fn store16(x: u16): [u8; 4] {
+    let mut b: [u8; 4] = [91,0,0,92]
+    for i in 0..2 { b[(1+i) as usize] = (x >> ((8*i) as u16)) as u8 }
+    b
+}
+fn store32(x: u32): [u8; 6] {
+    let mut b: [u8; 6] = [91,0,0,0,0,92]
+    for i in 1..5 { b[i as usize] = (x >> (((i-1)*8) as u32)) as u8 }
+    b
+}
+fn store64(x: u64): [u8; 10] {
+    let mut b: [u8; 10] = [91,0,0,0,0,0,0,0,0,92]
+    for i in 0..8 { b[(1+i) as usize] = (x >> ((8*i) as u64)) as u8 }
+    b
+}
+fn partial(b: [u8; 10]): u64 {
+    let mut x: u64 = 0
+    for i in 0..7 { x |= (b[i as usize] as u64) << ((8*i) as u64) }
+    x
+}
+fn stride(b: [u8; 10]): u32 {
+    let mut x: u32 = 0
+    for i in 0..4 { x |= (b[(2*i) as usize] as u32) << ((8*i) as u32) }
+    x
+}
+fn effects(b: [u8; 10], n: &mut usize): u32 {
+    let mut x: u32 = 0
+    for i in 0..4 { *n += 1
+        x |= (b[i as usize] as u32) << ((8*i) as u32) }
+    x
+}
+fn wrapped(b: [u8; 10]): u32 {
+    let mut x: u32 = 0
+    for k in 254..258 { x |= (b[(k as u8) as usize] as u32) << (((k-254)*8) as u32) }
+    x
+}
+fn move_left(b: &mut [u8; 8]) {
+    for k in 0..6 { (*b)[k as usize] = (*b)[(k+2) as usize] }
+}
+fn move_right(b: &mut [u8; 8]) {
+    for k in 0..6 { (*b)[(k+2) as usize] = (*b)[k as usize] }
+}
+fn separated(b: &mut [u8; 8]) {
+    for k in 0..3 { (*b)[(k+5) as usize] = (*b)[k as usize] }
+}
+fn main() {
+    // All 64 one-hot positions, every two-byte value, and nonzero guard bytes.
+    for bit in 0..64 {
+        let v = (1 as u64) << (bit as u64)
+        let b = store64(v)
+        if b[0] != 91 || b[9] != 92 || load64(b, 5) != (v | 5) { panic("64-bit round trip") }
+        let b32 = store32(v as u32)
+        if b32[0] != 91 || b32[5] != 92 || load32(b, 17) != ((v as u32) | 17) { panic("32-bit round trip") }
+        for j in 0..4 { if b32[(j+1) as usize] != ((v >> ((8*j) as u64)) as u8) { panic("32-bit endian order") } }
+    }
+    for k in 0..65536 {
+        let v = k as u16
+        let b = store16(v)
+        if b[0] != 91 || b[3] != 92 || b[1] != (v as u8) || b[2] != ((v >> 8) as u8) { panic("16-bit endian order") }
+        let input: [u8; 10] = [71,b[1],b[2],0,0,0,0,0,0,72]
+        if load16(input, 0) != v { panic("16-bit round trip") }
+    }
+    let input: [u8; 10] = [1,2,3,4,5,6,7,8,9,10]
+    let mut n: usize = 0
+    println("{} {} {} {}", partial(input), stride(input), effects(input, &mut n), n)
+    // Keep an out-of-range narrowing example in IR without actually trapping here.
+    if n == 9 { println("{}", wrapped(input)) }
+    let mut left: [u8; 8] = [0,1,2,3,4,5,6,7]
+    let mut right = left
+    let mut gap = left
+    move_left(&mut left)
+    move_right(&mut right)
+    separated(&mut gap)
+    let want_left: [u8; 8] = [2,3,4,5,6,7,6,7]
+    let want_right: [u8; 8] = [0,1,0,1,0,1,0,1]
+    let want_gap: [u8; 8] = [0,1,2,3,4,0,1,2]
+    for k in 0..8 {
+        let j = k as usize
+        if left[j] != want_left[j] || right[j] != want_right[j] || gap[j] != want_gap[j] { panic("overlap order") }
+    }
+    println("word and overlap oracles passed")
+}

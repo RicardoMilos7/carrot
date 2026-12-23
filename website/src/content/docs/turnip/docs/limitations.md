@@ -22,9 +22,10 @@ fn main(): Result<()> {
 ```
 
 - **Carrot is experimental.** So is its `crypto` package. Nothing here is for production.
-- **A panic in a handler ends the process.** Run the server under a supervisor ([#2016](https://github.com/RicardoMilos7/carrot/issues/2016)).
-- **A timeout answers 503 but cannot stop the running handler.** What it already did stays done ([#2017](https://github.com/RicardoMilos7/carrot/issues/2017)).
-- **It listens on IPv4 only** ([#2018](https://github.com/RicardoMilos7/carrot/issues/2018)).
+- **A panic in a handler ends the process.** Use `turnip serve ./app` to restart it. All in-flight requests in that process are lost; no request is replayed.
+- **A timeout bounds waits but cannot preempt computation.** Check `Deadline` between CPU steps. Already committed changes are not undone.
+- **A wildcard IPv6 listener does not also accept IPv4.** Set `server.host` to `::` for IPv6 or `0.0.0.0` for IPv4. Deploy one listener per family to serve both.
+
 - **Cookie-only sessions cannot be revoked one by one.** Use a server store when logging out must end a stolen session.
 - **A closure cannot return a view** (error E0171). Use a named function.
 - **Types have no description in OpenAPI.** Reflection gives no doc comment of a type.
@@ -33,6 +34,7 @@ fn main(): Result<()> {
 - **Pushing a job is not part of a database transaction.**
 - **A debug build uses much more stack than a release build.** It may refuse nested JSON that a release build
   accepts.
-- **Redis support is tested against scripted replies only,** not against a real server.
-- **The PostgreSQL and MySQL paths are untested ([#2019](https://github.com/RicardoMilos7/carrot/issues/2019)).**
+- The Linux live-store CI gate exercises repository CRUD and paging, migration up/down, rollback, sessions,
+  two competing job workers and lease fencing against SQLite, PostgreSQL and MySQL. The Redis gate exercises
+  sessions, job leases and server-side cache expiry. These checks do not certify every version, cluster or failover configuration.
 - **The pagination cursor is encoded, not signed.**

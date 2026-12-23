@@ -1,0 +1,9 @@
+@DECLARE@
+define internal i32 @carrot.hash.probe() noinline nounwind {
+  @SHA@
+  @CRC@
+  %a = select i1 %sha, i32 9, i32 8
+  %b = select i1 %crc, i32 6, i32 0
+  %mask = or i32 %a, %b
+  ret i32 %mask
+}

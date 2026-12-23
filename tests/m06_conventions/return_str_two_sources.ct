@@ -1,7 +1,11 @@
-//@ compile-fail
+//@ run
+//@ keep-run: The incremental frontend suite compiles this exact main separately; verify its native output too.
+//> carrot
 
-fn longer(a: str, b: str): str { //~ E0121
+fn longer(a: str, b: str): str {
     if a.len() > b.len() { a } else { b }
 }
 
-fn main() {}
+fn main() {
+    println(longer("carrot", "pea"))
+}

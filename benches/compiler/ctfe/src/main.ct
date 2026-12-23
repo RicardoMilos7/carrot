@@ -1,0 +1,20 @@
+// QL14 benchmark: repeatedly check this package with the same compiler, then edit only
+// the body of unrelated() between warm samples. Independent of files, host state and integer overflow.
+fn count_steps(n: i32): i32 {
+    let mut count: i32 = 0
+    for _i in 0..n {
+        count = count + 1
+    }
+    count
+}
+
+const CHECKED_COUNT: i32 = count_steps(90000)
+
+fn unrelated(): i32 {
+    1
+}
+
+fn main() {
+    const assert(CHECKED_COUNT == 90000)
+    println("{unrelated()}")
+}

@@ -1,0 +1,22 @@
+//@ run
+//@ keep-run: Native iteration must keep its temporary collection alive, including the inline bytes of its strings.
+//> 195
+//> 2/2
+
+struct Count {
+    seen: i32,
+}
+fn words(): List<String> {
+    List.from([String.from("a"), String.from("b")])
+}
+fn main() {
+    let mut total = 0 as i32
+    let mut count = Count { seen: 0 }
+    for line in words().iter() {
+        let bytes = line.as_bytes()
+        total = total + bytes[0] as i32
+        count.seen = count.seen + 1
+    }
+    println("{total}")
+    println("{0}/{0}", count.seen)
+}

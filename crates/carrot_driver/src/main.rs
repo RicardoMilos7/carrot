@@ -18,6 +18,7 @@ mod clean;
 mod cli;
 mod completions;
 mod cpu_profile;
+mod daemon;
 mod debug;
 mod dev_backend;
 mod doc;
@@ -38,6 +39,7 @@ mod migrate;
 mod msvc;
 mod new;
 mod pack;
+mod perf_metrics;
 mod pkg_query;
 mod platform;
 mod profile;
@@ -51,6 +53,7 @@ mod rust_interop;
 mod sanitize;
 mod scripts;
 mod serve;
+mod static_profile;
 mod targets;
 mod test_runner;
 mod timings;
@@ -179,6 +182,8 @@ pub(crate) struct Args {
     pub(crate) skip: Vec<String>,
     /// `--failed`: run only the tests that failed in the previous run.
     pub(crate) failed: bool,
+    /// Execute only tests without a current proven pass (#2028).
+    pub(crate) changed: bool,
     /// `--shard i/n`, with `i` counted from 1.
     pub(crate) shard: Option<(usize, usize)>,
     /// Milliseconds; `Some(0)` disables the timeout. `None` keeps the default.
@@ -255,6 +260,8 @@ pub(crate) struct Args {
     pub(crate) fail_on_regression: Option<f64>,
     /// `--profile-time <seconds>`: run one selected bench in a loop for this long without measuring.
     pub(crate) profile_time: Option<f64>,
+    pub(crate) metrics: bool,
+    pub(crate) metric_limits: perf_metrics::Limits,
     /// `--warmup <ms>`: how long the warmup of each bench runs.
     pub(crate) warmup_ms: Option<u64>,
     /// `--sample-count <n>`: how many samples each bench takes.
@@ -335,7 +342,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         };
         match a {
             "--release" => args.release = flag_without_value(a, inline)?,
-            "--backend" if matches!(args.command.as_str(), "build" | "run") => {
+            "--backend" if matches!(args.command.as_str(), "build" | "run" | "test") => {
                 let name = option_value(&mut it, inline, a, "a backend name")?;
                 if args.backend.replace(dev_backend::Backend::parse(&name)?).is_some() {
                     return Err("`--backend` takes one backend".to_string());
@@ -344,7 +351,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--jit" if args.command == "run" => args.jit = flag_without_value(a, inline)?,
             "--profile" => args.profile_name = Some(option_value(&mut it, inline, a, "a profile name")?),
             "-O" => {
-                let value = option_value(&mut it, inline, a, "an optimization level from 0 to 3")?;
+                let value = option_value(&mut it, inline, a, "an optimization level (0, 1, 2, 3, s, or z)")?;
                 profile::set_opt_level(&mut args.opt_level, profile::parse_opt_level(&value)?)?;
             }
             "-g" | "--debug-info" => args.debug = flag_without_value(a, inline)?,
@@ -437,6 +444,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--filter" => args.filters.push(option_value(&mut it, inline, a, "a text")?),
             "--exact" => args.exact = flag_without_value(a, inline)?,
             "--skip" => args.skip.push(option_value(&mut it, inline, a, "a pattern")?),
+            "--changed" => args.changed = flag_without_value(a, inline)?,
             "--failed" => args.failed = flag_without_value(a, inline)?,
             "--shard" => args.shard = Some(parse_shard(&option_value(&mut it, inline, a, "`<i>/<n>`")?)?),
             "--list" => args.list = flag_without_value(a, inline)?,
@@ -554,6 +562,17 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             }
             "--" => {
                 args.program_args.extend(it.by_ref().cloned());
+            }
+            "--metrics" => args.metrics = flag_without_value(a, inline)?,
+            "--max-heap-allocs" | "--max-heap-bytes" | "--max-buffer-copies" => {
+                let v = option_value(&mut it, inline, a, "a nonnegative integer")?;
+                let count = v.parse::<u64>().map_err(|_| format!("`{a}` needs a nonnegative integer"))?;
+                match a {
+                    "--max-heap-allocs" => args.metric_limits.allocs = Some(count),
+                    "--max-heap-bytes" => args.metric_limits.bytes = Some(count),
+                    _ => args.metric_limits.copies = Some(count),
+                }
+                args.metrics = true;
             }
             "--save-baseline" => {
                 args.save_baseline = Some(option_value(&mut it, inline, a, "a name")?);
@@ -725,6 +744,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         && (args.junit.is_some()
             || args.shard.is_some()
             || args.failed
+            || args.changed
             || args.slow_ms.is_some()
             || args.doc_only
             || args.format != TestFormat::Human)
@@ -770,6 +790,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         if args.ignored_only || args.include_ignored {
             return Err("`--ignored` and `--include-ignored` are only valid for `carrot test`".to_string());
         }
+        if args.changed {
+            return Err("`--changed` is only valid for `carrot test`".into());
+        }
         if args.failed || args.shard.is_some() || args.junit.is_some() {
             return Err("`--failed`, `--shard`, and `--junit` are only valid for `carrot test`".to_string());
         }
@@ -809,6 +832,15 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     if args.fail_on_regression.is_some() && args.baseline.is_none() {
         return Err("`--fail-on-regression` needs `--baseline <name>` to compare with".to_string());
+    }
+    if args.metrics
+        && (args.command != "test" && args.command != "bench"
+            || args.interpret
+            || args.doc_only
+            || args.profile_time.is_some()
+            || args.mutate)
+    {
+        return Err("runtime operation metrics need compiled test blocks or measured benches".to_owned());
     }
     if args.profile_time.is_some() && (args.list || args.save_baseline.is_some() || args.baseline.is_some()) {
         return Err(
@@ -1034,7 +1066,11 @@ fn lsp(args: &[String]) -> ExitCode {
             &format!("unknown argument `{other}` for `carrot lsp` (it speaks LSP on standard input and output)"),
         );
     }
-    ExitCode::from(carrot_lsp::serve_stdio() as u8)
+    ExitCode::from(if daemon::enabled() {
+        carrot_lsp::serve_stdio_with_seed(daemon::seed)
+    } else {
+        carrot_lsp::serve_stdio()
+    } as u8)
 }
 
 /// `carrot dap`: the Debug Adapter Protocol server on standard input and output (`spec/debug.md`, DBG11). It
@@ -1075,6 +1111,7 @@ fn driver_main() -> ExitCode {
     let rest = &argv[1..];
     match command.as_str() {
         "fmt" => return fmt::run(rest),
+        "daemon" => return daemon::run(rest),
         "check" if !watch::asks_for_watch(rest) => {
             set_one_shot(true);
             return check::run(rest);
@@ -1188,6 +1225,8 @@ fn driver_main() -> ExitCode {
         kinds: args.emit.clone(),
         asm_syntax: args.asm_syntax,
         skip_link: false,
+        safety_report: None,
+        runtime_metrics: false,
     });
     let options = CompileOptions {
         profile: args.profile.clone(),
@@ -1217,7 +1256,10 @@ fn driver_main() -> ExitCode {
         fuzz_target: None,
         verbose: args.verbose && matches!(args.command.as_str(), "build" | "run"),
     };
-    if jit_child || args.jit || args.backend == Some(dev_backend::Backend::Cranelift) {
+    if args.command == "test" && args.backend == Some(dev_backend::Backend::Cranelift) && !args.doc_only {
+        return cli::usage_error("test", "explicit Cranelift currently requires --doc; ordinary test blocks use LLVM");
+    }
+    if jit_child || args.jit || (args.command != "test" && args.backend == Some(dev_backend::Backend::Cranelift)) {
         return dev_backend::dispatch(&args, &options, &argv, jit_child);
     }
     match args.command.as_str() {
@@ -1287,6 +1329,15 @@ fn build(args: &Args, options: &CompileOptions) -> ExitCode {
 }
 
 fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
+    // Keep the frontend, workspace resolution and target-specific output rules shared;
+    // only eligible checked programs may take the faster code emitter.
+    let compile_binary = |target: &Path,
+                          dir: &Path,
+                          out: Option<&Path>,
+                          options: &CompileOptions,
+                          bin: Option<&str>| {
+        compile_bin_with_policy(target, dir, out, options, bin, dev_backend::automatic_requested(args, options), false)
+    };
     if args.example.is_some() || args.examples {
         return build_examples(args, options);
     }
@@ -1321,7 +1372,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
         }
         if let Some(ref bin_name) = args.bin_target {
             set_one_shot(true);
-            return match compile_bin(&args.target, Path::new("."), args.output.as_deref(), options, Some(bin_name)) {
+            return match compile_binary(&args.target, Path::new("."), args.output.as_deref(), options, Some(bin_name)) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(code) => code,
             };
@@ -1341,7 +1392,9 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
                     }
                     for bin in &bins {
                         let output = (bins.len() == 1).then_some(args.output.as_deref()).flatten();
-                        if let Err(code) = compile_bin(&args.target, Path::new("."), output, options, Some(&bin.name)) {
+                        if let Err(code) =
+                            compile_binary(&args.target, Path::new("."), output, options, Some(&bin.name))
+                        {
                             return code;
                         }
                     }
@@ -1349,7 +1402,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
                 }
                 Ok(bins) if bins.len() == 1 => {
                     set_one_shot(true);
-                    return match compile_bin(
+                    return match compile_binary(
                         &args.target,
                         Path::new("."),
                         args.output.as_deref(),
@@ -1392,7 +1445,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
                 return ExitCode::from(1);
             }
             let result = if let Some(ref bin_name) = args.bin_target {
-                compile_bin(&member.dir, &out_dir, None, options, Some(bin_name))
+                compile_binary(&member.dir, &out_dir, None, options, Some(bin_name))
             } else if library::dir_is_library(&member.dir) {
                 compile(&member.dir, &out_dir, None, options)
             } else {
@@ -1449,7 +1502,8 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
             }
         } else {
             for bin in bins {
-                if let Err(code) = compile_bin(&member.dir, &out_dir, args.output.as_deref(), options, Some(&bin.name))
+                if let Err(code) =
+                    compile_binary(&member.dir, &out_dir, args.output.as_deref(), options, Some(&bin.name))
                 {
                     return code;
                 }
@@ -1689,7 +1743,15 @@ fn build_examples(args: &Args, options: &CompileOptions) -> ExitCode {
         };
         let out_path =
             args.output.clone().unwrap_or_else(|| out_dir.join(&ex.name).with_extension(platform::exe_extension()));
-        if let Err(code) = compile(&staged, &out_dir, Some(&out_path), options) {
+        if let Err(code) = compile_bin_with_policy(
+            &staged,
+            &out_dir,
+            Some(&out_path),
+            options,
+            None,
+            dev_backend::automatic_requested(args, options),
+            false,
+        ) {
             return code;
         }
     }
@@ -1723,7 +1785,15 @@ fn run_example(args: &Args, options: &CompileOptions, name: &str) -> ExitCode {
         }
     };
     set_one_shot(true);
-    let exe = match compile(&staged, &dir.path, None, options) {
+    let exe = match compile_bin_with_policy(
+        &staged,
+        &dir.path,
+        None,
+        options,
+        None,
+        dev_backend::automatic_requested(args, options),
+        false,
+    ) {
         Ok(compiled) => compiled.exe,
         Err(code) => return code,
     };
@@ -1835,6 +1905,7 @@ pub(crate) struct CompileOptions<'a> {
 pub(crate) struct Compiled {
     pub(crate) exe: PathBuf,
     pub(crate) tests: Vec<carrot_tir::TestEntry>,
+    pub(crate) test_proofs: Vec<Option<String>>,
     /// Where each test is declared, in the order of `tests`.
     pub(crate) test_sites: Vec<Site>,
     /// `#[before_all]` / `#[after_all]` hooks in dispatcher order (#1231).
@@ -1857,6 +1928,7 @@ impl Compiled {
             exe,
             tests: Vec::new(),
             test_sites: Vec::new(),
+            test_proofs: Vec::new(),
             test_hooks: Vec::new(),
             benches: Vec::new(),
             bench_sites: Vec::new(),
@@ -2261,17 +2333,45 @@ fn open_front_end_impl(
         query_options.keep_in = incremental_file(target, &loaded, &query_options, options, bin);
         query_options.no_cache = query_options.keep_in.is_none();
     }
+    // A verified local artifact hit and the ordinary package memo take precedence. If neither
+    // provides the frontend, share an already-warm resident snapshot. Never redo a cold analysis
+    // in the service, forward a build script, or run the target/test in the background process.
+    let seed = if !options.check_only
+        && options.incremental
+        && options.emit.is_none()
+        && overrides.is_empty()
+        && !query_options.keep_in.as_ref().is_some_and(|p| p.is_file())
+        && loaded.foreign.aliases.is_empty()
+        && !loaded.packages.iter().any(|p| build::has_script(p) || rust_build::has_crates(p))
+    {
+        daemon::seed(target)
+    } else {
+        None
+    };
+    if seed.is_some() {
+        // Standalone files normally have no local .ctincr; keep enough state for this one run
+        // to consume the resident's checked bodies, without writing anything beside the source.
+        query_options.no_cache = false;
+    }
     match carrot_query::Db::from_workspace(&loaded, overrides, query_options.clone()) {
-        Ok(db) => Ok(Opened {
-            loaded,
-            files: file_info,
-            db,
-            query_options,
-            script_inputs,
-            rust_libs,
-            link_workspaces,
-            phases,
-        }),
+        Ok(mut db) => {
+            if let Some(path) = &seed
+                && db.seed_if_cold(path)
+                && std::env::var("CARROT_TRACE_DAEMON").as_deref() == Ok("1")
+            {
+                eprintln!("daemon: seeded compilation from a resident checkpoint");
+            }
+            Ok(Opened {
+                loaded,
+                files: file_info,
+                db,
+                query_options,
+                script_inputs,
+                rust_libs,
+                link_workspaces,
+                phases,
+            })
+        }
         Err(message) => {
             eprintln!("error: {message}");
             Err(ExitCode::from(1))
@@ -2306,6 +2406,9 @@ impl Opened {
             let t = stats.timings;
             if options.verbose {
                 eprintln!("  parse ({} files): {}", stats.files_parsed.len(), format_ms(t.parse));
+                if stats.derive_hits != 0 || stats.derive_parses != 0 {
+                    eprintln!("  derive impl parses: {} actual, {} replayed", stats.derive_parses, stats.derive_hits);
+                }
                 eprintln!("  resolve: {}", format_ms(t.resolve));
                 eprintln!(
                     "  check bodies ({} checked, {} cached): {}",
@@ -2413,7 +2516,7 @@ fn compile_bin_with_policy(
     }
     // Pre-front-end freshness check (`spec/target.md`, TG4; issue #1122): if every input recorded in the fingerprint
     // still matches on disk and the cached executable is intact, skip the front end, codegen, and link.
-    if !script_library && let Some(hit) = artifact::try_fast_hit_bin(target, options, bin) {
+    if !script_library && let Some(hit) = artifact::try_fast_hit_bin(target, options, bin, automatic_cranelift) {
         let hit = hit.map_err(|(path, error)| antivirus_error(&path, error))?;
         let out_path = match output {
             Some(path) => path.to_path_buf(),
@@ -2453,7 +2556,7 @@ fn compile_bin_with_policy(
     } else {
         let opened = open_front_end(target, options, &SourceOverrides::new(), bin)?;
         // Only a dependency's private bodies changed: the program's own code is up to date (`spec/ctlib.md`, CL16).
-        match relink::attempt(target, output_dir, output, options, opened)? {
+        match relink::attempt(target, output_dir, output, options, opened, automatic_cranelift)? {
             relink::Attempt::Linked(compiled) => return Ok(compiled),
             relink::Attempt::Full(opened) => opened,
         }
@@ -2490,6 +2593,16 @@ fn compile_bin_with_policy(
         }
     }
     // A build system watching `--emit-deps` must rebuild when a header the script declared changes too.
+    let test_provable = options.mode == EntryMode::Test
+        && options.link_libs.is_empty()
+        && loaded.packages.iter().any(|pkg| pkg.name == "std" && pkg.dir.is_none())
+        && rust_libs.is_empty()
+        && script_inputs.is_empty()
+        && !loaded.packages.iter().any(|pkg| {
+            !pkg.link_libs.is_empty()
+                || rust_build::has_crates(pkg)
+                || pkg.dir.as_ref().is_some_and(|d| d.join("build.ct").is_file())
+        });
     program.build_inputs.extend(script_inputs);
     let mut deps = String::new();
     for input in &program.build_inputs {
@@ -2578,9 +2691,6 @@ fn compile_bin_with_policy(
                 return Err(ExitCode::from(2));
             }
         }
-        None if automatic_cranelift
-            && rust_libs.is_empty()
-            && dev_backend::try_automatic(&program, &sources, &loaded, &output, options)? => {}
         None => {
             let libraries = library_code::Libraries { checked: &libraries, parsed: &parsed };
             write_executable(
@@ -2593,6 +2703,7 @@ fn compile_bin_with_policy(
                 &rust_libs,
                 &recorded_warnings,
                 &libraries,
+                automatic_cranelift,
             )?
         }
     }
@@ -2634,6 +2745,11 @@ fn compile_bin_with_policy(
     let fuzz_sites = program.fuzzes.iter().map(|fuzz| site(fuzz.span)).collect();
     let compiled = Compiled {
         exe: output,
+        test_proofs: if test_provable {
+            carrot_query::test_cone::pure_test_cones(&program, &sources)
+        } else {
+            Vec::new()
+        },
         tests: std::mem::take(&mut program.tests),
         test_sites,
         test_hooks: std::mem::take(&mut program.test_hooks),
@@ -2662,23 +2778,39 @@ fn write_executable(
     rust_libs: &[String],
     warnings: &str,
     libraries: &library_code::Libraries<'_>,
+    automatic: bool,
 ) -> Result<(), ExitCode> {
-    let Some(plan) =
-        artifact::Plan::for_build(loaded, files, sources, &program.build_inputs, rust_libs, warnings, options)
-    else {
-        return emit_program_cached(
+    // Use the ordinary package fingerprint and atomic publication regardless of which
+    // backend accepts this checked graph. A rejected automatic trial emits no executable.
+    let emit = |out: &Path, objects: Option<carrot_codegen::ObjectCache>, record: Option<&artifact::Plan>| {
+        if automatic && rust_libs.is_empty() && dev_backend::try_automatic(program, sources, loaded, out, options)? {
+            return Ok(());
+        }
+        emit_program_cached(
             program,
             sources,
             &loaded.stem,
-            output,
+            out,
             options,
             rust_libs,
             loaded,
-            None,
+            objects,
             Product::Program,
             Some(libraries),
-            None,
-        );
+            record,
+        )
+    };
+    let Some(plan) = artifact::Plan::for_build(
+        loaded,
+        files,
+        sources,
+        &program.build_inputs,
+        rust_libs,
+        warnings,
+        options,
+        automatic,
+    ) else {
+        return emit(output, None, None);
     };
     let blocked = |error| antivirus_error(&plan.exe, error);
     if plan.is_fresh().map_err(blocked)? {
@@ -2693,34 +2825,10 @@ fn write_executable(
     let Ok(staged) = plan.staging() else {
         // A cache that cannot be created is not a failed build: link straight into the output, as an uncached
         // build does.
-        return emit_program_cached(
-            program,
-            sources,
-            &loaded.stem,
-            output,
-            options,
-            rust_libs,
-            loaded,
-            None,
-            Product::Program,
-            Some(libraries),
-            None,
-        );
+        return emit(output, None, None);
     };
-    let objects = carrot_codegen::ObjectCache { dir: plan.objects.clone(), identity: build::compiler_fingerprint() };
-    if let Err(code) = emit_program_cached(
-        program,
-        sources,
-        &loaded.stem,
-        &staged,
-        options,
-        rust_libs,
-        loaded,
-        Some(objects),
-        Product::Program,
-        Some(libraries),
-        warnings.is_empty().then_some(&plan),
-    ) {
+    let objects = carrot_codegen::ObjectCache::new(plan.objects.clone(), build::compiler_fingerprint());
+    if let Err(code) = emit(&staged, Some(objects), warnings.is_empty().then_some(&plan)) {
         let _ = std::fs::remove_file(&staged);
         return Err(code);
     }
@@ -2960,6 +3068,8 @@ pub(crate) fn emit_program_cached(
     let artifact = |kind: emit::EmitKind| emit.filter(|e| e.wants(kind)).map(|e| e.path(output, kind));
     let mut opts = carrot_codegen::Options {
         opt_level: options.profile.opt_level,
+        target_cpu: options.profile.target_cpu,
+        cold_units: options.profile.cold_units,
         debug_assertions: options.profile.debug_assertions,
         overflow_checks: options.profile.overflow_checks,
         package_flags: package_flags(loaded, &options.profile),
@@ -2972,6 +3082,8 @@ pub(crate) fn emit_program_cached(
         // One object file is what `--emit obj` promises.
         units: if emit.is_some_and(|e| e.wants(emit::EmitKind::Obj)) { Some(1) } else { env_codegen_units() },
         emit_opt_ir: artifact(emit::EmitKind::LlvmIrOpt),
+        safety_report: emit.and_then(|e| e.safety_report.clone()),
+        runtime_metrics: emit.is_some_and(|e| e.runtime_metrics),
         emit_bitcode: artifact(emit::EmitKind::LlvmBc),
         emit_asm: artifact(emit::EmitKind::Asm),
         asm_syntax: emit.map_or(Default::default(), |e| e.asm_syntax),
@@ -3035,7 +3147,8 @@ pub(crate) fn emit_program_cached(
         eprintln!("  library inliner copies: {}", emitted.library_copies);
         let units = emitted.unit_times.len();
         for (index, time) in emitted.unit_times.iter().enumerate() {
-            eprintln!("  codegen unit {} of {units}: {}", index + 1, format_ms(*time));
+            let level = emitted.unit_levels.get(index).copied().unwrap_or(options.profile.opt_level);
+            eprintln!("  codegen unit {} of {units}: {} (-O{})", index + 1, format_ms(*time), level.spelling());
         }
     }
     if timings::is_active() {
@@ -3044,7 +3157,12 @@ pub(crate) fn emit_program_cached(
             start: cg_start,
             duration: cg_elapsed,
             subphases: Vec::new(),
-            codegen_units: emitted.unit_times,
+            codegen_units: emitted
+                .unit_times
+                .into_iter()
+                .enumerate()
+                .map(|(i, time)| (time, emitted.unit_levels.get(i).copied().unwrap_or(options.profile.opt_level)))
+                .collect(),
         });
     }
     if emit.is_some_and(|e| e.wants(emit::EmitKind::Obj)) {

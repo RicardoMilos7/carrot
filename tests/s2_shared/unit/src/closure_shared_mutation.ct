@@ -1,0 +1,35 @@
+// The four patterns documented for preserving changes across a callback (CL4).
+test "scope, returned result, atomic and mutex each retain one update" {
+    let mut total = 0
+    task.scope(|s| { s.spawn(|| { total += 1 }) })
+    assert_eq(total, 1)?
+
+    let mut count = 0
+    count = task.spawn(|| count + 1).join()
+    assert_eq(count, 1)?
+
+    let hits = Shared.new(AtomicI32.new(0))
+    let theirs = hits.clone()
+    task.spawn(|| { theirs.get().fetch_add(1) }).join()
+    assert_eq(hits.get().load(), 1)?
+
+    let state = Shared.new(Mutex.new(0))
+    let other = state.clone()
+    task.spawn(|| { other.get().lock(|v| { *v += 1 }) }).join()
+    assert_eq(state.get().lock(|v| *v), 1)?
+}
+
+// A list erases concrete environment layouts, not the proof needed to cross the worker boundary.
+test "separately captured stored jobs keep Send through a collection and task spawn" {
+    let a = "cat".to_string()
+    let b = "pear".to_string()
+    let mut jobs = List<FnOnce(): usize + Send>.new()
+    jobs.push(|| a.len())
+    jobs.push(|| b.len())
+    let first = jobs.remove(0)
+    let second = jobs.remove(0)
+    let left = task.spawn(first)
+    let right = task.spawn(second)
+    assert_eq(left.join(), 3)?
+    assert_eq(right.join(), 4)?
+}

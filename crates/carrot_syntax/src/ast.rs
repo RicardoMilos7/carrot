@@ -515,6 +515,9 @@ pub enum TypeKind {
     /// `Fn(A, B): R`, `FnMut(A): R`, or `FnOnce(): R`.
     Fn {
         kind: FnKind,
+        /// Required guarantees on an erased closure value, not bounds on its return type.
+        send: bool,
+        sync: bool,
         params: Vec<Type>,
         ret: Option<Box<Type>>,
     },

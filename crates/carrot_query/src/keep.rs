@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"ctincr\0\x01";
+const MAGIC: &[u8; 8] = b"ctincr\0\x09";
 
 /// How many builds in a row continue one table of strings. What an edit removes stays in the table, so after this many
 /// the bodies are checked again and the table starts anew.
@@ -27,7 +27,7 @@ pub(crate) struct Kept {
     /// The backing `.ctincr` payload buffer, freed when `Kept` (and any lazy syntax/cache references) are dropped.
     payload: SharedBytes,
     /// The encoded tree of each file whose text is the one it was made from.
-    syntax: HashMap<String, SharedBytes>,
+    syntax: HashMap<String, (Arc<str>, SharedBytes)>,
     /// The byte offset in `payload` where the bodies begin, when they are of the same files under the same options.
     bodies_pos: Option<usize>,
     context: Context,
@@ -41,16 +41,21 @@ impl Kept {
         &mut self,
         bodies: &mut CheckCache,
         memory: &mut MemoryCache,
+        ctfe: &mut crate::ctfe::Cache,
         edits: &[Edit],
         sources: &SourceMap,
     ) -> bool {
         let Some(pos) = self.bodies_pos.take() else { return false };
         let tail = &self.payload.as_slice()[pos..];
         let mut d = self.context.decoder(tail, self.payload.slice(pos..self.payload.len()));
-        let read = bodies.read(&mut d, edits, sources).and_then(|()| memory.read(&mut d, edits, sources));
+        let read = bodies
+            .read(&mut d, edits, sources)
+            .and_then(|()| memory.read(&mut d, edits, sources))
+            .and_then(|()| ctfe.read(&mut d));
         if read.is_err() {
             bodies.clear();
             memory.clear();
+            *ctfe = Default::default();
         }
         read.is_ok()
     }
@@ -77,6 +82,7 @@ fn read(payload: SharedBytes, db: &mut Db) -> DResult<Option<Kept>> {
         return Ok(None);
     }
     let same_program = String::decode(&mut d)? == db.identity;
+    let derives = crate::derives::Cache::read(&mut d)?;
     let mut files = Vec::new();
     for _ in 0..d.count()? {
         let path = String::decode(&mut d)?;
@@ -89,13 +95,14 @@ fn read(payload: SharedBytes, db: &mut Db) -> DResult<Option<Kept>> {
         };
         files.push((path, text, tree));
     }
+    db.derives = derives;
     let mut syntax = HashMap::new();
     for (path, text, tree) in files {
         let Some(slot) = db.slot_of(&path) else { continue };
         if db.files[slot].text.as_bytes() == text {
             if let Some(tree) = tree {
                 db.load_syntax(FileId(slot as u32), tree.clone());
-                syntax.insert(path, tree);
+                syntax.insert(path, (db.files[slot].text.clone(), tree));
             }
         } else if same_program {
             db.files[slot].analyzed = Arc::from(&*String::from_utf8_lossy(text));
@@ -109,7 +116,7 @@ fn read(payload: SharedBytes, db: &mut Db) -> DResult<Option<Kept>> {
 
 /// Writes what the next process needs of `db`, whose analysis made `program`. `kept` is the file this one started from.
 /// A file that cannot be written is not an error: the next build checks what this one did.
-pub(crate) fn save(path: &Path, db: &Db, program: &Program, kept: Option<&Kept>) {
+pub(crate) fn save(path: &Path, db: &Db, program: &Program, kept: Option<&Kept>) -> bool {
     // Bodies that are written back as they were need the table they were written with.
     let continued = kept.filter(|kept| kept.generation < GENERATIONS);
     let mut e = match continued {
@@ -119,6 +126,7 @@ pub(crate) fn save(path: &Path, db: &Db, program: &Program, kept: Option<&Kept>)
     continued.map_or(0, |kept| kept.generation + 1).encode(&mut e);
     compiler().encode(&mut e);
     db.identity.encode(&mut e);
+    db.derives.write(&mut e);
     let files = db.program_files();
     e.uint(files.len() as u128);
     for slot in files {
@@ -129,23 +137,27 @@ pub(crate) fn save(path: &Path, db: &Db, program: &Program, kept: Option<&Kept>)
         let parsed = file.parsed.as_ref().filter(|parsed| parsed.diags.is_empty());
         parsed.is_some().encode(&mut e);
         if let Some(parsed) = parsed {
-            match kept.and_then(|kept| kept.syntax.get(&file.path)) {
-                Some(tree) => e.bytes(tree),
+            // A buffer may have changed after `open` matched the on-disk source. Never publish
+            // its old encoded tree beside the new text, even when both declarations have equal length.
+            match kept.and_then(|kept| kept.syntax.get(&file.path)).filter(|(text, _)| Arc::ptr_eq(text, &file.text)) {
+                Some((_, tree)) => e.bytes(tree),
                 None => e.bytes(&carrot_ctlib::ast_codec::encode_file(FileId(slot as u32), &parsed.ast)),
             }
         }
     }
     db.check_cache.write(&mut e);
     db.memory.write(&Places::of(program, db.check_cache.body_keys()), &mut e);
+    db.ctfe.write(&mut e);
     let payload = e.finish_table();
-    let _ = carrot_sema::library::store(path, |staged| {
+    carrot_sema::library::store(path, |staged| {
         use std::io::Write;
         let mut file = std::fs::File::create(staged).map_err(|e| e.to_string())?;
         let written = (file.write_all(MAGIC))
             .and_then(|()| file.write_all(&hash64(&payload).to_le_bytes()))
             .and_then(|()| file.write_all(&payload));
         written.map_err(|e| e.to_string())
-    });
+    })
+    .is_ok()
 }
 
 /// The compiler that wrote the file: another one may encode a tree or check a body in another way.

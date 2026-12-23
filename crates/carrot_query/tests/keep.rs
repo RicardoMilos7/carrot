@@ -209,3 +209,115 @@ fn an_error_in_an_instance_stays_at_the_call_that_makes_it() {
         assert!(diagnostics.contains(&format!("main.ct:{call}:")), "{diagnostics}");
     }
 }
+
+#[test]
+fn fresh_process_reuses_reordered_scalar_bodies_but_not_changed_signature() {
+    let dir = Dir::new("relocatable");
+    let a = "fn one(): i32 { 1 }";
+    let b = "fn call(): i32 { one() + 1 }";
+    let main = "fn main() {}";
+    let first = [a, b, main].join("\n");
+    run(&[("prog.ct", &first)], options(&dir.file()));
+    let edit = [main, "fn new_fun(): i32 { 9 }", b, a].join("\n");
+    let (db, text) = run(&[("prog.ct", &edit)], options(&dir.file()));
+    assert_eq!(text, "");
+    assert_eq!(checked(&db), ["prog.new_fun"]);
+}
+
+#[test]
+fn restored_resident_checkpoints_keep_their_own_string_numbers_through_restart() {
+    fn answer(db: &Db, a: &carrot_query::Analysis) -> Vec<String> {
+        assert!(!a.diagnostics.has_errors(), "{}", render(db, a));
+        a.program
+            .as_ref()
+            .unwrap()
+            .functions
+            .iter()
+            .filter(|f| db.sources().get(f.span.file).path == "main.ct")
+            .map(|f| format!("{} {:?} {:?} {:?}", f.name, f.ret, f.locals.iter().collect::<Vec<_>>(), f.body.stmts))
+            .collect()
+    }
+    let dir = Dir::new("resident-strings");
+    let file = dir.file();
+    let mut source = String::from(
+        "struct Named { unusual_label: str }\nfn stable(): Named { Named { unusual_label: \"test anchor\" } }\nfn edited(): str { \"first spelling\" }\nfn main() { let named = stable()\n println(named.unusual_label)\n println(edited()) }\n",
+    );
+    for i in 0..6 {
+        let inputs = [("main.ct", source.as_str())];
+        let mut resident = Db::from_files(&inputs, Options::default()).unwrap();
+        if i != 0 {
+            assert!(resident.seed_if_cold(&file));
+        }
+        let a = resident.analyze().unwrap();
+        let mut cold = Db::from_files(&inputs, Options::default()).unwrap();
+        let fresh = cold.analyze().unwrap();
+        assert_eq!(answer(&resident, &a), answer(&cold, &fresh), "restore {i}");
+        if i != 0 {
+            assert!(
+                resident.stats().bodies_checked.iter().all(|n| !n.ends_with("stable")),
+                "unchanged body was needlessly lost at restart {i}: {:?}",
+                resident.stats().bodies_checked
+            );
+        }
+        assert!(resident.checkpoint_resident(&file, &a));
+        if i == 2 {
+            source = source.replace("first spelling", "a different interned spelling");
+        }
+    }
+}
+
+#[test]
+fn editor_change_between_restore_and_analysis_cannot_publish_the_previous_syntax() {
+    let dir = Dir::new("edited-checkpoint-syntax");
+    let file = dir.file();
+    let old = "fn previous(): i32 { 4 }\nfn main() { let _ = previous() }\n";
+    let new = old.replace("previous", "replaced");
+    let mut first = Db::from_files(&[("main.ct", old)], options(&file)).unwrap();
+    let initial = first.analyze().unwrap();
+    assert!(!initial.diagnostics.has_errors(), "{}", render(&first, &initial));
+    drop(first);
+    // An editor has disk-backed files when opened, then supplies a newer buffer before checking.
+    let mut edited = Db::from_files(&[("main.ct", old)], options(&file)).unwrap();
+    assert!(edited.set_file("main.ct", &new));
+    let live = edited.analyze().unwrap();
+    assert!(!live.diagnostics.has_errors(), "{}", render(&edited, &live));
+    drop(edited);
+    let mut after = Db::from_files(&[("main.ct", &new)], options(&file)).unwrap();
+    let a = after.analyze().unwrap();
+    assert!(!a.diagnostics.has_errors(), "{}", render(&after, &a));
+    let names = a
+        .program
+        .as_ref()
+        .unwrap()
+        .functions
+        .iter()
+        .filter(|f| after.sources().get(f.span.file).path == "main.ct")
+        .map(|f| &f.name)
+        .collect::<Vec<_>>();
+    assert!(
+        names.iter().any(|n| n.ends_with("replaced")) && !names.iter().any(|n| n.ends_with("previous")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn an_unanalyzed_buffer_change_cannot_checkpoint_a_previous_result() {
+    let dir = Dir::new("resident-stale-buffer");
+    let file = dir.file();
+    let mut db = Db::from_files(&[("main.ct", "fn main() {}\n")], Options::default()).unwrap();
+    let initial = db.analyze().unwrap();
+    assert!(db.checkpoint_resident(&file, &initial));
+    let bytes = std::fs::read(&file).unwrap();
+    let mut other = Db::from_files(&[("main.ct", "fn main() { let _ = 9 }\n")], Options::default()).unwrap();
+    let foreign = other.analyze().unwrap();
+    assert_eq!(foreign.revision, initial.revision);
+    assert!(!db.checkpoint_resident(&file, &foreign), "revisions are local to their database");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    db.set_file("main.ct", "fn main() { unresolved_name() }\n");
+    assert!(!db.checkpoint_resident(&file, &initial), "an edited source cannot reuse the previous verdict");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    let invalid = db.analyze().unwrap();
+    assert!(invalid.diagnostics.has_errors());
+    assert!(!db.checkpoint_resident(&file, &invalid));
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+}

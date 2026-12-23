@@ -1,0 +1,47 @@
+; One zero-alloc, process-wide cache: 0=uninitialized, 1=initializing, 4=scalar, 5=128-bit, 7=128/256-bit.
+; First-use races and reentrant calls during detection take the scalar path, never spin and never over-enable.
+@carrot.ascii.mask.v1 = weak_odr hidden global i32 0@COMDAT@, align 4
+
+define internal i32 @carrot.@K@.available() nounwind {
+entry:
+  %mask = load atomic i32, ptr @carrot.ascii.mask.v1 acquire, align 4
+  %cold = icmp eq i32 %mask, 0
+  br i1 %cold, label %elect, label %have
+elect:
+  %state = cmpxchg ptr @carrot.ascii.mask.v1, i32 0, i32 1 acq_rel acquire
+  %win = extractvalue {i32, i1} %state, 1
+  br i1 %win, label %detect, label %scalar
+detect:
+  %seen = call i32 @carrot.@K@.probe()
+  store atomic i32 %seen, ptr @carrot.ascii.mask.v1 release, align 4
+  ret i32 %seen
+have:
+  %ready = icmp uge i32 %mask, 4
+  %safe = select i1 %ready, i32 %mask, i32 4
+  ret i32 %safe
+scalar:
+  ret i32 4
+}
+
+; The caller can disable lanes, never enable a feature absent from the trusted process mask.
+define i64 @carrot.@K@.prefix(ptr %data, i64 %len, i32 %allow) nounwind {
+entry:
+  %small = icmp ult i64 %len, 32
+  %disable = icmp eq i32 %allow, 0
+  %skip = or i1 %small, %disable
+  br i1 %skip, label %scalar, label %classify
+classify:
+  %available = call i32 @carrot.@K@.available()
+  %use = and i32 %allow, %available
+  @WIDE@
+narrow:
+  %lane = and i32 %use, 1
+  %ok = icmp ne i32 %lane, 0
+  br i1 %ok, label %call16, label %scalar
+call16:
+  %a = call i64 @carrot.@K@.@BASE@(ptr %data, i64 %len)
+  ret i64 %a
+scalar:
+  %s = call i64 @carrot.@K@.tail(ptr %data, i64 %len, i64 0)
+  ret i64 %s
+}

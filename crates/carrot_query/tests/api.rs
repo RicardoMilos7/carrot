@@ -365,3 +365,50 @@ fn a_final_move_keeps_only_the_flags_needed_by_an_earlier_assignment() {
         assert!(moves.iter().filter(|m| m.local != "x").all(|m| m.always_moved));
     }
 }
+
+#[test]
+fn stored_closure_hover_distinguishes_owning_and_borrowing_captures() {
+    let source = "fn call(f: Fn(): i32): i32 { f() }\nfn main() {\n    let n = 1\n    let owned = || n\n    let borrowed = || n\n    let _a = call(owned)\n    let _b = borrowed()\n}\n";
+    let mut db = Db::from_files(&[("main.ct", source)], Default::default()).unwrap();
+    let a = db.analyze().unwrap();
+    assert_eq!(render(&db, &a), "");
+    assert_eq!(a.closure_owns_captures_at("main.ct", at(source, "let owned", 4)), Some(true));
+    assert_eq!(a.closure_owns_captures_at("main.ct", at(source, "let borrowed", 4)), Some(false));
+    assert_eq!(a.closure_owns_captures_at("main.ct", at(source, "let n", 4)), None);
+}
+
+#[test]
+fn written_copy_capture_diagnostics_identify_the_owning_use_and_context() {
+    // The same code checked by the native compile-fail runner also carries useful information in the IDE.
+    let source = include_str!("../../../tests/s2_shared/written_copy_capture.ct");
+    let mut db = Db::from_files(&[("main.ct", source)], Default::default()).unwrap();
+    let a = db.analyze().unwrap();
+    let error = |code: &str, name: &str| {
+        a.diagnostics
+            .iter()
+            .find(|d| d.code.0 == code && d.message.contains(name))
+            .unwrap_or_else(|| panic!("missing {code} mentioning {name}: {}", render(&db, &a)))
+    };
+    assert!(error("E0100", "count").help.iter().any(|h| h.contains("task.scope")));
+    let stored = error("E0100", "change");
+    assert!(stored.help.iter().any(|h| h.contains("thread.scope")));
+    let use_at = at(source, "stored).join()", 0);
+    assert!(
+        stored
+            .notes
+            .iter()
+            .any(|n| n.message.contains("later use") && n.span.is_some_and(|s| s.lo <= use_at && use_at < s.hi))
+    );
+    assert!(a.diagnostics.iter().any(|d| d.code.0 == "E0104" && d.help.iter().any(|h| h.contains("atomic"))));
+
+    db.set_file("main.ct", include_str!("../../../tests/s2_shared/closure_writers_suggestions.ct"));
+    let a = db.analyze().unwrap();
+    let advised = |code: &str, name: &str, guidance: &str| {
+        a.diagnostics
+            .iter()
+            .any(|d| d.code.0 == code && d.message.contains(name) && d.help.iter().any(|h| h.contains(guidance)))
+    };
+    assert!(advised("E0100", "total", "return the updated value"));
+    assert!(advised("E0100", "pair", "Shared<Mutex<T>>"));
+    assert!(advised("E0111", "borrow", "overlapping scoped workers"));
+}

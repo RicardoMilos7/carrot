@@ -1093,6 +1093,40 @@ ThreadPool : Drop {
 /// Per-thread list of live `ThreadLocal` slots on this OS thread, stored in `__tls_user_get()`.
 priv struct TlsThread : C {
     head: CPtr<TlsEntry>,
+    // Accessed only by the owner thread, as a fallback outside the task scheduler.
+    wait_end: u64,
+}
+
+// Reading the common no-deadline case does not allocate or acquire a lock.
+priv fn thread_wait_end(): u64 {
+    unsafe {
+        let th = __tls_user_get() as CPtr<TlsThread>
+        if th.is_null() {
+            0
+        } else {
+            (*th).wait_end
+        }
+    }
+}
+
+priv fn thread_set_wait_end(end: u64) {
+    unsafe {
+        __spin_lock()
+        let mut th = __tls_user_get() as CPtr<TlsThread>
+        if th.is_null() && end != 0 {
+            th = __alloc(TlsThread.size(), 8) as CPtr<TlsThread>
+            (*th).head = CPtr.null()
+            __tls_user_set(th as CPtr<u8>)
+        }
+        if !th.is_null() {
+            (*th).wait_end = end
+            if end == 0 && (*th).head.is_null() {
+                __tls_user_set(CPtr.null())
+                __dealloc(th as CPtr<u8>, TlsThread.size(), 8)
+            }
+        }
+        __spin_unlock()
+    }
 }
 
 /// Shared state of one `ThreadLocal<T>` instance. Its address uniquely identifies the `ThreadLocal`.
@@ -1329,6 +1363,7 @@ ThreadLocal<T> {
             if th.is_null() {
                 th = __alloc(TlsThread.size(), 8) as CPtr<TlsThread>
                 (*th).head = CPtr.null()
+                (*th).wait_end = 0
                 __tls_user_set(th as CPtr<u8>)
             }
             if !tls_find_locked(th, st).is_null() {
@@ -1383,8 +1418,8 @@ ThreadLocal<T> {
             (*entry).in_use = 1
             let val_slot = (*entry).value as CPtr<List<T>>
             __spin_unlock()
-            let list_ref = &mut (*val_slot)
-            let result: R = f(&mut list_ref[0])
+            // `in_use` keeps the entry alive and exclusive for exactly this synchronous call.
+            let result: R = f(&mut (*val_slot)[0])
             __spin_lock()
             (*entry).in_use = 0
             __spin_unlock()
@@ -1439,8 +1474,8 @@ ThreadLocal<T> {
             (*entry).in_use = 1
             let val_slot = (*entry).value as CPtr<List<T>>
             __spin_unlock()
-            let list_ref = &mut (*val_slot)
-            let result: R = f(&mut list_ref[0])
+            // `in_use` keeps the entry alive and exclusive for exactly this synchronous call.
+            let result: R = f(&mut (*val_slot)[0])
             __spin_lock()
             (*entry).in_use = 0
             __spin_unlock()
@@ -1477,7 +1512,7 @@ ThreadLocal<T> {
                 panic("ThreadLocal: already borrowed on this thread")
             }
             tls_unlink_locked(entry)
-            if (*th).head.is_null() {
+            if (*th).head.is_null() && (*th).wait_end == 0 {
                 __tls_user_set(CPtr.null())
                 __dealloc(th as CPtr<u8>, TlsThread.size(), 8)
             }
@@ -1513,7 +1548,7 @@ ThreadLocal<T> : Drop {
                 let th = (*entry).owner_thread
                 tls_unlink_locked(entry)
                 let cur_th = __tls_user_get() as CPtr<TlsThread>
-                if th == cur_th && (*th).head.is_null() {
+                if th == cur_th && (*th).head.is_null() && (*th).wait_end == 0 {
                     __tls_user_set(CPtr.null())
                     __dealloc(th as CPtr<u8>, TlsThread.size(), 8)
                 }

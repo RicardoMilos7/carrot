@@ -264,6 +264,7 @@ Environment:
   CARROT_CC             The C compiler driver used to link against libc (default: cc; none on Windows)
   CARROT_CC_WASM32_WASI      WASI SDK's clang executable (falls back to CARROT_CC or clang)
   CARROT_SYSROOT_WASM32_WASI WASI SDK's sysroot (falls back to CARROT_SYSROOT or the driver's default)
+  CARROT_DIRECT_ARCHIVES     Set to 0 to use legacy whole-module dependency archives
   CARROT_WASI_RUNNER        Wasmtime-compatible executable for WASI run/test (default: wasmtime)
   CARROT_WASI_ENV           Comma-separated environment names to forward to a WASI program (default: none)
   CARROT_WASM_LD            wasm-ld executable for the freestanding browser target (default: wasm-ld)
@@ -367,6 +368,9 @@ pub(crate) fn command() -> Command {
             // Measure, iterate, and explore.
             bench(),
             watch(),
+            Command::new("daemon")
+                .about("Run a resident local analysis service")
+                .override_usage("carrot daemon start|status|stop|serve [--stdio]|check PATH|test-check PATH"),
             repl(),
             debug(),
             profile_cmd(),
@@ -498,7 +502,7 @@ fn opt_level() -> Arg {
     Arg::new("opt-level")
         .short('O')
         .value_name("n")
-        .help("Optimize at level n, from 0 to 3, instead of the profile's opt-level (-O2 is -O 2)")
+        .help("Override the profile's optimization: 0-3 for speed, s or z for size (-Oz is -O z)")
 }
 
 fn debug_info() -> Arg {
@@ -761,6 +765,15 @@ fn filters(help: &'static str) -> Arg {
     Arg::new("filters").value_name("filter").num_args(0..).help(help)
 }
 
+fn runtime_metrics() -> [Arg; 4] {
+    [
+        flag("metrics", "Collect allocation, requested-byte and buffer-copy counts"),
+        option("max-heap-allocs", "n", "Limit successful heap requests per test or bench invocation"),
+        option("max-heap-bytes", "n", "Limit requested heap bytes per invocation"),
+        option("max-buffer-copies", "n", "Limit nonempty buffer copies per invocation"),
+    ]
+}
+
 fn test() -> Command {
     with_diagnostics(
         Command::new("test")
@@ -768,11 +781,14 @@ fn test() -> Command {
             .override_usage("carrot test [file.ct | package directory] [<filter>...] [OPTIONS]")
             .arg(target_or_here())
             .arg(filters("Run only tests whose full path (`module.test name`) contains any filter"))
+            .arg(option("backend", "llvm|cranelift", "Choose the code generator for runnable --doc examples"))
             .args(selection("tests"))
+            .args(runtime_metrics())
             .args(
                 [
                     flag("ignored", "Run only tests marked [ignore]"),
                     flag("include-ignored", "Run ignored tests too"),
+                    flag("changed", "Run tests without a matching, proven passing verdict"),
                     flag("failed", "Run only the tests that failed in the previous run"),
                     option("shard", "i/n", "Run the i-th of n deterministic slices of the selected tests"),
                     flag("doc", "Run only the doc tests: the Carrot code blocks of doc comments"),
@@ -885,6 +901,7 @@ fn bench() -> Command {
             .arg(target_or_here())
             .arg(filters("Measure only benches whose full path contains any filter"))
             .args(selection("benches"))
+            .args(runtime_metrics())
             .args([
                 option("bench", "name", "Run only the named benchmark target under benches/"),
                 flag("list", "Print the selected benches without measuring them"),
@@ -1641,6 +1658,11 @@ fn profile_cmd() -> Command {
                     .help("Arguments passed to the program"),
             )
             .args([
+                flag("static", "Report remaining safety sites in optimized LLVM IR without running the program"),
+                flag("json", "Write the versioned static profile as JSON (requires --static)"),
+                option("max-checks", "count", "Fail if the static profile has more remaining panic/check sites"),
+                option("baseline", "report.json", "Compare static site counts with a saved --static --json report"),
+                option("max-extra-checks", "count", "Fail above this increase in remaining checks over --baseline"),
                 option("freq", "hz", "Sampling frequency in Hz (default 999, range 1..=100000)"),
                 option("format", "fmt", "Output format: svg (default), folded, speedscope, or pprof"),
                 option("output", "file", "Output file path (short: -o)").short('o'),

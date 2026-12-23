@@ -36,28 +36,24 @@ priv const END_MARK: str = "--turnip-cli-end--"
 ///
 /// ```
 /// use db.{Connection, DbError, Dialect}
-/// fn wire<C: Connection>(connect: Fn(): Result<C, DbError>): turnip.App {
+/// fn wire<C: Connection>(connect: Fn(): Result<C, DbError> + Send + Sync): turnip.App {
 ///     turnip.App.new().provide(turnip.Migrations.new(Dialect.Sqlite, connect))
 /// }
 /// ```
 struct Migrations {
-    priv command: Fn(&List<String>): Result<String, String>,
+    priv command: Fn(&List<String>): Result<String, String> + Send + Sync,
 }
-
-// Only the command line runs a migration, on the main task.
-unsafe Migrations : Send {}
-unsafe Migrations : Sync {}
 
 Migrations {
     /// Migrations of a `dialect` database; `connect` is called once for each command.
     ///
     /// ```
     /// use db.{Connection, DbError, Dialect}
-    /// fn of<C: Connection>(connect: Fn(): Result<C, DbError>): turnip.Migrations {
+    /// fn of<C: Connection>(connect: Fn(): Result<C, DbError> + Send + Sync): turnip.Migrations {
     ///     turnip.Migrations.new(Dialect.Postgres, connect)
     /// }
     /// ```
-    fn new<C: Connection>(dialect: Dialect, connect: Fn(): Result<C, DbError>): Migrations {
+    fn new<C: Connection>(dialect: Dialect, connect: Fn(): Result<C, DbError> + Send + Sync): Migrations {
         Migrations {
             command: |args: &List<String>|: Result<String, String> {
                 let mut conn = match connect() {

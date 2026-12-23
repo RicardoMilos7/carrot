@@ -153,7 +153,7 @@ fn register_background<T: Service>(r: &mut Resolver) {
                 for p in m.params {
                     const assert(p.convention == ParamConvention.Ref, "an `#[on_event]` method takes the event as `&E`")
                     let held = service.clone()
-                    let call: Fn(&p.Type): Result<(), String> = |event: &p.Type|: Result<(), String> {
+                    let call: Fn(&p.Type): Result<(), String> + Send + Sync = |event: &p.Type|: Result<(), String> {
                         outcome<m.Return>(held.get().{m.name}(event))
                     }
                     // Only an event that serializes has a queued form, so the branch is chosen by its type.
@@ -190,7 +190,7 @@ priv fn queued_listener<E: Serialize + Deserialize>(
     events: &Shared<Events>,
     queue: Shared<Queue>,
     kind: String,
-    call: Fn(&E): Result<(), String>,
+    call: Fn(&E): Result<(), String> + Send + Sync,
 ) {
     queue
         .get()
@@ -249,8 +249,8 @@ App {
     /// ```
     fn run_worker(self): Result<()> {
         let mut app = self
-        let starts = mem.replace(&mut app.starts, List<Fn(): Result<(), String>>.new())
-        let stops = mem.replace(&mut app.stops, List<Fn()>.new())
+        let starts = mem.replace(&mut app.starts, List<Fn(): Result<(), String> + Send + Sync>.new())
+        let stops = mem.replace(&mut app.stops, List<Fn() + Send + Sync>.new())
         let handler = app.build()?
         for start in starts.iter() {
             start().map_err(|message| StartError { message })?

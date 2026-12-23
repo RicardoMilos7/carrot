@@ -249,6 +249,36 @@ fn measure(filter: Option<&str>) -> Vec<Measurement> {
             measurements.push(measurement("codegen", size, stats.median));
         }
 
+        if enabled(filter, "query-declaration", size) {
+            // Adding/removing at the front renumbers all the function slots, including the direct calls.
+            // Unlike the keystroke benchmark below this must cross a declaration fingerprint change each time.
+            let mut plain = String::from("fn f0(x: i32): i32 { x + 1 }\n");
+            for i in 1..units {
+                plain.push_str(&format!("fn f{i}(x: i32): i32 {{ f{}(x) + 1 }}\n", i - 1));
+            }
+            plain.push_str("fn main() {}\n");
+            let added = format!("fn marker(): i32 {{ 1 }}\n{plain}");
+            let mut db = Db::from_files(&[("main.ct", &plain)], Options::default()).expect("the fixture opens");
+            let initial = db.analyze().expect("the initial fixture analyzes");
+            assert!(initial.diagnostics.is_empty(), "{}", initial.diagnostics.render(db.sources()));
+            let mut toggle = false;
+            let stats = run_iterations(
+                || {
+                    toggle = !toggle;
+                    db.set_file("main.ct", if toggle { &added } else { &plain });
+                    let answer = db.analyze().expect("a declaration edit analyzes");
+                    assert!(answer.diagnostics.is_empty(), "{}", answer.diagnostics.render(db.sources()));
+                    // Whether the marker itself was saved is an implementation detail; no shifted caller needs checking.
+                    assert!(db.stats().bodies_checked.iter().all(|n| n == "main.marker"), "{:?}", db.stats());
+                    black_box(answer.revision);
+                },
+                2,
+                500,
+            );
+            report("query-declaration", size, stats);
+            measurements.push(measurement("query-declaration", size, stats.median));
+        }
+
         let want_cold = enabled(filter, "query-cold", size);
         let want_edit = enabled(filter, "query", size);
         if want_cold || want_edit {

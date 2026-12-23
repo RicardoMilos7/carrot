@@ -102,8 +102,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     /// Frees a default-allocator allocation.
-    pub(super) fn global_dealloc(&mut self, ptr: PointerValue<'ctx>) -> GenResult<()> {
-        self.builder.build_call(self.rt.free, &[ptr.into()], "").map_err(llvm_err)?;
+    pub(super) fn global_dealloc(&mut self, ptr: PointerValue<'ctx>, size: IntValue<'ctx>) -> GenResult<()> {
+        if let Some(release) = self.module.get_function("carrot_rt_small_release") {
+            self.builder.build_call(release, &[ptr.into(), size.into()], "").map_err(llvm_err)?;
+        } else {
+            self.builder.build_call(self.rt.free, &[ptr.into()], "").map_err(llvm_err)?;
+        }
         Ok(())
     }
 
@@ -219,7 +223,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         align: u64,
     ) -> GenResult<()> {
         match alloc {
-            Alloc::Global => self.global_dealloc(ptr),
+            Alloc::Global => self.global_dealloc(ptr, size),
             Alloc::Value(ty) => {
                 let addr = addr.ok_or_else(|| "a stored allocator has no address".to_string())?;
                 self.stored_dealloc(ty, addr, ptr, size, align)

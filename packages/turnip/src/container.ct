@@ -4,12 +4,12 @@ use annotations.value
 use appconfig.{AppConfig, Settings}
 use params.FromParam
 use shapes.IsOption
-use typemap.TypeMap
+use typemap.SharedTypeMap
 
 // Kept by value: a `Shared<Factory<T>>` would make the compiler instantiate `Shared<T> : Injectable` for it, and so
 // without end. A factory is taken out when it runs, since its result is kept.
 priv struct Factory<T> {
-    make: Fn(&mut Resolver): Option<Shared<T>>,
+    make: Fn(&mut Resolver): Option<Shared<T>> + Send + Sync,
 }
 
 /// What a route or a service needs from the container, checked when the app is built.
@@ -82,8 +82,8 @@ Dependencies {
 /// ```
 struct Resolver {
     // One `Shared<T>` per type.
-    values: TypeMap,
-    priv factories: TypeMap,
+    values: SharedTypeMap,
+    priv factories: SharedTypeMap,
     priv building: List<String>,
     config: Shared<AppConfig>,
     problems: List<String>,
@@ -97,8 +97,8 @@ Resolver {
     /// ```
     fn new(config: Shared<AppConfig>): Resolver {
         Resolver {
-            values: TypeMap.new(),
-            factories: TypeMap.new(),
+            values: SharedTypeMap.new(),
+            factories: SharedTypeMap.new(),
             building: List<String>.new(),
             config,
             problems: List<String>.new(),
@@ -123,7 +123,8 @@ Resolver {
     /// r.factory<i32>(|_r: &mut turnip.Resolver|: Option<Shared<i32>> { Option.Some(Shared.new(5)) })
     /// assert_eq(*r.resolve<i32>("t").unwrap().get(), 5)
     /// ```
-    fn factory<T>(&mut self, make: Fn(&mut Resolver): Option<Shared<T>>) {
+    fn factory<T>(&mut self, make: Fn(&mut Resolver): Option<Shared<T>> + Send + Sync) {
+        const assert(implements<T, Send>() && implements<T, Sync>(), "a shared factory result must be Send + Sync")
         self.factories.insert(Factory<T> { make })
     }
 
@@ -134,6 +135,16 @@ Resolver {
     /// assert(r.resolve<u64>("t").is_none())
     /// ```
     fn resolve<T>(&mut self, asker: str): Option<Shared<T>> {
+        // A request-local type can never have been inserted in this server-wide map.
+        // Do not instantiate the factory/cache-write path for such a lookup.
+        if implements<T, Send>() && implements<T, Sync>() {
+            self.resolve_shareable<T>(asker)
+        } else {
+            Option.None
+        }
+    }
+
+    priv fn resolve_shareable<T: Send + Sync>(&mut self, asker: str): Option<Shared<T>> {
         if let Option.Some(found) = self.values.get<Shared<T>>() {
             return Option.Some(found)
         }

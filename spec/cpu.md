@@ -141,3 +141,55 @@ executables rather than invoking the compiler for each run. On the Linux x86-64
 runner, seven alternating process launches with 200 AVX2 queries per process
 returned identical results; median elapsed time including process startup was
 34.1 ms without caching and 1.53 ms with caching.
+
+## CPU5. Guarded standard-library text scanning
+
+`std.slice.bytes_ascii_prefix(bytes)` returns the count of leading ASCII bytes. The compile-time interpreter and
+Wasm use a scalar scan. Native code links small private kernels on demand. The generic scalar tail handles short
+inputs and reads no byte outside the view. Text validation skips ASCII runs using the same operation; its
+Unicode rules and reported error offsets do not change.
+
+The official `json` reader uses the same process mask to scan a long JSON string literal for the earliest ASCII
+control (`0x00..0x1f`), `"`, or `\`. These bytes cannot occur inside a multibyte UTF-8 scalar. Raw non-ASCII
+UTF-8 remains ordinary content; escape decoding and error locations stay in the package parser. Short tokens
+stay on its small scalar path. The interpreter and Wasm use exactly the same predicates without optional ISA
+instructions. See the [paired validation and parsing workloads](../benches/ascii-dispatch/README.md).
+
+Both guards share one atomic feature mask across the code units in a linked program. An independently
+loaded dynamic library may probe once for its own linked image. A concurrent or reentrant caller during
+initialization uses the scalar path without waiting. x86-64 always permits its architectural SSE2 baseline. AVX2 is only a
+candidate with an explicit x86-64-v3/v4 deployment promise or Windows' system-wide processor-feature flag.
+It additionally requires CPUID XSAVE, OSXSAVE, AVX, XCR0 XMM/YMM state and AVX2. A CPUID sample from one core
+is **not** enough to certify an entire heterogeneous Linux machine; a generic Linux build therefore stays
+with SSE2 regardless of the build machine. ARM64 uses the system's Advanced SIMD indication (Linux/Android
+HWCAP, Windows processor-feature query, or Apple's arm64 ABI). Each vector kernel has a local LLVM feature
+attribute and is not inlined into the dispatcher. Missing evidence always selects the narrower path.
+
+## CPU6. Guarded hash kernels
+
+`crypto`'s SHA-256 (and SHA-224) and the CRC-32 and CRC-32C of `checksum` and `compress` give the start of their data to
+the CPU's own instructions when it has them. The kernel hashes whole blocks and returns how many bytes it took; the
+package's portable code hashes the rest, and all of it when the kernel took none. The result is the same either way.
+
+| kernel | x86-64 | arm64 | smallest length |
+| --- | --- | --- | ---: |
+| SHA-256 | SHA extensions and SSE4.1 | SHA-2 instructions | 64 bytes |
+| CRC-32 (IEEE) | PCLMULQDQ and SSE4.1 | CRC32 instructions | 64 bytes |
+| CRC-32C (Castagnoli) | SSE4.2 | CRC32 instructions | 16 bytes |
+
+- A program contains a kernel only when it uses that hash. Wasm and the compile-time interpreter always use the portable
+  code.
+- The first call of each kernel probes the CPU and keeps the answer in the kernel's atomic mask. Calls that race with it
+  probe again and store the same answer.
+- x86-64 reads CPUID on the current core, on every system. This is less strict than CPU5's rule for AVX2 and rests on
+  a judgement: these instructions need no operating-system state beyond the SSE registers that every x86-64 program
+  uses, and we know of no processor whose cores differ in them. On a machine where they did differ, a kernel could stop
+  the program with an illegal instruction.
+- arm64 asks the operating system: HWCAP on Linux and Android, `IsProcessorFeaturePresent` on Windows. Apple's arm64
+  processors all have both instructions.
+- Each kernel has its own LLVM feature attribute and is not inlined, so the rest of the program keeps the profile's
+  baseline.
+
+Witnessed by the tests of `crates/carrot_codegen/src/hashrt/`, which check each kernel against known answers and the cleared
+mask, and by the tests in `packages/crypto/src/sha256.ct` and `packages/checksum/src/crc.ct`, which compare it with
+the portable code at many lengths and alignments. See the [measurements](../benches/hash-dispatch/README.md).

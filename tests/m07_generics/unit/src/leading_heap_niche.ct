@@ -1,0 +1,26 @@
+// A null discriminant belongs to the *outer* enum. Other bytes, moves, clone and drop must survive it.
+struct NicheOwner : Clone {
+    first: Heap<i32>,
+    salt: u64,
+}
+enum NichePacket : Clone {
+    Packet(NicheOwner, u64),
+    Empty,
+}
+fn niche_score(p: &NichePacket): u64 {
+    match *p {
+        NichePacket.Packet(owner, checksum) => owner.salt + checksum + (*owner.first as u64),
+        NichePacket.Empty => 3,
+    }
+}
+test "a nested leading heap preserves the entire enum payload" {
+    let full = NichePacket.Packet(NicheOwner { first: Heap.new(5), salt: 7 }, 11)
+    let empty = NichePacket.Empty
+    assert_eq(niche_score(&full), 23 as u64)?
+    assert_eq(niche_score(&full.clone()), 23 as u64)?
+    assert_eq(niche_score(&empty), 3 as u64)?
+    let choices = List<NichePacket>.from([full, empty])
+    assert_eq(niche_score(&choices[0]), 23 as u64)?
+    assert_eq(niche_score(&choices[1]), 3 as u64)?
+    assert_eq(NichePacket.size(), NicheOwner.size() + u64.size())?
+}

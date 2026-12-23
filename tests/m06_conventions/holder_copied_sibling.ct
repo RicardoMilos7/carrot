@@ -1,0 +1,15 @@
+//@ compile-fail
+
+fn main() {
+    let mut a = String.from("a")
+    let mut b = String.from("b")
+    let mut holder: (str, str) = ("", "")
+    holder.0 = a.as_str()
+    holder.1 = b.as_str()
+    let copy = holder.0
+    holder.0 = "overwritten"
+    a = String.from("x") //~ E0111
+    b = String.from("y") //~ E0111
+    println(copy)
+    println(holder.1)
+}

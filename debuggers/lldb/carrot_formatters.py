@@ -64,6 +64,13 @@ def _read(addr, length):
 
 
 def _text(valobj):
+    if valobj.GetTypeName() == "String":
+        width = _member(valobj, "cap").GetByteSize()
+        words = [_member(valobj, key).GetValueAsUnsigned() for key in ("ptr", "len", "cap")]
+        if width and words[-1] >> (width * 8 - 1):
+            raw = b"".join(word.to_bytes(width, "little") for word in words)
+            n = raw[-1] & 127
+            return raw[:n] if n < len(raw) else b""
     return _read(_int(valobj, "ptr"), _int(valobj, "len"))
 
 
@@ -151,12 +158,30 @@ def map_summary(valobj, internal_dict):
         return None
 
 
+def _tag(valobj, variants):
+    """The index of the active variant, or `None` when the value is not an enum. An enum without a tag has
+    `niche_<pattern>` in its place: the word that holds `<pattern>` (`m1` is -1) when the value is the variant without
+    fields."""
+    plain = valobj.GetNonSyntheticValue()
+    name = plain.GetChildAtIndex(0).GetName() or ""
+    if name == "tag":
+        return _int(valobj, "tag")
+    if not name.startswith("niche_"):
+        return None
+    is_unit = plain.GetChildAtIndex(0).GetValueAsSigned() == int(name[len("niche_"):].replace("m", "-"))
+    payload = _member(valobj, "payload")
+    for index, variant in enumerate(variants):
+        if (not _fields(payload.GetChildMemberWithName(variant).GetType())) == is_unit:
+            return index
+    return -1
+
+
 def _lang_enum_summary(valobj):
     """`Option` and `Result` are enums of `std` (`{ tag, payload }`), shown as `Some(5)` and `Ok(7)`."""
     try:
         payload = _member(valobj, "payload")
         variants = _fields(payload.GetType())
-        tag = _int(valobj, "tag")
+        tag = _tag(valobj, variants)
         if tag < 0 or tag >= len(variants):
             return f"<variant {tag}>"
         member = payload.GetChildMemberWithName(variants[tag])
@@ -177,18 +202,19 @@ def result_summary(valobj, internal_dict):
 
 
 def enum_summary(valobj, internal_dict):
-    # Every Carrot enum is `{ tag: i32, payload: union }`. lldb has no way for a summary to decline a type —
+    # Every Carrot enum is `{ tag: i32, payload: union }`, or has a niche in the tag's place. lldb has no way for a summary to decline a type —
     # returning None prints the literal `None` — but an empty summary falls back to the value's fields and
     # children, which is how the catch-all registration below leaves structs and the other printers' types alone.
     try:
         payload = _member(valobj, "payload")
-        tag_member = _member(valobj, "tag")
-        if payload is None or not payload.IsValid() or tag_member is None or not tag_member.IsValid():
+        if payload is None or not payload.IsValid():
             return ""
         variants = _fields(payload.GetType())
         if not variants:
             return ""
-        tag = _int(valobj, "tag")
+        tag = _tag(valobj, variants)
+        if tag is None:
+            return ""
         if tag < 0 or tag >= len(variants):
             return f"<variant {tag}>"
         variant = variants[tag]
@@ -349,8 +375,8 @@ class EnumProvider:
         if payload is None or not payload.IsValid():
             return None
         variants = _fields(payload.GetType())
-        tag = _int(self.valobj, "tag")
-        if tag < 0 or tag >= len(variants):
+        tag = _tag(self.valobj, variants)
+        if tag is None or tag < 0 or tag >= len(variants):
             return None
         member = payload.GetChildMemberWithName(variants[tag])
         if member is None or not member.IsValid():
@@ -378,7 +404,7 @@ class EnumProvider:
 # ----- registration -----------------------------------------------------------------------------------------
 
 # lldb applies the last matching summary, so the enum catch-all — which declines any type without the
-# `{ tag, payload }` shape — is registered first and the specific summaries override it.
+# shape of an enum — is registered first and the specific summaries override it.
 _SUMMARIES = [
     (r".*", "carrot_formatters.enum_summary"),
     (r"^String$", "carrot_formatters.string_summary"),

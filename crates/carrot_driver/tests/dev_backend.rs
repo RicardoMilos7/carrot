@@ -559,3 +559,183 @@ fn canonical_runtime_small_result_propagation_matches_llvm() {
     assert_result(name, "canonical Cranelift AOT", &canonical, 0, expected);
     assert!(String::from_utf8_lossy(&canonical.stderr).contains("private canonical-runtime AOT probe"));
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn package_binaries_use_the_checked_graph_in_aot_and_jit() {
+    let tmp = Temp::new();
+    std::fs::create_dir_all(tmp.0.join("src")).unwrap();
+    std::fs::write(tmp.0.join("carrot.toml"), "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(tmp.0.join("src/main.ct"), AUTO_PROGRAM).unwrap();
+    for (mode, flags, marker) in [
+        ("auto", vec![], "Cranelift (automatic)"),
+        ("explicit", vec!["--backend=cranelift"], "phase Cranelift codegen:"),
+        ("jit", vec!["--jit"], "phase Cranelift JIT compile and run:"),
+    ] {
+        let run = output(tmp.driver().args(["run", "--offline", "-v"]).args(flags).arg("."));
+        assert_result("package", mode, &run, 0, b"automatic AOT\n");
+        if mode == "auto" {
+            assert!(String::from_utf8_lossy(&run.stderr).contains(marker));
+        } else {
+            assert_backend("package", mode, &run, Some(marker));
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn automatic_package_cache_is_fresh_only_for_its_backend_and_sources() {
+    let tmp = Temp::new();
+    std::fs::create_dir_all(tmp.0.join("src")).unwrap();
+    std::fs::write(tmp.0.join("carrot.toml"), "[package]\nname = \"cached\"\nversion = \"0.1.0\"\n").unwrap();
+    let src = tmp.0.join("src/main.ct");
+    std::fs::write(&src, AUTO_PROGRAM).unwrap();
+    let run = |llvm: bool| {
+        let mut cmd = tmp.driver();
+        cmd.args(["run", "--offline", "-v"]);
+        if llvm {
+            cmd.arg("--backend=llvm");
+        }
+        output(cmd.arg("."))
+    };
+    for (llvm, phase) in [
+        (false, "Cranelift (automatic)"),
+        (false, "phase cache:"),
+        (true, "phase codegen:"),
+        (true, "phase cache:"),
+        (false, "Cranelift (automatic)"),
+    ] {
+        let result = run(llvm);
+        assert_result("package cache", phase, &result, 0, b"automatic AOT\n");
+        assert!(String::from_utf8_lossy(&result.stderr).contains(phase), "{}", String::from_utf8_lossy(&result.stderr));
+    }
+    std::fs::write(&src, AUTO_PROGRAM.replace("automatic AOT", "edited package")).unwrap();
+    let result = run(false);
+    assert_result("package cache", "changed source", &result, 0, b"edited package\n");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Cranelift (automatic)"));
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn workspace_members_and_examples_use_the_real_selected_package_in_all_modes() {
+    let tmp = Temp::new();
+    let write = |path: &str, body: &str| {
+        let path = tmp.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    write("carrot.toml", "[workspace]\nmembers = [\"app\", \"util\"]\n");
+    write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\nutil={path=\"../util\"}\n");
+    write("util/carrot.toml", "[package]\nname=\"util\"\nversion=\"0.1.0\"\n");
+    write("util/src/lib.ct", "fn yes(): bool { true }\n");
+    write("app/src/main.ct", "use util.yes\nfn main() { if !yes() { return }; println(\"member\") }\n");
+    write("app/src/lib.ct", "fn phrase(): bool { true }\n");
+    write("app/examples/hello.ct", "use app.phrase\nfn main() { if !phrase() { return }; println(\"example\") }\n");
+    for (flag, phase) in
+        [("--backend=llvm", LLVM.2), ("--backend=cranelift", AOT.2), ("--jit", JIT.2), ("", "Cranelift (automatic)")]
+    {
+        for (is_example, stdout) in [(false, b"member\n".as_slice()), (true, b"example\n".as_slice())] {
+            let mut cmd = tmp.driver();
+            cmd.args(["run", "--offline", "-v", "-p", "app"]);
+            if !flag.is_empty() {
+                cmd.arg(flag);
+            }
+            if is_example {
+                cmd.args(["--example", "hello"]);
+            }
+            let result = output(cmd.arg("."));
+            assert_result("workspace", flag, &result, 0, stdout);
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(phase),
+                "missing {phase}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+    let built = output(tmp.driver().args(["build", "--workspace", "--backend=cranelift", "--offline", "-v", "."]));
+    assert_result("workspace build", "AOT", &built, 0, b"");
+    assert_eq!(output(&mut Command::new(tmp.0.join("target/carrot/debug/bin/app"))).stdout, b"member\n");
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn documentation_tests_use_the_checked_runtime_subset_and_real_runner() {
+    let t = Temp::new();
+    let path = t.0.join("examples.ct");
+    std::fs::write(&path, "/// ```\n/// println(\"from actual doc test\")\n/// ```\nfn example() {}\n").unwrap();
+    for selection in [None, Some("llvm"), Some("cranelift")] {
+        let mut cmd = t.driver();
+        cmd.args(["test", "--doc", "-v", "-j1", "examples.ct"]);
+        if let Some(b) = selection {
+            cmd.args(["--backend", b]);
+        }
+        let out = cmd.output().unwrap();
+        let messages = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success() && messages.contains("1 passed") && messages.contains("from actual doc test"),
+            "{messages}"
+        );
+        assert_eq!(messages.contains("codegen backend: Cranelift"), selection != Some("llvm"), "{messages}");
+    }
+    std::fs::write(path, "/// ```\n/// let owned = String.from(\"unsupported owned value\")\n/// println(owned.as_str())\n/// ```\nfn example() {}\n").unwrap();
+    let auto = t.driver().args(["test", "--doc", "-v", "-j1", "examples.ct"]).output().unwrap();
+    assert!(auto.status.success(), "{}", String::from_utf8_lossy(&auto.stderr));
+    assert!(String::from_utf8_lossy(&auto.stdout).contains("unsupported owned value"));
+    let strict = t.driver().args(["test", "--doc", "--backend", "cranelift", "-j1", "examples.ct"]).output().unwrap();
+    assert!(!strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("outside Cranelift's native O0"));
+}
+
+#[path = "dev_backend_cases/native_doc.rs"]
+mod native_doc;
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn relocation_free_aot_leaf_cache_reuses_unedited_function_and_repairs_corruption() {
+    let tmp = Temp::new();
+    let source = tmp.0.join("leaves.ct");
+    let write = |v: i64| {
+        std::fs::write(&source, format!(
+            "fn left(n: i64): i64 {{ n ^ {v} }}\nfn right(n: i64): i64 {{ n | 512 }}\n\nfn main() {{\n    assert(left(5) == {})\n    assert(right(5) == 517)\n    println(\"leaves\")\n}}\n",
+            5 ^ v,
+        )).unwrap();
+    };
+    let run = |arg: &str| {
+        let out = tmp
+            .driver()
+            .env("CARROT_CRANELIFT_LEAF_CACHE", "1")
+            .env("CARROT_TRACE_CRANELIFT_CACHE", "1")
+            .args(["run", "--offline", arg, "-j1", "leaves.ct"])
+            .output()
+            .unwrap();
+        assert_result("leaves", arg, &out, 0, b"leaves\n");
+        let log = String::from_utf8_lossy(&out.stderr);
+        log.lines().find_map(|s| s.strip_prefix("Cranelift AOT cached leaves: ")).map(|pair| {
+            let (hits, total) = pair.split_once('/').unwrap();
+            (hits.parse::<usize>().unwrap(), total.parse::<usize>().unwrap())
+        })
+    };
+    write(19);
+    assert_eq!(run("--backend=cranelift"), Some((0, 4)));
+    assert_eq!(run("--backend=cranelift"), Some((2, 4)));
+    write(31);
+    assert_eq!(run("--backend=cranelift"), Some((1, 4)));
+    assert_eq!(run("--backend=cranelift"), Some((2, 4)));
+    assert_eq!(run("--backend=llvm"), None);
+    assert_eq!(run("--jit"), None);
+
+    let cache = tmp.0.join("target/carrot/debug/objects/cranelift");
+    let mut damaged = 0;
+    for file in std::fs::read_dir(cache).unwrap() {
+        let f = file.unwrap().path();
+        if f.extension().is_some_and(|ext| ext == "cgu") {
+            let mut bytes = std::fs::read(&f).unwrap();
+            *bytes.last_mut().unwrap() ^= 0x5a;
+            std::fs::write(f, bytes).unwrap();
+            damaged += 1;
+        }
+    }
+    assert!((2..=256).contains(&damaged));
+    assert_eq!(run("--backend=cranelift"), Some((0, 4)));
+    assert_eq!(run("--backend=cranelift"), Some((2, 4)));
+}
