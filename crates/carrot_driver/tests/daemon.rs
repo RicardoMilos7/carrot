@@ -12,6 +12,10 @@ impl Temp {
         let base = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
         let path = base.join(format!("carrot-daemon-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
+        // macOS /tmp is an alias for /private/tmp. Ordinary file checks must use the canonical
+        // spelling to preserve the same source labels as standalone diagnostics.
+        #[cfg(unix)]
+        let path = path.canonicalize().unwrap();
         Self(path)
     }
 }
@@ -378,6 +382,28 @@ fn stdio_package_profile_and_test_mode_match_the_standalone_frontend() {
 #[test]
 #[cfg(any(unix, windows))]
 fn opted_in_watch_check_recovers_after_a_failed_edit() {
+    watch_edit_cycle(false);
+}
+
+/// The positive path is distinct from fallback: a traced watch must actually reach the existing
+/// socket/pipe for both the successful check and the invalid edit. Stopping that service between
+/// edits must not kill the watcher or cause its last invalid verdict to leak into the repair.
+#[test]
+#[cfg(any(unix, windows))]
+fn opted_in_watch_reuses_a_live_service_then_recovers_if_it_stops() {
+    watch_edit_cycle(true);
+}
+
+#[cfg(any(unix, windows))]
+fn watch_edit_cycle(live: bool) {
+    struct Stop<'a>(&'a Path, bool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = cmd(self.0).args(["daemon", "stop"]).output();
+            }
+        }
+    }
     struct Kill(std::process::Child);
     impl Drop for Kill {
         fn drop(&mut self) {
@@ -386,11 +412,17 @@ fn opted_in_watch_check_recovers_after_a_failed_edit() {
         }
     }
     let temp = Temp::new();
+    let _stop = Stop(&temp.0, live);
+    if live {
+        let start = cmd(&temp.0).args(["daemon", "start"]).output().unwrap();
+        assert!(start.status.success(), "{}", String::from_utf8_lossy(&start.stderr));
+    }
     let source = temp.0.join("watch.ct");
     let log = temp.0.join("watch.log");
     std::fs::write(&source, "fn main() {}\n").unwrap();
     let child = cmd(&temp.0)
         .env("CARROT_DAEMON", "1")
+        .env("CARROT_TRACE_DAEMON", "1")
         .args(["watch", "check", "--no-clear"])
         .arg(&source)
         .stdout(Stdio::null())
@@ -410,10 +442,21 @@ fn opted_in_watch_check_recovers_after_a_failed_edit() {
         }
     };
     read("watch: waiting for changes", 1);
+    if live {
+        read("daemon: analyzed resident workspace", 1);
+    }
     std::fs::write(&source, "fn main() { let n: i32 = \"broken\" }\n").unwrap();
     read("watch: check failed with exit status 1", 1);
+    read("E0003", 1);
+    if live {
+        read("daemon: analyzed resident workspace", 2);
+        let stop = cmd(&temp.0).args(["daemon", "stop"]).output().unwrap();
+        assert!(stop.status.success(), "{}", String::from_utf8_lossy(&stop.stderr));
+    }
     std::fs::write(&source, "fn main() { println(\"fixed\") }\n").unwrap();
     read("watch: check finished", 2);
+    let trace = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(trace.matches("daemon: analyzed resident workspace").count(), if live { 2 } else { 0 }, "{trace}");
 }
 
 /// A fresh real codegen frontend can import a warm analysis without using its results as code:
