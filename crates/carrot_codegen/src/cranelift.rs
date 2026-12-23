@@ -857,8 +857,19 @@ fn signature<M: Module>(module: &M, program: &Program, f: &Function, canonical: 
 
 #[derive(Clone, Copy)]
 enum RuntimeCalls {
-    Scalar { write: FuncId, abort: FuncId },
-    Canonical { prepare: FuncId, install_stack_guard: FuncId, print: FuncId, panic: FuncId, bounds: FuncId },
+    /// A test sidecar is effect-free; even a missed validation guard cannot emit a panic call.
+    None,
+    Scalar {
+        write: FuncId,
+        abort: FuncId,
+    },
+    Canonical {
+        prepare: FuncId,
+        install_stack_guard: FuncId,
+        print: FuncId,
+        panic: FuncId,
+        bounds: FuncId,
+    },
 }
 
 fn import_procedure<M: Module, const N: usize>(module: &mut M, procedure: &Procedure<N>) -> Result<FuncId, String> {
@@ -877,7 +888,10 @@ fn import_procedure<M: Module, const N: usize>(module: &mut M, procedure: &Proce
     module.declare_function(procedure.name, Linkage::Import, &sig).map_err(|e| e.to_string())
 }
 
-fn compile<M: Module>(
+/// Define only the selected typed functions. Entry points, runtime initialization and the
+/// visibility of their symbols are the caller's choice; a test sidecar never defines `main`.
+#[allow(clippy::too_many_arguments)]
+fn define_bodies<M: Module>(
     program: &Program,
     sources: &SourceMap,
     options: &CraneliftOptions,
@@ -885,44 +899,10 @@ fn compile<M: Module>(
     module: &mut M,
     canonical_runtime: bool,
     output: Output<'_>,
-) -> Result<FuncId, String> {
+    runtime: RuntimeCalls,
+    functions: &[Option<FuncId>],
+) -> Result<(), String> {
     let ptr = module.target_config().pointer_type();
-    let runtime = if canonical_runtime {
-        RuntimeCalls::Canonical {
-            prepare: import_procedure(module, &PREPARE_PROCESS_IO)?,
-            install_stack_guard: import_procedure(module, &INSTALL_STACK_GUARD)?,
-            print: import_procedure(module, &PRINT)?,
-            panic: import_procedure(module, &PANIC_CONTEXT)?,
-            bounds: import_procedure(module, &PANIC_BOUNDS)?,
-        }
-    } else {
-        // Linux and Darwin use the same POSIX int/ptr/size_t -> ssize_t signature. Use the host
-        // C convention and the unmangled spelling; the Mach-O object writer prefixes global names.
-        let windows = msvc_x64(module);
-        let raw_count = if windows { types::I32 } else { ptr };
-        let mut write_sig = module.make_signature();
-        write_sig.params = vec![AbiParam::new(types::I32), AbiParam::new(ptr), AbiParam::new(raw_count)];
-        write_sig.returns.push(AbiParam::new(raw_count));
-        let symbol = if windows { "_write" } else { "write" };
-        let raw_write = module.declare_function(symbol, Linkage::Import, &write_sig).map_err(|e| e.to_string())?;
-        let write = define_write_all(module, raw_write)?;
-        let abort =
-            module.declare_function("abort", Linkage::Import, &module.make_signature()).map_err(|e| e.to_string())?;
-        let abort = if windows { define_windows_abort(module, abort)? } else { abort };
-        RuntimeCalls::Scalar { write, abort }
-    };
-    let mut functions = vec![None; program.functions.len()];
-    for &id in ids {
-        functions[id] = Some(
-            module
-                .declare_function(
-                    &format!("carrot.{}", program.functions[id].name),
-                    Linkage::Local,
-                    &signature(module, program, &program.functions[id], canonical_runtime)?,
-                )
-                .map_err(|e| e.to_string())?,
-        );
-    }
     let mut context = module.make_context();
     let mut front = FunctionBuilderContext::new();
     let mut data_index = 0;
@@ -977,7 +957,7 @@ fn compile<M: Module>(
             program,
             sources,
             options,
-            functions: &functions,
+            functions,
             locals,
             literal_str_views,
             loops: Vec::new(),
@@ -1004,6 +984,58 @@ fn compile<M: Module>(
     {
         eprintln!("Cranelift AOT cached leaves: {leaf_hits}/{}", ids.len());
     }
+    Ok(())
+}
+
+fn compile<M: Module>(
+    program: &Program,
+    sources: &SourceMap,
+    options: &CraneliftOptions,
+    ids: &[usize],
+    module: &mut M,
+    canonical_runtime: bool,
+    output: Output<'_>,
+) -> Result<FuncId, String> {
+    let ptr = module.target_config().pointer_type();
+    let runtime = if canonical_runtime {
+        RuntimeCalls::Canonical {
+            prepare: import_procedure(module, &PREPARE_PROCESS_IO)?,
+            install_stack_guard: import_procedure(module, &INSTALL_STACK_GUARD)?,
+            print: import_procedure(module, &PRINT)?,
+            panic: import_procedure(module, &PANIC_CONTEXT)?,
+            bounds: import_procedure(module, &PANIC_BOUNDS)?,
+        }
+    } else {
+        // Linux and Darwin use the same POSIX int/ptr/size_t -> ssize_t signature. Use the host
+        // C convention and the unmangled spelling; the Mach-O object writer prefixes global names.
+        let windows = msvc_x64(module);
+        let raw_count = if windows { types::I32 } else { ptr };
+        let mut write_sig = module.make_signature();
+        write_sig.params = vec![AbiParam::new(types::I32), AbiParam::new(ptr), AbiParam::new(raw_count)];
+        write_sig.returns.push(AbiParam::new(raw_count));
+        let symbol = if windows { "_write" } else { "write" };
+        let raw_write = module.declare_function(symbol, Linkage::Import, &write_sig).map_err(|e| e.to_string())?;
+        let write = define_write_all(module, raw_write)?;
+        let abort =
+            module.declare_function("abort", Linkage::Import, &module.make_signature()).map_err(|e| e.to_string())?;
+        let abort = if windows { define_windows_abort(module, abort)? } else { abort };
+        RuntimeCalls::Scalar { write, abort }
+    };
+    let mut functions = vec![None; program.functions.len()];
+    for &id in ids {
+        functions[id] = Some(
+            module
+                .declare_function(
+                    &format!("carrot.{}", program.functions[id].name),
+                    Linkage::Local,
+                    &signature(module, program, &program.functions[id], canonical_runtime)?,
+                )
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    define_bodies(program, sources, options, ids, module, canonical_runtime, output, runtime, &functions)?;
+    let mut context = module.make_context();
+    let mut front = FunctionBuilderContext::new();
     let mut sig = module.make_signature();
     // Native Apple and Windows CRTs supply argc/argv; the bare preview cannot observe them.
     let native_crt = matches!(output, Output::Object(_))
@@ -1725,7 +1757,9 @@ impl<M: Module> Emitter<'_, '_, M> {
     }
 
     fn write_scalar_literal(&mut self, fd: i64, bytes: &[u8], newline: bool) -> Result<(), String> {
-        let RuntimeCalls::Scalar { write, .. } = self.runtime else { unreachable!() };
+        let RuntimeCalls::Scalar { write, .. } = self.runtime else {
+            return Err("no scalar output in this runtime".into());
+        };
         let line;
         let bytes = if newline {
             line = [bytes, b"\n"].concat();
@@ -1746,6 +1780,7 @@ impl<M: Module> Emitter<'_, '_, M> {
         let source = self.sources.get(span.file);
         let (line, col) = source.line_col(span.lo);
         match self.runtime {
+            RuntimeCalls::None => return Err("test sidecar would require an unwinding or failing path".into()),
             RuntimeCalls::Canonical { panic, .. } => {
                 let path = carrot_diag::portable_path(&source.path);
                 let snippet =
@@ -2309,3 +2344,7 @@ fn main() {
         );
     }
 }
+
+#[path = "cranelift_test_sidecar.rs"]
+mod test_sidecar;
+pub use test_sidecar::emit_test_sidecar;
