@@ -290,7 +290,7 @@ fn refs_in(
     closures: &mut Vec<usize>,
     seen: &mut HashSet<(bool, usize)>,
 ) {
-    let wasm = tir::target::current().is_browser();
+    let wasm = tir::target::current().is_wasm();
     let mut walk = Walker {
         program,
         out: calls,

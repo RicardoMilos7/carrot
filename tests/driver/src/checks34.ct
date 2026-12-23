@@ -658,6 +658,80 @@ fn json_is_float34(value: &Json): bool {
     shown.contains(".") || shown.contains("e") || shown.contains("E")
 }
 
+/// A real before/after package: widen only the saved timing noise, then add a single heap
+/// request to the bench. The counter baseline must select its own probe and fail independently.
+fn check_bench_operations34(checker: &mut Checker, carrot: str, work: str) {
+    let package = format("{}/counter_fixture", work)
+    let source = format("{}/src/main.ct", package)
+    write_text(format("{}/carrot.toml", package).as_str(), "[package]\nname = \"counter_fixture\"\n")
+    let before = "fn main() {{ let n = black_box(Heap.new(42 as i64)) }}\nbench \"tracked\" {{ black_box(7 as i64) }}\n"
+    write_text(source.as_str(), before)
+    let ir_path = format("{}/ordinary.ll", work)
+    let build = run_command(
+        carrot,
+        &List<String>.from(
+            [
+                "build".to_string(),
+                package.clone(),
+                "-o".to_string(),
+                format("{}/normal-application", work),
+                "--emit-ir".to_string(),
+                ir_path.clone(),
+            ],
+        ),
+        work,
+        &List<String>.new(),
+        "",
+        180,
+    )
+    let ir = read_text(ir_path.as_str())
+    checker.check(
+        build.code == Option.Some(0) && !ir.is_empty() && !ir.contains("carrot.perf."),
+        format("a normal executable must not contain operation-counter hooks: {}", build.stderr).as_str(),
+    )
+
+    let fast = List<String>.from(
+        [
+            "--warmup=1".to_string(),
+            "--sample-count=2".to_string(),
+            "--sample-time=1".to_string(),
+            "--format=json".to_string(),
+        ],
+    )
+    let mut record = fast.clone()
+    record.push("--metrics".to_string())
+    record.push("--save-baseline=before".to_string())
+    let (rc, first, err) = bench_run(carrot, work, package.as_str(), &record)
+    checker.check(
+        rc == Option.Some(0) && first.contains("\"heap_allocs\":0"),
+        format("cannot record allocation-free bench: {err}").as_str(),
+    )
+    let saved = format("{}/target/carrot/bench/before.json", package)
+    let raw = read_text(saved.as_str())
+    let doc = parse_json(raw.as_str()).unwrap_or(Json.Null)
+    let entry = doc.get("benches").unwrap_or(Json.Null).get("tracked").unwrap_or(Json.Null)
+    let mad = entry.get("mad_ns").unwrap_or(Json.Null).show()
+    let wider = raw.replace(format("\"mad_ns\":{}", mad).as_str(), "\"mad_ns\":1000000000000")
+    checker.check(
+        wider != raw && raw.contains("\"retired_instructions\":"),
+        "counter baseline must include hardware availability and a timing spread",
+    )
+    write_text(saved.as_str(), wider.as_str())
+    write_text(source.as_str(), before.replace("black_box(7 as i64)", "black_box(Heap.new(7 as i64))").as_str())
+    let mut compare = fast.clone()
+    compare.push("--baseline=before".to_string())
+    compare.push("--fail-on-regression=5".to_string())
+    let (rc2, report, err2) = bench_run(carrot, work, package.as_str(), &compare)
+    checker.check(rc2 == Option.Some(1), format("new allocation must fail against zero: {err2}").as_str())
+    checker.check(
+        report.contains("\"changed\":false")
+            && report.contains(
+                "operation counts regressed over the baseline: heap allocations: 0 -> 1; requested heap bytes: 0 -> 8",
+            ),
+        "an unchanged-within-noise time must not hide an operation regression",
+    )
+}
+
 /// `check_bench` (issues #251, #653-#655): `carrot bench` measurement, formats, selection, baselines.
 fn check_bench(_args: &List<String>): i32 {
     let root = repo_root()
@@ -671,6 +745,7 @@ fn check_bench(_args: &List<String>): i32 {
         copy_library(format("{}/{}", fixtures, name).as_str(), format("{}/{}", work_path, name).as_str())
     }
     let _ = fs.copy_file(format("{}/single.ct", fixtures).as_str(), format("{}/single.ct", work_path).as_str())
+    check_bench_operations34(&mut checker, carrot.as_str(), work_path.as_str())
     let basic = format("{}/basic", work_path)
     let small = List<String>.from(
         [
