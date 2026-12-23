@@ -114,7 +114,7 @@ fn read(payload: SharedBytes, db: &mut Db) -> DResult<Option<Kept>> {
 
 /// Writes what the next process needs of `db`, whose analysis made `program`. `kept` is the file this one started from.
 /// A file that cannot be written is not an error: the next build checks what this one did.
-pub(crate) fn save(path: &Path, db: &Db, program: &Program, kept: Option<&Kept>) {
+pub(crate) fn save(path: &Path, db: &Db, program: &Program, kept: Option<&Kept>) -> bool {
     // Bodies that are written back as they were need the table they were written with.
     let continued = kept.filter(|kept| kept.generation < GENERATIONS);
     let mut e = match continued {
@@ -144,14 +144,15 @@ pub(crate) fn save(path: &Path, db: &Db, program: &Program, kept: Option<&Kept>)
     db.memory.write(&Places::of(program, db.check_cache.body_keys()), &mut e);
     db.ctfe.write(&mut e);
     let payload = e.finish_table();
-    let _ = carrot_sema::library::store(path, |staged| {
+    carrot_sema::library::store(path, |staged| {
         use std::io::Write;
         let mut file = std::fs::File::create(staged).map_err(|e| e.to_string())?;
         let written = (file.write_all(MAGIC))
             .and_then(|()| file.write_all(&hash64(&payload).to_le_bytes()))
             .and_then(|()| file.write_all(&payload));
         written.map_err(|e| e.to_string())
-    });
+    })
+    .is_ok()
 }
 
 /// The compiler that wrote the file: another one may encode a tree or check a body in another way.

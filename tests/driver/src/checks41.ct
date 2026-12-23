@@ -297,6 +297,14 @@ fn check_codegen_opt(_args: &List<String>): i32 {
             )
             let copied = named_ir_body41(ir.as_str(), "@carrot.copied(")
             let offset = named_ir_body41(ir.as_str(), "@carrot.offset_copy(")
+            let guard = named_ir_body41(ir.as_str(), "@carrot.guarded(")
+            let inverse = named_ir_body41(ir.as_str(), "@carrot.inverse(")
+            let changed = named_ir_body41(ir.as_str(), "@carrot.changed(")
+            checker.check(
+                !guard.contains("bounds.fail") && !inverse.contains("bounds.fail"),
+                "an immutable dominated index retained a duplicate guard",
+            )
+            checker.check(changed.contains("bounds.fail"), "a mutable index incorrectly reused the old branch bound")
             checker.check(
                 copied.contains("llvm.memcpy") && !copied.contains("for.cond"),
                 "a proved disjoint copy retained its byte loop",
@@ -308,7 +316,7 @@ fn check_codegen_opt(_args: &List<String>): i32 {
                 "proved negation retained a guard",
             )
             checker.check(
-                run_output41(work_path.as_str(), "fill").as_str() == "3 85 85 3\n13 1 128\n9 7 42 7 9 42",
+                run_output41(work_path.as_str(), "fill").as_str() == "3 85 85 3\n13 1 128\n9 7 42 7 9 42\n7 0 3 91 5",
                 "byte loop changed behavior",
             )
         }

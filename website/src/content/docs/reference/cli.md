@@ -442,10 +442,29 @@ On Unix and Windows, start a local analysis process with `carrot daemon start`, 
 and stop it with `carrot daemon stop`. JSON replies include diagnostics and body-reuse counts. The process refreshes source
 files and the dependency graph before each analysis; it checkpoints the last valid analysis on shutdown or switching
 workspaces. It runs no build scripts, executable programs or tests.
-`carrot daemon serve --stdio` supports the same bounded JSON protocol for embedding. See QL16 in the query specification
-for the protocol, optional analysis timeout (`timeout_ms`) and retained-body budget (`retain_bodies`). Set `CARROT_DAEMON=1` to opt in to ordinary Unix and Windows checks of absolute
-standalone files; unsupported options and absent or incompatible daemons fall back automatically. Package checks,
-build/run and test execution are unchanged at this stage.
+`carrot daemon serve --stdio` is available for tools that embed the compiler.
+
+To use the daemon for normal commands, set `CARROT_DAEMON=1` in the shell that runs Carrot:
+```sh
+carrot daemon start
+export CARROT_DAEMON=1             # PowerShell: $env:CARROT_DAEMON = "1"
+carrot check . --offline
+carrot check . --tests
+carrot watch check . --no-clear
+carrot daemon stop
+```
+
+Source-only packages, including the current directory, and absolute standalone files can reuse warm
+type and ownership checks. `--release`, named profiles, test mode and lockfile rules still apply. Cross
+targets, nondefault features, build scripts, foreign generators and advanced reports fall back to
+the regular compiler. `watch check` can ask the daemon without launching a new compiler for each edit.
+
+When there is no up-to-date executable or normal package memo, `build`, `run` and `test` can start from an
+already-checked program's memo. They still compile and link normally, and `run` and `test` still execute
+locally. A clean check is **not** a passing test. The integrated `carrot lsp` can use the same startup hint
+while keeping unsaved editor buffers authoritative. A missing or incompatible daemon, a damaged memo or a
+different mode cannot make stale code pass. To see which path was used, set `CARROT_TRACE_DAEMON=1`.
+See QL16 in the query specification for the protocol and its limits.
 
 ### Test verdicts
 

@@ -259,6 +259,35 @@ fn ordinary_package_checks_preserve_cli_semantics() {
     check(&["--color", "never"], false, true);
     std::fs::write(&source, "fn main() {}\n").unwrap();
     check(&["--const-steps", "700000", "-j1"], true, true);
+    // A prechecked standalone program has no package-local .ctincr. The cold compile requests
+    // real resident state, then runs the real linker, executable and test runner in the client.
+    let exec = temp.0.join("execute.ct");
+    std::fs::write(
+        &exec,
+        "fn main() { println(\"from actual codegen\") }\ntest \"actually executes\" { assert(7 == 7) }\n",
+    )
+    .unwrap();
+    let invoke = |verb: &str, flags: &[&str]| {
+        let out = cmd(&temp.0)
+            .current_dir(&temp.0)
+            .env("CARROT_DAEMON", "1")
+            .env("CARROT_TRACE_DAEMON", "1")
+            .arg(verb)
+            .arg(&exec)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{verb}: {}", String::from_utf8_lossy(&out.stderr));
+        out
+    };
+    invoke("check", &[]);
+    let run = invoke("run", &["--backend", "llvm"]);
+    assert!(String::from_utf8_lossy(&run.stderr).contains("daemon: seeded compilation"), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "from actual codegen");
+    invoke("check", &["--tests", "--profile", "test"]);
+    let test = invoke("test", &[]);
+    assert!(String::from_utf8_lossy(&test.stderr).contains("daemon: seeded compilation"), "{test:?}");
+    assert!(String::from_utf8_lossy(&test.stdout).contains("actually executes"), "{test:?}");
     // A package needing an external build step has to go through the ordinary frontend exactly once.
     std::fs::write(pkg.join("build.ct"), "fn main() {}\n").unwrap();
     let normal = cmd(&temp.0).current_dir(&pkg).args(["check", ".", "--offline"]).output().unwrap();
@@ -385,4 +414,72 @@ fn opted_in_watch_check_recovers_after_a_failed_edit() {
     read("watch: check failed with exit status 1", 1);
     std::fs::write(&source, "fn main() { println(\"fixed\") }\n").unwrap();
     read("watch: check finished", 2);
+}
+
+/// A fresh real codegen frontend can import a warm analysis without using its results as code:
+/// shared bodies still pass through the normal backend and final CTFE policy. A mismatched
+/// or unsaved editor text must be rechecked even when the last published revision is valid.
+#[test]
+fn stdio_checkpoint_seeds_codegen_bodies_and_respects_editor_buffers() {
+    use carrot_query::{Db, EntryMode, Options, package};
+    let temp = Temp::new();
+    let src = temp.0.join("seed.ct");
+    std::fs::write(
+        &src,
+        "fn keep(): i32 { 4 }\nfn change(): i32 { 5 }\nfn main() { println(\"{keep() + change()}\") }\n",
+    )
+    .unwrap();
+    let src = src.canonicalize().unwrap();
+    let mut child = cmd(&temp.0)
+        // The integration-test process and the CLI are different executable images from the
+        // same build. Negotiate that single identity for this test only; production does not
+        // accept a memo written by an incompatible binary.
+        .env("CARROT_STD_CACHE_BUILD_ID", carrot_query::library::compiler_identity().split_once(' ').unwrap().1)
+        .args(["daemon", "serve", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let hi = send(&mut input, &mut output, Json::obj().with("method", "hello").with("id", 1u32));
+    let msg = |method: &str, path: &Path| {
+        Json::obj()
+            .with("method", method)
+            .with("protocol", hi.get("protocol").clone())
+            .with("compiler", hi.get("compiler").clone())
+            .with("path", package::source_path_text(path))
+            .with("config", hi.at(&["result", "config"]).clone())
+            .with("id", 2u32)
+    };
+    let no_workspace = send(&mut input, &mut output, msg("checkpoint", &src));
+    assert!(no_workspace.get("error").as_str().is_some(), "{no_workspace:?}");
+    assert_eq!(send(&mut input, &mut output, msg("analyze", &src)).at(&["result", "ok"]).as_bool(), Some(true));
+    let cp = send(&mut input, &mut output, msg("checkpoint", &src));
+    let name = cp.at(&["result", "key"]).as_str().unwrap();
+    assert!(name.len() == 64 && name.bytes().all(|c| c.is_ascii_hexdigit()));
+    let file = temp.0.join("cache/daemon").join(format!("{name}.ctincr"));
+    let options =
+        Options { mode: EntryMode::Build, every_const: true, lazy_methods: true, jobs: 1, ..Default::default() };
+    let mut compiler = Db::open(&src, options).unwrap();
+    assert!(compiler.seed_if_cold(&file));
+    let checked = compiler.analyze().unwrap();
+    assert!(!checked.diagnostics.has_errors());
+    assert_eq!(compiler.stats().files_parsed.len(), 0);
+    assert!(compiler.stats().bodies_reused > 0, "the codegen path must reuse actual checked bodies");
+    assert!(!compiler.seed_if_cold(&file), "cannot replace a live analysis");
+    let ws = package::load_selected(&src, EntryMode::Lint, &Default::default()).unwrap();
+    let unsaved =
+        std::collections::HashMap::from([(src.clone(), "fn main() { let n: i32 = \"unsaved\" }\n".to_string())]);
+    let mut editor =
+        Db::from_workspace(&ws, &unsaved, Options { mode: EntryMode::Lint, ..Default::default() }).unwrap();
+    assert!(editor.seed_if_cold(&file));
+    let diag = editor.analyze().unwrap();
+    assert!(diag.diagnostics.render(editor.sources()).contains("E0003"), "the editor must not adopt a disk result");
+    std::fs::write(&file, b"broken incremental checkpoint").unwrap();
+    let mut cold = Db::open(&src, Default::default()).unwrap();
+    assert!(!cold.seed_if_cold(&file));
+    assert!(!cold.analyze().unwrap().diagnostics.has_errors());
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }

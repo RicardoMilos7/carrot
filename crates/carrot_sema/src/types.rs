@@ -1012,10 +1012,48 @@ pub(crate) fn fn_compatible(actual: &Ty, expected: &Ty) -> bool {
                 && ab == eb
                 && ak.at_least(*ek)
                 && (!a.retains_views || e.retains_views)
+                && (!a.observes_drop || e.observes_drop)
                 && (!e.ok || a.ok)
                 && (!e.sync_ok || (*ak == carrot_tir::FnKind::Fn && a.sync_ok))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod callback_effect_tests {
+    use super::*;
+    use carrot_tir::{FnKind, FnSend, FnSig};
+
+    fn callback(retains: bool, observes_drop: bool) -> Ty {
+        let mut send = FnSend::unknown();
+        send.retains_views = retains;
+        send.observes_drop = observes_drop;
+        Ty::Fn {
+            sig: FnSig { variadic: false, params: vec![Ty::Str], ret: Box::new(Ty::Unit) },
+            kind: FnKind::FnMut,
+            borrowed: true,
+            send,
+        }
+    }
+
+    #[test]
+    fn erased_callbacks_may_lose_precision_but_never_gain_a_nonretaining_or_drop_proof() {
+        for retains in [false, true] {
+            for observes in [false, true] {
+                let concrete = callback(retains, observes);
+                assert!(fn_compatible(&concrete, &callback(true, true)));
+                assert_eq!(fn_compatible(&concrete, &callback(false, true)), !retains);
+                assert_eq!(fn_compatible(&concrete, &callback(true, false)), !observes);
+            }
+        }
+        // Generic specialization must distinguish callbacks that share a visible signature.
+        let mut keys = std::collections::HashSet::new();
+        keys.insert(callback(true, false));
+        keys.insert(callback(false, true));
+        keys.insert(callback(true, true));
+        keys.insert(callback(false, false));
+        assert_eq!(keys.len(), 4);
     }
 }
 

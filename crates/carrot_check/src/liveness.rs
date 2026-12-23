@@ -101,74 +101,10 @@ impl Flow {
     }
 }
 
-/// A closure built once directly in a local may hold only raw borrowed captures: disposing
-/// of its environment cannot call code through them. Unknown closure values stay conservative.
-/// Mutably exposing or replacing the *closure itself* voids this construction-time proof.
+/// A precise closure type knows whether dropping an owned capture can run a destructor through
+/// a view. Erased callback types and aggregates containing them stay conservative.
 pub(super) fn observed_drops(f: &tir::Function, defs: TypeDefs) -> Vec<bool> {
-    let mut drops: Vec<_> = f.locals.iter().map(|l| defs.observes_views_on_drop(&l.ty)).collect();
-    if !f.locals.iter().any(|l| matches!(l.ty, tir::Ty::Fn { borrowed: true, .. })) {
-        return drops;
-    }
-    struct Evidence<'a> {
-        defs: TypeDefs<'a>,
-        literal: Vec<LocalId>,
-        changed: Vec<bool>,
-    }
-    impl Visit for Evidence<'_> {
-        fn block(&mut self, b: &Block) {
-            for s in &b.stmts {
-                if let Stmt::Let(Pat::Binding(id, _), e, _) = s
-                    && let K::Closure { captures, .. } = &e.kind
-                    && captures
-                        .iter()
-                        .all(|c| c.mode != tir::CaptureMode::Move || !self.defs.observes_views_on_drop(&c.ty))
-                {
-                    self.literal.push(*id);
-                }
-            }
-            tir::visit::walk_block(self, b);
-        }
-        fn expr(&mut self, e: &Expr) {
-            let replaced = match &e.kind {
-                K::Assign(p, _) | K::Ref { place: p, mutable: true } => tir::place::place_root(p),
-                _ => None,
-            };
-            if let Some(id) = replaced {
-                self.changed[id.0] = true;
-            }
-            let passed: &[Expr] = match &e.kind {
-                K::Call(_, args, _)
-                | K::Builtin(_, args)
-                | K::ExternCall(_, args)
-                | K::ClosureCall { args, .. }
-                | K::AnyCall { args, .. } => args,
-                _ => &[],
-            };
-            for a in passed {
-                if matches!(a.ty, tir::Ty::Fn { .. })
-                    && let Some(id) = tir::place::place_root(a)
-                {
-                    self.changed[id.0] = true;
-                }
-            }
-            if let K::Closure { captures, .. } = &e.kind {
-                for c in captures {
-                    if c.mode == tir::CaptureMode::BorrowMut {
-                        self.changed[c.local.0] = true;
-                    }
-                }
-            }
-            tir::visit::walk_expr(self, e);
-        }
-    }
-    let mut evidence = Evidence { defs, literal: Vec::new(), changed: vec![false; f.locals.len()] };
-    evidence.block(&f.body);
-    for id in evidence.literal {
-        if !evidence.changed[id.0] {
-            drops[id.0] = false;
-        }
-    }
-    drops
+    f.locals.iter().map(|l| defs.observes_views_on_drop(&l.ty)).collect()
 }
 
 struct Builder {

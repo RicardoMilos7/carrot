@@ -100,3 +100,13 @@ had medians **765.99 ms** (main) and **246.40 ms** (candidate), **67.8% less tim
 All candidate samples were faster, but this is an O0 fixed-array loop measurement
 on a shared worker, not a release or compiler-wide claim. `check_codegen_opt` checks
 the emitted IR and exact output of partial, empty and self-overlapping loops.
+
+### Six runnable documentation examples (#2031)
+
+Six independent documented functions each printed a different literal from a fenced example.
+With `carrot test --doc -v -j1 case.ct` on native Linux x86-64, both drivers reported six passes
+and all six expected outputs. Five pairs after a warmup alternated invocation order and used
+a private cache per driver. Complete test-loop medians: main **1381.73 ms**, candidate's
+automatic Cranelift **1036.18 ms** (**25.0% lower**); all five pairs improved. Candidate
+verbose logs showed six Cranelift executables per run. This measures docs that qualify for its
+uninstrumented scalar subset, not ordinary test blocks or all official package documentation.

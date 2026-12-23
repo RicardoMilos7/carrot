@@ -208,3 +208,7 @@ unit. Single-module, LTO, archive, O0/O1 and size-oriented builds stay uniform. 
 off unless measuring your application shows a worthwhile compile-time / runtime tradeoff.
 
 At O0 without debugger instrumentation, an exclusive literal range filling a fixed byte array with a literal can lower to a bounded memset, including an empty or partial range. The same bounds proof can turn a same-index byte copy between two distinct local array allocations into a single memcpy. Aliased, offset, out-of-bounds, and effectful loops retain their original ordering and guards. Neither rewrite skips a source effect, a debugger step or a scheduler poll. A widened signed negation omits the overflow guard only when the operand excludes the signed minimum.
+
+When an `if` edge proves `i < xs.len()`, checked indexing into that array or slice can omit a
+second check on that edge. This covers either operand order and the complementary `else` after
+`i >= xs.len()`. A mutable index, reference indirection or reassignable slice keeps the check.

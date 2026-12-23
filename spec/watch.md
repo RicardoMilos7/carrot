@@ -17,12 +17,15 @@ The command defaults to `check`. Every other word is the command's own: a watche
 plain command takes (`--release`, `-o`, filters, `-- <program arguments>`, the diagnostics options, ...), and
 `--watch` and `--no-clear` are removed before the command sees them.
 
-**WT1. The same commands.** Each run is the `carrot` executable started as a child process with the command's
+**WT1. The same commands.** By default each run is the `carrot` executable started as a child process with the command's
 arguments, so a watched run prints exactly what the plain command prints, exits with the same status (which the watcher
 reports instead of exiting), and uses the cached and incremental builds when they exist (issue #243): there is no
 second code path to drift from the first. `carrot` exits with status 2 for a usage error: a missing or unknown target,
 a directory without `carrot.toml`, or `--no-clear` without `--watch` on a plain command. Otherwise it runs until it is
 interrupted.
+When `CARROT_DAEMON=1`, a watched `check` enters that same check command in the watcher process, without
+the one-shot memory policy. A compatible daemon answers eligible checks directly. If it is unavailable or
+the input needs the ordinary compiler, that frontend checks the edit and reports the same exit status.
 Tests: `carrot_test_driver check_watch` (the usage errors; every run).
 
 **WT2. What is watched.** For a package: every file under its directory, and the same for every path dependency

@@ -56,6 +56,8 @@ struct Resident {
 }
 struct Session {
     identity: String,
+    path: PathBuf,
+    published_revision: Option<u64>,
     db: Db,
     keep: Option<PathBuf>,
     // One checked program, for the memory-origin receipts when saving. Never retain a
@@ -234,15 +236,18 @@ impl Resident {
                 ..Options::default()
             };
             let mut db = Db::from_workspace(&workspace, &Default::default(), options)?;
-            let keep = package::home_dir().and_then(|home| {
-                let directory = home.join("cache").join("daemon");
-                std::fs::create_dir_all(&directory).ok()?;
-                Some(directory.join(format!("{identity}.ctincr")))
-            });
+            let keep = package::home_dir()
+                .filter(|_| std::env::var("CARROT_INCREMENTAL").as_deref() != Ok("0"))
+                .and_then(|home| {
+                    let directory = home.join("cache").join("daemon");
+                    std::fs::create_dir_all(&directory).ok()?;
+                    Some(directory.join(format!("{identity}.ctincr")))
+                });
             if let Some(path) = &keep {
                 db.restore_resident(path);
             }
-            self.current = Some(Session { identity, db, keep, last: None });
+            self.current =
+                Some(Session { identity, path: path.clone(), db, keep, published_revision: None, last: None });
         }
         let session = self.current.as_mut().expect("created resident database");
         let db = &mut session.db;
@@ -291,6 +296,30 @@ impl Resident {
         Ok(response)
     }
 
+    // A cold code generator or editor can ask for the last analyzed revision of this root.
+    // It supplies neither an output path nor a program to execute. The recipient validates
+    // the memo against its own source texts; an edit racing this request remains visible.
+    fn checkpoint(&mut self, req: &Json) -> Result<Json, String> {
+        if req.get("config").as_str() != Some(&config_stamp()) {
+            return Err("unsupported resident configuration".into());
+        }
+        let path = Path::new(req.get("path").as_str().ok_or("missing path")?);
+        if !path.is_absolute() {
+            return Err("checkpoint path must be absolute".into());
+        }
+        let root = path.canonicalize().map_err(|e| e.to_string())?;
+        let session = self.current.as_mut().filter(|s| s.path == root).ok_or("no warm workspace")?;
+        let analysis = session.last.as_ref().ok_or("no successful resident revision")?;
+        let file = session.keep.as_ref().ok_or("no private cache location")?;
+        if session.published_revision != Some(analysis.revision) || !file.is_file() {
+            if !session.db.checkpoint_resident(file, analysis) {
+                return Err("checkpoint was not written".into());
+            }
+            session.published_revision = Some(analysis.revision);
+        }
+        Ok(Json::obj().with("key", session.identity.clone()).with("revision", analysis.revision))
+    }
+
     fn respond(&mut self, req: &Json) -> (Json, bool) {
         let id = req.get("id").clone();
         let version = identity();
@@ -308,6 +337,10 @@ impl Resident {
             return (base.with("error", "incompatible compiler or protocol"), false);
         }
         match method {
+            "checkpoint" => match self.checkpoint(req) {
+                Ok(result) => (base.with("result", result), false),
+                Err(error) => (base.with("error", error), false),
+            },
             "analyze" => match self.analyze(req) {
                 Ok(result) => (base.with("result", result), false),
                 Err(error) => (base.with("error", error), false),
@@ -434,6 +467,17 @@ mod local {
             return Err(error.into());
         }
         Ok(response.get("result").clone())
+    }
+
+    pub(super) fn checkpoint(target: &Path) -> Option<String> {
+        let req = Json::obj()
+            .with("id", 1u32)
+            .with("method", "checkpoint")
+            .with("protocol", PROTOCOL)
+            .with("compiler", identity())
+            .with("config", config_stamp())
+            .with("path", package::source_path_text(target));
+        exchange(&socket().ok()?, req).ok()?.get("key").as_str().map(str::to_owned)
     }
 
     pub(super) fn check_cli(target: &Path, options: &crate::CompileOptions) -> Option<Json> {
@@ -575,6 +619,21 @@ mod local {
 
 pub(crate) fn enabled() -> bool {
     cfg!(any(unix, windows)) && std::env::var("CARROT_DAEMON").as_deref() == Ok("1") && !crate::timings::is_active()
+}
+
+/// Look up only a cache token from the authenticated local service; never accept an arbitrary
+/// filesystem path from a response. Absence, incompatible versions, or no warm analysis is a miss.
+pub(crate) fn seed(target: &Path) -> Option<PathBuf> {
+    #[cfg(any(unix, windows))]
+    if enabled() && std::env::var("CARROT_INCREMENTAL").as_deref() != Ok("0") {
+        let key = local::checkpoint(&target.canonicalize().ok()?)?;
+        if key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()) {
+            let path = package::home_dir()?.join("cache").join("daemon").join(format!("{key}.ctincr"));
+            return std::fs::symlink_metadata(&path).ok()?.is_file().then_some(path);
+        }
+    }
+    let _ = target;
+    None
 }
 
 /// The caller has parsed the existing CLI flags, resolved the profile and synchronized the exact graph.

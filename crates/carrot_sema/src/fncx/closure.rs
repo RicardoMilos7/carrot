@@ -492,12 +492,33 @@ impl FnCx<'_> {
         });
         let mut send = send.with_sync(sync_why);
         send.sync_ok &= kind == FnKind::Fn;
-        // No storage in this capture record can hold an argument's view. In particular
-        // a generic filesystem visitor can read a reused path and increment a counter
-        // without keeping the path borrowed across successive invocations.
+        // A read-only binding containing a view into an owned object is not a place to *store* an
+        // incoming view. Even an &mut File can change the file but not retain a borrowed buffer. If its
+        // reference slot can be rebound, or if the pointee itself holds views, keep the conservative effect.
         send.retains_views = borrowed
             && param_tys.iter().any(Ty::is_second_class)
-            && ctx.captures.iter().any(|c| c.ty.is_second_class());
+            && ctx.captures.iter().zip(&modes).any(|(c, mode)| {
+                if !c.ty.is_second_class() {
+                    return false;
+                }
+                if matches!(mode, CaptureMode::Borrow | CaptureMode::Move) {
+                    match &c.ty {
+                        Ty::Str => return false,
+                        Ty::Ref { inner, .. } | Ty::Slice(inner) => return inner.is_second_class(),
+                        _ => {}
+                    }
+                }
+                true
+            });
+        // Merely freeing a capture record never dereferences its borrowed fields. Only destructors of
+        // *owned* captures can do that. Keep this proof on the type so passing &mut F to a generic
+        // function does not make the loan live until the end of scope; unsafe replacements cannot be
+        // justified by borrowing an erased (potentially observing) closure as this precise type.
+        send.observes_drop = ctx
+            .captures
+            .iter()
+            .zip(&modes)
+            .any(|(c, mode)| mode.owns() && child.globals.defs().observes_views_on_drop(&c.ty));
         let sig = FnSig { variadic: false, params: param_tys, ret: Box::new(ret_ty.clone()) };
         if let Some((_, expected_kind, _)) = &expected
             && !kind.at_least(*expected_kind)

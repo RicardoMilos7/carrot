@@ -468,8 +468,18 @@ impl Db {
     /// What the kept bodies depend on beside the texts of the program's own files: the options, the packages and the
     /// ids of their files, and the libraries, whose keys cover their texts.
     fn describe(&self) -> String {
-        let options = Options { jobs: 0, keep_in: None, ..self.options.clone() };
-        let described = format!("{options:?}\n{:?}\n{:?}\n{:?}", self.layout, self.paths(), self.library_chain().keys);
+        // Checking a program and building it agree on typed bodies and memory facts. The
+        // subsequent CTFE pass separately keys its receipts on every_const, profile and target
+        // and must still evaluate any additional constants needed for real code generation.
+        let options = Options { jobs: 0, keep_in: None, every_const: false, ..self.options.clone() };
+        let described = format!(
+            "{options:?}\n{}\n{:?}\n{:?}\n{:?}\n{:?}",
+            carrot_tir::target::current().triple(),
+            carrot_tir::profile::name(),
+            self.layout,
+            self.paths(),
+            self.library_chain().keys
+        );
         carrot_sha256::hex(described.as_bytes())
     }
 
@@ -602,23 +612,36 @@ impl Db {
     /// Seed a fresh long-lived database from the checked, versioned disk memo without switching
     /// to the batch compiler's one-run cache policy. The ordinary memo validation is retained.
     pub fn restore_resident(&mut self, path: &Path) {
-        if self.revision == 0 && !self.options.no_cache && self.options.keep_in.is_none() {
-            self.identity = self.describe();
-            self.kept = crate::keep::open(path, self);
+        if self.options.keep_in.is_none() {
+            self.seed_if_cold(path);
         }
+    }
+
+    /// Imports a previous successful resident analysis into a newly opened frontend. Prefer a
+    /// valid ordinary batch memo when present. Source text, compiler, target, profile, options,
+    /// graph and library identities are still validated by the reader; an editor's unsaved
+    /// text wins over the disk snapshot. Never disturb an analysis already in progress.
+    pub fn seed_if_cold(&mut self, path: &Path) -> bool {
+        if self.revision != 0 || self.options.no_cache || self.kept.is_some() {
+            return false;
+        }
+        self.identity = self.describe();
+        self.kept = crate::keep::open(path, self);
+        self.kept.is_some()
     }
 
     /// Atomically checkpoint only a successful analysis of the current revision. A stale analysis,
     /// partial syntax tree or erroneous program must not replace the previous usable memo.
-    pub fn checkpoint_resident(&mut self, path: &Path, analysis: &Analysis) {
+    pub fn checkpoint_resident(&mut self, path: &Path, analysis: &Analysis) -> bool {
         if analysis.revision == self.revision
             && !self.options.no_cache
             && !analysis.diagnostics.has_errors()
             && let Some(program) = &analysis.program
         {
             self.identity = self.describe();
-            crate::keep::save(path, self, program, None);
+            return crate::keep::save(path, self, program, None);
         }
+        false
     }
 
     /// What the last analysis did, query by query.

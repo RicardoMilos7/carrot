@@ -218,7 +218,15 @@ impl Package {
         }
         let name = workspace.packages[workspace.entry_package].name.clone();
         let lint = workspace.packages[workspace.entry_package].lint.clone();
-        let db = Db::from_workspace(&workspace, &overrides, Options { mode: EntryMode::Lint, ..Options::default() })?;
+        let mut db =
+            Db::from_workspace(&workspace, &overrides, Options { mode: EntryMode::Lint, ..Options::default() })?;
+        // Never send unsaved text to the daemon or substitute a disk result for an open buffer.
+        // Query validates text before reusing syntax, and the complete mode/graph before bodies.
+        if let Some(path) = crate::SEED.with(|slot| slot.get()).and_then(|lookup| lookup(root)) {
+            if db.seed_if_cold(&path) && std::env::var("CARROT_TRACE_DAEMON").as_deref() == Ok("1") {
+                eprintln!("daemon: seeded language server from a resident checkpoint");
+            }
+        }
         let mut package = Package::new(root, name, db, lint, shared_indexes, workspace.foreign);
         package.pins = pins(lock.as_ref(), &package.packages);
         Ok(package)

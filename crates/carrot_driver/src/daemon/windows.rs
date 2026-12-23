@@ -80,6 +80,12 @@ fn request(endpoint: &Endpoint, method: &str, target: Option<&Path>, test: bool)
     exchange(&stream, req, Duration::from_secs(if method == "analyze" { 120 } else { 5 }))
 }
 
+pub(super) fn checkpoint(target: &Path) -> Option<String> {
+    let stream = Endpoint::new().ok()?.connect(Duration::from_millis(250)).ok()?;
+    let request = message("checkpoint").with("config", config_stamp()).with("path", package::source_path_text(target));
+    exchange(&stream, request, Duration::from_secs(30)).ok()?.get("key").as_str().map(str::to_owned)
+}
+
 pub(super) fn check_cli(target: &Path, options: &crate::CompileOptions) -> Option<Json> {
     let stream = Endpoint::new().ok()?.connect(Duration::from_millis(250)).ok()?;
     exchange(&stream, cli_request(message("analyze"), target, options), Duration::from_secs(120)).ok()

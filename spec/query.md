@@ -351,10 +351,23 @@ requests are refused. On Windows those same commands use a local, byte-mode name
 user SID and canonical `CARROT_HOME`. Its protected access list allows only that SID, the kernel rejects remote clients,
 and the client checks the kernel-reported pipe owner before sending source paths or commands. Local read/write
 operations have deadlines. Unlike a socket file, the named endpoint disappears when the process exits.
-The stdio mode remains available for portable embedding. With `CARROT_DAEMON=1`, ordinary Unix and Windows checks
-of an absolute standalone source using baseline options can use the service; absent, stale or incompatible services,
-configuration and unsupported input fall back to the normal path. Package checks, LSP and build/run retain their
-existing paths at this stage. Watch inherits the opt-in environment for eligible check invocations. Projects requiring
-build scripts or Rust interop must use the standalone compiler. The last successful current-revision analysis is
-checkpointed atomically in the ordinary versioned memo format when the workspace is replaced or the daemon shuts down.
-A later daemon validates and loads the memo; damaged or incompatible state is a cold miss.
+The stdio mode remains available for embedding. With `CARROT_DAEMON=1`, ordinary Unix and Windows
+`carrot check` accepts a source-only package (including `.`) or an absolute standalone file. The client
+resolves the selected profile, jobs, test mode and lockfile before asking the daemon. This includes
+`--tests`, `--lib`, `--locked`, `--offline`, and the default feature set. Explicit cross targets, workspace
+or binary selection, custom feature requests, special diagnostic reports, build scripts and foreign-tool
+inputs take the ordinary path. An absent, incompatible or refusing daemon is not a failed check.
+With the opt-in enabled, watch checks issue those requests from the watch process without forking
+another compiler on every edit. Other watched commands still follow the ordinary build or test path.
+
+A `checkpoint` request for the current root and compatible configuration returns a key, not an arbitrary
+filesystem path. Only a successful revision can be exported. The daemon writes it in its own versioned cache
+and writes each unchanged revision at most once while that entry remains present. Build, run and test prefer
+existing local artifacts and package memos. If the ordinary compile would start cold and the daemon already
+analyzed this source-only program, its frontend can seed from that snapshot. Code generation, linking, executing
+a program, and deciding/executing tests still happen in their normal client paths. A handoff is not a test result.
+The integrated `carrot lsp` may likewise seed a new project database; unsaved buffers are applied locally
+and are never sent to the daemon. A differing mode can share matching syntax but not its checked bodies.
+The reader checks compiler identity, exact source text, target/profile and semantic shape before reuse.
+Changed text is rechecked, and damaged or missing state is an ordinary cold miss. `CARROT_INCREMENTAL=0`
+disables the on-disk handoff. The daemon also checkpoints on normal shutdown or when switching workspaces.

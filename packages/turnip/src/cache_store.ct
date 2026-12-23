@@ -609,36 +609,39 @@ Cache {
         load: Fn(): Result<T, Error> + Send + Sync,
     ): Result<T, Error> {
         let flight = join(self.flights.get(), key)
-        flight.get().outcome.lock(|held|: Result<T, Error> {
-                match *held {
-                    Option.Some(done) => match done {
-                        Result.Ok(text) => match json.from_str<T>(text.as_str()) {
-                            Result.Ok(value) => return Result.Ok(value),
-                            Result.Err(why) => return Result.Err(Error.internal(format("cache: {}", why).as_str())),
-                        }
-                        Result.Err(why) => return Result.Err(why.clone()),
+        // The lock borrows the allocation. Capture that same reference in the synchronous
+        // callback, not the owning Shared handle from which the receiver was borrowed.
+        let current = flight.get()
+        current.outcome.lock(|held|: Result<T, Error> {
+            match *held {
+                Option.Some(done) => match done {
+                    Result.Ok(text) => match json.from_str<T>(text.as_str()) {
+                        Result.Ok(value) => return Result.Ok(value),
+                        Result.Err(why) => return Result.Err(Error.internal(format("cache: {}", why).as_str())),
                     }
-                    Option.None => {}
+                    Result.Err(why) => return Result.Err(why.clone()),
                 }
-                if let Option.Some(found) = self.entry<T>(key) {
-                    return Result.Ok(found.0)
-                }
-                match load() {
-                    Result.Ok(value) => {
-                        let text = self.keep_loaded<T>(key, &value, ttl, total, flight.get())
-                        land(&self.flights.get().loads, key, flight.get().id)
-                        if let Option.Some(text) = text {
-                            *held = Option.Some(Result.Ok(text))
-                        }
-                        Result.Ok(value)
+                Option.None => {}
+            }
+            if let Option.Some(found) = self.entry<T>(key) {
+                return Result.Ok(found.0)
+            }
+            match load() {
+                Result.Ok(value) => {
+                    let text = self.keep_loaded<T>(key, &value, ttl, total, current)
+                    land(&self.flights.get().loads, key, current.id)
+                    if let Option.Some(text) = text {
+                        *held = Option.Some(Result.Ok(text))
                     }
-                    Result.Err(why) => {
-                        land(&self.flights.get().loads, key, flight.get().id)
-                        *held = Option.Some(Result.Err(why.clone()))
-                        Result.Err(why)
-                    }
+                    Result.Ok(value)
                 }
-            })
+                Result.Err(why) => {
+                    land(&self.flights.get().loads, key, current.id)
+                    *held = Option.Some(Result.Err(why.clone()))
+                    Result.Err(why)
+                }
+            }
+        })
     }
 
     // Loads `key` in another task, unless one already does.

@@ -29,10 +29,29 @@ fn offset_copy(i: usize): u8 {
     buf[i]
 }
 
+fn guarded(s: [u8], i: usize): u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+fn inverse(s: [u8], i: usize): u8 {
+    if s.len() <= i { 91 } else { s[i] }
+}
+
+fn changed(s: [u8], i: usize, k: usize): u8 {
+    let mut at = i
+    if at < s.len() {
+        at = k
+        s[at]
+    } else { 0 }
+}
+
 fn negate_wide(n: i8): i32 { -(n as i32) }
 
 fn main() {
     println("{} {} {} {}", fill(0), fill(1), fill(62), fill(63))
     println("{} {} {}", with_work(13), with_work(14), negate_wide(-128))
     println("{} {} {} {} {} {}", copied(4), copied(5), copied(15), copied(59), copied(60), offset_copy(59))
+    let xs: [u8; 3] = [3, 5, 7]
+    let view = xs[0..3]
+    println("{} {} {} {} {}", guarded(view, 2), guarded(view, 3), inverse(view, 0), inverse(view, usize.MAX), changed(view, 0, 1))
 }

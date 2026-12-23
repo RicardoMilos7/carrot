@@ -1065,7 +1065,11 @@ fn lsp(args: &[String]) -> ExitCode {
             &format!("unknown argument `{other}` for `carrot lsp` (it speaks LSP on standard input and output)"),
         );
     }
-    ExitCode::from(carrot_lsp::serve_stdio() as u8)
+    ExitCode::from(if daemon::enabled() {
+        carrot_lsp::serve_stdio_with_seed(daemon::seed)
+    } else {
+        carrot_lsp::serve_stdio()
+    } as u8)
 }
 
 /// `carrot dap`: the Debug Adapter Protocol server on standard input and output (`spec/debug.md`, DBG11). It
@@ -2328,17 +2332,45 @@ fn open_front_end_impl(
         query_options.keep_in = incremental_file(target, &loaded, &query_options, options, bin);
         query_options.no_cache = query_options.keep_in.is_none();
     }
+    // A verified local artifact hit and the ordinary package memo take precedence. If neither
+    // provides the frontend, share an already-warm resident snapshot. Never redo a cold analysis
+    // in the service, forward a build script, or run the target/test in the background process.
+    let seed = if !options.check_only
+        && options.incremental
+        && options.emit.is_none()
+        && overrides.is_empty()
+        && !query_options.keep_in.as_ref().is_some_and(|p| p.is_file())
+        && loaded.foreign.aliases.is_empty()
+        && !loaded.packages.iter().any(|p| build::has_script(p) || rust_build::has_crates(p))
+    {
+        daemon::seed(target)
+    } else {
+        None
+    };
+    if seed.is_some() {
+        // Standalone files normally have no local .ctincr; keep enough state for this one run
+        // to consume the resident's checked bodies, without writing anything beside the source.
+        query_options.no_cache = false;
+    }
     match carrot_query::Db::from_workspace(&loaded, overrides, query_options.clone()) {
-        Ok(db) => Ok(Opened {
-            loaded,
-            files: file_info,
-            db,
-            query_options,
-            script_inputs,
-            rust_libs,
-            link_workspaces,
-            phases,
-        }),
+        Ok(mut db) => {
+            if let Some(path) = &seed
+                && db.seed_if_cold(path)
+                && std::env::var("CARROT_TRACE_DAEMON").as_deref() == Ok("1")
+            {
+                eprintln!("daemon: seeded compilation from a resident checkpoint");
+            }
+            Ok(Opened {
+                loaded,
+                files: file_info,
+                db,
+                query_options,
+                script_inputs,
+                rust_libs,
+                link_workspaces,
+                phases,
+            })
+        }
         Err(message) => {
             eprintln!("error: {message}");
             Err(ExitCode::from(1))

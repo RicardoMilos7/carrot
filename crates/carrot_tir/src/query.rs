@@ -155,7 +155,7 @@ impl TypeDefs<'_> {
             Ty::Tuple(ts) => ts.iter().any(|t| self.observes_views_seen(t, seen)),
             Ty::Heap(t, _) => self.observes_views_seen(t, seen),
             // An erased closure may own a captured value whose user destructor observes its view.
-            Ty::Fn { .. } => true,
+            Ty::Fn { send, .. } => send.observes_drop,
             Ty::Struct(a) => {
                 if seen.contains(&(false, a.id)) {
                     return false;

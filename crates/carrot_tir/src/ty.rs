@@ -197,6 +197,9 @@ pub struct FnSend {
     /// the static type and its generic key: two callbacks with equal visible signatures
     /// must not share a specialization that forgets the second one's capture effects.
     pub retains_views: bool,
+    /// Dropping an owned capture may call user code through a borrowed view.
+    /// Erasure is conservative; precise closures keep this independent of call-time retention.
+    pub observes_drop: bool,
     /// Every capture may move to another task.
     pub ok: bool,
     /// When not, which capture is to blame and why, for the diagnostic.
@@ -211,17 +214,17 @@ pub struct FnSend {
 impl FnSend {
     /// A closure with nothing to block it: a function used as a value, or one whose captures are all `Send`.
     pub fn yes() -> FnSend {
-        FnSend { retains_views: true, ok: true, why: None, sync_ok: true, sync_why: None }
+        FnSend { observes_drop: true, retains_views: true, ok: true, why: None, sync_ok: true, sync_why: None }
     }
 
     /// A closure whose captures are not known: a closure type written as an annotation or a bound.
     pub fn unknown() -> FnSend {
-        FnSend { retains_views: true, ok: false, why: None, sync_ok: false, sync_why: None }
+        FnSend { observes_drop: true, retains_views: true, ok: false, why: None, sync_ok: false, sync_why: None }
     }
 
     /// An erased closure stores exactly the guarantees required in its signature.
     pub fn marked(send: bool, sync: bool) -> FnSend {
-        FnSend { retains_views: true, ok: send, sync_ok: sync, why: None, sync_why: None }
+        FnSend { observes_drop: true, retains_views: true, ok: send, sync_ok: sync, why: None, sync_why: None }
     }
 
     /// The same closure with its `Sync` answer: `None` when every capture is `Sync`, else the reason one is not.
@@ -233,13 +236,21 @@ impl FnSend {
 
     /// A closure that captures something that is not `Send`.
     pub fn no(why: String) -> FnSend {
-        FnSend { retains_views: true, ok: false, why: Some(why.into()), sync_ok: true, sync_why: None }
+        FnSend {
+            observes_drop: true,
+            retains_views: true,
+            ok: false,
+            why: Some(why.into()),
+            sync_ok: true,
+            sync_why: None,
+        }
     }
 }
 
 impl PartialEq for FnSend {
     fn eq(&self, other: &FnSend) -> bool {
-        (self.ok, self.sync_ok, self.retains_views) == (other.ok, other.sync_ok, other.retains_views)
+        (self.ok, self.sync_ok, self.retains_views, self.observes_drop)
+            == (other.ok, other.sync_ok, other.retains_views, other.observes_drop)
     }
 }
 
@@ -247,7 +258,7 @@ impl Eq for FnSend {}
 
 impl std::hash::Hash for FnSend {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        (self.ok, self.sync_ok, self.retains_views).hash(h);
+        (self.ok, self.sync_ok, self.retains_views, self.observes_drop).hash(h);
     }
 }
 
