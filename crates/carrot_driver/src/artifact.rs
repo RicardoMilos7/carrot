@@ -52,6 +52,21 @@ fn backend_settings(options: &CompileOptions, automatic: bool) -> String {
     if automatic {
         settings.push_str(";backend=auto-cranelift");
     }
+    // These can select different object/link recipes without changing the source. Both the
+    // pre-frontend executable hit and private-library relink cache read this fingerprint. A
+    // ready executable built by one lowering policy must not mask selecting the other one.
+    if carrot_codegen::direct_archives_requested() {
+        settings.push_str(";direct-archives=1");
+    }
+    if std::env::var_os("CARROT_NO_LIBRARY_CODE").is_some() {
+        settings.push_str(";inline-libraries=1");
+    }
+    if std::env::var_os("CARROT_WHOLE_MODULE").is_some() {
+        settings.push_str(";whole-module=1");
+    }
+    if let Some(n) = crate::env_codegen_units() {
+        settings.push_str(&format!(";codegen-units={n}"));
+    }
     settings
 }
 

@@ -76,7 +76,8 @@ $ CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1 carrot build --release -v app.ct
 
 The legacy path remains the default; cross builds, unsupported archives, and builds forced through
 the whole-module route keep it. The experiment uses separate archive cache keys. Verbose output
-names archives actually lowered directly.
+names archives actually lowered directly. Switching this setting invalidates the package executable cache,
+so a previous build cannot silently hide which path you are measuring.
 It can change how code is optimized, so benchmark runtime-sensitive applications before shipping them.
 
 ### Profiling allocations

@@ -856,3 +856,39 @@ fn shared_codegen_timings_reports_archive_and_program_workers() {
         }
     }
 }
+
+/// Exercise a real package fingerprint as well as native archive members. An early executable
+/// hit used to hide a change of archive mode, making an apparently green comparison meaningless.
+#[test]
+#[cfg(target_os = "linux")]
+fn direct_and_legacy_archive_policies_rebuild_parity_instead_of_reusing_the_wrong_executable() {
+    let t = TempDir::new("direct-parity");
+    t.write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2027\"\n");
+    t.write("app/src/main.ct", PROGRAM);
+    let exe = t.0.join("result");
+    for profile in ["dev", "release"] {
+        for (direct, fresh) in [(false, false), (true, false), (true, true), (false, false)] {
+            let out = Command::new(env!("CARGO_BIN_EXE_carrot"))
+                .current_dir(&t.0)
+                .env("CARROT_HOME", t.0.join("home"))
+                .env("CARROT_TARGET_DIR", t.0.join("target"))
+                .env_remove("CARROT_CODEGEN_UNITS")
+                .env_remove("CARROT_WHOLE_MODULE")
+                .env_remove("CARROT_NO_LIBRARY_CODE")
+                .env_remove("CARROT_STD_CACHE_DIR")
+                .env_remove("CARROT_NO_STD_CACHE")
+                .env("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES", if direct { "1" } else { "0" })
+                .args(["build", "--backend", "llvm", "-v", "--profile", profile, "--offline", "-j1", "app", "-o"])
+                .arg(&exe)
+                .output()
+                .unwrap();
+            let log = text(&out.stderr);
+            assert!(out.status.success(), "{profile}, direct={direct}: {log}");
+            assert_eq!(log.contains("the executable is up to date"), fresh, "{log}");
+            if direct && !fresh {
+                assert!(log.contains("direct archive `std`"), "{log}");
+            }
+            assert_eq!(run(&exe), "3 b\n25\ntrue\none\n42\ndrop one\ndrop two\n");
+        }
+    }
+}

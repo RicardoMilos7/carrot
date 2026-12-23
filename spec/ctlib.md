@@ -308,3 +308,8 @@ made in one place therefore fits an installation in another. Diagnostics, the ed
 paths (`carrot_diag::portable_path`).
 Tests: `crates/carrot_diag/src/portable.rs`, and `a_packaged_compiler_uses_the_official_packages_it_came_with`, which
 makes the bundle in two places and requires the same bytes.
+
+When comparing experimental direct archive lowering with the legacy path, the package executable
+fingerprint includes the selected archive policy, inline/whole-module override and forced codegen
+unit count. Changing the policy therefore actually rebuilds/relinks even when no source changed;
+unchanged inputs under the same policy may still hit the ordinary executable cache.
