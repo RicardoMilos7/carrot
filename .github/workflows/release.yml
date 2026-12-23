@@ -235,8 +235,8 @@ jobs:
       - name: Build, smoke-test, and package
         shell: bash
         env:
-          # Linux/Windows hosted runners leave room for two compiler processes; macOS arm64 has 7 GB.
-          CARROT_RELEASE_PACKAGE_JOBS: ${{ matrix.family == 'macos' && '1' || '2' }}
+          # One package pass at a time: two no longer fit in a hosted runner's memory with the official packages.
+          CARROT_RELEASE_PACKAGE_JOBS: '1'
         run: |
           set -eu
           cargo build --release --locked -p carrot_driver

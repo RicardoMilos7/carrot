@@ -169,9 +169,13 @@ fn a_package_lint_writes_its_caches_and_matches_a_full_run() {
     assert_eq!(off.status.code(), Some(0), "fixture lint failed:\n{}", stderr(&off));
     assert!(stderr(&off).contains("warning[L0006]"), "unused import missing:\n{}", stderr(&off));
     assert!(stderr(&off).contains("warning[L0007]"), "unused variable missing:\n{}", stderr(&off));
-    let dir_text = dir.path().to_string_lossy().replace('\\', "/");
+    // The compiler may print the directory resolved (`/private/var` on macOS, the long form of a Windows short
+    // name), so that spelling is removed first.
+    let slashed = |path: &Path| path.to_string_lossy().replace('\\', "/").trim_start_matches("//?/").to_string();
+    let resolved = std::fs::canonicalize(dir.path()).expect("the package directory exists");
     let golden = stderr(&off)
-        .replace(&dir_text, "")
+        .replace(&slashed(&resolved), "")
+        .replace(&slashed(dir.path()), "")
         .lines()
         .map(|line| line.trim_start_matches('/'))
         .collect::<Vec<_>>()
