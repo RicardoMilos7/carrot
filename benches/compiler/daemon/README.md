@@ -44,3 +44,14 @@ retained 258 checked bodies. The resident process reached **244,716 KiB** peak R
 **230,548 KiB** including cold startup. This trades retained memory for lower latency on this fixture;
 it is not evidence that clean builds, socket transport or arbitrary applications get the same speedup,
 or that LRU policy alone accounts for the difference between compilers.
+
+## Generated query-library check
+
+`cargo bench --profile ci --locked --offline -p carrot_bench --bench compiler -- query` exercises the
+query library *without* the CLI or transport. The optimized Rust `ci` profile matches the build used
+for the other native integration checks. At `9e77200fd270` the [nine generated size/case results](generated-query-linux-x86_64.tsv)
+passed, including the assertion that editing a body checks **exactly one body** at each size.
+The warm small/medium/large medians were 4.931, 16.574 and 33.805 ms respectively; the cold
+single observations were 8.585, 38.901 and 478.954 ms. These are one revision's diagnostic
+measurements on a shared Linux host, not additional before/after speedups. The paired CLI run
+above answers the separate question of end-to-end warm request latency.
