@@ -170,7 +170,7 @@ fn a_new_record_layout_never_inherits_a_size_computation_from_the_old_declaratio
 fn a_costly_compile_time_condition_replays_but_a_changed_build_fact_selects_a_new_branch() {
     // Avoid the deliberate tiny-root threshold. Each read is of the same actually evaluated const,
     // not a call (which would turn this into an ordinary runtime `if`, CE4).
-    let condition = vec!["FLAG == 1"; 24].join(" && ");
+    let condition = ["FLAG == 1"; 24].join(" && ");
     let source = format!(
         "const FLAG: i32 = 1\nfn choose(): i32 {{ if {condition} {{ 101 }} else {{ 202 }} }}\nfn spare(): i32 {{ 9 }}\nfn main() {{}}\n"
     );

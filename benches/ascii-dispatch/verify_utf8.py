@@ -52,7 +52,7 @@ def main():
                     expected.append(-1)
                 except UnicodeDecodeError as err:
                     expected.append(err.start)
-        env = dict(os.environ, CARROT_CPU="generic", CARROT_HOME=str(out / "home"), CARROT_TARGET_DIR=str(out / "target"))
+        env = dict(os.environ, CARROT_HOME=str(out / "home"), CARROT_TARGET_DIR=str(out / "target"))
         for profile in ("debug", "release"):
             app = out / (profile + (".exe" if os.name == "nt" else ""))
             args = [str(exe), "build", "--backend", "llvm", "--offline", "-j1"]

@@ -35,7 +35,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="carrot-ascii-bench-") as directory:
         root = Path(directory)
         for k, compiler in [("baseline", args.baseline), ("candidate", args.candidate)]:
-            env = dict(os.environ, CARROT_CPU="generic", CARROT_HOME=str(root / (k + "-home")), CARROT_TARGET_DIR=str(root / (k + "-target")))
+            env = dict(os.environ, CARROT_HOME=str(root / (k + "-home")), CARROT_TARGET_DIR=str(root / (k + "-target")))
             if packages[k]:
                 env["CARROT_PACKAGES"] = str(packages[k].resolve())
             subprocess.run([str(compiler.resolve()), "build", "--release", "--backend", "llvm", "--offline",

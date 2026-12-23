@@ -12,7 +12,7 @@ python3 benches/ascii-dispatch/measure.py --baseline /path/to/old/carrot \
   --candidate /path/to/new/carrot --samples 21 > scan.csv
 ```
 
-One warm-up per compiler and case is discarded. Compiler order alternates in each pair. The CSV keeps every
+These standalone fixtures use the compiler’s default generic CPU baseline (the native target CPU is a manifest profile setting). One warm-up per compiler and case is discarded. Compiler order alternates in each pair. The CSV keeps every
 sample's monotonic wall time and process CPU time (user + system); compare medians and ranges on the same host.
 
 Pass `--matrix` to add three more 1 MiB cases with the same checked byte count: all four-byte scalars,

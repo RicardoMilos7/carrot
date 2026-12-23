@@ -430,8 +430,11 @@ These rules supersede the former no-stored-views decision (#1413/#1074).
 
 Dynamic interface calls and closures accept no unchecked escape hatch: a mutable captured holder or
 view-bearing out parameter conservatively retains other borrowed arguments if no concrete callee summary
-is available. A separately typed numerical container cannot retain a text view (RF5a).
-Tests: `holder_closure_capture`, `holder_closure_explicit`, `holder_dynamic_put`.
+is available. A separately typed numerical container cannot retain a text view (RF5a). A wrapper that
+only invokes a captured, concrete callback inherits its checked retention effect: counting sort-key calls
+does not retain an element, but forwarding an argument to a callback that saves it still does.
+Tests: `holder_closure_capture`, `holder_closure_explicit`, `holder_dynamic_put`,
+`holder_callback_composition`, `holder_callback_composition_retains`.
 
 **SC1** A view (`&T`, `&mut T`, `str`, or a slice) may be a local, parameter, result, or a field of an
 ordinary Carrot struct or enum. Storing a view stores its origin; it never converts the view to ownership.

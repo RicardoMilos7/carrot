@@ -497,8 +497,15 @@ impl FnCx<'_> {
         // reference slot can be rebound, or if the pointee itself holds views, keep the conservative effect.
         send.retains_views = borrowed
             && param_tys.iter().any(Ty::is_second_class)
-            && ctx.captures.iter().zip(&modes).any(|(c, mode)| {
+            && ctx.captures.iter().zip(&modes).enumerate().any(|(i, (c, mode))| {
                 if !c.ty.is_second_class() {
+                    return false;
+                }
+                // A wrapper that merely invokes a concrete callback inherits its checked effect.
+                // The callback may have a mutable environment (e.g. a counting sort key) without
+                // having anywhere to save the wrapper's input. Do not extend this proof to a
+                // captured callback used as a value, or to erased/potentially retaining callbacks.
+                if !usage.used_as_value[i] && matches!(c.ty, Ty::Fn { .. }) && !c.ty.closure_retains_views() {
                     return false;
                 }
                 if matches!(mode, CaptureMode::Borrow | CaptureMode::Move) {
@@ -758,6 +765,8 @@ struct Usage {
     moved: Vec<bool>,
     mutated: Vec<bool>,
     written_in_record: Vec<bool>,
+    /// Seen outside the direct callee position of a closure call (including nested captures).
+    used_as_value: Vec<bool>,
 }
 
 /// Whether an expression is a capture of the closure being checked, by its root local.
@@ -789,6 +798,7 @@ fn analyze(block: &tir::Block, captures: &[tir::Capture], globals: &Globals) -> 
         moved: vec![false; captures.len()],
         mutated: vec![false; captures.len()],
         written_in_record: vec![false; captures.len()],
+        used_as_value: vec![false; captures.len()],
     };
     walk_block(block, captures, globals, &mut usage);
     usage
@@ -852,7 +862,12 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
                 walk(value, captures, globals, usage, Mode::Move);
             }
         }
-        K::Local(_) => moved_place(e, globals, usage),
+        K::Local(_) => {
+            if let Some(i) = capture_of(e, captures) {
+                usage.used_as_value[i] = true;
+                usage.moved[i] |= mode == Mode::Move && !globals.is_copy(&e.ty);
+            }
+        }
         // The base may be a call: a user `Index`/`IndexMut` is lowered to one, and the call's conventions decide
         // whether the captured receiver is mutated (`spec/operators.md`, OP10).
         K::Field(base, _) | K::Deref(base) | K::PtrDeref(base) | K::DerefRef(base) => {
@@ -910,7 +925,14 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
             if *kind == FnKind::FnMut {
                 mutated_place(callee, usage);
             }
-            walk(callee, captures, globals, usage, callee_mode);
+            if matches!(callee.kind, K::Local(_)) {
+                // Invoking a captured callback is not an alias/rebind/escape of its environment.
+                if let Some(i) = capture_of(callee, captures) {
+                    usage.moved[i] |= callee_mode == Mode::Move && !globals.is_copy(&callee.ty);
+                }
+            } else {
+                walk(callee, captures, globals, usage, callee_mode);
+            }
             for a in args {
                 walk(a, captures, globals, usage, Mode::Move);
             }
@@ -960,6 +982,7 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
             // borrow writes them. It may be called later, so any mutation is attributed to this body too.
             for c in inner {
                 if let Some(i) = captures.iter().position(|outer| outer.local == c.local) {
+                    usage.used_as_value[i] = true;
                     match c.mode {
                         CaptureMode::MoveMut => usage.moved[i] = true,
                         CaptureMode::Move if !globals.is_copy(&c.ty) => usage.moved[i] = true,
