@@ -713,7 +713,7 @@ fn stdio_repeated_eviction_and_resave_match_fresh_typed_function_bodies() {
             .filter_map(|f| {
                 let short = f.name.rsplit('.').next()?;
                 let n = short.strip_prefix('f')?.parse::<usize>().ok()?;
-                (n < 16).then(|| (n, format!("{:?}", &*f.code)))
+                (n < 16).then(|| (n, format!("{:?}", *f.code)))
             })
             .collect();
         assert_eq!(found.len(), 16, "all fixture functions must be checked");
