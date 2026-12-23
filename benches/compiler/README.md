@@ -1,0 +1,31 @@
+# Blood-inspired compiler and runtime measurements
+
+This index records the measurements for the #2013 / #2015–#2036 work. The baseline is the existing Carrot compiler,
+not Blood. Unless noted otherwise, before/after binaries use the same Rust build profile, LLVM 23.1.9 and Linux x86-64
+host. Separate measurements use separate compiler/library snapshots; percentages below **must not be multiplied or
+added** to estimate total improvement. Correctness is checked independently of timing, and results from a shared
+host need reproduction on an idle machine before making general performance promises.
+
+| Workload | Scope | Before | After | Evidence |
+| --- | --- | ---: | ---: | --- |
+| Recheck after unrelated edit, constant-heavy program | CTFE phase | 86.40 ms | 0.49 ms | [CTFE raw pairs](ctfe/README.md) |
+| Same constant-heavy program | Whole CLI wall | 166.24 ms | 72.78 ms | [CTFE raw pairs](ctfe/README.md) |
+| Add/remove unrelated declaration | Body checks | 130/129 | 1/0 | [Declaration raw pairs](declaration_edits/README.md) |
+| Same declaration fixture | Whole CLI wall | 69.62 ms | 56.69 ms | [Declaration raw pairs](declaration_edits/README.md) |
+| Retain 400,000 short labels | Peak RSS | 22,400 KiB | 11,648 KiB | [SSO benchmark](../../crates/carrot_bench/README.md#retained-short-strings) |
+| Same retained strings | Runtime CPU | 22.75 ms | 11.94 ms | [SSO benchmark](../../crates/carrot_bench/README.md#retained-short-strings) |
+| 12M small Global allocation/free requests | Runtime CPU | 55.70 ms | 47.01 ms | [Allocator benchmark](../../crates/carrot_bench/README.md#native-small-block-churn-2035) |
+| Parse 4.25 MB INI document (Turnip source baseline) | Peak RSS | 24,732 KiB | 19,100 KiB | [INI raw pairs](ini/README.md) |
+| Parse 4.25 MB TOML document | Peak RSS | 9,660 KiB | 8,960 KiB | [TOML raw pairs](toml/README.md) |
+| Same TOML document | Runtime CPU | 8.235 ms | 7.478 ms | [TOML raw pairs](toml/README.md) |
+
+**Limits and negative results:** CTFE cold interpretation is not proven faster; the declaration fixture's body-check
+phase itself was 2.51 → 2.83 ms although far fewer bodies ran. The small allocation benchmark had unchanged measured
+RSS. The IPv4 compatibility fixture is provided [here](ipv4/README.md); do not infer Internet or IPv6 throughput from
+it. Retention and cache hits are not a speedup unless the corresponding elapsed or CPU benchmark supports that claim.
+The IR and native backend experiments remain guarded where a parity proof is unavailable.
+
+To compare a final integrated compiler with main end to end, use the existing
+[Linux build comparison harness](../../crates/carrot_bench/compare_driver.py) and the
+[runtime comparison harness](../../crates/carrot_bench/compare_programs.py). Run with matched profiles and flags,
+independent caches, verified stdout/exit status, alternating order, and report raw samples and medians separately.
