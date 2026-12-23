@@ -470,23 +470,20 @@ fn parse_with_options(text: str, opts: ParseOptions): Result<IniDocument, IniErr
 
     let mut current_section = String.new()
     let mut seen = Map<String, bool>.new()
-    let raw_lines = split_lines_preserve(input)
-    let mut line_num: usize = 0
+    let mut source = IniLines { input: input, offset: 0 }
+    let mut line_no: usize = 0
 
-    while line_num < raw_lines.len() {
-        let raw_line = raw_lines[line_num].as_str()
-        let line_no = line_num + 1
+    while let Option.Some(raw_line) = source.next() {
+        line_no = line_no + 1
         let trimmed = raw_line.trim()
 
         if trimmed.len() == 0 {
             doc.lines.push(DocLine.Blank(raw_line.to_string()))
-            line_num = line_num + 1
             continue
         }
 
         if trimmed.starts_with(";") || trimmed.starts_with("#") {
             doc.lines.push(DocLine.Comment(raw_line.to_string()))
-            line_num = line_num + 1
             continue
         }
 
@@ -519,7 +516,6 @@ fn parse_with_options(text: str, opts: ParseOptions): Result<IniDocument, IniErr
                         message: String.from("unterminated section header (missing ']')"),
                     }) }
             }
-            line_num = line_num + 1
             continue
         }
 
@@ -558,7 +554,6 @@ fn parse_with_options(text: str, opts: ParseOptions): Result<IniDocument, IniErr
                             // Keep line as-is in document? No, skip overwriting effective value:
                             // store as comment-like raw line or omit from entries so `get` returns first.
                             doc.lines.push(DocLine.Comment(raw_line.to_string()))
-                            line_num = line_num + 1
                             continue
                         }
                         DuplicatePolicy.LastWins => {}
@@ -585,7 +580,6 @@ fn parse_with_options(text: str, opts: ParseOptions): Result<IniDocument, IniErr
                 })
             }
         }
-        line_num = line_num + 1
     }
 
     Result.Ok(doc)
@@ -669,33 +663,31 @@ priv fn list_contains_str(list: &List<String>, needle: str): bool {
     false
 }
 
-priv fn split_lines_preserve(text: str): List<String> {
-    let mut out = List<String>.new()
-    if text.len() == 0 {
-        return out
-    }
-    let bytes = text.as_bytes()
-    let mut start: usize = 0
-    let mut i: usize = 0
-    while i < bytes.len() {
-        if bytes[i] == 10 {
-            let mut end = i
-            if end > start && bytes[end - 1] == 13 {
-                end = end - 1
-            }
-            out.push(text[start..end].to_string())
-            start = i + 1
+/// A parser cursor over the original UTF-8 bytes. No staging list / owned copy of each
+/// line is needed. The resulting document still owns all values it retains.
+priv struct IniLines {
+    input: str,
+    offset: usize,
+}
+
+IniLines {
+    priv fn next(&mut self): Option<str> {
+        let start = self.offset
+        let bytes = self.input.as_bytes()
+        if start == bytes.len() {
+            return Option.None
         }
-        i = i + 1
-    }
-    if start < bytes.len() {
-        let mut end = bytes.len()
+        let mut end = start
+        while end < bytes.len() && bytes[end] != 10 {
+            end = end + 1
+        }
+        self.offset = if end < bytes.len() { end + 1 } else { end }
+        // Preserve the previous parser's final bare-CR treatment as well as CRLF.
         if end > start && bytes[end - 1] == 13 {
             end = end - 1
         }
-        out.push(text[start..end].to_string())
+        Option.Some(self.input[start..end])
     }
-    out
 }
 
 priv fn leading_whitespace(s: str): str {
@@ -992,4 +984,16 @@ test "deserialize struct from INI" {
     assert_eq(cfg.database.host, String.from("db.local"))?
     assert_eq(cfg.database.port, 5432)?
     assert_eq(cfg.database.ssl, true)?
+}
+
+test "borrowed line cursor preserves empty, Unicode, CRLF and final CR lines" {
+    let source = String.from("\r\nñ=1\n; no copy\r")
+    let mut lines = IniLines { input: source.as_str(), offset: 0 }
+    assert_eq(lines.next(), Option.Some(""))?
+    assert_eq(lines.next(), Option.Some("ñ=1"))?
+    assert_eq(lines.next(), Option.Some("; no copy"))?
+    assert(lines.next().is_none())?
+    assert(lines.next().is_none())?
+    let doc = parse(source.as_str()).unwrap()
+    assert_eq(doc.get("", "ñ").unwrap(), String.from("1"))?
 }

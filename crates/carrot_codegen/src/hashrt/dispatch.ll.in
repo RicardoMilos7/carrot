@@ -1,0 +1,31 @@
+; The process's features, 0 until the first use. Threads that race here all store the same answer.
+@carrot.hash.@K@.mask = internal global i32 0, align 4
+
+; The caller can turn a feature off with `allow`, never on.
+define i64 @carrot.hash.@K@(ptr %state, ptr %data, i64 %len, i32 %allow) nounwind {
+entry:
+  %wanted = and i32 %allow, @BIT@
+  %off = icmp eq i32 %wanted, 0
+  %short = icmp ult i64 %len, @LEAST@
+  %skip = or i1 %off, %short
+  br i1 %skip, label %none, label %cached
+cached:
+  %seen = load atomic i32, ptr @carrot.hash.@K@.mask monotonic, align 4
+  %cold = icmp eq i32 %seen, 0
+  br i1 %cold, label %detect, label %choose
+detect:
+  %found = call i32 @carrot.hash.probe()
+  store atomic i32 %found, ptr @carrot.hash.@K@.mask monotonic, align 4
+  br label %choose
+choose:
+  %mask = phi i32 [ %seen, %cached ], [ %found, %detect ]
+  %use = and i32 %mask, @BIT@
+  %has = icmp ne i32 %use, 0
+  br i1 %has, label %run, label %none
+run:
+  %take = and i64 %len, @BLOCKS@
+  call void @carrot.hash.@K@.kernel(ptr %state, ptr %data, i64 %take)
+  ret i64 %take
+none:
+  ret i64 0
+}

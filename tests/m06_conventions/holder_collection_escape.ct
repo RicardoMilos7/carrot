@@ -1,0 +1,23 @@
+//@ compile-fail
+
+fn list_value(): List<str> {
+    let local = String.from("one")
+    let mut out = List<str>.new()
+    out.push(local.as_str())
+    out //~ E0122
+}
+fn from_heap(): Heap<str> {
+    let local = String.from("two")
+    Heap.new(local.as_str()) //~ E0122
+}
+fn map_value(): Map<str, str> {
+    let local = String.from("three")
+    let mut out = Map<str, str>.new()
+    out.insert("x", local.as_str())
+    out //~ E0122
+}
+fn array_storage(): [str] {
+    let local = ["static", "elements"]
+    local[0..2] //~ E0122
+}
+fn main() {}

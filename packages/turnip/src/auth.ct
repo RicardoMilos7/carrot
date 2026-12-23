@@ -129,7 +129,7 @@ SignedIn<U> : Clone where U: Clone {
 }
 
 priv struct Step {
-    run: Fn(&mut Request): Result<bool, Error>,
+    run: Fn(&mut Request): Result<bool, Error> + Send + Sync,
     challenge: String,
 }
 
@@ -163,9 +163,6 @@ fn sign_in<U: Principal + Clone>(req: &mut Request, user: U) {
 struct Authenticate {
     priv steps: List<Step>,
 }
-
-unsafe Authenticate : Send {}
-unsafe Authenticate : Sync {}
 
 Authenticate {
     /// No guard yet.
@@ -285,11 +282,8 @@ Auth<U> : FromRequest where U: Principal + Clone {
 /// assert(gate.allows(&turnip.Identity.new("a").permission("x"), "x"))
 /// ```
 struct Gate {
-    priv rules: List<(String, Fn(&Identity): bool)>,
+    priv rules: List<(String, Fn(&Identity): bool + Send + Sync)>,
 }
-
-unsafe Gate : Send {}
-unsafe Gate : Sync {}
 
 Gate {
     /// No rule.
@@ -298,7 +292,7 @@ Gate {
     /// assert(!turnip.Gate.new().allows(&turnip.Identity.new("a"), "x"))
     /// ```
     fn new(): Gate {
-        Gate { rules: List<(String, Fn(&Identity): bool)>.new() }
+        Gate { rules: List<(String, Fn(&Identity): bool + Send + Sync)>.new() }
     }
 
     /// Defines a rule, a function of the user.
@@ -306,7 +300,7 @@ Gate {
     /// ```
     /// let _ = turnip.Gate.new().define("x", |_u: &turnip.Identity|: bool { true })
     /// ```
-    fn define(self, permission: str, rule: Fn(&Identity): bool): Gate {
+    fn define(self, permission: str, rule: Fn(&Identity): bool + Send + Sync): Gate {
         let mut g = self
         g.rules.push((permission.to_string(), rule))
         g

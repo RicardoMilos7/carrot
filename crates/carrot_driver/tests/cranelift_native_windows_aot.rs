@@ -247,3 +247,6 @@ fn main() { print("before\0"); pick(3) }
         assert_eq!(canonical, llvm.split("stack backtrace:").next().unwrap());
     }
 }
+
+#[path = "dev_backend_cases/native_doc.rs"]
+mod native_doc;

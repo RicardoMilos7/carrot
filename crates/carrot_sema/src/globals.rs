@@ -126,7 +126,7 @@ pub(crate) enum Global {
     Extern(usize),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TypeName {
     Struct(usize),
     Enum(usize),

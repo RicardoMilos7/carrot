@@ -13,7 +13,9 @@
 
 pub mod api;
 pub mod config;
+mod ctfe;
 mod db;
+mod derives;
 pub mod features;
 mod follow_on;
 pub mod index;
@@ -26,6 +28,7 @@ pub mod platform;
 mod reparse;
 pub mod semver;
 mod stats;
+pub mod test_cone;
 pub mod workspace;
 
 pub use api::{

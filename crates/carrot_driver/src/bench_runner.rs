@@ -9,6 +9,7 @@
 //! because running two benches at once would put each other's load in the measurements. Baselines are stored
 //! under the package's target directory; `--profile-time` runs one bench in a loop for an external profiler.
 
+use crate::perf_metrics::Metrics;
 use crate::test_runner::select::name_selected;
 use crate::test_runner::{isolation_env, package_target, select_packages};
 use crate::{Args, CompileOptions, EntryMode, Site, TempDir, TestFormat, compile};
@@ -61,6 +62,8 @@ struct BenchCase {
 
 /// One measured bench: its samples, or why it has none.
 struct Measurement {
+    metrics: Option<Metrics>,
+    changes: Vec<String>,
     /// The iterations per sample; every sample of one bench shares the count.
     iters: Option<u64>,
     /// Each sample's total nanoseconds.
@@ -141,6 +144,7 @@ struct CompiledPackage {
 /// One saved bench of a baseline file: all the comparison needs.
 #[derive(Debug)]
 struct BaselineBench {
+    metrics: Option<Metrics>,
     median: f64,
     mad: f64,
 }
@@ -254,12 +258,23 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         fuzz_target: None,
         verbose: false,
     };
+    // A counter-bearing baseline keeps comparing counters even if --metrics was omitted.
+    let probe = args.metrics || baseline.as_ref().is_some_and(|b| b.benches.values().any(|e| e.metrics.is_some()));
+    let build = |target: &Path, exe: &Path| {
+        let built = compile(target, &binaries.path, Some(exe), &options)?;
+        if probe && !built.benches.is_empty() && !args.list && args.profile_time.is_none() {
+            let emit = crate::emit::Emit { runtime_metrics: true, ..Default::default() };
+            let opts = CompileOptions { emit: Some(&emit), incremental: false, ..options.clone() };
+            compile(target, &binaries.path, Some(&probe_path(exe)), &opts)?;
+        }
+        Ok(built)
+    };
     let mut compiled = Vec::new();
     for &index in &selected {
         let package = &workspace.packages[index];
         let target = package_target(&workspace, args, index);
         let exe = binaries.path.join(&package.name).with_extension(std::env::consts::EXE_EXTENSION);
-        match compile(&target, &binaries.path, Some(&exe), &options) {
+        match build(&target, &exe) {
             Ok(built) => compiled.push(CompiledPackage {
                 name: package.name.clone(),
                 exe,
@@ -283,7 +298,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
                     .path
                     .join(format!("{}_bench_{}", package.name, bench_t.name))
                     .with_extension(std::env::consts::EXE_EXTENSION);
-                match compile(&staged, &binaries.path, Some(&bench_exe), &options) {
+                match build(&staged, &bench_exe) {
                     Ok(built) => compiled.push(CompiledPackage {
                         name: format!("{}::benches::{}", package.name, bench_t.name),
                         exe: bench_exe,
@@ -341,13 +356,41 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         if json {
             bench_started(&case);
         }
-        let measurement = match measure(&case, timeout, warmup, samples, sample_ms, &binaries.path, slot) {
+        let mut measurement = match measure(&case, timeout, Some((warmup, samples, sample_ms)), &binaries.path, slot) {
             Ok(measurement) => measurement,
             Err(error) => {
                 eprintln!("error: {error}");
                 return ExitCode::from(2);
             }
         };
+        if probe && measurement.failure.is_none() {
+            match measure(&case, timeout, None, &binaries.path, slot) {
+                Ok(probe) => {
+                    measurement.metrics = probe.metrics;
+                    if let Some(reason) = probe.failure {
+                        measurement.failure = Some(format!("operation probe: {reason}"));
+                        measurement.stderr = probe.stderr;
+                        measurement.stdout = probe.stdout;
+                    } else {
+                        measurement.failure = args.metric_limits.failure(measurement.metrics);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        if let Some(old) = baseline.as_ref().and_then(|b| b.benches.get(&case.local)).and_then(|v| v.metrics)
+            && let Some(now) = measurement.metrics
+        {
+            measurement.changes = now.changes(old);
+            if let Some(limit) = args.fail_on_regression
+                && measurement.failure.is_none()
+            {
+                measurement.failure = now.regressions(old, limit);
+            }
+        }
         let stats = measurement.iters.and_then(|iters| statistics(&measurement.samples, iters));
         let compared = match (&baseline, stats) {
             (Some(baseline), Some(stats)) => Some(compare(baseline, &case, stats)),
@@ -382,10 +425,12 @@ pub(crate) fn run(args: &Args) -> ExitCode {
     // What a `--save-baseline` run stores: every bench that produced statistics, regressed or not, so saving
     // over the baseline a run just compared with is a rebase, not a no-op.
     if let (Some(name), Some(dir)) = (args.save_baseline.as_deref(), package_dir.as_deref()) {
-        let to_save: Vec<(&BenchCase, u64, &[u64], Stats)> = results
+        let to_save: Vec<SavedBench<'_>> = results
             .iter()
             .filter_map(|(case, measurement, stats)| {
-                stats.map(|stats| (case, measurement.iters.unwrap_or(0), measurement.samples.as_slice(), stats))
+                stats.map(|stats| {
+                    (case, measurement.iters.unwrap_or(0), measurement.samples.as_slice(), stats, measurement.metrics)
+                })
             })
             .collect();
         if let Err(e) = save_baseline(dir, name, &to_save) {
@@ -459,14 +504,20 @@ fn select(args: &Args, cases: Vec<BenchCase>) -> (Vec<BenchCase>, usize) {
     (chosen, filtered_out)
 }
 
+/// A different file than the uninstrumented executable; retain a recognized executable suffix on Windows.
+fn probe_path(exe: &Path) -> PathBuf {
+    let name = exe.file_name().unwrap_or_default();
+    let mut result = name.to_os_string();
+    result.push(if cfg!(windows) { ".metrics.exe" } else { ".metrics" });
+    exe.with_file_name(result)
+}
+
 /// Runs one measured bench process and captures what it printed. The output goes to files outside the bench's
 /// working directory, the way the test runner captures, so a bench that writes a lot cannot deadlock.
 fn measure(
     case: &BenchCase,
     timeout: Option<Duration>,
-    warmup_ms: u64,
-    samples: u32,
-    sample_ms: u64,
+    timing: Option<(u64, u32, u64)>,
     capture_dir: &Path,
     slot: usize,
 ) -> Result<Measurement, String> {
@@ -477,15 +528,15 @@ fn measure(
         std::fs::File::create(&stdout_path).map_err(|e| format!("cannot create {}: {e}", stdout_path.display()))?;
     let stderr_file =
         std::fs::File::create(&stderr_path).map_err(|e| format!("cannot create {}: {e}", stderr_path.display()))?;
-    let mut command = Command::new(&case.exe);
+    let exe = if timing.is_some() { case.exe.clone() } else { probe_path(&case.exe) };
+    let mut command = Command::new(&exe);
+    command.arg(case.index.to_string());
+    if let Some((warmup_ms, samples, sample_ms)) = timing {
+        command.args(["measure".to_owned(), warmup_ms.to_string(), samples.to_string(), sample_ms.to_string()]);
+    } else {
+        command.arg("counters");
+    }
     command
-        .args([
-            case.index.to_string(),
-            "measure".to_string(),
-            warmup_ms.to_string(),
-            samples.to_string(),
-            sample_ms.to_string(),
-        ])
         .current_dir(&work.path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
@@ -515,7 +566,7 @@ fn measure(
     };
     let duration = start.elapsed();
     let stdout = std::fs::read(&stdout_path).unwrap_or_default();
-    let stderr = std::fs::read(&stderr_path).unwrap_or_default();
+    let mut stderr = std::fs::read(&stderr_path).unwrap_or_default();
 
     let mut failure = if let Some(ms) = timed_out_after {
         Some(format!("timed out after {ms} ms"))
@@ -526,6 +577,22 @@ fn measure(
         })
     } else {
         None
+    };
+    let Some((_, samples, _)) = timing else {
+        let metrics = crate::perf_metrics::take(&mut stderr);
+        if metrics.is_none() && failure.is_none() {
+            failure = Some("missing or ambiguous operation counters".to_owned());
+        }
+        return Ok(Measurement {
+            changes: vec![],
+            metrics,
+            iters: None,
+            samples: vec![],
+            failure,
+            stdout,
+            stderr,
+            duration,
+        });
     };
     // The harness prints one line; a bench that prints is tolerated, so the last result line wins.
     let text = String::from_utf8_lossy(&stdout);
@@ -546,7 +613,7 @@ fn measure(
         }
         _ => (None, Vec::new()),
     };
-    Ok(Measurement { iters, samples: samples_read, failure, stdout, stderr, duration })
+    Ok(Measurement { changes: vec![], metrics: None, iters, samples: samples_read, failure, stdout, stderr, duration })
 }
 
 /// The numbers of one result line: the iteration count and each sample's total nanoseconds. `None` when the
@@ -661,6 +728,12 @@ fn print_human(
     failed: bool,
     verbose: bool,
 ) {
+    if let Some(m) = measurement.metrics {
+        println!("  {}: {m}", case.display);
+    }
+    for change in &measurement.changes {
+        println!("  {change}");
+    }
     if let Some(reason) = &measurement.failure {
         print_capture(&case.display, "stdout", &measurement.stdout);
         print_capture(&case.display, "stderr", &measurement.stderr);
@@ -771,6 +844,7 @@ fn bench_finished(
     verbose: bool,
 ) {
     let mut fields = identity(case);
+    push(&mut fields, &format!("\"metrics\":{}", crate::perf_metrics::json(measurement.metrics)));
     push(&mut fields, &format!("\"duration_ms\":{}", measurement.duration.as_millis()));
     match stats {
         Some(stats) => {
@@ -788,6 +862,8 @@ fn bench_finished(
         None => push(&mut fields, "\"iters\":null,\"samples\":[]"),
     }
     if let Some(compared) = compared {
+        let changes = measurement.changes.iter().map(|s| json_str(s)).collect::<Vec<_>>().join(",");
+        push(&mut fields, &format!("\"metric_changes\":[{changes}]"));
         push(&mut fields, &format!("\"baseline\":{{{}}}", compared.json()));
     }
     match &measurement.failure {
@@ -833,20 +909,22 @@ fn baseline_path(dir: &Path, name: &str) -> PathBuf {
 
 /// Writes the measured statistics of a run as one baseline file (`spec/bench.md`, BN11): version 1, one entry
 /// per package-local bench path. The directory is created on first use.
-fn save_baseline(dir: &Path, name: &str, measured: &[(&BenchCase, u64, &[u64], Stats)]) -> Result<(), String> {
+type SavedBench<'a> = (&'a BenchCase, u64, &'a [u64], Stats, Option<Metrics>);
+fn save_baseline(dir: &Path, name: &str, measured: &[SavedBench<'_>]) -> Result<(), String> {
     if let Err(e) = std::fs::create_dir_all(dir) {
         return Err(format!("cannot create {}: {e}", dir.display()));
     }
     let path = baseline_path(dir, name);
     let mut text = String::from("{\"version\":1,\"benches\":{");
-    for (index, (case, iters, samples, stats)) in measured.iter().enumerate() {
+    for (index, (case, iters, samples, stats, metrics)) in measured.iter().enumerate() {
         if index > 0 {
             text.push(',');
         }
         let sample_list: Vec<String> = samples.iter().map(u64::to_string).collect();
+        let counts = metrics.map_or(String::new(), |m| format!(",\"metrics\":{}", crate::perf_metrics::json(Some(m))));
         write!(
             text,
-            "{}:{{\"iters\":{iters},\"samples\":[{}],\"median_ns\":{:.3},\"mean_ns\":{:.3},\"ci_low_ns\":{:.3},\"ci_high_ns\":{:.3},\"mad_ns\":{:.3}}}",
+            "{}:{{\"iters\":{iters},\"samples\":[{}],\"median_ns\":{:.3},\"mean_ns\":{:.3},\"ci_low_ns\":{:.3},\"ci_high_ns\":{:.3},\"mad_ns\":{:.3}{counts}}}",
             json_str(&case.local),
             sample_list.join(","),
             stats.median,
@@ -902,17 +980,43 @@ fn load_baseline(dir: &Path, name: &str) -> Result<Baseline, String> {
         let Some(median) = number("median_ns") else {
             return Err(format!("cannot read {}: the entry for `{local}` has no median", path.display()));
         };
-        parsed.insert(local.clone(), BaselineBench { median, mad: number("mad_ns").unwrap_or(0.0) });
+        let metrics = if let Some((_, value)) = fields.iter().find(|(k, _)| k == "metrics") {
+            let Json::Obj(counters) = value else {
+                return Err(format!("invalid metrics for `{local}`"));
+            };
+            let read = |name: &str| {
+                counters
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .and_then(|(_, v)| if let Json::Num(n) = v { Some(*n) } else { None })
+                    .ok_or_else(|| format!("invalid {name} counter for `{local}`"))
+            };
+            let instructions = match counters.iter().find(|(k, _)| k == "retired_instructions").map(|(_, v)| v) {
+                None | Some(Json::Null) => None,
+                Some(Json::Num(n)) => Some(*n),
+                Some(_) => return Err(format!("invalid retired_instructions counter for `{local}`")),
+            };
+            Some(Metrics {
+                allocs: read("heap_allocs")?,
+                bytes: read("heap_bytes")?,
+                copies: read("buffer_copies")?,
+                instructions,
+            })
+        } else {
+            None
+        };
+        parsed.insert(local.clone(), BaselineBench { metrics, median, mad: number("mad_ns").unwrap_or(0.0) });
     }
     Ok(Baseline { benches: parsed })
 }
 
 // ----- the JSON the baseline files hold ---------------------------------------------------------------------------
 
-/// The JSON values a baseline file holds. The driver writes objects, strings, integers, and decimals; a reader
+/// The JSON values a baseline file holds. The driver writes objects, arrays, strings, numbers, and null; a reader
 /// accepts what the writer emits, plus the whitespace a hand-edited file may add.
 #[derive(Clone, Debug, PartialEq)]
 enum Json {
+    Null,
     Num(u64),
     NumF(f64),
     Str(String),
@@ -948,6 +1052,10 @@ impl Parser<'_> {
     fn value(&mut self) -> Result<Json, String> {
         self.space();
         match self.bytes.get(self.at) {
+            Some(&b'n') if self.bytes[self.at..].starts_with(b"null") => {
+                self.at += b"null".len();
+                Ok(Json::Null)
+            }
             Some(&b'{') => self.object(),
             Some(&b'[') => self.array(),
             Some(&b'"') => Ok(Json::Str(self.string()?)),
@@ -1153,8 +1261,9 @@ mod tests {
         assert_eq!(stats.outliers, 0);
         assert!((stats.mad - 0.0).abs() < 1e-9);
         // Against a baseline of the same median, any change is beyond noise.
-        let baseline =
-            Baseline { benches: [("sum list".to_string(), BaselineBench { median: 1000.0, mad: 0.0 })].into() };
+        let baseline = Baseline {
+            benches: [("sum list".to_string(), BaselineBench { metrics: None, median: 1000.0, mad: 0.0 })].into(),
+        };
         let case = case_of("sum list");
         let same = compare(&baseline, &case, Stats { median: 1000.0, ..one_sample() });
         assert_eq!(same, Compared::WithinNoise);
@@ -1195,9 +1304,12 @@ mod tests {
             ..case_of("sum list")
         };
         let samples: [u64; 2] = [41_500, 41_800];
-        save_baseline(&dir, "nightly", [(&case, 1000u64, &samples[..], stats)].as_slice()).expect("the baseline saves");
+        let counts = Some(Metrics { allocs: 0, bytes: 13, copies: 1, instructions: Some(0) });
+        save_baseline(&dir, "nightly", [(&case, 1000u64, &samples[..], stats, counts)].as_slice())
+            .expect("the baseline saves");
         let loaded = load_baseline(&dir, "nightly").expect("the baseline loads back");
         let bench = loaded.benches.get("geometry.sum list").expect("the bench is keyed by its local path");
+        assert_eq!(bench.metrics, counts);
         assert!((bench.median - 41.5).abs() < 1e-9);
         assert!((bench.mad - 0.4).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1212,6 +1324,42 @@ mod tests {
         std::fs::write(dir.join("broken.json"), "not json at all").unwrap();
         assert!(load_baseline(&dir, "broken").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operation_baselines_distinguish_unknown_from_zero_and_read_older_files() {
+        let dir = crate::TempDir::new().expect("temporary baseline directory");
+        let case = case_of("allocate");
+        let stats = one_sample();
+        let samples = [1000u64; 2];
+        let counts = Metrics { allocs: 1, bytes: 8, copies: 0, instructions: None };
+        let saved = |name| load_baseline(&dir.path, name).unwrap().benches["allocate"].metrics;
+        save_baseline(&dir.path, "probe", &[(&case, 1, &samples, stats, Some(counts))]).unwrap();
+        let file = std::fs::read_to_string(baseline_path(&dir.path, "probe")).unwrap();
+        assert!(file.contains(r#""retired_instructions":null"#), "{file}");
+        assert_eq!(saved("probe"), Some(counts));
+
+        // Older versions either omitted the hardware field or saved timing alone. Neither
+        // absence is a measurement of zero. A measurable count of zero round-trips separately.
+        for (name, replacement, expected) in [("omitted", "", None), ("zero", r#","retired_instructions":0"#, Some(0))]
+        {
+            let data = file.replace(r#","retired_instructions":null"#, replacement);
+            std::fs::write(baseline_path(&dir.path, name), data).unwrap();
+            assert_eq!(saved(name), Some(Metrics { instructions: expected, ..counts }));
+        }
+        save_baseline(&dir.path, "timing", &[(&case, 1, &samples, stats, None)]).unwrap();
+        assert_eq!(saved("timing"), None);
+
+        // Mandatory software counts must still be integers; null is valid only for a
+        // genuinely optional reading, and a misspelled JSON literal isn't null either.
+        for (field, invalid) in [
+            (r#""heap_bytes":8"#, r#""heap_bytes":null"#),
+            (r#""retired_instructions":null"#, r#""retired_instructions":2.5"#),
+            (r#""retired_instructions":null"#, r#""retired_instructions":nulls"#),
+        ] {
+            std::fs::write(baseline_path(&dir.path, "invalid"), file.replace(field, invalid)).unwrap();
+            assert!(load_baseline(&dir.path, "invalid").is_err());
+        }
     }
 
     #[test]

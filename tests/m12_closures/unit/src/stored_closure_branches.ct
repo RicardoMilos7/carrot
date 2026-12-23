@@ -1,0 +1,24 @@
+// The deciding use follows every possible result, not a condition or preceding statement.
+fn call_selected(cb: Fn(): i32): i32 { cb() }
+
+fn select(yes: bool): i32 {
+    let n = 40
+    let a = || n
+    let b = || n + 2
+    let chosen = if yes { a } else { b }
+    call_selected(chosen)
+}
+
+test "an inferred callback can be selected before the use that needs ownership" {
+    assert_eq(select(true), 40)?
+    assert_eq(select(false), 42)?
+    let mut total = 0
+    let mut before = || { total += 1 }
+    let val = 41
+    let cb = match true {
+        true => { before(); || val + 1 },
+        false => || val,
+    }
+    assert_eq(call_selected(cb), 42)?
+    assert_eq(total, 1)?
+}

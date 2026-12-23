@@ -201,6 +201,10 @@ archive of `std` also has the generated runtime and the task runtime. The object
 - A library's statics are the program's, whose static initializer sets them; the archives declare them.
 - A type's runtime identity in an `any` is a hash of the type, not its index in the program.
 
+The `.code` file begins with the full SHA-256 of the archive bytes. A missing, truncated, or mismatching
+archive is a cache miss: never link it. Installed distribution files are read-only; a rebuilt
+archive and manifest are written only into the user cache.
+
 The `.code` file beside an archive lists the functions it defines, the ones of earlier libraries it calls, the files it
 embeds, and the libraries whose private bodies it holds a copy of. An archive that no longer fits the libraries before it
 is made again. A library that does not compile on its own has a `.code` file that says so.
@@ -232,8 +236,9 @@ a program of the same size.
 Tests: `crates/carrot_driver/tests/library_code.rs` (including an exported `c fn` in a library dependency).
 
 **CL15. What a program takes from an archive.** An archive has up to 64 members, and each function has a section of
-its own (a COMDAT on Windows), so the linker leaves out what the program does not reach: the MSVC linker by default,
-the others with `--gc-sections` and `-dead_strip`. A member is taken whole before that, so every C function it names
+its own (a COMDAT on Windows, and in ELF a section group that also holds the function's jump tables), so the linker
+leaves out what the program does not reach: the MSVC linker by default, the others with `--gc-sections` and
+`-dead_strip`. A member is taken whole before that, so every C function it names
 must exist on the platform. A public library function that calls a C function another platform lacks puts the call
 behind a test of `target.os`, as `std`'s do; the code after the test is removed before the archive is written. A build
 that compiles the libraries' functions itself emits only those the program reaches: the vtables and allocators the
@@ -304,3 +309,12 @@ made in one place therefore fits an installation in another. Diagnostics, the ed
 paths (`carrot_diag::portable_path`).
 Tests: `crates/carrot_diag/src/portable.rs`, and `a_packaged_compiler_uses_the_official_packages_it_came_with`, which
 makes the bundle in two places and requires the same bytes.
+
+When comparing direct archive lowering with the whole-module path, the package executable
+fingerprint includes the selected archive policy, inline/whole-module override and forced codegen
+unit count. Changing the policy therefore actually rebuilds/relinks even when no source changed;
+unchanged inputs under the same policy may still hit the ordinary executable cache.
+
+On Wasm, a library archive is allowed to be partial. It roots only checked scalar functions whose bodies provably need no other library function or external service. Each emitted symbol is named in the manifest; the application compiles reached bodies not in that manifest. The std archive supplies the target's existing runtime, not a native thread or process shim. The normal Wasm capability checker remains in force. Direct multi-member lowering is the default when building for the native desktop, Wasm or mobile (Android and iOS); `CARROT_DIRECT_ARCHIVES=0` turns it off, and the older name `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES` is still read when the new one is not set. Public C exports and their Carrot bodies are defined by the final executable, not duplicated in the archive. Instrumented, whole-module, one-member and unsupported ABI cases, including archives needing internal C function-pointer wrappers, keep their existing route. Offline source fallback and cache cleanup are unchanged.
+
+For ordinary private Carrot-to-Carrot calls on both Wasm targets the caller owns temporary slots for large by-value aggregate arguments. This keeps private signatures below engine validation limits; the callee still owns/drops a moved value, and native, host-import and public C/JS signatures do not change. The archive and final app use exactly the same private ABI.

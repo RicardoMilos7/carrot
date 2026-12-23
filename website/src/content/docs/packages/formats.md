@@ -33,6 +33,9 @@ Use `csv.StreamReader` instead when the source is a file or pipe that you don't 
 
 ## Structured and binary data
 
+- [`config`](/api/config/index.html) loads layered configuration. Its JSON reader borrows the source while
+  scanning: input bytes aren't copied into a second buffer. The returned values and their source names are owned,
+  so they remain usable when the input string goes out of scope.
 - [`json`](/api/json/index.html) — decode and encode typed JSON, or work with tokens and document values when the
   shape isn't known in advance. See the [JSON guide](/packages/json/).
 - [`csv`](/api/csv/index.html) — parse and write tabular records, choose delimiters, and stream large inputs.

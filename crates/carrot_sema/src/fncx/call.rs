@@ -7,7 +7,6 @@ use super::pattern::is_removed_prelude_name;
 use super::{AssertionScope, FnCx, PathTy, error_expr, mk};
 use crate::builtins::{builtin, builtin_sig, method};
 use crate::globals::{Callee, Global, Globals, adt_key};
-use crate::types::check_storable;
 use carrot_diag::{Code, Span};
 use carrot_syntax::ast;
 use carrot_tir::place::{Place, is_place_expr, place_mentions, place_root, places_overlap};
@@ -2715,7 +2714,6 @@ impl FnCx<'_> {
         }
         let alloc = self.globals.alloc_of(alloc_value.ty.clone());
         let value = self.expr(&args[1].expr, None);
-        check_storable(&value.ty, value.span, "a `Heap` element", self.diags);
         let ty = Ty::Heap(Box::new(value.ty.clone()), alloc);
         mk(tir::ExprKind::Builtin(Builtin::HeapNewIn, vec![alloc_value, value]), ty, span)
     }

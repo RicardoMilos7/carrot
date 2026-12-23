@@ -1,0 +1,56 @@
+//@ compile-fail
+
+// A binding that views a part of a borrowed value borrows that part, so the value cannot change while the binding, or
+// a view made from it, is still used (spec/memory-rules.md, MV8 and RF2).
+struct Owner {
+    id: u64,
+    name: String,
+}
+
+fn replaced(slot: &mut Option<Owner>) {
+    match *slot {
+        Option.Some(owner) => {
+            *slot = Option.None //~ E0111
+            println(owner.name)
+        }
+        Option.None => {}
+    }
+}
+
+fn replaced_under_a_derived_view(slot: &mut Option<Owner>) {
+    if let Option.Some(owner) = *slot {
+        let name = owner.name.as_str()
+        *slot = Option.None //~ E0111
+        println(name)
+    }
+}
+
+fn read_beside_a_writable_view(slot: &mut Option<Owner>) {
+    match *slot {
+        Option.Some(mut owner) => {
+            let whole = &*slot //~ E0111
+            owner.name.push_str("x")
+            println("{whole.is_some()}")
+        }
+        Option.None => {}
+    }
+}
+
+fn element(slots: &mut List<Option<Owner>>) {
+    match slots[0] {
+        Option.Some(owner) => {
+            slots.clear() //~ E0111
+            println(owner.name)
+        }
+        Option.None => {}
+    }
+}
+
+fn main() {
+    let mut slot = Option.Some(Owner { id: 1, name: "a".to_string() })
+    replaced(&mut slot)
+    replaced_under_a_derived_view(&mut slot)
+    read_beside_a_writable_view(&mut slot)
+    let mut slots = List<Option<Owner>>.new()
+    element(&mut slots)
+}

@@ -1,6 +1,11 @@
 // Raw macOS Core Audio / AudioToolbox C ABI bindings for Carrot.
 // lint: allow-file(dead_code, non_pascal_case, non_snake_case, non_screaming_case)
 
+// These three pointer-containing records describe the Apple SDK ABI. A portable program
+// may import this module through a dependency without using Apple audio (including on wasm32).
+// Check their native header sizes on macOS and iOS; scalar-only layouts remain checked everywhere.
+priv const NATIVE_CORE_AUDIO_LAYOUT: bool = target.os == target.Os.MacOs || target.os == target.Os.Ios
+
 /// Core Audio FourCC `'lpcm'` (`0x6C70636D`).
 const kAudioFormatLinearPCM: u32 = 0x6C70636D
 /// Core Audio linear PCM format flags.
@@ -76,7 +81,7 @@ struct AudioBuffer : C, Copy {
     mData: CPtr<CVoid>,
 }
 
-priv const AUDIO_BUFFER_SIZE_CHECK: () = if AudioBuffer.size() == 16 {} else {
+priv const AUDIO_BUFFER_SIZE_CHECK: () = if !NATIVE_CORE_AUDIO_LAYOUT || AudioBuffer.size() == 16 {} else {
     panic("`AudioBuffer` must have size 16, as in CoreAudioTypes.h")
 }
 
@@ -92,7 +97,7 @@ struct AudioBufferList : C, Copy {
     mBuffers: [AudioBuffer; 1],
 }
 
-priv const AUDIO_BUFFER_LIST_SIZE_CHECK: () = if AudioBufferList.size() == 24 {} else {
+priv const AUDIO_BUFFER_LIST_SIZE_CHECK: () = if !NATIVE_CORE_AUDIO_LAYOUT || AudioBufferList.size() == 24 {} else {
     panic("`AudioBufferList` must have size 24, as in CoreAudioTypes.h")
 }
 
@@ -185,7 +190,7 @@ struct AudioQueueBuffer : C, Copy {
     mPacketDescriptionCount: u32,
 }
 
-priv const AUDIO_QUEUE_BUFFER_SIZE_CHECK: () = if AudioQueueBuffer.size() == 56 {} else {
+priv const AUDIO_QUEUE_BUFFER_SIZE_CHECK: () = if !NATIVE_CORE_AUDIO_LAYOUT || AudioQueueBuffer.size() == 56 {} else {
     panic("`AudioQueueBuffer` must have size 56, as in AudioQueue.h")
 }
 

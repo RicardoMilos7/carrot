@@ -477,6 +477,7 @@ impl<'t> Sema<'t> {
         self.resolve_imports(diags);
         self.import_module_extensions(diags);
         self.install_prelude();
+        self.classify_view_types();
         self.declare_annotation_uses(diags);
         self.declare_bounds(diags);
         self.register_impls(diags);

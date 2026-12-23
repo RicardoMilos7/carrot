@@ -45,7 +45,7 @@ impl<'t> Sema<'t> {
             .zip(&adt_bounds)
             .map(|(p, bs)| (p.clone(), bs.iter().map(|b| self.globals.subst_bound(b, &subst)).collect()))
             .collect();
-        let second_class = args.iter().any(Ty::is_second_class);
+        let second_class = self.globals.generic_adts[template].contains_views || args.iter().any(Ty::is_second_class);
         let adt_ref = |id| AdtRef { id, name: std::sync::Arc::from(name.as_str()), second_class };
         let (key, ty) = if is_enum {
             let id = self.globals.enums.len();

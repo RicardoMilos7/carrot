@@ -15,6 +15,40 @@ fn rest_names(names: [String]): String {
     }
 }
 
+// Neither the by-value slice argument nor its refutable let owns these string bytes.
+fn first_text(names: [String]): str {
+    let [first, ..] = names else { return "none" }
+    first.as_str()
+}
+
+fn last_text(names: [String]): str {
+    match names {
+        [.., last] => last.as_str(),
+        [] => "none",
+    }
+}
+
+fn whole_view(names: [String]): [String] {
+    let [..rest] = names
+    rest
+}
+
+struct Names { items: [String] }
+enum Selection { Items(Names) }
+struct Parcel { title: String, items: [String] }
+
+fn nested_text(selection: Selection): str {
+    match selection {
+        Selection.Items(Names { items: [first, ..] }) => first.as_str(),
+        _ => "none",
+    }
+}
+
+fn take_title_and_view(parcel: Parcel): (String, str) {
+    let Parcel { title, items: [first, ..] } = parcel else { panic("expected a nonempty parcel") }
+    (title, first.as_str())
+}
+
 test "slice pattern elements are views, never moves" {
     let names = ["ann".to_string(), "bob".to_string()]
     assert_eq(first_name(names[0..2]).as_str(), "first ann")?
@@ -22,4 +56,15 @@ test "slice pattern elements are views, never moves" {
     // The slice still owns both strings.
     assert_eq(names[0].as_str(), "ann")?
     assert_eq(names[1].as_str(), "bob")?
+    assert_eq(first_text(names[0..2]), "ann")?
+    assert_eq(first_text(names[0..0]), "none")?
+    assert_eq(last_text(names[0..2]), "bob")?
+    assert_eq(whole_view(names[1..2])[0].as_str(), "bob")?
+    assert_eq(nested_text(Selection.Items(Names { items: names[1..2] })), "bob")?
+    let (title, first) = take_title_and_view(Parcel {
+        title: "the long, owned title of this parcel".to_string(),
+        items: names[0..2],
+    })
+    assert_eq(title.as_str(), "the long, owned title of this parcel")?
+    assert_eq(first, "ann")?
 }

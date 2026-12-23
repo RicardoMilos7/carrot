@@ -1,0 +1,10 @@
+# Carrot compiler benchmark baseline (format 1: case<TAB>median nanoseconds per iteration).
+query-declaration/small	7371052
+query-cold/small	8585137
+query/small	4931238
+query-declaration/medium	4457023
+query-cold/medium	38900852
+query/medium	16574043
+query-declaration/large	11363308
+query-cold/large	478953811
+query/large	33805233

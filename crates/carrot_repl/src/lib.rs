@@ -323,6 +323,9 @@ impl<'a, 'n> Repl<'a, 'n> {
                 _ => None,
             })
             .unwrap_or_default();
+        // Which tasks a closure may move to is inferred from its captures; it is not a part of the type to read here.
+        let ty = ty.strip_suffix(" + Sync").unwrap_or(&ty);
+        let ty = ty.strip_suffix(" + Send").unwrap_or(ty);
         println!("note: the value's type `{ty}` does not implement Debug; nothing was printed");
         self.evaluate(&bound)
     }

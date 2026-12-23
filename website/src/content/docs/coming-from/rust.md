@@ -370,11 +370,11 @@ fn main() {
 }
 ```
 
-The rule that replaces lifetimes is deliberately simple: a function may return a view or a reference only of **one**
-borrowed parameter, and never of a local or of an owned parameter. If the result could come from either of two
-parameters, the compiler refuses and asks you to return an owned `String` or `List<T>` instead. This is less flexible
-than Rust's lifetimes, and it is what makes every function checkable from its own signature. For the same reason, struct
-fields and enum payloads cannot store references; use owned values, `Heap<T>`, or `Shared<T>`.
+Carrot infers an origin set from the function body instead of making you write lifetime parameters. A returned view may
+come from several borrowed inputs or static data, but not from storage owned by that frame. All possible sources stay
+borrowed until the result’s last use. Ordinary struct fields, enum payloads and collection elements can store views,
+so a cursor can directly hold input text. `Shared<T>`, cross-thread owned values and C layout still require their existing
+owned or foreign-safe contracts.
 
 A parameter binding is never mutable in Carrot: write `let mut x = x` inside the function if you need to change it.
 `Mutex<T>` works like Rust's, except `lock(|v| ...)` receives a closure and holds the lock while the closure runs rather

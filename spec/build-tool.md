@@ -328,23 +328,28 @@ A driver built with the optional `cranelift` Cargo feature accepts `--backend cr
 `carrot build` and `carrot run`. `carrot run --jit` selects Cranelift and executes its machine code
 in a separate child process, without invoking the system linker. Neither flag silently falls back.
 An explicit `--backend llvm` uses LLVM. On x86-64 Linux, a feature-enabled driver tries Cranelift AOT for
-supported single-file dev builds without a backend flag. Scripts, packages, instrumented builds, and programs
+supported dev builds of standalone files and binary packages (including selected workspace binaries) without a backend flag. Scripts, packages requiring native libraries or build scripts, instrumented builds, and programs
 whose runtime behaviour cannot be preserved use LLVM; the fallback reuses the already checked program. The
-standalone run cache distinguishes this automatic policy from explicit LLVM and still skips recompiling an
-unchanged file. JIT is never selected automatically. Release builds
+standalone run cache and package executable fingerprints distinguish this automatic policy from explicit LLVM.
+An unchanged eligible package can skip the frontend, lowering and linking; a changed source invalidates it. JIT is never selected automatically. Release builds
 remain LLVM-only.
 
-The experiment accepts a standalone Carrot source file and the unoptimized native dev profile.
+The experiment accepts standalone sources, binary packages, workspace member selections and staged examples using the unoptimized native dev profile. For example, `carrot run -p app --example basic --jit` resolves imports from the same package and runs one isolated JIT child. `carrot build --workspace --backend cranelift` writes each selected binary in the usual shared target tree, and refuses a single `-o` for several outputs.
 Explicit bare AOT is available in feature-enabled builds on native Linux and is a preview on
 native x86-64 and ARM64 macOS or native x86-64 Windows MSVC. JIT remains Linux-only.
+These same native AOT hosts can opt into `carrot test --doc --backend cranelift`: it selects only the checked
+nontrapping runtime-parity subset. The normal doc runner still checks output and runs each example in its own child;
+unmarked selection outside Linux x86-64 remains LLVM, and strict selection refuses unsupported examples.
 It supports scalar computation, structured control flow, scalar borrowing, direct calls and literal
 output. Explicit modes also support bounded local scalar arrays with literal indices, including copies
 and assignments between named locals of the same type. This does not add an aggregate calling
-convention or dynamic indexing. Packages, statics accessed at run time, most aggregates and runtime services, external
+convention or dynamic indexing. Statics accessed at run time, most aggregates and runtime services, external
 libraries and FFI, program arguments, instrumented builds, cross-compilation, and `carrot test --jit`
 are not part of this checkpoint. The same checked front end runs first in each mode. An unsupported
 program fails before execution or output-file replacement. Experimental panic diagnostics do not
 provide LLVM's full source-level backtrace.
+
+For native Cranelift AOT builds, `CARROT_CRANELIFT_LEAF_CACHE=1` opts into reusing the machine code of individual unchanged leaves. Only relocation-free code without calls to named functions, trap metadata or stack maps is eligible. The key covers the compiler, target, ISA flags and complete lowered function; object symbols and the final link are regenerated. Cache files live below the normal target directory (`carrot/<profile>/objects/cranelift`), use at most 256 slots of 64 KiB plus headers, and are not read by JIT or LLVM. A missing, mismatched or damaged record recompiles the leaf. `CARROT_TRACE_CRANELIFT_CACHE=1` reports verified hits over all compiled program functions (not the percentage of build time saved). `crates/carrot_bench/compare_cranelift_leaves.py` measures a repeated single-function edit against an uncached control.
 
 The Linux x86-64 CI step reuses `cargo test --profile ci --locked -p carrot_driver --features cranelift --test dev_backend`.
 Its explicit parity cases run the same standalone source with LLVM, Cranelift AOT and JIT. Each mode must match

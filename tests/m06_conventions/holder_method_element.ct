@@ -1,0 +1,14 @@
+//@ compile-fail
+struct Holder<V> { value: V }
+Holder<V> {
+    fn set(&mut self, value: V) { self.value = value }
+}
+
+fn main() {
+    let first = String.from("first")
+    let mut list = List.from([String.from("second")])
+    let mut holder = Holder<&String> { value: &first }
+    holder.set(&list[0])
+    list.clear() //~ E0111
+    println(holder.value.as_str())
+}

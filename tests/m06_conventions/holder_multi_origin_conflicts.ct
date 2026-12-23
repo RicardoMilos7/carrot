@@ -1,0 +1,12 @@
+//@ compile-fail
+
+fn pick(a: str, b: str, first: bool): str { if first { a } else { b } }
+
+fn main() {
+    let mut a = String.from("a")
+    let mut b = String.from("b")
+    let held = pick(a.as_str(), b.as_str(), true)
+    a = String.from("x") //~ E0111
+    b = String.from("y") //~ E0111
+    println(held)
+}

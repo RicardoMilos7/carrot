@@ -1,0 +1,21 @@
+// End-to-end TOML parsing with a large UTF-8 input but a tiny owned result.
+// A correct binary prints the same city after the input buffer is dropped.
+use toml
+
+fn document(): toml.Value {
+    let mut text = String.with_capacity(4_300_064)
+    for _ in 0..50_000 {
+        text.push_str("# this comment has enough bytes that copying it cannot use a short inline buffer: ñ\n")
+    }
+    text.push_str("city = \"Bilbao\"\n")
+    toml.parse(text.as_str()).unwrap()
+}
+
+fn main() {
+    let parsed = document()
+    let rendered = toml.render(&parsed).unwrap()
+    if rendered.as_str() != "city = \"Bilbao\"\n" {
+        panic("unexpected TOML")
+    }
+    println("Bilbao")
+}

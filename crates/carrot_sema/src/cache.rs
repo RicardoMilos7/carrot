@@ -21,7 +21,7 @@ use crate::consteval::ConstExpr;
 use crate::generics::Request;
 use crate::globals::Globals;
 use crate::stored::Stored;
-use carrot_ctlib::codec::{Context, DResult, Decode, Decoder, Encode, Encoder};
+use carrot_ctlib::codec::{DResult, Decode, Decoder, Encode, Encoder};
 use carrot_diag::{Diagnostic, Diagnostics, FileId, SourceMap, Span};
 use carrot_tir::{self as tir, AnyVTable, FnSig, FxHashMap as HashMap, FxHashSet as HashSet, Ty, visit};
 use std::hash::{Hash, Hasher};
@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) struct Fp(u64, u64);
 
 impl Fp {
-    fn wide(self) -> u128 {
+    pub(crate) fn wide(self) -> u128 {
         (u128::from(self.0) << 64) | u128::from(self.1)
     }
 }
@@ -292,6 +292,9 @@ struct Delta {
 /// The lengths of the registries and the shared closure list before an item is checked.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Mark {
+    asked: usize,
+    call_origins: usize,
+    value_queries: usize,
     requests: usize,
     ifaces: usize,
     uses: usize,
@@ -309,6 +312,9 @@ impl Mark {
     pub(crate) fn take(globals: &Globals, diags: &Diagnostics, closures: usize) -> Mark {
         let any = globals.any.borrow();
         Mark {
+            asked: globals.asked.borrow().len(),
+            call_origins: globals.call_origins.borrow().checkpoint(),
+            value_queries: globals.value_queries.borrow().len(),
             requests: globals.requests.borrow().len(),
             ifaces: any.ifaces.len(),
             uses: any.uses.len(),
@@ -321,6 +327,41 @@ impl Mark {
             diags: diags.len(),
             closures,
         }
+    }
+
+    /// Discard temporary work of a body rechecked with a stronger inferred closure capture mode. No
+    /// unchecked function specialization, closure or diagnostic from the provisional pass may survive.
+    pub(crate) fn discard_capture_probe(
+        &self,
+        globals: &Globals,
+        diags: &mut Diagnostics,
+        closures: &mut Vec<tir::Closure>,
+    ) {
+        globals.asked.borrow_mut().truncate(self.asked);
+        globals.call_origins.borrow_mut().discard_after(self.call_origins);
+        globals.value_queries.borrow_mut().truncate(self.value_queries);
+        globals.requests.borrow_mut().truncate(self.requests);
+        globals.allocator_requests.borrow_mut().truncate(self.allocator);
+        globals.embedded.borrow_mut().truncate(self.embedded);
+        globals.fn_bounds.borrow_mut().truncate(self.fn_bounds);
+        globals.fn_bound_srcs.borrow_mut().retain(|(i, _, _, _)| *i < self.fn_bounds);
+        globals.sym_exprs.borrow_mut().truncate(self.sym_exprs);
+        let mut any = globals.any.borrow_mut();
+        any.ifaces.truncate(self.ifaces);
+        any.iface_index.retain(|_, i| *i < self.ifaces);
+        any.names.truncate(self.ifaces);
+        any.methods.truncate(self.ifaces);
+        any.supers.truncate(self.ifaces);
+        // Existing cached signatures may refer to a type or an interface created by the provisional pass.
+        any.methods.fill(None);
+        any.supers.fill(None);
+        any.uses.truncate(self.uses);
+        any.type_ids.truncate(self.type_ids);
+        any.type_id_index.retain(|_, i| *i < self.type_ids);
+        any.vtables.truncate(self.vtables);
+        any.vtable_index.retain(|_, i| *i < self.vtables);
+        diags.truncate(self.diags);
+        closures.truncate(self.closures);
     }
 
     /// Whether the registries and diagnostics stayed identical since this mark was taken (closures excluded).
@@ -458,7 +499,6 @@ struct Entry {
 /// The bodies an earlier process kept, still encoded, and what reads them.
 struct Kept {
     entries: HashMap<Fp, Stored>,
-    context: Context,
 }
 
 /// The cache of checked bodies a [`crate::check_cached`] run reads and fills.
@@ -467,6 +507,8 @@ pub struct CheckCache {
     entries: HashMap<Fp, Entry>,
     /// The declaration fingerprint the entries were made under.
     declarations: Option<Fp>,
+    portable_domain: Option<Fp>,
+    portable: crate::portable_body::Store,
     generation: u64,
     stats: CheckStats,
     cancel: Option<Arc<AtomicBool>>,
@@ -484,6 +526,8 @@ impl CheckCache {
             enabled: true,
             entries: HashMap::default(),
             declarations: None,
+            portable_domain: None,
+            portable: Default::default(),
             generation: 0,
             stats: CheckStats::default(),
             cancel: None,
@@ -556,6 +600,8 @@ impl CheckCache {
 
     /// Forgets every body.
     pub fn clear(&mut self) {
+        self.portable_domain = None;
+        self.portable.evict(0);
         self.entries.clear();
         self.declarations = None;
     }
@@ -563,24 +609,22 @@ impl CheckCache {
     /// Keeps the `keep` most recently used bodies and forgets the rest. A run uses every body it needs, so after a
     /// run the entries it did not touch are the ones no revision of the program asks for any more.
     pub fn evict(&mut self, keep: usize) {
+        self.portable.evict(keep);
+        if keep == 0 {
+            self.entries.clear();
+            return;
+        }
         if self.entries.len() <= keep {
             return;
         }
-        let mut used: Vec<u64> = self.entries.values().map(|e| e.used).collect();
-        used.sort_unstable_by(|a, b| b.cmp(a));
-        let cutoff = used[keep - 1];
-        let mut kept = 0usize;
-        self.entries.retain(|_, e| {
-            if e.used > cutoff {
-                kept += 1;
-                return true;
-            }
-            if e.used == cutoff && kept < keep {
-                kept += 1;
-                return true;
-            }
-            false
-        });
+        // A tie at the cutoff must not occupy slots reserved for newer entries visited later in
+        // hash order. A per-key tiebreaker selects exactly the required number deterministically.
+        let discard = self.entries.len() - keep;
+        let mut ages: Vec<_> = self.entries.iter().map(|(key, entry)| (entry.used, *key)).collect();
+        ages.select_nth_unstable_by_key(discard, |(age, key)| (*age, key.wide()));
+        for (_, key) in &ages[..discard] {
+            self.entries.remove(key);
+        }
     }
 
     /// Moves every span an entry holds across the edits, and drops the entries an edit touches. Call it before a
@@ -821,15 +865,18 @@ impl CheckCache {
         let declarations: Option<Fp> = Decode::decode(d)?;
         let count = d.count()?;
         let mut entries = HashMap::with_capacity_and_hasher(count, Default::default());
+        let source = Rc::new(d.context());
         for _ in 0..count {
             let key = Fp::decode(d)?;
-            let mut stored = Stored::read(d)?;
+            let mut stored = Stored::read(d, &source)?;
             if stored.apply_edits(edits, sources) {
                 entries.insert(key, stored);
             }
         }
+        self.portable.read(d)?;
+        self.portable_domain = None;
         self.declarations = declarations;
-        self.kept = Some(Kept { entries, context: d.context() });
+        self.kept = Some(Kept { entries });
         Ok(())
     }
 
@@ -839,7 +886,7 @@ impl CheckCache {
     }
 
     /// Writes every body the last run used, for [`CheckCache::read`]. A body the run read and did not look into is
-    /// written as the bytes it was read from; `e` continues the table of that file.
+    /// written as the original bytes only if `e` continues that exact file's string table.
     pub fn write(&self, e: &mut Encoder) {
         self.declarations.encode(e);
         let mut used: Vec<(&Fp, &Entry)> =
@@ -848,18 +895,18 @@ impl CheckCache {
         e.uint(used.len() as u128);
         for (key, entry) in used {
             key.encode(e);
-            match &entry.stored {
-                Some(stored) => stored.rewrite(e),
-                None => Stored::write(e, entry.span, entry.located, |e| entry.put(e)),
+            if !entry.stored.as_ref().is_some_and(|s| s.try_rewrite(e)) {
+                Stored::write(e, entry.span, entry.located, |e| entry.put(e));
             }
         }
+        self.portable.write(e);
     }
 
     /// Takes the body `key` names from what an earlier process kept into the entries of this one.
     fn take_kept(&mut self, key: Fp) {
         let Some(kept) = &mut self.kept else { return };
         let Some(stored) = kept.entries.remove(&key) else { return };
-        if let Some(entry) = stored.value(&kept.context, |d| Entry::get(d, stored.anchor())) {
+        if let Some(entry) = stored.value(|d| Entry::get(d, stored.anchor())) {
             self.entries.insert(key, Entry { stored: Some(stored), ..entry });
         }
     }
@@ -867,7 +914,7 @@ impl CheckCache {
     /// Starts a run: forgets the entries a different set of declarations made, and resets the counters. A run with
     /// the cache switched off stores and reads nothing, so it keeps the entries of the last run: they are valid again
     /// when the declarations of that run come back (a partial program's declarations differ only while it is partial).
-    pub(crate) fn begin(&mut self, declarations: impl FnOnce() -> Fp) {
+    pub(crate) fn begin(&mut self, declarations: impl FnOnce() -> Fp, domain: impl FnOnce() -> Fp) {
         self.generation += 1;
         self.stats = CheckStats::default();
         self.keys = BodyKeys::default();
@@ -875,6 +922,9 @@ impl CheckCache {
             return;
         }
         let declarations = declarations();
+        if self.portable_domain.is_none() || self.declarations != Some(declarations) {
+            self.portable_domain = Some(domain());
+        }
         if self.declarations != Some(declarations) {
             self.entries.clear();
             self.kept = None;
@@ -951,6 +1001,7 @@ pub(crate) struct ItemKey {
     pub(crate) name: String,
     /// A symbolic body's closures are discarded, so they neither occupy the shared list nor depend on it.
     pub(crate) symbolic: bool,
+    pub(crate) portable: Option<crate::portable_body::Key>,
 }
 
 type ClosureSink = std::rc::Rc<std::cell::RefCell<Vec<tir::Closure>>>;
@@ -1003,9 +1054,37 @@ impl CheckCache {
         globals.asked.borrow_mut().clear();
         globals.located.set(false);
         let mark = Mark::take(globals, diags, sink_len);
-        let value = live(diags);
-        self.stats.checked.push(key.name.clone());
+        let portable_key = if self.enabled { key.portable.as_ref().zip(self.portable_domain) } else { None };
+        let rebound = portable_key.and_then(|(key_, domain)| {
+            self.portable.reuse(key_, domain, self.declarations.unwrap_or_default(), key.span, self.generation)
+        });
+        let cached = rebound.is_some();
+        let value = match rebound {
+            Some(f) => {
+                self.stats.reused += 1;
+                Value::Function(f)
+            }
+            None => {
+                self.stats.checked.push(key.name.clone());
+                live(diags)
+            }
+        };
         let delta = Delta::capture(globals, &mark);
+        if !cached
+            && let Some((portable, domain)) = portable_key
+            && let Value::Function(f) = &value
+            && !globals.impure.get()
+            && !globals.located.get()
+            && globals.embeds.borrow().is_empty()
+            && mark.diags == diags.len()
+            && mark.closures == sink.borrow().len()
+            && delta.is_invisible()
+            && delta.requests.is_empty()
+            && delta.calls.is_empty()
+            && delta.uses.is_empty()
+        {
+            self.portable.save(portable, domain, self.declarations.unwrap_or_default(), key.span, f, self.generation);
+        }
         let chain_out = if delta.is_invisible() {
             pass.chain
         } else {

@@ -107,5 +107,8 @@ The annotations are `timeout(ms:)`, `rate_limit(limit:, per_seconds:, by:)`, `bo
 
 ## Timeouts
 
-Tasks are cooperative, so `Timeout` cannot stop a running handler. The handler can take a `Deadline` and call
-`deadline.check()?` between steps. A late answer is replaced by 503, and what the handler already did stays done.
+A request deadline bounds socket waits (including HTTP and database connections), timers, channel receives and pool
+acquisition. A timeout produces a 503. Use `deadline.sleep(duration)?` or `deadline.receive(&channel)?` when you need
+an error rather than an early wake. Abandoned database streams are closed, not reused. A pending transaction rolls back.
+CPU-only loops must still call `deadline.check()?` between steps. Losing the client connection alone does not cancel
+a handler; a deadline cannot undo a write already committed.

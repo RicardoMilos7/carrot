@@ -249,6 +249,19 @@ impl<K: Hash + Eq, V> LazyMap<K, V> {
         &mut self.entries[i].1
     }
 
+    /// An append-only checkpoint for speculative type checking. Taking or restoring it never
+    /// decodes an existing lazy key or value.
+    pub fn checkpoint(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn discard_after(&mut self, length: usize) {
+        if self.entries.len() > length {
+            self.places.retain(|_, i| *i < length);
+            self.entries.items.truncate(length);
+        }
+    }
+
     /// Every entry, in the order they were added. The ones not made yet are made.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.entries.iter().map(|(k, v)| (k, v))

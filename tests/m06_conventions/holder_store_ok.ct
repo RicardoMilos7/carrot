@@ -1,0 +1,85 @@
+//@ run
+//@ keep-run: The incremental frontend suite checks whole programs of this shape; verify the native output too.
+//> x
+//> 0
+//> 5
+//> 2 [1, 2]
+//> [one, two]
+//> [n:hello]
+
+// Stores for the caller that stay valid: the source is not changed on the way out.
+fn first(out: &mut List<str>, list: &mut List<String>, stop: bool) {
+    if stop {
+        out.push(list[0].as_str())
+        return
+    }
+    list.clear()
+}
+
+fn length(out: &mut usize, text: &mut String) {
+    *out = text.as_str().len()
+    text.push_str("more")
+}
+
+struct Config {
+    name: String,
+}
+
+// `config` is only read through the writer, so it does not have to outlive what `add` stores.
+struct Writer {
+    config: &Config,
+    out: &mut List<str>,
+}
+
+Writer {
+    fn add(&mut self, s: str) {
+        if self.config.name.len() > 0 {
+            self.out.push(s)
+        }
+    }
+}
+
+fn write(config: &Config) {
+    let text = String.from("hello")
+    let mut out = List<str>.new()
+    let mut w = Writer { config: config, out: &mut out }
+    w.add(text.as_str())
+    println("[{}:{}]", config.name, out[0])
+}
+
+fn main() {
+    let mut list = List<String>.new()
+    list.push(String.from("x"))
+    let mut out = List<str>.new()
+    first(&mut out, &mut list, true)
+    println(out[0])
+    let mut empty = List<str>.new()
+    first(&mut empty, &mut list, false)
+    println(list.len().to_string())
+
+    let mut n: usize = 0
+    let mut text = String.from("hello")
+    length(&mut n, &mut text)
+    println(n.to_string())
+
+    // The callback keeps numbers, not views.
+    let mut words = List<String>.new()
+    words.push(String.from("a"))
+    words.push(String.from("bb"))
+    let mut sizes = List<usize>.new()
+    words.retain(|s| {
+        sizes.push(s.len())
+        true
+    })
+    println("{} {:?}", words.len(), sizes)
+
+    // An iterator hands out views of the list itself, which the closure may keep.
+    let mut names = List<String>.new()
+    names.push(String.from("one"))
+    names.push(String.from("two"))
+    let mut views = List<str>.new()
+    names.iter().for_each(|s| { views.push(s.as_str()) })
+    println("[{}, {}]", views[0], views[1])
+
+    write(&Config { name: String.from("n") })
+}

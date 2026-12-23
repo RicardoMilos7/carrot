@@ -25,7 +25,7 @@ reaches a real server on the Internet. `carrot_test_driver check_http` runs all 
   text.
 - No proxy authentication schemes beyond HTTP `CONNECT` Basic credentials or SOCKS credentials in the proxy URL (HC18),
   no cookies, no authentication schemes of the origin, no `Expect: 100-continue`, no compression (`gzip` or `deflate`
-  content or transfer codings), no upgrade (a `101` response is an error), no IPv6 literal hosts, and no
+  content or transfer codings), no upgrade (a `101` response is an error), and no
   streaming request bodies: a request body is bytes held in memory.
 
 ## HC1. URLs
@@ -33,10 +33,12 @@ reaches a real server on the Internet. `carrot_test_driver check_http` runs all 
 `Url.parse(text)` reads `scheme://host[:port][/path][?query]`. The scheme and the host are lower-cased. The scheme must be
 `http` or `https`, which have default ports 80 and 443; any other scheme is `UnsupportedScheme` ("only http and https are supported"), and a text without
 `://` is `InvalidUrl` ("the scheme is missing"). The port is 1 to 65535. A fragment (`#...`) is dropped. An empty path is
-`/`. A user name or password (`user:pw@`), an IPv6 literal (`[::1]`), an empty host, and a space or control character
+`/`. A user name or password (`user:pw@`), an empty host, and a space or control character
 (which must be percent-encoded) are `InvalidUrl`; escapes are neither decoded nor re-encoded. `to_text` writes the
 default port as nothing, `authority` is `host` or `host:port`, `target` is the path and query sent on the request line,
 and `origin` is the scheme, host, and port that decide whether two URLs are the same origin (HC12).
+
+IPv6 literals use brackets in a URL or Host header; the resolver and TLS receive the bare host. A numeric zone separator is `%25` in the URL. The client tries the system resolver’s IPv6 and IPv4 candidates in alternating family order.
 
 Tests: `tests/http/url/basic.txt`; `ftp` and userinfo in `tests/s3_http/client/src/basics.ct`; what an `https` URL does
 when it is sent is HC17.

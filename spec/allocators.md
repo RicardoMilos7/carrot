@@ -57,11 +57,29 @@ allocator in place.
 
 `Global` is a zero-sized struct in `std.alloc`. Its methods call the compiler's unsafe primitives `__try_alloc` and
 `__try_realloc`, which return null when the heap refuses (AL11), together with `__dealloc`; `__alloc` and
-`__realloc` are the panicking forms. They reach the C heap (`malloc`/`realloc`/`free`) in an ordinary build and the
-checking allocator in a `carrot test` build. A program may implement `Allocator` for its own type with an
+`__realloc` are the panicking forms. They use malloc-compatible blocks in ordinary executables and the checking allocator in a
+`carrot test` build. On 64-bit native executables, eligible sized releases and requests reuse a bounded
+cache before calling libc (AL2a). A program may implement `Allocator` for its own type with an
 ordinary impl block; the compiler does not verify the pointer arithmetic inside it, which is why those bodies
 use `unsafe`. A user allocator that reaches the OS heap by its own `extern` calls is outside the checking
 allocator's tracking.
+
+### AL2a. Bounded native small blocks
+
+On supported 64-bit native executable targets, each active thread (fiber on Windows) lazily caches
+at most four free blocks per exact size: multiples of eight from 8 through 256 bytes, plus 512, 1024,
+2048 and 4096. That is at most 47,616 payload bytes plus the slot table per participating thread.
+Large, irregular, unsized, or overflowing-bin releases go straight to libc. Blocks have no private
+header: a live block can pass through ordinary libc `realloc`/free or move between threads. The OS
+destructor drains only cached blocks at thread/fiber exit. Allocation bookkeeping failure just bypasses
+the cache. A caller still owes the exact size on deallocation.
+
+Set `CARROT_RT_NOCACHE=1` or `CARROT_RT_GUARD=1` before launch to delegate every operation to the
+ordinary allocator (guard does not add red zones; combine it with your system allocator's diagnostics).
+`CARROT_RT_SCRUB=1` clears the contents of blocks actually inserted into the cache; it is not a
+general-purpose secure-erasure API. Unset, empty, and `0` mean off. Settings are sampled once.
+Checking-allocator, sanitizer and allocation-profiling builds, WebAssembly and loadable libraries
+never install this cache. Custom `Allocator`s still receive their own requests and releases.
 
 ## AL3. Allocator-aware container types
 
@@ -319,3 +337,8 @@ Tests: `tests/profile_alloc/known_sites.ct` and `carrot_test_driver check_profil
 `E0270` (not an allocator), `E0271` (invalid type parameter default), and `E0272` (a stored-allocator container
 made with `new`) are the new diagnostics; `E0120` and `E0224` apply as they do elsewhere. The registry is
 `tests/README.md` and the user-facing reference is `docs/error-codes.md`.
+
+
+A short owned String may fit in its three-word value without using `Global`; `__alloc_count()` counts
+actual heap requests, not the number of logical String values. Explicit byte-list ownership conversions
+and growth past the inline threshold may allocate.

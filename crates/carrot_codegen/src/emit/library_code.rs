@@ -140,10 +140,17 @@ impl Selection<'_> {
 impl<'ctx> Codegen<'ctx, '_> {
     /// Finds the functions other archives define, by the lists made with them.
     pub(super) fn find_library_owned(&mut self) {
+        // The partitioner already computed the deterministic archive symbol/inline maps before
+        // launching workers. Borrow its immutable proof rather than rewalking the TIR in each unit.
+        if let Some((plan, _)) = self.partition {
+            self.library_owned = std::borrow::Cow::Borrowed(&plan.library_owned);
+            self.library_imported = std::borrow::Cow::Borrowed(&plan.library_imported);
+            return;
+        }
         if let Some((owned, imported)) =
             library_flags(self.program, self.library_code, &self.library_functions, self.import_library, self.library)
         {
-            (self.library_owned, self.library_imported) = (owned, imported);
+            (self.library_owned, self.library_imported) = (owned.into(), imported.into());
         }
     }
 
@@ -228,8 +235,8 @@ impl<'ctx> Codegen<'ctx, '_> {
         let build = self.library_code != LibraryCode::Link;
         let has_runtime = matches!(self.library_code, LibraryCode::Build { layer: 0, .. })
             && self.partition.is_none_or(|(_, unit)| unit == 0);
-        if has_runtime {
-            // The archive has the task runtime whether or not a library body uses it: a program's may.
+        if has_runtime && !carrot_tir::target::current().is_wasm() {
+            // A native archive has the task runtime whether or not a library body uses it: a program's may.
             self.rt_function("carrot_rt_thread_start")?;
         }
         if self.tasks_linked {
@@ -312,7 +319,8 @@ pub fn library_defines(program: &carrot_tir::Program, opts: &crate::Options) -> 
         .functions
         .made()
         .filter(|&(i, f)| {
-            selection.is_own_library_function(i)
+            !f.exported
+                && selection.is_own_library_function(i)
                 && reach.functions[i]
                 && !layout.signature_is_large(program, f, indirect_params)
         })
@@ -400,7 +408,9 @@ impl LayoutCache {
             Ty::Struct(a) => {
                 let fields: Vec<_> =
                     program.structs[a.id].fields.iter().map(|f| self.storage_layout(program, &f.ty)).collect();
-                Self::struct_layout(&fields)
+                let sizes: Vec<_> = fields.iter().map(|&(n, a, _)| (n, a)).collect();
+                let order = carrot_tir::record_layout::field_order(&program.structs[a.id], &sizes);
+                Self::struct_layout(&order.iter().map(|&i| fields[i]).collect::<Vec<_>>())
             }
             Ty::Enum(a) => self.enum_layout(program, a.id),
         })
@@ -429,17 +439,14 @@ impl LayoutCache {
         if let Some(&cached) = self.enums.get(&enum_id) {
             return cached;
         }
-        let ptr_size = 8u64;
         let variants = &program.enums[enum_id].variants;
-        let plain_heap =
-            |ty: &carrot_tir::Ty| matches!(ty, carrot_tir::Ty::Heap(_, alloc) if alloc.allocator_ty().is_none());
-        let is_niche = variants.len() == 2
-            && match (&variants[0].fields[..], &variants[1].fields[..]) {
-                (unit, [field]) | ([field], unit) => unit.is_empty() && plain_heap(&field.ty),
-                _ => false,
-            };
-        let layout = if is_niche {
-            (ptr_size, ptr_size, 1)
+        let layout = if let Some(niche) = carrot_tir::record_layout::enum_niche(program, enum_id, 8, &mut |ty| {
+            let (size, align, _) = self.storage_layout(program, ty);
+            (size, align)
+        }) {
+            let fields: Vec<_> =
+                variants[niche.payload].fields.iter().map(|f| self.storage_layout(program, &f.ty)).collect();
+            Self::struct_layout(&fields)
         } else {
             let mut size = 0u64;
             let mut align = 1u64;

@@ -182,6 +182,27 @@ bench binaries and nothing else.
 | Filters, `--exact`, `--skip`, the filtered-out count | `carrot_test_driver check_bench` |
 | `-p`, `--workspace`, dependency benches | `carrot_test_driver check_bench` |
 | Failure: a panicking bench, a timeout, a compile error | `carrot_test_driver check_bench` |
+| A new allocation fails a counter baseline even within timing noise; ordinary IR contains no counting hooks | `carrot_test_driver check_bench`, `bench_runner` unit tests |
 | Baselines: save, compare, regression, missing, versions | `carrot_test_driver check_bench`, unit tests in `bench_runner.rs` |
 | `--profile-time` | `carrot_test_driver check_bench` |
 | `carrot fmt` lays out bench items | `tests/fmt/exprs` (golden), `carrot_test_driver check_fmt` |
+
+### Separate, one-iteration operation probe (#2036)
+
+`carrot bench --metrics` keeps the timed binary unchanged and builds a separate instrumented executable.
+Each selected bench is timed normally, then invoked once in a fresh process for its allocation, requested-byte,
+and nonempty compiler buffer-copy counts. Budgets have the same inclusive per-invocation meaning as for
+`carrot test`. JSON exposes unavailable metrics, including retired instructions on unsupported hosts, as
+`null`, never zero. Measurements describe Carrot runtime requests, not allocator internals or foreign code.
+
+On native Linux x86-64/ARM64 the operation probe also tries the kernel hardware instructions event.
+It opens a disabled, close-on-exec counter for the calling thread only, excludes kernel and hypervisor
+instructions, enables it at the invocation boundary, then disables/reads/closes it on return. This count
+includes instrumentation in the probe, not setup or warmup; compare like profiles, machines and toolchains.
+Denied, unscheduled, incomplete, or multiplexed samples are unavailable rather than extrapolated.
+Counter-bearing baselines enable the probe on comparison. The JSON `metric_changes` lists differences;
+`--fail-on-regression N` checks count increases separately from timing noise, including zero-to-nonzero
+regressions. Only hardware counts available in both runs can be compared. A counter-bearing baseline
+uses the same `metrics` object as a `bench_finished` event: `heap_allocs`, `heap_bytes`,
+`buffer_copies`, and `retired_instructions` (an unsigned integer, or JSON `null` if unavailable).
+Older baselines with no hardware field remain readable; a timing-only baseline has no `metrics` object.

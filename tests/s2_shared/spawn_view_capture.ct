@@ -1,0 +1,9 @@
+//@ compile-fail
+
+// The error is at the call that passes the closure and names the capture, not inside `std.task`.
+fn main() {
+    let text = String.from("abc")
+    let view = text.as_str()
+    let length = task.spawn(|| view.len()) //~ E0171
+    println(length.join().to_string())
+}

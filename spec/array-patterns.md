@@ -32,7 +32,8 @@ every length of at least the number of named elements, and a rest that matches z
 `[..]` matches every slice. Tests: `array_patterns/unit/src/slice_match.ct` (test), `unit/src/slice_rest_zero.ct` (test).
 
 **AP6 Named rest.** `..name` binds the rest. On a slice it binds a view `[T]` of the elements the pattern does not name,
-in order: a view is second-class (`spec/memory-rules.md`, SC2), so it may not be stored or returned. On an array it binds
+in order. This view may be retained in an ordinary holder or returned when its source outlives that use
+(`spec/memory-rules.md`, SC2 and RT1–RT5); binding a rest does not copy or extend the element storage. On an array it binds
 an array `[T; n - k]` of those elements, moved or copied out (AP9). A named rest in a tuple or tuple-variant pattern is
 E0016: tuples have no rest binding. Tests: `array_patterns/unit/src/slice_rest_view.ct` (test), `array_patterns/unit/src/array_rest.ct`
 (test), `array_patterns/named_rest_in_tuple` (E0016).

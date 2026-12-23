@@ -300,8 +300,8 @@ FormatDisplay : Display {
     }
 }
 
-// A lazy chain borrows its source: its iterator types carry the source's view type, so a chain is second-class
-// (memory-rules SC2/SC3) and cannot be stored in a field or a collection.
+// A lazy chain borrows its source: its iterator types carry the source's view type, so a chain carries source loans
+// (memory-rules SC1–SC3). Borrowing closures in a chain also follow CL3.
 
 /// A stateful iterator. `next` borrows the iterator exclusively and advances it.
 ///
@@ -2193,8 +2193,8 @@ interface Iterator<T> {
         C.from_iter(self)
     }
 
-    /// Collects the remaining items into a list. A chain over borrowed items produces a second-class list of
-    /// views, which cannot be stored; clone the items first to get an owned list. This is how a lazy chain gives
+    /// Collects the remaining items into a list. A chain over borrowed items produces a list of views
+    /// that retains the source loans; clone the items first to get a list independent of the source. This is how a lazy chain gives
     /// an eager list: `xs.map(f).to_list()` (`spec/iterators.md`, IT10).
     ///
     /// ```

@@ -13,6 +13,12 @@ use carrot_diag::{Diagnostics, FileId, Span};
 
 /// Appends the impl block of every struct and enum that derives `Debug`, `Serialize`, or `Deserialize`.
 pub fn expand_derives(file: &mut File, id: FileId, diags: &mut Diagnostics) {
+    expand_with(file, diags, &mut |text, span| parse_generated(id, text, span).0)
+}
+
+/// Validation still runs at the declaration's current source spans. Only the pure parse of the
+/// generated impl source may be served by the caller's memo.
+pub(crate) fn expand_with(file: &mut File, diags: &mut Diagnostics, parse: &mut dyn FnMut(&str, Span) -> File) {
     let mut generated: Vec<(String, Span)> = Vec::new();
     for item in &file.items {
         match item {
@@ -58,18 +64,22 @@ pub fn expand_derives(file: &mut File, id: FileId, diags: &mut Diagnostics) {
         }
     }
     for (text, span) in generated {
-        // The generated text is lexed and parsed like a file of its own; only its spans are replaced, so that
-        // they point into the real file.
-        let mut scratch = Diagnostics::default();
-        let mut lexed = lex(id, &text, &mut scratch);
-        for token in &mut lexed.tokens {
-            token.span = span;
-        }
-        let mut parsed = parse_file(id, lexed, &mut scratch);
-        crate::spans::map_spans(&mut parsed, &mut |s| *s = span);
-        debug_assert!(!scratch.has_errors(), "generated impl does not parse:\n{text}");
-        file.items.append(&mut parsed.items);
+        file.items.append(&mut parse(&text, span).items);
     }
+}
+
+/// Parse a built-in derive's generated code at the use site, returning whether it is cacheable.
+/// Everywhere else in the frontend this is just a hand-written implementation at that span.
+pub fn parse_generated(id: FileId, text: &str, span: Span) -> (File, bool) {
+    let mut scratch = Diagnostics::default();
+    let mut lexed = lex(id, text, &mut scratch);
+    for token in &mut lexed.tokens {
+        token.span = span;
+    }
+    let mut parsed = parse_file(id, lexed, &mut scratch);
+    crate::spans::map_spans(&mut parsed, &mut |s| *s = span);
+    debug_assert!(!scratch.has_errors(), "generated impl does not parse:\n{text}");
+    (parsed, scratch.is_empty())
 }
 
 /// The span of the derive named `name` in a declaration's `: A, B` list, if it is there.

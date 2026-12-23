@@ -12,6 +12,7 @@ pub mod place;
 pub mod profile;
 pub mod program;
 pub mod query;
+pub mod record_layout;
 pub mod simd;
 pub mod target;
 pub mod tree;

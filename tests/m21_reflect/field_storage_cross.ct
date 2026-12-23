@@ -1,0 +1,47 @@
+//@ carrot-test passed=2 failed=0
+// These assertions also run through the interpreter and the 32-bit WebAssembly test runner.
+struct Quad : Clone, Eq, Ord, Hash {
+    a: u8,
+    b: u64,
+    c: u8,
+    d: u16,
+}
+struct Hold {
+    header: u8,
+    owner: Heap<i32>,
+    tail: u8,
+}
+enum MaybeHold {
+    Absent,
+    Value(Hold),
+}
+fn read_hold(x: &MaybeHold): i32 {
+    match *x {
+        MaybeHold.Absent => 0,
+        MaybeHold.Value(h) => *h.owner + (h.header as i32) + (h.tail as i32),
+    }
+}
+test "field indices are logical but offsets include the padding of the target" {
+    let v = Quad { d: 1025, b: 75032, c: 4, a: 2 }
+    let same = v.clone()
+    assert(same == v)?
+    assert_eq(same.hash(), v.hash())?
+    assert_eq(v.b, 75032 as u64)?
+    assert_eq(Quad.size(), 16 as usize)?
+    assert_eq(Quad.align(), u64.align())?
+    let fs = Quad.fields
+    assert_eq(fs[0].index, 0 as usize)?
+    assert_eq(fs[1].offset, 0 as usize)?
+    assert_eq(fs[3].offset, 8 as usize)?
+}
+test "a non-leading owner carries its niche through the compacted record" {
+    let w = usize.size()
+    assert_eq(Hold.size(), 2 * w)?
+    assert_eq(MaybeHold.size(), Hold.size())?
+    let full = MaybeHold.Value(Hold { header: 1, owner: Heap.new(39), tail: 2 })
+    let mut list = List<MaybeHold>.new()
+    list.push(full)
+    list.push(MaybeHold.Absent)
+    assert_eq(read_hold(&list[0]), 42)?
+    assert_eq(read_hold(&list[1]), 0)?
+}

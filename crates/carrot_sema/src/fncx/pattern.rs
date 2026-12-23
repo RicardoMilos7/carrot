@@ -26,7 +26,23 @@ impl FnCx<'_> {
         mutable: bool,
         owned: bool,
     ) -> (LocalId, BindMode) {
-        let mode = self.bind_mode(ty, owned);
+        let mut mode = self.bind_mode(ty, owned);
+        if mutable && mode == BindMode::View && *ty != Ty::Error {
+            if self.globals.is_copy(ty) {
+                // `mut` asks for a variable of its own, and a Copy part gives one without moving anything (MV8).
+                mode = BindMode::Copy;
+            } else if !self.scrutinee_mutable {
+                let message =
+                    format!("`{0}` cannot be `mut`: the matched value is only borrowed for reading", name.name);
+                let d = self.diags.error(Code::IMMUTABLE, name.span, message);
+                d.label(name.span, "this would be a writable view of a read-only value");
+                d.note(name.span, "spec/memory-rules.md, MV8: a binding from a borrowed value is a view of it");
+                d.help(format!(
+                    "to change the matched value, borrow it with `&mut`; to change a copy, bind `{0}` and clone it",
+                    name.name
+                ));
+            }
+        }
         let existing = self
             .or_frames
             .iter()
@@ -87,7 +103,15 @@ impl FnCx<'_> {
     /// [`Self::pattern`] for a pattern that matches the value of `written`. From edition 2027 a parameter that borrows is
     /// a reference, and a pattern does not see through one, so a pattern that names a variant or a struct against a
     /// reference is E0003; the one fix is to match on the referent, `*written` (`spec/reference-parameters.md`, BP13).
-    pub(super) fn pattern_on(&mut self, p: &ast::Pattern, written: &ast::Expr, ty: &Ty, owned: bool) -> Pat {
+    pub(super) fn pattern_on(
+        &mut self,
+        p: &ast::Pattern,
+        written: &ast::Expr,
+        scrutinee: &tir::Expr,
+        owned: bool,
+    ) -> Pat {
+        let ty = &scrutinee.ty;
+        self.scrutinee_mutable = self.place_mutable(scrutinee);
         let before = self.diags.len();
         let pat = self.pattern(p, ty, owned);
         if self.diags.len() > before
@@ -520,6 +544,9 @@ impl FnCx<'_> {
             Some(k) => Ty::Array(Box::new(elem.clone()), k),
             None => Ty::Slice(Box::new(elem.clone())),
         };
+        // Even a by-value slice owns only its descriptor. A destructuring let, just like
+        // a match, reads its elements through a borrow; it never moves out their contents (AP9).
+        let owned = owned && length.is_some();
         let prefix: Vec<Pat> = prefix_elems.iter().map(|e| self.sub_pattern(Some(e), &elem, owned)).collect();
         let rest_pat = rest.map(|r| match &elems[r].kind {
             P::Rest(Some(name)) => {

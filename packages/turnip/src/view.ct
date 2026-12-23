@@ -2,7 +2,6 @@
 // the application is built, and renders a `View` with the values every page shares. A view is rendered right after the
 // handler returns it, so the layers see the finished body.
 
-use std.marker.{Send, Sync}
 use std.serialize.Serialize
 use std.sync.RwLock
 
@@ -166,7 +165,7 @@ enum Later {
 
 priv struct Share {
     name: String,
-    value: Shared<Fn(&Request): Option<Value>>,
+    value: Shared<Fn(&Request): Option<Value> + Send + Sync>,
 }
 
 /// The templates of an application and what its pages share. Give it to `App.views`.
@@ -243,7 +242,7 @@ Views {
     ///     Option.Some(template.Value.str(req.path()))
     /// })
     /// ```
-    fn share(self, name: str, value: Fn(&Request): Option<Value>): Views {
+    fn share(self, name: str, value: Fn(&Request): Option<Value> + Send + Sync): Views {
         let mut out = self
         out.shares.push(Share { name: name.to_string(), value: Shared.new(value) })
         out
@@ -287,9 +286,6 @@ priv struct Cell {
     loaded: Loaded,
 }
 
-unsafe Cell : Send {}
-unsafe Cell : Sync {}
-
 priv struct Routes {
     names: List<(String, String)>,
 }
@@ -303,9 +299,6 @@ struct ViewEngine {
     priv assets: Option<StaticFiles>,
     priv asset_prefix: String,
 }
-
-unsafe ViewEngine : Send {}
-unsafe ViewEngine : Sync {}
 
 priv fn read_sources(dir: str): Result<List<(String, String)>, String> {
     let names = match fs.walk(dir) {

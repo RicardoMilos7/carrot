@@ -295,6 +295,29 @@ fn unquote(raw: &str) -> String {
     if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') { s[1..s.len() - 1].to_string() } else { s.to_string() }
 }
 
+fn find_closing_paren(s: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escape = false;
+    for (idx, ch) in s.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == ')' && !in_quotes {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 fn parse_comment(body: &str, lo: usize, hi: usize, out: &mut Vec<Comment>) {
     // `///` doc comments carry one more slash.
     let body = body.trim_start_matches('/').trim();
@@ -313,7 +336,7 @@ fn parse_comment(body: &str, lo: usize, hi: usize, out: &mut Vec<Comment>) {
     };
     let rest = rest.trim_start();
     let Some(rest) = rest.strip_prefix('(') else { return };
-    let Some(close) = rest.rfind(')') else { return };
+    let Some(close) = find_closing_paren(rest) else { return };
     let mut lints = Vec::new();
     let mut reason = None;
     let mut until = None;
@@ -541,5 +564,12 @@ mod tests {
         s.report_expectations("0.11.0", &mut d);
         assert_eq!(d.len(), 1);
         assert!(d.iter().next().unwrap().message.contains("outer"));
+
+        // Trailing explanatory prose with parentheses after `allow(...)` must not confuse the parser.
+        let src_note =
+            "fn f() {\n    // lint: allow(unused_mut): calling FnMut needs mut (#1158)\n    let mut x = 1\n}\n";
+        let (mut s, d) = rules(src_note);
+        assert!(d.is_empty(), "unexpected diagnostics: {:?}", d.iter().map(|x| &x.message).collect::<Vec<_>>());
+        assert!(s.covers(Lint::UnusedMut, at(src_note, "let mut x")));
     }
 }

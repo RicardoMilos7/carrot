@@ -96,6 +96,16 @@ parameter, a `mut` parameter, behind a reference), bindings are views of the par
 mutable for a `mut` place; nothing moves. A binding from a borrowed scrutinee is a read-only place used like a plain
 value, with no `&` written: reading it, passing it to a read-only parameter, and taking fields of it work; assigning
 to it is E0005 and moving out of it is E0101. A binding is dropped at the end of its arm.
+A binding of a Copy part, `mut` or not, has the value the part had when the pattern matched: a later write to the
+matched value does not change it, and a write to a `mut` one leaves the matched value alone. The one exception is a part
+whose view leaves the arm (`Option.Some(x) => Option.Some(&x)`): the view is of the matched value, so the binding
+borrows it like a non-Copy one.
+A `mut` binding of a non-Copy part is a writable view of the matched value: it needs a `mut` place, and on a
+read-only one the binding itself is E0005.
+A view borrows the part it was bound to, shared or, for a `mut` binding, exclusively, and holds the loan until the last
+use of the binding and of every view made from it (RF2). Writing to, moving, or replacing that part in between is E0111.
+A field of a struct or a tuple is a part of its own; a payload borrows its whole enum, and an element borrows the field
+that owns its collection.
 A temporary scrutinee is moved into a compiler-made local of the same statement, so its untouched parts still drop
 once and a failed guard restores the parts an earlier arm bound.
 An or-pattern whose alternatives bind the same name (`spec/grammar.md`, rule 7.3) binds it once: only the alternative
@@ -107,6 +117,8 @@ Tests: `m05_ownership/unit/src/match_moves_owned_scrutinee`, `m05_ownership/matc
 `m05_ownership/unit/src/match_temporary_fields_drop`, `m05_ownership/unit/src/match_guard_temporary`,
 `m05_ownership/unit/src/match_guard_temporary_fields`, `m05_ownership/unit/src/match_heap_pointee_partial`,
 `m06_conventions/unit/src/match_borrowed_binding`, `m05_ownership/match_borrowed_binding_readonly`,
+`m06_conventions/unit/src/mut_binding_view`, `m06_conventions/mut_binding_of_readonly_value` (E0005),
+`m06_conventions/unit/src/pattern_copy_part`, `m06_conventions/pattern_view_borrows_scrutinee` (E0111), `m06_conventions/unit/src/pattern_view_loan_ends`,
 `m07_generics/unit/src/generic_stack`.
 
 **MV9 Block values.** The value of a block, an `if`, or a `match` (including the one a `?` lowers to) is an owned
@@ -217,9 +229,12 @@ operand that is a reference to an integer, a float, `bool`, or `char` through th
 (`a + b` for `a: &i32`; `operators.md` OP15, issue #1249); a write through a reference is always spelled `*r`.
 Tests: `m06_conventions/unit/src/references_basic`.
 
-**RF2 Liveness.** A borrow is live from where it is created to the last use of the reference or of any value derived
-from it. It is not tied to a scope. Stage 0 computes liveness per top-level statement, so a use anywhere inside a loop
-keeps the loan live for the whole loop; that is conservative, not a full CFG analysis.
+**RF2 Liveness.** A named reference or other view holder is live from its definition to its last reachable
+use, including its use through another holder, an evaluated argument, or an observing destructor.
+The checker solves liveness on the body's operation control-flow graph: branches join, a loop has a
+backedge, and labelled or early exits target their own successor. A new loan stored near the bottom
+of a loop can therefore conflict with an access near the beginning of a later iteration.
+Tests: `holder_cfg_last_use`, `holder_loop_carried` in `tests/m06_conventions`.
 For a plain boolean `if` whose condition consists only of known built-in reads, views, and scalar predicates,
 a temporary loan created in the condition and held by no binding or task ends once the **whole** condition
 has been evaluated, before either branch. This also applies to such an `if` inside a loop; it changes
@@ -253,19 +268,29 @@ Tests: `m06_conventions/unit/src/borrow_ends_at_last_use`, `m06_conventions/unit
 `m06_conventions/unit/src/shared_map_lookup`, `m06_conventions/shared_map_lookup_conflicts`,
 `m06_conventions/unit/src/loop_bool_block_loan`, `m06_conventions/loop_bool_block_loan_conflicts`.
 
+**RF2a Stored views.** A store of a view into a field, tuple element, indexed element, or via a mutable
+reference transfers the source loans to the destination place, just as a whole-local assignment does.
+A partial overwrite must not release loans still carried by siblings, other copies, or a possible alias.
+See `holder_field`, `holder_tuple`, `holder_index`, and `holder_deref` in `tests/m06_conventions`.
+
 **RF3 Conflicts.** While a shared borrow of `P` is live, an overlapping place may not be assigned, moved, borrowed with `&mut`,
 or passed as `mut`. While a mutable borrow of `P` is live, an overlapping place may not be read, assigned, borrowed, or moved
 at all. Violation: E0111, reported at the conflicting access.
+A view read through a shared view (`self.text[0..n]` of a `str` field) borrows what that one views, not the place that holds
+it, so `self.text = self.text[n..]` is allowed while the first is live (`m06_conventions/unit/src/view_field_moves_on`).
 For an explicit shared borrow through a single built-in index of an owned array or a standard Global-allocated
 List field, the loan keeps the owning container field prefix. This permits writes to a direct sibling field
-while the borrow is still live. The path still stops before the index: different elements and fields of
-indexed elements are not treated as distinct. The exception does not apply to compiler-synthesized borrows
+while the borrow is still live, including calls proved to write only that sibling (RF5b). Replacing the
+whole receiver still conflicts. The path still stops before the index: different elements and fields of
+indexed elements are not treated as distinct. An access to an element of such a field keeps the field prefix too, so
+`self.items[i].hits += 1` is allowed while `&mut self.text` is live. The exception does not apply to compiler-synthesized borrows
 (such as repeated positional format arguments) or through stored references, slices, heap or raw dereferences,
 or user-defined indexing. Whole-owner and same-container conflicts, index-expression checks and the separate
 EX1 call-argument check are unchanged.
 Tests: `write_while_borrowed`, `two_mut_refs`, `shared_and_mut_ref`, `move_while_borrowed`, `derived_borrow_keeps_arg_borrowed`
 (all in `m06_conventions`).
-Also `edition2027/unit/src/indexed_owned_field_loans` and `edition2027/indexed_loan_conflicts`.
+Also `edition2027/unit/src/indexed_owned_field_loans`, `edition2027/indexed_loan_conflicts`,
+`m06_conventions/unit/src/indexed_access_beside_field_loan`, and `m06_conventions/indexed_access_conflicts` (E0111).
 
 **RF4 Copying.** `&T`, `str`, `[T]`, and `CPtr<T>` are Copy without deriving anything: reading one copies it, and it
 stays usable. `&mut T` is not: assigning it to another local without a type (`let b = a`), returning it, or storing
@@ -283,6 +308,43 @@ validity (US).
 Tests: `m06_conventions/unit/src/return_ref_single_source` (`*first_mut(mut p) = 9`), `derived_borrow_keeps_arg_borrowed`,
 `m08_modules/c_out_parameter`.
 
+**RF5a Out parameters.** A call that can store an argument's views into a mutable holder transfers their
+loans to the caller's destination; this includes method receivers. An unrelated mutable scalar or collection
+that cannot contain the source view does not retain its loans. Return and store provenance are independent: when a wrapper
+copies an argument's existing view into a caller-provided destination, it transfers the view's source,
+not the argument's own slot. A direct reference to the argument's storage still borrows that storage.
+A scalar result does not change either rule (e.g. advancing a `cycle` of a borrowed iterator).
+Tests: `holder_setter`, `holder_generic_put`, `holder_put`, `holder_call_scope`, `m24_stdlib/iter_cycle_view_chains`.
+
+The destination is the storage the view ends up in, not only the argument. A closure passed as the argument, written
+there or kept in a variable, stores into the places it captured exclusively; a value that holds a `&mut` stores into the
+place the reference points to. Those places keep the loans after the closure or the value is gone.
+
+The callee has the other half of the rule. A view it stored for its caller, through an exclusive parameter, a field of
+one, a callback, or a value made from one of these, can be read after it returns. So the loan is live from the store
+to the end of the function, on every path that goes on from the store, and changing, moving, or dropping the source
+there is E0111. A path that returned before is not affected. Slicing a `str` or slice copies out of the view, so only
+the storage it points to stays borrowed for the caller, not the place that held it.
+Tests: `holder_store_ok` (run); errors: `holder_callback_literal`, `holder_writer_field`, `holder_closure_push`,
+`holder_callee_changes_source`.
+
+**RF5c A callback that keeps its argument.** A callee that borrows a parameter exclusively may drop or move what is in
+it as soon as a callback returns, possibly in `unsafe` code the check does not see (`List.retain`, `Map.retain`). So a
+closure that stores its view argument cannot be passed to a function that calls it with a view of such a parameter's own
+storage (RT6). This is E0123, reported at the closure where it is written, also when it reaches the callee through other
+generic functions. The same holds when the callee calls it with a view of its own local (`List.sort_by_key`, which holds
+an element while it finds its place). A closure that keeps only owned data is accepted, and so is one given views of a shared
+parameter or views held by an iterator (`xs.iter().for_each(...)`), whose source stays borrowed by RF5a.
+Tests: `holder_callback_exclusive`, `holder_callback_callee_local`.
+
+**RF5b Disjoint aggregate fields at a call.** A checked function summarizes reads and writes
+through an exclusive aggregate parameter as field prefixes, including the effects of its callees.
+A shared loan conflicts only with overlapping writes; an exclusive loan also conflicts with reads.
+Unknown access or indexing conservatively covers the whole place, and reading a raw pointer field counts as a write,
+because the callee can write through it. The summary is part of the checked
+interface, so editing only a setter body can require rechecking its unchanged callers.
+Tests: `holder_mutation_sibling`, `holder_mutation_overlap`, `raw_pointer_write_while_viewed`; query tests in `projected_view_stores`.
+
 **RF6 Reference parameters.** A parameter of type `&T` or `&mut T` is allowed. The call site passes `&x` or `&mut x`, with no `mut` marker. Inside the
 callee it is a reference like any other.
 Test: `m06_conventions/unit/src/reference_parameters`.
@@ -294,27 +356,23 @@ comes from. The compiler infers an *origin set* for each returned expression by 
 `p.a` or `xs[i]` has origin `p` or `xs`; `s[0..i]` has origin `s`; calling a function with a second-class result gives that
 call's origins mapped back to its arguments; `if` and `match` give the union of their branches.
 
-**RT1** The union of origins over all returned expressions must contain **exactly one parameter**, or be empty with every
-returned expression static (RT4).
+**RT1** The inferred origin set is the union of possible parameter origins of all returned values.
+Static sources add no parameter.
 
 **RT2** An origin must be a read-only, `mut`, or reference/view-typed parameter. An `own` parameter, a local, or a temporary is dropped at return,
 so a result derived from one is E0122, reported at the returned expression.
 
-**RT3** Two or more origin parameters is E0121, reported at the function signature, unless the result is a tuple or an
-instance of a struct or enum (RT3a): a result that is a view (`&T`, `&mut T`, `str`, `[T]`) or a built-in wrapper of one
-(`Option<&T>`, `Result`, an array, a list) derives from exactly one parameter.
+**RT3 Multiple possible origins.** A view may come from any of several parameters. The signature
+stores this inferred set even for a single reference or `str`, not just for aggregates. A caller
+keeps **every** possible source borrowed while the returned value or a derived holder is live. No
+runtime origin tag, lifetime parameter, or other new syntax is needed. A view of a local or
+temporary is still rejected (RT2). This supersedes the older single-source restriction.
 
-**RT3a Several origins in an aggregate.** A result that is a tuple, or an instance of a generic struct or enum, that
-holds views (`(&i32, &i32)`, `Pair<&i32, &i32>`, a chain such as `ZipIter<[i32], i32, [i32], i32>`) may derive from several
-parameters. The signature's return origin is then the set of those parameters (`Signature.ret_origins`), a call's
-result takes the union of the storage of the matching arguments, and the borrow checker keeps every one of them
-borrowed while the result is live (RF5): writing or moving any source is E0111 or E0100. The reason for the
-asymmetry with RT3 is that a result that is a single view would force a caller to guess which source it came from,
-while an aggregate that holds several views is exactly their union. An origin that is a local or a temporary is still
-E0122 (RT2).
-Tests: `m06_conventions/unit/src/return_aggregate_two_sources` (run); errors: `return_aggregate_two_sources_borrow`,
-`return_aggregate_first_source_borrow` (E0111), `return_option_ref_two_sources` (E0121);
-`std/src/iter.ct` (the chains), `m24_stdlib/iter_chain_while_mutating_second`, `m24_stdlib/iter_zip_while_mutating_first`.
+**RT3a Aggregate results.** The same rule applies to any view-bearing result, for example a tuple,
+an option, or an iterator that retains several sources. Tests: `return_ref_two_sources`,
+`return_str_two_sources`, `return_option_ref_two_sources`, `holder_multi_origin_conflicts`,
+`return_aggregate_first_source_borrow` and `return_aggregate_two_sources_borrow` in
+`tests/m06_conventions`.
 
 **RT4 Static.** String literals are static views. A literal can be returned from any function, whatever its parameters,
 in any returned expression: a tail expression, `return`, a block, an `if` branch, or a `match` arm. The same holds for
@@ -324,7 +382,7 @@ not have type `[u8]`, E0221). No other expression is static in stage 0: a view o
 RT1-RT3, and `&` of a constant is E0003 because a constant is not a place.
 Tests: `m06_conventions/unit/src/return_literal_ok`, `m06_conventions/unit/src/static_literals`, `const_is_not_a_place`, `m06_conventions/unit/src/return_ref_single_source`,
 `m06_conventions/unit/src/str_views`, `m06_conventions/unit/src/slice_views`, `m06_conventions/unit/src/option_of_reference_ok`, `m21_reflect/embed_slice`;
-errors: `return_ref_two_sources`, `return_str_two_sources` (E0121), `return_ref_to_local`, `return_view_of_local_string`,
+errors: `return_ref_to_local`, `return_view_of_local_string`,
 `return_ref_from_own_param` (E0122).
 
 **RT5 View lifetime in a local.** A value of a second-class type stored in a local (`let`, an assignment, or a
@@ -338,6 +396,11 @@ again, and its bindings and temporaries end with that pass (`spec/grammar.md`, r
 Tests: `m06_conventions/unit/src/view_lifetime_ok`, `m06_conventions/unit/src/view_of_earlier_local_ok`;
 errors: `view_outlives_temporary`, `view_outlives_inner_local`, `view_outlives_string` (all in `m06_conventions`,
 E0123).
+
+RT5 also applies to a write into a holder's sub-place or its referent. The owning place, not the lexical
+scope of the assignment or its short-lived reference, determines the required lifetime. A write through a
+caller-provided out parameter cannot retain a callee-local or temporary; storing a caller-provided view is
+permitted because RF5a transfers its loans. Tests: `holder_field_scope`, `holder_caller_escape`.
 
 **RT6 Views through a held view (issue #1130).** A parameter whose type is second-class holds views of other
 storage: a struct generic over its source (`Chars<str>`, `DequeIter<&Deque<i32>, i32>`, SC3) is passed by reference,
@@ -357,6 +420,10 @@ parameters (`Signature.ret_through`), and a call of it borrows what the argument
   get the rule for one (`unsafe IterMut<&mut List<T, A>>: Iterator<&mut T> { ... }`): `unsafe` is the promise that
   every item is a different element (US). Any other mutable result borrows its argument exclusively, as before, so an
   iterator without the promise is *lending*: its item must be dead before the next `next`.
+
+Pattern bindings distinguish these two cases too. Matching a field already containing a `str` yields its
+held view; calling `.as_str()` on a matched owned `String` field borrows the aggregate's storage.
+See `holder_pattern_through` and `holder_pattern_storage` in `tests/m06_conventions`.
 
 A view that reaches its parameter's own storage keeps the plain rule (RF5): the call borrows the argument. RT2, RT5,
 and the conflict rules apply unchanged to the loans the result holds.
@@ -400,26 +467,33 @@ place (E0113) and `into_iter` moves the collection (E0100); a chain is second-cl
 
 ## 8. Second-class types (SC)
 
-**SC1** A second-class value may be a local, a parameter, a return value, or a temporary. It cannot be stored.
-`CPtr<T>` is not second-class: it is a plain `Copy` value that may be stored, with `unsafe` (US) making every
-use of it unsafe; `CStr` is an alias for `CPtr<CChar>` (`stdlib.md`, issue #83).
+These rules supersede the former no-stored-views decision (#1413/#1074).
 
-**SC2 Forbidden positions (E0120).** A second-class type may not appear as: a struct field type, an enum payload type, a type argument
-of a stored-container type (`List`, `Map`, `Heap`, `Shared`, and the user generics that need a first-class parameter), a `const`
-type. Tuples, arrays, `Option`, and `Result` inherit second-class-ness from their parts and may hold them as locals.
+Dynamic interface calls and closures accept no unchecked escape hatch: a mutable captured holder or
+view-bearing out parameter conservatively retains other borrowed arguments if no concrete callee summary
+is available. A separately typed numerical container cannot retain a text view (RF5a). A wrapper that
+only invokes a captured, concrete callback inherits its checked retention effect: counting sort-key calls
+does not retain an element, but forwarding an argument to a callback that saves it still does.
+Tests: `holder_closure_capture`, `holder_closure_explicit`, `holder_dynamic_put`,
+`holder_callback_composition`, `holder_callback_composition_retains`.
 
-**SC3 Propagation.** A generic type instantiated with a second-class type is second-class. The check is applied
-at the forbidden positions above, so `Option<&i32>` is accepted as a local and rejected as a field. The same holds
-for a user generic (`Wrapper<&i32>`), and its own field may hold the view: the instance is what becomes second-class,
-so the field declaration is not itself E0120. The rule, then, is that a view cannot escape the function that borrowed
-it (RT, RF5), not that a struct can never hold a view: a struct generic over its source holds the view in a field and
-its instance stays second-class. A field whose declared type is a concrete view (`text: str`) is still E0120 (SC2).
-The standard library's `Chars<S>` is
-written this way (`struct Chars<S> { text: S, ... }`, `str.chars(self): Chars<str>`, issue #1083), as are the adapter
-instances over slices (`ZipIter<[i32], i32, [i32], i32>`).
-Tests: `ref_in_struct_field`, `ref_in_enum_variant`, `ref_in_collection`, `str_in_struct_field`, `option_ref_in_struct_field`
-(E0120); `option_of_reference_ok`, `m07_generics/view_instance_in_field` (E0120), `m07_generics/unit/src/view_instance_local`;
-`m13_iterators/chars_field` (E0120), `chars_escape` (E0122), `chars_mutate` (E0111), `m13_iterators/unit/src/chars_return.ct`.
+**SC1** A view (`&T`, `&mut T`, `str`, or a slice) may be a local, parameter, result, or a field of an
+ordinary Carrot struct or enum. Storing a view stores its origin; it never converts the view to ownership.
+
+**SC2 Restricted positions (E0120).** C-layout structs and unions, shared or concurrent storage that can
+outlive its caller, and allocators cannot retain a borrowed value. A raw `CPtr<T>` is a plain `Copy` value;
+dereferencing it still requires `unsafe`. `CStr` is an alias for `CPtr<CChar>` (`stdlib.md`, issue #83).
+
+**SC3 Propagation.** Tuples, arrays, `Option`, `Result`, ordinary `List`/`Map`/`Heap`, and user structs/enums carry the origins of the values
+they contain, transitively through fields, aliases, and generic arguments. For example, `struct Cursor { text:
+str, offset: usize }` requires neither an explicit lifetime nor a dummy type parameter. Returning a Cursor
+constructed from a local String is E0122; changing that String while its Cursor is still used is E0111.
+Views are checked by the compiler and add no runtime generation, flag, or owner pointer.
+
+Conformance: `m06_conventions/holder_{concrete_escape,concrete_conflict,collection_escape,collection_mutation,observing_drop}`
+reject invalid escapes or overlaps; `ref_in_struct_field`, `ref_in_enum_variant`, and `ref_in_collection` run without
+copying their sources. Lending a slice of a local array or list is still forbidden even when its elements all
+contain static views: the elements and the storage holding them are distinct origins (RT6).
 
 ## 9. Drop (DR)
 
@@ -537,22 +611,28 @@ closure captures from the closure that encloses it, so a capture chain is allowe
 and `let`/pattern bindings are not captures. Using an unknown name is E0002 as usual.
 
 **CL2 Capture mode.** A closure captures by **borrow** when it is used where it does not have to outlive its
-definition: a local binding without a written closure type, an argument to a read-only or `mut` parameter, a call's
+definition: a local used only for calling/borrowing, an argument to a generic `Fn` or `FnMut` parameter, a call's
 callee, or a temporary. It captures by **move** when the context stores or returns it: a `let`/assignment with a
 written `Fn(...)` type, a struct or enum field, an array, tuple, `List`, or `Map` element with a known element type, a
 `return` expression, an `own` parameter, or any parameter whose type is a closure interface. In short, an owned
-closure type in an expected position selects move captures; otherwise captures borrow.
+closure type in an expected position or a generic `FnOnce` bound selects move captures; otherwise captures borrow.
+For an unannotated local, **any** such use in the same function (including an alias, a branch, or a nested
+capturing closure) selects owning captures at the original literal. Captures are taken when the literal is
+evaluated; they do not wait until this later use. The concrete closure retains its marker evidence (SH4).
 
 **CL3 Borrow captures.** A borrow capture is shared (`&T`) unless the body writes the captured place (an assignment,
 `&mut`, a `mut` argument, a mutating method, `swap`, or `replace`), in which case it is mutable (`&mut T`). Mutating
 a capture requires the captured binding to be mutable where it is declared. A closure with at least one borrow
 capture is **second-class** (SC2), and so is a closure that moves a second-class value (`str`, `&T`, a slice, or an
 aggregate containing one) into its record: that value still points at storage the closure does not own. A
-second-class closure may be a local, a parameter, a temporary, or an argument, but it cannot be stored in a field,
+second-class closure, including a stored closure whose moved-in capture still points into another frame, may be a local, a parameter, a temporary, or an argument, but it cannot be stored in a field,
 variant, or collection (E0120), and it cannot be returned or assigned where an owned closure type is expected
 (E0171). Storing it in a local that outlives one of its captured locals is E0123.
 
-**CL4 Move captures.** A move capture moves the captured place into the closure; a Copy capture is copied. Moving out
+**CL4 Move captures.** An owning closure copies a Copy capture it only reads. If it writes the captured variable
+or a field of it, the capture moves even when the variable is Copy. Using the source again is E0100 unless it was
+reinitialized. In a loop this also follows MV3; bind a fresh local per iteration for an intentional private copy.
+Writing through a raw pointer is not writing the pointer variable. Moving out
 of a read-only or `mut` parameter is E0101, so a closure that must outlive the call captures `own` parameters (or
 copies them into a local first). The closure value owns its captures: dropping the closure drops them, and moving the
 closure moves them. A closure with only move captures is a first-class owned value.
@@ -571,7 +651,7 @@ as if every closure parameter were `own`: a non-Copy argument is moved. A callee
 **CL7 Exclusivity and loans.** Creating a closure with borrow captures takes the same loans as `&`/`&mut` on each
 captured place. The loans are held by the closure value: they last until the closure's last use (RF2), so writing a
 captured place while the closure value is still used is E0111. An `FnMut` call borrows the closure exclusively for
-the call, so no other argument of that call may mention the closure place (EX1). A `Fn`/`FnMut` call does not move
+the call. A scoped task pins its loans until scope exit; two scoped writers need an atomic or a mutex. No other argument of that call may mention the closure place (EX1). A `Fn`/`FnMut` call does not move
 the closure value.
 
 **CL8 Returns, moves, and drops inside a closure body.** `return` inside a closure body returns from the closure, not
@@ -584,7 +664,7 @@ and the captures it still owns are destroyed, on the normal path and on an early
 captures are borrowed from the capture record for each ordinary call, so the body cannot move them out (E0101).
 
 **CL9 Closure types in signatures.** A closure interface written as a type is owned (`borrowed` is not part of its
-spelling and it is storable). A closure parameter that is a type parameter (`F` with an `Fn` bound) keeps the
+spelling and it is storable). `+ Send` and (only on `Fn`) `+ Sync` preserve exactly those proofs across erasure. They change no ABI, and apply to the closure, not to its return type. A closure parameter that is a type parameter (`F` with an `Fn` bound) keeps the
 concrete closure type after monomorphization, including whether it borrows; the callee then cannot store the
 parameter (SC2/E0120) or return it as an owned closure. Passing a borrowing closure where an owned closure interface
 is expected is E0171. When only a generic instance fails, because the closure it was given borrows,
@@ -659,7 +739,7 @@ Tests: `tests/s2_tasks/scope_*.ct`, `tests/s2_tasks/custom_stack_scope_conflict.
 
 E0003 IC1, RT4, CL5, CL9 · E0005 MU1, MU2, MU4 · E0100 MV2, MV5, MV8, MV9, CL6 · E0101 MV7, CV1, CV2, CL4, CL6, CL8 ·
 E0103 MV5 · E0104 MV3 · E0110 EX1 · E0111 RF3, IT1, CL7, SK1, SK3 · E0113 CV2, MU3, MU4, CL6 · E0114 CV2 · E0115 CV2 ·
-E0120 SC2, CL3 · E0121 RT3, RT3a · E0122 RT2 · E0123 RT5, CL3 · E0130 DR8, CP, CL10 · E0141 CL5, CL6 · E0161 US, CL11 ·
+E0120 SC2, CL3 · E0122 RT2 · E0123 RT5, CL3 · E0130 DR8, CP, CL10 · E0141 CL5, CL6 · E0161 US, CL11 ·
 E0171 CL3, CL9, CL11, SK2, SK3.
 
 ## C record storage (CU)
@@ -674,3 +754,24 @@ By-value loads and stores use alignment 1 and never form a Carrot reference.
 CU1 also covers field reads in union patterns. Destructuring an owned packed
 record copies or moves its fields by value using their byte offsets. Borrowed
 patterns on packed records or unions are E0162; copy the record before matching.
+
+### Enums without a tag
+
+A Carrot enum with exactly one fieldless variant and one variant with fields, such as `Option<T>`, is stored without
+a tag when a word of the fields has a bit pattern that no value has. That pattern stands for the fieldless variant,
+and the enum has the size and alignment of its fields. These words have one:
+
+- the pointer of a `Heap<T>` in the global allocator, of a reference to a type with a size, the code pointer of a
+  closure, and the vtable of an `any`: null;
+- the length of a `str`, a slice, a `List`, or a `Map`, and the last word of a `String`: all ones, then the patterns
+  below it;
+- a `char`: the numbers above 0x10FFFF;
+- the tag of another enum: the numbers after its last variant;
+- a `bool` that is the only field: 2 and up.
+
+The word is looked for in the fields in the order they are stored, through ordinary structs, tuples, and the first
+element of an array. An enum around one that already uses a pattern takes the next, so `Option<Option<bool>>` is one
+byte and `Option<Option<String>>` is as large as a `String`. Integers, floats, raw C pointers (which **can** be
+null), references to types without a size, C records, unions, and packed records have no spare pattern, so
+`Some(null)` and `None` of an `Option<CPtr<T>>` remain distinct and that enum keeps its tag. This is native compiler layout, not a byte serialization or stable external
+ABI. Rebuild compiled libraries with the same compiler, as for other private layouts.

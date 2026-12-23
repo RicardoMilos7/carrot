@@ -145,9 +145,11 @@ whenever the artifact cache misses. Code generation covers the whole program exc
 (`spec/ctlib.md`, CL14). Each function the program compiles is owned by one unit, chosen by a hash of its symbol, and
 each unit is lowered from the typed tree into an LLVM module of its own and compiled, on `-j` threads
 (`crates/carrot_codegen/src/partition.rs`, issue #1483). A build that reads the whole module (`-g`, `--sanitize`,
-instrumentation, `--emit` of IR, bitcode, or assembly, a library, and the libraries' archives) lowers the program into
-one module and cuts it into units instead (`split.rs`). The object cache sits on top of either; it does not change
-them.
+instrumentation, `--emit` of IR, bitcode, or assembly, or a library) lowers the program into
+one module and cuts it into units instead (`split.rs`). An eligible library dependency archive lowers each of its
+members directly from the typed tree too; `CARROT_DIRECT_ARCHIVES=0` makes every archive take the whole-module route.
+See `spec/ctlib.md` for target eligibility, public C symbol ownership, cache identity, and fallbacks. The object cache
+sits on top of either; it does not change them.
 
 **TG11. Where.** A cacheable build (TG2) keeps the objects of its units in `<package>/target/carrot/<profile>/objects/<kind>/`
 (`kind` is `bin` or `test`, as in TG1), one file per unit named `<key>.o` (`<key>.obj` with MSVC), where `<key>` is
@@ -189,8 +191,11 @@ back to an earlier source compiles again.
 Tests: `carrot_test_driver check_target` (an edit to one function keeps the objects of other units, and the objects of the
 earlier build are gone).
 
-**TG16. Constant evaluation.** Evaluation results are not cached themselves (CE11): the front end always runs and its results are
-in the module, so a result that changes changes the key of the units it reaches.
+**TG16. Constant evaluation.** Object cache hits do not skip the front end. Eligible pure evaluation results can be reused by its
+query cache (QL14 in `spec/query.md`); evaluated results are
+in the module, so a result that changes changes the key of the units it reaches. The same bounded incremental file can retain successful built-in
+derive parses keyed by the exact generated code, without retaining diagnostics or trusting old
+source locations (QL14).
 
 ## Notes
 
@@ -206,3 +211,18 @@ process is reading can fail on Windows; the build then copies its staged program
 **Not done.** There is no `carrot clean`, and staging files of interrupted builds are not removed. Bench, fuzz, and
 debug builds are not cached (TG2). There is no `--offline` mode, and there are no workspaces or registries to publish
 to, so the parts of the issue's verification that name them do not apply to this compiler.
+
+**TG17. Lowered-unit cache (experimental).** With `CARROT_UNIT_IR_CACHE=1`, a native executable
+whose library functions are lowered inline can keep the bitcode of up to 16 directly lowered units.
+An unchanged unit can skip TIR lowering before looking up its normal TG11 object. Slots live beside the
+cached objects (`lowered-<unit>.cgu`), at most 8 MiB each. Atomic replacement keeps at most one result
+per slot; corrupt, interrupted, mismatched and oversized entries fall back to ordinary lowering.
+The key covers compiler identity, target, CPU baseline, optimization/overflow/assertion policies, the
+partition and its reachable graph, types, signatures, checked library identities, and source locations and
+snippets. Worker count does not affect it. An edit to an integer/boolean expression over locals and literals (including operators and casts)
+in a non-inlined function can reuse the other units when snippets are disabled and its printable ASCII
+source span stays the same length and on one line;
+other changes currently invalidate conservatively, including the first transition from cold
+to installed/warm library metadata. Linked library/archive modes keep the existing object
+cache and do not read these slots. No cache directory is required. `CARROT_TRACE_UNIT_IR=1` prints
+`unit-ir hit N` versus `unit-ir lower N`; a complete executable-cache hit bypasses this stage.

@@ -1,0 +1,88 @@
+declare <2 x i64> @llvm.x86.pclmulqdq(<2 x i64>, <2 x i64>, i8 immarg)
+; "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ Instruction" (Intel, 2009), bit-reflected: four lanes
+; fold 64 bytes at a time, then one lane folds 16, and a Barrett reduction leaves 32 bits. The length is a multiple of
+; 16 and at least 64.
+define internal void @carrot.hash.@K@.kernel(ptr %state, ptr %data, i64 %len) noinline nounwind "target-features"="@FEATURES@" {
+entry:
+  %in = load i32, ptr %state, align 4
+  %crc = insertelement <4 x i32> zeroinitializer, i32 %in, i32 0
+  %crc.wide = bitcast <4 x i32> %crc to <2 x i64>
+  %q1 = getelementptr i8, ptr %data, i64 16
+  %q2 = getelementptr i8, ptr %data, i64 32
+  %q3 = getelementptr i8, ptr %data, i64 48
+  %d0 = load <2 x i64>, ptr %data, align 1
+  %a0 = xor <2 x i64> %d0, %crc.wide
+  %b0 = load <2 x i64>, ptr %q1, align 1
+  %c0 = load <2 x i64>, ptr %q2, align 1
+  %e0 = load <2 x i64>, ptr %q3, align 1
+  br label %wide
+wide:
+  %at = phi i64 [ 64, %entry ], [ %after, %fold ]
+  %a = phi <2 x i64> [ %a0, %entry ], [ %a.next, %fold ]
+  %b = phi <2 x i64> [ %b0, %entry ], [ %b.next, %fold ]
+  %c = phi <2 x i64> [ %c0, %entry ], [ %c.next, %fold ]
+  %e = phi <2 x i64> [ %e0, %entry ], [ %e.next, %fold ]
+  %after = add i64 %at, 64
+  %fits = icmp ule i64 %after, %len
+  br i1 %fits, label %fold, label %join
+fold:
+  %p0 = getelementptr i8, ptr %data, i64 %at
+  %p1 = getelementptr i8, ptr %p0, i64 16
+  %p2 = getelementptr i8, ptr %p0, i64 32
+  %p3 = getelementptr i8, ptr %p0, i64 48
+  %a.next = call <2 x i64> @carrot.hash.@K@.fold(<2 x i64> %a, <2 x i64> <i64 5708721108, i64 7631803798>, ptr %p0)
+  %b.next = call <2 x i64> @carrot.hash.@K@.fold(<2 x i64> %b, <2 x i64> <i64 5708721108, i64 7631803798>, ptr %p1)
+  %c.next = call <2 x i64> @carrot.hash.@K@.fold(<2 x i64> %c, <2 x i64> <i64 5708721108, i64 7631803798>, ptr %p2)
+  %e.next = call <2 x i64> @carrot.hash.@K@.fold(<2 x i64> %e, <2 x i64> <i64 5708721108, i64 7631803798>, ptr %p3)
+  br label %wide
+join:
+  %ab = call <2 x i64> @carrot.hash.@K@.mul(<2 x i64> %a, <2 x i64> <i64 6259578832, i64 3433693342>)
+  %ab.x = xor <2 x i64> %ab, %b
+  %bc = call <2 x i64> @carrot.hash.@K@.mul(<2 x i64> %ab.x, <2 x i64> <i64 6259578832, i64 3433693342>)
+  %bc.x = xor <2 x i64> %bc, %c
+  %ce = call <2 x i64> @carrot.hash.@K@.mul(<2 x i64> %bc.x, <2 x i64> <i64 6259578832, i64 3433693342>)
+  %ce.x = xor <2 x i64> %ce, %e
+  br label %narrow
+narrow:
+  %n = phi i64 [ %at, %join ], [ %n.next, %step ]
+  %v = phi <2 x i64> [ %ce.x, %join ], [ %v.next, %step ]
+  %left = icmp ult i64 %n, %len
+  br i1 %left, label %step, label %reduce
+step:
+  %pn = getelementptr i8, ptr %data, i64 %n
+  %v.next = call <2 x i64> @carrot.hash.@K@.fold(<2 x i64> %v, <2 x i64> <i64 6259578832, i64 3433693342>, ptr %pn)
+  %n.next = add i64 %n, 16
+  br label %narrow
+reduce:
+  ; 128 bits to 96, 96 to 64, then 64 to 32.
+  %r0 = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %v, <2 x i64> <i64 6259578832, i64 3433693342>, i8 16)
+  %v.high = shufflevector <2 x i64> %v, <2 x i64> zeroinitializer, <2 x i32> <i32 1, i32 2>
+  %r1 = xor <2 x i64> %v.high, %r0
+  %r1.words = bitcast <2 x i64> %r1 to <4 x i32>
+  %r1.rest = shufflevector <4 x i32> %r1.words, <4 x i32> zeroinitializer, <4 x i32> <i32 1, i32 2, i32 3, i32 4>
+  %r1.low = and <2 x i64> %r1, <i64 4294967295, i64 4294967295>
+  %r2 = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %r1.low, <2 x i64> <i64 5969371428, i64 0>, i8 0)
+  %r1.rest64 = bitcast <4 x i32> %r1.rest to <2 x i64>
+  %r3 = xor <2 x i64> %r2, %r1.rest64
+  %r3.low = and <2 x i64> %r3, <i64 4294967295, i64 4294967295>
+  %t0 = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %r3.low, <2 x i64> <i64 7976584769, i64 8439010881>, i8 16)
+  %t0.low = and <2 x i64> %t0, <i64 4294967295, i64 4294967295>
+  %t1 = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %t0.low, <2 x i64> <i64 7976584769, i64 8439010881>, i8 0)
+  %r4 = xor <2 x i64> %t1, %r3
+  %r4.words = bitcast <2 x i64> %r4 to <4 x i32>
+  %out = extractelement <4 x i32> %r4.words, i32 1
+  store i32 %out, ptr %state, align 4
+  ret void
+}
+define internal <2 x i64> @carrot.hash.@K@.mul(<2 x i64> %v, <2 x i64> %k) alwaysinline nounwind "target-features"="@FEATURES@" {
+  %low = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %v, <2 x i64> %k, i8 0)
+  %high = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %v, <2 x i64> %k, i8 17)
+  %r = xor <2 x i64> %low, %high
+  ret <2 x i64> %r
+}
+define internal <2 x i64> @carrot.hash.@K@.fold(<2 x i64> %v, <2 x i64> %k, ptr %p) alwaysinline nounwind "target-features"="@FEATURES@" {
+  %m = call <2 x i64> @carrot.hash.@K@.mul(<2 x i64> %v, <2 x i64> %k)
+  %d = load <2 x i64>, ptr %p, align 1
+  %r = xor <2 x i64> %m, %d
+  ret <2 x i64> %r
+}

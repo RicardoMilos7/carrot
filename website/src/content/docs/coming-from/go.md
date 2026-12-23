@@ -433,8 +433,8 @@ each value lives and when it is freed:
   value.
 - Borrowing uses `&T` for shared reads and `&mut T` for mutation; the call site writes `&x` or `&mut x`. A borrow cannot
   outlive its owner, and a value cannot be moved or mutated while borrowed.
-- Views `str` and `[T]` are borrowed without an `&`. They cannot be stored in structs, enums, or collections, and a
-  function can return a view only from its one borrowed input.
+- Views `str` and `[T]` are borrowed without an `&`. They can be stored in ordinary structs, enums, or collections, and a
+  function can return views from borrowed inputs or static data while retaining the source loans.
 - `Heap<T>` stores an owned value on the heap; `Shared<T>` provides reference-counted sharing for values that outlive a
   scope. Collections (`List`, `Map`, `Set`) own and allocate their contents.
 - Cleanup belongs to the type: implement `Drop`, and the destructor runs at scope exit.

@@ -106,7 +106,7 @@ fn parse(argv: &[String]) -> Result<CheckArgs, String> {
             "--release" => args.release = flag_without_value(a, inline)?,
             "--profile" => args.profile_name = Some(option_value(&mut it, inline, a, "a profile name")?),
             "-O" => {
-                let value = option_value(&mut it, inline, a, "an optimization level from 0 to 3")?;
+                let value = option_value(&mut it, inline, a, "an optimization level (0, 1, 2, 3, s, or z)")?;
                 crate::profile::set_opt_level(&mut args.opt_level, crate::profile::parse_opt_level(&value)?)?;
             }
             "--tests" => args.tests = flag_without_value(a, inline)?,
@@ -458,7 +458,37 @@ fn check_one_bin(
     started: Instant,
     bin: Option<&str>,
 ) -> ExitCode {
-    let mut front = match crate::front_end_bin(target, options, &SourceOverrides::new(), bin) {
+    // Resolve the CLI profile/target first. Keep lockfile resolution and its diagnostics in this
+    // process; a refused/dead daemon must not repeat downloads, warnings or manifest updates.
+    let supports_resident = crate::daemon::enabled()
+        && !args.selects()
+        && bin.is_none()
+        && !args.all_targets
+        && !args.bins
+        && !args.print_instances
+        && !args.explain_ownership
+        && !args.explain
+        && args.emit_index.is_none()
+        && !args.verbose
+        && args.cross.is_none()
+        && args.features.is_default()
+        && !args.diagnostics.quiet
+        && args.diagnostics.error_limit.is_none()
+        && args.diagnostics.format == DiagnosticFormat::Human;
+    let opened = if supports_resident {
+        if let Err(code) = crate::sync_dependencies(target, options.locked, options.offline, options.diagnostics.quiet)
+        {
+            return code;
+        }
+        if let Some(code) = crate::daemon::try_check(target, label, options) {
+            return code;
+        }
+        crate::open_front_end_impl(target, options, &SourceOverrides::new(), bin, true)
+            .and_then(|opened| opened.check(options))
+    } else {
+        crate::front_end_bin(target, options, &SourceOverrides::new(), bin)
+    };
+    let mut front = match opened {
         Ok(front) => front,
         Err(code) => return code,
     };
@@ -867,7 +897,6 @@ fn memory_rule(code: &str) -> Option<&'static str> {
         "E0104" => "MV3",
         "E0110" => "EX1",
         "E0111" => "RF3",
-        "E0121" => "RT3",
         "E0122" => "RT2",
         "E0123" => "RT5",
         _ => return None,
@@ -938,7 +967,7 @@ fn trace_step(function: &Function, event: &carrot_tir::OwnershipEvent) -> Option
 
 fn event_kind_name(kind: &carrot_tir::OwnershipEventKind) -> &'static str {
     match kind {
-        carrot_tir::OwnershipEventKind::Declare { .. } => "declare",
+        carrot_tir::OwnershipEventKind::Declare => "declare",
         carrot_tir::OwnershipEventKind::Move { .. } => "move",
         carrot_tir::OwnershipEventKind::Copy => "copy",
         carrot_tir::OwnershipEventKind::BorrowRead => "borrow_read",

@@ -1,0 +1,42 @@
+//@ compile-fail
+
+// RF5c: `retain` drops the elements the callback refuses, so the callback cannot keep a view of one.
+fn drain_with<T, F: FnMut(&T)>(list: &mut List<T>, f: F) {
+    let mut f = f
+    f(&list[0])
+}
+
+fn outer<F: FnMut(&String): bool>(list: &mut List<String>, f: F) {
+    list.retain(f)
+}
+
+fn main() {
+    let mut list = List<String>.new()
+    list.push(String.from("first"))
+    let mut last: str = ""
+    list.retain(|s| { //~ E0123
+        last = s.as_str()
+        false
+    })
+    println(last)
+
+    let mut map = Map<i32, String>.new()
+    map.insert(1, String.from("one"))
+    let mut seen = List<str>.new()
+    map.retain(|_k, v| { //~ E0123
+        seen.push(v.as_str())
+        false
+    })
+    println(seen.len().to_string())
+
+    let mut kept = List<str>.new()
+    drain_with(&mut list, |s| { kept.push(s.as_str()) }) //~ E0123
+    println(kept.len().to_string())
+
+    let mut far = List<str>.new()
+    outer(&mut list, |s| { //~ E0123
+        far.push(s.as_str())
+        false
+    })
+    println(far.len().to_string())
+}

@@ -284,7 +284,14 @@ impl Plan {
             args.push("--emit-deps".into());
             args.push(deps_file.display().to_string());
         }
+        let bypass_verdicts = std::env::var("CARROT_NO_VERDICT_CACHE").as_deref() == Ok("1");
+        if self.command == "test" && changed.is_some() && !bypass_verdicts && !args.iter().any(|a| a == "--changed") {
+            // One complete plan runs changed and unproven tests; no filtered pre-pass starts
+            // processes a second time for tests without a verdict proof.
+            args.push("--changed".into());
+        }
         if self.command == "test"
+            && bypass_verdicts
             && let Some(first) = changed.and_then(|c| self.changed_module_filters(c))
         {
             eprintln!("watch: running the tests of {} first", first.join(", "));
@@ -332,6 +339,24 @@ impl Plan {
 
     /// Runs `carrot <command> <args>` to the end and reports how it finished.
     fn child(&self, exe: &Path, command: &str, args: &[String]) -> bool {
+        // A watch process already contains the driver. Parse ordinary check options here so eligible
+        // reruns go straight to the resident endpoint instead of spawning a throwaway compiler.
+        // On refusal the same check entry point falls back, without one-shot AST/TIR leaks.
+        // Informational flags are handled by the top-level CLI before check::run; keep that path.
+        if command == "check"
+            && crate::daemon::enabled()
+            && !args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"))
+        {
+            let code = crate::check::run(args);
+            if code == ExitCode::SUCCESS {
+                eprintln!("watch: {command} finished");
+                return true;
+            }
+            // check returns either 1 (failed check) or 2 (usage).
+            let status = if code == ExitCode::from(2) { 2 } else { 1 };
+            eprintln!("watch: {command} failed with exit status {status}");
+            return false;
+        }
         match Command::new(exe).arg(command).args(args).status() {
             Ok(status) => {
                 if status.success() {
@@ -369,7 +394,8 @@ impl Plan {
     /// entry package, or one that reaches the entry module (its tests have no module prefix to filter by).
     fn changed_module_filters(&self, changed: &[PathBuf]) -> Option<Vec<String>> {
         let dir = self.package_dir.as_ref()?;
-        let selecting = ["--filter", "--exact", "--shard", "--failed", "--list", "--doc", "--ignored", "--workspace"];
+        let selecting =
+            ["--filter", "--exact", "--shard", "--failed", "--changed", "--list", "--doc", "--ignored", "--workspace"];
         if self.args.iter().any(|a| selecting.iter().any(|s| a == s || a.starts_with(&format!("{s}="))))
             || positionals("test", &self.args).len() > 1
         {

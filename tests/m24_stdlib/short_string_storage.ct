@@ -1,0 +1,76 @@
+//@ carrot-test passed=5 failed=0
+// Regression coverage for the native String ABI. Keep the byte-list and C ABIs independent of
+// the private owner representation; this runs under the checking allocator as well as in release.
+struct Name { text: String }
+
+fn view_name(name: &Name): str { name.text.as_str() }
+
+test "every short boundary preserves bytes and exact capacity across moves and clones" {
+    let source = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let limit = String.size() - 1
+    let mut n: usize = 0
+    while n <= limit + 1 {
+        let before = __alloc_count()
+        let a = String.from(source[0..n])
+        let b = a.clone()
+        let expected: u64 = if n <= limit { 0 } else { 2 }
+        assert_eq(__alloc_count() - before, expected)?
+        let wrapped = Name { text: b }
+        assert_eq(view_name(&wrapped), source[0..n])?
+        assert_eq(wrapped.text.capacity(), n)?
+        assert_eq(wrapped.text, a)?
+        n = n + 1
+    }
+}
+
+test "inline to heap growth, inline shrink and byte lists preserve Unicode and embedded zero" {
+    let mut s = String.from("é\0🦀")
+    let expected = s.clone()
+    let before = __alloc_count()
+    s.reserve(200)
+    assert_eq(__alloc_count() - before, 1)?
+    assert_eq(s, expected)?
+    s.shrink_to_fit()
+    assert_eq(s.capacity(), s.len())?
+    let bytes = s.into_bytes()
+    assert_eq(bytes.len(), expected.len())?
+    for i in 0..bytes.len() {
+        assert_eq(bytes[i], expected.as_bytes()[i])?
+    }
+    let result = String.from_utf8(bytes).unwrap()
+    assert_eq(result, expected)?
+    assert_eq(result.as_bytes()[2], 0)?
+    assert_eq(result.len(), 7)?
+}
+
+test "short buffers move into collections and release independently" {
+    let mut names: List<String> = List.new()
+    let mut index: usize = 0
+    while index < 60 {
+        names.push(format("n{index}"))
+        index = index + 1
+    }
+    assert_eq(names[1].as_str(), "n1")?
+    assert_eq(names[59].as_str(), "n59")?
+    let a = names.pop().unwrap()
+    names.clear()
+    assert_eq(a.as_str(), "n59")?
+}
+
+test "unaddressable fallible capacity returns an error before any allocator call" {
+    let before = __alloc_count()
+    assert(String.try_with_capacity(usize.MAX).is_err())?
+    let mut original = String.from("radish")
+    assert(original.try_reserve(usize.MAX).is_err())?
+    assert_eq(original.as_str(), "radish")?
+    assert_eq(__alloc_count() - before, 0)?
+}
+
+test "C conversion owns a separate terminated allocation and copies back only to the zero" {
+    let source = String.from("é\0tail")
+    let c = CString.from(source.as_str())
+    let copied = unsafe { CStr.to_string(c.as_ptr()) }
+    assert_eq(copied.as_str(), "é")?
+    assert_eq(source.as_bytes()[2], 0)?
+    assert_eq(source.len(), 7)?
+}

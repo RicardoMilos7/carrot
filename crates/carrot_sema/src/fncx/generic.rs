@@ -605,8 +605,33 @@ impl FnCx<'_> {
     pub(super) fn template_instance(
         &mut self,
         g: usize,
+        bindings: Vec<(String, Ty)>,
+        expect: Option<&Ty>,
+        span: Span,
+    ) -> Option<Ty> {
+        self.template_instance_from(g, bindings, expect, false, span)
+    }
+
+    /// The same for the values `given`. When one of them is already an error, its type may be the one that was
+    /// needed, so a type argument that stays open is not a second error.
+    fn template_instance_of<'e>(
+        &mut self,
+        g: usize,
+        bindings: Vec<(String, Ty)>,
+        expect: Option<&Ty>,
+        given: impl IntoIterator<Item = &'e tir::Expr>,
+        span: Span,
+    ) -> Option<Ty> {
+        let reported = self.diags.error_count() > 0 && given.into_iter().any(|e| e.ty == Ty::Error);
+        self.template_instance_from(g, bindings, expect, reported, span)
+    }
+
+    fn template_instance_from(
+        &mut self,
+        g: usize,
         mut bindings: Vec<(String, Ty)>,
         expect: Option<&Ty>,
+        reported: bool,
         span: Span,
     ) -> Option<Ty> {
         let globals = self.globals;
@@ -632,6 +657,7 @@ impl FnCx<'_> {
                         bindings.push((p.clone(), ty.clone()));
                         ty
                     }
+                    None if reported => return None,
                     None => {
                         // The parameters nothing supplies (not bound by the arguments or the expected type, and
                         // without a default), and every parameter the written form needs.
@@ -716,7 +742,9 @@ impl FnCx<'_> {
             for (e, f) in checked.iter().zip(&v.fields) {
                 globals.unify(&f.ty, &e.ty, &mut bindings);
             }
-            let Some(ty) = self.template_instance(g, bindings, expect, span) else { return error_expr(span) };
+            let Some(ty) = self.template_instance_of(g, bindings, expect, &checked, span) else {
+                return error_expr(span);
+            };
             let Ty::Enum(a) = &ty else { return error_expr(span) };
             let params: Vec<ParamSig> =
                 globals.enums[a.id].variants[vi].fields.iter().map(|f| ParamSig::plain(f.ty.clone())).collect();
@@ -805,8 +833,10 @@ impl FnCx<'_> {
             globals.unify(&p.ty, &e.ty, &mut bindings);
             checked[index] = Some(e);
         }
-        let checked = checked.into_iter().flatten().collect();
-        let Some(ty) = self.template_instance(g, bindings, expect, span) else { return error_expr(span) };
+        let checked: Vec<tir::Expr> = checked.into_iter().flatten().collect();
+        let Some(ty) = self.template_instance_of(g, bindings, expect, &checked, span) else {
+            return error_expr(span);
+        };
         if ty == Ty::Error {
             return error_expr(span);
         }
@@ -915,7 +945,10 @@ impl FnCx<'_> {
         for (i, v) in &checked {
             globals.unify(&defs[*i].ty, &v.ty, &mut bindings);
         }
-        let Some(ty) = self.template_instance(g, bindings, expect, span) else { return error_expr(span) };
+        let values = checked.iter().map(|(_, v)| v);
+        let Some(ty) = self.template_instance_of(g, bindings, expect, values, span) else {
+            return error_expr(span);
+        };
         let Ty::Struct(a) = &ty else { return error_expr(span) };
         let actual = &globals.structs[a.id].fields;
         let checked: Vec<(usize, tir::Expr)> = checked
@@ -1024,7 +1057,10 @@ impl FnCx<'_> {
         for (i, v) in &checked {
             globals.unify(&defs[*i].ty, &v.ty, &mut bindings);
         }
-        let Some(ty) = self.template_instance(g, bindings, expect, span) else { return error_expr(span) };
+        let values = checked.iter().map(|(_, v)| v);
+        let Some(ty) = self.template_instance_of(g, bindings, expect, values, span) else {
+            return error_expr(span);
+        };
         let Ty::Enum(a) = &ty else { return error_expr(span) };
         let actual = globals.enums[a.id].variants[vi].fields.clone();
         let checked: Vec<(usize, tir::Expr)> = checked

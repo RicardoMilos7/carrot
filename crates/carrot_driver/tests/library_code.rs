@@ -196,24 +196,82 @@ fn run(exe: &Path) -> String {
 fn exported_c_fn_in_a_library_dependency_is_defined_once() {
     let dir = TempDir::new("exported-library");
     dir.write("base/carrot.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
-    dir.write(
-        "base/src/base.ct",
-        "c fn exported_answer(): i32 {\n    42\n}\n\nfn scaled(n: i64): i64 {\n    n * 2\n}\n",
+    // Two archive providers and an export in the final executable must compare equal for the
+    // same private function. A different target remains distinct. The record also exercises
+    // an indirect/sret C ABI rather than just the scalar calling convention.
+    let mut module = String::from(
+        r#"
+        fn scaled(n: i64): i64 { n * 2 }
+        type Callback = c fn(i32): i32
+        struct Triple : C, Copy { a: i64, b: i64, c: i64 }
+        type Transform = c fn(Triple): Triple
+        priv c fn plus_one(n: i32): i32 { n + 1 }
+        priv c fn minus_one(n: i32): i32 { n - 1 }
+        priv c fn rotate(t: Triple): Triple { Triple { a: t.b, b: t.c, c: t.a } }
+        fn left(): Callback { unsafe { plus_one } }
+        fn right(): Callback { unsafe { plus_one } }
+        fn transform(): Transform { unsafe { rotate } }
+        c fn exported_answer(): i32 {
+            unsafe {
+                let f: Callback = plus_one
+                let other: Callback = minus_one
+                let l = left()
+                let r = right()
+                if (f as usize) != (l as usize) || (l as usize) != (r as usize) || (f as usize) == (other as usize) { return -10 }
+                let work = transform()
+                let rotated = work(Triple { a: 12, b: 41, c: 19 })
+                f(rotated.a as i32)
+            }
+        }
+    "#,
     );
+    // Force multiple actual archive members, not merely an opt-in whose planner returns one.
+    for i in 0..80 {
+        module.push_str(&format!("fn k{i}(n: i32): i32 {{\n    let mut a = n\n"));
+        for j in 0..32 {
+            module.push_str(&format!("    a = a ^ {}\n", i + j));
+        }
+        module.push_str("    a\n}\n");
+    }
+    dir.write("base/src/base.ct", &module);
     dir.write(
         "app/carrot.toml",
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nbase = { path = \"../base\" }\n",
     );
     dir.write(
         "app/src/main.ct",
-        "use base.scaled\n\nc {\n    priv fn exported_answer(): i32\n}\n\nfn main() {\n    let answer = unsafe { exported_answer() }\n    println(\"{} {answer}\", scaled(5))\n}\n",
+        "use base.{scaled, k0}\n\nc {\n    priv fn exported_answer(): i32\n}\n\nfn main() {\n    let answer = unsafe { exported_answer() }\n    println(\"{} {answer} {}\", scaled(5), k0(17))\n}\n",
     );
     let exe = dir.0.join(if cfg!(windows) { "app.exe" } else { "app.out" });
-    let out = dir.carrot(&["build", "app", "-o", exe.to_str().expect("a UTF-8 path")], false);
-    let log = text(&out.stderr);
-    assert!(out.status.success(), "{log}");
-    assert!(!dir.archives().is_empty(), "the dependency archive was not built: {log}");
-    assert_eq!(run(&exe), "10 42\n");
+    let build = |profile: &str, direct: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_carrot"));
+        cmd.env_remove("CARROT_DIRECT_ARCHIVES");
+        if !direct {
+            cmd.env("CARROT_DIRECT_ARCHIVES", "0");
+        }
+        cmd.current_dir(&dir.0)
+            .env("CARROT_HOME", dir.0.join("home"))
+            .env("CARROT_TARGET_DIR", dir.0.join("target"))
+            .env_remove("CARROT_MAKE_BUNDLE")
+            .env_remove("CARROT_NO_LIBRARY_CODE")
+            .env_remove("CARROT_WHOLE_MODULE")
+            .env_remove("CARROT_CODEGEN_UNITS")
+            .env_remove("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES")
+            .args(["build", "--backend", "llvm", "--offline", "--profile", profile, "-v", "-j1", "app", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap()
+    };
+    for profile in ["dev", "release"] {
+        for direct in [false, true] {
+            let out = build(profile, direct);
+            let log = text(&out.stderr);
+            assert!(out.status.success(), "{log}");
+            assert_eq!(log.contains("direct archive `base`"), direct, "{log}");
+            assert!(!log.contains("not kept"), "{log}");
+            assert_eq!(run(&exe), "10 42 17\n");
+        }
+    }
 }
 
 #[test]
@@ -370,7 +428,8 @@ fn a_damaged_cache_directory_does_not_fail_the_build() {
     // A file where the cache directory should be: nothing can be stored.
     fs::write(dir.0.join("home"), "").expect("write the file");
     let exe = dir.0.join(if cfg!(windows) { "main.exe" } else { "main" });
-    let out = dir.carrot(&["build", "-v", "main.ct", "-o", exe.to_str().expect("a UTF-8 path")], false);
+    let out =
+        dir.carrot(&["build", "--backend=llvm", "-v", "main.ct", "-o", exe.to_str().expect("a UTF-8 path")], false);
     let log = text(&out.stderr);
     assert!(out.status.success(), "{log}");
     assert!(log.contains("phase library code `std`: not kept:"), "{log}");
@@ -473,12 +532,19 @@ fn builds_at_the_same_time_share_one_cache() {
             }
         });
     }
-    // Nothing is left half written.
-    let left = fs::read_dir(dir.0.join("home/cache/std/libraries")).expect("read the cache");
-    for entry in left {
-        let name = entry.expect("read the cache").file_name().to_string_lossy().to_string();
-        let known = [".ctlib", ".code", ".lib", ".a"].iter().any(|end| name.ends_with(end));
-        assert!(known, "{name}");
+    // Nothing is left half written, in the cache or in its directory of archive members.
+    let mut directories = vec![dir.0.join("home/cache/std/libraries")];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).expect("read the cache") {
+            let entry = entry.expect("read the cache");
+            if entry.file_type().expect("read the cache").is_dir() {
+                directories.push(entry.path());
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let known = [".ctlib", ".code", ".lib", ".a", ".cobj"].iter().any(|end| name.ends_with(end));
+            assert!(known, "{name}");
+        }
     }
 }
 
@@ -506,7 +572,7 @@ fn a_packaged_compiler_uses_the_std_it_came_with() {
     let carrot = |release: &str, variables: &[(&str, PathBuf)]| {
         let exe = dir.0.join(if cfg!(windows) { "main.exe" } else { "main" });
         let mut command = Command::new(dir.0.join(release).join(name));
-        command.args(["build", "-v", "main.ct", "-o"]).arg(&exe).current_dir(&dir.0);
+        command.args(["build", "--backend=llvm", "-v", "main.ct", "-o"]).arg(&exe).current_dir(&dir.0);
         command
             .env_remove("CARROT_NO_LIBRARY_CODE")
             .env_remove("CARROT_NO_STD_CACHE")
@@ -543,6 +609,21 @@ fn a_packaged_compiler_uses_the_std_it_came_with() {
     // An installed release makes nothing again, and leaves the cache alone.
     assert!(!carrot("two", &[]), "the packaged code was not used");
     assert!(!dir.0.join("two/home/cache/std/libraries").exists());
+    // Corrupt an actual packaged archive without changing its manifest or size.
+    // The linker must never receive it. Rebuild once into the user's writable
+    // cache, then reuse the repair without changing the installed distribution.
+    let (archive, good) = one.iter().find(|(name, _)| name.ends_with(".a") || name.ends_with(".lib")).unwrap();
+    let mut damaged = good.clone();
+    let offset = damaged.len() / 2;
+    damaged[offset] ^= 0x5a;
+    let installed = dir.0.join("one/lib/carrot/libraries").join(archive);
+    fs::write(&installed, &damaged).unwrap();
+    assert!(carrot("one", &[]), "the corrupt packaged archive was not rebuilt");
+    assert_eq!(fs::read(&installed).unwrap(), damaged, "the install must remain read-only");
+    let repaired = dir.0.join("one/home/cache/std/libraries").join(archive);
+    assert_eq!(&fs::read(&repaired).unwrap(), good, "the rebuilt archive differs from its clean twin");
+    assert!(!carrot("one", &[]), "the intact repair was not reused");
+
     // Files packaged with another compiler are not this one's.
     dir.write("two/lib/carrot/compiler", "1 other\n");
     assert!(carrot("two", &[]), "another compiler's files were used");
@@ -839,4 +920,152 @@ fn shared_codegen_timings_reports_archive_and_program_workers() {
             assert!(!json.contains("\"worker\":2,"), "{json}");
         }
     }
+}
+
+/// Exercise a real package fingerprint as well as native archive members. An early executable
+/// hit used to hide a change of archive mode, making an apparently green comparison meaningless.
+#[test]
+fn direct_and_legacy_archive_policies_rebuild_parity_instead_of_reusing_the_wrong_executable() {
+    let t = TempDir::new("direct-parity");
+    t.write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2027\"\n");
+    t.write("app/src/main.ct", PROGRAM);
+    let exe = t.0.join(if cfg!(windows) { "result.exe" } else { "result" });
+    for profile in ["dev", "release"] {
+        for (direct, fresh) in [(false, false), (true, false), (true, true), (false, false)] {
+            let out = Command::new(env!("CARGO_BIN_EXE_carrot"))
+                .current_dir(&t.0)
+                .env("CARROT_HOME", t.0.join("home"))
+                .env("CARROT_TARGET_DIR", t.0.join("target"))
+                .env_remove("CARROT_CODEGEN_UNITS")
+                .env_remove("CARROT_WHOLE_MODULE")
+                .env_remove("CARROT_NO_LIBRARY_CODE")
+                .env_remove("CARROT_STD_CACHE_DIR")
+                .env_remove("CARROT_NO_STD_CACHE")
+                .env_remove("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES")
+                .env("CARROT_DIRECT_ARCHIVES", if direct { "1" } else { "0" })
+                .args(["build", "--backend", "llvm", "-v", "--profile", profile, "--offline", "-j1", "app", "-o"])
+                .arg(&exe)
+                .output()
+                .unwrap();
+            let log = text(&out.stderr);
+            assert!(out.status.success(), "{profile}, direct={direct}: {log}");
+            assert_eq!(log.contains("the executable is up to date"), fresh, "{log}");
+            if direct && !fresh {
+                assert!(log.contains("direct archive `std`"), "{log}");
+            }
+            assert_eq!(run(&exe), "3 b\n25\ntrue\none\n42\ndrop one\ndrop two\n");
+        }
+    }
+}
+
+/// A changed library gets a new archive recipe. Its unchanged codegen members, unlike its
+/// input-dependent member, can be reused by an independent compiler process.
+#[test]
+fn edited_dependency_reuses_verified_members_and_repairs_corruption() {
+    let t = TempDir::new("backing-members");
+    t.write("base/carrot.toml", "[package]\nname=\"base\"\nversion=\"0.1.0\"\nedition=\"2027\"\n");
+    t.write(
+        "app/carrot.toml",
+        "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2027\"\n[dependencies]\nbase={path=\"../base\"}\n",
+    );
+    t.write("app/src/main.ct", "use base.k0\nfn main() { println(k0(17).to_string()) }\n");
+    let binary = t.0.join(if cfg!(windows) { "out.exe" } else { "out" });
+    let build = |delta: i32, home: &str| {
+        let mut m = String::new();
+        for i in 0..96 {
+            m.push_str(&format!("fn k{i}(n: i32): i32 {{\n    let mut a = n + {}\n", if i == 0 { delta } else { 0 }));
+            for k in 0..32 {
+                m.push_str(&format!("    a = a ^ {}\n", (i + k) % 32));
+            }
+            m.push_str("    a\n}\n");
+        }
+        t.write("base/src/base.ct", &m);
+        let out = Command::new(env!("CARGO_BIN_EXE_carrot"))
+            .current_dir(&t.0)
+            .env("CARROT_HOME", t.0.join(home))
+            .env("CARROT_TARGET_DIR", t.0.join(format!("{home}-target")))
+            .env("CARROT_TRACE_ARCHIVE_OBJECTS", "1")
+            .env_remove("CARROT_MAKE_BUNDLE")
+            .env_remove("CARROT_STD_CACHE_DIR")
+            .env_remove("CARROT_NO_LIBRARY_CODE")
+            .env_remove("CARROT_NO_STD_CACHE")
+            .env_remove("CARROT_DIRECT_ARCHIVES")
+            .env_remove("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES")
+            .env_remove("CARROT_WHOLE_MODULE")
+            .args(["build", "--offline", "--backend", "llvm", "-j1", "-v", "app", "-o"])
+            .arg(&binary)
+            .output()
+            .unwrap();
+        let log = text(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        assert!(log.contains("direct archive `base`"), "{log}");
+        assert_eq!(run(&binary), format!("{}\n", 17 + delta));
+        log.lines().filter_map(|line| line.strip_prefix("archive member hit ").map(str::to_string)).collect::<Vec<_>>()
+    };
+    assert!(build(0, "warm").is_empty());
+    let reused = build(1, "warm");
+    assert!(!reused.is_empty(), "private-body edit reused no archive member");
+    let archives = t.0.join("warm/cache/std/libraries");
+    let base_key = carrot_sha256::hex(b"base");
+    let entries = archives.join("archive-members-v1").join(&base_key[..16]);
+    let entry = entries.join(format!("{}.cobj", reused[0]));
+    let valid = fs::read(&entry).unwrap();
+    let mut broken = valid.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(&entry, broken).unwrap();
+    assert!(!build(2, "warm").contains(&reused[0]), "damaged object reached archive assembly");
+    assert_eq!(fs::read(&entry).unwrap(), valid, "valid bytes not republished");
+    assert!(build(2, "fresh").is_empty());
+    let fresh = fs::read_dir(t.0.join("fresh/cache/std/libraries"))
+        .unwrap()
+        .flatten()
+        .map(|f| f.path())
+        .find(|f| {
+            f.file_name().unwrap().to_string_lossy().starts_with("base-")
+                && matches!(f.extension().and_then(|e| e.to_str()), Some("a" | "lib"))
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read(archives.join(fresh.file_name().unwrap())).unwrap(),
+        fs::read(fresh).unwrap(),
+        "warm and fresh archive bytes differ"
+    );
+}
+
+/// Building the runtime for distribution is different from building the throwaway executable:
+/// success with an alternate backend is not evidence that any package archives were emitted.
+#[cfg(all(feature = "cranelift", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn packaging_an_automatic_eligible_program_still_compiles_its_native_archives() {
+    let dir = TempDir::new("bundle-backend");
+    dir.write("packages/mark/carrot.toml", OFFICIAL[0].1);
+    dir.write("packages/mark/src/mark.ct", OFFICIAL[1].1);
+    dir.write("app/carrot.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2027\"\n");
+    dir.write("app/src/main.ct", "use mark\n\nfn main() {\n    println(\"ready\")\n}\n");
+    let build = |bundle| {
+        let out = Command::new(env!("CARGO_BIN_EXE_carrot"))
+            .current_dir(&dir.0)
+            .args(["build", "--offline", "-j1", "-v", "app", "-o", "result"])
+            .env("CARROT_PACKAGES", dir.0.join("packages"))
+            .env("CARROT_TARGET_DIR", dir.0.join("target"))
+            .env("CARROT_HOME", dir.0.join("home"))
+            .env_remove("CARROT_STD_CACHE_DIR")
+            .env_remove("CARROT_NO_LIBRARY_CODE")
+            .env_remove("CARROT_NO_STD_CACHE")
+            .env("CARROT_MAKE_BUNDLE", if bundle { "1" } else { "0" })
+            .output()
+            .expect("run compiler");
+        let log = text(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        assert_eq!(run(&dir.0.join("result")), "ready\n");
+        log
+    };
+    let ordinary = build(false);
+    assert!(ordinary.contains("codegen backend: Cranelift (automatic)"), "{ordinary}");
+    assert!(dir.archives().is_empty(), "{ordinary}");
+    let packaged = build(true);
+    for name in ["std", "mark"] {
+        assert!(packaged.contains(&format!("phase library code `{name}`:")), "{packaged}");
+    }
+    assert!(dir.archives().len() >= 2, "{packaged}");
 }

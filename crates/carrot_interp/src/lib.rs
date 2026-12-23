@@ -6,11 +6,13 @@
 //! sees programs they accepted, and it depends only on `carrot_tir` and `carrot_diag`.
 
 mod interp;
+pub mod memo;
 mod memory;
 mod prims;
 mod reify;
 mod session;
 mod simd;
+mod structural;
 mod value;
 
 use carrot_diag::{Code, Diagnostics, FileId, Span};
@@ -144,10 +146,20 @@ impl Default for Options {
 /// expression unless an evaluation reads it: those are known to evaluate, so a run that generates no code needs none of
 /// their values.
 pub fn evaluate(program: &mut Program, opts: Options, diags: &mut Diagnostics) {
+    evaluate_with_memo(program, opts, diags, None);
+}
+
+/// As [`evaluate`], optionally recording and reusing successful pure scalar evaluations.
+pub fn evaluate_with_memo(
+    program: &mut Program,
+    opts: Options,
+    diags: &mut Diagnostics,
+    mut memo: Option<&mut dyn memo::EvalMemo>,
+) {
     let mut consts: Vec<ConstState> = program.consts.iter().map(|_| ConstState::Pending).collect();
     let mut ran = BTreeSet::new();
-    evaluate_consts(program, &mut consts, opts, &mut ran, diags);
-    let mut rw = Rewriter { p: program, consts, opts, ran, diags };
+    evaluate_consts(program, &mut consts, opts, &mut ran, diags, &mut memo);
+    let mut rw = Rewriter { p: program, consts, opts, ran, diags, memo, site: (0, 0, 0) };
     let mut bodies: Vec<(usize, Block)> = Vec::new();
     for (i, f) in rw.p.functions.made() {
         if f.symbolic || f.no_const_conds || !has_const_conds(&f.body) {
@@ -155,6 +167,7 @@ pub fn evaluate(program: &mut Program, opts: Options, diags: &mut Diagnostics) {
         }
         let mut body = f.body.clone();
         let instance = f.name.contains('<').then(|| instance_name(&f.name));
+        rw.site = (1, i, 0);
         rw.rewrite_block(&f.locals, instance.as_deref(), &mut body);
         bodies.push((i, body));
     }
@@ -164,6 +177,7 @@ pub fn evaluate(program: &mut Program, opts: Options, diags: &mut Diagnostics) {
             continue;
         }
         let mut body = c.func.body.clone();
+        rw.site = (2, i, 0);
         rw.rewrite_block(&c.func.locals, None, &mut body);
         closure_bodies.push((i, body));
     }
@@ -244,6 +258,7 @@ fn evaluate_consts(
     opts: Options,
     ran: &mut BTreeSet<usize>,
     diags: &mut Diagnostics,
+    memo: &mut Option<&mut dyn memo::EvalMemo>,
 ) {
     for id in 0..program.consts.len() {
         if !matches!(consts[id], ConstState::Pending) {
@@ -257,15 +272,10 @@ fn evaluate_consts(
         if program.extra_consts.get(id).copied().unwrap_or(false) {
             continue;
         }
-        let (result, trace) = {
-            let mut it = Interp::new(program, consts, opts.steps, opts.overflow_checks, opts.debug_assertions);
-            let result = it.eval_root(&c.locals, &c.value);
-            ran.append(&mut it.ran);
-            (result, it.fault_trace)
-        };
-        match result {
+        let input = memo::EvalInput { program, site: (0, id, 0), expr: &c.value, locals: &c.locals };
+        match eval_query(input, consts, opts, ran, memo) {
             Ok(v) => consts[id] = ConstState::Done(v),
-            Err(fault) => {
+            Err((fault, trace)) => {
                 consts[id] = ConstState::Failed;
                 // A module-level `const assert` is a hidden constant with no name of its own (CE13).
                 let what = if c.name.starts_with("const assert@") {
@@ -356,7 +366,43 @@ fn internal_message(msg: &str) -> String {
     format!("internal error in the constant interpreter: {msg}; please report it")
 }
 
-struct Rewriter<'a> {
+/// Run exactly the ordinary interpreter on a miss. A hit can only replace an entire root
+/// evaluation, never a nested operation, so step accounting and failure spans are unchanged.
+fn eval_query(
+    input: memo::EvalInput<'_>,
+    consts: &mut Vec<ConstState>,
+    opts: Options,
+    ran: &mut BTreeSet<usize>,
+    memo: &mut Option<&mut dyn memo::EvalMemo>,
+) -> Result<Value, (Fault, Vec<(String, Span)>)> {
+    if let Some(cache) = memo {
+        let read = |id| match consts.get(id)? {
+            ConstState::Done(v) => memo::Owned::from_value(v),
+            _ => None,
+        };
+        if let Some((v, used)) = cache.lookup(&input, &read) {
+            ran.extend(used);
+            return Ok(v);
+        }
+    }
+    let mut it = Interp::new(input.program, consts, opts.steps, opts.overflow_checks, opts.debug_assertions);
+    it.memo_reads = memo.is_some().then(Default::default);
+    let result = it.eval_root(input.locals, input.expr);
+    // Reinterpreting a literal is cheaper than validating/storing its typed tree.
+    if it.steps >= 32
+        && it.ran.len() <= 256
+        && let (Some(cache), Ok(v), Some(reads)) = (memo, &result, it.memo_reads)
+        && let Some(value) = memo::Owned::from_value(v)
+    {
+        cache.remember(&input, value, &it.ran, reads);
+    }
+    ran.append(&mut it.ran);
+    result.map_err(|f| (f, it.fault_trace))
+}
+
+struct Rewriter<'a, 'm> {
+    memo: Option<&'m mut dyn memo::EvalMemo>,
+    site: memo::EvalSite,
     p: &'a Program,
     consts: Vec<ConstState>,
     opts: Options,
@@ -365,18 +411,11 @@ struct Rewriter<'a> {
     diags: &'a mut Diagnostics,
 }
 
-impl Rewriter<'_> {
+impl Rewriter<'_, '_> {
     fn eval(&mut self, locals: &[Local], e: &Expr) -> Result<Value, (Fault, Vec<(String, Span)>)> {
-        let mut it = Interp::new(
-            self.p,
-            &mut self.consts,
-            self.opts.steps,
-            self.opts.overflow_checks,
-            self.opts.debug_assertions,
-        );
-        let result = it.eval_root(locals, e);
-        self.ran.append(&mut it.ran);
-        result.map_err(|f| (f, it.fault_trace))
+        let input = memo::EvalInput { program: self.p, site: self.site, expr: e, locals };
+        self.site.2 += 1;
+        eval_query(input, &mut self.consts, self.opts, &mut self.ran, &mut self.memo)
     }
 
     fn rewrite_block(&mut self, locals: &[Local], instance: Option<&str>, b: &mut Block) {
@@ -386,14 +425,14 @@ impl Rewriter<'_> {
 }
 
 /// Rewrites one body: each `if` with a compile-time condition keeps only the branch the condition selects (CE4).
-struct BodyCx<'r, 'a, 'l> {
-    rw: &'r mut Rewriter<'a>,
+struct BodyCx<'r, 'a, 'm, 'l> {
+    rw: &'r mut Rewriter<'a, 'm>,
     locals: &'l [Local],
     /// The generic instance the body belongs to, for the message of a failed `const assert` (CE13).
     instance: Option<&'l str>,
 }
 
-impl BodyCx<'_, '_, '_> {
+impl BodyCx<'_, '_, '_, '_> {
     fn eval(&mut self, e: &Expr) -> Option<Value> {
         match self.rw.eval(self.locals, e) {
             Ok(v) => Some(v),
@@ -419,7 +458,7 @@ impl BodyCx<'_, '_, '_> {
     }
 }
 
-impl VisitMut for BodyCx<'_, '_, '_> {
+impl VisitMut for BodyCx<'_, '_, '_, '_> {
     fn expr(&mut self, e: &mut Expr) {
         match &mut e.kind {
             K::If(cond, then, other) if matches!(cond.kind, K::ConstCond(_)) => {

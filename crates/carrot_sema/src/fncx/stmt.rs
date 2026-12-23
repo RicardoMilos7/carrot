@@ -86,6 +86,27 @@ impl FnCx<'_> {
                         checked
                     });
                     let pat = self.pattern(pattern, &local_ty, true);
+                    if ty.is_none()
+                        && let tir::Pat::Binding(id, _) = &pat
+                        && let tir::ExprKind::Local(from) = init.kind
+                        && let Some(kind) = self.call_kinds.get(&from).copied()
+                    {
+                        self.call_kinds.insert(*id, kind);
+                    }
+                    if self.capture_plan.is_some()
+                        && ty.is_none()
+                        && let tir::Pat::Binding(id, _) = &pat
+                    {
+                        let mut sources = Vec::new();
+                        self.visit_callback_sources(&init, &mut |s| {
+                            if !sources.contains(&s) {
+                                sources.push(s);
+                            }
+                        });
+                        if !sources.is_empty() {
+                            self.closure_sources.insert(*id, sources.into());
+                        }
+                    }
                     let refutable = !self.exhaustive(&local_ty, &[&pat]);
                     if refutable && else_checked.is_none() {
                         self.report_non_exhaustive(

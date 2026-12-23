@@ -1,0 +1,17 @@
+//@ run
+//@ keep-run: Compare emitted native pointer/length layout and read the backing storage in the same standalone program.
+//> true true true
+//> short
+
+struct Label { number: &i32, title: str }
+struct Chunk { bytes: [u8] }
+struct Name { text: String, rank: i32 }
+
+fn main() {
+    println("{} {} {}", Label.size() == usize.size() * 3, Chunk.size() == usize.size() * 2, Label.align() == usize.align())
+    let mut name = Name { text: String.from("short"), rank: 1 }
+    let n = 2
+    let label = Label { number: &n, title: name.text.as_str() }
+    name.rank = 3
+    println(label.title)
+}

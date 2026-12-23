@@ -6,7 +6,7 @@ version = 1
 name = "compress"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:82bba88caaf29e4e297b1a2e8209ace2a37ed501daf1d318680b829be8d716c8"
+checksum = "sha256:0b7e5927c1d38f0b1a5c7f29dd8ef71dcdc8e3419bba206e41de79b3dc4b5f53"
 dependencies = []
 
 [[package]]
@@ -37,7 +37,7 @@ dependencies = ["compress"]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:046114d35da6b5b3f2b9b1fc6a2be8a4cfa513924d454739354e688501e1fcac"
+checksum = "sha256:e08c0f121c65516e9e91ce279e3d651affed08d1cdc117e8b0d8a94e019bca68"
 dependencies = []
 
 [[package]]

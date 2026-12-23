@@ -1,0 +1,162 @@
+// Do not run this fixture. Every callback is rejected at registration, before requests or threads exist.
+// A sqlite.Database may move to one worker but must not be shared by concurrent callers.
+use db
+use jwt
+use sqlite
+use template
+use turnip
+use turnip.{App, BasicGuard, BearerGuard, Clock, Endpoint, Error, Identity, Request, Response, SessionGuard}
+
+fn reject_error() {
+    let error_db = sqlite.open(":memory:").unwrap()
+    let _ = App.new().on_error(|_r: &Request, _e: &Error|: Option<Response> {
+            let _ = error_db.last_insert_rowid()
+            Option.None
+        })
+}
+
+fn reject_health() {
+    let health_db = sqlite.open(":memory:").unwrap()
+    let _ = App.new().health_check("db", ||: Result<(), String> {
+            let _ = health_db.last_insert_rowid()
+            Result.Ok(())
+        })
+}
+
+fn reject_start() {
+    let start_db = sqlite.open(":memory:").unwrap()
+    let _ = App.new().on_start(||: Result<(), String> {
+            let _ = start_db.last_insert_rowid()
+            Result.Ok(())
+        })
+}
+
+fn reject_stop() {
+    let stop_db = sqlite.open(":memory:").unwrap()
+    let _ = App.new().on_stop(|| {
+            let _ = stop_db.last_insert_rowid()
+        })
+}
+
+fn reject_endpoint() {
+    let endpoint_db = sqlite.open(":memory:").unwrap()
+    let _ = Endpoint.respond(|_r: &Request|: Response {
+        let _ = endpoint_db.last_insert_rowid()
+        Response.text("ok")
+    })
+}
+
+fn reject_fallback() {
+    let fallback_db = sqlite.open(":memory:").unwrap()
+    let _ = App.new().fallback(|_r: &Request|: Response {
+            let _ = fallback_db.last_insert_rowid()
+            Response.text("ok")
+        })
+}
+
+fn reject_gate() {
+    let gate_db = sqlite.open(":memory:").unwrap()
+    let _ = turnip.Gate.new().define("read", |_u: &Identity|: bool {
+            let _ = gate_db.last_insert_rowid()
+            true
+        })
+}
+
+fn reject_bearer() {
+    let bearer_db = sqlite.open(":memory:").unwrap()
+    let _ = BearerGuard<Identity>.jwks(
+        [jwt.Algorithm.RS256].to_list(),
+        "http://localhost",
+        30,
+        |_c: &turnip.BearerClaims|: Option<Identity> {
+            let _ = bearer_db.last_insert_rowid()
+            Option.None
+        },
+    )
+}
+
+fn reject_session() {
+    let session_db = sqlite.open(":memory:").unwrap()
+    let _ = SessionGuard<Identity>.new(|_id: str|: Option<Identity> {
+        let _ = session_db.last_insert_rowid()
+        Option.None
+    })
+}
+
+fn reject_basic() {
+    let basic_db = sqlite.open(":memory:").unwrap()
+    let _ = BasicGuard<Identity>.new("site", |_u: str, _p: str|: Option<Identity> {
+        let _ = basic_db.last_insert_rowid()
+        Option.None
+    })
+}
+
+fn reject_cache() {
+    let cache_db = sqlite.open(":memory:").unwrap()
+    let _ = turnip.Cache
+        .memory(10, 100, Clock.manual(0))
+        .remember<u32>("key", Duration.from_secs(1), ||: Result<u32, Error> {
+            let _ = cache_db.last_insert_rowid()
+            Result.Ok(1)
+        })
+}
+
+fn reject_migrations() {
+    let migrations_db = sqlite.open(":memory:").unwrap()
+    let _ = turnip.Migrations.new<sqlite.Database>(db.Dialect.Sqlite, ||: Result<sqlite.Database, db.DbError> {
+        let _ = migrations_db.last_insert_rowid()
+        panic("compile-only")
+    })
+}
+
+fn reject_database() {
+    let database_db = sqlite.open(":memory:").unwrap()
+    let _ = App.new().database<sqlite.Options>(db.Dialect.Sqlite, |url: str|: Result<sqlite.Options, String> {
+            let _ = database_db.last_insert_rowid()
+            Result.Ok(sqlite.Options.new(url))
+        })
+}
+
+fn reject_events() {
+    let events_db = sqlite.open(":memory:").unwrap()
+    let _ = turnip.Events.new().on<i32>(|_e: &i32|: Result<(), String> {
+            let _ = events_db.last_insert_rowid()
+            Result.Ok(())
+        })
+}
+
+fn reject_jobs() {
+    let jobs_db = sqlite.open(":memory:").unwrap()
+    let _ = turnip.Queue
+        .memory(Clock.manual(0))
+        .register_raw("x", turnip.JobOptions.new(), |_text: str, _c: &turnip.JobContext|: Result<(), Error> {
+            let _ = jobs_db.last_insert_rowid()
+            Result.Ok(())
+        })
+}
+
+fn reject_schedule() {
+    let schedule_db = sqlite.open(":memory:").unwrap()
+    let _ = turnip.Scheduler.new(Clock.manual(0)).add("x", turnip.Schedule.cron("0 * * * *"), ||: Result<(), String> {
+            let _ = schedule_db.last_insert_rowid()
+            Result.Ok(())
+        })
+}
+
+fn reject_views(views: turnip.Views) {
+    let views_db = sqlite.open(":memory:").unwrap()
+    let _ = views.share("key", |_r: &Request|: Option<template.Value> {
+        let _ = views_db.last_insert_rowid()
+        Option.None
+    })
+}
+
+// The upgrade callback only moves to one thread: it needs Send, not Sync.
+fn reject_socket(upgrade: turnip.WebSocketUpgrade) {
+    let socket_pointer = unsafe { CPtr<u8>.null() }
+    let _ = upgrade.on_upgrade(|_s: turnip.Socket| {
+        let _ = unsafe { socket_pointer.is_null() }
+    })
+}
+
+fn main() {}

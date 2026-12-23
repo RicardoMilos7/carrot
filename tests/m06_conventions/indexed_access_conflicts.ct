@@ -1,0 +1,28 @@
+//@ compile-fail
+
+// The element of a borrowed collection field still conflicts, and so does an element reached while the whole value is
+// borrowed (spec/memory-rules.md, RF3).
+struct Log {
+    text: String,
+    items: List<String>,
+}
+
+fn same_field(log: &mut Log) {
+    let items = &mut log.items
+    println(log.items[0]) //~ E0111
+    items.clear()
+}
+
+fn whole(log: &mut Log) {
+    let all = &mut *log
+    println(log.items[0]) //~ E0111
+    all.text.clear()
+}
+
+fn element(log: &mut Log) {
+    let first = &mut log.items[0]
+    println(log.items[1]) //~ E0111
+    first.clear()
+}
+
+fn main() {}

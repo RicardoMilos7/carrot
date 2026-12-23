@@ -284,6 +284,18 @@ pub enum Builtin {
     SliceRaw,
     /// `__cpuid(leaf, subleaf)`: native x86-64 CPU identification registers (EAX, EBX, ECX, EDX).
     CpuId,
+    /// Number of leading bytes below 128 in a safe byte view; the mask may only disable ISA paths.
+    AsciiPrefix,
+    /// Number of leading bytes allowed literally inside a JSON string (including non-ASCII bytes).
+    JsonStringPrefix,
+    /// `__sha256_blocks(state, data, allow)`: the SHA-256 state after the whole blocks at the start of `data`, and how
+    /// many bytes they are. Without the CPU's SHA instructions, or a mask that allows them, that is the state as it was
+    /// and 0 (`spec/cpu.md`, CPU6).
+    Sha256Blocks,
+    /// `__crc32_blocks(state, data, allow)`: the same for CRC-32 with the IEEE polynomial.
+    Crc32Blocks,
+    /// `__crc32c_blocks(state, data, allow)`: the same for CRC-32C.
+    Crc32cBlocks,
     /// `__xgetbv(index)`: an x86-64 extended control register. Caller must check that the OS enabled it.
     Xgetbv,
     /// `__int_step(x, delta)`: the integer `x` moved by `delta` (1 or -1), wrapping. `std`'s range iterators step
@@ -540,11 +552,15 @@ pub enum RtOp {
     NetLastPeer,
     /// `__net_last_error() -> i32`: the system code of the last failed socket primitive on this thread.
     NetLastError,
+    /// Receives a datagram and writes the sender into 32 bytes of caller-owned storage.
+    NetRecvFromAddr,
+    /// Writes the local (0) or peer (1) address into 32 bytes of caller-owned storage.
+    NetName,
 }
 
 impl RtOp {
     /// Every primitive, with the name `std` calls it by.
-    pub const ALL: [(&'static str, RtOp); 53] = [
+    pub const ALL: [(&'static str, RtOp); 55] = [
         ("__thread_start", RtOp::ThreadStart),
         ("__thread_yield", RtOp::ThreadYield),
         ("__mutex_new", RtOp::MutexNew),
@@ -598,6 +614,8 @@ impl RtOp {
         ("__net_peer_addr", RtOp::NetPeerAddr),
         ("__net_last_peer", RtOp::NetLastPeer),
         ("__net_last_error", RtOp::NetLastError),
+        ("__net_recv_from_addr", RtOp::NetRecvFromAddr),
+        ("__net_name", RtOp::NetName),
     ];
 
     /// Whether the primitive consumes an owned closure argument.
@@ -789,6 +807,21 @@ impl Method {
             Method::SliceSortBy => index == 1,
             // `into_iter` takes the collection, the array, the map, or the range by value.
             Method::IntoIter => index == 0,
+            _ => false,
+        }
+    }
+
+    /// Intrinsic sequence or map writes whose receiver retains an input. An ordinary
+    /// Carrot method carries the same information in its inferred signature (RF5a).
+    pub fn stores_argument(self, index: usize) -> bool {
+        match self {
+            Method::Push
+            | Method::ListAppend
+            | Method::SliceFill
+            | Method::SliceCopyFromSlice
+            | Method::SliceCloneFromSlice => index == 1,
+            Method::ListInsert => index == 2,
+            Method::MapInsert | Method::MapGetOrInsert | Method::MapGetOr => index == 1 || index == 2,
             _ => false,
         }
     }

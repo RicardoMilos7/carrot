@@ -1,0 +1,39 @@
+//@ compile-fail
+
+// A slice element may refer back to the caller, but a locally produced rest descriptor does not.
+fn rest_descriptor(rows: &[String]): &[String] {
+    match *rows { //~ E0122
+        [..rest] => &rest,
+    }
+}
+
+fn local_element(): str {
+    let names = ["ann".to_string()]
+    let [first, ..] = names[0..1] else { return "none" }
+    first.as_str() //~ E0122
+}
+
+fn held_element() {
+    let mut names = ["ann".to_string()]
+    let [first, ..] = names[0..1] else { return }
+    names[0] = "replacement".to_string() //~ E0111
+    println(first.as_str())
+}
+
+struct Mixed {
+    borrowed_names: [String]
+    own_names: [String; 1]
+}
+
+fn owned_text(value: &Mixed): str {
+    match *value {
+        Mixed { own_names: [s], .. } => s.as_str(),
+    }
+}
+
+fn local_array_field(input: [String]): str {
+    let value = Mixed { borrowed_names: input, own_names: ["local".to_string()] }
+    owned_text(&value) //~ E0122
+}
+
+fn main() {}

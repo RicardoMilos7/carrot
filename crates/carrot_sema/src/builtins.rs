@@ -81,6 +81,11 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "__target_arch" => Builtin::TargetArch,
         "__target_triple" => Builtin::TargetTriple,
         "__cpuid" => Builtin::CpuId,
+        "__ascii_prefix" => Builtin::AsciiPrefix,
+        "__json_string_prefix" => Builtin::JsonStringPrefix,
+        "__sha256_blocks" => Builtin::Sha256Blocks,
+        "__crc32_blocks" => Builtin::Crc32Blocks,
+        "__crc32c_blocks" => Builtin::Crc32cBlocks,
         "__xgetbv" => Builtin::Xgetbv,
         "__debug_assertions" => Builtin::DebugAssertions,
         "__build_profile" => Builtin::BuildProfile,
@@ -169,12 +174,16 @@ fn rt_sig(op: RtOp, globals: &Globals) -> Signature {
             }
             (params, i64_ty())
         }
-        RtOp::NetRecv | RtOp::NetRecvFrom => {
+        RtOp::NetName => (vec![plain(i64_ty()), plain(i32_ty()), plain(ptr())], i64_ty()),
+        RtOp::NetRecv | RtOp::NetRecvFrom | RtOp::NetRecvFromAddr => {
             let mut buf = ParamSig::plain(globals.list_of(Ty::Int(IntTy::U8)));
             buf.by_ref = true;
             buf.mut_param = true;
             buf.exclusive = true;
-            let params = vec![plain(i64_ty()), buf, plain(usize_ty())];
+            let mut params = vec![plain(i64_ty()), buf, plain(usize_ty())];
+            if op == RtOp::NetRecvFromAddr {
+                params.push(plain(ptr()));
+            }
             (params, i64_ty())
         }
         RtOp::NetClose => (vec![plain(i64_ty())], i64_ty()),
@@ -235,6 +244,10 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         Builtin::Panic | Builtin::Unreachable | Builtin::ProcessExit => Ty::Never,
         Builtin::TargetOs | Builtin::TargetArch | Builtin::TargetTriple | Builtin::BuildProfile => Ty::Str,
         Builtin::DebugAssertions => Ty::Bool,
+        Builtin::AsciiPrefix | Builtin::JsonStringPrefix => Ty::Int(IntTy::Usize),
+        Builtin::Sha256Blocks | Builtin::Crc32Blocks | Builtin::Crc32cBlocks => {
+            Ty::Tuple(vec![hash_state(b), Ty::Int(IntTy::Usize)])
+        }
         Builtin::CpuId => Ty::Tuple(vec![Ty::Int(IntTy::U32); 4]),
         Builtin::Xgetbv => Ty::Int(IntTy::U64),
         Builtin::StringNew
@@ -467,6 +480,14 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
             ParamSig::plain(Ty::Int(IntTy::I32)),
             ParamSig::plain(Ty::Bool),
         ],
+        Builtin::AsciiPrefix | Builtin::JsonStringPrefix => {
+            vec![ParamSig::plain(Ty::Slice(Box::new(Ty::Int(IntTy::U8)))), ParamSig::plain(Ty::Int(IntTy::U32))]
+        }
+        Builtin::Sha256Blocks | Builtin::Crc32Blocks | Builtin::Crc32cBlocks => vec![
+            ParamSig::plain(hash_state(b)),
+            ParamSig::plain(Ty::Slice(Box::new(Ty::Int(IntTy::U8)))),
+            ParamSig::plain(Ty::Int(IntTy::U32)),
+        ],
         Builtin::CpuId => vec![ParamSig::plain(Ty::Int(IntTy::U32)); 2],
         Builtin::Xgetbv => vec![ParamSig::plain(Ty::Int(IntTy::U32))],
         Builtin::FloatFromBits(FloatTy::F32) => vec![ParamSig::plain(Ty::Int(IntTy::U32))],
@@ -484,6 +505,12 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         _ => vec![ParamSig::plain(Ty::Str)],
     };
     Signature::new(params, ret, false)
+}
+
+/// The state a hash kernel takes and gives back.
+fn hash_state(kernel: Builtin) -> Ty {
+    let word = Ty::Int(IntTy::U32);
+    if kernel == Builtin::Sha256Blocks { Ty::Array(Box::new(word), 8) } else { word }
 }
 
 pub(crate) fn int_ty(name: &str) -> Option<IntTy> {

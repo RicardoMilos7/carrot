@@ -1,0 +1,73 @@
+//@ carrot-test passed=2 failed=0
+
+// A borrowed iteration pattern refers to the collection's element, not a bytewise stack copy. A
+// String inline in that element exposes the distinction even when a long String would mask it.
+struct Label {
+    text: String,
+}
+
+fn from_list(xs: &List<Label>, target: str): Option<str> {
+    for item in xs.iter() {
+        if item.text.as_str() == target {
+            return Option.Some(item.text.as_str())
+        }
+    }
+    Option.None
+}
+
+fn from_slice(xs: [Label], target: str): Option<str> {
+    for item in xs {
+        if item.text.as_str() == target {
+            return Option.Some(item.text.as_str())
+        }
+    }
+    Option.None
+}
+
+fn from_array(xs: &[Label; 2], target: str): Option<str> {
+    for item in *xs {
+        if item.text.as_str() == target {
+            return Option.Some(item.text.as_str())
+        }
+    }
+    Option.None
+}
+
+fn from_map(xs: &Map<i32, Label>, wanted: i32): Option<str> {
+    for (key, value) in *xs {
+        if key == wanted {
+            return Option.Some(value.text.as_str())
+        }
+    }
+    Option.None
+}
+
+test "borrowed list and slice iteration keep inline and allocated text at its owner" {
+    let mut xs = List<Label>.new()
+    xs.push(Label { text: "100-continue".to_string() })
+    xs.push(Label { text: "a string long enough to live on the heap".to_string() })
+    for i in 0..xs.len() {
+        let owner = xs[i].text.as_str()
+        let a = from_list(&xs, owner).unwrap()
+        let b = from_slice(xs.as_slice(), owner).unwrap()
+        assert_eq(a, owner)?
+        assert_eq(b, owner)?
+    }
+}
+
+test "borrowed array and map patterns refer to the backing record" {
+    let short = "é-🦀"
+    let long = "a second string that exceeds the inline capacity"
+    let xs = [Label { text: short.to_string() }, Label { text: long.to_string() }]
+    let mut map = Map<i32, Label>.new()
+    map.insert(1, Label { text: short.to_string() })
+    map.insert(2, Label { text: long.to_string() })
+    for i in 0..xs.len() {
+        let owner = xs[i].text.as_str()
+        let a = from_array(&xs, owner).unwrap()
+        assert_eq(a, owner)?
+        let key = (i as i32) + 1
+        let b = from_map(&map, key).unwrap()
+        assert_eq(b, owner)?
+    }
+}

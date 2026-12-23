@@ -12,11 +12,12 @@
 
 use crate::stats::RevisionStats;
 use carrot_check::{Body, Earlier, Outcome, Summary};
-use carrot_ctlib::codec::{Context, DResult, Decode, Decoder, Encode, Encoder};
+use carrot_ctlib::codec::{DResult, Decode, Decoder, Encode, Encoder};
 use carrot_diag::{Diagnostics, SourceMap, Span};
 use carrot_sema::{BodyKeys, Edit, Stored};
 use carrot_tir::Program;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Default)]
 pub(crate) struct MemoryCache {
@@ -30,8 +31,6 @@ pub(crate) struct MemoryCache {
     summaries: HashMap<usize, Summary>,
     /// The records an earlier process kept, by the entry and, for a closure, its place.
     stored: HashMap<(u128, Option<usize>), Stored>,
-    /// What reads them.
-    context: Option<Context>,
 }
 
 /// Where each body of a program is, which a record is relative to.
@@ -106,14 +105,15 @@ impl MemoryCache {
         let summaries = Decode::decode(d)?;
         let count = d.count()?;
         let mut stored = HashMap::with_capacity(count);
+        let source = Rc::new(d.context());
         for _ in 0..count {
             let key = (u128::from_le_bytes(d.fixed()?), Decode::decode(d)?);
-            let mut record = Stored::read(d)?;
+            let mut record = Stored::read(d, &source)?;
             if record.apply_edits(edits, sources) {
                 stored.insert(key, record);
             }
         }
-        *self = MemoryCache { program, summaries, stored, context: Some(d.context()), ..MemoryCache::default() };
+        *self = MemoryCache { program, summaries, stored, ..MemoryCache::default() };
         Ok(())
     }
 
@@ -138,9 +138,8 @@ impl MemoryCache {
         for (key, &place, outcome) in records {
             e.buf.extend_from_slice(&key.0.to_le_bytes());
             key.1.encode(e);
-            match self.stored.get(&key).filter(|_| outcome.kept) {
-                Some(stored) => stored.rewrite(e),
-                None => Stored::write(e, place, false, |e| put(outcome, e)),
+            if !(outcome.kept && self.stored.get(&key).is_some_and(|s| s.try_rewrite(e))) {
+                Stored::write(e, place, false, |e| put(outcome, e));
             }
         }
     }
@@ -168,8 +167,8 @@ impl MemoryCache {
         if self.program != Some(fingerprint) {
             self.clear();
         }
-        let MemoryCache { functions, closures, summaries, stored, context, .. } = self;
-        let read = |key| stored.get(&key)?.value(context.as_ref()?, get);
+        let MemoryCache { functions, closures, summaries, stored, .. } = self;
+        let read = |key| stored.get(&key)?.value(get);
         let mut outcome = |body: Body| match body {
             Body::Function(i) => {
                 let key = keys.functions.get(&i)?;
@@ -185,8 +184,8 @@ impl MemoryCache {
             carrot_check::check_reusing(program, diags, Some(Earlier { outcome: &mut outcome, summary: &summary }));
 
         // The memo now holds what this program found: an outcome the program did not use is gone with it.
-        let (stored, context) = (std::mem::take(&mut self.stored), self.context.take());
-        *self = MemoryCache { program: Some(fingerprint), stored, context, ..MemoryCache::default() };
+        let stored = std::mem::take(&mut self.stored);
+        *self = MemoryCache { program: Some(fingerprint), stored, ..MemoryCache::default() };
         let mut looked_at = 0usize;
         for (body, outcome) in run.outcomes {
             match body {

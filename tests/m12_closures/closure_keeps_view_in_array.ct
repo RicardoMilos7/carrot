@@ -1,0 +1,27 @@
+//@ compile-fail
+
+// A closure that writes its argument into a captured array of views does keep it (spec/memory-rules.md, RF5c).
+
+struct Frame {
+    name: String,
+}
+
+struct Terminal {
+    frame: Frame,
+}
+
+Terminal {
+    fn draw<F: FnMut(&mut Frame)>(&mut self, render: F) {
+        let mut render = render
+        render(&mut self.frame)
+    }
+}
+
+fn main() {
+    let mut term = Terminal { frame: Frame { name: "x".to_string() } }
+    let mut kept = ["", ""]
+    term.draw(|frame: &mut Frame| { //~ E0123
+        kept[0] = frame.name.as_str()
+    })
+    println(kept[0])
+}

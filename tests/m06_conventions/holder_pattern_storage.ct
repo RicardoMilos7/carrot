@@ -1,0 +1,17 @@
+//@ compile-fail
+
+enum Mixed {
+    Both(str, String),
+}
+// A pattern binding onto an owned field refers to the aggregate's own storage,
+// not to the unrelated 'str' that the aggregate happens to carry.
+fn owned_text(mixed: &Mixed): str {
+    match *mixed {
+        Mixed.Both(_, text) => text.as_str(),
+    }
+}
+fn wrong(): str {
+    let computed = Mixed.Both("static", String.from("local"))
+    owned_text(&computed) //~ E0122
+}
+fn main() {}

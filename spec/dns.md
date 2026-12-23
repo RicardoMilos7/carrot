@@ -122,8 +122,7 @@ Each attempt waits at most `config.timeout` for the response; connect, read, and
 that limit. One query tries each nameserver in order (starting at the next one per query when `rotate` is set) and
 repeats the list `config.attempts` times, at least once. A socket, TLS, or HTTP timeout surfaces as
 `DnsError.Timeout { server, attempts }`; other I/O, TLS, and HTTP failures carry the operation, server, URL, and
-reason. `std` sockets are IPv4-only; an IPv6 nameserver is reported as an I/O error and IPv6 connection candidates
-are skipped by `connect_tcp`.
+reason. UDP, TCP and TLS can contact IPv4 or IPv6 nameservers.
 
 ## DNS8: DNS over TLS and HTTPS trust
 
@@ -151,7 +150,7 @@ rest of the other family follows in order.
 
 `Resolver.resolve(name)` queries A and AAAA, combines the `IpAddr` results, and returns them in Happy Eyeballs order;
 when one query fails or has no records, the other family's addresses are returned. If both fail, the last error is
-returned. `Resolver.connect_tcp(name, port, timeout)` resolves and orders, then tries each IPv4 candidate in that
+returned. `Resolver.connect_tcp(name, port, timeout)` resolves and orders, then tries each IPv4 or IPv6 candidate in that
 order with `TcpStream.connect_timeout` until one connects.
 
 ## DNS11: Errors

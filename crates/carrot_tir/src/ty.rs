@@ -188,11 +188,18 @@ pub struct FnSig {
 }
 
 /// Whether a closure's captures are all `Send` (`spec/shared.md`, SH4). A closure type does not list its captures, so
-/// the closure expression decides this when it is checked and the type carries the answer. It is not part of the
-/// type's identity: two closure types with the same signature are the same type, and a closure written as a type
-/// annotation (`f: Fn(): ()`) is not known to be `Send`.
+/// the closure expression proves these capabilities from its captures. Erasure keeps only the
+/// guarantees written in the annotation. Capability bits participate in type identity (including
+/// inside invariant containers); diagnostic explanations do not.
 #[derive(Clone, Debug)]
 pub struct FnSend {
+    /// Whether a call can retain a view argument in the environment. This part *is* in
+    /// the static type and its generic key: two callbacks with equal visible signatures
+    /// must not share a specialization that forgets the second one's capture effects.
+    pub retains_views: bool,
+    /// Dropping an owned capture may call user code through a borrowed view.
+    /// Erasure is conservative; precise closures keep this independent of call-time retention.
+    pub observes_drop: bool,
     /// Every capture may move to another task.
     pub ok: bool,
     /// When not, which capture is to blame and why, for the diagnostic.
@@ -202,17 +209,49 @@ pub struct FnSend {
     pub sync_ok: bool,
     /// When not, which capture is to blame and why.
     pub sync_why: Option<Arc<str>>,
+    /// The first capture that keeps the closure from owning what it uses, such as "borrows `n`", for the diagnostic
+    /// of a use that needs an owned closure (E0171).
+    pub held: Option<Arc<str>>,
 }
 
 impl FnSend {
     /// A closure with nothing to block it: a function used as a value, or one whose captures are all `Send`.
     pub fn yes() -> FnSend {
-        FnSend { ok: true, why: None, sync_ok: true, sync_why: None }
+        FnSend {
+            observes_drop: true,
+            retains_views: true,
+            ok: true,
+            why: None,
+            sync_ok: true,
+            sync_why: None,
+            held: None,
+        }
     }
 
     /// A closure whose captures are not known: a closure type written as an annotation or a bound.
     pub fn unknown() -> FnSend {
-        FnSend { ok: false, why: None, sync_ok: false, sync_why: None }
+        FnSend {
+            observes_drop: true,
+            retains_views: true,
+            ok: false,
+            why: None,
+            sync_ok: false,
+            sync_why: None,
+            held: None,
+        }
+    }
+
+    /// An erased closure stores exactly the guarantees required in its signature.
+    pub fn marked(send: bool, sync: bool) -> FnSend {
+        FnSend {
+            observes_drop: true,
+            retains_views: true,
+            ok: send,
+            sync_ok: sync,
+            why: None,
+            sync_why: None,
+            held: None,
+        }
     }
 
     /// The same closure with its `Sync` answer: `None` when every capture is `Sync`, else the reason one is not.
@@ -224,20 +263,31 @@ impl FnSend {
 
     /// A closure that captures something that is not `Send`.
     pub fn no(why: String) -> FnSend {
-        FnSend { ok: false, why: Some(why.into()), sync_ok: true, sync_why: None }
+        FnSend {
+            observes_drop: true,
+            retains_views: true,
+            ok: false,
+            why: Some(why.into()),
+            sync_ok: true,
+            sync_why: None,
+            held: None,
+        }
     }
 }
 
 impl PartialEq for FnSend {
-    fn eq(&self, _: &FnSend) -> bool {
-        true
+    fn eq(&self, other: &FnSend) -> bool {
+        (self.ok, self.sync_ok, self.retains_views, self.observes_drop)
+            == (other.ok, other.sync_ok, other.retains_views, other.observes_drop)
     }
 }
 
 impl Eq for FnSend {}
 
 impl std::hash::Hash for FnSend {
-    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        (self.ok, self.sync_ok, self.retains_views, self.observes_drop).hash(h);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -335,6 +385,12 @@ impl Ty {
         matches!(self, Ty::Ref { .. })
     }
 
+    /// An erased callable is pessimistic. A checked literal with exclusively owned
+    /// non-view fields (e.g. a visitor mutating a counter) cannot retain an argument.
+    pub fn closure_retains_views(&self) -> bool {
+        matches!(self, Ty::Fn { borrowed: true, send, .. } if send.retains_views)
+    }
+
     /// Whether a value of this type is a view of other storage: a reference, a `str`, a slice, or an aggregate
     /// that contains one (memory-rules.md, second-class types).
     pub fn is_second_class(&self) -> bool {
@@ -342,8 +398,8 @@ impl Ty {
             Ty::Str | Ty::Slice(_) | Ty::Ref { .. } => true,
             // A closure with borrow captures points at the storage it captured (CL3).
             Ty::Fn { borrowed, .. } => *borrowed,
-            Ty::Array(t, _) => t.is_second_class(),
-            // A `Shared<T>` owns its heaped value, like a `Heap`.
+            Ty::Array(t, _) | Ty::Heap(t, _) => t.is_second_class(),
+            // Shared and concurrent containers require self-contained elements.
             Ty::Tuple(ts) => ts.iter().any(Ty::is_second_class),
             Ty::Struct(a) | Ty::Enum(a) => a.second_class,
             // A box owns its heaped value; an `any I` type argument is never a view of the box (AN1, AN3).
@@ -416,7 +472,7 @@ impl fmt::Display for Ty {
             Ty::Float(FloatTy::F64) => f.write_str("f64"),
             Ty::Str => f.write_str("str"),
             Ty::String => f.write_str("String"),
-            Ty::Fn { sig, kind, .. } => {
+            Ty::Fn { sig, kind, send, .. } => {
                 write!(f, "{}(", kind.name())?;
                 for (i, p) in sig.params.iter().enumerate() {
                     if i > 0 {
@@ -424,7 +480,18 @@ impl fmt::Display for Ty {
                     }
                     write!(f, "{p}")?;
                 }
-                write!(f, "): {}", sig.ret)
+                if matches!(&*sig.ret, Ty::Fn { .. }) {
+                    write!(f, "): ({})", sig.ret)?;
+                } else {
+                    write!(f, "): {}", sig.ret)?;
+                }
+                if send.ok {
+                    f.write_str(" + Send")?;
+                }
+                if send.sync_ok && *kind == FnKind::Fn {
+                    f.write_str(" + Sync")?;
+                }
+                Ok(())
             }
             Ty::Ref { mutable: false, inner } => write!(f, "&{inner}"),
             Ty::Ref { mutable: true, inner } => write!(f, "&mut {inner}"),

@@ -1,0 +1,73 @@
+// The borrow of a pattern's view ends at its last use, and covers only the part it views: a later write to the value,
+// and a write to another field, are fine (spec/memory-rules.md, MV8 and RF2).
+struct Bag {
+    items: List<Option<String>>,
+    count: i32,
+    pair: (String, String),
+}
+
+struct Node {
+    value: i32,
+    next: Option<Heap<Node>>,
+}
+
+fn take_after_use(slot: &mut Option<String>) {
+    match *slot {
+        Option.Some(text) => {
+            if text != "a" {
+                panic("unexpected value")
+            }
+            *slot = Option.None
+        }
+        Option.None => {}
+    }
+}
+
+fn count(bag: &mut Bag) {
+    for i in 0..bag.items.len() {
+        if let Option.Some(text) = bag.items[i] {
+            bag.count += 1
+            if bag.count == 2 {
+                if text != "b" {
+                    panic("unexpected value")
+                }
+            }
+        }
+    }
+    match bag.pair {
+        (first, mut second) => {
+            bag.count += 1
+            second.insert_str(0, first)
+        }
+    }
+    if bag.pair.1 != "pq" {
+        panic("unexpected value")
+    }
+    if bag.count != 3 {
+        panic("unexpected value")
+    }
+}
+
+// Each step moves `cur` to the node it views.
+fn set_last(head: &mut Node, value: i32) {
+    let mut cur = &mut *head
+    loop {
+        match (*cur).next {
+            Option.Some(mut node) => { cur = &mut *node }
+            Option.None => break,
+        }
+    }
+    cur.value = value
+}
+
+test "the loan of a pattern view ends at its last use" {
+    let mut slot = Option.Some("a".to_string())
+    take_after_use(&mut slot)
+    assert(slot.is_none())?
+    let items = List.from([Option.Some("a".to_string()), Option.None, Option.Some("b".to_string())])
+    let mut bag = Bag { items, count: 0, pair: ("p".to_string(), "q".to_string()) }
+    count(&mut bag)
+    let mut list = Node { value: 1, next: Option.Some(Heap.new(Node { value: 2, next: Option.None })) }
+    set_last(&mut list, 7)
+    assert_eq((*list.next.unwrap()).value, 7)?
+}

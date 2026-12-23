@@ -1,0 +1,178 @@
+// One set of repository, migration, transaction, lease and session assertions across three SQL engines.
+// Run in a disposable database. Individual runs use distinct tables, job queues and Redis prefixes.
+use std.concurrency.Barrier
+use std.marker.{Send, Sync}
+
+use db.{Connection, Connector, Dialect, Migration, Pool, PoolConfig, Value}
+use mysql
+use postgres
+use redis
+use sqlite
+use turnip.{
+    CacheBackend,
+    Db,
+    JobRecord,
+    JobStore,
+    RedisCache,
+    RedisJobStore,
+    RedisSessionStore,
+    SessionChanges,
+    SessionRecord,
+    SessionStore,
+    SqlJobStore,
+    SqlSessionStore,
+}
+
+fn sessions<S: SessionStore>(store: &S) {
+    let token = store.create(&SessionRecord.new(10), 120).unwrap()
+    assert(store.load(token.as_str()).unwrap().is_some())
+    let mut changes = SessionChanges.new()
+    changes.set.insert("locale".to_string(), "es".to_string())
+    assert(store.update(token.as_str(), &changes, 11, 120).unwrap().is_some())
+    assert_eq(store.load(token.as_str()).unwrap().unwrap().data.len(), 1)
+    store.delete(token.as_str()).unwrap()
+    assert(store.load(token.as_str()).unwrap().is_none())
+    assert(store.update(token.as_str(), &changes, 12, 120).unwrap().is_none())
+}
+
+fn jobs<S: JobStore + Sync>(store: &S, name: str) {
+    let job = JobRecord.new(name, "Ping", "{{}}", 3, 10)
+    assert(store.push(&job).unwrap())
+    let queue = name.to_string()
+    let gate = Barrier.new(2)
+    let owners = AtomicU64.new(0)
+    task.scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let _ = gate.wait()
+                if let Option.Some(record) = store.reserve(queue.as_str(), 10, 1000).unwrap() {
+                    assert_eq(record.id.as_str(), job.id.as_str())
+                    assert_eq(record.attempts, 1)
+                    let _ = owners.fetch_add(1)
+                }
+            })
+        }
+    })
+    assert_eq(owners.load(), 1)
+    assert(store.reserve(name, 1009, 1000).unwrap().is_none())
+    let reclaimed = store.reserve(name, 1011, 1000).unwrap().unwrap()
+    assert_eq(reclaimed.attempts, 2)
+    assert(!store.complete(job.id.as_str(), 1).unwrap())
+    assert(store.complete(job.id.as_str(), 2).unwrap())
+    assert_eq(store.pending(name).unwrap(), 0)
+}
+
+// A repository is an application service over Turnip's shared Db, as in the TodoRepo example.
+// Return a typed domain object, not driver-specific rows. Table names here are generated from digits.
+struct Note : Clone, Eq, Debug {
+    id: i64,
+    title: String,
+}
+struct NoteRepo {
+    database: Shared<Db>,
+    table: String,
+}
+
+NoteRepo {
+    fn insert(&self, id: i64, title: str): u64 {
+        let sql = format("INSERT INTO {} (id, title) VALUES (?, ?)", self.table)
+        self.database.get().execute(sql.as_str(), [Value.Int(id), Value.from(title)]).unwrap().rows_affected
+    }
+    fn update(&self, id: i64, title: str): u64 {
+        let sql = format("UPDATE {} SET title = ? WHERE id = ?", self.table)
+        self.database.get().execute(sql.as_str(), [Value.from(title), Value.Int(id)]).unwrap().rows_affected
+    }
+    fn page(&self, limit: i64, offset: i64): List<Note> {
+        let sql = format("SELECT id, title FROM {} ORDER BY id LIMIT ? OFFSET ?", self.table)
+        let rows = self.database.get().query(sql.as_str(), [Value.Int(limit), Value.Int(offset)]).unwrap()
+        let mut notes = List<Note>.new()
+        for row in rows.rows.iter() {
+            notes.push(Note { id: row.int_named("id").unwrap(), title: row.text_named("title").unwrap() })
+        }
+        notes
+    }
+    fn remove(&self, id: i64): u64 {
+        let sql = format("DELETE FROM {} WHERE id = ?", self.table)
+        self.database.get().execute(sql.as_str(), [Value.Int(id)]).unwrap().rows_affected
+    }
+}
+
+fn sql<K: Connector + Clone + Send + Sync>(connector: K, dialect: Dialect, id: str) where K.Conn: Connection {
+    let database = Shared.new(Db.new<K>(dialect, Pool.new(connector.clone(), PoolConfig.new())))
+    let db = database.get()
+    let name = format("tn_notes_{}", id)
+    let tracking = format("tn_versions_{}", id)
+    let create = format("CREATE TABLE {} (id BIGINT PRIMARY KEY, title VARCHAR(120) NOT NULL)", name)
+    let down = format("DROP TABLE {}", name)
+    let steps = [Migration.new(1, "notes", create.as_str(), down.as_str())].to_list()
+    assert_eq(db.migrate(steps.as_slice(), tracking.as_str()).unwrap().len(), 1)
+    assert_eq(db.migrate(steps.as_slice(), tracking.as_str()).unwrap().len(), 0)
+    let repo = NoteRepo { database: database.clone(), table: name.clone() }
+    for i in 1..5 {
+        assert_eq(repo.insert(i as i64, "note"), 1)
+    }
+    assert_eq(repo.update(3, "mañana"), 1)
+    assert_eq(
+        repo.page(2, 0),
+        [Note { id: 1, title: "note".to_string() }, Note { id: 2, title: "note".to_string() }].to_list(),
+    )
+    assert_eq(
+        repo.page(2, 2),
+        [Note { id: 3, title: "mañana".to_string() }, Note { id: 4, title: "note".to_string() }].to_list(),
+    )
+    assert(repo.page(2, 4).is_empty())
+    let delete = format("DELETE FROM {} WHERE id = ?", name)
+    {
+        let mut tx = db.connect().unwrap()
+        tx.begin().unwrap()
+        let _ = tx.execute(db.sql(delete.as_str()).as_str(), [Value.Int(3)].to_list().as_slice()).unwrap()
+        tx.rollback().unwrap()
+    }
+    // A row deleted inside the rolled-back transaction still exists and is deleted exactly once.
+    assert_eq(repo.remove(3), 1)
+    assert_eq(repo.remove(3), 0)
+    let sessions_store = SqlSessionStore<K>.new(connector, dialect == Dialect.Postgres)
+    sessions_store.migrate().unwrap()
+    sessions(&sessions_store)
+    let job_store = SqlJobStore.new(database.clone())
+    job_store.migrate().unwrap()
+    jobs(&job_store, id)
+    assert_eq(db.migrate_down(steps.as_slice(), 1, tracking.as_str()).unwrap(), [1 as i64].to_list())
+    let mut conn = db.connect().unwrap()
+    conn.batch(format("DROP TABLE {}", tracking).as_str()).unwrap()
+}
+
+fn run_redis(url: str, id: str) {
+    let config = redis.Config.parse(url).unwrap()
+    let cache = RedisCache.new(config.clone(), format("turnip:{}:cache:", id).as_str())
+    cache.store("long", "kept", 20000, List<String>.new().as_slice()).unwrap()
+    cache.store("short", "gone", 200, List<String>.new().as_slice()).unwrap()
+    assert_eq(cache.load("long").unwrap().unwrap().as_str(), "kept")
+    let since = Instant.now()
+    while cache.load("short").unwrap().is_some() && since.elapsed() < Duration.from_secs(5) {
+        sleep(Duration.from_millis(25))
+    }
+    assert(cache.load("short").unwrap().is_none())
+    assert(cache.remove("long").unwrap())
+    sessions(&RedisSessionStore.new(config.clone(), format("turnip:{}:session:", id).as_str()))
+    jobs(&RedisJobStore.new(config, format("turnip:{}:job:", id).as_str()), id)
+}
+
+fn main() {
+    // Decimal time confines generated names to the identifier alphabet, independently of any URL.
+    let id = format("{}", SystemTime.now().unix_nanos())
+    sql(sqlite.Options.new(format("{}.db", id).as_str()), Dialect.Sqlite, id.as_str())
+    println("PASS SQLite")
+    if let Option.Some(url) = env.get("CARROT_TEST_POSTGRES") {
+        sql(postgres.Config.parse(url.as_str()).unwrap(), Dialect.Postgres, id.as_str())
+        println("PASS PostgreSQL")
+    }
+    if let Option.Some(url) = env.get("CARROT_TEST_MYSQL") {
+        sql(mysql.Config.parse(url.as_str()).unwrap(), Dialect.Mysql, id.as_str())
+        println("PASS MySQL")
+    }
+    if let Option.Some(url) = env.get("CARROT_TEST_REDIS") {
+        run_redis(url.as_str(), id.as_str())
+        println("PASS Redis")
+    }
+}

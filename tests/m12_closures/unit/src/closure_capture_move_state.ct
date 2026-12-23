@@ -1,15 +1,18 @@
 // A stored closure owns its captures (CL2, CL4). A `FnMut` field keeps its own state across calls; the
-// captured local it copied from is unchanged.
+// explicitly requested private copy is moved into the record; the seed remains unchanged.
 struct Counter {
-    f: FnMut(i32): i32
+    f: FnMut(i32): i32,
 }
 
 test "a stored FnMut closure keeps its own state" {
-    let mut seed = 0
-    let mut c = Counter { f: |x| {
-        seed = seed + x
-        seed
-    } }
+    let seed = 0
+    let mut state = seed
+    let mut c = Counter {
+        f: |x| {
+            state = state + x
+            state
+        },
+    }
 
     assert_eq(c.f(1), 1)?
     assert_eq(c.f(2), 3)?

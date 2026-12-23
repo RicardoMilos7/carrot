@@ -1,0 +1,43 @@
+// An element of a collection field is in storage that field owns, so reaching it does not conflict with an exclusive
+// borrow of a sibling field (spec/memory-rules.md, RF3).
+struct Item {
+    name: String,
+    hits: i32,
+}
+
+struct Log {
+    text: String,
+    last: Option<String>,
+    items: List<Item>,
+}
+
+fn collect(log: &mut Log) {
+    let text = &mut log.text
+    let mut i: usize = 0
+    while i < log.items.len() {
+        if log.items[i].name.as_str().len() == 1 {
+            log.items[i].hits += 1
+            text.push_str(log.items[i].name.as_str())
+        }
+        i += 1
+    }
+}
+
+fn finish(log: &mut Log) {
+    if let Option.Some(mut last) = log.last {
+        for i in 0..log.items.len() {
+            log.items[i].hits += 1
+        }
+        last.push_str("ok")
+    }
+}
+
+test "an indexed access does not conflict with a loan of a sibling field" {
+    let items = List.from([Item { name: "a".to_string(), hits: 0 }, Item { name: "b".to_string(), hits: 0 }])
+    let mut log = Log { text: String.new(), last: Option.Some("-".to_string()), items }
+    collect(&mut log)
+    finish(&mut log)
+    assert_eq(log.text, String.from("ab"))?
+    assert_eq(log.last.unwrap(), String.from("-ok"))?
+    assert_eq(log.items[1].hits, 2)?
+}

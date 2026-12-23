@@ -1,0 +1,24 @@
+//@ run
+//@ keep-run: Exercise specialization and native execution of stable and unstable sort adapters.
+//> [1, 2, 3] true
+//> [3, 2, 1] true
+
+use std.sort.{sort_by_key, sort_unstable_by_key}
+
+fn main() {
+    let mut xs = List<i32>.from([3, 1, 2])
+    let mut stable = 0
+    // The comparator closes over a key function which itself borrows a counter.
+    // Counting calls is not retaining a view of one of the list elements.
+    xs.sort_by_key(|x| {
+        stable += 1
+        *x
+    })
+    println(format("{xs:?} {stable > 0}"))
+    let mut unstable = 0
+    xs.sort_unstable_by_key(|x| {
+        unstable += 1
+        -*x
+    })
+    println(format("{xs:?} {unstable > 0}"))
+}

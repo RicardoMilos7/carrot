@@ -1,12 +1,11 @@
-//@ compile-fail
+//@ run
+//@ keep-run: The incremental frontend suite compiles this exact main separately; verify its native output too.
+//> ñ
 
-// `Chars<str>` holds a view of its text, so it is second-class (SC2): a struct or enum cannot store it.
-struct Scanner {
-    it: Chars<str> //~ E0120
+struct Scanner { it: Chars<str> }
+enum Source { Text(Chars<str>) }
+fn main() {
+    let text = String.from("ñ")
+    let mut scan = Scanner { it: text.chars() }
+    println(scan.it.next().unwrap().to_string())
 }
-
-enum Source {
-    Text(Chars<str>), //~ E0120
-}
-
-fn main() {}
