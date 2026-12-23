@@ -107,15 +107,20 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             // `__view_as_text(view)`: `[u8]` and `str` are the same pointer-and-length value.
             Builtin::ViewAsText => return self.expr_mode(&args[0], Mode::Use),
-            Builtin::AsciiPrefix => {
+            Builtin::AsciiPrefix | Builtin::JsonStringPrefix => {
                 let view = self.expr_mode(&args[0], Mode::Use)?.expect("a byte slice has a value").into_struct_value();
                 let ptr = self.builder.build_extract_value(view, 0, "bytes.ptr").map_err(llvm_err)?;
                 let len = self.builder.build_extract_value(view, 1, "bytes.len").map_err(llvm_err)?;
                 let mask = self.expr_mode(&args[1], Mode::Use)?.expect("a mask has a value");
-                let f = crate::asciirt::get(self.module, self.target_cpu)?;
+                let kernel = if b == Builtin::AsciiPrefix {
+                    crate::asciirt::Kernel::Ascii
+                } else {
+                    crate::asciirt::Kernel::JsonString
+                };
+                let f = crate::asciirt::get(self.module, self.target_cpu, kernel)?;
                 let call = self
                     .builder
-                    .build_call(f, &[ptr.into(), len.into(), mask.into()], "ascii.prefix")
+                    .build_call(f, &[ptr.into(), len.into(), mask.into()], "byte.prefix")
                     .map_err(llvm_err)?;
                 return Ok(call.try_as_basic_value().basic());
             }

@@ -149,6 +149,12 @@ Wasm use a scalar scan. Native code links small private kernels on demand. The g
 inputs and reads no byte outside the view. Text validation skips ASCII runs using the same operation; its
 Unicode rules and reported error offsets do not change.
 
+The official `json` reader uses the same process mask to scan a long JSON string literal for the earliest ASCII
+control (`0x00..0x1f`), `"`, or `\`. These bytes cannot occur inside a multibyte UTF-8 scalar. Raw non-ASCII
+UTF-8 remains ordinary content; escape decoding and error locations stay in the package parser. Short tokens
+stay on its small scalar path. The interpreter and Wasm use exactly the same predicates without optional ISA
+instructions. See the [paired validation and parsing workloads](../benches/ascii-dispatch/README.md).
+
 The guard caches a process-wide atomic feature mask; a concurrent or reentrant caller during initialization
 uses the scalar path without waiting. x86-64 always permits its architectural SSE2 baseline. AVX2 is only a
 candidate with an explicit x86-64-v3/v4 deployment promise or Windows' system-wide processor-feature flag.

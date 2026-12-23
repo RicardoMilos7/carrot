@@ -268,6 +268,39 @@ critical path. `carrot bench --metrics` measures wall time in the normal executa
 a separate instrumented executable so counting does not inflate the timing. A hardware instruction
 count can be unavailable (for example, in a restricted container); absence is not zero.
 
+For example, consider a package with one test and one bench of the same operation:
+
+```carrot
+fn squared(value: i64): i64 {
+    value * value
+}
+
+fn main() {
+    println("{}", squared(6))
+}
+
+test "square stays on the stack" {
+    assert_eq(squared(6), 36)?
+}
+
+bench "square" {
+    black_box(squared(black_box(6 as i64)))
+}
+```
+
+```sh
+carrot test . --max-heap-allocs 0
+carrot bench . --metrics --save-baseline original
+# After editing the package, on the same host and with the same profile:
+carrot bench . --baseline original --fail-on-regression 5 --format json
+```
+
+The first command fails if the test body requests even one heap allocation. The second saves
+`target/carrot/bench/original.json` in the package. The third automatically collects the same
+operation metrics. For example, an allocation count changing from `0` to `1` fails even if the
+two wall times are indistinguishable. A saved `"retired_instructions": null` is **not** an
+instruction budget of zero: the comparison skips that counter unless both runs measured it.
+
 To inspect generated code without running the application, use
 `carrot profile --static app.ct --release --json`. Its per-function check counts describe static
 **sites** surviving code generation, not how many times a branch was taken. A matching test exercises

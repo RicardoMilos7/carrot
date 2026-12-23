@@ -34,3 +34,13 @@ To isolate the parser change from unrelated code generation and std changes, pas
 for both and still use the old/new package trees. CPU times include JSON decoding and allocations, not just
 quoted-string scans. Short strings and escaped inputs exercise the scalar prefix so a long-string improvement
 cannot conceal costs on more typical tokens.
+
+**Measured on x86-64 Linux, AMD EPYC 9V45, LLVM 23, generic release; raw samples:**
+[scanner-only](results/json-scanner-only.csv) · [main-to-branch](results/json-main-to-branch.csv).
+The scanner-only run pinned both executables to the same logical CPU and used the same compiler, standard
+library, and `json` sources except for `Parser.skip_plain`. In 21 alternating samples, median process CPU
+for 48 long multilingual strings fell from **54.97 to 24.89 ms**. Short tokens measured **9.14 vs 9.19 ms**;
+escape-heavy strings **5.74 vs 5.67 ms**. Those small differences are not evidence of a speedup or a slowdown.
+The 13-pair comparison against main `e2687c6` includes other compiler and parser improvements: long strings
+**55.58 → 23.16 ms**, short **15.11 → 10.06 ms**, escaped **6.32 → 3.67 ms**. Do not attribute the full
+main-to-branch delta to this one change. These measurements do not establish native performance on ARM or Wasm.

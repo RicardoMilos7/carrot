@@ -1,6 +1,6 @@
 ; The caller has already established an OS-wide or explicit deployment guarantee. Check this CPU and OS state
 ; too, before touching YMM registers. Missing leaves, OSXSAVE, XCR0 state or AVX2 select the SSE2 baseline.
-define internal i32 @carrot.ascii.probe() noinline nounwind {
+define internal i32 @carrot.@K@.probe() noinline nounwind {
 entry:
   @PLATFORM@
 check:

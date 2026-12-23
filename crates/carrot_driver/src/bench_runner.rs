@@ -921,13 +921,7 @@ fn save_baseline(dir: &Path, name: &str, measured: &[SavedBench<'_>]) -> Result<
             text.push(',');
         }
         let sample_list: Vec<String> = samples.iter().map(u64::to_string).collect();
-        let counts = metrics.map_or(String::new(), |m| {
-            let hw = m.instructions.map_or(String::new(), |n| format!(",\"retired_instructions\":{n}"));
-            format!(
-                ",\"metrics\":{{\"heap_allocs\":{},\"heap_bytes\":{},\"buffer_copies\":{}{hw}}}",
-                m.allocs, m.bytes, m.copies
-            )
-        });
+        let counts = metrics.map_or(String::new(), |m| format!(",\"metrics\":{}", crate::perf_metrics::json(Some(m))));
         write!(
             text,
             "{}:{{\"iters\":{iters},\"samples\":[{}],\"median_ns\":{:.3},\"mean_ns\":{:.3},\"ci_low_ns\":{:.3},\"ci_high_ns\":{:.3},\"mad_ns\":{:.3}{counts}}}",
@@ -997,10 +991,10 @@ fn load_baseline(dir: &Path, name: &str) -> Result<Baseline, String> {
                     .and_then(|(_, v)| if let Json::Num(n) = v { Some(*n) } else { None })
                     .ok_or_else(|| format!("invalid {name} counter for `{local}`"))
             };
-            let instructions = if counters.iter().any(|(k, _)| k == "retired_instructions") {
-                Some(read("retired_instructions")?)
-            } else {
-                None
+            let instructions = match counters.iter().find(|(k, _)| k == "retired_instructions").map(|(_, v)| v) {
+                None | Some(Json::Null) => None,
+                Some(Json::Num(n)) => Some(*n),
+                Some(_) => return Err(format!("invalid retired_instructions counter for `{local}`")),
             };
             Some(Metrics {
                 allocs: read("heap_allocs")?,
@@ -1018,10 +1012,11 @@ fn load_baseline(dir: &Path, name: &str) -> Result<Baseline, String> {
 
 // ----- the JSON the baseline files hold ---------------------------------------------------------------------------
 
-/// The JSON values a baseline file holds. The driver writes objects, strings, integers, and decimals; a reader
+/// The JSON values a baseline file holds. The driver writes objects, arrays, strings, numbers, and null; a reader
 /// accepts what the writer emits, plus the whitespace a hand-edited file may add.
 #[derive(Clone, Debug, PartialEq)]
 enum Json {
+    Null,
     Num(u64),
     NumF(f64),
     Str(String),
@@ -1057,6 +1052,10 @@ impl Parser<'_> {
     fn value(&mut self) -> Result<Json, String> {
         self.space();
         match self.bytes.get(self.at) {
+            Some(&b'n') if self.bytes[self.at..].starts_with(b"null") => {
+                self.at += b"null".len();
+                Ok(Json::Null)
+            }
             Some(&b'{') => self.object(),
             Some(&b'[') => self.array(),
             Some(&b'"') => Ok(Json::Str(self.string()?)),
@@ -1325,6 +1324,42 @@ mod tests {
         std::fs::write(dir.join("broken.json"), "not json at all").unwrap();
         assert!(load_baseline(&dir, "broken").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operation_baselines_distinguish_unknown_from_zero_and_read_older_files() {
+        let dir = crate::TempDir::new().expect("temporary baseline directory");
+        let case = case_of("allocate");
+        let stats = one_sample();
+        let samples = [1000u64; 2];
+        let counts = Metrics { allocs: 1, bytes: 8, copies: 0, instructions: None };
+        let saved = |name| load_baseline(&dir.path, name).unwrap().benches["allocate"].metrics;
+        save_baseline(&dir.path, "probe", &[(&case, 1, &samples, stats, Some(counts))]).unwrap();
+        let file = std::fs::read_to_string(baseline_path(&dir.path, "probe")).unwrap();
+        assert!(file.contains(r#""retired_instructions":null"#), "{file}");
+        assert_eq!(saved("probe"), Some(counts));
+
+        // Older versions either omitted the hardware field or saved timing alone. Neither
+        // absence is a measurement of zero. A measurable count of zero round-trips separately.
+        for (name, replacement, expected) in [("omitted", "", None), ("zero", r#","retired_instructions":0"#, Some(0))]
+        {
+            let data = file.replace(r#","retired_instructions":null"#, replacement);
+            std::fs::write(baseline_path(&dir.path, name), data).unwrap();
+            assert_eq!(saved(name), Some(Metrics { instructions: expected, ..counts }));
+        }
+        save_baseline(&dir.path, "timing", &[(&case, 1, &samples, stats, None)]).unwrap();
+        assert_eq!(saved("timing"), None);
+
+        // Mandatory software counts must still be integers; null is valid only for a
+        // genuinely optional reading, and a misspelled JSON literal isn't null either.
+        for (field, invalid) in [
+            (r#""heap_bytes":8"#, r#""heap_bytes":null"#),
+            (r#""retired_instructions":null"#, r#""retired_instructions":2.5"#),
+            (r#""retired_instructions":null"#, r#""retired_instructions":nulls"#),
+        ] {
+            std::fs::write(baseline_path(&dir.path, "invalid"), file.replace(field, invalid)).unwrap();
+            assert!(load_baseline(&dir.path, "invalid").is_err());
+        }
     }
 
     #[test]

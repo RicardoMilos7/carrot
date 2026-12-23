@@ -203,7 +203,9 @@ Run commands against a single `.ct` file or a package directory (`.`, containing
   add `--tests` to check `test` blocks too)
 - **Build & run:** `carrot run .` / `carrot build .` (`--release`, `-o <out>`)
 - **Test & bench:** `carrot test .` (leaks fail tests automatically),
-  `carrot test . <filter>`, `carrot bench .`
+  `carrot test . <filter>`, `carrot bench .`. Use `carrot test . --max-heap-allocs 0` to enforce
+  a zero-allocation budget per native test, or `carrot bench . --metrics` to count operations
+  without instrumenting the timed executable.
 - **Format & lint:** `carrot fmt .` (single canonical style, no options; run it
   after every edit, before `carrot fmt --check .`), `carrot lint . --fix`,
   `carrot fix .` (applies compiler + linter safe fixes)

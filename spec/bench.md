@@ -201,4 +201,7 @@ includes instrumentation in the probe, not setup or warmup; compare like profile
 Denied, unscheduled, incomplete, or multiplexed samples are unavailable rather than extrapolated.
 Counter-bearing baselines enable the probe on comparison. The JSON `metric_changes` lists differences;
 `--fail-on-regression N` checks count increases separately from timing noise, including zero-to-nonzero
-regressions. Only hardware counts available in both runs can be compared.
+regressions. Only hardware counts available in both runs can be compared. A counter-bearing baseline
+uses the same `metrics` object as a `bench_finished` event: `heap_allocs`, `heap_bytes`,
+`buffer_copies`, and `retired_instructions` (an unsigned integer, or JSON `null` if unavailable).
+Older baselines with no hardware field remain readable; a timing-only baseline has no `metrics` object.

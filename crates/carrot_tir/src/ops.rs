@@ -286,6 +286,8 @@ pub enum Builtin {
     CpuId,
     /// Number of leading bytes below 128 in a safe byte view; the mask may only disable ISA paths.
     AsciiPrefix,
+    /// Number of leading bytes allowed literally inside a JSON string (including non-ASCII bytes).
+    JsonStringPrefix,
     /// `__xgetbv(index)`: an x86-64 extended control register. Caller must check that the OS enabled it.
     Xgetbv,
     /// `__int_step(x, delta)`: the integer `x` moved by `delta` (1 or -1), wrapping. `std`'s range iterators step

@@ -176,6 +176,7 @@ crate::codec_enum!(Builtin {
     115 => Xgetbv,
     116 => TargetTriple,
     117 => AsciiPrefix,
+    118 => JsonStringPrefix,
 });
 crate::codec_enum!(BrowserOp {
     0 => Call,

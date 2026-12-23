@@ -816,8 +816,16 @@ impl<'p> Interp<'p, '_> {
             // The barrier exists for the optimizer; at compile time it is the identity (`spec/bench.md`, BN9).
             Builtin::BlackBox => self.eval(&args[0], Mode::Move)?,
             // The interpreter always uses the same bounded scalar semantics, independent of host instructions.
-            Builtin::AsciiPrefix => {
-                let n = self.peek(&args[0], |v| v.elems().iter().take_while(|b| b.int() < 128).count())?;
+            Builtin::AsciiPrefix | Builtin::JsonStringPrefix => {
+                let n = self.peek(&args[0], |v| {
+                    v.elems()
+                        .iter()
+                        .take_while(|byte| {
+                            let byte = byte.int();
+                            if b == Builtin::AsciiPrefix { byte < 128 } else { byte >= 32 && byte != 34 && byte != 92 }
+                        })
+                        .count()
+                })?;
                 self.eval(&args[1], Mode::Use)?;
                 self.charge(n as u64, span)?;
                 Value::Int(n as i128)
