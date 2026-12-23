@@ -529,7 +529,22 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn loop_block(&mut self, b: &tir::Block, condition: Option<&tir::Expr>) {
+    fn loop_block(&mut self, loop_expr: &tir::Expr, b: &tir::Block, condition: Option<&tir::Expr>) {
+        // A lexical binding in the loop is a fresh owner/holder on every entry, even
+        // though its TIR LocalId is reused. A match proxy from last iteration (e.g.
+        // an `orelse` payload) cannot still be looking at the fresh local allocation.
+        // RT5 independently rejects exporting a view of that short-lived owner.
+        struct LoopBindings(Vec<LocalId>);
+        impl tir::visit::Visit for LoopBindings {
+            fn pat(&mut self, pat: &Pat) {
+                tir::visit::pat_locals(pat, &mut self.0);
+            }
+        }
+        let mut inner = LoopBindings(Vec::new());
+        inner.expr(loop_expr);
+        inner.0.sort_unstable_by_key(|id| id.0);
+        let fresh = |id: LocalId| inner.0.binary_search_by_key(&id.0, |id| id.0).is_ok();
+        let entry_len = self.loans.len();
         self.loop_depth += 1;
         let head = condition.or_else(|| match b.stmts.first() {
             Some(tir::Stmt::Expr(e) | tir::Stmt::Let(_, e, _)) => Some(e),
@@ -541,8 +556,11 @@ impl<'a> Checker<'a> {
             let mut keys = std::collections::BTreeSet::new();
             if let Some(head) = head {
                 for loan in &cx.loans {
+                    if fresh(loan.root) {
+                        continue;
+                    }
                     for &h in &loan.holders {
-                        if cx.flow.live(head, h) == Some(true) {
+                        if !fresh(h) && cx.flow.live(head, h) == Some(true) {
                             keys.insert((
                                 loan.root.0,
                                 loan.path.clone(),
@@ -578,6 +596,23 @@ impl<'a> Checker<'a> {
             if known.len() == count {
                 break;
             }
+            // The next traversal must not resurrect last iteration's local bindings
+            // merely because the same LocalId is live after its *new* definition.
+            // Keep incoming anonymous argument/iteration loans and all pinned tasks;
+            // pending caller loan indices into the prefix must not move.
+            for loan in &mut self.loans {
+                loan.holders.retain(|&h| !fresh(h));
+                loan.holder_paths.retain(|(h, _)| !fresh(*h));
+            }
+            let mut next = entry_len;
+            for i in entry_len..self.loans.len() {
+                let loan = &self.loans[i];
+                if loan.pinned || !fresh(loan.root) && !loan.holders.is_empty() {
+                    self.loans.swap(next, i);
+                    next += 1;
+                }
+            }
+            self.loans.truncate(next);
             later = true;
         }
         self.loop_depth -= 1;
@@ -1032,36 +1067,36 @@ impl<'a> Checker<'a> {
                 self.in_while_condition = true;
                 self.expr(cond, Mode::Use);
                 self.in_while_condition = saved;
-                self.loop_block(body, Some(cond));
+                self.loop_block(e, body, Some(cond));
             }
-            K::Loop(body) => self.loop_block(body, None),
+            K::Loop(body) => self.loop_block(e, body, None),
             K::Labeled(_, inner) => self.expr(inner, mode),
             K::ForRange { lo, hi, body, .. } => {
                 self.expr(lo, Mode::Use);
                 self.expr(hi, Mode::Use);
-                self.loop_block(body, None);
+                self.loop_block(e, body, None);
             }
             K::ForRangeValue { range, body, .. } => {
                 self.expr(range, Mode::Use);
-                self.loop_block(body, None);
+                self.loop_block(e, body, None);
             }
             K::ForArray { array, body, .. } => {
                 // The loop borrows the collection for as long as it runs, so the body cannot change it.
                 self.access_place(array, Access::Read);
                 self.add_loan(array, false);
-                self.loop_block(body, None);
+                self.loop_block(e, body, None);
             }
             K::ForSlice { slice, body, .. } => {
                 // The loop borrows the collection for as long as it runs, so the body cannot change it.
                 self.access_place(slice, Access::Read);
                 self.add_loan(slice, false);
-                self.loop_block(body, None);
+                self.loop_block(e, body, None);
             }
             K::ForMap { map, body, .. } => {
                 // The loop borrows the collection for as long as it runs, so the body cannot change it.
                 self.access_place(map, Access::Read);
                 self.add_loan(map, false);
-                self.loop_block(body, None);
+                self.loop_block(e, body, None);
             }
             K::Match(scrutinee, arms) => {
                 let start = self.loans.len();
