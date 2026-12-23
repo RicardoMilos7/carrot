@@ -132,6 +132,8 @@ priv struct Deflater {
     // The hash chains: head[h] and prev[p & WMASK] hold a position + 1, or 0 for none.
     head: List<u32>,
     prev: List<u32>,
+    hash_shift: u32,
+    prev_mask: usize,
     // Where hashing has reached; every position before it is in the chains.
     hashed: usize,
     // The lazy matcher's pending match.
@@ -146,22 +148,38 @@ priv struct Deflater {
     bw: BitWriter,
 }
 
+// `n` zeros, copied a block at a time: the encoder's tables are large, and one push per entry dominated the time of
+// compressing a small input.
 priv fn zeros(n: usize): List<u32> {
     let mut v = List<u32>.with_capacity(n)
-    let mut i: usize = 0
-    while i < n {
-        v.push(0)
-        i = i + 1
+    let block: [u32; 256] = [0; 256]
+    while v.len() + 256 <= n {
+        v.extend_from_slice(block[0..256])
     }
+    let rest = n - v.len()
+    v.extend_from_slice(block[0..rest])
     v
 }
 
 Deflater {
+    /// An encoder for a stream of unknown length.
     fn new(level: u32): Deflater {
+        Deflater.sized(level, usize.MAX)
+    }
+
+    /// An encoder whose tables are sized for `hint` bytes of input: a short message would otherwise spend its time
+    /// touching a quarter of a megabyte of fresh memory. It must be fed at most `hint` bytes.
+    fn sized(level: u32, hint: usize): Deflater {
         let lv: u32 = if level > 9 { 9 } else { level }
         let (good, lazy_len, nice, chain, lazy) = level_params(lv)
-        let table: usize = if lv == 0 { 0 } else { 1 << (HASH_BITS as usize) }
-        let prev_size: usize = if lv == 0 { 0 } else { WSIZE }
+        let mut bits: u32 = 8
+        while bits < HASH_BITS && ((1 as usize) << (bits as usize)) < hint {
+            bits = bits + 1
+        }
+        let table: usize = if lv == 0 { 0 } else { 1 << (bits as usize) }
+        // `prev` has a slot for every position of the window, or of the whole input when that is shorter.
+        let prev_size: usize = if lv == 0 { 0 } else { (1 << (bits as usize)) }
+        let symbols = if hint < BLOCK_SYMBOLS { hint + 2 } else { BLOCK_SYMBOLS + 2 }
         Deflater {
             level: lv,
             good: good,
@@ -173,11 +191,13 @@ Deflater {
             pos: 0,
             head: zeros(table),
             prev: zeros(prev_size),
+            hash_shift: 32 - bits,
+            prev_mask: if prev_size == 0 { 0 } else { prev_size - 1 },
             hashed: 0,
             prev_len: 0,
             prev_dist: 0,
             have_prev_lit: false,
-            syms: List<u32>.with_capacity(BLOCK_SYMBOLS + 2),
+            syms: List<u32>.with_capacity(symbols),
             lit_freq: zeros(286),
             dist_freq: zeros(30),
             block_start: 0,
@@ -241,7 +261,7 @@ Deflater {
     priv fn hash_at(&self, p: usize): usize {
         let w = self.win.as_slice()
         let v = (w[p] as u32) | ((w[p + 1] as u32) << 8) | ((w[p + 2] as u32) << 16)
-        (v.wrapping_mul(0x9E3779B1) >> (32 - HASH_BITS)) as usize
+        (v.wrapping_mul(0x9E3779B1) >> self.hash_shift) as usize
     }
 
     /// Puts every position before `upto` into the hash chains.
@@ -250,7 +270,7 @@ Deflater {
         while self.hashed < stop {
             let p = self.hashed
             let h = self.hash_at(p)
-            self.prev[p & WMASK] = self.head[h]
+            self.prev[p & self.prev_mask] = self.head[h]
             self.head[h] = (p + 1) as u32
             self.hashed = p + 1
         }
@@ -295,7 +315,7 @@ Deflater {
                     }
                 }
             }
-            cand = self.prev[c & WMASK] as usize
+            cand = self.prev[c & self.prev_mask] as usize
             chain = chain - 1
         }
         if best_dist == 0 {

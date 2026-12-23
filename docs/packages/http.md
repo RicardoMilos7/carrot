@@ -1,6 +1,6 @@
 # http
 
-An HTTP/1.1 client over `std`'s `TcpStream`, with `https` through the `tls` package (issues #260, #328, #329, and #330; `spec/http-client.md`). It has timeouts, redirects, retries of safe requests, and per-host connection reuse.
+An HTTP/1.1 client and server over `std`'s `TcpStream`, with `https` through the `tls` package (issues #260, #328, #329, and #330; `spec/http-client.md`). It has timeouts, redirects, retries of safe requests, and per-host connection reuse.
 
 Version `0.1.0`. Use it with `use http`; it is an official package, so `carrot.toml` needs no entry for it. The package's own guide is [`packages/http/README.md`](../../packages/http/README.md).
 
@@ -41,6 +41,98 @@ fn main() {
 ```
 
 Save it as `main.ct` and run it with `carrot run main.ct`, or copy the body into a package that declares `use http`. Every example in the package's doc comments is also compiled and run by `carrot test --doc`.
+
+## Server
+
+The behavior is `spec/http-server.md`.
+
+- **Bodies**: `Handler.body_mode` chooses, before the body is read, between a buffered body (the default, in
+  `req.body`), a buffered one with its own limit, and a streamed one read through `RequestBody`. `100 Continue` is sent
+  when the body is first read.
+- **Streaming responses**: `ServerResponse.stream` sends a `BodySource` chunk by chunk, each flushed before the next is
+  asked for. `ServerResponse.shared` sends bytes many responses share without copying them.
+- **Upgrades**: `response.with_upgrade(handler)` hands the connection to an `UpgradeHandler`; `websocket.upgrade`
+  builds on it.
+- **Limits and shutdown**: `ServerConfig` bounds the request line, head, body, connections, and every wait;
+  `shutdown()` closes idle connections and cuts what is left after `drain_timeout`.
+- **HTTP/2**: `ServerConfig.http2(true)` serves it on the same port behind the same `Handler`, in clear text to a
+  client with prior knowledge and over TLS by ALPN (`tls_http2(identity)` sets that up). `http2_limits` bounds streams,
+  windows, and floods. There is no upgrade over HTTP/2: a `101` response becomes `501`.
+- **Not provided**: the `Upgrade: h2c` mechanism and server push. A panic in a handler ends the process (Carrot has no
+  unwinding).
+
+```carrot
+use http
+use http.{
+    BodyMode,
+    Handler,
+    HttpError,
+    RequestBody,
+    Router,
+    Server,
+    ServerConfig,
+    ServerRequest,
+    ServerResponse,
+}
+
+struct Upload {}
+
+Upload : Handler {
+    fn handle(&self, _req: ServerRequest): Result<ServerResponse, HttpError> {
+        Result.Ok(ServerResponse.empty(405))
+    }
+
+    fn body_mode(&self, _req: &ServerRequest): BodyMode {
+        BodyMode.Streamed(104857600)
+    }
+
+    fn handle_body(&self, _req: ServerRequest, body: &mut RequestBody): Result<ServerResponse, HttpError> {
+        let mut chunk = List<u8>.new()
+        let mut total: usize = 0
+        loop {
+            chunk.clear()
+            let n = body.read_chunk(&mut chunk, 65536)?
+            if n == 0 {
+                break
+            }
+            total = total + n
+        }
+        Result.Ok(ServerResponse.ok(format("received {total} bytes").as_str()))
+    }
+}
+
+struct Events {
+    left: u32,
+}
+
+Events : http.BodySource {
+    fn next(&mut self, out: &mut List<u8>): Result<bool, HttpError> {
+        out.extend_from_slice("data: tick\n\n".as_bytes())
+        self.left = self.left - 1
+        Result.Ok(self.left > 0)
+    }
+}
+
+struct Ticks {}
+
+Ticks : Handler {
+    fn handle(&self, _req: ServerRequest): Result<ServerResponse, HttpError> {
+        Result.Ok(ServerResponse.stream(200, "text/event-stream", Events { left: 3 }))
+    }
+}
+
+fn main(): Result<()> {
+    let mut router = Router.new()
+    router.post("/upload", Upload {})
+    router.get("/events", Ticks {})
+    let config = ServerConfig.new().max_connections(1000)
+    let server = Server.with_config("127.0.0.1:0", config)?
+    let shutdown = server.shutdown_handle()
+    shutdown.shutdown()
+    server.serve(router)?
+    Result.Ok(())
+}
+```
 
 ## Surface
 

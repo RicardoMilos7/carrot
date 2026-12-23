@@ -1,0 +1,42 @@
+// A listener queues as many connections as the system allows, not a small fixed number (spec/io.md, IO5): clients
+// that connect before the server accepts all get through. `bind_with_backlog` chooses the queue's length.
+//
+// macOS caps every queue at `kern.ipc.somaxconn` (128 by default), so the burst there stays under it.
+
+use std.net.{TcpListener, TcpStream}
+use std.time.Duration
+
+fn burst(listener: TcpListener, count: usize) {
+    let addr = listener.local_addr().unwrap().to_text()
+    let mut clients: List<TcpStream> = List.new()
+    for _ in 0..count {
+        clients.push(TcpStream.connect_timeout(addr.as_str(), Duration.from_secs(10)).unwrap())
+    }
+    for _ in 0..count {
+        let _accepted = listener.accept().unwrap()
+    }
+}
+
+fn size(): usize {
+    if target.os == target.Os.MacOs {
+        return 100
+    }
+    400
+}
+
+test "400 clients connect before the first accept" {
+    burst(TcpListener.bind("127.0.0.1:0").unwrap(), size())
+}
+
+test "a chosen backlog above the system's default queue length" {
+    burst(TcpListener.bind_with_backlog("127.0.0.1:0", 1000).unwrap(), size())
+}
+
+test "a small backlog still accepts one connection at a time" {
+    let listener = TcpListener.bind_with_backlog("127.0.0.1:0", 1).unwrap()
+    let addr = listener.local_addr().unwrap().to_text()
+    for _ in 0..3 {
+        let _client = TcpStream.connect(addr.as_str()).unwrap()
+        let _accepted = listener.accept().unwrap()
+    }
+}

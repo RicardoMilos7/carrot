@@ -375,6 +375,29 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     pub(super) fn free_temps_from(&mut self, depth: usize) -> GenResult<()> {
         let units: Vec<TempSlot<'ctx>> =
             self.temps[depth..].iter().rev().flat_map(|frame| frame.iter().rev()).cloned().collect();
+        self.free_temp_slots(units)
+    }
+
+    /// What an early exit drops (DR6): the scopes above `scope_depth` and the temporaries of the frames from
+    /// `temp_depth` up, newest first, so a statement's temporaries go before the locals declared before it.
+    pub(super) fn leave(&mut self, scope_depth: usize, temp_depth: usize) -> GenResult<()> {
+        for level in (scope_depth..=self.scopes.len()).rev() {
+            let units: Vec<TempSlot<'ctx>> = self.temps[temp_depth..]
+                .iter()
+                .rev()
+                .flat_map(|frame| frame.iter().rev())
+                .filter(|temp| temp.scope == level)
+                .cloned()
+                .collect();
+            self.free_temp_slots(units)?;
+            if level > scope_depth {
+                self.drop_scope(level - 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn free_temp_slots(&mut self, units: Vec<TempSlot<'ctx>>) -> GenResult<()> {
         for temp in units {
             let Some(t) = self.llvm_ty(&temp.ty) else { continue };
             let flag = self.builder.build_load(self.cx.bool_type(), temp.live, "").map_err(llvm_err)?.into_int_value();
@@ -617,7 +640,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             return;
         }
         let live = self.mark_temp_live().expect("allocating a drop flag cannot fail");
-        self.temps.last_mut().expect("a temporary frame is open").push(TempSlot { slot, ty: ty.clone(), live, moved });
+        let temp = TempSlot { slot, ty: ty.clone(), live, moved, scope: self.scopes.len() };
+        self.temps.last_mut().expect("a temporary frame is open").push(temp);
     }
 
     /// The live flag of a new temporary, set on the current path. The flag is initialized to `false` in the entry

@@ -53,8 +53,13 @@ evaluate it and reach the next statement.
 Tests: `use_after_move`, `use_after_let_move`, `maybe_moved_branch`, `short_circuit_reinit` (all in `m05_ownership`).
 
 **MV3 Moves in loops.** A move of a place declared outside a loop, inside that loop, with no reinitialization before the
-next iteration, is E0104 at the move.
-Test: `m05_ownership/moved_in_loop`.
+next iteration, is E0104 at the move. Every place that exists when the loop starts counts: a local, a parameter, the
+binding of an enclosing pattern, and what a closure captured. A closure built in the loop that captures by move (CL2,
+CL4) moves the place in every iteration. A branch that cannot reach the code after its statement (it ends in `return`,
+`break`, or `continue` on every path, in `if`, `match`, `if let`, and `while let` alike) leaves no move state there; a
+`break` carries its state to the code after the loop.
+Tests: `m05_ownership/moved_in_loop`, `m05_ownership/moved_in_loop_params`, `m05_ownership/loop_closure_captures`, `m05_ownership/diverging_branch_moves`,
+`m05_ownership/diverging_branch_moves_kept`.
 
 **MV4 Reinitialization.** A moved binding declared `let mut` may be assigned again and is then initialized.
 Assigning to a place that is initialized drops the old value first (DR4). An immutable binding can be moved but not reassigned (MU1).
@@ -440,17 +445,24 @@ Tests: `m05_ownership/unit/src/move_and_reinit`, `m05_ownership/overwrite_drop_f
 `let` statement itself. Reading a field of a temporary does not extend its life; moving a field, constant element, or
 `Heap` pointee out of a temporary drops only the remaining unmoved parts at the end of the statement in field or index
 order (DR7). `let _ = e` does not bind, so `e` is a temporary. `let _x = e` binds. The temporaries of a block's tail
-expression are dropped when that expression finishes, before the block's locals.
+expression are dropped when that expression finishes, before the block's locals. The condition of a `while` is a
+statement of its own for this: its temporaries are dropped at the end of each evaluation of it.
 Tests: `m05_ownership/unit/src/drop_temporaries`, `m05_ownership/unit/src/drop_block_tail`,
 `m05_ownership/unit/src/drop_discarded_tail`, `m05_ownership/unit/src/drop_params_and_let_underscore`,
-`m05_ownership/unit/src/move_temp_field`, `m05_ownership/move_temp_field_leaks`.
+`m05_ownership/unit/src/move_temp_field`, `m05_ownership/move_temp_field_leaks`,
+`m05_ownership/unit/src/loop_temporaries`, `m05_ownership/unit/src/discarded_pattern_parts`.
 
 **DR6 Early exits.** `return`, `break`, `continue`, and `?` drop every initialized value in the scopes being left, in reverse
 order, before control transfers. A returned value is computed before the drops run, and so is a `break` value (which
 the loop then gives back). A labeled `break 'l` or `continue 'l`
 leaves every loop between it and the loop labeled `'l`, and drops the scopes of all of them, innermost first (issue #275).
+An early exit from the middle of an expression also drops what the statement has built and not yet handed over: the
+parts already evaluated of a struct, tuple, variant, or array literal, the arguments of a call that has not been made,
+the operand before the one that leaves, and the value of an assignment whose place leaves (`list[f()?] = value`).
+These temporaries are newer than the locals declared before the statement, so they drop before them.
 Tests: `m02_basics/unit/src/labeled_loops` (the drops of a labeled `break` and of a labeled `continue`).
-Tests: `m05_ownership/unit/src/drop_early_return`, `m09_stdlib/unit/src/question_and_from`.
+Tests: `m05_ownership/unit/src/drop_early_return`, `m05_ownership/unit/src/drop_partial_literal`,
+`m09_stdlib/unit/src/question_and_from`.
 
 **DR7 Partial and conditional moves.** Remaining fields of a partially moved owner are dropped at its scope end (in field order;
 an array or `List` drops its remaining elements in index order, and a `Heap` drops the remaining pointee fields and frees).
@@ -575,7 +587,10 @@ captures are borrowed from the capture record for each ordinary call, so the bod
 spelling and it is storable). A closure parameter that is a type parameter (`F` with an `Fn` bound) keeps the
 concrete closure type after monomorphization, including whether it borrows; the callee then cannot store the
 parameter (SC2/E0120) or return it as an owned closure. Passing a borrowing closure where an owned closure interface
-is expected is E0171.
+is expected is E0171. When only a generic instance fails, because the closure it was given borrows,
+the error is at the call that passes the closure, with the use in the generic body as a second label (a body in `std`
+keeps its place and names the call beside it)
+(`m12_closures/closure_escapes_at_call`).
 
 **CL10 Not derived.** A closure value is never `Copy`, `Clone`, `Eq`, `Ord`, `Hash`, or `Default`; calling `clone` is
 E0002 and putting one in a derived comparison is E0130. A closure may be stored in a `List`, `Map`, `Heap`,

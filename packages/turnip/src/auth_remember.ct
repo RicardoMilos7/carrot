@@ -1,0 +1,183 @@
+// "Remember me" (TN12): a selector and a validator. Only the validator's hash is kept, a token is used once, and a wrong
+// validator for a known selector (a stolen and already used token) signs the user out everywhere.
+
+use std.sync.Mutex
+
+use crypto
+
+use clock.Clock
+use csrf.random_token
+
+/// What a store keeps for one token.
+///
+/// ```
+/// let e = turnip.RememberEntry { user: "u".to_string(), hash: List<u8>.new(), expires: 0 }
+/// assert_eq(e.user.as_str(), "u")
+/// ```
+struct RememberEntry : Clone {
+    user: String,
+    hash: List<u8>,
+    expires: i64,
+}
+
+/// Where remember-me tokens live. `take` removes and returns the entry in one step.
+///
+/// ```
+/// let store = turnip.MemoryRememberStore.new()
+/// assert(store.take("x").is_none())
+/// ```
+interface RememberStore {
+    fn save(&self, selector: str, entry: RememberEntry)
+    fn take(&self, selector: str): Option<RememberEntry>
+    fn remove_user(&self, user: str)
+}
+
+/// Tokens in this process.
+///
+/// ```
+/// assert_eq(turnip.MemoryRememberStore.new().len(), 0)
+/// ```
+struct MemoryRememberStore : Clone {
+    priv entries: Shared<Mutex<Map<String, RememberEntry>>>,
+}
+
+MemoryRememberStore {
+    /// An empty store.
+    ///
+    /// ```
+    /// let _ = turnip.MemoryRememberStore.new()
+    /// ```
+    fn new(): MemoryRememberStore {
+        MemoryRememberStore { entries: Shared.new(Mutex.new(Map<String, RememberEntry>.new())) }
+    }
+
+    /// How many tokens are live.
+    ///
+    /// ```
+    /// assert_eq(turnip.MemoryRememberStore.new().len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.entries.get().lock(|m| m.len())
+    }
+}
+
+MemoryRememberStore : RememberStore {
+    fn save(&self, selector: str, entry: RememberEntry) {
+        let key = selector.to_string()
+        self.entries.get().lock(|m| { m.insert(key.clone(), entry.clone()) })
+    }
+
+    fn take(&self, selector: str): Option<RememberEntry> {
+        let key = selector.to_string()
+        self.entries.get().lock(|m|: Option<RememberEntry> { m.remove(&key) })
+    }
+
+    fn remove_user(&self, user: str) {
+        let owned = user.to_string()
+        self.entries.get().lock(|m| {
+                let name = owned.clone()
+                m.retain(|_k: &String, e: &RememberEntry|: bool { e.user.as_str() != name.as_str() })
+            })
+    }
+}
+
+/// Issues and redeems tokens. The value goes in a `Secure`, `HttpOnly` cookie.
+///
+/// ```
+/// use turnip.{Clock, MemoryRememberStore, RememberTokens}
+/// let tokens = RememberTokens.new(MemoryRememberStore.new()).clock(Clock.manual(0))
+/// let first = tokens.issue("u1")
+/// let (user, second) = tokens.redeem(first.as_str()).unwrap()
+/// assert_eq(user.as_str(), "u1")
+/// // The first value was used: presenting it again is refused.
+/// assert(tokens.redeem(first.as_str()).is_none())
+/// ```
+struct RememberTokens {
+    priv store: any RememberStore,
+    priv ttl_secs: i64,
+    priv clock: Clock,
+}
+
+unsafe RememberTokens : Send {}
+unsafe RememberTokens : Sync {}
+
+RememberTokens {
+    /// Tokens that live 30 days.
+    ///
+    /// ```
+    /// let _ = turnip.RememberTokens.new(turnip.MemoryRememberStore.new())
+    /// ```
+    fn new<S: RememberStore + Send + Sync>(store: S): RememberTokens {
+        RememberTokens { store, ttl_secs: 2592000, clock: Clock.system() }
+    }
+
+    /// Another lifetime.
+    ///
+    /// ```
+    /// let _ = turnip.RememberTokens.new(turnip.MemoryRememberStore.new()).ttl(60)
+    /// ```
+    fn ttl(self, seconds: i64): RememberTokens {
+        let mut t = self
+        t.ttl_secs = seconds
+        t
+    }
+
+    /// The clock expiry is measured with.
+    ///
+    /// ```
+    /// let _ = turnip.RememberTokens.new(turnip.MemoryRememberStore.new()).clock(turnip.Clock.manual(0))
+    /// ```
+    fn clock(self, clock: Clock): RememberTokens {
+        let mut t = self
+        t.clock = clock
+        t
+    }
+
+    /// A new token for `user`: `selector:validator`.
+    ///
+    /// ```
+    /// assert(turnip.RememberTokens.new(turnip.MemoryRememberStore.new()).issue("u").contains(":"))
+    /// ```
+    fn issue(&self, user: str): String {
+        let selector = random_token()
+        let validator = random_token()
+        self.store.save(
+            selector.as_str(),
+            RememberEntry {
+                user: user.to_string(),
+                hash: crypto.sha256(validator.as_bytes()),
+                expires: self.clock.now_secs() + self.ttl_secs,
+            },
+        )
+        format("{}:{}", selector, validator)
+    }
+
+    /// The user of a live token and the token that replaces it.
+    ///
+    /// ```
+    /// assert(turnip.RememberTokens.new(turnip.MemoryRememberStore.new()).redeem("a:b").is_none())
+    /// ```
+    fn redeem(&self, value: str): Option<(String, String)> {
+        let colon = value.find(':')?
+        let entry = self.store.take(value[0..colon])?
+        let digest = crypto.sha256(value[colon + 1..value.len()].as_bytes())
+        if !crypto.constant_time_eq(digest.as_slice(), entry.hash.as_slice()) {
+            self.store.remove_user(entry.user.as_str())
+            return Option.None
+        }
+        if self.clock.now_secs() >= entry.expires {
+            return Option.None
+        }
+        let next = self.issue(entry.user.as_str())
+        Option.Some((entry.user.clone(), next))
+    }
+
+    /// Forgets every token of a user (password change, sign out everywhere).
+    ///
+    /// ```
+    /// turnip.RememberTokens.new(turnip.MemoryRememberStore.new()).forget("u")
+    /// ```
+    fn forget(&self, user: str) {
+        self.store.remove_user(user)
+    }
+}

@@ -274,7 +274,8 @@ def install_ios_fixture(args, project, sim):
         # A cold boot runs background migration and contends with Xcode's SDK
         # lookup and compiler. Build and verify the bundle before starting it.
         run(*sim, "bootstatus", args.device, "-b", timeout=300)
-    run(*sim, "install", args.device, app, timeout=60)
+    # A hosted runner is still busy for minutes after a cold boot, so the simulator's commands get generous limits.
+    run(*sim, "install", args.device, app, timeout=300)
 
 
 def ios(args, project):
@@ -294,11 +295,11 @@ def ios(args, project):
                     raise RuntimeError(f"Simulator app exited before verification: {contents}")
                 return RENDER_READY.search(contents)
 
-            ready = until("the native iOS host's first frame", report, seconds=90)
+            ready = until("the native iOS host's first frame", report, seconds=180)
             if args.require_gpu and ready[1] != "Metal":
                 raise RuntimeError(f"iOS test requires Metal presentation, got {ready[1]}")
             image = args.output / "ios-counter.png"
-            run(*sim, "io", args.device, "screenshot", image)
+            run(*sim, "io", args.device, "screenshot", image, timeout=180)
             check_png(image.read_bytes())
             print(f"PASS iOS Simulator: CLI bundle, install, launch, native {ready[1]} frame")
         finally:

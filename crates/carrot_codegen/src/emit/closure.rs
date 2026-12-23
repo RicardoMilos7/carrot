@@ -288,27 +288,22 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if kind != FnKind::FnOnce && !super::place::is_lvalue(callee) {
             self.add_temp_value(callee_v, &callee.ty)?;
         }
+        // A `FnOnce` value is the caller's until the call takes it: an argument that leaves must still drop it.
+        let held = if kind == FnKind::FnOnce && args.iter().any(super::expr::may_leave) {
+            self.hold_argument(callee_v, &callee.ty)?
+        } else {
+            None
+        };
         let callee_v = self.need(callee_v, &callee.ty).into_struct_value();
-        self.call_closure_value(callee_v, &callee.ty, kind, args)
-    }
-
-    /// Calls a closure value that has already been evaluated. A built-in operation that owns the closure calls it
-    /// at most once, so the call consumes the value and the body frees the capture record.
-    pub(super) fn call_closure_value(
-        &mut self,
-        value: StructValue<'ctx>,
-        closure_ty: &Ty,
-        kind: FnKind,
-        args: &'a [tir::Expr],
-    ) -> GenResult<Option<BasicValueEnum<'ctx>>> {
-        let mut values: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
-        for a in args {
-            let v = self.expr_mode(a, Mode::Move)?;
+        let mut values = Vec::new();
+        let parts: Vec<&'a tir::Expr> = args.iter().collect();
+        for (a, v) in args.iter().zip(self.move_parts(&parts)?) {
             if self.llvm_ty(&a.ty).is_some() {
                 values.push(self.carrot_arg(self.need(v, &a.ty))?);
             }
         }
-        self.call_closure_with(value, closure_ty, kind, &values)
+        self.release_arguments(held.into_iter().collect())?;
+        self.call_closure_with(callee_v, &callee.ty, kind, &values)
     }
 
     /// Calls a closure value with arguments that are already LLVM values. A built-in operation that takes a

@@ -1,0 +1,990 @@
+// The application (TN1, TN7, TN16, TN17): what you register, how it is checked and built, and how it runs.
+
+use std.anyerror
+use std.marker.{Send, Sync}
+
+use http
+use log.NonBlockingSink
+use tls
+
+use app_state.{AppState, ErrorHook, ErrorReply, Route, Table, TrailingSlash}
+use appconfig.{AppConfig, Profile}
+use cli_support
+use client.Proxies
+use container.{Resolver, Service}
+use controller.Controller
+use data_db.transaction_layer
+use dispatch.Handler
+use errors.Error
+use layer_defaults.default_layers
+use layers.{Chain, Layer, LayerCell}
+use openapi.{ApiInfo, add_openapi_routes}
+use pattern
+use request.Request
+use response.{Response, push_json_string}
+use route_meta.{Endpoint, RouteDef}
+use router.Router
+use schedule_lifecycle.{register_background, register_cleanup, register_defaults, start_background, stop_background}
+use signals
+use statuses.Status
+use validate_engine.Patterns
+use view.{ViewEngine}
+
+/// Why an application could not be built: every problem found, not only the first.
+///
+/// ```
+/// let mut problems = List<String>.new()
+/// problems.push("missing".to_string())
+/// let e = turnip.BuildError { problems }
+/// assert(format("{}", e).contains("missing"))
+/// ```
+struct BuildError : Clone, Debug {
+    problems: List<String>,
+}
+
+BuildError : Display {
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str("the application cannot be built:")
+        for p in self.problems.iter() {
+            f.write_str("\n  - ")
+            f.write_str(p.as_str())
+        }
+    }
+}
+
+BuildError : anyerror.Error {}
+
+/// An application: routes, services, layers, and settings, then `run`. Every method takes and returns it, so calls
+/// chain.
+///
+/// ```
+/// let app = turnip.App.new().get("/hello/:name", |name: str| { format("Hello, {}!", name) })
+/// let mut client = turnip.TestClient.new(app)
+/// let _ = client.get("/hello/Ada").send().expect_text("Hello, Ada!")
+/// ```
+struct App {
+    priv router: Router,
+    priv setups: List<Fn(&mut Resolver)>,
+    priv replacements: List<Fn(&mut Resolver)>,
+    priv eager: List<Fn(&mut Resolver)>,
+    priv fallback: Option<Endpoint>,
+    priv on_error: Option<ErrorHook>,
+    priv login_page: Option<String>,
+    priv overrides: List<(String, String)>,
+    priv fallbacks: List<(String, String)>,
+    priv profile: Option<Profile>,
+    priv dir: String,
+    priv checks: List<(String, Fn(): Result<(), String>)>,
+    priv starts: List<Fn(): Result<(), String>>,
+    priv stops: List<Fn()>,
+    // Whether the layers of TN9 are installed (`new`, not `bare`).
+    priv defaults: bool,
+    // What the OpenAPI document says, when `openapi` was called.
+    priv api: Option<ApiInfo>,
+}
+
+App {
+    /// An application with the safe default layers: `RequestId`, `Trace` (not in the `test` profile),
+    /// `SecurityHeaders`, and `CatchErrors`; the body limit (`server.max_body_bytes`) is always on.
+    ///
+    /// ```
+    /// assert(turnip.App.new().build().is_ok())
+    /// ```
+    fn new(): App {
+        let mut app = App.bare()
+        app.defaults = true
+        app
+    }
+
+    /// An application with no layers at all.
+    ///
+    /// ```
+    /// let _ = turnip.TestClient.new(turnip.App.bare()).get("/").send().expect_status(404)
+    /// ```
+    fn bare(): App {
+        App {
+            router: Router.new(),
+            setups: List<Fn(&mut Resolver)>.new(),
+            replacements: List<Fn(&mut Resolver)>.new(),
+            eager: List<Fn(&mut Resolver)>.new(),
+            fallback: Option.None,
+            on_error: Option.None,
+            login_page: Option.None,
+            overrides: List<(String, String)>.new(),
+            fallbacks: List<(String, String)>.new(),
+            profile: Option.None,
+            dir: ".".to_string(),
+            checks: List<(String, Fn(): Result<(), String>)>.new(),
+            starts: List<Fn(): Result<(), String>>.new(),
+            stops: List<Fn()>.new(),
+            defaults: false,
+            api: Option.None,
+        }
+    }
+
+    /// A value handlers and services take as `Shared<T>` or `State<T>`. It must be `Send + Sync`, which is checked at
+    /// compile time (an `any Interface` is taken on trust: its implementations must be safe to share).
+    ///
+    /// ```
+    /// use turnip.State
+    /// let app = turnip.App.new().provide(5).get("/n", |n: State<i32>| { format("{}", *n.value.get()) })
+    /// let _ = turnip.TestClient.new(app).get("/n").send().expect_text("5")
+    /// ```
+    fn provide<T>(self, value: T): App {
+        const assert(
+            T.name.starts_with("any ") || (implements<T, Send>() && implements<T, Sync>()),
+            "a provided value is shared between tasks, so it must be `Send + Sync`",
+        )
+        let mut app = self
+        let shared = Shared<T>.new(value)
+        app.setups.push(|r: &mut Resolver| { r.values.insert(shared.clone()) })
+        app
+    }
+
+    /// Builds a `T` with `make` when something first needs it.
+    ///
+    /// ```
+    /// use turnip.State
+    /// let app = turnip.App.new()
+    ///     .factory<i32>(|_r: &mut turnip.Resolver|: Option<Shared<i32>> { Option.Some(Shared.new(7)) })
+    ///     .get("/n", |n: State<i32>| { format("{}", *n.value.get()) })
+    /// let _ = turnip.TestClient.new(app).get("/n").send().expect_text("7")
+    /// ```
+    fn factory<T>(self, make: Fn(&mut Resolver): Option<Shared<T>>): App {
+        let mut app = self
+        let make = Shared.new(make)
+        app.setups.push(|r: &mut Resolver| {
+            let make = make.clone()
+            r.factory<T>(|r: &mut Resolver|: Option<Shared<T>> { (make.get())(r) })
+        })
+        app
+    }
+
+    /// Registers a `Service`, built from the container when the application is built.
+    ///
+    /// ```
+    /// use turnip.Service
+    /// struct Counter : Service { hits: u64 }
+    /// assert(turnip.App.new().service<Counter>().build().is_ok())
+    /// ```
+    fn service<T: Service>(self): App {
+        const assert(implements<T, Send>() && implements<T, Sync>(), "a service is shared between tasks")
+        let mut app = self
+        app.setups.push(
+            |r: &mut Resolver| { r.factory<T>(|r: &mut Resolver|: Option<Shared<T>> {
+                    match T.construct(r) {
+                        Option.Some(value) => Option.Some(Shared.new(value)),
+                        Option.None => Option.None,
+                    }
+                }) },
+        )
+        app.eager.push(|r: &mut Resolver| {
+            let _ = r.resolve<T>("the application")
+            register_background<T>(r)
+        })
+        app
+    }
+
+    /// Puts `value` in place of whatever provides a `T`, for tests: `app.replace<any Mailer>(FakeMailer {})`.
+    ///
+    /// ```
+    /// use turnip.State
+    /// let app = turnip.App.new().provide(1).replace(2).get("/n", |n: State<i32>| { format("{}", *n.value.get()) })
+    /// let _ = turnip.TestClient.new(app).get("/n").send().expect_text("2")
+    /// ```
+    fn replace<T>(self, value: T): App {
+        let mut app = self
+        let shared = Shared<T>.new(value)
+        app.replacements.push(|r: &mut Resolver| { r.values.insert(shared.clone()) })
+        app
+    }
+
+    /// A function or closure for any method; see `Router.route`.
+    ///
+    /// ```
+    /// use http
+    /// let app = turnip.App.new().route(http.Method.Trace, "/", || { "t".to_string() })
+    /// assert(app.build().is_ok())
+    /// ```
+    fn route<F>(self, method: http.Method, path: str, handler: F): App where F: Send + Sync {
+        let mut app = self
+        app.router.route<F>(method, path, handler)
+        app
+    }
+
+    /// `GET`.
+    ///
+    /// ```
+    /// assert(turnip.App.new().get("/", || { "hi".to_string() }).build().is_ok())
+    /// ```
+    fn get<F>(self, path: str, handler: F): App where F: Send + Sync {
+        self.route<F>(http.Method.Get, path, handler)
+    }
+
+    /// `POST`.
+    ///
+    /// ```
+    /// assert(turnip.App.new().post("/", || {}).build().is_ok())
+    /// ```
+    fn post<F>(self, path: str, handler: F): App where F: Send + Sync {
+        self.route<F>(http.Method.Post, path, handler)
+    }
+
+    /// `PUT`.
+    ///
+    /// ```
+    /// assert(turnip.App.new().put("/", || {}).build().is_ok())
+    /// ```
+    fn put<F>(self, path: str, handler: F): App where F: Send + Sync {
+        self.route<F>(http.Method.Put, path, handler)
+    }
+
+    /// `PATCH`.
+    ///
+    /// ```
+    /// assert(turnip.App.new().patch("/", || {}).build().is_ok())
+    /// ```
+    fn patch<F>(self, path: str, handler: F): App where F: Send + Sync {
+        self.route<F>(http.Method.Patch, path, handler)
+    }
+
+    /// `DELETE`.
+    ///
+    /// ```
+    /// assert(turnip.App.new().delete("/", || {}).build().is_ok())
+    /// ```
+    fn delete<F>(self, path: str, handler: F): App where F: Send + Sync {
+        self.route<F>(http.Method.Delete, path, handler)
+    }
+
+    /// Names the last route, for `url_for`.
+    ///
+    /// ```
+    /// let app = turnip.App.new().get("/u/:id", |id: u32| { String.new() }).name("user")
+    /// let handler = app.build().unwrap()
+    /// assert_eq(handler.state.get().url_for("user", [("id", "3")]).unwrap().as_str(), "/u/3")
+    /// ```
+    fn name(self, name: str): App {
+        let mut app = self
+        app.router.name(name)
+        app
+    }
+
+    /// Adds a controller.
+    ///
+    /// ```
+    /// use turnip.{Controller, get}
+    /// struct Home : Controller {}
+    /// Home {
+    ///     #[get("/")]
+    ///     fn index(&self): str { "home" }
+    /// }
+    /// let _ = turnip.TestClient.new(turnip.App.new().controller<Home>()).get("/").send().expect_text("home")
+    /// ```
+    fn controller<C: Controller>(self): App {
+        let mut app = self
+        app.router.controller<C>()
+        app
+    }
+
+    /// Routes under `prefix`; see `Router.group`.
+    ///
+    /// ```
+    /// let app = turnip.App.new().group("/api", |g: &mut turnip.Router| { g.get("/a", || { "a".to_string() }) })
+    /// let _ = turnip.TestClient.new(app).get("/api/a").send().expect_status(200)
+    /// ```
+    fn group(self, prefix: str, build: Fn(&mut Router)): App {
+        let mut app = self
+        app.router.group(prefix, build)
+        app
+    }
+
+    /// Puts a router's routes under `prefix`.
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.get("/a", || { "a".to_string() })
+    /// let _ = turnip.TestClient.new(turnip.App.new().mount("/m", r)).get("/m/a").send().expect_status(200)
+    /// ```
+    fn mount(self, prefix: str, other: Router): App {
+        let mut app = self
+        app.router.mount(prefix, other)
+        app
+    }
+
+    /// Routes that answer only for `host`.
+    ///
+    /// ```
+    /// let mut r = turnip.Router.new()
+    /// r.get("/", || { "admin".to_string() })
+    /// let app = turnip.App.new().host("admin.test", r)
+    /// let _ = turnip.TestClient.new(app).get("/").header("Host", "admin.test").send().expect_text("admin")
+    /// ```
+    fn host(self, host: str, other: Router): App {
+        let mut app = self
+        app.router.host(host, other)
+        app
+    }
+
+    /// A layer around every request, including those no route matches; the first added is outermost.
+    ///
+    /// ```
+    /// struct Stamp {}
+    /// Stamp : turnip.Layer {
+    ///     fn handle(&self, req: &mut turnip.Request, next: &turnip.Next): turnip.Response {
+    ///         next.run(req).with_header("X-App", "1")
+    ///     }
+    /// }
+    /// let app = turnip.App.new().layer(Stamp {})
+    /// let _ = turnip.TestClient.new(app).get("/none").send().expect_status(404).expect_header("X-App", "1")
+    /// ```
+    fn layer<L: Layer + Send + Sync>(self, layer: L): App {
+        let mut app = self
+        app.router.layer<L>(layer)
+        app
+    }
+
+    /// Answers requests no route matches, instead of the 404.
+    ///
+    /// ```
+    /// let app = turnip.App
+    ///     .new()
+    ///     .fallback(|req: &turnip.Request|: turnip.Response { turnip.Response.text(req.path()) })
+    /// let _ = turnip.TestClient.new(app).get("/anything").send().expect_text("/anything")
+    /// ```
+    fn fallback(self, answer: Fn(&Request): Response): App {
+        let mut app = self
+        app.fallback = Option.Some(Endpoint.respond(answer))
+        app
+    }
+
+    /// Renders every error instead of the default Problem Details or HTML page.
+    ///
+    /// ```
+    /// let app = turnip.App
+    ///     .new()
+    ///     .on_error(|_req: &turnip.Request, e: &turnip.Error|: turnip.Response { turnip.Response.new(e.status) })
+    /// let _ = turnip.TestClient.new(app).get("/x").send().expect_status(404).expect_text("")
+    /// ```
+    fn on_error<R: ErrorReply>(self, hook: Fn(&Request, &Error): R): App {
+        let mut app = self
+        app.on_error = Option.Some(
+            ErrorHook { call: |req: &Request, failed: &Error|: Option<Response> { hook(req, failed).__reply() } },
+        )
+        app
+    }
+
+    /// Sends a browser that is not signed in to `path`: a 401 answering a request that prefers HTML becomes a 303.
+    /// Other clients still get the 401, and `on_error` comes first when it answers.
+    ///
+    /// ```
+    /// let app = turnip.App.new().login_redirect("/login").get("/me", || { turnip.Error.unauthorized("") })
+    /// let client = turnip.TestClient.new(app)
+    /// let _ = client.get("/me").header("Accept", "text/html").send().expect_header("Location", "/login")
+    /// let _ = client.get("/me").send().expect_status(401)
+    /// ```
+    fn login_redirect(self, path: str): App {
+        let mut app = self
+        app.login_page = Option.Some(path.to_string())
+        app
+    }
+
+    /// Sets a configuration key, over the files and the environment.
+    ///
+    /// ```
+    /// assert(turnip.App.new().set("server.max_body_bytes", "10").build().is_ok())
+    /// ```
+    fn set(self, key: str, value: str): App {
+        let mut app = self
+        app.overrides.push((key.to_string(), value.to_string()))
+        app
+    }
+
+    /// A value in code for a configuration key, which the files, `.env`, the environment, and `set` override.
+    ///
+    /// ```
+    /// struct Greeting : Service {
+    ///     #[value("greeting.text")] text: String,
+    /// }
+    /// use turnip.{Service, value}
+    /// let app = turnip.App.new().service<Greeting>().default_setting("greeting.text", "hi")
+    /// assert(app.build().is_ok())
+    /// ```
+    fn default_setting(self, key: str, value: str): App {
+        let mut app = self
+        app.fallbacks.push((key.to_string(), value.to_string()))
+        app
+    }
+
+    /// The profile, instead of `TURNIP_PROFILE` or the files'.
+    ///
+    /// ```
+    /// let handler = turnip.App.new().profile(turnip.Profile.Release).build().unwrap()
+    /// assert_eq(handler.state.get().config.get().profile, turnip.Profile.Release)
+    /// ```
+    fn profile(self, profile: Profile): App {
+        let mut app = self
+        app.profile = Option.Some(profile)
+        app
+    }
+
+    /// The `test` profile, unless one was chosen; `TestClient` calls it.
+    ///
+    /// ```
+    /// let handler = turnip.App.new().__test_profile().build().unwrap()
+    /// assert_eq(handler.state.get().config.get().profile, turnip.Profile.Test)
+    /// ```
+    fn __test_profile(self): App {
+        let mut app = self
+        if app.profile.is_none() {
+            app.profile = Option.Some(Profile.Test)
+        }
+        app
+    }
+
+    /// The directory of `turnip.toml` and `.env`; the working directory by default.
+    ///
+    /// ```
+    /// assert(turnip.App.new().config_dir("/nonexistent").build().is_ok())
+    /// ```
+    fn config_dir(self, dir: str): App {
+        let mut app = self
+        app.dir = dir.to_string()
+        app
+    }
+
+    /// Adds a readiness check: `/health/ready` answers 503 while it fails.
+    ///
+    /// ```
+    /// let app = turnip.App.new().health_check("db", || { Result.Err("down".to_string()) })
+    /// let _ = turnip.TestClient.new(app).get("/health/ready").send().expect_status(503)
+    /// ```
+    fn health_check(self, name: str, check: Fn(): Result<(), String>): App {
+        let mut app = self
+        app.checks.push((name.to_string(), check))
+        app
+    }
+
+    /// Runs before the server accepts requests; an error stops the start.
+    ///
+    /// ```
+    /// let app = turnip.App.new().on_start(|| { Result.Ok(()) })
+    /// ```
+    fn on_start(self, hook: Fn(): Result<(), String>): App {
+        let mut app = self
+        app.starts.push(hook)
+        app
+    }
+
+    /// Runs after the server has drained its requests.
+    ///
+    /// ```
+    /// let app = turnip.App.new().on_stop(|| { println("bye") })
+    /// ```
+    fn on_stop(self, hook: Fn()): App {
+        let mut app = self
+        app.stops.push(hook)
+        app
+    }
+
+    /// Serves the OpenAPI 3.1 document of the application's routes at `/openapi.json` and a page that reads it at
+    /// `/docs` (TN15); `ApiInfo.at` moves them. The document is written once, when the application is built.
+    ///
+    /// ```
+    /// use turnip.{ApiInfo, App, TestClient}
+    /// let app = App.new().get("/ping", || { "pong".to_string() }).openapi(ApiInfo.new("Ping", "1.0"))
+    /// let client = TestClient.new(app)
+    /// let _ = client.get("/openapi.json").send().expect_status(200).expect_contains("/ping")
+    /// let _ = client.get("/docs").send().expect_status(200).expect_contains("openapi.json")
+    /// ```
+    fn openapi(self, info: ApiInfo): App {
+        let mut app = self
+        app.api = Option.Some(info)
+        app
+    }
+
+    /// Loads the configuration, builds the services and controllers, and checks the routes. Every problem is in the
+    /// error.
+    ///
+    /// ```
+    /// use turnip.State
+    /// let failed = turnip.App.new().get("/", |n: State<u8>| { String.new() }).build()
+    /// assert(format("{}", failed.unwrap_err()).contains("Shared<u8>"))
+    /// ```
+    fn build(self): Result<Handler, BuildError> {
+        let mut app = self
+        let mut config = AppConfig.load(app.dir.as_str(), app.profile)
+        for (key, value) in app.fallbacks.iter() {
+            config.set_default(key.as_str(), value.as_str())
+        }
+        for (key, value) in app.overrides.iter() {
+            config.set(key.as_str(), value.as_str())
+        }
+        let mut problems = config.take_problems()
+        let max_body = match config.get_as<u64>("server.max_body_bytes", 1048576) {
+            Result.Ok(n) => n,
+            Result.Err(why) => {
+                problems.push(why)
+                1048576
+            }
+        }
+        let ignore_unknown = match config.get_as<bool>("json.ignore_unknown_fields", false) {
+            Result.Ok(yes) => yes,
+            Result.Err(why) => {
+                problems.push(why)
+                false
+            }
+        }
+        let task_stack = config.get_as<usize>("server.task_stack_bytes", HANDLER_STACK).unwrap_or(HANDLER_STACK)
+        let trailing = match config.get("router.trailing_slash") {
+            Option.Some(text) => match TrailingSlash.parse(text.as_str()) {
+                Option.Some(t) => t,
+                Option.None => {
+                    problems.push(format("`router.trailing_slash` is strict, redirect, or ignore, not `{}`", text))
+                    TrailingSlash.Strict
+                }
+            }
+            Option.None => TrailingSlash.Strict,
+        }
+        let health = config.get("health.enabled") != Option.Some("false".to_string())
+        let dev = config.profile == Profile.Dev
+        let proxies = match config.get("server.trusted_proxies") {
+            Option.Some(list) => match Proxies.parse(list.as_str()) {
+                Result.Ok(found) => found,
+                Result.Err(why) => {
+                    problems.push(format("`server.trusted_proxies`: {}", why))
+                    Proxies.none()
+                }
+            }
+            Option.None => Proxies.none(),
+        }
+        let proxies = match config.get("server.forwarded_headers") {
+            Option.Some(name) => match name.as_str() {
+                "x-forwarded" => proxies,
+                "forwarded" => proxies.read_forwarded(),
+                _ => {
+                    problems.push(format("`server.forwarded_headers` is x-forwarded or forwarded, not `{}`", name))
+                    proxies
+                }
+            }
+            Option.None => proxies,
+        }
+        let mut proxies = proxies
+        match config.get_as<bool>("server.trust_forwarded_proto", true) {
+            Result.Ok(trusted) => proxies = proxies.proto(trusted),
+            Result.Err(why) => problems.push(why),
+        }
+        match config.get_as<bool>("server.trust_forwarded_host", false) {
+            Result.Ok(trusted) => proxies = proxies.host(trusted),
+            Result.Err(why) => problems.push(why),
+        }
+        let tls = config.get("server.tls.cert").is_some()
+        let log_sink = if app.defaults {
+            let (layers, sink) = default_layers(config.profile)
+            app.router.__prepend_layers(layers)
+            sink
+        } else {
+            Option.None
+        }
+        let config = Shared<AppConfig>.new(config)
+        let mut resolver = Resolver.new(config.clone())
+        register_defaults(&mut resolver)
+        for setup in app.setups.iter() {
+            setup(&mut resolver)
+        }
+        for replace in app.replacements.iter() {
+            replace(&mut resolver)
+        }
+        for eager in app.eager.iter() {
+            eager(&mut resolver)
+        }
+        register_cleanup(&mut resolver)
+        let layers = app.router.__layers()
+        let defs = mem.replace(&mut app.router, Router.new()).__finish(&mut resolver)
+        let mut defs = defs
+        // Before the health routes, which the document leaves out.
+        if let Option.Some(info) = app.api {
+            add_openapi_routes(&mut defs, &info)
+        }
+        if health {
+            let causes = config.get().profile != Profile.Release
+            add_health(&mut defs, mem.replace(&mut app.checks, List<(String, Fn(): Result<(), String>)>.new()), causes)
+        }
+        for p in resolver.problems.iter() {
+            problems.push(p.clone())
+        }
+        let mut state = AppState.empty()
+        state.config = config
+        state.layers = layers
+        state.fallback = match mem.replace(&mut app.fallback, Option.None) {
+            Option.Some(endpoint) => Option.Some(Shared<Endpoint>.new(endpoint)),
+            Option.None => Option.None,
+        }
+        state.on_error = mem.replace(&mut app.on_error, Option.None)
+        state.login_page = mem.replace(&mut app.login_page, Option.None)
+        state.trailing_slash = trailing
+        state.max_body = max_body
+        state.max_body_of_all = max_body
+        state.ignore_unknown = ignore_unknown
+        state.task_stack = task_stack
+        state.dev = dev
+        state.proxies = proxies
+        state.tls = tls
+        state.log_sink = log_sink
+        let mut names = List<String>.new()
+        // `#[pattern]` expressions are compiled once, here.
+        resolver.values.insert(Shared<Patterns>.new(Patterns.collect(&defs, &mut problems)))
+        for def in defs.into_iter() {
+            if def.name.len() > 0 && !def.name.starts_with("handler of ") {
+                if names.contains(&def.name) {
+                    problems.push(format("two routes are named `{}`", def.name))
+                }
+                names.push(def.name.clone())
+            }
+            add_route(&mut state, def, &mut problems)
+        }
+        state.container = resolver
+        if let Option.Some(engine) = state.container.values.get<Shared<ViewEngine>>() {
+            for p in engine.get().__unknown_routes(&names).iter() {
+                problems.push(p.clone())
+            }
+        }
+        if problems.len() > 0 {
+            return Result.Err(BuildError { problems })
+        }
+        Result.Ok(Handler { state: Shared<AppState>.new(state) })
+    }
+
+    /// Builds, listens on `server.host` and `server.port` (127.0.0.1:8080), and serves until SIGINT, SIGTERM, or
+    /// Ctrl+C, then drains the requests in progress.
+    ///
+    /// ```
+    /// fn main_like(): Result<()> {
+    ///     turnip.App.new().get("/", || { "hi".to_string() }).run()
+    /// }
+    /// ```
+    fn run(self): Result<()> {
+        let mut app = self
+        // The `turnip` command line asks a question instead of serving (TN21).
+        match cli_support.requested() {
+            Option.Some(command) => return cli_support.answer(app, command.as_str()),
+            Option.None => {}
+        }
+        let starts = mem.replace(&mut app.starts, List<Fn(): Result<(), String>>.new())
+        let stops = mem.replace(&mut app.stops, List<Fn()>.new())
+        let handler = app.build()?
+        let config = handler.state.get().config.clone()
+        let host = config.get().get("server.host") orelse "127.0.0.1".to_string()
+        listen_host(host.as_str()).map_err(problem)?
+        let port = config.get().get_as<u16>("server.port", 8080).map_err(problem)?
+        for start in starts.iter() {
+            start().map_err(problem)?
+        }
+        let server_config = server_config(config.get()).map_err(problem)?
+        let log_sink = handler.state.get().log_sink.clone()
+        let addr = format("{}:{}", host, port)
+        let server = http.Server.with_config(addr.as_str(), server_config)?
+        signals.install(server.shutdown_handle())
+        let background = Handler { state: handler.state.clone() }
+        start_background(&background, false)
+        if handler.state.get().dev {
+            banner(handler.state.get(), server.local_addr().as_str())
+        }
+        let served = server.serve(handler)
+        stop_background(&background)
+        for stop in stops.iter() {
+            stop()
+        }
+        if let Option.Some(sink) = log_sink {
+            sink.shutdown()
+        }
+        served?
+        Result.Ok(())
+    }
+
+    /// Builds and serves on `addr` in another task, for tests against a real socket. `server.*` settings apply, and
+    /// `Running.stop` runs the `on_stop` hooks once the requests have drained.
+    ///
+    /// ```
+    /// let running = turnip.App.new().get("/", || { "hi".to_string() }).start("127.0.0.1:0").unwrap()
+    /// assert(running.address.starts_with("127.0.0.1:"))
+    /// running.stop()
+    /// ```
+    fn start(self, addr: str): Result<Running> {
+        let mut app = self
+        let starts = mem.replace(&mut app.starts, List<Fn(): Result<(), String>>.new())
+        let stops = mem.replace(&mut app.stops, List<Fn()>.new())
+        let handler = app.build()?
+        for start in starts.iter() {
+            start().map_err(problem)?
+        }
+        let log_sink = handler.state.get().log_sink.clone()
+        let config = handler.state.get().config.clone()
+        let server_config = server_config(config.get()).map_err(problem)?
+        let server = http.Server.with_config(addr, server_config)?
+        let address = server.local_addr()
+        let background = Handler { state: handler.state.clone() }
+        start_background(&background, false)
+        let shutdown = server.shutdown_handle()
+        let serving = spawn(|| {
+            let _ = server.serve(handler)
+        })
+        Result.Ok(Running { address, shutdown, serving, stops, log_sink, background })
+    }
+}
+
+/// A server `App.start` runs.
+///
+/// ```
+/// let running = turnip.App.new().start("127.0.0.1:0").unwrap()
+/// running.stop()
+/// ```
+struct Running {
+    // Where it listens, e.g. `127.0.0.1:50123`.
+    address: String,
+    shutdown: http.ShutdownHandle,
+    priv serving: JoinHandle<()>,
+    priv stops: List<Fn()>,
+    priv log_sink: Option<NonBlockingSink>,
+    priv background: Handler,
+}
+
+Running {
+    /// Stops accepting, drains, and waits for the server to finish.
+    ///
+    /// ```
+    /// turnip.App.new().start("127.0.0.1:0").unwrap().stop()
+    /// ```
+    fn stop(self) {
+        self.shutdown.shutdown()
+        self.serving.join()
+        stop_background(&self.background)
+        for stop in self.stops.iter() {
+            stop()
+        }
+        if let Option.Some(sink) = self.log_sink {
+            sink.shutdown()
+        }
+    }
+}
+
+/// Why the server did not start, once the application was built: a setting or a start hook.
+///
+/// ```
+/// let e = turnip.StartError { message: "no port".to_string() }
+/// assert_eq(format("{}", e).as_str(), "no port")
+/// ```
+struct StartError : Clone, Debug {
+    message: String,
+}
+
+StartError : Display {
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str(self.message.as_str())
+    }
+}
+
+StartError : anyerror.Error {}
+
+priv fn problem(message: String): StartError {
+    StartError { message }
+}
+
+// Refuses an IPv6 address with the reason: the sockets of `std.net` are IPv4 only (spec/io.md).
+priv fn listen_host(host: str): Result<(), String> {
+    if host.contains(":") {
+        return Result.Err(
+            format(
+                "`server.host` is `{}`, but it takes an IPv4 address or a name, without a port; `0.0.0.0` is every interface",
+                host,
+            ),
+        )
+    }
+    Result.Ok(())
+}
+
+test "an IPv6 listen address is refused with the reason" {
+    for host in ["::", "[::1]", "127.0.0.1:80"] {
+        assert(listen_host(host).is_err())?
+    }
+    for host in ["0.0.0.0", "127.0.0.1", "localhost"] {
+        assert(listen_host(host).is_ok())?
+    }
+}
+
+// The HTTP server's configuration from `server.*`.
+priv fn server_config(config: &AppConfig): Result<http.ServerConfig, String> {
+    let mut out = http.ServerConfig
+        .new()
+        .task_stack_bytes(config.get_as<usize>("server.task_stack_bytes", HANDLER_STACK)?)
+        .max_body_bytes(config.get_as<usize>("server.max_body_bytes", 1048576)?)
+        .max_requests_per_conn(config.get_as<usize>("server.max_requests_per_connection", 1000000)?)
+        .max_connections(config.get_as<usize>("server.max_connections", 10000)?)
+    // HTTP/2 applies the same limits to each request; a connection serves as many streams as it may requests.
+    let mut streams = http.Http2Limits.new()
+    let requests = config.get_as<usize>("server.max_requests_per_connection", 1000000)?
+    if requests < streams.max_streams_per_connection as usize {
+        streams.max_streams_per_connection = requests as u32
+    }
+    out = out.http2_limits(streams)
+    if config.get("server.header_timeout_ms").is_some() {
+        out = out.header_read_timeout(millis(config, "server.header_timeout_ms")?)
+    }
+    if config.get("server.idle_timeout_ms").is_some() {
+        out = out.idle_timeout(millis(config, "server.idle_timeout_ms")?)
+    }
+    if config.get("server.write_timeout_ms").is_some() {
+        out = out.write_timeout(millis(config, "server.write_timeout_ms")?)
+    }
+    if config.get("server.body_timeout_ms").is_some() {
+        out = out.body_read_timeout(millis(config, "server.body_timeout_ms")?)
+    }
+    if config.get("server.drain_timeout_ms").is_some() {
+        out = out.drain_timeout(millis(config, "server.drain_timeout_ms")?)
+    }
+    match (config.get("server.tls.cert"), config.get("server.tls.key")) {
+        (Option.Some(cert), Option.Some(key)) => {
+            let chain = io.read_to_string(cert.as_str()).map_err(|e| { format("server.tls.cert: {}", e) })?
+            let private = io.read_to_string(key.as_str()).map_err(|e| { format("server.tls.key: {}", e) })?
+            let settings = tls.ServerConfig
+                .from_pem(chain.as_str(), private.as_str())
+                .map_err(
+                    |e| { format("server.tls: {}", e) },
+                )?
+            // By ALPN a client chooses HTTP/2 or HTTP/1.1.
+            out = if config.get_as<bool>("server.http2", true)? {
+                out.tls_http2(settings).map_err(|e| { format("server.tls: {}", e) })?
+            } else {
+                out.tls(settings)
+            }
+        }
+        // In clear text HTTP/2 is only for a client that already knows (`h2c`), so it is asked for.
+        (Option.None, Option.None) => out = out.http2(config.get_as<bool>("server.http2", false)?),
+        else => return Result.Err("`server.tls.cert` and `server.tls.key` are set together".to_string()),
+    }
+    Result.Ok(out)
+}
+
+/// The stack of a task that runs application code: a request, a job, a scheduled run. A task's own 256 KiB is too
+/// little for it, since a derived `Deserialize` of a struct with many `Option` fields takes hundreds of KiB of stack
+/// in a debug build. It is address space; memory is taken only as it is used.
+///
+/// ```
+/// assert_eq(turnip.app.HANDLER_STACK, 2097152 as usize)
+/// ```
+const HANDLER_STACK: usize = 2097152
+
+// `0` means no timeout.
+priv fn millis(config: &AppConfig, key: str): Result<Option<Duration>, String> {
+    let n = config.get_as<u64>(key, 0)?
+    Result.Ok(if n == 0 { Option.None } else { Option.Some(Duration.from_millis(n)) })
+}
+
+priv fn add_route(state: &mut AppState, def: RouteDef, problems: &mut List<String>) {
+    let mut def = def
+    let host = def.host.clone() orelse String.new()
+    let mut table: usize = state.tables.len()
+    for i in 0..state.tables.len() {
+        if state.tables[i].host == host {
+            table = i
+        }
+    }
+    if table == state.tables.len() {
+        state.tables.push(Table.new(host.as_str()))
+    }
+    let index = state.routes.len()
+    if let Option.Some(other) = state.tables[table].insert(&def.method, def.pattern.as_str(), index as u32) {
+        let first = &state.routes[other as usize].def
+        problems.push(
+            format(
+                "route conflict: `{} {}` and `{} {}` match the same paths",
+                first.method.to_text(),
+                first.pattern,
+                def.method.to_text(),
+                def.pattern,
+            ),
+        )
+        return
+    }
+    if def.policy.limit.is_some() || def.policy.streamed {
+        state.custom_bodies = true
+        let limit = def.policy.limit orelse state.max_body
+        if limit > state.max_body_of_all {
+            state.max_body_of_all = limit
+        }
+    }
+    // Innermost, so that the layers of the route see the answer the transaction gave.
+    if def.policy.transaction {
+        def.layers.push(transaction_layer())
+    }
+    let chain: Option<Shared<Chain>> = if def.layers.len() == 0 {
+        Option.None
+    } else {
+        let mut layers = List<Shared<LayerCell>>.new()
+        for l in def.layers.iter() {
+            layers.push(l.clone())
+        }
+        let unused = Endpoint.respond(|_r: &Request|: Response { Response.new(Status.OK) })
+        let endpoint = mem.replace(&mut def.endpoint, unused)
+        Option.Some(Shared.new(Chain { layers, endpoint }))
+    }
+    let param_names = pattern.param_names(def.pattern.as_str())
+    state.routes.push(Route { def, param_names, chain })
+}
+
+priv fn has_path(defs: &List<RouteDef>, path: str): bool {
+    for def in defs.iter() {
+        if def.pattern.as_str() == path {
+            return true
+        }
+    }
+    false
+}
+
+// `/health/live` and `/health/ready`, unless the application has those paths.
+priv fn add_health(defs: &mut List<RouteDef>, checks: List<(String, Fn(): Result<(), String>)>, causes: bool) {
+    if !has_path(&*defs, "/health/live") {
+        let live = Endpoint.respond(|_r: &Request|: Response {
+            Response.json_text("{{\"status\":\"ok\"}}".to_string())
+        })
+        defs.push(RouteDef.new(http.Method.Get, "/health/live", live))
+    }
+    if !has_path(&*defs, "/health/ready") {
+        let ready = Endpoint.respond(|_r: &Request|: Response { readiness(&checks, causes) })
+        defs.push(RouteDef.new(http.Method.Get, "/health/ready", ready))
+    }
+}
+
+priv fn readiness(checks: &List<(String, Fn(): Result<(), String>)>, causes: bool): Response {
+    let mut failed = String.new()
+    for (name, check) in checks.iter() {
+        match check() {
+            Result.Ok(_) => {}
+            Result.Err(why) => {
+                if failed.len() > 0 {
+                    failed.push(',')
+                }
+                push_json_string(&mut failed, name.as_str())
+                failed.push(':')
+                // A driver's message can hold a host or a path, which a production server does not tell a stranger.
+                push_json_string(&mut failed, if causes { why.as_str() } else { "unavailable" })
+            }
+        }
+    }
+    if failed.len() == 0 {
+        Response.json_text("{{\"status\":\"ok\"}}".to_string())
+    } else {
+        Response
+            .json_text(format("{{\"status\":\"unavailable\",\"checks\":{{{}}}}}", failed))
+            .with_status(
+                Status.SERVICE_UNAVAILABLE,
+            )
+    }
+}
+
+priv fn banner(state: &AppState, address: str) {
+    println("turnip ({}) listening on http://{}", state.config.get().profile.name(), address)
+    for route in state.routes.iter() {
+        println("  {} {}", route.def.method.to_text(), route.def.pattern)
+    }
+}

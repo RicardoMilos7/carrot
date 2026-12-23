@@ -1,0 +1,15 @@
+// two parameters that consume the body
+use turnip.{App, Controller, get, post, routes}
+
+use turnip.{Bytes, Text}
+
+struct C : Controller {}
+
+C {
+    #[post("/a")]
+    fn create(&self, a: Bytes, b: Text) {}
+}
+
+fn main() {
+    let _ = App.new().controller<C>()
+}

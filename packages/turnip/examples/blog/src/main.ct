@@ -1,0 +1,186 @@
+// A server-rendered blog: views with a layout, fingerprinted assets, accounts with hashed passwords, sessions, CSRF,
+// flash messages, old input after a failed validation, and posts only their author can change.
+// Run it from this folder (`carrot run .`) and open http://127.0.0.1:8080.
+
+use db
+use sqlite
+use turnip.{
+    App,
+    Authenticate,
+    Identity,
+    LoginThrottle,
+    MemorySessionStore,
+    PasswordHasher,
+    SessionGuard,
+    SessionLayer,
+    StaticFiles,
+    TestClient,
+    Views,
+}
+
+use accounts.{AccountPages, Accounts}
+use posts.{PostPages, PostRepo}
+
+fn connector(url: str): Result<sqlite.Options, String> {
+    Result.Ok(sqlite.Options.new(url))
+}
+
+fn migrations(): List<db.Migration> {
+    let users = "CREATE TABLE users (name TEXT PRIMARY KEY, hash TEXT NOT NULL)"
+    let posts = "CREATE TABLE posts (id INTEGER PRIMARY KEY, author TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL)"
+    [
+        db.Migration.new(1, "users", users, "DROP TABLE users"),
+        db.Migration.new(2, "posts", posts, "DROP TABLE posts"),
+    ].to_list()
+}
+
+/// The session says who it is: the user's name is the identity.
+fn signed_in(id: str): Option<Identity> {
+    Option.Some(Identity.new(id))
+}
+
+/// The pages' templates and assets are built into the program, so it runs from any folder.
+fn assets(): StaticFiles {
+    StaticFiles.embedded().file("blog.css", embed("public/blog.css"))
+}
+
+fn views(): Views {
+    Views.embedded([
+            ("layout.html", embed("views/layout.html")),
+            ("login.html", embed("views/login.html")),
+            ("signup.html", embed("views/signup.html")),
+            ("posts/index.html", embed("views/posts/index.html")),
+            ("posts/show.html", embed("views/posts/show.html")),
+            ("posts/form.html", embed("views/posts/form.html")),
+        ]).assets("/assets", assets())
+}
+
+/// The application. Sessions live in memory, so a restart signs everybody out; use a `SqlSessionStore` to keep them.
+fn app(): App {
+    App
+        .new()
+        .layer(SessionLayer.new(MemorySessionStore.new(10000)))
+        .layer(Authenticate.new().guard<Identity, SessionGuard<Identity>>(SessionGuard<Identity>.new(signed_in)))
+        .login_redirect("/login") // A browser that must sign in is sent to the sign-in page rather than shown a 401.
+        .views(views())
+        .assets("/assets", assets())
+        .database<sqlite.Options>(db.Dialect.Sqlite, connector)
+        .migrate(migrations())
+        .provide(PasswordHasher.new())
+        .provide(LoginThrottle.new(5, 900))
+        .service<Accounts>()
+        .service<PostRepo>()
+        .controller<AccountPages>()
+        .controller<PostPages>()
+        .get("/health", || { "ok".to_string() })
+}
+
+fn main(): Result<()> {
+    app().run()
+}
+
+// ----- tests -------------------------------------------------------------------------------------------------------
+
+use crypto
+
+// A cheap hash for tests; `replace` puts it where the recommended one was.
+fn client(): TestClient {
+    let cheap = PasswordHasher.with_params(crypto.PasswordParams.Bcrypt { cost: 4 }, 4)
+    TestClient.new(app().set("database.url", "test.db").replace(cheap))
+}
+
+fn sign_up(client: &TestClient, name: str) {
+    let token = client.csrf()
+    let _ = client
+        .post("/signup")
+        .form(
+            [
+                ("_csrf", token.as_str()),
+                ("username", name),
+                ("password", "correct horse"),
+                ("confirm", "correct horse"),
+            ],
+        )
+        .send()
+        .expect_status(303)
+        .expect_header("Location", "/")
+}
+
+fn publish(client: &TestClient, title: str, body: str) {
+    let token = client.csrf()
+    let _ = client
+        .post("/posts")
+        .form([("_csrf", token.as_str()), ("title", title), ("body", body)])
+        .send()
+        .expect_status(303)
+}
+
+test "sign up, write, edit, and delete a post" {
+    let client = client()
+    sign_up(&client, "ada")
+    let _ = client.get("/").send().expect_contains("Welcome!").expect_contains("Sign out ada")
+    publish(&client, "First", "<script>alert(1)</script>")
+    let _ = client.get("/posts/1").send().expect_contains("Published.").expect_contains("&lt;script&gt;")
+    let token = client.csrf()
+    let _ = client
+        .post("/posts/1")
+        .form([("_csrf", token.as_str()), ("title", "Second"), ("body", "new text")])
+        .send()
+        .expect_status(303)
+    let _ = client.get("/posts/1").send().expect_contains("Second")
+    let _ = client.post("/posts/1/delete").form([("_csrf", token.as_str())]).send().expect_status(303)
+    let _ = client.get("/posts/1").send().expect_status(404)
+}
+
+test "a failed validation brings the form back with what was typed" {
+    let client = client()
+    sign_up(&client, "ada")
+    let token = client.csrf()
+    let _ = client
+        .post("/posts")
+        .form([("_csrf", token.as_str()), ("title", ""), ("body", "kept text")])
+        .send()
+        .expect_status(303)
+        .expect_header("Location", "/posts/new")
+    let _ = client.get("/posts/new").send().expect_contains("kept text").expect_contains("class=\"error\"")
+}
+
+test "a form without its token is refused" {
+    let client = client()
+    sign_up(&client, "ada")
+    let _ = client.post("/posts").form([("title", "x"), ("body", "y")]).send().expect_status(403)
+    let _ = client.get("/").send().expect_contains("Nothing here yet.")
+}
+
+test "only the author changes a post" {
+    let ada = client()
+    sign_up(&ada, "ada")
+    publish(&ada, "Mine", "text")
+    let _ = ada.post("/logout").form([("_csrf", ada.csrf().as_str())]).send().expect_status(303)
+    sign_up(&ada, "eve")
+    let _ = ada.get("/posts/1/edit").send().expect_status(403)
+    let token = ada.csrf()
+    let _ = ada.post("/posts/1/delete").form([("_csrf", token.as_str())]).send().expect_status(403)
+    let _ = ada.get("/posts/1").send().expect_status(200)
+}
+
+test "a visitor is sent to sign in, and a wrong password says nothing about the name" {
+    let client = client()
+    let _ = client.get("/posts/new").header("Accept", "text/html").send().expect_header("Location", "/login")
+    sign_up(&client, "ada")
+    let _ = client.post("/logout").form([("_csrf", client.csrf().as_str())]).send()
+    for name in ["ada", "nobody"] {
+        let token = client.csrf()
+        let _ = client
+            .post("/login")
+            .form([("_csrf", token.as_str()), ("username", name), ("password", "wrong password")])
+            .send()
+            .expect_header("Location", "/login")
+        let _ = client.get("/login").send().expect_contains("Wrong name or password.")
+    }
+}
+
+test "the stylesheet has a versioned address" {
+    let client = client()
+    let _ = client.get("/").send().expect_contains("/assets/blog.css?v=")
+}

@@ -13,6 +13,7 @@
 
 use std.atomic.AtomicUsize
 use std.marker.{Send, Sync}
+use std.mem
 use std.sort.sort_by
 use std.sync.Mutex
 use std.task
@@ -28,6 +29,7 @@ use document.{
     parse_document_with_limits,
     pointer_tokens,
 }
+use names.Names
 
 // ----- the writer ----------------------------------------------------------------------------------------------
 
@@ -440,7 +442,7 @@ priv struct ReaderFrame {
     kind: i32,
     close: u8,
     first: bool,
-    names: List<String>,
+    names: Names,
 }
 
 /// One open enum in the reader. They nest (a variant's payload may hold another enum), so they are a stack.
@@ -469,6 +471,12 @@ struct Parser {
     priv strict_integers: bool,
     priv enums: List<EnumFrame>,
     priv frames: List<ReaderFrame>,
+    priv max_depth: usize,
+    // 0 means the stack is not watched.
+    priv max_stack: usize,
+    // Where on the stack each open container was entered, and the most one level has taken so far.
+    priv marks: List<usize>,
+    priv step: usize,
 }
 
 Parser {
@@ -488,7 +496,69 @@ Parser {
             strict_integers: false,
             enums: List<EnumFrame>.new(),
             frames: List<ReaderFrame>.new(),
+            max_depth: 100,
+            max_stack: 0,
+            marks: List<usize>.new(),
+            step: 0,
         }
+    }
+
+    /// Refuses arrays and objects nested more than `depth` deep (100 unless set, like `Limits.default`).
+    ///
+    /// ```
+    /// # use json
+    /// let mut parser = json.Parser.new("[[[1]]]")
+    /// parser.limit_depth(2)
+    /// assert(List<List<List<i32>>>.deserialize(&mut parser).is_err())
+    /// ```
+    fn limit_depth(&mut self, depth: usize) {
+        self.max_depth = depth
+    }
+
+    /// Refuses a container when reading it would take the task's stack more than `bytes` below where the outermost one
+    /// was read. A level of a derived `Deserialize` can take hundreds of KiB in a debug build, so a depth limit alone
+    /// does not keep a recursive type inside a stack; what one level takes is measured as the input is read. Leave at
+    /// least as much again free below `bytes`. 0, the default, does not watch the stack.
+    ///
+    /// ```
+    /// # use json
+    /// let mut parser = json.Parser.new("[[1]]")
+    /// parser.limit_stack(1)
+    /// assert(List<List<i32>>.deserialize(&mut parser).is_err())
+    /// ```
+    fn limit_stack(&mut self, bytes: usize) {
+        self.max_stack = bytes
+    }
+
+    // Called before a container is opened.
+    priv fn enter(&mut self): Result<(), DeError> {
+        let depth = self.frames.len()
+        if depth >= self.max_depth {
+            return Result.Err(self.fail("arrays and objects are nested too deeply"))
+        }
+        if self.max_stack == 0 {
+            return Result.Ok(())
+        }
+        let marker: u8 = 0
+        let here = unsafe { (&marker as CPtr<u8>) as usize }
+        if depth < self.marks.len() {
+            self.marks[depth] = here
+        } else {
+            self.marks.push(here)
+        }
+        if depth == 0 {
+            return Result.Ok(())
+        }
+        // The stack grows down.
+        let above = self.marks[depth - 1]
+        if above > here && above - here > self.step {
+            self.step = above - here
+        }
+        let used = if self.marks[0] > here { self.marks[0] - here } else { 0 }
+        if used + self.step > self.max_stack {
+            return Result.Err(self.fail("arrays and objects are nested too deeply for the stack"))
+        }
+        Result.Ok(())
     }
 
     /// Checks that no non-whitespace text is left.
@@ -522,11 +592,6 @@ Parser {
             let bytes = self.text.as_bytes()
             bytes[self.pos]
         }
-    }
-
-    /// A copy of the input bytes `start` up to (not including) `end`.
-    priv fn slice_text(&self, start: usize, end: usize): String {
-        self.text[start..end].to_string()
     }
 
     /// Whether the input at the current position starts with `literal`. The comparison is over bytes: a slice at a
@@ -667,6 +732,13 @@ Parser {
     /// Reads a signed integer of the range `low..=high`, reporting `width` on overflow. A fraction or exponent
     /// is accepted only when it does not change the value (`1.0` and `1e2` are integers; `1.5` is not).
     priv fn read_signed(&mut self, low: i64, high: i64, width: str): Result<i64, DeError> {
+        let from = self.pos
+        if let Option.Some(value) = self.read_digits() {
+            if value as i64 <= high {
+                return Result.Ok(value as i64)
+            }
+            self.pos = from
+        }
         let text = self.read_number_text()?
         let start = self.pos - text.len()
         if __has_fraction_or_exponent(text.as_str()) {
@@ -705,6 +777,13 @@ Parser {
 
     /// Reads an unsigned integer no larger than `high`, reporting `width` on overflow.
     priv fn read_unsigned(&mut self, high: u64, width: str): Result<u64, DeError> {
+        let from = self.pos
+        if let Option.Some(value) = self.read_digits() {
+            if value <= high {
+                return Result.Ok(value)
+            }
+            self.pos = from
+        }
         let text = self.read_number_text()?
         let start = self.pos - text.len()
         if __has_fraction_or_exponent(text.as_str()) {
@@ -740,6 +819,46 @@ Parser {
         }
     }
 
+    /// Moves to the next quote, backslash, or control character of a string, or to the end.
+    priv fn skip_plain(&mut self) {
+        let bytes = self.text.as_bytes()
+        let end = bytes.len()
+        let mut at = self.pos
+        while at < end {
+            let b = bytes[at]
+            if b == 34 || b == 92 || b < 32 {
+                break
+            }
+            at = at + 1
+        }
+        self.pos = at
+    }
+
+    /// Reads up to 18 digits that are a whole number token, or reads nothing and leaves it to `read_number_text`.
+    priv fn read_digits(&mut self): Option<u64> {
+        self.skip_ws()
+        let bytes = self.text.as_bytes()
+        let end = bytes.len()
+        let start = self.pos
+        let mut at = start
+        let mut value: u64 = 0
+        while at < end && at - start < 18 && __is_digit(bytes[at]) {
+            value = value * 10 + (bytes[at] - 48) as u64
+            at = at + 1
+        }
+        if at == start || (bytes[start] == 48 && at - start > 1) {
+            return Option.None
+        }
+        if at < end {
+            let next = bytes[at]
+            if __is_digit(next) || next == 46 || next == 101 || next == 69 {
+                return Option.None
+            }
+        }
+        self.pos = at
+        Option.Some(value)
+    }
+
     /// Reads a JSON string, decoding its escapes.
     priv fn read_string(&mut self): Result<String, DeError> {
         self.skip_ws()
@@ -750,13 +869,18 @@ Parser {
             return Result.Err(self.fail("expected a string"))
         }
         self.pos = self.pos + 1
-        let mut out = String.new()
         let mut chunk = self.pos
+        // Most strings have no escape: they are copied once, at their length.
+        self.skip_plain()
+        if self.pos < self.text.len() && self.peek() == 34 {
+            self.pos = self.pos + 1
+            return Result.Ok(self.text[chunk..self.pos - 1].to_string())
+        }
+        let mut out = String.new()
         while self.pos < self.text.len() {
             let b = self.peek()
             if b == 34 {
-                let piece = self.slice_text(chunk, self.pos)
-                out.push_str(piece.as_str())
+                out.push_str(self.text[chunk..self.pos])
                 self.pos = self.pos + 1
                 return Result.Ok(out)
             }
@@ -765,8 +889,7 @@ Parser {
             }
             if b == 92 {
                 let escape_at = self.pos
-                let piece = self.slice_text(chunk, self.pos)
-                out.push_str(piece.as_str())
+                out.push_str(self.text[chunk..self.pos])
                 self.pos = self.pos + 1
                 if self.pos >= self.text.len() {
                     return Result.Err(self.fail("unexpected end of input"))
@@ -891,19 +1014,18 @@ Parser {
         self.skip_ws()
         let start = self.pos
         let name = self.read_string()?
+        let end = self.pos - 1
         self.expect_byte(58, "expected ':'")?
         if self.frames.is_empty() {
             return Result.Err(DeError.new("an object member outside an object"))
         }
-        let mut frame = match self.frames.pop() {
-            Option.Some(frame) => frame,
-            Option.None => return Result.Err(DeError.new("an object member outside an object")),
-        }
-        if __has_name(&frame.names, name.as_str()) {
+        let i = self.frames.len() - 1
+        let mut names = mem.replace(&mut self.frames[i].names, Names.new())
+        let fresh = names.add(self.text.as_str(), start + 1, end, name.as_str())
+        self.frames[i].names = names
+        if !fresh {
             return Result.Err(self.fail_at(format("duplicate {kind} '{name}'"), start))
         }
-        frame.names.push(name.clone())
-        self.frames.push(frame)
         Result.Ok(name)
     }
 
@@ -1053,7 +1175,8 @@ Parser : Deserializer {
 
     fn begin_seq(&mut self): Result<(), DeError> {
         self.expect_byte(91, "expected an array")?
-        self.frames.push(ReaderFrame { kind: 0, close: 93, first: true, names: List<String>.new() })
+        self.enter()?
+        self.frames.push(ReaderFrame { kind: 0, close: 93, first: true, names: Names.new() })
         Result.Ok(())
     }
 
@@ -1068,7 +1191,8 @@ Parser : Deserializer {
 
     fn begin_map(&mut self): Result<(), DeError> {
         self.expect_byte(123, "expected an object")?
-        self.frames.push(ReaderFrame { kind: 1, close: 125, first: true, names: List<String>.new() })
+        self.enter()?
+        self.frames.push(ReaderFrame { kind: 1, close: 125, first: true, names: Names.new() })
         Result.Ok(())
     }
 
@@ -1087,7 +1211,8 @@ Parser : Deserializer {
 
     fn begin_struct(&mut self, name: str): Result<(), DeError> {
         self.expect_byte(123, "expected an object")?
-        self.frames.push(ReaderFrame { kind: 1, close: 125, first: true, names: List<String>.new() })
+        self.enter()?
+        self.frames.push(ReaderFrame { kind: 1, close: 125, first: true, names: Names.new() })
         Result.Ok(())
     }
 
@@ -1141,7 +1266,8 @@ Parser : Deserializer {
             return Result.Err(self.fail("expected a variant name"))
         }
         self.pos = self.pos + 1
-        self.frames.push(ReaderFrame { kind: 1, close: 125, first: true, names: List<String>.new() })
+        self.enter()?
+        self.frames.push(ReaderFrame { kind: 1, close: 125, first: true, names: Names.new() })
         self.enums[i].object = true
         let name = self.read_string()?
         self.expect_byte(58, "expected ':'")?
@@ -1175,7 +1301,8 @@ Parser : Deserializer {
         }
         if arity > 1 {
             self.expect_byte(91, "expected an array")?
-            self.frames.push(ReaderFrame { kind: 0, close: 93, first: true, names: List<String>.new() })
+            self.enter()?
+            self.frames.push(ReaderFrame { kind: 0, close: 93, first: true, names: Names.new() })
         }
         Result.Ok(())
     }
@@ -1530,18 +1657,6 @@ priv fn __is_digit(b: u8): bool {
 /// Whether the number text has a fraction or an exponent.
 priv fn __has_fraction_or_exponent(text: str): bool {
     text.find_str(".").is_some() || text.find_str("e").is_some() || text.find_str("E").is_some()
-}
-
-/// Whether `names` already holds `name`.
-priv fn __has_name(names: &List<String>, name: str): bool {
-    let mut i: usize = 0
-    while i < names.len() {
-        if names[i].as_str() == name {
-            return true
-        }
-        i = i + 1
-    }
-    false
 }
 
 // Tests moved from tests/s3_serialize (issue #1145).

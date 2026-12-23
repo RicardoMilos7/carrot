@@ -1,0 +1,557 @@
+// Request bodies read as they arrive and response bodies produced as they are sent (spec/http-server.md, HS13, HS14).
+
+priv use io.{__io_stop, __read_some}
+
+priv use date.{write_decimal}
+priv use errors.{HttpError, __io_failure}
+priv use h2_server.{__H2Event}
+priv use headers.{Headers}
+priv use response.{Transport}
+priv use wire.{BodyReader, Framing}
+
+// ----- how a request body is read ------------------------------------------------------------------------------
+
+/// How the server gives a handler its request body, chosen by `Handler.body_mode` from the request head.
+///
+/// ```
+/// use http
+/// let mode = http.BodyMode.Streamed(1073741824)
+/// assert(mode != http.BodyMode.Buffered)
+/// ```
+enum BodyMode : Copy, Clone, Eq, Debug {
+    /// Read whole, up to `ServerConfig.max_body_bytes`, into `ServerRequest.body`; `handle` is called.
+    Buffered,
+    /// Read whole, up to this many bytes instead of the configured limit; `handle` is called.
+    BufferedLimit(usize),
+    /// Not read: `handle_body` is called with a `RequestBody` that yields it, up to this many bytes.
+    Streamed(u64),
+}
+
+// The transport as a body reader sees it: it keeps the deadlines, and remembers whether `100 Continue`
+// is owed.
+struct __BodySocket {
+    transport: Transport,
+    fd: i64,
+    expect: bool,
+    deadline: Option<Instant>,
+    idle: Option<Duration>,
+    cancel: Shared<AtomicBool>,
+    never: Shared<AtomicBool>,
+    /// Set for a request of an HTTP/2 stream, whose body the connection task passes on; `transport` then holds no
+    /// stream.
+    h2: Option<__H2Body>,
+}
+
+// The body of an HTTP/2 request as its connection passes it on.
+struct __H2Body {
+    id: u32,
+    chunks: Channel<List<u8>>,
+    /// What of the last chunk has not been read: `rest[at..]`.
+    rest: List<u8>,
+    at: usize,
+    events: Channel<__H2Event>,
+    cancelled: Shared<AtomicBool>,
+    trailers: Shared<Mutex<Headers>>,
+    owe_continue: bool,
+    done: bool,
+}
+
+__H2Body {
+    fn read(&mut self, buf: &mut List<u8>, max: usize, deadline: Option<Instant>): Result<usize, IoError> {
+        if self.owe_continue {
+            self.owe_continue = false
+            let _ = self.events.send(__H2Event.Continue { id: self.id })
+        }
+        if self.cancelled.get().load() {
+            return Result.Err(__io_stop(IoErrorKind.ConnectionAborted))
+        }
+        if self.at >= self.rest.len() {
+            if self.done {
+                return Result.Ok(0)
+            }
+            let next = match deadline {
+                Option.Some(end) => match self.chunks.recv_until(end) {
+                    TryRecv.Value(chunk) => Option.Some(chunk),
+                    TryRecv.Closed => Option.None,
+                    TryRecv.Empty => return Result.Err(__io_stop(IoErrorKind.TimedOut)),
+                }
+                Option.None => self.chunks.recv(),
+            }
+            match next {
+                Option.Some(chunk) => {
+                    self.rest = chunk
+                    self.at = 0
+                }
+                Option.None => {
+                    if self.cancelled.get().load() {
+                        return Result.Err(__io_stop(IoErrorKind.ConnectionAborted))
+                    }
+                    self.done = true
+                    return Result.Ok(0)
+                }
+            }
+        }
+        let left = self.rest.len() - self.at
+        let count = if left < max { left } else { max }
+        buf.extend_from_slice(self.rest[self.at..self.at + count])
+        self.at = self.at + count
+        let _ = self.events.send(__H2Event.Consumed { id: self.id, count: count })
+        Result.Ok(count)
+    }
+}
+
+// The body of an HTTP/2 request: it ends where the connection closes the channel.
+fn __h2_request_body(
+    source: __H2Body,
+    limit: u64,
+    length: Option<u64>,
+    deadline: Option<Instant>,
+    idle: Option<Duration>,
+    cut: Shared<AtomicBool>,
+): RequestBody {
+    let socket = __BodySocket {
+        transport: Transport.__closed(),
+        fd: -1,
+        expect: false,
+        deadline: deadline,
+        idle: idle,
+        cancel: cut.clone(),
+        never: cut,
+        h2: Option.Some(source),
+    }
+    RequestBody {
+        reader: BodyReader.new(socket, Framing.UntilClose, List<u8>.new()),
+        limit: limit,
+        length: length,
+        failure: Option.None,
+    }
+}
+
+__BodySocket : Read {
+    fn read(&mut self, buf: &mut List<u8>, max: usize): Result<usize, IoError> {
+        let mut deadline = self.deadline
+        if let Option.Some(idle) = self.idle {
+            let next = Instant.now().checked_add(idle)
+            deadline = match deadline {
+                Option.Some(end) => match next {
+                    Option.Some(soon) => Option.Some(if soon < end { soon } else { end }),
+                    Option.None => Option.Some(end),
+                }
+                Option.None => next,
+            }
+        }
+        if let Option.Some(mut h2) = self.h2.take() {
+            let read = h2.read(&mut *buf, max, deadline)
+            self.h2 = Option.Some(h2)
+            return read
+        }
+        __read_some(
+            &mut self.transport,
+            self.fd,
+            &mut *buf,
+            max,
+            Duration.zero(),
+            deadline,
+            self.cancel.get(),
+            self.never.get(),
+        )
+    }
+}
+
+/// The body of a request, read from the connection as the handler asks for it. A handler gets one from
+/// `Handler.handle_body` when its `body_mode` answers `BodyMode.Streamed`. `100 Continue` is sent on the first read,
+/// so a handler that answers without reading refuses the upload before the client sends it.
+///
+/// ```
+/// use http
+/// struct Upload {}
+/// Upload : http.Handler {
+///     fn handle(&self, _req: http.ServerRequest): Result<http.ServerResponse, http.HttpError> {
+///         Result.Ok(http.ServerResponse.empty(204))
+///     }
+///
+///     fn body_mode(&self, _req: &http.ServerRequest): http.BodyMode {
+///         http.BodyMode.Streamed(10485760)
+///     }
+///
+///     fn handle_body(
+///         &self,
+///         _req: http.ServerRequest,
+///         body: &mut http.RequestBody,
+///     ): Result<http.ServerResponse, http.HttpError> {
+///         let mut total: u64 = 0
+///         let mut chunk = List<u8>.new()
+///         loop {
+///             chunk.clear()
+///             let n = body.read_chunk(&mut chunk, 65536)?
+///             if n == 0 {
+///                 break
+///             }
+///             total = total + (n as u64)
+///         }
+///         Result.Ok(http.ServerResponse.ok(format("{total} bytes").as_str()))
+///     }
+/// }
+/// ```
+struct RequestBody {
+    priv reader: BodyReader<__BodySocket>,
+    priv limit: u64,
+    priv length: Option<u64>,
+    priv failure: Option<HttpError>,
+}
+
+/// The connection parts a finished body gives back.
+struct __BodyEnd {
+    transport: Transport,
+    rest: List<u8>,
+    complete: bool,
+    expect_pending: bool,
+    failed: bool,
+}
+
+fn __request_body(socket: __BodySocket, framing: Framing, leftover: List<u8>, limit: u64): RequestBody {
+    let length = match framing {
+        Framing.Length(n) => Option.Some(n),
+        // lint: allow(else_on_local_enum)
+        else => Option.None,
+    }
+    RequestBody {
+        reader: BodyReader.new(socket, framing, leftover),
+        limit: limit,
+        length: length,
+        failure: Option.None,
+    }
+}
+
+fn __finish_body(body: RequestBody): __BodyEnd {
+    let complete = body.reader.is_complete()
+    let failed = body.failure.is_some()
+    let (socket, rest) = body.reader.into_parts()
+    __BodyEnd {
+        transport: socket.transport,
+        rest: rest,
+        complete: complete,
+        expect_pending: socket.expect,
+        failed: failed,
+    }
+}
+
+RequestBody {
+    /// Appends up to `max` bytes of the body to `buf` and returns how many; zero is the end of the body. A body past
+    /// the limit is `HttpError.BodyTooLarge`, a sender too slow for the deadline `HttpError.Timeout`.
+    ///
+    /// ```
+    /// use http
+    /// fn first(body: &mut http.RequestBody): Result<usize, http.HttpError> {
+    ///     let mut chunk = List<u8>.new()
+    ///     body.read_chunk(&mut chunk, 4096)
+    /// }
+    /// ```
+    fn read_chunk(&mut self, buf: &mut List<u8>, max: usize): Result<usize, HttpError> {
+        if let Option.Some(failure) = self.failure.clone() {
+            return Result.Err(failure)
+        }
+        if self.reader.is_complete() || max == 0 {
+            return Result.Ok(0)
+        }
+        // Sent on the first read, even when the client did not wait for it and the body is already here.
+        if self.reader.source.expect {
+            self.reader.source.expect = false
+            if let Result.Err(why) = self.reader.source.transport.write_all(
+                "HTTP/1.1 100 Continue\r\n\r\n".as_bytes(),
+            ) {
+                let failure = HttpError.Io { op: "sending 100 Continue".to_string(), reason: why.to_string() }
+                self.failure = Option.Some(failure.clone())
+                return Result.Err(failure)
+            }
+        }
+        // One byte past the limit is enough to know the body is too large.
+        let room = self.limit.saturating_sub(self.reader.delivered()).saturating_add(1)
+        let want = if room < (max as u64) { room as usize } else { max }
+        match self.reader.read_body(&mut *buf, want) {
+            Result.Ok(n) => {
+                if self.reader.delivered() > self.limit {
+                    let failure = HttpError.BodyTooLarge { limit: self.limit as usize }
+                    self.failure = Option.Some(failure.clone())
+                    return Result.Err(failure)
+                }
+                Result.Ok(n)
+            }
+            Result.Err(failure) => {
+                self.failure = Option.Some(failure.clone())
+                Result.Err(failure)
+            }
+        }
+    }
+
+    /// Reads the rest of the body.
+    ///
+    /// ```
+    /// use http
+    /// fn text(body: &mut http.RequestBody): Result<List<u8>, http.HttpError> {
+    ///     body.read_all()
+    /// }
+    /// ```
+    fn read_all(&mut self): Result<List<u8>, HttpError> {
+        let mut out = List<u8>.new()
+        if let Option.Some(n) = self.length {
+            if n <= self.limit && n <= 8388608 {
+                out.reserve(n as usize)
+            }
+        }
+        loop {
+            if self.read_chunk(&mut out, 65536)? == 0 {
+                return Result.Ok(out)
+            }
+        }
+    }
+
+    /// Sets the most bytes the whole body may have from now on.
+    ///
+    /// ```
+    /// use http
+    /// fn allow_more(body: &mut http.RequestBody) {
+    ///     body.set_limit(104857600)
+    /// }
+    /// ```
+    fn set_limit(&mut self, bytes: u64) {
+        self.limit = bytes
+    }
+
+    /// Gives the whole rest of the body `timeout` from now; `None` removes the total deadline, which leaves the
+    /// per-read timeout.
+    ///
+    /// ```
+    /// use http
+    /// fn slow_upload(body: &mut http.RequestBody) {
+    ///     body.set_deadline(Option.None)
+    /// }
+    /// ```
+    fn set_deadline(&mut self, timeout: Option<Duration>) {
+        self.reader.source.deadline = match timeout {
+            Option.Some(d) => Instant.now().checked_add(d),
+            Option.None => Option.None,
+        }
+    }
+
+    /// The `Content-Length` the request declared, or `None` for a chunked body.
+    ///
+    /// ```
+    /// use http
+    /// fn declared(body: &http.RequestBody): Option<u64> {
+    ///     body.content_length()
+    /// }
+    /// ```
+    fn content_length(&self): Option<u64> {
+        self.length
+    }
+
+    /// Whether the whole body has been read.
+    ///
+    /// ```
+    /// use http
+    /// fn done(body: &http.RequestBody): bool {
+    ///     body.is_complete()
+    /// }
+    /// ```
+    fn is_complete(&self): bool {
+        self.reader.is_complete()
+    }
+
+    // Whether `100 Continue` is still unsent.
+    fn __reader_expects(&self): bool {
+        self.reader.source.expect
+    }
+
+    /// The trailer fields of a chunked body, once it has been read.
+    ///
+    /// ```
+    /// use http
+    /// fn trailers(body: &http.RequestBody): http.Headers {
+    ///     body.trailers()
+    /// }
+    /// ```
+    fn trailers(&self): Headers {
+        match self.reader.source.h2 {
+            Option.Some(h2) => h2.trailers.get().lock(|held: &mut Headers| (*held).clone()),
+            Option.None => self.reader.trailers(),
+        }
+    }
+}
+
+// ----- response bodies produced while they are sent ------------------------------------------------------------
+
+/// A response body produced as it is sent. The server calls `next` for one chunk at a time, writes and flushes it
+/// before asking for the next, so a slow client slows the source down.
+///
+/// `next` appends the chunk to `out` and returns whether more will follow. It should return within a second or so:
+/// returning `true` with `out` empty means "nothing yet", and lets the server notice a client that left or a shutdown.
+///
+/// ```
+/// use http
+/// struct Countdown {
+///     left: u32,
+/// }
+/// Countdown : http.BodySource {
+///     fn next(&mut self, out: &mut List<u8>): Result<bool, http.HttpError> {
+///         out.extend_from_slice("tick\n".as_bytes())
+///         self.left = self.left - 1
+///         Result.Ok(self.left > 0)
+///     }
+/// }
+/// let _ = http.ServerResponse.stream(200, "text/plain", Countdown { left: 3 })
+/// ```
+interface BodySource requires Send {
+    fn next(&mut self, out: &mut List<u8>): Result<bool, HttpError>
+
+    /// The total size, when it is known before the first chunk. The response then has a `Content-Length` and is not
+    /// chunked, and a source that produces another amount closes the connection.
+    ///
+    /// ```
+    /// use http
+    /// fn size(source: &any http.BodySource): Option<u64> {
+    ///     source.length()
+    /// }
+    /// ```
+    fn length(&self): Option<u64> {
+        Option.None
+    }
+
+    /// Trailer fields sent after the last chunk of a chunked response.
+    ///
+    /// ```
+    /// use http
+    /// fn after(source: &mut any http.BodySource): http.Headers {
+    ///     source.trailers()
+    /// }
+    /// ```
+    fn trailers(&mut self): Headers {
+        Headers.new()
+    }
+}
+
+// `any BodySource` is not known to be `Send` although every implementation must be (the interface requires it), so
+// the cell says so. That keeps `ServerResponse` `Send + Sync`.
+struct __SourceCell {
+    source: Option<any BodySource>,
+}
+
+unsafe __SourceCell : Send {}
+
+/// A `BodySource` as a response holds it. Clones share the source, which is sent once.
+///
+/// ```
+/// use http
+/// struct One {}
+/// One : http.BodySource {
+///     fn next(&mut self, out: &mut List<u8>): Result<bool, http.HttpError> {
+///         out.push(49)
+///         Result.Ok(false)
+///     }
+/// }
+/// let body = http.BodyStream.new(One {})
+/// assert_eq(body.length(), Option.None)
+/// ```
+struct BodyStream : Clone {
+    priv source: Shared<Mutex<__SourceCell>>,
+    priv length: Option<u64>,
+}
+
+BodyStream {
+    /// Wraps a source.
+    ///
+    /// ```
+    /// use http
+    /// fn wrap(source: any http.BodySource): http.BodyStream {
+    ///     http.BodyStream.new(source)
+    /// }
+    /// ```
+    fn new(source: any BodySource): BodyStream {
+        let length = source.length()
+        BodyStream { source: Shared.new(Mutex.new(__SourceCell { source: Option.Some(source) })), length: length }
+    }
+
+    /// The size the source declared.
+    ///
+    /// ```
+    /// use http
+    /// fn size(body: &http.BodyStream): Option<u64> {
+    ///     body.length()
+    /// }
+    /// ```
+    fn length(&self): Option<u64> {
+        self.length
+    }
+
+    /// Takes the source out; `None` once it was taken.
+    ///
+    /// ```
+    /// use http
+    /// fn drain(body: &http.BodyStream): bool {
+    ///     body.take().is_some()
+    /// }
+    /// ```
+    fn take(&self): Option<any BodySource> {
+        self.source.get().lock(|cell: &mut __SourceCell| cell.source.take())
+    }
+}
+
+BodyStream : Debug {
+    fn debug(&self, f: &mut Formatter) {
+        f.write_str("BodyStream")
+    }
+}
+
+// Appends one chunk of a chunked body with its size line.
+fn __write_chunk(out: &mut List<u8>, data: [u8]) {
+    let digits = "0123456789abcdef".as_bytes()
+    let mut size = data.len()
+    let mut hex: [u8; 16] = [0; 16]
+    let mut at: usize = 16
+    loop {
+        at = at - 1
+        hex[at] = digits[size % 16]
+        size = size / 16
+        if size == 0 {
+            break
+        }
+    }
+    while at < 16 {
+        out.push(hex[at])
+        at = at + 1
+    }
+    out.extend_from_slice("\r\n".as_bytes())
+    out.extend_from_slice(data)
+    out.extend_from_slice("\r\n".as_bytes())
+}
+
+// Appends the last chunk, the trailer fields, and the empty line that ends a chunked body.
+fn __write_last_chunk(out: &mut List<u8>, trailers: &Headers) {
+    out.extend_from_slice("0\r\n".as_bytes())
+    for field in trailers.as_slice() {
+        out.extend_from_slice(field.name.as_bytes())
+        out.extend_from_slice(": ".as_bytes())
+        out.extend_from_slice(field.value.as_bytes())
+        out.extend_from_slice("\r\n".as_bytes())
+    }
+    out.extend_from_slice("\r\n".as_bytes())
+}
+
+test "chunk sizes are hexadecimal and trailers follow the last chunk" {
+    let mut out = List<u8>.new()
+    let mut data = List<u8>.new()
+    for _ in 0..26 {
+        data.push(97)
+    }
+    __write_chunk(&mut out, data.as_slice())
+    let mut trailers = Headers.new()
+    trailers.add("X-Sum", "1")?
+    __write_last_chunk(&mut out, &trailers)
+    assert_eq(
+        String.from_utf8_lossy(out.as_slice()),
+        "1a\r\naaaaaaaaaaaaaaaaaaaaaaaaaa\r\n0\r\nX-Sum: 1\r\n\r\n".to_string(),
+    )?
+    let mut number = List<u8>.new()
+    write_decimal(&mut number, 0)
+    assert_eq(number.len(), 1)?
+}

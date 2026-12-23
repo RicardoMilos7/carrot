@@ -1477,6 +1477,19 @@ fn member_completions(
                 ReflectLoopVar::Param => {
                     ("ParamInfo", ("Type", 25, "type", "The type argument (`spec/reflection.md`, RFL4)."))
                 }
+                ReflectLoopVar::Method => {
+                    out.add(
+                        "params",
+                        21,
+                        "[MethodParamInfo; K]",
+                        Some("The method's parameters (`spec/reflection.md`, RFL24)."),
+                        0,
+                    );
+                    ("MethodInfo", ("Return", 25, "type", "The type the method returns (`spec/reflection.md`, RFL23)."))
+                }
+                ReflectLoopVar::MethodParam => {
+                    ("MethodParamInfo", ("Type", 25, "type", "The parameter's type (`spec/reflection.md`, RFL24)."))
+                }
             };
             value_members(&r.scoped_items(path, info_ty), info_ty, out);
             out.add(extra.0, extra.1, extra.2, Some(extra.3), 0);
@@ -1524,6 +1537,19 @@ fn member_completions(
                 ),
                 ReflectLoopVar::Param => {
                     ("ParamInfo", ("Type", 25, "type", "The type argument (`spec/reflection.md`, RFL4)."))
+                }
+                ReflectLoopVar::Method => {
+                    out.add(
+                        "params",
+                        21,
+                        "[MethodParamInfo; K]",
+                        Some("The method's parameters (`spec/reflection.md`, RFL24)."),
+                        0,
+                    );
+                    ("MethodInfo", ("Return", 25, "type", "The type the method returns (`spec/reflection.md`, RFL23)."))
+                }
+                ReflectLoopVar::MethodParam => {
+                    ("MethodParamInfo", ("Type", 25, "type", "The parameter's type (`spec/reflection.md`, RFL24)."))
                 }
             };
             value_members(&r.scoped_items(path, info_ty), info_ty, out);
@@ -2487,11 +2513,13 @@ enum ReflectKind {
     Any,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ReflectLoopVar {
     Field,
     Variant,
     Param,
+    Method,
+    MethodParam,
 }
 
 fn is_builtin_primitive(name: &str) -> bool {
@@ -2540,6 +2568,13 @@ fn reflection_members(kind: ReflectKind, out: &mut Completions) {
             2,
         );
         out.add("variants", 21, "[VariantInfo; M]", Some("The variants of an enum (`spec/reflection.md`, RFL2)."), 2);
+        out.add(
+            "methods",
+            21,
+            "[MethodInfo; K]",
+            Some("The methods of a struct or enum (`spec/reflection.md`, RFL23)."),
+            2,
+        );
     }
     if matches!(kind, ReflectKind::Any) {
         out.add("len", 21, "usize", Some("The length of an array type (`spec/reflection.md`, RFL2)."), 2);
@@ -2568,7 +2603,14 @@ fn reflect_loop_var(ix: &FileIndex, at: u32, name: &str) -> Option<ReflectLoopVa
                 let kind = match &tokens[j - 1].kind {
                     Tk::Ident(m) if m == "fields" => Some(ReflectLoopVar::Field),
                     Tk::Ident(m) if m == "variants" => Some(ReflectLoopVar::Variant),
-                    Tk::Ident(m) if m == "params" => Some(ReflectLoopVar::Param),
+                    // `m.params` of a method loop variable lists parameters; `T.params` lists type arguments.
+                    Tk::Ident(m) if m == "params" => match &tokens[j - 3].kind {
+                        Tk::Ident(of) if reflect_loop_var(ix, tokens[j - 3].lo, of) == Some(ReflectLoopVar::Method) => {
+                            Some(ReflectLoopVar::MethodParam)
+                        }
+                        _ => Some(ReflectLoopVar::Param),
+                    },
+                    Tk::Ident(m) if m == "methods" => Some(ReflectLoopVar::Method),
                     _ => None,
                 };
                 if let Some(kind) = kind {

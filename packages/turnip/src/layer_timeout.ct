@@ -1,0 +1,128 @@
+// Timeout (TN9). A task cannot be stopped from outside (spec/tasks.md), so a timeout is a deadline the handler can see,
+// and the answer of a handler that ran past it is replaced.
+
+use clock.Clock
+use errors.Error
+use extract.FromRequest
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+use statuses.Status
+
+/// The moment a request should be done by. A handler takes it as a parameter and stops, or passes `remaining_ms` to
+/// the calls it makes.
+///
+/// ```
+/// let clock = turnip.Clock.manual(0)
+/// let d = turnip.Deadline { at_ms: 50, clock: clock.clone() }
+/// assert_eq(d.remaining_ms(), 50)
+/// clock.advance(60)
+/// assert(d.expired())
+/// ```
+struct Deadline : Clone {
+    at_ms: i64,
+    clock: Clock,
+}
+
+Deadline {
+    /// Milliseconds left, not below 0.
+    ///
+    /// ```
+    /// assert_eq(turnip.Deadline { at_ms: 1, clock: turnip.Clock.manual(9) }.remaining_ms(), 0)
+    /// ```
+    fn remaining_ms(&self): i64 {
+        let left = self.at_ms - self.clock.now_ms()
+        if left > 0 {
+            left
+        } else {
+            0
+        }
+    }
+
+    /// Whether the time is up.
+    ///
+    /// ```
+    /// assert(!turnip.Deadline { at_ms: 1, clock: turnip.Clock.manual(0) }.expired())
+    /// ```
+    fn expired(&self): bool {
+        self.clock.now_ms() >= self.at_ms
+    }
+
+    /// `Ok` while there is time, the 503 once it is up: `deadline.check()?` between two steps of a handler.
+    ///
+    /// ```
+    /// assert(turnip.Deadline { at_ms: 0, clock: turnip.Clock.manual(1) }.check().is_err())
+    /// ```
+    fn check(&self): Result<(), Error> {
+        if self.expired() {
+            Result.Err(timed_out())
+        } else {
+            Result.Ok(())
+        }
+    }
+}
+
+Deadline : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<Deadline, Error> {
+        match req.get<Deadline>() {
+            Option.Some(d) => Result.Ok(d),
+            Option.None => Result.Err(Error.internal("`Deadline` needs a `Timeout` layer").missing()),
+        }
+    }
+}
+
+fn timed_out(): Error {
+    Error.new(Status.SERVICE_UNAVAILABLE, "timeout", "Service Unavailable").with_detail("the request took too long")
+}
+
+/// Sets the request's `Deadline` and answers 503 when the handler returns after it. The handler is not interrupted and
+/// what it did stays done, so a handler that must stop asks `Deadline.check`.
+///
+/// ```
+/// use turnip.{App, Clock, TestClient, Timeout}
+/// let clock = Clock.manual(0)
+/// let app = App.bare().provide<Clock>(clock.clone()).layer(Timeout.ms(10).clock(clock)).get("/", |c: Shared<Clock>| {
+///     c.get().advance(20)
+///     "late".to_string()
+/// })
+/// let _ = TestClient.new(app).get("/").send().expect_status(503).expect_contains("timeout")
+/// ```
+struct Timeout : Clone {
+    priv limit_ms: i64,
+    priv clock: Clock,
+}
+
+Timeout {
+    /// A limit of `limit` milliseconds.
+    ///
+    /// ```
+    /// let _ = turnip.Timeout.ms(500)
+    /// ```
+    fn ms(limit: u64): Timeout {
+        Timeout { limit_ms: limit as i64, clock: Clock.system() }
+    }
+
+    /// The clock to measure with.
+    ///
+    /// ```
+    /// let _ = turnip.Timeout.ms(1).clock(turnip.Clock.manual(0))
+    /// ```
+    fn clock(self, clock: Clock): Timeout {
+        let mut t = self
+        t.clock = clock
+        t
+    }
+}
+
+Timeout : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let deadline = Deadline { at_ms: self.clock.now_ms() + self.limit_ms, clock: self.clock.clone() }
+        let mine = deadline.clone()
+        req.insert(deadline)
+        let response = next.run(req)
+        if mine.expired() {
+            return Response.from_error(timed_out())
+        }
+        response
+    }
+}

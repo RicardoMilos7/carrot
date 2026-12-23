@@ -2,7 +2,7 @@
 
 The compress package (stage 3, issue #265; `packages/compress`). It is an ordinary official package (`spec/packages.md`,
 PKG15-PKG18) written entirely in Carrot, so this page says what each format accepts, produces, and reports, and which
-tests witness each rule. The rule IDs are CMP1-CMP18. The package documentation, `packages/compress/README.md`,
+tests witness each rule. The rule IDs are CMP1-CMP19. The package documentation, `packages/compress/README.md`,
 repeats the decisions for users.
 
 Every rule is witnessed by the fixtures under `tests/compress/` (run by `carrot_test_driver check_compress`), by the conformance
@@ -24,14 +24,14 @@ provides:
 | LZ4 block and frame | `lz4` | CMP9 | CMP9 |
 | Snappy raw and framed | `snappy` | CMP10 | CMP10 |
 | Zstandard (RFC 8878) | `zstd` | CMP11 | CMP12 |
-| Brotli (RFC 7932) | `brotli` | CMP13 | none |
+| Brotli (RFC 7932) | `brotli` | CMP13 | CMP19 |
 | LZMA (`.lzma`) | `lzma` | CMP14 | none |
 | xz | `xz` | CMP15 | none |
 | bzip2 | `bzip2` | CMP16 | CMP16 |
 | Unix `compress` (`.Z`) | `lzw` | CMP17 | CMP17 |
 
-Brotli, LZMA, and xz are decoded only: reading HTTP responses and archives needs their decoders, and their encoders are
-large. A decode-only module has no `compress` function, so calling one is `E0002` (`tests/s3_compress/decode_only`).
+LZMA and xz are decoded only: reading archives needs their decoders, and their encoders are large. A decode-only
+module has no `compress` function, so calling one is `E0002` (`tests/s3_compress/decode_only`).
 
 ## CMP2. Errors
 
@@ -57,7 +57,11 @@ the format can refer back to, so a reader's memory is bounded by the format's wi
 format has a one-shot `decompress(data: [u8]): Result<List<u8>, CompressError>` and a reader (`GzipReader.new(inner)`
 and so on) that implements `Read`; each encoder has a one-shot `compress(data, level)` and a writer
 (`GzipWriter.new(inner)` or `with_level(inner, level)`) that implements `Write` and whose `finish()` ends the stream and
-returns the inner writer. The streaming forms give the same bytes as the one-shot forms for every read and write size:
+returns the inner writer. `flush` on the DEFLATE, gzip, zlib, Zstandard, and Brotli writers is a sync flush: it ends
+the current block so that everything written so far can be decoded from the bytes emitted so far, and the stream goes
+on. A reader of those five formats returns the bytes it has already decoded before it asks its input for more, so a
+flushed, unfinished stream (server-sent events, a streamed page) yields every flushed chunk; only reading past them is
+`Truncated`. Witnessed by `flush_tests.ct`. Without `flush`, the streaming forms give the same bytes as the one-shot forms for every read and write size:
 the runner decodes every vector at reads of 7 and 65,536 bytes and writes every input in pieces of 1, 4, 13, 40, ...
 bytes.
 
@@ -147,6 +151,19 @@ Streams one after another; the block CRCs and the stream CRC are checked. `level
 The `.Z` format of Unix `compress`: a three-byte header (magic `1F 9D` and the largest code width), codes of 9 up to
 16 bits in groups of eight, and the block mode's clear code. The encoder's `level` is the largest code width (9-16).
 The LZW of GIF and TIFF is a different variant and is not this format.
+
+## CMP19. Brotli encoding
+
+`brotli.compress(data, level)` (default 5) and `BrotliWriter` write RFC 7932 streams at levels 0-9 (a higher level is
+9), in three tiers: 0-3 greedy matching, for responses made on the fly; 4-6 lazy matching with literal context
+modelling, and from 5 the static dictionary; 7-9 deeper searches, for files compressed once. The window grows with the
+level from 18 to 22 bits. A meta-block is stored raw when compressing would not shrink it, and a small one may use a
+flat literal code. The dictionary is used with the identity transforms only, optionally after a space. The encoder does
+not split blocks or model distance contexts, so its ratio is well below the reference's at its higher qualities; at
+levels 4-6 it beats gzip level 6 on HTML, JSON, and JavaScript. Every output is read by the package's decoder
+(`brotli_enc.ct`), and the golden streams of `tests/compress/brotli_golden` are both reproduced byte for byte by the
+runner and were read by the reference decoder when they were written (`tests/compress/brotli_golden.py`). The index of
+the static dictionary is `brotli_dictionary_index.bin`, made by `tests/compress/dictionary_index.py`.
 
 ## CMP18. Fixtures (verification)
 

@@ -1,0 +1,281 @@
+//@ run
+//@ keep-run: frame size shows only as a stack overflow of the whole program
+//> f29
+//> field 12
+
+// A function with an early return for each of many fields keeps one copy of its large result on the stack, not one for
+// each return, so it runs on a task's 256 KiB stack without optimization too (TK3).
+
+struct Wide {
+    f0: String,
+    f1: String,
+    f2: String,
+    f3: String,
+    f4: String,
+    f5: String,
+    f6: String,
+    f7: String,
+    f8: String,
+    f9: String,
+    f10: String,
+    f11: String,
+    f12: String,
+    f13: String,
+    f14: String,
+    f15: String,
+    f16: String,
+    f17: String,
+    f18: String,
+    f19: String,
+    f20: String,
+    f21: String,
+    f22: String,
+    f23: String,
+    f24: String,
+    f25: String,
+    f26: String,
+    f27: String,
+    f28: String,
+    f29: String,
+}
+
+struct Pair {
+    left: Wide,
+    right: Wide,
+}
+
+fn read(bad: usize, i: usize): Result<String, String> {
+    if i == bad {
+        Result.Err("field {i}")
+    } else {
+        Result.Ok("f{i}")
+    }
+}
+
+fn wide(bad: usize): Result<Wide, String> {
+    Result.Ok(Wide {
+        f0: read(bad, 0)?,
+        f1: read(bad, 1)?,
+        f2: read(bad, 2)?,
+        f3: read(bad, 3)?,
+        f4: read(bad, 4)?,
+        f5: read(bad, 5)?,
+        f6: read(bad, 6)?,
+        f7: read(bad, 7)?,
+        f8: read(bad, 8)?,
+        f9: read(bad, 9)?,
+        f10: read(bad, 10)?,
+        f11: read(bad, 11)?,
+        f12: read(bad, 12)?,
+        f13: read(bad, 13)?,
+        f14: read(bad, 14)?,
+        f15: read(bad, 15)?,
+        f16: read(bad, 16)?,
+        f17: read(bad, 17)?,
+        f18: read(bad, 18)?,
+        f19: read(bad, 19)?,
+        f20: read(bad, 20)?,
+        f21: read(bad, 21)?,
+        f22: read(bad, 22)?,
+        f23: read(bad, 23)?,
+        f24: read(bad, 24)?,
+        f25: read(bad, 25)?,
+        f26: read(bad, 26)?,
+        f27: read(bad, 27)?,
+        f28: read(bad, 28)?,
+        f29: read(bad, 29)?,
+    })
+}
+
+fn pair(bad: usize): Result<Pair, String> {
+    let left = wide(bad)?
+    let right = wide(bad)?
+    if bad == 100 {
+        return Result.Err("never 0".to_string())
+    }
+    if bad == 101 {
+        return Result.Err("never 1".to_string())
+    }
+    if bad == 102 {
+        return Result.Err("never 2".to_string())
+    }
+    if bad == 103 {
+        return Result.Err("never 3".to_string())
+    }
+    if bad == 104 {
+        return Result.Err("never 4".to_string())
+    }
+    if bad == 105 {
+        return Result.Err("never 5".to_string())
+    }
+    if bad == 106 {
+        return Result.Err("never 6".to_string())
+    }
+    if bad == 107 {
+        return Result.Err("never 7".to_string())
+    }
+    if bad == 108 {
+        return Result.Err("never 8".to_string())
+    }
+    if bad == 109 {
+        return Result.Err("never 9".to_string())
+    }
+    if bad == 110 {
+        return Result.Err("never 10".to_string())
+    }
+    if bad == 111 {
+        return Result.Err("never 11".to_string())
+    }
+    if bad == 112 {
+        return Result.Err("never 12".to_string())
+    }
+    if bad == 113 {
+        return Result.Err("never 13".to_string())
+    }
+    if bad == 114 {
+        return Result.Err("never 14".to_string())
+    }
+    if bad == 115 {
+        return Result.Err("never 15".to_string())
+    }
+    if bad == 116 {
+        return Result.Err("never 16".to_string())
+    }
+    if bad == 117 {
+        return Result.Err("never 17".to_string())
+    }
+    if bad == 118 {
+        return Result.Err("never 18".to_string())
+    }
+    if bad == 119 {
+        return Result.Err("never 19".to_string())
+    }
+    if bad == 120 {
+        return Result.Err("never 20".to_string())
+    }
+    if bad == 121 {
+        return Result.Err("never 21".to_string())
+    }
+    if bad == 122 {
+        return Result.Err("never 22".to_string())
+    }
+    if bad == 123 {
+        return Result.Err("never 23".to_string())
+    }
+    if bad == 124 {
+        return Result.Err("never 24".to_string())
+    }
+    if bad == 125 {
+        return Result.Err("never 25".to_string())
+    }
+    if bad == 126 {
+        return Result.Err("never 26".to_string())
+    }
+    if bad == 127 {
+        return Result.Err("never 27".to_string())
+    }
+    if bad == 128 {
+        return Result.Err("never 28".to_string())
+    }
+    if bad == 129 {
+        return Result.Err("never 29".to_string())
+    }
+    if bad == 130 {
+        return Result.Err("never 30".to_string())
+    }
+    if bad == 131 {
+        return Result.Err("never 31".to_string())
+    }
+    if bad == 132 {
+        return Result.Err("never 32".to_string())
+    }
+    if bad == 133 {
+        return Result.Err("never 33".to_string())
+    }
+    if bad == 134 {
+        return Result.Err("never 34".to_string())
+    }
+    if bad == 135 {
+        return Result.Err("never 35".to_string())
+    }
+    if bad == 136 {
+        return Result.Err("never 36".to_string())
+    }
+    if bad == 137 {
+        return Result.Err("never 37".to_string())
+    }
+    if bad == 138 {
+        return Result.Err("never 38".to_string())
+    }
+    if bad == 139 {
+        return Result.Err("never 39".to_string())
+    }
+    if bad == 140 {
+        return Result.Err("never 40".to_string())
+    }
+    if bad == 141 {
+        return Result.Err("never 41".to_string())
+    }
+    if bad == 142 {
+        return Result.Err("never 42".to_string())
+    }
+    if bad == 143 {
+        return Result.Err("never 43".to_string())
+    }
+    if bad == 144 {
+        return Result.Err("never 44".to_string())
+    }
+    if bad == 145 {
+        return Result.Err("never 45".to_string())
+    }
+    if bad == 146 {
+        return Result.Err("never 46".to_string())
+    }
+    if bad == 147 {
+        return Result.Err("never 47".to_string())
+    }
+    if bad == 148 {
+        return Result.Err("never 48".to_string())
+    }
+    if bad == 149 {
+        return Result.Err("never 49".to_string())
+    }
+    if bad == 150 {
+        return Result.Err("never 50".to_string())
+    }
+    if bad == 151 {
+        return Result.Err("never 51".to_string())
+    }
+    if bad == 152 {
+        return Result.Err("never 52".to_string())
+    }
+    if bad == 153 {
+        return Result.Err("never 53".to_string())
+    }
+    if bad == 154 {
+        return Result.Err("never 54".to_string())
+    }
+    if bad == 155 {
+        return Result.Err("never 55".to_string())
+    }
+    if bad == 156 {
+        return Result.Err("never 56".to_string())
+    }
+    if bad == 157 {
+        return Result.Err("never 57".to_string())
+    }
+    if bad == 158 {
+        return Result.Err("never 58".to_string())
+    }
+    if bad == 159 {
+        return Result.Err("never 59".to_string())
+    }
+    Result.Ok(Pair { left, right })
+}
+
+fn main() {
+    let good = spawn(|| { pair(99).unwrap().right.f29 })
+    println("{}", good.join())
+    let bad = spawn(|| { pair(12).err().unwrap() })
+    println("{}", bad.join())
+}

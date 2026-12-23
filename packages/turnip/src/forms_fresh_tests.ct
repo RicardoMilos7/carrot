@@ -1,0 +1,15 @@
+// A form nobody has sent yet: its template reads the earlier input and the errors all the same.
+
+use std.serialize.Serialize
+use testing.TestClient
+
+use app.App
+use view.{View, Views}
+
+struct Nothing : Serialize {}
+
+test "`old.x` and `errors.x` are empty on a fresh form" {
+    let page = "<input value=\"{{{{ old.title }}}}\">{{% if errors.title %}}bad{{% endif %}}|{{{{ errors.title }}}}|{{{{ old.title | default(\"new\") }}}}"
+    let app = App.new().views(Views.embedded([("f.html", page)])).get("/f", || { View("f.html", Nothing {}) })
+    let _ = TestClient.new(app).get("/f").send().expect_status(200).expect_text("<input value=\"\">||new")
+}

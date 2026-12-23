@@ -4,7 +4,7 @@ use super::{AssertionScope, FnCx};
 use crate::globals::Globals;
 use crate::session::{FnItem, Sema};
 use crate::types::compatible;
-use carrot_diag::{Code, Diagnostics, SourceMap};
+use carrot_diag::{Code, Diagnostics, SourceMap, Span};
 use carrot_syntax::ast;
 use carrot_tir::{self as tir, LocalKind, Signature, Ty};
 
@@ -343,6 +343,11 @@ fn check_function_with(
         // The errors are now at a call in another body, which can change without this one.
         globals.impure.set(true);
     }
+    if let Some(call) = origin
+        && move_closure_errors(sema, item, diags, before, call)
+    {
+        globals.impure.set(true);
+    }
     if item.symbolic {
         return (stub(item), candidates);
     }
@@ -413,4 +418,42 @@ impl FnCx<'_> {
         }
         params
     }
+}
+
+/// An instance made with a closure that borrows what it captures can fail where the generic body needs an owned
+/// closure (E0171). The body is right and the call is not, so those errors are reported at the call that brought the
+/// closure in, followed out through every generic function it was passed along, with the use in the body as a second
+/// label. In a body of `std` the call is only added as a label. Gives whether there was one.
+fn move_closure_errors(sema: &Sema, item: &FnItem, diags: &mut Diagnostics, before: usize, mut call: Span) -> bool {
+    let borrows = |item: &FnItem| item.subst.iter().any(|(_, ty)| matches!(ty, Ty::Fn { borrowed: true, .. }));
+    if !borrows(item) || !diags.iter().skip(before).any(|d| d.code == Code::CLOSURE_ESCAPES) {
+        return false;
+    }
+    // A bound keeps two instances that call each other from being followed round and round.
+    for _ in 0..16 {
+        let outer = sema.fn_items.iter().filter(|p| {
+            let body = p.decl.span;
+            body.file == call.file && body.lo <= call.lo && call.hi <= body.hi && borrows(p)
+        });
+        match outer.filter_map(|p| sema.globals.instance_origins.get(&p.name)).next() {
+            Some(&next) if next != call => call = next,
+            _ => break,
+        }
+    }
+    let tail: Vec<carrot_diag::Diagnostic> = diags.iter().skip(before).cloned().collect();
+    diags.truncate(before);
+    for mut d in tail {
+        // A body of `std` keeps its place, and the call is named beside it.
+        if d.code == Code::CLOSURE_ESCAPES && item.name.starts_with("std.") {
+            d.note(call, "in this instance, called from here");
+        } else if d.code == Code::CLOSURE_ESCAPES {
+            let used = d.span;
+            d.span = call;
+            d.labels.clear();
+            d.label(call, "this call passes a closure that borrows what it captures");
+            d.note(used, "the generic function needs an owned closure here");
+        }
+        diags.push(d);
+    }
+    true
 }

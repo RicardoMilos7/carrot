@@ -1,0 +1,39 @@
+// Configuration: what a missing key says, and a default given in code.
+
+use std.serialize.Deserialize
+use testing.TestClient
+
+use annotations.{settings, value}
+use app.App
+use appconfig.{Profile, Settings}
+use container.Service
+use extract.State
+
+struct Sender : Service {
+    #[value("mail.from")] from: String,
+}
+
+#[settings("digest")]
+struct Digest : Deserialize, Settings {
+    to: String,
+    every: u32,
+}
+
+test "a missing key is named with the profile and where it was looked for" {
+    let message = format("{}", App.new().profile(Profile.Dev).service<Sender>().build().unwrap_err())
+    assert(message.contains("`mail.from` is not set in the dev profile"), "{}", message)?
+    assert(message.contains("`TURNIP_MAIL__FROM`"), "{}", message)?
+    let message = format("{}", App.new().get("/d", |d: State<Digest>| { d.get().to.clone() }).build().unwrap_err())
+    assert(message.contains("`digest.to`") && message.contains("`digest.every`"), "{}", message)?
+    assert(message.contains("`TURNIP_DIGEST__EVERY`"), "{}", message)?
+}
+
+test "a default in code is used where nothing else gives the key" {
+    let app = App
+        .new()
+        .default_setting("digest.to", "a@example.test")
+        .default_setting("digest.every", "5")
+        .set("digest.every", "7")
+        .get("/d", |d: State<Digest>| { format("{} {}", d.get().to, d.get().every) })
+    let _ = TestClient.new(app).get("/d").send().expect_text("a@example.test 7")
+}

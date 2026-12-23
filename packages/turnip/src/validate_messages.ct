@@ -1,0 +1,110 @@
+// Messages of violations in the client's language (TN10): when the application provides a `ValidationMessages`, the
+// `Accept-Language` header picks a locale of its catalog; without it, and for a message the catalog does not have,
+// the message is English.
+
+use i18n.{Args, Catalog, Locale}
+
+use request.Request
+use validate.Violations
+
+/// The translations of validation messages: an `i18n` catalog whose message ids are `validation-<code>` (and
+/// `validation-<code>-min`, `-max` for one bound of `length`, `range`, and `items`), with the bounds as `{ $min }`
+/// and `{ $max }`, the field of `matches_field` as `{ $other }`, and the choices of `one_of` as `{ $values }`.
+///
+/// ```
+/// use i18n.{Catalog, Locale}
+/// use turnip.ValidationMessages
+/// let mut catalog = Catalog.new(Locale.parse("en").unwrap())
+/// catalog.add_ftl(Locale.parse("es").unwrap(), "validation-not_blank = no puede estar vacio").unwrap()
+/// let _app = turnip.App.new().provide(ValidationMessages.new(catalog))
+/// ```
+struct ValidationMessages : Clone {
+    catalog: Catalog,
+}
+
+ValidationMessages {
+    /// Messages from `catalog`.
+    ///
+    /// ```
+    /// use i18n.{Catalog, Locale}
+    /// let m = turnip.ValidationMessages.new(Catalog.new(Locale.parse("en").unwrap()))
+    /// assert_eq(m.catalog.available_locales().len(), 0)
+    /// ```
+    fn new(catalog: Catalog): ValidationMessages {
+        ValidationMessages { catalog }
+    }
+}
+
+/// The languages of an `Accept-Language` value, the preferred first (`q` breaks ties by position; `q=0` and `*` are
+/// left out).
+///
+/// ```
+/// let order = turnip.accepted_languages("fr;q=0.5, es-MX, de;q=0, en;q=0.8")
+/// assert_eq(order.len(), 3)
+/// assert_eq(order[0].as_str(), "es-MX")
+/// assert_eq(order[2].as_str(), "fr")
+/// ```
+fn accepted_languages(header: str): List<String> {
+    let mut tags = List<String>.new()
+    let mut weights = List<f64>.new()
+    for part in header.split(",") {
+        let mut pieces = part.split(";")
+        let tag = match pieces.next() {
+            Option.Some(t) => t.trim(),
+            Option.None => continue,
+        }
+        let mut weight: f64 = 1.0
+        for piece in pieces {
+            let p = piece.trim()
+            if p.starts_with("q=") {
+                weight = f64.parse(p[2..p.len()].trim()).ok() orelse 0.0
+            }
+        }
+        if tag.len() == 0 || tag == "*" || !(weight > 0.0) {
+            continue
+        }
+        let mut at = tags.len()
+        for i in 0..weights.len() {
+            if weights[i] < weight {
+                at = i
+                break
+            }
+        }
+        tags.insert(at, tag.to_string())
+        weights.insert(at, weight)
+    }
+    tags
+}
+
+// Rewrites the messages of `violations` in the language the request asks for.
+fn translate(req: &Request, violations: &mut Violations) {
+    let Option.Some(messages) = req.resolve<ValidationMessages>() else {
+        return
+    }
+    let mut wanted = List<Locale>.new()
+    let header = match req.header("Accept-Language") {
+        Option.Some(value) => value.to_string(),
+        Option.None => String.new(),
+    }
+    for tag in accepted_languages(header.as_str()).iter() {
+        match Locale.parse_lenient(tag.as_str()) {
+            Result.Ok(locale) => wanted.push(locale),
+            Result.Err(_) => {}
+        }
+    }
+    let catalog = &messages.get().catalog
+    let locale = catalog.negotiate(wanted.as_slice())
+    for i in 0..violations.items.len() {
+        let mut args = Args.new()
+        for (name, value) in violations.details[i].args.iter() {
+            args = match i64.parse(value.as_str()) {
+                Result.Ok(n) => args.set_i64(name.as_str(), n),
+                Result.Err(_) => args.set_str(name.as_str(), value.as_str()),
+            }
+        }
+        match catalog.format(&locale, violations.details[i].key.as_str(), &args) {
+            Result.Ok(text) => violations.items[i].message = text,
+            Result.Err(_) => {}
+        }
+    }
+}

@@ -1,0 +1,180 @@
+---
+import TurnipLayout from '../components/TurnipLayout.astro';
+import Code from '../components/Code.astro';
+// The program is run by `check:examples`, and its output compared with the `.out` file, so this page cannot drift.
+import source from '../../examples/turnip-bookshelf.ct?raw';
+import output from '../../examples/turnip-bookshelf.out?raw';
+
+const base = import.meta.env.BASE_URL;
+const docs = (slug = '') => base + 'turnip/docs/' + (slug ? slug + '/' : '');
+const title = 'Turnip';
+const description = 'Turnip is the batteries-included HTTP web framework of the Carrot language.';
+
+const code = source.replace(/\r\n/g, '\n').split('// -- page: start\n')[1].split('// -- page: end')[0];
+const [, refusedLine, documentLine] = output.trim().split(/\r?\n/);
+const problem = JSON.parse(refusedLine.slice(refusedLine.indexOf('{')));
+const openapi = JSON.parse(documentLine);
+const routes = Object.entries(openapi.paths as Record<string, Record<string, { operationId: string }>>).flatMap(
+	([path, methods]) => Object.entries(methods).map(([method, op]) => ({ method: method.toUpperCase(), path, op: op.operationId })),
+);
+const schema = { NewBook: openapi.components.schemas.NewBook };
+
+const repoExamples = 'https://github.com/RicardoMilos7/carrot/tree/main/packages/turnip/examples/';
+const examples = [
+	['hello', 'A controller, a function route, and a shared service.'],
+	['todo_api', 'A JSON CRUD API over SQLite with validation, paging, and OpenAPI.'],
+	['blog', 'Server-rendered pages with accounts, sessions, and CSRF.'],
+	['chat', 'Chat rooms over WebSocket, watched over server-sent events.'],
+	['uploads', 'File uploads with limits, safe storage, and ranged downloads.'],
+	['jobs_mail', 'A job that sends mail, an event, a schedule, and a cache.'],
+	['oauth_login', 'OpenID Connect sign-in against a mock provider.'],
+];
+
+const parts = [
+	['routing', 'Routing', 'Annotated controller methods, or plain functions and closures. Groups, named routes, host routing.'],
+	['extractors', 'Extractors', 'Path, query, header, cookie, JSON, form, and upload parameters, typed by the signature.'],
+	['validation', 'Validation', 'Field rules that answer 422 with a JSON pointer for every wrong field.'],
+	['responses', 'Errors', 'RFC 9457 Problem Details, or an HTML page for browsers.'],
+	['state', 'Injection', 'Services, factories, and configuration sections, all built before the first request.'],
+	['layers', 'Layers', 'Request ids, tracing, security headers, CORS, rate limits, compression, caching headers.'],
+	['sessions', 'Sessions', 'Cookie, memory, Redis, and SQL stores, with CSRF checks.'],
+	['auth', 'Sign-in', 'Session, JWT, Basic, and API key guards, roles, Argon2id passwords, OpenID Connect.'],
+	['views', 'Pages and files', 'Auto-escaping templates and static files with ranges and ETags.'],
+	['realtime', 'Real time', 'WebSocket, server-sent events, and broadcast rooms.'],
+	['openapi', 'OpenAPI', 'A 3.1 document and a self-contained docs page, built from the routes.'],
+	['data', 'Data', 'A pool, one transaction per request, migrations, paging, and file storage.'],
+	['background', 'Background work', 'Jobs with retries, cron schedules, events, a cache, and mail.'],
+	['testing', 'Testing', 'Requests through the whole app with no socket, cookies included.'],
+	['operations', 'Operations', 'Health checks, Prometheus metrics, graceful shutdown, TLS.'],
+];
+---
+<TurnipLayout {title} {description}>
+	<div data-pagefind-body>
+		<section class="tp-crown" aria-labelledby="tp-title">
+			<div class="tp-wrap">
+				<p class="tp-kicker">Turnip · the web framework of Carrot</p>
+				<h1 id="tp-title">The route, the rules, and the docs are one piece of code.</h1>
+				<p class="tp-summary">
+					Write a method, annotate it with a path, and type its parameters. Turnip reads the request, checks it,
+					answers errors in a standard form, and describes the API from the same code.
+				</p>
+				<p class="tp-actions">
+					<a href={docs()}>Get started</a>
+					<a href={docs('routing')}>How routes work</a>
+				</p>
+			</div>
+		</section>
+
+		<div class="tp-wrap">
+			<div class="tp-exhibit">
+				<section class="tp-sheet" aria-labelledby="ex-code">
+					<h2 id="ex-code">What you write</h2>
+					<Code code={code} lang="carrot" />
+				</section>
+				<div>
+					<section class="tp-sheet" aria-labelledby="ex-routes">
+						<h2 id="ex-routes">Routes</h2>
+						<table class="tp-routes">
+							<tbody>
+								{routes.map((r) => <tr><td>{r.method}</td><td>{r.path}</td><td>{r.op}</td></tr>)}
+							</tbody>
+						</table>
+					</section>
+					<section class="tp-sheet" aria-labelledby="ex-422">
+						<h2 id="ex-422">POST /books with an empty title and rating 9 → {problem.status}</h2>
+						<pre class="tp-output" tabindex="0"><code>{JSON.stringify(problem, null, 2)}</code></pre>
+					</section>
+					<section class="tp-sheet" aria-labelledby="ex-openapi">
+						<h2 id="ex-openapi">GET /openapi.json, one schema of it</h2>
+						<pre class="tp-output" tabindex="0"><code>{JSON.stringify(schema, null, 2)}</code></pre>
+					</section>
+				</div>
+			</div>
+			<p class="tp-caption">
+				This is the output of the program above, run through <a href={docs('testing')}>TestClient</a>. The routes and
+				the schema are read from the OpenAPI document it serves.
+			</p>
+
+			<section class="tp-section" aria-labelledby="tp-included">
+				<h2 id="tp-included">What is included</h2>
+				<p>One official package, <code>use turnip</code>. It is built on the <code>http</code> package.</p>
+				<dl class="tp-guide">
+					{parts.map(([slug, name, text]) => (
+						<div><dt><a href={docs(slug)}>{name}</a></dt><dd>{text}</dd></div>
+					))}
+				</dl>
+			</section>
+
+			<section class="tp-section" aria-labelledby="tp-checked">
+				<h2 id="tp-checked">Mistakes show up before a request does</h2>
+				<p>What can be read from a signature fails the build. What needs the whole app fails at start-up, all at once.</p>
+				<table class="tp-table">
+					<thead><tr><th scope="col">While compiling</th><th scope="col">When the app is built, before listening</th></tr></thead>
+					<tbody>
+						<tr><td>A path that does not parse, or a <code>:name</code> nothing reads</td><td>Two routes with the same method and shape</td></tr>
+						<tr><td>A parameter that is not an extractor</td><td>A dependency nobody provides</td></tr>
+						<tr><td>Two parameters that read the body</td><td>A cycle of dependencies</td></tr>
+						<tr><td>A validation rule for the wrong type</td><td>A setting that does not parse</td></tr>
+						<tr><td>A route method that is <code>priv</code> or generic</td><td>A template whose <code>url_for</code> names no route</td></tr>
+					</tbody>
+				</table>
+			</section>
+
+			<section class="tp-section" aria-labelledby="tp-fast">
+				<h2 id="tp-fast">Performance</h2>
+				<dl class="tp-numbers">
+					<div><dt>plaintext requests per second</dt><dd>213k</dd></div>
+					<div><dt>with pipelining, depth 16</dt><dd>2.1M</dd></div>
+					<div><dt>of the bare server, with default middleware</dt><dd>88.5%</dd></div>
+					<div><dt>memory</dt><dd>48 MB</dd></div>
+				</dl>
+				<p>
+					One Windows machine, loopback, 64 connections. Plaintext without pipelining is on par with the bare{' '}
+					<code>http</code> server. With default middleware: 174k against 196k requests per second.{' '}
+					<a href={docs('performance')}>Conditions and caveats</a>.
+				</p>
+			</section>
+
+			<section class="tp-section" aria-labelledby="tp-go">
+				<h2 id="tp-go">Getting started</h2>
+				<div class="tp-start">
+					<div>
+						<p>With the <code>turnip</code> command line (<a href={docs()}>install it</a>):</p>
+						<Code code={'turnip new shop\ncd shop\nturnip dev'} lang="sh" />
+					</div>
+					<div>
+						<p>Or in any Carrot package:</p>
+						<Code code={'use turnip.App\n\nfn main(): Result<()> {\n    App.new().get("/", || { "Hello, World!".to_string() }).run()\n}'} lang="carrot" />
+					</div>
+				</div>
+			</section>
+
+			<section class="tp-section" aria-labelledby="tp-examples">
+				<h2 id="tp-examples">Seven applications to read</h2>
+				<p>
+					Each has its own README and tests, in{' '}
+					<a href={repoExamples}>packages/turnip/examples</a>.{' '}
+					<a href={docs('examples')}>What each one shows</a>.
+				</p>
+				<dl class="tp-guide">
+					{examples.map(([name, text]) => (
+						<div><dt><a href={repoExamples + name}>{name}</a></dt><dd>{text}</dd></div>
+					))}
+				</dl>
+			</section>
+
+			<section class="tp-section tp-last" aria-labelledby="tp-links">
+				<h2 id="tp-links">Know before you use it</h2>
+				<p>
+					Carrot and Turnip are experimental. Do not use them in production. A panic in a handler ends the process,
+					and a timeout cannot stop a running handler.
+				</p>
+				<p>
+					<a href={docs('limitations')}>Known limitations</a> · <a href={docs('security')}>Security posture</a> ·{' '}
+					<a href={base + 'packages/turnip/'}>Package page</a> · <a href={base + 'api/'}>API reference</a> ·{' '}
+					<a href="https://github.com/RicardoMilos7/carrot/blob/main/spec/turnip.md">Design (spec)</a>
+				</p>
+			</section>
+		</div>
+	</div>
+</TurnipLayout>

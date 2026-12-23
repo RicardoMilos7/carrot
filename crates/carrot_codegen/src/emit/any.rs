@@ -166,6 +166,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let method = self.builder.build_load(ptr_ty, slot_ptr, "any.method").map_err(llvm_err)?.into_pointer_value();
         let mut evaluated: Vec<Option<(BasicMetadataTypeEnum<'ctx>, BasicMetadataValueEnum<'ctx>)>> =
             vec![None; args.len()];
+        let leaving = args.iter().any(super::expr::may_leave);
+        let mut held = Vec::new();
         for i in carrot_tir::eval_order(args.len(), eval_order) {
             let Some(p) = params.get(i) else { continue };
             let a = &args[i];
@@ -179,10 +181,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             let m = if p.own { Mode::Move } else { Mode::Use };
             let v = self.expr_mode(a, m)?;
+            if p.own && leaving {
+                held.extend(self.hold_argument(v, &a.ty)?);
+            }
             if let Some(t) = self.carrot_param_type(&p.ty, false) {
                 evaluated[i] = Some((t.into(), self.carrot_arg(self.need(v, &p.ty))?));
             }
         }
+        self.release_arguments(held)?;
         let mut fn_params: Vec<BasicMetadataTypeEnum<'ctx>> = vec![ptr_ty.into()];
         let mut values: Vec<BasicMetadataValueEnum<'ctx>> = vec![data.into()];
         for (ty, val) in evaluated.into_iter().flatten() {

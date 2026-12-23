@@ -1,0 +1,485 @@
+// A broadcast to the members of rooms (TN14): each member has a bounded queue, and a member that reads too slowly loses
+// messages or its place, never holding up the others. The lock is held only to find the queues, never while sending.
+
+use std.marker.{Send, Sync}
+use std.sync.Mutex
+
+use db.DbError
+use redis
+use websocket.{CloseCode, Message}
+
+use ws.{Socket, SocketSender}
+
+/// What happens to a message for a member whose queue is full.
+///
+/// ```
+/// assert(turnip.SlowPolicy.DropOldest != turnip.SlowPolicy.Disconnect)
+/// ```
+enum SlowPolicy : Copy, Clone, Eq, Debug {
+    // The oldest queued message makes room.
+    DropOldest,
+    // The new message is not queued for that member.
+    DropNewest,
+    // The member is removed; it reads what was queued and then finds the queue closed.
+    Disconnect,
+}
+
+priv struct Seat<T: Send> {
+    id: u64,
+    queue: Channel<T>,
+}
+
+priv struct Rooms<T: Send> {
+    names: List<String>,
+    seats: List<List<Seat<T>>>,
+    next: u64,
+}
+
+Rooms<T> where T: Send {
+    fn index(&self, room: str): Option<usize> {
+        for i in 0..self.names.len() {
+            if self.names[i].as_str() == room {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    fn remove(&mut self, room: str, id: u64) {
+        let Option.Some(i) = self.index(room) else {
+            return
+        }
+        let mut at: usize = 0
+        while at < self.seats[i].len() {
+            if self.seats[i][at].id == id {
+                let _ = self.seats[i].remove(at)
+            } else {
+                at += 1
+            }
+        }
+        if self.seats[i].len() == 0 {
+            let _ = self.seats.remove(i)
+            let _ = self.names.remove(i)
+        }
+    }
+}
+
+/// Rooms of members that all get what is published. Clones share the hub. `T` is copied once per member, so share a
+/// large message as `Shared<String>`.
+///
+/// ```
+/// use turnip.{Hub, SlowPolicy}
+/// let hub = Hub<String>.new(8, SlowPolicy.DropOldest)
+/// let ada = hub.join("lobby")
+/// assert_eq(hub.publish("lobby", "hi".to_string()), 1)
+/// assert_eq(ada.try_recv(), Option.Some("hi".to_string()))
+/// assert_eq(hub.count("lobby"), 1)
+/// ```
+struct Hub<T: Send> : Clone {
+    priv rooms: Shared<Mutex<Rooms<T>>>,
+    priv capacity: usize,
+    priv policy: SlowPolicy,
+}
+
+unsafe Hub<T> : Send where T: Send {}
+unsafe Hub<T> : Sync where T: Send {}
+
+Hub<T> where T: Send + Clone {
+    /// A hub whose members each queue at most `capacity` messages (at least one).
+    ///
+    /// ```
+    /// use turnip.{Hub, SlowPolicy}
+    /// let _ = Hub<u32>.new(16, SlowPolicy.Disconnect)
+    /// ```
+    fn new(capacity: usize, policy: SlowPolicy): Hub<T> {
+        let rooms = Rooms<T> { names: List<String>.new(), seats: List<List<Seat<T>>>.new(), next: 0 }
+        Hub<T> {
+            rooms: Shared.new(Mutex.new(rooms)),
+            capacity: if capacity == 0 { 1 } else { capacity },
+            policy,
+        }
+    }
+
+    /// A new member of `room`. It leaves when it is dropped.
+    ///
+    /// ```
+    /// use turnip.{Hub, SlowPolicy}
+    /// let hub = Hub<u32>.new(1, SlowPolicy.DropNewest)
+    /// {
+    ///     let _member = hub.join("a")
+    ///     assert_eq(hub.count("a"), 1)
+    /// }
+    /// assert_eq(hub.count("a"), 0)
+    /// ```
+    fn join(&self, room: str): Member<T> {
+        let queue = Channel<T>.bounded(self.capacity)
+        let theirs = queue.clone()
+        let name = room.to_string()
+        let id = self.rooms.get().lock(|r: &mut Rooms<T>|: u64 {
+                r.next += 1
+                let id = r.next
+                let i = match r.index(name.as_str()) {
+                    Option.Some(i) => i,
+                    Option.None => {
+                        r.names.push(name.clone())
+                        r.seats.push(List<Seat<T>>.new())
+                        r.names.len() - 1
+                    }
+                }
+                r.seats[i].push(Seat<T> { id, queue: theirs.clone() })
+                id
+            })
+        Member<T> { rooms: self.rooms.clone(), room: room.to_string(), id, queue }
+    }
+
+    /// Queues `message` for every member of `room` and says for how many it was queued. It never waits.
+    ///
+    /// ```
+    /// use turnip.{Hub, SlowPolicy}
+    /// let hub = Hub<u32>.new(1, SlowPolicy.DropNewest)
+    /// assert_eq(hub.publish("empty", 1), 0)
+    /// ```
+    fn publish(&self, room: str, message: T): usize {
+        let name = room.to_string()
+        let wanted = name.clone()
+        // Only the handles are copied under the lock.
+        let seats = self.rooms.get().lock(|r: &mut Rooms<T>|: List<(u64, Channel<T>)> {
+                let mut out = List<(u64, Channel<T>)>.new()
+                if let Option.Some(i) = r.index(wanted.as_str()) {
+                    for seat in r.seats[i].iter() {
+                        out.push((seat.id, seat.queue.clone()))
+                    }
+                }
+                out
+            })
+        let mut delivered: usize = 0
+        for (id, queue) in seats.iter() {
+            let mut waiting = message.clone()
+            loop {
+                match queue.try_send(waiting) {
+                    TrySend.Sent => {
+                        delivered += 1
+                        break
+                    }
+                    TrySend.Closed(_) => break,
+                    TrySend.Full(back) => match self.policy {
+                        SlowPolicy.DropNewest => break,
+                        SlowPolicy.DropOldest => {
+                            let _ = queue.try_recv()
+                            waiting = back
+                        }
+                        SlowPolicy.Disconnect => {
+                            queue.close()
+                            self.remove_seat(name.as_str(), id)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        delivered
+    }
+
+    priv fn remove_seat(&self, room: str, id: u64) {
+        let name = room.to_string()
+        self.rooms.get().lock(|r: &mut Rooms<T>| { r.remove(name.as_str(), id) })
+    }
+
+    /// How many members `room` has.
+    ///
+    /// ```
+    /// use turnip.{Hub, SlowPolicy}
+    /// assert_eq(Hub<u32>.new(1, SlowPolicy.DropNewest).count("x"), 0)
+    /// ```
+    fn count(&self, room: str): usize {
+        let name = room.to_string()
+        self.rooms.get().lock(|r: &mut Rooms<T>|: usize {
+                match r.index(name.as_str()) {
+                    Option.Some(i) => r.seats[i].len(),
+                    Option.None => 0,
+                }
+            })
+    }
+
+    /// The rooms that have members.
+    ///
+    /// ```
+    /// use turnip.{Hub, SlowPolicy}
+    /// assert_eq(Hub<u32>.new(1, SlowPolicy.DropNewest).room_names().len(), 0)
+    /// ```
+    fn room_names(&self): List<String> {
+        self.rooms.get().lock(|r: &mut Rooms<T>|: List<String> { r.names.clone() })
+    }
+
+    /// Removes every member of `room`: each reads what it has queued and then finds its queue closed.
+    ///
+    /// ```
+    /// use turnip.{Hub, SlowPolicy}
+    /// let hub = Hub<u32>.new(1, SlowPolicy.DropNewest)
+    /// let member = hub.join("x")
+    /// hub.close_room("x")
+    /// assert_eq(member.recv(), Option.None)
+    /// ```
+    fn close_room(&self, room: str) {
+        let name = room.to_string()
+        self.rooms.get().lock(|r: &mut Rooms<T>| {
+                if let Option.Some(i) = r.index(name.as_str()) {
+                    for seat in r.seats[i].iter() {
+                        seat.queue.close()
+                    }
+                    let _ = r.seats.remove(i)
+                    let _ = r.names.remove(i)
+                }
+            })
+    }
+}
+
+/// A member of one room: what it receives is what was published since it joined.
+///
+/// ```
+/// fn pump(member: &turnip.Member<String>, sender: &mut turnip.SocketSender) {
+///     while let Option.Some(text) = member.recv() {
+///         if !sender.send_text(text.as_str()) {
+///             return
+///         }
+///     }
+/// }
+/// ```
+struct Member<T: Send> {
+    priv rooms: Shared<Mutex<Rooms<T>>>,
+    priv room: String,
+    priv id: u64,
+    priv queue: Channel<T>,
+}
+
+unsafe Member<T> : Send where T: Send {}
+
+Member<T> where T: Send {
+    /// Waits for the next message; `None` when the member was removed and its queue is empty.
+    ///
+    /// ```
+    /// use turnip.{Hub, SlowPolicy}
+    /// let hub = Hub<u32>.new(2, SlowPolicy.DropNewest)
+    /// let member = hub.join("a")
+    /// let _ = hub.publish("a", 3)
+    /// assert_eq(member.recv(), Option.Some(3))
+    /// ```
+    fn recv(&self): Option<T> {
+        self.queue.recv()
+    }
+
+    /// `recv` with a time limit.
+    ///
+    /// ```
+    /// use turnip.{Hub, SlowPolicy}
+    /// let member = Hub<u32>.new(1, SlowPolicy.DropNewest).join("a")
+    /// assert(match member.recv_timeout(Duration.from_millis(1)) {
+    ///     TryRecv.Empty => true,
+    ///     else => false,
+    /// })
+    /// ```
+    fn recv_timeout(&self, timeout: Duration): TryRecv<T> {
+        self.queue.recv_timeout(timeout)
+    }
+
+    /// The next message if one is queued.
+    ///
+    /// ```
+    /// use turnip.{Hub, SlowPolicy}
+    /// assert(Hub<u32>.new(1, SlowPolicy.DropNewest).join("a").try_recv().is_none())
+    /// ```
+    fn try_recv(&self): Option<T> {
+        match self.queue.try_recv() {
+            TryRecv.Value(value) => Option.Some(value),
+            TryRecv.Empty | TryRecv.Closed => Option.None,
+        }
+    }
+}
+
+Member<String> {
+    /// Connects this member to a socket until the client leaves: what the room publishes is sent to it as text, and
+    /// `on_text` is given each text message it sends. Neither direction polls. The member leaves the room on return.
+    /// A member the hub removes (`close_room`, `SlowPolicy.Disconnect`) has its socket closed with 1008, and `on_text`
+    /// is not given what it sends from then on.
+    ///
+    /// ```
+    /// fn chat(rooms: turnip.Hub<String>, socket: turnip.Socket) {
+    ///     let member = rooms.join("lobby")
+    ///     member.relay(socket, |text: String| {
+    ///         let _ = rooms.publish("lobby", text)
+    ///     })
+    /// }
+    /// ```
+    fn relay<F: FnMut(String)>(self, socket: Socket, on_text: F) {
+        let mut on_text = on_text
+        let (receiver, sender) = socket.split()
+        let mut receiver = receiver
+        let mut closer = sender.clone()
+        let queue = self.queue.clone()
+        let writer = spawn(|| { forward(self, sender) })
+        while let Option.Some(message) = receiver.recv() {
+            if let Message.Text(text) = message {
+                // Only the hub closes the queue while this loop runs.
+                if !queue.is_closed() {
+                    on_text(text)
+                }
+            }
+        }
+        // The close comes first, so the writer's own is not sent for a client that left.
+        closer.close(CloseCode.Normal, "bye")
+        queue.close()
+        writer.join()
+    }
+}
+
+priv fn forward(member: Member<String>, sender: SocketSender) {
+    let mut out = sender
+    while let Option.Some(text) = member.recv() {
+        if !out.send_text(text.as_str()) {
+            return
+        }
+    }
+    out.close(CloseCode.PolicyViolation, "removed from the room")
+}
+
+Member<T> : Drop {
+    fn drop(&mut self) {
+        let room = self.room.clone()
+        let id = self.id
+        self.rooms.get().lock(|r: &mut Rooms<T>| { r.remove(room.as_str(), id) })
+        self.queue.close()
+    }
+}
+
+/// Where a text message is published so that every server of an application gets it. A `Hub<String>` reaches this
+/// process; `RedisBroadcaster` reaches all that share a Redis.
+///
+/// ```
+/// fn announce(to: &any turnip.Broadcaster) {
+///     let _ = to.broadcast("news", "hello")
+/// }
+/// ```
+interface Broadcaster {
+    fn broadcast(&self, room: str, message: str): Result<(), String>
+}
+
+Hub<String> : Broadcaster {
+    fn broadcast(&self, room: str, message: str): Result<(), String> {
+        let _ = self.publish(room, message.to_string())
+        Result.Ok(())
+    }
+}
+
+/// Publishes through Redis (`PUBLISH`), and delivers what any server published under the same prefix to a local hub.
+/// Members join the hub. While Redis cannot be reached nothing is delivered, and it reconnects.
+///
+/// ```
+/// use redis
+/// use turnip.{Hub, SlowPolicy}
+/// fn start(config: redis.Config): Hub<String> {
+///     let hub = Hub<String>.new(64, SlowPolicy.DropOldest)
+///     let _sender = turnip.RedisBroadcaster.start(config, "chat:", hub.clone())
+///     hub
+/// }
+/// ```
+struct RedisBroadcaster {
+    priv config: redis.Config,
+    priv prefix: String,
+    priv client: Shared<Mutex<Option<redis.Client>>>,
+    priv stop: Shared<AtomicBool>,
+    priv listener: Option<JoinHandle<()>>,
+}
+
+unsafe RedisBroadcaster : Send {}
+unsafe RedisBroadcaster : Sync {}
+
+RedisBroadcaster {
+    /// Starts the subscription task and returns the publisher. Dropping it stops the task.
+    ///
+    /// ```
+    /// use redis
+    /// use turnip.{Hub}
+    /// fn f(config: redis.Config, hub: Hub<String>): turnip.RedisBroadcaster {
+    ///     turnip.RedisBroadcaster.start(config, "chat:", hub)
+    /// }
+    /// ```
+    fn start(config: redis.Config, prefix: str, hub: Hub<String>): RedisBroadcaster {
+        let stop = Shared.new(AtomicBool.new(false))
+        let stopped = stop.clone()
+        let listener = config.clone()
+        let pattern = format("{}*", prefix)
+        let stem = prefix.to_string()
+        let task = spawn(|| { listen(listener, pattern, stem, hub, stopped) })
+        RedisBroadcaster {
+            config,
+            prefix: prefix.to_string(),
+            client: Shared.new(Mutex.new(Option.None)),
+            stop,
+            listener: Option.Some(task),
+        }
+    }
+}
+
+priv fn listen(config: redis.Config, pattern: String, prefix: String, hub: Hub<String>, stop: Shared<AtomicBool>) {
+    while !stop.get().load() {
+        let mut patterns = List<String>.new()
+        patterns.push(pattern.clone())
+        if let Result.Ok(client) = redis.Client.connect(&config) {
+            let mut client = client
+            if client.psubscribe(&patterns).is_ok() {
+                while !stop.get().load() {
+                    match client.next_message(Option.Some(Duration.from_millis(500))) {
+                        Result.Ok(message) => {
+                            // A prefix holding a `*` or `[` matches more than itself, so it is checked again.
+                            if let Option.Some(room) = message.channel.as_str().strip_prefix(prefix.as_str()) {
+                                let _ = hub.publish(room, message.text())
+                            }
+                        }
+                        Result.Err(e) => match e {
+                            DbError.Timeout(_) => {}
+                            // lint: allow(else_on_local_enum)
+                            else => break,
+                        }
+                    }
+                }
+            }
+        }
+        if !stop.get().load() {
+            sleep(Duration.from_millis(200))
+        }
+    }
+}
+
+RedisBroadcaster : Broadcaster {
+    fn broadcast(&self, room: str, message: str): Result<(), String> {
+        let channel = format("{}{}", self.prefix, room)
+        let config = self.config.clone()
+        self.client.get().lock(|held: &mut Option<redis.Client>|: Result<(), String> {
+                if held.is_none() {
+                    match redis.Client.connect(&config) {
+                        Result.Ok(client) => *held = Option.Some(client),
+                        Result.Err(e) => return Result.Err(format("{}", e)),
+                    }
+                }
+                let mut client = held.take().unwrap()
+                match client.publish(channel.as_str(), message) {
+                    Result.Ok(_) => {
+                        *held = Option.Some(client)
+                        Result.Ok(())
+                    }
+                    Result.Err(e) => Result.Err(format("{}", e)),
+                }
+            })
+    }
+}
+
+RedisBroadcaster : Drop {
+    fn drop(&mut self) {
+        self.stop.get().store(true)
+        // It sees the flag within its read limit; one that is still connecting is left to finish on its own.
+        if let Option.Some(task) = self.listener.take() {
+            let mut task = task
+            let _ = task.join_timeout(Duration.from_secs(2))
+        }
+    }
+}

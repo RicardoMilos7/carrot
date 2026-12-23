@@ -1,0 +1,241 @@
+// The cache (TN19): bounds, expiry, tags, one loader per key, and stale values.
+
+use std.atomic.AtomicI64
+use std.sync.Mutex
+
+use redis
+
+use cache_redis.RedisCache
+use cache_store.{Cache, MemoryCache}
+use clock.Clock
+use errors.Error
+use jobs_tests
+use layer_timeout.Deadline
+
+priv fn second(): Duration {
+    Duration.from_secs(1)
+}
+
+test "an entry expires, and both bounds drop the least recently used" {
+    let clock = Clock.manual(0)
+    let cache = Cache.memory(2, 1000, clock.clone())
+    cache.set<u32>("a", &1, second())
+    cache.set<u32>("b", &2, second())
+    assert_eq(cache.get<u32>("a"), Option.Some(1))?
+    cache.set<u32>("c", &3, second())
+    assert(cache.get<u32>("b").is_none())?
+    assert_eq(cache.get<u32>("a"), Option.Some(1))?
+    clock.advance(1000)
+    assert(cache.get<u32>("a").is_none())?
+    let store = MemoryCache.new(10, 10, clock.clone())
+    store.store("aa", "1234", 100, List<String>.new().as_slice()).unwrap()
+    store.store("bb", "1234", 100, List<String>.new().as_slice()).unwrap()
+    assert_eq(store.len(), 1)?
+    // Over the whole budget: not kept.
+    store.store("cc", "0123456789", 100, List<String>.new().as_slice()).unwrap()
+    assert(store.load("cc").unwrap().is_none())?
+}
+
+test "tags and prefixes forget together" {
+    let cache = Cache.memory(100, 10000, Clock.manual(0))
+    cache.set_tagged<u8>("user:1", &1, second(), ["users".to_string()].to_list())
+    cache.set_tagged<u8>("user:2", &2, second(), ["users".to_string()].to_list())
+    cache.set<u8>("post:1", &3, second())
+    cache.invalidate_prefix("post:")
+    assert(cache.get<u8>("post:1").is_none() && cache.get<u8>("user:1").is_some())?
+    cache.invalidate_tag("users")
+    assert(cache.get<u8>("user:1").is_none() && cache.get<u8>("user:2").is_none())?
+}
+
+test "concurrent callers of one key load it once, and errors are not kept" {
+    let cache = Cache.memory(100, 10000, Clock.system())
+    let loads = Shared.new(AtomicI64.new(0))
+    task.scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                let count = loads.clone()
+                let got = cache.remember<u32>("k", Duration.from_secs(60), || {
+                    let _ = count.get().fetch_add(1)
+                    sleep(Duration.from_millis(5))
+                    Result.Ok(9)
+                })
+                assert_eq(got.unwrap(), 9)
+            })
+        }
+    })
+    assert_eq(loads.get().load(), 1)?
+    let failed = cache.remember<u32>("e", second(), || { Result.Err(Error.internal("no")) })
+    assert(failed.is_err())?
+    assert_eq(cache.remember<u32>("e", second(), || { Result.Ok(4) })?, 4)?
+}
+
+// Nothing can wait for a refresh, which runs in a task of its own; this gives it the time to end.
+priv fn refresh_ends() {
+    sleep(Duration.from_millis(500))
+}
+
+test "a stale value is answered while it is loaded again" {
+    let clock = Clock.manual(0)
+    let cache = Cache.memory(100, 10000, clock.clone())
+    let next = Shared.new(AtomicI64.new(0))
+    let counter = next.clone()
+    let load: Fn(): Result<i64, Error> = ||: Result<i64, Error> { Result.Ok(counter.get().fetch_add(1)) }
+    assert_eq(cache.remember_stale<i64>("k", second(), second(), load)?, 0)?
+    clock.advance(1500)
+    let again = next.clone()
+    let old = cache.remember_stale<i64>("k", second(), second(), || { Result.Ok(again.get().fetch_add(1)) })?
+    assert_eq(old, 0)?
+    let mut tries = 0
+    while cache.get<i64>("k") != Option<i64>.Some(1) && tries < 1000 {
+        sleep(Duration.from_millis(1))
+        tries += 1
+    }
+    assert_eq(cache.get<i64>("k"), Option<i64>.Some(1))?
+    refresh_ends()
+}
+
+test "the redis cache writes values with a ttl and deletes by tag" {
+    let listener = net.TcpListener.bind("127.0.0.1:0").unwrap()
+    let mut config = redis.Config.new()
+    config.host = "127.0.0.1".to_string()
+    config.port = listener.local_addr().unwrap().port()
+    config.io_timeout = Option.Some(Duration.from_secs(5))
+    let replies = [
+        "%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n".to_string(),
+        "+OK\r\n".to_string(),
+        ":1\r\n".to_string(),
+        ":1\r\n".to_string(),
+        ":0\r\n".to_string(),
+        "*1\r\n$5\r\nc:v:a\r\n".to_string(),
+        ":1\r\n".to_string(),
+        ":1\r\n".to_string(),
+    ].to_list()
+    let seen = Mutex.new(List<String>.new())
+    task.scope(|s| {
+        s.spawn(|| { jobs_tests.serve(&listener, &replies, &seen) })
+        let store = RedisCache.new(config.clone(), "c:")
+        store.store("a", "1", 500, ["t".to_string()].to_list().as_slice()).unwrap()
+        assert_eq(store.remove_tag("t").unwrap(), 1)
+    })
+    let commands = seen.lock(|list|: List<String> { (*list).clone() })
+    assert_eq(commands[1].as_str(), "SET c:v:a 1 PX 500")?
+    assert_eq(commands[2].as_str(), "SADD c:t:t c:v:a")?
+    assert_eq(commands[5].as_str(), "SMEMBERS c:t:t")?
+    assert_eq(commands[6].as_str(), "DEL c:v:a")?
+}
+
+test "a stored entry that is not one of the cache's is a miss, whatever it holds" {
+    let store = MemoryCache.new(10, 10000, Clock.manual(0))
+    let odd = [
+        "",
+        "é",
+        "é\né",
+        "\n",
+        "18446744073709551615\n1",
+        "9223372036854775807\n\"é\"x",
+        "-9223372036854775808\n",
+        "12\n\u{1F980}",
+    ]
+    for (n, text) in odd.iter().enumerate() {
+        let key = format("k{}é", n)
+        store.store(key.as_str(), text, 1000, List<String>.new().as_slice()).unwrap()
+    }
+    let cache = Cache.new<MemoryCache>(store, Clock.manual(0))
+    for n in 0..odd.len() {
+        assert(cache.get<u64>(format("k{}é", n).as_str()).is_none(), "{}", n)?
+    }
+}
+
+test "the waiters of one load get its error, and the next request loads again" {
+    let cache = Cache.memory(100, 10000, Clock.system())
+    let loads = Shared.new(AtomicI64.new(0))
+    let answered = Shared.new(AtomicI64.new(0))
+    task.scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                let count = loads.clone()
+                let got = cache.remember<u32>("k", Duration.from_secs(60), || {
+                    let _ = count.get().fetch_add(1)
+                    sleep(Duration.from_secs(1))
+                    Result.Err(Error.internal("the database is gone"))
+                })
+                if got.is_err() {
+                    let _ = answered.get().fetch_add(1)
+                }
+            })
+        }
+    })
+    assert_eq(answered.get().load(), 8)?
+    assert_eq(loads.get().load(), 1)?
+    assert_eq(cache.remember<u32>("k", second(), || { Result.Ok(3) })?, 3)?
+}
+
+test "a load that ran out of time gives its waiters that error and is not kept" {
+    let cache = Cache.memory(100, 10000, Clock.manual(0))
+    let clock = Clock.manual(100)
+    let deadline = Deadline { at_ms: 50, clock }
+    let got = cache.remember<u32>("k", second(), || {
+        deadline.check()?
+        Result.Ok(1)
+    })
+    assert(got.is_err())?
+    assert(cache.get<u32>("k").is_none())?
+    assert_eq(cache.remember<u32>("k", second(), || { Result.Ok(2) })?, 2)?
+}
+
+#[should_panic("the loader broke")]
+test "a loader that panics ends the process" {
+    let cache = Cache.memory(10, 100, Clock.manual(0))
+    let _ = cache.remember<u32>("k", second(), || { panic("the loader broke") })
+}
+
+test "a value loaded while its key was invalidated or set is not kept" {
+    let cache = Cache.memory(100, 10000, Clock.manual(0))
+    let (first, second_, third, fourth) = (cache.clone(), cache.clone(), cache.clone(), cache.clone())
+    let got = cache.remember<u32>("user:1", second(), || {
+        first.remove("user:1")
+        Result.Ok(1)
+    })
+    assert_eq(got?, 1)?
+    assert(cache.get<u32>("user:1").is_none())?
+    let _ = cache.remember<u32>("user:2", second(), || {
+        second_.invalidate_prefix("user:")
+        Result.Ok(2)
+    })?
+    assert(cache.get<u32>("user:2").is_none())?
+    let _ = cache.remember<u32>("user:3", second(), || {
+        third.invalidate_tag("users")
+        Result.Ok(3)
+    })?
+    assert(cache.get<u32>("user:3").is_none())?
+    // An unrelated key does not count.
+    let _ = cache.remember<u32>("user:4", second(), || {
+        fourth.remove("post:1")
+        Result.Ok(4)
+    })?
+    assert_eq(cache.get<u32>("user:4"), Option.Some(4))?
+}
+
+test "a refresh does not write back over an invalidation" {
+    let clock = Clock.manual(0)
+    let cache = Cache.memory(100, 10000, clock.clone())
+    let _ = cache.remember_stale<u32>("k", second(), second(), || { Result.Ok(1) })?
+    clock.advance(1500)
+    let other = cache.clone()
+    let loading = Shared.new(AtomicI64.new(0))
+    let seen = loading.clone()
+    let old = cache.remember_stale<u32>("k", second(), second(), || {
+        let _ = seen.get().fetch_add(1)
+        other.remove("k")
+        let _ = seen.get().fetch_add(1)
+        Result.Ok(2)
+    })?
+    assert_eq(old, 1)?
+    let mut tries = 0
+    while loading.get().load() < 2 && tries < 1000 {
+        sleep(Duration.from_millis(1))
+        tries += 1
+    }
+    refresh_ends()
+    assert(cache.get<u32>("k").is_none())?
+}

@@ -59,7 +59,7 @@ test it. A folder under `tests/` named `m` or `s` followed by a number is a mile
 | `random` | `Random`, a seeded generator | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
 | `range` | `Range<T>`, `RangeInclusive<T>`, and their iterators | [iterators](../spec/iterators.md) | [m13_iterators](../tests/m13_iterators/) |
 | `reactor` | The I/O reactor and the helper pool | [io](../spec/io.md) | [s2_io](../tests/s2_io/) |
-| `reflect` | `FieldInfo`, `VariantInfo`, and `TypeRef` | [reflection](../spec/reflection.md) | [m21_reflect](../tests/m21_reflect/) |
+| `reflect` | `FieldInfo`, `VariantInfo`, `ParamInfo`, `MethodInfo`, `MethodParamInfo`, `Receiver`, `ParamConvention`, `TypeKind`, and `TypeRef` | [reflection](../spec/reflection.md) | [m21_reflect](../tests/m21_reflect/) |
 | `rw` | `Read`, `Write`, `Seek`, `BufRead`, `Cursor`, and buffered I/O | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
 | `serialize` | `Serialize` and `Deserialize`, the test format | [serialization](../spec/serialization.md) | [s3_serialize](../tests/s3_serialize/) |
 | `set` | `Set<T>` | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |

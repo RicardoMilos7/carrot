@@ -1,0 +1,210 @@
+// Views and flash (TN13): layouts, shared values, reload, build-time checks, htmx fragments, and the redirect back.
+
+use std.serialize.{Deserialize, Serialize}
+use testing.TestClient
+
+use template.Value
+
+use app.App
+use appconfig.Profile
+use errors.Error
+use flash.Flash
+use request.Request
+use response.Redirect
+use session.{SessionConfig, SessionLayer}
+use session_memory.MemorySessionStore
+use view.{View, ViewResponse, Views}
+
+struct Person : Serialize {
+    name: String,
+    tags: List<String>,
+}
+
+priv fn person(): Person {
+    let mut tags = List<String>.new()
+    tags.push("<a>".to_string())
+    Person { name: "Ada".to_string(), tags }
+}
+
+test "a view renders with a layout, a partial, escaping, and the values pages share" {
+    let views = Views.embedded([
+            ("layout.html", "<title>{{% block title %}}x{{% endblock %}}</title>{{% block body %}}{{% endblock %}}"),
+            (
+                "users/show.html",
+                "{{% extends \"layout.html\" %}}{{% block body %}}{{% include \"parts/tags.html\" %}} at {{{{ request.path }}}} by {{{{ brand }}}} {{{{ url_for(\"user\", \"id\", 7) }}}}{{% endblock %}}",
+            ),
+            ("parts/tags.html", "{{% for t in tags %}}<i>{{{{ t }}}}</i>{{% endfor %}}"),
+        ]).share("brand", |_req: &Request|: Option<Value> { Option.Some(Value.str("Turnip")) }).require(["users/show"])
+    let app = App
+        .bare()
+        .views(views)
+        .get("/u", || { View("users/show", person()) })
+        .get("/user/:id", |id: u32| { format("{}", id) })
+        .name("user")
+    let response = TestClient.new(app).get("/u").send()
+    assert_eq(response.status, 200)?
+    assert_eq(response.header("Content-Type"), Option.Some("text/html; charset=utf-8"))?
+    assert_eq(response.text(), "<title>x</title><i>&lt;a&gt;</i> at /u by Turnip /user/7".to_string())?
+}
+
+test "a missing or broken template stops the application from being built, with file and line" {
+    let broken = App.bare().views(Views.embedded([("a.html", "ok\n{{% if %}}")])).build()
+    let why = format("{}", broken.err().unwrap())
+    assert(why.contains("a.html:2:"))?
+    let missing = App
+        .bare()
+        .views(
+            Views.embedded([("a.html", "\n\n{{% include \"gone.html\" %}}{{{{ nope(1) }}}}")]).require(["index"]),
+        )
+        .build()
+    let why = format("{}", missing.err().unwrap())
+    assert(why.contains("a.html:3: there is no template `gone.html`"))?
+    assert(why.contains("there is no function `nope`"))?
+    assert(why.contains("`index`"))?
+    let nowhere = App.bare().views(Views.dir("no-such-dir")).build()
+    assert(format("{}", nowhere.err().unwrap()).contains("no-such-dir"))?
+}
+
+test "templates of a directory reload in dev and are kept otherwise" {
+    fs.create_dir_all("pages/sub").unwrap()
+    fs.write("pages/sub/a.html", "one".as_bytes()).unwrap()
+    let dev = TestClient.new(
+        App.bare().profile(Profile.Dev).views(Views.dir("pages")).get("/", || { ViewResponse.new("sub/a") }),
+    )
+    let release = TestClient.new(
+        App.bare().profile(Profile.Release).views(Views.dir("pages")).get("/", || { ViewResponse.new("sub/a") }),
+    )
+    let _ = dev.get("/").send().expect_text("one")
+    let _ = release.get("/").send().expect_text("one")
+    fs.write("pages/sub/a.html", "two".as_bytes()).unwrap()
+    let _ = dev.get("/").send().expect_text("two")
+    let _ = release.get("/").send().expect_text("one")
+    fs.write("pages/sub/a.html", "{{% for %}}".as_bytes()).unwrap()
+    let broken = dev.get("/").header("Accept", "text/html").send()
+    assert_eq(broken.status, 500)?
+    assert(broken.text().contains("sub/a.html:1:"))?
+    fs.write("pages/sub/a.html", "three".as_bytes()).unwrap()
+    let _ = dev.get("/").send().expect_text("three")
+}
+
+test "embedded templates are read from a directory in dev" {
+    fs.create_dir_all("v").unwrap()
+    fs.write("v/a.html", "from disk".as_bytes()).unwrap()
+    let views = Views.embedded([("a.html", "built in")]).reload_from("v")
+    let app = App.bare().profile(Profile.Dev).views(views).get("/", || { ViewResponse.new("a") })
+    let _ = TestClient.new(app).get("/").send().expect_text("from disk")
+    let views = Views.embedded([("a.html", "built in")]).reload_from("v")
+    let app = App.bare().profile(Profile.Release).views(views).get("/", || { ViewResponse.new("a") })
+    let _ = TestClient.new(app).get("/").send().expect_text("built in")
+}
+
+test "htmx requests get the block, others the page" {
+    let views = Views.embedded([("p.html", "<html>{{% block list %}}<li>{{{{ n }}}}</li>{{% endblock %}}</html>")])
+    let app = App
+        .bare()
+        .views(views)
+        .get("/", || { ViewResponse.new("p").with("n", &1).partial("list") })
+        .get("/f", || { ViewResponse.new("p").with("n", &2).fragment("list") })
+        .get("/gone", || { ViewResponse.new("p").fragment("nope") })
+    let client = TestClient.new(app)
+    let page = client.get("/").send()
+    assert_eq(page.text().as_str(), "<html><li>1</li></html>")?
+    assert_eq(page.header("Vary"), Option.Some("HX-Request"))?
+    let _ = client.get("/").header("HX-Request", "true").send().expect_text("<li>1</li>")
+    let _ = client
+        .get("/")
+        .header("HX-Request", "true")
+        .header("HX-Boosted", "true")
+        .send()
+        .expect_text("<html><li>1</li></html>")
+    let _ = client.get("/f").send().expect_text("<li>2</li>")
+    let _ = client.get("/gone").send().expect_status(500)
+}
+
+test "a view without views, or with a template that is not there, is a 500" {
+    let client = TestClient.new(App.bare().get("/", || { ViewResponse.new("a") }))
+    let _ = client.get("/").send().expect_status(500)
+    let app = App.bare().views(Views.embedded([("a.html", "a")])).get("/", || { ViewResponse.new("b") })
+    let _ = TestClient.new(app).get("/").send().expect_status(500)
+}
+
+struct Signup : Serialize, Deserialize {
+    name: String,
+}
+
+test "errors, old input, flash, and the CSRF field survive the redirect back" {
+    let mut config = SessionConfig.new()
+    config.secure = false
+    config.name = "s".to_string()
+    let views = Views.embedded([
+        (
+            "form.html",
+            "{{% for m in flash %}}[{{{{ m.level }}}}:{{{{ m.text }}}}]{{% endfor %}}old={{{{ old.name | default(\"\") }}}};err={{{{ errors.name | default(\"\") }}}};{{{{ csrf_field }}}}",
+        ),
+    ])
+    let app = App
+        .bare()
+        .layer(SessionLayer.with_config(MemorySessionStore.new(10), config))
+        .views(views)
+        .get("/form", || { ViewResponse.new("form") })
+        .post("/form", |flash: Flash, req: &Request| {
+            flash.success("half done")
+            let rejected = Error.bad_request("name is too short")
+            flash.back_with(req, &rejected)
+        })
+    let client = TestClient.new(app)
+    let first = client.get("/form").send().text()
+    assert(first.starts_with("old=;err=;<input type=\"hidden\" name=\"_csrf\" value=\""))?
+    let start = first.match_indices("value=\"").next().unwrap().0 + 7
+    let token = first.as_str()[start..first.len() - 2].to_string()
+    let posted = client
+        .post("/form")
+        .header("Host", "a.test")
+        .header("Referer", "http://a.test/form")
+        .form([("name", "<b>"), ("_csrf", token.as_str()), ("password", "p")])
+        .send()
+    assert_eq(posted.status, 303)?
+    assert_eq(posted.header("Location"), Option.Some("/form"))?
+    let shown = client.get("/form").send().text()
+    assert(shown.starts_with("[success:half done][error:name is too short]old=&lt;b&gt;;err=;"))?
+    assert(client.get("/form").send().text().starts_with("old=;err=;"))?
+}
+
+test "redirect back stays in the application" {
+    for (referer, expected) in [
+        ("http://a.test/x?y=1", "/x?y=1"),
+        ("https://A.TEST/x#f", "/x"),
+        ("/local", "/local"),
+        ("//evil.test/x", "/"),
+        ("http://evil.test/x", "/"),
+        ("http://a.test.evil.test/x", "/"),
+        ("http://a.test@evil.test/x", "/"),
+        ("http://a.test", "/"),
+        ("javascript:alert(1)", "/"),
+        ("/\\evil.test", "/"),
+        ("evil", "/"),
+    ] {
+        let req = Request.test("POST", "/p", [("Host", "a.test"), ("Referer", referer)])
+        assert_eq(Redirect.back(&req).location.as_str(), expected)?
+    }
+}
+
+test "a hostile Referer does not crash or leave the site" {
+    let app = App.bare().get("/b", |req: &Request| { Redirect.back(req) })
+    let client = TestClient.new(app)
+    for referer in [
+        "é",
+        "http://é",
+        "https://é/é",
+        "http://",
+        "https://testé/x",
+        "http://test/é#é",
+        "//é",
+        "/é",
+        "htté://test/",
+    ] {
+        let got = client.get("/b").header("Host", "test").header("Referer", referer).send()
+        let to = got.header("Location") orelse ""
+        assert(to.starts_with("/") && !to.starts_with("//"))?
+    }
+}

@@ -1,0 +1,63 @@
+// `carrot bench packages/turnip`: the radix tree with 5, 50, and 500 routes (TN6, TN22). A bench body is timed
+// whole, so each does 100,000 lookups, against which building the tree once is small; `build` shows that cost.
+
+use radix.{Params, Tree}
+
+// `count` routes: resources with a collection, an item, and a nested collection, in turn.
+priv fn routes_tree(count: usize): Tree {
+    let mut tree = Tree.new()
+    for i in 0..count {
+        let group = i / 3
+        let pattern = match i % 3 {
+            0 => format("/api/resource{}", group),
+            1 => format("/api/resource{}/:id", group),
+            else => format("/api/resource{}/:id/items/:item", group),
+        }
+        let _ = tree.insert(pattern.as_str(), i as u32)
+    }
+    tree
+}
+
+priv fn lookups(count: usize) {
+    let tree = routes_tree(count)
+    // A static path, one parameter, two parameters, and a miss, on the last resource.
+    let group = (count - 1) / 3
+    let paths = [
+        format("/api/resource{}", group),
+        format("/api/resource{}/12345", group),
+        format("/api/resource{}/12345/items/abc", group),
+        "/api/nothing/here".to_string(),
+    ]
+    let mut hits: u64 = 0
+    for i in 0..100000 as usize {
+        let mut params = Params.new()
+        if tree.find(paths[black_box(i % 4)].as_str(), &mut params).is_some() {
+            hits += 1
+        }
+    }
+    let _ = black_box(hits)
+}
+
+bench "build a tree of 5 routes" {
+    black_box(routes_tree(5))
+}
+
+bench "build a tree of 50 routes" {
+    black_box(routes_tree(50))
+}
+
+bench "build a tree of 500 routes" {
+    black_box(routes_tree(500))
+}
+
+bench "100000 lookups in 5 routes" {
+    lookups(5)
+}
+
+bench "100000 lookups in 50 routes" {
+    lookups(50)
+}
+
+bench "100000 lookups in 500 routes" {
+    lookups(500)
+}

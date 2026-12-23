@@ -1,0 +1,249 @@
+// The `turnip` command line (spec/turnip.md, TN21).
+
+use std.encoding
+use std.process
+
+use args.{Arg, Args, Command, Positional, Shell, Subcommand}
+use crypto
+
+use dev.Options
+use project.{Project, ask, build, executable, find_project, read_file, write_file}
+
+struct NewArgs : Args, Deserialize {
+    #[Positional(help: "The project's directory, whose name is its package's")] name: String,
+    #[Arg(default: "api", choices: "api,web,minimal", value_name: "NAME", help: "What to start from")] template: String,
+    #[Arg(help: "Write into a directory that has files")] force: bool,
+}
+
+struct DevArgs : Args, Deserialize {
+    #[Arg(short: 'p', value_name: "PORT", help: "Listen on this port instead of the configured one")] port: Option<u16>,
+    #[Arg(help: "Build with optimizations")] release: bool,
+    #[Arg(help: "Stop when standard input ends (for scripts and editors)")] exit_on_stdin_close: bool,
+    #[Positional(help: "Arguments of the application, after `--`")] args: List<String>,
+}
+
+struct RoutesArgs : Args, Deserialize {
+    #[Arg(help: "Print the answer as JSON")] json: bool,
+}
+
+struct OpenapiArgs : Args, Deserialize {
+    #[Arg(short: 'o', value_name: "FILE", help: "Write the document to FILE")] out: Option<String>,
+    #[Arg(value_name: "FILE", help: "Fail, with the difference, when FILE is not the document")] check: Option<String>,
+}
+
+struct MakeArgs : Args, Deserialize {
+    #[Positional(choices: "controller,service,job,migration,layer,test", help: "What to write")] kind: String,
+    #[Positional(help: "Its name, in any case")] name: String,
+    #[Arg(help: "Overwrite files that exist")] force: bool,
+}
+
+struct MigrateArgs : Args, Deserialize {
+    #[Positional(help: "up, down, status, reset, verify, schema, or new <name>; then db's options")]
+    words: List<String>,
+}
+
+struct BuildArgs : Args, Deserialize {
+    #[Arg(short: 'o', value_name: "FILE", help: "Where to write the executable")] out: Option<String>,
+}
+
+struct CompletionArgs : Args, Deserialize {
+    #[Positional(choices: "bash,zsh,fish,powershell", help: "The shell")] shell: String,
+}
+
+enum Sub : Args, Deserialize {
+    #[Command(about: "Start a new project")] New(NewArgs),
+    #[Command(about: "Build, run, and restart on every change")] Dev(DevArgs),
+    #[Command(about: "List every route")] Routes(RoutesArgs),
+    #[Command(about: "Print the OpenAPI document of the application")] Openapi(OpenapiArgs),
+    #[Command(about: "Add a controller, service, job, migration, layer, or test")] Make(MakeArgs),
+    #[Command(about: "Run database migrations")] Migrate(MigrateArgs),
+    #[Command(about: "Show the settings in effect and where they come from")] Config,
+    #[Command(about: "Build an optimized executable")] Build(BuildArgs),
+    #[Command(about: "Print a new random application key")] Key,
+    #[Command(about: "Check that the project can be built and run")] Doctor,
+    #[Command(about: "Print a shell completion script")] Completions(CompletionArgs),
+}
+
+#[Command(name: "turnip", version: "0.1.0", about: "Create, run, and inspect turnip applications")]
+struct Cli : Args, Deserialize {
+    #[Subcommand] command: Option<Sub>,
+}
+
+priv fn here(): Result<Project, String> {
+    find_project(".")
+}
+
+priv fn new_project(args: &NewArgs): Result<(), String> {
+    let written = scaffold.create_project(args.name.as_str(), args.template.as_str(), args.force)?
+    println("Created {} ({} files).", args.name, written.len())
+    println("\n    cd {}\n    turnip dev\n", args.name)
+    Result.Ok(())
+}
+
+priv fn routes(args: &RoutesArgs): Result<(), String> {
+    let answer = ask(&here()?, "routes", &List<String>.new())?
+    if args.json {
+        println("{}", answer)
+    } else {
+        print("{}", report.routes_table(&answer.as_str())?)
+    }
+    Result.Ok(())
+}
+
+priv fn openapi(args: &OpenapiArgs): Result<(), String> {
+    let project = here()?
+    let document = report.pretty_json(ask(&project, "openapi", &List<String>.new())?.as_str())
+    if let Option.Some(path) = args.check {
+        let committed = read_file(path.as_str())?
+        if let Option.Some(changes) = report.stale_diff(committed.as_str(), document.as_str()) {
+            print("{}", changes)
+            return Result.Err(format("{} is stale: run `turnip openapi --out {}`", path, path))
+        }
+        println("{} is up to date.", path)
+    }
+    match args.out {
+        Option.Some(path) => {
+            write_file(path.as_str(), document.as_str())?
+            println("Wrote {}.", path)
+        }
+        Option.None => if args.check.is_none() { print("{}", document) }
+    }
+    Result.Ok(())
+}
+
+priv fn migrate(args: &MigrateArgs): Result<(), String> {
+    let mut words = args.words.clone()
+    if words.len() == 0 {
+        words.push("status".to_string())
+    }
+    let project = here()?
+    // A new migration is two files; it needs no database.
+    if words[0].as_str() == "new" {
+        if words.len() != 2 {
+            return Result.Err("`turnip migrate new` takes one name".to_string())
+        }
+        return print_made(&make.make(&project, "migration", words[1].as_str(), false)?)
+    }
+    println("{}", ask(&project, "migrate", &words)?)
+    Result.Ok(())
+}
+
+priv fn print_made(made: &make.Made): Result<(), String> {
+    for file in made.files.iter() {
+        println("wrote {}", file)
+    }
+    for note in made.notes.iter() {
+        println("note: {}", note)
+    }
+    Result.Ok(())
+}
+
+priv fn config(): Result<(), String> {
+    let answer = ask(&here()?, "config", &List<String>.new())?
+    print("{}", report.config_table(&answer.as_str())?)
+    Result.Ok(())
+}
+
+priv fn release(args: &BuildArgs): Result<(), String> {
+    let project = here()?
+    let output = match args.out {
+        Option.Some(path) => path.clone(),
+        Option.None => format("target/turnip/{}", executable(project.name.as_str())),
+    }
+    build(&project, output.as_str(), true, false)?
+    println("Built {}. It runs with the `release` profile unless TURNIP_PROFILE names another.", output)
+    Result.Ok(())
+}
+
+priv fn key(): Result<(), String> {
+    let bytes = crypto.random_bytes(32)
+    println("{}", encoding.base64_url_encode(bytes.as_slice()))
+    Result.Ok(())
+}
+
+priv fn doctor_command(): Result<(), String> {
+    let mut failures = 0
+    for check in doctor.diagnose(&here()?) {
+        let label = if check.ok { "ok  " } else if check.warning { "warn" } else { "FAIL" }
+        println("{} {}", label, check.text)
+        if !check.ok && !check.warning {
+            failures += 1
+        }
+    }
+    if failures > 0 {
+        return Result.Err(format("{} check(s) failed", failures))
+    }
+    Result.Ok(())
+}
+
+priv fn completions(args: &CompletionArgs): Result<(), String> {
+    let Option.Some(shell) = Shell.parse(args.shell.as_str()) else {
+        return Result.Err(format("unknown shell `{}`", args.shell))
+    }
+    print("{}", Cli.command().completions(shell))
+    Result.Ok(())
+}
+
+priv fn dispatch(command: Sub): Result<(), String> {
+    match command {
+        Sub.New(args) => new_project(&args),
+        Sub.Dev(args) => dev.run(
+            &here()?,
+            Options {
+                port: args.port,
+                release: args.release,
+                args: args.args.clone(),
+                exit_on_stdin_close: args.exit_on_stdin_close,
+            },
+        ),
+        Sub.Routes(args) => routes(&args),
+        Sub.Openapi(args) => openapi(&args),
+        Sub.Make(args) => print_made(&make.make(&here()?, args.kind.as_str(), args.name.as_str(), args.force)?),
+        Sub.Migrate(args) => migrate(&args),
+        Sub.Config => config(),
+        Sub.Build(args) => release(&args),
+        Sub.Key => key(),
+        Sub.Doctor => doctor_command(),
+        Sub.Completions(args) => completions(&args),
+    }
+}
+
+fn main() {
+    let cli = Cli.parse_env()
+    let Option.Some(command) = cli.command else {
+        print("{}", Cli.command().help())
+        process.exit(2)
+    }
+    if let Result.Err(why) = dispatch(command) {
+        eprintln("turnip: {}", why)
+        process.exit(1)
+    }
+}
+
+test "the help lists every command" {
+    let help = Cli.command().help()
+    for name in [
+        "new",
+        "dev",
+        "routes",
+        "openapi",
+        "make",
+        "migrate",
+        "config",
+        "build",
+        "key",
+        "doctor",
+        "completions",
+    ] {
+        assert(help.contains(name))?
+    }
+}
+
+test "options are read as the help says" {
+    let cli = Cli.try_parse(&args.split_args("new shop --template web")).unwrap()
+    let Option.Some(Sub.New(new_args)) = cli.command else {
+        panic("expected `new`")
+    }
+    assert_eq(new_args.template.as_str(), "web")?
+    assert(Cli.try_parse(&args.split_args("new shop --template cli")).is_err())?
+}

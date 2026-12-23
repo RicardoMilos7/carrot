@@ -1,0 +1,308 @@
+// Jobs in a SQL database of the `db` package: SQLite, PostgreSQL, or MySQL.
+
+use db.{Connection, DbError, Dialect, Row, Value}
+
+use app.App
+use appconfig.Profile
+use clock.Clock
+use container.Resolver
+use data_db.Db
+use jobs.{JobRecord, JobStore}
+use jobs_queue.Queue
+
+priv const COLUMNS: str = "id, queue, kind, payload, attempts, max_attempts, run_at, unique_key, last_error, created"
+
+/// A `JobStore` in the table `turnip_jobs`. PostgreSQL and MySQL claim jobs with `FOR UPDATE SKIP LOCKED`; SQLite
+/// claims them with a compare-and-swap.
+///
+/// ```
+/// use db
+/// use db.{Pool, PoolConfig}
+/// use sqlite
+/// use turnip.JobStore
+/// let pool = Pool.new(sqlite.Options.new(":memory:"), PoolConfig {
+///     max_size: 1,
+///     idle_timeout: Option.None,
+///     max_lifetime: Option.None,
+///     ..PoolConfig.new()
+/// })
+/// let store = turnip.SqlJobStore.new(Shared.new(turnip.Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)))
+/// store.migrate().unwrap()
+/// assert_eq(store.pending("default").unwrap(), 0)
+/// ```
+struct SqlJobStore {
+    priv db: Shared<Db>,
+}
+
+SqlJobStore {
+    /// Over a database.
+    ///
+    /// ```
+    /// fn open(database: Shared<turnip.Db>): turnip.SqlJobStore {
+    ///     turnip.SqlJobStore.new(database)
+    /// }
+    /// ```
+    fn new(database: Shared<Db>): SqlJobStore {
+        SqlJobStore { db: database }
+    }
+
+    /// Creates the table if it is not there.
+    ///
+    /// ```
+    /// fn prepare(store: &turnip.SqlJobStore): Result<(), String> {
+    ///     store.migrate()
+    /// }
+    /// ```
+    fn migrate(&self): Result<(), String> {
+        let mysql = self.db.get().dialect == Dialect.Mysql
+        let index = if mysql { ", INDEX turnip_jobs_due (queue, failed, run_at)" } else { "" }
+        let table = format(
+            "CREATE TABLE IF NOT EXISTS turnip_jobs (id VARCHAR(64) PRIMARY KEY, queue VARCHAR(128) NOT NULL, kind VARCHAR(255) NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL, max_attempts INTEGER NOT NULL, run_at BIGINT NOT NULL, lease_until BIGINT NOT NULL, unique_key VARCHAR(255) UNIQUE, last_error TEXT NOT NULL, created BIGINT NOT NULL, failed INTEGER NOT NULL{})",
+            index,
+        )
+        let _ = self.run(table.as_str(), List<Value>.new())?
+        if !mysql {
+            let _ = self.run(
+                "CREATE INDEX IF NOT EXISTS turnip_jobs_due ON turnip_jobs (queue, failed, run_at)",
+                List<Value>.new(),
+            )?
+        }
+        Result.Ok(())
+    }
+
+    priv fn run(&self, sql: str, params: List<Value>): Result<u64, String> {
+        match self.db.get().execute(sql, params.as_slice()) {
+            Result.Ok(done) => Result.Ok(done.rows_affected),
+            Result.Err(e) => Result.Err(format("{}", e)),
+        }
+    }
+
+    // Claims one due job over `conn`; `None` when there is none or another worker took it first.
+    priv fn claim(
+        &self,
+        conn: &mut any Connection,
+        queue: str,
+        now: i64,
+        until: i64,
+    ): Result<Option<JobRecord>, DbError> {
+        let skip = if self.db.get().dialect == Dialect.Sqlite { "" } else { " FOR UPDATE SKIP LOCKED" }
+        let find = self.db
+            .get()
+            .sql(
+                format(
+                    "SELECT id, attempts FROM turnip_jobs WHERE queue = ? AND failed = 0 AND run_at <= ? AND lease_until <= ? ORDER BY run_at, created LIMIT 1{}",
+                    skip,
+                ).as_str(),
+            )
+        let args = [Value.from(queue), Value.Int(now), Value.Int(now)].to_list()
+        let due = conn.query(find.as_str(), args.as_slice())?
+        if due.is_empty() {
+            return Result.Ok(Option.None)
+        }
+        let row = due.first()?
+        let id = row.text(0)?
+        let attempts = row.int(1)?
+        let take = self.db
+            .get()
+            .sql(
+                "UPDATE turnip_jobs SET attempts = attempts + 1, lease_until = ? WHERE id = ? AND attempts = ? AND lease_until <= ?",
+            )
+        let args = [Value.Int(until), Value.from(id.as_str()), Value.Int(attempts), Value.Int(now)].to_list()
+        let taken = conn.execute(take.as_str(), args.as_slice())?
+        if taken.rows_affected != 1 {
+            return Result.Ok(Option.None)
+        }
+        let read = self.db.get().sql(format("SELECT {} FROM turnip_jobs WHERE id = ?", COLUMNS).as_str())
+        let args = [Value.from(id.as_str())].to_list()
+        let rows = conn.query(read.as_str(), args.as_slice())?
+        Result.Ok(Option.Some(record_of(&rows.first()?)?))
+    }
+
+    priv fn list(&self, sql: str, params: List<Value>): Result<List<JobRecord>, String> {
+        let rows = self.db.get().query(sql, params.as_slice()).map_err(|e| format("{}", e))?
+        let mut out = List<JobRecord>.new()
+        for row in rows.rows.iter() {
+            out.push(record_of(&row).map_err(|e| format("{}", e))?)
+        }
+        Result.Ok(out)
+    }
+}
+
+priv fn record_of(row: &Row): Result<JobRecord, DbError> {
+    Result.Ok(
+        JobRecord {
+            id: row.text(0)?,
+            queue: row.text(1)?,
+            kind: row.text(2)?,
+            payload: row.text(3)?,
+            attempts: row.int(4)? as u32,
+            max_attempts: row.int(5)? as u32,
+            run_at_ms: row.int(6)?,
+            unique_key: row.opt_text(7)? orelse String.new(),
+            last_error: row.text(8)?,
+            created_ms: row.int(9)?,
+        },
+    )
+}
+
+SqlJobStore : JobStore {
+    fn push(&self, record: &JobRecord): Result<bool, String> {
+        let key = if record.unique_key.len() > 0 { Value.from(record.unique_key.as_str()) } else { Value.Null }
+        let params = [
+            Value.from(record.id.as_str()),
+            Value.from(record.queue.as_str()),
+            Value.from(record.kind.as_str()),
+            Value.from(record.payload.as_str()),
+            Value.Int(record.max_attempts as i64),
+            Value.Int(record.run_at_ms),
+            key,
+            Value.Int(record.created_ms),
+        ].to_list()
+        let inserted = self.db
+            .get()
+            .execute(
+                "INSERT INTO turnip_jobs (id, queue, kind, payload, attempts, max_attempts, run_at, lease_until, unique_key, last_error, created, failed) VALUES (?, ?, ?, ?, 0, ?, ?, 0, ?, '', ?, 0)",
+                params.as_slice(),
+            )
+        match inserted {
+            Result.Ok(_) => Result.Ok(true),
+            Result.Err(e) => if e.is_unique_violation() && record.unique_key.len() > 0 {
+                Result.Ok(false)
+            } else {
+                Result.Err(format("{}", e))
+            }
+        }
+    }
+
+    fn reserve(&self, queue: str, now: i64, lease_ms: i64): Result<Option<JobRecord>, String> {
+        let mut conn = self.db.get().connect().map_err(|e| format("{}", e))?
+        let locks = self.db.get().dialect != Dialect.Sqlite
+        if locks {
+            conn.begin().map_err(|e| format("{}", e))?
+        }
+        let claimed = self.claim(&mut conn, queue, now, now + lease_ms)
+        if locks {
+            let ended = if claimed.is_ok() { conn.commit() } else { conn.rollback() }
+            ended.map_err(|e| format("{}", e))?
+        }
+        claimed.map_err(|e| format("{}", e))
+    }
+
+    fn extend(&self, id: str, attempts: u32, until: i64): Result<(), String> {
+        let params = [Value.Int(until), Value.from(id), Value.Int(attempts as i64)].to_list()
+        let _ = self.run("UPDATE turnip_jobs SET lease_until = ? WHERE id = ? AND attempts = ?", params)?
+        Result.Ok(())
+    }
+
+    fn complete(&self, id: str, attempts: u32): Result<bool, String> {
+        let params = [Value.from(id), Value.Int(attempts as i64)].to_list()
+        Result.Ok(self.run("DELETE FROM turnip_jobs WHERE id = ? AND attempts = ? AND failed = 0", params)? == 1)
+    }
+
+    fn retry(&self, record: &JobRecord): Result<bool, String> {
+        let params = [
+            Value.Int(record.run_at_ms),
+            Value.from(record.last_error.as_str()),
+            Value.from(record.id.as_str()),
+            Value.Int(record.attempts as i64),
+        ].to_list()
+        let n = self.run(
+            "UPDATE turnip_jobs SET run_at = ?, lease_until = 0, last_error = ? WHERE id = ? AND attempts = ? AND failed = 0",
+            params,
+        )?
+        Result.Ok(n == 1)
+    }
+
+    fn release(&self, record: &JobRecord): Result<bool, String> {
+        let params = [
+            Value.Int(record.run_at_ms),
+            Value.from(record.last_error.as_str()),
+            Value.from(record.id.as_str()),
+            Value.Int(record.attempts as i64),
+        ].to_list()
+        let n = self.run(
+            "UPDATE turnip_jobs SET attempts = attempts - 1, run_at = ?, lease_until = 0, last_error = ? WHERE id = ? AND attempts = ? AND failed = 0",
+            params,
+        )?
+        Result.Ok(n == 1)
+    }
+
+    fn bury(&self, record: &JobRecord): Result<bool, String> {
+        let params = [
+            Value.from(record.last_error.as_str()),
+            Value.from(record.id.as_str()),
+            Value.Int(record.attempts as i64),
+        ].to_list()
+        let n = self.run(
+            "UPDATE turnip_jobs SET failed = 1, lease_until = 0, unique_key = NULL, last_error = ? WHERE id = ? AND attempts = ? AND failed = 0",
+            params,
+        )?
+        Result.Ok(n == 1)
+    }
+
+    fn failed(&self): Result<List<JobRecord>, String> {
+        let sql = format("SELECT {} FROM turnip_jobs WHERE failed = 1 ORDER BY created", COLUMNS)
+        self.list(sql.as_str(), List<Value>.new())
+    }
+
+    fn revive(&self, id: str, now: i64): Result<bool, String> {
+        let params = [Value.Int(now), Value.from(id)].to_list()
+        let n = self.run(
+            "UPDATE turnip_jobs SET failed = 0, attempts = 0, run_at = ?, last_error = '' WHERE id = ? AND failed = 1",
+            params,
+        )?
+        Result.Ok(n == 1)
+    }
+
+    fn forget(&self, id: str): Result<bool, String> {
+        let params = [Value.from(id)].to_list()
+        Result.Ok(self.run("DELETE FROM turnip_jobs WHERE id = ? AND failed = 1", params)? == 1)
+    }
+
+    fn pending(&self, queue: str): Result<u64, String> {
+        let rows = self.db
+            .get()
+            .query(
+                "SELECT COUNT(*) FROM turnip_jobs WHERE queue = ? AND failed = 0",
+                [Value.from(queue)].to_list().as_slice(),
+            )
+            .map_err(|e| format("{}", e))?
+        let row = rows.first().map_err(|e| format("{}", e))?
+        Result.Ok(row.int(0).map_err(|e| format("{}", e))? as u64)
+    }
+}
+
+App {
+    /// Keeps the jobs of `Shared<Queue>` in the database of `App.database`, in the table `turnip_jobs`.
+    ///
+    /// ```
+    /// use db
+    /// use sqlite
+    /// let app = turnip.App.new()
+    ///     .set("database.url", "jobs.db")
+    ///     .database<sqlite.Options>(db.Dialect.Sqlite, |url: str|: Result<sqlite.Options, String> {
+    ///         Result.Ok(sqlite.Options.new(url))
+    ///     })
+    ///     .sql_jobs()
+    /// assert(app.build().is_ok())
+    /// ```
+    fn sql_jobs(self): App {
+        let mut app = self
+        app.setups.push(|r: &mut Resolver| { r.factory<Queue>(|r: &mut Resolver|: Option<Shared<Queue>> {
+                let database = r.require<Db>("App.sql_jobs")?
+                let store = SqlJobStore.new(database)
+                if let Result.Err(why) = store.migrate() {
+                    r.problems.push(format("the jobs table: {}", why))
+                    return Option.None
+                }
+                let clock = r.resolve<Clock>("App.sql_jobs")?
+                let queue = Queue.new(store, (*clock.get()).clone())
+                queue.record(r.config.get().profile == Profile.Test)
+                Option.Some(Shared.new(queue))
+            }) })
+        app.eager.push(|r: &mut Resolver| {
+            let _ = r.resolve<Queue>("App.sql_jobs")
+        })
+        app
+    }
+}

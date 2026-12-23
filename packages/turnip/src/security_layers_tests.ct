@@ -1,0 +1,439 @@
+// The standard layers (TN8, TN9), through `TestClient`.
+
+use testing.TestClient
+
+use log
+
+use annotations.{body_limit, cache, cors, get, post, rate_limit, routes, timeout}
+use app.App
+use client.ClientInfo
+use clock.Clock
+use controller.Controller
+use extract.Text
+use layer_body_limit.BodyLimit
+use layer_compress.Compress
+use layer_concurrency.ConcurrencyLimit
+use layer_cors.Cors
+use layer_decompress.Decompress
+use layer_errors.CatchErrors
+use layer_etag.ETag
+use layer_metrics.Metrics
+use layer_ratelimit.RateLimit
+use layer_request_id.RequestId
+use layer_security.{CspNonce, SecurityHeaders}
+use layer_timeout.{Deadline, Timeout}
+use layer_trace.{Trace, TraceContext}
+use ratelimit.{MemoryRateStore, Rate, RateDecision, RateStore, gcra}
+use response.Response
+
+priv fn big(): String {
+    "turnip ".repeat(400)
+}
+
+priv fn hello(): App {
+    App.bare().get("/", || { "hello".to_string() }).get("/big", || { big() })
+}
+
+test "the default app sends the safe headers and bare sends none" {
+    let full = TestClient.new(App.new().get("/", || { "x".to_string() }))
+    let r = full.get("/").send().expect_status(200)
+    assert_eq(r.header("X-Content-Type-Options"), Option.Some("nosniff"))?
+    assert_eq(r.header("X-Frame-Options").is_some(), true)?
+    assert_eq(r.header("Content-Security-Policy").is_some(), true)?
+    assert_eq(r.header("X-Request-Id").is_some(), true)?
+    assert(r.header("Strict-Transport-Security").is_none())?
+    let bare = TestClient.new(App.bare().get("/", || { "x".to_string() }))
+    let r = bare.get("/").send().expect_status(200)
+    assert(r.header("X-Content-Type-Options").is_none())?
+    assert(r.header("X-Request-Id").is_none())?
+}
+
+test "a request id is taken only from a trusted proxy and only when well formed" {
+    let direct = TestClient.new(hello().layer(RequestId.new()))
+    let r = direct.get("/").header("X-Request-Id", "attacker-chosen-id").send()
+    assert(r.header("X-Request-Id") != Option.Some("attacker-chosen-id"))?
+    let proxied = TestClient.new(hello().set("server.trusted_proxies", "127.0.0.1").layer(RequestId.new()))
+    proxied.get("/").header("X-Request-Id", "from-the-proxy-1").send().expect_header("X-Request-Id", "from-the-proxy-1")
+    let r = proxied.get("/").header("X-Request-Id", "bad id\" injected").send()
+    assert(r.header("X-Request-Id") != Option.Some("bad id\" injected"))?
+}
+
+test "forwarded headers from an untrusted peer are ignored, and read right to left otherwise" {
+    let app = App.bare().set("server.trusted_proxies", "127.0.0.1,10.0.0.0/8").get("/", |who: ClientInfo| { who.ip })
+    let client = TestClient.new(app)
+    client.get("/").header("X-Forwarded-For", "6.6.6.6, 1.2.3.4, 10.0.0.2").send().expect_text("1.2.3.4")
+    let strict = TestClient.new(App.bare().get("/", |who: ClientInfo| { who.ip }))
+    strict.get("/").header("X-Forwarded-For", "6.6.6.6").send().expect_text("127.0.0.1")
+}
+
+test "hsts is sent only on https" {
+    let app = App
+        .bare()
+        .set("server.trusted_proxies", "127.0.0.1")
+        .layer(SecurityHeaders.new().hsts(100))
+        .get("/", || { "x".to_string() })
+    let client = TestClient.new(app)
+    assert(client.get("/").send().header("Strict-Transport-Security").is_none())?
+    client
+        .get("/")
+        .header("X-Forwarded-Proto", "https")
+        .send()
+        .expect_header("Strict-Transport-Security", "max-age=100")
+}
+
+test "the csp nonce a handler gets is the one in the header" {
+    let app = App.bare().layer(SecurityHeaders.new().script_nonce()).get("/", |n: CspNonce| { n.value })
+    let client = TestClient.new(app)
+    let first = client.get("/").send()
+    let nonce = first.text()
+    assert(first.header("Content-Security-Policy").unwrap().contains(format("'nonce-{}'", nonce).as_str()))?
+    assert(client.get("/").send().text() != nonce)?
+}
+
+test "a body over the limit is 413" {
+    let app = App.bare().layer(BodyLimit.new(4)).post("/", |t: Text| { t.value.clone() })
+    let client = TestClient.new(app)
+    client.post("/").text("1234").send().expect_status(200)
+    client.post("/").text("12345").send().expect_status(413)
+}
+
+test "a late answer is 503 and the deadline is visible to the handler" {
+    let clock = Clock.manual(0)
+    let app = App
+        .bare()
+        .provide<Clock>(clock.clone())
+        .layer(Timeout.ms(100).clock(clock.clone()))
+        .get("/fast", |d: Deadline| { format("{}", d.remaining_ms()) })
+        .get("/slow", |c: Shared<Clock>, d: Deadline| {
+            c.get().advance(101)
+            format("{}", d.expired())
+        })
+    let client = TestClient.new(app)
+    client.get("/fast").send().expect_status(200).expect_text("100")
+    client.get("/slow").send().expect_status(503).expect_contains("timeout")
+}
+
+test "requests over the concurrency limit are refused and the slot is released" {
+    let limit = ConcurrencyLimit.new(0)
+    let client = TestClient.new(hello().layer(limit.clone()))
+    client.get("/").send().expect_status(503)
+    assert_eq(limit.active(), 0)?
+    let one = ConcurrencyLimit.new(1)
+    let client = TestClient.new(hello().layer(one.clone()))
+    client.get("/").send().expect_status(200)
+    client.get("/").send().expect_status(200)
+    assert_eq(one.active(), 0)?
+}
+
+test "cors answers preflights and never pairs a wildcard with credentials" {
+    let app = hello().layer(Cors.new().origin("https://app.test").credentials())
+    let client = TestClient.new(app)
+    let ok = client
+        .request(http.Method.Options, "/")
+        .header("Origin", "https://app.test")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .expect_status(204)
+    assert_eq(ok.header("Access-Control-Allow-Origin"), Option.Some("https://app.test"))?
+    assert_eq(ok.header("Access-Control-Allow-Credentials"), Option.Some("true"))?
+    let evil = client
+        .request(http.Method.Options, "/")
+        .header("Origin", "https://evil.test")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .expect_status(403)
+    assert(evil.header("Access-Control-Allow-Origin").is_none())?
+    let plain = client.get("/").header("Origin", "https://evil.test").send().expect_status(200)
+    assert(plain.header("Access-Control-Allow-Origin").is_none())?
+    assert(plain.header("Vary").unwrap().contains("Origin"))?
+}
+
+test "compression follows accept-encoding, skips small and no-transform answers, and weakens the tag" {
+    let app = hello().layer(Compress.new()).layer(ETag {}).get("/raw", || {
+            let mut r = Response.text(big().as_str())
+            r.set_header("Cache-Control", "no-transform")
+            r
+        })
+    let client = TestClient.new(app)
+    let gz = client.get("/big").header("Accept-Encoding", "br;q=0.1, gzip").send()
+    assert_eq(gz.header("Content-Encoding"), Option.Some("gzip"))?
+    assert(gz.header("Vary").unwrap().contains("Accept-Encoding"))?
+    assert(gz.header("ETag").unwrap().starts_with("W/"))?
+    assert(gz.body.len() < big().len())?
+    assert(client.get("/big").send().header("Content-Encoding").is_none())?
+    assert(client.get("/").header("Accept-Encoding", "gzip").send().header("Content-Encoding").is_none())?
+    assert(client.get("/raw").header("Accept-Encoding", "gzip").send().header("Content-Encoding").is_none())?
+}
+
+test "a decompression bomb is refused at the expanded size" {
+    let app = App.bare().layer(Decompress.new(1000)).post("/", |t: Text| { format("{}", t.value.len()) })
+    let client = TestClient.new(app)
+    let small = squeeze("a".repeat(900).as_str())
+    client.post("/").header("Content-Encoding", "gzip").bytes(small.as_slice()).send().expect_text("900")
+    let bomb = squeeze("a".repeat(100000).as_str())
+    assert(bomb.len() < 1000)?
+    client.post("/").header("Content-Encoding", "gzip").bytes(bomb.as_slice()).send().expect_status(413)
+    client.post("/").header("Content-Encoding", "gzip").text("not gzip").send().expect_status(400)
+    client.post("/").header("Content-Encoding", "snappy").text("x").send().expect_status(415)
+}
+
+test "zstd and brotli bombs are refused too" {
+    let app = App.bare().layer(Decompress.new(1000)).post("/", |t: Text| { format("{}", t.value.len()) })
+    let client = TestClient.new(app)
+    for coding in ["br", "zstd"] {
+        let small = squeeze_as("a".repeat(900).as_str(), coding)
+        client.post("/").header("Content-Encoding", coding).bytes(small.as_slice()).send().expect_text("900")
+        let bomb = squeeze_as("a".repeat(20000000).as_str(), coding)
+        assert(bomb.len() < 100000, "{}", bomb.len())?
+        client.post("/").header("Content-Encoding", coding).bytes(bomb.as_slice()).send().expect_status(413)
+        client.post("/").header("Content-Encoding", coding).text("not packed").send().expect_status(400)
+    }
+}
+
+priv fn squeeze(text: str): List<u8> {
+    squeeze_as(text, "gzip")
+}
+
+priv fn squeeze_as(text: str, coding: str): List<u8> {
+    let app = App
+        .bare()
+        .provide<String>(text.to_string())
+        .layer(Compress.new().min_size(1))
+        .get("/", |t: Shared<String>| { (*t.get()).clone() })
+    let response = TestClient.new(app).get("/").header("Accept-Encoding", coding).send()
+    response.expect_header("Content-Encoding", coding).body.clone()
+}
+
+test "conditional requests answer 304 and 412" {
+    let client = TestClient.new(hello().layer(ETag {}))
+    let first = client.get("/").send().expect_status(200)
+    let tag = first.header("ETag").unwrap().to_string()
+    client.get("/").header("If-None-Match", tag.as_str()).send().expect_status(304).expect_text("")
+    client.get("/").header("If-None-Match", "\"other\"").send().expect_status(200)
+    client.get("/").header("If-Match", "\"other\"").send().expect_status(412)
+}
+
+test "a bare error status gets the error body" {
+    let app = App.bare().layer(CatchErrors {}).get("/", || { Response.new(statuses.Status.SERVICE_UNAVAILABLE) })
+    TestClient.new(app).get("/").send().expect_status(503).expect_contains("\"status\":503")
+}
+
+test "gcra allows a burst, refuses the next, and recovers with time" {
+    let rate = Rate.per_seconds(2, 10)
+    let (first, tat) = gcra(0, rate, 0)
+    let (second, tat) = gcra(tat, rate, 0)
+    let (third, _) = gcra(tat, rate, 0)
+    assert(first.allowed && second.allowed && !third.allowed)?
+    let (later, _) = gcra(tat, rate, 5000)
+    assert(later.allowed)?
+}
+
+test "the rate limit is 429 with retry-after, per client" {
+    let clock = Clock.manual(0)
+    let app = hello()
+        .set("server.trusted_proxies", "127.0.0.1")
+        .layer(RateLimit.new(Rate.per_seconds(2, 10)).clock(clock.clone()))
+    let client = TestClient.new(app)
+    client.get("/").header("X-Forwarded-For", "1.1.1.1").send().expect_status(200)
+    client.get("/").header("X-Forwarded-For", "1.1.1.1").send().expect_status(200)
+    let r = client.get("/").header("X-Forwarded-For", "1.1.1.1").send().expect_status(429)
+    assert_eq(r.header("Retry-After"), Option.Some("5"))?
+    assert_eq(r.header("RateLimit-Remaining"), Option.Some("0"))?
+    client.get("/").header("X-Forwarded-For", "2.2.2.2").send().expect_status(200)
+    clock.advance(10000)
+    client.get("/").header("X-Forwarded-For", "1.1.1.1").send().expect_status(200)
+}
+
+test "a spoofed forwarded address does not dodge the rate limit" {
+    let app = hello().layer(RateLimit.new(Rate.per_seconds(1, 60)))
+    let client = TestClient.new(app)
+    client.get("/").header("X-Forwarded-For", "1.1.1.1").send().expect_status(200)
+    client.get("/").header("X-Forwarded-For", "2.2.2.2").send().expect_status(429)
+}
+
+struct Broken {}
+
+Broken : RateStore {
+    fn hit(&self, _key: str, _rate: Rate, _now_ms: i64): Result<RateDecision, String> {
+        Result.Err("no connection".to_string())
+    }
+}
+
+test "a broken rate store fails closed unless told to fail open" {
+    let closed = TestClient.new(hello().layer(RateLimit.new(Rate.per_seconds(1, 1)).store(Broken {})))
+    closed.get("/").send().expect_status(503)
+    let open = TestClient.new(hello().layer(RateLimit.new(Rate.per_seconds(1, 1)).store(Broken {}).fail_open()))
+    open.get("/").send().expect_status(200)
+}
+
+test "the memory rate store stays bounded" {
+    let store = MemoryRateStore.new(4)
+    for i in 0..1000 {
+        let _ = store.hit(format("k{}", i).as_str(), Rate.per_seconds(1, 1), 0)
+    }
+    assert(store.len() <= 64)?
+}
+
+test "metrics are labelled with the route pattern, never the path" {
+    let app = App.bare().layer(Metrics.new()).get("/users/:id", || { "u".to_string() })
+    let client = TestClient.new(app)
+    client.get("/users/42").send().expect_status(200)
+    client.get("/users/43").send().expect_status(200)
+    client.get("/nope/secret-token").send().expect_status(404)
+    let text = client.get("/metrics").send().expect_status(200).text()
+    assert(text.contains("/users/:id"), "{text}")?
+    assert(!text.contains("/users/42") && !text.contains("secret-token"), "{text}")?
+}
+
+test "a trace context is parsed strictly" {
+    let ok = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let c = TraceContext.parse(ok).unwrap()
+    assert_eq(c.header().as_str(), ok)?
+    assert(TraceContext.parse("00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none())?
+    assert(TraceContext.parse("junk").is_none())?
+}
+
+#[routes("/c"), rate_limit(limit: 1, per_seconds: 60)]
+struct Limited : Controller {}
+
+Limited {
+    #[get("/strict")]
+    fn strict(&self): String {
+        "s".to_string()
+    }
+
+    #[get("/loose"), rate_limit(limit: 3, per_seconds: 60)]
+    fn loose(&self): String {
+        "l".to_string()
+    }
+
+    #[post("/tiny"), body_limit(bytes: 2), rate_limit(limit: 100, per_seconds: 1)]
+    fn tiny(&self, t: Text): String {
+        t.value.clone()
+    }
+
+    #[get("/cached"), cache(seconds: 30), rate_limit(limit: 100, per_seconds: 1)]
+    fn cached(&self): String {
+        "c".to_string()
+    }
+
+    #[get("/shared"), cors(origin: "https://app.test"), rate_limit(limit: 100, per_seconds: 1)]
+    fn shared(&self): String {
+        "o".to_string()
+    }
+
+    #[get("/late"), timeout(ms: 0), rate_limit(limit: 100, per_seconds: 1)]
+    fn late(&self): String {
+        "l".to_string()
+    }
+}
+
+test "a method's annotation replaces its controller's" {
+    let client = TestClient.new(App.bare().controller<Limited>())
+    client.get("/c/strict").send().expect_status(200)
+    client.get("/c/strict").send().expect_status(429)
+    for _ in 0..3 {
+        client.get("/c/loose").send().expect_status(200)
+    }
+    client.get("/c/loose").send().expect_status(429)
+}
+
+test "annotations cap the body, set caching, time out, and answer preflights" {
+    let client = TestClient.new(App.bare().controller<Limited>())
+    client.post("/c/tiny").text("abc").send().expect_status(413)
+    client.get("/c/cached").send().expect_header("Cache-Control", "private, max-age=30")
+    client.get("/c/late").send().expect_status(503)
+    let pre = client
+        .request(http.Method.Options, "/c/shared")
+        .header("Origin", "https://app.test")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .expect_status(204)
+    assert_eq(pre.header("Access-Control-Allow-Origin"), Option.Some("https://app.test"))?
+}
+
+test "trace logs one line per request with the pattern and no secrets" {
+    let sink = log.MemorySink.new(log.FormatKind.Json)
+    let logger = log.Logger.with_sink(sink.clone())
+    let app = App.bare().layer(Trace.new(logger)).get("/users/:id", || { "u".to_string() })
+    let client = TestClient.new(app)
+    let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    client
+        .get("/users/42?token=hunter2")
+        .header("Authorization", "Bearer hunter3")
+        .header("Cookie", "s=hunter4")
+        .header("traceparent", parent)
+        .send()
+        .expect_status(200)
+    let lines = sink.lines()
+    assert_eq(lines.len(), 1)?
+    let line = lines[0].as_str()
+    assert(line.contains("/users/:id") && line.contains("4bf92f3577b34da6a3ce929d0e0e4736"), "{line}")?
+    assert(!line.contains("hunter") && !line.contains("/users/42"), "{line}")?
+}
+
+test "a Forwarded header from the client does not override what the proxy wrote" {
+    let app = App
+        .bare()
+        .set("server.trusted_proxies", "127.0.0.1")
+        .get("/", |who: ClientInfo| { format("{} {} {}", who.ip, who.scheme, who.host) })
+    let client = TestClient.new(app)
+    let _ = client
+        .get("/")
+        .header("Host", "a.test")
+        .header("Forwarded", "for=10.9.9.9;proto=https;host=evil.example")
+        .header("X-Forwarded-For", "203.0.113.9")
+        .send()
+        .expect_text("203.0.113.9 http a.test")
+    let standard = TestClient.new(
+        App
+            .bare()
+            .set("server.trusted_proxies", "127.0.0.1")
+            .set("server.forwarded_headers", "forwarded")
+            .get("/", |who: ClientInfo| { who.ip }),
+    )
+    let _ = standard
+        .get("/")
+        .header("Forwarded", "for=203.0.113.9")
+        .header("X-Forwarded-For", "10.9.9.9")
+        .send()
+        .expect_text("203.0.113.9")
+}
+
+test "a limit above one request a microsecond does not divide by zero" {
+    let rate = Rate.per_seconds(4294967295, 1)
+    let (decision, tat) = gcra(0, rate, 1000)
+    assert(decision.allowed)?
+    let (again, _) = gcra(tat, rate, 1000)
+    assert(again.allowed)?
+}
+
+priv fn scheme_and_host(who: ClientInfo): String {
+    format("{} {}", who.scheme, who.host)
+}
+
+test "a proxy's forwarded host is believed only when asked for, and the scheme unless refused" {
+    let plain = TestClient.new(App.bare().set("server.trusted_proxies", "127.0.0.1").get("/", scheme_and_host))
+    let _ = plain
+        .get("/")
+        .header("Host", "a.test")
+        .header("X-Forwarded-Host", "evil.test")
+        .header("X-Forwarded-Proto", "https")
+        .send()
+        .expect_text("https a.test")
+    let asked = TestClient.new(
+        App
+            .bare()
+            .set("server.trusted_proxies", "127.0.0.1")
+            .set("server.trust_forwarded_host", "true")
+            .set("server.trust_forwarded_proto", "false")
+            .get("/", scheme_and_host),
+    )
+    let _ = asked
+        .get("/")
+        .header("Host", "a.test")
+        .header("X-Forwarded-Host", "b.test")
+        .header("X-Forwarded-Proto", "https")
+        .send()
+        .expect_text("http b.test")
+}

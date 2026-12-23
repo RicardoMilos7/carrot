@@ -1,0 +1,23 @@
+//@ compile-fail
+
+// In the symbolic check of a body generic in an unbounded `F`, a call with `for p in F.params` has the opaque type
+// `F.Return`; each instance checks the arguments in full. The list of a `for` entry is a function type's or a
+// method's `params` (spec/reflection.md, RFL26).
+
+fn apply<F>(f: F) {
+    let n: i32 = f(for p in F.params { 1 }) //~ E0003
+}
+
+fn text<F>(f: F) {
+    let out = f(for p in F.params { String.from("x") }) //~ E0003
+}
+
+fn wrong<F>(f: F) {
+    f(for p in F.fields { 1 }) //~ E0232
+}
+
+fn one(n: i32) {}
+
+fn main() {
+    text(one)
+}

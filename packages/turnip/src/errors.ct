@@ -1,0 +1,436 @@
+// `Error` (TN5): a status, a stable code, a title, a detail, field errors, and a private cause.
+
+use std.anyerror
+use std.serialize.DeError
+
+use db.DbError
+use http.{HttpError}
+
+use response.{IntoResponse, Response}
+use statuses.Status
+
+/// One wrong field of an input, for a 422 answer.
+///
+/// ```
+/// let e = turnip.FieldError.new("/name", "required", "is required")
+/// assert_eq(e.pointer.as_str(), "/name")
+/// ```
+struct FieldError : Clone, Eq, Debug {
+    pointer: String,
+    code: String,
+    message: String,
+}
+
+FieldError {
+    /// A field error at the JSON pointer `pointer`.
+    ///
+    /// ```
+    /// assert_eq(turnip.FieldError.new("/a", "range", "too big").code.as_str(), "range")
+    /// ```
+    fn new(pointer: str, code: str, message: str): FieldError {
+        FieldError { pointer: pointer.to_string(), code: code.to_string(), message: message.to_string() }
+    }
+}
+
+/// An error answered as RFC 9457 Problem Details, or as an HTML page when the client prefers HTML. The cause of a 5xx
+/// is logged and shown only in the `dev` profile.
+///
+/// ```
+/// let e = turnip.Error.not_found("no user 7")
+/// assert_eq(e.status.code, 404)
+/// assert_eq(e.code.as_str(), "not_found")
+/// ```
+struct Error : Clone, Debug {
+    status: Status,
+    code: String,
+    title: String,
+    detail: String,
+    fields: List<FieldError>,
+    cause: Option<String>,
+    headers: List<(String, String)>,
+    // Whether what was asked for was not there at all, which `Option<E>` turns into `None`.
+    absent: bool,
+}
+
+Error {
+    /// An error with its status, a stable `code` for programs, and a human `title`.
+    ///
+    /// ```
+    /// let e = turnip.Error.new(turnip.Status.CONFLICT, "taken", "The name is taken")
+    /// assert_eq(e.title.as_str(), "The name is taken")
+    /// ```
+    fn new(status: Status, code: str, title: str): Error {
+        Error {
+            status,
+            code: code.to_string(),
+            title: title.to_string(),
+            detail: String.new(),
+            fields: List<FieldError>.new(),
+            cause: Option.None,
+            headers: List<(String, String)>.new(),
+            absent: false,
+        }
+    }
+
+    priv fn of(status: Status, code: str, title: str, detail: str): Error {
+        let mut e = Error.new(status, code, title)
+        e.detail = detail.to_string()
+        e
+    }
+
+    /// 400.
+    ///
+    /// ```
+    /// assert_eq(turnip.Error.bad_request("x").status.code, 400)
+    /// ```
+    fn bad_request(detail: str): Error {
+        Error.of(Status.BAD_REQUEST, "bad_request", "Bad Request", detail)
+    }
+
+    /// 401.
+    ///
+    /// ```
+    /// assert_eq(turnip.Error.unauthorized("x").status.code, 401)
+    /// ```
+    fn unauthorized(detail: str): Error {
+        Error.of(Status.UNAUTHORIZED, "unauthorized", "Unauthorized", detail)
+    }
+
+    /// 403.
+    ///
+    /// ```
+    /// assert_eq(turnip.Error.forbidden("x").status.code, 403)
+    /// ```
+    fn forbidden(detail: str): Error {
+        Error.of(Status.FORBIDDEN, "forbidden", "Forbidden", detail)
+    }
+
+    /// 404.
+    ///
+    /// ```
+    /// assert_eq(turnip.Error.not_found("x").status.code, 404)
+    /// ```
+    fn not_found(detail: str): Error {
+        Error.of(Status.NOT_FOUND, "not_found", "Not Found", detail)
+    }
+
+    /// 409.
+    ///
+    /// ```
+    /// assert_eq(turnip.Error.conflict("x").status.code, 409)
+    /// ```
+    fn conflict(detail: str): Error {
+        Error.of(Status.CONFLICT, "conflict", "Conflict", detail)
+    }
+
+    /// 422 with the wrong fields.
+    ///
+    /// ```
+    /// let e = turnip.Error.unprocessable([turnip.FieldError.new("/a", "range", "too big")].to_list())
+    /// assert_eq(e.fields.len(), 1)
+    /// ```
+    fn unprocessable(fields: List<FieldError>): Error {
+        let mut e = Error.of(Status.UNPROCESSABLE, "validation_failed", "Validation failed", "")
+        e.fields = fields
+        e
+    }
+
+    /// 500 with a private cause, which clients do not see outside `dev`.
+    ///
+    /// ```
+    /// let e = turnip.Error.internal("disk full")
+    /// assert_eq(e.detail.len(), 0)
+    /// ```
+    fn internal(cause: str): Error {
+        let mut e = Error.of(Status.INTERNAL, "internal", "Internal Server Error", "")
+        e.cause = Option.Some(cause.to_string())
+        e
+    }
+
+    /// The same error with a detail for the client.
+    ///
+    /// ```
+    /// assert_eq(turnip.Error.not_found("").with_detail("gone").detail.as_str(), "gone")
+    /// ```
+    fn with_detail(self, detail: str): Error {
+        let mut e = self
+        e.detail = detail.to_string()
+        e
+    }
+
+    /// The same error with a response header, such as `Retry-After`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Error.unauthorized("").with_header("WWW-Authenticate", "Bearer").headers.len(), 1)
+    /// ```
+    fn with_header(self, name: str, value: str): Error {
+        let mut e = self
+        e.headers.push((name.to_string(), value.to_string()))
+        e
+    }
+
+    /// The same error marked as "what was asked for is not there", which `Option<E>` turns into `None`.
+    ///
+    /// ```
+    /// assert(turnip.Error.bad_request("no body").missing().absent)
+    /// ```
+    fn missing(self): Error {
+        let mut e = self
+        e.absent = true
+        e
+    }
+
+    /// The Problem Details document (`application/problem+json`). `dev` adds the cause.
+    ///
+    /// ```
+    /// let body = turnip.Error.not_found("no user 7").problem_json(false, "")
+    /// assert(body.contains("\"status\":404"))
+    /// assert(!turnip.Error.internal("secret").problem_json(false, "").contains("secret"))
+    /// ```
+    fn problem_json(&self, dev: bool, request_id: str): String {
+        let mut out = String.new()
+        out.push_str("{{\"type\":\"about:blank\",\"title\":")
+        json_string(&mut out, self.title.as_str())
+        out.push_str(format(",\"status\":{},\"code\":", self.status.code).as_str())
+        json_string(&mut out, self.code.as_str())
+        if self.detail.len() > 0 {
+            out.push_str(",\"detail\":")
+            json_string(&mut out, self.detail.as_str())
+        }
+        if request_id.len() > 0 {
+            out.push_str(",\"request_id\":")
+            json_string(&mut out, request_id)
+        }
+        if self.fields.len() > 0 {
+            out.push_str(",\"errors\":[")
+            for i in 0..self.fields.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                let field = &self.fields[i]
+                out.push_str("{{\"pointer\":")
+                json_string(&mut out, field.pointer.as_str())
+                out.push_str(",\"code\":")
+                json_string(&mut out, field.code.as_str())
+                out.push_str(",\"message\":")
+                json_string(&mut out, field.message.as_str())
+                out.push('}')
+            }
+            out.push(']')
+        }
+        if dev {
+            if let Option.Some(cause) = self.cause {
+                out.push_str(",\"cause\":")
+                json_string(&mut out, cause.as_str())
+            }
+        }
+        out.push('}')
+        out
+    }
+
+    /// The HTML page for a client that prefers HTML. `dev` adds the cause.
+    ///
+    /// ```
+    /// assert(turnip.Error.not_found("<b>").problem_html(false, "").contains("&lt;b&gt;"))
+    /// ```
+    fn problem_html(&self, dev: bool, request_id: str): String {
+        let mut out = String.new()
+        out.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>")
+        html_text(&mut out, self.title.as_str())
+        out.push_str("</title></head><body><h1>")
+        out.push_str(format("{} ", self.status.code).as_str())
+        html_text(&mut out, self.title.as_str())
+        out.push_str("</h1>")
+        if self.detail.len() > 0 {
+            out.push_str("<p>")
+            html_text(&mut out, self.detail.as_str())
+            out.push_str("</p>")
+        }
+        for field in self.fields.iter() {
+            out.push_str("<p>")
+            html_text(&mut out, field.pointer.as_str())
+            out.push_str(": ")
+            html_text(&mut out, field.message.as_str())
+            out.push_str("</p>")
+        }
+        if dev {
+            if let Option.Some(cause) = self.cause {
+                out.push_str("<pre>")
+                html_text(&mut out, cause.as_str())
+                out.push_str("</pre>")
+            }
+        }
+        if request_id.len() > 0 {
+            out.push_str("<p><small>")
+            html_text(&mut out, request_id)
+            out.push_str("</small></p>")
+        }
+        out.push_str("</body></html>")
+        out
+    }
+}
+
+/// Appends `text` as a JSON string.
+///
+/// ```
+/// let mut out = String.new()
+/// turnip.json_string(&mut out, "a\"b\n")
+/// assert_eq(out.as_str(), "\"a\\\"b\\n\"")
+/// ```
+fn json_string(out: &mut String, text: str) {
+    out.push('"')
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            else => {
+                let code = c as u32
+                if code < 32 {
+                    out.push_str("\\u00")
+                    let digits = "0123456789abcdef"
+                    out.push_str(digits[(code / 16) as usize..(code / 16) as usize + 1])
+                    out.push_str(digits[(code % 16) as usize..(code % 16) as usize + 1])
+                } else {
+                    out.push(c)
+                }
+            }
+        }
+    }
+    out.push('"')
+}
+
+/// Appends `text` escaped for HTML.
+///
+/// ```
+/// let mut out = String.new()
+/// turnip.html_text(&mut out, "<a href='x'>&")
+/// assert_eq(out.as_str(), "&lt;a href=&#39;x&#39;&gt;&amp;")
+/// ```
+fn html_text(out: &mut String, text: str) {
+    for c in text.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            else => out.push(c),
+        }
+    }
+}
+
+Error : Display {
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str(self.title.as_str())
+        if self.detail.len() > 0 {
+            f.write_str(": ")
+            f.write_str(self.detail.as_str())
+        }
+        if let Option.Some(cause) = self.cause {
+            f.write_str(" (")
+            f.write_str(cause.as_str())
+            f.write_str(")")
+        }
+    }
+}
+
+Error : anyerror.Error {}
+
+/// Turns a value into an `Error`: what `Result<T, E>` handlers answer with. Implement it for your own error types, or
+/// convert them with `From` so that `?` works.
+///
+/// ```
+/// struct Full {}
+/// Full : turnip.IntoError {
+///     fn into_error(self): turnip.Error {
+///         turnip.Error.new(turnip.Status.SERVICE_UNAVAILABLE, "full", "The queue is full")
+///     }
+/// }
+/// assert_eq(Full {}.into_error().status.code, 503)
+/// ```
+interface IntoError {
+    fn into_error(self): Error
+}
+
+Error : IntoError {
+    fn into_error(self): Error {
+        self
+    }
+}
+
+Error : From<HttpError> {
+    fn from(value: HttpError): Error {
+        match value {
+            HttpError.BodyTooLarge { limit } => Error
+                .new(Status.PAYLOAD_TOO_LARGE, "body_too_large", "Payload Too Large")
+                .with_detail(format("the body is larger than {} bytes", limit).as_str()),
+            else => Error.bad_request(format("{}", value).as_str()),
+        }
+    }
+}
+
+Error : From<IoError> {
+    fn from(value: IoError): Error {
+        Error.internal(format("{}", value).as_str())
+    }
+}
+
+Error : From<DeError> {
+    fn from(value: DeError): Error {
+        Error.bad_request(format("{}", value).as_str())
+    }
+}
+
+Error : From<DbError> {
+    fn from(value: DbError): Error {
+        match value {
+            DbError.NoRows => Error.not_found("no such record"),
+            else => Error.internal(format("{}", value).as_str()),
+        }
+    }
+}
+
+Error : From<AnyError> {
+    fn from(value: AnyError): Error {
+        Error.internal(format("{}", value).as_str())
+    }
+}
+
+HttpError : IntoError {
+    fn into_error(self): Error {
+        Error.from(self)
+    }
+}
+
+IoError : IntoError {
+    fn into_error(self): Error {
+        Error.from(self)
+    }
+}
+
+DeError : IntoError {
+    fn into_error(self): Error {
+        Error.from(self)
+    }
+}
+
+DbError : IntoError {
+    fn into_error(self): Error {
+        Error.from(self)
+    }
+}
+
+AnyError : IntoError {
+    fn into_error(self): Error {
+        Error.from(self)
+    }
+}
+
+Error : IntoResponse {
+    fn to_response(self): Response {
+        Response.from_error(self)
+    }
+}

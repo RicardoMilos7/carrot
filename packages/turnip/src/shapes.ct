@@ -1,0 +1,627 @@
+// Marker interfaces that let generic code take apart `Option`, `Result`, `List`, and the other containers, and
+// `Schema`: the description of a type that route metadata carries (for OpenAPI). Schemas follow what the serialization
+// framework writes and reads (spec/serialization.md, SER8 and SER17).
+
+use std.reflect.TypeKind
+use std.serialize.{
+    content,
+    default,
+    flatten,
+    rename,
+    rename_all,
+    skip,
+    skip_deserializing,
+    skip_serializing,
+    skip_serializing_if,
+    tag,
+    transparent,
+    untagged,
+}
+
+use datetime.{Date, DateTime}
+use uuid.Uuid
+
+use shapes_names.{Direction, field_wire_name, payload_name, variant_wire_name}
+use validate.Validate
+use validate_engine.schema_rules
+
+/// `Option<T>`, seen from generic code.
+///
+/// ```
+/// let wrapped = Option<i32>.wrap(Option.Some(1))
+/// assert_eq(wrapped, Option.Some(1))
+/// assert_eq(wrapped.open(), Option.Some(1))
+/// ```
+interface IsOption {
+    type Inner
+
+    /// The `Option` itself.
+    ///
+    /// ```
+    /// assert(Option<u8>.wrap(Option.None).is_none())
+    /// ```
+    fn wrap(value: Option<Self.Inner>): Self
+
+    /// The `Option` itself.
+    ///
+    /// ```
+    /// assert_eq(Option.Some(2).open(), Option.Some(2))
+    /// ```
+    fn open(self): Option<Self.Inner>
+}
+
+Option<T> : IsOption {
+    type Inner = T
+
+    fn wrap(value: Option<T>): Option<T> {
+        value
+    }
+
+    fn open(self): Option<T> {
+        self
+    }
+}
+
+/// `Result<T, E>`, seen from generic code.
+///
+/// ```
+/// let wrapped = Result<i32, String>.wrap(Result.Ok(1))
+/// assert(wrapped.open().is_ok())
+/// ```
+interface IsResult {
+    type Value
+    type Failure
+
+    /// The `Result` itself.
+    ///
+    /// ```
+    /// assert(Result<u8, u8>.wrap(Result.Err(1)).is_err())
+    /// ```
+    fn wrap(value: Result<Self.Value, Self.Failure>): Self
+
+    /// The `Result` itself.
+    ///
+    /// ```
+    /// let r: Result<u8, u8> = Result.Ok(1)
+    /// assert(r.open().is_ok())
+    /// ```
+    fn open(self): Result<Self.Value, Self.Failure>
+}
+
+Result<T, E> : IsResult {
+    type Value = T
+    type Failure = E
+
+    fn wrap(value: Result<T, E>): Result<T, E> {
+        value
+    }
+
+    fn open(self): Result<T, E> {
+        self
+    }
+}
+
+/// `List<T>`, seen from generic code.
+///
+/// ```
+/// use turnip.Sequence
+/// fn name_of<T>(): String { T.name.to_string() }
+/// fn item_of<L: Sequence>(): String { name_of<L.Item>() }
+/// assert_eq(item_of<List<u8>>().as_str(), "u8")
+/// ```
+interface Sequence {
+    type Item
+}
+
+List<T> : Sequence {
+    type Item = T
+}
+
+// A `Set<T>` is written as a sequence of distinct items.
+priv interface IsSet {
+    type Item
+}
+
+Set<T> : IsSet {
+    type Item = T
+}
+
+// A `Map<String, V>` is written as an object with any keys.
+priv interface IsMap {
+    type Value
+}
+
+Map<String, V> : IsMap {
+    type Value = V
+}
+
+// A `Heap<T>` or a `Shared<T>` looks like its content.
+priv interface IsBoxed {
+    type Inner
+}
+
+Shared<T> : IsBoxed {
+    type Inner = T
+}
+
+/// The kind of a described value, as JSON would see it.
+///
+/// ```
+/// assert_eq(turnip.schema_of<u8>().kind, turnip.SchemaKind.Integer)
+/// ```
+enum SchemaKind : Copy, Clone, Eq, Debug {
+    Any,
+    Null,
+    Boolean,
+    Integer,
+    Number,
+    String,
+    Binary,
+    Array,
+    Object,
+}
+
+/// The shape of a type: what OpenAPI turns into a JSON schema.
+///
+/// ```
+/// struct P { id: u64, tags: List<String>, note: Option<String> }
+/// let s = turnip.schema_of<P>()
+/// assert_eq(s.fields.len(), 3)
+/// assert_eq(s.required.len(), 2)
+/// assert(s.field("note").unwrap().nullable)
+/// ```
+struct Schema : Clone, Debug {
+    kind: SchemaKind,
+    // A refinement such as `u64`, `f32`, or `uuid`.
+    format: String,
+    // The type's name, for a component of its own.
+    type_name: String,
+    // The type's identity (module path), set for user structs and enums.
+    path: String,
+    nullable: bool,
+    // The element of an array (at most one).
+    items: List<Schema>,
+    // The fields of an object, in declaration order.
+    fields: List<(String, Schema)>,
+    required: List<String>,
+    description: String,
+    // JSON Schema keywords with their values as JSON text, such as `("minLength", "3")`.
+    keywords: List<(String, String)>,
+    // The text of a `pattern` keyword, compiled once when the app is built.
+    patterns: List<String>,
+    // The values of a string enum.
+    values: List<String>,
+    // The alternatives of an enum with data (`oneOf`).
+    variants: List<Schema>,
+    // The values of a map with any keys (at most one).
+    additional: List<Schema>,
+    // The items of a tuple, in order.
+    prefix: List<Schema>,
+    // Stands for the named type written elsewhere in the same tree (recursion).
+    recursive: bool,
+    // The type implements `Validate`, so a value can be rejected.
+    validated: bool,
+}
+
+Schema {
+    /// A schema of one kind.
+    ///
+    /// ```
+    /// assert_eq(turnip.Schema.of(turnip.SchemaKind.Boolean).kind, turnip.SchemaKind.Boolean)
+    /// ```
+    fn of(kind: SchemaKind): Schema {
+        Schema {
+            kind,
+            format: String.new(),
+            type_name: String.new(),
+            path: String.new(),
+            nullable: false,
+            items: List<Schema>.new(),
+            fields: List<(String, Schema)>.new(),
+            required: List<String>.new(),
+            description: String.new(),
+            keywords: List<(String, String)>.new(),
+            patterns: List<String>.new(),
+            values: List<String>.new(),
+            variants: List<Schema>.new(),
+            additional: List<Schema>.new(),
+            prefix: List<Schema>.new(),
+            recursive: false,
+            validated: false,
+        }
+    }
+
+    /// Text.
+    ///
+    /// ```
+    /// assert_eq(turnip.Schema.string().kind, turnip.SchemaKind.String)
+    /// ```
+    fn string(): Schema {
+        Schema.of(SchemaKind.String)
+    }
+
+    /// Raw bytes.
+    ///
+    /// ```
+    /// assert_eq(turnip.Schema.binary().kind, turnip.SchemaKind.Binary)
+    /// ```
+    fn binary(): Schema {
+        Schema.of(SchemaKind.Binary)
+    }
+
+    /// The same schema with a `format`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Schema.string().with_format("uuid").format.as_str(), "uuid")
+    /// ```
+    fn with_format(self, format: str): Schema {
+        let mut s = self
+        s.format = format.to_string()
+        s
+    }
+
+    /// The schema of the field `name` of an object.
+    ///
+    /// ```
+    /// assert(turnip.Schema.string().field("a").is_none())
+    /// ```
+    fn field(&self, name: str): Option<Schema> {
+        for (field, schema) in self.fields.iter() {
+            if field.as_str() == name {
+                return Option.Some(schema.clone())
+            }
+        }
+        Option.None
+    }
+
+    /// Adds one JSON Schema keyword; `value` is JSON text.
+    ///
+    /// ```
+    /// let mut s = turnip.Schema.string()
+    /// s.keyword("minLength", "3")
+    /// assert_eq(s.keywords.len(), 1)
+    /// ```
+    fn keyword(&mut self, name: str, value: str) {
+        self.keywords.push((name.to_string(), value.to_string()))
+    }
+
+    /// Whether anything in this schema can be rejected by validation.
+    ///
+    /// ```
+    /// assert(!turnip.schema_of<u8>().can_reject())
+    /// ```
+    fn can_reject(&self): bool {
+        if self.validated {
+            return true
+        }
+        for (_, field) in self.fields.iter() {
+            if field.can_reject() {
+                return true
+            }
+        }
+        for inner in self.items.iter() {
+            if inner.can_reject() {
+                return true
+            }
+        }
+        for inner in self.additional.iter() {
+            if inner.can_reject() {
+                return true
+            }
+        }
+        false
+    }
+}
+
+/// A type that describes itself. Without it `schema_of` reflects over the type: structs become objects, `Option` fields
+/// are optional, `List` is an array. Implement it for a type whose serialization is written by hand.
+///
+/// ```
+/// struct Id { raw: u64 }
+/// Id : turnip.Describe {
+///     fn schema(): turnip.Schema {
+///         turnip.Schema.string().with_format("id")
+///     }
+/// }
+/// assert_eq(turnip.schema_of<Id>().format.as_str(), "id")
+/// ```
+interface Describe {
+    fn schema(): Schema
+}
+
+Uuid : Describe {
+    fn schema(): Schema {
+        Schema.string().with_format("uuid")
+    }
+}
+
+DateTime : Describe {
+    fn schema(): Schema {
+        Schema.string().with_format("date-time")
+    }
+}
+
+Date : Describe {
+    fn schema(): Schema {
+        Schema.string().with_format("date")
+    }
+}
+
+/// The schema of a value of `T` that is read (a request). Recursion stops at a type already open.
+///
+/// ```
+/// assert_eq(turnip.schema_of<List<bool>>().kind, turnip.SchemaKind.Array)
+/// ```
+fn schema_of<T>(): Schema {
+    let mut open = List<String>.new()
+    schema_in<T>(Direction.Request, &mut open)
+}
+
+/// The schema of a value of `T` that is written (a response): names, skipped fields, and required fields follow what
+/// serialization does.
+///
+/// ```
+/// use std.serialize.{Serialize, rename_serialize}
+/// struct P : Serialize { #[rename_serialize("years")] age: u8 }
+/// assert(turnip.response_schema_of<P>().field("years").is_some())
+/// ```
+fn response_schema_of<T>(): Schema {
+    let mut open = List<String>.new()
+    schema_in<T>(Direction.Response, &mut open)
+}
+
+priv fn schema_in<T>(direction: Direction, open: &mut List<String>): Schema {
+    if implements<T, Describe>() {
+        T.schema()
+    } else if implements<T, IsOption>() {
+        let mut s = schema_in<T.Inner>(direction, open)
+        s.nullable = true
+        s
+    } else if implements<T, IsBoxed>() {
+        schema_in<T.Inner>(direction, open)
+    } else if implements<T, Sequence>() {
+        let mut s = Schema.of(SchemaKind.Array)
+        s.items.push(schema_in<T.Item>(direction, open))
+        s
+    } else if implements<T, IsSet>() {
+        let mut s = Schema.of(SchemaKind.Array)
+        s.items.push(schema_in<T.Item>(direction, open))
+        s.keyword("uniqueItems", "true")
+        s
+    } else if implements<T, IsMap>() {
+        let mut s = Schema.of(SchemaKind.Object)
+        s.additional.push(schema_in<T.Value>(direction, open))
+        s
+    } else if T.kind == TypeKind.Int {
+        Schema.of(SchemaKind.Integer).with_format(T.name)
+    } else if T.kind == TypeKind.Float {
+        Schema.of(SchemaKind.Number).with_format(T.name)
+    } else if T.kind == TypeKind.Bool {
+        Schema.of(SchemaKind.Boolean)
+    } else if T.kind == TypeKind.Char {
+        let mut s = Schema.string()
+        s.keyword("minLength", "1")
+        s.keyword("maxLength", "1")
+        s
+    } else if T.kind == TypeKind.String || T.kind == TypeKind.Str {
+        Schema.string()
+    } else if T.kind == TypeKind.Unit {
+        Schema.of(SchemaKind.Null)
+    } else if T.kind == TypeKind.Tuple {
+        let mut s = Schema.of(SchemaKind.Array)
+        for f in T.fields {
+            s.prefix.push(schema_in<f.Type>(direction, open))
+        }
+        let count = format("{}", s.prefix.len())
+        s.keyword("minItems", count.as_str())
+        s.keyword("maxItems", count.as_str())
+        s
+    } else if T.kind == TypeKind.Array {
+        let mut s = Schema.of(SchemaKind.Array)
+        s.items.push(schema_in<T.Element>(direction, open))
+        let count = format("{}", T.len)
+        s.keyword("minItems", count.as_str())
+        s.keyword("maxItems", count.as_str())
+        s
+    } else if T.kind == TypeKind.Struct || T.kind == TypeKind.Enum {
+        let key = T.path.to_string()
+        if open.contains(&key) {
+            let mut s = Schema.of(SchemaKind.Object)
+            s.type_name = T.name.to_string()
+            s.path = key
+            s.recursive = true
+            s
+        } else {
+            open.push(key)
+            let mut s = if T.kind == TypeKind.Struct {
+                struct_schema<T>(direction, open)
+            } else {
+                enum_schema<T>(direction, open)
+            }
+            let _ = open.pop()
+            s.type_name = T.name.to_string()
+            s.path = T.path.to_string()
+            s.validated = implements<T, Validate>()
+            s
+        }
+    } else {
+        let mut s = Schema.of(SchemaKind.Any)
+        s.type_name = T.name.to_string()
+        s
+    }
+}
+
+priv fn struct_schema<T>(direction: Direction, open: &mut List<String>): Schema {
+    if T.has<transparent>() {
+        let mut only = Schema.of(SchemaKind.Any)
+        for f in T.fields {
+            if !f.has<skip>() {
+                only = schema_in<f.Type>(direction, open)
+            }
+        }
+        return only
+    }
+    let mut s = Schema.of(SchemaKind.Object)
+    for f in T.fields {
+        let skipped =
+            f.has<skip>()
+            || (direction == Direction.Request && f.has<skip_deserializing>())
+            || (direction == Direction.Response && f.has<skip_serializing>())
+        if !skipped {
+            let mut inner = schema_in<f.Type>(direction, open)
+            if f.has<flatten>() {
+                flatten_into(&mut s, inner)
+            } else {
+                let name = field_wire_name<T>(f, direction)
+                match f.doc {
+                    Option.Some(d) => inner.description = d,
+                    Option.None => {}
+                }
+                schema_rules<T>(f, &mut inner)
+                let needed = if direction == Direction.Request {
+                    !inner.nullable && !f.has<default>() && !T.has<default>()
+                } else {
+                    !f.has<skip_serializing_if>()
+                }
+                if needed {
+                    s.required.push(name.clone())
+                }
+                s.fields.push((name, inner))
+            }
+        }
+    }
+    s
+}
+
+priv fn flatten_into(out: &mut Schema, inner: Schema) {
+    for (name, schema) in inner.fields.iter() {
+        out.fields.push((name.clone(), schema.clone()))
+    }
+    for name in inner.required.iter() {
+        out.required.push(name.clone())
+    }
+    for extra in inner.additional.iter() {
+        out.additional.push(extra.clone())
+    }
+}
+
+// What a variant carries: an object for named fields, the value itself for one unnamed field, an array for more, and
+// nothing for a unit variant.
+priv struct Payload {
+    unit: bool,
+    body: Schema,
+}
+
+priv fn single(value: str): Schema {
+    let mut s = Schema.string()
+    s.values.push(value.to_string())
+    s
+}
+
+priv fn object_with(name: str, value: Schema): Schema {
+    let mut s = Schema.of(SchemaKind.Object)
+    s.required.push(name.to_string())
+    s.fields.push((name.to_string(), value))
+    s
+}
+
+priv fn enum_schema<T>(direction: Direction, open: &mut List<String>): Schema {
+    let mut all_unit = true
+    for v in T.variants {
+        if v.arity > 0 {
+            all_unit = false
+        }
+    }
+    let tagged = T.has<tag>()
+    let free = T.has<untagged>()
+    if all_unit && !tagged && !free {
+        let mut s = Schema.string()
+        for v in T.variants {
+            if !hidden_variant<T>(v, direction) {
+                s.values.push(variant_wire_name<T>(v, direction))
+            }
+        }
+        return s
+    }
+    let mut s = Schema.of(SchemaKind.Any)
+    for v in T.variants {
+        if !hidden_variant<T>(v, direction) {
+            let name = variant_wire_name<T>(v, direction)
+            let style = if v.has<rename_all>() { v.get<rename_all>().unwrap().style.to_string() } else { String.new() }
+            let mut payload = Payload { unit: v.arity == 0, body: Schema.of(SchemaKind.Null) }
+            let named = v.arity > 0 && !v.is_tuple
+            if named {
+                let mut object = Schema.of(SchemaKind.Object)
+                let mut positional = Schema.of(SchemaKind.Array)
+                for f in v.fields {
+                    let mut inner = schema_in<f.Type>(direction, open)
+                    let written = if f.has<rename>() { f.get<rename>().unwrap().name.to_string() } else { String.new() }
+                    let field = payload_name<T>(f.name.as_str(), written.as_str(), style.as_str())
+                    match f.doc {
+                        Option.Some(d) => inner.description = d,
+                        Option.None => {}
+                    }
+                    if !inner.nullable {
+                        object.required.push(field.clone())
+                    }
+                    positional.prefix.push(inner.clone())
+                    object.fields.push((field, inner))
+                }
+                // Externally tagged struct variants are written positionally (SER8).
+                payload.body = if tagged || free {
+                    object
+                } else if v.arity == 1 {
+                    object.fields[0].1.clone()
+                } else {
+                    let count = format("{}", positional.prefix.len())
+                    positional.keyword("minItems", count.as_str())
+                    positional.keyword("maxItems", count.as_str())
+                    positional
+                }
+            } else if v.arity > 0 {
+                let mut positional = Schema.of(SchemaKind.Array)
+                for f in v.fields {
+                    positional.prefix.push(schema_in<f.Type>(direction, open))
+                }
+                payload.body = if positional.prefix.len() == 1 {
+                    positional.prefix[0].clone()
+                } else {
+                    let count = format("{}", positional.prefix.len())
+                    positional.keyword("minItems", count.as_str())
+                    positional.keyword("maxItems", count.as_str())
+                    positional
+                }
+            }
+            let one = if tagged {
+                let key = T.get<tag>().unwrap().name
+                if T.has<content>() {
+                    let mut out = object_with(key, single(name.as_str()))
+                    if !payload.unit {
+                        let value_key = T.get<content>().unwrap().name
+                        out.required.push(value_key.to_string())
+                        out.fields.push((value_key.to_string(), payload.body.clone()))
+                    }
+                    out
+                } else {
+                    let mut out = object_with(key, single(name.as_str()))
+                    flatten_into(&mut out, payload.body.clone())
+                    out
+                }
+            } else if free {
+                payload.body.clone()
+            } else if payload.unit {
+                single(name.as_str())
+            } else {
+                object_with(name.as_str(), payload.body.clone())
+            }
+            s.variants.push(one)
+        }
+    }
+    s
+}
+
+priv fn hidden_variant<T>(v: VariantInfo, direction: Direction): bool {
+    v.has<skip>()
+        || (direction == Direction.Request && v.has<skip_deserializing>())
+        || (direction == Direction.Response && v.has<skip_serializing>())
+}

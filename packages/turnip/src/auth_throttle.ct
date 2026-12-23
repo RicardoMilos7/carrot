@@ -1,0 +1,226 @@
+// Login throttling (TN12): after too many wrong passwords for a key (account and address), further tries wait.
+
+use std.net.IpPrefix
+use std.sync.Mutex
+
+use client.client_info
+use clock.Clock
+use errors.Error
+use request.Request
+use statuses.Status
+
+// The most keys the table holds, and how many are dropped when all of them are in their window.
+priv const MAX_KEYS: usize = 10000
+priv const EVICTED: usize = 1000
+
+/// Slows password guessing. `attempt(req, name)` counts the tries of one name from one address and refuses past the
+/// limit, so a stranger's wrong guesses do not lock the owner out. Tries of one name from all addresses together have
+/// a much higher count, past which each try only waits: it never refuses. The table holds at most 10000 keys.
+///
+/// A try is counted before the password is checked, so tries running at the same time cannot all pass the limit.
+/// Normalize `name` (case, spaces) as the account lookup does. An IPv6 address counts as its /64.
+///
+/// ```
+/// use turnip.{Clock, LoginThrottle, Request}
+/// let clock = Clock.manual(0)
+/// let throttle = LoginThrottle.new(2, 60).clock(clock.clone())
+/// let req = Request.test("POST", "/login", [])
+/// assert(throttle.attempt(&req, "bob").is_ok())
+/// assert(throttle.attempt(&req, "bob").is_ok())
+/// assert_eq(throttle.attempt(&req, "bob").unwrap_err().status.code, 429)
+/// assert(throttle.attempt(&req, "alice").is_ok())
+/// clock.advance(60000)
+/// assert(throttle.attempt(&req, "bob").is_ok())
+/// ```
+struct LoginThrottle : Clone {
+    priv max: u32,
+    priv window_secs: i64,
+    priv clock: Clock,
+    // Past this many tries of one name, from anywhere, each try waits `delay`.
+    priv slow_after: u32,
+    priv delay: Duration,
+    // Tries and when the window of each key ends.
+    priv table: Shared<Mutex<Map<String, (u32, i64)>>>,
+}
+
+// Makes room for one more key: the expired go first, then those with the fewest tries, soonest to expire first.
+priv fn make_room(m: &mut Map<String, (u32, i64)>, now: i64) {
+    if m.len() < MAX_KEYS {
+        return
+    }
+    m.retain(|_k: &String, v: &(u32, i64)|: bool { v.1 > now })
+    if m.len() < MAX_KEYS {
+        return
+    }
+    let mut order = List<(u32, i64)>.new()
+    for (_, v) in m.iter() {
+        order.push((v.0, v.1))
+    }
+    order.sort()
+    let cut = order[EVICTED - 1]
+    let mut left = EVICTED
+    m.retain(|_k: &String, v: &(u32, i64)|: bool {
+        let go = left > 0 && (v.0 < cut.0 || (v.0 == cut.0 && v.1 <= cut.1))
+        if go {
+            left = left - 1
+        }
+        !go
+    })
+}
+
+// One name from one address. A /64 is what one IPv6 subscriber holds.
+priv fn pair_key(req: &Request, name: str): String {
+    let ip = client_info(req).ip
+    let address = if ip.contains(":") && !ip.contains(".") {
+        match IpPrefix.parse_normalized(format("{}/64", ip).as_str()) {
+            Option.Some(network) => network.to_text(),
+            Option.None => ip,
+        }
+    } else {
+        ip
+    }
+    format("{}\0{}", address, name)
+}
+
+LoginThrottle {
+    /// At most `max` tries per name and address in `window_secs`. After 20 times as many (at least 100) for one name
+    /// from anywhere, each try for it waits a second.
+    ///
+    /// ```
+    /// let _ = turnip.LoginThrottle.new(5, 900)
+    /// ```
+    fn new(max: u32, window_secs: i64): LoginThrottle {
+        LoginThrottle {
+            max,
+            window_secs,
+            clock: Clock.system(),
+            slow_after: if max > 5 { max * 20 } else { 100 },
+            delay: Duration.from_secs(1),
+            table: Shared.new(Mutex.new(Map<String, (u32, i64)>.new())),
+        }
+    }
+
+    /// The clock the window is measured with.
+    ///
+    /// ```
+    /// let _ = turnip.LoginThrottle.new(5, 900).clock(turnip.Clock.manual(0))
+    /// ```
+    fn clock(self, clock: Clock): LoginThrottle {
+        let mut t = self
+        t.clock = clock
+        t
+    }
+
+    /// Once a name has had `after` tries in the window, from any addresses, each further try waits `delay`.
+    ///
+    /// ```
+    /// let _ = turnip.LoginThrottle.new(5, 900).slow_down(50, Duration.from_millis(500))
+    /// ```
+    fn slow_down(self, after: u32, delay: Duration): LoginThrottle {
+        let mut t = self
+        t.slow_after = after
+        t.delay = delay
+        t
+    }
+
+    /// Counts a try for `name` from the caller's address (`client_info`, so behind a trusted proxy the client's) and
+    /// answers `Ok` if it may go on, else 429 with `Retry-After`. Waits first if the name is being tried from many
+    /// places. Call it before checking the password, and `succeeded` when the password was right.
+    ///
+    /// ```
+    /// let t = turnip.LoginThrottle.new(1, 60)
+    /// let req = turnip.Request.test("POST", "/login", [])
+    /// assert(t.attempt(&req, "bob").is_ok())
+    /// assert(t.attempt(&req, "bob").is_err())
+    /// ```
+    fn attempt(&self, req: &Request, name: str): Result<(), Error> {
+        self.attempt_key(pair_key(req, name).as_str())?
+        let total = self.count(format("n\0{}", name), u32.MAX).unwrap_or(0)
+        if total > self.slow_after {
+            sleep(self.delay)
+        }
+        Result.Ok(())
+    }
+
+    /// Clears the count of this name and address after a right password. The count for the name alone only slows, and
+    /// runs out with its window.
+    ///
+    /// ```
+    /// let t = turnip.LoginThrottle.new(1, 60)
+    /// let req = turnip.Request.test("POST", "/login", [])
+    /// let _ = t.attempt(&req, "bob")
+    /// t.succeeded(&req, "bob")
+    /// assert(t.attempt(&req, "bob").is_ok())
+    /// ```
+    fn succeeded(&self, req: &Request, name: str) {
+        self.succeeded_key(pair_key(req, name).as_str())
+    }
+
+    // Counts a try for `key`: the new count, or the seconds to wait when it has had `max`.
+    priv fn count(&self, key: String, max: u32): Result<u32, i64> {
+        let now = self.clock.now_secs()
+        let window = self.window_secs
+        let found = self.table.get().lock(|m|: (u32, i64) {
+                let (count, until) = match m.get(&key) {
+                    Option.Some(v) => if v.1 > now { (v.0, v.1) } else { (0, now + window) }
+                    Option.None => (0, now + window),
+                }
+                if count >= max {
+                    return (0, until - now)
+                }
+                if !m.contains_key(&key) {
+                    make_room(m, now)
+                }
+                m.insert(key.clone(), (count + 1, until))
+                (count + 1, 0)
+            })
+        if found.1 == 0 {
+            Result.Ok(found.0)
+        } else {
+            Result.Err(found.1)
+        }
+    }
+
+    /// Counts a try for any key, `max` of them in the window: for limits that are not a login by name and address.
+    ///
+    /// ```
+    /// let t = turnip.LoginThrottle.new(1, 60)
+    /// assert(t.attempt_key("reset|a@b.test").is_ok())
+    /// assert(t.attempt_key("reset|a@b.test").is_err())
+    /// ```
+    fn attempt_key(&self, key: str): Result<(), Error> {
+        match self.count(format("k\0{}", key), self.max) {
+            Result.Ok(_) => Result.Ok(()),
+            Result.Err(wait) => Result.Err(
+                Error
+                    .new(Status.TOO_MANY_REQUESTS, "too_many_attempts", "Too Many Requests")
+                    .with_detail("too many failed attempts")
+                    .with_header("Retry-After", format("{}", wait).as_str()),
+            ),
+        }
+    }
+
+    /// Clears what `attempt_key` counted.
+    ///
+    /// ```
+    /// let t = turnip.LoginThrottle.new(1, 60)
+    /// let _ = t.attempt_key("k")
+    /// t.succeeded_key("k")
+    /// assert(t.attempt_key("k").is_ok())
+    /// ```
+    fn succeeded_key(&self, key: str) {
+        let owned = format("k\0{}", key)
+        self.table.get().lock(|m| {
+                let _ = m.remove(&owned)
+            })
+    }
+
+    /// How many keys are held.
+    ///
+    /// ```
+    /// assert_eq(turnip.LoginThrottle.new(1, 1).len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.table.get().lock(|m|: usize { m.len() })
+    }
+}

@@ -1,0 +1,661 @@
+// The cache (TN19): values by key with a time to live and tags, in memory or in Redis, with one loader per key.
+
+use std.atomic.{AtomicBool, AtomicI64}
+use std.marker.{Send, Sync}
+use std.serialize.{Deserialize, Serialize}
+use std.sync.Mutex
+
+use json
+
+use clock.Clock
+use errors.Error
+
+priv const SHARDS: usize = 16
+
+/// Where a `Cache` keeps its text values. A store that fails is reported and then treated as a miss.
+///
+/// ```
+/// use turnip.CacheBackend
+/// let store = turnip.MemoryCache.new(10, 1000, turnip.Clock.manual(0))
+/// store.store("k", "v", 1000, List<String>.new().as_slice()).unwrap()
+/// assert_eq(store.load("k").unwrap(), Option.Some("v".to_string()))
+/// ```
+interface CacheBackend {
+    /// The value of `key`, unless its time has passed.
+    ///
+    /// ```
+    /// use turnip.CacheBackend
+    /// assert(turnip.MemoryCache.new(1, 10, turnip.Clock.manual(0)).load("k").unwrap().is_none())
+    /// ```
+    fn load(&self, key: str): Result<Option<String>, String>
+
+    /// Keeps `value` for `ttl_ms` milliseconds under `key` and `tags`.
+    ///
+    /// ```
+    /// use turnip.CacheBackend
+    /// turnip.MemoryCache.new(1, 10, turnip.Clock.manual(0)).store("k", "v", 5, List<String>.new().as_slice()).unwrap()
+    /// ```
+    fn store(&self, key: str, value: str, ttl_ms: i64, tags: [String]): Result<(), String>
+
+    /// Forgets `key`; whether it was there.
+    ///
+    /// ```
+    /// use turnip.CacheBackend
+    /// assert(!turnip.MemoryCache.new(1, 10, turnip.Clock.manual(0)).remove("k").unwrap())
+    /// ```
+    fn remove(&self, key: str): Result<bool, String>
+
+    /// Forgets every key stored under `tag`; how many there were.
+    ///
+    /// ```
+    /// use turnip.CacheBackend
+    /// assert_eq(turnip.MemoryCache.new(1, 10, turnip.Clock.manual(0)).remove_tag("t").unwrap(), 0)
+    /// ```
+    fn remove_tag(&self, tag: str): Result<u64, String>
+
+    /// Forgets every key that starts with `prefix`; how many there were.
+    ///
+    /// ```
+    /// use turnip.CacheBackend
+    /// assert_eq(turnip.MemoryCache.new(1, 10, turnip.Clock.manual(0)).remove_prefix("p").unwrap(), 0)
+    /// ```
+    fn remove_prefix(&self, prefix: str): Result<u64, String>
+}
+
+priv struct Item {
+    value: String,
+    expires_ms: i64,
+    tags: List<String>,
+    used: u64,
+}
+
+priv struct Shard {
+    items: Map<String, Item>,
+    bytes: usize,
+    ticks: u64,
+}
+
+/// A cache in this process, bounded by entries and by the bytes of its keys and values. It is split into shards, each
+/// with its share of both bounds, and drops the least recently used entry of a full shard.
+///
+/// ```
+/// use turnip.CacheBackend
+/// let cache = turnip.MemoryCache.new(2, 100, turnip.Clock.manual(0))
+/// cache.store("a", "1", 1000, List<String>.new().as_slice()).unwrap()
+/// cache.store("b", "2", 1000, List<String>.new().as_slice()).unwrap()
+/// cache.store("c", "3", 1000, List<String>.new().as_slice()).unwrap()
+/// assert_eq(cache.len(), 2)
+/// ```
+struct MemoryCache {
+    priv shards: List<Mutex<Shard>>,
+    priv entries_each: usize,
+    priv bytes_each: usize,
+    priv clock: Clock,
+}
+
+unsafe MemoryCache : Send {}
+unsafe MemoryCache : Sync {}
+
+MemoryCache {
+    /// At most `max_entries` entries and `max_bytes` bytes, expiring by `clock`.
+    ///
+    /// ```
+    /// assert_eq(turnip.MemoryCache.new(100, 1000, turnip.Clock.system()).len(), 0)
+    /// ```
+    fn new(max_entries: usize, max_bytes: usize, clock: Clock): MemoryCache {
+        let count = if max_entries < SHARDS * 4 { 1 as usize } else { SHARDS }
+        let mut shards = List<Mutex<Shard>>.new()
+        for _ in 0..count {
+            shards.push(Mutex.new(Shard { items: Map<String, Item>.new(), bytes: 0, ticks: 0 }))
+        }
+        MemoryCache { shards, entries_each: max_entries / count, bytes_each: max_bytes / count, clock }
+    }
+
+    /// The number of entries, expired ones included until they are read or pushed out.
+    ///
+    /// ```
+    /// assert_eq(turnip.MemoryCache.new(1, 1, turnip.Clock.system()).len(), 0)
+    /// ```
+    fn len(&self): usize {
+        let mut n: usize = 0
+        for shard in self.shards.iter() {
+            n += shard.lock(|s|: usize { s.items.len() })
+        }
+        n
+    }
+
+    priv fn shard_of(&self, key: str): usize {
+        let mut h: u64 = 1469598103934665603
+        for b in key.bytes() {
+            h = h.wrapping_add(b as u64).wrapping_mul(1099511628211)
+        }
+        (h % self.shards.len() as u64) as usize
+    }
+
+    priv fn drop_matching(&self, needle: &String, by_tag: bool): u64 {
+        let mut removed: u64 = 0
+        for shard in self.shards.iter() {
+            removed += shard.lock(|s|: u64 {
+                let mut keys = List<String>.new()
+                for (key, item) in s.items.iter() {
+                    let hit = if by_tag { item.tags.contains(needle) } else { key.starts_with(needle.as_str()) }
+                    if hit {
+                        keys.push((*key).clone())
+                    }
+                }
+                for key in keys.iter() {
+                    forget(s, &key)
+                }
+                keys.len() as u64
+            })
+        }
+        removed
+    }
+}
+
+priv fn forget(shard: &mut Shard, key: &String) {
+    if let Option.Some(old) = shard.items.remove(key) {
+        shard.bytes -= key.len() + old.value.len()
+    }
+}
+
+priv fn oldest(shard: &Shard): Option<String> {
+    let mut found: Option<String> = Option.None
+    let mut age = u64.MAX
+    for (key, item) in shard.items.iter() {
+        if item.used < age {
+            age = item.used
+            found = Option.Some((*key).clone())
+        }
+    }
+    found
+}
+
+MemoryCache : CacheBackend {
+    fn load(&self, key: str): Result<Option<String>, String> {
+        let now = self.clock.now_ms()
+        let name = key.to_string()
+        let found = self.shards[self.shard_of(key)].lock(|s|: Option<String> {
+                let expired = match s.items.get(&name) {
+                    Option.Some(item) => item.expires_ms <= now,
+                    Option.None => return Option.None,
+                }
+                if expired {
+                    forget(s, &name)
+                    return Option.None
+                }
+                s.ticks += 1
+                let ticks = s.ticks
+                match s.items.get_mut(&name) {
+                    Option.Some(item) => {
+                        item.used = ticks
+                        Option.Some(item.value.clone())
+                    }
+                    Option.None => Option.None,
+                }
+            })
+        Result.Ok(found)
+    }
+
+    fn store(&self, key: str, value: str, ttl_ms: i64, tags: [String]): Result<(), String> {
+        let size = key.len() + value.len()
+        if size > self.bytes_each || self.entries_each == 0 {
+            return Result.Ok(())
+        }
+        let expires_ms = self.clock.now_ms() + ttl_ms
+        let name = key.to_string()
+        let text = value.to_string()
+        let tags = tags.to_list()
+        let most = self.entries_each
+        let bytes = self.bytes_each
+        self.shards[self.shard_of(key)].lock(|s| {
+                forget(s, &name)
+                while s.items.len() >= most || s.bytes + size > bytes {
+                    let Option.Some(victim) = oldest(&*s) else {
+                        break
+                    }
+                    forget(s, &victim)
+                }
+                s.ticks += 1
+                s.bytes += size
+                let _ = s.items.insert(name, Item { value: text, expires_ms, tags, used: s.ticks })
+            })
+        Result.Ok(())
+    }
+
+    fn remove(&self, key: str): Result<bool, String> {
+        let name = key.to_string()
+        let had = self.shards[self.shard_of(key)].lock(|s|: bool {
+                let had = s.items.contains_key(&name)
+                forget(s, &name)
+                had
+            })
+        Result.Ok(had)
+    }
+
+    fn remove_tag(&self, tag: str): Result<u64, String> {
+        let tag = tag.to_string()
+        Result.Ok(self.drop_matching(&tag, true))
+    }
+
+    fn remove_prefix(&self, prefix: str): Result<u64, String> {
+        let prefix = prefix.to_string()
+        Result.Ok(self.drop_matching(&prefix, false))
+    }
+}
+
+priv fn no_tags(): List<String> {
+    List<String>.new()
+}
+
+priv struct BackendBox {
+    backend: any CacheBackend,
+}
+
+unsafe BackendBox : Send {}
+unsafe BackendBox : Sync {}
+
+// One load in progress. Its callers lock `outcome`; the first loads, and the others find what it got there: the
+// value's JSON, or its error.
+priv struct Flight {
+    id: i64,
+    outcome: Mutex<Option<Result<String, Error>>>,
+    // Set by an invalidation: what this flight loads may be older than it, so it is not kept.
+    dirty: AtomicBool,
+}
+
+unsafe Flight : Send {}
+unsafe Flight : Sync {}
+
+priv struct Flights {
+    next: AtomicI64,
+    loads: Mutex<Map<String, Shared<Flight>>>,
+    refreshes: Mutex<Map<String, Shared<Flight>>>,
+}
+
+unsafe Flights : Send {}
+unsafe Flights : Sync {}
+
+Flights {
+    priv fn start(&self): Shared<Flight> {
+        Shared.new(
+            Flight {
+                id: self.next.fetch_add(1),
+                outcome: Mutex.new(Option<Result<String, Error>>.None),
+                dirty: AtomicBool.new(false),
+            },
+        )
+    }
+}
+
+// The flight of `key` to wait for: the one in the air, unless an invalidation made it stale.
+priv fn join(flights: &Flights, key: str): Shared<Flight> {
+    let name = key.to_string()
+    flights.loads.lock(|m|: Shared<Flight> {
+        if let Option.Some(found) = m.get(&name) {
+            if !found.get().dirty.load() {
+                return (*found).clone()
+            }
+        }
+        let flight = flights.start()
+        let _ = m.insert(name, flight.clone())
+        flight
+    })
+}
+
+// Removes `key`'s flight, if it is still the one numbered `id`.
+priv fn land(map: &Mutex<Map<String, Shared<Flight>>>, key: str, id: i64) {
+    let name = key.to_string()
+    map.lock(|m| {
+        let mine = match m.get(&name) {
+            Option.Some(flight) => flight.get().id == id,
+            Option.None => false,
+        }
+        if mine {
+            let _ = m.remove(&name)
+        }
+    })
+}
+
+// Marks the flights of the keys that start with `prefix`, or of exactly `prefix`.
+priv fn mark(flights: &Flights, prefix: str, exact: bool) {
+    mark_in(&flights.loads, prefix, exact)
+    mark_in(&flights.refreshes, prefix, exact)
+}
+
+priv fn mark_in(map: &Mutex<Map<String, Shared<Flight>>>, prefix: str, exact: bool) {
+    let wanted = prefix.to_string()
+    map.lock(|m| {
+        for (key, flight) in m.iter() {
+            let hit = if exact { key.as_str() == wanted.as_str() } else { key.starts_with(wanted.as_str()) }
+            if hit {
+                flight.get().dirty.store(true)
+            }
+        }
+    })
+}
+
+/// Typed values over a `CacheBackend`, `Shared<Cache>` in the container (in memory, `cache.max_entries` 10000 and
+/// `cache.max_bytes` 64 MiB, unless provided). Values are kept as JSON. A failing store never fails a request: it is
+/// logged and reads as a miss.
+///
+/// ```
+/// let cache = turnip.Cache.memory(100, 10000, turnip.Clock.manual(0))
+/// cache.set<u32>("answer", &42, Duration.from_secs(60))
+/// assert_eq(cache.get<u32>("answer"), Option.Some(42))
+/// ```
+struct Cache : Clone {
+    priv backend: Shared<BackendBox>,
+    priv flights: Shared<Flights>,
+    priv clock: Clock,
+}
+
+Cache {
+    /// Over any backend; `clock` decides when `remember_stale` values are stale.
+    ///
+    /// ```
+    /// let store = turnip.MemoryCache.new(10, 100, turnip.Clock.system())
+    /// let _ = turnip.Cache.new(store, turnip.Clock.system())
+    /// ```
+    fn new<B: CacheBackend + Send + Sync>(backend: B, clock: Clock): Cache {
+        Cache {
+            backend: Shared.new(BackendBox { backend }),
+            flights: Shared.new(
+                Flights {
+                    next: AtomicI64.new(0),
+                    loads: Mutex.new(Map<String, Shared<Flight>>.new()),
+                    refreshes: Mutex.new(Map<String, Shared<Flight>>.new()),
+                },
+            ),
+            clock,
+        }
+    }
+
+    /// Over a `MemoryCache`.
+    ///
+    /// ```
+    /// assert(turnip.Cache.memory(1, 10, turnip.Clock.system()).get<u8>("x").is_none())
+    /// ```
+    fn memory(max_entries: usize, max_bytes: usize, clock: Clock): Cache {
+        let store = MemoryCache.new(max_entries, max_bytes, clock.clone())
+        Cache.new(store, clock)
+    }
+
+    // The value and the time it is fresh until.
+    priv fn entry<T: Deserialize>(&self, key: str): Option<(T, i64)> {
+        let text = match self.backend.get().backend.load(key) {
+            Result.Ok(Option.Some(t)) => t,
+            Result.Ok(Option.None) => return Option.None,
+            Result.Err(why) => {
+                eprintln("error: cache: {}", why)
+                return Option.None
+            }
+        }
+        let Option.Some(cut) = text.find('\n') else {
+            return Option.None
+        }
+        let Result.Ok(fresh) = i64.parse(text[0..cut]) else {
+            return Option.None
+        }
+        match json.from_str<T>(text[cut + 1..text.len()]) {
+            Result.Ok(value) => Option.Some((value, fresh)),
+            Result.Err(_) => Option.None,
+        }
+    }
+
+    // Stores `value` and gives its JSON, which is `None` when it does not serialize.
+    priv fn keep<T: Serialize>(
+        &self,
+        key: str,
+        value: &T,
+        fresh: Duration,
+        total: Duration,
+        tags: [String],
+    ): Option<String> {
+        let text = match json.to_string(value) {
+            Result.Ok(t) => t,
+            Result.Err(why) => {
+                eprintln("error: cache: `{}` does not serialize: {}", key, why)
+                return Option.None
+            }
+        }
+        let until = self.clock.now_ms() + fresh.as_millis() as i64
+        let stored = format("{}\n{}", until, text)
+        if let Result.Err(why) = self.backend
+            .get()
+            .backend
+            .store(key, stored.as_str(), total.as_millis() as i64, tags) {
+            eprintln("error: cache: {}", why)
+        }
+        Option.Some(text)
+    }
+
+    // `keep` for a loaded value: taken out again when an invalidation came while it was loading. The invalidation marks
+    // the flight before it removes, so one of the two removes it.
+    priv fn keep_loaded<T: Serialize>(
+        &self,
+        key: str,
+        value: &T,
+        fresh: Duration,
+        total: Duration,
+        flight: &Flight,
+    ): Option<String> {
+        let text = self.keep<T>(key, value, fresh, total, no_tags().as_slice())
+        if flight.dirty.load() {
+            self.discard(key)
+        }
+        text
+    }
+
+    priv fn discard(&self, key: str) {
+        if let Result.Err(why) = self.backend.get().backend.remove(key) {
+            eprintln("error: cache: {}", why)
+        }
+    }
+
+    /// The value of `key`.
+    ///
+    /// ```
+    /// assert(turnip.Cache.memory(1, 10, turnip.Clock.system()).get<u8>("x").is_none())
+    /// ```
+    fn get<T: Deserialize>(&self, key: str): Option<T> {
+        match self.entry<T>(key) {
+            Option.Some(found) => Option.Some(found.0),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Keeps `value` for `ttl`.
+    ///
+    /// ```
+    /// let cache = turnip.Cache.memory(10, 100, turnip.Clock.manual(0))
+    /// cache.set<bool>("on", &true, Duration.from_secs(1))
+    /// ```
+    fn set<T: Serialize>(&self, key: str, value: &T, ttl: Duration) {
+        mark(self.flights.get(), key, true)
+        let _ = self.keep<T>(key, value, ttl, ttl, no_tags().as_slice())
+    }
+
+    /// Keeps `value` for `ttl` under tags that `invalidate_tag` forgets together.
+    ///
+    /// ```
+    /// let cache = turnip.Cache.memory(10, 100, turnip.Clock.manual(0))
+    /// cache.set_tagged<u8>("a", &1, Duration.from_secs(9), ["users".to_string()].to_list())
+    /// cache.invalidate_tag("users")
+    /// assert(cache.get<u8>("a").is_none())
+    /// ```
+    fn set_tagged<T: Serialize>(&self, key: str, value: &T, ttl: Duration, tags: List<String>) {
+        mark(self.flights.get(), key, true)
+        let _ = self.keep<T>(key, value, ttl, ttl, tags.as_slice())
+    }
+
+    /// Forgets `key`.
+    ///
+    /// ```
+    /// turnip.Cache.memory(10, 100, turnip.Clock.manual(0)).remove("x")
+    /// ```
+    fn remove(&self, key: str) {
+        mark(self.flights.get(), key, true)
+        self.discard(key)
+    }
+
+    /// Forgets every value stored under `tag`.
+    ///
+    /// ```
+    /// turnip.Cache.memory(10, 100, turnip.Clock.manual(0)).invalidate_tag("users")
+    /// ```
+    fn invalidate_tag(&self, tag: str) {
+        // The tags of what is being loaded are not known, so nothing in the air is kept.
+        mark(self.flights.get(), "", false)
+        if let Result.Err(why) = self.backend.get().backend.remove_tag(tag) {
+            eprintln("error: cache: {}", why)
+        }
+    }
+
+    /// Forgets every key that starts with `prefix`.
+    ///
+    /// ```
+    /// turnip.Cache.memory(10, 100, turnip.Clock.manual(0)).invalidate_prefix("user:")
+    /// ```
+    fn invalidate_prefix(&self, prefix: str) {
+        mark(self.flights.get(), prefix, false)
+        if let Result.Err(why) = self.backend.get().backend.remove_prefix(prefix) {
+            eprintln("error: cache: {}", why)
+        }
+    }
+
+    /// The value of `key`, or what `load` gives, kept for `ttl`. While one caller loads a key, the others of it wait
+    /// and take its value or its error; an error is not kept, so the next request loads again. A value loaded while
+    /// the key was invalidated or set is given to those callers and not kept.
+    ///
+    /// ```
+    /// let cache = turnip.Cache.memory(10, 100, turnip.Clock.manual(0))
+    /// let v = cache.remember<u32>("k", Duration.from_secs(1), || { Result.Ok(5) })
+    /// assert_eq(v.unwrap(), 5)
+    /// ```
+    fn remember<T: Serialize + Deserialize>(
+        &self,
+        key: str,
+        ttl: Duration,
+        load: Fn(): Result<T, Error>,
+    ): Result<T, Error> {
+        if let Option.Some(found) = self.entry<T>(key) {
+            return Result.Ok(found.0)
+        }
+        self.load_once<T>(key, ttl, ttl, load)
+    }
+
+    /// `remember`, but for `stale` after `ttl` the old value is answered at once while one task loads the new one.
+    ///
+    /// ```
+    /// let clock = turnip.Clock.manual(0)
+    /// let cache = turnip.Cache.memory(10, 100, clock.clone())
+    /// let second = Duration.from_secs(1)
+    /// let v = cache.remember_stale<u32>("k", second, second, || { Result.Ok(1) })
+    /// clock.advance(1500)
+    /// let old = cache.remember_stale<u32>("k", second, second, || { Result.Ok(2) })
+    /// assert_eq((v.unwrap(), old.unwrap()), (1, 1))
+    /// ```
+    fn remember_stale<T: Serialize + Deserialize>(
+        &self,
+        key: str,
+        ttl: Duration,
+        stale: Duration,
+        load: Fn(): Result<T, Error>,
+    ): Result<T, Error> {
+        let total = Duration.from_millis(ttl.as_millis() + stale.as_millis())
+        match self.entry<T>(key) {
+            Option.Some(found) => {
+                let (value, fresh_until) = found
+                if self.clock.now_ms() >= fresh_until {
+                    self.refresh<T>(key, ttl, total, load)
+                }
+                Result.Ok(value)
+            }
+            Option.None => self.load_once<T>(key, ttl, total, load),
+        }
+    }
+
+    // Loads `key`, unless a caller already does, and then waits for what that one gets.
+    priv fn load_once<T: Serialize + Deserialize>(
+        &self,
+        key: str,
+        ttl: Duration,
+        total: Duration,
+        load: Fn(): Result<T, Error>,
+    ): Result<T, Error> {
+        let flight = join(self.flights.get(), key)
+        flight.get().outcome.lock(|held|: Result<T, Error> {
+                match *held {
+                    Option.Some(done) => match done {
+                        Result.Ok(text) => match json.from_str<T>(text.as_str()) {
+                            Result.Ok(value) => return Result.Ok(value),
+                            Result.Err(why) => return Result.Err(Error.internal(format("cache: {}", why).as_str())),
+                        }
+                        Result.Err(why) => return Result.Err(why.clone()),
+                    }
+                    Option.None => {}
+                }
+                if let Option.Some(found) = self.entry<T>(key) {
+                    return Result.Ok(found.0)
+                }
+                match load() {
+                    Result.Ok(value) => {
+                        let text = self.keep_loaded<T>(key, &value, ttl, total, flight.get())
+                        land(&self.flights.get().loads, key, flight.get().id)
+                        if let Option.Some(text) = text {
+                            *held = Option.Some(Result.Ok(text))
+                        }
+                        Result.Ok(value)
+                    }
+                    Result.Err(why) => {
+                        land(&self.flights.get().loads, key, flight.get().id)
+                        *held = Option.Some(Result.Err(why.clone()))
+                        Result.Err(why)
+                    }
+                }
+            })
+    }
+
+    // Loads `key` in another task, unless one already does.
+    priv fn refresh<T: Serialize + Deserialize>(
+        &self,
+        key: str,
+        ttl: Duration,
+        total: Duration,
+        load: Fn(): Result<T, Error>,
+    ) {
+        let name = key.to_string()
+        let flights = self.flights.get()
+        let claimed = flights.refreshes.lock(|m|: Option<Shared<Flight>> {
+            if m.contains_key(&name) {
+                return Option.None
+            }
+            let flight = flights.start()
+            let _ = m.insert(name, flight.clone())
+            Option.Some(flight)
+        })
+        let Option.Some(flight) = claimed else {
+            return
+        }
+        let me = (*self).clone()
+        let key = key.to_string()
+        let job = Shared.new(Refresh<T> { load })
+        let _ = spawn(|| {
+            match (job.get().load)() {
+                Result.Ok(value) => {
+                    let _ = me.keep_loaded<T>(key.as_str(), &value, ttl, total, flight.get())
+                }
+                Result.Err(why) => eprintln("error: cache refresh of `{}`: {}", key, why),
+            }
+            land(&me.flights.get().refreshes, key.as_str(), flight.get().id)
+        })
+    }
+}
+
+priv struct Refresh<T> {
+    load: Fn(): Result<T, Error>,
+}
+
+unsafe Refresh<T> : Send {}
+unsafe Refresh<T> : Sync {}

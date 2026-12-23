@@ -1,0 +1,88 @@
+//@ run
+//> a=1 b=2 c=3
+//> 6
+//> set 10
+//> assoc 7
+//> taken Calc
+//> total 15
+//> mixed 9
+//> 2 calls
+//> 42
+
+// `x.{m.name}(args)` and `Type.{m.name}(args)` call by a compile-time name, and `for p in m.params { ... }` among the
+// arguments stands for one argument per parameter (spec/reflection.md, RFL25).
+
+struct Calc {
+    n: i32,
+}
+
+Calc {
+    fn three(&self, a: i32, b: i32, c: i32): i32 {
+        println("a={} b={} c={}", a, b, c)
+        a + b + c
+    }
+
+    fn set(&mut self, n: i32) {
+        self.n = n
+    }
+
+    fn make(n: i32): Calc {
+        Calc { n }
+    }
+
+    fn take(self): String {
+        String.from("Calc")
+    }
+
+    fn sum(&self, values: &List<i32>, extra: &mut i32, more: i32): i32 {
+        let mut total = more
+        for v in values.iter() {
+            total += v
+        }
+        *extra = total
+        total
+    }
+
+    fn lead(&self, first: i32, second: i32, third: i32): i32 {
+        first + second + third
+    }
+
+    fn none(&self) {}
+}
+
+fn join(prefix: i32, a: i32, b: i32, c: i32): i32 {
+    prefix * 0 + a + b + c - 4
+}
+
+fn main() {
+    let mut calc = Calc { n: 0 }
+    for m in Calc.methods {
+        if m.name == "three" {
+            println("{}", calc.{m.name}(for p in m.params { p.index as i32 + 1 }))
+        } else if m.name == "set" {
+            calc.{m.name}(for p in m.params { 10 })
+            println("set {}", calc.n)
+        } else if m.name == "make" {
+            let made = Calc.{m.name}(for p in m.params { 7 })
+            println("assoc {}", made.n)
+        } else if m.name == "take" {
+            let other = Calc.make(1)
+            println("taken {}", other.{m.name}(for p in m.params { 0 }))
+        } else if m.name == "sum" {
+            let values: List<i32> = List.from([1, 2, 3])
+            let mut extra = 0
+            let total = calc.{m.name}(&values, &mut extra, 9)
+            println("total {}", total)
+        } else if m.name == "lead" {
+            println("mixed {}", join(1, for p in m.params { if p.name == "second" { 3 } else { 5 } }))
+        }
+    }
+    let mut calls = 0
+    for m in Calc.methods {
+        if m.name == "none" || m.name == "set" {
+            calls += 1
+        }
+    }
+    println("{} calls", calls)
+    println("{}", calc.{"lead"}(40, 1, 1))
+}

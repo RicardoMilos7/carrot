@@ -1,0 +1,15 @@
+//  names a parameter the path does not have
+use turnip.{App, Controller, get, post, routes}
+
+use turnip.path
+
+struct C : Controller {}
+
+C {
+    #[get("/users/:id")]
+    fn show(&self, #[path("uid")] id: i64) {}
+}
+
+fn main() {
+    let _ = App.new().controller<C>()
+}

@@ -1,0 +1,11 @@
+// The server `packages/http/tools/loadgen` measures against the bare `http` one (TN22): `GET /` answers
+// `Hello, World!` as text.
+//
+//     TURNIP_SERVER__PORT=8081 carrot run --release packages/turnip/tools/plaintext
+//     carrot run --release packages/http/tools/loadgen -- 127.0.0.1:8081 -c 64 -d 5
+
+use turnip.App
+
+fn main(): Result<()> {
+    App.new().set("server.max_requests_per_connection", "1000000000").get("/", || { "Hello, World!".to_string() }).run()
+}

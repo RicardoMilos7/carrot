@@ -1,0 +1,1405 @@
+// Files over HTTP (TN13): `StaticFiles` serves a directory or files built into the program, and `Download` sends one
+// file as an attachment. Both answer ranges and conditional requests.
+//
+// No path outside the root is ever served. A request path is refused when a segment could mean something other than a
+// plain name on any supported system, and what the file system resolves it to must still lie below the root.
+
+use std.hash.Hasher
+use std.marker.{Send, Sync}
+use std.reactor.run_blocking
+use std.rw.SeekFrom
+
+use http
+use mime
+
+use app.App
+use errors.Error
+use request.Request
+use response.{IntoResponse, Response}
+use route_meta.{Endpoint, RouteDef}
+use static_files_cache.{CachedEntry, CachedFile, FileCache, MAX_CACHED_FILE}
+use statuses.Status
+use view.Later
+
+// Bodies up to this size are read into memory; larger ones are sent in pieces of this size.
+priv const CHUNK: usize = 65536
+// More ranges than this are answered with the whole file.
+priv const MAX_RANGES: usize = 16
+priv const BOUNDARY: str = "turnip_byteranges_8c1f4a7e2b"
+priv const FOREVER: str = "public, max-age=31536000, immutable"
+
+priv struct Asset : Clone {
+    name: String,
+    data: Shared<List<u8>>,
+    tag: String,
+}
+
+/// Serves files below a directory, or files built into the program, at `App.assets` or as the fallback of a
+/// single-page application (`App.spa`).
+///
+/// Files are served with a strong `ETag`, `Last-Modified` (from a directory), conditional requests, byte ranges
+/// (one or several), and `HEAD`. A sibling `name.br`, `name.zst`, or `name.gz` is sent instead when the client takes
+/// that coding. A name with a hash in it (`app.3f9a1c2b.js`) is cached for ever; `index.html` and other pages are
+/// always revalidated. Names that start with `.`, symbolic links that leave the directory, and paths with `..`,
+/// backslashes, colons (drive letters and data streams), trailing dots or spaces, or Windows device names are 404.
+///
+/// ```
+/// use turnip.{App, StaticFiles, TestClient}
+/// let files = StaticFiles.embedded().file("app.css", "body {{}}")
+/// let client = TestClient.new(App.bare().assets("/assets", files))
+/// let _ = client.get("/assets/app.css").send().expect_text("body {{}}")
+/// let _ = client.get("/assets/.env").send().expect_status(404)
+/// ```
+struct StaticFiles : Clone {
+    priv dir: String,
+    priv root: String,
+    priv files: List<Asset>,
+    priv index_name: String,
+    priv fallback_name: String,
+    priv max_age_secs: u64,
+    priv hashed: bool,
+    priv cache: Shared<FileCache>,
+}
+
+unsafe StaticFiles : Send {}
+unsafe StaticFiles : Sync {}
+
+StaticFiles {
+    /// The files below `dir`. The directory must exist when this is called.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.dir("public")
+    /// ```
+    fn dir(dir: str): StaticFiles {
+        let mut out = StaticFiles.embedded()
+        out.dir = dir.to_string()
+        out.root = fs.canonicalize(dir) orelse String.new()
+        out
+    }
+
+    /// No files yet; add them with `file` and `bytes`.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.embedded().file("a.txt", "a")
+    /// ```
+    fn embedded(): StaticFiles {
+        StaticFiles {
+            dir: String.new(),
+            root: String.new(),
+            files: List<Asset>.new(),
+            index_name: "index.html".to_string(),
+            fallback_name: String.new(),
+            max_age_secs: 0,
+            hashed: false,
+            cache: Shared.new(FileCache.new(32 * 1024 * 1024, Duration.from_secs(1))),
+        }
+    }
+
+    /// Adds a text file, usually `embed("public/app.js")`. A name ending `.br`, `.zst`, or `.gz` is the compressed
+    /// form of the file without the suffix.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.embedded().file("js/app.js", "let a = 1")
+    /// ```
+    fn file(self, name: str, content: str): StaticFiles {
+        self.bytes(name, content.as_bytes())
+    }
+
+    /// Adds a file of any bytes.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.embedded().bytes("dot.gif", "GIF89a".as_bytes())
+    /// ```
+    fn bytes(self, name: str, content: [u8]): StaticFiles {
+        let mut out = self
+        let mut data = List<u8>.with_capacity(content.len())
+        data.extend_from_slice(content)
+        let mut hasher = Hasher.new()
+        for b in content {
+            hasher.write_u8(b)
+        }
+        let tag = format("{:x}-{:x}", content.len(), hasher.finish())
+        out.files.push(Asset { name: name.to_string(), data: Shared.new(data), tag })
+        out
+    }
+
+    /// The file a directory is answered with, `index.html` unless set; an empty name turns this off.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.embedded().index("home.html")
+    /// ```
+    fn index(self, name: str): StaticFiles {
+        let mut out = self
+        out.index_name = name.to_string()
+        out
+    }
+
+    /// For a single-page application: a `GET` for a path that is no file and has no extension is answered with this
+    /// file, so the application's own router sees the path. A missing `x.js` stays 404.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.dir("public").fallback_file("index.html")
+    /// ```
+    fn fallback_file(self, name: str): StaticFiles {
+        let mut out = self
+        out.fallback_name = name.to_string()
+        out
+    }
+
+    /// For a bundler's output: a file whose name carries a content hash (8 to 64 hex digits with both a letter and a
+    /// digit, between `.` or `-`, as in `app.3f9a1c2b.js`) is cached for ever. Off unless asked, since a name like
+    /// `report-20240101.csv` can change.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.embedded().hashed_names()
+    /// ```
+    fn hashed_names(self): StaticFiles {
+        let mut out = self
+        out.hashed = true
+        out
+    }
+
+    /// How long a file not cached for ever is fresh, 0 (revalidate each time) unless set.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.embedded().max_age(3600)
+    /// ```
+    fn max_age(self, seconds: u64): StaticFiles {
+        let mut out = self
+        out.max_age_secs = seconds
+        out
+    }
+
+    /// Keeps files of up to 64 KiB of the directory in memory, `bytes` in all (32 MiB unless set; 0 keeps none), and
+    /// drops the least recently used. A kept file is served without touching the disk until `revalidate_after` passed.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.dir("public").cache_bytes(8 * 1024 * 1024)
+    /// ```
+    fn cache_bytes(self, bytes: usize): StaticFiles {
+        let mut out = self
+        let every = out.cache.get().revalidate
+        out.cache = Shared.new(FileCache.new(bytes, every))
+        out
+    }
+
+    /// How long a kept file is served before the disk is asked whether it changed (1 second unless set; zero asks on
+    /// every request). A change is seen by the size and the modification time, which counts whole seconds.
+    ///
+    /// ```
+    /// let _ = turnip.StaticFiles.dir("public").revalidate_after(Duration.from_secs(5))
+    /// ```
+    fn revalidate_after(self, every: Duration): StaticFiles {
+        let mut out = self
+        let limit = out.cache.get().limit
+        out.cache = Shared.new(FileCache.new(limit, every))
+        out
+    }
+
+    // The number of files kept in memory and the bytes they are counted as.
+    fn __cache_usage(&self): (usize, usize) {
+        self.cache.get().usage()
+    }
+
+    /// `prefix/name?v=<version>` for a file this serves, or `None`. A request with that version is cached for ever.
+    ///
+    /// ```
+    /// let files = turnip.StaticFiles.embedded().file("a.css", "x")
+    /// assert(files.url_of("/assets", "a.css").unwrap().starts_with("/assets/a.css?v="))
+    /// assert(files.url_of("/assets", "b.css").is_none())
+    /// ```
+    fn url_of(&self, prefix: str, name: str): Option<String> {
+        let segments = plain_segments(name)?
+        let found = self.look(&segments, false).plain?
+        let mut out = prefix.to_string()
+        for segment in segments.iter() {
+            out.push('/')
+            out.push_str(url_encode(segment.as_str()).as_str())
+        }
+        Option.Some(format("{}?v={}", out, found.tag))
+    }
+
+    /// The answer to a request for `path`, a percent-decoded path below this set of files (`css/site.css`).
+    ///
+    /// ```
+    /// let files = turnip.StaticFiles.embedded().file("a.txt", "hi")
+    /// let req = turnip.Request.test("GET", "/a.txt", [])
+    /// assert_eq(files.serve(&req, "a.txt").status().code, 200)
+    /// assert_eq(files.serve(&req, "../a.txt").status().code, 404)
+    /// ```
+    fn serve(&self, req: &Request, path: str): Response {
+        if *req.method() != http.Method.Get && *req.method() != http.Method.Head {
+            return Response.from_error(Error.not_found("no such resource"))
+        }
+        match self.find(req, path) {
+            Option.Some(response) => response,
+            Option.None => {
+                if self.fallback_name.len() > 0 && !has_extension(path) {
+                    let mut name = List<String>.new()
+                    name.push(self.fallback_name.clone())
+                    if let Option.Some(found) = self.fetch(&name).plain {
+                        return respond(req, found, "no-cache".to_string(), Response.new(Status.OK), true)
+                    }
+                }
+                Response.from_error(Error.not_found("no such resource"))
+            }
+        }
+    }
+
+    priv fn find(&self, req: &Request, path: str): Option<Response> {
+        let mut segments = plain_segments(path)?
+        let mut looked = Option<Looked>.None
+        // A path that is empty or ends in `/` names a directory without asking.
+        let mut directory = true
+        if segments.len() > 0 && !path.ends_with("/") {
+            let seen = self.fetch(&segments)
+            directory = seen.directory
+            looked = Option.Some(seen)
+        }
+        if directory {
+            if self.index_name.len() == 0 {
+                return Option.None
+            }
+            segments.push(self.index_name.clone())
+            let seen = self.fetch(&segments)
+            if seen.plain.is_none() {
+                return Option.None
+            }
+            // Relative links of an index page need the address to end in `/`.
+            let at = req.path()
+            if !at.ends_with("/") && safe_path(at) {
+                return Option.Some(
+                    Response.new(Status.MOVED_PERMANENTLY).with_header("Location", format("{}/", at).as_str()),
+                )
+            }
+            looked = Option.Some(seen)
+        }
+        let mut looked = looked?
+        let found = looked.plain.take()?
+        let name = segments[segments.len() - 1].clone()
+        let versioned = req.query("v") == Option.Some(found.tag.clone())
+        let cache = if versioned || (self.hashed && has_hash(name.as_str())) {
+            FOREVER.to_string()
+        } else if name.ends_with(".html") {
+            "no-cache".to_string()
+        } else if self.max_age_secs > 0 {
+            format("public, max-age={}", self.max_age_secs)
+        } else {
+            "public, max-age=0, must-revalidate".to_string()
+        }
+        let mut response = Response.new(Status.OK)
+        let chosen = precompressed(req, name.as_str(), looked.siblings, &mut response)
+        let served = match chosen {
+            Option.Some(sibling) => sibling,
+            Option.None => found,
+        }
+        Option.Some(respond(req, served, cache, response, true))
+    }
+
+    // `look` with the compressed siblings, from memory when the files are small and already known.
+    priv fn fetch(&self, segments: &List<String>): Looked {
+        let cache = self.cache.get()
+        if cache.limit == 0 || self.root.len() == 0 {
+            return self.look(segments, true)
+        }
+        let key = joined_of(segments)
+        if let Option.Some(entry) = cache.get(&key) {
+            return looked_of(entry)
+        }
+        let mut looked = self.look(segments, true)
+        self.keep(key, &mut looked)
+        looked
+    }
+
+    // Reads and keeps what was found, when all of it is small, on disk, and spelled as the request spelled it.
+    priv fn keep(&self, key: String, looked: &mut Looked) {
+        if looked.directory || !looked.canonical {
+            return
+        }
+        let mut paths = List<String>.new()
+        let mut all = List<Option<Found>>.new()
+        all.push(looked.plain.take())
+        while looked.siblings.len() > 0 {
+            all.push(looked.siblings.remove(0))
+        }
+        let mut wanted = List<String>.new()
+        let mut fits = all[0].is_some()
+        for (i, entry) in all.iter().enumerate() {
+            paths.push(
+                if i == 0 {
+                    format("{}/{}", self.root, key)
+                } else {
+                    let (_, suffix) = CODINGS[i - 1]
+                    format("{}/{}{}", self.root, key, suffix)
+                },
+            )
+            let mut path = String.new()
+            if let Option.Some(found) = *entry {
+                match found.source {
+                    Source.Disk(on_disk) => path = on_disk.clone(),
+                    Source.Memory(_) => fits = false,
+                }
+                if found.size > MAX_CACHED_FILE {
+                    fits = false
+                }
+            }
+            wanted.push(path)
+        }
+        if fits {
+            let contents = run_blocking(|| { read_all_of(wanted) })
+            let mut kept = List<Option<CachedFile>>.new()
+            for (i, data) in contents.into_iter().enumerate() {
+                let mut file = Option<CachedFile>.None
+                let entry = &all[i]
+                if let Option.Some(found) = *entry {
+                    match data {
+                        Option.Some(data) if data.len() as u64 == found.size => {
+                            file = Option.Some(
+                                CachedFile {
+                                    data: Shared.new(data),
+                                    size: found.size,
+                                    modified: found.modified orelse 0,
+                                    tag: found.tag.clone(),
+                                    kind: found.kind.clone(),
+                                    modified_text: found.modified_text.clone(),
+                                },
+                            )
+                        }
+                        // It changed while it was read, so nothing is kept.
+                        else => fits = false,
+                    }
+                }
+                kept.push(file)
+            }
+            if fits {
+                if let Option.Some(plain) = kept.remove(0) {
+                    let entry = CachedEntry { plain, siblings: kept }
+                    let served = looked_of(entry.clone())
+                    self.cache.get().put(key, entry, paths)
+                    *looked = served
+                    return
+                }
+            }
+        }
+        looked.plain = all.remove(0)
+        looked.siblings = all
+    }
+
+    // What the segments name, and, when asked for, the compressed siblings of it. The file system is asked in one job
+    // on the helper pool: each call on its own would be a round trip of its own.
+    priv fn look(&self, segments: &List<String>, with_siblings: bool): Looked {
+        let joined = joined_of(segments)
+        let mut names = List<String>.new()
+        names.push(joined.clone())
+        if with_siblings {
+            for (_, suffix) in CODINGS {
+                names.push(format("{}{}", joined, suffix))
+            }
+        }
+        let mut directory = false
+        let mut canonical = true
+        for asset in self.files.iter() {
+            let below: str = asset.name.as_str().strip_prefix(joined.as_str()) orelse ""
+            if below.starts_with("/") {
+                directory = true
+            }
+        }
+        let mut found = List<Option<Found>>.new()
+        let mut wanted = List<String>.new()
+        for name in names.iter() {
+            let embedded = self.embedded_file(name.as_str())
+            if embedded.is_none() && self.root.len() > 0 {
+                wanted.push(format("{}/{}", self.root, name))
+            } else {
+                wanted.push(String.new())
+            }
+            found.push(embedded)
+        }
+        if self.root.len() > 0 {
+            let on_disk = run_blocking(|| { stat_all(wanted) })
+            for (i, entry) in on_disk.into_iter().enumerate() {
+                let Option.Some((real, meta)) = entry else {
+                    continue
+                }
+                if !self.may_serve(real.as_str()) {
+                    continue
+                }
+                if !spelled_as(real.as_str(), self.root.as_str(), names[i].as_str()) {
+                    canonical = false
+                }
+                if i == 0 && meta.is_dir() {
+                    directory = true
+                }
+                if meta.is_file() {
+                    found[i] = Option.Some(found_on_disk(real, meta, names[i].as_str()))
+                }
+            }
+        }
+        let mut siblings = List<Option<Found>>.new()
+        while found.len() > 1 {
+            siblings.insert(0, found.pop().unwrap())
+        }
+        Looked { plain: found.pop().unwrap(), siblings, directory, canonical }
+    }
+
+    // Whether a resolved path lies below the root and no part of it is hidden.
+    priv fn may_serve(&self, real: str): bool {
+        // `strip_prefix`, since a link may lead anywhere and the root's length need not end a character there.
+        let Option.Some(below) = real.strip_prefix(self.root.as_str()) else {
+            return false
+        }
+        if below.len() == 0 {
+            return true
+        }
+        let root_is_top = self.root.ends_with("/") || self.root.ends_with("\\")
+        if !(root_is_top || below.starts_with("/") || below.starts_with("\\")) {
+            return false
+        }
+        // A link, or a short name such as `ENV~1`, may resolve to a hidden file.
+        let parts = below.replace("\\", "/")
+        for part in parts.split("/") {
+            if part.starts_with(".") {
+                return false
+            }
+        }
+        true
+    }
+
+    priv fn embedded_file(&self, name: str): Option<Found> {
+        for asset in self.files.iter() {
+            if asset.name.as_str() == name {
+                return Option.Some(
+                    Found {
+                        source: Source.Memory(asset.data.clone()),
+                        size: asset.data.get().len() as u64,
+                        modified: Option.None,
+                        tag: asset.tag.clone(),
+                        kind: content_type(name),
+                        modified_text: String.new(),
+                    },
+                )
+            }
+        }
+        Option.None
+    }
+}
+
+priv struct Looked {
+    plain: Option<Found>,
+    // One entry for each of `CODINGS`.
+    siblings: List<Option<Found>>,
+    directory: bool,
+    // Every file found on disk is spelled as it was asked for, so the request's path can key the cache.
+    canonical: bool,
+}
+
+// The codings a sibling may have, best first, with its suffix.
+priv const CODINGS: [(str, str); 3] = [("br", ".br"), ("zstd", ".zst"), ("gzip", ".gz")]
+
+// Whether the resolved path spells the part below the root as `name` does.
+priv fn spelled_as(real: str, root: str, name: str): bool {
+    let below = (real.strip_prefix(root) orelse "").replace("\\", "/")
+    let below: str = below.as_str().strip_prefix("/") orelse below.as_str()
+    below == name
+}
+
+// The bytes of each path that is not empty.
+priv fn read_all_of(paths: List<String>): List<Option<List<u8>>> {
+    let mut out = List<Option<List<u8>>>.new()
+    for path in paths.iter() {
+        let mut data = Option<List<u8>>.None
+        if path.len() > 0 {
+            if let Result.Ok(bytes) = fs.read(path.as_str()) {
+                data = Option.Some(bytes)
+            }
+        }
+        out.push(data)
+    }
+    out
+}
+
+priv fn looked_of(entry: CachedEntry): Looked {
+    let mut siblings = List<Option<Found>>.new()
+    for sibling in entry.siblings.into_iter() {
+        let mut found = Option<Found>.None
+        if let Option.Some(file) = sibling {
+            found = Option.Some(found_in_memory(file))
+        }
+        siblings.push(found)
+    }
+    Looked { plain: Option.Some(found_in_memory(entry.plain)), siblings, directory: false, canonical: true }
+}
+
+priv fn found_in_memory(file: CachedFile): Found {
+    Found {
+        source: Source.Memory(file.data),
+        size: file.size,
+        modified: Option.Some(file.modified),
+        tag: file.tag,
+        kind: file.kind,
+        modified_text: file.modified_text,
+    }
+}
+
+// Resolves each path and reads what it is; an empty path and one that does not exist give `None`.
+priv fn stat_all(paths: List<String>): List<Option<(String, fs.Metadata)>> {
+    let mut out = List<Option<(String, fs.Metadata)>>.new()
+    for path in paths.iter() {
+        let mut entry = Option<(String, fs.Metadata)>.None
+        if path.len() > 0 {
+            if let Result.Ok(real) = fs.canonicalize(path.as_str()) {
+                if let Result.Ok(meta) = fs.metadata(real.as_str()) {
+                    entry = Option.Some((real, meta))
+                }
+            }
+        }
+        out.push(entry)
+    }
+    out
+}
+
+// The compressed sibling the client likes best. Ranges are of the plain file, so a range request gets none.
+priv fn precompressed(
+    req: &Request,
+    name: str,
+    siblings: List<Option<Found>>,
+    response: &mut Response,
+): Option<Found> {
+    let accept = req.header("Accept-Encoding") orelse ""
+    let ranged = req.header("Range").is_some()
+    let mut best = Option<Found>.None
+    let mut best_q = 0
+    let mut best_coding: str = ""
+    let mut present = false
+    for (i, entry) in siblings.into_iter().enumerate() {
+        let Option.Some(found) = entry else {
+            continue
+        }
+        let (coding, _) = CODINGS[i]
+        present = true
+        let q = quality_of(accept, coding)
+        if q > best_q && !ranged {
+            best_q = q
+            best_coding = coding
+            let mut found = found
+            found.kind = content_type(name)
+            found.tag = format("{}-{}", found.tag, coding)
+            best = Option.Some(found)
+        }
+    }
+    if present {
+        response.add_header("Vary", "Accept-Encoding")
+    }
+    if best_coding.len() > 0 {
+        response.set_header("Content-Encoding", best_coding)
+    }
+    best
+}
+
+priv fn joined_of(segments: &List<String>): String {
+    let mut out = String.new()
+    for segment in segments.iter() {
+        if out.len() > 0 {
+            out.push('/')
+        }
+        out.push_str(segment.as_str())
+    }
+    out
+}
+
+// The segments of a path below a root, or `None` when one of them is not a plain visible name everywhere.
+priv fn plain_segments(path: str): Option<List<String>> {
+    let mut out = List<String>.new()
+    for segment in path.split("/") {
+        if segment.len() == 0 {
+            continue
+        }
+        if !is_plain_name(segment) {
+            return Option.None
+        }
+        out.push(segment.to_string())
+    }
+    Option.Some(out)
+}
+
+priv fn is_plain_name(name: str): bool {
+    if name.starts_with(".") || name.ends_with(".") || name.ends_with(" ") {
+        return false
+    }
+    for b in name.bytes() {
+        // Control characters, and `"` `*` `:` `<` `>` `?` `\` `|`: separators, data streams, drives, wildcards.
+        if b < 32 || b == 127 || b == 34 || b == 42 || b == 58 || b == 60 || b == 62 || b == 63 || b == 92 || b == 124 {
+            return false
+        }
+    }
+    // An encoded separator that survived one decoding is never decoded again.
+    let lower = name.to_lowercase()
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return false
+    }
+    !is_device(name)
+}
+
+/// Whether Windows opens a device for this file name in any directory: `CON`, `NUL.txt`, `com1 .log`, `CONIN$`.
+///
+/// ```
+/// assert(turnip.static_files.is_device("con .txt"))
+/// assert(!turnip.static_files.is_device("console.txt"))
+/// ```
+fn is_device(name: str): bool {
+    let stem = match name.find('.') {
+        Option.Some(dot) => name[0..dot],
+        Option.None => name,
+    }
+    let stem = stem.trim_end().to_uppercase()
+    for device in ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"] {
+        if stem.as_str() == device {
+            return true
+        }
+    }
+    let serial = stem.starts_with("COM") || stem.starts_with("LPT")
+    if !serial {
+        return false
+    }
+    let rest = stem.as_str()[3..stem.len()]
+    rest == "¹"
+        || rest == "²"
+        || rest == "³"
+        || (rest.len() == 1 && rest.bytes().next().unwrap() >= 48 && rest.bytes().next().unwrap() <= 57)
+}
+
+// A path of this application that may be put in `Location`.
+priv fn safe_path(path: str): bool {
+    path.starts_with("/") && !path.starts_with("//") && !path.contains("\\")
+}
+
+priv fn has_extension(path: str): bool {
+    let name = match path.rfind('/') {
+        Option.Some(slash) => path[slash + 1..path.len()],
+        Option.None => path,
+    }
+    name.contains(".")
+}
+
+// Whether the name carries a content hash: a part of 8 to 64 hex digits, with a letter and a digit, between `.` or
+// `-`.
+priv fn has_hash(name: str): bool {
+    let Option.Some(dot) = name.rfind('.') else {
+        return false
+    }
+    let mut first = true
+    for piece in name[0..dot].split(".") {
+        for part in piece.split("-") {
+            // The bare stem is not a hash.
+            if !first && part.len() >= 8 && part.len() <= 64 && is_hash(part) {
+                return true
+            }
+            first = false
+        }
+    }
+    false
+}
+
+priv fn is_hash(text: str): bool {
+    let mut digit = false
+    let mut letter = false
+    for b in text.bytes() {
+        if b >= 48 && b <= 57 {
+            digit = true
+        } else if (b >= 97 && b <= 102) || (b >= 65 && b <= 70) {
+            letter = true
+        } else {
+            return false
+        }
+    }
+    digit && letter
+}
+
+// The `q` a client gives a coding in thousandths, 0 when it does not take it.
+priv fn quality_of(accept: str, coding: str): i32 {
+    let mut star = 0
+    for part in accept.split(",") {
+        let part = part.trim()
+        let mut name = part
+        let mut q = 1000
+        if let Option.Some(semi) = part.find(';') {
+            name = part[0..semi].trim()
+            q = layer_compress.quality(part[semi + 1..part.len()].trim())
+        }
+        if name.eq_ignore_ascii_case(coding) || (coding == "gzip" && name.eq_ignore_ascii_case("x-gzip")) {
+            return q
+        }
+        if name == "*" {
+            star = q
+        }
+    }
+    star
+}
+
+priv fn content_type(name: str): String {
+    let Option.Some(kind) = mime.from_path(name) else {
+        return "application/octet-stream".to_string()
+    }
+    let essence = kind.essence()
+    let textual =
+        essence.starts_with("text/")
+        || essence.as_str() == "application/javascript"
+        || essence.as_str() == "application/json"
+    if textual {
+        format("{}; charset=utf-8", essence)
+    } else {
+        essence
+    }
+}
+
+priv enum Source {
+    Memory(Shared<List<u8>>),
+    Disk(String),
+}
+
+priv struct Found {
+    source: Source,
+    size: u64,
+    modified: Option<i64>,
+    tag: String,
+    kind: String,
+    modified_text: String,
+}
+
+priv fn http_date_text(at: i64): String {
+    let mut bytes = List<u8>.new()
+    http.write_http_date(&mut bytes, at)
+    String.from_utf8_lossy(bytes.as_slice())
+}
+
+priv fn found_on_disk(path: String, meta: fs.Metadata, name: str): Found {
+    Found {
+        source: Source.Disk(path),
+        size: meta.size,
+        modified: Option.Some(meta.modified),
+        tag: format("{:x}-{:x}", meta.size, meta.modified),
+        kind: content_type(name),
+        modified_text: http_date_text(meta.modified),
+    }
+}
+
+priv fn tag_in(header: str, tag: str, weak: bool): bool {
+    if header.trim() == "*" {
+        return true
+    }
+    for part in header.split(",") {
+        let part = part.trim()
+        if part.starts_with("W/") && !weak {
+            continue
+        }
+        let bare: str = part.strip_prefix("W/") orelse part
+        if bare == tag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn date_of(req: &Request, header: str): Option<i64> {
+    http.parse_http_date(req.header(header)?)
+}
+
+// 412, 304, or neither, in the order of RFC 9110 13.2.2.
+priv fn precondition(req: &Request, tag: str, modified: Option<i64>): Option<u16> {
+    if let Option.Some(wanted) = req.header("If-Match") {
+        if !tag_in(wanted, tag, false) {
+            return Option.Some(412)
+        }
+    } else if let (Option.Some(since), Option.Some(at)) = (date_of(req, "If-Unmodified-Since"), modified) {
+        if at > since {
+            return Option.Some(412)
+        }
+    }
+    if let Option.Some(other) = req.header("If-None-Match") {
+        if tag_in(other, tag, true) {
+            return Option.Some(304)
+        }
+    } else if let (Option.Some(since), Option.Some(at)) = (date_of(req, "If-Modified-Since"), modified) {
+        if at <= since {
+            return Option.Some(304)
+        }
+    }
+    Option.None
+}
+
+priv fn number(text: str): Option<u64> {
+    if text.len() == 0 || text.len() > 18 {
+        return Option.None
+    }
+    let mut out: u64 = 0
+    for b in text.bytes() {
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+        out = out * 10 + (b - 48) as u64
+    }
+    Option.Some(out)
+}
+
+priv enum Ranges {
+    Whole,
+    Some(List<(u64, u64)>),
+    Unsatisfiable,
+}
+
+// `bytes=0-4,10-,-5` as `(start, length)` pairs. A header that is not understood means the whole file.
+priv fn ranges_of(header: str, size: u64): Ranges {
+    let Option.Some(list) = header.strip_prefix("bytes=") else {
+        return Ranges.Whole
+    }
+    let mut out = List<(u64, u64)>.new()
+    let mut count: usize = 0
+    let mut total: u64 = 0
+    for part in list.split(",") {
+        let part = part.trim()
+        if part.len() == 0 {
+            continue
+        }
+        count = count + 1
+        if count > MAX_RANGES {
+            return Ranges.Whole
+        }
+        let Option.Some(dash) = part.find('-') else {
+            return Ranges.Whole
+        }
+        let (first, last) = (part[0..dash], part[dash + 1..part.len()])
+        if first.len() == 0 {
+            let Option.Some(suffix) = number(last) else {
+                return Ranges.Whole
+            }
+            let length = if suffix < size { suffix } else { size }
+            if length > 0 {
+                out.push((size - length, length))
+                total = total + length
+            }
+            continue
+        }
+        let Option.Some(start) = number(first) else {
+            return Ranges.Whole
+        }
+        let end = if last.len() == 0 {
+            Option.Some(size)
+        } else {
+            match number(last) {
+                Option.Some(end) => if end < start { Option.None } else { Option.Some(end + 1) }
+                Option.None => Option.None,
+            }
+        }
+        let Option.Some(end) = end else {
+            return Ranges.Whole
+        }
+        if start < size {
+            let end = if end < size { end } else { size }
+            out.push((start, end - start))
+            total = total + (end - start)
+        }
+    }
+    if count == 0 {
+        Ranges.Whole
+    } else if out.len() == 0 {
+        Ranges.Unsatisfiable
+    } else if total > size {
+        // Overlapping ranges would send more than the file.
+        Ranges.Whole
+    } else {
+        Ranges.Some(out)
+    }
+}
+
+// The response for a file: conditions, ranges, and the body. `response` carries headers already chosen.
+priv fn respond(req: &Request, found: Found, cache: String, response: Response, ranged: bool): Response {
+    let mut out = response
+    let tag = format("\"{}\"", found.tag)
+    out.set_header("ETag", tag.as_str())
+    out.set_header("Cache-Control", cache.as_str())
+    out.set_header("X-Content-Type-Options", "nosniff")
+    if found.modified_text.len() > 0 {
+        out.set_header("Last-Modified", found.modified_text.as_str())
+    }
+    match precondition(req, tag.as_str(), found.modified) {
+        Option.Some(304) => {
+            out.set_status(Status.NOT_MODIFIED)
+            return out
+        }
+        Option.Some(_) => return Response.from_error(
+            Error.new(Status { code: 412 }, "precondition_failed", "Precondition Failed"),
+        ),
+        Option.None => {}
+    }
+    out.set_header("Accept-Ranges", "bytes")
+    let mut wanted = Ranges.Whole
+    if ranged && *req.method() == http.Method.Get {
+        if let Option.Some(header) = req.header("Range") {
+            let current = match req.header("If-Range") {
+                // Only a strong validator will do.
+                Option.Some(with) => if with.starts_with("\"") || with.starts_with("W/") {
+                    with == tag.as_str()
+                } else {
+                    with == found.modified_text.as_str()
+                }
+                Option.None => true,
+            }
+            if current {
+                wanted = ranges_of(header, found.size)
+            }
+        }
+    }
+    let head = *req.method() == http.Method.Head
+    match wanted {
+        Ranges.Whole => {
+            out.set_header("Content-Type", found.kind.as_str())
+            let mut pieces = List<Piece>.new()
+            pieces.push(Piece.File { start: 0, length: found.size })
+            send(out, found.source, pieces, head)
+        }
+        Ranges.Unsatisfiable => Response.from_error(
+            Error
+                .new(Status { code: 416 }, "range_not_satisfiable", "Range Not Satisfiable")
+                .with_header("Content-Range", format("bytes */{}", found.size).as_str()),
+        ),
+        Ranges.Some(list) => {
+            out.set_status(Status { code: 206 })
+            let mut pieces = List<Piece>.new()
+            if list.len() == 1 {
+                let (start, length) = list[0]
+                out.set_header("Content-Type", found.kind.as_str())
+                out.set_header(
+                    "Content-Range",
+                    format("bytes {}-{}/{}", start, start + length - 1, found.size).as_str(),
+                )
+                pieces.push(Piece.File { start, length })
+            } else {
+                out.set_header("Content-Type", format("multipart/byteranges; boundary={}", BOUNDARY).as_str())
+                for (start, length) in list.iter() {
+                    pieces.push(
+                        Piece.Text(
+                            format(
+                                "\r\n--{}\r\nContent-Type: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+                                BOUNDARY,
+                                found.kind,
+                                start,
+                                start + length - 1,
+                                found.size,
+                            ),
+                        ),
+                    )
+                    pieces.push(Piece.File { start, length })
+                }
+                pieces.push(Piece.Text(format("\r\n--{}--\r\n", BOUNDARY)))
+            }
+            send(out, found.source, pieces, head)
+        }
+    }
+}
+
+priv enum Piece {
+    Text(String),
+    File { start: u64, length: u64 },
+}
+
+// Sets the body: shared or read at once when small, streamed with a known length otherwise.
+priv fn send(response: Response, source: Source, pieces: List<Piece>, head: bool): Response {
+    let mut out = response
+    let mut total: u64 = 0
+    for piece in pieces.iter() {
+        total =
+            total +
+            match piece {
+                Piece.Text(text) => text.len() as u64,
+                Piece.File { start: _, length } => length,
+            }
+    }
+    let whole =
+        pieces.len() == 1
+        && match pieces[0] {
+            Piece.File { start, length: _ } => start == 0,
+            Piece.Text(_) => false,
+        }
+    let borrowed = &source
+    let shared: Option<Shared<List<u8>>> = match *borrowed {
+        Source.Memory(data) => Option.Some(data.clone()),
+        Source.Disk(_) => Option.None,
+    }
+    if let Option.Some(data) = shared {
+        if whole && !head && total == data.get().len() as u64 {
+            out.set_body(http.ServerBody.Shared(http.SharedBytes { list: data }))
+            return out
+        }
+    }
+    let mut body = FileBody {
+        source,
+        file: Option.None,
+        pieces,
+        at: 0,
+        done: 0,
+        total,
+    }
+    if total <= CHUNK as u64 && !head {
+        let read = match body.source {
+            Source.Memory(_) => body.read_whole(),
+            Source.Disk(_) => run_blocking(|| { body.read_whole() }),
+        }
+        let bytes = match read {
+            Result.Ok(bytes) => bytes,
+            Result.Err(why) => return Response.from_error(Error.internal(why.as_str())),
+        }
+        out.set_body(http.ServerBody.Bytes(bytes))
+        return out
+    }
+    out.set_body(http.ServerBody.Stream(http.BodyStream.new(body)))
+    out
+}
+
+priv struct FileBody {
+    source: Source,
+    file: Option<fs.File>,
+    pieces: List<Piece>,
+    // The piece being sent and how much of it has gone.
+    at: usize,
+    done: u64,
+    total: u64,
+}
+
+unsafe FileBody : Send {}
+
+FileBody {
+    fn read_whole(self): Result<List<u8>, String> {
+        let mut body = self
+        let mut bytes = List<u8>.with_capacity(body.total as usize)
+        while body.fill(&mut bytes)? {}
+        Result.Ok(bytes)
+    }
+
+    // Appends the next part of the body; `false` when nothing is left after it.
+    fn fill(&mut self, out: &mut List<u8>): Result<bool, String> {
+        if self.at >= self.pieces.len() {
+            return Result.Ok(false)
+        }
+        match self.pieces[self.at] {
+            Piece.Text(text) => {
+                out.extend_from_slice(text.as_bytes())
+                self.at = self.at + 1
+            }
+            Piece.File { start, length } => {
+                let left = length - self.done
+                let want = if left < CHUNK as u64 { left as usize } else { CHUNK }
+                let from = start + self.done
+                if want > 0 {
+                    let got = self.read(out, from, want)?
+                    self.done = self.done + got as u64
+                }
+                if self.done >= length {
+                    self.at = self.at + 1
+                    self.done = 0
+                }
+            }
+        }
+        Result.Ok(self.at < self.pieces.len())
+    }
+
+    priv fn read(&mut self, out: &mut List<u8>, from: u64, want: usize): Result<usize, String> {
+        match self.source {
+            Source.Memory(data) => {
+                let start = from as usize
+                out.extend_from_slice(data.get().as_slice()[start..start + want])
+                Result.Ok(want)
+            }
+            Source.Disk(path) => {
+                if self.file.is_none() {
+                    self.file = match fs.File.open(path.as_str()) {
+                        Result.Ok(file) => Option.Some(file),
+                        Result.Err(e) => return Result.Err(format("{}", e)),
+                    }
+                }
+                let mut file = self.file.take().unwrap()
+                if let Result.Err(e) = file.seek(SeekFrom.Start(from)) {
+                    return Result.Err(format("{}", e))
+                }
+                let got = match file.read(out, want) {
+                    Result.Ok(got) => got,
+                    Result.Err(e) => return Result.Err(format("{}", e)),
+                }
+                self.file = Option.Some(file)
+                if got == 0 {
+                    return Result.Err("the file became shorter while it was sent".to_string())
+                }
+                Result.Ok(got)
+            }
+        }
+    }
+}
+
+FileBody : http.BodySource {
+    fn next(&mut self, out: &mut List<u8>): Result<bool, http.HttpError> {
+        match self.fill(out) {
+            Result.Ok(more) => Result.Ok(more),
+            Result.Err(why) => Result.Err(http.HttpError.BadBody(why)),
+        }
+    }
+
+    fn length(&self): Option<u64> {
+        Option.Some(self.total)
+    }
+}
+
+/// One file as a response, with a `Content-Disposition` that keeps the name safe (RFC 6266 and 5987). It answers
+/// ranges and conditional requests. The path is used as it is given: serve a name that a client chose with
+/// `StaticFiles`, which keeps it below a directory.
+///
+/// ```
+/// use turnip.{App, Download, TestClient}
+/// let app = App.bare().get("/report", || { Download.bytes("report.csv", "a,b".as_bytes()) })
+/// let response = TestClient.new(app).get("/report").send().expect_text("a,b")
+/// assert_eq(response.header("Content-Disposition"), Option.Some("attachment; filename=\"report.csv\""))
+/// ```
+struct Download {
+    priv files: StaticFiles,
+    priv path: String,
+    priv name: String,
+    priv inline: bool,
+    // The `Content-Type` to send; empty takes it from the name.
+    priv kind: String,
+}
+
+/// A download ready to be answered.
+struct FileResponse {
+    priv download: Download,
+}
+
+Download {
+    /// The file at `path`, offered under its own name. `None` when it is not a readable file.
+    ///
+    /// ```
+    /// assert(turnip.Download.file("no/such/file").is_none())
+    /// ```
+    fn file(path: str): Option<Download> {
+        let meta = fs.metadata(path).ok()?
+        if !meta.is_file() {
+            return Option.None
+        }
+        Option.Some(
+            Download {
+                files: StaticFiles.embedded(),
+                path: path.to_string(),
+                name: base_name(path).to_string(),
+                inline: false,
+                kind: String.new(),
+            },
+        )
+    }
+
+    /// Bytes made by the program, offered under `name`.
+    ///
+    /// ```
+    /// let _ = turnip.Download.bytes("a.txt", "a".as_bytes())
+    /// ```
+    fn bytes(name: str, content: [u8]): Download {
+        let name = base_name(name).to_string()
+        Download {
+            files: StaticFiles.embedded().bytes(name.as_str(), content),
+            path: String.new(),
+            name,
+            inline: false,
+            kind: String.new(),
+        }
+    }
+
+    /// Offers the file under another name.
+    ///
+    /// ```
+    /// let _ = turnip.Download.bytes("a", "a".as_bytes()).named("Rapport d'été.txt")
+    /// ```
+    fn named(self, name: str): Download {
+        let mut out = self
+        out.name = base_name(name).to_string()
+        out
+    }
+
+    /// Sends this `Content-Type` instead of the one the name suggests: for a name that came from a client, give the type
+    /// that was checked when the file was taken.
+    ///
+    /// ```
+    /// let _ = turnip.Download.bytes("page.html", "a".as_bytes()).content_type("text/plain; charset=utf-8")
+    /// ```
+    fn content_type(self, kind: str): Download {
+        let mut out = self
+        out.kind = kind.to_string()
+        out
+    }
+
+    /// Lets the browser show the file (`inline`) where it can, instead of saving it. Only do this for content you
+    /// trust: an uploaded HTML or SVG file shown inline runs as a page of your site.
+    ///
+    /// ```
+    /// let _ = turnip.Download.bytes("a.pdf", "a".as_bytes()).inline()
+    /// ```
+    fn inline(self): Download {
+        let mut out = self
+        out.inline = true
+        out
+    }
+
+    priv fn kind_of(&self): String {
+        if self.kind.len() > 0 {
+            self.kind.clone()
+        } else {
+            content_type(self.name.as_str())
+        }
+    }
+
+    priv fn found(&self): Option<Found> {
+        if self.path.len() == 0 {
+            let asset = &self.files.files[0]
+            return Option.Some(
+                Found {
+                    source: Source.Memory(asset.data.clone()),
+                    size: asset.data.get().len() as u64,
+                    modified: Option.None,
+                    tag: asset.tag.clone(),
+                    kind: self.kind_of(),
+                    modified_text: String.new(),
+                },
+            )
+        }
+        let meta = fs.metadata(self.path.as_str()).ok()?
+        let mut found = found_on_disk(self.path.clone(), meta, self.name.as_str())
+        found.kind = self.kind_of()
+        Option.Some(found)
+    }
+}
+
+priv fn base_name(path: str): str {
+    let mut start: usize = 0
+    let bytes = path.as_bytes()
+    for i in 0..bytes.len() {
+        if bytes[i] == 47 || bytes[i] == 92 {
+            start = i + 1
+        }
+    }
+    path[start..path.len()]
+}
+
+/// The `Content-Disposition` value for a file name: an ASCII `filename`, and `filename*` when the name has more.
+///
+/// ```
+/// let got = turnip.static_files.disposition("attachment", "a\"b.txt")
+/// assert_eq(got.as_str(), "attachment; filename=\"a_b.txt\"; filename*=UTF-8''a%22b.txt")
+/// ```
+fn disposition(kind: str, name: str): String {
+    let mut plain = String.new()
+    let mut changed = false
+    for c in name.chars() {
+        let code = c as u32
+        if code >= 32 && code < 127 && c != '"' && c != '\\' && c != '%' {
+            plain.push(c)
+        } else {
+            plain.push('_')
+            changed = true
+        }
+    }
+    if !changed {
+        return format("{}; filename=\"{}\"", kind, plain)
+    }
+    let digits = "0123456789ABCDEF"
+    let mut encoded = String.new()
+    for b in name.bytes() {
+        let attr =
+            (b >= 97 && b <= 122)
+            || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57)
+            || "!#$&+-.^_`|~".as_bytes().contains(&b)
+        if attr {
+            encoded.push((b as u32).to_char().unwrap())
+        } else {
+            encoded.push('%')
+            encoded.push_str(digits[(b / 16) as usize..(b / 16) as usize + 1])
+            encoded.push_str(digits[(b % 16) as usize..(b % 16) as usize + 1])
+        }
+    }
+    format("{}; filename=\"{}\"; filename*=UTF-8''{}", kind, plain, encoded)
+}
+
+Download : IntoResponse {
+    fn to_response(self): Response {
+        let mut out = Response.new(Status.OK)
+        out.__defer(Later.Download(FileResponse { download: self }))
+        out
+    }
+}
+
+FileResponse {
+    fn __serve(self, req: &Request, response: Response): Response {
+        let download = self.download
+        let Option.Some(found) = download.found() else {
+            return Response.from_error(Error.not_found("no such file"))
+        }
+        let mut out = response
+        let kind = if download.inline { "inline" } else { "attachment" }
+        out.set_header("Content-Disposition", disposition(kind, download.name.as_str()).as_str())
+        respond(req, found, "private, no-cache".to_string(), out, true)
+    }
+}
+
+App {
+    /// Serves `files` under `prefix` for `GET` and `HEAD`.
+    ///
+    /// ```
+    /// use turnip.{App, StaticFiles}
+    /// assert(App.bare().assets("/assets", StaticFiles.dir("no-such-directory")).build().is_err())
+    /// ```
+    fn assets(self, prefix: str, files: StaticFiles): App {
+        let mut app = self
+        app.__check_files(&files)
+        let prefix: str = prefix.strip_suffix("/") orelse prefix
+        let shared = Shared.new(files)
+        let root = shared.clone()
+        let top = if prefix.len() == 0 { "/".to_string() } else { prefix.to_string() }
+        // `Endpoint.respond` takes an owned closure, which keeps its own handle to the files.
+        let index = Endpoint.respond(|req: &Request|: Response { root.get().serve(req, "") })
+        app.router.add(RouteDef.new(http.Method.Get, top.as_str(), index))
+        let below = Endpoint.respond(
+            |req: &Request|: Response {
+                let path = req.param("path") orelse ""
+                let slash = if req.path().ends_with("/") { "/" } else { "" }
+                shared.get().serve(req, format("{}{}", path, slash).as_str())
+            },
+        )
+        app.router.add(RouteDef.new(http.Method.Get, format("{}/*path", prefix).as_str(), below))
+        app
+    }
+
+    /// Serves `files` for every path no route takes: a site at the root, or a single-page application with
+    /// `StaticFiles.fallback_file`. It replaces `fallback`.
+    ///
+    /// ```
+    /// use turnip.{App, StaticFiles, TestClient}
+    /// let files = StaticFiles.embedded().file("index.html", "<app>").fallback_file("index.html")
+    /// let client = TestClient.new(App.bare().spa(files))
+    /// let _ = client.get("/users/7").send().expect_text("<app>")
+    /// let _ = client.get("/missing.js").send().expect_status(404)
+    /// ```
+    fn spa(self, files: StaticFiles): App {
+        let mut app = self
+        app.__check_files(&files)
+        app.fallback(|req: &Request|: Response {
+            match dispatch.decode_path(req.path()) {
+                Option.Some(path) => files.serve(req, path.as_str()),
+                Option.None => Response.from_error(Error.bad_request("the path is not valid")),
+            }
+        })
+    }
+
+    priv fn __check_files(&mut self, files: &StaticFiles) {
+        if files.dir.len() > 0 && files.root.len() == 0 {
+            let dir = files.dir.clone()
+            self.setups.push(|r: &mut container.Resolver| {
+                r.problems.push(format("there is no static file directory `{}`", dir))
+            })
+        }
+    }
+}

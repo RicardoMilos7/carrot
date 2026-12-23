@@ -1,0 +1,599 @@
+// `check_turnip`: the `turnip` official package (spec/turnip.md). `check_turnip [part]` runs one part, so that each
+// stays small in time and memory; with none, every part in turn:
+//
+//   lib              the package's `test` blocks, in debug and release
+//   doc [k/m]        the doc tests, in DOC_SHARDS separate compiler processes; `k/m` runs every m-th from the k-th
+//   fixtures         the compile-fail fixtures (tests/turnip/invalid) and the SQL session store
+//   examples         the hello example
+//   pin              the manifest, the README, and the official pin
+//   cli              the `turnip` command line (packages/turnip-cli), its templates, goldens, and `turnip dev`
+
+use std.env
+use std.net.TcpListener
+use std.process.{Command, Stdio}
+use std.target.{Os, os}
+use std.thread
+use std.time.{Duration, Instant}
+
+use tempfile.TempDir
+
+use checks2.copy_library
+use harness.{
+    Checker,
+    ProcOut,
+    find_carrot,
+    head_text,
+    is_file,
+    kill_pid,
+    parse_i64,
+    read_text,
+    repo_root,
+    report_problems,
+    run_command,
+    run_command_r,
+    strip_cr,
+    temp_dir,
+    text_lines,
+    which,
+    write_text,
+}
+use pkgcheck.tree_checksum
+
+/// Runs the compiler in `dir` with the copied official packages.
+fn turnip_run(carrot: str, args: List<String>, dir: str, work: str, official: str): ProcOut {
+    let envs = List<String>.from([format("CARROT_HOME={}/home", work), format("CARROT_PACKAGES={}", official)])
+    run_command_r(carrot, &args, dir, &envs, &List<String>.new(), "", 1800)
+}
+
+/// The words of a diagnostic on one line, so that the wrapping of the message does not matter.
+fn turnip_flat(text: str): String {
+    let mut out = List<String>.new()
+    for word in text.split_whitespace() {
+        out.push(word.to_string())
+    }
+    out.join(" ")
+}
+
+/// How many compiler processes the doc tests are split into.
+const DOC_SHARDS: usize = 16
+
+/// The tests each process compiles at once.
+const TEST_JOBS: str = "2"
+
+/// The doc tests each shard compiles at once: a warm one needs well under 1 GB.
+const DOC_JOBS: str = "4"
+
+/// The repository and a copy of its official packages for one part.
+struct TurnipRun {
+    root: String,
+    carrot: String,
+    work: String,
+    official: String,
+    hold: TempDir,
+}
+
+TurnipRun {
+    fn new(root: str, carrot: str): TurnipRun {
+        let hold = temp_dir()
+        let work = hold.path().to_string()
+        let official = format("{}/packages", work)
+        copy_library(format("{}/packages", root).as_str(), official.as_str())
+        TurnipRun { root: root.to_string(), carrot: carrot.to_string(), work, official, hold }
+    }
+
+    /// Runs the compiler with `words` in `dir` and records a failure as `what`.
+    fn expect(&self, checker: &mut Checker, words: List<String>, dir: str, what: str) {
+        let res = turnip_run(self.carrot.as_str(), words, dir, self.work.as_str(), self.official.as_str())
+        checker.check(
+            res.code == Option.Some(0),
+            format(
+                "{} failed (exit {:?}, timed out: {}): {}{}",
+                what,
+                res.code,
+                res.timed_out,
+                head_text(strip_cr(res.stdout.as_str()).as_str(), 3000),
+                head_text(strip_cr(res.stderr.as_str()).as_str(), 3000),
+            ).as_str(),
+        )
+    }
+}
+
+priv fn words<const N: usize>(items: [str; N]): List<String> {
+    let mut out = List<String>.new()
+    for item in items {
+        out.push(item.to_string())
+    }
+    out
+}
+
+fn turnip_lib(run: &TurnipRun, checker: &mut Checker) {
+    let package = format("{}/turnip", run.official)
+    run.expect(checker, words(["test", "--lib", "-j", TEST_JOBS]), package.as_str(), "the package tests")
+    run.expect(
+        checker,
+        words(["test", "--lib", "--release", "-j", TEST_JOBS]),
+        package.as_str(),
+        "the package tests in release",
+    )
+}
+
+/// Every `m`-th of the doc-test shards, starting with the `k`-th (1-based).
+fn turnip_doc(run: &TurnipRun, checker: &mut Checker, k: usize, m: usize) {
+    let package = format("{}/turnip", run.official)
+    for i in 1..DOC_SHARDS + 1 {
+        if (i - 1) % m != k - 1 {
+            continue
+        }
+        let shard = format("{}/{}", i, DOC_SHARDS)
+        println("doc tests, shard {}", shard)
+        run.expect(
+            checker,
+            words(["test", "--doc", "--shard", shard.as_str(), "-j", DOC_JOBS]),
+            package.as_str(),
+            format("doc-test shard {}", shard).as_str(),
+        )
+    }
+}
+
+// The tests of every example, then each example built, started, and asked over HTTP.
+fn turnip_examples(run: &TurnipRun, checker: &mut Checker) {
+    for name in ["hello", "todo_api", "blog", "oauth_login", "chat", "uploads", "jobs_mail"] {
+        let example = format("{}/turnip/examples/{}", run.official, name)
+        run.expect(checker, words(["test", "-j", TEST_JOBS]), example.as_str(), format("the {} example", name).as_str())
+    }
+    let mut python = which("python3")
+    if python.is_empty() {
+        python = which("python")
+    }
+    if python.is_empty() {
+        checker.check(false, "python is needed for the smoke test of the examples")
+        return
+    }
+    let script = format("{}/tests/turnip/examples_smoke.py", run.root)
+    let items = List<String>.from([script])
+    let _ = turnip_ok(
+        checker,
+        turnip_tool(run, python.as_str(), items, run.work.as_str()),
+        "the smoke test of the examples",
+    )
+}
+
+fn turnip_fixtures(run: &TurnipRun, checker: &mut Checker) {
+    let fixtures = format("{}/tests/turnip", run.root)
+    let carrot = run.carrot.clone()
+    let work_path = run.work.clone()
+    let official = run.official.clone()
+    // The SQL session store (TN11) and the data layer and SQL job store (TN20) against SQLite, each from a copy so no
+    // lockfile lands in the tree.
+    for (name, what) in [("sessions_sql", "the SQL session store"), ("data_sql", "the data layer and SQL job store")] {
+        let sql = format("{}/{}", work_path, name)
+        for file in ["carrot.toml", "src/main.ct"] {
+            write_text(
+                format("{}/{}", sql, file).as_str(),
+                read_text(format("{}/{}/{}", fixtures, name, file).as_str()).as_str(),
+            )
+        }
+        run.expect(checker, words(["test", "-j", TEST_JOBS]), sql.as_str(), what)
+    }
+
+    let invalid = [
+        ("bad_path.ct", "E0222", "the path `/a/:` has a parameter without a name"),
+        ("missing_param.ct", "E0222", "has `:id` but no parameter is named `id`"),
+        ("path_not_in_path.ct", "E0222", "the path `/users/:id` has no `:uid`"),
+        ("not_extractor.ct", "E0222", "parameter `nope` of `show` has type `main.Nope`, which is not an extractor"),
+        ("closure_param.ct", "E0226", "a handler parameter is not an extractor"),
+        ("two_bodies.ct", "E0222", "`a` and `b`; a handler can take only one body extractor"),
+        ("priv_route.ct", "E0222", "route method `show` (path `/a`) cannot be `priv`"),
+        ("no_receiver.ct", "E0222", "route method `show` (path `/a`) must take `&self`"),
+        ("two_routes.ct", "E0222", "route method `show` (path `/a`) takes one route annotation"),
+        ("str_not_path.ct", "E0222", "the `str` parameter `name` must be a path parameter of `/a`"),
+        ("bad_field.ct", "E0226", "a service field is `Shared<T>`"),
+        ("wrong_error.ct", "E0226", "takes `turnip.Error` as `E`"),
+        ("not_send.ct", "E0226", "a provided value is shared between tasks"),
+        ("length_on_integer.ct", "E0222", "`age`: `length`"),
+        ("matches_unknown.ct", "E0222", "needs another field of that name"),
+        ("bad_regex.ct", "E0222", "is not a regular expression"),
+        ("required_not_option.ct", "E0222", "`required` is for an `Option` field"),
+        ("nested_not_validated.ct", "E0222", "`nested` needs a type that implements `turnip.Validate`"),
+        ("items_on_string.ct", "E0222", "`items` applies to a list, set, or map"),
+    ]
+    for case in invalid {
+        let stem = case.0.get(0, case.0.len() - 3).unwrap()
+        let dir = format("{}/invalid_{}", work_path, stem)
+        write_text(
+            format("{}/carrot.toml", dir).as_str(),
+            format("[package]\nname = \"invalid_{}\"\nversion = \"0.1.0\"\n", stem).as_str(),
+        )
+        write_text(
+            format("{}/src/main.ct", dir).as_str(),
+            read_text(format("{}/invalid/{}", fixtures, case.0).as_str()).as_str(),
+        )
+        let res = turnip_run(
+            carrot.as_str(),
+            List<String>.from(["check".to_string(), ".".to_string()]),
+            dir.as_str(),
+            work_path.as_str(),
+            official.as_str(),
+        )
+        checker.check(res.code != Option.Some(0), format("invalid/{} compiled unexpectedly", case.0).as_str())
+        let text = strip_cr(res.stderr.as_str())
+        checker.check(
+            text.contains(case.1) && turnip_flat(text.as_str()).contains(case.2),
+            format(
+                "invalid/{} did not report {} / {}: {}",
+                case.0,
+                case.1,
+                case.2,
+                head_text(text.as_str(), 600),
+            ).as_str(),
+        )
+    }
+}
+
+fn turnip_pin(run: &TurnipRun, checker: &mut Checker) {
+    let root = run.root.clone()
+    let packages = format("{}/packages", root)
+    let carrot = run.carrot.clone()
+    let work_path = run.work.clone()
+    let official = run.official.clone()
+    let package = format("{}/turnip", official)
+    let manifest = read_text(format("{}/turnip/carrot.toml", packages).as_str())
+    let mut has_name = false
+    for line in text_lines(manifest.as_str()) {
+        if line.as_str() == "name = \"turnip\"" {
+            has_name = true
+        }
+    }
+    checker.check(has_name, "packages/turnip does not declare `name = \"turnip\"`")
+    checker.check(is_file(format("{}/turnip/src/turnip.ct", packages).as_str()), "packages/turnip has no src/turnip.ct")
+    let readme = format("{}/turnip/README.md", packages)
+    checker.check(
+        is_file(readme.as_str()) && read_text(readme.as_str()).contains("use turnip"),
+        "packages/turnip/README.md is missing or does not show `use turnip`",
+    )
+    checker.check(is_file(format("{}/spec/turnip.md", root).as_str()), "spec/turnip.md is missing")
+
+    // The official pin: the lockfile records the source and the checksum, and `--locked` refuses a changed package.
+    let app = format("{}/app", work_path)
+    write_text(format("{}/carrot.toml", app).as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n")
+    write_text(
+        format("{}/src/main.ct", app).as_str(),
+        "use turnip.App\n\nfn main() {{\n    let _ = App.new().get(\"/\", || {{ \"ok\".to_string() }})\n}}\n",
+    )
+    let plain = List<String>.from(["check".to_string(), ".".to_string()])
+    let locked = List<String>.from(["check".to_string(), ".".to_string(), "--locked".to_string()])
+    let first = turnip_run(carrot.as_str(), plain, app.as_str(), work_path.as_str(), official.as_str())
+    checker.check(
+        first.code == Option.Some(0),
+        format("an application did not check: {}", head_text(strip_cr(first.stderr.as_str()).as_str(), 600)).as_str(),
+    )
+    let lock = read_text(format("{}/carrot.lock", app).as_str())
+    checker.check(lock.contains("source = \"official\""), "carrot.lock does not record the official source")
+    let checksum = tree_checksum(package.as_str())
+    checker.check(
+        lock.contains(format("checksum = \"{}\"", checksum).as_str()),
+        "carrot.lock does not pin the turnip package's files",
+    )
+    let source = format("{}/src/turnip.ct", package)
+    write_text(source.as_str(), format("{}\n// changed\n", read_text(source.as_str())).as_str())
+    let changed = turnip_run(carrot.as_str(), locked, app.as_str(), work_path.as_str(), official.as_str())
+    checker.check(
+        changed.code == Option.Some(1)
+            && changed.stderr.contains(
+                "`turnip` is an official package whose files are not the ones carrot.lock pinned",
+            ),
+        format(
+            "`--locked` accepted a changed turnip package: {}",
+            head_text(strip_cr(changed.stderr.as_str()).as_str(), 600),
+        ).as_str(),
+    )
+}
+
+fn turnip_usage(): i32 {
+    eprintln("usage: check_turnip [lib | doc [k/m] | fixtures | examples | pin | cli]")
+    2
+}
+
+/// `k/m` with `1 <= k <= m`.
+priv fn turnip_slice(text: str): Option<(usize, usize)> {
+    let at = text.find('/')?
+    let k = parse_i64(text[0..at])?
+    let m = parse_i64(text[at + 1..text.len()])?
+    if k < 1 || m < k {
+        return Option.None
+    }
+    Option.Some((k as usize, m as usize))
+}
+
+/// `check_turnip`.
+fn check_turnip(args: &List<String>): i32 {
+    let root = repo_root()
+    let carrot = find_carrot(root.as_str())
+    if carrot.len() == 0 {
+        eprintln("No driver found: build it with `cargo build` or set CARROT")
+        return 1
+    }
+    let part = if args.len() > 1 { args[1].clone() } else { String.new() }
+    let mut slice = (1 as usize, 1 as usize)
+    if args.len() > 2 {
+        let Option.Some(found) = turnip_slice(args[2].as_str()) else {
+            return turnip_usage()
+        }
+        if part.as_str() != "doc" || args.len() > 3 {
+            return turnip_usage()
+        }
+        slice = found
+    }
+    let all = ["lib", "doc", "fixtures", "examples", "pin", "cli"]
+    let mut known = part.len() == 0
+    for name in all {
+        known = known || name == part.as_str()
+    }
+    if !known {
+        return turnip_usage()
+    }
+    let mut checker = Checker.new()
+    for name in all {
+        if part.len() > 0 && name != part.as_str() {
+            continue
+        }
+        println("check_turnip: {}", name)
+        let run = TurnipRun.new(root.as_str(), carrot.as_str())
+        match name {
+            "lib" => turnip_lib(&run, &mut checker),
+            "doc" => turnip_doc(&run, &mut checker, slice.0, slice.1),
+            "fixtures" => turnip_fixtures(&run, &mut checker),
+            "examples" => turnip_examples(&run, &mut checker),
+            "pin" => turnip_pin(&run, &mut checker),
+            else => turnip_cli(&run, &mut checker),
+        }
+    }
+    println("Checked the turnip package ({} checks)", checker.checks)
+    if report_problems(&checker.problems, true) == 1 {
+        return 1
+    }
+    println("No problems.")
+    0
+}
+
+// ----- the command line (TN21) -------------------------------------------------------------------------------------
+
+/// Runs `turnip` (or any program) in `dir` with the compiler and the packages of this run.
+priv fn turnip_tool(run: &TurnipRun, program: str, items: List<String>, dir: str): ProcOut {
+    let envs = List<String>.from([
+        format("CARROT={}", run.carrot),
+        format("CARROT_HOME={}/home", run.work),
+        format("CARROT_PACKAGES={}", run.official),
+    ])
+    let removals = List<String>.from(["TURNIP_CLI".to_string(), "TURNIP_PROFILE".to_string()])
+    run_command_r(program, &items, dir, &envs, &removals, "", 600)
+}
+
+/// Checks that a run succeeded and returns its standard output without carriage returns.
+priv fn turnip_ok(checker: &mut Checker, res: ProcOut, what: str): String {
+    checker.check(
+        res.code == Option.Some(0),
+        format(
+            "{} failed (exit {:?}, timed out: {}): {}{}",
+            what,
+            res.code,
+            res.timed_out,
+            head_text(strip_cr(res.stdout.as_str()).as_str(), 2000),
+            head_text(strip_cr(res.stderr.as_str()).as_str(), 2000),
+        ).as_str(),
+    )
+    strip_cr(res.stdout.as_str())
+}
+
+/// Compares `found` with a file of tests/turnip/cli; `TURNIP_BLESS=1` writes it instead.
+priv fn turnip_golden(run: &TurnipRun, checker: &mut Checker, name: str, found: str) {
+    let path = format("{}/tests/turnip/cli/{}", run.root, name)
+    if env.get("TURNIP_BLESS").is_some() {
+        write_text(path.as_str(), found)
+    }
+    let expected = if is_file(path.as_str()) { strip_cr(read_text(path.as_str()).as_str()) } else { String.new() }
+    checker.check(
+        expected.as_str() == found,
+        format("{} differs from the golden file; found:\n{}", name, found).as_str(),
+    )
+}
+
+priv fn turnip_cli(run: &TurnipRun, checker: &mut Checker) {
+    let package = format("{}/turnip-cli", run.official)
+    run.expect(checker, words(["test", "-j", TEST_JOBS]), package.as_str(), "the turnip-cli tests")
+    let suffix = if os == Os.Windows { ".exe" } else { "" }
+    let tool = format("{}/turnip{}", run.work, suffix)
+    run.expect(checker, words(["build", ".", "-o", tool.as_str()]), package.as_str(), "building turnip")
+    if !is_file(tool.as_str()) {
+        return
+    }
+    let work = run.work.clone()
+
+    let help = turnip_ok(checker, turnip_tool(run, tool.as_str(), words(["--help"]), work.as_str()), "turnip --help")
+    turnip_golden(run, checker, "help.txt", help.as_str())
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let res = turnip_tool(run, tool.as_str(), words(["completions", shell]), work.as_str())
+        let text = turnip_ok(checker, res, "turnip completions")
+        checker.check(text.contains("openapi"), format("the {} completions do not name `openapi`", shell).as_str())
+    }
+    let res = turnip_tool(run, tool.as_str(), words(["key"]), work.as_str())
+    let key = turnip_ok(checker, res, "turnip key")
+    checker.check(key.trim().len() == 43, format("`turnip key` printed `{}`", key.trim()).as_str())
+
+    for template in ["minimal", "api", "web"] {
+        let name = format("app_{}", template)
+        let res = turnip_tool(
+            run,
+            tool.as_str(),
+            words(["new", name.as_str(), "--template", template]),
+            work.as_str(),
+        )
+        let _ = turnip_ok(checker, res, "turnip new")
+        let app = format("{}/{}", work, name)
+        let what = format("the {} template", template)
+        run.expect(checker, words(["test", "-j", TEST_JOBS]), app.as_str(), what.as_str())
+        run.expect(checker, words(["fmt", "--check", "."]), app.as_str(), format("formatting of {}", what).as_str())
+        run.expect(checker, words(["lint", "."]), app.as_str(), format("lint of {}", what).as_str())
+    }
+    let again = turnip_tool(run, tool.as_str(), words(["new", "app_api"]), work.as_str())
+    checker.check(again.code == Option.Some(1), "`turnip new` wrote into a project that exists")
+
+    turnip_questions(run, checker, tool.as_str(), format("{}/app_api", work).as_str())
+    turnip_make(run, checker, tool.as_str(), format("{}/app_api", work).as_str())
+    turnip_dev(run, checker, tool.as_str(), format("{}/app_minimal", work).as_str())
+}
+
+/// The commands that ask the application, on the `api` template.
+priv fn turnip_questions(run: &TurnipRun, checker: &mut Checker, tool: str, app: str) {
+    let routes = turnip_ok(checker, turnip_tool(run, tool, words(["routes"]), app), "turnip routes")
+    turnip_golden(run, checker, "routes_api.txt", routes.as_str())
+    let json = turnip_ok(checker, turnip_tool(run, tool, words(["routes", "--json"]), app), "turnip routes --json")
+    checker.check(
+        json.trim().starts_with("{{\"app_layers\":") && json.contains("\"/todos/:id\""),
+        format("`turnip routes --json` printed {}", head_text(json.as_str(), 400)).as_str(),
+    )
+    let out = turnip_tool(run, tool, words(["openapi", "--out", "openapi.json"]), app)
+    let _ = turnip_ok(checker, out, "turnip openapi --out")
+    let document = format("{}/openapi.json", app)
+    if is_file(document.as_str()) {
+        turnip_golden(run, checker, "openapi_api.json", strip_cr(read_text(document.as_str()).as_str()).as_str())
+        let same = turnip_tool(run, tool, words(["openapi", "--check", "openapi.json"]), app)
+        let _ = turnip_ok(checker, same, "turnip openapi --check of a current file")
+        write_text(
+            document.as_str(),
+            read_text(document.as_str()).replace("Every todo.", "Old text.").as_str(),
+        )
+        let stale = turnip_tool(run, tool, words(["openapi", "--check", "openapi.json"]), app)
+        let text = strip_cr(stale.stdout.as_str())
+        checker.check(
+            stale.code == Option.Some(1) && text.contains("Old text.") && text.contains("Every todo."),
+            format("`openapi --check` did not show the difference: {}", head_text(text.as_str(), 800)).as_str(),
+        )
+    }
+    let settings = turnip_ok(checker, turnip_tool(run, tool, words(["config"]), app), "turnip config")
+    turnip_golden(run, checker, "config_api.txt", settings.as_str())
+    write_text(format("{}/.env", app).as_str(), "TURNIP_MAIL__PASSWORD=hunter2\n")
+    let masked = turnip_ok(checker, turnip_tool(run, tool, words(["config"]), app), "turnip config with a secret")
+    checker.check(
+        masked.contains("mail.password") && masked.contains("********") && !masked.contains("hunter2"),
+        format("`turnip config` did not mask a secret: {}", masked).as_str(),
+    )
+    let doctor = turnip_ok(checker, turnip_tool(run, tool, words(["doctor"]), app), "turnip doctor")
+    checker.check(doctor.contains("the project type checks"), "`turnip doctor` did not check the project")
+    let migrate = turnip_tool(run, tool, words(["migrate", "status"]), app)
+    checker.check(
+        migrate.code == Option.Some(1) && migrate.stderr.contains("Migrations"),
+        format("`turnip migrate` without a database: {}", head_text(migrate.stderr.as_str(), 600)).as_str(),
+    )
+}
+
+/// `turnip make`: what it writes compiles and its tests pass.
+priv fn turnip_make(run: &TurnipRun, checker: &mut Checker, tool: str, app: str) {
+    let made = [
+        ("controller", "Invoice"),
+        ("service", "UserProfile"),
+        ("job", "SendReminder"),
+        ("layer", "RequireAdmin"),
+        ("test", "smoke"),
+        ("migration", "create_invoices"),
+    ]
+    for case in made {
+        let res = turnip_tool(run, tool, words(["make", case.0, case.1]), app)
+        let _ = turnip_ok(checker, res, format("turnip make {}", case.0).as_str())
+    }
+    checker.check(is_file(format("{}/src/invoice_controller.ct", app).as_str()), "`make controller` wrote no file")
+    let again = turnip_tool(run, tool, words(["make", "service", "UserProfile"]), app)
+    checker.check(
+        again.code == Option.Some(1) && again.stderr.contains("--force"),
+        "`turnip make` overwrote a file without --force",
+    )
+    run.expect(checker, words(["test", "-j", TEST_JOBS]), app, "the application after `turnip make`")
+    run.expect(checker, words(["fmt", "--check", "."]), app, "formatting after `turnip make`")
+}
+
+/// The body of `url`, or nothing when nothing answers.
+priv fn turnip_fetch(url: str): String {
+    let args = List<String>.from(["-s".to_string(), "-m".to_string(), "2".to_string(), url.to_string()])
+    let res = run_command("curl", &args, "", &List<String>.new(), "", 10)
+    res.stdout
+}
+
+/// Waits until `url` answers with `part`, at most `seconds`.
+priv fn turnip_until(url: str, part: str, seconds: u64): bool {
+    let start = Instant.now()
+    while start.elapsed().as_secs() < seconds {
+        if turnip_fetch(url).contains(part) {
+            return true
+        }
+        sleep(Duration.from_millis(300))
+    }
+    false
+}
+
+/// `turnip dev`: serves, restarts after an edit, keeps the old program while a build fails, and takes its program
+/// with it when it stops.
+priv fn turnip_dev(run: &TurnipRun, checker: &mut Checker, tool: str, app: str) {
+    // A port that is free now; the listener is closed again before the application takes it.
+    let port = {
+        let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        listener.local_addr().unwrap().port()
+    }
+    let port_text = format("{}", port)
+    let mut command = Command.new(tool)
+    for item in ["dev", "--port", port_text.as_str(), "--exit-on-stdin-close"] {
+        command.arg(item)
+    }
+    command.cwd(app)
+    command.env("CARROT", run.carrot.as_str())
+    command.env("CARROT_HOME", format("{}/home", run.work).as_str())
+    command.env("CARROT_PACKAGES", run.official.as_str())
+    command.stdin(Stdio.Piped)
+    command.stdout(Stdio.Null)
+    command.stderr(Stdio.Null)
+    let mut child = match command.spawn() {
+        Result.Ok(found) => found,
+        Result.Err(e) => {
+            checker.problem(format("cannot start `turnip dev`: {}", e).as_str())
+            return
+        }
+    }
+    let pid = child.id()
+    // Held until the end: closing it is what asks `turnip dev` to stop.
+    let input = child.stdin()
+    let url = format("http://127.0.0.1:{}/", port)
+    let source = format("{}/src/main.ct", app)
+    let original = read_text(source.as_str())
+    checker.check(turnip_until(url.as_str(), "Hello from app_minimal!", 200), "`turnip dev` did not serve the app")
+    write_text(source.as_str(), original.replace("Hello from", "Second answer from").as_str())
+    checker.check(
+        turnip_until(url.as_str(), "Second answer from app_minimal!", 200),
+        "`turnip dev` did not restart after an edit",
+    )
+    write_text(source.as_str(), format("{}\nfn broken( {{\n", original).as_str())
+    sleep(Duration.from_secs(20))
+    checker.check(
+        turnip_fetch(url.as_str()).contains("Second answer from app_minimal!"),
+        "`turnip dev` did not keep serving while the build fails",
+    )
+    write_text(source.as_str(), original.replace("Hello from", "Third answer from").as_str())
+    checker.check(
+        turnip_until(url.as_str(), "Third answer from app_minimal!", 200),
+        "`turnip dev` did not recover from a failed build",
+    )
+    drop(input)
+    let mut waiter = thread.spawn(|| {
+        match child.wait() {
+            Result.Ok(status) => status.code() == Option.Some(0),
+            Result.Err(_) => false,
+        }
+    })
+    match waiter.join_timeout(Duration.from_secs(30)) {
+        Option.Some(clean) => checker.check(clean, "`turnip dev` did not exit with status 0"),
+        Option.None => {
+            kill_pid(pid)
+            let _ = waiter.join()
+            checker.problem("`turnip dev` did not stop when its input closed")
+        }
+    }
+    checker.check(turnip_fetch(url.as_str()).len() == 0, "`turnip dev` left its program running")
+}

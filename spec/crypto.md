@@ -2,7 +2,7 @@
 
 The cryptography package (stage 3, issue #266; `packages/crypto`). It is an ordinary official package
 (`spec/packages.md`, PKG15-PKG18) written entirely in Carrot, so this page says which algorithms it provides, what each
-function accepts and reports, and which tests witness each rule. The rule IDs are CR1-CR14. The package documentation,
+function accepts and reports, and which tests witness each rule. The rule IDs are CR1-CR19. The package documentation,
 `packages/crypto/README.md`, repeats the decisions for users.
 
 **This is an experiment, not a security claim.** The package is checked against published vectors and against OpenSSL.
@@ -106,9 +106,9 @@ compile time (`random_seed` is E0224 there). Witnessed by the `usage` test in `p
 
 ## CR12. Constant time
 
-The ChaCha20, Poly1305, X25519, Ed25519, and GHASH arithmetic uses fixed-width operations and masks, with no branch and
-no table index that depends on a secret; tag comparison is `constant_time_eq`. The AES S-box is indexed by secret data
-and is **not** constant time against a cache-timing attacker, and the documentation says so. The hashes branch only on
+The ChaCha20, Poly1305, X25519, Ed25519, and GHASH (integer multiplications, no tables) arithmetic uses fixed-width operations and masks, with no branch and
+no table index that depends on a secret; tag comparison is `constant_time_eq`. The AES S-box and round tables are indexed by secret data
+and are **not** constant time against a cache-timing attacker, and the documentation says so. The hashes branch only on
 the message length. These are properties of the source; Carrot does not promise that the compiler preserves them, and
 nothing here tests timing.
 
@@ -122,10 +122,51 @@ corrupted input for every vector without a crash.
 
 See the top of this page. The README repeats it, and `carrot_test_driver check_crypto` fails if the README stops saying so.
 
+## CR15. BLAKE2b
+
+`blake2b(data, out_len)` and the incremental `Blake2b` (`new`, `keyed`, `update`, `finish`) are RFC 7693. A digest
+length outside 1..=64 is `InvalidLength`, a key longer than 64 bytes `InvalidKeyLength`. Witnessed by the tests of
+`packages/crypto/src/blake2b.ct` and the vectors of CR19.
+
+## CR16. Argon2
+
+`argon2` is RFC 9106 (version 0x13) in its three variants, and `argon2_keyed` adds the secret and the associated data.
+`Argon2Params` is the memory in KiB, the passes, the lanes, and the output length; the lanes are computed one after
+another, so parallelism changes the answer and not the time. Parameters outside the RFC's bounds (no pass, no lane,
+memory under 8 KiB a lane, output under 4 bytes, a salt under 8) are errors. The memory is wiped before it is freed.
+Witnessed by the RFC 9106 section 5 vectors (`argon2.ct`) and CR19.
+
+## CR17. scrypt and bcrypt
+
+`scrypt` is RFC 7914 with `N = 2^log_n`. `bcrypt(password, salt, cost)` is the `2b` computation: a 16-byte salt, a
+cost of 4..=31, 23 bytes of output. The algorithm reads 72 bytes and C implementations stop at a NUL, so a longer
+password or one holding a NUL is `InvalidInput`; nothing is truncated silently. Witnessed by the RFC 7914 vectors
+(`scrypt.ct`, the first two) and CR19.
+
+## CR18. Stored passwords
+
+`password.hash` draws a fresh salt and writes `$argon2id$v=19$m=..,t=..,p=..$salt$hash` (also `argon2i`, `argon2d`),
+`$scrypt$ln=..,r=..,p=..$salt$hash`, `$pbkdf2-sha256$i=..$salt$hash` (also `-sha512` and `-sha1`), or bcrypt's
+`$2b$cc$..`. `recommended()` is Argon2id with m=19456, t=2, p=1 (OWASP). `verify` returns `Ok(false)` for a wrong
+password, compares in constant time, and returns an error for a string it cannot read. Decoding is strict: at most 512
+characters, `v=19`, the parameters in that order without leading zeros, canonical unpadded base64, a salt of 8 to 64
+bytes and a digest of 16 to 128; bcrypt also accepts `$2a$` and `$2y$`. Before it computes anything, `verify` refuses
+parameters above `PasswordLimits` (`standard()`: 256 MiB, 1 GiB of memory times passes, 16 lanes, bcrypt cost 15,
+ten million PBKDF2 iterations); `verify_with` takes other limits. `needs_rehash` is true when the stored string is not
+what `hash` would write with those parameters, including a `2a` or `2y` prefix and a string it cannot read. Witnessed
+by the tests of `packages/crypto/src/password.ct` and CR19.
+
+## CR19. Fixtures from other implementations
+
+`packages/crypto/src/password_vectors.txt` holds BLAKE2b, Argon2, scrypt, bcrypt, and stored-string vectors made by
+`tests/crypto/password/generate.py` with argon2-cffi, bcrypt, and Python's `hashlib`; `password_vectors.ct` checks all
+of them and their number, with small costs so that a debug build stays fast.
+
 ## Tests
 
 | Rule | Tests |
 | --- | --- |
 | CR1-CR14 | `tests/crypto/` (about 500 known-answer vectors and the error scenarios), run by `carrot_test_driver check_crypto` through `tests/crypto/runner`; CI runs the check |
+| CR15-CR19 | the `test` items of `blake2b.ct`, `argon2.ct`, `scrypt.ct`, `password.ct`, and `password_vectors.ct` |
 | CR2-CR11 | the `test` items of `packages/crypto/src/`, run by `carrot_test_driver check_source_tests` |
 | provenance | `carrot_test_driver regen_crypto`: published vectors asserted against OpenSSL before any fixture is written |

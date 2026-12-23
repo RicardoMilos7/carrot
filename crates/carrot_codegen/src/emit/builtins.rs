@@ -246,8 +246,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     let ptr = self.global_alloc(size, Some(span))?;
                     return Ok(Some(ptr.into()));
                 }
+                let held =
+                    if super::expr::may_leave(&args[1]) { self.hold_argument(alloc_value, &alloc_ty)? } else { None };
                 let value = self.expr_mode(&args[1], Mode::Move)?;
-                let _ = alloc_value;
+                self.release_arguments(held.into_iter().collect())?;
                 let alloc = carrot_tir::Alloc::Value(Box::new(alloc_ty));
                 let heap_ty = self.heap_ty(&alloc).into_struct_type();
                 let slot = self.alloca(heap_ty.into(), "heap.value")?;
@@ -1691,15 +1693,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let message = has_message.then(|| &args[args.len() - 1]);
                 let ok = if compares {
                     let ty = args[0].ty.clone();
-                    let l = self.expr_mode(&args[0], Mode::Use)?;
-                    let r = self.expr_mode(&args[1], Mode::Use)?;
                     // The assertion reads its values without consuming them, so a value that is not a place (a
                     // `String` built for the comparison) is a temporary of the statement, as for `==` (DR5).
-                    for (operand, value) in [(&args[0], l), (&args[1], r)] {
+                    let mut values = [None, None];
+                    for (slot, operand) in values.iter_mut().zip([&args[0], &args[1]]) {
+                        *slot = self.expr_mode(operand, Mode::Use)?;
                         if !is_lvalue(operand) && operand.ty != Ty::Never {
-                            self.add_temp_value(value, &operand.ty)?;
+                            self.add_temp_value(*slot, &operand.ty)?;
                         }
                     }
+                    let [l, r] = values;
                     let lp = self.spill(l, &ty)?;
                     let rp = self.spill(r, &ty)?;
                     let (Some(lp), Some(rp)) = (lp, rp) else { return Ok(None) };

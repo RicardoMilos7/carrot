@@ -79,7 +79,9 @@ struct TemplateError { name: String, line: usize, column: usize, message: String
   `in`, `not in`, `+`, `-`, `*`, `/` (always a float), `%`, `~` (join as text), unary `-`, parentheses, tests (`x is
   defined`, `undefined`, `none`, `string`, `number`, `list`, `map`, `empty`, `even`, `odd`, `true`, `false`, and `is not`),
   and filters `x | name(args)`, which bind tighter than every operator (`-5|abs` is `-(5|abs)`). `and` and `or` return an
-  operand, so `a or "default"` works. Integer arithmetic that overflows, a division by zero, and operands of the wrong
+  operand, so `a or "default"` works. `name(a, b)` calls a function that the program added with `Environment.function`;
+  a name that was not added, or an error from the function, fails the render at the call. There are no other calls.
+  Integer arithmetic that overflows, a division by zero, and operands of the wrong
   type are errors. The filters are `upper`, `lower`, `capitalize`, `title`, `trim`, `length`, `default`, `escape` (`e`), `safe`,
   `join`, `first`, `last`, `reverse`, `sort`, `replace`, `truncate`, `urlencode`, `json`, `string`, `keys`, `abs`, `int`,
   `float`, and `round`; an unknown filter and a wrong number of arguments are errors. Only `safe` and `escape` make
@@ -91,25 +93,38 @@ struct TemplateError { name: String, line: usize, column: usize, message: String
 ## Escaping
 
 - **TP8. Contextual auto-escaping.** In an `Environment.html()` every `{{ }}` value is escaped for the place in the output
-  where it is written. The renderer follows the output it has written (so the state is exact for the text that was
-  produced, not for the template) with a state machine over HTML text, tags, attributes, comments, `script`, `style`,
-  `textarea`, and `title`. A `Safe` value, made with the `safe` or `escape` filter, is written unchanged in every context.
-  - text and `textarea`/`title`: `&`, `<`, `>` are escaped (`html.escape_text`);
+  where it is written. The renderer follows the output it has written with a state machine over HTML text, tags,
+  attributes, comments, `script`, `style`, `textarea`, and `title`. A `Safe` value, made with the `safe` or `escape`
+  filter, is written unchanged in every context (`escape` is HTML text escaping; neither is checked against the place).
+  Where a value cannot be written safely, or the place cannot be told, it is an error: nothing is guessed.
+  - text and `textarea`/`title`: `&`, `<`, `>` are escaped (`html.escape_text`). After a `<` or `</` that the template
+    wrote and a value could turn into a tag name, the value is refused;
   - an attribute value, quoted or not: `&`, `<`, `>`, `"`, `'` are escaped (`html.escape_attr`); an unquoted value also
-    escapes space, `=`, and backtick, as numeric references;
-  - a URL attribute (`href`, `src`, `action`, `formaction`, `poster`, `cite`, `background`, `data`, `longdesc`, `manifest`,
-    `ping`, `xlink:href`): at the start of the value, a URL whose scheme (read as a browser reads it, `html.url_scheme`) is not
-    `http`, `https`, `mailto`, `tel`, or `ftp` is replaced by `#ZcarrotZ`, and one with no scheme is kept; after a
-    prefix (`/search?q={{ q }}`) the value is percent-encoded except letters, digits, `-`, `.`, `_`, `~`;
-  - the `style` attribute and a `<style>` element: a value with anything but letters, digits, space, `#`, `%`, `,`, `-`, `.` is
-    replaced by `ZcarrotZ`;
-  - a `<script>` element: outside a JavaScript string the value is written as a JSON literal with `<`, `>`, `&`, `` ` ``, and
-    U+2028 and U+2029 written as `\u` escapes, so it cannot close the element; inside a string literal (`"..."`,
-    `'...'`, or a template literal) it is written as the inside of a string with the same escapes and `\"`, `\'`, `\\`,
-    and control characters escaped. JavaScript comments and regular expression literals are not followed;
-  - an event handler attribute (`on*`), a tag name, an attribute name, and a comment cannot take a value: writing one
-    there is an error at the interpolation. `safe` can be used where the text is trusted.
-  In `Environment.text()` nothing is escaped (`escape` still escapes when asked).
+    escapes whitespace, `=`, and backtick, as numeric references, and an empty value at the start of an unquoted value is
+    written as `""`, so it does not take the next attribute as its value;
+  - a URL attribute (`href`, `src`, `action`, `formaction`, `poster`, `cite`, `background`, `data`, `longdesc`,
+    `manifest`, `ping`, `srcset`, `xlink:href`, and the SVG animation `values`, `to`, `from`, `by`; lists are read item
+    by item): a URL whose scheme (read as a browser reads it, `html.url_scheme`) is not `http`, `https`, `mailto`,
+    `tel`, or `ftp` is replaced by `#ZcarrotZ`, one with no scheme is kept, and after a prefix (`/search?q={{ q }}`) the
+    value is percent-encoded except letters, digits, `-`, `.`, `_`, `~`. `data:image` is allowed for an `img`. A value
+    that follows template text holding a dangerous scheme (also through character references) is an error;
+  - `srcdoc` is escaped twice, since the browser decodes it and then reads it as HTML; the URL in a
+    `<meta http-equiv=refresh content>` is filtered as a URL;
+  - the `style` attribute and a `<style>` element: a value with anything but letters, digits, space, `#`, `%`, `,`, `-`,
+    `.` is replaced by `ZcarrotZ`. The same filter applies in CSS strings, comments, and `url()`, so CSS is not parsed;
+  - a `<script>` element is read as JavaScript: line and block comments, `'` and `"` strings (a newline ends one),
+    template literals with nested `${}`, regular expression literals told from division by the token before the `/`,
+    `-->` at the start of a line, and `</script`. In code a value is written as a JSON literal with `<`, `>`, `&`,
+    backtick, U+2028, and U+2029 as `\u` escapes; inside a string or template literal as the inside of one, with quotes,
+    `\`, and control characters escaped (`$` and `{` too in a template). A value in a comment or a regular expression,
+    after a `\` in a string, or after text the reader cannot follow (an ambiguous `/`, `<!--`) is an error, and
+    `<!--` with `<script` in one element refuses every later value, since where it ends is unclear;
+  - an event handler attribute (`on*`, `hx-on*`, `x-on*`, `@*`), a tag name, an attribute name, and a comment cannot
+    take a value.
+  `Environment.add` checks the template text of an HTML template and refuses a value in a script that cannot be
+  followed; the check stops at an `include`, a `block`, an inherited template, or branches that end in different places.
+  Rendering follows the written output through all of them, so the same errors are reported then. The engine has no
+  macros. In `Environment.text()` nothing is escaped (`escape` still escapes when asked).
 
 ## Errors
 
@@ -121,6 +136,10 @@ struct TemplateError { name: String, line: usize, column: usize, message: String
   of an expression is limited to 1000 nodes and its nesting (parentheses, `not`, filter arguments) to 100 levels, statements
   to 100 levels, and includes and `extends` to 32, and no template text can read past its buffer or loop forever
   (the language has no unbounded loop).
+
+A template that is added or preloaded renders without changing the environment (`render_loaded`), so tasks may share one.
+`render_block` renders one block of a template and what it extends, for a partial page, and `reads` lists the variables a
+loaded template reads.
 
 ## Contexts
 
@@ -135,7 +154,7 @@ struct TemplateError { name: String, line: usize, column: usize, message: String
 | --- | --- |
 | TP1-TP3 | `packages/template/src/tests.ct` (`embed`, `missing`, cycles, `render_value`); `tests/template/cases/include`, `inherit`, `err_missing_include`, `err_missing_parent`, `err_name_traversal`, `err_include_cycle` |
 | TP4-TP7 | `tests/template/cases`: `text_basic`, `filters`, `conditions`, `loops`, `set_and_scope`, `comments_and_whitespace`, `lenient`, and the `err_syntax_*`, `err_unknown_filter`, `err_filter_arguments`, `err_division_by_zero`, `err_not_iterable`, `err_type_operator` cases |
-| TP8 | `tests/template/cases`: `escape_text`, `escape_attributes`, `escape_urls`, `escape_script`, `escape_style`, `escape_safe`, `err_html_*`; the payload corpus `tests/template/cases/xss` (20 payloads written into text, quoted and unquoted attributes, a URL, a script, and a style, scanned as HTML for scripts, handlers, and `javascript:` URLs) |
+| TP8 | `tests/template/cases`: `escape_text`, `escape_attributes`, `escape_urls`, `escape_script`, `escape_style`, `escape_safe`, `err_html_*`; `packages/template/src/escape_tests.ct` (each context times hostile values, read back by an independent parser); the payload corpus `tests/template/cases/xss` (20 payloads written into text, quoted and unquoted attributes, a URL, a script, and a style, scanned as HTML for scripts, handlers, and `javascript:` URLs) |
 | TP9-TP10 | the `err_*` cases (name, line, and column in each); `packages/template/src/tests.ct` (hostile input); the `render` fuzz target there |
 | TP11-TP12 | `packages/template/src/tests.ct` (JSON contexts, `Serialize` values, values) |
 

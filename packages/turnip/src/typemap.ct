@@ -1,0 +1,133 @@
+// A map from a type to one value of it: request extensions, route facts, and the container.
+
+priv interface AnySlot {
+    fn address(&self): CPtr<u8>
+}
+
+priv struct Held<T> {
+    value: T,
+}
+
+Held<T> : AnySlot {
+    fn address(&self): CPtr<u8> {
+        unsafe { (&self.value) as CPtr<T> as CPtr<u8> }
+    }
+}
+
+/// One value per type. `get` returns a clone, `with` lends the value to a closure.
+///
+/// ```
+/// let mut map = turnip.TypeMap.new()
+/// map.insert(7)
+/// assert_eq(map.get<i32>(), Option.Some(7))
+/// assert(!map.contains<bool>())
+/// ```
+struct TypeMap {
+    priv slots: List<any AnySlot>,
+}
+
+TypeMap {
+    /// An empty map; it allocates nothing.
+    ///
+    /// ```
+    /// assert(turnip.TypeMap.new().is_empty())
+    /// ```
+    fn new(): TypeMap {
+        TypeMap { slots: List<any AnySlot>.new() }
+    }
+
+    /// Whether nothing was inserted.
+    ///
+    /// ```
+    /// assert(turnip.TypeMap.new().is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.slots.len() == 0
+    }
+
+    priv fn find<T>(&self): Option<usize> {
+        for i in 0..self.slots.len() {
+            if self.slots[i].is<Held<T>>() {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    /// Stores `value`, replacing one of the same type.
+    ///
+    /// ```
+    /// let mut map = turnip.TypeMap.new()
+    /// map.insert(1)
+    /// map.insert(2)
+    /// assert_eq(map.get<i32>(), Option.Some(2))
+    /// ```
+    fn insert<T>(&mut self, value: T) {
+        match self.find<T>() {
+            Option.Some(i) => self.slots[i] = Held<T> { value },
+            Option.None => self.slots.push(Held<T> { value }),
+        }
+    }
+
+    /// Whether a `T` is stored.
+    ///
+    /// ```
+    /// assert(!turnip.TypeMap.new().contains<i32>())
+    /// ```
+    fn contains<T>(&self): bool {
+        self.find<T>().is_some()
+    }
+
+    /// Removes and returns the stored `T`.
+    ///
+    /// ```
+    /// let mut map = turnip.TypeMap.new()
+    /// map.insert(3)
+    /// assert_eq(map.take<i32>(), Option.Some(3))
+    /// assert(!map.contains<i32>())
+    /// ```
+    fn take<T>(&mut self): Option<T> {
+        let Option.Some(i) = self.find<T>() else {
+            return Option.None
+        }
+        match self.slots.remove(i).downcast<Held<T>>() {
+            Option.Some(held) => Option.Some(held.value),
+            Option.None => Option.None,
+        }
+    }
+
+    /// A clone of the stored `T`.
+    ///
+    /// ```
+    /// let mut map = turnip.TypeMap.new()
+    /// map.insert(String.from("a"))
+    /// assert_eq(map.get<String>().unwrap().as_str(), "a")
+    /// ```
+    fn get<T: Clone>(&self): Option<T> {
+        match self.find<T>() {
+            Option.Some(i) => {
+                // The box is checked to hold a `Held<T>`, whose address is that of its only field.
+                let pointer = unsafe { self.slots[i].address() as CPtr<T> }
+                Option.Some(unsafe { (*pointer).clone() })
+            }
+            Option.None => Option.None,
+        }
+    }
+
+    /// Runs `f` on the stored `T` without cloning it, or returns `None`.
+    ///
+    /// ```
+    /// let mut map = turnip.TypeMap.new()
+    /// map.insert(String.from("abc"))
+    /// assert_eq(map.with<String, usize>(|s: &String|: usize { s.len() }), Option.Some(3))
+    /// ```
+    fn with<T, R>(&self, f: Fn(&T): R): Option<R> {
+        match self.find<T>() {
+            Option.Some(i) => {
+                let pointer = unsafe { self.slots[i].address() as CPtr<T> }
+                Option.Some(f(unsafe { &*pointer }))
+            }
+            Option.None => Option.None,
+        }
+    }
+}

@@ -116,7 +116,7 @@ in the same files without one.
 **LN13. Naming (`non_snake_case` L0001, `non_pascal_case` L0002, `non_screaming_case` L0003).** Functions, methods,
 parameters, local bindings (`let`, patterns, `for`, closure parameters), struct and enum-variant fields, and modules are
 `snake_case`; structs, enums, enum variants, interfaces, type aliases, derives, and type parameters are `PascalCase`;
-constants and const generic parameters are `SCREAMING_SNAKE_CASE`. A name with a leading underscore is checked without
+constants (associated constants included) and const generic parameters are `SCREAMING_SNAKE_CASE`. A name with a leading underscore is checked without
 it, digits are allowed, and an uppercase name in a pattern is a variant or a constant, not a binding. The note names the
 corrected spelling. There is no fix: a rename touches every use.
 Tests: `naming/bad_names.ct`, `naming/good_names.ct`, `naming/allow_comments.ct`, the `naming.rs` unit tests.
@@ -180,7 +180,8 @@ Tests: `ownership/large_copy` (a package at edition 2024).
 **LN23. `unused_mut` (L0013).** A `mut` local that is never assigned, never borrowed mutably, never passed to a `mut`
 parameter or called with a `mut self` method, and not written by a closure or through a slice. Where the analysis cannot
 see what a construct does (a slice, a closure that owns its capture), the binding counts as mutated, so the lint prefers
-silence. Fix: remove `mut` and the space after it.
+silence. A binding named inside a `for` over `.fields`, `.variants`, `.methods`, or `.params` is left alone: what the
+loop does with it is known only for a concrete type. Fix: remove `mut` and the space after it.
 Tests: `ownership/unused_mut.ct`, `fix/unused_mut.ct`.
 
 **LN24. `borrow_could_own` (L0014).** A `priv` function or method whose borrowed parameter is cloned inside the body while

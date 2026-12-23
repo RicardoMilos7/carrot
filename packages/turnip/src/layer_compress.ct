@@ -1,0 +1,182 @@
+// Compress (TN9): the response body in `br`, `zstd`, or `gzip`, chosen by `Accept-Encoding`.
+
+use compress
+
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+
+/// The coding to answer with: the highest `q` of `br`, `zstd`, `gzip`; equal weights in that order. `""` for none.
+///
+/// ```
+/// assert_eq(turnip.layer_compress.choose("gzip, br;q=0.9"), "gzip")
+/// assert_eq(turnip.layer_compress.choose("gzip, br"), "br")
+/// assert_eq(turnip.layer_compress.choose("identity, gzip;q=0"), "")
+/// assert_eq(turnip.layer_compress.choose("*;q=0.5, br;q=0"), "zstd")
+/// ```
+fn choose(accept: str): str {
+    let mut br = -1
+    let mut zstd = -1
+    let mut gzip = -1
+    let mut star = -1
+    for part in accept.split(",") {
+        let part = part.trim()
+        let mut name = part
+        let mut q = 1000
+        if let Option.Some(semi) = part.find(';') {
+            name = part[0..semi].trim()
+            q = quality(part[semi + 1..part.len()].trim())
+        }
+        if name.eq_ignore_ascii_case("br") {
+            br = q
+        } else if name.eq_ignore_ascii_case("zstd") {
+            zstd = q
+        } else if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
+            gzip = q
+        } else if name == "*" {
+            star = q
+        }
+    }
+    let br = if br < 0 { star } else { br }
+    let zstd = if zstd < 0 { star } else { zstd }
+    let gzip = if gzip < 0 { star } else { gzip }
+    if br > 0 && br >= zstd && br >= gzip {
+        "br"
+    } else if zstd > 0 && zstd >= gzip {
+        "zstd"
+    } else if gzip > 0 {
+        "gzip"
+    } else {
+        ""
+    }
+}
+
+// `q=0.5` in thousandths; 0 when it does not parse.
+priv fn quality(text: str): i32 {
+    let bytes = text.as_bytes()
+    if bytes.len() < 3 || (bytes[0] != 113 && bytes[0] != 81) || bytes[1] != 61 {
+        return 0
+    }
+    if bytes[2] == 49 {
+        return 1000
+    }
+    if bytes[2] != 48 {
+        return 0
+    }
+    let mut q = 0
+    let mut scale = 100
+    let mut i: usize = 4
+    while i < bytes.len() && scale > 0 {
+        if bytes[i] < 48 || bytes[i] > 57 {
+            return q
+        }
+        q = q + (bytes[i] - 48) as i32 * scale
+        scale = scale / 10
+        i = i + 1
+    }
+    q
+}
+
+/// Whether a content type is worth compressing.
+///
+/// ```
+/// assert(turnip.layer_compress.compressible("text/html; charset=utf-8"))
+/// assert(!turnip.layer_compress.compressible("image/png"))
+/// assert(!turnip.layer_compress.compressible("text/event-stream"))
+/// ```
+fn compressible(content_type: str): bool {
+    if content_type.starts_with("text/event-stream") {
+        return false
+    }
+    content_type.starts_with("text/")
+        || content_type.starts_with("application/json")
+        || content_type.starts_with("application/problem+json")
+        || content_type.starts_with("application/javascript")
+        || content_type.starts_with("application/xml")
+        || content_type.starts_with("image/svg+xml")
+        || content_type.starts_with("application/wasm")
+}
+
+/// Compresses buffered bodies of a compressible type and at least `min_size` bytes. It leaves alone a response that is
+/// already encoded, says `Cache-Control: no-transform`, is partial, or is streamed (so server-sent events are never
+/// buffered). A strong `ETag` becomes weak, and `Vary: Accept-Encoding` is added.
+///
+/// ```
+/// use turnip.{App, Compress, TestClient}
+/// let app = App.bare().layer(Compress.new().min_size(4)).get("/", || { "a".repeat(100) })
+/// let response = TestClient.new(app).get("/").header("Accept-Encoding", "gzip").send()
+/// assert_eq(response.header("Content-Encoding"), Option.Some("gzip"))
+/// assert(response.body.len() < 100)
+/// ```
+struct Compress : Copy, Clone {
+    priv min_size: usize,
+}
+
+Compress {
+    /// Bodies of 860 bytes or more.
+    ///
+    /// ```
+    /// let _ = turnip.Compress.new()
+    /// ```
+    fn new(): Compress {
+        Compress { min_size: 860 }
+    }
+
+    /// The smallest body that is compressed.
+    ///
+    /// ```
+    /// let _ = turnip.Compress.new().min_size(0)
+    /// ```
+    fn min_size(self, bytes: usize): Compress {
+        let mut c = self
+        c.min_size = bytes
+        c
+    }
+}
+
+Compress : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let mut response = next.run(req)
+        let status = response.status().code
+        if response.failure().is_some() || status < 200 || status == 204 || status == 206 || status == 304 {
+            return response
+        }
+        if response.header("Content-Encoding").is_some() {
+            return response
+        }
+        let kind = (response.header("Content-Type") orelse "").to_string()
+        if !compressible(kind.as_str()) {
+            return response
+        }
+        let cache = (response.header("Cache-Control") orelse "").to_string()
+        if cache.contains("no-transform") {
+            return response
+        }
+        let size = response.body_view().len()
+        if size < self.min_size {
+            return response
+        }
+        response.add_header("Vary", "Accept-Encoding")
+        let coding = choose((req.header("Accept-Encoding") orelse ""))
+        let packed = if coding == "br" {
+            compress.brotli.compress(response.body_view(), 4)
+        } else if coding == "zstd" {
+            compress.zstd.compress(response.body_view(), 3)
+        } else if coding == "gzip" {
+            compress.gzip.compress(response.body_view(), 5)
+        } else {
+            return response
+        }
+        if packed.len() >= size {
+            return response
+        }
+        let tag = (response.header("ETag") orelse "").to_string()
+        if tag.starts_with("\"") {
+            response.set_header("ETag", format("W/{}", tag).as_str())
+        }
+        response.set_body(http.ServerBody.Bytes(packed))
+        response.set_header("Content-Encoding", coding)
+        response.remove_header("Content-Length")
+        response
+    }
+}

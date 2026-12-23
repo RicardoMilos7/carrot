@@ -3,6 +3,7 @@
 //! instances of generic types).
 
 use crate::builtins::{builtin, builtin_type};
+use crate::derives::parse_derives;
 use crate::generics::{
     BUILTIN_INTERFACES, Bound, GenericAdt, GenericFn, IfaceMethod, InterfaceInfo, param_ty, projection_owner,
 };
@@ -164,7 +165,9 @@ impl<'t> Sema<'t> {
                     repr_c: s.repr_c,
                     is_union: s.is_union,
                     packed: s.packed,
-                    derives: tir::Derives::default(),
+                    // An impl block on `Holder<List<T>>` makes a `List` of this type before the types are resolved,
+                    // and that instance gets the implementations whose `where` clauses hold when it is made.
+                    derives: parse_derives(&s.derives),
                     drop_method: None,
                     lang: None,
                 });
@@ -185,7 +188,7 @@ impl<'t> Sema<'t> {
                     lang: None,
                     name: full.clone(),
                     variants: Vec::new(),
-                    derives: tir::Derives::default(),
+                    derives: parse_derives(&e.derives),
                     drop_method: None,
                 });
                 self.globals.enum_refs.push(adt(id));
@@ -1585,7 +1588,7 @@ pub(crate) fn fn_bounds(f: &ast::FnDecl, globals: &Globals, module: usize, diags
 }
 
 /// Whether an interface default method body uses compile-time reflection on `Self` (`Self.fields`, `Self.variants`,
-/// `Self { ... }`, `Self.{...}`, `recv.{...}`), which can only be checked against a concrete implementing type.
+/// `Self.methods`, `Self { ... }`, `Self.{...}`, `recv.{...}`), which can only be checked against a concrete implementing type.
 fn uses_self_reflection(f: &ast::FnDecl) -> bool {
     struct Finder(bool);
     impl carrot_syntax::walk::Visit for Finder {
@@ -1603,7 +1606,7 @@ fn uses_self_reflection(f: &ast::FnDecl) -> bool {
                     return;
                 }
                 ast::ExprKind::Field(base, member)
-                    if matches!(member.name.as_str(), "fields" | "variants")
+                    if matches!(member.name.as_str(), "fields" | "variants" | "methods")
                         && matches!(&base.kind, ast::ExprKind::Name { name, args } if name.name == "Self" && args.is_empty()) =>
                 {
                     self.0 = true;

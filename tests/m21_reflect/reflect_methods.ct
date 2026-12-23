@@ -1,0 +1,155 @@
+//@ run
+//> 0 new arity 1 None Self=false pub=true -> Counter
+//> 1 get arity 0 Ref Self=false pub=true -> i32
+//> 2 add arity 1 Mut Self=false pub=true -> ()
+//> 3 into_value arity 0 Own Self=false pub=true -> i32
+//> 4 map arity 1 Ref Self=true pub=true -> T
+//> 5 hidden arity 0 Ref Self=false pub=false -> ()
+//> 6 later arity 0 Ref Self=false pub=true -> String
+//> doc: The value.
+//> names at run time: new get add into_value map hidden later
+//> 7 methods
+//> shapes: Dot area sides
+//> pair: first
+//> empty 0
+//> List has push: true
+
+// `Type.methods` lists the methods of the type's own blocks in declaration order (spec/reflection.md, RFL23):
+// associated functions, every receiver, generic methods, and private ones, but no member of an interface
+// implementation and no associated constant.
+
+struct Counter {
+    value: i32,
+}
+
+Counter {
+    fn new(value: i32): Counter {
+        Counter { value }
+    }
+
+    /// The value.
+    fn get(&self): i32 {
+        self.value
+    }
+
+    fn add(&mut self, by: i32) {
+        self.value += by
+    }
+
+    fn into_value(self): i32 {
+        self.value
+    }
+
+    fn map<T>(&self, f: Fn(i32): T): T {
+        f(self.value)
+    }
+
+    priv fn hidden(&self) {}
+
+    const LIMIT: i32 = 10
+}
+
+interface Show {
+    fn show(&self): String
+}
+
+Counter : Show {
+    fn show(&self): String {
+        format("{}", self.value)
+    }
+}
+
+Counter {
+    fn later(&self): String {
+        String.from("later")
+    }
+}
+
+enum Shape {
+    Dot,
+    Line(i32),
+}
+
+Shape {
+    fn dot(): Shape {
+        Shape.Dot
+    }
+
+    fn area(&self): i32 {
+        0
+    }
+
+    fn sides(&self): i32 {
+        1
+    }
+}
+
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+Pair<T> {
+    fn first(&self): &T {
+        &self.a
+    }
+}
+
+struct Empty {}
+
+fn print_names<T>() {
+    for m in T.methods {
+        println(m.name)
+    }
+}
+
+fn main() {
+    for m in Counter.methods {
+        println(
+            "{} {} arity {} {:?} Self={} pub={} -> {}",
+            m.index,
+            m.name,
+            m.arity,
+            m.receiver,
+            m.is_generic,
+            m.is_pub,
+            m.return_name,
+        )
+    }
+    for m in Counter.methods {
+        if m.doc.is_some() {
+            println("doc: {}", m.doc.unwrap())
+        }
+    }
+
+    let methods = Counter.methods
+    let mut names = String.from("names at run time:")
+    for m in methods {
+        names.push_str(" ")
+        names.push_str(m.name)
+    }
+    println(names)
+    println("{} methods", methods.len())
+
+    let mut shapes = String.from("shapes:")
+    for m in Shape.methods {
+        if m.name == "dot" {
+            shapes.push_str(" Dot")
+        } else {
+            shapes.push_str(format(" {}", m.name).as_str())
+        }
+    }
+    println(shapes)
+    for m in Pair<i32>.methods {
+        println("pair: {}", m.name)
+    }
+    println("empty {}", Empty.methods.len())
+
+    let mut push = false
+    for m in List<i32>.methods {
+        if m.name == "push" {
+            push = m.receiver == Receiver.Mut
+        }
+    }
+    println("List has push: {}", push)
+}

@@ -1,0 +1,67 @@
+// The member names of one open object, to refuse a duplicate.
+
+/// How many names are compared one by one before a set takes over. A few comparisons are cheaper than hashing, but
+/// comparing every name with every earlier one makes a large object cost the square of its size.
+priv const FEW: usize = 24
+
+/// The names an object used so far. A name written without escapes is kept as its place in the input, so that reading
+/// a small object allocates nothing for this check.
+struct Names {
+    priv spans: List<(usize, usize)>,
+    // Whether the names moved to `all`.
+    priv many: bool,
+    priv all: Set<String>,
+}
+
+Names {
+    /// No names yet.
+    fn new(): Names {
+        Names { spans: List<(usize, usize)>.new(), many: false, all: Set<String>.new() }
+    }
+
+    /// Adds `name`, which `text[start..end]` spells between its quotes; false when the object already has it.
+    fn add(&mut self, text: str, start: usize, end: usize, name: str): bool {
+        // An escape is always longer than the character it stands for.
+        let plain = end - start == name.len()
+        if !self.many {
+            if plain && self.spans.len() < FEW {
+                for i in 0..self.spans.len() {
+                    let (from, to) = self.spans[i]
+                    if to - from == name.len() && text[from..to] == name {
+                        return false
+                    }
+                }
+                self.spans.push((start, end))
+                return true
+            }
+            for i in 0..self.spans.len() {
+                let (from, to) = self.spans[i]
+                let _ = self.all.insert(text[from..to].to_string())
+            }
+            self.many = true
+        }
+        self.all.insert(name.to_string())
+    }
+}
+
+test "a repeated name is found among few and many, escaped or not" {
+    for count in [1, 23, 24, 25, 200] {
+        let mut text = String.new()
+        let mut places = List<(usize, usize)>.new()
+        for i in 0..count {
+            let from = text.len()
+            text.push_str(format("name{}", i).as_str())
+            places.push((from, text.len()))
+        }
+        let escaped = text.len()
+        text.push_str("nam\\u00650")
+        let mut names = Names.new()
+        for i in 0..count {
+            let (from, to) = places[i as usize]
+            assert(names.add(text.as_str(), from, to, text.as_str()[from..to]))?
+        }
+        let (from, to) = places[count as usize - 1]
+        assert(!names.add(text.as_str(), from, to, text.as_str()[from..to]))?
+        assert(!names.add(text.as_str(), escaped, text.len(), "name0"))?
+    }
+}

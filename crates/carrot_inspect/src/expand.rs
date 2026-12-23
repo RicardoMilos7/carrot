@@ -671,6 +671,9 @@ impl<'a> Expander<'a> {
             }
             K::Binary(..) | K::Unary(..) | K::Index(..) => self.operator_text(e, typed, cx),
             K::Call(callee, args) => self.call_text(e, callee, args, typed, cx),
+            // The entry stands for one argument per item, each with its own types, so it stays as written
+            // (`spec/reflection.md`, RFL25).
+            K::EachArg(_) => return self.slice(e.span).unwrap_or_default().to_string(),
             K::DynField(recv, _) => self.dyn_field_text(e, recv, typed, cx),
             K::Field(..) => typed.and_then(|t| self.reflected_text(t)),
             K::Assign(lhs, rhs) | K::CompoundAssign(_, lhs, rhs) => return self.assign_text(e, lhs, rhs, cx),
@@ -893,6 +896,9 @@ impl<'a> Expander<'a> {
         typed: Option<&'a carrot_tir::Expr>,
         cx: &Cx<'a>,
     ) -> Option<String> {
+        if args.iter().any(|a| matches!(a.expr.kind, ast::ExprKind::EachArg(_))) {
+            return None;
+        }
         let call = peel_to_call(typed?)?;
         let T::Call(callee_id, all_targs, order) = &call.kind else { return None };
         // Exclude the compiler-synthesized trailing caller-location argument of `#[track_caller]` functions (#1233).
@@ -1341,6 +1347,10 @@ fn children<'e>(e: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
         K::Unary(_, x) | K::Cast(x, _) | K::Try(x) | K::Field(x, _) | K::TypeArgs(x, _) | K::TupleField(x, ..) => {
             out.push(x);
         }
+        K::EachArg(each) => {
+            out.push(&each.iter);
+            out.push(&each.value);
+        }
         K::Range { lo, hi, .. } => {
             out.push(lo);
             out.push(hi);
@@ -1380,7 +1390,7 @@ fn children<'e>(e: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
 fn is_reflection_iterable(iter: &ast::Expr) -> bool {
     matches!(
         &iter.kind,
-        ast::ExprKind::Field(_, member) if matches!(member.name.as_str(), "fields" | "variants" | "params")
+        ast::ExprKind::Field(_, member) if matches!(member.name.as_str(), "fields" | "variants" | "params" | "methods")
     )
 }
 

@@ -1,6 +1,6 @@
 // SHA-384 and SHA-512 (FIPS 180-4), in pure Carrot.
 
-priv const SHA512_K: [u64; 80] = [
+priv static SHA512_K: [u64; 80] = [
     0x428a2f98d728ae22,
     0x7137449123ef65cd,
     0xb5c0fbcfec4d3b2f,

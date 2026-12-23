@@ -1,0 +1,553 @@
+// The queue of background jobs (TN19): registration of kinds, pushing, running with retries, and the workers.
+
+priv use app.{HANDLER_STACK}
+use std.atomic.{AtomicBool}
+use std.cmp.clamp
+use std.marker.{Send, Sync}
+use std.random.Random
+use std.serialize.{Deserialize, Serialize}
+use std.sync.Mutex
+
+use json
+
+use app_state.AppState
+use clock.Clock
+use errors.Error
+use jobs.{Job, JobContext, JobOptions, JobRecord, JobStore, MemoryJobStore}
+use task_set.TaskSet
+
+// A lease lasts this long beyond the job's timeout, so a job that is only late is not run twice.
+priv const LEASE_MARGIN_MS: i64 = 30000
+
+// How long a job of an unknown kind waits, at least and at most.
+priv const UNKNOWN_WAIT_MS: i64 = 1000
+priv const UNKNOWN_MOST_MS: i64 = 60000
+
+priv struct StoreBox {
+    store: any JobStore,
+}
+
+unsafe StoreBox : Send {}
+unsafe StoreBox : Sync {}
+
+priv struct Kind {
+    options: JobOptions,
+    run: Fn(str, &JobContext): Result<(), Error>,
+}
+
+unsafe Kind : Send {}
+unsafe Kind : Sync {}
+
+/// Pushes jobs and runs them. The app has one in its container (`Shared<Queue>`, in memory unless provided), and
+/// `App.run` works it unless `jobs.in_app` is `false`; `App.run_worker` works it in a process of its own.
+///
+/// ```
+/// use turnip.{Job, JobContext}
+/// struct Greet : Serialize, Deserialize { to: String }
+/// Greet : Job {
+///     fn run(&self, ctx: &JobContext): Result<(), turnip.Error> { Result.Ok(()) }
+/// }
+/// let queue = turnip.Queue.memory(turnip.Clock.manual(0))
+/// queue.record(true)
+/// queue.register<Greet>()
+/// let _ = queue.push(&Greet { to: "ada".to_string() }).unwrap()
+/// queue.expect_pushed<Greet>(|g| g.to.as_str() == "ada")
+/// ```
+struct Queue {
+    clock: Clock,
+    priv store: StoreBox,
+    priv kinds: Mutex<Map<String, Shared<Kind>>>,
+    priv concurrency: Mutex<Map<String, u32>>,
+    priv recording: AtomicBool,
+    priv history: Mutex<List<JobRecord>>,
+    priv random: Mutex<Random>,
+    priv stopping: AtomicBool,
+    priv workers: TaskSet,
+}
+
+unsafe Queue : Send {}
+unsafe Queue : Sync {}
+
+Queue {
+    /// A queue over a store, with `clock` for delays, leases, and timeouts.
+    ///
+    /// ```
+    /// let _ = turnip.Queue.new(turnip.MemoryJobStore.new(), turnip.Clock.system())
+    /// ```
+    fn new<S: JobStore + Send + Sync>(store: S, clock: Clock): Queue {
+        Queue {
+            clock,
+            store: StoreBox { store },
+            kinds: Mutex.new(Map<String, Shared<Kind>>.new()),
+            concurrency: Mutex.new(Map<String, u32>.new()),
+            recording: AtomicBool.new(false),
+            history: Mutex.new(List<JobRecord>.new()),
+            random: Mutex.new(Random.from_entropy()),
+            stopping: AtomicBool.new(false),
+            workers: TaskSet.new(),
+        }
+    }
+
+    /// `new` with a `MemoryJobStore`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Queue.memory(turnip.Clock.system()).pending("default").unwrap(), 0)
+    /// ```
+    fn memory(clock: Clock): Queue {
+        Queue.new(MemoryJobStore.new(), clock)
+    }
+
+    /// Remembers the last 1000 pushes for `pushed` and `expect_pushed`; the app turns it on in the `test` profile.
+    ///
+    /// ```
+    /// turnip.Queue.memory(turnip.Clock.system()).record(true)
+    /// ```
+    fn record(&self, on: bool) {
+        self.recording.store(on)
+    }
+
+    /// How many workers run the jobs of `queue` at a time; 1 unless set.
+    ///
+    /// ```
+    /// turnip.Queue.memory(turnip.Clock.system()).concurrency("mail", 4)
+    /// ```
+    fn concurrency(&self, queue: str, workers: u32) {
+        let name = queue.to_string()
+        self.concurrency.lock(|m| {
+            let _ = m.insert(name, workers)
+        })
+    }
+
+    /// Lets this process run jobs of type `J`.
+    ///
+    /// ```
+    /// use turnip.{Job, JobContext}
+    /// struct J : Serialize, Deserialize {}
+    /// J : Job { fn run(&self, ctx: &JobContext): Result<(), turnip.Error> { Result.Ok(()) } }
+    /// turnip.Queue.memory(turnip.Clock.system()).register<J>()
+    /// ```
+    fn register<J: Job + Deserialize>(&self) {
+        self.register_raw(
+            J.name,
+            J.options(),
+            |payload: str, ctx: &JobContext|: Result<(), Error> {
+                match json.from_str<J>(payload) {
+                    Result.Ok(job) => job.run(ctx),
+                    Result.Err(why) => Result.Err(
+                        Error.internal(format("the payload does not decode: {}", why).as_str()),
+                    ),
+                }
+            },
+        )
+    }
+
+    /// Runs jobs of kind `kind` with `run`, which gets the payload's text.
+    ///
+    /// ```
+    /// let q = turnip.Queue.memory(turnip.Clock.manual(0))
+    /// q.register_raw("echo", turnip.JobOptions.new(), |p: str, c: &turnip.JobContext|: Result<(), turnip.Error> {
+    ///     Result.Ok(())
+    /// })
+    /// let _ = q.push_raw("echo", turnip.JobOptions.new(), "hi", Duration.from_millis(0), "").unwrap()
+    /// assert_eq(q.work_off(), 1)
+    /// ```
+    fn register_raw(&self, kind: str, options: JobOptions, run: Fn(str, &JobContext): Result<(), Error>) {
+        let name = kind.to_string()
+        let entry = Shared.new(Kind { options, run })
+        self.kinds.lock(|m| {
+            let _ = m.insert(name, entry)
+        })
+    }
+
+    /// Queues `job` to run now; `None` when its unique key is taken.
+    ///
+    /// ```
+    /// use turnip.{Job, JobContext}
+    /// struct J : Serialize, Deserialize {}
+    /// J : Job { fn run(&self, ctx: &JobContext): Result<(), turnip.Error> { Result.Ok(()) } }
+    /// assert(turnip.Queue.memory(turnip.Clock.system()).push(&J {}).unwrap().is_some())
+    /// ```
+    fn push<J: Job + Serialize>(&self, job: &J): Result<Option<String>, Error> {
+        self.push_later(job, Duration.from_millis(0))
+    }
+
+    /// Queues `job` to run once `delay` has passed.
+    ///
+    /// ```
+    /// use turnip.{Job, JobContext}
+    /// struct J : Serialize, Deserialize {}
+    /// J : Job { fn run(&self, ctx: &JobContext): Result<(), turnip.Error> { Result.Ok(()) } }
+    /// let clock = turnip.Clock.manual(0)
+    /// let q = turnip.Queue.memory(clock.clone())
+    /// q.register<J>()
+    /// let _ = q.push_later(&J {}, Duration.from_secs(60)).unwrap()
+    /// assert_eq(q.work_off(), 0)
+    /// clock.advance(60000)
+    /// assert_eq(q.work_off(), 1)
+    /// ```
+    fn push_later<J: Job + Serialize>(&self, job: &J, delay: Duration): Result<Option<String>, Error> {
+        let payload = match json.to_string(job) {
+            Result.Ok(p) => p,
+            Result.Err(why) => return Result.Err(
+                Error.internal(format("`{}` does not serialize: {}", J.name, why).as_str()),
+            ),
+        }
+        let key = match job.unique_key() {
+            Option.Some(k) => format("{}:{}", J.name, k),
+            Option.None => String.new(),
+        }
+        self.push_raw(J.name, J.options(), payload.as_str(), delay, key.as_str())
+    }
+
+    /// Queues a payload of kind `kind`; an empty `unique_key` queues it always.
+    ///
+    /// ```
+    /// let q = turnip.Queue.memory(turnip.Clock.system())
+    /// let o = turnip.JobOptions.new()
+    /// assert(q.push_raw("k", o, "", Duration.from_millis(0), "").unwrap().is_some())
+    /// ```
+    fn push_raw(
+        &self,
+        kind: str,
+        options: JobOptions,
+        payload: str,
+        delay: Duration,
+        unique_key: str,
+    ): Result<Option<String>, Error> {
+        let now = self.clock.now_ms()
+        let mut record = JobRecord.new(options.queue.as_str(), kind, payload, options.max_attempts, now)
+        record.run_at_ms = now + delay.as_millis() as i64
+        record.unique_key = unique_key.to_string()
+        match self.store.store.push(&record) {
+            Result.Ok(true) => {}
+            Result.Ok(false) => return Result.Ok(Option.None),
+            Result.Err(why) => return Result.Err(Error.internal(why.as_str())),
+        }
+        if self.recording.load() {
+            let kept = record.clone()
+            self.history.lock(|h| {
+                if h.len() >= 1000 {
+                    let _ = h.remove(0)
+                }
+                h.push(kept)
+            })
+        }
+        Result.Ok(Option.Some(record.id))
+    }
+
+    /// The jobs of type `J` pushed since `record(true)`, oldest first.
+    ///
+    /// ```
+    /// use turnip.{Job, JobContext}
+    /// struct J : Serialize, Deserialize { n: u8 }
+    /// J : Job { fn run(&self, ctx: &JobContext): Result<(), turnip.Error> { Result.Ok(()) } }
+    /// let q = turnip.Queue.memory(turnip.Clock.system())
+    /// q.record(true)
+    /// let _ = q.push(&J { n: 2 }).unwrap()
+    /// assert_eq(q.pushed<J>()[0].n, 2)
+    /// ```
+    fn pushed<J: Job + Deserialize>(&self): List<J> {
+        let payloads = self.history.lock(|h|: List<String> {
+            let mut out = List<String>.new()
+            for r in h.iter() {
+                if r.kind.as_str() == J.name {
+                    out.push(r.payload.clone())
+                }
+            }
+            out
+        })
+        let mut out = List<J>.new()
+        for p in payloads.iter() {
+            if let Result.Ok(job) = json.from_str<J>(p.as_str()) {
+                out.push(job)
+            }
+        }
+        out
+    }
+
+    /// Panics unless a `J` for which `matches` is true was pushed.
+    ///
+    /// ```
+    /// use turnip.{Job, JobContext}
+    /// struct J : Serialize, Deserialize {}
+    /// J : Job { fn run(&self, ctx: &JobContext): Result<(), turnip.Error> { Result.Ok(()) } }
+    /// let q = turnip.Queue.memory(turnip.Clock.system())
+    /// q.record(true)
+    /// let _ = q.push(&J {}).unwrap()
+    /// q.expect_pushed<J>(|_j| true)
+    /// ```
+    fn expect_pushed<J: Job + Deserialize>(&self, matches: Fn(&J): bool) {
+        let jobs = self.pushed<J>()
+        for job in jobs.iter() {
+            if matches(&job) {
+                return
+            }
+        }
+        panic(format("no matching `{}` was pushed ({} of that kind were)", J.name, jobs.len()))
+    }
+
+    priv fn kind_of(&self, kind: str): Option<Shared<Kind>> {
+        let name = kind.to_string()
+        self.kinds.lock(|m|: Option<Shared<Kind>> {
+            match m.get(&name) {
+                Option.Some(found) => Option.Some((*found).clone()),
+                Option.None => Option.None,
+            }
+        })
+    }
+
+    /// The queues some registered kind or `concurrency` setting names.
+    ///
+    /// ```
+    /// assert(turnip.Queue.memory(turnip.Clock.system()).queues().is_empty())
+    /// ```
+    fn queues(&self): List<String> {
+        let mut out = self.kinds.lock(|m|: List<String> {
+            let mut out = List<String>.new()
+            for (_, kind) in m.iter() {
+                let q = kind.get().options.queue.clone()
+                if !out.contains(&q) {
+                    out.push(q)
+                }
+            }
+            out
+        })
+        let extra = self.concurrency.lock(|m|: List<String> {
+            let mut extra = List<String>.new()
+            for (name, _) in m.iter() {
+                extra.push((*name).clone())
+            }
+            extra
+        })
+        for q in extra.iter() {
+            if !out.contains(&q) {
+                out.push(q.clone())
+            }
+        }
+        out.sort()
+        out
+    }
+
+    priv fn wait_of(&self, options: &JobOptions, attempt: u32): i64 {
+        let mut wait = options.backoff_ms
+        let mut n: u32 = 1
+        while n < attempt && wait > 0 && wait < options.max_backoff_ms {
+            wait = if wait > options.max_backoff_ms / 2 { options.max_backoff_ms } else { wait * 2 }
+            n += 1
+        }
+        if wait > options.max_backoff_ms {
+            wait = options.max_backoff_ms
+        }
+        if wait <= 1 {
+            return wait
+        }
+        let half = wait / 2
+        half + self.random.lock(|r|: i64 { r.below((wait - half) as u64 + 1) as i64 })
+    }
+
+    // Takes and runs one due job of `queue`; `false` when there was none.
+    priv fn work_one(&self, queue: str, app: &Option<Shared<AppState>>): bool {
+        let now = self.clock.now_ms()
+        let mut record = match self.store.store.reserve(queue, now, LEASE_MARGIN_MS * 2) {
+            Result.Ok(Option.Some(r)) => r,
+            Result.Ok(Option.None) => return false,
+            Result.Err(why) => {
+                eprintln("error: job store: {}", why)
+                return false
+            }
+        }
+        // A kind this worker does not know may be one a newer version of the application pushed: it waits for a worker
+        // that knows it, longer the longer it has waited, without using up its attempts.
+        let Option.Some(kind) = self.kind_of(record.kind.as_str()) else {
+            record.last_error = format("no job of kind `{}` is registered here", record.kind)
+            let wait = clamp<i64>((now - record.created_ms) / 2, UNKNOWN_WAIT_MS, UNKNOWN_MOST_MS)
+            record.run_at_ms = now + wait
+            eprintln(
+                "error: job {}: {}; it is kept and tried again in {} s",
+                record.id,
+                record.last_error,
+                wait / 1000,
+            )
+            if let Result.Err(why) = self.store.store.release(&record) {
+                eprintln("error: job store: {}", why)
+            }
+            return true
+        }
+        if record.attempts > record.max_attempts {
+            record.last_error = "the worker stopped before the job finished, on its last attempt".to_string()
+            self.bury(&record)
+            return true
+        }
+        let options = &kind.get().options
+        let until = now + options.timeout_ms + LEASE_MARGIN_MS
+        let _ = self.store.store.extend(record.id.as_str(), record.attempts, until)
+        let ctx = JobContext {
+            id: record.id.clone(),
+            queue: record.queue.clone(),
+            attempt: record.attempts,
+            max_attempts: record.max_attempts,
+            deadline_ms: now + options.timeout_ms,
+            clock: self.clock.clone(),
+            app: match *app {
+                Option.Some(state) => Option.Some(state.clone()),
+                Option.None => Option.None,
+            },
+        }
+        match (kind.get().run)(record.payload.as_str(), &ctx) {
+            Result.Ok(_) => {
+                if let Result.Err(why) = self.store.store.complete(record.id.as_str(), record.attempts) {
+                    eprintln("error: job store: {}", why)
+                }
+            }
+            Result.Err(failed) => {
+                let cause = failed.cause.clone() orelse failed.detail.clone()
+                record.last_error = cause
+                eprintln(
+                    "error: job {} ({}) attempt {} of {} failed: {}",
+                    record.kind,
+                    record.id,
+                    record.attempts,
+                    record.max_attempts,
+                    record.last_error,
+                )
+                if record.attempts >= record.max_attempts {
+                    self.bury(&record)
+                } else {
+                    record.run_at_ms = self.clock.now_ms() + self.wait_of(options, record.attempts)
+                    if let Result.Err(why) = self.store.store.retry(&record) {
+                        eprintln("error: job store: {}", why)
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    priv fn bury(&self, record: &JobRecord) {
+        if let Result.Err(why) = self.store.store.bury(record) {
+            eprintln("error: job store: {}", why)
+        }
+    }
+
+    /// Runs every job that is due, in this task, and returns how many attempts ran. A job that fails and is due again
+    /// only after a wait is not run again here. Tests use it.
+    ///
+    /// ```
+    /// assert_eq(turnip.Queue.memory(turnip.Clock.system()).work_off(), 0)
+    /// ```
+    fn work_off(&self): usize {
+        self.work_off_in(&Option<Shared<AppState>>.None)
+    }
+
+    /// `work_off` with the container of an application for `JobContext.resolve`.
+    ///
+    /// ```
+    /// let q = turnip.Queue.memory(turnip.Clock.system())
+    /// assert_eq(q.work_off_in(&Option<Shared<turnip.AppState>>.None), 0)
+    /// ```
+    fn work_off_in(&self, app: &Option<Shared<AppState>>): usize {
+        let mut done: usize = 0
+        loop {
+            let mut ran = false
+            for queue in self.queues().iter() {
+                // A bound, so that a job that queues itself again does not hold the test forever.
+                while done < 10000 && self.work_one(queue.as_str(), app) {
+                    done += 1
+                    ran = true
+                }
+            }
+            if !ran || done >= 10000 {
+                return done
+            }
+        }
+    }
+
+    /// The failed jobs.
+    ///
+    /// ```
+    /// assert(turnip.Queue.memory(turnip.Clock.system()).failed().unwrap().is_empty())
+    /// ```
+    fn failed(&self): Result<List<JobRecord>, String> {
+        self.store.store.failed()
+    }
+
+    /// Queues the failed job `id` again.
+    ///
+    /// ```
+    /// assert(!turnip.Queue.memory(turnip.Clock.system()).retry("none").unwrap())
+    /// ```
+    fn retry(&self, id: str): Result<bool, String> {
+        self.store.store.revive(id, self.clock.now_ms())
+    }
+
+    /// Deletes the failed job `id`.
+    ///
+    /// ```
+    /// assert(!turnip.Queue.memory(turnip.Clock.system()).forget("none").unwrap())
+    /// ```
+    fn forget(&self, id: str): Result<bool, String> {
+        self.store.store.forget(id)
+    }
+
+    /// The jobs of `queue` waiting or running.
+    ///
+    /// ```
+    /// assert_eq(turnip.Queue.memory(turnip.Clock.system()).pending("default").unwrap(), 0)
+    /// ```
+    fn pending(&self, queue: str): Result<u64, String> {
+        self.store.store.pending(queue)
+    }
+
+    /// Drops every registered kind.
+    ///
+    /// ```
+    /// turnip.Queue.memory(turnip.Clock.system()).clear()
+    /// ```
+    fn clear(&self) {
+        self.kinds.lock(|m| { m.clear() })
+    }
+
+    /// Stops taking jobs and waits, at most `drain`, for those running. A job still running after that is run again
+    /// once its lease ends.
+    ///
+    /// ```
+    /// turnip.Queue.memory(turnip.Clock.system()).stop(Duration.from_millis(10))
+    /// ```
+    fn stop(&self, drain: Duration) {
+        self.stopping.store(true)
+        let _ = self.workers.wait(drain)
+    }
+}
+
+/// Starts the workers of every queue, as many per queue as `concurrency` says, until `Queue.stop`.
+///
+/// ```
+/// let q = Shared.new(turnip.Queue.memory(turnip.Clock.system()))
+/// turnip.jobs_queue.start_workers(q.clone(), Option<Shared<turnip.AppState>>.None)
+/// q.get().stop(Duration.from_secs(1))
+/// ```
+fn start_workers(queue: Shared<Queue>, app: Option<Shared<AppState>>) {
+    queue.get().stopping.store(false)
+    for name in queue.get().queues().iter() {
+        let wanted = name.clone()
+        let workers = queue.get().concurrency.lock(|m|: u32 {
+                match m.get(&wanted) {
+                    Option.Some(n) => *n,
+                    Option.None => 1,
+                }
+            })
+        for _ in 0..workers {
+            let shared = queue.clone()
+            let name = name.clone()
+            let app = app.clone()
+            let worker = task.spawn_with_stack(HANDLER_STACK, || {
+                while !shared.get().stopping.load() {
+                    if !shared.get().work_one(name.as_str(), &app) {
+                        sleep(Duration.from_millis(100))
+                    }
+                }
+            })
+            queue.get().workers.add(worker)
+        }
+    }
+}

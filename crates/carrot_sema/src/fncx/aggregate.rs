@@ -108,13 +108,15 @@ impl FnCx<'_> {
             }
             // `f.Type` (and a variant's `fields`) exist only on the variable of an unrolled reflection loop, which
             // stands for one known item (spec/reflection.md, RFL4).
-            if self.is_reflection_info(&base.ty) && matches!(name.name.as_str(), "Type" | "fields") {
+            if self.is_reflection_info(&base.ty)
+                && matches!(name.name.as_str(), "Type" | "fields" | "params" | "Return")
+            {
                 self.diags.error(
                     Code::INVALID_COMPUTED_FIELD,
                     name.span,
                     format!(
-                        "`{}` is known only for the variable of a `for` over `Type.fields`, `Type.variants`, or \
-                         `Type.params`, which stands for one item while compiling; this `{}` is a value of the \
+                        "`{}` is known only for the variable of a `for` over `Type.fields`, `Type.variants`, \
+                         `Type.params`, or `Type.methods`, which stands for one item while compiling; this `{}` is a value of the \
                          running program (spec/reflection.md, RFL4)",
                         name.name, base.ty
                     ),

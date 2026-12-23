@@ -1,0 +1,54 @@
+//@ run
+//> /user -> ada #7
+//> /greet -> hello ada
+//> /id -> number 7
+//> /missing -> error: not found
+//> /bad -> error: no integer count
+
+// A default method of an interface in another package registers every annotated method of the type that lists it
+// (spec/reflection.md, RFL23-RFL25): `Self.methods`, a closure in the unrolled loop that captures the receiver, a
+// `for` entry that extracts each argument with `?`, by-value and `&T` parameters, and `m.Return` as a type argument.
+
+use lib.{Controller, Registry, Request, get}
+
+struct Users : Controller {
+    greeting: String,
+}
+
+Users {
+    #[get("/user")]
+    fn user(&self, name: &String, id: i32): String {
+        format("{} #{}", name, id)
+    }
+
+    #[get("/greet")]
+    fn greet(&self, name: String): String {
+        format("{} {}", self.greeting, name)
+    }
+
+    #[get("/id")]
+    fn id(&self, id: i32): i32 {
+        id
+    }
+
+    #[get("/bad")]
+    fn bad(&self, count: i32): i32 {
+        count
+    }
+
+    fn not_a_route(&self): i32 {
+        0
+    }
+}
+
+fn main() {
+    let mut registry = Registry.new()
+    Users.register(&mut registry, Shared.new(Users { greeting: String.from("hello") }))
+    let req = Request { id: 7, name: String.from("ada") }
+    for path in ["/user", "/greet", "/id", "/missing", "/bad"] {
+        match registry.call(path, &req) {
+            Result.Ok(text) => println("{} -> {}", path, text),
+            Result.Err(e) => println("{} -> error: {}", path, e),
+        }
+    }
+}

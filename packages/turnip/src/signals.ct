@@ -1,0 +1,74 @@
+// SIGINT, SIGTERM, and Ctrl+C ask the server to shut down (TN16). The handler only sets a flag, which a task watches.
+
+use std.target
+
+use http
+
+priv static mut REQUESTED: bool = false
+
+c {
+    fn signal(number: i32, handler: c fn(i32)): usize
+    fn SetConsoleCtrlHandler(handler: c fn(u32): i32, add: i32): i32
+}
+
+c fn __turnip_on_signal(_number: i32) {
+    unsafe { REQUESTED = true }
+}
+
+c fn __turnip_on_console(_event: u32): i32 {
+    unsafe { REQUESTED = true }
+    1
+}
+
+/// Whether a signal asked the process to stop.
+///
+/// ```
+/// assert(!turnip.signals.requested())
+/// ```
+fn requested(): bool {
+    unsafe { REQUESTED }
+}
+
+/// Watches for SIGINT, SIGTERM, or Ctrl+C and then shuts `handle`'s server down.
+///
+/// ```
+/// use http
+/// let server = http.Server.bind("127.0.0.1:0").unwrap()
+/// turnip.signals.install(server.shutdown_handle())
+/// server.shutdown_handle().shutdown()
+/// ```
+fn install(handle: http.ShutdownHandle) {
+    unsafe {
+        if target.os == target.Os.Windows {
+            let _ = SetConsoleCtrlHandler(__turnip_on_console, 1)
+        } else {
+            let _ = signal(2, __turnip_on_signal)
+            let _ = signal(15, __turnip_on_signal)
+        }
+    }
+    let _ = spawn(|| {
+        while !requested() && !handle.is_shutdown() {
+            sleep(Duration.from_millis(50))
+        }
+        handle.shutdown()
+    })
+}
+
+/// Waits in this task until a signal asks to stop.
+///
+/// ```
+/// let _ = turnip.signals.requested()
+/// ```
+fn wait() {
+    unsafe {
+        if target.os == target.Os.Windows {
+            let _ = SetConsoleCtrlHandler(__turnip_on_console, 1)
+        } else {
+            let _ = signal(2, __turnip_on_signal)
+            let _ = signal(15, __turnip_on_signal)
+        }
+    }
+    while !requested() {
+        sleep(Duration.from_millis(50))
+    }
+}

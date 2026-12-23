@@ -1,0 +1,214 @@
+// A tiny OpenID Connect provider for development and tests: it signs in "Ada" without asking. It is not an identity
+// provider; point the application at a real one in production.
+
+use std.sync.Mutex
+
+use crypto
+use jwt
+use oauth
+use turnip.{App, Clock, Controller, Error, Form, Json, Query, Redirect, Request, Response, get, post, routes}
+
+// DEVELOPMENT ONLY: the signing key is in the source so that the tests are repeatable.
+priv const SEED: str = "dev-only-mock-provider-seed-0000"
+priv const KEY_ID: str = "mock-1"
+
+struct Grant : Clone {
+    challenge: String,
+    nonce: String,
+    redirect_uri: String,
+}
+
+/// The codes handed out and not yet exchanged.
+struct Codes {
+    grants: Mutex<Map<String, Grant>>,
+}
+
+struct Metadata : Serialize {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    jwks_uri: String,
+    response_types_supported: List<String>,
+    subject_types_supported: List<String>,
+    id_token_signing_alg_values_supported: List<String>,
+}
+
+struct Authorize : Deserialize {
+    response_type: String,
+    scope: String,
+    client_id: String,
+    redirect_uri: String,
+    state: String,
+    nonce: String,
+    code_challenge: String,
+    code_challenge_method: String,
+}
+
+struct TokenRequest : Deserialize {
+    grant_type: String,
+    code: String,
+    redirect_uri: String,
+    code_verifier: String,
+}
+
+struct IdToken : Serialize {
+    iss: String,
+    sub: String,
+    aud: String,
+    exp: i64,
+    iat: i64,
+    nonce: String,
+    name: String,
+}
+
+struct Tokens : Serialize {
+    access_token: String,
+    token_type: String,
+    expires_in: i64,
+    id_token: String,
+}
+
+// The provider's own address, as the caller reached it.
+priv fn issuer(req: &Request): String {
+    format("http://{}", req.header("Host") orelse "127.0.0.1")
+}
+
+priv fn refused(why: str): Error {
+    Error.bad_request(why)
+}
+
+#[routes("/")]
+struct Provider : Controller {
+    codes: Shared<Codes>,
+    settings: Shared<ProviderSettings>,
+}
+
+/// The one client the provider knows.
+struct ProviderSettings {
+    client_id: String,
+    client_secret: String,
+    redirect_uri: String,
+}
+
+Provider {
+    #[get("/.well-known/openid-configuration")]
+    fn metadata(&self, req: &Request): Json<Metadata> {
+        let base = issuer(req)
+        Json(
+            Metadata {
+                authorization_endpoint: format("{}/authorize", base),
+                token_endpoint: format("{}/token", base),
+                jwks_uri: format("{}/jwks", base),
+                issuer: base,
+                response_types_supported: ["code".to_string()].to_list(),
+                subject_types_supported: ["public".to_string()].to_list(),
+                id_token_signing_alg_values_supported: ["EdDSA".to_string()].to_list(),
+            },
+        )
+    }
+
+    #[get("/jwks")]
+    fn keys(&self): Result<Response, Error> {
+        let key = jwt.SigningKey
+            .from_ed25519_seed(SEED.as_bytes())
+            .map_err(|e| Error.internal(format("{}", e).as_str()))?
+        let public = key.verifying_key().map_err(|e| Error.internal(format("{}", e).as_str()))?
+        let jwt.VerifyingKey.Ed25519(bytes) = public else {
+            return Result.Err(Error.internal("not an Ed25519 key"))
+        }
+        let mut jwk = jwt.Jwk
+            .from_ed25519_public(bytes.as_slice())
+            .map_err(|e| Error.internal(format("{}", e).as_str()))?
+        jwk.kid = Option.Some(KEY_ID.to_string())
+        Result.Ok(Response.json_text(format("{{\"keys\":[{}]}}", jwk.to_json()).as_str()))
+    }
+
+    /// A real provider shows a sign-in page here; this one signs "Ada" in at once.
+    #[get("/authorize")]
+    fn authorize(&self, query: Query<Authorize>): Result<Redirect, Error> {
+        let ask = &query.value
+        let settings = self.settings.get()
+        if ask.client_id != settings.client_id || ask.redirect_uri != settings.redirect_uri {
+            return Result.Err(refused("unknown client or redirect address"))
+        }
+        if ask.response_type != "code" || !ask.scope.contains("openid") || ask.code_challenge_method != "S256" {
+            return Result.Err(refused("only the code flow with `openid` and PKCE S256"))
+        }
+        let code = oauth.generate_state()
+        let grant = Grant {
+            challenge: ask.code_challenge.clone(),
+            nonce: ask.nonce.clone(),
+            redirect_uri: ask.redirect_uri.clone(),
+        }
+        let key = code.clone()
+        self.codes.get().grants.lock(|grants| {
+                let _ = grants.insert(key.clone(), grant.clone())
+            })
+        let target = format("{}?code={}&state={}", ask.redirect_uri, code, encoding.url_encode(ask.state.as_str()))
+        Result.Ok(Redirect.to(target.as_str()))
+    }
+
+    #[post("/token")]
+    fn token(&self, form: Form<TokenRequest>, req: &Request): Result<Json<Tokens>, Error> {
+        let settings = self.settings.get()
+        let expected = format(
+            "Basic {}",
+            encoding.base64_encode(format("{}:{}", settings.client_id, settings.client_secret).as_bytes()),
+        )
+        let given = req.header("Authorization") orelse ""
+        if !crypto.constant_time_eq(given.as_bytes(), expected.as_bytes()) {
+            return Result.Err(Error.unauthorized("wrong client credentials"))
+        }
+        let ask = &form.value
+        let code = ask.code.clone()
+        // A code is used once: it is removed before anything else is checked.
+        let found = self.codes.get().grants.lock(|grants|: Option<Grant> { grants.remove(&code) })
+        let Option.Some(grant) = found else {
+            return Result.Err(refused("unknown code"))
+        }
+        if ask.grant_type != "authorization_code" || ask.redirect_uri != grant.redirect_uri {
+            return Result.Err(refused("invalid request"))
+        }
+        if !oauth.pkce_verify(ask.code_verifier.as_str(), grant.challenge.as_str(), oauth.CodeChallengeMethod.S256) {
+            return Result.Err(refused("the PKCE verifier does not match"))
+        }
+        let now = Clock.system().now_secs()
+        let claims = IdToken {
+            iss: issuer(req),
+            sub: "ada".to_string(),
+            aud: settings.client_id.clone(),
+            exp: now + 300,
+            iat: now,
+            nonce: grant.nonce.clone(),
+            name: "Ada Lovelace".to_string(),
+        }
+        let key = jwt.SigningKey
+            .from_ed25519_seed(SEED.as_bytes())
+            .map_err(|e| Error.internal(format("{}", e).as_str()))?
+        let mut header = jwt.JwsHeader.jwt(jwt.Algorithm.EdDSA)
+        header.kid = Option.Some(KEY_ID.to_string())
+        let id_token = jwt
+            .encode<IdToken>(&header, &claims, &key)
+            .map_err(|e| Error.internal(format("{}", e).as_str()))?
+        Result.Ok(
+            Json(
+                Tokens {
+                    access_token: oauth.generate_state(),
+                    token_type: "Bearer".to_string(),
+                    expires_in: 300,
+                    id_token,
+                },
+            ),
+        )
+    }
+}
+
+/// The provider as an application of its own, for the one client with these credentials.
+fn provider(client_id: str, client_secret: str, redirect_uri: str): App {
+    let settings = ProviderSettings {
+        client_id: client_id.to_string(),
+        client_secret: client_secret.to_string(),
+        redirect_uri: redirect_uri.to_string(),
+    }
+    App.new().provide(Codes { grants: Mutex.new(Map<String, Grant>.new()) }).provide(settings).controller<Provider>()
+}

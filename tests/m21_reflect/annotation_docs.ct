@@ -1,0 +1,58 @@
+//@ run
+//> struct: Struct doc.
+//> a: Some("Field doc.")
+//> b: Some("Field between.")
+//> c: None
+//> f: Some("Method doc.")
+//> g: Some("Between doc.")
+//> h: Some("Above.\nBelow.")
+//> i: None
+
+// A doc comment belongs to a declaration with annotations whether it stands above them or below them
+// (spec/doc.md, DC1), and reflection finds it in both places.
+
+annotation mark on fn, struct, field {
+    note: str = "",
+}
+
+/// Struct doc.
+#[mark]
+struct S {
+    /// Field doc.
+    #[mark]
+    a: i32,
+    #[mark]
+    /// Field between.
+    b: i32,
+    #[mark] c: i32,
+}
+
+S {
+    /// Method doc.
+    #[mark]
+    fn f(&self) {}
+
+    #[mark]
+    /// Between doc.
+    fn g(&self) {}
+
+    /// Above.
+    #[mark(
+        note: "]",
+    )]
+    /// Below.
+    fn h(&self) {}
+
+    #[mark]
+    fn i(&self) {}
+}
+
+fn main() {
+    println("struct: Struct doc.")
+    for p in S.fields {
+        println("{p.name}: {p.doc:?}")
+    }
+    for m in S.methods {
+        println("{m.name}: {m.doc:?}")
+    }
+}

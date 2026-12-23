@@ -1,0 +1,319 @@
+// A value built from several parts drops the parts already evaluated when a later one leaves early with `?`,
+// `return`, `break`, or `continue` (DR5, DR6). The ids record the order; the leak check of `carrot test` covers
+// the heap.
+
+use droplog
+
+struct Noisy {
+    id: i32,
+    name: String,
+}
+
+Noisy : Drop {
+    fn drop(&mut self) {
+        droplog.record(self.id)
+    }
+}
+
+struct Pair {
+    a: Noisy,
+    b: Noisy,
+}
+
+enum Both {
+    Two(Noisy, Noisy),
+    Nothing,
+}
+
+fn noisy(id: i32): Noisy {
+    Noisy { id, name: String.from("noisy") }
+}
+
+fn make(id: i32, fail: bool): Result<Noisy, i32> {
+    if fail {
+        return Result.Err(1)
+    }
+    Result.Ok(noisy(id))
+}
+
+fn text(fail: bool): Result<String, i32> {
+    if fail {
+        return Result.Err(1)
+    }
+    Result.Ok(String.from("later"))
+}
+
+fn index(fail: bool): Result<usize, i32> {
+    if fail {
+        return Result.Err(1)
+    }
+    Result.Ok(0)
+}
+
+fn fails_struct(): Result<(), i32> {
+    let _p = Pair { a: make(1, false)?, b: make(2, true)? }
+    Result.Ok(())
+}
+
+fn fails_tuple(): Result<(), i32> {
+    let _t = (make(3, false)?, make(4, false)?, make(5, true)?)
+    Result.Ok(())
+}
+
+fn fails_variant(): Result<(), i32> {
+    let _e = Both.Two(make(6, false)?, make(7, true)?)
+    Result.Ok(())
+}
+
+fn fails_array(): Result<(), i32> {
+    let _a = [make(8, false)?, make(9, false)?, make(10, true)?]
+    Result.Ok(())
+}
+
+fn fails_list(): Result<(), i32> {
+    let _a = List.from([make(11, false)?, make(12, true)?])
+    Result.Ok(())
+}
+
+fn fails_nested(): Result<(), i32> {
+    let _n = (Pair { a: make(13, false)?, b: make(14, false)? }, [make(15, false)?, make(16, true)?])
+    Result.Ok(())
+}
+
+fn fails_moved(): Result<(), i32> {
+    let first = noisy(17)
+    let _kept = noisy(18)
+    let _p = Pair { a: first, b: make(19, true)? }
+    Result.Ok(())
+}
+
+fn returns_early(): i32 {
+    let _p = Pair {
+        a: noisy(20),
+        b: {
+            if droplog.count() > 0 {
+                return 0
+            }
+            noisy(21)
+        },
+    }
+    1
+}
+
+struct Holder {
+    items: List<Noisy>,
+}
+
+Holder {
+    fn take(&mut self, a: Noisy, b: Noisy) {
+        self.items.push(a)
+        self.items.push(b)
+    }
+
+    fn joined(&self, a: &String, b: String): usize {
+        a.len() + b.len() + self.items.len()
+    }
+}
+
+fn fails_method(): Result<(), i32> {
+    let mut h = Holder { items: List.new() }
+    h.take(make(22, false)?, make(23, true)?)
+    Result.Ok(())
+}
+
+fn fails_method_temporary(): Result<(), i32> {
+    let h = Holder { items: List.new() }
+    let _n = h.joined(&String.from("temporary"), text(true)?)
+    Result.Ok(())
+}
+
+fn fails_operator(): Result<bool, i32> {
+    Result.Ok(String.from("earlier") == text(true)?)
+}
+
+fn fails_assignment(): Result<(), i32> {
+    let mut list = List.from([noisy(24)])
+    list[index(true)?] = noisy(25)
+    Result.Ok(())
+}
+
+fn fails_insert(): Result<(), i32> {
+    let mut map: Map<String, Noisy> = Map.new()
+    let _old = map.insert(String.from("key"), make(26, true)?)
+    Result.Ok(())
+}
+
+fn fails_format(): Result<String, i32> {
+    Result.Ok(format("{} {} {}", String.from("one"), text(false)?, text(true)?))
+}
+
+fn fails_interpolation(): Result<String, i32> {
+    let n = noisy(27)
+    Result.Ok("{n.name} {text(true)?}")
+}
+
+struct Triple {
+    a: Noisy,
+    b: Noisy,
+    c: Noisy,
+}
+
+fn fails_update(): Result<(), i32> {
+    let base = Triple { a: noisy(28), b: noisy(29), c: noisy(30) }
+    let _t = Triple { a: make(31, false)?, b: make(32, true)?, ..base }
+    Result.Ok(())
+}
+
+fn leaves_loops() {
+    let mut i = 0
+    while i < 3 {
+        i += 1
+        let _p = Pair {
+            a: noisy(40 + i),
+            b: {
+                if i == 1 {
+                    continue
+                }
+                if i == 3 {
+                    break
+                }
+                noisy(50 + i)
+            },
+        }
+        droplog.record(200)
+    }
+    'outer: for round in 0..2 {
+        for _ in 0..2 {
+            let _t = (
+                noisy(60 + round),
+                {
+                    if round == 0 {
+                        continue 'outer
+                    }
+                    break 'outer
+                },
+            )
+        }
+    }
+}
+
+interface Sink {
+    fn put(&self, a: Noisy, b: Noisy)
+}
+
+struct Bin {}
+
+Bin : Sink {
+    fn put(&self, a: Noisy, b: Noisy) {}
+}
+
+fn fails_any(): Result<(), i32> {
+    let sink: any Sink = Bin {}
+    sink.put(make(33, false)?, make(34, true)?)
+    Result.Ok(())
+}
+
+fn fails_closure(): Result<(), i32> {
+    let owned = noisy(35)
+    let both = |a: Noisy, b: Noisy| { droplog.record(owned.id) }
+    both(make(36, false)?, make(37, true)?)
+    Result.Ok(())
+}
+
+struct Service {}
+
+Service {
+    fn two(&self, a: Noisy, b: Noisy) {}
+}
+
+fn fails_reflected(): Result<(), i32> {
+    let service = Service {}
+    for m in Service.methods {
+        service.{m.name}(for p in m.params { make(38 + p.index as i32, p.index == 1)? })
+    }
+    Result.Ok(())
+}
+
+fn fails_in_binding(): Result<(), i32> {
+    let wrapped = Option.Some(
+        match make(40, false) {
+            Result.Ok(n) => (n, make(41, false)?, make(42, true)?),
+            Result.Err(_) => return Result.Err(2),
+        },
+    )
+    Result.Ok(())
+}
+
+// The events recorded since `before`, then `before` moves past them.
+fn since(before: &mut usize): String {
+    let mut seen = String.new()
+    for i in *before..droplog.count() {
+        if i > *before {
+            seen.push_str(" ")
+        }
+        seen.push_str(droplog.at(i).to_string())
+    }
+    *before = droplog.count()
+    seen
+}
+
+test "a literal that leaves early drops the parts it already has" {
+    let mut seen: usize = 0
+    assert(fails_struct().is_err())?
+    assert_eq(since(&mut seen).as_str(), "1")?
+    assert(fails_tuple().is_err())?
+    assert_eq(since(&mut seen).as_str(), "4 3")?
+    assert(fails_variant().is_err())?
+    assert_eq(since(&mut seen).as_str(), "6")?
+    assert(fails_array().is_err())?
+    assert_eq(since(&mut seen).as_str(), "9 8")?
+    assert(fails_list().is_err())?
+    assert_eq(since(&mut seen).as_str(), "11")?
+    assert(fails_nested().is_err())?
+    assert_eq(since(&mut seen).as_str(), "15 13 14")?
+}
+
+test "moved parts drop once, after the locals that are still there" {
+    let mut seen: usize = 0
+    assert(fails_moved().is_err())?
+    assert_eq(since(&mut seen).as_str(), "17 18")?
+    assert(returns_early() == 0)?
+    assert_eq(since(&mut seen).as_str(), "20")?
+    assert(fails_update().is_err())?
+    assert_eq(since(&mut seen).as_str(), "31 28 29 30")?
+}
+
+test "calls, operators, assignment, and formatting drop their operands" {
+    let mut seen: usize = 0
+    assert(fails_method().is_err())?
+    assert_eq(since(&mut seen).as_str(), "22")?
+    assert(fails_method_temporary().is_err())?
+    assert_eq(since(&mut seen).as_str(), "")?
+    assert(fails_operator().is_err())?
+    assert_eq(since(&mut seen).as_str(), "")?
+    assert(fails_assignment().is_err())?
+    assert_eq(since(&mut seen).as_str(), "25 24")?
+    assert(fails_insert().is_err())?
+    assert_eq(since(&mut seen).as_str(), "")?
+    assert(fails_format().is_err())?
+    assert_eq(since(&mut seen).as_str(), "")?
+    assert(fails_interpolation().is_err())?
+    assert_eq(since(&mut seen).as_str(), "27")?
+}
+
+test "break and continue out of a literal" {
+    leaves_loops()
+    assert_eq(droplog.text().as_str(), "41 200 42 52 43 60 61")?
+}
+
+test "dynamic, closure, and reflected calls drop the arguments they already have" {
+    let mut seen: usize = 0
+    assert(fails_any().is_err())?
+    assert_eq(since(&mut seen).as_str(), "33")?
+    assert(fails_closure().is_err())?
+    assert_eq(since(&mut seen).as_str(), "36 35")?
+    assert(fails_reflected().is_err())?
+    assert_eq(since(&mut seen).as_str(), "38")?
+    assert(fails_in_binding().is_err())?
+    assert_eq(since(&mut seen).as_str(), "41 40")?
+}

@@ -1,0 +1,8 @@
+// A type with a `priv` method (spec/reflection.md, RFL25).
+
+struct Secret {}
+
+Secret {
+    fn shown(&self) {}
+    priv fn hidden(&self) {}
+}

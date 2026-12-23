@@ -1,0 +1,191 @@
+// Reading cookies (the `Cookies` extractor) and the `Set-Cookie` value.
+
+/// The cookies a request carries, in order.
+///
+/// ```
+/// let c = turnip.Cookies.parse("a=1; b=2")
+/// assert_eq(c.get("b"), Option.Some("2"))
+/// assert_eq(c.len(), 2)
+/// ```
+struct Cookies : Clone, Debug {
+    priv items: List<(String, String)>,
+}
+
+Cookies {
+    /// Parses a `Cookie` header value.
+    ///
+    /// ```
+    /// assert_eq(turnip.Cookies.parse("x=\"y\"").get("x"), Option.Some("y"))
+    /// ```
+    fn parse(header: str): Cookies {
+        let mut items = List<(String, String)>.new()
+        for part in header.split(";") {
+            let part = part.trim()
+            if let Option.Some(eq) = part.find('=') {
+                let value = part[eq + 1..part.len()]
+                let value = if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+                    value[1..value.len() - 1]
+                } else {
+                    value
+                }
+                items.push((part[0..eq].to_string(), value.to_string()))
+            }
+        }
+        Cookies { items }
+    }
+
+    /// The first cookie called `name`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Cookies.parse("a=1").get("z"), Option.None)
+    /// ```
+    fn get(&self, name: str): Option<str> {
+        for (key, value) in self.items.iter() {
+            if key.as_str() == name {
+                return Option.Some(value.as_str())
+            }
+        }
+        Option.None
+    }
+
+    /// How many cookies there are.
+    ///
+    /// ```
+    /// assert_eq(turnip.Cookies.parse("").len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.items.len()
+    }
+
+    /// The pairs, in order.
+    ///
+    /// ```
+    /// assert_eq(turnip.Cookies.parse("a=1").pairs().len(), 1)
+    /// ```
+    fn pairs(&self): [(String, String)] {
+        self.items.as_slice()
+    }
+}
+
+/// A `Set-Cookie` value. The defaults are `Path=/`, `HttpOnly`, `Secure`, and `SameSite=Lax`. A name starting with
+/// `__Host-` or `__Secure-`, `SameSite=None`, and `Partitioned` force the attributes browsers require of them.
+///
+/// ```
+/// let c = turnip.Cookie.new("sid", "abc")
+/// assert_eq(c.to_header().as_str(), "sid=abc; Path=/; HttpOnly; Secure; SameSite=Lax")
+/// ```
+struct Cookie : Clone, Debug {
+    name: String,
+    value: String,
+    path: String,
+    domain: String,
+    max_age: Option<i64>,
+    secure: bool,
+    http_only: bool,
+    same_site: String,
+    // CHIPS: a separate jar for each top-level site.
+    partitioned: bool,
+}
+
+Cookie {
+    /// A cookie with the safe defaults.
+    ///
+    /// ```
+    /// assert(turnip.Cookie.new("a", "b").http_only)
+    /// ```
+    fn new(name: str, value: str): Cookie {
+        Cookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            path: "/".to_string(),
+            domain: String.new(),
+            max_age: Option.None,
+            secure: true,
+            http_only: true,
+            same_site: "Lax".to_string(),
+            partitioned: false,
+        }
+    }
+
+    /// A `__Host-` cookie: only this host can set or read it (`Secure`, `Path=/`, no `Domain`).
+    ///
+    /// ```
+    /// assert(turnip.Cookie.host("sid", "a").to_header().starts_with("__Host-sid=a; Path=/;"))
+    /// ```
+    fn host(name: str, value: str): Cookie {
+        Cookie.new(format("__Host-{}", name).as_str(), value)
+    }
+
+    /// A `__Secure-` cookie, which is only sent over HTTPS.
+    ///
+    /// ```
+    /// assert(turnip.Cookie.secure_prefixed("t", "a").name.starts_with("__Secure-"))
+    /// ```
+    fn secure_prefixed(name: str, value: str): Cookie {
+        Cookie.new(format("__Secure-{}", name).as_str(), value)
+    }
+
+    /// A cookie that tells the browser to forget `name`.
+    ///
+    /// ```
+    /// assert(turnip.Cookie.removal("a").to_header().contains("Max-Age=0"))
+    /// ```
+    fn removal(name: str): Cookie {
+        let mut c = Cookie.new(name, "")
+        c.max_age = Option.Some(0)
+        c
+    }
+
+    /// The header value. A `;`, CR, or LF in a part is dropped (and `=` or space in a name), so a value cannot add
+    /// attributes or header lines.
+    ///
+    /// ```
+    /// let c = turnip.Cookie.new("a", "b; Secure")
+    /// assert(c.to_header().starts_with("a=b Secure;"))
+    /// ```
+    fn to_header(&self): String {
+        let name = clean(self.name.as_str()).replace("=", "").replace(" ", "")
+        let host = name.starts_with("__Host-")
+        let secure =
+            self.secure
+            || host
+            || self.partitioned
+            || name.starts_with("__Secure-")
+            || self.same_site.eq_ignore_ascii_case("None")
+        let mut out = format("{}={}", name, clean(self.value.as_str()))
+        if host {
+            out.push_str("; Path=/")
+        } else if self.path.len() > 0 {
+            out.push_str(format("; Path={}", clean(self.path.as_str())).as_str())
+        }
+        if self.domain.len() > 0 && !host {
+            out.push_str(format("; Domain={}", clean(self.domain.as_str())).as_str())
+        }
+        if let Option.Some(age) = self.max_age {
+            out.push_str(format("; Max-Age={}", age).as_str())
+        }
+        if self.http_only {
+            out.push_str("; HttpOnly")
+        }
+        if secure {
+            out.push_str("; Secure")
+        }
+        if self.same_site.len() > 0 {
+            out.push_str(format("; SameSite={}", clean(self.same_site.as_str())).as_str())
+        }
+        if self.partitioned {
+            out.push_str("; Partitioned")
+        }
+        out
+    }
+}
+
+priv fn clean(text: str): String {
+    let mut out = String.new()
+    for c in text.chars() {
+        if c != ';' && c != '\r' && c != '\n' {
+            out.push(c)
+        }
+    }
+    out
+}

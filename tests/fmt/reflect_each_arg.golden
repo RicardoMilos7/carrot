@@ -1,0 +1,16 @@
+// An argument entry that stands for one argument per item of a reflection list (spec/reflection.md, RFL25).
+fn run<F>(f: F) {
+    for m in Api.methods {
+        api.{m.name}(1, for p in m.params { &extract<p.Type>(req, p.name.as_str())? })
+    }
+    f(for p in F.params { 0 })
+    f(
+        for p in F.params {
+            if p.convention == ParamConvention.Ref {
+                &extract_a_value_with_a_long_name<p.Type>(request)
+            } else {
+                extract_a_value_with_a_long_name<p.Type>(request)
+            }
+        },
+    )
+}

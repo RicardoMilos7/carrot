@@ -79,6 +79,8 @@ const exampleTimeoutMs = 60_000;
 // An executable Radish guide block can build the UI stack from an empty package cache.
 // Keep the ordinary check budget for type checks, snippets and other examples.
 const radishExecutableTimeoutMs = 180_000;
+// A Turnip program builds the whole web stack, which takes longer than an ordinary snippet.
+const turnipTimeoutMs = 180_000;
 
 // Real example packages are checked in place. Keep their compiler outputs
 // outside the source tree so a nested target/ cannot invalidate the parent
@@ -109,7 +111,7 @@ for (const file of listFiles(examplesDir, (p) => extname(p) === '.ct')) {
 	}
 	const expectedStatus = Number(readOptional(`${base}.status`)?.trim() ?? '0');
 	const stdin = readOptional(`${base}.in`) ?? '';
-	const result = runCarrot(['run', file], stdin);
+	const result = runCarrot(['run', file], stdin, name.includes('turnip') ? turnipTimeoutMs : exampleTimeoutMs);
 	if (result.error) {
 		fail(name, outputOf(result));
 		continue;
@@ -191,7 +193,7 @@ for (const file of listFiles(docsDir, (p) => /\.mdx?$/.test(p))) {
 		const path = join(workDir, `block-${blockIndex}.ct`);
 		writeFileSync(path, block.source);
 		const timeout = radish && (block.command === 'run' || block.command === 'test')
-			? radishExecutableTimeoutMs : exampleTimeoutMs;
+			? radishExecutableTimeoutMs : /\bturnip\b/.test(block.source) ? turnipTimeoutMs : exampleTimeoutMs;
 		const result = hasRadishApp(block.source) || info.split(/\s+/).includes('radish-app')
 			? checkRadishApp(path, join(workDir, 'unused'), {check: true})
 			: runCarrot([block.command, path], undefined, timeout);

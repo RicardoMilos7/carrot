@@ -6,7 +6,7 @@
 //! appears nowhere in the file.
 
 use crate::mentions::Mentions;
-use crate::walk::{FnOrigin, Visit, for_each_fn, walk_block, walk_expr};
+use crate::walk::{FnOrigin, Visit, for_each_fn, walk_block, walk_expr, walk_type};
 use crate::{Ctx, Finding, Lint, Source};
 use carrot_diag::Span;
 use carrot_syntax::ast::*;
@@ -266,6 +266,16 @@ impl Visit for Resolver {
             }
             Stmt::Expr(e) => self.expr(e),
         }
+    }
+
+    /// A type path through a local, such as `f.Type` in an unrolled reflection loop, reads that local.
+    fn ty(&mut self, t: &Type) {
+        if let TypeKind::Path(segments) = &t.kind
+            && segments.len() > 1
+        {
+            self.use_name(&segments[0].name.name);
+        }
+        walk_type(self, t);
     }
 
     fn expr(&mut self, e: &Expr) {

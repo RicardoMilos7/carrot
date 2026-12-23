@@ -18,6 +18,18 @@ interface Shape {
 const MAX_POINTS: i32 = 4
 const LIMIT_2: i32 = 2
 
+interface Limited {
+    const MIN_SIZE: usize = 1
+}
+
+struct Queue {}
+
+Queue {
+    const MAX_SIZE: usize = 3
+}
+
+struct Stack: Limited {}
+
 fn make_point(x_pos: i32, _unused_hint: i32): Point2D {
     Point2D { x_pos, y_pos: x_pos }
 }
@@ -31,7 +43,7 @@ fn main() {
     let d = Direction.SouthWest
     let double = |n: i32| n * 2
     match d {
-        Direction.North => println("north")
+        Direction.North => println("north {} {}", Queue.MAX_SIZE, Stack.MIN_SIZE)
         Direction.SouthWest => println("{} {}", double(p.x_pos), pick(p.y_pos, 0))
     }
 }

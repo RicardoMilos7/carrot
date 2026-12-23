@@ -1,0 +1,152 @@
+// The field annotations of `struct X : Validate` (TN10). `validate_engine.ct` reads them when a value is checked, and
+// `shapes.ct` turns them into JSON Schema keywords.
+
+/// The number of characters of a `String` (or of an `Option<String>` that is present).
+///
+/// ```
+/// use turnip.{Validate, length}
+/// struct U : Validate { #[length(min: 3, max: 30)] name: String }
+/// assert(turnip.check_valid(&U { name: "ab".to_string() }).is_err())
+/// ```
+annotation length on field {
+    min: Option<u64> = Option.None,
+    max: Option<u64> = Option.None,
+}
+
+/// The number of entries of a `List`, `Map`, or `Set`.
+///
+/// ```
+/// use turnip.{Validate, items}
+/// struct U : Validate { #[items(min: 1)] tags: List<String> }
+/// assert(turnip.check_valid(&U { tags: List<String>.new() }).is_err())
+/// ```
+annotation items on field {
+    min: Option<u64> = Option.None,
+    max: Option<u64> = Option.None,
+}
+
+/// The least and greatest value of a number. The bounds are written as floating-point literals.
+///
+/// ```
+/// use turnip.{Validate, range}
+/// struct U : Validate { #[range(min: 0.0, max: 150.0)] age: u32 }
+/// assert(turnip.check_valid(&U { age: 200 }).is_err())
+/// ```
+annotation range on field {
+    min: Option<f64> = Option.None,
+    max: Option<f64> = Option.None,
+}
+
+/// An email address.
+///
+/// ```
+/// use turnip.{Validate, email}
+/// struct U : Validate { #[email] mail: String }
+/// assert(turnip.check_valid(&U { mail: "ada@example.org".to_string() }).is_ok())
+/// ```
+annotation email on field
+
+/// An absolute `http` or `https` URL.
+///
+/// ```
+/// use turnip.{Validate, url}
+/// struct U : Validate { #[url] home: String }
+/// assert(turnip.check_valid(&U { home: "ftp://x".to_string() }).is_err())
+/// ```
+annotation url on field
+
+/// A regular expression (the `regex` package's syntax) that the text must contain a match of; anchor it with `^` and
+/// `$` to match the whole text. An expression that does not compile is a compile-time error.
+///
+/// ```
+/// use turnip.{Validate, pattern}
+/// struct U : Validate { #[pattern("^[a-z]+$")] slug: String }
+/// assert(turnip.check_valid(&U { slug: "a1".to_string() }).is_err())
+/// ```
+annotation pattern on field {
+    regex: str,
+}
+
+/// One of the listed values, separated by commas.
+///
+/// ```
+/// use turnip.{Validate, one_of}
+/// struct U : Validate { #[one_of("red,green")] color: String }
+/// assert(turnip.check_valid(&U { color: "blue".to_string() }).is_err())
+/// ```
+annotation one_of on field {
+    values: str,
+}
+
+/// An `Option` field that must be present. (A field that is not an `Option` is required already.)
+///
+/// ```
+/// use turnip.{Validate, required}
+/// struct U : Validate { #[required] name: Option<String> }
+/// assert(turnip.check_valid(&U { name: Option.None }).is_err())
+/// ```
+annotation required on field
+
+/// Text with at least one character that is not white space.
+///
+/// ```
+/// use turnip.{Validate, not_blank}
+/// struct U : Validate { #[not_blank] title: String }
+/// assert(turnip.check_valid(&U { title: "  ".to_string() }).is_err())
+/// ```
+annotation not_blank on field
+
+/// States that the value inside the field has rules of its own, and fails to compile if it has none. Nested values
+/// that implement `Validate` are checked with or without it.
+///
+/// ```
+/// use turnip.{Validate, nested, not_blank}
+/// struct Tag : Validate { #[not_blank] name: String }
+/// struct U : Validate { #[nested] tags: List<Tag> }
+/// let mut tags = List<Tag>.new()
+/// tags.push(Tag { name: String.new() })
+/// assert(turnip.check_valid(&U { tags }).is_err())
+/// ```
+annotation nested on field
+
+/// The same value as another field of the struct, such as a password typed twice.
+///
+/// ```
+/// use turnip.{Validate, matches_field}
+/// struct U : Validate {
+///     password: String,
+///     #[matches_field("password")] again: String,
+/// }
+/// assert(turnip.check_valid(&U { password: "a".to_string(), again: "b".to_string() }).is_err())
+/// ```
+annotation matches_field on field {
+    field: str,
+}
+
+/// A function of your own for a text field; its `Err` is the message.
+///
+/// ```
+/// use turnip.{Validate, check}
+/// fn no_spaces(text: str): Result<(), String> {
+///     if text.contains(" ") { Result.Err("has a space".to_string()) } else { Result.Ok(()) }
+/// }
+/// struct U : Validate { #[check(no_spaces)] name: String }
+/// assert(turnip.check_valid(&U { name: "a b".to_string() }).is_err())
+/// ```
+annotation check on field {
+    function: fn(str): Result<(), String>,
+}
+
+/// A function of your own for a number field; its `Err` is the message.
+///
+/// ```
+/// use turnip.{Validate, check_number}
+/// fn even(n: f64): Result<(), String> {
+///     if n % 2.0 == 0.0 { Result.Ok(()) } else { Result.Err("must be even".to_string()) }
+/// }
+/// struct U : Validate { #[check_number(even)] n: u32 }
+/// assert(turnip.check_valid(&U { n: 3 }).is_err())
+/// ```
+annotation check_number on field {
+    function: fn(f64): Result<(), String>,
+}

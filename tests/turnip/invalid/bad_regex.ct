@@ -1,0 +1,12 @@
+// a `pattern` that is not a regular expression
+use turnip.{App, Json, pattern}
+use std.serialize.Deserialize
+use turnip.Validate
+
+struct Body : Deserialize, Validate {
+    #[pattern("[a-")] code: String,
+}
+
+fn main() {
+    let _ = App.new().post("/", |_body: Json<Body>| {})
+}

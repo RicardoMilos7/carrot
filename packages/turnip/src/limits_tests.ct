@@ -1,0 +1,55 @@
+// Bounds on what one request can cost: the number of form fields and query parameters, and the time to read them.
+
+use std.serialize.Deserialize
+use std.time
+
+use extract.{Form, Query}
+use forms.{form_pairs, from_pairs}
+use request.Request
+
+struct Login : Deserialize {
+    name: String,
+}
+
+priv fn keys(count: usize): String {
+    let mut out = String.from("name=a")
+    for i in 0..count {
+        out.push_str(format("&k{}=1", i).as_str())
+    }
+    out
+}
+
+priv fn form_request(text: str): Request {
+    let mut req = Request.test("POST", "/", [("Content-Type", "application/x-www-form-urlencoded")])
+    let mut body = List<u8>.new()
+    body.extend_from_slice(text.as_bytes())
+    req.__set_body(body)
+    req
+}
+
+test "many distinct keys are read in linear time" {
+    let pairs = form_pairs(keys(100000).as_str())
+    let started = time.Instant.now()
+    // Refused for the unknown keys, after every pair has been indexed.
+    assert(from_pairs<Login>(&pairs).is_err())?
+    // A search of every earlier key for each key is five billion comparisons, far over this.
+    assert(started.elapsed().as_millis() < 20000)?
+}
+
+test "a form or a query string with too many fields is refused" {
+    let fine = form_request(keys(999).as_str())
+    assert(Form<Login>.from_request(&fine, "p").is_ok())?
+    let many = form_request(keys(1000).as_str())
+    let form = match Form<Login>.from_request(&many, "p") {
+        Result.Ok(_) => 200 as u16,
+        Result.Err(e) => e.status.code,
+    }
+    assert_eq(form, 413 as u16)?
+    let url = format("/?{}", keys(1000))
+    let query = Request.test("GET", url.as_str(), [])
+    let query = match Query<Login>.from_request(&query, "p") {
+        Result.Ok(_) => 200 as u16,
+        Result.Err(e) => e.status.code,
+    }
+    assert_eq(query, 400 as u16)?
+}

@@ -6,7 +6,7 @@ use errors.CryptoError
 use sha512.sha512
 use util.{constant_time_eq, random_bytes}
 
-priv const ED_D: [i64; 16] = [
+priv static ED_D: [i64; 16] = [
     0x78a3,
     0x1359,
     0x4dca,
@@ -24,7 +24,7 @@ priv const ED_D: [i64; 16] = [
     0x6cee,
     0x5203,
 ]
-priv const ED_D2: [i64; 16] = [
+priv static ED_D2: [i64; 16] = [
     0xf159,
     0x26b2,
     0x9b94,
@@ -42,7 +42,7 @@ priv const ED_D2: [i64; 16] = [
     0xd9dc,
     0x2406,
 ]
-priv const ED_X: [i64; 16] = [
+priv static ED_X: [i64; 16] = [
     0xd51a,
     0x8f25,
     0x2d60,
@@ -60,7 +60,7 @@ priv const ED_X: [i64; 16] = [
     0x36d3,
     0x2169,
 ]
-priv const ED_Y: [i64; 16] = [
+priv static ED_Y: [i64; 16] = [
     0x6658,
     0x6666,
     0x6666,
@@ -78,7 +78,7 @@ priv const ED_Y: [i64; 16] = [
     0x6666,
     0x6666,
 ]
-priv const ED_I: [i64; 16] = [
+priv static ED_I: [i64; 16] = [
     0xa0b0,
     0x4a0e,
     0x1b27,
@@ -96,8 +96,8 @@ priv const ED_I: [i64; 16] = [
     0x2480,
     0x2b83,
 ]
-priv const GF_121665: [i64; 16] = [0xdb41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-priv const ED_L: [i64; 32] = [
+priv static GF_121665: [i64; 16] = [0xdb41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+priv static ED_L: [i64; 32] = [
     0xed,
     0xd3,
     0xf5,

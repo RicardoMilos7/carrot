@@ -1,0 +1,71 @@
+// The example on the Turnip landing page: an application, then three requests to it through `TestClient`, which
+// runs them without a socket. What it prints is what the page shows, so `check:examples` keeps the page honest.
+
+use std.sync.Mutex
+
+use turnip.{ApiInfo, App, Controller, Error, Json, TestClient, Validate, get, length, post, range, routes, status}
+
+// -- page: start
+struct Book : Serialize, Clone {
+    id: u64,
+    title: String,
+}
+
+struct NewBook : Deserialize, Serialize, Validate {
+    #[length(min: 1, max: 80)] title: String,
+    #[range(min: 1.0, max: 5.0)] rating: u8,
+}
+
+struct Shelf {
+    books: Mutex<List<Book>>,
+}
+
+#[routes("/books")]
+struct Books : Controller {
+    shelf: Shared<Shelf>,
+}
+
+Books {
+    /// One book.
+    #[get("/:id")]
+    fn show(&self, id: u64): Result<Json<Book>, Error> {
+        let found = self.shelf.get().books.lock(|books|: Option<Book> {
+                for book in books.iter() {
+                    if book.id == id {
+                        return Option.Some(book.clone())
+                    }
+                }
+                Option.None
+            })
+        match found {
+            Option.Some(book) => Result.Ok(Json(book)),
+            Option.None => Result.Err(Error.not_found("no such book")),
+        }
+    }
+
+    /// Put a book on the shelf.
+    #[post("/"), status(201)]
+    fn add(&self, body: Json<NewBook>): Json<Book> {
+        let book = self.shelf.get().books.lock(|books|: Book {
+                let book = Book { id: books.len() as u64 + 1, title: body.value.title.clone() }
+                books.push(book.clone())
+                book
+            })
+        Json(book)
+    }
+}
+// -- page: end
+
+fn main() {
+    let shelf = Shelf { books: Mutex.new(List<Book>.new()) }
+    let app = App.bare().provide(shelf).controller<Books>().openapi(ApiInfo.new("Bookshelf", "1.0.0"))
+    let client = TestClient.new(app)
+
+    let made = client.post("/books").json(&NewBook { title: "Root Vegetables".to_string(), rating: 5 }).send()
+    println("{} {}", made.status, made.text())
+
+    let refused = client.post("/books").json(&NewBook { title: String.new(), rating: 9 }).send()
+    println("{} {}", refused.status, refused.text())
+
+    println("{}", client.get("/openapi.json").send().text())
+}

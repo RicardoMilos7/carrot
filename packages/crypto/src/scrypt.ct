@@ -1,0 +1,231 @@
+// scrypt (RFC 7914) in pure Carrot: the memory-hard key derivation from Salsa20/8 and PBKDF2-HMAC-SHA-256.
+
+use hash.HashAlg
+
+use errors.CryptoError
+use hmac.pbkdf2
+use util.{clear, clear_words}
+
+/// The cost of one scrypt computation: `log_n` is log2 of the block count N, `r` the block size factor, `p` the
+/// parallelism, and `length` the output size. Memory is `128 * r * 2^log_n` bytes.
+///
+/// ```
+/// # use crypto
+/// # use crypto.{ScryptParams}
+/// let params = ScryptParams { log_n: 17, r: 8, p: 1, length: 32 }
+/// assert_eq(params.log_n, 17)
+/// ```
+struct ScryptParams : Copy, Clone, Eq, Debug {
+    log_n: u32,
+    r: u32,
+    p: u32,
+    length: usize,
+}
+
+priv fn salsa_quarter(a: u32, b: u32, c: u32, d: u32): (u32, u32, u32, u32) {
+    let b1 = b ^ a.wrapping_add(d).rotate_left(7)
+    let c1 = c ^ b1.wrapping_add(a).rotate_left(9)
+    let d1 = d ^ c1.wrapping_add(b1).rotate_left(13)
+    let a1 = a ^ d1.wrapping_add(c1).rotate_left(18)
+    (a1, b1, c1, d1)
+}
+
+priv fn salsa8(block: &mut [u32; 16]) {
+    let mut v0 = block[0]
+    let mut v1 = block[1]
+    let mut v2 = block[2]
+    let mut v3 = block[3]
+    let mut v4 = block[4]
+    let mut v5 = block[5]
+    let mut v6 = block[6]
+    let mut v7 = block[7]
+    let mut v8 = block[8]
+    let mut v9 = block[9]
+    let mut v10 = block[10]
+    let mut v11 = block[11]
+    let mut v12 = block[12]
+    let mut v13 = block[13]
+    let mut v14 = block[14]
+    let mut v15 = block[15]
+    for _ in 0..4 {
+        let (n0, n4, n8, n12) = salsa_quarter(v0, v4, v8, v12)
+        v0 = n0
+        v4 = n4
+        v8 = n8
+        v12 = n12
+        let (n5, n9, n13, n1) = salsa_quarter(v5, v9, v13, v1)
+        v5 = n5
+        v9 = n9
+        v13 = n13
+        v1 = n1
+        let (n10, n14, n2, n6) = salsa_quarter(v10, v14, v2, v6)
+        v10 = n10
+        v14 = n14
+        v2 = n2
+        v6 = n6
+        let (n15, n3, n7, n11) = salsa_quarter(v15, v3, v7, v11)
+        v15 = n15
+        v3 = n3
+        v7 = n7
+        v11 = n11
+        let (n0, n1, n2, n3) = salsa_quarter(v0, v1, v2, v3)
+        v0 = n0
+        v1 = n1
+        v2 = n2
+        v3 = n3
+        let (n5, n6, n7, n4) = salsa_quarter(v5, v6, v7, v4)
+        v5 = n5
+        v6 = n6
+        v7 = n7
+        v4 = n4
+        let (n10, n11, n8, n9) = salsa_quarter(v10, v11, v8, v9)
+        v10 = n10
+        v11 = n11
+        v8 = n8
+        v9 = n9
+        let (n15, n12, n13, n14) = salsa_quarter(v15, v12, v13, v14)
+        v15 = n15
+        v12 = n12
+        v13 = n13
+        v14 = n14
+    }
+    block[0] = block[0].wrapping_add(v0)
+    block[1] = block[1].wrapping_add(v1)
+    block[2] = block[2].wrapping_add(v2)
+    block[3] = block[3].wrapping_add(v3)
+    block[4] = block[4].wrapping_add(v4)
+    block[5] = block[5].wrapping_add(v5)
+    block[6] = block[6].wrapping_add(v6)
+    block[7] = block[7].wrapping_add(v7)
+    block[8] = block[8].wrapping_add(v8)
+    block[9] = block[9].wrapping_add(v9)
+    block[10] = block[10].wrapping_add(v10)
+    block[11] = block[11].wrapping_add(v11)
+    block[12] = block[12].wrapping_add(v12)
+    block[13] = block[13].wrapping_add(v13)
+    block[14] = block[14].wrapping_add(v14)
+    block[15] = block[15].wrapping_add(v15)
+}
+
+// BlockMix of RFC 7914, section 4, from `input` into `output` (both `32 * r` words).
+priv fn block_mix(input: &List<u32>, output: &mut List<u32>, r: usize) {
+    let mut x: [u32; 16] = [0; 16]
+    let last = (2 * r - 1) * 16
+    for k in 0..16 as usize {
+        x[k] = input[last + k]
+    }
+    for i in 0..(2 * r) {
+        for k in 0..16 as usize {
+            x[k] = x[k] ^ input[i * 16 + k]
+        }
+        salsa8(&mut x)
+        // Even blocks fill the first half, odd ones the second.
+        let at = (i / 2 + (i % 2) * r) * 16
+        for k in 0..16 as usize {
+            output[at + k] = x[k]
+        }
+    }
+}
+
+priv fn copy_words(from: &List<u32>, to: &mut List<u32>) {
+    for i in 0..from.len() {
+        to[i] = from[i]
+    }
+}
+
+priv fn words_of(bytes: [u8]): List<u32> {
+    let mut out = List<u32>.with_capacity(bytes.len() / 4)
+    let mut i: usize = 0
+    while i < bytes.len() {
+        out.push(
+            (bytes[i] as u32) |
+                ((bytes[i + 1] as u32) << 8) |
+                ((bytes[i + 2] as u32) << 16) |
+                ((bytes[i + 3] as u32) << 24),
+        )
+        i = i + 4
+    }
+    out
+}
+
+/// Derives `params.length` bytes from `password` and `salt` with scrypt. `log_n` must be 1 to 30, `r` and `p` at
+/// least 1, `r * p` below 2^30, and `length` at least 1; anything else is `InvalidInput`.
+///
+/// ```
+/// # use crypto
+/// # use crypto.{scrypt, ScryptParams}
+/// let params = ScryptParams { log_n: 4, r: 1, p: 1, length: 64 }
+/// let key = scrypt("".as_bytes(), "".as_bytes(), params).unwrap()
+/// assert(key.to_hex().as_str().starts_with("77d6576238657b203b19ca42c18a0497"))
+/// ```
+fn scrypt(password: [u8], salt: [u8], params: ScryptParams): Result<List<u8>, CryptoError> {
+    if params.log_n < 1 || params.log_n > 30 || params.r == 0 || params.p == 0 || params.length == 0 {
+        return Result.Err(CryptoError.InvalidInput { what: "scrypt parameters are out of range".to_string() })
+    }
+    if (params.r as u64) * (params.p as u64) >= (1 << 30) {
+        return Result.Err(CryptoError.InvalidInput { what: "scrypt needs r * p below 2^30".to_string() })
+    }
+    let r = params.r as usize
+    let n: usize = 1 << (params.log_n as usize)
+    let words = 32 * r
+    let mut b = pbkdf2(HashAlg.Sha256, password, salt, 1, (params.p as usize) * words * 4)?
+    let mut table = List<u32>.with_capacity(n * words)
+    for i in 0..params.p as usize {
+        let chunk = i * words * 4
+        let mut x = words_of(b[chunk..chunk + words * 4])
+        let mut y = x.clone()
+        table.clear()
+        for _ in 0..n {
+            table.extend_from_slice(x.as_slice())
+            block_mix(&x, &mut y, r)
+            copy_words(&y, &mut x)
+        }
+        for _ in 0..n {
+            let j = (x[(2 * r - 1) * 16] as usize) & (n - 1)
+            let from = j * words
+            for k in 0..words {
+                x[k] = x[k] ^ table[from + k]
+            }
+            block_mix(&x, &mut y, r)
+            copy_words(&y, &mut x)
+        }
+        for k in 0..words {
+            let v = x[k]
+            b[chunk + k * 4] = v as u8
+            b[chunk + k * 4 + 1] = (v >> 8) as u8
+            b[chunk + k * 4 + 2] = (v >> 16) as u8
+            b[chunk + k * 4 + 3] = (v >> 24) as u8
+        }
+        clear_words(&mut x)
+        clear_words(&mut y)
+    }
+    clear_words(&mut table)
+    let out = pbkdf2(HashAlg.Sha256, password, b.as_slice(), 1, params.length)
+    clear(&mut b)
+    out
+}
+
+test "the RFC 7914 test vectors that fit a test" {
+    let empty = scrypt("".as_bytes(), "".as_bytes(), ScryptParams { log_n: 4, r: 1, p: 1, length: 64 }).unwrap()
+    assert_eq(
+        empty.to_hex().as_str(),
+        "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906",
+    )?
+    let nacl = scrypt(
+        "password".as_bytes(),
+        "NaCl".as_bytes(),
+        ScryptParams { log_n: 10, r: 8, p: 16, length: 64 },
+    ).unwrap()
+    assert_eq(
+        nacl.to_hex().as_str(),
+        "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640",
+    )?
+}
+
+test "scrypt refuses parameters out of range" {
+    let base = ScryptParams { log_n: 4, r: 1, p: 1, length: 16 }
+    assert(scrypt("p".as_bytes(), "s".as_bytes(), ScryptParams { log_n: 0, ..base }).is_err())?
+    assert(scrypt("p".as_bytes(), "s".as_bytes(), ScryptParams { r: 0, ..base }).is_err())?
+    assert(scrypt("p".as_bytes(), "s".as_bytes(), ScryptParams { p: 0, ..base }).is_err())?
+    assert(scrypt("p".as_bytes(), "s".as_bytes(), ScryptParams { length: 0, ..base }).is_err())?
+}

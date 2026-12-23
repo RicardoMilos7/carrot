@@ -1,0 +1,103 @@
+// Pagination (TN20): bounds, `Link` headers, cursors.
+
+use std.cmp.min
+use testing.TestClient
+
+use annotations.{get, routes}
+use app.App
+use controller.Controller
+use paging.{CursorPage, CursorQuery, Page, PageQuery}
+
+priv fn numbers(from: u32, count: u64): List<u32> {
+    let mut out = List<u32>.new()
+    for i in 0..count as u32 {
+        out.push(from + i)
+    }
+    out
+}
+
+#[routes("/n")]
+priv struct Numbers : Controller {}
+
+Numbers {
+    #[get("/")]
+    fn list(&self, page: PageQuery): Page<u32> {
+        let left = if page.offset() < 45 { 45 - page.offset() } else { 0 }
+        let count = if left < page.limit() { left } else { page.limit() }
+        page.of<u32>(numbers(page.offset() as u32, count), 45)
+    }
+
+    #[get("/after")]
+    fn after(&self, q: CursorQuery): CursorPage<u32> {
+        let start: u32 = match q.after.clone() {
+            // Bounded before adding: the cursor is whatever the client sent.
+            Option.Some(text) => min<u32>(u32.parse(text.as_str()) orelse 0, 5) + 1,
+            Option.None => 0,
+        }
+        let count = if start + q.fetch_limit() as u32 > 5 { 5 - min<u32>(start, 5) } else { q.fetch_limit() as u32 }
+        q.of<u32>(numbers(start, count as u64), |n: &u32|: String { format("{}", n) })
+    }
+}
+
+priv fn client(): TestClient {
+    TestClient.new(App.new().controller<Numbers>())
+}
+
+test "a page carries its totals and links to the others" {
+    let r = client().get("/n?page=2&per_page=10&q=a%20b").send().expect_status(200)
+    assert(r.text().contains("\"total\":45,\"page\":2,\"per_page\":10,\"pages\":5"), "{}", r.text())?
+    assert(r.text().contains("\"items\":[10,11,12,13,14,15,16,17,18,19]"), "{}", r.text())?
+    assert_eq(
+        r.header("Link").unwrap(),
+        "</n?per_page=10&q=a%20b&page=1>; rel=\"first\", </n?per_page=10&q=a%20b&page=1>; rel=\"prev\", </n?per_page=10&q=a%20b&page=3>; rel=\"next\", </n?per_page=10&q=a%20b&page=5>; rel=\"last\"",
+    )?
+}
+
+test "page sizes are bounded and bad numbers are refused" {
+    let c = client()
+    assert(c.get("/n").send().text().contains("\"per_page\":20"))?
+    assert(c.get("/n?per_page=100000").send().text().contains("\"per_page\":100"))?
+    let _ = c.get("/n?per_page=0").send().expect_status(400)
+    let _ = c.get("/n?page=-1").send().expect_status(400)
+    let _ = c.get("/n?page=x").send().expect_status(400)
+    let _ = c.get("/n?page=99999999999999999").send().expect_status(400)
+    let capped = TestClient.new(App.new().set("paging.max_per_page", "3").controller<Numbers>())
+    assert(capped.get("/n?per_page=50").send().text().contains("\"per_page\":3"))?
+}
+
+test "a cursor page gives an opaque next cursor until the end" {
+    let c = client()
+    let first = c.get("/n/after?per_page=3").send().expect_status(200)
+    assert(first.text().contains("\"items\":[0,1,2],\"next\":\"Mg\""), "{}", first.text())?
+    assert(first.header("Link").unwrap().contains("after=Mg>; rel=\"next\""))?
+    let last = c.get("/n/after?per_page=3&after=Mg").send().expect_status(200)
+    assert(last.text().contains("\"items\":[3,4],\"next\":null"), "{}", last.text())?
+    assert(last.header("Link").is_none())?
+    let _ = c.get("/n/after?after=%21").send().expect_status(400)
+}
+
+test "extreme and non-ASCII paging values answer, and never panic" {
+    let c = client()
+    let huge = "18446744073709551615"
+    let _ = c.get(format("/n?page={}", huge).as_str()).send().expect_status(400)
+    let _ = c.get("/n?page=184467440737095516160").send().expect_status(400)
+    assert(c.get(format("/n?per_page={}", huge).as_str()).send().text().contains("\"per_page\":100"))?
+    let last = c.get("/n?page=1000000000&per_page=100").send().expect_status(200)
+    assert(last.text().contains("\"items\":[]"), "{}", last.text())?
+    for text in ["%C3%A9", "1%C3%A9", "%F0%9F%A6%80", "%D9%A1", "%FF", "%E2%82", "+1", "1e3", "%00"] {
+        let status = c.get(format("/n?page={}", text).as_str()).send().status
+        assert(status == 400 || status == 200, "{}: {}", text, status)?
+        let _ = c.get(format("/n?per_page={}", text).as_str()).send()
+        let _ = c.get(format("/n/after?after={}", text).as_str()).send()
+    }
+    // A cursor of `é`, of bytes that are not UTF-8, of a huge number, and one too long to read.
+    let _ = c.get("/n/after?after=w6k").send().expect_status(200)
+    let _ = c.get("/n/after?after=_w").send().expect_status(400)
+    let _ = c.get("/n/after?after=NDI5NDk2NzI5NQ").send().expect_status(200)
+    let _ = c.get(format("/n/after?after={}", "A".repeat(4000)).as_str()).send().expect_status(400)
+    let odd = App.new().set("paging.max_per_page", huge).set("paging.default_per_page", "0").controller<Numbers>()
+    let odd = TestClient.new(odd)
+    assert(odd.get("/n").send().text().contains("\"per_page\":1,"))?
+    let _ = odd.get(format("/n?page=1000000000&per_page={}", huge).as_str()).send().expect_status(200)
+    let _ = odd.get(format("/n/after?per_page={}", huge).as_str()).send().expect_status(200)
+}

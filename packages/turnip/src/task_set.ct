@@ -1,0 +1,76 @@
+// The tasks an object started and waits for when it stops (TN19).
+
+use std.sync.Mutex
+use std.time.Instant
+
+/// Handles of running tasks. A task is joined rather than counted: only a join promises that what the task held is
+/// dropped.
+///
+/// ```
+/// let tasks = turnip.task_set.TaskSet.new()
+/// tasks.add(spawn(|| {}))
+/// assert(tasks.wait(Duration.from_secs(5)))
+/// ```
+struct TaskSet {
+    priv handles: Mutex<List<JoinHandle<()>>>,
+}
+
+TaskSet {
+    /// An empty set.
+    ///
+    /// ```
+    /// assert(turnip.task_set.TaskSet.new().wait(Duration.zero()))
+    /// ```
+    fn new(): TaskSet {
+        TaskSet { handles: Mutex.new(List<JoinHandle<()>>.new()) }
+    }
+
+    /// Adds a task, and lets go of those that have finished.
+    ///
+    /// ```
+    /// turnip.task_set.TaskSet.new().add(spawn(|| {}))
+    /// ```
+    fn add(&self, handle: JoinHandle<()>) {
+        self.handles.lock(|list| {
+            join_finished(list)
+            list.push(handle)
+        })
+    }
+
+    /// Waits for every task, at most `limit`; whether they all finished. One that did not is waited for by the next
+    /// call.
+    ///
+    /// ```
+    /// let tasks = turnip.task_set.TaskSet.new()
+    /// tasks.add(spawn(|| { sleep(Duration.from_millis(200)) }))
+    /// assert(!tasks.wait(Duration.zero()))
+    /// assert(tasks.wait(Duration.from_secs(5)))
+    /// ```
+    fn wait(&self, limit: Duration): bool {
+        let from = Instant.now()
+        loop {
+            let left = self.handles.lock(|list|: usize {
+                join_finished(list)
+                list.len()
+            })
+            if left == 0 {
+                return true
+            }
+            if from.elapsed() >= limit {
+                return false
+            }
+            sleep(Duration.from_millis(1))
+        }
+    }
+}
+
+priv fn join_finished(list: &mut List<JoinHandle<()>>) {
+    let mut i: usize = 0
+    while i < list.len() {
+        if list[i].is_finished() {
+            list.swap_remove(i).join()
+        } else {
+            i += 1
+        }
+    }
+}

@@ -1,0 +1,53 @@
+// The tasks a server started and waits for when it stops (spec/http-server.md, HS10).
+
+/// Handles of running tasks. A task is joined rather than counted: only a join promises that everything the task held
+/// has been given back.
+struct __Tasks {
+    priv handles: List<JoinHandle<()>>,
+    // The length at which the finished ones are looked for, so that a busy server does not look at every task for
+    // each new one.
+    priv check_at: usize,
+}
+
+priv const MIN_CHECK: usize = 64
+
+__Tasks {
+    fn new(): __Tasks {
+        __Tasks { handles: List<JoinHandle<()>>.new(), check_at: MIN_CHECK }
+    }
+
+    /// Adds a task, and now and then lets go of those that have finished.
+    fn add(&mut self, handle: JoinHandle<()>) {
+        if self.handles.len() >= self.check_at {
+            let left = self.join_finished()
+            self.check_at = (left * 2).max(MIN_CHECK)
+        }
+        self.handles.push(handle)
+    }
+
+    /// Joins the tasks that have finished and returns how many are still running.
+    fn join_finished(&mut self): usize {
+        let mut i: usize = 0
+        while i < self.handles.len() {
+            if self.handles[i].is_finished() {
+                self.handles.swap_remove(i).join()
+            } else {
+                i += 1
+            }
+        }
+        self.handles.len()
+    }
+}
+
+test "finished tasks are let go while tasks are added" {
+    let mut tasks = __Tasks.new()
+    for _i in 0..MIN_CHECK * 4 {
+        let handle = spawn(|| {})
+        while !handle.is_finished() {
+            sleep(Duration.from_millis(1))
+        }
+        tasks.add(handle)
+        assert(tasks.handles.len() <= MIN_CHECK)?
+    }
+    assert_eq(tasks.join_finished(), 0)?
+}

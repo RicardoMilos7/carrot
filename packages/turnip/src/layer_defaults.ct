@@ -1,0 +1,32 @@
+// The layers `App.new` installs (TN9).
+
+use log.NonBlockingSink
+
+use appconfig.Profile
+use layer_errors.CatchErrors
+use layer_request_id.RequestId
+use layer_security.SecurityHeaders
+use layer_trace.Trace
+use layers.LayerCell
+
+/// Outside in: `RequestId`, `Trace`, `SecurityHeaders`, `CatchErrors`. The `test` profile logs no requests. Returns
+/// the log's sink, to flush at shutdown.
+///
+/// ```
+/// let (layers, sink) = turnip.layer_defaults.default_layers(turnip.Profile.Test)
+/// assert_eq(layers.len(), 3)
+/// assert(sink.is_none())
+/// ```
+fn default_layers(profile: Profile): (List<Shared<LayerCell>>, Option<NonBlockingSink>) {
+    let mut layers = List<Shared<LayerCell>>.new()
+    layers.push(Shared.new(LayerCell.new<RequestId>(RequestId.new())))
+    let mut sink: Option<NonBlockingSink> = Option.None
+    if profile != Profile.Test {
+        let (trace, out) = Trace.background()
+        layers.push(Shared.new(LayerCell.new<Trace>(trace)))
+        sink = Option.Some(out)
+    }
+    layers.push(Shared.new(LayerCell.new<SecurityHeaders>(SecurityHeaders.new())))
+    layers.push(Shared.new(LayerCell.new<CatchErrors>(CatchErrors {})))
+    (layers, sink)
+}

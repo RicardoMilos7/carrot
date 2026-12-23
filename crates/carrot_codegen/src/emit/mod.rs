@@ -78,6 +78,8 @@ pub(super) struct TempSlot<'ctx> {
     pub(super) ty: Ty,
     pub(super) live: PointerValue<'ctx>,
     pub(super) moved: Vec<Vec<usize>>,
+    /// How many scopes were open when the temporary was created: it is newer than their locals (DR6).
+    pub(super) scope: usize,
 }
 
 /// The generator state to restore after a glue function body, which is generated with its own function, locals,
@@ -159,6 +161,8 @@ pub(crate) struct Codegen<'ctx, 'a> {
     builder: Builder<'ctx>,
     /// Positioned at the end of the current function's `entry` block, for stack slots.
     entry_builder: Builder<'ctx>,
+    /// The shared slots of [`Codegen::scratch`], by entry block, type, and name.
+    scratch_slots: std::cell::RefCell<HashMap<(BasicBlock<'ctx>, usize, &'static str), PointerValue<'ctx>>>,
     usize_ty: IntType<'ctx>,
     target_data: TargetData,
     str_ty: StructType<'ctx>,
@@ -186,6 +190,8 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// The private constant vtable of each `Program::any_vtables` entry, created on first use.
     vtables: Vec<Option<GlobalValue<'ctx>>>,
     str_literals: HashMap<Vec<u8>, StructValue<'ctx>>,
+    /// The read-only global of each `const` an element is read from, or `None` when its value is not plain data.
+    const_tables: HashMap<usize, Option<PointerValue<'ctx>>>,
     /// Drop and clone glue functions generated so far, and the ones still to generate.
     /// Drop and clone glue functions generated so far: the kind, the structural key that decides sharing, the
     /// representative type its body is generated for, and the function.
@@ -361,6 +367,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             runtime_symbols: library_code::defined_symbols(module),
             builder: cx.create_builder(),
             entry_builder: cx.create_builder(),
+            scratch_slots: std::cell::RefCell::new(HashMap::new()),
             usize_ty,
             target_data: machine.get_target_data(),
             str_ty,
@@ -376,6 +383,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             externs: Vec::new(),
             vtables: vec![None; program.any_vtables.len()],
             str_literals: HashMap::new(),
+            const_tables: HashMap::new(),
             glue: Vec::new(),
             glue_index: HashMap::new(),
             flagged_drops: HashMap::new(),

@@ -1773,7 +1773,8 @@ priv unsafe fn win_handshake(c: CPtr<WinConn>, host: str): Result<u32, TlsError>
     let skip = (*c).skip != 0
     let target = CString.from(host)
 
-    // The input: the peer's bytes, or on a client's first call the ALPN list (and nothing else).
+    // The input: the peer's bytes, or on a client's first call the ALPN list (and nothing else). A server's first call
+    // gets its ALPN list beside the ClientHello, and SChannel chooses from it.
     let mut alpn = List<u8>.new()
     let mut in_count: u32 = 2
     let mut in_desc = (*c).descs
@@ -1795,6 +1796,17 @@ priv unsafe fn win_handshake(c: CPtr<WinConn>, host: str): Result<u32, TlsError>
     } else {
         set_buffer(c, 0, SECBUFFER_TOKEN, (*inbuf).data, (*inbuf).len as u32)
         set_buffer(c, 1, SECBUFFER_EMPTY, CPtr.null(), 0)
+        if first && (*cfg).alpn_len > 0 {
+            let wire_len = (*cfg).alpn_len
+            push_u32_le(&mut alpn, (4 + 2 + wire_len) as u32)
+            push_u32_le(&mut alpn, 2)
+            alpn.push((wire_len & 0xFF) as u8)
+            alpn.push(((wire_len >> 8) & 0xFF) as u8)
+            let wire = copy_bytes((*cfg).alpn, wire_len)
+            alpn.extend_from_slice(wire[0..wire_len])
+            set_buffer(c, 2, SECBUFFER_APPLICATION_PROTOCOLS, (&mut alpn[0]) as CPtr<u8>, alpn.len() as u32)
+            in_count = 3
+        }
     }
     if !in_desc.is_null() {
         set_desc(c, 0, 0, in_count)
@@ -1884,10 +1896,10 @@ priv unsafe fn win_handshake(c: CPtr<WinConn>, host: str): Result<u32, TlsError>
 
     // The input the call consumed: the rest is in an EXTRA buffer.
     let mut extra: usize = 0
-    if in_count == 2 && (*((*c).buffers + 1)).kind == SECBUFFER_EXTRA {
+    if in_count >= 2 && (*((*c).buffers + 1)).kind == SECBUFFER_EXTRA {
         extra = (*((*c).buffers + 1)).size as usize
     }
-    let consumed = if in_count == 2 { (*inbuf).len - extra } else { 0 }
+    let consumed = if in_count >= 2 { (*inbuf).len - extra } else { 0 }
 
     // The peer's certificate is judged before anything more is sent, so a handshake it fails never completes.
     if (*c).validated == 0 && !skip {

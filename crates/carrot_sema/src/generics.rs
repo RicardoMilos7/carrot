@@ -521,17 +521,59 @@ impl Globals {
         }
     }
 
-    /// Reports `E0181` when instantiating `name` exceeds `MAX_TYPE_DEPTH`, naming both the generic and the site.
+    /// The structs and enums nested in the deepest of `args`, the smallest first: how an ever larger type was
+    /// built up, one instantiation at a time.
+    fn instantiation_chain(&self, args: &[Ty]) -> Vec<Ty> {
+        let mut chain = Vec::new();
+        let mut next = args.iter().max_by_key(|a| self.ty_depth(a)).cloned();
+        while let Some(ty) = next {
+            let parts: Vec<Ty> = match &ty {
+                Ty::Struct(_) | Ty::Enum(_) => {
+                    chain.push(ty.clone());
+                    let origin = adt_key(&ty).and_then(|key| self.adt_origin.get(&key));
+                    origin.map(|(_, args)| args.clone()).unwrap_or_default()
+                }
+                Ty::Ref { inner, .. } | Ty::Slice(inner) | Ty::Array(inner, _) | Ty::CPtr(inner) => {
+                    vec![(**inner).clone()]
+                }
+                Ty::Heap(inner, _) => vec![(**inner).clone()],
+                Ty::Tuple(ts) => ts.clone(),
+                _ => Vec::new(),
+            };
+            next = parts.into_iter().max_by_key(|a| self.ty_depth(a));
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// Where the first type of `chain` that the program's own packages declare is declared: an error there names
+    /// code its reader can change, which a type of `std` in the same chain does not.
+    fn own_declaration(&self, chain: &[Ty]) -> Option<Span> {
+        chain.iter().find_map(|ty| {
+            let (template, _) = self.adt_origin.get(&adt_key(ty)?)?;
+            let span = self.generic_adts[*template].decl_span;
+            let module = self.modules.iter().find(|m| m.file == span.file)?;
+            self.packages[module.package].is_root.then_some(span)
+        })
+    }
+
+    /// Reports `E0181` when instantiating `name` with `args` exceeds `MAX_TYPE_DEPTH`, naming both the generic and
+    /// the site, and listing the types the instantiation went through. Without a site (`span` is `None`), the error
+    /// is at the program's own declaration among them, or at the generic's.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn report_depth_limit(
         &self,
         diags: &mut Diagnostics,
-        span: Span,
+        span: Option<Span>,
         what: &str,
         name: &str,
-        decl_span: Option<Span>,
+        decl_span: Span,
+        args: &[Ty],
         depth: usize,
     ) {
         let limit = crate::instances::MAX_TYPE_DEPTH;
+        let chain = self.instantiation_chain(args);
+        let span = span.or_else(|| self.own_declaration(&chain)).unwrap_or(decl_span);
         let d = diags.error(
             Code::INSTANTIATION_LIMIT,
             span,
@@ -540,8 +582,16 @@ impl Globals {
             ),
         );
         d.label(span, format!("instantiates `{name}` past the depth limit of {limit}"));
-        if let Some(decl) = decl_span {
-            d.label(decl, format!("generic {what} `{name}` declared here"));
+        if decl_span != span {
+            d.label(decl_span, format!("generic {what} `{name}` declared here"));
+        }
+        const SHOWN: usize = 4;
+        if !chain.is_empty() {
+            let mut shown: Vec<String> = chain.iter().take(SHOWN).map(|ty| format!("`{ty}`")).collect();
+            if chain.len() > SHOWN {
+                shown.push(format!("and {} larger ones", chain.len() - SHOWN));
+            }
+            d.help(format!("instantiation chain, each type made from the one before: {}", shown.join(", ")));
         }
         d.help("a generic function or type may be instantiating itself with an ever larger type");
     }
@@ -1231,9 +1281,6 @@ impl Globals {
         // `Send` and `Sync` are derived from the type's parts unless the type declares them itself
         // (`spec/shared.md`, SH4).
         if let Some(sync) = self.marker_kind(iface) {
-            if matches!(ty, Ty::Struct(_) | Ty::Enum(_)) && self.has_impl_head(ty, iface) {
-                return self.impl_blocks_cover(ty, iface, args, env);
-            }
             return self.marker_violation(ty, sync, env).is_none();
         }
         // An `any I` satisfies `I` itself and every interface `I` requires, through its vtable (AN8).

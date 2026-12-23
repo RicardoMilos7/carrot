@@ -1,0 +1,52 @@
+// The documentation page of `App.openapi` (TN15): one HTML page with its script and style, all served by the
+// application itself, so that it works offline and loads nothing from elsewhere.
+
+use http
+
+use errors.html_text
+use request.Request
+use response.Response
+use route_meta.{Endpoint, RouteDef}
+
+priv const PAGE: str = embed("docs_ui/index.html")
+priv const SCRIPT: str = embed("docs_ui/docs.js")
+priv const STYLE: str = embed("docs_ui/docs.css")
+
+// Only what the application serves itself may run or load.
+priv const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+priv fn serve(content_type: str, body: String): Endpoint {
+    let kind = content_type.to_string()
+    let mut copy = List<u8>.new()
+    copy.extend_from_slice(body.as_bytes())
+    let bytes = Shared<List<u8>>.new(copy)
+    Endpoint.respond(|_r: &Request|: Response {
+        Response
+            .shared(kind.as_str(), bytes.clone())
+            .with_header("Content-Security-Policy", POLICY)
+            .with_header("X-Content-Type-Options", "nosniff")
+    })
+}
+
+// Adds the page at `path` (and its two files below it) for the document at `document`.
+fn docs_routes(defs: &mut List<RouteDef>, path: str, document: str, title: str) {
+    let base = if path.ends_with("/") { path[0..path.len() - 1].to_string() } else { path.to_string() }
+    let mut escaped_title = String.new()
+    html_text(&mut escaped_title, title)
+    let mut escaped_base = String.new()
+    html_text(&mut escaped_base, base.as_str())
+    let mut escaped_document = String.new()
+    html_text(&mut escaped_document, document)
+    let page = PAGE
+        .replace("__TITLE__", escaped_title.as_str())
+        .replace("__BASE__", escaped_base.as_str())
+        .replace("__DOCUMENT__", escaped_document.as_str())
+    let root = if base.len() == 0 { "/".to_string() } else { base.clone() }
+    defs.push(RouteDef.new(http.Method.Get, root.as_str(), serve("text/html; charset=utf-8", page)))
+    let script = format("{}/docs.js", base)
+    defs.push(
+        RouteDef.new(http.Method.Get, script.as_str(), serve("text/javascript; charset=utf-8", SCRIPT.to_string())),
+    )
+    let style = format("{}/docs.css", base)
+    defs.push(RouteDef.new(http.Method.Get, style.as_str(), serve("text/css; charset=utf-8", STYLE.to_string())))
+}

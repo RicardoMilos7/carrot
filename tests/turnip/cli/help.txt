@@ -1,0 +1,20 @@
+Create, run, and inspect turnip applications
+
+Usage: turnip [OPTIONS] [COMMAND]
+
+Commands:
+  new          Start a new project
+  dev          Build, run, and restart on every change
+  routes       List every route
+  openapi      Print the OpenAPI document of the application
+  make         Add a controller, service, job, migration, layer, or test
+  migrate      Run database migrations
+  config       Show the settings in effect and where they come from
+  build        Build an optimized executable
+  key          Print a new random application key
+  doctor       Check that the project can be built and run
+  completions  Print a shell completion script
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version

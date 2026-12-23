@@ -77,6 +77,19 @@ fn random_bytes(count: usize): List<u8> {
     out
 }
 
+// `wipe` for a whole list.
+priv fn clear(list: &mut List<u8>) {
+    for i in 0..list.len() {
+        list[i] = 0
+    }
+}
+
+priv fn clear_words(list: &mut List<u32>) {
+    for i in 0..list.len() {
+        list[i] = 0
+    }
+}
+
 // Tests (issue #941). `carrot_test_driver check_source_tests` runs them; tests/crypto holds the published vectors that
 // carrot_test_driver check_crypto runs, so these cover the round trips, the edges, and every documented error.
 

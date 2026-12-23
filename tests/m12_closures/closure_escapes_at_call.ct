@@ -1,0 +1,36 @@
+//@ compile-fail
+
+// A generic function that stores its closure needs an owned one. A borrowing closure passed to it is reported at the
+// call that passes it, also through another generic function, not inside the body that is right.
+
+struct Route {
+    run: Fn(): i32,
+}
+
+fn route<F: Fn(): i32 + Send + Sync>(handler: F): Route {
+    Route { run: || { handler() } }
+}
+
+struct Count {
+    run: Fn(): u64,
+}
+
+fn keep<F: Fn(): u64 + Send + Sync>(handler: F): Count {
+    Count { run: || { handler() } }
+}
+
+fn get<F: Fn(): u64 + Send + Sync>(handler: F): Count {
+    keep(handler)
+}
+
+fn main() {
+    let base = 41
+    let r = route(|| { base + 1 }) //~ E0171
+    println("{}", (r.run)())
+}
+
+fn nested() {
+    let other: u64 = 2
+    let r = get(|| { other + 1 }) //~ E0171
+    println("{}", (r.run)())
+}

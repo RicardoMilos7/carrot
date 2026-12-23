@@ -1,0 +1,1478 @@
+// HTTP/2 tests of the server (spec/http2.md): frames on a loopback socket, as a client would send them, and what
+// comes back.
+
+priv use tls.{ClientConfig, TlsStream, TrustStore}
+
+priv use body.{BodyMode, BodySource, RequestBody}
+priv use client.{Client}
+priv use errors.{HttpError}
+priv use h2.{HttpVersion}
+priv use h2_hpack.{HpackDecoder, HpackEncoder, HpackHeader, hpack_encode_int}
+priv use h2_server.{Http2Limits}
+priv use handler.{Handler, ServerRequest, ServerResponse}
+priv use headers.{Headers}
+priv use request.{Request}
+priv use server.{Server, ServerConfig, ShutdownHandle}
+
+priv const ROOT: str = embed("testdata/root.pem")
+priv const CHAIN: str = embed("testdata/chain.pem")
+priv const KEY: str = embed("testdata/server.key")
+priv const PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+priv const DATA: u8 = 0
+priv const HEADERS: u8 = 1
+priv const PRIORITY: u8 = 2
+priv const RST_STREAM: u8 = 3
+priv const SETTINGS: u8 = 4
+priv const PUSH_PROMISE: u8 = 5
+priv const PING: u8 = 6
+priv const GOAWAY: u8 = 7
+priv const WINDOW_UPDATE: u8 = 8
+priv const CONTINUATION: u8 = 9
+
+priv const END_STREAM: u8 = 1
+priv const ACK: u8 = 1
+priv const END_HEADERS: u8 = 4
+priv const PADDED: u8 = 8
+
+priv const PROTOCOL_ERROR: u32 = 1
+priv const FLOW_CONTROL_ERROR: u32 = 3
+priv const STREAM_CLOSED: u32 = 5
+priv const FRAME_SIZE_ERROR: u32 = 6
+priv const REFUSED_STREAM: u32 = 7
+priv const CANCEL: u32 = 8
+priv const COMPRESSION_ERROR: u32 = 9
+priv const ENHANCE_YOUR_CALM: u32 = 11
+
+// ----- the test server -----------------------------------------------------------------------------------------
+
+priv struct Ticks {
+    live: Shared<AtomicBool>,
+}
+
+Ticks : BodySource {
+    fn next(&mut self, out: &mut List<u8>): Result<bool, HttpError> {
+        out.extend_from_slice("tick\n".as_bytes())
+        sleep(Duration.from_millis(5))
+        Result.Ok(true)
+    }
+}
+
+Ticks : Drop {
+    fn drop(&mut self) {
+        self.live.get().store(false)
+    }
+}
+
+priv struct Counted {
+    left: usize,
+    known: Option<u64>,
+}
+
+Counted : BodySource {
+    fn next(&mut self, out: &mut List<u8>): Result<bool, HttpError> {
+        out.extend_from_slice("chunk;".as_bytes())
+        self.left = self.left - 1
+        Result.Ok(self.left > 0)
+    }
+
+    fn length(&self): Option<u64> {
+        self.known
+    }
+
+    fn trailers(&mut self): Headers {
+        let mut headers = Headers.new()
+        let _ = headers.add("X-Sum", "3")
+        headers
+    }
+}
+
+priv struct App {
+    live: Shared<AtomicBool>,
+}
+
+priv fn filled(n: usize): List<u8> {
+    let mut out = List<u8>.with_capacity(n)
+    for i in 0..n {
+        out.push((i % 251) as u8)
+    }
+    out
+}
+
+priv fn size_of_path(path: str, prefix: str): usize {
+    usize.parse(path[prefix.len()..path.len()]) orelse 0
+}
+
+App : Handler {
+    fn body_mode(&self, req: &ServerRequest): BodyMode {
+        if req.path == "/upload" || req.path == "/refuse" || req.path == "/ignore" {
+            BodyMode.Streamed(10485760)
+        } else if req.path == "/small" {
+            BodyMode.BufferedLimit(10)
+        } else {
+            BodyMode.Buffered
+        }
+    }
+
+    fn handle_body(&self, req: ServerRequest, body: &mut RequestBody): Result<ServerResponse, HttpError> {
+        if req.path == "/refuse" {
+            return Result.Ok(ServerResponse.text(403, "no"))
+        }
+        if req.path == "/ignore" {
+            sleep(Duration.from_millis(50))
+            return Result.Ok(ServerResponse.text(200, "ignored"))
+        }
+        let mut total: u64 = 0
+        let mut sum: u64 = 0
+        let mut chunk = List<u8>.new()
+        loop {
+            chunk.clear()
+            let n = body.read_chunk(&mut chunk, 4096)?
+            if n == 0 {
+                break
+            }
+            total = total + (n as u64)
+            for b in chunk.iter() {
+                sum = sum + (b as u64)
+            }
+        }
+        let trailer = body.trailers().get("x-end") orelse "-".to_string()
+        Result.Ok(ServerResponse.ok(format("{} {} {}", total, sum, trailer).as_str()))
+    }
+
+    fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
+        let path = req.path.as_str()
+        let resp = if path == "/echo" {
+            ServerResponse.bytes(200, "application/octet-stream", req.body_bytes())
+        } else if path.starts_with("/big/") {
+            ServerResponse.bytes(200, "application/octet-stream", filled(size_of_path(path, "/big/")))
+        } else if path == "/stream" {
+            ServerResponse.stream(200, "text/plain", Counted { left: 3, known: Option.None })
+        } else if path == "/sized" {
+            ServerResponse.stream(200, "text/plain", Counted { left: 3, known: Option.Some(18) })
+        } else if path == "/short" {
+            ServerResponse.stream(200, "text/plain", Counted { left: 3, known: Option.Some(99) })
+        } else if path == "/endless" {
+            ServerResponse.stream(200, "text/plain", Ticks { live: self.live.clone() })
+        } else if path == "/held" {
+            // Runs until the test clears `live`.
+            for _ in 0..2000 {
+                if !self.live.get().load() {
+                    break
+                }
+                sleep(Duration.from_millis(5))
+            }
+            ServerResponse.ok("held")
+        } else if path == "/slow" {
+            sleep(Duration.from_millis(300))
+            ServerResponse.ok("slow")
+        } else if path == "/upgrade" {
+            ServerResponse.upgrade("echo")
+        } else if path == "/headers" {
+            let mut lines = String.new()
+            for field in req.headers.as_slice() {
+                lines.push_str(format("{}={}\n", field.name, field.value).as_str())
+            }
+            lines.push_str(format("version={:?} remote={}", req.http_version(), req.remote_addr.len() > 0).as_str())
+            ServerResponse.ok(lines.as_str()).with_header("Set-Cookie", "a=1").with_header("Connection", "close")
+        } else if path == "/query" {
+            ServerResponse.ok(req.query_param("q").unwrap_or("".to_string()).as_str())
+        } else if path == "/204" {
+            ServerResponse.empty(204)
+        } else {
+            ServerResponse.ok(format("path={}", path).as_str())
+        }
+        Result.Ok(resp)
+    }
+}
+
+priv struct Running {
+    addr: String,
+    stop: ShutdownHandle,
+    live: Shared<AtomicBool>,
+    task: JoinHandle<bool>,
+}
+
+priv fn start(config: ServerConfig): Running {
+    let server = Server.with_config("127.0.0.1:0", config.drain_timeout(Option.Some(Duration.from_secs(5)))).unwrap()
+    let addr = server.local_addr()
+    let stop = server.shutdown_handle()
+    let live = Shared.new(AtomicBool.new(true))
+    let app = App { live: live.clone() }
+    let task = spawn(|| {
+        server.serve(app).unwrap()
+        true
+    })
+    Running { addr: addr, stop: stop, live: live, task: task }
+}
+
+priv fn finish(server: Running) {
+    server.stop.shutdown()
+    let _ = server.task.join()
+}
+
+priv fn h2(): ServerConfig {
+    ServerConfig.new().http2(true)
+}
+
+priv fn limited(limits: Http2Limits): ServerConfig {
+    h2().http2_limits(limits)
+}
+
+// ----- the test peer -------------------------------------------------------------------------------------------
+
+priv struct Frame {
+    kind: u8,
+    flags: u8,
+    id: u32,
+    payload: List<u8>,
+}
+
+priv struct Reply {
+    status: String,
+    headers: List<HpackHeader>,
+    body: List<u8>,
+    trailers: List<HpackHeader>,
+    /// Frames of `DATA` the body came in.
+    frames: usize,
+    /// The code of an `RST_STREAM` that ended the stream.
+    reset: Option<u32>,
+}
+
+Reply {
+    fn header(&self, name: str): String {
+        for h in self.headers.iter() {
+            if h.name.as_str() == name {
+                return h.value.clone()
+            }
+        }
+        "".to_string()
+    }
+
+    fn text(&self): String {
+        String.from_utf8_lossy(self.body.as_slice())
+    }
+}
+
+priv struct Peer {
+    stream: TcpStream,
+    buf: List<u8>,
+    at: usize,
+    encoder: HpackEncoder,
+    decoder: HpackDecoder,
+    /// The window the server gives the connection and each stream, as far as this peer has been told.
+    window: i64,
+    stream_window: i64,
+    initial: i64,
+}
+
+priv fn u32_bytes(value: u32): List<u8> {
+    let mut out = List<u8>.new()
+    out.push(((value >> 24) & 0xff) as u8)
+    out.push(((value >> 16) & 0xff) as u8)
+    out.push(((value >> 8) & 0xff) as u8)
+    out.push((value & 0xff) as u8)
+    out
+}
+
+priv fn be32(bytes: [u8]): u32 {
+    ((bytes[0] as u32) << 24) | ((bytes[1] as u32) << 16) | ((bytes[2] as u32) << 8) | (bytes[3] as u32)
+}
+
+priv fn setting(out: &mut List<u8>, name: u8, value: u32) {
+    out.push(0)
+    out.push(name)
+    out.extend_from_slice(u32_bytes(value).as_slice())
+}
+
+priv fn frame_bytes(out: &mut List<u8>, kind: u8, flags: u8, id: u32, payload: [u8]) {
+    let n = payload.len()
+    out.push(((n >> 16) & 0xff) as u8)
+    out.push(((n >> 8) & 0xff) as u8)
+    out.push((n & 0xff) as u8)
+    out.push(kind)
+    out.push(flags)
+    out.extend_from_slice(u32_bytes(id).as_slice())
+    out.extend_from_slice(payload)
+}
+
+priv fn pair(name: str, value: str): HpackHeader {
+    HpackHeader.new(name, value)
+}
+
+priv fn request_fields(method: str, path: str): List<HpackHeader> {
+    let mut fields = List<HpackHeader>.new()
+    fields.push(pair(":method", method))
+    fields.push(pair(":scheme", "http"))
+    fields.push(pair(":authority", "example.test"))
+    fields.push(pair(":path", path))
+    fields
+}
+
+Peer {
+    fn raw(addr: str): Peer {
+        let mut stream = TcpStream.connect(addr).unwrap()
+        stream.set_read_timeout(Option.Some(Duration.from_secs(10)))
+        Peer {
+            stream: stream,
+            buf: List<u8>.new(),
+            at: 0,
+            encoder: HpackEncoder.new(4096),
+            decoder: HpackDecoder.new(4096),
+            window: 65535,
+            stream_window: 65535,
+            initial: 65535,
+        }
+    }
+
+    // Connects, sends the preface with the given settings, and reads the server's settings.
+    fn connect_with(addr: str, settings: List<u8>): Peer {
+        let mut peer = Peer.raw(addr)
+        let mut out = List<u8>.new()
+        out.extend_from_slice(PREFACE.as_bytes())
+        frame_bytes(&mut out, SETTINGS, 0, 0, settings.as_slice())
+        peer.write(out.as_slice())
+        let first = peer.next()
+        assert(first.kind == SETTINGS && first.flags == 0)
+        let mut at: usize = 0
+        while at < first.payload.len() {
+            if first.payload[at + 1] == 4 {
+                peer.stream_window = be32(first.payload[at + 2..at + 6]) as i64
+                peer.initial = peer.stream_window
+            }
+            at = at + 6
+        }
+        let none = List<u8>.new()
+        peer.frame(SETTINGS, ACK, 0, none.as_slice())
+        peer
+    }
+
+    fn connect(addr: str): Peer {
+        Peer.connect_with(addr, List<u8>.new())
+    }
+
+    fn write(&mut self, bytes: [u8]) {
+        self.stream.write_all(bytes).unwrap()
+    }
+
+    // Writes that may fail because the server has already closed.
+    fn try_write(&mut self, bytes: [u8]) {
+        let _ = self.stream.write_all(bytes)
+    }
+
+    fn frame(&mut self, kind: u8, flags: u8, id: u32, payload: [u8]) {
+        let mut out = List<u8>.new()
+        frame_bytes(&mut out, kind, flags, id, payload)
+        self.write(out.as_slice())
+    }
+
+    fn headers(&mut self, id: u32, fields: &List<HpackHeader>, end: bool) {
+        let block = self.encoder.encode(fields.as_slice())
+        let flags = if end { END_HEADERS | END_STREAM } else { END_HEADERS }
+        self.frame(HEADERS, flags, id, block.as_slice())
+    }
+
+    fn get(&mut self, id: u32, path: str) {
+        let fields = request_fields("GET", path)
+        self.headers(id, &fields, true)
+    }
+
+    fn window_update(&mut self, id: u32, increment: u32) {
+        self.frame(WINDOW_UPDATE, 0, id, u32_bytes(increment).as_slice())
+    }
+
+    // The next frame, or `Option.None` when the server has closed.
+    fn try_next(&mut self): Option<Frame> {
+        loop {
+            let have = self.buf.len() - self.at
+            if have >= 9 {
+                let a = self.at
+                let n = ((self.buf[a] as usize) << 16) | ((self.buf[a + 1] as usize) << 8) | (self.buf[a + 2] as usize)
+                if have >= 9 + n {
+                    let mut payload = List<u8>.new()
+                    payload.extend_from_slice(self.buf[a + 9..a + 9 + n])
+                    let frame = Frame {
+                        kind: self.buf[a + 3],
+                        flags: self.buf[a + 4],
+                        id: be32(self.buf[a + 5..a + 9]),
+                        payload: payload,
+                    }
+                    self.at = a + 9 + n
+                    return Option.Some(frame)
+                }
+            }
+            match self.stream.read(&mut self.buf, 65536) {
+                Result.Ok(0) => return Option.None,
+                Result.Ok(_) => {}
+                Result.Err(failure) => {
+                    if failure.kind() == IoErrorKind.TimedOut {
+                        panic("timed out waiting for a frame")
+                    }
+                    return Option.None
+                }
+            }
+        }
+    }
+
+    fn next(&mut self): Frame {
+        match self.try_next() {
+            Option.Some(frame) => frame,
+            Option.None => panic("the server closed the connection"),
+        }
+    }
+
+    // Waits for `GOAWAY` and returns its error code.
+    fn goaway(&mut self): u32 {
+        loop {
+            let frame = self.next()
+            if frame.kind == GOAWAY {
+                return be32(frame.payload[4..8])
+            }
+        }
+    }
+
+    // Waits for the `RST_STREAM` of `id` and returns its error code.
+    fn reset_of(&mut self, id: u32): u32 {
+        loop {
+            let frame = self.next()
+            if frame.kind == GOAWAY {
+                panic(format("GOAWAY {:?} while waiting for a reset", frame.payload))
+            }
+            if frame.kind == RST_STREAM && frame.id == id {
+                return be32(frame.payload[0..4])
+            }
+        }
+    }
+
+    // Reads until the first `DATA` frame, keeping the header table in step.
+    fn until_data(&mut self) {
+        loop {
+            let frame = self.next()
+            if frame.kind == HEADERS {
+                let _ = self.decoder.decode(frame.payload.as_slice()).unwrap()
+            } else if frame.kind == DATA {
+                return
+            }
+        }
+    }
+
+    // Reads until stream `id` ends, giving the window back as data arrives.
+    fn reply(&mut self, id: u32): Reply {
+        let mut reply = Reply {
+            status: "".to_string(),
+            headers: List<HpackHeader>.new(),
+            body: List<u8>.new(),
+            trailers: List<HpackHeader>.new(),
+            frames: 0,
+            reset: Option.None,
+        }
+        loop {
+            let frame = self.next()
+            if frame.kind == HEADERS {
+                let fields = self.decoder.decode(frame.payload.as_slice()).unwrap()
+                if frame.id != id {
+                    continue
+                }
+                if reply.status.len() == 0 {
+                    for f in fields.iter() {
+                        if f.name.as_str() == ":status" {
+                            reply.status = f.value.clone()
+                        }
+                    }
+                    // An informational response is not the answer.
+                    if reply.status.as_str() == "100" {
+                        reply.status.clear()
+                        continue
+                    }
+                    reply.headers = fields
+                } else {
+                    reply.trailers = fields
+                }
+            } else if frame.kind == DATA {
+                if frame.payload.len() > 0 {
+                    let n = frame.payload.len() as u32
+                    self.window_update(0, n)
+                    self.window_update(frame.id, n)
+                }
+                if frame.id != id {
+                    continue
+                }
+                reply.frames = reply.frames + 1
+                reply.body.extend_from_slice(frame.payload.as_slice())
+            } else if frame.kind == RST_STREAM && frame.id == id {
+                reply.reset = Option.Some(be32(frame.payload[0..4]))
+                return reply
+            } else if frame.kind == GOAWAY {
+                panic("GOAWAY while waiting for a reply")
+            } else if frame.kind == PING && frame.flags == 0 {
+                self.frame(PING, ACK, 0, frame.payload.as_slice())
+                continue
+            } else {
+                self.account(&frame)
+                continue
+            }
+            if (frame.flags & END_STREAM) != 0 {
+                return reply
+            }
+        }
+    }
+
+    // The body of stream `id`, past the `GOAWAY` and the ping of a shutdown.
+    fn reply_with_goaway(&mut self, id: u32): String {
+        let mut body = List<u8>.new()
+        loop {
+            let frame = self.next()
+            if frame.kind == HEADERS {
+                let _ = self.decoder.decode(frame.payload.as_slice()).unwrap()
+            } else if frame.kind == PING && frame.flags == 0 {
+                self.frame(PING, ACK, 0, frame.payload.as_slice())
+            } else if frame.kind == DATA && frame.id == id {
+                body.extend_from_slice(frame.payload.as_slice())
+            }
+            if frame.kind == DATA && frame.id == id && (frame.flags & END_STREAM) != 0 {
+                return String.from_utf8_lossy(body.as_slice())
+            }
+        }
+    }
+
+    fn account(&mut self, frame: &Frame) {
+        if frame.kind == WINDOW_UPDATE {
+            let n = be32(frame.payload[0..4]) as i64
+            if frame.id == 0 {
+                self.window = self.window + n
+            } else {
+                self.stream_window = self.stream_window + n
+            }
+        }
+    }
+
+    // Sends a request body as the server's windows allow.
+    fn upload(&mut self, id: u32, data: &List<u8>, end: bool) {
+        self.stream_window = self.initial
+        let mut sent: usize = 0
+        while sent < data.len() {
+            let mut n = data.len() - sent
+            if n > 16384 {
+                n = 16384
+            }
+            if (n as i64) > self.window {
+                n = self.window as usize
+            }
+            if (n as i64) > self.stream_window {
+                n = self.stream_window as usize
+            }
+            if n == 0 {
+                let frame = self.next()
+                // `NO_ERROR` resets of streams answered before their body ended are not an error.
+                if frame.kind == GOAWAY || frame.kind == RST_STREAM && be32(frame.payload[0..4]) != 0 {
+                    panic(format("sent {}, then frame {} on {}: {:?}", sent, frame.kind, frame.id, frame.payload))
+                }
+                self.account(&frame)
+                continue
+            }
+            let last = sent + n == data.len() && end
+            self.frame(DATA, if last { END_STREAM } else { 0 }, id, data[sent..sent + n])
+            sent = sent + n
+            self.window = self.window - (n as i64)
+            self.stream_window = self.stream_window - (n as i64)
+        }
+    }
+}
+
+priv fn sum_of(data: &List<u8>): u64 {
+    let mut sum: u64 = 0
+    for b in data.iter() {
+        sum = sum + (b as u64)
+    }
+    sum
+}
+
+// ----- requests and responses ------------------------------------------------------------------------------------
+
+test "prior knowledge and HTTP/1.1 share one server" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(1, "/hello")
+    let reply = peer.reply(1)
+    assert_eq(reply.status.as_str(), "200")?
+    assert_eq(reply.text().as_str(), "path=/hello")?
+    assert_eq(reply.header("content-length").as_str(), "11")?
+    assert_eq(reply.header("content-type").as_str(), "text/plain; charset=utf-8")?
+    assert(reply.header("date").len() > 0)?
+    peer.get(3, "/query?q=a+b")
+    assert_eq(peer.reply(3).text().as_str(), "a b")?
+    let client = Client.new()
+    let mut old = client.get(format("http://{}/old", server.addr).as_str()).unwrap()
+    assert_eq(old.minor, 1)?
+    assert_eq(old.text().unwrap().as_str(), "path=/old")?
+    client.close_idle()
+    finish(server)
+}
+
+test "HTTP/2 is not served unless it is asked for" {
+    let server = start(ServerConfig.new())
+    let mut stream = TcpStream.connect(server.addr.as_str()).unwrap()
+    stream.write_all(PREFACE.as_bytes()).unwrap()
+    let mut got = List<u8>.new()
+    let _ = stream.read(&mut got, 4096).unwrap()
+    assert(String.from_utf8_lossy(got.as_slice()).starts_with("HTTP/1.1 505"))?
+    finish(server)
+}
+
+test "request headers, cookies, and response headers that HTTP/2 forbids" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    let mut fields = request_fields("GET", "/headers")
+    fields.push(pair("cookie", "a=1"))
+    fields.push(pair("cookie", "b=2"))
+    fields.push(pair("te", "trailers"))
+    peer.headers(1, &fields, true)
+    let reply = peer.reply(1)
+    let text = reply.text()
+    assert(text.as_str().contains("host=example.test\n"))?
+    assert(text.as_str().contains("cookie=a=1; b=2\n"))?
+    assert(text.as_str().contains("te=trailers\n"))?
+    assert(text.as_str().contains("version=HttpVersion.Http2 remote=true") || text.as_str().contains("Http2"))?
+    assert_eq(reply.header("set-cookie").as_str(), "a=1")?
+    assert_eq(reply.header("connection").as_str(), "")?
+    finish(server)
+}
+
+test "HEAD and 204 carry no data, and an upgrade is refused" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    let head = request_fields("HEAD", "/big/500")
+    peer.headers(1, &head, true)
+    let reply = peer.reply(1)
+    assert_eq(reply.status.as_str(), "200")?
+    assert_eq(reply.header("content-length").as_str(), "500")?
+    assert_eq(reply.frames, 0)?
+    peer.get(3, "/204")
+    let empty = peer.reply(3)
+    assert_eq(empty.status.as_str(), "204")?
+    assert_eq(empty.header("content-length").as_str(), "")?
+    peer.get(5, "/upgrade")
+    let upgrade = peer.reply(5)
+    assert_eq(upgrade.status.as_str(), "501")?
+    assert_eq(upgrade.text().as_str(), "protocol upgrade is not available over HTTP/2")?
+    let mut connect = List<HpackHeader>.new()
+    connect.push(pair(":method", "CONNECT"))
+    connect.push(pair(":authority", "example.test:443"))
+    peer.headers(7, &connect, true)
+    assert_eq(peer.reply(7).status.as_str(), "501")?
+    finish(server)
+}
+
+test "a request body is buffered and echoed, large and both ways with small windows" {
+    let mut limits = Http2Limits.new()
+    limits.initial_window_size = 16384
+    limits.connection_window_size = 65535
+    let server = start(limited(limits))
+    // The peer's own window is tiny, so the response comes in many small frames.
+    let mut settings = List<u8>.new()
+    setting(&mut settings, 4, 1000)
+    let mut peer = Peer.connect_with(server.addr.as_str(), settings)
+    let data = filled(600000)
+    let fields = request_fields("POST", "/echo")
+    peer.headers(1, &fields, false)
+    peer.upload(1, &data, true)
+    let reply = peer.reply(1)
+    assert_eq(reply.status.as_str(), "200")?
+    assert_eq(reply.body.len(), 600000)?
+    assert_eq(sum_of(&reply.body), sum_of(&data))?
+    assert(reply.frames >= 600)?
+    finish(server)
+}
+
+test "a streamed upload is read as it arrives, with trailers" {
+    let mut limits = Http2Limits.new()
+    limits.initial_window_size = 8192
+    limits.connection_window_size = 65535
+    let server = start(limited(limits))
+    let mut peer = Peer.connect(server.addr.as_str())
+    let data = filled(1000000)
+    let fields = request_fields("POST", "/upload")
+    peer.headers(1, &fields, false)
+    peer.upload(1, &data, false)
+    let mut trailers = List<HpackHeader>.new()
+    trailers.push(pair("x-end", "yes"))
+    peer.headers(1, &trailers, true)
+    let reply = peer.reply(1)
+    assert_eq(reply.text().as_str(), format("1000000 {} yes", sum_of(&data)).as_str())?
+    finish(server)
+}
+
+test "a handler that does not read an upload does not stop the connection" {
+    let mut limits = Http2Limits.new()
+    limits.initial_window_size = 65535
+    limits.connection_window_size = 65535
+    let server = start(limited(limits))
+    let mut peer = Peer.connect(server.addr.as_str())
+    for i in 0..4 {
+        let id = (2 * i + 1) as u32
+        let fields = request_fields("POST", "/refuse")
+        peer.headers(id, &fields, false)
+        let chunk = filled(16384)
+        peer.frame(DATA, 0, id, chunk.as_slice())
+        peer.frame(DATA, 0, id, chunk.as_slice())
+        peer.window = peer.window - 32768
+        let reply = peer.reply(id)
+        assert_eq(reply.status.as_str(), "403")?
+    }
+    // The credit of the unread bytes came back, or this upload could not get through.
+    let fields = request_fields("POST", "/upload")
+    peer.headers(9, &fields, false)
+    let data = filled(200000)
+    peer.upload(9, &data, true)
+    assert_eq(peer.reply(9).status.as_str(), "200")?
+    finish(server)
+}
+
+test "expect 100-continue is answered when the body is wanted" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    let mut fields = request_fields("POST", "/upload")
+    fields.push(pair("expect", "100-continue"))
+    peer.headers(1, &fields, false)
+    loop {
+        let frame = peer.next()
+        if frame.kind == HEADERS {
+            let answer = peer.decoder.decode(frame.payload.as_slice()).unwrap()
+            assert_eq(answer[0].value.as_str(), "100")?
+            break
+        }
+    }
+    peer.frame(DATA, END_STREAM, 1, "abc".as_bytes())
+    assert(peer.reply(1).text().as_str().starts_with("3 "))?
+    let mut other = request_fields("POST", "/echo")
+    other.push(pair("expect", "bananas"))
+    peer.headers(3, &other, false)
+    assert_eq(peer.reply(3).status.as_str(), "417")?
+    finish(server)
+}
+
+test "bodies past the limit are 413" {
+    let server = start(h2().max_body_bytes(100))
+    let mut peer = Peer.connect(server.addr.as_str())
+    let mut fields = request_fields("POST", "/echo")
+    fields.push(pair("content-length", "101"))
+    peer.headers(1, &fields, false)
+    assert_eq(peer.reply(1).status.as_str(), "413")?
+    let small = request_fields("POST", "/small")
+    peer.headers(3, &small, false)
+    peer.frame(DATA, 0, 3, filled(11).as_slice())
+    let reply = peer.reply(3)
+    assert_eq(reply.status.as_str(), "413")?
+    finish(server)
+}
+
+test "streamed responses send trailers, and a wrong length resets the stream" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(1, "/stream")
+    let reply = peer.reply(1)
+    assert_eq(reply.text().as_str(), "chunk;chunk;chunk;")?
+    assert_eq(reply.header("content-length").as_str(), "")?
+    assert_eq(reply.trailers.len(), 1)?
+    assert_eq(reply.trailers[0].name.as_str(), "x-sum")?
+    peer.get(3, "/sized")
+    let sized = peer.reply(3)
+    assert_eq(sized.header("content-length").as_str(), "18")?
+    assert_eq(sized.body.len(), 18)?
+    peer.get(5, "/short")
+    let short = peer.reply(5)
+    assert_eq(short.reset, Option.Some(2 as u32))?
+    finish(server)
+}
+
+test "many streams at once, and large ones take turns" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    for i in 0..100 {
+        let id = (2 * i + 1) as u32
+        peer.get(id, format("/n/{}", i).as_str())
+    }
+    let mut done: usize = 0
+    let mut bodies: usize = 0
+    while done < 100 {
+        let frame = peer.next()
+        if frame.kind == HEADERS {
+            let _ = peer.decoder.decode(frame.payload.as_slice()).unwrap()
+        } else if frame.kind == DATA {
+            bodies = bodies + 1
+        }
+        if (frame.kind == DATA || frame.kind == HEADERS) && (frame.flags & END_STREAM) != 0 {
+            done = done + 1
+        }
+    }
+    assert_eq(bodies, 100)?
+    // Two large responses share the connection frame by frame instead of one after the other. The window of the
+    // connection stays small until both have started, so the first cannot be sent before the second is there.
+    let mut peer = Peer.connect(server.addr.as_str())
+    let big = request_fields("GET", "/big/400000")
+    let block = peer.encoder.encode(big.as_slice())
+    let second = peer.encoder.encode(big.as_slice())
+    let mut out = List<u8>.new()
+    frame_bytes(&mut out, HEADERS, END_HEADERS | END_STREAM, 1, block.as_slice())
+    frame_bytes(&mut out, HEADERS, END_HEADERS | END_STREAM, 3, second.as_slice())
+    frame_bytes(&mut out, WINDOW_UPDATE, 0, 1, u32_bytes(1000000).as_slice())
+    frame_bytes(&mut out, WINDOW_UPDATE, 0, 3, u32_bytes(1000000).as_slice())
+    peer.write(out.as_slice())
+    let mut order = List<u32>.new()
+    let mut started: usize = 0
+    let mut ended: usize = 0
+    while ended < 2 {
+        let frame = peer.next()
+        if frame.kind == HEADERS {
+            let _ = peer.decoder.decode(frame.payload.as_slice()).unwrap()
+            started = started + 1
+            if started == 2 {
+                peer.window_update(0, 1000000)
+            }
+        } else if frame.kind == DATA {
+            order.push(frame.id)
+            if (frame.flags & END_STREAM) != 0 {
+                ended = ended + 1
+            }
+        }
+    }
+    let mut switches: usize = 0
+    for i in 1..order.len() {
+        if order[i] != order[i - 1] {
+            switches = switches + 1
+        }
+    }
+    assert(switches >= 10)?
+    finish(server)
+}
+
+test "header blocks continue over CONTINUATION frames, both ways" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    let mut fields = request_fields("GET", "/headers")
+    let mut long = String.new()
+    for _ in 0..3000 {
+        long.push_str("0123456789")
+    }
+    fields.push(pair("x-long", long.as_str()))
+    let block = peer.encoder.encode(fields.as_slice())
+    let third = block.len() / 3
+    peer.frame(HEADERS, END_STREAM, 1, block[0..third])
+    peer.frame(CONTINUATION, 0, 1, block[third..2 * third])
+    peer.frame(CONTINUATION, END_HEADERS, 1, block[2 * third..block.len()])
+    // The echo of the header is larger than a frame, so the answer continues too.
+    let mut got = List<u8>.new()
+    let mut answered = false
+    loop {
+        let frame = peer.next()
+        if frame.kind == HEADERS {
+            answered = true
+            let _ = peer.decoder.decode(frame.payload.as_slice()).unwrap()
+        } else if frame.kind == DATA && frame.id == 1 {
+            got.extend_from_slice(frame.payload.as_slice())
+            if (frame.flags & END_STREAM) != 0 {
+                break
+            }
+        }
+    }
+    assert(answered)?
+    assert(String.from_utf8_lossy(got.as_slice()).contains(long.as_str()))?
+    finish(server)
+}
+
+test "padded frames and priority are accepted" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    let fields = request_fields("POST", "/echo")
+    let block = peer.encoder.encode(fields.as_slice())
+    let mut headers = List<u8>.new()
+    headers.push(3)
+    headers.extend_from_slice(u32_bytes(0).as_slice())
+    headers.push(15)
+    headers.extend_from_slice(block.as_slice())
+    headers.extend_from_slice("\0\0\0".as_bytes())
+    peer.frame(HEADERS, END_HEADERS | PADDED | 0x20, 1, headers.as_slice())
+    let mut priority = List<u8>.new()
+    priority.extend_from_slice(u32_bytes(0).as_slice())
+    priority.push(15)
+    peer.frame(PRIORITY, 0, 3, priority.as_slice())
+    let mut data = List<u8>.new()
+    data.push(2)
+    data.extend_from_slice("hello\0\0".as_bytes())
+    peer.frame(DATA, END_STREAM | PADDED, 1, data.as_slice())
+    assert_eq(peer.reply(1).text().as_str(), "hello")?
+    finish(server)
+}
+
+// ----- errors ----------------------------------------------------------------------------------------------------
+
+priv struct Raw {
+    kind: u8,
+    flags: u8,
+    id: u32,
+    payload: List<u8>,
+}
+
+priv fn raw(kind: u8, flags: u8, id: u32, payload: List<u8>): Raw {
+    Raw { kind: kind, flags: flags, id: id, payload: payload }
+}
+
+priv fn zeros(n: usize): List<u8> {
+    let mut out = List<u8>.new()
+    for _ in 0..n {
+        out.push(0)
+    }
+    out
+}
+
+// Sends one frame on a fresh connection and returns the code of the `GOAWAY` it gets.
+priv fn connection_error(addr: str, frame: Raw): u32 {
+    let mut peer = Peer.connect(addr)
+    peer.frame(frame.kind, frame.flags, frame.id, frame.payload.as_slice())
+    peer.goaway()
+}
+
+test "protocol violations end the connection with the right code" {
+    let server = start(h2())
+    let addr = server.addr.clone()
+    let addr = addr.as_str()
+    assert_eq(connection_error(addr, raw(DATA, 0, 0, zeros(1))), PROTOCOL_ERROR)?
+    assert_eq(connection_error(addr, raw(DATA, 0, 1, zeros(1))), PROTOCOL_ERROR)?
+    assert_eq(connection_error(addr, raw(HEADERS, END_HEADERS, 0, zeros(0))), PROTOCOL_ERROR)?
+    assert_eq(connection_error(addr, raw(HEADERS, END_HEADERS, 2, zeros(0))), PROTOCOL_ERROR)?
+    assert_eq(connection_error(addr, raw(CONTINUATION, END_HEADERS, 1, zeros(0))), PROTOCOL_ERROR)?
+    assert_eq(connection_error(addr, raw(PUSH_PROMISE, END_HEADERS, 1, zeros(4))), PROTOCOL_ERROR)?
+    assert_eq(connection_error(addr, raw(PING, 0, 1, zeros(8))), PROTOCOL_ERROR)?
+    assert_eq(connection_error(addr, raw(PING, 0, 0, zeros(7))), FRAME_SIZE_ERROR)?
+    assert_eq(connection_error(addr, raw(SETTINGS, 0, 1, zeros(0))), PROTOCOL_ERROR)?
+    assert_eq(connection_error(addr, raw(SETTINGS, 0, 0, zeros(5))), FRAME_SIZE_ERROR)?
+    assert_eq(connection_error(addr, raw(SETTINGS, ACK, 0, zeros(6))), FRAME_SIZE_ERROR)?
+    assert_eq(connection_error(addr, raw(GOAWAY, 0, 1, zeros(8))), PROTOCOL_ERROR)?
+    assert_eq(connection_error(addr, raw(RST_STREAM, 0, 1, zeros(4))), PROTOCOL_ERROR)?
+    assert_eq(connection_error(addr, raw(WINDOW_UPDATE, 0, 0, zeros(4))), PROTOCOL_ERROR)?
+    assert_eq(connection_error(addr, raw(WINDOW_UPDATE, 0, 0, zeros(3))), FRAME_SIZE_ERROR)?
+    assert_eq(connection_error(addr, raw(WINDOW_UPDATE, 0, 0, u32_bytes(2147483647))), FLOW_CONTROL_ERROR)?
+    assert_eq(connection_error(addr, raw(DATA, 0, 1, zeros(16385))), FRAME_SIZE_ERROR)?
+    assert_eq(connection_error(addr, raw(HEADERS, END_HEADERS, 1, u32_bytes(0xffffffff))), COMPRESSION_ERROR)?
+    let mut settings = List<u8>.new()
+    setting(&mut settings, 4, 0x80000000)
+    assert_eq(connection_error(addr, raw(SETTINGS, 0, 0, settings)), FLOW_CONTROL_ERROR)?
+    let mut settings = List<u8>.new()
+    setting(&mut settings, 5, 100)
+    assert_eq(connection_error(addr, raw(SETTINGS, 0, 0, settings)), PROTOCOL_ERROR)?
+    let mut settings = List<u8>.new()
+    setting(&mut settings, 2, 2)
+    assert_eq(connection_error(addr, raw(SETTINGS, 0, 0, settings)), PROTOCOL_ERROR)?
+    finish(server)
+}
+
+test "the preface and the first settings are checked" {
+    let server = start(h2())
+    let mut peer = Peer.raw(server.addr.as_str())
+    peer.write(PREFACE.as_bytes())
+    peer.frame(PING, 0, 0, zeros(8).as_slice())
+    assert_eq(peer.goaway(), PROTOCOL_ERROR)?
+    finish(server)
+}
+
+test "header blocks are not interleaved, and ids only grow" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    let fields = request_fields("GET", "/a")
+    let block = peer.encoder.encode(fields.as_slice())
+    peer.frame(HEADERS, END_STREAM, 1, block.as_slice())
+    peer.frame(PING, 0, 0, zeros(8).as_slice())
+    assert_eq(peer.goaway(), PROTOCOL_ERROR)?
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(5, "/a")
+    let _ = peer.reply(5)
+    peer.get(3, "/b")
+    assert_eq(peer.goaway(), PROTOCOL_ERROR)?
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(1, "/a")
+    let _ = peer.reply(1)
+    peer.get(1, "/a")
+    assert_eq(peer.goaway(), STREAM_CLOSED)?
+    finish(server)
+}
+
+test "malformed requests reset their stream and leave the connection open" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    let mut id: u32 = 1
+    let mut bad = List<List<HpackHeader>>.new()
+    for name in ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"] {
+        let mut fields = request_fields("GET", "/")
+        fields.push(pair(name, "x"))
+        bad.push(fields)
+    }
+    let mut upper = request_fields("GET", "/")
+    upper.push(pair("X-Upper", "1"))
+    bad.push(upper)
+    let mut te = request_fields("GET", "/")
+    te.push(pair("te", "gzip"))
+    bad.push(te)
+    let mut late = request_fields("GET", "/")
+    late.push(pair("a", "b"))
+    late.push(pair(":path", "/"))
+    bad.push(late)
+    let mut twice = request_fields("GET", "/")
+    twice.push(pair(":method", "GET"))
+    bad.push(twice)
+    let mut unknown = request_fields("GET", "/")
+    unknown.push(pair(":protocol", "websocket"))
+    bad.push(unknown)
+    let mut status = request_fields("GET", "/")
+    status.push(pair(":status", "200"))
+    bad.push(status)
+    let mut no_path = List<HpackHeader>.new()
+    no_path.push(pair(":method", "GET"))
+    no_path.push(pair(":scheme", "http"))
+    bad.push(no_path)
+    bad.push(request_fields("GET", ""))
+    bad.push(request_fields("GET", "no-slash"))
+    let mut value = request_fields("GET", "/")
+    value.push(pair("x", "a\r\nb"))
+    bad.push(value)
+    let mut host = request_fields("GET", "/")
+    host.push(pair("host", "other.test"))
+    bad.push(host)
+    let mut lengths = request_fields("GET", "/")
+    lengths.push(pair("content-length", "1"))
+    lengths.push(pair("content-length", "2"))
+    bad.push(lengths)
+    let mut short = request_fields("GET", "/")
+    short.push(pair("content-length", "5"))
+    bad.push(short)
+    for i in 0..bad.len() {
+        peer.headers(id, &bad[i], true)
+        assert_eq(peer.reset_of(id), PROTOCOL_ERROR)?
+        id = id + 2
+    }
+    peer.get(id, "/fine")
+    assert_eq(peer.reply(id).text().as_str(), "path=/fine")?
+    finish(server)
+}
+
+test "a body that disagrees with content-length, and data after the end, reset the stream" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    let mut fields = request_fields("POST", "/echo")
+    fields.push(pair("content-length", "5"))
+    peer.headers(1, &fields, false)
+    peer.frame(DATA, END_STREAM, 1, "abc".as_bytes())
+    assert_eq(peer.reset_of(1), PROTOCOL_ERROR)?
+    peer.headers(3, &fields, false)
+    peer.frame(DATA, 0, 3, "abcdefg".as_bytes())
+    assert_eq(peer.reset_of(3), PROTOCOL_ERROR)?
+    peer.get(5, "/slow")
+    peer.frame(DATA, 0, 5, "late".as_bytes())
+    assert_eq(peer.reset_of(5), STREAM_CLOSED)?
+    // A trailer block must end the stream and hold no pseudo-header.
+    let fields = request_fields("POST", "/echo")
+    peer.headers(7, &fields, false)
+    let mut trailers = List<HpackHeader>.new()
+    trailers.push(pair(":path", "/"))
+    peer.headers(7, &trailers, true)
+    assert_eq(peer.reset_of(7), PROTOCOL_ERROR)?
+    peer.headers(9, &fields, false)
+    let mut open = List<HpackHeader>.new()
+    open.push(pair("x", "y"))
+    peer.headers(9, &open, false)
+    assert_eq(peer.goaway(), PROTOCOL_ERROR)?
+    finish(server)
+}
+
+test "window updates of zero or past the limit reset the stream" {
+    let server = start(h2())
+    let mut settings = List<u8>.new()
+    setting(&mut settings, 4, 0)
+    let mut peer = Peer.connect_with(server.addr.as_str(), settings)
+    peer.get(1, "/big/10")
+    peer.window_update(1, 0)
+    assert_eq(peer.reset_of(1), PROTOCOL_ERROR)?
+    // Larger than the connection's window, so the stream is still open when the second update arrives.
+    peer.get(3, "/big/100000")
+    peer.window_update(3, 2147483647)
+    peer.window_update(3, 2147483647)
+    assert_eq(peer.reset_of(3), FLOW_CONTROL_ERROR)?
+    finish(server)
+}
+
+test "too long a header list is 431, and a path too long is 414" {
+    let server = start(h2().max_header_bytes(1000).max_request_line(100))
+    let mut peer = Peer.connect(server.addr.as_str())
+    let mut fields = request_fields("GET", "/")
+    let mut long = String.new()
+    for _ in 0..200 {
+        long.push_str("0123456789")
+    }
+    fields.push(pair("x", long.as_str()))
+    peer.headers(1, &fields, true)
+    assert_eq(peer.reply(1).status.as_str(), "431")?
+    peer.get(3, long[0..200])
+    assert_eq(peer.reset_of(3), PROTOCOL_ERROR)?
+    peer.get(5, format("/{}", long[0..200]).as_str())
+    assert_eq(peer.reply(5).status.as_str(), "414")?
+    finish(server)
+}
+
+// ----- attacks ---------------------------------------------------------------------------------------------------
+
+test "rapid reset is cut off (CVE-2023-44487)" {
+    let mut limits = Http2Limits.new()
+    limits.max_resets = 20
+    let server = start(limited(limits))
+    let mut peer = Peer.connect(server.addr.as_str())
+    let mut out = List<u8>.new()
+    for i in 0..40 {
+        let id = (2 * i + 1) as u32
+        let fields = request_fields("GET", "/slow")
+        let block = peer.encoder.encode(fields.as_slice())
+        frame_bytes(&mut out, HEADERS, END_HEADERS | END_STREAM, id, block.as_slice())
+        frame_bytes(&mut out, RST_STREAM, 0, id, u32_bytes(CANCEL).as_slice())
+    }
+    peer.try_write(out.as_slice())
+    assert_eq(peer.goaway(), ENHANCE_YOUR_CALM)?
+    finish(server)
+}
+
+test "reset streams count against the concurrency limit while their handlers run" {
+    let mut limits = Http2Limits.new()
+    limits.max_concurrent_streams = 2
+    let server = start(limited(limits))
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(1, "/held")
+    peer.get(3, "/held")
+    peer.frame(RST_STREAM, 0, 1, u32_bytes(CANCEL).as_slice())
+    peer.frame(RST_STREAM, 0, 3, u32_bytes(CANCEL).as_slice())
+    peer.get(5, "/fine")
+    assert_eq(peer.reset_of(5), REFUSED_STREAM)?
+    // Once the handlers have returned there is room again.
+    server.live.get().store(false)
+    sleep(Duration.from_millis(600))
+    peer.get(7, "/fine")
+    assert_eq(peer.reply(7).text().as_str(), "path=/fine")?
+    finish(server)
+}
+
+test "more streams than allowed are refused" {
+    let mut limits = Http2Limits.new()
+    limits.max_concurrent_streams = 1
+    let server = start(limited(limits))
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(1, "/held")
+    peer.get(3, "/slow")
+    assert_eq(peer.reset_of(3), REFUSED_STREAM)?
+    server.live.get().store(false)
+    assert_eq(peer.reply(1).text().as_str(), "held")?
+    finish(server)
+}
+
+test "a CONTINUATION flood is cut off" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    let fields = request_fields("GET", "/")
+    let block = peer.encoder.encode(fields.as_slice())
+    let mut out = List<u8>.new()
+    frame_bytes(&mut out, HEADERS, END_STREAM, 1, block.as_slice())
+    let none = List<u8>.new()
+    for _ in 0..200 {
+        frame_bytes(&mut out, CONTINUATION, 0, 1, none.as_slice())
+    }
+    peer.try_write(out.as_slice())
+    assert_eq(peer.goaway(), ENHANCE_YOUR_CALM)?
+    // Large fragments are bounded too.
+    let mut peer = Peer.connect(server.addr.as_str())
+    let big = zeros(16000)
+    let mut out = List<u8>.new()
+    frame_bytes(&mut out, HEADERS, END_STREAM, 1, big.as_slice())
+    for _ in 0..30 {
+        frame_bytes(&mut out, CONTINUATION, 0, 1, big.as_slice())
+    }
+    peer.try_write(out.as_slice())
+    assert_eq(peer.goaway(), ENHANCE_YOUR_CALM)?
+    finish(server)
+}
+
+test "an HPACK bomb is cut off" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    // One large entry goes into the table, and is then referenced over and over, one byte each.
+    let mut long = String.new()
+    for _ in 0..400 {
+        long.push_str("0123456789")
+    }
+    let mut fields = request_fields("GET", "/")
+    fields.push(pair("x-bomb", long.as_str()))
+    let mut block = peer.encoder.encode(fields.as_slice())
+    for _ in 0..10000 {
+        hpack_encode_int(&mut block, 62, 7, 0x80)
+    }
+    peer.frame(HEADERS, END_HEADERS | END_STREAM, 1, block.as_slice())
+    assert_eq(peer.goaway(), ENHANCE_YOUR_CALM)?
+    finish(server)
+}
+
+// Sends `frames` at once on a fresh connection and returns the code of the `GOAWAY`.
+priv fn flooded(addr: str, kind: u8, flags: u8, id: u32, payload: &List<u8>, count: usize): u32 {
+    let mut peer = Peer.connect(addr)
+    if id != 0 {
+        let fields = request_fields("POST", "/echo")
+        peer.headers(id, &fields, false)
+    }
+    let mut out = List<u8>.new()
+    for _ in 0..count {
+        frame_bytes(&mut out, kind, flags, id, payload.as_slice())
+    }
+    peer.try_write(out.as_slice())
+    peer.goaway()
+}
+
+test "floods of SETTINGS, PING, empty DATA, and unknown frames are cut off" {
+    let mut limits = Http2Limits.new()
+    limits.max_control_frames = 50
+    let server = start(limited(limits))
+    let addr = server.addr.clone()
+    let addr = addr.as_str()
+    let none = List<u8>.new()
+    let ping = zeros(8)
+    assert_eq(flooded(addr, SETTINGS, 0, 0, &none, 200), ENHANCE_YOUR_CALM)?
+    assert_eq(flooded(addr, PING, 0, 0, &ping, 200), ENHANCE_YOUR_CALM)?
+    assert_eq(flooded(addr, DATA, 0, 1, &none, 200), ENHANCE_YOUR_CALM)?
+    assert_eq(flooded(addr, 0x20, 0, 0, &ping, 200), ENHANCE_YOUR_CALM)?
+    finish(server)
+}
+
+test "a response that gets no window is cancelled" {
+    let mut limits = Http2Limits.new()
+    limits.stall_timeout = Option.Some(Duration.from_millis(200))
+    let server = start(limited(limits))
+    let mut settings = List<u8>.new()
+    setting(&mut settings, 4, 0)
+    let mut peer = Peer.connect_with(server.addr.as_str(), settings)
+    peer.get(1, "/big/100000")
+    assert_eq(peer.reset_of(1), CANCEL)?
+    // A window that opens one byte at a time does not count as progress.
+    peer.get(3, "/big/100000")
+    for _ in 0..30 {
+        peer.window_update(3, 1)
+        sleep(Duration.from_millis(20))
+    }
+    assert_eq(peer.reset_of(3), CANCEL)?
+    finish(server)
+}
+
+test "a connection window that is never refilled does not hold streams for ever" {
+    let mut limits = Http2Limits.new()
+    limits.stall_timeout = Option.Some(Duration.from_millis(200))
+    let server = start(limited(limits))
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(1, "/big/100000")
+    peer.window_update(1, 1000000)
+    assert_eq(peer.reset_of(1), CANCEL)?
+    finish(server)
+}
+
+test "a silent client is closed: no preface, an unfinished header block, or nothing at all" {
+    // Each time only the limit in question is short, so no other one can be first.
+    let (short, long) = (Option.Some(Duration.from_millis(300)), Option.Some(Duration.from_secs(60)))
+    let config = || h2().header_read_timeout(long).idle_timeout(long).body_read_timeout(long)
+    let server = start(config().idle_timeout(short))
+    let mut peer = Peer.connect(server.addr.as_str())
+    assert_eq(peer.goaway(), 0)?
+    finish(server)
+    let server = start(config().header_read_timeout(short))
+    let mut peer = Peer.connect(server.addr.as_str())
+    let fields = request_fields("GET", "/")
+    let block = peer.encoder.encode(fields.as_slice())
+    peer.frame(HEADERS, END_STREAM, 1, block.as_slice())
+    assert_eq(peer.goaway(), ENHANCE_YOUR_CALM)?
+    finish(server)
+    let server = start(config().body_read_timeout(short))
+    let mut peer = Peer.connect(server.addr.as_str())
+    let post = request_fields("POST", "/echo")
+    peer.headers(1, &post, false)
+    assert_eq(peer.reply(1).status.as_str(), "408")?
+    finish(server)
+}
+
+// ----- cancellation and shutdown ---------------------------------------------------------------------------------
+
+priv fn wait_false(flag: &Shared<AtomicBool>): bool {
+    let started = Instant.now()
+    while flag.get().load() {
+        if started.elapsed() > Duration.from_secs(5) {
+            return false
+        }
+        sleep(Duration.from_millis(10))
+    }
+    true
+}
+
+test "a reset from the client ends the streaming source" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(1, "/endless")
+    peer.until_data()
+    assert(server.live.get().load())?
+    peer.frame(RST_STREAM, 0, 1, u32_bytes(CANCEL).as_slice())
+    assert(wait_false(&server.live))?
+    peer.get(3, "/after")
+    assert_eq(peer.reply(3).text().as_str(), "path=/after")?
+    finish(server)
+}
+
+test "a client that disconnects ends the streaming source" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(1, "/endless")
+    peer.until_data()
+    drop(peer)
+    assert(wait_false(&server.live))?
+    finish(server)
+}
+
+test "shutdown sends GOAWAY, finishes what is in flight, and ends streams" {
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(1, "/held")
+    // The server reads the frames in order: with this answer, the first request is in progress.
+    peer.get(3, "/fine")
+    assert_eq(peer.reply(3).text().as_str(), "path=/fine")?
+    server.stop.shutdown()
+    let mut first = peer.next()
+    while first.kind != GOAWAY {
+        first = peer.next()
+    }
+    assert_eq(be32(first.payload[0..4]), 0x7fffffff)?
+    server.live.get().store(false)
+    let reply = peer.reply_with_goaway(1)
+    assert_eq(reply.as_str(), "held")?
+    // The GOAWAY that names the last stream may come after the reply; nothing else does.
+    while let Option.Some(frame) = peer.try_next() {
+        assert(frame.kind == GOAWAY || frame.kind == PING, "frame of kind {frame.kind}")?
+    }
+    let _ = server.task.join()
+
+    let server = start(h2())
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(1, "/endless")
+    peer.until_data()
+    server.stop.shutdown()
+    let mut ended = false
+    while let Option.Some(frame) = peer.try_next() {
+        if frame.kind == PING && frame.flags == 0 {
+            peer.frame(PING, ACK, 0, frame.payload.as_slice())
+        }
+        if frame.kind == DATA && (frame.flags & END_STREAM) != 0 {
+            ended = true
+        }
+        if frame.kind == HEADERS && (frame.flags & END_STREAM) != 0 {
+            ended = true
+        }
+    }
+    assert(ended)?
+    assert(wait_false(&server.live))?
+    let _ = server.task.join()
+}
+
+test "a connection says goodbye after its request limit" {
+    let mut limits = Http2Limits.new()
+    limits.max_streams_per_connection = 2
+    let server = start(limited(limits))
+    let mut peer = Peer.connect(server.addr.as_str())
+    peer.get(1, "/a")
+    let _ = peer.reply(1)
+    peer.get(3, "/b")
+    let mut last: u32 = 0
+    let mut body = List<u8>.new()
+    while let Option.Some(frame) = peer.try_next() {
+        if frame.kind == GOAWAY {
+            last = be32(frame.payload[0..4])
+        }
+        if frame.kind == DATA {
+            body.extend_from_slice(frame.payload.as_slice())
+        }
+    }
+    assert_eq(last, 3)?
+    assert_eq(String.from_utf8_lossy(body.as_slice()).as_str(), "path=/b")?
+    finish(server)
+}
+
+// ----- TLS and this package's client -----------------------------------------------------------------------------
+
+priv fn secure(): ServerConfig {
+    let identity = tls.ServerConfig.from_pem(CHAIN, KEY).unwrap()
+    ServerConfig.new().tls_http2(identity).unwrap()
+}
+
+priv fn trusted(protocol: str): ClientConfig {
+    let mut trust = TrustStore.empty()
+    trust.add_pem(ROOT).unwrap()
+    let mut client = ClientConfig.with_trust(&trust).unwrap()
+    if protocol.len() > 0 {
+        let mut protocols = List<String>.new()
+        protocols.push(protocol.to_string())
+        client.alpn(&protocols).unwrap()
+    }
+    client
+}
+
+test "TLS chooses HTTP/2 by ALPN, and HTTP/1.1 otherwise" {
+    let server = start(secure())
+    let port = server.addr.as_str().split(":").last().unwrap().to_string()
+    let target = format("localhost:{}", port)
+    let tcp = TcpStream.connect(server.addr.as_str()).unwrap()
+    let client = trusted("h2")
+    let mut stream = TlsStream.connect(tcp, "localhost", &client).unwrap()
+    assert_eq(stream.alpn_protocol(), Option.Some("h2".to_string()))?
+    let mut out = List<u8>.new()
+    out.extend_from_slice(PREFACE.as_bytes())
+    frame_bytes(&mut out, SETTINGS, 0, 0, List<u8>.new().as_slice())
+    let mut encoder = HpackEncoder.new(4096)
+    let fields = request_fields("GET", "/secure")
+    let block = encoder.encode(fields.as_slice())
+    frame_bytes(&mut out, HEADERS, END_HEADERS | END_STREAM, 1, block.as_slice())
+    stream.send_all(out.as_slice()).unwrap()
+    stream.set_read_timeout(Option.Some(Duration.from_secs(10)))
+    let mut got = List<u8>.new()
+    loop {
+        if String.from_utf8_lossy(got.as_slice()).contains("path=/secure") {
+            break
+        }
+        let n = stream.recv(&mut got, 65536).unwrap()
+        assert(n > 0)?
+    }
+    drop(stream)
+    let plain = TcpStream.connect(server.addr.as_str()).unwrap()
+    let mut old = TlsStream.connect(plain, "localhost", &trusted("http/1.1")).unwrap()
+    assert_eq(old.alpn_protocol(), Option.Some("http/1.1".to_string()))?
+    old.send_all("GET /one HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n".as_bytes()).unwrap()
+    old.set_read_timeout(Option.Some(Duration.from_secs(10)))
+    let mut answer = List<u8>.new()
+    loop {
+        match old.recv(&mut answer, 65536) {
+            Result.Ok(0) => break,
+            Result.Ok(_) => {}
+            Result.Err(_) => break,
+        }
+    }
+    assert(String.from_utf8_lossy(answer.as_slice()).starts_with("HTTP/1.1 200"))?
+    // This package's client offers `h2` first, so it speaks HTTP/2 to this server; a body larger than one frame
+    // and one window goes in pieces.
+    let mut client = Client.new()
+    client.tls_config(trusted("h2"))
+    // `Client` offers `h2` itself only with its own configurations.
+    client.version = HttpVersion.Http2
+    let data = filled(200000)
+    let request = Request.post(format("https://{}/echo", target).as_str()).unwrap().body_bytes(data.as_slice())
+    let mut upload = match client.send(&request) {
+        Result.Ok(response) => response,
+        Result.Err(failure) => panic(format("upload: {}", failure)),
+    }
+    assert_eq(upload.minor, 2)?
+    assert_eq(upload.bytes().unwrap().len(), 200000)?
+    client.close_idle()
+    finish(server)
+}

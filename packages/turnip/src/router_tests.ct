@@ -1,0 +1,108 @@
+// Routing through the whole application (TN4, TN6).
+
+use testing.TestClient
+
+use http
+
+use app.App
+use request.Request
+use response.Json
+use response.Response
+use router.Router
+
+test "methods, HEAD, OPTIONS, and 405 with Allow" {
+    let client = TestClient.new(App.new().get("/a", || { "got".to_string() }).post("/a", || { "posted".to_string() }))
+    client.get("/a").send().expect_text("got")
+    client.post("/a").send().expect_text("posted")
+    client.head("/a").send().expect_status(200)
+    client
+        .request(http.Method.Options, "/a")
+        .send()
+        .expect_status(204)
+        .expect_header("Allow", "GET, HEAD, POST, OPTIONS")
+    client.put("/a").send().expect_status(405).expect_header("Allow", "GET, HEAD, POST, OPTIONS")
+    client.get("/b").send().expect_status(404).expect_contains("not_found")
+}
+
+test "path values are percent-decoded and `%2F` stays one segment" {
+    let app = App
+        .new()
+        .get("/u/:name", |name: str| { name.to_string() })
+        .get("/f/*rest", |rest: str| { rest.to_string() })
+    let client = TestClient.new(app)
+    client.get("/u/a%20b%C3%A9").send().expect_text("a bé")
+    client.get("/u/a%2Fb").send().expect_text("a%2Fb")
+    client.get("/f/x/y%20z").send().expect_text("x/y z")
+    client.get("/u/%ff").send().expect_status(400)
+}
+
+test "a value that does not parse is not found" {
+    let client = TestClient.new(App.new().get("/n/:id", |id: u8| { format("{}", id) }))
+    client.get("/n/12").send().expect_text("12")
+    client.get("/n/300").send().expect_status(404)
+    client.get("/n/x").send().expect_status(404)
+}
+
+test "groups, mounted routers, hosts, and names" {
+    let mut api = Router.new()
+    api.get("/items/:id", |id: u32| { format("item {}", id) })
+    api.name("item")
+    let mut admin = Router.new()
+    admin.get("/", || { "admin".to_string() })
+    let app = App
+        .new()
+        .mount("/api", api)
+        .group("/v2", |g: &mut Router| { g.get("/ping", || { "pong".to_string() }) })
+        .host("admin.test", admin)
+        .get("/", || { "site".to_string() })
+    let handler = app.build().unwrap()
+    assert_eq(handler.state.get().url_for("item", [("id", "a b")]).unwrap().as_str(), "/api/items/a%20b")?
+    assert(handler.state.get().url_for("item", []).is_none())?
+}
+
+test "a host answers only for its name" {
+    let mut admin = Router.new()
+    admin.get("/", || { "admin".to_string() })
+    let client = TestClient.new(App.new().host("*.admin.test", admin).get("/", || { "site".to_string() }))
+    client.get("/").header("Host", "a.admin.test:8080").send().expect_text("admin")
+    client.get("/").header("Host", "admin.test").send().expect_text("site")
+    client.get("/").send().expect_text("site")
+}
+
+test "trailing slash policies" {
+    let strict = TestClient.new(App.new().get("/a", || { "a".to_string() }))
+    strict.get("/a/").send().expect_status(404)
+    let redirect = TestClient.new(App.new().set("router.trailing_slash", "redirect").get("/a", || { "a".to_string() }))
+    redirect.get("/a/?q=1").send().expect_status(308).expect_header("Location", "/a?q=1")
+    redirect.get("//a/").send().expect_status(404)
+    let ignore = TestClient.new(App.new().set("router.trailing_slash", "ignore").get("/a", || { "a".to_string() }))
+    ignore.get("/a/").send().expect_text("a")
+}
+
+test "a fallback answers what nothing matches" {
+    let app = App.new().fallback(|req: &Request|: Response { Response.text(format("no {}", req.path()).as_str()) })
+    TestClient.new(app).get("/q").send().expect_text("no /q")
+}
+
+test "two routes of the same shape do not build" {
+    let app = App.new().get("/a/:x", |_x: str| { String.new() }).get("/a/:y", |_y: str| { String.new() })
+    let message = format("{}", app.build().unwrap_err())
+    assert(message.contains("route conflict: `GET /a/:x` and `GET /a/:y`"), "{message}")?
+}
+
+struct Posted : Deserialize {
+    n: u32,
+}
+
+test "a body parameter is described as the route's body" {
+    let mut router = Router.new()
+    router.post("/p", |body: Json<Posted>| { format("{}", body.value.n) })
+    let routes = router.routes()
+    match routes[0].meta.body.clone() {
+        Option.Some(body) => {
+            assert_eq(body.content_type.as_str(), "application/json")?
+            assert_eq(body.type_name.as_str(), "Posted")?
+        }
+        Option.None => assert(false, "the route has no body")?,
+    }
+}

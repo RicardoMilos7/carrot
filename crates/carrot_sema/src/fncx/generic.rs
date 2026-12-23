@@ -28,7 +28,10 @@ impl FnCx<'_> {
         if depth <= crate::instances::MAX_TYPE_DEPTH {
             return true;
         }
-        self.globals.report_depth_limit(self.diags, span, what, name, decl_span, depth);
+        let mut all = args.to_vec();
+        all.extend(extra.cloned());
+        let decl = decl_span.unwrap_or(span);
+        self.globals.report_depth_limit(self.diags, Some(span), what, name, decl, &all, depth);
         false
     }
 

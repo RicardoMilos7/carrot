@@ -1,0 +1,479 @@
+// Argon2d, Argon2i, and Argon2id (RFC 9106), version 0x13, in pure Carrot. The lanes are computed one after another
+// (the result is the same as with one thread per lane). The memory is wiped before it is released.
+
+use blake2b.Blake2b
+use errors.CryptoError
+use util.{clear}
+
+/// The three variants of Argon2. Use `Argon2id` unless a protocol names another.
+///
+/// ```
+/// # use crypto
+/// # use crypto.{Argon2Variant}
+/// assert(Argon2Variant.Argon2id != Argon2Variant.Argon2i)
+/// ```
+enum Argon2Variant : Copy, Clone, Eq, Debug {
+    Argon2d,
+    Argon2i,
+    Argon2id,
+}
+
+/// The cost of one Argon2 computation: `memory_kib` of memory, `iterations` passes over it, `parallelism` lanes, and
+/// an output of `length` bytes.
+///
+/// ```
+/// # use crypto
+/// # use crypto.{Argon2Params}
+/// let params = Argon2Params { memory_kib: 19456, iterations: 2, parallelism: 1, length: 32 }
+/// assert_eq(params.memory_kib, 19456)
+/// ```
+struct Argon2Params : Copy, Clone, Eq, Debug {
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    length: usize,
+}
+
+priv fn push_le32(out: &mut List<u8>, word: u32) {
+    out.push(word as u8)
+    out.push((word >> 8) as u8)
+    out.push((word >> 16) as u8)
+    out.push((word >> 24) as u8)
+}
+
+priv fn blake(out_len: usize, first: [u8], second: [u8]): List<u8> {
+    let mut h = Blake2b.new(out_len).unwrap()
+    h.update(first)
+    h.update(second)
+    h.finish()
+}
+
+// H' of RFC 9106, section 3.3: a BLAKE2b of any length.
+priv fn long_hash(length: usize, input: [u8]): List<u8> {
+    let mut prefix = List<u8>.new()
+    push_le32(&mut prefix, length as u32)
+    if length <= 64 {
+        return blake(length, prefix.as_slice(), input)
+    }
+    let mut out = List<u8>.with_capacity(length)
+    let mut v = blake(64, prefix.as_slice(), input)
+    out.extend_from_slice(v[0..32])
+    while length - out.len() > 64 {
+        v = blake(64, v.as_slice(), "".as_bytes())
+        out.extend_from_slice(v[0..32])
+    }
+    let last = blake(length - out.len(), v.as_slice(), "".as_bytes())
+    out.extend_from_slice(last.as_slice())
+    out
+}
+
+// The BlaMka quarter round of RFC 9106, section 3.6.
+priv fn mix(a: u64, b: u64): u64 {
+    let product = (a & 0xffffffff).wrapping_mul(b & 0xffffffff)
+    a.wrapping_add(b).wrapping_add(product.wrapping_add(product))
+}
+
+priv fn quarter(a: u64, b: u64, c: u64, d: u64): (u64, u64, u64, u64) {
+    let a1 = mix(a, b)
+    let d1 = (d ^ a1).rotate_right(32)
+    let c1 = mix(c, d1)
+    let b1 = (b ^ c1).rotate_right(24)
+    let a2 = mix(a1, b1)
+    let d2 = (d1 ^ a2).rotate_right(16)
+    let c2 = mix(c1, d2)
+    let b2 = (b1 ^ c2).rotate_right(63)
+    (a2, b2, c2, d2)
+}
+
+// The permutation P of RFC 9106: a round of quarter rounds on the columns of a 4 by 4 square, then the diagonals.
+priv fn permute(v: &mut [u64; 16]) {
+    let mut v0 = v[0]
+    let mut v1 = v[1]
+    let mut v2 = v[2]
+    let mut v3 = v[3]
+    let mut v4 = v[4]
+    let mut v5 = v[5]
+    let mut v6 = v[6]
+    let mut v7 = v[7]
+    let mut v8 = v[8]
+    let mut v9 = v[9]
+    let mut v10 = v[10]
+    let mut v11 = v[11]
+    let mut v12 = v[12]
+    let mut v13 = v[13]
+    let mut v14 = v[14]
+    let mut v15 = v[15]
+    let (n0, n4, n8, n12) = quarter(v0, v4, v8, v12)
+    v0 = n0
+    v4 = n4
+    v8 = n8
+    v12 = n12
+    let (n1, n5, n9, n13) = quarter(v1, v5, v9, v13)
+    v1 = n1
+    v5 = n5
+    v9 = n9
+    v13 = n13
+    let (n2, n6, n10, n14) = quarter(v2, v6, v10, v14)
+    v2 = n2
+    v6 = n6
+    v10 = n10
+    v14 = n14
+    let (n3, n7, n11, n15) = quarter(v3, v7, v11, v15)
+    v3 = n3
+    v7 = n7
+    v11 = n11
+    v15 = n15
+    let (n0, n5, n10, n15) = quarter(v0, v5, v10, v15)
+    v0 = n0
+    v5 = n5
+    v10 = n10
+    v15 = n15
+    let (n1, n6, n11, n12) = quarter(v1, v6, v11, v12)
+    v1 = n1
+    v6 = n6
+    v11 = n11
+    v12 = n12
+    let (n2, n7, n8, n13) = quarter(v2, v7, v8, v13)
+    v2 = n2
+    v7 = n7
+    v8 = n8
+    v13 = n13
+    let (n3, n4, n9, n14) = quarter(v3, v4, v9, v14)
+    v3 = n3
+    v4 = n4
+    v9 = n9
+    v14 = n14
+    v[0] = v0
+    v[1] = v1
+    v[2] = v2
+    v[3] = v3
+    v[4] = v4
+    v[5] = v5
+    v[6] = v6
+    v[7] = v7
+    v[8] = v8
+    v[9] = v9
+    v[10] = v10
+    v[11] = v11
+    v[12] = v12
+    v[13] = v13
+    v[14] = v14
+    v[15] = v15
+}
+
+// The compression function G: `cur = G(prev, other)`, XORed into the old block when `xor` (passes after the first).
+priv fn compress_block(memory: &mut List<[u64; 128]>, prev: usize, other: usize, cur: usize, xor: bool) {
+    let mut r: [u64; 128] = memory[prev]
+    let b: &[u64; 128] = &memory[other]
+    for i in 0..128 as usize {
+        r[i] = r[i] ^ b[i]
+    }
+    let mut q = r
+    for row in 0..(8 as usize) {
+        let o = row * 16
+        let mut v: [u64; 16] = [0; 16]
+        for i in 0..(16 as usize) {
+            v[i] = q[o + i]
+        }
+        permute(&mut v)
+        for i in 0..(16 as usize) {
+            q[o + i] = v[i]
+        }
+    }
+    for column in 0..(8 as usize) {
+        let o = column * 2
+        let mut v: [u64; 16] = [
+            q[o],
+            q[o + 1],
+            q[o + 16],
+            q[o + 17],
+            q[o + 32],
+            q[o + 33],
+            q[o + 48],
+            q[o + 49],
+            q[o + 64],
+            q[o + 65],
+            q[o + 80],
+            q[o + 81],
+            q[o + 96],
+            q[o + 97],
+            q[o + 112],
+            q[o + 113],
+        ]
+        permute(&mut v)
+        q[o] = v[0]
+        q[o + 1] = v[1]
+        q[o + 16] = v[2]
+        q[o + 17] = v[3]
+        q[o + 32] = v[4]
+        q[o + 33] = v[5]
+        q[o + 48] = v[6]
+        q[o + 49] = v[7]
+        q[o + 64] = v[8]
+        q[o + 65] = v[9]
+        q[o + 80] = v[10]
+        q[o + 81] = v[11]
+        q[o + 96] = v[12]
+        q[o + 97] = v[13]
+        q[o + 112] = v[14]
+        q[o + 113] = v[15]
+    }
+    for i in 0..128 as usize {
+        q[i] = q[i] ^ r[i]
+    }
+    if xor {
+        let old: &[u64; 128] = &memory[cur]
+        for i in 0..128 as usize {
+            q[i] = q[i] ^ old[i]
+        }
+    }
+    memory[cur] = q
+}
+
+priv fn bytes_block(bytes: [u8]): [u64; 128] {
+    let mut block: [u64; 128] = [0; 128]
+    for i in 0..128 as usize {
+        let mut w: u64 = 0
+        for k in 0..8 as usize {
+            w = w | ((bytes[i * 8 + k] as u64) << ((k * 8) as u64))
+        }
+        block[i] = w
+    }
+    block
+}
+
+/// Derives `params.length` bytes from `password` and `salt` with Argon2. The salt must be at least 8 bytes (use 16
+/// random ones), `parallelism` at least 1, `memory_kib` at least `8 * parallelism`, `iterations` at least 1, and
+/// `length` at least 4; anything else is `InvalidInput`.
+///
+/// ```
+/// # use crypto
+/// # use crypto.{argon2, Argon2Params, Argon2Variant}
+/// let params = Argon2Params { memory_kib: 64, iterations: 1, parallelism: 1, length: 32 }
+/// let key = argon2(Argon2Variant.Argon2id, "password".as_bytes(), "somesalt".as_bytes(), params).unwrap()
+/// assert_eq(key.len(), 32)
+/// ```
+fn argon2(
+    variant: Argon2Variant,
+    password: [u8],
+    salt: [u8],
+    params: Argon2Params,
+): Result<List<u8>, CryptoError> {
+    argon2_keyed(variant, password, salt, "".as_bytes(), "".as_bytes(), params)
+}
+
+/// `argon2` with the optional secret key `secret` (a pepper) and associated data `data` of RFC 9106.
+///
+/// ```
+/// # use crypto
+/// # use crypto.{argon2_keyed, Argon2Params, Argon2Variant}
+/// let params = Argon2Params { memory_kib: 64, iterations: 1, parallelism: 1, length: 16 }
+/// let key = argon2_keyed(Argon2Variant.Argon2i, "pw".as_bytes(), "somesalt".as_bytes(), "pepper".as_bytes(), "".as_bytes(), params).unwrap()
+/// assert_eq(key.len(), 16)
+/// ```
+fn argon2_keyed(
+    variant: Argon2Variant,
+    password: [u8],
+    salt: [u8],
+    secret: [u8],
+    data: [u8],
+    params: Argon2Params,
+): Result<List<u8>, CryptoError> {
+    let lanes = params.parallelism as usize
+    let passes = params.iterations as usize
+    if lanes == 0 || lanes > 0xffffff {
+        return invalid("Argon2 needs between 1 and 16777215 lanes")
+    }
+    if passes == 0 {
+        return invalid("Argon2 needs at least one pass")
+    }
+    if (params.memory_kib as usize) < 8 * lanes {
+        return invalid("Argon2 needs at least 8 KiB of memory per lane")
+    }
+    if params.length < 4 {
+        return invalid("an Argon2 output is at least 4 bytes")
+    }
+    if salt.len() < 8 {
+        return invalid("an Argon2 salt is at least 8 bytes")
+    }
+    let kind: u32 = match variant {
+        Argon2Variant.Argon2d => 0,
+        Argon2Variant.Argon2i => 1,
+        Argon2Variant.Argon2id => 2,
+    }
+
+    let mut seed = List<u8>.new()
+    push_le32(&mut seed, params.parallelism)
+    push_le32(&mut seed, params.length as u32)
+    push_le32(&mut seed, params.memory_kib)
+    push_le32(&mut seed, params.iterations)
+    push_le32(&mut seed, 0x13)
+    push_le32(&mut seed, kind)
+    push_le32(&mut seed, password.len() as u32)
+    seed.extend_from_slice(password)
+    push_le32(&mut seed, salt.len() as u32)
+    seed.extend_from_slice(salt)
+    push_le32(&mut seed, secret.len() as u32)
+    seed.extend_from_slice(secret)
+    push_le32(&mut seed, data.len() as u32)
+    seed.extend_from_slice(data)
+    let mut h0 = blake(64, seed.as_slice(), "".as_bytes())
+    clear(&mut seed)
+
+    let segment = (params.memory_kib as usize) / (4 * lanes)
+    let columns = segment * 4
+    let blocks = columns * lanes
+    let zero: [u64; 128] = [0; 128]
+    let mut memory = List<[u64; 128]>.with_capacity(blocks)
+    for lane in 0..lanes {
+        for first in 0..2 as usize {
+            let mut input = h0.clone()
+            push_le32(&mut input, first as u32)
+            push_le32(&mut input, lane as u32)
+            let bytes = long_hash(1024, input.as_slice())
+            // lint: allow(large_copy_in_loop)
+            memory.push(bytes_block(bytes.as_slice()))
+        }
+        for _ in 2..columns {
+            // lint: allow(large_copy_in_loop)
+            memory.push(zero)
+        }
+    }
+    clear(&mut h0)
+
+    // Block 0 is scratch zero for the address generator; it lives after the lanes.
+    let zero_at = blocks
+    let input_at = blocks + 1
+    let address_at = blocks + 2
+    memory.push(zero)
+    memory.push(zero)
+    memory.push(zero)
+
+    for pass in 0..passes {
+        for slice in 0..4 as usize {
+            for lane in 0..lanes {
+                let independent = kind == 1 || (kind == 2 && pass == 0 && slice < 2)
+                if independent {
+                    let mut input: [u64; 128] = [0; 128]
+                    input[0] = pass as u64
+                    input[1] = lane as u64
+                    input[2] = slice as u64
+                    input[3] = blocks as u64
+                    input[4] = passes as u64
+                    input[5] = kind as u64
+                    memory[input_at] = input
+                }
+                let start: usize = if pass == 0 && slice == 0 { 2 } else { 0 }
+                if independent && start == 2 {
+                    next_addresses(&mut memory, zero_at, input_at, address_at)
+                }
+                for index in start..segment {
+                    let column = slice * segment + index
+                    let cur = lane * columns + column
+                    let prev = if column == 0 { lane * columns + columns - 1 } else { cur - 1 }
+                    let random: u64 = if independent {
+                        if index % 128 == 0 {
+                            next_addresses(&mut memory, zero_at, input_at, address_at)
+                        }
+                        memory[address_at][index % 128]
+                    } else {
+                        memory[prev][0]
+                    }
+                    let mut other_lane = ((random >> 32) as usize) % lanes
+                    if pass == 0 && slice == 0 {
+                        other_lane = lane
+                    }
+                    let same = other_lane == lane
+                    let back: usize = if index == 0 { 1 } else { 0 }
+                    let area: usize = if pass == 0 {
+                        if same {
+                            column - 1
+                        } else {
+                            slice * segment - back
+                        }
+                    } else {
+                        if same {
+                            columns - segment + index - 1
+                        } else {
+                            columns - segment - back
+                        }
+                    }
+                    let low = random & 0xffffffff
+                    let square = (low * low) >> 32
+                    let position = area - 1 - ((((area as u64) * square) >> 32) as usize)
+                    let origin: usize = if pass == 0 || slice == 3 { 0 } else { (slice + 1) * segment }
+                    let other = other_lane * columns + (origin + position) % columns
+                    compress_block(&mut memory, prev, other, cur, pass > 0)
+                }
+            }
+        }
+    }
+
+    let mut last: [u64; 128] = memory[columns - 1]
+    for lane in 1..lanes {
+        let block: &[u64; 128] = &memory[lane * columns + columns - 1]
+        for i in 0..128 as usize {
+            last[i] = last[i] ^ block[i]
+        }
+    }
+    let mut bytes = List<u8>.with_capacity(1024)
+    for i in 0..128 as usize {
+        for k in 0..8 as usize {
+            bytes.push((last[i] >> ((k * 8) as u64)) as u8)
+        }
+    }
+    for i in 0..memory.len() {
+        memory[i] = zero
+    }
+    let tag = long_hash(params.length, bytes.as_slice())
+    clear(&mut bytes)
+    Result.Ok(tag)
+}
+
+priv fn next_addresses(memory: &mut List<[u64; 128]>, zero_at: usize, input_at: usize, address_at: usize) {
+    let mut input: [u64; 128] = memory[input_at]
+    input[6] = input[6] + 1
+    memory[input_at] = input
+    compress_block(memory, zero_at, input_at, address_at, false)
+    compress_block(memory, zero_at, address_at, address_at, false)
+}
+
+priv fn invalid(what: str): Result<List<u8>, CryptoError> {
+    Result.Err(CryptoError.InvalidInput { what: what.to_string() })
+}
+
+test "the RFC 9106 section 5 test vectors" {
+    let password = List<u8>.from([1; 32])
+    let salt = List<u8>.from([2; 16])
+    let secret = List<u8>.from([3; 8])
+    let data = List<u8>.from([4; 12])
+    let params = Argon2Params { memory_kib: 32, iterations: 3, parallelism: 4, length: 32 }
+    let variants = [Argon2Variant.Argon2d, Argon2Variant.Argon2i, Argon2Variant.Argon2id]
+    let tags: [str; 3] = [
+        "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb",
+        "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8",
+        "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
+    ]
+    for i in 0..3 as usize {
+        let tag = argon2_keyed(
+            variants[i],
+            password.as_slice(),
+            salt.as_slice(),
+            secret.as_slice(),
+            data.as_slice(),
+            params,
+        ).unwrap()
+        assert_eq(tag.to_hex().as_str(), tags[i])?
+    }
+}
+
+test "Argon2 refuses parameters outside the RFC" {
+    let base = Argon2Params { memory_kib: 64, iterations: 1, parallelism: 1, length: 32 }
+    let salt = "somesalt".as_bytes()
+    let variant = Argon2Variant.Argon2id
+    assert(argon2(variant, "p".as_bytes(), "short".as_bytes(), base).is_err())?
+    assert(argon2(variant, "p".as_bytes(), salt, Argon2Params { iterations: 0, ..base }).is_err())?
+    assert(argon2(variant, "p".as_bytes(), salt, Argon2Params { parallelism: 0, ..base }).is_err())?
+    assert(argon2(variant, "p".as_bytes(), salt, Argon2Params { memory_kib: 7, ..base }).is_err())?
+    assert(argon2(variant, "p".as_bytes(), salt, Argon2Params { length: 3, ..base }).is_err())?
+}

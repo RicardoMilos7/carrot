@@ -1,0 +1,632 @@
+// Mail (TN19): `Mailer` over `email`, with SMTP, log, and memory transports, template bodies, and sending through the
+// job queue.
+
+use std.marker.{Send, Sync}
+use std.serialize.{Deserialize, Serialize}
+use std.sync.Mutex
+
+use datetime.OffsetDateTime
+use email
+use template
+use tls
+
+use app.App
+use appconfig.Profile
+use container.Resolver
+use errors.Error
+use jobs.{Job, JobContext, JobOptions}
+use jobs_queue.Queue
+
+/// A mail to send. An empty `from` is the mailer's.
+///
+/// ```
+/// let mail = turnip.Email.new("ada@example.com", "Hi").text("Welcome.").cc("bo@example.com")
+/// assert_eq((mail.to.len(), mail.cc.len(), mail.from.len()), (1, 1, 0))
+/// ```
+struct Email : Clone, Debug, Serialize, Deserialize {
+    from: String,
+    to: List<String>,
+    cc: List<String>,
+    bcc: List<String>,
+    reply_to: String,
+    subject: String,
+    text: String,
+    html: String,
+}
+
+Email {
+    /// A mail to `to` with an empty body.
+    ///
+    /// ```
+    /// assert_eq(turnip.Email.new("a@b.test", "s").subject.as_str(), "s")
+    /// ```
+    fn new(to: str, subject: str): Email {
+        Email {
+            from: String.new(),
+            to: [to.to_string()].to_list(),
+            cc: List<String>.new(),
+            bcc: List<String>.new(),
+            reply_to: String.new(),
+            subject: subject.to_string(),
+            text: String.new(),
+            html: String.new(),
+        }
+    }
+
+    /// The plain text body.
+    ///
+    /// ```
+    /// assert_eq(turnip.Email.new("a@b.test", "s").text("x").text.as_str(), "x")
+    /// ```
+    fn text(self, body: str): Email {
+        let mut m = self
+        m.text = body.to_string()
+        m
+    }
+
+    /// The HTML body.
+    ///
+    /// ```
+    /// assert_eq(turnip.Email.new("a@b.test", "s").html("<p>").html.as_str(), "<p>")
+    /// ```
+    fn html(self, body: str): Email {
+        let mut m = self
+        m.html = body.to_string()
+        m
+    }
+
+    /// The sender, instead of the mailer's.
+    ///
+    /// ```
+    /// assert_eq(turnip.Email.new("a@b.test", "s").from("me@b.test").from.as_str(), "me@b.test")
+    /// ```
+    fn from(self, sender: str): Email {
+        let mut m = self
+        m.from = sender.to_string()
+        m
+    }
+
+    /// Where answers go.
+    ///
+    /// ```
+    /// assert_eq(turnip.Email.new("a@b.test", "s").reply_to("r@b.test").reply_to.as_str(), "r@b.test")
+    /// ```
+    fn reply_to(self, address: str): Email {
+        let mut m = self
+        m.reply_to = address.to_string()
+        m
+    }
+
+    /// Adds a copy recipient.
+    ///
+    /// ```
+    /// assert_eq(turnip.Email.new("a@b.test", "s").cc("c@b.test").cc.len(), 1)
+    /// ```
+    fn cc(self, address: str): Email {
+        let mut m = self
+        m.cc.push(address.to_string())
+        m
+    }
+
+    /// Adds a hidden recipient.
+    ///
+    /// ```
+    /// assert_eq(turnip.Email.new("a@b.test", "s").bcc("c@b.test").bcc.len(), 1)
+    /// ```
+    fn bcc(self, address: str): Email {
+        let mut m = self
+        m.bcc.push(address.to_string())
+        m
+    }
+
+    // The MIME message; every address and header is checked by `email`.
+    priv fn message(&self): Result<email.Message, email.EmailError> {
+        let from = email.Mailbox.parse(self.from.as_str())?
+        let mut message = email.Message.new(from, self.subject.as_str(), self.text.as_str())?
+        for to in self.to.iter() {
+            message.add_to(email.Mailbox.parse(to.as_str())?)?
+        }
+        for cc in self.cc.iter() {
+            message.add_cc(email.Mailbox.parse(cc.as_str())?)?
+        }
+        for bcc in self.bcc.iter() {
+            message.add_bcc(email.Mailbox.parse(bcc.as_str())?)?
+        }
+        if self.reply_to.len() > 0 {
+            message.add_reply_to(email.Mailbox.parse(self.reply_to.as_str())?)?
+        }
+        if self.html.len() > 0 {
+            message.set_html(self.html.as_str())?
+        }
+        Result.Ok(message)
+    }
+}
+
+/// How a `Mailer` delivers a mail whose sender is filled in.
+///
+/// ```
+/// use turnip.MailTransport
+/// let memory = turnip.MemoryTransport.new()
+/// memory.deliver(&turnip.Email.new("a@b.test", "s").from("x@b.test")).unwrap()
+/// assert_eq(memory.sent().len(), 1)
+/// ```
+interface MailTransport {
+    /// Delivers one mail.
+    ///
+    /// ```
+    /// use turnip.MailTransport
+    /// turnip.LogTransport {}.deliver(&turnip.Email.new("a@b.test", "s").from("x@b.test")).unwrap()
+    /// ```
+    fn deliver(&self, mail: &Email): Result<(), String>
+}
+
+/// Keeps what is sent, for tests.
+///
+/// ```
+/// assert(turnip.MemoryTransport.new().sent().is_empty())
+/// ```
+struct MemoryTransport {
+    priv kept: Mutex<List<Email>>,
+}
+
+unsafe MemoryTransport : Send {}
+unsafe MemoryTransport : Sync {}
+
+MemoryTransport {
+    /// Nothing sent yet.
+    ///
+    /// ```
+    /// let _ = turnip.MemoryTransport.new()
+    /// ```
+    fn new(): MemoryTransport {
+        MemoryTransport { kept: Mutex.new(List<Email>.new()) }
+    }
+
+    /// The mails delivered, oldest first.
+    ///
+    /// ```
+    /// assert_eq(turnip.MemoryTransport.new().sent().len(), 0)
+    /// ```
+    fn sent(&self): List<Email> {
+        self.kept.lock(|k|: List<Email> { (*k).clone() })
+    }
+}
+
+MemoryTransport : MailTransport {
+    fn deliver(&self, mail: &Email): Result<(), String> {
+        let _ = mail.message().map_err(|e| format("{}", e))?
+        let copy = (*mail).clone()
+        self.kept.lock(|k| { k.push(copy) })
+        Result.Ok(())
+    }
+}
+
+/// Writes each mail to standard error instead of sending it, for development.
+///
+/// ```
+/// let _ = turnip.LogTransport {}
+/// ```
+struct LogTransport {}
+
+LogTransport : MailTransport {
+    fn deliver(&self, mail: &Email): Result<(), String> {
+        let _ = mail.message().map_err(|e| format("{}", e))?
+        let body = if mail.text.len() > 0 { mail.text.as_str() } else { mail.html.as_str() }
+        eprintln("mail from {} to {}: {}\n{}", mail.from, mail.to.join(", "), mail.subject, body)
+        Result.Ok(())
+    }
+}
+
+/// How an `SmtpTransport` secures its connection. `Loopback` sends in the clear to `127.0.0.1`, without a password.
+///
+/// ```
+/// assert_eq(turnip.SmtpSecurity.parse("starttls"), Option.Some(turnip.SmtpSecurity.StartTls))
+/// ```
+enum SmtpSecurity : Copy, Clone, Eq, Debug {
+    Tls,
+    StartTls,
+    Loopback,
+}
+
+SmtpSecurity {
+    /// `tls`, `starttls`, or `loopback`.
+    ///
+    /// ```
+    /// assert(turnip.SmtpSecurity.parse("none").is_none())
+    /// ```
+    fn parse(text: str): Option<SmtpSecurity> {
+        match text {
+            "tls" => Option.Some(SmtpSecurity.Tls),
+            "starttls" => Option.Some(SmtpSecurity.StartTls),
+            "loopback" => Option.Some(SmtpSecurity.Loopback),
+            else => Option.None,
+        }
+    }
+}
+
+/// Sends over SMTP with `email`, one connection per mail, verifying the server's certificate.
+///
+/// ```
+/// let smtp = turnip.SmtpTransport.new("smtp.example.com", 465, turnip.SmtpSecurity.Tls)
+/// assert_eq(smtp.port, 465)
+/// ```
+struct SmtpTransport {
+    host: String,
+    port: u16,
+    security: SmtpSecurity,
+    // Empty for no authentication.
+    username: String,
+    password: String,
+    // The name this side gives in `EHLO`.
+    identity: String,
+    timeout: Duration,
+}
+
+SmtpTransport {
+    /// Without authentication, named `localhost`, with a 30 s timeout.
+    ///
+    /// ```
+    /// assert_eq(turnip.SmtpTransport.new("h", 25, turnip.SmtpSecurity.Loopback).identity.as_str(), "localhost")
+    /// ```
+    fn new(host: str, port: u16, security: SmtpSecurity): SmtpTransport {
+        SmtpTransport {
+            host: host.to_string(),
+            port,
+            security,
+            username: String.new(),
+            password: String.new(),
+            identity: "localhost".to_string(),
+            timeout: Duration.from_secs(30),
+        }
+    }
+
+    /// With `AUTH PLAIN`, only over a secured connection.
+    ///
+    /// ```
+    /// let t = turnip.SmtpTransport.new("h", 465, turnip.SmtpSecurity.Tls).login("u", "p")
+    /// assert_eq(t.username.as_str(), "u")
+    /// ```
+    fn login(self, username: str, password: str): SmtpTransport {
+        let mut t = self
+        t.username = username.to_string()
+        t.password = password.to_string()
+        t
+    }
+
+    priv fn connect(&self): Result<email.Smtp, String> {
+        let identity = self.identity.as_str()
+        if self.security == SmtpSecurity.Loopback {
+            return email.Smtp.connect_loopback(self.port, identity, self.timeout).map_err(|e| format("{}", e))
+        }
+        let settings = tls.ClientConfig.new().map_err(|e| format("{}", e))?
+        let address = format("{}:{}", self.host, self.port)
+        let made = if self.security == SmtpSecurity.Tls {
+            email.Smtp.connect_tls(address.as_str(), self.host.as_str(), identity, &settings, self.timeout)
+        } else {
+            email.Smtp.connect_starttls(address.as_str(), self.host.as_str(), identity, &settings, self.timeout)
+        }
+        made.map_err(|e| format("{}", e))
+    }
+}
+
+SmtpTransport : MailTransport {
+    fn deliver(&self, mail: &Email): Result<(), String> {
+        let message = mail.message().map_err(|e| format("{}", e))?
+        let mut session = self.connect()?
+        if self.username.len() > 0 {
+            session
+                .authenticate(email.AuthMechanism.Plain, self.username.as_str(), self.password.as_str())
+                .map_err(|e| format("{}", e))?
+        }
+        session.send(&message, OffsetDateTime.now_utc()).map_err(|e| format("{}", e))?
+        let _ = session.quit()
+        Result.Ok(())
+    }
+}
+
+priv struct TransportBox {
+    transport: any MailTransport,
+}
+
+/// Sends the application's mail, `Shared<Mailer>` in the container after `App.mail` or `App.mailer`.
+///
+/// ```
+/// let mailer = turnip.Mailer.memory("shop@example.com")
+/// mailer.send(&turnip.Email.new("ada@example.com", "Hi").text("x")).unwrap()
+/// mailer.expect_sent(|m| m.to[0].as_str() == "ada@example.com")
+/// ```
+struct Mailer {
+    from: String,
+    priv transport: Shared<TransportBox>,
+    priv memory: Option<Shared<MemoryTransport>>,
+    priv templates: Mutex<template.Environment>,
+    priv queue: Option<Shared<Queue>>,
+}
+
+unsafe Mailer : Send {}
+unsafe Mailer : Sync {}
+
+Mailer {
+    /// Over a transport, from `from`.
+    ///
+    /// ```
+    /// let m = turnip.Mailer.new(turnip.LogTransport {}, "a@b.test")
+    /// assert_eq(m.from.as_str(), "a@b.test")
+    /// ```
+    fn new<T: MailTransport + Send + Sync>(transport: T, from: str): Mailer {
+        Mailer {
+            from: from.to_string(),
+            transport: Shared.new(TransportBox { transport }),
+            memory: Option.None,
+            templates: Mutex.new(template.Environment.html()),
+            queue: Option.None,
+        }
+    }
+
+    /// Over a `MemoryTransport`, whose mails `sent` gives.
+    ///
+    /// ```
+    /// assert(turnip.Mailer.memory("a@b.test").sent().is_empty())
+    /// ```
+    fn memory(from: str): Mailer {
+        let memory = Shared.new(MemoryTransport.new())
+        let inner = SharedTransport { memory: memory.clone() }
+        let mut mailer = Mailer.new(inner, from)
+        mailer.memory = Option.Some(memory)
+        mailer
+    }
+
+    /// Lets `send_later` use `queue`, and registers the job that delivers there.
+    ///
+    /// ```
+    /// let queue = Shared.new(turnip.Queue.memory(turnip.Clock.system()))
+    /// let _ = turnip.Mailer.memory("a@b.test").through(queue)
+    /// ```
+    fn through(self, queue: Shared<Queue>): Mailer {
+        let mut m = self
+        queue.get().register<MailJob>()
+        m.queue = Option.Some(queue)
+        m
+    }
+
+    /// Delivers `mail` now.
+    ///
+    /// ```
+    /// assert(turnip.Mailer.memory("a@b.test").send(&turnip.Email.new("not an address", "s")).is_err())
+    /// ```
+    fn send(&self, mail: &Email): Result<(), Error> {
+        let mut filled = (*mail).clone()
+        if filled.from.len() == 0 {
+            filled.from = self.from.clone()
+        }
+        self.transport.get().transport.deliver(&filled).map_err(|why| Error.internal(why.as_str()))
+    }
+
+    /// Queues `mail`, to be delivered and retried by a worker.
+    ///
+    /// ```
+    /// let queue = Shared.new(turnip.Queue.memory(turnip.Clock.system()))
+    /// let mailer = turnip.Mailer.memory("a@b.test").through(queue.clone())
+    /// mailer.send_later(&turnip.Email.new("c@d.test", "s")).unwrap()
+    /// assert_eq(queue.get().pending("mail").unwrap(), 1)
+    /// ```
+    fn send_later(&self, mail: &Email): Result<(), Error> {
+        if let Option.Some(queue) = self.queue {
+            let _ = queue.get().push(&MailJob { mail: (*mail).clone() })?
+            return Result.Ok(())
+        }
+        Result.Err(Error.internal("this mailer has no queue"))
+    }
+
+    /// Adds an HTML template; values are escaped where they appear.
+    ///
+    /// ```
+    /// let m = turnip.Mailer.memory("a@b.test")
+    /// m.add_template("hello", "<p>{{{{ name }}}}</p>").unwrap()
+    /// ```
+    fn add_template(&self, name: str, source: str): Result<(), String> {
+        let name = name.to_string()
+        let source = source.to_string()
+        self.templates.lock(|env|: Result<(), String> {
+            env.add(name.as_str(), source.as_str()).map_err(|e| format("{}", e))
+        })
+    }
+
+    /// The template `name` rendered with `data`.
+    ///
+    /// ```
+    /// struct Who : Serialize { name: String }
+    /// let m = turnip.Mailer.memory("a@b.test")
+    /// m.add_template("hello", "<p>{{{{ name }}}}</p>").unwrap()
+    /// let html = m.render<Who>("hello", &Who { name: "<b>".to_string() }).unwrap()
+    /// assert_eq(html.as_str(), "<p>&lt;b&gt;</p>")
+    /// ```
+    fn render<T: Serialize>(&self, name: str, data: &T): Result<String, Error> {
+        let name = name.to_string()
+        self.templates.lock(|env|: Result<String, Error> {
+            env.render_value<T>(name.as_str(), data).map_err(|e| Error.internal(format("{}", e).as_str()))
+        })
+    }
+
+    /// Sends `mail` now with the HTML body rendered from the template `name`.
+    ///
+    /// ```
+    /// struct Who : Serialize { name: String }
+    /// let m = turnip.Mailer.memory("a@b.test")
+    /// m.add_template("hello", "<p>{{{{ name }}}}</p>").unwrap()
+    /// m.send_template<Who>(turnip.Email.new("c@d.test", "s"), "hello", &Who { name: "Ada".to_string() }).unwrap()
+    /// m.expect_sent(|mail| mail.html.as_str() == "<p>Ada</p>")
+    /// ```
+    fn send_template<T: Serialize>(&self, mail: Email, name: str, data: &T): Result<(), Error> {
+        let body = self.render<T>(name, data)?
+        let mail = mail.html(body.as_str())
+        self.send(&mail)
+    }
+
+    /// The mails a memory mailer delivered; none for another transport.
+    ///
+    /// ```
+    /// assert_eq(turnip.Mailer.memory("a@b.test").sent().len(), 0)
+    /// ```
+    fn sent(&self): List<Email> {
+        match self.memory {
+            Option.Some(m) => m.get().sent(),
+            Option.None => List<Email>.new(),
+        }
+    }
+
+    /// Panics unless a memory mailer delivered a mail for which `matches` is true.
+    ///
+    /// ```
+    /// let m = turnip.Mailer.memory("a@b.test")
+    /// m.send(&turnip.Email.new("c@d.test", "s")).unwrap()
+    /// m.expect_sent(|mail| mail.subject.as_str() == "s")
+    /// ```
+    fn expect_sent(&self, matches: Fn(&Email): bool) {
+        let sent = self.sent()
+        for mail in sent.iter() {
+            if matches(&mail) {
+                return
+            }
+        }
+        panic(format("no matching mail was sent ({} were)", sent.len()))
+    }
+}
+
+priv struct SharedTransport {
+    memory: Shared<MemoryTransport>,
+}
+
+unsafe SharedTransport : Send {}
+unsafe SharedTransport : Sync {}
+
+SharedTransport : MailTransport {
+    fn deliver(&self, mail: &Email): Result<(), String> {
+        self.memory.get().deliver(mail)
+    }
+}
+
+// The job `Mailer.send_later` queues.
+priv struct MailJob : Serialize, Deserialize {
+    mail: Email,
+}
+
+MailJob : Job {
+    fn options(): JobOptions {
+        JobOptions.new().queue("mail").attempts(5)
+    }
+
+    fn run(&self, ctx: &JobContext): Result<(), Error> {
+        let Option.Some(mailer) = ctx.resolve<Mailer>() else {
+            return Result.Err(Error.internal("there is no mailer in this process"))
+        }
+        mailer.get().send(&self.mail)
+    }
+}
+
+// The mailer of the `mail.*` keys. Every key that is missing or wrong is named, not only the first.
+priv fn configured(r: &mut Resolver): Option<Mailer> {
+    let shared = r.config.clone()
+    let config = shared.get()
+    let known = r.problems.len()
+    let from = match config.get("mail.from") {
+        Option.Some(f) => f,
+        Option.None => {
+            if config.profile == Profile.Release {
+                r.problems.push(config.missing("mail.from"))
+            }
+            "no-reply@localhost".to_string()
+        }
+    }
+    let kind = match config.get("mail.transport") {
+        Option.Some(k) => k,
+        Option.None => match config.profile {
+            Profile.Test => "memory".to_string(),
+            Profile.Dev => "log".to_string(),
+            Profile.Release => {
+                r.problems.push(format("{} (smtp, log, or memory)", config.missing("mail.transport")))
+                return Option.None
+            }
+        }
+    }
+    let host = config.get("mail.host") orelse String.new()
+    match kind.as_str() {
+        "memory" | "log" => {}
+        "smtp" => if host.is_empty() { r.problems.push(config.missing("mail.host")) }
+        _ => r.problems.push(format("`mail.transport` is smtp, log, or memory, not `{}`", kind)),
+    }
+    if r.problems.len() > known {
+        return Option.None
+    }
+    if kind.as_str() == "memory" {
+        return Option.Some(Mailer.memory(from.as_str()))
+    }
+    if kind.as_str() == "log" {
+        return Option.Some(Mailer.new(LogTransport {}, from.as_str()))
+    }
+    let security_text = config.get("mail.tls") orelse "tls".to_string()
+    let Option.Some(security) = SmtpSecurity.parse(security_text.as_str()) else {
+        r.problems.push(format("`mail.tls` is tls, starttls, or loopback, not `{}`", security_text))
+        return Option.None
+    }
+    let standard: u16 = if security == SmtpSecurity.StartTls { 587 } else { 465 }
+    let port = match config.get_as<u16>("mail.port", standard) {
+        Result.Ok(p) => p,
+        Result.Err(why) => {
+            r.problems.push(why)
+            return Option.None
+        }
+    }
+    let mut smtp = SmtpTransport.new(host.as_str(), port, security)
+    if let Option.Some(user) = config.get("mail.username") {
+        let password = config.get("mail.password") orelse String.new()
+        smtp = smtp.login(user.as_str(), password.as_str())
+    }
+    Option.Some(Mailer.new(smtp, from.as_str()))
+}
+
+App {
+    /// Provides `Shared<Mailer>` from `mail.*`: `mail.transport` is `smtp`, `log`, or `memory` (by default memory in
+    /// `test`, log in `dev`, and required in `release`); `smtp` reads `mail.host`, `mail.port`, `mail.tls`,
+    /// `mail.username`, and `mail.password`; `mail.from` is the sender. `send_later` uses the application's queue.
+    ///
+    /// ```
+    /// let client = turnip.TestClient.new(turnip.App.new().mail())
+    /// assert_eq(client.resolve<turnip.Mailer>().unwrap().get().from.as_str(), "no-reply@localhost")
+    /// ```
+    fn mail(self): App {
+        let mut app = self
+        app.setups.push(|r: &mut Resolver| { r.factory<Mailer>(|r: &mut Resolver|: Option<Shared<Mailer>> {
+                let mailer = configured(r)?
+                let queue = r.resolve<Queue>("App.mail")?
+                Option.Some(Shared.new(mailer.through(queue)))
+            }) })
+        app.eager.push(|r: &mut Resolver| {
+            let _ = r.resolve<Mailer>("the application")
+        })
+        app
+    }
+
+    /// Provides this mailer, whose `send_later` uses the application's queue.
+    ///
+    /// ```
+    /// let app = turnip.App.new().mailer(turnip.Mailer.memory("a@b.test"))
+    /// assert(app.build().is_ok())
+    /// ```
+    fn mailer(self, mailer: Mailer): App {
+        let mut app = self
+        let held = Shared.new(Mutex.new(Option<Mailer>.Some(mailer)))
+        app.setups.push(|r: &mut Resolver| {
+            let held = held.clone()
+            r.factory<Mailer>(|r: &mut Resolver|: Option<Shared<Mailer>> {
+                let mailer = held.get().lock(|m|: Option<Mailer> { mem.replace(m, Option.None) })?
+                let queue = r.resolve<Queue>("App.mailer")?
+                Option.Some(Shared.new(mailer.through(queue)))
+            })
+        })
+        app.eager.push(|r: &mut Resolver| {
+            let _ = r.resolve<Mailer>("the application")
+        })
+        app
+    }
+}

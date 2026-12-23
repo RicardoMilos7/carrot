@@ -58,7 +58,55 @@ const TABLE: [u64; 3] = {
     t
 }
 
+// An assignment inside `for f in T.fields` only exists once the loop is expanded for a type.
+struct Pair {
+    a: i32
+    b: i32
+}
+
+interface Count {
+    fn count(): i32 {
+        let mut n = 0
+        for f in Self.fields {
+            n = n + f.name.len() as i32
+        }
+        n
+    }
+}
+
+struct Counted: Count {
+    x: i32
+}
+
+fn field_names<T>(): i32 {
+    let mut total = 0
+    for f in T.fields {
+        total = total + f.name.len() as i32
+    }
+    total
+}
+
 fn main() {
+    println("{} {}", Counted.count(), field_names<Pair>())
     positives()
     negatives()
+}
+
+// A `&mut` argument of a method called on an `any` value mutates it too.
+interface Source {
+    fn next(&mut self, out: &mut List<u8>)
+}
+
+struct One {}
+
+One: Source {
+    fn next(&mut self, out: &mut List<u8>) {
+        out.push(1)
+    }
+}
+
+fn read_any(source: &mut any Source): u64 {
+    let mut chunk = List<u8>.new()
+    source.next(&mut chunk)
+    chunk.len() as u64
 }

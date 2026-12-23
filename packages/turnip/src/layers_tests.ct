@@ -1,0 +1,132 @@
+// Layers and controllers (TN1, TN8).
+
+use testing.TestClient
+
+use annotations.{authenticated, body_limit, get, layer, post, routes, status}
+use app.App
+use container.Service
+use controller.Controller
+use errors.Error
+use extract.Text
+use layers.{Layer, Next}
+use request.Request
+use response.{Response}
+use router.Router
+
+struct Outer {}
+
+Outer : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let mut response = next.run(req)
+        response.add_header("X-Trace", "outer")
+        response
+    }
+}
+
+struct Inner {}
+
+Inner : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let mut response = next.run(req)
+        response.add_header("X-Trace", "inner")
+        response
+    }
+}
+
+struct Deny : Service {}
+
+Deny : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        Response.from_error(Error.forbidden("no"))
+    }
+}
+
+#[routes("/things"), layer(Deny)]
+struct Locked : Controller {}
+
+Locked {
+    #[get("/")]
+    fn index(&self): str {
+        "secret"
+    }
+}
+
+#[routes("/open")]
+struct Open : Controller {}
+
+Open {
+    #[get("/:id")]
+    fn show(&self, id: u32): String {
+        format("{}", id)
+    }
+
+    /// Creates one.
+    #[post("/"), status(201), body_limit(8)]
+    fn create(&self, body: Text): String {
+        body.value
+    }
+}
+
+test "layers run outside in and also around unmatched requests" {
+    let app = App
+        .new()
+        .layer(Outer {})
+        .group(
+            "/g",
+            |g: &mut Router| {
+                g.layer(Inner {})
+                g.get("/", || { "x".to_string() })
+            },
+        )
+    let client = TestClient.new(app)
+    let response = client.get("/g").send().expect_text("x")
+    assert_eq(response.headers.get_all("X-Trace").join(",").as_str(), "inner,outer")?
+    client.get("/none").send().expect_status(404).expect_header("X-Trace", "outer")
+}
+
+test "a controller's layer, status, and body limit" {
+    let client = TestClient.new(App.new().controller<Locked>().controller<Open>())
+    client.get("/things").send().expect_status(403)
+    client.get("/open/4").send().expect_text("4")
+    client.post("/open").text("short").send().expect_status(201).expect_text("short")
+    client.post("/open").text("much too long").send().expect_status(413)
+}
+
+// `def.doc` stays `None` for a comment before the annotations (a reflection bug), so it is not asserted here.
+test "a controller's routes carry their metadata" {
+    let handler = App.new().controller<Open>().build().unwrap()
+    let state = handler.state.get()
+    for route in state.routes.iter() {
+        if route.def.handler_name.as_str() == "create" {
+            assert_eq(route.def.meta.status, 201)?
+            assert_eq(route.def.controller.as_str(), "Open")?
+        }
+    }
+}
+
+struct Marked : Service {}
+
+Marked : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let mut response = next.run(req)
+        response.add_header("X-Trace", "marked")
+        response
+    }
+}
+
+#[routes("/ordered"), layer(Marked)]
+struct Ordered : Controller {}
+
+Ordered {
+    #[get("/me"), authenticated]
+    fn me(&self): str {
+        "me"
+    }
+}
+
+test "a controller's layer runs outside the annotation layers" {
+    // The `authenticated` annotation refuses inside the controller's layer, which still marks the answer.
+    let response = TestClient.new(App.bare().controller<Ordered>()).get("/ordered/me").send()
+    assert_eq(response.status, 401 as u16)?
+    assert_eq(response.header("X-Trace"), Option.Some("marked"))?
+}

@@ -1,0 +1,124 @@
+// RedisBroadcaster (TN14) against a scripted Redis: delivery, reconnecting, replies that are not messages, and
+// publishing.
+
+use std.net
+
+use redis
+
+use hub.{Hub, RedisBroadcaster, SlowPolicy}
+
+// Reads one command and returns its words; `None` when the client left.
+priv fn command(conn: &mut net.TcpStream): Option<String> {
+    let mut bytes = List<u8>.new()
+    loop {
+        let text = String.from_utf8_lossy(bytes.as_slice())
+        let mut lines = List<String>.new()
+        for line in text.split("\r\n") {
+            lines.push(line.to_string())
+        }
+        // `*n`, then a length and a word for each, then what is left after the last line end.
+        let count = if lines[0].as_str().starts_with("*") {
+            usize.parse(lines[0].as_str().strip_prefix("*") orelse "") orelse 0
+        } else {
+            0 as usize
+        }
+        if count > 0 && lines.len() >= 2 + 2 * count {
+            let mut words = List<String>.new()
+            for i in 0 as usize..count {
+                words.push(lines[2 + 2 * i].clone())
+            }
+            return Option.Some(words.join(" "))
+        }
+        match conn.read(&mut bytes, 1024) {
+            Result.Ok(0) => return Option.None,
+            Result.Ok(_) => {}
+            Result.Err(_) => return Option.None,
+        }
+    }
+}
+
+priv fn send(conn: &mut net.TcpStream, text: str) {
+    let _ = conn.write_all(text.as_bytes())
+}
+
+priv fn push<const N: usize>(words: [str; N]): String {
+    let mut out = format(">{}\r\n", N)
+    for word in words {
+        out.push_str(format("${}\r\n{}\r\n", word.len(), word).as_str())
+    }
+    out
+}
+
+// Accepts a connection, answers `HELLO`, and confirms the subscription.
+priv fn subscriber(listener: &net.TcpListener, seen: &Mutex<List<String>>): net.TcpStream {
+    let (conn, _) = listener.accept().unwrap()
+    let mut conn = conn
+    let hello = command(&mut conn).unwrap()
+    send(&mut conn, "%1\r\n+proto\r\n:3\r\n")
+    let subscribe = command(&mut conn).unwrap()
+    seen.lock(|list| {
+        list.push(hello.clone())
+        list.push(subscribe.clone())
+    })
+    send(&mut conn, ">3\r\n$10\r\npsubscribe\r\n$6\r\nchat:*\r\n:1\r\n")
+    conn
+}
+
+priv fn serve(listener: &net.TcpListener, seen: &Mutex<List<String>>) {
+    {
+        let mut first = subscriber(listener, seen)
+        // Not a message, and a channel outside the prefix: both are ignored.
+        send(&mut first, ">2\r\n$8\r\npmessage\r\n$1\r\nx\r\n")
+        send(&mut first, push(["pmessage", "chat:*", "other:room", "no"]).as_str())
+        send(&mut first, push(["pmessage", "chat:*", "chat:room", "one"]).as_str())
+        // The connection drops here.
+    }
+    {
+        let mut second = subscriber(listener, seen)
+        send(&mut second, push(["pmessage", "chat:*", "chat:room", "two"]).as_str())
+        send(&mut second, "?not a reply\r\n")
+        // The client gives this connection up and opens another.
+        while command(&mut second).is_some() {}
+    }
+    let mut third = subscriber(listener, seen)
+    send(&mut third, push(["pmessage", "chat:*", "chat:room", "three"]).as_str())
+    let (conn, _) = listener.accept().unwrap()
+    let mut publisher = conn
+    let _ = command(&mut publisher)
+    send(&mut publisher, "%1\r\n+proto\r\n:3\r\n")
+    let published = command(&mut publisher).unwrap()
+    seen.lock(|list| { list.push(published.clone()) })
+    send(&mut publisher, ":1\r\n")
+    while command(&mut publisher).is_some() {}
+    while command(&mut third).is_some() {}
+}
+
+test "the redis broadcaster delivers, reconnects, ignores what is not a message, and publishes" {
+    let listener = net.TcpListener.bind("127.0.0.1:0").unwrap()
+    let port = listener.local_addr().unwrap().port()
+    let seen = Mutex.new(List<String>.new())
+    let got = Mutex.new(List<String>.new())
+    task.scope(|s| {
+        s.spawn(|| { serve(&listener, &seen) })
+        let mut config = redis.Config.new()
+        config.host = "127.0.0.1".to_string()
+        config.port = port
+        config.io_timeout = Option.Some(Duration.from_secs(5))
+        let hub = Hub<String>.new(16, SlowPolicy.Disconnect)
+        let member = hub.join("room")
+        let fan = RedisBroadcaster.start(config, "chat:", hub.clone())
+        for _i in 0..3 {
+            let message = match member.recv_timeout(Duration.from_secs(5)) {
+                TryRecv.Value(message) => message,
+                TryRecv.Empty | TryRecv.Closed => "nothing".to_string(),
+            }
+            got.lock(|list| { list.push(message.clone()) })
+        }
+        let sent = if fan.broadcast("room", "out").is_ok() { "sent" } else { "failed" }
+        got.lock(|list| { list.push(sent.to_string()) })
+    })
+    assert_eq(got.lock(|list| { list.join(",") }).as_str(), "one,two,three,sent")?
+    let commands = seen.lock(|list| { list.join("|") })
+    let expected = "PSUBSCRIBE chat:*|HELLO 3|PSUBSCRIBE chat:*|HELLO 3|PSUBSCRIBE chat:*|PUBLISH chat:room out"
+    assert(commands.as_str().ends_with(expected), "{}", commands)?
+}

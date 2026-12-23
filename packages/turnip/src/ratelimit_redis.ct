@@ -1,0 +1,86 @@
+// The Redis rate store (TN9): the whole of one GCRA step is a script, so it is atomic on the server.
+
+use db.{Pool, PoolConfig}
+use redis
+use redis.Script
+
+use ratelimit.{Rate, RateDecision, RateStore}
+
+/// GCRA in Lua. `KEYS[1]` holds the arrival time in microseconds; `ARGV` is now in microseconds, the period in
+/// microseconds, and the limit.
+///
+/// ```
+/// use redis
+/// assert(turnip.ratelimit_redis.GCRA_SCRIPT.contains("redis.call('SET'"))
+/// ```
+const GCRA_SCRIPT: str = "local now = tonumber(ARGV[1])
+local period = tonumber(ARGV[2])
+local step = math.max(math.floor(period / tonumber(ARGV[3])), 1)
+local tat = tonumber(redis.call('GET', KEYS[1]) or '0')
+local start = math.max(tat, now)
+local nxt = start + step
+if nxt - period > now then
+  return {{0, 0, math.ceil((start - now) / 1000), math.ceil((nxt - period - now) / 1000)}}
+end
+redis.call('SET', KEYS[1], string.format('%.0f', nxt), 'PX', math.ceil((nxt - now) / 1000))
+return {{1, math.floor((period - (nxt - now)) / step), math.ceil((nxt - now) / 1000), 0}}"
+
+/// Rate limit state shared by every process that uses the same Redis server. Keys are `prefix` then the key.
+///
+/// ```
+/// use redis
+/// let store = turnip.RedisRateStore.new(redis.Config.parse("redis://127.0.0.1:6379").unwrap(), "rl:")
+/// assert(store.prefix.starts_with("rl"))
+/// ```
+struct RedisRateStore {
+    prefix: String,
+    priv pool: Pool<redis.Config>,
+    priv script: Script,
+}
+
+RedisRateStore {
+    /// A store over a connection pool of `config`; nothing is sent until the first request.
+    ///
+    /// ```
+    /// use redis
+    /// let _ = turnip.RedisRateStore.new(redis.Config.new(), "rl:")
+    /// ```
+    fn new(config: redis.Config, prefix: str): RedisRateStore {
+        RedisRateStore {
+            prefix: prefix.to_string(),
+            pool: Pool.new(config, PoolConfig.new()),
+            script: Script.new(GCRA_SCRIPT),
+        }
+    }
+}
+
+RedisRateStore : RateStore {
+    fn hit(&self, key: str, rate: Rate, now_ms: i64): Result<RateDecision, String> {
+        let mut conn = self.pool.get().map_err(|e| format("{}", e))?
+        let keys = [format("{}{}", self.prefix, key)].to_list()
+        let args = [
+            format("{}", now_ms * 1000),
+            format("{}", rate.period_ms * 1000),
+            format("{}", rate.limit),
+        ].to_list()
+        let reply = conn
+            .conn()
+            .run_script(&self.script, keys.as_slice(), args.as_slice())
+            .map_err(
+                |e| format("{}", e),
+            )?
+        let items = reply.items()
+        if items.len() != 4 {
+            return Result.Err("unexpected reply from the rate limit script".to_string())
+        }
+        let n = |i: usize|: i64 { items[i].int().unwrap_or(0) }
+        Result.Ok(
+            RateDecision {
+                allowed: n(0) == 1,
+                remaining: n(1) as u32,
+                reset_ms: n(2),
+                retry_ms: n(3),
+            },
+        )
+    }
+}

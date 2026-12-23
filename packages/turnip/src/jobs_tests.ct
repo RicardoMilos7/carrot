@@ -1,0 +1,363 @@
+// Jobs (TN19): retries, delays, unique jobs, leases, the failed store, the application's queue, and the Redis store
+// against a scripted server.
+
+use std.channel.Channel
+use std.sync.Mutex
+use testing.TestClient
+
+use json
+use redis
+
+use app.App
+use clock.Clock
+use errors.Error
+use jobs.{Job, JobContext, JobOptions, JobRecord, MemoryJobStore}
+use jobs_queue.{Queue, start_workers}
+use jobs_redis.RedisJobStore
+use mail.{Email, Mailer}
+
+priv struct Attempts {
+    seen: Mutex<List<u32>>,
+    fail_until: u32,
+}
+
+unsafe Attempts : Send {}
+unsafe Attempts : Sync {}
+
+priv struct Flaky : Serialize, Deserialize {
+    id: u32,
+}
+
+Flaky : Job {
+    fn options(): JobOptions {
+        JobOptions.new().attempts(3).backoff(Duration.from_secs(10), Duration.from_secs(15))
+    }
+
+    fn unique_key(&self): Option<String> {
+        Option.Some(format("{}", self.id))
+    }
+
+    fn run(&self, ctx: &JobContext): Result<(), Error> {
+        let Option.Some(record) = ctx.resolve<Attempts>() else {
+            return Result.Err(Error.internal("no attempts log"))
+        }
+        let attempt = ctx.attempt
+        record.get().seen.lock(|s| { s.push(attempt) })
+        if ctx.attempt <= record.get().fail_until {
+            return Result.Err(Error.internal("flaky"))
+        }
+        Result.Ok(())
+    }
+}
+
+priv fn attempts_of(client: &TestClient): List<u32> {
+    client.resolve<Attempts>().unwrap().get().seen.lock(|s|: List<u32> { (*s).clone() })
+}
+
+priv fn flaky_app(clock: Clock, fail_until: u32): TestClient {
+    let app = App.new().provide(clock).provide(Attempts { seen: Mutex.new(List<u32>.new()), fail_until }).job<Flaky>()
+    TestClient.new(app)
+}
+
+test "a failing job is retried after a backoff and then succeeds" {
+    let clock = Clock.manual(0)
+    let client = flaky_app(clock.clone(), 2)
+    let queue = client.resolve<Queue>().unwrap()
+    assert(queue.get().push(&Flaky { id: 1 })?.is_some())?
+    assert_eq(client.work_jobs(), 1)?
+    // Not due yet: the first wait is between 5 and 10 seconds.
+    clock.advance(4999)
+    assert_eq(client.work_jobs(), 0)?
+    clock.advance(5001)
+    assert_eq(client.work_jobs(), 1)?
+    // The second wait is capped at 15 seconds.
+    clock.advance(15000)
+    assert_eq(client.work_jobs(), 1)?
+    assert_eq(attempts_of(&client), [1 as u32, 2, 3].to_list())?
+    assert_eq(queue.get().pending("default").unwrap(), 0)?
+    assert(queue.get().failed().unwrap().is_empty())?
+    queue.get().expect_pushed<Flaky>(|f| f.id == 1)
+}
+
+test "a job out of attempts is kept as failed, and can be retried or forgotten" {
+    let clock = Clock.manual(0)
+    let client = flaky_app(clock.clone(), 100)
+    let queue = client.resolve<Queue>().unwrap()
+    let _ = queue.get().push(&Flaky { id: 1 })?
+    for _ in 0..3 {
+        assert_eq(client.work_jobs(), 1)?
+        clock.advance(20000)
+    }
+    assert_eq(client.work_jobs(), 0)?
+    let failed = queue.get().failed().unwrap()
+    assert_eq(failed.len(), 1)?
+    assert_eq(failed[0].attempts, 3)?
+    assert_eq(failed[0].last_error.as_str(), "flaky")?
+    // The key of a failed job is free again.
+    assert(queue.get().push(&Flaky { id: 1 })?.is_some())?
+    assert(queue.get().retry(failed[0].id.as_str()).unwrap())?
+    assert_eq(queue.get().pending("default").unwrap(), 2)?
+    assert_eq(client.work_jobs(), 2)?
+    for _ in 0..2 {
+        clock.advance(20000)
+        let _ = client.work_jobs()
+    }
+    let failed = queue.get().failed().unwrap()
+    assert_eq(failed.len(), 2)?
+    assert(queue.get().forget(failed[0].id.as_str()).unwrap())?
+    assert_eq(queue.get().failed().unwrap().len(), 1)?
+}
+
+test "a unique job is not queued twice while it waits" {
+    let queue = Queue.memory(Clock.manual(0))
+    assert(queue.push(&Flaky { id: 7 })?.is_some())?
+    assert(queue.push(&Flaky { id: 7 })?.is_none())?
+    assert(queue.push(&Flaky { id: 8 })?.is_some())?
+}
+
+test "a job whose worker died runs again after its lease, and only the last attempt may finish it" {
+    let store = MemoryJobStore.new()
+    let _ = store.push(&JobRecord.new("default", "K", "", 5, 0)).unwrap()
+    let first = store.reserve("default", 0, 1000).unwrap().unwrap()
+    assert(store.reserve("default", 999, 1000).unwrap().is_none())?
+    let second = store.reserve("default", 1000, 1000).unwrap().unwrap()
+    assert_eq(second.attempts, 2)?
+    assert(!store.complete(first.id.as_str(), first.attempts).unwrap())?
+    assert(store.complete(second.id.as_str(), second.attempts).unwrap())?
+}
+
+test "a job whose process stopped on its last attempt is failed without running" {
+    let clock = Clock.manual(0)
+    let store = MemoryJobStore.new()
+    let _ = store.push(&JobRecord.new("default", "k", "", 1, 0)).unwrap()
+    // A worker takes the only attempt and dies.
+    let _ = store.reserve("default", 0, 1000).unwrap()
+    clock.advance(1000)
+    let queue = Queue.new(store, clock.clone())
+    queue.register_raw("k", JobOptions.new().attempts(1), |_p: str, _c: &JobContext|: Result<(), Error> {
+        panic("must not run")
+    })
+    assert_eq(queue.work_off(), 1)?
+    assert_eq(queue.failed().unwrap().len(), 1)?
+}
+
+test "a queued mail is delivered by a worker with the application's mailer" {
+    let app = App.new().mailer(Mailer.memory("shop@example.com"))
+    let client = TestClient.new(app)
+    let mailer = client.resolve<Mailer>().unwrap()
+    mailer.get().send_later(&Email.new("ada@example.com", "Hi").text("x"))?
+    assert(mailer.get().sent().is_empty())?
+    assert_eq(client.work_jobs(), 1)?
+    mailer.get().expect_sent(|m| m.from.as_str() == "shop@example.com" && m.subject.as_str() == "Hi")
+}
+
+test "workers started on the queue run jobs and stop drains them" {
+    let queue = Shared.new(Queue.memory(Clock.system()))
+    let done = Channel<u8>.bounded(8)
+    let out = done.clone()
+    queue.get().register_raw("k", JobOptions.new(), |_p: str, _c: &JobContext|: Result<(), Error> {
+            let _ = out.send(1)
+            Result.Ok(())
+        })
+    queue.get().concurrency("default", 2)
+    for _ in 0..3 {
+        let _ = queue.get().push_raw("k", JobOptions.new(), "", Duration.from_millis(0), "")?
+    }
+    start_workers(queue.clone(), Option.None)
+    for _ in 0..3 {
+        assert_eq(done.recv(), Option.Some(1))?
+    }
+    queue.get().stop(Duration.from_secs(10))
+    assert_eq(queue.get().pending("default").unwrap(), 0)?
+}
+
+priv fn read_command(conn: &mut net.TcpStream, pending: &mut List<u8>): Option<String> {
+    loop {
+        match parse_command(&*pending) {
+            Option.Some(found) => {
+                let (text, used) = found
+                let mut rest = List<u8>.new()
+                rest.extend_from_slice(pending[used..pending.len()])
+                *pending = rest
+                return Option.Some(text)
+            }
+            Option.None => {}
+        }
+        match conn.read(pending, 4096) {
+            Result.Ok(0) => return Option.None,
+            Result.Ok(_) => {}
+            Result.Err(_) => return Option.None,
+        }
+    }
+}
+
+priv fn header(bytes: &List<u8>, at: &mut usize, kind: u8): Option<usize> {
+    if *at >= bytes.len() || bytes[*at] != kind {
+        return Option.None
+    }
+    let mut i = *at + 1
+    let mut n: usize = 0
+    while i < bytes.len() && bytes[i] != 13 {
+        n = n * 10 + (bytes[i] - 48) as usize
+        i = i + 1
+    }
+    if i + 1 >= bytes.len() {
+        return Option.None
+    }
+    *at = i + 2
+    Option.Some(n)
+}
+
+priv fn parse_command(bytes: &List<u8>): Option<(String, usize)> {
+    let mut at: usize = 0
+    let count = header(bytes, &mut at, 42)?
+    let mut parts = List<String>.new()
+    for _ in 0..count {
+        let length = header(bytes, &mut at, 36)?
+        if at + length + 2 > bytes.len() {
+            return Option.None
+        }
+        parts.push(String.from_utf8_lossy(bytes[at..at + length]))
+        at = at + length + 2
+    }
+    Option.Some((parts.join(" "), at))
+}
+
+// A scripted Redis: one connection, one reply per command read, the commands collected.
+fn serve(listener: &net.TcpListener, replies: &List<String>, seen: &Mutex<List<String>>) {
+    let (conn, _) = listener.accept().unwrap()
+    let mut conn = conn
+    let mut pending = List<u8>.new()
+    for reply in replies.iter() {
+        match read_command(&mut conn, &mut pending) {
+            Option.Some(text) => seen.lock(|list| { list.push(text.clone()) }),
+            Option.None => break,
+        }
+        let bytes = reply.to_utf8()
+        let _ = conn.write_all(bytes[0..bytes.len()])
+    }
+    let mut scratch = List<u8>.new()
+    loop {
+        match conn.read(&mut scratch, 1024) {
+            Result.Ok(0) => break,
+            Result.Ok(_) => {}
+            Result.Err(_) => break,
+        }
+    }
+}
+
+priv fn scripted<F: Fn(redis.Config)>(replies: List<String>, body: F): List<String> {
+    let listener = net.TcpListener.bind("127.0.0.1:0").unwrap()
+    let mut config = redis.Config.new()
+    config.host = "127.0.0.1".to_string()
+    config.port = listener.local_addr().unwrap().port()
+    config.io_timeout = Option.Some(Duration.from_secs(5))
+    let seen = Mutex.new(List<String>.new())
+    task.scope(|s| {
+        s.spawn(|| { serve(&listener, &replies, &seen) })
+        body(config.clone())
+    })
+    seen.lock(|list|: List<String> { (*list).clone() })
+}
+
+priv fn bulk(text: str): String {
+    format("${}\r\n{}\r\n", text.len(), text)
+}
+
+test "the redis job store sends its scripts and reads a reserved job back" {
+    let record = JobRecord.new("mail", "K", "{{\"a\":1}}", 3, 5)
+    let data = json.to_string(&record)?
+    let replies = [
+        "%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n".to_string(),
+        ":1\r\n".to_string(),
+        format("*3\r\n{}:2\r\n{}", bulk(data.as_str()), bulk("")),
+        ":4\r\n".to_string(),
+    ].to_list()
+    let seen = scripted(replies, |config: redis.Config| {
+        let store = RedisJobStore.new(config, "j:")
+        assert(store.push(&record).unwrap())
+        let got = store.reserve("mail", 10, 100).unwrap().unwrap()
+        assert_eq(got.payload.as_str(), "{{\"a\":1}}")
+        assert_eq(got.attempts, 2)
+        assert_eq(store.pending("mail").unwrap(), 4)
+    })
+    assert_eq(seen.len(), 4)?
+    assert(seen[1].starts_with("EVALSHA "), "{}", seen[1])?
+    assert(seen[2].contains(" 1 j:queue:mail 10 110 j:job:"), "{}", seen[2])?
+    assert_eq(seen[3].as_str(), "ZCARD j:queue:mail")?
+}
+
+test "a stored payload that does not decode fails the job and never panics" {
+    let clock = Clock.manual(0)
+    let queue = Queue.memory(clock)
+    queue.register<Flaky>()
+    for payload in ["", "é", "{{\"id\":18446744073709551616}}", "{{\"id\":\"\u{1F980}\"}}", "{{"] {
+        let _ = queue.push_raw(Flaky.name, JobOptions.new().attempts(1), payload, Duration.from_millis(0), "é").unwrap()
+        assert_eq(queue.work_off(), 1)?
+    }
+    let _ = queue.push_raw("é-unknown", JobOptions.new(), "é", Duration.from_millis(0), "").unwrap()
+    assert_eq(queue.work_off(), 1)?
+    // The unknown kind is not a failure: it waits.
+    assert_eq(queue.failed().unwrap().len(), 5)?
+    assert_eq(queue.pending("default").unwrap(), 1)?
+}
+
+test "a job of a kind this worker does not know waits for one that does, keeping its attempts" {
+    let clock = Clock.manual(0)
+    let store = MemoryJobStore.new()
+    let queue = Queue.new<MemoryJobStore>(store, clock.clone())
+    // An old worker: it serves the queue with the kinds it has.
+    queue.register<Flaky>()
+    let _ = queue.push_raw("newer", JobOptions.new().attempts(2), "x", Duration.from_millis(0), "").unwrap()
+    for _ in 0..5 {
+        assert_eq(queue.work_off(), 1)?
+        assert_eq(queue.work_off(), 0)?
+        clock.advance(60000)
+    }
+    assert(queue.failed().unwrap().is_empty())?
+    let ran = Shared.new(AtomicI64.new(0))
+    let seen = ran.clone()
+    queue.register_raw("newer", JobOptions.new(), |_p: str, c: &JobContext|: Result<(), Error> {
+        let _ = seen.get().fetch_add(c.attempt as i64)
+        Result.Ok(())
+    })
+    assert_eq(queue.work_off(), 1)?
+    assert_eq(ran.get().load(), 1)?
+}
+
+test "the redis job store reports the attempts of a failed job" {
+    let record = JobRecord.new("mail", "K", "{{}}", 3, 5)
+    let data = json.to_string(&record)?
+    let replies = [
+        "%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n".to_string(),
+        format("*1\r\n{}", bulk(record.id.as_str())),
+        format("*3\r\n{}{}{}", bulk(data.as_str()), bulk("boom"), bulk("3")),
+    ].to_list()
+    let seen = scripted(replies, |config: redis.Config| {
+        let failed = RedisJobStore.new(config, "j:").failed().unwrap()
+        assert_eq(failed.len(), 1)
+        assert_eq(failed[0].attempts, 3)
+        assert_eq(failed[0].last_error.as_str(), "boom")
+    })
+    assert(seen[2].starts_with("HMGET j:job:"), "{}", seen[2])?
+    assert(seen[2].ends_with("data error attempts"), "{}", seen[2])?
+}
+
+test "redis replies of the wrong shape or with non-ASCII data are errors or nothing" {
+    let hello = "%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n".to_string()
+    for (reply, expected) in [
+        ("*1\r\n:1\r\n".to_string(), "none"),
+        ("*0\r\n".to_string(), "none"),
+        (":18\r\n".to_string(), "none"),
+        (format("*3\r\n{}:-1\r\n{}", bulk("é"), bulk("é")), "error"),
+    ] {
+        let seen = scripted([hello.clone(), reply.clone()].to_list(), |config: redis.Config| {
+            let got = RedisJobStore.new(config, "é:").reserve("é", 9223372036854000000, 1000)
+            match got {
+                Result.Ok(found) => assert(found.is_none() && expected == "none"),
+                Result.Err(_) => assert_eq(expected, "error"),
+            }
+        })
+        assert_eq(seen.len(), 2)?
+    }
+}

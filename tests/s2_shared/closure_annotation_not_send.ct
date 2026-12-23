@@ -9,8 +9,7 @@ fn run(f: FnOnce(): i32): i32 {
 }
 
 fn main() {
-    let n = 5
-    let kept = || n + 1
+    let kept = || 1
     let a = task.spawn(kept).join()
     let b = run(|| 1)
 }

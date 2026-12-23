@@ -57,17 +57,18 @@ reactor is three things:
 * **The event facility**, provided by the compiler's task runtime (`crates/carrot_codegen/src/taskrt/`):
   * Linux: `epoll`, with an `eventfd` in the set as the wakeup token.
   * macOS: `kqueue`, with an `EVFILT_USER` event as the wakeup token.
-  * Windows: an I/O completion port carries finished helper calls, Winsock `WSAPoll` reports socket readiness, and a
-    loopback UDP datagram wakes the poll. The datagram is sent from a second socket, because Winsock serializes the
-    socket a thread is polling or receiving on, so the polled socket cannot also be the sender. (A fully overlapped,
-    per-operation I/O path for Windows is a later refinement; the socket layer is readiness-based, so it waits the
-    same way on every platform.)
+  * Windows: one I/O completion port carries everything. A socket wait is an `IOCTL_AFD_POLL` request on the Winsock
+    driver (`\Device\Afd`, on the socket's base handle), which completes a packet on the port when the socket is
+    ready, so readiness works as on the other systems. Finished helper calls, and a packet with its own key as the
+    wakeup token, are posted to the same port. The reactor takes up to 128 packets in one
+    `GetQueuedCompletionStatusEx`. Pending polls are kept in a hash table by socket, so there is no limit on how many
+    waits are pending, and giving one up cancels its request (`NtCancelIoFileEx`).
 * **The reactor thread**, a Carrot thread started with `__thread_start`. It waits for events or the nearest deadline,
   claims each fired wait exactly once, wakes the waiting task or thread, and repeats. It is not a worker: the tasks it
   wakes run on the scheduler's workers.
-* **The timer list**, sorted by deadline, and its lock. A new timer and a new descriptor registration each wake the
-  reactor so it recomputes its wait: `epoll` and `kqueue` take a new set when one is added, but `WSAPoll` keeps
-  waiting on the set it was given.
+* **The timer list**, sorted by deadline, and its lock. A new timer is placed by searching from the latest deadline,
+  where it usually belongs, and wakes the reactor only when it is the earliest one, so the reactor shortens its wait. A
+  new descriptor registration does not wake it: each facility reports events of a registration made while it waits.
 
 A **wait record** (`Wait`) is allocated on the waiting task's stack. The runtime reads two fields of it by fixed
 offset: the first word is the result-list link and the field at offset 24 is the event kind (1 ready, 2 completed).
@@ -80,9 +81,13 @@ The reactor primitives are `__io_new`, `__io_watch`, `__io_unwatch`, `__io_poll`
 `__io_global_set`, `__pool_submit`, and `__pool_submit_raw` (`spec/tasks.md`, TK2; the names are
 `crates/carrot_tir/src/ops.rs`). They are linked in only when used, like the rest of the task runtime.
 
-A wait is registered under the scheduler's state lock and then parks through `waiter_block` (`spec/channels.md`,
-CH10), which is the same mechanism a channel uses. A notification cannot be lost: the waker takes the state lock
-before it notifies, and the waiting task holds it from registration to parking.
+A wait is registered first and then parks through `waiter_block` (`spec/channels.md`, CH10), which is the same
+mechanism a channel uses. A notification cannot be lost: the waker takes the scheduler's state lock, marks the waiter
+notified, and a waiter that is notified before it parks does not park. A deadline is added after the registration, and
+not at all if the event has claimed the wait by then.
+
+`std.net` waits only after its own operation returned `EAGAIN`, so it registers without probing the socket first or
+after the wake, and retries the operation: a wait costs one registration.
 
 ## IO3. The file I/O helper pool (decision, issue #224)
 
@@ -185,13 +190,19 @@ program), `s2_io/unit/src/blocking_identifier`, `s2_io/blocking_outside_extern`,
 
 ```
 struct SocketAddr                            // an IPv4 address and a port; parse, to_text, ip, port, octets
-struct TcpListener { fn bind(str), accept(): (TcpStream, SocketAddr), local_addr(), close() }
+struct TcpListener { fn bind(str), bind_with_backlog(str, usize), accept(): (TcpStream, SocketAddr), local_addr(), close() }
 struct TcpStream { fn connect(str), connect_timeout(str, Duration), read, write, peer_addr, local_addr, set_read_timeout,
                     set_write_timeout, set_nodelay, shutdown_read, shutdown_write, close }
 struct UdpSocket { fn bind(str), recv_from(): (usize, SocketAddr), send_to, local_addr, set_read_timeout, close }
 fn lookup_host(host: str, port: u16): Result<List<SocketAddr>, IoError>
 ```
 
+* A listener's queue of connections not yet accepted is the longest the system allows, so a burst of clients is not
+  refused: `SOMAXCONN` on Linux and macOS, which cut it to `somaxconn`, and `SOMAXCONN_HINT(65535)` on Windows, where
+  a plain `SOMAXCONN` queues only about 200. `bind_with_backlog` asks for a given length.
+  Test: `s2_io/unit/src/listen_backlog`.
+* Any number of waits can be pending at once, and a wait that timed out leaves the socket ready to be waited on again.
+  Test: `s2_io/unit/src/many_waits`.
 * An address is `host:port`, split at the first `:`. The host part is a name or a dotted quad; `bind` with an empty
   host binds the wildcard address. The port is a decimal number from 0 to 65535. Port 0 asks the system for a free
   port, which `local_addr` reports; the conformance tests use it so they never collide with another process.
@@ -277,8 +288,8 @@ Tests: `std/src/time.ct` (`sleep parks the task`, `sleep lasts at least the requ
   large file is copied through the caller's buffer as the stages read it. Only `fs.copy_file` asks the system to copy
   (`copy_file_range` on Linux, `fcopyfile` on macOS) in the standard library.
   The official [zerocopy package](zerocopy.md) provides explicit native file-to-socket transfers.
-* **Windows' readiness path is `WSAPoll`**, not overlapped completion per operation (IO2); the completion port is used
-  for the helper calls and the wakeup.
+* **Windows' readiness path is a poll of the Winsock driver** (IO2), not an overlapped receive or send per
+  operation: the socket layer is readiness-based, so it waits the same way on every platform.
 
 ## IO9. A public readiness wait on a raw descriptor (decision, issue #1356)
 
@@ -358,7 +369,7 @@ Per platform:
 * **macOS** registers one `kqueue` filter for `Readable` or `Writable`. `kqueue` has one filter per direction, and a
   wait record reported by two filters would be woken twice, so `Interest.Both` runs a blocking `poll` on the helper
   pool (IO3) instead: the task still parks, but a helper thread is held for the length of the wait.
-* **Windows** polls sockets with `WSAPoll` (IO2), which cannot wait on other handles. `wait_ready` takes a socket and
+* **Windows** polls sockets through the Winsock driver (IO2), which cannot wait on other handles. `wait_ready` takes a socket and
   reports anything else (a file, a pipe, a console, an invalid value) as `IoErrorKind.Unsupported` with
   `os_code() == Option.Some(WSAENOTSOCK)`; `set_nonblocking` does the same, because `ioctlsocket` only takes a socket.
   Other handles keep using `blocking` extern functions (IO4). Waiting on them through the completion port belongs with

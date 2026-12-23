@@ -7,6 +7,9 @@ Use `url` to construct and validate an address, then choose a client or protocol
 actually need to talk to. `http` is the starting point for ordinary requests and responses. Use `websocket` for
 a bidirectional socket, `grpc` for a protobuf RPC service, and `quic` when you specifically need QUIC or HTTP/3.
 
+For a web application with routing, validation, sessions, and OpenAPI on top of `http`, see the
+[Turnip web framework](/packages/turnip/).
+
 ## Build a request URL
 
 Set query values with the URL API so values are encoded independently of the address. This example does not make
@@ -41,12 +44,174 @@ Pass the resulting address to your client rather than inserting user input into 
 - [`browser`](/api/browser/index.html) — call explicitly registered JavaScript capabilities from a
   `wasm32-browser` program. It is not a native socket or process API.
 
+## Serve HTTP
+
+`http.Server` serves HTTP/1.1, and HTTPS when `ServerConfig.tls` is set, to any `Handler`. A handler answers a whole
+request by default. It can ask for the body to be streamed to it, and it can answer with a `BodySource` that is sent as
+it is produced, which is how server-sent events work:
+
+```carrot
+use http
+use http.{
+    BodyMode,
+    Handler,
+    HttpError,
+    RequestBody,
+    Router,
+    Server,
+    ServerConfig,
+    ServerRequest,
+    ServerResponse,
+}
+
+struct Upload {}
+
+Upload : Handler {
+    fn handle(&self, _req: ServerRequest): Result<ServerResponse, HttpError> {
+        Result.Ok(ServerResponse.empty(405))
+    }
+
+    fn body_mode(&self, _req: &ServerRequest): BodyMode {
+        BodyMode.Streamed(104857600)
+    }
+
+    fn handle_body(&self, _req: ServerRequest, body: &mut RequestBody): Result<ServerResponse, HttpError> {
+        let mut chunk = List<u8>.new()
+        let mut total: usize = 0
+        loop {
+            chunk.clear()
+            let n = body.read_chunk(&mut chunk, 65536)?
+            if n == 0 {
+                break
+            }
+            total = total + n
+        }
+        Result.Ok(ServerResponse.ok(format("received {total} bytes").as_str()))
+    }
+}
+
+struct Events {
+    left: u32,
+}
+
+Events : http.BodySource {
+    fn next(&mut self, out: &mut List<u8>): Result<bool, HttpError> {
+        out.extend_from_slice("data: tick\n\n".as_bytes())
+        self.left = self.left - 1
+        Result.Ok(self.left > 0)
+    }
+}
+
+struct Ticks {}
+
+Ticks : Handler {
+    fn handle(&self, _req: ServerRequest): Result<ServerResponse, HttpError> {
+        Result.Ok(ServerResponse.stream(200, "text/event-stream", Events { left: 3 }))
+    }
+}
+
+fn main(): Result<()> {
+    let mut router = Router.new()
+    router.post("/upload", Upload {})
+    router.get("/events", Ticks {})
+    let config = ServerConfig.new().max_connections(1000)
+    let server = Server.with_config("127.0.0.1:0", config)?
+    let shutdown = server.shutdown_handle()
+    shutdown.shutdown()
+    server.serve(router)?
+    Result.Ok(())
+}
+```
+
+Every wait and size has a limit in `ServerConfig`. A panic in a handler ends the process, so return `Result.Err` for
+failures.
+
+### HTTP/2
+
+`http2(true)` serves HTTP/2 on the same port, behind the same handlers, to clients that start with its preface (prior
+knowledge). Every other client gets HTTP/1.1. Over TLS, `tls_http2` offers `h2` and `http/1.1` by ALPN:
+
+```carrot
+use http.{Handler, Http2Limits, HttpError, Server, ServerConfig, ServerRequest, ServerResponse}
+use tls
+
+struct Hello {}
+
+Hello : Handler {
+    fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
+        Result.Ok(ServerResponse.ok(format("hello over {:?}", req.http_version()).as_str()))
+    }
+}
+
+fn secure(certificate: str, key: str): Result<()> {
+    let identity = tls.ServerConfig.from_pem(certificate, key)?
+    let mut limits = Http2Limits.new()
+    limits.max_concurrent_streams = 32
+    let config = ServerConfig.new().tls_http2(identity)?.http2_limits(limits)
+    Server.with_config("0.0.0.0:8443", config)?.serve(Hello {})?
+    Result.Ok(())
+}
+
+fn main(): Result<()> {
+    let server = Server.with_config("127.0.0.1:0", ServerConfig.new().http2(true))?
+    let shutdown = server.shutdown_handle()
+    shutdown.shutdown()
+    server.serve(Hello {})?
+    Result.Ok(())
+}
+```
+
+Request and response bodies are flow controlled, so a streaming source runs no faster than its client reads. There is
+no connection upgrade over HTTP/2: a `101` response becomes `501`.
+
+## Serve a WebSocket
+
+`websocket.upgrade` turns a request into the response that opens a WebSocket on the same server. `split` gives a
+receiving half and a sending half that two tasks can use:
+
+```carrot
+use http.{Handler, HttpError, Server, ServerRequest, ServerResponse}
+use websocket
+use websocket.{Message, WebSocket, WsConfig}
+
+struct Chat {}
+
+Chat : Handler {
+    fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
+        let upgraded = websocket.upgrade(&req, WsConfig.default(), |socket: WebSocket| echo(socket))
+        match upgraded {
+            Result.Ok(response) => Result.Ok(response),
+            Result.Err(_) => Result.Ok(ServerResponse.error(400, "expected a websocket request")),
+        }
+    }
+}
+
+fn echo(socket: WebSocket) {
+    let (mut receiver, mut sender) = socket.split()
+    while let Result.Ok(message) = receiver.recv() {
+        if let Message.Text(text) = message {
+            if sender.send_text(text.as_str()).is_err() {
+                break
+            }
+        }
+    }
+}
+
+fn main(): Result<()> {
+    let server = Server.bind("127.0.0.1:0")?
+    server.shutdown_handle().shutdown()
+    server.serve(Chat {})?
+    Result.Ok(())
+}
+```
+
 ## Secure transport and authentication
 
 - [`tls`](/api/tls/index.html) — protect native connections using the platform TLS stack. Check the package API and
   target documentation for the required system libraries.
-- [`crypto`](/api/crypto/index.html) — use established cryptographic operations such as hashing and message
-  authentication through packaged APIs rather than implementing them in application code.
+- [`crypto`](/api/crypto/index.html) — use established cryptographic operations such as hashing, message
+  authentication, and password storage (`crypto.password`: Argon2id, scrypt, bcrypt) through packaged APIs rather than
+  implementing them in application code. The package is an experiment and has had no security audit.
 - [`x509`](/api/x509/index.html) — read certificates and keys, and validate certificate paths for integrations that
   handle X.509 data.
 - [`jwt`](/api/jwt/index.html) — work with signed tokens and keys. Apply your application's issuer, audience, and

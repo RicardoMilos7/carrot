@@ -47,7 +47,8 @@ is object-safe, and `any Store<i32>` fixes `T = i32`.
 The vtable contains one slot for every method of `I`, including default methods, followed by the methods of every
 interface `I requires` (transitively), deduplicated by name. `any I` therefore satisfies `I` and every interface `I`
 requires, so the methods reached through `requires` can be called through the box and `any I` can be passed where a
-bound `J` is expected when `I requires J`.
+bound `J` is expected when `I requires J`. That includes the markers: `any I` is `Send` or `Sync` when `I` requires
+it (`spec/shared.md`, SH4).
 
 ## AN3: Boxing is implicit where an expected type is known
 

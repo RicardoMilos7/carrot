@@ -1,0 +1,14 @@
+{% extends "layout.html" %}
+{% block body %}
+<h1>Sign up</h1>
+<form method="post" action="{{ url_for("accounts.signup") }}">
+  {{ csrf_field }}
+  <label>Name <input name="username" value="{{ old.username }}" autocomplete="username"></label>
+  {% if errors.username %}<p class="error">{{ errors.username }}</p>{% endif %}
+  <label>Password <input name="password" type="password" autocomplete="new-password"></label>
+  {% if errors.password %}<p class="error">{{ errors.password }}</p>{% endif %}
+  <label>Password again <input name="confirm" type="password" autocomplete="new-password"></label>
+  {% if errors.confirm %}<p class="error">{{ errors.confirm }}</p>{% endif %}
+  <button>Create account</button>
+</form>
+{% endblock %}

@@ -1,0 +1,240 @@
+// The names `turnip new` and `turnip make` turn a word into: files, types, plurals, and route prefixes.
+
+// Words that cannot name a module or a type.
+priv const RESERVED: [str; 52] = [
+    "as",
+    "async",
+    "await",
+    "break",
+    "c",
+    "const",
+    "continue",
+    "crate",
+    "else",
+    "enum",
+    "error",
+    "extern",
+    "false",
+    "fn",
+    "for",
+    "if",
+    "impl",
+    "in",
+    "interface",
+    "let",
+    "loop",
+    "match",
+    "mod",
+    "move",
+    "mut",
+    "own",
+    "priv",
+    "pub",
+    "return",
+    "self",
+    "static",
+    "struct",
+    "super",
+    "test",
+    "trait",
+    "true",
+    "type",
+    "unsafe",
+    "use",
+    "where",
+    "while",
+    "main",
+    "std",
+    "turnip",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "path",
+    "query",
+    "config",
+]
+
+priv fn is_reserved(word: str): bool {
+    for reserved in RESERVED {
+        if reserved == word {
+            return true
+        }
+    }
+    false
+}
+
+/// A name in the forms generated code needs.
+struct Name : Clone {
+    /// `user_profile`: the module and the file.
+    snake: String,
+    /// `UserProfile`: the type.
+    pascal: String,
+    /// `user_profiles`: the collection.
+    plural: String,
+    /// `UserProfiles`.
+    plural_pascal: String,
+}
+
+// The words of `userProfile`, `user_profile`, `user-profile`, or `HTTPServer`, in lower case.
+priv fn words(text: str): List<String> {
+    let chars = text.chars().to_list()
+    let mut out = List<String>.new()
+    let mut current = String.new()
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c == '_' || c == '-' {
+            if current.len() > 0 {
+                out.push(current.clone())
+                current.clear()
+            }
+            continue
+        }
+        if c >= 'A' && c <= 'Z' && current.len() > 0 {
+            let after_lower = !(chars[i - 1] >= 'A' && chars[i - 1] <= 'Z')
+            let ends_acronym = i + 1 < chars.len() && chars[i + 1] >= 'a' && chars[i + 1] <= 'z'
+            if after_lower || ends_acronym {
+                out.push(current.clone())
+                current.clear()
+            }
+        }
+        current.push_str(c.to_string().to_lowercase().as_str())
+    }
+    if current.len() > 0 {
+        out.push(current)
+    }
+    out
+}
+
+priv fn capitalized(word: str): String {
+    format("{}{}", word[0..1].to_uppercase(), word[1..word.len()])
+}
+
+priv fn pascal_of(parts: &List<String>): String {
+    let mut out = String.new()
+    for part in parts.iter() {
+        out.push_str(capitalized(part.as_str()).as_str())
+    }
+    out
+}
+
+/// The plural of an English word, for the common endings.
+fn plural_of(word: str): String {
+    let vowel_before_y = word.len() > 1 && "aeiou".contains(word[word.len() - 2..word.len() - 1]) && word.ends_with("y")
+    if word.ends_with("y") && word.len() > 1 && !vowel_before_y {
+        return format("{}ies", word[0..word.len() - 1])
+    }
+    for ending in ["s", "x", "z", "ch", "sh"] {
+        if word.ends_with(ending) {
+            return format("{}es", word)
+        }
+    }
+    format("{}s", word)
+}
+
+// Whether a word already names a collection, so `make controller Users` stays `Users`.
+priv fn is_plural(word: str): bool {
+    if word.len() < 3 || !word.ends_with("s") {
+        return false
+    }
+    !(
+        word.ends_with("ss")
+            || word.ends_with("us")
+            || word.ends_with("is")
+            || word.ends_with("alias")
+            || word.ends_with("atlas")
+            || word.ends_with("lens")
+            || word.ends_with("gas")
+    )
+}
+
+/// Whether `text` can name a new package: a lower case identifier with `_`, not a reserved word.
+fn package_name_problem(text: str): Option<String> {
+    let bytes = text.as_bytes()
+    if bytes.len() == 0 || !(bytes[0] >= 97 && bytes[0] <= 122) {
+        return Option.Some("a name starts with a lower case ASCII letter".to_string())
+    }
+    for b in bytes {
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) {
+            return Option.Some("a name has only lower case letters, digits, and `_`".to_string())
+        }
+    }
+    if is_reserved(text) {
+        return Option.Some(format("`{}` is a reserved word", text))
+    }
+    Option.None
+}
+
+/// Reads `text` as the name of a `kind` (`controller`, `service`, ...). A trailing word that repeats the kind is
+/// dropped (`UserService` for a service is `user`), and a controller's name is its plural.
+fn parse_name(text: str, kind: str): Result<Name, String> {
+    for b in text.as_bytes() {
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 45) {
+            return Result.Err(format("`{}`: a name has only ASCII letters, digits, `_`, and `-`", text))
+        }
+    }
+    let mut parts = words(text)
+    let repeated = parts.len() > 1 && parts[parts.len() - 1] == kind.to_string()
+    if repeated {
+        let _ = parts.pop()
+    }
+    if parts.len() == 0 || !(parts[0].as_bytes()[0] >= 97 && parts[0].as_bytes()[0] <= 122) {
+        return Result.Err(format("`{}`: a name starts with a letter", text))
+    }
+    let last = parts[parts.len() - 1].clone()
+    let singular_parts = parts.clone()
+    let mut plural_parts = parts
+    let plural_last = if kind == "controller" && is_plural(last.as_str()) { last } else { plural_of(last.as_str()) }
+    plural_parts[plural_parts.len() - 1] = plural_last
+    let snake = singular_parts.join("_")
+    let plural = plural_parts.join("_")
+    let module = if kind == "controller" { plural.as_str() } else { snake.as_str() }
+    if is_reserved(module) {
+        return Result.Err(format("`{}` is a reserved word; choose another name", module))
+    }
+    Result.Ok(Name {
+        pascal: pascal_of(&singular_parts),
+        plural_pascal: pascal_of(&plural_parts),
+        snake,
+        plural,
+    })
+}
+
+test "a name is read in any case" {
+    for text in ["UserProfile", "user_profile", "user-profile", "userProfile"] {
+        let name = parse_name(text, "service").unwrap()
+        assert_eq(name.snake.as_str(), "user_profile")?
+        assert_eq(name.pascal.as_str(), "UserProfile")?
+        assert_eq(name.plural.as_str(), "user_profiles")?
+        assert_eq(name.plural_pascal.as_str(), "UserProfiles")?
+    }
+    assert_eq(parse_name("HTTPServer", "service").unwrap().snake.as_str(), "http_server")?
+}
+
+test "plurals follow the usual endings" {
+    assert_eq(plural_of("category").as_str(), "categories")?
+    assert_eq(plural_of("day").as_str(), "days")?
+    assert_eq(plural_of("box").as_str(), "boxes")?
+    assert_eq(plural_of("class").as_str(), "classes")?
+    assert_eq(plural_of("status").as_str(), "statuses")?
+    assert_eq(plural_of("user").as_str(), "users")?
+}
+
+test "a kind suffix is dropped and a plural controller stays" {
+    assert_eq(parse_name("UserService", "service").unwrap().pascal.as_str(), "User")?
+    assert_eq(parse_name("Users", "controller").unwrap().plural_pascal.as_str(), "Users")?
+    assert_eq(parse_name("User", "controller").unwrap().plural_pascal.as_str(), "Users")?
+    assert_eq(parse_name("Status", "controller").unwrap().plural_pascal.as_str(), "Statuses")?
+}
+
+test "names that would not compile are refused" {
+    assert(parse_name("2fa", "service").is_err())?
+    assert(parse_name("a/b", "service").is_err())?
+    assert(parse_name("static", "service").is_err())?
+    assert(parse_name("", "service").is_err())?
+    assert(package_name_problem("shop_api").is_none())?
+    assert(package_name_problem("Shop").is_some())?
+    assert(package_name_problem("9x").is_some())?
+    assert(package_name_problem("main").is_some())?
+}

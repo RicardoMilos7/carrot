@@ -421,6 +421,9 @@ pub(crate) struct Globals {
     pub(crate) annotations: Vec<crate::annotations::AnnotationInfo>,
     /// Every annotation written on a declaration, with the hidden constant that holds its value (RFL17).
     pub(crate) annotation_uses: Vec<crate::annotations::AnnotationUse>,
+    /// Per `has` or `get` on a value read at run time: the annotation, how many uses were declared when the query was
+    /// checked, and the layer (the last package then added) whose round checked it.
+    pub(crate) value_queries: std::cell::RefCell<Vec<(usize, usize, usize)>>,
     /// Every module of the embedded `std` package, where the compiler finds the iterator protocol's names.
     pub(crate) std_modules: Vec<usize>,
     /// The `std.Iterator<T>` and `std.Iterable<T>` interfaces, when the standard library declares them.
@@ -529,6 +532,8 @@ pub(crate) struct Globals {
     /// The types whose `Send`/`Sync` is being decided right now. A recursive type reached again through an impl
     /// block's `where` clause (`List<Value>: Send where Value: Send`) is assumed to hold, as in the field walk.
     pub(crate) marker_active: RefCell<Vec<(Ty, bool)>>,
+    /// What is known while the outermost question of `marker_active` is being answered.
+    pub(crate) marker_memo: crate::markers::MarkerMemo,
     /// The types whose derived `Eq`/`Ord`/`Hash`/`Default` property is being decided right now, so a recursive type
     /// (`Node` holding `List<Node>`) reached again through a field or a `where` clause terminates (issue #1190).
     pub(crate) derive_active: RefCell<Vec<(Ty, DeriveQuery)>>,

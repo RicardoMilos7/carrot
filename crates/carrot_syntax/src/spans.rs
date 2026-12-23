@@ -579,6 +579,11 @@ impl Mapper<'_> {
                 }
             }
             ExprKind::Target(name) => self.ident(name),
+            ExprKind::EachArg(each) => {
+                self.ident(&mut each.var);
+                self.expr(&mut each.iter);
+                self.expr(&mut each.value);
+            }
             ExprKind::ReflectLit { ty, name, fields } => {
                 self.expr(ty);
                 self.expr(name);

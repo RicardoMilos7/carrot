@@ -5,7 +5,7 @@ use context.HtmlState
 use environment.Environment
 use errors.TemplateError
 use filters
-use syntax.{ExKind, NodeKind}
+use syntax.{ExKind, NodeKind, Template}
 use value.{Context, Value}
 
 priv struct Run {
@@ -20,7 +20,56 @@ priv struct Run {
 
 /// Renders the template at index `index` of `env` with `ctx`.
 fn run(env: &Environment, index: usize, ctx: &Context): Result<String, TemplateError> {
-    let mut r = Run {
+    let mut r = start(env, ctx)
+    r.template(env, index)?
+    r.finish()
+    Result.Ok(r.out)
+}
+
+// Refuses, before any value is known, a `{{ }}` where the script around it cannot be followed. The walk stops where the
+// context depends on another template or on which branch runs; rendering follows those from the output.
+fn check_contexts(t: &Template): Result<(), TemplateError> {
+    if t.parent.is_some() {
+        return Result.Ok(())
+    }
+    let mut state = HtmlState.new()
+    let _ = check_nodes(t, &t.root, &mut state)?
+    Result.Ok(())
+}
+
+// `false` when the walk has to stop.
+priv fn check_nodes(t: &Template, ids: &List<usize>, state: &mut HtmlState): Result<bool, TemplateError> {
+    for id in ids.iter() {
+        let node = t.nodes[id].clone()
+        if node.kind == NodeKind.Text {
+            state.advance(node.text.as_str())
+        } else if node.kind == NodeKind.Print {
+            if let Option.Some(message) = state.unwritable_script() {
+                return Result.Err(t.error(node.pos, message.as_str()))
+            }
+            let value = Value.Str(String.from("x"))
+            if state.escape(&value).is_err() {
+                return Result.Ok(false)
+            }
+        } else if node.kind == NodeKind.If || node.kind == NodeKind.For {
+            let mut body = (*state).clone()
+            let mut other = (*state).clone()
+            if !check_nodes(t, &node.body, &mut body)? || !check_nodes(t, &node.other, &mut other)? {
+                return Result.Ok(false)
+            }
+            if !body.same_context(&other) {
+                return Result.Ok(false)
+            }
+            *state = body
+        } else if node.kind == NodeKind.Include || node.kind == NodeKind.Block {
+            return Result.Ok(false)
+        }
+    }
+    Result.Ok(true)
+}
+
+priv fn start(env: &Environment, ctx: &Context): Run {
+    Run {
         out: String.new(),
         state: HtmlState.new(),
         vars: ctx.vars.clone(),
@@ -29,11 +78,33 @@ fn run(env: &Environment, index: usize, ctx: &Context): Result<String, TemplateE
         strict: env.strict,
         depth: 0,
     }
-    r.template(env, index)?
-    Result.Ok(r.out)
+}
+
+/// Renders one block of the template at `index` (of the most derived template of its `extends` chain that has it).
+/// `None` when no template of the chain has the block.
+fn run_block(env: &Environment, index: usize, block: str, ctx: &Context): Result<Option<String>, TemplateError> {
+    let mut r = start(env, ctx)
+    let chain = r.chain_of(env, index)?
+    for t in chain.iter() {
+        if let Option.Some(b) = env.templates[t].block(block) {
+            let body = env.templates[t].nodes[b].body.clone()
+            r.chain = chain.clone()
+            r.nodes(env, t, &body)?
+            r.finish()
+            return Result.Ok(Option.Some(r.out.clone()))
+        }
+    }
+    Result.Ok(Option.None)
 }
 
 Run {
+    priv fn finish(&mut self) {
+        if self.html {
+            let tail: str = self.state.finish()
+            self.out.push_str(tail)
+        }
+    }
+
     priv fn fail(&self, env: &Environment, tid: usize, pos: usize, message: str): TemplateError {
         env.templates[tid].error(pos, message)
     }
@@ -46,6 +117,19 @@ Run {
             )
         }
         let saved = self.chain.clone()
+        let chain = self.chain_of(env, index)?
+        let root = chain[chain.len() - 1]
+        self.chain = chain
+        self.depth += 1
+        let nodes = env.templates[root].root.clone()
+        let result = self.nodes(env, root, &nodes)
+        self.depth -= 1
+        self.chain = saved
+        result
+    }
+
+    // The template and what it extends, the most derived first.
+    priv fn chain_of(&self, env: &Environment, index: usize): Result<List<usize>, TemplateError> {
         let mut chain = List<usize>.new()
         chain.push(index)
         loop {
@@ -74,14 +158,7 @@ Run {
                 Option.None => break,
             }
         }
-        let root = chain[chain.len() - 1]
-        self.chain = chain
-        self.depth += 1
-        let nodes = env.templates[root].root.clone()
-        let result = self.nodes(env, root, &nodes)
-        self.depth -= 1
-        self.chain = saved
-        result
+        Result.Ok(chain)
     }
 
     priv fn nodes(&mut self, env: &Environment, tid: usize, ids: &List<usize>): Result<(), TemplateError> {
@@ -96,10 +173,12 @@ Run {
     priv fn node(&mut self, env: &Environment, tid: usize, id: usize): Result<(), TemplateError> {
         let node = env.templates[tid].nodes[id].clone()
         if node.kind == NodeKind.Text {
-            self.out.push_str(node.text.as_str())
             if self.html {
+                let lead: str = self.state.lead(node.text.as_str())
+                self.out.push_str(lead)
                 self.state.advance(node.text.as_str())
             }
+            self.out.push_str(node.text.as_str())
         } else if node.kind == NodeKind.Print {
             let v = self.value(env, tid, node.expr)?
             if self.html {
@@ -234,6 +313,9 @@ Run {
     priv fn need(&self, env: &Environment, tid: usize, id: usize, v: Value): Result<Value, TemplateError> {
         match v {
             Value.Undefined(path) => {
+                if env.allows_missing(path.as_str()) {
+                    return Result.Ok(Value.Str(String.new()))
+                }
                 if self.strict {
                     return Result.Err(
                         self.fail(env, tid, env.templates[tid].exprs[id].pos, "undefined variable `{path}`"),
@@ -358,6 +440,16 @@ Run {
                 items.push(self.value(env, tid, arg)?)
             }
             return Result.Ok(Value.List(items))
+        }
+        if kind == ExKind.Call {
+            let mut args = List<Value>.new()
+            for arg in ex.args.iter() {
+                args.push(self.value(env, tid, arg)?)
+            }
+            return match env.call(ex.name.as_str(), &args) {
+                Result.Ok(v) => Result.Ok(v),
+                Result.Err(message) => Result.Err(self.fail(env, tid, pos, message.as_str())),
+            }
         }
         if kind == ExKind.Test {
             return self.test(env, tid, id)

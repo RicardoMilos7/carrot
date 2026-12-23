@@ -8,12 +8,40 @@
 //! * it declares it with an `unsafe` impl block, which replaces the derived answer: `unsafe Handle: Send { }`. The
 //!   standard library uses this for `Channel<T>`, `Mutex<T>`, and the other types that hold a raw pointer but
 //!   synchronize access to it;
-//! * it has neither: a raw `CPtr<T>`, an `any I`, and every type that holds one.
+//! * it has neither: a raw `CPtr<T>`, an `any I` whose interface does not require the marker, and every type that
+//!   holds one.
 
 use crate::generics::{Bound, Env, Head};
 use crate::globals::{Globals, adt_key};
 use carrot_diag::Code;
 use carrot_tir::{Alloc, Ty};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+/// The answers of one `Send` or `Sync` question's parts. Nothing of it outlives the question, so a library's state
+/// does not keep it.
+#[derive(Default)]
+pub(crate) struct MarkerMemo {
+    answers: RefCell<HashMap<(Ty, bool), Option<String>>>,
+    /// How often an answer assumed that of a question still being answered; such an answer is not kept.
+    assumed: Cell<usize>,
+}
+
+impl MarkerMemo {
+    fn assume(&self) {
+        self.assumed.set(self.assumed.get() + 1);
+    }
+}
+
+impl carrot_ctlib::codec::Encode for MarkerMemo {
+    fn encode(&self, _: &mut carrot_ctlib::codec::Encoder) {}
+}
+
+impl carrot_ctlib::codec::Decode for MarkerMemo {
+    fn decode(_: &mut carrot_ctlib::codec::Decoder) -> carrot_ctlib::codec::DResult<Self> {
+        Ok(MarkerMemo::default())
+    }
+}
 
 impl Globals {
     /// Which marker `iface` is: `Some(false)` for `Send`, `Some(true)` for `Sync`.
@@ -45,11 +73,24 @@ impl Globals {
     pub(crate) fn marker_violation(&self, ty: &Ty, sync: bool, env: &Env) -> Option<String> {
         let entry = (ty.clone(), sync);
         if self.marker_active.borrow().contains(&entry) {
+            self.marker_memo.assume();
             return None;
         }
-        self.marker_active.borrow_mut().push(entry);
+        // An impl with `T: Send + Sync` (`Shared<T>`) asks about `T` twice, so types nested in one another are asked
+        // about twice as often at each level. What one question finds is kept until it is answered.
+        if let Some(why) = self.marker_memo.answers.borrow().get(&entry) {
+            return why.clone();
+        }
+        let assumed = self.marker_memo.assumed.get();
+        self.marker_active.borrow_mut().push(entry.clone());
         let why = self.marker_why(ty, sync, env, &mut Vec::new());
         self.marker_active.borrow_mut().pop();
+        if self.marker_active.borrow().is_empty() {
+            self.marker_memo.answers.borrow_mut().clear();
+        } else if self.marker_memo.assumed.get() == assumed && !self.ty_has_param(ty) {
+            // An answer that assumed an enclosing question's one, or that a parameter's bounds decide, is not kept.
+            self.marker_memo.answers.borrow_mut().insert(entry, why.clone());
+        }
         why
     }
 
@@ -80,7 +121,12 @@ impl Globals {
                 }
             }
             Ty::CPtr(_) => Some(format!("a raw pointer is never `{name}`")),
-            Ty::Any(_) => Some(format!("an `any` value may hold a type that is not `{name}`")),
+            // Boxing a value as `any I` needs an impl of `I`, and an impl is checked against everything `I`
+            // requires (AN2), so an interface that requires the marker vouches for whatever is in the box.
+            Ty::Any(a) => {
+                let required = a.iface == iface || self.any_supers(a.id).iter().any(|s| s.iface == iface);
+                (!required).then(|| format!("`{ty}` may hold a type that is not `{name}`: `{}` does not require `{name}`", a.name))
+            }
             Ty::Fn { send, kind, .. } => {
                 // A closure type does not list its captures. The closure expression decided both answers from the
                 // captures it found. Only an `Fn` closure is `Sync`: `FnMut` and `FnOnce` change or consume what
@@ -152,6 +198,7 @@ impl Globals {
         // A recursive type (`Node` holding `Option<Heap<Node>>`) is `Send` when its other parts are.
         let entry = (ty.clone(), sync);
         if seen.contains(&entry) {
+            self.marker_memo.assume();
             return None;
         }
         seen.push(entry);

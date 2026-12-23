@@ -1,0 +1,68 @@
+// The reactor has no small limit on how many waits are pending at once (spec/io.md, IO2): a thousand tasks each
+// wait in a read, all at the same time, and every one is woken. A wait that times out gives its registration back,
+// so the same socket can be waited on again, and data that comes later is not lost.
+
+use std.net.{TcpListener, TcpStream}
+use std.time.Duration
+
+fn read_one(conn: TcpStream): u8 {
+    let mut conn = conn
+    let mut buf: List<u8> = List.new()
+    let n = conn.read(&mut buf, 1).unwrap()
+    assert_eq(n, 1)
+    buf[0]
+}
+
+test "a thousand reads are pending at once" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap().to_text()
+    let mut clients: List<TcpStream> = List.new()
+    let mut readers: List<task.JoinHandle<u8>> = List.new()
+    for _ in 0..1000 {
+        clients.push(TcpStream.connect(addr.as_str()).unwrap())
+        let (conn, _) = listener.accept().unwrap()
+        readers.push(task.spawn(|| read_one(conn)))
+    }
+    // Long enough for every reader to have registered and parked.
+    time.sleep(Duration.from_millis(200))
+    for client in mut clients {
+        client.write_all("x".as_bytes()).unwrap()
+    }
+    let mut got: usize = 0
+    while let Option.Some(reader) = readers.pop() {
+        assert_eq(reader.join(), 'x' as u8)?
+        got += 1
+    }
+    assert_eq(got, 1000)?
+}
+
+fn times_out_then_reads(conn: TcpStream): u8 {
+    let mut conn = conn
+    let mut buf: List<u8> = List.new()
+    conn.set_read_timeout(Option.Some(Duration.from_millis(20)))
+    for _ in 0..3 {
+        assert(conn.read(&mut buf, 1).is_err())
+    }
+    conn.set_read_timeout(Option.Some(Duration.from_secs(20)))
+    assert_eq(conn.read(&mut buf, 1).unwrap(), 1)
+    buf[0]
+}
+
+test "waits that time out leave the socket usable" {
+    let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap().to_text()
+    let mut clients: List<TcpStream> = List.new()
+    let mut readers: List<task.JoinHandle<u8>> = List.new()
+    for _ in 0..100 {
+        clients.push(TcpStream.connect(addr.as_str()).unwrap())
+        let (conn, _) = listener.accept().unwrap()
+        readers.push(task.spawn(|| times_out_then_reads(conn)))
+    }
+    time.sleep(Duration.from_millis(300))
+    for client in mut clients {
+        client.write_all("y".as_bytes()).unwrap()
+    }
+    while let Option.Some(reader) = readers.pop() {
+        assert_eq(reader.join(), 'y' as u8)?
+    }
+}

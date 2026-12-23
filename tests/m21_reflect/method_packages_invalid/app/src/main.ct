@@ -1,0 +1,13 @@
+//@ compile-fail
+
+// The methods of another package's type are listed, `priv` ones included, and a call by a compile-time name follows the
+// ordinary visibility rule: calling the `priv` one is E0150 (spec/reflection.md, RFL23 and RFL25).
+
+use lib.Secret
+
+fn main() {
+    let s = Secret {}
+    for m in Secret.methods {
+        s.{m.name}() //~ E0150
+    }
+}

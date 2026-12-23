@@ -1,7 +1,11 @@
 // The HTTP/1.1 client and barebones server package (spec/http-client.md, spec/http-server.md).
 
+use body
+use body.{BodyMode, BodySource, BodyStream, RequestBody}
 use client
 use client.{Client}
+use date
+use date.{http_date, parse_http_date, write_decimal, write_http_date}
 use errors
 use errors.{HttpError}
 use h2
@@ -12,10 +16,12 @@ use h2_frame
 use h2_frame.{H2FloodLimits, H2Frame, H2FrameFlags, H2FrameHeader, H2FrameType, H2Settings}
 use h2_hpack
 use h2_hpack.{HpackDecoder, HpackEncoder, HpackHeader, hpack_decode_int, hpack_encode_int}
+use h2_server
+use h2_server.{Http2Limits}
 use h2_stream
 use h2_stream.{H2FlowWindow, H2PrioritySpec, H2Stream, H2StreamState}
 use handler
-use handler.{Extensions, Handler, IntoResponse, Router, ServerBody, ServerRequest, ServerResponse}
+use handler.{Extensions, Handler, IntoResponse, Router, ServerBody, ServerRequest, ServerResponse, SharedBytes}
 use headers
 use headers.{Header, Headers}
 use method
@@ -28,6 +34,9 @@ use response
 use response.{Body, Conn, Idle, Response}
 use server
 use server.{Server, ServerConfig, ShutdownHandle}
+use tasks
+use upgrade
+use upgrade.{UpgradeHandler, Upgraded, UpgradedReader, UpgradedWriter}
 use url
 use url.{Url}
 use wire

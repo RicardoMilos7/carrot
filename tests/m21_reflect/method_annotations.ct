@@ -1,0 +1,75 @@
+//@ run
+//> GET /users
+//> POST /users
+//> Orders: GET /orders
+//> list is annotated, plain is not
+//> at run time: /users /users
+//> yes
+
+// The annotations on a method are read through `m.has<A>()` and `m.get<A>()`, in an unrolled loop and on a
+// `MethodInfo` read at run time, and two types may give their methods the same names (spec/reflection.md, RFL23).
+
+annotation route on fn {
+    method: str,
+    path: str,
+}
+
+annotation hidden on fn
+
+struct Users {}
+
+Users {
+    #[route(method: "GET", path: "/users")]
+    fn list(&self) {}
+
+    #[route(method: "POST", path: "/users")]
+    fn create(&self) {}
+
+    fn plain(&self) {}
+}
+
+struct Orders {}
+
+Orders {
+    #[route(method: "GET", path: "/orders"), hidden]
+    fn list(&self) {}
+
+    fn create(&self) {}
+}
+
+fn main() {
+    for m in Users.methods {
+        if m.has<route>() {
+            let r = m.get<route>().unwrap()
+            println("{} {}", r.method, r.path)
+        }
+    }
+    for m in Orders.methods {
+        if m.has<route>() && m.has<hidden>() {
+            let r = m.get<route>().unwrap()
+            println("Orders: {} {}", r.method, r.path)
+        }
+    }
+    for m in Users.methods {
+        if m.name == "list" {
+            if m.has<route>() {
+                println("list is annotated, plain is not")
+            }
+        } else if m.name == "plain" && m.has<route>() {
+            println("plain is annotated")
+        }
+    }
+    let methods = Users.methods
+    let mut paths = String.from("at run time:")
+    for m in methods {
+        match m.get<route>() {
+            Option.Some(r) => paths.push_str(format(" {}", r.path).as_str()),
+            Option.None => {}
+        }
+    }
+    println(paths)
+    let all = Orders.methods
+    if all[0].has<hidden>() && !all[1].has<route>() {
+        println("yes")
+    }
+}

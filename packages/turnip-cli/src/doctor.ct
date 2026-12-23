@@ -1,0 +1,116 @@
+// `turnip doctor`: what a project needs to build and run, checked one by one.
+
+use std.fs
+use std.process.{Command, Stdio}
+
+use project.{Project, carrot_program, read_file}
+
+/// One check: whether it passed, and what was found.
+struct Check {
+    ok: bool,
+    /// A failed check that does not stop the application from working.
+    warning: bool,
+    text: String,
+}
+
+priv fn passed(text: String): Check {
+    Check { ok: true, warning: false, text }
+}
+
+priv fn bad(text: String): Check {
+    Check { ok: false, warning: false, text }
+}
+
+priv fn warn(text: String): Check {
+    Check { ok: false, warning: true, text }
+}
+
+priv fn first_line(text: str): String {
+    let text = text.trim()
+    let end = text.find('\n') orelse text.len()
+    text[0..end].trim().to_string()
+}
+
+priv fn compiler(): Check {
+    let program = carrot_program()
+    let mut command = Command.new(program.as_str())
+    command.arg("--version")
+    match command.output() {
+        Result.Ok(out) => if out.status.code() == Option.Some(0) {
+            passed(format("compiler: {}", first_line(out.stdout.as_str())))
+        } else {
+            bad(format("`{} --version` failed", program))
+        }
+        Result.Err(e) => bad(format("cannot run `{}` (set CARROT to its path): {}", program, e)),
+    }
+}
+
+/// The checks that need no build.
+fn project_checks(project: &Project): List<Check> {
+    let root = project.root.as_str()
+    let mut out = List<Check>.new()
+    out.push(passed(format("project: {} in {}", project.name, root)))
+    let main = format("{}/src/main.ct", root)
+    out.push(
+        if fs.exists(main.as_str()) {
+            passed("src/main.ct is there".to_string())
+        } else {
+            bad("src/main.ct is missing".to_string())
+        },
+    )
+    out.push(
+        if fs.exists(format("{}/turnip.toml", root).as_str()) {
+            passed("turnip.toml is there".to_string())
+        } else {
+            warn("no turnip.toml: every setting has its default".to_string())
+        },
+    )
+    if fs.exists(format("{}/.env", root).as_str()) {
+        let ignored = read_file(format("{}/.gitignore", root).as_str()) orelse String.new()
+        out.push(
+            if ignored.split("\n").any(|line| line.trim() == ".env" || line.trim() == "/.env") {
+                passed(".env is ignored by git".to_string())
+            } else {
+                warn(".env holds secrets and .gitignore does not name it".to_string())
+            },
+        )
+    }
+    out
+}
+
+/// Every check, the compiler and the type check of the project included.
+fn diagnose(project: &Project): List<Check> {
+    let mut out = List<Check>.new()
+    let found = compiler()
+    let usable = found.ok
+    out.push(found)
+    out.extend(project_checks(project))
+    if usable {
+        let mut command = Command.new(carrot_program().as_str())
+        command.arg("check")
+        command.arg(".")
+        command.cwd(project.root.as_str())
+        command.stdin(Stdio.Null)
+        out.push(
+            match command.status() {
+                Result.Ok(status) => if status.code() == Option.Some(0) {
+                    passed("the project type checks".to_string())
+                } else {
+                    bad("the project does not type check (see above)".to_string())
+                }
+                Result.Err(e) => bad(format("cannot run `carrot check`: {}", e)),
+            },
+        )
+    }
+    out
+}
+
+test "a secret file git would commit is a warning" {
+    project.write_file("p/src/main.ct", "fn main() {{}}\n").unwrap()
+    project.write_file("p/.env", "A=1\n").unwrap()
+    let shop = Project { root: "p".to_string(), name: "p".to_string() }
+    let checks = project_checks(&shop)
+    assert(checks.iter().any(|c| c.warning && c.text.contains(".env")))?
+    project.write_file("p/.gitignore", ".env\n").unwrap()
+    assert(!project_checks(&shop).iter().any(|c| c.warning && c.text.contains(".env")))?
+}

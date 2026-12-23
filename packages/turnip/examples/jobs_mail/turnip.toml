@@ -1,0 +1,7 @@
+# Read from the working directory. In `dev` mail is written to the log. A release build needs `mail.transport`
+# (`TURNIP_MAIL__TRANSPORT`, with `TURNIP_MAIL__HOST` and so on for `smtp`).
+[mail]
+from = "hello@example.test"
+
+[digest]
+to = "owner@example.test"

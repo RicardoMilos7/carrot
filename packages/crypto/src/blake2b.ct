@@ -1,0 +1,430 @@
+// BLAKE2b (RFC 7693) in pure Carrot: hashing with any output length from 1 to 64 bytes and an optional key.
+
+use errors.CryptoError
+
+priv static BLAKE2B_IV: [u64; 8] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+]
+
+priv static SIGMA: [usize; 160] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    14,
+    10,
+    4,
+    8,
+    9,
+    15,
+    13,
+    6,
+    1,
+    12,
+    0,
+    2,
+    11,
+    7,
+    5,
+    3,
+    11,
+    8,
+    12,
+    0,
+    5,
+    2,
+    15,
+    13,
+    10,
+    14,
+    3,
+    6,
+    7,
+    1,
+    9,
+    4,
+    7,
+    9,
+    3,
+    1,
+    13,
+    12,
+    11,
+    14,
+    2,
+    6,
+    5,
+    10,
+    4,
+    0,
+    15,
+    8,
+    9,
+    0,
+    5,
+    7,
+    2,
+    4,
+    10,
+    15,
+    14,
+    1,
+    11,
+    12,
+    6,
+    8,
+    3,
+    13,
+    2,
+    12,
+    6,
+    10,
+    0,
+    11,
+    8,
+    3,
+    4,
+    13,
+    7,
+    5,
+    15,
+    14,
+    1,
+    9,
+    12,
+    5,
+    1,
+    15,
+    14,
+    13,
+    4,
+    10,
+    0,
+    7,
+    6,
+    3,
+    9,
+    2,
+    8,
+    11,
+    13,
+    11,
+    7,
+    14,
+    12,
+    1,
+    3,
+    9,
+    5,
+    0,
+    15,
+    4,
+    8,
+    6,
+    2,
+    10,
+    6,
+    15,
+    14,
+    9,
+    11,
+    3,
+    0,
+    8,
+    12,
+    2,
+    13,
+    7,
+    1,
+    4,
+    10,
+    5,
+    10,
+    2,
+    8,
+    4,
+    7,
+    6,
+    1,
+    5,
+    15,
+    11,
+    9,
+    14,
+    3,
+    12,
+    13,
+    0,
+]
+
+priv fn g(a: u64, b: u64, c: u64, d: u64, m: (u64, u64)): (u64, u64, u64, u64) {
+    let a1 = a.wrapping_add(b).wrapping_add(m.0)
+    let d1 = (d ^ a1).rotate_right(32)
+    let c1 = c.wrapping_add(d1)
+    let b1 = (b ^ c1).rotate_right(24)
+    let a2 = a1.wrapping_add(b1).wrapping_add(m.1)
+    let d2 = (d1 ^ a2).rotate_right(16)
+    let c2 = c1.wrapping_add(d2)
+    let b2 = (b1 ^ c2).rotate_right(63)
+    (a2, b2, c2, d2)
+}
+
+/// An incremental BLAKE2b hasher.
+///
+/// ```
+/// # use crypto
+/// # use crypto.{Blake2b}
+/// let mut hasher = Blake2b.new(32).unwrap()
+/// hasher.update("abc".as_bytes())
+/// assert_eq(hasher.finish().len(), 32)
+/// ```
+struct Blake2b {
+    h: [u64; 8],
+    buf: [u8; 128],
+    used: usize,
+    total: u64,
+    out_len: usize,
+}
+
+Blake2b {
+    /// A hasher with an `out_len`-byte digest (1 to 64) and no key.
+    ///
+    /// ```
+    /// # use crypto
+    /// # use crypto.{Blake2b}
+    /// assert(Blake2b.new(65).is_err())
+    /// ```
+    fn new(out_len: usize): Result<Blake2b, CryptoError> {
+        Blake2b.keyed(out_len, "".as_bytes())
+    }
+
+    /// A hasher keyed with `key` (at most 64 bytes; an empty key is no key). A keyed BLAKE2b is a MAC.
+    ///
+    /// ```
+    /// # use crypto
+    /// # use crypto.{Blake2b}
+    /// let mut mac = Blake2b.keyed(64, "secret".as_bytes()).unwrap()
+    /// mac.update("message".as_bytes())
+    /// assert_eq(mac.finish().len(), 64)
+    /// ```
+    fn keyed(out_len: usize, key: [u8]): Result<Blake2b, CryptoError> {
+        if out_len == 0 || out_len > 64 {
+            return Result.Err(CryptoError.InvalidLength { what: "BLAKE2b digest must be 1 to 64 bytes".to_string() })
+        }
+        if key.len() > 64 {
+            return Result.Err(CryptoError.InvalidLength { what: "BLAKE2b key is longer than 64 bytes".to_string() })
+        }
+        let mut h = BLAKE2B_IV
+        h[0] = h[0] ^ 0x01010000 ^ ((key.len() as u64) << 8) ^ (out_len as u64)
+        let mut hasher = Blake2b { h: h, buf: [0; 128], used: 0, total: 0, out_len: out_len }
+        if key.len() > 0 {
+            for i in 0..key.len() {
+                hasher.buf[i] = key[i]
+            }
+            hasher.used = 128
+        }
+        Result.Ok(hasher)
+    }
+
+    /// Hashes more input.
+    ///
+    /// ```
+    /// # use crypto
+    /// # use crypto.{Blake2b}
+    /// let mut hasher = Blake2b.new(64).unwrap()
+    /// hasher.update("a".as_bytes())
+    /// hasher.update("bc".as_bytes())
+    /// assert_eq(hasher.finish().len(), 64)
+    /// ```
+    fn update(&mut self, data: [u8]) {
+        let mut pos: usize = 0
+        while pos < data.len() {
+            // The last block is compressed only by `finish`, so a full buffer waits for more input.
+            if self.used == 128 {
+                self.total = self.total.wrapping_add(128)
+                self.compress(false)
+                self.used = 0
+            }
+            let mut take = 128 - self.used
+            if take > data.len() - pos {
+                take = data.len() - pos
+            }
+            for i in 0..take {
+                self.buf[self.used + i] = data[pos + i]
+            }
+            self.used = self.used + take
+            pos = pos + take
+        }
+    }
+
+    /// Ends the hash and returns the digest. The hasher must not be used afterwards.
+    ///
+    /// ```
+    /// # use crypto
+    /// # use crypto.{Blake2b}
+    /// let mut hasher = Blake2b.new(20).unwrap()
+    /// assert_eq(hasher.finish().len(), 20)
+    /// ```
+    fn finish(&mut self): List<u8> {
+        self.total = self.total.wrapping_add(self.used as u64)
+        for i in self.used..128 {
+            self.buf[i] = 0
+        }
+        self.compress(true)
+        let mut out = List<u8>.with_capacity(self.out_len)
+        for i in 0..self.out_len {
+            out.push((self.h[i / 8] >> (((i % 8) * 8) as u32)) as u8)
+        }
+        out
+    }
+
+    priv fn compress(&mut self, last: bool) {
+        let mut m: [u64; 16] = [0; 16]
+        for i in 0..16 as usize {
+            let mut w: u64 = 0
+            for k in 0..8 as usize {
+                w = w | ((self.buf[i * 8 + k] as u64) << ((k * 8) as u64))
+            }
+            m[i] = w
+        }
+        let mut v: [u64; 16] = [0; 16]
+        for i in 0..8 as usize {
+            v[i] = self.h[i]
+            v[i + 8] = BLAKE2B_IV[i]
+        }
+        v[12] = v[12] ^ self.total
+        if last {
+            v[14] = !v[14]
+        }
+        let mut v0 = v[0]
+        let mut v1 = v[1]
+        let mut v2 = v[2]
+        let mut v3 = v[3]
+        let mut v4 = v[4]
+        let mut v5 = v[5]
+        let mut v6 = v[6]
+        let mut v7 = v[7]
+        let mut v8 = v[8]
+        let mut v9 = v[9]
+        let mut v10 = v[10]
+        let mut v11 = v[11]
+        let mut v12 = v[12]
+        let mut v13 = v[13]
+        let mut v14 = v[14]
+        let mut v15 = v[15]
+        for round in 0..(12 as usize) {
+            let s = (round % 10) * 16
+            let (n0, n4, n8, n12) = g(v0, v4, v8, v12, (m[SIGMA[s + 0]], m[SIGMA[s + 1]]))
+            v0 = n0
+            v4 = n4
+            v8 = n8
+            v12 = n12
+            let (n1, n5, n9, n13) = g(v1, v5, v9, v13, (m[SIGMA[s + 2]], m[SIGMA[s + 3]]))
+            v1 = n1
+            v5 = n5
+            v9 = n9
+            v13 = n13
+            let (n2, n6, n10, n14) = g(v2, v6, v10, v14, (m[SIGMA[s + 4]], m[SIGMA[s + 5]]))
+            v2 = n2
+            v6 = n6
+            v10 = n10
+            v14 = n14
+            let (n3, n7, n11, n15) = g(v3, v7, v11, v15, (m[SIGMA[s + 6]], m[SIGMA[s + 7]]))
+            v3 = n3
+            v7 = n7
+            v11 = n11
+            v15 = n15
+            let (n0, n5, n10, n15) = g(v0, v5, v10, v15, (m[SIGMA[s + 8]], m[SIGMA[s + 9]]))
+            v0 = n0
+            v5 = n5
+            v10 = n10
+            v15 = n15
+            let (n1, n6, n11, n12) = g(v1, v6, v11, v12, (m[SIGMA[s + 10]], m[SIGMA[s + 11]]))
+            v1 = n1
+            v6 = n6
+            v11 = n11
+            v12 = n12
+            let (n2, n7, n8, n13) = g(v2, v7, v8, v13, (m[SIGMA[s + 12]], m[SIGMA[s + 13]]))
+            v2 = n2
+            v7 = n7
+            v8 = n8
+            v13 = n13
+            let (n3, n4, n9, n14) = g(v3, v4, v9, v14, (m[SIGMA[s + 14]], m[SIGMA[s + 15]]))
+            v3 = n3
+            v4 = n4
+            v9 = n9
+            v14 = n14
+        }
+        v[0] = v0
+        v[1] = v1
+        v[2] = v2
+        v[3] = v3
+        v[4] = v4
+        v[5] = v5
+        v[6] = v6
+        v[7] = v7
+        v[8] = v8
+        v[9] = v9
+        v[10] = v10
+        v[11] = v11
+        v[12] = v12
+        v[13] = v13
+        v[14] = v14
+        v[15] = v15
+        for i in 0..8 as usize {
+            self.h[i] = self.h[i] ^ v[i] ^ v[i + 8]
+        }
+    }
+}
+
+/// The BLAKE2b digest of `data`, `out_len` bytes long (1 to 64).
+///
+/// ```
+/// # use crypto
+/// # use crypto.{blake2b}
+/// let digest = blake2b("abc".as_bytes(), 64).unwrap()
+/// assert(digest.to_hex().as_str().starts_with("ba80a53f981c4d0d6a2797b69f12f6e9"))
+/// ```
+fn blake2b(data: [u8], out_len: usize): Result<List<u8>, CryptoError> {
+    let mut h = Blake2b.new(out_len)?
+    h.update(data)
+    Result.Ok(h.finish())
+}
+
+test "blake2b of abc is the RFC 7693 appendix A answer" {
+    assert_eq(
+        blake2b("abc".as_bytes(), 64).unwrap().to_hex().as_str(),
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923",
+    )?
+}
+
+test "an incremental BLAKE2b equals the one-shot digest across block edges" {
+    let data = List<u8>.from([7; 300])
+    let whole = blake2b(data.as_slice(), 48).unwrap()
+    let cuts: [usize; 5] = [0, 1, 128, 129, 256]
+    for cut in cuts {
+        let mut h = Blake2b.new(48).unwrap()
+        h.update(data[0..cut])
+        h.update(data[cut..300])
+        assert_eq(h.finish(), whole)?
+    }
+}

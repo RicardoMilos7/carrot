@@ -61,9 +61,36 @@ hkdf(alg, salt, ikm, info, length): Result<List<u8>, CryptoError>      // also h
 pbkdf2(alg, password, salt, iterations, length): Result<List<u8>, CryptoError>
 ```
 
-`pbkdf2` is a password-stretching function, not a memory-hard one (there is no scrypt or Argon2 here). Use at least
-600,000 iterations of `HashAlg.Sha256` for a new password hash; a debug build takes about ten times
-as long, so build with `--release`.
+`pbkdf2` is a password-stretching function, not a memory-hard one. To store passwords, use `password` below, which
+defaults to Argon2id.
+
+### Passwords
+
+```
+password.hash(password, params): Result<String>          // the text to store, with a fresh salt
+password.verify(password, encoded): Result<bool>         // constant-time comparison
+password.verify_with(password, encoded, limits)          // your own PasswordLimits
+password.needs_rehash(encoded, params): bool
+PasswordParams.recommended() / .scrypt() / .bcrypt() / .pbkdf2()
+argon2(variant, password, salt, params)    argon2_keyed(..., secret, data, params)     // RFC 9106: d, i, id
+scrypt(password, salt, params)             bcrypt(password, salt16, cost)              blake2b(data, out_len)
+Blake2b.new(out_len) / Blake2b.keyed(out_len, key)   .update(data)   .finish()
+```
+
+```carrot
+use crypto.password
+use crypto.password.{PasswordParams}
+
+let stored = password.hash("correct horse".as_bytes(), PasswordParams.recommended())?
+let ok = password.verify("correct horse".as_bytes(), stored.as_str())?
+```
+
+`recommended()` follows the OWASP password storage cheat sheet: Argon2id with 19 MiB, two passes, one lane.
+`verify` reads Argon2 (`$argon2id$v=19$...`), scrypt (`$scrypt$ln=..`), bcrypt (`$2a$`, `$2b$`, `$2y$`), and PBKDF2
+(`$pbkdf2-sha256$i=..`) strings. Decoding is strict, and a stored string that asks for more than `PasswordLimits`
+(256 MiB, bcrypt cost 15, ...) is refused before anything is allocated, so a hostile database row cannot exhaust the
+server. bcrypt reads 72 bytes at most: a longer password, or one with a NUL byte, is an error here, never silently
+truncated. Build with `--release`: a debug build is many times slower.
 
 ### Ciphers and authenticated encryption
 
@@ -109,6 +136,8 @@ constant_time_eq(a, b): bool        wipe(mut buf)        xor_bytes(a, b)        
 
 ## Constant time, and what is not
 
+* **Passwords:** Argon2d, scrypt, and bcrypt index memory with secret-derived values by design; Argon2id does so
+  only after its first half pass.
 * **Constant time in the secret:** the ChaCha20, Poly1305, X25519, and Ed25519 arithmetic (add, rotate, xor, and
   multiplications of fixed width, with mask-based selection), the GHASH multiplication in GCM, `constant_time_eq`, and
   tag comparison in every `open`.
@@ -126,26 +155,30 @@ Measured on one machine (WSL on an ordinary x86-64 desktop; yours will differ), 
 
 | operation | time |
 | --- | --- |
-| SHA-256 of 1 MB | 7.6 ms (about 130 MB/s) |
+| SHA-256 | about 180 MB/s |
 | SHA-512 of 1 MB | 14 ms |
-| ChaCha20-Poly1305 of 100 KB | 3.3 ms |
-| AES-GCM of 100 KB | 13 ms |
+| HMAC-SHA-256 of 1 KB messages | about 140 MB/s |
+| ChaCha20-Poly1305 of 1 KB messages | about 150 MB/s |
+| AES-256-GCM of 1 KB messages | about 70 MB/s |
+| Argon2id, 19 MiB, 2 passes (Windows) | 36 to 50 ms |
 | X25519 | 0.8 ms |
 | Ed25519 sign / verify | 3.0 ms / 2.6 ms |
 | PBKDF2-HMAC-SHA-256, 10,000 iterations | 33 ms |
 
 A debug build is 5 to 15 times slower. This is well below OpenSSL, which uses hardware instructions (SHA extensions,
 AES-NI, vectorized ChaCha20). A new password hash at the recommended 600,000 PBKDF2 rounds takes about two seconds in
-a release build, so run it off the request path. The package favors being short and readable over speed.
+a release build, so run it off the request path.
 
 ## Not here
 
-RSA, ECDSA, P-256, Argon2, scrypt, TLS, X.509, and any 128-bit-nonce-misuse-resistant mode (AES-GCM-SIV). TLS and
+RSA, ECDSA, P-256, TLS, X.509, and any 128-bit-nonce-misuse-resistant mode (AES-GCM-SIV). TLS and
 auth protocols build on this package and belong in a later one.
 
 ## Tests
 
 `tests/crypto/` holds about 500 known-answer vectors, each either published (RFC 4231, 5869, 6070, 7748, 8032, 8439,
 FIPS 180, 197, and 202, NIST SP 800-38A and 800-38D) or produced by OpenSSL; `carrot_test_driver regen_crypto` writes them
-and asserts the published ones. `carrot_test_driver check_crypto` runs them through the package, and the `test` items in
+and asserts the published ones. The password hashes have RFC 9106 and RFC 7914 vectors in their source files and
+`packages/crypto/src/password_vectors.txt`, made with argon2-cffi, bcrypt, and Python's `hashlib` by
+`tests/crypto/password/generate.py`. `carrot_test_driver check_crypto` runs the `tests/crypto` vectors through the package, and the `test` items in
 `src/` run the calls a program makes (`carrot_test_driver check_source_tests`).

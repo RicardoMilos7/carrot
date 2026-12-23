@@ -20,17 +20,18 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             return self.short_circuit(op, l, r).map(Some);
         }
         let operand_ty = if l.ty == Ty::Never { &r.ty } else { &l.ty };
-        let lv = self.expr_mode(l, Mode::Use)?;
-        let rv = self.expr_mode(r, Mode::Use)?;
+        let comparison = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge);
         // A comparison reads its operands without consuming them, so an operand that is not a place (a `String`
         // or a struct built for the comparison) is a temporary of the statement and is dropped at its end (DR5).
-        if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) {
-            for (operand, value) in [(l, lv), (r, rv)] {
-                if !is_lvalue(operand) && operand.ty != Ty::Never {
-                    self.add_temp_value(value, &operand.ty)?;
-                }
+        // Each is recorded as soon as it exists: the right operand may leave the statement.
+        let mut values = [None, None];
+        for (slot, operand) in values.iter_mut().zip([l, r]) {
+            *slot = self.expr_mode(operand, Mode::Use)?;
+            if comparison && !is_lvalue(operand) && operand.ty != Ty::Never {
+                self.add_temp_value(*slot, &operand.ty)?;
             }
         }
+        let [lv, rv] = values;
         if let Ty::CPtr(_) = operand_ty {
             return self.pointer_binary(op, lv, rv, l, r);
         }

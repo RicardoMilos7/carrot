@@ -23,6 +23,8 @@ Each page shows what the packages do, how to choose between them, and where to f
 - [Runtime bridges](/packages/runtime-bridges/) — call existing JavaScript, Python, Kotlin, C#, or Swift code, and
   expose Carrot to those languages.
 
+Building a web application? Start with [Turnip](/turnip/) and its [documentation](/turnip/docs/).
+
 Building a desktop, browser, or native mobile UI? Start with [Radish](/radish/)
 and its [own handbook](/radish/docs/). Install the [Radish CLI](/radish/docs/cli/#install-the-cli)
 or follow [Android and iOS setup](/radish/docs/mobile/). For exact signatures, type parameters, and error types,

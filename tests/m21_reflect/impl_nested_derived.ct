@@ -1,0 +1,36 @@
+//@ run
+//> 2
+//> true
+//> true
+//> false
+
+// An impl block on `Holder<List<Cell>>` makes the instance `List<Cell>` while the impl blocks are registered. That
+// instance has everything any other `List<Cell>` has, `==` from the derived `Eq` of `Cell` included
+// (spec/impls.md, IM2).
+
+struct Holder<T> {
+    item: T,
+}
+
+enum Cell : Clone, Eq {
+    Empty,
+    Number(i32),
+}
+
+Holder<List<Cell>> {
+    fn width(&self): usize {
+        self.item.len()
+    }
+}
+
+fn main() {
+    let row = [Cell.Empty, Cell.Number(1)].to_list()
+    let holder = Holder { item: row.clone() }
+    let rows = [row.clone(), row.clone()].to_list()
+    let same = rows.clone()
+    let other = [row.clone(), List<Cell>.new()].to_list()
+    println("{}", holder.width())
+    println("{}", row == holder.item)
+    println("{}", rows == same)
+    println("{}", rows == other)
+}

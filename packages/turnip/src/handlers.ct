@@ -1,0 +1,294 @@
+// The generic half of a route: how one parameter is extracted and how a result becomes a response. Both controllers and
+// functions use it; which branch a type takes is decided while compiling (TN2, TN3).
+
+use std.reflect.TypeKind
+
+use container.Dependencies
+use errors.{Error, IntoError}
+use extract.{FromRequest}
+use params.FromParam
+use request.Request
+use response.{IntoResponse, Response}
+use route_meta.{BodyPolicy, ParamMeta, ParamSource, ResponseMeta}
+use shapes.{IsOption, IsResult, schema_of}
+use statuses.Status
+
+/// Where a parameter's text comes from once the path is known: an index into the path's values, a named query key,
+/// header, or cookie, or "extract yourself".
+///
+/// ```
+/// assert_eq(turnip.Slot.at(1).index, 1)
+/// ```
+struct Slot : Clone {
+    source: ParamSource,
+    name: String,
+    index: usize,
+}
+
+Slot {
+    /// The `index`th path value.
+    ///
+    /// ```
+    /// assert_eq(turnip.Slot.at(0).source, turnip.ParamSource.Path)
+    /// ```
+    fn at(index: usize): Slot {
+        Slot { source: ParamSource.Path, name: String.new(), index }
+    }
+
+    /// A named source.
+    ///
+    /// ```
+    /// assert_eq(turnip.Slot.named(turnip.ParamSource.Query, "q").name.as_str(), "q")
+    /// ```
+    fn named(source: ParamSource, name: str): Slot {
+        Slot { source, name: name.to_string(), index: 0 }
+    }
+}
+
+priv fn text_of<T: FromParam>(req: &Request, slot: &Slot): Result<T, Error> {
+    let text: str = match slot.source {
+        ParamSource.Path => req.param_at(slot.index),
+        ParamSource.Header => match req.header(slot.name.as_str()) {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing("header", slot.name.as_str())),
+        }
+        ParamSource.Cookie => match req.cookie(slot.name.as_str()) {
+            Option.Some(v) => v,
+            Option.None => return Result.Err(missing("cookie", slot.name.as_str())),
+        }
+        // lint: allow(else_on_local_enum)
+        else => return query_of<T>(req, slot.name.as_str()),
+    }
+    parse_text<T>(text, slot)
+}
+
+priv fn query_of<T: FromParam>(req: &Request, name: str): Result<T, Error> {
+    match req.query(name) {
+        Option.Some(text) => match T.from_param(text.as_str()) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(why) => Result.Err(
+                Error.bad_request(format("query parameter `{}`: {}", name, why).as_str()),
+            ),
+        }
+        Option.None => Result.Err(missing("query parameter", name)),
+    }
+}
+
+priv fn missing(what: str, name: str): Error {
+    Error.bad_request(format("missing {} `{}`", what, name).as_str()).missing()
+}
+
+priv fn parse_text<T: FromParam>(text: str, slot: &Slot): Result<T, Error> {
+    match T.from_param(text) {
+        Result.Ok(v) => Result.Ok(v),
+        // A path value that does not parse names no resource.
+        Result.Err(why) => if slot.source == ParamSource.Path {
+            Result.Err(Error.not_found("no such resource"))
+        } else {
+            Result.Err(Error.bad_request(format("`{}`: {}", slot.name, why).as_str()))
+        }
+    }
+}
+
+/// Extracts one parameter of type `P` from the request, as `slot` says.
+///
+/// ```
+/// let req = turnip.Request.test("GET", "/?n=4", [])
+/// let slot = turnip.Slot.named(turnip.ParamSource.Query, "n")
+/// assert_eq(turnip.extract_param<u32>(&req, "n", &slot).unwrap(), 4)
+/// ```
+fn extract_param<P>(req: &Request, name: str, slot: &Slot): Result<P, Error> {
+    if implements<P, FromRequest>() {
+        P.from_request(req, name)
+    } else if implements<P, IsOption>() {
+        match extract_param<P.Inner>(req, name, slot) {
+            Result.Ok(v) => Result.Ok(P.wrap(Option.Some(v))),
+            Result.Err(e) => if e.absent { Result.Ok(P.wrap(Option.None)) } else { Result.Err(e) }
+        }
+    } else if implements<P, IsResult>() {
+        // The handler takes the rejection itself; the failure type is `turnip.Error`.
+        Result.Ok(P.wrap(rejected<P.Value, P.Failure>(req, name, slot)))
+    } else if slot.source != ParamSource.Custom {
+        from_text<P>(req, slot)
+    } else if implements<P, FromParam>() {
+        query_of<P>(req, name)
+    } else {
+        const assert(false, "a handler parameter is not an extractor: implement `FromRequest` or `FromParam`")
+        Result.Err(Error.internal("unreachable"))
+    }
+}
+
+priv fn rejected<T, E>(req: &Request, name: str, slot: &Slot): Result<T, E> {
+    if implements<E, IsError>() {
+        match extract_param<T>(req, name, slot) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(e) => Result.Err(E.from_rejection(e)),
+        }
+    } else {
+        const assert(false, "`Result<T, E>` as a parameter takes `turnip.Error` as `E`")
+        panic("unreachable")
+    }
+}
+
+priv interface IsError {
+    fn from_rejection(failed: Error): Self
+}
+
+Error : IsError {
+    fn from_rejection(failed: Error): Error {
+        failed
+    }
+}
+
+priv fn from_text<P>(req: &Request, slot: &Slot): Result<P, Error> {
+    if implements<P, IsOption>() {
+        match from_text<P.Inner>(req, slot) {
+            Result.Ok(v) => Result.Ok(P.wrap(Option.Some(v))),
+            Result.Err(e) => if e.absent { Result.Ok(P.wrap(Option.None)) } else { Result.Err(e) }
+        }
+    } else if implements<P, FromParam>() {
+        text_of<P>(req, slot)
+    } else {
+        // `route` and the controller checks reject such a parameter while compiling; a named slot never has one.
+        Result.Err(Error.internal(format("`{}` cannot be read from text", P.name)))
+    }
+}
+
+/// Describes a parameter of type `P` read as `slot` says.
+///
+/// ```
+/// let meta = turnip.describe_param<u64>("id", &turnip.Slot.at(0))
+/// assert_eq(meta.source, turnip.ParamSource.Path)
+/// ```
+fn describe_param<P>(name: str, slot: &Slot): ParamMeta {
+    let mut meta = ParamMeta.new(name, slot.source, P.name)
+    if implements<P, IsOption>() {
+        meta = describe_param<P.Inner>(name, slot)
+        meta.optional = true
+        meta.type_name = P.name.to_string()
+    } else if implements<P, IsResult>() {
+        meta = describe_param<P.Value>(name, slot)
+        meta.type_name = P.name.to_string()
+    } else if implements<P, FromRequest>() {
+        P.describe_param(&mut meta)
+    } else if implements<P, FromParam>() {
+        if slot.source == ParamSource.Custom {
+            meta.source = ParamSource.Query
+        }
+        meta.schema = P.param_schema()
+    } else {
+        meta.schema = schema_of<P>()
+    }
+    meta
+}
+
+/// What a parameter of type `P` needs from the container and asks of the body.
+///
+/// ```
+/// let mut deps = turnip.Dependencies.new()
+/// let mut body = turnip.BodyPolicy.new()
+/// turnip.param_needs<Shared<i32>>(&mut deps, &mut body)
+/// assert_eq(deps.len(), 1)
+/// ```
+fn param_needs<P>(deps: &mut Dependencies, body: &mut BodyPolicy) {
+    if implements<P, FromRequest>() {
+        P.requires(deps)
+        P.policy(body)
+    } else if implements<P, IsOption>() {
+        param_needs<P.Inner>(deps, body)
+    } else if implements<P, IsResult>() {
+        param_needs<P.Value>(deps, body)
+    }
+}
+
+/// Turns what a handler returns into a response: `IntoResponse`, `Result<T, E>` with `E: IntoError`, `Option<T>`
+/// (`None` is 404), `()` (204), and `(Status, T)`.
+///
+/// ```
+/// assert_eq(turnip.respond(Option<String>.None).status().code, 404)
+/// assert_eq(turnip.respond((turnip.Status.CREATED, "made".to_string())).status().code, 201)
+/// ```
+fn respond<R>(value: R): Response {
+    if implements<R, IntoResponse>() {
+        value.to_response()
+    } else if implements<R, IsResult>() {
+        match value.open() {
+            Result.Ok(v) => respond<R.Value>(v),
+            Result.Err(e) => respond_error<R.Failure>(e),
+        }
+    } else if implements<R, IsOption>() {
+        match value.open() {
+            Option.Some(v) => respond<R.Inner>(v),
+            Option.None => Response.from_error(Error.not_found("no such resource")),
+        }
+    } else if R.kind == TypeKind.Unit {
+        Response.new(Status.NO_CONTENT)
+    } else if R.kind == TypeKind.Tuple {
+        with_status<R>(value)
+    } else {
+        const assert(false, "a handler returns a type that is not a response: implement `IntoResponse`")
+        Response.new(Status.INTERNAL)
+    }
+}
+
+priv interface IsStatus {
+    fn code_of(&self): Status
+}
+
+Status : IsStatus {
+    fn code_of(&self): Status {
+        *self
+    }
+}
+
+priv fn with_status<R>(value: R): Response {
+    let mut status = Status.OK
+    for f in R.fields {
+        if f.index == 0 {
+            if implements<f.Type, IsStatus>() {
+                status = value.{f.name}.code_of()
+            } else {
+                const assert(false, "a tuple response is `(Status, T)`")
+            }
+        }
+    }
+    for f in R.fields {
+        if f.index == 1 {
+            return respond<f.Type>(value.{f.name}).with_status(status)
+        }
+    }
+    Response.new(status)
+}
+
+priv fn respond_error<E>(failed: E): Response {
+    if implements<E, IntoError>() {
+        Response.from_error(failed.into_error())
+    } else {
+        const assert(false, "the error of a handler's `Result` must implement `turnip.IntoError`")
+        Response.new(Status.INTERNAL)
+    }
+}
+
+/// Describes what a handler returning `R` answers on success.
+///
+/// ```
+/// let mut meta = turnip.ResponseMeta.new()
+/// turnip.describe_response<Result<String, turnip.Error>>(&mut meta)
+/// assert_eq(meta.content_type.as_str(), "text/plain")
+/// ```
+fn describe_response<R>(meta: &mut ResponseMeta) {
+    meta.type_name = R.name.to_string()
+    if implements<R, IntoResponse>() {
+        R.describe_response(meta)
+    } else if implements<R, IsResult>() {
+        describe_response<R.Value>(meta)
+    } else if implements<R, IsOption>() {
+        describe_response<R.Inner>(meta)
+    } else if R.kind == TypeKind.Tuple {
+        for f in R.fields {
+            if f.index == 1 {
+                describe_response<f.Type>(meta)
+            }
+        }
+    }
+}

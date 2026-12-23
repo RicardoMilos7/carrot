@@ -12,6 +12,12 @@ enum Shape {
 
 type my_alias = i32 //~ L0002
 
+struct Queue {}
+
+Queue {
+    const maxLen: usize = 3 //~ L0003
+}
+
 const maxSize: i32 = 8 //~ L0003
 
 fn doThing(someArg: i32): i32 { //~ L0001 L0001

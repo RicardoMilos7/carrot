@@ -1,0 +1,437 @@
+// Server-sent events (TN14): `Sse` turns a channel, an iterator, or a task that sends into a `text/event-stream`
+// response with keep-alive comments. When the client goes away, or the server shuts down, the source is closed, so a
+// producer finds out by its next send.
+
+priv use app.{HANDLER_STACK}
+use std.marker.Send
+use std.serialize.Serialize
+
+use http
+use json
+
+use errors.Error
+use extract.FromRequest
+use request.Request
+use response.{IntoResponse, Response}
+use route_meta.{ParamMeta, ParamSource, ResponseMeta}
+use shapes.Schema
+
+/// One event of a stream.
+///
+/// ```
+/// let e = turnip.SseEvent.new("two\nlines").named("note").with_id("7")
+/// assert_eq(e.encode(), "event: note\nid: 7\ndata: two\ndata: lines\n\n".to_string())
+/// ```
+struct SseEvent : Clone {
+    data: String,
+    // The event's type; empty for the default `message`.
+    event: String,
+    // The id the browser sends back as `Last-Event-ID` after it reconnects.
+    id: String,
+    // How long the browser waits before it reconnects, 0 to leave it.
+    retry_ms: u64,
+}
+
+SseEvent {
+    /// An event with `data`, which may have several lines.
+    ///
+    /// ```
+    /// assert_eq(turnip.SseEvent.new("a").data.as_str(), "a")
+    /// ```
+    fn new(data: str): SseEvent {
+        SseEvent { data: data.to_string(), event: String.new(), id: String.new(), retry_ms: 0 }
+    }
+
+    /// An event whose data is `value` as JSON.
+    ///
+    /// ```
+    /// assert_eq(turnip.SseEvent.json(&3).data.as_str(), "3")
+    /// ```
+    fn json<T: Serialize>(value: &T): SseEvent {
+        match json.to_string(value) {
+            Result.Ok(text) => SseEvent.new(text.as_str()),
+            Result.Err(e) => SseEvent.new(format("{}", e).as_str()).named("error"),
+        }
+    }
+
+    /// Sets the event type.
+    ///
+    /// ```
+    /// assert_eq(turnip.SseEvent.new("").named("tick").event.as_str(), "tick")
+    /// ```
+    fn named(self, event: str): SseEvent {
+        let mut out = self
+        out.event = event.to_string()
+        out
+    }
+
+    /// Sets the event id.
+    ///
+    /// ```
+    /// assert_eq(turnip.SseEvent.new("").with_id("3").id.as_str(), "3")
+    /// ```
+    fn with_id(self, id: str): SseEvent {
+        let mut out = self
+        out.id = id.to_string()
+        out
+    }
+
+    /// Sets the reconnection delay.
+    ///
+    /// ```
+    /// assert_eq(turnip.SseEvent.new("").retry(500).retry_ms, 500)
+    /// ```
+    fn retry(self, milliseconds: u64): SseEvent {
+        let mut out = self
+        out.retry_ms = milliseconds
+        out
+    }
+
+    /// The event as the stream carries it. Line breaks in `event` and `id` are removed, so no field can end early or
+    /// start another event.
+    ///
+    /// ```
+    /// assert_eq(turnip.SseEvent.new("a").with_id("1\ndata: x").encode(), "id: 1data: x\ndata: a\n\n".to_string())
+    /// ```
+    fn encode(&self): String {
+        let mut out = String.new()
+        if self.event.len() > 0 {
+            out.push_str("event: ")
+            push_single_line(&mut out, self.event.as_str())
+        }
+        if self.id.len() > 0 {
+            out.push_str("id: ")
+            push_single_line(&mut out, self.id.as_str())
+        }
+        if self.retry_ms > 0 {
+            out.push_str(format("retry: {}\n", self.retry_ms).as_str())
+        }
+        let text = self.data.replace("\r\n", "\n")
+        let text = text.replace("\r", "\n")
+        for line in text.split("\n") {
+            out.push_str("data: ")
+            out.push_str(line)
+            out.push('\n')
+        }
+        out.push('\n')
+        out
+    }
+}
+
+priv fn push_single_line(out: &mut String, value: str) {
+    for c in value.chars() {
+        if c != '\n' && c != '\r' && c != '\0' {
+            out.push(c)
+        }
+    }
+    out.push('\n')
+}
+
+/// What a source has when it is asked.
+///
+/// ```
+/// let next = turnip.SsePoll.Idle
+/// assert(
+///     match next {
+///         turnip.SsePoll.Idle => true,
+///         else => false,
+///     },
+/// )
+/// ```
+enum SsePoll : Clone {
+    Event(SseEvent),
+    // Nothing within the time given; ask again.
+    Idle,
+    // The stream is over.
+    End,
+}
+
+/// A source of events. `next_event` should return within `wait`, so keep-alives go out and a client that left is
+/// noticed. `close` is called once, when nothing more will be asked.
+///
+/// ```
+/// struct Never {}
+/// Never : turnip.EventSource {
+///     fn next_event(&mut self, wait: Duration): turnip.SsePoll {
+///         let _ = wait
+///         turnip.SsePoll.End
+///     }
+/// }
+/// let _ = turnip.Sse.new(Never {})
+/// ```
+interface EventSource requires Send {
+    fn next_event(&mut self, wait: Duration): SsePoll
+
+    /// Tells whoever produces that nobody listens any more.
+    ///
+    /// ```
+    /// fn stop(source: &mut any turnip.EventSource) {
+    ///     source.close()
+    /// }
+    /// ```
+    fn close(&mut self) {}
+}
+
+priv struct FromChannel {
+    channel: Channel<SseEvent>,
+}
+
+FromChannel : EventSource {
+    fn next_event(&mut self, wait: Duration): SsePoll {
+        match self.channel.recv_timeout(wait) {
+            TryRecv.Value(event) => SsePoll.Event(event),
+            TryRecv.Empty => SsePoll.Idle,
+            TryRecv.Closed => SsePoll.End,
+        }
+    }
+
+    fn close(&mut self) {
+        self.channel.close()
+    }
+}
+
+// The queue of a producer task. Closing it waits a moment for the task, which ends as soon as it next sends.
+priv struct Spawned {
+    channel: Channel<SseEvent>,
+    task: JoinHandle<()>,
+    joined: bool,
+}
+
+Spawned : EventSource {
+    fn next_event(&mut self, wait: Duration): SsePoll {
+        match self.channel.recv_timeout(wait) {
+            TryRecv.Value(event) => SsePoll.Event(event),
+            TryRecv.Empty => SsePoll.Idle,
+            TryRecv.Closed => SsePoll.End,
+        }
+    }
+
+    fn close(&mut self) {
+        self.channel.close()
+        // A producer that is waiting for something else is left to finish on its own.
+        if !self.joined {
+            self.joined = self.task.join_timeout(Duration.from_millis(100)).is_some()
+        }
+    }
+}
+
+priv struct FromIterator<I: Iterator<SseEvent> + Send> {
+    events: I,
+}
+
+FromIterator<I> : EventSource where I: Iterator<SseEvent> + Send {
+    fn next_event(&mut self, wait: Duration): SsePoll {
+        let _ = wait
+        match self.events.next() {
+            Option.Some(event) => SsePoll.Event(event),
+            Option.None => SsePoll.End,
+        }
+    }
+}
+
+/// The sending end that `Sse.spawn` gives its task.
+///
+/// ```
+/// fn count(tx: &turnip.SseSender) {
+///     let mut n = 0
+///     while tx.send(turnip.SseEvent.new(format("{}", n).as_str())) {
+///         n += 1
+///     }
+/// }
+/// ```
+struct SseSender {
+    priv channel: Channel<SseEvent>,
+}
+
+SseSender : Clone {
+    fn clone(&self): SseSender {
+        SseSender { channel: self.channel.clone() }
+    }
+}
+
+SseSender {
+    /// Queues an event, waiting while the queue is full. `false` means the client is gone: stop producing.
+    ///
+    /// ```
+    /// fn once(tx: &turnip.SseSender) {
+    ///     let _ = tx.send(turnip.SseEvent.new("hi"))
+    /// }
+    /// ```
+    fn send(&self, event: SseEvent): bool {
+        self.channel.send(event).is_ok()
+    }
+
+    /// Whether the client is gone.
+    ///
+    /// ```
+    /// fn gone(tx: &turnip.SseSender): bool {
+    ///     tx.is_closed()
+    /// }
+    /// ```
+    fn is_closed(&self): bool {
+        self.channel.is_closed()
+    }
+}
+
+/// An event stream response. A handler returns it.
+///
+/// ```
+/// use turnip.{App, Sse, SseEvent, TestClient}
+/// let app = App.bare().get("/ticks", || {
+///     Sse.spawn(2, |count: i32, tx: turnip.SseSender| {
+///         for i in 0..count {
+///             if !tx.send(SseEvent.new(format("{}", i).as_str())) {
+///                 return
+///             }
+///         }
+///     })
+/// })
+/// let events = TestClient.new(app).get("/ticks").events()
+/// let mut events = events
+/// assert_eq(events.next().unwrap().data.as_str(), "0")
+/// assert_eq(events.next().unwrap().data.as_str(), "1")
+/// assert(events.next().is_none())
+/// ```
+struct Sse {
+    priv source: any EventSource,
+    priv keep_alive: Duration,
+}
+
+Sse {
+    /// A stream of the events of any source.
+    ///
+    /// ```
+    /// let _ = turnip.Sse.channel(Channel<turnip.SseEvent>.bounded(1))
+    /// ```
+    fn new(source: any EventSource): Sse {
+        Sse { source, keep_alive: Duration.from_secs(15) }
+    }
+
+    /// The events received from a channel, until it is closed. The channel is closed when the client goes away, so a
+    /// send then fails.
+    ///
+    /// ```
+    /// let events = Channel<turnip.SseEvent>.bounded(8)
+    /// let _ = turnip.Sse.channel(events.clone())
+    /// ```
+    fn channel(events: Channel<SseEvent>): Sse {
+        Sse.new(FromChannel { channel: events })
+    }
+
+    /// The events of an iterator, taken one at a time as they are sent.
+    ///
+    /// ```
+    /// let mut all = List<turnip.SseEvent>.new()
+    /// all.push(turnip.SseEvent.new("a"))
+    /// let _ = turnip.Sse.iter(all.into_iter())
+    /// ```
+    fn iter<I: Iterator<SseEvent> + Send>(events: I): Sse {
+        Sse.new(FromIterator { events })
+    }
+
+    /// Runs `run` in its own task with `state`, sending through a queue of 16. The stream ends when `run` returns.
+    /// What the producer needs is passed as `state` (a closure that captures a local cannot move to another task).
+    ///
+    /// ```
+    /// let _ = turnip.Sse.spawn("done".to_string(), |text: String, tx: turnip.SseSender| {
+    ///     let _ = tx.send(turnip.SseEvent.new(text.as_str()))
+    /// })
+    /// ```
+    fn spawn<S: Send, F: FnOnce(S, SseSender) + Send>(state: S, run: F): Sse {
+        let channel = Channel<SseEvent>.bounded(16)
+        let sender = SseSender { channel: channel.clone() }
+        let done = channel.clone()
+        let producer = task.spawn_with_stack(HANDLER_STACK, || {
+            run(state, sender)
+            done.close()
+        })
+        Sse.new(Spawned { channel, task: producer, joined: false })
+    }
+
+    /// How long the stream may be silent before a comment keeps it open (15 seconds unless set).
+    ///
+    /// ```
+    /// let _ = turnip.Sse.channel(Channel<turnip.SseEvent>.bounded(1)).keep_alive(Duration.from_secs(30))
+    /// ```
+    fn keep_alive(self, every: Duration): Sse {
+        let mut out = self
+        out.keep_alive = every
+        out
+    }
+}
+
+priv struct SseBody {
+    source: any EventSource,
+    keep_alive: Duration,
+    sent: Instant,
+}
+
+SseBody : http.BodySource {
+    fn next(&mut self, out: &mut List<u8>): Result<bool, http.HttpError> {
+        let quiet = self.sent.elapsed()
+        if quiet >= self.keep_alive {
+            out.extend_from_slice(": keep-alive\n\n".as_bytes())
+            self.sent = Instant.now()
+            return Result.Ok(true)
+        }
+        // Short waits, so a client that left is noticed soon.
+        let longest = Duration.from_millis(500)
+        let rest = Duration.from_millis(self.keep_alive.as_millis() - quiet.as_millis())
+        let wait = if rest < longest { rest } else { longest }
+        match self.source.next_event(wait) {
+            SsePoll.Event(event) => {
+                out.extend_from_slice(event.encode().as_bytes())
+                self.sent = Instant.now()
+                Result.Ok(true)
+            }
+            SsePoll.Idle => Result.Ok(true),
+            SsePoll.End => Result.Ok(false),
+        }
+    }
+}
+
+SseBody : Drop {
+    fn drop(&mut self) {
+        self.source.close()
+    }
+}
+
+Sse : IntoResponse {
+    fn to_response(self): Response {
+        let body = SseBody { source: self.source, keep_alive: self.keep_alive, sent: Instant.now() }
+        Response
+            .stream("text/event-stream", body)
+            .with_header("Cache-Control", "no-cache")
+            .with_header("X-Accel-Buffering", "no")
+    }
+
+    fn describe_response(meta: &mut ResponseMeta) {
+        meta.set("text/event-stream", Schema.string())
+    }
+}
+
+/// The `Last-Event-ID` a reconnecting browser sends: resume after it. A handler takes `last: LastEventId`.
+///
+/// ```
+/// use turnip.{App, LastEventId, TestClient}
+/// let app = App.bare().get("/", |last: LastEventId| { last.value orelse "start".to_string() })
+/// let _ = TestClient.new(app).get("/").header("Last-Event-ID", "41").send().expect_text("41")
+/// ```
+struct LastEventId {
+    value: Option<String>,
+}
+
+LastEventId : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<LastEventId, Error> {
+        Result.Ok(
+            match req.header("Last-Event-ID") {
+                Option.Some(id) => LastEventId { value: Option.Some(id.to_string()) },
+                Option.None => LastEventId { value: Option.None },
+            },
+        )
+    }
+
+    fn describe_param(param: &mut ParamMeta) {
+        param.source = ParamSource.Header
+    }
+}

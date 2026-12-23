@@ -1,0 +1,54 @@
+:root {
+  --bg: #ffffff; --panel: #f6f7f9; --fg: #16181d; --muted: #555b66; --line: #d5d9e0; --accent: #0b5cad;
+  --get: #0b6b3a; --post: #1d4ed8; --put: #8a5300; --patch: #6b3fa0; --delete: #a5161a; --other: #444b57;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #121418; --panel: #1b1e24; --fg: #e7e9ee; --muted: #a7adb8; --line: #353a44; --accent: #7db7ff;
+    --get: #5fd39b; --post: #8fb0ff; --put: #f0b35a; --patch: #c6a0f5; --delete: #ff8f91; --other: #b9c0cc;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #121418; --panel: #1b1e24; --fg: #e7e9ee; --muted: #a7adb8; --line: #353a44; --accent: #7db7ff;
+  --get: #5fd39b; --post: #8fb0ff; --put: #f0b35a; --patch: #c6a0f5; --delete: #ff8f91; --other: #b9c0cc;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header, main { max-width: 60rem; margin: 0 auto; padding: 1rem; }
+h1 { margin: 0; font-size: 1.5rem; overflow-wrap: anywhere; }
+h2 { font-size: 1.15rem; border-bottom: 1px solid var(--line); padding-bottom: .25rem; margin-top: 2rem; }
+h3 { font-size: 1rem; margin: 1rem 0 .25rem; }
+p { margin: .5rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+a { color: var(--accent); }
+.muted { color: var(--muted); }
+.bar { display: flex; gap: 1rem; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; }
+.skip { position: absolute; left: -100rem; }
+.skip:focus { left: 1rem; top: 1rem; background: var(--panel); padding: .5rem; z-index: 2; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+label { display: block; margin: .5rem 0; font-weight: 600; }
+input, textarea, button, select {
+  font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: .35rem;
+  padding: .4rem .6rem; max-width: 100%;
+}
+input, textarea { width: 100%; font-weight: 400; }
+textarea, pre, code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: .875rem; }
+textarea { min-height: 8rem; }
+button { cursor: pointer; background: var(--panel); }
+pre { background: var(--panel); border: 1px solid var(--line); border-radius: .35rem; padding: .75rem; overflow: auto; max-height: 24rem; }
+details.op { border: 1px solid var(--line); border-radius: .5rem; margin: .5rem 0; background: var(--panel); }
+details.op > summary { display: flex; gap: .5rem; align-items: baseline; flex-wrap: wrap; padding: .6rem .75rem; cursor: pointer; }
+details.op[open] > summary { border-bottom: 1px solid var(--line); }
+.body { padding: .25rem .75rem .75rem; background: var(--bg); border-radius: 0 0 .5rem .5rem; }
+.method { font-weight: 700; text-transform: uppercase; min-width: 4.5rem; color: var(--other); }
+.method.get { color: var(--get); } .method.post { color: var(--post); } .method.put { color: var(--put); }
+.method.patch { color: var(--patch); } .method.delete { color: var(--delete); }
+.path { overflow-wrap: anywhere; font-weight: 600; }
+.deprecated .path { text-decoration: line-through; }
+.badge { border: 1px solid var(--line); border-radius: 1rem; padding: 0 .5rem; font-size: .8rem; }
+.table { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+th, td { border-bottom: 1px solid var(--line); text-align: left; padding: .35rem .5rem; vertical-align: top; }
+@media (max-width: 30rem) {
+  header, main { padding: .6rem; }
+  .method { min-width: 0; }
+}

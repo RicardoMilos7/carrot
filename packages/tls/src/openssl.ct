@@ -93,6 +93,19 @@ c {
     priv fn SSL_CTX_load_verify_locations(ctx: CPtr<SslCtx>, file: CPtr<CChar>, directory: CPtr<CChar>): i32
     priv fn SSL_CTX_get_cert_store(ctx: CPtr<SslCtx>): CPtr<X509Store>
     priv fn SSL_CTX_set_alpn_protos(ctx: CPtr<SslCtx>, protocols: CPtr<u8>, length: u32): i32
+    priv fn SSL_CTX_set_alpn_select_cb(
+        ctx: CPtr<SslCtx>,
+        select: c fn(CPtr<Ssl>, CPtr<CPtr<u8>>, CPtr<u8>, CPtr<u8>, u32, CPtr<CVoid>): i32,
+        argument: CPtr<CVoid>,
+    )
+    priv fn SSL_select_next_proto(
+        out: CPtr<CPtr<u8>>,
+        outlen: CPtr<u8>,
+        server: CPtr<u8>,
+        server_len: u32,
+        client: CPtr<u8>,
+        client_len: u32,
+    ): i32
     priv fn SSL_CTX_use_certificate(ctx: CPtr<SslCtx>, certificate: CPtr<X509>): i32
     priv fn SSL_CTX_use_PrivateKey(ctx: CPtr<SslCtx>, key: CPtr<EvpPkey>): i32
     priv fn SSL_CTX_use_certificate_chain_file(ctx: CPtr<SslCtx>, file: CPtr<CChar>): i32

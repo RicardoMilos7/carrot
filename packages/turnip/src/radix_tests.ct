@@ -1,0 +1,189 @@
+// The radix tree against a matcher that tries every route (TN6): random route sets, random paths.
+
+use std.random.Random
+
+use radix.{Params, Tree}
+
+priv fn kind_of(segment: str): u8 {
+    if segment.starts_with(":") {
+        1
+    } else if segment.starts_with("*") {
+        2
+    } else {
+        0
+    }
+}
+
+// The values a pattern takes from a path, and how specific each segment was; `None` when it does not match.
+priv fn naive(pattern: str, path: str): Option<(List<u8>, List<String>)> {
+    let mut wanted = List<String>.new()
+    for s in pattern.split("/").skip(1) {
+        wanted.push(s.to_string())
+    }
+    let mut given = List<String>.new()
+    for s in path.split("/").skip(1) {
+        given.push(s.to_string())
+    }
+    let mut kinds = List<u8>.new()
+    let mut values = List<String>.new()
+    for i in 0..wanted.len() {
+        if i >= given.len() {
+            return Option.None
+        }
+        let kind = kind_of(wanted[i].as_str())
+        kinds.push(kind)
+        if kind == 2 {
+            let mut rest = List<String>.new()
+            for j in i..given.len() {
+                rest.push(given[j].clone())
+            }
+            values.push(rest.join("/"))
+            return Option.Some((kinds, values))
+        }
+        if kind == 1 {
+            if given[i].len() == 0 {
+                return Option.None
+            }
+            values.push(given[i].clone())
+        } else if wanted[i] != given[i] {
+            return Option.None
+        }
+    }
+    if given.len() != wanted.len() {
+        return Option.None
+    }
+    Option.Some((kinds, values))
+}
+
+priv fn more_specific(a: &List<u8>, b: &List<u8>): bool {
+    let mut i: usize = 0
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+        i = i + 1
+    }
+    false
+}
+
+// The shape of a pattern: parameter names do not count.
+priv fn shape(pattern: str): String {
+    let mut out = String.new()
+    for s in pattern.split("/").skip(1) {
+        out.push('/')
+        match kind_of(s) {
+            1 => out.push(':'),
+            2 => out.push('*'),
+            else => out.push_str(s),
+        }
+    }
+    out
+}
+
+priv fn pick<const N: usize>(rng: &mut Random, from: [str; N]): str {
+    from[(rng.next_u64() % (N as u64)) as usize]
+}
+
+priv fn random_pattern(rng: &mut Random): String {
+    let segments = 1 + rng.next_u64() % 4
+    let mut out = String.new()
+    for i in 0..segments {
+        out.push('/')
+        let last = i + 1 == segments
+        let choice = rng.next_u64() % 10
+        if choice < 3 {
+            out.push_str(format(":p{}", i).as_str())
+        } else if choice == 3 && last {
+            out.push_str("*rest")
+        } else if choice == 4 && last {
+            // a trailing slash
+        } else {
+            out.push_str(pick(&mut *rng, ["a", "ab", "abc", "b", "users", "user", "é", "è"]))
+        }
+    }
+    out
+}
+
+priv fn random_path(rng: &mut Random): String {
+    let segments = 1 + rng.next_u64() % 5
+    let mut out = String.new()
+    for _ in 0..segments {
+        out.push('/')
+        out.push_str(pick(&mut *rng, ["a", "ab", "abc", "b", "users", "user", "é", "è", "x", "", "abcd"]))
+    }
+    out
+}
+
+test "the tree agrees with a matcher that tries every route" {
+    let mut rng = Random.seeded(7)
+    let mut matched: usize = 0
+    for _ in 0..400 {
+        let mut patterns = List<String>.new()
+        let mut tree = Tree.new()
+        let wanted = 1 + rng.next_u64() % 25
+        for _ in 0..wanted {
+            let pattern = random_pattern(&mut rng)
+            let mut duplicate: Option<u32> = Option.None
+            for i in 0..patterns.len() {
+                if shape(patterns[i].as_str()) == shape(pattern.as_str()) {
+                    duplicate = Option.Some(i as u32)
+                }
+            }
+            let found = tree.insert(pattern.as_str(), patterns.len() as u32)
+            assert_eq(found, duplicate, "inserting {pattern}")?
+            if found.is_none() {
+                patterns.push(pattern)
+            }
+        }
+        for _ in 0..200 {
+            let path = random_path(&mut rng)
+            let mut best: Option<(usize, List<String>)> = Option.None
+            let mut best_kinds = List<u8>.new()
+            for i in 0..patterns.len() {
+                if let Option.Some((kinds, values)) = naive(patterns[i].as_str(), path.as_str()) {
+                    if best.is_none() || more_specific(&kinds, &best_kinds) {
+                        best = Option.Some((i, values))
+                        best_kinds = kinds
+                    }
+                }
+            }
+            let mut params = Params.new()
+            let found = tree.find(path.as_str(), &mut params)
+            match best {
+                Option.Some((index, values)) => {
+                    matched = matched + 1
+                    assert_eq(found, Option.Some(index as u32), "{path} against {patterns:?}")?
+                    assert_eq(params.len(), values.len(), "{path}")?
+                    for i in 0..values.len() {
+                        assert_eq(params.value(path.as_str(), i), values[i].as_str(), "{path}")?
+                    }
+                }
+                Option.None => assert(found.is_none(), "{path} against {patterns:?}")?,
+            }
+        }
+    }
+    assert(matched > 1000)?
+}
+
+test "static text beats a parameter, which beats a wildcard" {
+    let mut tree = Tree.new()
+    assert(tree.insert("/files/*rest", 0).is_none())?
+    assert(tree.insert("/files/:name", 1).is_none())?
+    assert(tree.insert("/files/new", 2).is_none())?
+    let mut params = Params.new()
+    assert_eq(tree.find("/files/new", &mut params), Option.Some(2))?
+    assert_eq(tree.find("/files/news", &mut params), Option.Some(1))?
+    assert_eq(tree.find("/files/a/b", &mut params), Option.Some(0))?
+    assert_eq(params.value("/files/a/b", 0), "a/b")?
+    assert_eq(tree.find("/files/", &mut params), Option.Some(0))?
+    assert_eq(tree.find("/files", &mut params), Option.None)?
+}
+
+test "a deeper route that fails backtracks to the parameter" {
+    let mut tree = Tree.new()
+    assert(tree.insert("/ab/d", 0).is_none())?
+    assert(tree.insert("/:x/c", 1).is_none())?
+    let mut params = Params.new()
+    assert_eq(tree.find("/ab/c", &mut params), Option.Some(1))?
+    assert_eq(params.value("/ab/c", 0), "ab")?
+}

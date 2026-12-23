@@ -1,0 +1,538 @@
+// Authentication and authorization (TN12), through `TestClient`, with the attacks written as tests.
+
+use std.encoding
+use std.serialize.Serialize
+use std.time
+use testing.TestClient
+
+use crypto
+use jwt
+use oauth
+
+use annotations.{authenticated, can, get, post, public, roles, routes}
+use app.App
+use auth.{Auth, Authenticate, Gate, Identity}
+use auth_bearer.{BearerClaims, BearerGuard}
+use auth_guards.{ApiKeyGuard, BasicGuard, SessionGuard, login, logout}
+use auth_oauth.{OAuthLogin, safe_redirect}
+use auth_password.PasswordHasher
+use auth_remember.{MemoryRememberStore, RememberTokens}
+use auth_throttle.LoginThrottle
+use auth_tokens.{issue_token, sign_url, verify_token, verify_url}
+use client.ClientInfo
+use clock.Clock
+use controller.Controller
+use cookies_jar.CookieKeys
+use extract.Text
+use request.Request
+use response.Redirect
+use session.{Session, SessionLayer}
+use session_memory.MemorySessionStore
+
+#[routes("/a"), authenticated]
+struct Guarded : Controller {}
+
+Guarded {
+    #[get("/me")]
+    fn me(&self, who: Auth<Identity>): String {
+        who.user.id.clone()
+    }
+
+    #[get("/admin"), roles("admin, root")]
+    fn admin(&self): String {
+        "secret".to_string()
+    }
+
+    #[post("/edit"), can("posts.edit")]
+    fn edit(&self): String {
+        "edited".to_string()
+    }
+
+    #[get("/open"), public]
+    fn open(&self, who: Option<Auth<Identity>>): String {
+        match who {
+            Option.Some(a) => a.user.id.clone(),
+            Option.None => "nobody".to_string(),
+        }
+    }
+}
+
+priv fn users(id: str): Option<Identity> {
+    if id == "ana" {
+        Option.Some(Identity.new("ana").role("admin"))
+    } else if id == "bo" {
+        Option.Some(Identity.new("bo").permission("posts.edit"))
+    } else {
+        Option.None
+    }
+}
+
+priv fn sessions_app(): App {
+    App
+        .bare()
+        .layer(SessionLayer.new(MemorySessionStore.new(100)))
+        .layer(Authenticate.new().guard<Identity, SessionGuard<Identity>>(SessionGuard<Identity>.new(users)))
+        .post("/login/:id", |req: &Request| {
+            let id = (req.param("id") orelse "").to_string()
+            let who = users(id.as_str()) orelse Identity.new("?")
+            login(req, &who)
+            "in".to_string()
+        })
+        .post("/logout", |req: &Request| {
+            logout(req)
+            "out".to_string()
+        })
+        .get("/token", |s: Session| { s.csrf_token() })
+        .controller<Guarded>()
+}
+
+priv fn signed_in(client: &TestClient, id: str) {
+    let _ = client.post(format("/login/{}", id).as_str()).send().expect_status(200)
+}
+
+test "routes need a user, a role, or a permission, and the method wins" {
+    let client = TestClient.new(sessions_app())
+    client.get("/a/me").send().expect_status(401).expect_contains("unauthorized")
+    client.get("/a/admin").send().expect_status(401)
+    client.get("/a/open").send().expect_status(200).expect_text("nobody")
+    signed_in(&client, "ana")
+    client.get("/a/me").send().expect_status(200).expect_text("ana")
+    client.get("/a/admin").send().expect_status(200).expect_text("secret")
+    let token = client.get("/token").send().text()
+    client.post("/a/edit").header("X-CSRF-Token", token.as_str()).send().expect_status(403)
+    let other = TestClient.new(sessions_app())
+    signed_in(&other, "bo")
+    other.get("/a/admin").send().expect_status(403).expect_contains("forbidden")
+    other.get("/a/open").send().expect_text("bo")
+}
+
+test "a test client can act as a user" {
+    let app = App.bare().controller<Guarded>()
+    let client = TestClient.new(app).acting_as<Identity>(Identity.new("zed").role("admin"))
+    client.get("/a/me").send().expect_status(200).expect_text("zed")
+    client.get("/a/admin").send().expect_status(200)
+}
+
+test "a session token replayed after logout is refused" {
+    let client = TestClient.new(sessions_app())
+    signed_in(&client, "ana")
+    let stolen = client.cookie("__Host-session").unwrap()
+    let token = client.get("/token").send().text()
+    client.post("/logout").header("X-CSRF-Token", token.as_str()).send().expect_status(200)
+    client.get("/a/me").cookie("__Host-session", stolen.as_str()).send().expect_status(401)
+}
+
+struct Claims : Serialize {
+    sub: String,
+    exp: i64,
+    nbf: i64,
+    iss: String,
+    aud: String,
+}
+
+priv fn secret(): String {
+    "k".repeat(32)
+}
+
+priv fn claims(sub: str, exp: i64): Claims {
+    Claims { sub: sub.to_string(), exp, nbf: 500, iss: "me".to_string(), aud: "api".to_string() }
+}
+
+priv fn sign(c: &Claims, alg: jwt.Algorithm, secret: str): String {
+    jwt.encode(&jwt.JwsHeader.jwt(alg), c, &jwt.SigningKey.from_hmac_secret(secret.as_bytes())).unwrap()
+}
+
+priv fn subject(c: &BearerClaims): Option<Identity> {
+    match c.sub.clone() {
+        Option.Some(s) => Option.Some(Identity.new(s.as_str())),
+        Option.None => Option.None,
+    }
+}
+
+priv fn bearer_app(): App {
+    let guard = BearerGuard<Identity>
+        .new(
+            [jwt.Algorithm.HS256].to_list(),
+            jwt.VerifyingKey.from_hmac_secret(secret().as_bytes()),
+            subject,
+        )
+        .issuer("me")
+        .audience("api")
+        .clock(Clock.manual(1000000))
+    App.bare().layer(Authenticate.new().guard<Identity, BearerGuard<Identity>>(guard)).controller<Guarded>()
+}
+
+test "a good bearer token signs in and every bad one is 401" {
+    let client = TestClient.new(bearer_app())
+    let good = sign(&claims("u1", 2000), jwt.Algorithm.HS256, secret().as_str())
+    client.get("/a/me").bearer(good.as_str()).send().expect_status(200).expect_text("u1")
+    let mut wrong_issuer = claims("u1", 2000)
+    wrong_issuer.iss = "them".to_string()
+    let mut wrong_audience = claims("u1", 2000)
+    wrong_audience.aud = "other".to_string()
+    let mut not_yet = claims("u1", 3000)
+    not_yet.nbf = 2000
+    let none = format(
+        "{}.{}.",
+        encoding.base64_url_encode("{{\"alg\":\"none\"}}".as_bytes()),
+        encoding.base64_url_encode("{{\"sub\":\"u1\",\"exp\":2000,\"iss\":\"me\",\"aud\":\"api\"}}".as_bytes()),
+    )
+    let bad = [
+        sign(&claims("u1", 999), jwt.Algorithm.HS256, secret().as_str()),
+        sign(&claims("u1", 2000), jwt.Algorithm.HS256, "x".repeat(32).as_str()),
+        sign(&claims("u1", 2000), jwt.Algorithm.HS384, "k".repeat(48).as_str()),
+        sign(&wrong_issuer, jwt.Algorithm.HS256, secret().as_str()),
+        sign(&wrong_audience, jwt.Algorithm.HS256, secret().as_str()),
+        sign(&not_yet, jwt.Algorithm.HS256, secret().as_str()),
+        none,
+        "garbage".to_string(),
+    ].to_list()
+    for token in bad.iter() {
+        let r = client.get("/a/me").bearer(token.as_str()).send().expect_status(401)
+        assert(r.header("WWW-Authenticate").unwrap().contains("invalid_token"), "{}", token)?
+    }
+    let anonymous = client.get("/a/me").send().expect_status(401)
+    assert_eq(anonymous.header("WWW-Authenticate"), Option.Some("Bearer"))?
+}
+
+test "keys from a JWKS url verify tokens by kid" {
+    let jwk = format(
+        "{{\"keys\":[{{\"kty\":\"oct\",\"kid\":\"k1\",\"alg\":\"HS256\",\"k\":\"{}\"}}]}}",
+        encoding.base64_url_encode(secret().as_bytes()),
+    )
+    let provider = App.bare().provide<String>(jwk).get("/jwks", |s: Shared<String>| { (*s.get()).clone() })
+    let running = provider.start("127.0.0.1:0").unwrap()
+    let url = format("http://{}/jwks", running.address)
+    let guard = BearerGuard<Identity>
+        .jwks([jwt.Algorithm.HS256].to_list(), url.as_str(), 300, subject)
+        .clock(
+            Clock.manual(1000000),
+        )
+    let client = TestClient.new(
+        App.bare().layer(Authenticate.new().guard<Identity, BearerGuard<Identity>>(guard)).controller<Guarded>(),
+    )
+    let mut header = jwt.JwsHeader.jwt(jwt.Algorithm.HS256)
+    header.kid = Option.Some("k1".to_string())
+    let key = jwt.SigningKey.from_hmac_secret(secret().as_bytes())
+    let token = jwt.encode(&header, &claims("u7", 2000), &key).unwrap()
+    client.get("/a/me").bearer(token.as_str()).send().expect_status(200).expect_text("u7")
+    header.kid = Option.Some("unknown".to_string())
+    let other = jwt.encode(&header, &claims("u7", 2000), &key).unwrap()
+    client.get("/a/me").bearer(other.as_str()).send().expect_status(401)
+    running.stop()
+}
+
+test "basic and api key credentials" {
+    let basic = BasicGuard<Identity>.new("admin", |user: str, password: str|: Option<Identity> {
+        if user == "ana" && password == "pw" {
+            Option.Some(Identity.new("ana"))
+        } else {
+            Option.None
+        }
+    })
+    let client = TestClient.new(
+        App.bare().layer(Authenticate.new().guard<Identity, BasicGuard<Identity>>(basic)).controller<Guarded>(),
+    )
+    let good = format("Basic {}", encoding.base64_encode("ana:pw".as_bytes()))
+    client.get("/a/me").header("Authorization", good.as_str()).send().expect_status(200).expect_text("ana")
+    let bad = format("Basic {}", encoding.base64_encode("ana:no".as_bytes()))
+    client.get("/a/me").header("Authorization", bad.as_str()).send().expect_status(401)
+    let challenge = client.get("/a/me").send().expect_status(401)
+    assert_eq(challenge.header("WWW-Authenticate"), Option.Some("Basic realm=\"admin\", charset=\"UTF-8\""))?
+    let keys = ApiKeyGuard<Identity>.new("X-Api-Key").key("s3cret", Identity.new("bot"))
+    let client = TestClient.new(
+        App.bare().layer(Authenticate.new().guard<Identity, ApiKeyGuard<Identity>>(keys)).controller<Guarded>(),
+    )
+    client.get("/a/me").header("X-Api-Key", "s3cret").send().expect_status(200).expect_text("bot")
+    client.get("/a/me").header("X-Api-Key", "s3creT").send().expect_status(401)
+}
+
+priv fn owns(): Fn(&Identity, &String): bool {
+    |u: &Identity, owner: &String|: bool { u.id == *owner }
+}
+
+test "a policy decides about one resource" {
+    let who = Auth<Identity> { user: Identity.new("ana") }
+    assert(who.authorize<String>(&"ana".to_string(), owns()).is_ok())?
+    assert_eq(who.authorize<String>(&"bo".to_string(), owns()).unwrap_err().status.code, 403)?
+    let gate = Gate.new().define("publish", |u: &Identity|: bool { u.id == "ana" })
+    assert(gate.allows(&who.user, "publish"))?
+    assert(!gate.allows(&Identity.new("bo"), "publish"))?
+    assert(!gate.allows(&who.user, "other"))?
+}
+
+test "password hashes verify, rehash when weak, and never match a wrong password" {
+    let weak = PasswordHasher.with_params(crypto.PasswordParams.Bcrypt { cost: 4 }, 2)
+    let stored = weak.hash("correct horse").unwrap()
+    assert(weak.verify("correct horse", stored.as_str()).unwrap().ok)?
+    assert(!weak.verify("wrong", stored.as_str()).unwrap().ok)?
+    assert(weak.verify("correct horse", stored.as_str()).unwrap().rehash.is_none())?
+    let strong = PasswordHasher.with_params(crypto.PasswordParams.Bcrypt { cost: 5 }, 2)
+    assert(strong.verify("correct horse", stored.as_str()).unwrap().rehash.is_some())?
+    assert(weak.verify("x", "not a hash").is_err())?
+}
+
+test "a signed url cannot be changed or used late" {
+    let keys = CookieKeys.new(secret().as_bytes())
+    let url = sign_url(&keys, "/get?id=1", 100)
+    assert(verify_url(&keys, &Request.test("GET", url.as_str(), []), 100))?
+    assert(!verify_url(&keys, &Request.test("GET", url.as_str(), []), 101))?
+    let other = url.replace("id=1", "id=2")
+    assert(!verify_url(&keys, &Request.test("GET", other.as_str(), []), 1))?
+    let longer = url.replace("expires=100", "expires=999")
+    assert(!verify_url(&keys, &Request.test("GET", longer.as_str(), []), 500))?
+    assert(!verify_url(&keys, &Request.test("GET", "/get?id=1", []), 1))?
+}
+
+priv fn answering(hash: str): Fn(str): String {
+    let owned = hash.to_string()
+    |_subject: str|: String { owned.clone() }
+}
+
+test "a reset token works once, for its purpose, until it expires" {
+    let keys = CookieKeys.new(secret().as_bytes())
+    let token = issue_token(&keys, "reset", "u1", 100, "hash-1")
+    assert_eq(verify_token(&keys, "reset", token.as_str(), 10, answering("hash-1")), Option.Some("u1".to_string()))?
+    assert(verify_token(&keys, "verify-email", token.as_str(), 10, answering("hash-1")).is_none())?
+    assert(verify_token(&keys, "reset", token.as_str(), 101, answering("hash-1")).is_none())?
+    assert(verify_token(&keys, "reset", token.as_str(), 10, answering("hash-2")).is_none())?
+}
+
+test "a remember-me token is used once and a stolen one signs the user out" {
+    let store = MemoryRememberStore.new()
+    let tokens = RememberTokens.new(store.clone()).clock(Clock.manual(0)).ttl(100)
+    let first = tokens.issue("u1")
+    let next = tokens.redeem(first.as_str()).unwrap()
+    assert_eq(next.0.as_str(), "u1")?
+    assert(tokens.redeem(first.as_str()).is_none())?
+    let colon = next.1.find(':').unwrap()
+    let forged = format("{}:wrong", next.1.as_str()[0..colon])
+    assert(tokens.redeem(forged.as_str()).is_none())?
+    assert_eq(store.len(), 0)?
+    let clock = Clock.manual(0)
+    let tokens = RememberTokens.new(MemoryRememberStore.new()).clock(clock.clone()).ttl(100)
+    let late = tokens.issue("u1")
+    clock.advance(100000)
+    assert(tokens.redeem(late.as_str()).is_none())?
+}
+
+priv fn from_address(ip: str): Request {
+    let mut req = Request.test("POST", "/login", [])
+    req.insert(ClientInfo {
+        ip: ip.to_string(),
+        scheme: "http".to_string(),
+        host: "t".to_string(),
+        trusted_peer: false,
+    })
+    req
+}
+
+test "too many wrong passwords wait, per name and address" {
+    let clock = Clock.manual(0)
+    let throttle = LoginThrottle.new(3, 60).clock(clock.clone())
+    let attacker = from_address("203.0.113.9")
+    for _ in 0..3 {
+        assert(throttle.attempt(&attacker, "ana").is_ok())?
+    }
+    assert_eq(throttle.attempt(&attacker, "ana").unwrap_err().status.code, 429)?
+    assert(throttle.attempt(&attacker, "bo").is_ok())?
+    // The owner, elsewhere, is not locked out.
+    assert(throttle.attempt(&from_address("198.51.100.7"), "ana").is_ok())?
+    // A whole IPv6 /64 is one address.
+    for host in ["2001:db8::1", "2001:db8::2", "2001:db8::3"] {
+        assert(throttle.attempt(&from_address(host), "ana").is_ok())?
+    }
+    assert(throttle.attempt(&from_address("2001:db8::ffff"), "ana").is_err())?
+    assert(throttle.attempt(&from_address("2001:db8:1::1"), "ana").is_ok())?
+    clock.advance(60000)
+    assert(throttle.attempt(&attacker, "ana").is_ok())?
+}
+
+test "a name tried from many addresses is slowed, not locked" {
+    let throttle = LoginThrottle.new(5, 60).slow_down(3, Duration.from_secs(1))
+    let started = time.Instant.now()
+    for i in 0..3 {
+        assert(throttle.attempt(&from_address(format("10.0.0.{}", i).as_str()), "ana").is_ok())?
+    }
+    assert(started.elapsed().as_millis() < 900)?
+    let slowed = time.Instant.now()
+    assert(throttle.attempt(&from_address("10.0.1.1"), "ana").is_ok())?
+    assert(slowed.elapsed().as_millis() >= 900)?
+}
+
+test "tries running at once cannot pass the limit" {
+    let throttle = LoginThrottle.new(3, 60)
+    let mut tasks = List<JoinHandle<bool>>.new()
+    for _ in 0..40 {
+        let shared = throttle.clone()
+        tasks.push(spawn(|| {
+                let allowed = shared.attempt_key("ana").is_ok()
+                sleep(Duration.from_millis(100))
+                allowed
+            }))
+    }
+    let mut allowed: usize = 0
+    while let Option.Some(task) = tasks.pop() {
+        if task.join() {
+            allowed = allowed + 1
+        }
+    }
+    assert_eq(allowed, 3 as usize)?
+}
+
+test "the throttle table stays bounded when every key has several tries" {
+    let throttle = LoginThrottle.new(5, 60)
+    for i in 0..11000 {
+        let key = format("k{}", i)
+        let _ = throttle.attempt_key(key.as_str())
+        let _ = throttle.attempt_key(key.as_str())
+    }
+    assert(throttle.len() <= 10000, "{}", throttle.len())?
+}
+
+test "only paths of this application are safe redirects" {
+    for bad in ["https://evil.test", "//evil.test", "/\\evil.test", "evil.test", "", "/a\r\nb", "/\t/evil.test"] {
+        assert(!safe_redirect(bad), "{}", bad)?
+    }
+    assert(safe_redirect("/"))?
+    assert(safe_redirect("/a/b?c=//d"))?
+}
+
+struct IdClaims : Serialize {
+    iss: String,
+    sub: String,
+    aud: String,
+    exp: i64,
+    iat: i64,
+    nonce: String,
+    // Providers send members turnip does not read.
+    given_name: String,
+    hd: String,
+}
+
+priv fn field(form: str, name: str): String {
+    for pair in form.split("&") {
+        if let Option.Some(at) = pair.find('=') {
+            if pair[0..at] == name {
+                return pair[at + 1..pair.len()].to_string()
+            }
+        }
+    }
+    String.new()
+}
+
+// The token endpoint of a test provider: the authorization code is the nonce it puts in the ID token.
+priv fn provider(): App {
+    let jwk = format(
+        "{{\"keys\":[{{\"kty\":\"oct\",\"kid\":\"p\",\"alg\":\"HS256\",\"k\":\"{}\"}}]}}",
+        encoding.base64_url_encode(secret().as_bytes()),
+    )
+    App
+        .bare()
+        .provide<String>(jwk)
+        .get("/jwks", |s: Shared<String>| { (*s.get()).clone() })
+        .post("/token", |body: Text|: String {
+            if field(body.value.as_str(), "code_verifier").len() < 43 {
+                return "{{\"error\":\"invalid_grant\"}}".to_string()
+            }
+            let claims = IdClaims {
+                iss: "https://id.test".to_string(),
+                sub: "u9".to_string(),
+                aud: "client".to_string(),
+                exp: 2000,
+                iat: 1000,
+                nonce: field(body.value.as_str(), "code"),
+                given_name: "Ana".to_string(),
+                hd: "example.test".to_string(),
+            }
+            let key = jwt.SigningKey.from_hmac_secret(secret().as_bytes())
+            let mut header = jwt.JwsHeader.jwt(jwt.Algorithm.HS256)
+            header.kid = Option.Some("p".to_string())
+            let token = jwt.encode(&header, &claims, &key).unwrap()
+            format("{{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"id_token\":\"{}\"}}", token)
+        })
+}
+
+priv fn parameter(url: str, name: str): String {
+    let at = url.find('?') orelse 0
+    field(url[at + 1..url.len()], name)
+}
+
+test "sign-in checks state, uses it once, and returns only to a safe place" {
+    let running = provider().start("127.0.0.1:0").unwrap()
+    let metadata = oauth.OidcProviderMetadata {
+        issuer: "https://id.test".to_string(),
+        authorization_endpoint: "https://id.test/authorize".to_string(),
+        token_endpoint: format("http://{}/token", running.address),
+        userinfo_endpoint: Option.None,
+        jwks_uri: format("http://{}/jwks", running.address),
+        revocation_endpoint: Option.None,
+        device_authorization_endpoint: Option.None,
+        response_types_supported: Option.None,
+        subject_types_supported: Option.None,
+        id_token_signing_alg_values_supported: Option.Some(["HS256".to_string()].to_list()),
+        scopes_supported: Option.None,
+    }
+    let oidc = oauth.OidcClient.from_metadata(metadata, "client", Option.None, Option.Some("https://app.test/cb"))
+    let app = App
+        .bare()
+        .provide<OAuthLogin>(OAuthLogin.new(oidc).clock(Clock.manual(1000000)))
+        .layer(SessionLayer.new(MemorySessionStore.new(10)))
+        .get("/start", |l: Shared<OAuthLogin>, s: Session, req: &Request| {
+            let back = req.query("back") orelse String.new()
+            match l.get().start(&s, back.as_str()) {
+                Result.Ok(r) => r,
+                Result.Err(_) => Redirect.to("/failed"),
+            }
+        })
+        .get("/cb", |l: Shared<OAuthLogin>, s: Session, req: &Request| {
+            match l.get().finish(req, &s) {
+                Result.Ok(done) => Result<String, errors.Error>.Ok(format("{} {}", done.0.sub, done.1)),
+                Result.Err(e) => Result<String, errors.Error>.Err(e),
+            }
+        })
+    let client = TestClient.new(app)
+    let sent = client.get("/start?back=//evil.test").send()
+    let url = sent.header("Location").unwrap().to_string()
+    let state = parameter(url.as_str(), "state")
+    let nonce = parameter(url.as_str(), "nonce")
+    assert(url.contains("code_challenge="), "{url}")?
+    let forged = format("/cb?state=forged&code={}", nonce)
+    client.get(forged.as_str()).send().expect_status(401)
+    // The state was used up by the forged attempt.
+    let real = format("/cb?state={}&code={}", state, nonce)
+    client.get(real.as_str()).send().expect_status(401)
+    let url = client.get("/start?back=//evil.test").send().header("Location").unwrap().to_string()
+    let state = parameter(url.as_str(), "state")
+    let nonce = parameter(url.as_str(), "nonce")
+    let real = format("/cb?state={}&code={}", state, nonce)
+    client.get(real.as_str()).send().expect_status(200).expect_text("u9 /")
+    client.get(real.as_str()).send().expect_status(401)
+    let url = client.get("/start?back=/account").send().header("Location").unwrap().to_string()
+    let replayed = format("/cb?state={}&code=other-nonce", parameter(url.as_str(), "state"))
+    client.get(replayed.as_str()).send().expect_status(401)
+    running.stop()
+}
+
+priv fn counting(asked: Shared<AtomicUsize>): Fn(str): String {
+    |_subject: str|: String {
+        let _ = asked.get().fetch_add(1)
+        "hash-1".to_string()
+    }
+}
+
+test "the binding is not looked up for a token this key did not sign" {
+    let keys = CookieKeys.new(secret().as_bytes())
+    let token = issue_token(&keys, "reset", "u1", 100, "hash-1")
+    let asked = Shared<AtomicUsize>.new(AtomicUsize.new(0))
+    // Another subject or expiry under the old tags, another purpose, and a late token.
+    let parts = token.as_str().split(".").map(|p: str|: String { p.to_string() }).collect<List<String>>()
+    let forged = format("{}.{}.{}", encoding.base64_url_encode("100:admin".as_bytes()), parts[1], parts[2])
+    assert(verify_token(&keys, "reset", forged.as_str(), 10, counting(asked.clone())).is_none())?
+    assert(verify_token(&keys, "verify-email", token.as_str(), 10, counting(asked.clone())).is_none())?
+    assert(verify_token(&keys, "reset", token.as_str(), 101, counting(asked.clone())).is_none())?
+    assert(verify_token(&keys, "reset", "junk.junk.junk", 10, counting(asked.clone())).is_none())?
+    assert_eq(asked.get().load(), 0 as usize)?
+    assert(verify_token(&keys, "reset", token.as_str(), 10, counting(asked.clone())).is_some())?
+    assert_eq(asked.get().load(), 1 as usize)?
+}

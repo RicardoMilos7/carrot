@@ -1,0 +1,527 @@
+// Data (TN20): the database of `database.url`, migrations, and the `Tx` extractor, whose transaction commits on a
+// success and rolls back otherwise.
+
+use std.marker.{Send, Sync}
+use std.sync.Mutex
+
+use db.{
+    AppliedMigration,
+    Connection,
+    Connector,
+    DbError,
+    Dialect,
+    ExecResult,
+    Migration,
+    Migrator,
+    Pool,
+    PoolConfig,
+    Row,
+    Rows,
+    Value,
+}
+
+use app.App
+use container.{Dependencies, Resolver}
+use errors.Error
+use extract.FromRequest
+use layer_timeout.{Deadline, timed_out}
+use layers.{Layer, LayerCell, Next}
+use redact
+use request.Request
+use response.Response
+use route_meta.BodyPolicy
+
+/// What a query takes for its `?` parameters: an array, a `List`, or a slice of `db.Value`.
+///
+/// ```
+/// use db
+/// fn one(database: &turnip.Db, id: i64): Result<usize, db.DbError> {
+///     Result.Ok(database.query("SELECT * FROM notes WHERE id = ?", [db.Value.from(id)])?.len())
+/// }
+/// ```
+interface SqlParams {
+    fn __values(&self): List<Value>
+}
+
+[Value; N] : SqlParams {
+    fn __values(&self): List<Value> {
+        self.to_list()
+    }
+}
+
+[Value] : SqlParams {
+    fn __values(&self): List<Value> {
+        self.to_list()
+    }
+}
+
+List<Value> : SqlParams {
+    fn __values(&self): List<Value> {
+        (*self).clone()
+    }
+}
+
+/// A database of any `db` driver, behind a pool: `Shared<Db>` in the container after `App.database`. Its SQL writes
+/// parameters as `?` for every dialect.
+///
+/// ```
+/// use db
+/// use db.{Pool, PoolConfig}
+/// use sqlite
+/// let pool = Pool.new(sqlite.Options.new(":memory:"), PoolConfig.new())
+/// let database = turnip.Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)
+/// database.ping().unwrap()
+/// ```
+struct Db {
+    dialect: Dialect,
+    priv open: Fn(): Result<any Connection, DbError>,
+}
+
+unsafe Db : Send {}
+unsafe Db : Sync {}
+
+Db {
+    /// Over `pool`, whose driver speaks `dialect`.
+    ///
+    /// ```
+    /// use db
+    /// use db.{Pool, PoolConfig}
+    /// use sqlite
+    /// use db.Dialect
+    /// let pool = Pool.new(sqlite.Options.new(":memory:"), PoolConfig.new())
+    /// assert_eq(turnip.Db.new<sqlite.Options>(Dialect.Sqlite, pool).dialect, Dialect.Sqlite)
+    /// ```
+    fn new<K: Connector>(dialect: Dialect, pool: Pool<K>): Db where K.Conn: Connection {
+        let pool = Shared.new(pool)
+        Db {
+            dialect,
+            open: ||: Result<any Connection, DbError> {
+                let lent = pool.get().get()?
+                let boxed: any Connection = lent
+                Result.Ok(boxed)
+            },
+        }
+    }
+
+    /// A connection of the pool, which goes back to it when dropped.
+    ///
+    /// ```
+    /// use db
+    /// fn count(database: &turnip.Db): Result<bool, db.DbError> {
+    ///     let conn = database.connect()?
+    ///     Result.Ok(!conn.in_transaction())
+    /// }
+    /// ```
+    fn connect(&self): Result<any Connection, DbError> {
+        (self.open)()
+    }
+
+    /// `text` with each `?` written as the dialect writes a parameter.
+    ///
+    /// ```
+    /// fn first(database: &turnip.Db): String {
+    ///     database.sql("SELECT ?")
+    /// }
+    /// ```
+    fn sql(&self, text: str): String {
+        placeholders(self.dialect, text)
+    }
+
+    /// Runs a statement.
+    ///
+    /// ```
+    /// use db
+    /// fn drop_all(database: &turnip.Db): Result<u64, db.DbError> {
+    ///     Result.Ok(database.execute("DELETE FROM notes", List<db.Value>.new().as_slice())?.rows_affected)
+    /// }
+    /// ```
+    fn execute<P: SqlParams>(&self, sql: str, params: P): Result<ExecResult, DbError> {
+        let mut conn = self.connect()?
+        let values = params.__values()
+        conn.execute(self.sql(sql).as_str(), values.as_slice())
+    }
+
+    /// Runs a query.
+    ///
+    /// ```
+    /// use db
+    /// fn all(database: &turnip.Db): Result<usize, db.DbError> {
+    ///     Result.Ok(database.query("SELECT id FROM notes", List<db.Value>.new().as_slice())?.len())
+    /// }
+    /// ```
+    fn query<P: SqlParams>(&self, sql: str, params: P): Result<Rows, DbError> {
+        let mut conn = self.connect()?
+        let values = params.__values()
+        conn.query(self.sql(sql).as_str(), values.as_slice())
+    }
+
+    /// Whether a connection answers; the health check of `App.database`.
+    ///
+    /// ```
+    /// fn healthy(database: &turnip.Db): bool {
+    ///     database.ping().is_ok()
+    /// }
+    /// ```
+    fn ping(&self): Result<(), DbError> {
+        let mut conn = self.connect()?
+        conn.ping()
+    }
+
+    /// Applies the migrations not yet applied, in order, each in a transaction.
+    ///
+    /// ```
+    /// use db
+    /// fn schema(database: &turnip.Db): Result<usize, db.DbError> {
+    ///     let one = db.Migration.new(1, "notes", "CREATE TABLE notes (id INTEGER)", "DROP TABLE notes")
+    ///     Result.Ok(database.migrate([one].to_list().as_slice())?.len())
+    /// }
+    /// ```
+    fn migrate(&self, migrations: [Migration]): Result<List<AppliedMigration>, DbError> {
+        let mut conn = self.connect()?
+        Migrator.new(self.dialect).up(&mut conn, migrations)
+    }
+}
+
+priv fn placeholders(dialect: Dialect, text: str): String {
+    if dialect != Dialect.Postgres {
+        return text.to_string()
+    }
+    let mut out = String.new()
+    let mut n: usize = 0
+    let mut quoted = false
+    for c in text.chars() {
+        if c == '\'' {
+            quoted = !quoted
+        }
+        if c == '?' && !quoted {
+            n += 1
+            out.push_str(dialect.placeholder(n).as_str())
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+// The connection of a request's transaction, begun by the first `Tx` of the request.
+priv struct TxSlot : Clone {
+    conn: Shared<Mutex<List<any Connection>>>,
+}
+
+/// The request's database transaction, begun when a handler first takes it and shared by every `Tx` of the request. It
+/// commits only once the final answer is known to be a success or a redirect and the request's `Deadline` has not
+/// passed, and rolls back otherwise. A handler that takes it needs a database (`App.database`), which `App.build`
+/// checks.
+///
+/// ```
+/// use db
+/// fn create(tx: turnip.Tx): Result<(), turnip.Error> {
+///     let _ = tx.execute("INSERT INTO notes (body) VALUES (?)", [db.Value.from("hi")].to_list().as_slice())?
+///     Result.Ok(())
+/// }
+/// ```
+struct Tx {
+    dialect: Dialect,
+    priv conn: Shared<Mutex<List<any Connection>>>,
+}
+
+Tx : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<Tx, Error> {
+        let Option.Some(slot) = req.get<TxSlot>() else {
+            return Result.Err(Error.internal("`Tx` is only for route handlers"))
+        }
+        let Option.Some(database) = req.resolve<Db>() else {
+            return Result.Err(Error.internal("there is no database"))
+        }
+        let shared = slot.conn.clone()
+        let dialect = database.get().dialect
+        slot.conn.get().lock(|held|: Result<(), DbError> {
+                if held.is_empty() {
+                    let mut conn = database.get().connect()?
+                    conn.begin()?
+                    held.push(conn)
+                }
+                Result.Ok(())
+            })?
+        Result.Ok(Tx { dialect, conn: shared })
+    }
+
+    fn requires(deps: &mut Dependencies) {
+        deps.need<Db>()
+    }
+
+    fn policy(body: &mut BodyPolicy) {
+        body.transaction = true
+    }
+}
+
+Tx {
+    /// Calls `work` with the connection of the transaction.
+    ///
+    /// ```
+    /// use db
+    /// fn count(tx: turnip.Tx): Result<String, turnip.Error> {
+    ///     let n = tx.with<usize>(|c: &mut any db.Connection|: Result<usize, db.DbError> {
+    ///         Result.Ok(c.query("SELECT 1", List<db.Value>.new().as_slice())?.len())
+    ///     })?
+    ///     Result.Ok(format("{}", n))
+    /// }
+    /// ```
+    fn with<R>(&self, work: Fn(&mut any Connection): Result<R, DbError>): Result<R, DbError> {
+        self.conn.get().lock(|held|: Result<R, DbError> {
+                if held.is_empty() {
+                    return Result.Err(DbError.Closed)
+                }
+                work(&mut held[0])
+            })
+    }
+
+    /// Runs a statement in the transaction.
+    ///
+    /// ```
+    /// use db
+    /// fn touch(tx: turnip.Tx): Result<(), turnip.Error> {
+    ///     let _ = tx.execute("UPDATE notes SET body = ?", [db.Value.from("x")].to_list().as_slice())?
+    ///     Result.Ok(())
+    /// }
+    /// ```
+    fn execute<P: SqlParams>(&self, sql: str, params: P): Result<ExecResult, DbError> {
+        let text = placeholders(self.dialect, sql)
+        let values = params.__values()
+        self.conn.get().lock(|held|: Result<ExecResult, DbError> {
+                if held.is_empty() {
+                    return Result.Err(DbError.Closed)
+                }
+                held[0].execute(text.as_str(), values.as_slice())
+            })
+    }
+
+    /// Runs a query in the transaction.
+    ///
+    /// ```
+    /// use db
+    /// fn count(tx: turnip.Tx): Result<String, turnip.Error> {
+    ///     Result.Ok(format("{}", tx.query("SELECT id FROM notes", List<db.Value>.new().as_slice())?.len()))
+    /// }
+    /// ```
+    fn query<P: SqlParams>(&self, sql: str, params: P): Result<Rows, DbError> {
+        let text = placeholders(self.dialect, sql)
+        let values = params.__values()
+        self.conn.get().lock(|held|: Result<Rows, DbError> {
+                if held.is_empty() {
+                    return Result.Err(DbError.Closed)
+                }
+                held[0].query(text.as_str(), values.as_slice())
+            })
+    }
+
+    /// The first row of a query, if any.
+    ///
+    /// ```
+    /// use db
+    /// fn first(tx: turnip.Tx): Result<String, turnip.Error> {
+    ///     let row = tx.query_opt("SELECT id FROM notes", List<db.Value>.new().as_slice())?
+    ///     Result.Ok(format("{}", row.is_some()))
+    /// }
+    /// ```
+    fn query_opt<P: SqlParams>(&self, sql: str, params: P): Result<Option<Row>, DbError> {
+        let rows = self.query(sql, params)?
+        if rows.is_empty() {
+            return Result.Ok(Option.None)
+        }
+        Result.Ok(Option.Some(rows.first()?))
+    }
+}
+
+// Holds the request's transaction. A failed answer of the handler rolls it back at once, so a layer that replaces the
+// failure, or runs the route again, cannot commit those writes. A success is left open for `end_transaction`.
+priv struct Transactions {}
+
+Transactions : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let slot = match req.get<TxSlot>() {
+            Option.Some(slot) => slot,
+            Option.None => {
+                let slot = TxSlot { conn: Shared.new(Mutex.new(List<any Connection>.new())) }
+                req.insert(slot.clone())
+                slot
+            }
+        }
+        let response = next.run(req)
+        if succeeded(&response) {
+            return response
+        }
+        roll_back(&slot)
+        response
+    }
+}
+
+priv fn succeeded(response: &Response): bool {
+    response.failure().is_none() && response.status().code < 400
+}
+
+priv fn held_connection(slot: &TxSlot): Option<any Connection> {
+    slot.conn.get().lock(|held|: Option<any Connection> { held.pop() })
+}
+
+priv fn roll_back(slot: &TxSlot) {
+    if let Option.Some(mut conn) = held_connection(slot) {
+        if let Result.Err(why) = conn.rollback() {
+            eprintln("error: rollback failed: {}", why)
+        }
+    }
+}
+
+// The commit point, called once the answer is final: after every layer, rendering, and content negotiation. It commits
+// only a success whose deadline has not passed; a commit that fails, or a deadline that has, answers with that error
+// and leaves nothing written.
+fn end_transaction(req: &Request, response: Response): Response {
+    let Option.Some(slot) = req.get<TxSlot>() else {
+        return response
+    }
+    if !succeeded(&response) {
+        roll_back(&slot)
+        return response
+    }
+    let Option.Some(mut conn) = held_connection(&slot) else {
+        return response
+    }
+    let late = match req.get<Deadline>() {
+        Option.Some(deadline) => deadline.expired(),
+        Option.None => false,
+    }
+    if late {
+        if let Result.Err(why) = conn.rollback() {
+            eprintln("error: rollback failed: {}", why)
+        }
+        return Response.from_error(timed_out())
+    }
+    match conn.commit() {
+        Result.Ok(_) => response,
+        Result.Err(why) => {
+            let _ = conn.rollback()
+            Response.from_error(Error.from(why))
+        }
+    }
+}
+
+/// The layer around a route whose handler takes a `Tx`; `App.build` adds it.
+///
+/// ```
+/// let _ = turnip.data_db.transaction_layer()
+/// ```
+fn transaction_layer(): Shared<LayerCell> {
+    Shared.new(LayerCell.new<Transactions>(Transactions {}))
+}
+
+priv struct DbCell {
+    found: Mutex<Option<Shared<Db>>>,
+}
+
+unsafe DbCell : Send {}
+unsafe DbCell : Sync {}
+
+App {
+    /// Provides `Shared<Db>` and `Shared<Pool<K>>` from `database.url`, which `connect` turns into the driver's
+    /// connector, with `database.max_size` connections (10). Adds the readiness check `database`.
+    ///
+    /// ```
+    /// use db
+    /// use sqlite
+    /// let app = turnip.App.new()
+    ///     .set("database.url", ":memory:")
+    ///     .database<sqlite.Options>(db.Dialect.Sqlite, |url: str|: Result<sqlite.Options, String> {
+    ///         Result.Ok(sqlite.Options.new(url))
+    ///     })
+    /// assert(app.build().is_ok())
+    /// ```
+    fn database<K: Connector>(
+        self,
+        dialect: Dialect,
+        connect: Fn(str): Result<K, String>,
+    ): App where K.Conn: Connection {
+        let mut app = self
+        let cell = Shared.new(DbCell { found: Mutex.new(Option<Shared<Db>>.None) })
+        let connect = Shared.new(Connect<K> { connect })
+        let filled = cell.clone()
+        app.setups.push(|r: &mut Resolver| {
+            let connect = connect.clone()
+            let filled = filled.clone()
+            r.factory<Db>(|r: &mut Resolver|: Option<Shared<Db>> {
+                let Option.Some(url) = r.config.get().get("database.url") else {
+                    r.problems.push("configuration key `database.url` is not set".to_string())
+                    return Option.None
+                }
+                let mut settings = PoolConfig.new()
+                match r.config.get().get_as<usize>("database.max_size", settings.max_size) {
+                    Result.Ok(n) => settings.max_size = n,
+                    Result.Err(why) => r.problems.push(why),
+                }
+                let connector = match (connect.get().connect)(url.as_str()) {
+                    Result.Ok(c) => c,
+                    Result.Err(why) => {
+                        r.problems.push(format("`database.url`: {}", redact.scrubbed(why.as_str())))
+                        return Option.None
+                    }
+                }
+                let pool = Pool<K>.new(connector, settings)
+                r.values.insert(Shared.new(pool.clone()))
+                let database = Shared.new(Db.new<K>(dialect, pool))
+                let kept = database.clone()
+                filled.get().found.lock(|f| { *f = Option.Some(kept) })
+                Option.Some(database)
+            })
+        })
+        app.eager.push(|r: &mut Resolver| {
+            let _ = r.resolve<Db>("the application")
+        })
+        app.checks.push(
+            (
+                "database".to_string(),
+                || {
+                    let found = cell.get().found.lock(|f|: Option<Shared<Db>> {
+                            match *f {
+                                Option.Some(database) => Option.Some(database.clone()),
+                                Option.None => Option.None,
+                            }
+                        })
+                    match found {
+                        Option.Some(database) => database.get().ping().map_err(|e| format("{}", e)),
+                        Option.None => Result.Err("there is no database".to_string()),
+                    }
+                },
+            ),
+        )
+        app
+    }
+
+    /// Applies the migrations when the application is built; a failure is a build problem.
+    ///
+    /// ```
+    /// use db
+    /// use sqlite
+    /// let one = db.Migration.new(1, "notes", "CREATE TABLE notes (id INTEGER)", "DROP TABLE notes")
+    /// let app = turnip.App.new()
+    ///     .set("database.url", ":memory:")
+    ///     .database<sqlite.Options>(db.Dialect.Sqlite, |url: str|: Result<sqlite.Options, String> {
+    ///         Result.Ok(sqlite.Options.new(url))
+    ///     })
+    ///     .migrate([one].to_list())
+    /// assert(app.build().is_ok())
+    /// ```
+    fn migrate(self, migrations: List<Migration>): App {
+        let mut app = self
+        app.eager.push(|r: &mut Resolver| {
+            if let Option.Some(database) = r.require<Db>("App.migrate") {
+                if let Result.Err(why) = database.get().migrate(migrations.as_slice()) {
+                    r.problems.push(format("migrations failed: {}", why))
+                }
+            }
+        })
+        app
+    }
+}
+
+priv struct Connect<K> {
+    connect: Fn(str): Result<K, String>,
+}

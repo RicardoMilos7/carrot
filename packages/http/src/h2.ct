@@ -169,12 +169,15 @@ H2Connection {
                     if self.settings_count > self.limits.max_settings_frames {
                         return Result.Err(H2Error.FloodLimit("SETTINGS flood limit exceeded".to_string()))
                     }
+                    let before = self.remote_settings.initial_window_size as i64
                     let mut i: usize = 0
                     while i < entries.len() {
                         let (id, val) = entries[i]
                         self.remote_settings.apply_pair(id, val)?
                         i = i + 1
                     }
+                    let delta = (self.remote_settings.initial_window_size as i64) - before
+                    self.shift_send_windows(delta)
                     self.encoder.set_max_table_size(self.remote_settings.header_table_size as usize)
                     replies.push(H2Frame.Settings {
                         ack: true,
@@ -217,6 +220,11 @@ H2Connection {
                 let n = data.len()
                 self.on_data(stream_id, end_stream, data)?
                 if n > 0 {
+                    // The credit goes back at once, so it is this end's window again too.
+                    self.window.recv_window = self.window.recv_window + (n as i64)
+                    if let Option.Some(st) = self.streams.get_mut(&stream_id) {
+                        st.window.recv_window = st.window.recv_window + (n as i64)
+                    }
                     replies.push(H2Frame.WindowUpdate { stream_id: 0, increment: n as u32 })
                     replies.push(H2Frame.WindowUpdate { stream_id: stream_id, increment: n as u32 })
                 }
@@ -239,6 +247,46 @@ H2Connection {
             H2Frame.Unknown { frame_type: _, flags: _, stream_id: _, payload: _ } => {}
         }
         Result.Ok(replies)
+    }
+
+    // A change of the peer's initial window size moves the send window of every stream (RFC 9113, 6.9.2).
+    priv fn shift_send_windows(&mut self, delta: i64) {
+        if delta == 0 {
+            return
+        }
+        let mut ids = List<u32>.new()
+        for (id, _) in self.streams.iter() {
+            ids.push(*id)
+        }
+        for id in ids {
+            if let Option.Some(st) = self.streams.get_mut(&id) {
+                st.window.send_window = st.window.send_window + delta
+            }
+        }
+    }
+
+    // How much of a body may be sent on `sid` now.
+    priv fn send_room(&self, sid: u32): i64 {
+        let connection = self.window.send_window
+        match self.streams.get(&sid) {
+            Option.Some(st) => if st.window.send_window < connection { st.window.send_window } else { connection }
+            Option.None => 0,
+        }
+    }
+
+    priv fn charge_send(&mut self, sid: u32, n: i64) {
+        self.window.send_window = self.window.send_window - n
+        if let Option.Some(st) = self.streams.get_mut(&sid) {
+            st.window.send_window = st.window.send_window - n
+        }
+    }
+
+    // Whether the peer has ended its side of `sid`.
+    priv fn peer_ended(&self, sid: u32): bool {
+        match self.streams.get(&sid) {
+            Option.Some(st) => st.state == H2StreamState.Closed || st.state == H2StreamState.HalfClosedRemote,
+            Option.None => false,
+        }
     }
 
     priv fn on_window_update(&mut self, stream_id: u32, increment: u32): Result<(), H2Error> {
@@ -378,6 +426,69 @@ priv fn parse_status_u16(s: str): Option<u16> {
     Option.Some(val as u16)
 }
 
+// The frame size every peer accepts (RFC 9113, 4.2).
+priv const H2_DEFAULT_FRAME: i64 = 16384
+
+// Fields that describe an HTTP/1.1 connection, which HTTP/2 forbids (RFC 9113, 8.2.2); `host` is `:authority`.
+priv fn connection_header(name: str): bool {
+    name == "host"
+        || name == "connection"
+        || name == "keep-alive"
+        || name == "proxy-connection"
+        || name == "transfer-encoding"
+        || name == "upgrade"
+}
+
+// Why `frame` means no response to `sid` will come.
+priv fn abandoned(frame: &H2Frame, sid: u32): Option<String> {
+    match *frame {
+        H2Frame.RstStream { stream_id, error_code } => {
+            if stream_id == sid {
+                return Option.Some(format("the server reset the stream: {:?}", error_code))
+            }
+        }
+        H2Frame.GoAway { last_stream_id, error_code, debug_data: _ } => {
+            if last_stream_id < sid {
+                return Option.Some(format("the server went away: {:?}", error_code))
+            }
+        }
+        _ => {}
+    }
+    Option.None
+}
+
+// Writes a header block as `HEADERS` and as many `CONTINUATION` frames as it needs.
+priv fn transport_write_headers(stream: &mut Transport, sid: u32, block: [u8], end_stream: bool): Result<
+    (),
+    HttpError,
+> {
+    let limit = H2_DEFAULT_FRAME as usize
+    let mut at: usize = 0
+    let mut first = true
+    while first || at < block.len() {
+        let end = if block.len() - at > limit { at + limit } else { block.len() }
+        let mut piece = List<u8>.with_capacity(end - at)
+        piece.extend_from_slice(block[at..end])
+        let frame = if first {
+            H2Frame.Headers {
+                stream_id: sid,
+                end_stream: end_stream,
+                end_headers: end == block.len(),
+                exclusive: false,
+                stream_dependency: 0,
+                weight: 16,
+                header_block: piece,
+            }
+        } else {
+            H2Frame.Continuation { stream_id: sid, end_headers: end == block.len(), header_block: piece }
+        }
+        transport_write_frame(stream, &frame)?
+        at = end
+        first = false
+    }
+    Result.Ok(())
+}
+
 priv fn transport_read_exact(stream: &mut Transport, n: usize): Result<List<u8>, HttpError> {
     let mut out = List<u8>.new()
     while out.len() < n {
@@ -443,37 +554,49 @@ fn h2_roundtrip_transport(stream: &mut Transport, request: &Request, max_body: u
     }
     hdrs.push(HpackHeader.new(":path", path_str.as_str()))
     for h in request.headers.as_slice().iter() {
-        hdrs.push(HpackHeader.new(h.name.to_lowercase().as_str(), h.value.as_str()))
+        let name = h.name.to_lowercase()
+        if !connection_header(name.as_str()) {
+            hdrs.push(HpackHeader.new(name.as_str(), h.value.as_str()))
+        }
     }
     let block = conn.encoder.encode(hdrs.as_slice())
-    let has_body = request.body.len() > 0
+    let body_len = request.body.len()
 
     let mut st = H2Stream.new(sid, conn.remote_settings.initial_window_size as i64)
-    let _ = st.on_send_headers(!has_body)
+    let _ = st.on_send_headers(body_len == 0)
     conn.streams.insert(sid, st)
+    transport_write_headers(stream, sid, block.as_slice(), body_len == 0)?
 
-    let hdr_frame = H2Frame.Headers {
-        stream_id: sid,
-        end_stream: !has_body,
-        end_headers: true,
-        exclusive: false,
-        stream_dependency: 0,
-        weight: 16,
-        header_block: block,
-    }
-    transport_write_frame(stream, &hdr_frame)?
-
-    if has_body {
-        let data_frame = H2Frame.Data {
-            stream_id: sid,
-            end_stream: true,
-            data: request.body.clone(),
+    let mut sent: usize = 0
+    loop {
+        // As much of the body as both windows allow, a frame at a time.
+        while sent < body_len {
+            let mut n = (body_len - sent) as i64
+            if n > H2_DEFAULT_FRAME {
+                n = H2_DEFAULT_FRAME
+            }
+            let room = conn.send_room(sid)
+            if n > room {
+                n = room
+            }
+            if n <= 0 {
+                break
+            }
+            let count = n as usize
+            let mut piece = List<u8>.with_capacity(count)
+            piece.extend_from_slice(request.body[sent..sent + count])
+            sent = sent + count
+            let data_frame = H2Frame.Data { stream_id: sid, end_stream: sent == body_len, data: piece }
+            transport_write_frame(stream, &data_frame)?
+            conn.charge_send(sid, n)
         }
-        transport_write_frame(stream, &data_frame)?
-    }
-
-    while true {
+        if conn.peer_ended(sid) {
+            break
+        }
         let frame = transport_read_frame(stream, conn.local_settings.max_frame_size)?
+        if let Option.Some(reason) = abandoned(&frame, sid) {
+            return Result.Err(HttpError.BadResponse(reason))
+        }
         let replies = match conn.on_frame(frame) {
             Result.Ok(r) => r,
             Result.Err(e) => return Result.Err(HttpError.BadResponse("{e}")),
@@ -483,42 +606,33 @@ fn h2_roundtrip_transport(stream: &mut Transport, request: &Request, max_body: u
             transport_write_frame(stream, &replies[i])?
             i = i + 1
         }
-        match conn.get_stream(sid) {
-            Option.Some(s) => {
-                if s.state == H2StreamState.Closed || s.state == H2StreamState.HalfClosedRemote {
-                    let mut status: u16 = 200
-                    let mut resp_headers = Headers.new()
-                    let mut hi: usize = 0
-                    while hi < s.headers.len() {
-                        let hname = s.headers[hi].name.clone()
-                        let hval = s.headers[hi].value.clone()
-                        if hname == ":status" {
-                            match parse_status_u16(hval.as_str()) {
-                                Option.Some(code) => { status = code }
-                                Option.None => {}
-                            }
-                        } else {
-                            let _ = resp_headers.add(hname.as_str(), hval.as_str())
-                        }
-                        hi = hi + 1
-                    }
-                    let ga = conn.make_goaway(H2ErrorCode.NoError, "done")
-                    let _ = transport_write_frame(stream, &ga)
-                    return Result.Ok(Response {
-                        status: status,
-                        reason: reason_phrase(status).to_string(),
-                        minor: 2,
-                        headers: resp_headers,
-                        url: request.url.clone(),
-                        redirects: 0,
-                        body: Body.from_bytes(s.body, max_body),
-                    })
-                }
+    }
+
+    let Option.Some(done) = conn.get_stream(sid) else {
+        return Result.Err(HttpError.ConnectionClosed)
+    }
+    let mut status: u16 = 200
+    let mut resp_headers = Headers.new()
+    for header in done.headers.iter() {
+        if header.name.as_str() == ":status" {
+            if let Option.Some(code) = parse_status_u16(header.value.as_str()) {
+                status = code
             }
-            Option.None => {}
+        } else {
+            let _ = resp_headers.add(header.name.as_str(), header.value.as_str())
         }
     }
-    Result.Err(HttpError.ConnectionClosed)
+    let ga = conn.make_goaway(H2ErrorCode.NoError, "done")
+    let _ = transport_write_frame(stream, &ga)
+    Result.Ok(Response {
+        status: status,
+        reason: reason_phrase(status).to_string(),
+        minor: 2,
+        headers: resp_headers,
+        url: request.url.clone(),
+        redirects: 0,
+        body: Body.from_bytes(done.body.clone(), max_body),
+    })
 }
 
 /// Executes a single HTTP/3 request/response round-trip over QUIC (`quic.H3Client`).

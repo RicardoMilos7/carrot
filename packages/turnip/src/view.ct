@@ -1,0 +1,802 @@
+// Server-side pages (TN13): `Views` loads templates from a directory or from the program (`embed`), checks them when
+// the application is built, and renders a `View` with the values every page shares. A view is rendered right after the
+// handler returns it, so the layers see the finished body.
+
+use std.marker.{Send, Sync}
+use std.serialize.Serialize
+use std.sync.RwLock
+
+use json
+use template
+use template.{Context, Environment, Value}
+
+use app.App
+use app_state.push_encoded
+use auth.Identity
+use container.Resolver
+use csrf.{csrf_field, csrf_token}
+use errors.Error
+use flash.Flash
+use layer_security.CspNonce
+use request.Request
+use response.{IntoResponse, Response}
+use route_meta.ResponseMeta
+use shapes.Schema
+use static_files.StaticFiles
+use statuses.Status
+
+/// A page: a template name and the values it reads. `View("users/show", data)` takes any serializable struct or map;
+/// its fields are the variables of the page.
+///
+/// ```
+/// use std.serialize.Serialize
+/// use turnip.{App, TestClient, View, Views}
+/// struct Hello : Serialize {
+///     name: String,
+/// }
+/// let app = App
+///     .bare()
+///     .views(Views.embedded([("hello.html", "<p>Hello, {{{{ name }}}}!</p>")]))
+///     .get("/", || { View("hello", Hello { name: "Ada".to_string() }) })
+/// let _ = TestClient.new(app).get("/").send().expect_text("<p>Hello, Ada!</p>")
+/// ```
+struct ViewResponse {
+    priv name: String,
+    priv values: List<(String, Value)>,
+    priv problem: String,
+    priv block: String,
+    priv partial: String,
+    priv status: u16,
+}
+
+/// A view of the template `name` with the fields of `data` as its variables.
+///
+/// ```
+/// use std.serialize.Serialize
+/// struct P : Serialize { n: u32 }
+/// let _ = turnip.View("page", P { n: 1 })
+/// ```
+// lint: allow(non_snake_case)
+fn View<T: Serialize>(name: str, data: T): ViewResponse {
+    let mut out = ViewResponse.new(name)
+    match Context.from_value(&data) {
+        Result.Ok(ctx) => out.values = ctx.vars,
+        Result.Err(e) => out.problem = format("{}", e),
+    }
+    out
+}
+
+ViewResponse {
+    /// A view with no data of its own.
+    ///
+    /// ```
+    /// let _ = turnip.ViewResponse.new("about")
+    /// ```
+    fn new(name: str): ViewResponse {
+        ViewResponse {
+            name: name.to_string(),
+            values: List<(String, Value)>.new(),
+            problem: String.new(),
+            block: String.new(),
+            partial: String.new(),
+            status: 200,
+        }
+    }
+
+    /// Adds one variable, replacing one of the same name.
+    ///
+    /// ```
+    /// let _ = turnip.ViewResponse.new("about").with("year", &2026)
+    /// ```
+    fn with<T: Serialize>(self, key: str, value: &T): ViewResponse {
+        let mut out = self
+        match json.to_string(value) {
+            Result.Ok(text) => match Value.from_json(text.as_str()) {
+                Result.Ok(found) => put(&mut out.values, key, found),
+                Result.Err(why) => out.problem = why,
+            }
+            Result.Err(e) => out.problem = format("{}", e),
+        }
+        out
+    }
+
+    /// Renders only the block `block` of the template: an HTML fragment.
+    ///
+    /// ```
+    /// let _ = turnip.ViewResponse.new("users").fragment("rows")
+    /// ```
+    fn fragment(self, block: str): ViewResponse {
+        let mut out = self
+        out.block = block.to_string()
+        out
+    }
+
+    /// Renders the block `block` for a request that htmx sent (`HX-Request: true`, not boosted), and the whole page
+    /// otherwise. The response says `Vary: HX-Request`.
+    ///
+    /// ```
+    /// let _ = turnip.ViewResponse.new("users").partial("rows")
+    /// ```
+    fn partial(self, block: str): ViewResponse {
+        let mut out = self
+        out.partial = block.to_string()
+        out
+    }
+
+    /// The status of the page, 200 unless set.
+    ///
+    /// ```
+    /// let _ = turnip.ViewResponse.new("missing").code(turnip.Status.NOT_FOUND)
+    /// ```
+    fn code(self, status: Status): ViewResponse {
+        let mut out = self
+        out.status = status.code
+        out
+    }
+}
+
+priv fn put(values: &mut List<(String, Value)>, key: str, value: Value) {
+    for i in 0..values.len() {
+        if values[i].0.as_str() == key {
+            values[i] = (key.to_string(), value)
+            return
+        }
+    }
+    values.push((key.to_string(), value))
+}
+
+ViewResponse : IntoResponse {
+    fn to_response(self): Response {
+        let mut out = Response.new(Status { code: self.status })
+        out.set_header("Content-Type", "text/html; charset=utf-8")
+        out.__defer(Later.Page(self))
+        out
+    }
+
+    fn describe_response(meta: &mut ResponseMeta) {
+        meta.set("text/html", Schema.string())
+    }
+}
+
+/// What a response still has to do once the request is at hand.
+enum Later {
+    Page(ViewResponse),
+    Download(static_files.FileResponse),
+}
+
+priv struct Share {
+    name: String,
+    value: Shared<Fn(&Request): Option<Value>>,
+}
+
+/// The templates of an application and what its pages share. Give it to `App.views`.
+///
+/// ```
+/// let _ = turnip.Views.dir("templates").require(["users/show"])
+/// ```
+struct Views {
+    priv dir: String,
+    priv reload: String,
+    priv files: List<(String, String)>,
+    priv shares: List<Share>,
+    priv required: List<String>,
+    priv assets: Option<StaticFiles>,
+    priv asset_prefix: String,
+}
+
+Views {
+    /// The templates of the files under `dir`, named by their path below it (`users/show.html`). They are read once
+    /// when the application is built, and read again when a file changes in the `dev` profile.
+    ///
+    /// ```
+    /// let _ = turnip.Views.dir("templates")
+    /// ```
+    fn dir(dir: str): Views {
+        let mut out = Views.of(List<(String, String)>.new())
+        out.dir = dir.to_string()
+        out
+    }
+
+    /// Templates that are part of the program: each a name and its text, usually `embed("views/x.html")`.
+    ///
+    /// ```
+    /// let _ = turnip.Views.embedded([("a.html", "<p>a</p>")])
+    /// ```
+    fn embedded<const N: usize>(templates: [(str, str); N]): Views {
+        let mut files = List<(String, String)>.new()
+        for (name, source) in templates {
+            files.push((name.to_string(), source.to_string()))
+        }
+        Views.of(files)
+    }
+
+    priv fn of(files: List<(String, String)>): Views {
+        Views {
+            dir: String.new(),
+            reload: String.new(),
+            files,
+            shares: List<Share>.new(),
+            required: List<String>.new(),
+            assets: Option.None,
+            asset_prefix: String.new(),
+        }
+    }
+
+    /// In the `dev` profile, reads the templates from `dir` and follows changes, so embedded templates can be edited
+    /// without building again. Other profiles keep what is embedded.
+    ///
+    /// ```
+    /// let _ = turnip.Views.embedded([("a.html", "a")]).reload_from("views")
+    /// ```
+    fn reload_from(self, dir: str): Views {
+        let mut out = self
+        out.reload = dir.to_string()
+        out
+    }
+
+    /// Gives every page the variable `name`, computed per request and only for a page that reads it. A page's own
+    /// data wins.
+    ///
+    /// ```
+    /// use template
+    /// let _ = turnip.Views.dir("views").share("path", |req: &turnip.Request| {
+    ///     Option.Some(template.Value.str(req.path()))
+    /// })
+    /// ```
+    fn share(self, name: str, value: Fn(&Request): Option<Value>): Views {
+        let mut out = self
+        out.shares.push(Share { name: name.to_string(), value: Shared.new(value) })
+        out
+    }
+
+    /// Names that handlers render; the application does not build when one is missing.
+    ///
+    /// ```
+    /// let _ = turnip.Views.dir("views").require(["index", "users/show"])
+    /// ```
+    fn require<const N: usize>(self, names: [str; N]): Views {
+        let mut out = self
+        for name in names {
+            out.required.push(name.to_string())
+        }
+        out
+    }
+
+    /// Lets pages write `{{ asset("app.css") }}` for a file of `files` served under `prefix`: the URL carries a
+    /// version of the file, so it may be cached for ever.
+    ///
+    /// ```
+    /// let files = turnip.StaticFiles.embedded().file("app.css", "body {{}}")
+    /// let _ = turnip.Views.dir("views").assets("/assets", files)
+    /// ```
+    fn assets(self, prefix: str, files: StaticFiles): Views {
+        let mut out = self
+        out.assets = Option.Some(files)
+        out.asset_prefix = (prefix.strip_suffix("/") orelse prefix).to_string()
+        out
+    }
+}
+
+priv struct Loaded {
+    env: Environment,
+    sources: List<(String, String)>,
+    failed: String,
+}
+
+priv struct Cell {
+    loaded: Loaded,
+}
+
+unsafe Cell : Send {}
+unsafe Cell : Sync {}
+
+priv struct Routes {
+    names: List<(String, String)>,
+}
+
+/// The loaded templates of a built application.
+struct ViewEngine {
+    priv cell: RwLock<Cell>,
+    priv routes: Shared<RwLock<Routes>>,
+    priv shares: List<Share>,
+    priv watch: String,
+    priv assets: Option<StaticFiles>,
+    priv asset_prefix: String,
+}
+
+unsafe ViewEngine : Send {}
+unsafe ViewEngine : Sync {}
+
+priv fn read_sources(dir: str): Result<List<(String, String)>, String> {
+    let names = match fs.walk(dir) {
+        Result.Ok(names) => names,
+        Result.Err(e) => return Result.Err(format("cannot read the template directory `{}`: {}", dir, e)),
+    }
+    let mut out = List<(String, String)>.new()
+    for found in names.iter() {
+        let name = found.replace("\\", "/")
+        if name.starts_with(".") || name.contains("/.") {
+            continue
+        }
+        let path = format("{}/{}", dir, name)
+        let meta = match fs.metadata(path.as_str()) {
+            Result.Ok(meta) => meta,
+            Result.Err(e) => return Result.Err(format("{}: {}", path, e)),
+        }
+        if !meta.is_file() {
+            continue
+        }
+        match io.read_to_string(path.as_str()) {
+            Result.Ok(text) => out.push((name, text)),
+            Result.Err(e) => return Result.Err(format("{}: {}", path, e)),
+        }
+    }
+    Result.Ok(out)
+}
+
+priv fn line_of(text: str, offset: usize): usize {
+    let mut line: usize = 1
+    let bytes = text.as_bytes()
+    let mut i: usize = 0
+    while i < offset && i < bytes.len() {
+        if bytes[i] == 10 {
+            line = line + 1
+        }
+        i = i + 1
+    }
+    line
+}
+
+priv fn find_name(env: &Environment, name: str): String {
+    if env.has_template(name) {
+        return name.to_string()
+    }
+    let with = format("{}.html", name)
+    if env.has_template(with.as_str()) {
+        with
+    } else {
+        name.to_string()
+    }
+}
+
+priv fn functions(env: &mut Environment, routes: Shared<RwLock<Routes>>, assets: Option<StaticFiles>, prefix: str) {
+    env.function("url_for", |args: &List<Value>|: Result<Value, String> { routes.get().read(|r| { url_of(r, args) }) })
+    let prefix = prefix.to_string()
+    env.function("asset", |args: &List<Value>|: Result<Value, String> {
+        if args.len() != 1 {
+            return Result.Err("`asset` takes one file name".to_string())
+        }
+        let Option.Some(files) = assets.clone() else {
+            return Result.Err("`asset` needs `Views.assets`".to_string())
+        }
+        match files.url_of(prefix.as_str(), args[0].text().as_str()) {
+            Option.Some(url) => Result.Ok(Value.Str(url)),
+            Option.None => Result.Err(format("there is no asset `{}`", args[0].text())),
+        }
+    })
+}
+
+// The literal first arguments of the `url_for` calls in a template.
+priv fn url_for_names(source: str): List<String> {
+    let mut out = List<String>.new()
+    let mut first = true
+    for part in source.split("url_for(") {
+        if first {
+            first = false
+            continue
+        }
+        let text = part.trim()
+        let mark = if text.starts_with("'") { '\'' } else { '"' }
+        let Option.Some(quoted) = text.strip_prefix(if mark == '"' { "\"" } else { "'" }) else {
+            continue
+        }
+        if let Option.Some(end) = quoted.find(mark) {
+            out.push(quoted[0..end].to_string())
+        }
+    }
+    out
+}
+
+// `url_for("users.show", "id", 3)`: the route's pattern with its parameters filled in, percent-encoded.
+priv fn url_of(routes: &Routes, args: &List<Value>): Result<Value, String> {
+    if args.len() % 2 != 1 {
+        return Result.Err("`url_for` takes a route name and then parameter and value pairs".to_string())
+    }
+    let wanted = args[0].text()
+    for (name, pattern) in routes.names.iter() {
+        if name.as_str() != wanted.as_str() {
+            continue
+        }
+        let mut out = String.new()
+        for segment in pattern.split("/").skip(1) {
+            out.push('/')
+            if !segment.starts_with(":") && !segment.starts_with("*") {
+                out.push_str(segment)
+                continue
+            }
+            let key = segment[1..segment.len()]
+            let mut found = Option<String>.None
+            let mut i: usize = 1
+            while i < args.len() {
+                if args[i].text().as_str() == key {
+                    found = Option.Some(args[i + 1].text())
+                }
+                i = i + 2
+            }
+            let Option.Some(value) = found else {
+                return Result.Err(format("`url_for(\"{}\")` needs the parameter `{}`", wanted, key))
+            }
+            push_encoded(&mut out, value.as_str(), segment.starts_with("*"))
+        }
+        return Result.Ok(Value.Str(out))
+    }
+    Result.Err(format("no route is named `{}`", wanted))
+}
+
+ViewEngine {
+    // A problem for each `url_for` with a literal name that no route has. A name the template computes is checked
+    // when the page is rendered.
+    fn __unknown_routes(&self, names: &List<String>): List<String> {
+        self.cell.read(|cell| {
+            let mut problems = List<String>.new()
+            for (file, source) in cell.loaded.sources.iter() {
+                for wanted in url_for_names(source.as_str()).iter() {
+                    if !names.contains(&wanted) {
+                        problems.push(format("{}: no route is named `{}`", file, wanted))
+                    }
+                }
+            }
+            problems
+        })
+    }
+
+    // Parses `sources` and checks that every template they name and every function they call exists.
+    priv fn compile(
+        &self,
+        sources: &List<(String, String)>,
+        required: &List<String>,
+        problems: &mut List<String>,
+    ): Environment {
+        let mut env = Environment.html()
+        // A form nobody has sent has no earlier input and no errors: `old.x` and `errors.x` are empty on it.
+        env.allow_missing("old")
+        env.allow_missing("errors")
+        functions(&mut env, self.routes.clone(), self.assets.clone(), self.asset_prefix.as_str())
+        for (name, source) in sources.iter() {
+            if let Result.Err(e) = env.add(name.as_str(), source.as_str()) {
+                problems.push(format("template {}", e))
+            }
+        }
+        if problems.len() > 0 {
+            return env
+        }
+        for (name, source) in sources.iter() {
+            let parsed = template.Template.parse(name.as_str(), source.as_str()).unwrap()
+            for (other, at) in parsed.requires() {
+                if !env.has_template(other.as_str()) {
+                    problems.push(
+                        format(
+                            "template {}:{}: there is no template `{}`",
+                            name,
+                            line_of(source.as_str(), at),
+                            other,
+                        ),
+                    )
+                }
+            }
+            for (called, at) in parsed.calls() {
+                if !env.has_function(called.as_str()) {
+                    problems.push(
+                        format(
+                            "template {}:{}: there is no function `{}`",
+                            name,
+                            line_of(source.as_str(), at),
+                            called,
+                        ),
+                    )
+                }
+            }
+        }
+        for name in required.iter() {
+            let full = find_name(&env, name.as_str())
+            if !env.has_template(full.as_str()) {
+                problems.push(format("there is no template `{}`, which the application requires", name))
+            }
+        }
+        env
+    }
+
+    // Reads the watched directory again when a file of it changed.
+    priv fn refresh(&self) {
+        if self.watch.len() == 0 {
+            return
+        }
+        let now = read_sources(self.watch.as_str())
+        let current = &now
+        let same = self.cell.read(|cell| {
+            match *current {
+                Result.Ok(found) => cell.loaded.failed.len() == 0 && same_sources(&cell.loaded.sources, &found),
+                Result.Err(why) => cell.loaded.failed.as_str() == why.as_str(),
+            }
+        })
+        if same {
+            return
+        }
+        let mut problems = List<String>.new()
+        let sources = match now {
+            Result.Ok(found) => found,
+            Result.Err(why) => {
+                problems.push(why)
+                List<(String, String)>.new()
+            }
+        }
+        let env = self.compile(&sources, &List<String>.new(), &mut problems)
+        let failed = problems.join("; ")
+        self.cell.write(|cell| { cell.loaded = Loaded { env, sources, failed } })
+    }
+
+    /// The page as text; an error says where the template is wrong.
+    priv fn render(&self, view: &ViewResponse, req: &Request): Result<(String, bool), String> {
+        self.refresh()
+        if view.problem.len() > 0 {
+            return Result.Err(format("the data of `{}`: {}", view.name, view.problem))
+        }
+        self.fill_routes(req)
+        let htmx = view.partial.len() > 0
+        let boosted =
+            req.header("HX-Boosted") == Option.Some("true")
+            || req.header("HX-History-Restore-Request") == Option.Some("true")
+        let block = if view.block.len() > 0 {
+            view.block.clone()
+        } else if htmx && req.header("HX-Request") == Option.Some("true") && !boosted {
+            view.partial.clone()
+        } else {
+            String.new()
+        }
+        self.cell.read(|cell|: Result<(String, bool), String> {
+            if cell.loaded.failed.len() > 0 {
+                return Result.Err(cell.loaded.failed.clone())
+            }
+            let env = &cell.loaded.env
+            let name = find_name(env, view.name.as_str())
+            if !env.has_template(name.as_str()) {
+                return Result.Err(format("there is no template `{}`", view.name))
+            }
+            let ctx = self.context(view, req, &env.reads(name.as_str()))
+            let done = if block.len() == 0 {
+                env.render_loaded(name.as_str(), &ctx)
+            } else {
+                match env.render_block(name.as_str(), block.as_str(), &ctx) {
+                    Result.Ok(Option.Some(text)) => Result.Ok(text),
+                    Result.Ok(Option.None) => return Result.Err(
+                        format("the template `{}` has no block `{}`", name, block),
+                    ),
+                    Result.Err(e) => Result.Err(e),
+                }
+            }
+            match done {
+                Result.Ok(text) => Result.Ok((text, htmx)),
+                Result.Err(e) => Result.Err(format("template {}", e)),
+            }
+        })
+    }
+
+    priv fn fill_routes(&self, req: &Request) {
+        if self.routes.get().read(|r| { r.names.len() > 0 }) {
+            return
+        }
+        let mut names = List<(String, String)>.new()
+        for route in req.app().routes.iter() {
+            if route.def.name.len() > 0 {
+                names.push((route.def.name.clone(), route.def.pattern.clone()))
+            }
+        }
+        self.routes.get().write(|r| { r.names = names.clone() })
+    }
+
+    // The variables of a page: the shared ones it reads, then its own, which win.
+    priv fn context(&self, view: &ViewResponse, req: &Request, reads: &List<String>): Context {
+        let mut ctx = Context.new()
+        if wants(reads, "request") {
+            let mut fields = List<(String, Value)>.new()
+            fields.push(("path".to_string(), Value.str(req.path())))
+            fields.push(("method".to_string(), Value.Str(req.method().to_text())))
+            fields.push(("query".to_string(), Value.str(req.query_string() orelse "")))
+            ctx.set("request", Value.Map(fields))
+        }
+        if wants(reads, "csrf_field") {
+            ctx.set("csrf_field", Value.Safe(csrf_field(req)))
+        }
+        if wants(reads, "csrf_token") {
+            ctx.set("csrf_token", Value.Str(csrf_token(req) orelse String.new()))
+        }
+        if wants(reads, "nonce") {
+            let nonce = match req.get<CspNonce>() {
+                Option.Some(n) => n.value,
+                Option.None => String.new(),
+            }
+            ctx.set("nonce", Value.Str(nonce))
+        }
+        if wants(reads, "user") {
+            let user = match req.get<Identity>() {
+                Option.Some(who) => {
+                    let mut fields = List<(String, Value)>.new()
+                    fields.push(("id".to_string(), Value.Str(who.id.clone())))
+                    fields.push(("roles".to_string(), texts(&who.roles)))
+                    fields.push(("permissions".to_string(), texts(&who.permissions)))
+                    Value.Map(fields)
+                }
+                Option.None => Value.None,
+            }
+            ctx.set("user", user)
+        }
+        let flash = Flash.of(req).ok()
+        if wants(reads, "flash") {
+            let mut all = List<Value>.new()
+            if let Option.Some(f) = flash.clone() {
+                for m in f.take().iter() {
+                    let mut fields = List<(String, Value)>.new()
+                    fields.push(("level".to_string(), Value.Str(m.level.clone())))
+                    fields.push(("text".to_string(), Value.Str(m.text.clone())))
+                    all.push(Value.Map(fields))
+                }
+            }
+            ctx.set("flash", Value.List(all))
+        }
+        if wants(reads, "errors") {
+            let found = match flash.clone() {
+                Option.Some(f) => f.take_errors(),
+                Option.None => Map<String, String>.new(),
+            }
+            ctx.set("errors", map_value(&found))
+        }
+        if wants(reads, "old") {
+            let found = match flash.clone() {
+                Option.Some(f) => f.take_input(),
+                Option.None => Map<String, String>.new(),
+            }
+            ctx.set("old", map_value(&found))
+        }
+        for share in self.shares.iter() {
+            if wants(reads, share.name.as_str()) {
+                if let Option.Some(value) = (share.value.get())(req) {
+                    ctx.set(share.name.as_str(), value)
+                }
+            }
+        }
+        for (key, value) in view.values.iter() {
+            ctx.set(key.as_str(), value.clone())
+        }
+        ctx
+    }
+}
+
+priv fn wants(reads: &List<String>, name: str): bool {
+    for found in reads.iter() {
+        if found.as_str() == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn texts(items: &List<String>): Value {
+    let mut out = List<Value>.new()
+    for item in items.iter() {
+        out.push(Value.Str(item.clone()))
+    }
+    Value.List(out)
+}
+
+priv fn map_value(found: &Map<String, String>): Value {
+    let mut out = List<(String, Value)>.new()
+    for (key, value) in found.iter() {
+        out.push(((*key).clone(), Value.Str((*value).clone())))
+    }
+    Value.Map(out)
+}
+
+priv fn same_sources(a: &List<(String, String)>, b: &List<(String, String)>): bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].0.as_str() != b[i].0.as_str() || a[i].1.as_str() != b[i].1.as_str() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn load_views(resolver: &mut Resolver, views: &Views) {
+    let dev = resolver.config.get().profile == appconfig.Profile.Dev
+    let watch = if dev && views.reload.len() > 0 {
+        views.reload.clone()
+    } else if dev && views.dir.len() > 0 {
+        views.dir.clone()
+    } else {
+        String.new()
+    }
+    let read_from = if watch.len() > 0 { watch.clone() } else { views.dir.clone() }
+    let mut problems = List<String>.new()
+    let sources = if read_from.len() == 0 {
+        views.files.clone()
+    } else {
+        match read_sources(read_from.as_str()) {
+            Result.Ok(found) => found,
+            Result.Err(why) => {
+                problems.push(why)
+                List<(String, String)>.new()
+            }
+        }
+    }
+    let mut shares = List<Share>.new()
+    for share in views.shares.iter() {
+        shares.push(Share { name: share.name.clone(), value: share.value.clone() })
+    }
+    let engine = ViewEngine {
+        cell: RwLock.new(Cell {
+            loaded: Loaded { env: Environment.html(), sources: List<(String, String)>.new(), failed: String.new() },
+        }),
+        routes: Shared.new(RwLock.new(Routes { names: List<(String, String)>.new() })),
+        shares,
+        watch,
+        assets: views.assets.clone(),
+        asset_prefix: views.asset_prefix.clone(),
+    }
+    let env = engine.compile(&sources, &views.required, &mut problems)
+    for p in problems.iter() {
+        resolver.problems.push(p.clone())
+    }
+    engine.cell.write(|cell| { cell.loaded = Loaded { env, sources, failed: String.new() } })
+    resolver.values.insert(Shared<ViewEngine>.new(engine))
+}
+
+App {
+    /// Renders `View` responses with these templates. Every template is read and checked when the application is
+    /// built, and each problem names the file and line.
+    ///
+    /// ```
+    /// use turnip.{App, Views}
+    /// let broken = App.bare().views(Views.embedded([("a.html", "{{% if %}}")]))
+    /// assert(broken.build().is_err())
+    /// ```
+    fn views(self, views: Views): App {
+        let mut app = self
+        let views = Shared.new(views)
+        app.setups.push(|r: &mut Resolver| { load_views(r, views.get()) })
+        app
+    }
+}
+
+Response {
+    fn __defer(&mut self, later: Later) {
+        self.later = Option.Some(Heap.new(later))
+    }
+
+    // Does what was left for when the request is known.
+    fn __settle(self, req: &Request): Response {
+        let mut out = self
+        let Option.Some(later) = out.later.take() else {
+            return out
+        }
+        match *later {
+            Later.Download(file) => file.__serve(req, out),
+            Later.Page(view) => {
+                let Option.Some(engine) = req.resolve<ViewEngine>() else {
+                    return Response.from_error(Error.internal("a `View` needs `App.views`"))
+                }
+                match engine.get().render(&view, req) {
+                    Result.Ok((text, htmx)) => {
+                        out.set_body(http.ServerBody.from_text(text.as_str()))
+                        if htmx {
+                            out.add_header("Vary", "HX-Request")
+                        }
+                        out
+                    }
+                    Result.Err(why) => Response.from_error(Error.internal(why.as_str())),
+                }
+            }
+        }
+    }
+}

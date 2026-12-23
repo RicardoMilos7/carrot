@@ -1,0 +1,468 @@
+// Configuration (TN17): defaults, `turnip.toml`, `turnip.<profile>.toml`, `.env`, `TURNIP_*` variables, and code, later
+// winning.
+
+use std.build
+use std.env
+use std.reflect.TypeKind
+use std.serialize.{Deserialize, default}
+
+use config
+use config.{ConfigLoader, ConfigNode, ConfigSchema, ConfigTree, Origin}
+use dotenv
+
+use annotations.settings
+use multipart.MultipartLimits
+use params.FromParam
+use redact
+use shapes.IsOption
+
+/// Which profile runs: `dev`, `test`, or `release`.
+///
+/// ```
+/// assert_eq(turnip.Profile.parse("test"), Option.Some(turnip.Profile.Test))
+/// assert_eq(turnip.Profile.Dev.name(), "dev")
+/// ```
+enum Profile : Copy, Clone, Eq, Debug {
+    Dev,
+    Test,
+    Release,
+}
+
+Profile {
+    /// The profile named `name`.
+    ///
+    /// ```
+    /// assert_eq(turnip.Profile.parse("prod"), Option.None)
+    /// ```
+    fn parse(name: str): Option<Profile> {
+        match name {
+            "dev" => Option.Some(Profile.Dev),
+            "test" => Option.Some(Profile.Test),
+            "release" => Option.Some(Profile.Release),
+            else => Option.None,
+        }
+    }
+
+    /// Its name in file names and variables.
+    ///
+    /// ```
+    /// assert_eq(turnip.Profile.Release.name(), "release")
+    /// ```
+    fn name(self): str {
+        match self {
+            Profile.Dev => "dev",
+            Profile.Test => "test",
+            Profile.Release => "release",
+        }
+    }
+}
+
+// The loader needs a type to load into; only its tree is used.
+priv struct Unused : Deserialize, Clone {}
+
+/// A section of the configuration bound to a struct: `struct Mail : Deserialize, Settings` with
+/// `#[settings("mail")]`. A `Shared<Mail>` field or parameter is then filled from the `[mail]` table and from
+/// `TURNIP_MAIL__<FIELD>`.
+///
+/// ```
+/// use turnip.{Settings, settings}
+/// #[settings("mail")]
+/// struct Mail : Deserialize, Settings {
+///     from: String
+/// }
+/// assert_eq(Mail.section().as_str(), "mail")
+/// ```
+interface Settings {
+    /// The key of the section: `#[settings("...")]`, else the type's name in lower case.
+    ///
+    /// ```
+    /// use turnip.Settings
+    /// struct Cache : Deserialize, Settings { size: u32 }
+    /// assert_eq(Cache.section().as_str(), "cache")
+    /// ```
+    fn section(): String {
+        if Self.has<settings>() {
+            Self.get<settings>().unwrap().key.to_string()
+        } else {
+            Self.name.to_lowercase()
+        }
+    }
+
+    /// Reads the section.
+    ///
+    /// ```
+    /// use turnip.Settings
+    /// struct Cache : Deserialize, Settings { size: u32 }
+    /// let mut c = turnip.AppConfig.empty()
+    /// c.set("cache.size", "3")
+    /// assert_eq(Cache.bind(&c).unwrap().size, 3)
+    /// ```
+    fn bind(config: &AppConfig): Result<Self, String> {
+        let key = Self.section()
+        let mut overlay = List<(String, String)>.new()
+        for f in Self.fields {
+            let dotted = format("{}.{}", key, f.name)
+            if let Option.Some(value) = config.overridden(dotted.as_str()) {
+                overlay.push((f.name.clone(), value))
+            }
+        }
+        config.section<Self>(key.as_str(), &overlay)
+    }
+}
+
+/// The variable that overrides `key`: `server.port` is `TURNIP_SERVER__PORT`.
+///
+/// ```
+/// assert_eq(turnip.env_name("mail.from").as_str(), "TURNIP_MAIL__FROM")
+/// ```
+fn env_name(key: str): String {
+    let mut out = "TURNIP_".to_string()
+    for c in key.chars() {
+        if c == '.' {
+            out.push_str("__")
+        } else {
+            out.push(c)
+        }
+    }
+    out.as_str().to_uppercase()
+}
+
+/// The configuration of an application: a tree from the files, and overrides from `.env`, the environment, and code.
+///
+/// ```
+/// let mut c = turnip.AppConfig.empty()
+/// c.set("server.port", "9000")
+/// assert_eq(c.get("server.port").unwrap().as_str(), "9000")
+/// assert_eq(c.get_as<u16>("server.port", 80).unwrap(), 9000)
+/// ```
+struct AppConfig {
+    profile: Profile,
+    // The limits of uploads, from `multipart.*`.
+    multipart: MultipartLimits,
+    priv tree: ConfigTree,
+    // The files the tree came from, read again when a section is overridden.
+    priv files: List<String>,
+    priv dotenv: List<(String, String)>,
+    priv code: List<(String, String)>,
+    // What `App.default_setting` gave: used where nothing else has the key.
+    priv fallbacks: List<(String, String)>,
+    // What did not parse.
+    priv problems: List<String>,
+    // Whether process variables are read; `TestClient` can turn it off.
+    priv use_env: bool,
+}
+
+AppConfig {
+    /// Only defaults and what `set` adds: no files, no environment.
+    ///
+    /// ```
+    /// assert(turnip.AppConfig.empty().get("anything").is_none())
+    /// ```
+    fn empty(): AppConfig {
+        AppConfig {
+            profile: Profile.Test,
+            multipart: MultipartLimits.new(),
+            tree: ConfigTree.empty(),
+            files: List<String>.new(),
+            dotenv: List<(String, String)>.new(),
+            code: List<(String, String)>.new(),
+            fallbacks: List<(String, String)>.new(),
+            problems: List<String>.new(),
+            use_env: false,
+        }
+    }
+
+    /// Loads `turnip.toml`, `turnip.<profile>.toml`, and `.env` of `dir`, then reads `TURNIP_*` variables as keys are
+    /// asked for. The profile is `profile`, else `TURNIP_PROFILE`, else `.env`'s, else `app.profile` of
+    /// `turnip.toml`, else `dev`. A file that does not parse is a problem of the build.
+    ///
+    /// ```
+    /// let c = turnip.AppConfig.load("/nonexistent", Option.Some(turnip.Profile.Release))
+    /// assert_eq(c.profile, turnip.Profile.Release)
+    /// ```
+    fn load(dir: str, profile: Option<Profile>): AppConfig {
+        let mut out = AppConfig.empty()
+        out.use_env = true
+        let env_file = format("{}/.env", dir)
+        if fs.exists(env_file.as_str()) {
+            match dotenv.parse_entries(io.read_to_string(env_file.as_str()) orelse String.new()) {
+                Result.Ok(entries) => out.dotenv = entries,
+                Result.Err(e) => out.problems.push(format("{}: {}", env_file, e)),
+            }
+        }
+        let base = format("{}/turnip.toml", dir)
+        let chosen = match profile {
+            Option.Some(p) => Option.Some(p),
+            Option.None => match out.lookup_text("TURNIP_PROFILE") {
+                Option.Some(name) => out.parse_profile(name.as_str()),
+                Option.None => {
+                    out.tree = out.read_tree(base.as_str(), Option.None)
+                    match out.tree.get_str("app.profile") {
+                        Option.Some(name) => out.parse_profile(name.as_str()),
+                        Option.None => Option.None,
+                    }
+                }
+            }
+        }
+        // Nothing said: the build decides, so that a release binary is never in `dev` by accident.
+        out.profile = chosen orelse if build.debug { Profile.Dev } else { Profile.Release }
+        let over = format("{}/turnip.{}.toml", dir, out.profile.name())
+        out.tree = out.read_tree(base.as_str(), Option.Some(over.as_str()))
+        out.multipart_limits()
+        out
+    }
+
+    priv fn parse_profile(&mut self, name: str): Option<Profile> {
+        let found = Profile.parse(name)
+        if found.is_none() {
+            self.problems.push(format("`{}` is not a profile (dev, test, release)", name))
+        }
+        found
+    }
+
+    priv fn read_tree(&mut self, base: str, over: Option<str>): ConfigTree {
+        self.files.clear()
+        self.files.push(base.to_string())
+        if let Option.Some(path) = over {
+            self.files.push(path.to_string())
+        }
+        match self.build_tree(List<(String, String)>.new()) {
+            Result.Ok(tree) => tree,
+            Result.Err(why) => {
+                self.problems.push(why)
+                ConfigTree.empty()
+            }
+        }
+    }
+
+    // The files, with `vars` (`TURNIP_*` names) over them.
+    priv fn build_tree(&self, vars: List<(String, String)>): Result<ConfigTree, String> {
+        let mut loader = ConfigLoader<Unused>
+            .from_schema(ConfigSchema.empty())
+            .no_cli()
+            .env_prefix("TURNIP")
+            .env_separator("__")
+            .env_vars(vars)
+        for file in self.files.iter() {
+            loader = loader.file_optional(file.as_str())
+        }
+        match loader.build_tree() {
+            Result.Ok(tree) => Result.Ok(tree),
+            Result.Err(e) => Result.Err(format("{}", e)),
+        }
+    }
+
+    /// The problems found while loading and reading, cleared.
+    ///
+    /// ```
+    /// let mut c = turnip.AppConfig.empty()
+    /// assert_eq(c.take_problems().len(), 0)
+    /// ```
+    fn take_problems(&mut self): List<String> {
+        let mut out = List<String>.new()
+        for p in self.problems.iter() {
+            out.push(p.clone())
+        }
+        self.problems.clear()
+        out
+    }
+
+    /// Sets a key from code, which wins over everything else.
+    ///
+    /// ```
+    /// let mut c = turnip.AppConfig.empty()
+    /// c.set("a", "1")
+    /// c.set("a", "2")
+    /// assert_eq(c.get("a").unwrap().as_str(), "2")
+    /// ```
+    fn set(&mut self, key: str, value: str) {
+        self.code.push((key.to_string(), value.to_string()))
+        self.multipart_limits()
+    }
+
+    /// The value of `key` where nothing else gives one.
+    ///
+    /// ```
+    /// let mut config = turnip.AppConfig.empty()
+    /// config.set_default("mail.from", "a@example.test")
+    /// assert_eq(config.get("mail.from"), Option.Some("a@example.test".to_string()))
+    /// config.set("mail.from", "b@example.test")
+    /// assert_eq(config.get("mail.from"), Option.Some("b@example.test".to_string()))
+    /// ```
+    fn set_default(&mut self, key: str, value: str) {
+        self.fallbacks.push((key.to_string(), value.to_string()))
+        self.multipart_limits()
+    }
+
+    priv fn lookup_text(&self, name: str): Option<String> {
+        if self.use_env {
+            if let Option.Some(value) = env.get(name) {
+                return Option.Some(value)
+            }
+        }
+        for (key, value) in self.dotenv.iter() {
+            if key.as_str() == name {
+                return Option.Some(value.clone())
+            }
+        }
+        Option.None
+    }
+
+    /// The value of `key` from code, the environment, or `.env`; `None` when only a file (or nothing) has it.
+    ///
+    /// ```
+    /// assert(turnip.AppConfig.empty().overridden("server.port").is_none())
+    /// ```
+    fn overridden(&self, key: str): Option<String> {
+        let mut found: Option<String> = Option.None
+        for (name, value) in self.code.iter() {
+            if name.as_str() == key {
+                found = Option.Some(value.clone())
+            }
+        }
+        if found.is_some() {
+            return found
+        }
+        self.lookup_text(env_name(key).as_str())
+    }
+
+    /// The value of `key` as text.
+    ///
+    /// ```
+    /// assert(turnip.AppConfig.empty().get("x").is_none())
+    /// ```
+    fn get(&self, key: str): Option<String> {
+        match self.overridden(key) {
+            Option.Some(value) => Option.Some(value),
+            Option.None => match self.tree.get_str(key) {
+                Option.Some(value) => Option.Some(value),
+                Option.None => self.fallback(key),
+            }
+        }
+    }
+
+    priv fn fallback(&self, key: str): Option<String> {
+        let mut found: Option<String> = Option.None
+        for (name, value) in self.fallbacks.iter() {
+            if name.as_str() == key {
+                found = Option.Some(value.clone())
+            }
+        }
+        found
+    }
+
+    /// Why `key` has no value, with every place it was looked for in.
+    ///
+    /// ```
+    /// let why = turnip.AppConfig.empty().missing("mail.from")
+    /// assert(why.contains("mail.from") && why.contains("`TURNIP_MAIL__FROM`") && why.contains("test profile"))
+    /// ```
+    fn missing(&self, key: str): String {
+        let mut places = String.new()
+        for file in self.files.iter() {
+            places.push_str(format("`{}`, ", file).as_str())
+        }
+        format(
+            "configuration key `{}` is not set in the {} profile: looked in {}the variable `{}` (also in `.env`), and `App.set` and `App.default_setting`",
+            key,
+            self.profile.name(),
+            places,
+            env_name(key),
+        )
+    }
+
+    /// `key` parsed as a `T`, or `default` when it is not set.
+    ///
+    /// ```
+    /// let mut c = turnip.AppConfig.empty()
+    /// c.set("n", "x")
+    /// assert(c.get_as<u32>("n", 1).is_err())
+    /// ```
+    fn get_as<T: FromParam>(&self, key: str, default: T): Result<T, String> {
+        match self.get(key) {
+            Option.Some(text) => match T.from_param(text.as_str()) {
+                Result.Ok(value) => Result.Ok(value),
+                Result.Err(why) => Result.Err(
+                    format("configuration key `{}`: {} (found `{}`)", key, why, redact.shown(key, text.as_str())),
+                ),
+            }
+            Option.None => Result.Ok(default),
+        }
+    }
+
+    /// The table at `key` read as a `T`, with `overlay` (field, value) pairs on top.
+    ///
+    /// ```
+    /// struct S : Deserialize { a: u32 }
+    /// let mut overlay = List<(String, String)>.new()
+    /// overlay.push(("a".to_string(), "4".to_string()))
+    /// assert_eq(turnip.AppConfig.empty().section<S>("s", &overlay).unwrap().a, 4)
+    /// ```
+    fn section<T: Deserialize>(&self, key: str, overlay: &List<(String, String)>): Result<T, String> {
+        let mut vars = List<(String, String)>.new()
+        for (field, value) in overlay.iter() {
+            vars.push((env_name(format("{}.{}", key, field).as_str()), value.clone()))
+        }
+        for (name, value) in self.fallbacks.iter() {
+            let prefix = format("{}.", key)
+            if !name.starts_with(prefix.as_str()) || self.tree.get_str(name.as_str()).is_some() {
+                continue
+            }
+            let field = name.as_str()[prefix.len()..name.len()]
+            let mut given = false
+            for (other, _) in overlay.iter() {
+                given = given || other.as_str() == field
+            }
+            if !given {
+                vars.push((env_name(name.as_str()), value.clone()))
+            }
+        }
+        let tree = if vars.len() == 0 { self.tree.clone() } else { self.build_tree(vars)? }
+        let node = match tree.get(key) {
+            Option.Some(node) => node,
+            Option.None => ConfigNode.empty_table(Origin.default_val()),
+        }
+        match ConfigTree.from_node(node).into<T>() {
+            Result.Ok(value) => Result.Ok(value),
+            Result.Err(e) => {
+                let absent = self.absent_fields<T>(key, &tree)
+                if absent.len() == 0 {
+                    Result.Err(format("configuration section `{}`: {}", key, e))
+                } else {
+                    Result.Err(absent)
+                }
+            }
+        }
+    }
+
+    // `missing` for each field of `T` that has to be given and is not, or nothing.
+    priv fn absent_fields<T>(&self, key: str, tree: &ConfigTree): String {
+        let mut out = String.new()
+        if T.kind == TypeKind.Struct {
+            for f in T.fields {
+                let dotted = format("{}.{}", key, f.name)
+                if !implements<f.Type, IsOption>() && !f.has<default>() && tree.get(dotted.as_str()).is_none() {
+                    if out.len() > 0 {
+                        out.push_str("; ")
+                    }
+                    out.push_str(self.missing(dotted.as_str()).as_str())
+                }
+            }
+        }
+        out
+    }
+
+    priv fn multipart_limits(&mut self) {
+        let mut limits = MultipartLimits.new()
+        limits.max_part = self.get_as<u64>("multipart.max_part_bytes", limits.max_part) orelse limits.max_part
+        limits.max_memory = self.get_as<usize>("multipart.max_memory_bytes", limits.max_memory) orelse limits.max_memory
+        limits.max_parts = self.get_as<usize>("multipart.max_parts", limits.max_parts) orelse limits.max_parts
+        self.multipart = limits
+    }
+}
+
+test "without a setting the build decides the profile" {
+    let loaded = AppConfig.load("no-such-directory", Option.None)
+    let expected = if build.debug { Profile.Dev } else { Profile.Release }
+    assert_eq(loaded.profile, expected)?
+}

@@ -1,0 +1,166 @@
+//@ compile-fail
+
+// A view taken inside a nested block keeps its borrow while it can still be read (spec/memory-rules.md, RF2): through
+// the value a `match`, `if let`, `let ... else`, or block gives, through a call, a tuple, a generic struct, or a store
+// into a view or an aggregate declared outside, also by a method or a function that is given it.
+
+struct T {
+    text: String,
+}
+
+struct G<V> {
+    v: V,
+}
+
+G<V> {
+    fn set(&mut self, v: V) {
+        self.v = v
+    }
+}
+
+fn id(s: str): str {
+    s
+}
+
+fn put(dst: &mut str, s: str) {
+    *dst = s
+}
+
+fn matched(t: &mut T) {
+    loop {
+        let v = match t.text.match_indices("\n").next() {
+            Option.Some(found) => found.1,
+            Option.None => break,
+        }
+        t.text = String.from("z") //~ E0111
+        println("{}", v)
+    }
+}
+
+fn if_let(t: &mut T) {
+    loop {
+        loop {
+            let v = if let Option.Some(s) = t.text.strip_prefix("a") { s } else { "" }
+            t.text = String.from("z") //~ E0111
+            println("{}", v)
+            break
+        }
+        break
+    }
+}
+
+fn let_else(t: &mut T) {
+    loop {
+        let Option.Some(s) = t.text.strip_prefix("a") else { return }
+        t.text.push_str("z") //~ E0111
+        println("{}", s)
+    }
+}
+
+fn through_a_call(t: &mut T) {
+    loop {
+        let v = match t.text.strip_prefix("a") {
+            Option.Some(s) => id(s),
+            Option.None => "",
+        }
+        t.text = String.from("z") //~ E0111
+        println("{}", v)
+    }
+}
+
+fn in_a_tuple(t: &mut T) {
+    loop {
+        let v = match t.text.strip_prefix("a") {
+            Option.Some(s) => (s, 1),
+            Option.None => ("", 0),
+        }
+        t.text = String.from("z") //~ E0111
+        println("{}", v.0)
+    }
+}
+
+fn in_a_generic_struct(t: &mut T) {
+    loop {
+        let v = match t.text.strip_prefix("a") {
+            Option.Some(s) => G<str> { v: s },
+            Option.None => return,
+        }
+        t.text = String.from("z") //~ E0111
+        println("{}", v.v)
+    }
+}
+
+fn element(l: &mut List<String>) {
+    loop {
+        let v = {
+            let w = match l.get(0) {
+                Option.Some(s) => s,
+                Option.None => return,
+            }
+            w.as_str()
+        }
+        l.clear() //~ E0111
+        println("{}", v)
+    }
+}
+
+fn mutable_element(l: &mut List<String>) {
+    loop {
+        let v = match l.get_mut(0) {
+            Option.Some(s) => s,
+            Option.None => return,
+        }
+        l.push("b".to_string()) //~ E0111
+        v.push_str("x")
+    }
+}
+
+fn stored_outside(t: &mut T) {
+    let mut keep: str = ""
+    loop {
+        if let Option.Some(s) = t.text.strip_prefix("a") {
+            keep = s
+        }
+        t.text = String.from("z") //~ E0111
+        println("{}", keep)
+    }
+}
+
+fn stored_in_a_field(t: &mut T) {
+    let mut keep = G<str> { v: "" }
+    loop {
+        if let Option.Some(s) = t.text.strip_prefix("a") {
+            keep.v = s
+        }
+        t.text = String.from("z") //~ E0111
+        println("{}", keep.v)
+    }
+}
+
+fn stored_by_a_method(t: &mut T) {
+    let mut keep = G<str> { v: "" }
+    loop {
+        if let Option.Some(s) = t.text.strip_prefix("a") {
+            keep.set(s)
+        }
+        t.text = String.from("z") //~ E0111
+        println("{}", keep.v)
+    }
+}
+
+fn stored_by_a_function(t: &mut T) {
+    let mut keep: str = ""
+    loop {
+        let n = match t.text.strip_prefix("a") {
+            Option.Some(s) => {
+                put(&mut keep, s)
+                1
+            }
+            Option.None => 0,
+        }
+        t.text = String.from("z") //~ E0111
+        println("{} {}", keep, n)
+    }
+}
+
+fn main() {}

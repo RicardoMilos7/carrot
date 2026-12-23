@@ -1,0 +1,103 @@
+// The small conveniences: ranges of a stored file, saving an upload through `&Part`, and the CSRF token of a test.
+
+use std.serialize.Serialize
+use testing.TestClient
+
+use db
+use db.{Pool, PoolConfig}
+use sqlite
+use websocket.Message
+
+use app.App
+use cookies_jar.CookieKeys
+use csrf.Csrf
+use data_db.Db
+use extract.State
+use hub.{Hub, SlowPolicy}
+use multipart.Multipart
+use openapi.ApiInfo
+use request.Request
+use response.{Json}
+use statuses.Status
+use storage.LocalStorage
+use ws.{Socket, WebSocketUpgrade}
+
+test "a stored file is served with ranges, as a download" {
+    let keys = CookieKeys.new("k".repeat(32).as_bytes())
+    let store = LocalStorage.new("h1", "/files", keys).unwrap()
+    store.put("note.txt", "hello, upload".as_bytes()).unwrap()
+    let url = store.temporary_url("note.txt", Duration.from_secs(60)).unwrap()
+    let app = App
+        .new()
+        .provide(store)
+        .get("/files/*key", |store: State<LocalStorage>, req: &Request| { store.get().serve(req) })
+    let client = TestClient.new(app)
+    let _ = client.get(url.as_str()).send().expect_text("hello, upload")
+    let _ = client
+        .get(url.as_str())
+        .header("Range", "bytes=7-12")
+        .send()
+        .expect_status(206)
+        .expect_text("upload")
+        .expect_header("Content-Range", "bytes 7-12/13")
+}
+
+test "an upload can be saved through a shared reference to its part" {
+    let body = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\nhi\r\n--b--\r\n"
+    let form = Multipart.parse_all(body, "b").unwrap()
+    form.part("f").unwrap().save("saved").unwrap()
+    assert_eq(io.read_to_string("saved").unwrap().as_str(), "hi")?
+}
+
+test "a test client hands out a CSRF token that the application accepts" {
+    let keys = CookieKeys.new("k".repeat(32).as_bytes())
+    let app = App.bare().layer(Csrf.new(keys)).post("/", || { "in".to_string() })
+    let client = TestClient.new(app)
+    let _ = client.post("/").send().expect_status(403)
+    let token = client.csrf()
+    let _ = client.post("/").form([("_csrf", token.as_str())]).send().expect_text("in")
+}
+
+struct Made : Serialize {
+    id: u32,
+}
+
+test "a JSON answer takes a status and headers, and keeps its schema" {
+    let app = App
+        .new()
+        .openapi(ApiInfo.new("Test", "1"))
+        .post("/made", || { Json(Made { id: 7 }).status(Status.CREATED).header("Location", "/made/7") })
+    let client = TestClient.new(app)
+    let _ = client
+        .post("/made")
+        .send()
+        .expect_status(201)
+        .expect_header("Location", "/made/7")
+        .expect_text("{{\"id\":7}}")
+    let _ = client.get("/openapi.json").send().expect_contains("\"Made\"")
+}
+
+test "a query takes an array, a list, or a slice of values" {
+    let pool = Pool.new(sqlite.Options.new("params.db"), PoolConfig.new())
+    let database = Db.new<sqlite.Options>(db.Dialect.Sqlite, pool)
+    database.execute("CREATE TABLE t (n INTEGER)", List<db.Value>.new())?
+    database.execute("INSERT INTO t VALUES (?), (?)", [db.Value.from(1), db.Value.from(2)])?
+    let values = [db.Value.from(1)].to_list()
+    assert_eq(database.query("SELECT n FROM t WHERE n > ?", values.as_slice())?.len(), 1)?
+}
+
+test "a hub member is connected to a socket in one call" {
+    let hub = Hub<String>.new(16, SlowPolicy.DropOldest)
+    let app = App.bare().provide<Hub<String>>(hub).get("/ws", |shared: State<Hub<String>>, ws: WebSocketUpgrade| {
+            let rooms = (*shared.get()).clone()
+            ws.on_upgrade(|socket: Socket| {
+                let member = rooms.join("lobby")
+                member.relay(socket, |text: String| {
+                    let _ = rooms.publish("lobby", text)
+                })
+            })
+        })
+    let mut peer = TestClient.new(app).get("/ws").websocket().unwrap()
+    peer.send_text("hi")
+    assert_eq(peer.recv(), Option.Some(Message.Text("hi".to_string())))?
+}

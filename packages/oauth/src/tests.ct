@@ -13,6 +13,7 @@ use url
 
 use client.{OAuthClient, parse_callback}
 use errors.OAuthError
+use lenient
 use loopback.LoopbackListener
 use oidc.{IdTokenClaims, OidcClient, OidcProviderMetadata, UserInfo, verify_at_hash}
 use pkce.{CodeChallengeMethod, PkceChallenge, generate_nonce, generate_state, pkce_verify}
@@ -629,4 +630,15 @@ test "basic auth encoding, extra params, non-string error json, and jwks key rot
     )?
 
     server.join()
+}
+
+// Real providers answer with more than the members read here.
+test "unknown members of a provider's answer are ignored" {
+    let answer = "{{\"sub\":\"1\",\"given_name\":\"A\",\"hd\":\"x.test\",\"nested\":{{\"a\":[1,2.5,null]}}}}"
+    let info = match lenient.parse<UserInfo>(answer, "sub,given_name") {
+        Result.Ok(i) => i,
+        Result.Err(e) => panic("{e}"),
+    }
+    assert_eq(info.sub.as_str(), "1")?
+    assert_eq(info.given_name, Option.Some("A".to_string()))?
 }

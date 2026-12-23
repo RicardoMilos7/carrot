@@ -1,0 +1,169 @@
+// Writing a response head and a buffered body into a connection's write buffer (spec/http-server.md, HS11).
+
+priv use body.{__write_chunk, __write_last_chunk}
+priv use date.{write_decimal}
+priv use handler.{ServerBody, ServerResponse}
+priv use wire.{reason_phrase}
+
+// How a response's body is delimited (RFC 9112).
+enum __Framing : Copy, Clone, Eq, Debug {
+    /// `1xx` and `204`: no body and no framing fields.
+    None,
+    /// `304`: no body; a `Content-Length` the handler set stays.
+    NotModified,
+    /// A `HEAD` answered with an empty body: the handler's `Content-Length` stays.
+    HeadEmpty,
+    Length(u64),
+    Chunked,
+    /// A streamed body of unknown size for an HTTP/1.0 client ends with the connection.
+    UntilClose,
+}
+
+__Framing {
+    fn of(resp: &ServerResponse, is_head: bool, minor: u8): __Framing {
+        let status = resp.status
+        if (status >= 100 && status < 200) || status == 204 {
+            return __Framing.None
+        }
+        if status == 304 {
+            return __Framing.NotModified
+        }
+        match resp.body {
+            ServerBody.Empty => if is_head { __Framing.HeadEmpty } else { __Framing.Length(0) }
+            ServerBody.Bytes(data) => __Framing.Length(data.len() as u64),
+            ServerBody.Shared(data) => __Framing.Length(data.len() as u64),
+            ServerBody.Chunked { chunks: _, trailers: _ } => __Framing.Chunked,
+            ServerBody.Stream(stream) => match stream.length() {
+                Option.Some(n) => __Framing.Length(n),
+                Option.None => if minor == 0 { __Framing.UntilClose } else { __Framing.Chunked }
+            }
+            ServerBody.Upgrade(_) => __Framing.None,
+        }
+    }
+}
+
+// The status lines of the common codes, so that writing one formats nothing.
+priv fn __status_line(status: u16): str {
+    match status {
+        101 => "HTTP/1.1 101 Switching Protocols\r\n",
+        200 => "HTTP/1.1 200 OK\r\n",
+        201 => "HTTP/1.1 201 Created\r\n",
+        202 => "HTTP/1.1 202 Accepted\r\n",
+        204 => "HTTP/1.1 204 No Content\r\n",
+        206 => "HTTP/1.1 206 Partial Content\r\n",
+        301 => "HTTP/1.1 301 Moved Permanently\r\n",
+        302 => "HTTP/1.1 302 Found\r\n",
+        303 => "HTTP/1.1 303 See Other\r\n",
+        304 => "HTTP/1.1 304 Not Modified\r\n",
+        400 => "HTTP/1.1 400 Bad Request\r\n",
+        401 => "HTTP/1.1 401 Unauthorized\r\n",
+        403 => "HTTP/1.1 403 Forbidden\r\n",
+        404 => "HTTP/1.1 404 Not Found\r\n",
+        405 => "HTTP/1.1 405 Method Not Allowed\r\n",
+        500 => "HTTP/1.1 500 Internal Server Error\r\n",
+        else => "",
+    }
+}
+
+priv fn __clean_reason(reason: str): bool {
+    for b in reason.bytes() {
+        if (b < 32 && b != 9) || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn __put(out: &mut List<u8>, text: str) {
+    out.extend_from_slice(text.as_bytes())
+}
+
+fn __write_head(
+    out: &mut List<u8>,
+    resp: &ServerResponse,
+    framing: __Framing,
+    connection: Option<str>,
+    date: Option<&List<u8>>,
+) {
+    let status = if resp.status >= 100 && resp.status <= 999 { resp.status } else { 500 }
+    let phrase = reason_phrase(status)
+    let line = __status_line(status)
+    let custom = resp.reason.as_str() != phrase && __clean_reason(resp.reason.as_str())
+    if line.len() > 0 && !custom {
+        __put(&mut *out, line)
+    } else {
+        __put(&mut *out, "HTTP/1.1 ")
+        write_decimal(&mut *out, status as u64)
+        out.push(32)
+        __put(&mut *out, if custom { resp.reason.as_str() } else { phrase })
+        __put(&mut *out, "\r\n")
+    }
+    let mut has_connection = false
+    let mut has_date = false
+    // Names and values were checked when they were added, so no field can end the head early.
+    for field in resp.headers.as_slice() {
+        let name = field.name.as_str()
+        let size = name.len()
+        if size == 14 && name.eq_ignore_ascii_case("Content-Length") {
+            match framing {
+                __Framing.NotModified | __Framing.HeadEmpty => {}
+                __Framing.None | __Framing.Length(_) | __Framing.Chunked | __Framing.UntilClose => continue,
+            }
+        } else if size == 17 && name.eq_ignore_ascii_case("Transfer-Encoding") {
+            continue
+        } else if size == 10 && name.eq_ignore_ascii_case("Connection") {
+            has_connection = true
+        } else if size == 4 && name.eq_ignore_ascii_case("Date") {
+            has_date = true
+        }
+        __put(&mut *out, name)
+        __put(&mut *out, ": ")
+        __put(&mut *out, field.value.as_str())
+        __put(&mut *out, "\r\n")
+    }
+    if let Option.Some(value) = connection {
+        if !has_connection {
+            __put(&mut *out, "Connection: ")
+            __put(&mut *out, value)
+            __put(&mut *out, "\r\n")
+        }
+    }
+    if let Option.Some(now) = date {
+        if !has_date {
+            __put(&mut *out, "Date: ")
+            out.extend_from_slice(now.as_slice())
+            __put(&mut *out, "\r\n")
+        }
+    }
+    match framing {
+        __Framing.Length(n) => {
+            __put(&mut *out, "Content-Length: ")
+            write_decimal(&mut *out, n)
+            __put(&mut *out, "\r\n")
+        }
+        __Framing.Chunked => __put(&mut *out, "Transfer-Encoding: chunked\r\n"),
+        __Framing.None | __Framing.NotModified | __Framing.HeadEmpty | __Framing.UntilClose => {}
+    }
+    __put(&mut *out, "\r\n")
+}
+
+// Appends a buffered body. A streamed body and an upgrade add nothing.
+fn __write_body(out: &mut List<u8>, resp: &ServerResponse, framing: __Framing) {
+    match framing {
+        __Framing.None | __Framing.NotModified | __Framing.HeadEmpty => return,
+        __Framing.Length(_) | __Framing.Chunked | __Framing.UntilClose => {}
+    }
+    match resp.body {
+        ServerBody.Bytes(data) => out.extend_from_slice(data.as_slice()),
+        ServerBody.Shared(data) => out.extend_from_slice(data.list.get().as_slice()),
+        ServerBody.Chunked { chunks, trailers } => {
+            for chunk in chunks.iter() {
+                if chunk.len() > 0 {
+                    __write_chunk(&mut *out, chunk.as_slice())
+                }
+            }
+            __write_last_chunk(&mut *out, &trailers)
+        }
+        ServerBody.Empty | ServerBody.Stream(_) | ServerBody.Upgrade(_) => {}
+    }
+}

@@ -1,0 +1,34 @@
+//@ run
+//> 3
+//> 0
+
+// `Option<T>: Weigh where T: Weigh` covers `Option<!>` too, because `!` meets every bound. No value of `!` exists, so
+// the call on it in that instance is never reached and is not an error (spec/impls.md, IM2).
+
+interface Weigh {
+    fn weigh(&self): i32
+}
+
+i32 : Weigh {
+    fn weigh(&self): i32 {
+        *self
+    }
+}
+
+Option<T> : Weigh where T: Weigh {
+    fn weigh(&self): i32 {
+        match *self {
+            Option.Some(inner) => inner.weigh(),
+            Option.None => 0,
+        }
+    }
+}
+
+fn nothing(): Option<!> {
+    Option.None
+}
+
+fn main() {
+    println("{}", Option.Some(3).weigh())
+    println("{}", nothing().weigh())
+}

@@ -138,7 +138,7 @@ fn docs_check_links(checker: &mut Checker, root: str) {
         let mut part_index: usize = 0
         for part in rel.split("/") {
             let ptxt = part.to_string()
-            if ptxt.as_str() == ".git" || ptxt.as_str() == "target" || ptxt.as_str() == "website" {
+            if [".git", "target", "website", "node_modules", ".venv"].contains(&ptxt.as_str()) {
                 excluded = true
             }
             if part_index == 0 {

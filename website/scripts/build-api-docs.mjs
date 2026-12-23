@@ -20,6 +20,9 @@ const carrot = process.env.CARROT || 'carrot';
 // companion files usable on both the generated site and the source checkout.
 // Only publish these reviewed documentation assets, not entire package trees.
 const companionFiles = new Map([
+	// Turnip's README links to its example and to the README of `http`.
+	['http', ['README.md']],
+	['turnip', ['examples/hello/src/main.ct']],
 	['bluetooth', ['corebluetooth.md']],
 	['miniaudio', ['examples/stream_routed.ct']],
 	['radish', ['examples/mobile-counter/src/main.ct']],

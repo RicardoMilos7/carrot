@@ -1,0 +1,220 @@
+// `turnip dev`: build, run, watch the sources, and restart. The running program keeps serving while the next one is
+// built, and stays when the build fails.
+
+use std.channel.TryRecv
+use std.env
+use std.io.stdin
+use std.target.{Os, os}
+use std.thread.spawn
+use std.time.{Duration, Instant}
+
+use subprocess.{Child, Command, Stdio}
+use watch.{Config, WatchMode, Watcher}
+
+use project.{Project, build, executable}
+
+priv static mut STOP: usize = 0
+
+c {
+    priv fn signal(number: i32, handler: c fn(i32)): usize
+    priv fn SetConsoleCtrlHandler(handler: c fn(u32): i32, add: i32): i32
+}
+
+priv c fn on_signal(_number: i32) {
+    set_stop()
+}
+
+priv c fn on_console(_event: u32): i32 {
+    set_stop()
+    1
+}
+
+priv fn set_stop() {
+    unsafe { __atomic_store_u32(STOP as CPtr<u32>, 1) }
+}
+
+priv fn stopping(): bool {
+    unsafe { __atomic_load_u32(STOP as CPtr<u32>) != 0 }
+}
+
+priv fn install_handlers() {
+    unsafe {
+        STOP = __alloc(4, 4) as usize
+        __atomic_store_u32(STOP as CPtr<u32>, 0)
+        if os == Os.Windows {
+            let _ = SetConsoleCtrlHandler(on_console, 1)
+        } else {
+            let _ = signal(2, on_signal)
+            let _ = signal(15, on_signal)
+        }
+    }
+}
+
+/// What `turnip dev` was asked for.
+struct Options {
+    port: Option<u16>,
+    release: bool,
+    /// Arguments of the application.
+    args: List<String>,
+    /// Stop when standard input ends, for programs that drive `turnip dev`.
+    exit_on_stdin_close: bool,
+}
+
+/// Whether a change of `path` (relative to the project, with `/`) can change what is served.
+fn relevant(path: str): bool {
+    for part in path.split("/") {
+        if part == "target" || (part.starts_with(".") && part != ".env") {
+            return false
+        }
+    }
+    for ending in [".ct", ".toml", ".env", ".html", ".css", ".js", ".sql", ".svg", ".json", ".txt"] {
+        if path.ends_with(ending) {
+            return !path.ends_with("carrot.lock")
+        }
+    }
+    false
+}
+
+priv fn relative_to(root: str, path: str): String {
+    let root = root.replace("\\", "/")
+    let path = path.replace("\\", "/")
+    let prefix = if root.ends_with("/") { root } else { format("{}/", root) }
+    if path.starts_with(prefix.as_str()) {
+        path[prefix.len()..path.len()].to_string()
+    } else {
+        path
+    }
+}
+
+priv fn start(project: &Project, program: str, options: &Options): Result<Child, String> {
+    let mut command = Command.new(program)
+    command.cwd(project.root.as_str())
+    for arg in options.args.iter() {
+        command.arg(arg.as_str())
+    }
+    if let Option.Some(port) = options.port {
+        command.env("TURNIP_SERVER__PORT", format("{}", port).as_str())
+    }
+    if env.get("TURNIP_PROFILE").is_none() {
+        command.env("TURNIP_PROFILE", "dev")
+    }
+    command.env_remove("TURNIP_CLI")
+    command.stdin(Stdio.Null)
+    command.spawn().map_err(|e| { format("cannot start {}: {}", program, e) })
+}
+
+// Asks the program and everything it started to end, and kills them when they do not in three seconds.
+priv fn stop(child: &mut Child) {
+    if child.interrupt().is_ok() && child.wait_timeout(Duration.from_secs(3)).is_ok() {
+        return
+    }
+    let _ = child.kill()
+    let _ = child.wait_timeout(Duration.from_secs(3))
+}
+
+priv struct Running {
+    child: Child,
+    program: String,
+}
+
+// Builds into the slot the running program does not use, then swaps them.
+priv fn rebuild(project: &Project, options: &Options, running: &mut Option<Running>, generation: &mut u64) {
+    let output = format("target/turnip/{}", executable(format("dev-{}", *generation % 2).as_str()))
+    if let Result.Err(why) = build(project, output.as_str(), options.release, false) {
+        let still = if running.is_some() { "; still serving the last good build" } else { "" }
+        eprintln("turnip: {}{}", why, still)
+        return
+    }
+    if stopping() {
+        return
+    }
+    if let Option.Some(mut old) = running.take() {
+        stop(&mut old.child)
+    }
+    let program = format("{}/{}", project.root, output)
+    match start(project, program.as_str(), options) {
+        Result.Ok(child) => {
+            *running = Option.Some(Running { child, program })
+            *generation += 1
+            eprintln("turnip: running (watching for changes, Ctrl+C to stop)")
+        }
+        Result.Err(why) => eprintln("turnip: {}", why),
+    }
+}
+
+/// Runs until Ctrl+C (or the end of standard input, when asked).
+fn run(project: &Project, options: Options): Result<(), String> {
+    install_handlers()
+    if options.exit_on_stdin_close {
+        let _ = spawn(|| {
+            let mut input = stdin()
+            loop {
+                match input.read_line() {
+                    Result.Ok(Option.Some(_)) => {}
+                    else => break,
+                }
+            }
+            set_stop()
+        })
+    }
+    let watcher = Watcher
+        .with_config(Config.default().with_debounce(Duration.zero()))
+        .map_err(|e| { format("cannot watch files: {}", e) })?
+    watcher
+        .watch(project.root.as_str(), WatchMode.Recursive)
+        .map_err(|e| { format("cannot watch {}: {}", project.root, e) })?
+    let events = watcher.events()
+    let mut running: Option<Running> = Option.None
+    let mut generation: u64 = 0
+    rebuild(project, &options, &mut running, &mut generation)
+    let mut changed_at: Option<Instant> = Option.None
+    let mut changed = String.new()
+    while !stopping() {
+        match events.recv_timeout(Duration.from_millis(50)) {
+            TryRecv.Value(event) => {
+                let path = relative_to(project.root.as_str(), event.path.as_str())
+                if relevant(path.as_str()) {
+                    changed_at = Option.Some(Instant.now())
+                    changed = path
+                }
+            }
+            TryRecv.Empty => {}
+            TryRecv.Closed => return Result.Err("the file watcher stopped".to_string()),
+        }
+        if let Option.Some(at) = changed_at {
+            if at.elapsed().as_millis() >= 200 {
+                changed_at = Option.None
+                eprintln("turnip: {} changed, rebuilding", changed)
+                rebuild(project, &options, &mut running, &mut generation)
+            }
+        }
+        if let Option.Some(mut app) = running.take() {
+            match app.child.try_wait() {
+                Result.Ok(Option.Some(status)) => {
+                    let code = status.code orelse -1
+                    eprintln("turnip: the application exited with status {}; waiting for changes", code)
+                }
+                else => running = Option.Some(app),
+            }
+        }
+    }
+    if let Option.Some(mut app) = running.take() {
+        stop(&mut app.child)
+    }
+    Result.Ok(())
+}
+
+test "sources, settings, templates, and files are watched" {
+    for path in ["src/main.ct", "turnip.toml", ".env", "src/views/a.html", "public/app.css", "migrations/1.up.sql"] {
+        assert(relevant(path))?
+    }
+    for path in ["target/turnip/dev-0.exe", ".git/HEAD", "carrot.lock", "notes.md", "src/.main.ct.swp"] {
+        assert(!relevant(path))?
+    }
+}
+
+test "event paths are made relative to the project" {
+    assert_eq(relative_to("C:\\p", "C:\\p\\src\\a.ct").as_str(), "src/a.ct")?
+    assert_eq(relative_to("/p/", "/p/x.toml").as_str(), "x.toml")?
+    assert_eq(relative_to("/p", "/pp/x").as_str(), "/pp/x")?
+}

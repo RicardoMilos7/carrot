@@ -1,0 +1,119 @@
+// Decompress (TN9): a `Content-Encoding` request body is expanded, up to a limit, before the handler sees it.
+
+use std.rw.{Cursor, Read}
+
+use compress.{BrotliReader, GzipReader, ZlibReader, ZstdReader}
+
+use errors.Error
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+use statuses.Status
+
+/// Expands `gzip`, `deflate`, `br`, and `zstd` bodies. More than `max_bytes` expanded is 413 (a decompression bomb is
+/// stopped while it is read), corrupt data 400, and an unknown or stacked coding 415. A streamed body with a coding is
+/// 415: only buffered bodies are expanded.
+///
+/// ```
+/// use compress
+/// use turnip.{App, Decompress, TestClient}
+/// let app = App.bare().layer(Decompress.new(100)).post("/", |b: turnip.Text| { b.value })
+/// let packed = compress.gzip.compress("hi".as_bytes())
+/// let request = TestClient.new(app).post("/").header("Content-Encoding", "gzip").header("Content-Type", "text/plain")
+/// let _ = request.bytes(packed.as_slice()).send().expect_text("hi")
+/// ```
+struct Decompress : Copy, Clone {
+    priv max_bytes: usize,
+}
+
+Decompress {
+    /// The most bytes a body may expand to.
+    ///
+    /// ```
+    /// let _ = turnip.Decompress.new(10485760)
+    /// ```
+    fn new(max_bytes: usize): Decompress {
+        Decompress { max_bytes }
+    }
+}
+
+priv fn failed(status: Status, code: str, title: str, detail: str): Response {
+    Response.from_error(Error.new(status, code, title).with_detail(detail))
+}
+
+// Reads `reader` to its end, stopping once more than `max` bytes came out.
+priv fn expand<R: Read>(reader: &mut R, max: usize): Result<List<u8>, Response> {
+    let mut out = List<u8>.new()
+    loop {
+        match reader.read(&mut out, 16384) {
+            Result.Ok(0) => return Result.Ok(out),
+            Result.Ok(_) => {
+                if out.len() > max {
+                    return Result.Err(
+                        failed(
+                            Status.PAYLOAD_TOO_LARGE,
+                            "body_too_large",
+                            "Payload Too Large",
+                            format("the body expands to more than {} bytes", max).as_str(),
+                        ),
+                    )
+                }
+            }
+            Result.Err(_) => return Result.Err(
+                failed(Status.BAD_REQUEST, "invalid_body", "Bad Request", "the compressed body is not valid"),
+            ),
+        }
+    }
+}
+
+priv fn unsupported(): Response {
+    failed(
+        Status.UNSUPPORTED_MEDIA_TYPE,
+        "unsupported_encoding",
+        "Unsupported Media Type",
+        "the content encoding is not supported",
+    )
+}
+
+Decompress : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let coding = (req.header("Content-Encoding") orelse "").trim().to_lowercase()
+        if coding.len() == 0 || coding == "identity" {
+            return next.run(req)
+        }
+        if req.is_streamed() {
+            return unsupported()
+        }
+        let mut data = List<u8>.new()
+        data.extend_from_slice(req.body())
+        let source = Cursor.new(data)
+        let expanded = match coding.as_str() {
+            "gzip" | "x-gzip" => {
+                let mut reader = GzipReader<Cursor>.new(source)
+                expand(&mut reader, self.max_bytes)
+            }
+            "deflate" => {
+                let mut reader = ZlibReader<Cursor>.new(source)
+                expand(&mut reader, self.max_bytes)
+            }
+            "br" => {
+                let mut reader = BrotliReader<Cursor>.new(source)
+                expand(&mut reader, self.max_bytes)
+            }
+            "zstd" => {
+                let mut reader = ZstdReader<Cursor>.new(source)
+                expand(&mut reader, self.max_bytes)
+            }
+            else => return unsupported(),
+        }
+        match expanded {
+            Result.Ok(body) => {
+                req.remove_header("Content-Encoding")
+                req.set_header("Content-Length", format("{}", body.len()).as_str())
+                req.__set_body(body)
+                next.run(req)
+            }
+            Result.Err(response) => response,
+        }
+    }
+}

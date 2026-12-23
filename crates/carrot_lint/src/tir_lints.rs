@@ -11,7 +11,7 @@
 //! every copy agrees. What only the generic body requires, such as a mutable place to call an `FnMut`-bounded
 //! parameter, is read from the syntax tree.
 
-use crate::walk::{FnOrigin, Visit, for_each_fn, walk_pattern};
+use crate::walk::{FnOrigin, Visit, for_each_fn, walk_expr, walk_pattern};
 use crate::{Ctx, Finding, Lint};
 use carrot_diag::{FileId, Span};
 use carrot_syntax::ast::{self, Pattern, PatternKind};
@@ -121,11 +121,45 @@ struct AstInfo {
     /// not in the typed tree, only its instances, and an instance that receives an `Fn` closure calls it without
     /// changing it. The generic body still needs the callee mutable, whatever closure an instance receives.
     fnmut_generic: Vec<Span>,
+    /// Per function: the names written in the body of a `for` over a reflection list. The typed tree has one copy of
+    /// the body per item, none for a type without items or a generic without instances, so a `mut` binding it names
+    /// cannot be judged.
+    reflected: Vec<(Span, String)>,
+}
+
+/// The names written inside the bodies of the `for` loops over `T.fields`, `variants`, `methods`, or `params`.
+struct Reflected {
+    depth: usize,
+    names: Vec<String>,
+}
+
+impl Visit for Reflected {
+    fn expr(&mut self, e: &ast::Expr) {
+        match &e.kind {
+            ast::ExprKind::Name { name, .. } if self.depth > 0 => self.names.push(name.name.clone()),
+            ast::ExprKind::For { iter, .. }
+                if matches!(&iter.kind, ast::ExprKind::Field(_, member)
+                    if matches!(member.name.as_str(), "fields" | "variants" | "methods" | "params")) =>
+            {
+                self.depth += 1;
+                walk_expr(self, e);
+                self.depth -= 1;
+                return;
+            }
+            _ => {}
+        }
+        walk_expr(self, e);
+    }
 }
 
 impl AstInfo {
     fn collect(cx: &Ctx) -> AstInfo {
-        let mut info = AstInfo { mut_patterns: HashMap::new(), fns: HashMap::new(), fnmut_generic: Vec::new() };
+        let mut info = AstInfo {
+            mut_patterns: HashMap::new(),
+            fns: HashMap::new(),
+            fnmut_generic: Vec::new(),
+            reflected: Vec::new(),
+        };
         struct Patterns<'a>(&'a mut HashMap<Key, Span>);
         impl Visit for Patterns<'_> {
             fn pattern(&mut self, p: &Pattern) {
@@ -145,6 +179,9 @@ impl AstInfo {
                     info.fnmut_generic.push(f.span);
                 }
                 Patterns(&mut info.mut_patterns).block(&f.body);
+                let mut reflected = Reflected { depth: 0, names: Vec::new() };
+                reflected.block(&f.body);
+                info.reflected.extend(reflected.names.into_iter().map(|name| (f.span, name)));
             });
         }
         info
@@ -517,10 +554,15 @@ impl An<'_> {
                     self.mark_mut(callee);
                 }
             }
-            K::AnyCall { recv, args, .. } => {
+            K::AnyCall { recv, params, args, .. } => {
                 self.expr(recv, false);
                 self.each(args);
                 self.mark_mut(recv);
+                for (p, a) in params.iter().zip(args) {
+                    if p.exclusive && !p.own {
+                        self.mark_mut(a);
+                    }
+                }
             }
             K::BoxAny { value: inner, .. }
             | K::AnyIs { value: inner, .. }
@@ -855,10 +897,12 @@ fn report(cx: &Ctx, info: &AstInfo, shared: Shared, out: &mut Vec<Finding>) {
     out.extend(shared.plain);
     let text = |span: Span| cx.slice(span).to_string();
     for (k, state) in &shared.mut_bindings {
-        if state.mutated {
+        let name_span = Span::new(k.0, k.1, k.2);
+        let in_reflection =
+            info.reflected.iter().any(|(f, name)| f.file == k.0 && f.lo <= k.1 && k.2 <= f.hi && *name == state.name);
+        if state.mutated || in_reflection {
             continue;
         }
-        let name_span = Span::new(k.0, k.1, k.2);
         let mut finding = Finding::new(
             Lint::UnusedMut,
             name_span,

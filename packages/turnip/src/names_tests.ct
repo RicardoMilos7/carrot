@@ -1,0 +1,48 @@
+// Route names and `url_for`: how a controller's routes are named, and what an unknown or ambiguous name does.
+
+use testing.TestClient
+
+use annotations.{get, route_name}
+use app.App
+use controller.Controller
+use request.Request
+use view.Views
+
+struct PostsController : Controller {}
+
+PostsController {
+    #[get("/posts/:id")]
+    fn show(&self, id: u64): String {
+        format("post {}", id)
+    }
+
+    #[get("/go"), route_name("start")]
+    fn go(&self, req: &Request): String {
+        req.url_for("posts.show", [("id", "4")]).unwrap_or("-".to_string())
+    }
+}
+
+#[route_name("posts")]
+struct Other : Controller {}
+
+Other {
+    #[get("/other")]
+    fn show(&self) {}
+}
+
+test "a route is named after its controller and method, unless it says otherwise" {
+    let client = TestClient.new(App.new().controller<PostsController>())
+    let _ = client.get("/go").send().expect_text("/posts/4")
+}
+
+test "two routes with one name, and a template naming none, stop the application" {
+    let twice = App.new().controller<PostsController>().controller<Other>().build()
+    let message = format("{}", twice.unwrap_err())
+    assert(message.contains("two routes are named `posts.show`"), "{}", message)?
+    let typo = App
+        .new()
+        .controller<PostsController>()
+        .views(Views.embedded([("a.html", "{{{{ url_for('posts.shwo') }}}}")]))
+    let message = format("{}", typo.build().unwrap_err())
+    assert(message.contains("a.html: no route is named `posts.shwo`"), "{}", message)?
+}

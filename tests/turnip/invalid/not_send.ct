@@ -1,0 +1,10 @@
+// a provided value that is not Send
+use turnip.{App, Controller, get, post, routes}
+
+struct Holder {
+    p: CPtr<u8>,
+}
+
+fn main() {
+    let _ = App.new().provide(Holder { p: unsafe { CPtr<u8>.null() } })
+}

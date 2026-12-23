@@ -1,0 +1,28 @@
+//@ run
+//> 150 150 true
+
+// `next_batch` gives the entries in the order `next` does, across several batches.
+
+fn main() {
+    fs.create_dir("batch-order").unwrap()
+    for i in 0..150 {
+        fs.write(format("batch-order/f{i}"), "x".as_bytes()).unwrap()
+    }
+    let mut one = List<String>.new()
+    for name in fs.read_dir_iter("batch-order").unwrap() {
+        one.push(name.unwrap())
+    }
+    let mut batched = List<String>.new()
+    let mut it = fs.read_dir_iter("batch-order").unwrap()
+    loop {
+        let batch = it.next_batch(40)
+        if batch.len() == 0 {
+            break
+        }
+        for name in batch.into_iter() {
+            batched.push(name.unwrap())
+        }
+    }
+    println("{} {} {}", one.len(), batched.len(), one == batched)
+    fs.remove_dir_all("batch-order").unwrap()
+}

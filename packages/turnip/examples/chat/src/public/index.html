@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chat</title>
+  <script src="chat.js" defer></script>
+</head>
+<body>
+  <h1>Chat</h1>
+  <form id="join">
+    <label>Name <input id="name" required maxlength="20" value="guest"></label>
+    <label>Room <input id="room" required maxlength="32" pattern="[a-z0-9\-]+" value="lobby"></label>
+    <button>Join</button>
+    <button type="button" id="watch">Watch only</button>
+  </form>
+  <ul id="log"></ul>
+  <form id="send" hidden>
+    <input id="text" autocomplete="off" maxlength="500">
+    <button>Send</button>
+  </form>
+</body>
+</html>

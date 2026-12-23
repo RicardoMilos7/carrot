@@ -1,0 +1,18 @@
+// A reflection loop variable read only through a type path, such as `f.Type`, is used (spec/reflection.md, RFL4).
+
+struct Pair {
+    a: i32,
+    b: bool,
+}
+
+fn check<T>() {
+    for f in T.fields {
+        const assert(implements<f.Type, Copy>(), "every field is `Copy`")
+    }
+}
+
+fn main() {
+    let p = Pair { a: 1, b: true }
+    println("{} {}", p.a, p.b)
+    check<Pair>()
+}

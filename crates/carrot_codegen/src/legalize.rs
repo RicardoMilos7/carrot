@@ -15,6 +15,10 @@
 //!    becomes a `memcpy`, and an `extractvalue` a load of the one element. A stored large constant is copied from a
 //!    private global, or zeroed with `memset`.
 //!
+//! A smaller aggregate stays a value, but a `load` whose only use is the `store` right after it is a copy of memory
+//! and becomes a `memmove` from [`COPIED_AGGREGATE_LEAVES`] scalars on. Without optimization every such value would
+//! otherwise be spilled to a stack area of its own.
+//!
 //! Step 1 introduces only whole-value loads and stores, which step 2 then turns into copies. A value no step can
 //! move (the result of a C function returning a large aggregate by value) is left as it was.
 
@@ -32,6 +36,9 @@ use inkwell::module::Module;
 /// The number of scalar leaves from which an array or struct is kept in memory rather than as an SSA value.
 pub(crate) const LARGE_AGGREGATE_LEAVES: u64 = 1024;
 
+/// The number of scalar leaves from which a `load` and the `store` after it are one copy of memory.
+const COPIED_AGGREGATE_LEAVES: u64 = 16;
+
 /// Moves every large aggregate value in `module` into memory (see the module documentation). `c_abi` names the
 /// functions that keep their C signature: the exported ones and the C declarations. `carrot` names the Carrot
 /// functions of the program, including those another codegen unit defines, whose declarations take the same Carrot
@@ -45,6 +52,7 @@ pub(crate) fn legalize_large_aggregates(module: &Module<'_>, c_abi: &HashSet<Str
         for f in functions(pass.module) {
             if LLVMCountBasicBlocks(f) > 0 {
                 pass.demote(f);
+                pass.copies(f);
             }
         }
     }
@@ -433,6 +441,27 @@ impl Pass {
                 LLVMInstructionEraseFromParent(inst);
             }
             self.homes.clear();
+        }
+    }
+
+    /// Makes each `load` of an aggregate and the `store` that directly follows it one `memmove`.
+    unsafe fn copies(&mut self, f: LLVMValueRef) {
+        unsafe {
+            for load in function_instructions(f) {
+                if !self.load_reuses_source(load) || self.leaf_count(LLVMTypeOf(load)) < COPIED_AGGREGATE_LEAVES {
+                    continue;
+                }
+                let store = LLVMGetNextInstruction(load);
+                if LLVMGetInstructionOpcode(store) != LLVMOpcode::LLVMStore || LLVMGetVolatile(store) != 0 {
+                    continue;
+                }
+                // The load is the stored value: an aggregate is never an address.
+                let (src, dst) = (LLVMGetOperand(load, 0), LLVMGetOperand(store, 1));
+                self.at(store);
+                self.memmove(dst, LLVMGetAlignment(store), src, LLVMGetAlignment(load), LLVMTypeOf(load));
+                LLVMInstructionEraseFromParent(store);
+                LLVMInstructionEraseFromParent(load);
+            }
         }
     }
 

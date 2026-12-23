@@ -1,0 +1,130 @@
+// Layers (TN8): code around a handler, outside in from the application to the method.
+
+use request.Request
+use response.Response
+use route_meta.Endpoint
+
+/// Code around a handler. Call `next.run(req)` to go on, or answer yourself.
+///
+/// ```
+/// struct Stamp {}
+/// Stamp : turnip.Layer {
+///     fn handle(&self, req: &mut turnip.Request, next: &turnip.Next): turnip.Response {
+///         next.run(req).with_header("X-Stamped", "yes")
+///     }
+/// }
+/// let req = turnip.Request.test("GET", "/", [])
+/// let mut req = req
+/// let end = turnip.Endpoint.respond(|_r: &turnip.Request|: turnip.Response { turnip.Response.text("") })
+/// let next = turnip.Next.of(end)
+/// assert_eq(Stamp {}.handle(&mut req, &next).header("X-Stamped"), Option.Some("yes"))
+/// ```
+interface Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response
+}
+
+/// A layer as the application keeps it.
+///
+/// ```
+/// struct Pass {}
+/// Pass : turnip.Layer {
+///     fn handle(&self, req: &mut turnip.Request, next: &turnip.Next): turnip.Response {
+///         next.run(req)
+///     }
+/// }
+/// let cell = turnip.LayerCell.new(Pass {})
+/// let shared = Shared.new(cell)
+/// assert_eq(shared.strong_count(), 1)
+/// ```
+struct LayerCell {
+    layer: any Layer,
+    // The layer's type, as `turnip routes` shows it.
+    name: String,
+}
+
+// Layers run on many tasks: `LayerCell.new` requires `Send + Sync`.
+unsafe LayerCell : Send {}
+unsafe LayerCell : Sync {}
+
+LayerCell {
+    /// Keeps a layer that may run on any task.
+    ///
+    /// ```
+    /// struct Pass {}
+    /// Pass : turnip.Layer {
+    ///     fn handle(&self, req: &mut turnip.Request, next: &turnip.Next): turnip.Response {
+    ///         next.run(req)
+    ///     }
+    /// }
+    /// let _ = turnip.LayerCell.new(Pass {})
+    /// ```
+    fn new<L: Layer + Send + Sync>(layer: L): LayerCell {
+        LayerCell { layer, name: L.name.to_string() }
+    }
+}
+
+/// A route's endpoint with the layers around it, composed once when the application is built.
+///
+/// ```
+/// let end = turnip.Endpoint.respond(|_r: &turnip.Request|: turnip.Response { turnip.Response.text("") })
+/// let chain = turnip.Chain { layers: List<Shared<turnip.LayerCell>>.new(), endpoint: end }
+/// assert_eq(chain.layers.len(), 0)
+/// ```
+struct Chain {
+    layers: List<Shared<LayerCell>>,
+    endpoint: Endpoint,
+}
+
+/// The rest of the chain.
+///
+/// ```
+/// let end = turnip.Endpoint.respond(|_r: &turnip.Request|: turnip.Response { turnip.Response.text("done") })
+/// let mut req = turnip.Request.test("GET", "/", [])
+/// assert(turnip.radix.same_bytes(turnip.Next.of(end).run(&mut req).body_view(), "done".as_bytes()))
+/// ```
+struct Next {
+    priv chain: Shared<Chain>,
+    priv at: usize,
+}
+
+Next {
+    /// The start of a chain.
+    ///
+    /// ```
+    /// let end = turnip.Endpoint.respond(|_r: &turnip.Request|: turnip.Response { turnip.Response.text("") })
+    /// let chain = turnip.Chain { layers: List<Shared<turnip.LayerCell>>.new(), endpoint: end }
+    /// let _ = turnip.Next.start(Shared.new(chain))
+    /// ```
+    fn start(chain: Shared<Chain>): Next {
+        Next { chain, at: 0 }
+    }
+
+    /// A chain with no layers, for testing a layer.
+    ///
+    /// ```
+    /// let end = turnip.Endpoint.respond(|_r: &turnip.Request|: turnip.Response { turnip.Response.text("") })
+    /// let _ = turnip.Next.of(end)
+    /// ```
+    fn of(endpoint: Endpoint): Next {
+        Next.start(Shared.new(Chain { layers: List<Shared<LayerCell>>.new(), endpoint }))
+    }
+
+    /// Runs the next layer, or the handler.
+    ///
+    /// ```
+    /// let end = turnip.Endpoint.respond(|_r: &turnip.Request|: turnip.Response {
+    ///     turnip.Response.new(turnip.Status.ACCEPTED)
+    /// })
+    /// let mut req = turnip.Request.test("GET", "/", [])
+    /// assert_eq(turnip.Next.of(end).run(&mut req).status().code, 202)
+    /// ```
+    fn run(&self, req: &mut Request): Response {
+        let chain = self.chain.get()
+        if self.at < chain.layers.len() {
+            let next = Next { chain: self.chain.clone(), at: self.at + 1 }
+            chain.layers[self.at].get().layer.handle(req, &next)
+        } else {
+            chain.endpoint.run(&*req)
+        }
+    }
+}

@@ -199,6 +199,8 @@ target/carrot_test_driver check_template          check the `template` official 
 target/carrot_test_driver check_url               check the `url` official package: the WPT urltestdata.json cases (tests/url), the implicit `use url` load, and its official pin
 target/carrot_test_driver check_x509              check the `x509` official package: ~160 OpenSSL-made fixtures (tests/x509), generated objects read back by OpenSSL, the implicit `use x509` load, and its official pin
 target/carrot_test_driver check_args              check the `args` official package: the parse, derive, help, completion, and man-page fixtures (tests/args), exit statuses, shell syntax checks, the implicit `use args` load, and its official pin
+target/carrot_test_driver check_turnip            check the `turnip` official package and its command line; runs every part, or one:
+                                         `lib` (debug and release), `doc [k/4]`, `fixtures`, `examples`, `pin`, `cli` (needs OpenSSL 3 to link)
 target/carrot_test_driver check_link              check the `[link]` manifest table: a dependency's libraries reach the link by name, target tables, and the manifest errors (needs a built driver)
 target/carrot_test_driver check_tls               check the `tls` official package: the committed test certificates, the conformance program (clients and servers over 127.0.0.1), the declared OpenSSL symbols, the README's examples, the implicit `use tls` load, and its official pin (needs OpenSSL 3 to link)
 target/carrot_test_driver check_databases         check the database packages: each package's tests (scripted servers included), the official pin, and the live tests in tests/db_live when CARROT_TEST_<DB> names a server (needs libsqlite3)

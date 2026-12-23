@@ -1,0 +1,41 @@
+//@ compile-fail
+
+// Annotations on methods and parameters follow the rules of every annotation: the position must be in the `on` list,
+// `requires` must be met, the value's fields are checked, and `has` and `get` name an annotation in scope
+// (spec/reflection.md, RFL17, RFL23, RFL24).
+
+annotation route on fn {
+    path: str,
+}
+
+annotation field_only on field
+
+annotation id on param
+
+annotation auth on fn requires route
+
+struct Api {}
+
+Api {
+    #[field_only] //~ E0236
+    fn a(&self) {}
+
+    #[auth] //~ E0237
+    fn b(&self) {}
+
+    #[route(path: 1)] //~ E0003
+    fn c(&self) {}
+
+    #[id] //~ E0236
+    fn d(&self) {}
+
+    fn e(&self, #[route(path: "/")] x: i32) {} //~ E0236
+}
+
+fn main() {
+    for m in Api.methods {
+        if m.has<missing>() { //~ E0236
+            println(m.name)
+        }
+    }
+}

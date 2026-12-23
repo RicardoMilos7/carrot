@@ -1,0 +1,91 @@
+//@ run
+//> few ok
+//> sorted ok
+//> reversed ok
+//> strings ok
+//> part ok
+
+// `List.sort` and `[T].sort`, `sort_by`, and `sort_by_key` are O(n log n) and stable (spec/stdlib.md). These sizes
+// would take minutes with an insertion sort, so the test hangs if one comes back.
+
+const N: usize = 300000
+
+struct Rec : Clone {
+    key: u64,
+    seq: usize,
+}
+
+fn stable(xs: &List<Rec>): bool {
+    for i in 1..xs.len() {
+        if xs[i - 1].key > xs[i].key || (xs[i - 1].key == xs[i].key && xs[i - 1].seq >= xs[i].seq) {
+            return false
+        }
+    }
+    true
+}
+
+fn main() {
+    // Few distinct values, through `sort_by` and `sort_by_key` on a slice.
+    let mut recs = List<Rec>.new()
+    let mut x: u64 = 7
+    for i in 0..N {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        recs.push(Rec { key: (x >> 33) % 5, seq: i })
+    }
+    let mut by_key = recs.clone()
+    {
+        let mut view = recs.as_slice()
+        view.sort_by(|a, b| a.key.cmp(&b.key))
+    }
+    {
+        let mut view = by_key.as_slice()
+        view.sort_by_key(|r| r.key)
+    }
+    assert(stable(&recs))
+    assert(stable(&by_key))
+    println("few ok")
+
+    // Already sorted and reversed input, through `List.sort`.
+    let mut up = List<usize>.new()
+    let mut down = List<usize>.new()
+    for i in 0..N {
+        up.push(i)
+        down.push(N - 1 - i)
+    }
+    up.sort()
+    down.sort()
+    for i in 0..N {
+        assert(up[i] == i)
+    }
+    println("sorted ok")
+    for i in 0..N {
+        assert(down[i] == i)
+    }
+    println("reversed ok")
+
+    // Elements that own memory move; none is lost or repeated.
+    let mut words = List<String>.new()
+    for i in (0 as usize)..30000 {
+        words.push(format("w{(i * 7919) % 30000:05}"))
+    }
+    words.sort()
+    for i in (0 as usize)..30000 {
+        assert(words[i] == format("w{i:05}"))
+    }
+    println("strings ok")
+
+    // A part of a list: what is outside the slice stays.
+    let mut part = List<i32>.new()
+    for i in 0..100 {
+        part.push(100 - i)
+    }
+    {
+        let mut view = part[10..90]
+        view.sort()
+    }
+    assert(part[0] == 100 && part[9] == 91 && part[90] == 10 && part[99] == 1)
+    for i in (10 as usize)..90 {
+        assert(part[i] == i as i32 + 1)
+    }
+    println("part ok")
+}

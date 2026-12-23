@@ -1,0 +1,113 @@
+// What a request can make a handler's task use of its stack: a large derived `Deserialize`, and a deeply nested
+// body. Each runs over a real socket, so the request is read on a connection task as in production.
+
+use std.serialize.Deserialize
+
+use http
+
+use app.{App, Running}
+use response.Json
+
+// The shape of an ID token's claims: a derived `Deserialize` of it takes hundreds of KiB of stack in a debug build.
+struct Claims : Deserialize {
+    iss: String,
+    sub: String,
+    aud: Option<String>,
+    nonce: Option<String>,
+    azp: Option<String>,
+    at_hash: Option<String>,
+    email: Option<String>,
+    name: Option<String>,
+    preferred_username: Option<String>,
+    picture: Option<String>,
+    given_name: Option<String>,
+    family_name: Option<String>,
+    locale: Option<String>,
+    zoneinfo: Option<String>,
+}
+
+struct Node : Deserialize {
+    children: List<Node>,
+}
+
+priv fn post(running: &Running, path: str, body: str): u16 {
+    let url = format("http://{}{}", running.address, path)
+    let request = http.Request.post(url.as_str()).unwrap().header("Content-Type", "application/json").body_text(body)
+    let mut response = http.Client.new().send(&request).unwrap()
+    let _ = response.text().unwrap()
+    response.status
+}
+
+// `levels` nodes inside each other: two levels of JSON nesting for each.
+priv fn nested(levels: usize): String {
+    let mut out = String.new()
+    for _ in 0..levels {
+        out.push_str("{{\"children\":[")
+    }
+    for _ in 0..levels {
+        out.push_str("]}}")
+    }
+    out
+}
+
+// Every level of this one takes hundreds of KiB of stack in a debug build.
+struct Deep : Deserialize {
+    a: Option<String>,
+    b: Option<String>,
+    c: Option<String>,
+    d: Option<String>,
+    e: Option<String>,
+    f: Option<String>,
+    g: Option<String>,
+    h: Option<String>,
+    i: Option<String>,
+    j: Option<String>,
+    k: Option<String>,
+    l: Option<String>,
+    m: Option<String>,
+    n: Option<String>,
+    next: List<Deep>,
+}
+
+priv fn chain(levels: usize): String {
+    let mut out = String.new()
+    for _ in 0..levels {
+        out.push_str("{{\"next\":[")
+    }
+    for _ in 0..levels {
+        out.push_str("]}}")
+    }
+    out
+}
+
+test "a recursive type with large levels is refused before it overflows the stack" {
+    let running = App.new().post("/deep", |_body: Json<Deep>| { "read".to_string() }).start("127.0.0.1:0").unwrap()
+    assert_eq(post(&running, "/deep", chain(1).as_str()), 200 as u16)?
+    for levels in [8 as usize, 16, 30, 60] {
+        let status = post(&running, "/deep", chain(levels).as_str())
+        assert(status == 200 as u16 || status == 400 as u16, "{levels}: {status}")?
+    }
+    assert_eq(post(&running, "/deep", chain(60).as_str()), 400 as u16)?
+    assert_eq(post(&running, "/deep", chain(1).as_str()), 200 as u16)?
+    running.stop()
+}
+
+test "a large derived body and a nested one do not end a connection task's stack" {
+    let running = App
+        .new()
+        .post("/claims", |body: Json<Claims>| { body.value.sub.clone() })
+        .post("/tree", |body: Json<Node>| { format("{}", body.value.children.len()) })
+        .start("127.0.0.1:0")
+        .unwrap()
+    assert_eq(post(&running, "/claims", "{{\"iss\":\"i\",\"sub\":\"s\"}}"), 200 as u16)?
+    assert_eq(post(&running, "/tree", nested(32).as_str()), 200 as u16)?
+    assert_eq(post(&running, "/tree", nested(33).as_str()), 400 as u16)?
+    let mut hostile = String.new()
+    for _ in 0..100000 {
+        hostile.push('[')
+    }
+    assert_eq(post(&running, "/tree", hostile.as_str()), 400 as u16)?
+    // The server is still there.
+    assert_eq(post(&running, "/tree", nested(1).as_str()), 200 as u16)?
+    running.stop()
+}

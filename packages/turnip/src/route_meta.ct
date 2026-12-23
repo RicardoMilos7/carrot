@@ -1,0 +1,327 @@
+// What the application knows about a route (the extension point for OpenAPI, `turnip routes`, guards, and limits).
+
+use http
+
+use errors.Error
+use layers.LayerCell
+use request.Request
+use response.Response
+use shapes.{Schema, SchemaKind}
+use typemap.TypeMap
+
+/// Where a handler parameter comes from.
+///
+/// ```
+/// assert_eq(turnip.ParamSource.Path, turnip.ParamSource.Path)
+/// ```
+enum ParamSource : Copy, Clone, Eq, Debug {
+    Path,
+    Query,
+    Header,
+    Cookie,
+    Body,
+    Service,
+    Request,
+    // Any other extractor, which reads what it wants.
+    Custom,
+}
+
+/// One handler parameter.
+///
+/// ```
+/// let p = turnip.ParamMeta.new("id", turnip.ParamSource.Path, "u64")
+/// assert(!p.optional)
+/// ```
+struct ParamMeta : Clone {
+    name: String,
+    source: ParamSource,
+    type_name: String,
+    optional: bool,
+    schema: Schema,
+    // The media type a body parameter expects; empty for any other source.
+    content_type: String,
+}
+
+ParamMeta {
+    /// A required parameter with an unknown shape.
+    ///
+    /// ```
+    /// assert_eq(turnip.ParamMeta.new("a", turnip.ParamSource.Query, "i32").name.as_str(), "a")
+    /// ```
+    fn new(name: str, source: ParamSource, type_name: str): ParamMeta {
+        ParamMeta {
+            name: name.to_string(),
+            source,
+            type_name: type_name.to_string(),
+            optional: false,
+            schema: Schema.of(SchemaKind.Any),
+            content_type: String.new(),
+        }
+    }
+}
+
+/// The body a handler reads.
+///
+/// ```
+/// let b = turnip.BodyMeta {
+///     type_name: "User".to_string(),
+///     content_type: "application/json".to_string(),
+///     schema: turnip.Schema.string(),
+///     optional: false,
+/// }
+/// assert_eq(b.content_type.as_str(), "application/json")
+/// ```
+struct BodyMeta : Clone {
+    type_name: String,
+    content_type: String,
+    schema: Schema,
+    optional: bool,
+}
+
+/// What a successful answer carries.
+///
+/// ```
+/// assert(turnip.ResponseMeta.new().content_type.is_empty())
+/// ```
+struct ResponseMeta : Clone {
+    type_name: String,
+    content_type: String,
+    schema: Schema,
+}
+
+ResponseMeta {
+    /// Nothing known.
+    ///
+    /// ```
+    /// assert_eq(turnip.ResponseMeta.new().type_name.len(), 0)
+    /// ```
+    fn new(): ResponseMeta {
+        ResponseMeta { type_name: String.new(), content_type: String.new(), schema: Schema.of(SchemaKind.Any) }
+    }
+
+    /// Sets the content type and schema, as `IntoResponse.describe` does.
+    ///
+    /// ```
+    /// let mut m = turnip.ResponseMeta.new()
+    /// m.set("text/plain", turnip.Schema.string())
+    /// assert_eq(m.content_type.as_str(), "text/plain")
+    /// ```
+    fn set(&mut self, content_type: str, schema: Schema) {
+        self.content_type = content_type.to_string()
+        self.schema = schema
+    }
+}
+
+/// How a route's body is taken.
+///
+/// ```
+/// let p = turnip.BodyPolicy.new()
+/// assert(!p.streamed && p.limit.is_none())
+/// ```
+struct BodyPolicy : Copy, Clone {
+    // The most bytes the body may have; `None` is the application's `server.max_body_bytes`.
+    limit: Option<u64>,
+    // Whether the handler reads the body from the connection itself.
+    streamed: bool,
+    // Whether the handler takes a `Tx`, so the request runs in a transaction.
+    transaction: bool,
+}
+
+BodyPolicy {
+    /// The application's limit, buffered.
+    ///
+    /// ```
+    /// assert_eq(turnip.BodyPolicy.new().limit, Option.None)
+    /// ```
+    fn new(): BodyPolicy {
+        BodyPolicy { limit: Option.None, streamed: false, transaction: false }
+    }
+}
+
+/// What the application knows about one route: parameters, body, answer, status, and typed facts that features add
+/// (`facts.insert(value)`, read with `facts.get<T>()`).
+///
+/// ```
+/// let mut meta = turnip.RouteMeta.new()
+/// meta.facts.insert(3)
+/// assert_eq(meta.facts.get<i32>(), Option.Some(3))
+/// assert_eq(meta.status, 200)
+/// ```
+struct RouteMeta {
+    params: List<ParamMeta>,
+    body: Option<BodyMeta>,
+    response: ResponseMeta,
+    // The status of a success, `#[status(201)]`.
+    status: u16,
+    facts: TypeMap,
+}
+
+RouteMeta {
+    /// An empty description.
+    ///
+    /// ```
+    /// assert(turnip.RouteMeta.new().body.is_none())
+    /// ```
+    fn new(): RouteMeta {
+        RouteMeta {
+            params: List<ParamMeta>.new(),
+            body: Option.None,
+            response: ResponseMeta.new(),
+            status: 200,
+            facts: TypeMap.new(),
+        }
+    }
+}
+
+/// The code of a route: it takes the request and answers, or fails with the `Error` of a rejected parameter.
+///
+/// ```
+/// let e = turnip.Endpoint.respond(|_req: &turnip.Request|: turnip.Response { turnip.Response.text("ok") })
+/// assert_eq(e.run(&turnip.Request.test("GET", "/", [])).status().code, 200)
+/// ```
+struct Endpoint {
+    call: Fn(&Request): Result<Response, Error>,
+}
+
+// Handlers run on many tasks; what an endpoint captures is checked where it is made (`Send + Sync`).
+unsafe Endpoint : Send {}
+unsafe Endpoint : Sync {}
+
+Endpoint {
+    /// Wraps a function that may fail.
+    ///
+    /// ```
+    /// let e = turnip.Endpoint.new(|_req: &turnip.Request|: Result<turnip.Response, turnip.Error> {
+    ///     Result.Err(turnip.Error.forbidden(""))
+    /// })
+    /// assert_eq(e.run(&turnip.Request.test("GET", "/", [])).status().code, 403)
+    /// ```
+    fn new(call: Fn(&Request): Result<Response, Error>): Endpoint {
+        Endpoint { call }
+    }
+
+    /// Wraps a function that always answers.
+    ///
+    /// ```
+    /// let e = turnip.Endpoint.respond(|_req: &turnip.Request|: turnip.Response { turnip.Response.text("") })
+    /// assert_eq(e.run(&turnip.Request.test("GET", "/", [])).body_view().len(), 0)
+    /// ```
+    fn respond(call: Fn(&Request): Response): Endpoint {
+        Endpoint.new(|req: &Request|: Result<Response, Error> { Result.Ok(call(req)) })
+    }
+
+    /// Runs it; a failure becomes the error's response.
+    ///
+    /// ```
+    /// let e = turnip.Endpoint.respond(|_req: &turnip.Request|: turnip.Response { turnip.Response.text("a") })
+    /// assert(turnip.radix.same_bytes(e.run(&turnip.Request.test("GET", "/", [])).body_view(), "a".as_bytes()))
+    /// ```
+    fn run(&self, req: &Request): Response {
+        match (self.call)(req) {
+            Result.Ok(response) => response.__settle(req),
+            Result.Err(failed) => Response.from_error(failed),
+        }
+    }
+}
+
+/// A route as registered: how it matches, what runs, and what is known about it.
+///
+/// ```
+/// use http
+/// let e = turnip.Endpoint.respond(|_req: &turnip.Request|: turnip.Response { turnip.Response.text("ok") })
+/// let def = turnip.RouteDef.new(http.Method.Get, "/x", e)
+/// assert_eq(def.pattern.as_str(), "/x")
+/// ```
+struct RouteDef {
+    method: http.Method,
+    pattern: String,
+    // The name `url_for` finds it by; controllers use `controller.method` in lower case.
+    name: String,
+    controller: String,
+    handler_name: String,
+    // The handler's doc comment.
+    doc: Option<String>,
+    // The host this route answers for, `None` for every host.
+    host: Option<String>,
+    meta: RouteMeta,
+    policy: BodyPolicy,
+    // Outside in: group, controller, method. The application's own layers wrap these.
+    layers: List<Shared<LayerCell>>,
+    endpoint: Endpoint,
+}
+
+RouteDef {
+    /// A route without layers or metadata.
+    ///
+    /// ```
+    /// use http
+    /// let e = turnip.Endpoint.respond(|_req: &turnip.Request|: turnip.Response { turnip.Response.text("") })
+    /// assert_eq(turnip.RouteDef.new(http.Method.Post, "/", e).method, http.Method.Post)
+    /// ```
+    fn new(method: http.Method, pattern: str, endpoint: Endpoint): RouteDef {
+        RouteDef {
+            method,
+            pattern: pattern.to_string(),
+            name: String.new(),
+            controller: String.new(),
+            handler_name: String.new(),
+            doc: Option.None,
+            host: Option.None,
+            meta: RouteMeta.new(),
+            policy: BodyPolicy.new(),
+            layers: List<Shared<LayerCell>>.new(),
+            endpoint,
+        }
+    }
+
+    /// Names the route.
+    ///
+    /// ```
+    /// use http
+    /// let e = turnip.Endpoint.respond(|_req: &turnip.Request|: turnip.Response { turnip.Response.text("") })
+    /// let mut def = turnip.RouteDef.new(http.Method.Get, "/", e)
+    /// def.named("home")
+    /// assert_eq(def.name.as_str(), "home")
+    /// ```
+    fn named(&mut self, name: str) {
+        self.name = name.to_string()
+    }
+
+    /// Records one handler parameter; a body parameter also becomes `meta.body`.
+    ///
+    /// ```
+    /// use http
+    /// let e = turnip.Endpoint.respond(|_req: &turnip.Request|: turnip.Response { turnip.Response.text("") })
+    /// let mut def = turnip.RouteDef.new(http.Method.Post, "/", e)
+    /// let mut p = turnip.ParamMeta.new("b", turnip.ParamSource.Body, "Text")
+    /// p.content_type = "text/plain".to_string()
+    /// def.add_param(p)
+    /// assert(def.meta.body.is_some())
+    /// ```
+    fn add_param(&mut self, param: ParamMeta) {
+        if param.source == ParamSource.Body {
+            self.meta.body = Option.Some(
+                BodyMeta {
+                    type_name: param.type_name.clone(),
+                    content_type: param.content_type.clone(),
+                    schema: param.schema.clone(),
+                    optional: param.optional,
+                },
+            )
+        }
+        self.meta.params.push(param)
+    }
+
+    /// Allows this route a body of up to `bytes`.
+    ///
+    /// ```
+    /// use http
+    /// let e = turnip.Endpoint.respond(|_req: &turnip.Request|: turnip.Response { turnip.Response.text("") })
+    /// let mut def = turnip.RouteDef.new(http.Method.Post, "/", e)
+    /// def.body_limit(10)
+    /// assert_eq(def.policy.limit, Option.Some(10))
+    /// ```
+    fn body_limit(&mut self, bytes: u64) {
+        self.policy.limit = Option.Some(bytes)
+    }
+}

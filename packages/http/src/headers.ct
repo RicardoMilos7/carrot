@@ -1,7 +1,7 @@
 // HTTP header fields and collections.
 
 priv use errors.{HttpError}
-priv use method.{__has_list_token, __is_token}
+priv use method.{__has_list_token, __is_token, __trim_ows}
 
 // ----- headers -------------------------------------------------------------------------------------------------
 
@@ -110,7 +110,7 @@ Headers {
                 return Result.Err(HttpError.InvalidHeader(format("the value of {} has a control character", name)))
             }
         }
-        Result.Ok(value.trim().to_string())
+        Result.Ok(__trim_ows(value).to_string())
     }
 
     /// Appends a field, after any with the same name.
@@ -194,6 +194,23 @@ Headers {
     /// assert_eq(values.len(), 2)
     /// assert_eq(values[1].as_str(), "Origin")
     /// ```
+    /// The first value of a field (case-insensitive) as a view, without copying it.
+    ///
+    /// ```
+    /// use http
+    /// let mut headers = http.Headers.new()
+    /// headers.add("Content-Type", "text/plain").unwrap()
+    /// assert(headers.view("content-type").unwrap() == "text/plain")
+    /// ```
+    fn view(&self, name: str): Option<str> {
+        for item in self.items.iter() {
+            if item.name.eq_ignore_ascii_case(name) {
+                return Option.Some(item.value.as_str())
+            }
+        }
+        Option.None
+    }
+
     fn get_all(&self, name: str): List<String> {
         let mut found = List<String>.new()
         for item in self.items.iter() {

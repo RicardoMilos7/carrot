@@ -1,0 +1,593 @@
+// `TestClient` (TN18): requests run through the application in this task, without a socket, with a cookie jar.
+
+use std.serialize.{Deserialize, Serialize}
+use std.sync.Mutex
+
+use http
+use json
+
+use app.{App, BuildError}
+use auth
+use auth.Principal
+use dispatch.Handler
+use radix.same_bytes
+use request.Request
+
+// Marks the request `TestClient.csrf` sends. Only code can put it on a request.
+struct CsrfProbe : Clone {}
+
+/// Sends requests to an application. Cookies it sets are kept and sent back.
+///
+/// ```
+/// let mut client = turnip.TestClient.new(turnip.App.new().get("/", || { "hi".to_string() }))
+/// let _ = client.get("/").send().expect_status(200).expect_text("hi")
+/// ```
+struct TestClient {
+    priv handler: Handler,
+    priv jar: Shared<Mutex<List<(String, String)>>>,
+    priv prepare: Shared<List<Fn(&mut Request)>>,
+}
+
+TestClient {
+    /// Builds the application with the `test` profile (unless it has one). Panics with every problem when it cannot
+    /// be built.
+    ///
+    /// ```
+    /// let _ = turnip.TestClient.new(turnip.App.new())
+    /// ```
+    fn new(app: App): TestClient {
+        match TestClient.try_new(app) {
+            Result.Ok(client) => client,
+            Result.Err(e) => panic(format("{}", e)),
+        }
+    }
+
+    /// The CSRF token of this client, for the `_csrf` field or the `X-CSRF-Token` header of a later request: the
+    /// application's layers run for a request that reaches no route, and the cookies they set are kept. Panics when
+    /// no `SessionLayer` or `Csrf` layer is on the whole application.
+    ///
+    /// ```
+    /// let keys = turnip.CookieKeys.new("k".repeat(32).as_bytes())
+    /// let app = turnip.App.new().layer(turnip.Csrf.new(keys)).post("/", || {})
+    /// let client = turnip.TestClient.new(app)
+    /// let token = client.csrf()
+    /// let _ = client.post("/").header("X-CSRF-Token", token.as_str()).send().expect_status(204)
+    /// ```
+    fn csrf(&self): String {
+        let response = self.get("/").__prepared(|req: &mut Request| { req.insert(CsrfProbe {}) }).send()
+        let token = response.text()
+        if token.len() == 0 {
+            panic("`TestClient.csrf`: no session or CSRF layer on the application gave a token")
+        }
+        token
+    }
+
+    /// `new` without the panic.
+    ///
+    /// ```
+    /// assert(turnip.TestClient.try_new(turnip.App.new().set("router.trailing_slash", "x")).is_err())
+    /// ```
+    fn try_new(app: App): Result<TestClient, BuildError> {
+        let handler = app.__test_profile().build()?
+        Result.Ok(
+            TestClient {
+                handler,
+                jar: Shared.new(Mutex.new(List<(String, String)>.new())),
+                prepare: Shared.new(List<Fn(&mut Request)>.new()),
+            },
+        )
+    }
+
+    /// A request of any method.
+    ///
+    /// ```
+    /// use http
+    /// let client = turnip.TestClient.new(turnip.App.new())
+    /// let _ = client.request(http.Method.Options, "/").send().expect_status(404)
+    /// ```
+    fn request(&self, method: http.Method, target: str): TestRequest {
+        TestRequest {
+            handler: Handler { state: self.handler.state.clone() },
+            jar: self.jar.clone(),
+            prepare: self.prepare.clone(),
+            method,
+            target: target.to_string(),
+            headers: http.Headers.new(),
+            body: List<u8>.new(),
+        }
+    }
+
+    /// Every later request of this client is signed in as `user`, without a guard or a session (TN16).
+    ///
+    /// ```
+    /// let app = turnip.App.new().get("/", |who: turnip.Auth<turnip.Identity>| { who.user.id.clone() })
+    /// let client = turnip.TestClient.new(app).acting_as<turnip.Identity>(turnip.Identity.new("ana"))
+    /// let _ = client.get("/").send().expect_status(200).expect_text("ana")
+    /// ```
+    fn acting_as<U: Principal + Clone>(self, user: U): TestClient {
+        let mut client = self
+        let step: Fn(&mut Request) = |req: &mut Request| { auth.sign_in<U>(req, user.clone()) }
+        let mut steps = List<Fn(&mut Request)>.new()
+        steps.push(step)
+        client.prepare = Shared.new(steps)
+        client
+    }
+
+    /// `GET`.
+    ///
+    /// ```
+    /// let _ = turnip.TestClient.new(turnip.App.new()).get("/").send().expect_status(404)
+    /// ```
+    fn get(&self, target: str): TestRequest {
+        self.request(http.Method.Get, target)
+    }
+
+    /// `HEAD`.
+    ///
+    /// ```
+    /// let _ = turnip.TestClient
+    ///     .new(turnip.App.new().get("/", || { "x".to_string() }))
+    ///     .head("/")
+    ///     .send()
+    ///     .expect_status(200)
+    /// ```
+    fn head(&self, target: str): TestRequest {
+        self.request(http.Method.Head, target)
+    }
+
+    /// `POST`.
+    ///
+    /// ```
+    /// let _ = turnip.TestClient.new(turnip.App.new().post("/", || {})).post("/").send().expect_status(204)
+    /// ```
+    fn post(&self, target: str): TestRequest {
+        self.request(http.Method.Post, target)
+    }
+
+    /// `PUT`.
+    ///
+    /// ```
+    /// let _ = turnip.TestClient.new(turnip.App.new().put("/", || {})).put("/").send().expect_status(204)
+    /// ```
+    fn put(&self, target: str): TestRequest {
+        self.request(http.Method.Put, target)
+    }
+
+    /// `PATCH`.
+    ///
+    /// ```
+    /// let _ = turnip.TestClient.new(turnip.App.new().patch("/", || {})).patch("/").send().expect_status(204)
+    /// ```
+    fn patch(&self, target: str): TestRequest {
+        self.request(http.Method.Patch, target)
+    }
+
+    /// `DELETE`.
+    ///
+    /// ```
+    /// let _ = turnip.TestClient.new(turnip.App.new().delete("/", || {})).delete("/").send().expect_status(204)
+    /// ```
+    fn delete(&self, target: str): TestRequest {
+        self.request(http.Method.Delete, target)
+    }
+
+    /// The value of a cookie the application set.
+    ///
+    /// ```
+    /// assert(turnip.TestClient.new(turnip.App.new()).cookie("a").is_none())
+    /// ```
+    fn cookie(&self, name: str): Option<String> {
+        let wanted = name.to_string()
+        self.jar.get().lock(|jar|: Option<String> {
+                for (key, value) in jar.iter() {
+                    if key.as_str() == wanted.as_str() {
+                        return Option.Some(value.clone())
+                    }
+                }
+                Option.None
+            })
+    }
+}
+
+/// A request being built. `send` runs it.
+///
+/// ```
+/// let app = turnip.App.new().post("/", |body: turnip.Text| { body.value })
+/// let _ = turnip.TestClient.new(app).post("/").text("abc").send().expect_text("abc")
+/// ```
+struct TestRequest {
+    priv handler: Handler,
+    priv jar: Shared<Mutex<List<(String, String)>>>,
+    priv prepare: Shared<List<Fn(&mut Request)>>,
+    priv method: http.Method,
+    priv target: String,
+    priv headers: http.Headers,
+    priv body: List<u8>,
+}
+
+TestRequest {
+    /// Adds a header.
+    ///
+    /// ```
+    /// let app = turnip.App.new().get("/", |req: &turnip.Request| { req.header("X-A").unwrap().to_string() })
+    /// let _ = turnip.TestClient.new(app).get("/").header("X-A", "1").send().expect_text("1")
+    /// ```
+    fn header(self, name: str, value: str): TestRequest {
+        let mut r = self
+        r.headers.add(name, value).unwrap()
+        r
+    }
+
+    /// Adds `Authorization: Bearer <token>`.
+    ///
+    /// ```
+    /// let client = turnip.TestClient.new(turnip.App.new())
+    /// let _ = client.get("/").bearer("t").send().expect_status(404)
+    /// ```
+    fn bearer(self, token: str): TestRequest {
+        self.header("Authorization", format("Bearer {}", token).as_str())
+    }
+
+    /// Sends a cookie, besides those of the jar.
+    ///
+    /// ```
+    /// let app = turnip.App.new().get("/", |req: &turnip.Request| { req.cookie("a").unwrap().to_string() })
+    /// let _ = turnip.TestClient.new(app).get("/").cookie("a", "2").send().expect_text("2")
+    /// ```
+    fn cookie(self, name: str, value: str): TestRequest {
+        self.header("Cookie", format("{}={}", name, value).as_str())
+    }
+
+    /// The body as bytes.
+    ///
+    /// ```
+    /// let app = turnip.App.new().post("/", |b: turnip.Bytes| { format("{}", b.data.len()) })
+    /// let _ = turnip.TestClient.new(app).post("/").bytes("abc".as_bytes()).send().expect_text("3")
+    /// ```
+    fn bytes(self, data: [u8]): TestRequest {
+        let mut r = self
+        r.body.clear()
+        r.body.extend_from_slice(data)
+        r
+    }
+
+    /// A text body.
+    ///
+    /// ```
+    /// let app = turnip.App.new().post("/", |b: turnip.Text| { b.value })
+    /// let _ = turnip.TestClient.new(app).post("/").text("x").send().expect_text("x")
+    /// ```
+    fn text(self, text: str): TestRequest {
+        self.header("Content-Type", "text/plain; charset=utf-8").bytes(text.as_bytes())
+    }
+
+    /// A JSON body from a value.
+    ///
+    /// ```
+    /// use turnip.Json
+    /// struct N : Deserialize, Serialize { n: u32 }
+    /// let app = turnip.App.new().post("/", |b: Json<N>| { format("{}", b.value.n) })
+    /// let _ = turnip.TestClient.new(app).post("/").json(&N { n: 4 }).send().expect_text("4")
+    /// ```
+    fn json<T: Serialize>(self, value: &T): TestRequest {
+        let text = json.to_string(value).unwrap()
+        self.header("Content-Type", "application/json").bytes(text.as_bytes())
+    }
+
+    /// An `application/x-www-form-urlencoded` body.
+    ///
+    /// ```
+    /// use turnip.Form
+    /// struct F : Deserialize { a: String }
+    /// let app = turnip.App.new().post("/", |f: Form<F>| { f.value.a })
+    /// let _ = turnip.TestClient.new(app).post("/").form([("a", "b c&d")]).send().expect_text("b c&d")
+    /// ```
+    fn form<const N: usize>(self, fields: [(str, str); N]): TestRequest {
+        let mut body = String.new()
+        for (name, value) in fields {
+            if body.len() > 0 {
+                body.push('&')
+            }
+            encode_form(&mut body, name)
+            body.push('=')
+            encode_form(&mut body, value)
+        }
+        self.header("Content-Type", "application/x-www-form-urlencoded").bytes(body.as_bytes())
+    }
+
+    /// A `multipart/form-data` body: fields `(name, value)` and files `(name, file name, content)`.
+    ///
+    /// ```
+    /// let app = turnip.App.new().post("/", |m: turnip.Multipart| { format("{}", m.part("doc").unwrap().byte_size()) })
+    /// let client = turnip.TestClient.new(app)
+    /// let _ = client.post("/").multipart([("title", "x")], [("doc", "a.txt", "hello")]).send().expect_text("5")
+    /// ```
+    fn multipart<const F: usize, const G: usize>(
+        self,
+        fields: [(str, str); F],
+        files: [(str, str, str); G],
+    ): TestRequest {
+        let boundary = "turnip-test-boundary"
+        let mut body = String.new()
+        for (name, value) in fields {
+            body.push_str(
+                format(
+                    "--{}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
+                    boundary,
+                    name,
+                    value,
+                ).as_str(),
+            )
+        }
+        for (name, file, content) in files {
+            body.push_str(
+                format(
+                    "--{}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: application/octet-stream\r\n\r\n{}\r\n",
+                    boundary,
+                    name,
+                    file,
+                    content,
+                ).as_str(),
+            )
+        }
+        body.push_str(format("--{}--\r\n", boundary).as_str())
+        let content_type = format("multipart/form-data; boundary={}", boundary)
+        self.header("Content-Type", content_type.as_str()).bytes(body.as_bytes())
+    }
+
+    // One more step run on the request before it is answered.
+    fn __prepared(self, step: Fn(&mut Request)): TestRequest {
+        let mut r = self
+        let mut steps = List<Fn(&mut Request)>.new()
+        let earlier = r.prepare.clone()
+        steps.push(|req: &mut Request| {
+            for before in earlier.get().iter() {
+                before(&mut *req)
+            }
+            step(req)
+        })
+        r.prepare = Shared.new(steps)
+        r
+    }
+
+    // The server's response, with a streamed body left unread.
+    fn __raw_send(self): http.ServerResponse {
+        let mut r = self
+        let cookies = r.jar.get().lock(|jar| {
+                let mut out = String.new()
+                for (name, value) in jar.iter() {
+                    if out.len() > 0 {
+                        out.push_str("; ")
+                    }
+                    out.push_str(name.as_str())
+                    out.push('=')
+                    out.push_str(value.as_str())
+                }
+                out
+            })
+        if cookies.len() > 0 {
+            r.headers.add("Cookie", cookies.as_str()).unwrap()
+        }
+        if r.body.len() > 0 {
+            r.headers.set("Content-Length", format("{}", r.body.len()).as_str()).unwrap()
+        }
+        let head = http.RequestHead {
+            method: r.method.clone(),
+            target: r.target.clone(),
+            minor: 1,
+            headers: r.headers.clone(),
+        }
+        let raw = http.ServerRequest.from_head(head, r.body.clone(), "127.0.0.1:0")
+        let response = r.handler.dispatch_prepared(raw, r.prepare.get())
+        remember(&r.jar, &response.headers)
+        response
+    }
+
+    /// Runs the request.
+    ///
+    /// ```
+    /// let response = turnip.TestClient.new(turnip.App.new().get("/", || { "a".to_string() })).get("/").send()
+    /// assert_eq(response.status, 200)
+    /// ```
+    fn send(self): TestResponse {
+        let head_only = self.method == http.Method.Head
+        let response = self.__raw_send()
+        let mut body = List<u8>.new()
+        match response.body {
+            http.ServerBody.Bytes(data) => body.extend_from_slice(data.as_slice()),
+            http.ServerBody.Shared(data) => body.extend_from_slice(data.list.get().as_slice()),
+            http.ServerBody.Chunked { chunks, trailers: _ } => {
+                for chunk in chunks.iter() {
+                    body.extend_from_slice(chunk.as_slice())
+                }
+            }
+            http.ServerBody.Stream(stream) => {
+                // A `HEAD` response has no body to read.
+                if head_only {} else if let Option.Some(source) = stream.take() {
+                    let mut source = source
+                    while source.next(&mut body).unwrap() {}
+                }
+            }
+            else => {}
+        }
+        TestResponse { status: response.status, headers: response.headers.clone(), body }
+    }
+}
+
+// Keeps the cookies of `Set-Cookie` headers; an empty value or `Max-Age=0` forgets one.
+priv fn remember(jar: &Shared<Mutex<List<(String, String)>>>, headers: &http.Headers) {
+    for line in headers.get_all("Set-Cookie").iter() {
+        let text = line.as_str()
+        let pair: str = match text.find(';') {
+            Option.Some(i) => text[0..i],
+            Option.None => text,
+        }
+        let Option.Some(at) = pair.find('=') else {
+            continue
+        }
+        let name = pair[0..at].trim().to_string()
+        let value = pair[at + 1..pair.len()].trim().to_string()
+        let expired = value.len() == 0 || line.to_lowercase().contains("max-age=0")
+        jar.get().lock(|jar| {
+                let mut i: usize = 0
+                while i < jar.len() {
+                    if jar[i].0 == name {
+                        let _ = jar.remove(i)
+                    } else {
+                        i = i + 1
+                    }
+                }
+                if !expired {
+                    jar.push((name.clone(), value.clone()))
+                }
+            })
+    }
+}
+
+priv fn encode_form(out: &mut String, text: str) {
+    let digits = "0123456789ABCDEF"
+    for b in text.bytes() {
+        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 {
+            out.push((b as u32).to_char().unwrap())
+        } else if b == 32 {
+            out.push('+')
+        } else {
+            out.push('%')
+            out.push_str(digits[(b / 16) as usize..(b / 16) as usize + 1])
+            out.push_str(digits[(b % 16) as usize..(b % 16) as usize + 1])
+        }
+    }
+}
+
+/// An answer, with assertions that print all of it when they fail.
+///
+/// ```
+/// let client = turnip.TestClient.new(turnip.App.new().get("/", || { "abc".to_string() }))
+/// let _ = client.get("/").send().expect_status(200).expect_contains("b")
+/// ```
+struct TestResponse : Clone {
+    status: u16,
+    headers: http.Headers,
+    body: List<u8>,
+}
+
+TestResponse {
+    /// A header's value.
+    ///
+    /// ```
+    /// let response = turnip.TestClient.new(turnip.App.new()).get("/").send()
+    /// assert(response.header("Content-Type").is_some())
+    /// ```
+    fn header(&self, name: str): Option<str> {
+        self.headers.view(name)
+    }
+
+    /// The body as text.
+    ///
+    /// ```
+    /// let response = turnip.TestClient.new(turnip.App.new().get("/", || { "a".to_string() })).get("/").send()
+    /// assert_eq(response.text().as_str(), "a")
+    /// ```
+    fn text(&self): String {
+        String.from_utf8_lossy(self.body.as_slice())
+    }
+
+    /// The body read as JSON.
+    ///
+    /// ```
+    /// use turnip.Json
+    /// struct N : Serialize, Deserialize { n: u32 }
+    /// let app = turnip.App.new().get("/", || { Json(N { n: 2 }) })
+    /// assert_eq(turnip.TestClient.new(app).get("/").send().json<N>().n, 2)
+    /// ```
+    fn json<T: Deserialize>(&self): T {
+        match json.from_str<T>(self.text().as_str()) {
+            Result.Ok(value) => value,
+            Result.Err(e) => panic(format("the body is not the expected JSON: {}\n{}", e, self.dump())),
+        }
+    }
+
+    /// Status, headers, and body as text.
+    ///
+    /// ```
+    /// let response = turnip.TestClient.new(turnip.App.new()).get("/").send()
+    /// assert(response.dump().contains("404"))
+    /// ```
+    fn dump(&self): String {
+        let mut out = format("response {}\n", self.status)
+        for i in 0..self.headers.len() {
+            out.push_str(format("  {}: {}\n", self.headers.name_at(i), self.headers.value_at(i)).as_str())
+        }
+        out.push_str(self.text().as_str())
+        out
+    }
+
+    priv fn check(&self, ok: bool, what: str) {
+        if !ok {
+            panic(format("expected {}, got {}", what, self.dump()))
+        }
+    }
+
+    /// Asserts the status.
+    ///
+    /// ```
+    /// let _ = turnip.TestClient.new(turnip.App.new()).get("/").send().expect_status(404)
+    /// ```
+    fn expect_status(self, status: u16): TestResponse {
+        self.check(self.status == status, format("status {}", status).as_str())
+        self
+    }
+
+    /// Asserts the whole body.
+    ///
+    /// ```
+    /// let _ = turnip.TestClient
+    ///     .new(turnip.App.new().get("/", || { "t".to_string() }))
+    ///     .get("/")
+    ///     .send()
+    ///     .expect_text("t")
+    /// ```
+    fn expect_text(self, text: str): TestResponse {
+        self.check(same_bytes(self.body.as_slice(), text.as_bytes()), format("the body `{}`", text).as_str())
+        self
+    }
+
+    /// Asserts that the body has `part`.
+    ///
+    /// ```
+    /// let _ = turnip.TestClient
+    ///     .new(turnip.App.new().get("/", || { "abc".to_string() }))
+    ///     .get("/")
+    ///     .send()
+    ///     .expect_contains("bc")
+    /// ```
+    fn expect_contains(self, part: str): TestResponse {
+        self.check(self.text().contains(part), format("a body with `{}`", part).as_str())
+        self
+    }
+
+    /// Asserts a header's value.
+    ///
+    /// ```
+    /// let client = turnip.TestClient.new(turnip.App.new().get("/", || { "a".to_string() }))
+    /// let _ = client.get("/").send().expect_header("Content-Type", "text/plain; charset=utf-8")
+    /// ```
+    fn expect_header(self, name: str, value: str): TestResponse {
+        self.check(self.header(name) == Option.Some(value), format("the header `{}: {}`", name, value).as_str())
+        self
+    }
+
+    /// Asserts that the body is the JSON of `value`.
+    ///
+    /// ```
+    /// use turnip.Json
+    /// struct N : Serialize, Deserialize { n: u32 }
+    /// let app = turnip.App.new().get("/", || { Json(N { n: 2 }) })
+    /// let _ = turnip.TestClient.new(app).get("/").send().expect_json(&N { n: 2 })
+    /// ```
+    fn expect_json<T: Serialize>(self, value: &T): TestResponse {
+        let text = json.to_string(value).unwrap()
+        self.check(same_bytes(self.body.as_slice(), text.as_bytes()), format("the JSON `{}`", text).as_str())
+        self
+    }
+}

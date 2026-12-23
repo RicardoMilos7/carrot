@@ -9,6 +9,8 @@ use conn.{
     Role,
     WebSocket,
     WsConfig,
+    WsReceiver,
+    WsSender,
     WsServer,
     accept,
     accept_tls,
@@ -16,6 +18,7 @@ use conn.{
     connect,
     connect_with_config,
     connect_wss,
+    upgrade,
 }
 use errors
 use errors.{WsError}

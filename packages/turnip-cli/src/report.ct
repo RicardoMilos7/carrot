@@ -1,0 +1,220 @@
+// What `turnip routes`, `config`, and `openapi` print from the application's answer.
+
+use diff
+use json
+
+/// One route as the application describes it.
+struct RouteRow : Deserialize, Clone {
+    method: String,
+    path: String,
+    handler: String,
+    name: String,
+    host: String,
+    guards: List<String>,
+    layers: List<String>,
+}
+
+/// The answer to `routes`.
+struct Routes : Deserialize {
+    app_layers: List<String>,
+    routes: List<RouteRow>,
+}
+
+/// One setting and where its value comes from.
+struct Setting : Deserialize {
+    key: String,
+    value: String,
+    source: String,
+}
+
+/// The answer to `config`.
+struct Settings : Deserialize {
+    profile: String,
+    problems: List<String>,
+    settings: List<Setting>,
+}
+
+/// Rows with their columns padded to line up; the last column is not padded.
+fn table(rows: &List<List<String>>): String {
+    let mut widths = List<usize>.new()
+    for row in rows.iter() {
+        for i in 0..row.len() {
+            let width = row[i].chars().count()
+            if i == widths.len() {
+                widths.push(width)
+            } else if width > widths[i] {
+                widths[i] = width
+            }
+        }
+    }
+    let mut out = String.new()
+    for row in rows.iter() {
+        let mut line = String.new()
+        for i in 0..row.len() {
+            line.push_str(row[i].as_str())
+            if i + 1 < row.len() {
+                for _ in row[i].chars().count()..widths[i] + 2 {
+                    line.push(' ')
+                }
+            }
+        }
+        out.push_str(line.trim_end())
+        out.push('\n')
+    }
+    out
+}
+
+priv fn cells<const N: usize>(values: [str; N]): List<String> {
+    let mut out = List<String>.new()
+    for value in values {
+        out.push(value.to_string())
+    }
+    out
+}
+
+priv fn by_path_then_method(a: &RouteRow, b: &RouteRow): Ordering {
+    match a.path.cmp(&b.path) {
+        Ordering.Equal => a.method.cmp(&b.method),
+        other => other,
+    }
+}
+
+/// The table of routes, sorted by path then method. Guards come first in the last column, then the route's own layers;
+/// the layers around every route are named once, below.
+fn routes_table(answer: &str): Result<String, String> {
+    let parsed = json.from_str<Routes>(*answer).map_err(|e| { format("the answer is not readable: {}", e) })?
+    let mut routes = parsed.routes.clone()
+    routes.sort_by(by_path_then_method)
+    let mut rows = List<List<String>>.new()
+    rows.push(cells(["METHOD", "PATH", "HANDLER", "NAME", "GUARDS AND LAYERS"]))
+    for route in routes.iter() {
+        let path = if route.host.len() == 0 { route.path.clone() } else { format("{}{}", route.host, route.path) }
+        let handler = if route.handler.len() == 0 { "(function)" } else { route.handler.as_str() }
+        let name = if route.name.len() == 0 { "-" } else { route.name.as_str() }
+        let mut extra = route.guards.clone()
+        for layer in route.layers.iter() {
+            extra.push(layer.clone())
+        }
+        let extra = extra.join(", ")
+        let extra = if extra.len() == 0 { "-" } else { extra.as_str() }
+        rows.push(cells([route.method.as_str(), path.as_str(), handler, name, extra]))
+    }
+    let mut out = table(&rows)
+    if parsed.app_layers.len() > 0 {
+        out.push_str(format("\nAround every route: {}\n", parsed.app_layers.join(", ")).as_str())
+    }
+    Result.Ok(out)
+}
+
+/// The table of settings, after the profile they were read for.
+fn config_table(answer: &str): Result<String, String> {
+    let parsed = json.from_str<Settings>(*answer).map_err(|e| { format("the answer is not readable: {}", e) })?
+    let mut rows = List<List<String>>.new()
+    rows.push(cells(["KEY", "VALUE", "SOURCE"]))
+    for setting in parsed.settings.iter() {
+        rows.push(cells([setting.key.as_str(), setting.value.as_str(), setting.source.as_str()]))
+    }
+    let mut out = format("Profile: {}\n\n{}", parsed.profile, table(&rows))
+    for problem in parsed.problems.iter() {
+        out.push_str(format("\nproblem: {}\n", problem).as_str())
+    }
+    Result.Ok(out)
+}
+
+priv fn new_line(out: &mut String, depth: usize) {
+    out.push('\n')
+    for _ in 0..depth {
+        out.push_str("  ")
+    }
+}
+
+/// Compact JSON laid out with two-space indentation, as the committed OpenAPI file is.
+fn pretty_json(compact: str): String {
+    let mut out = String.new()
+    let mut depth: usize = 0
+    let mut in_string = false
+    let mut escaped = false
+    let mut opened = false
+    for c in compact.chars() {
+        if in_string {
+            out.push(c)
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_string = false
+            }
+            continue
+        }
+        if opened && c != '}' && c != ']' {
+            new_line(&mut out, depth)
+        }
+        let just_opened = opened
+        opened = false
+        if c == '{' || c == '[' {
+            out.push(c)
+            depth += 1
+            opened = true
+        } else if c == '}' || c == ']' {
+            depth -= 1
+            if !just_opened {
+                new_line(&mut out, depth)
+            }
+            out.push(c)
+        } else if c == ',' {
+            out.push(c)
+            new_line(&mut out, depth)
+        } else if c == ':' {
+            out.push_str(": ")
+        } else {
+            if c == '"' {
+                in_string = true
+            }
+            out.push(c)
+        }
+    }
+    out.push('\n')
+    out
+}
+
+/// The difference of the committed document and the application's, or nothing when they say the same.
+fn stale_diff(committed: str, current: str): Option<String> {
+    let committed = committed.replace("\r\n", "\n")
+    if committed.as_str() == current {
+        return Option.None
+    }
+    Option.Some(diff.unified_diff(committed.as_str(), current))
+}
+
+test "columns line up and trailing spaces are dropped" {
+    let mut rows = List<List<String>>.new()
+    rows.push(cells(["A", "LONG", "C"]))
+    rows.push(cells(["xyz", "b", ""]))
+    assert_eq(table(&rows).as_str(), "A    LONG  C\nxyz  b\n")?
+}
+
+test "routes are sorted and their guards listed" {
+    let answer = "{{\"app_layers\":[\"RequestId\"],\"routes\":[{{\"method\":\"POST\",\"path\":\"/b\",\"handler\":\"\",\"name\":\"\",\"host\":\"\",\"guards\":[],\"layers\":[]}},{{\"method\":\"GET\",\"path\":\"/a\",\"handler\":\"Users.list\",\"name\":\"users.list\",\"host\":\"\",\"guards\":[\"authenticated\"],\"layers\":[\"Timeout\"]}}]}}"
+    let expected = "METHOD  PATH  HANDLER     NAME        GUARDS AND LAYERS\nGET     /a    Users.list  users.list  authenticated, Timeout\nPOST    /b    (function)  -           -\n\nAround every route: RequestId\n"
+    assert_eq(routes_table(&answer).unwrap().as_str(), expected)?
+    assert(routes_table(&"nonsense").is_err())?
+}
+
+test "the settings table names the profile and the sources" {
+    let answer = "{{\"profile\":\"dev\",\"problems\":[],\"settings\":[{{\"key\":\"server.port\",\"value\":\"8080\",\"source\":\"default\"}}]}}"
+    let expected = "Profile: dev\n\nKEY          VALUE  SOURCE\nserver.port  8080   default\n"
+    assert_eq(config_table(&answer).unwrap().as_str(), expected)?
+}
+
+test "JSON is indented and strings are left alone" {
+    let compact = "{{\"a\":[],\"b\":{{}},\"c\":[1,\"x,{{y}}: \\\"z\"]}}"
+    let expected = "{{\n  \"a\": [],\n  \"b\": {{}},\n  \"c\": [\n    1,\n    \"x,{{y}}: \\\"z\"\n  ]\n}}\n"
+    assert_eq(pretty_json(compact).as_str(), expected)?
+}
+
+test "a stale document shows what changed" {
+    assert(stale_diff("a\r\nb\n", "a\nb\n").is_none())?
+    let found = stale_diff("a\nb\n", "a\nc\n").unwrap()
+    assert(found.contains("-b") && found.contains("+c"))?
+}

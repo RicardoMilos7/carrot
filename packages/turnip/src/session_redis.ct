@@ -1,0 +1,90 @@
+// The Redis session store.
+
+use db.{Pool, PoolConfig}
+use json
+use redis
+
+use csrf.random_token
+use session.{SessionChanges, SessionRecord, SessionStore}
+use session_memory.key_of
+
+/// Sessions in Redis as `prefix` + the token's hash, with the expiry the server enforces. Changes are merged by reading
+/// and writing back (`SET ... XX`, so a destroyed session stays destroyed); two saves of one session at the same instant
+/// keep the later one.
+///
+/// ```
+/// use redis
+/// let store = turnip.RedisSessionStore.new(redis.Config.new(), "s:")
+/// assert_eq(store.prefix.as_str(), "s:")
+/// ```
+struct RedisSessionStore {
+    prefix: String,
+    priv pool: Pool<redis.Config>,
+}
+
+RedisSessionStore {
+    /// A store over a connection pool; nothing is sent until the first request that uses a session.
+    ///
+    /// ```
+    /// use redis
+    /// let _ = turnip.RedisSessionStore.new(redis.Config.new(), "session:")
+    /// ```
+    fn new(config: redis.Config, prefix: str): RedisSessionStore {
+        RedisSessionStore { prefix: prefix.to_string(), pool: Pool.new(config, PoolConfig.new()) }
+    }
+
+    priv fn key(&self, token: str): String {
+        format("{}{}", self.prefix, key_of(token))
+    }
+
+    // Writes `record`; with `only_if_present`, not when the key is gone. Whether it was written.
+    priv fn write(&self, key: str, record: &SessionRecord, ttl: i64, only_if_present: bool): Result<bool, String> {
+        let text = json.to_string(record).map_err(|e| { format("{}", e) })?
+        let mut command = redis.cmd("SET").arg(key).arg(text.as_str()).arg("EX").arg_int(if ttl > 0 { ttl } else { 1 })
+        if only_if_present {
+            command = command.arg("XX")
+        }
+        let mut conn = self.pool.get().map_err(|e| format("{}", e))?
+        let reply = conn.conn().run(command).map_err(|e| format("{}", e))?
+        Result.Ok(!reply.is_nil())
+    }
+}
+
+RedisSessionStore : SessionStore {
+    fn load(&self, token: str): Result<Option<SessionRecord>, String> {
+        let key = self.key(token)
+        let mut conn = self.pool.get().map_err(|e| format("{}", e))?
+        match conn.conn().get(key.as_str()).map_err(|e| format("{}", e))? {
+            Option.Some(text) => Result.Ok(json.from_str<SessionRecord>(text.as_str()).ok()),
+            Option.None => Result.Ok(Option.None),
+        }
+    }
+
+    fn create(&self, record: &SessionRecord, ttl: i64): Result<String, String> {
+        let token = random_token()
+        let key = self.key(token.as_str())
+        let _ = self.write(key.as_str(), record, ttl, false)?
+        Result.Ok(token)
+    }
+
+    fn update(&self, token: str, changes: &SessionChanges, seen: i64, ttl: i64): Result<Option<String>, String> {
+        let Option.Some(mut record) = self.load(token)? else {
+            return Result.Ok(Option.None)
+        }
+        changes.apply(&mut record)
+        record.seen = seen
+        let key = self.key(token)
+        if self.write(key.as_str(), &record, ttl, true)? {
+            Result.Ok(Option.Some(token.to_string()))
+        } else {
+            Result.Ok(Option.None)
+        }
+    }
+
+    fn delete(&self, token: str): Result<(), String> {
+        let key = self.key(token)
+        let mut conn = self.pool.get().map_err(|e| format("{}", e))?
+        let _ = conn.conn().del(key.as_str()).map_err(|e| format("{}", e))?
+        Result.Ok(())
+    }
+}

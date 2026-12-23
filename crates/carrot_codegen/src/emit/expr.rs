@@ -3,6 +3,7 @@
 use super::{Codegen, GenResult, Mode, llvm_err, undef};
 use carrot_tir::{self as tir, FloatTy, LocalKind, Ty, UnOp};
 use inkwell::AddressSpace;
+use inkwell::values::PointerValue;
 use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum};
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
@@ -172,6 +173,45 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(Some(self.carrot_arg(self.need(v, &callee.locals[p.0].ty))?))
     }
 
+    /// Makes an evaluated argument a temporary of the statement, so that leaving the function drops it, and returns
+    /// its live flag, which [`Self::release_arguments`] clears when the call takes the value over.
+    pub(super) fn hold_argument(
+        &mut self,
+        v: Option<BasicValueEnum<'ctx>>,
+        ty: &Ty,
+    ) -> GenResult<Option<PointerValue<'ctx>>> {
+        if v.is_none() || !self.needs_drop(ty) {
+            return Ok(None);
+        }
+        self.add_temp_value(v, ty)?;
+        Ok(self.temps.last().and_then(|frame| frame.last()).map(|temp| temp.live))
+    }
+
+    /// Evaluates, in order, the parts a value is built from, moving each one. A part that has to be dropped is held
+    /// as a temporary while a later one can still leave the statement (`?`), so that leaving drops it (DR5, DR6).
+    pub(super) fn move_parts(&mut self, parts: &[&'a tir::Expr]) -> GenResult<Vec<Option<BasicValueEnum<'ctx>>>> {
+        // Found once: an array literal can be very long.
+        let last_leaving = parts.iter().rposition(|e| may_leave(e)).unwrap_or(0);
+        let mut values = Vec::with_capacity(parts.len());
+        let mut held = Vec::new();
+        for (k, e) in parts.iter().enumerate() {
+            let v = self.expr_mode(e, Mode::Move)?;
+            if k < last_leaving {
+                held.extend(self.hold_argument(v, &e.ty)?);
+            }
+            values.push(v);
+        }
+        self.release_arguments(held)?;
+        Ok(values)
+    }
+
+    pub(super) fn release_arguments(&mut self, held: Vec<PointerValue<'ctx>>) -> GenResult<()> {
+        for live in held {
+            self.builder.build_store(live, self.cx.bool_type().const_zero()).map_err(llvm_err)?;
+        }
+        Ok(())
+    }
+
     /// Calls `f` with its evaluated arguments, in parameter order; a parameter without a value takes none.
     pub(super) fn finish_call(
         &mut self,
@@ -228,9 +268,18 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let program = self.program;
                 let callee = &program.functions[f.0];
                 let mut evaluated: Vec<Option<BasicMetadataValueEnum>> = vec![None; args.len()];
-                for i in carrot_tir::eval_order(args.len(), order) {
+                let order: Vec<usize> = carrot_tir::eval_order(args.len(), order).collect();
+                let mut held = Vec::new();
+                for (k, &i) in order.iter().enumerate() {
                     evaluated[i] = self.call_arg(callee, i, &args[i])?;
+                    // An argument the callee takes over is the caller's until the call: a later one that leaves the
+                    // function (`?`) must not lose it.
+                    if super::place::owns_param(callee, i) && order[k + 1..].iter().any(|&j| may_leave(&args[j])) {
+                        let value = evaluated[i].and_then(|v| BasicValueEnum::try_from(v).ok());
+                        held.extend(self.hold_argument(value, &args[i].ty)?);
+                    }
                 }
+                self.release_arguments(held)?;
                 self.finish_call(*f, evaluated, &e.ty)?
             }
             K::CFunction { id, external } => {
@@ -302,8 +351,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let target = &self.loops[index];
                 let (bb, temp_depth, scope_depth, result) =
                     (target.break_bb, target.temp_depth, target.scope_depth, target.result);
-                self.drop_scopes_above(scope_depth)?;
-                self.free_temps_from(temp_depth)?;
+                self.leave(scope_depth, temp_depth)?;
                 if let (Some(result), Some(v)) = (result, v) {
                     self.builder.build_store(result, v).map_err(llvm_err)?;
                 }
@@ -315,8 +363,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let index = self.jump_index(label.as_deref());
                 let target = &self.loops[index];
                 let (bb, temp_depth, scope_depth) = (target.continue_bb, target.temp_depth, target.scope_depth);
-                self.drop_scopes_above(scope_depth)?;
-                self.free_temps_from(temp_depth)?;
+                self.leave(scope_depth, temp_depth)?;
                 self.builder.build_unconditional_branch(bb).map_err(llvm_err)?;
                 self.continue_dead();
                 None
@@ -396,8 +443,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     self.continue_dead();
                     return Ok(None);
                 }
-                self.drop_scopes_above(0)?;
-                self.free_temps_from(0)?;
+                self.leave(0, 0)?;
                 // A `FnOnce` body owns its capture record; every return path must free it. A `Fn`/`FnMut` body
                 // destroys it on an early return only when the call consumed the value (CL6/CL8).
                 if let Some(env) = self.return_env {
@@ -417,7 +463,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             K::Assign(place, value) => {
                 let v = self.expr_mode(value, Mode::Move)?;
-                self.assign(place, v)?;
+                // The place is computed after the value: an index in it that leaves must not lose the value.
+                let held = if may_leave(place) { self.hold_argument(v, &value.ty)? } else { None };
+                self.assign(place, v, held)?;
                 None
             }
             K::CompoundAssign(op, place, value) => {
@@ -468,14 +516,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             K::Array(elems) => {
                 let Some(t) = self.llvm_ty(&e.ty) else {
-                    for el in elems {
-                        self.expr_mode(el, Mode::Move)?;
-                    }
+                    self.move_parts(&elems.iter().collect::<Vec<_>>())?;
                     return Ok(None);
                 };
+                let values = self.move_parts(&elems.iter().collect::<Vec<_>>())?;
                 let mut slots = Vec::with_capacity(elems.len());
-                for (i, el) in elems.iter().enumerate() {
-                    let v = self.expr_mode(el, Mode::Move)?;
+                for (i, (el, v)) in elems.iter().zip(values).enumerate() {
                     slots.push((i as u32, self.need(v, &el.ty)));
                 }
                 Some(self.build_aggregate(t, &slots)?)
@@ -516,4 +562,22 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         Ok(v)
     }
+}
+
+/// Whether evaluating `e` can leave the enclosing statement before it is done: a `return` (which is what `?` does on
+/// an error), `break`, or `continue`.
+pub(super) fn may_leave(e: &tir::Expr) -> bool {
+    struct Finder(bool);
+    impl carrot_tir::visit::Visit for Finder {
+        fn expr(&mut self, e: &tir::Expr) {
+            match e.kind {
+                tir::ExprKind::Return(_) | tir::ExprKind::Break { .. } | tir::ExprKind::Continue(_) => self.0 = true,
+                _ if !self.0 => carrot_tir::visit::walk_expr(self, e),
+                _ => {}
+            }
+        }
+    }
+    let mut finder = Finder(false);
+    carrot_tir::visit::Visit::expr(&mut finder, e);
+    finder.0
 }

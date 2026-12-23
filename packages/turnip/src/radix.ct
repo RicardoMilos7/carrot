@@ -1,0 +1,325 @@
+// The routing tree (TN6): one compressed radix tree per method, built once and read without allocating. Static text
+// beats a parameter, which beats a wildcard, whatever the order of registration.
+
+use pattern.MAX_PARAMS
+
+priv const NONE: u32 = 4294967295
+
+/// Where the parameter values are in the matched path: byte offsets, in the pattern's order.
+///
+/// ```
+/// let mut params = turnip.Params.new()
+/// params.push(1, 3)
+/// assert_eq(params.value("/ab", 0), "ab")
+/// ```
+struct Params : Copy, Clone {
+    priv starts: [u32; 8],
+    priv ends: [u32; 8],
+    priv count: usize,
+}
+
+Params {
+    /// No parameters.
+    ///
+    /// ```
+    /// assert_eq(turnip.Params.new().len(), 0)
+    /// ```
+    fn new(): Params {
+        Params { starts: [0; 8], ends: [0; 8], count: 0 }
+    }
+
+    /// How many values were captured.
+    ///
+    /// ```
+    /// assert_eq(turnip.Params.new().len(), 0)
+    /// ```
+    fn len(&self): usize {
+        self.count
+    }
+
+    /// Records the bytes `start..end` of the path as the next value.
+    ///
+    /// ```
+    /// let mut params = turnip.Params.new()
+    /// params.push(0, 1)
+    /// assert_eq(params.len(), 1)
+    /// ```
+    fn push(&mut self, start: usize, end: usize) {
+        if self.count < MAX_PARAMS {
+            self.starts[self.count] = start as u32
+            self.ends[self.count] = end as u32
+            self.count = self.count + 1
+        }
+    }
+
+    priv fn pop(&mut self) {
+        self.count = self.count - 1
+    }
+
+    /// The value at `index`, a view into `path`; empty when out of range.
+    ///
+    /// ```
+    /// let mut params = turnip.Params.new()
+    /// params.push(3, 4)
+    /// assert_eq(params.value("/u/7", 0), "7")
+    /// assert_eq(params.value("/u/7", 1), "")
+    /// ```
+    fn value(&self, path: str, index: usize): str {
+        if index >= self.count {
+            return ""
+        }
+        path[self.starts[index] as usize..self.ends[index] as usize]
+    }
+}
+
+/// Whether two byte slices are equal.
+///
+/// ```
+/// assert(turnip.radix.same_bytes("a".as_bytes(), "a".as_bytes()))
+/// assert(!turnip.radix.same_bytes("a".as_bytes(), "ab".as_bytes()))
+/// ```
+fn same_bytes(a: [u8], b: [u8]): bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv struct Node {
+    prefix: List<u8>,
+    // The first byte of each static child, in the order of `children`.
+    firsts: List<u8>,
+    children: List<u32>,
+    param: u32,
+    wildcard: u32,
+    route: u32,
+}
+
+priv fn new_node(prefix: [u8]): Node {
+    let mut bytes = List<u8>.new()
+    bytes.extend_from_slice(prefix)
+    Node {
+        prefix: bytes,
+        firsts: List<u8>.new(),
+        children: List<u32>.new(),
+        param: NONE,
+        wildcard: NONE,
+        route: NONE,
+    }
+}
+
+// The pieces of a pattern: literal text, `:` (a parameter), `*` (the wildcard).
+priv enum Piece {
+    Text(String),
+    Param,
+    Wildcard,
+}
+
+priv fn pieces(pattern: str): List<Piece> {
+    let mut out = List<Piece>.new()
+    let mut text = String.new()
+    for segment in pattern.split("/").skip(1) {
+        text.push('/')
+        if segment.starts_with(":") {
+            out.push(Piece.Text(text.clone()))
+            text.clear()
+            out.push(Piece.Param)
+        } else if segment.starts_with("*") {
+            out.push(Piece.Text(text.clone()))
+            text.clear()
+            out.push(Piece.Wildcard)
+        } else {
+            text.push_str(segment)
+        }
+    }
+    if text.len() > 0 {
+        out.push(Piece.Text(text))
+    }
+    out
+}
+
+/// The routes of one method as a radix tree. Route numbers are the caller's.
+///
+/// ```
+/// let mut tree = turnip.Tree.new()
+/// assert(tree.insert("/users/:id", 0).is_none())
+/// let mut params = turnip.Params.new()
+/// assert_eq(tree.find("/users/7", &mut params), Option.Some(0))
+/// assert_eq(params.value("/users/7", 0), "7")
+/// ```
+struct Tree {
+    priv nodes: List<Node>,
+}
+
+Tree {
+    /// A tree without routes.
+    ///
+    /// ```
+    /// let mut params = turnip.Params.new()
+    /// assert_eq(turnip.Tree.new().find("/", &mut params), Option.None)
+    /// ```
+    fn new(): Tree {
+        let mut nodes = List<Node>.new()
+        nodes.push(new_node("".as_bytes()))
+        Tree { nodes }
+    }
+
+    priv fn push(&mut self, node: Node): u32 {
+        self.nodes.push(node)
+        (self.nodes.len() - 1) as u32
+    }
+
+    // Walks or creates the static bytes `text` below `at`, splitting a child that shares only a prefix.
+    priv fn descend(&mut self, at: u32, text: [u8]): u32 {
+        let mut at = at
+        let mut done: usize = 0
+        while done < text.len() {
+            let first = text[done]
+            let mut slot: Option<usize> = Option.None
+            for i in 0..self.nodes[at as usize].firsts.len() {
+                if self.nodes[at as usize].firsts[i] == first {
+                    slot = Option.Some(i)
+                    break
+                }
+            }
+            let Option.Some(slot) = slot else {
+                let child = self.push(new_node(text[done..text.len()]))
+                self.nodes[at as usize].firsts.push(first)
+                self.nodes[at as usize].children.push(child)
+                return child
+            }
+            let child = self.nodes[at as usize].children[slot]
+            let prefix = self.nodes[child as usize].prefix.clone()
+            let mut common: usize = 0
+            while common < prefix.len() && done + common < text.len() && prefix[common] == text[done + common] {
+                common = common + 1
+            }
+            if common < prefix.len() {
+                let middle = self.push(new_node(prefix[0..common]))
+                let mut rest = List<u8>.new()
+                rest.extend_from_slice(prefix[common..prefix.len()])
+                let rest_first = rest[0]
+                self.nodes[child as usize].prefix = rest
+                self.nodes[middle as usize].firsts.push(rest_first)
+                self.nodes[middle as usize].children.push(child)
+                self.nodes[at as usize].children[slot] = middle
+                at = middle
+            } else {
+                at = child
+            }
+            done = done + common
+        }
+        at
+    }
+
+    /// Adds `pattern` as route `route`. A route of the same shape is already there when the result is `Some(it)`;
+    /// the tree is unchanged then.
+    ///
+    /// ```
+    /// let mut tree = turnip.Tree.new()
+    /// assert(tree.insert("/a/:x", 0).is_none())
+    /// assert_eq(tree.insert("/a/:y", 1), Option.Some(0))
+    /// ```
+    fn insert(&mut self, pattern: str, route: u32): Option<u32> {
+        let mut at: u32 = 0
+        for piece in pieces(pattern) {
+            match piece {
+                Piece.Text(text) => at = self.descend(at, text.as_bytes()),
+                Piece.Param => {
+                    if self.nodes[at as usize].param == NONE {
+                        let child = self.push(new_node("".as_bytes()))
+                        self.nodes[at as usize].param = child
+                    }
+                    at = self.nodes[at as usize].param
+                }
+                Piece.Wildcard => {
+                    let there = self.nodes[at as usize].wildcard
+                    if there != NONE {
+                        return Option.Some(there)
+                    }
+                    self.nodes[at as usize].wildcard = route
+                    return Option.None
+                }
+            }
+        }
+        let there = self.nodes[at as usize].route
+        if there != NONE {
+            return Option.Some(there)
+        }
+        self.nodes[at as usize].route = route
+        Option.None
+    }
+
+    priv fn walk(&self, at: u32, path: str, position: usize, params: &mut Params): u32 {
+        let node = &self.nodes[at as usize]
+        let bytes = path.as_bytes()
+        if position == bytes.len() {
+            if node.route != NONE {
+                return node.route
+            }
+            if node.wildcard != NONE {
+                params.push(position, position)
+                return node.wildcard
+            }
+            return NONE
+        }
+        let first = bytes[position]
+        for i in 0..node.firsts.len() {
+            if node.firsts[i] != first {
+                continue
+            }
+            let child = node.children[i]
+            let prefix = self.nodes[child as usize].prefix.as_slice()
+            let end = position + prefix.len()
+            if end <= bytes.len() && same_bytes(bytes[position..end], prefix) {
+                let found = self.walk(child, path, end, &mut *params)
+                if found != NONE {
+                    return found
+                }
+            }
+        }
+        if node.param != NONE {
+            let mut end = position
+            while end < bytes.len() && bytes[end] != 47 {
+                end = end + 1
+            }
+            if end > position {
+                params.push(position, end)
+                let found = self.walk(node.param, path, end, &mut *params)
+                if found != NONE {
+                    return found
+                }
+                params.pop()
+            }
+        }
+        if node.wildcard != NONE {
+            params.push(position, bytes.len())
+            return node.wildcard
+        }
+        NONE
+    }
+
+    /// The route that matches `path`, with its parameter values in `params`. Nothing is allocated.
+    ///
+    /// ```
+    /// let mut tree = turnip.Tree.new()
+    /// let _ = tree.insert("/files/*rest", 4)
+    /// let mut params = turnip.Params.new()
+    /// assert_eq(tree.find("/files/a/b", &mut params), Option.Some(4))
+    /// assert_eq(params.value("/files/a/b", 0), "a/b")
+    /// ```
+    fn find(&self, path: str, params: &mut Params): Option<u32> {
+        params.count = 0
+        let found = self.walk(0, path, 0, &mut *params)
+        if found == NONE {
+            Option.None
+        } else {
+            Option.Some(found)
+        }
+    }
+}

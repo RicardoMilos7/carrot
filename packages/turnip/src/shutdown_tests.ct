@@ -1,0 +1,74 @@
+// Shutting down with streams open (TN18): an SSE stream and a WebSocket end, and `stop` returns.
+
+use std.net.TcpStream
+use std.time
+
+use app.App
+use sse.{Sse, SseEvent, SseSender}
+use ws.{Socket, WebSocketUpgrade}
+
+priv struct Live : Clone {
+    count: Shared<AtomicUsize>,
+}
+
+priv fn open(address: str, request: str): TcpStream {
+    let mut stream = TcpStream.connect(address).unwrap()
+    stream.set_read_timeout(Option.Some(Duration.from_secs(10)))
+    stream.write_all(request.as_bytes()).unwrap()
+    let mut got = List<u8>.new()
+    let n = stream.read(&mut got, 4096).unwrap()
+    if n == 0 {
+        panic("no answer")
+    }
+    stream
+}
+
+test "stop ends the open streams and returns" {
+    let count = Shared<AtomicUsize>.new(AtomicUsize.new(0))
+    let running = App
+        .new()
+        .set("server.drain_timeout_ms", "1000")
+        .provide(Live { count: count.clone() })
+        .get("/quiet", |l: Shared<Live>| {
+            Sse.spawn(l.get().count.clone(), |count: Shared<AtomicUsize>, tx: SseSender| {
+                let _ = count.get().fetch_add(1)
+                let _ = tx.send(SseEvent.new("hi"))
+                while !tx.is_closed() {
+                    sleep(Duration.from_millis(20))
+                }
+                let _ = count.get().fetch_sub(1)
+            })
+        })
+        .get("/ws", |upgrade: WebSocketUpgrade, l: Shared<Live>| {
+            let echoes = l.get().count.clone()
+            upgrade.on_upgrade(|socket: Socket| {
+                let mut socket = socket
+                let _ = echoes.get().fetch_add(1)
+                while socket.recv().is_some() {}
+                let _ = echoes.get().fetch_sub(1)
+            })
+        })
+        .start("127.0.0.1:0")
+        .unwrap()
+    let address = running.address.clone()
+    let events = open(address.as_str(), "GET /quiet HTTP/1.1\r\nHost: t\r\n\r\n")
+    let socket = open(
+        address.as_str(),
+        "GET /ws HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    let waiting = time.Instant.now()
+    while count.get().load() < 2 && waiting.elapsed().as_secs() < 10 {
+        sleep(Duration.from_millis(10))
+    }
+    assert_eq(count.get().load(), 2 as usize)?
+    let started = time.Instant.now()
+    running.stop()
+    assert(started.elapsed().as_millis() < 8000, "{}", started.elapsed().as_millis())?
+    let waiting = time.Instant.now()
+    while count.get().load() > 0 && waiting.elapsed().as_secs() < 10 {
+        sleep(Duration.from_millis(10))
+    }
+    assert_eq(count.get().load(), 0 as usize)?
+    drop(events)
+    drop(socket)
+}

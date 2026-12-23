@@ -6,6 +6,8 @@
 
 use std.serialize.DeError
 
+use names.Names
+
 /// Resource limits for parsing a JSON document.
 ///
 /// `max_bytes` is the input length in UTF-8 bytes, `max_depth` is the nesting depth of arrays and objects (the root
@@ -578,18 +580,6 @@ priv fn __is_integer_text(text: str): bool {
     text.find_str(".").is_none() && text.find_str("e").is_none() && text.find_str("E").is_none()
 }
 
-/// Whether `names` already holds `name`.
-priv fn __contains_name(names: &List<String>, name: str): bool {
-    let mut i: usize = 0
-    while i < names.len() {
-        if names[i].as_str() == name {
-            return true
-        }
-        i = i + 1
-    }
-    false
-}
-
 /// The recursive-descent reader for a document value.
 priv struct DocumentParser {
     priv text: String,
@@ -892,7 +882,7 @@ DocumentParser {
         }
         self.pos = self.pos + 1
         let mut entries = List<(String, Value)>.new()
-        let mut names = List<String>.new()
+        let mut names = Names.new()
         self.skip_ws()
         if self.at_end() {
             return Result.Err(self.fail("unexpected end of input"))
@@ -908,10 +898,9 @@ DocumentParser {
             }
             let key_at = self.pos
             let key = self.read_string()?
-            if __contains_name(&names, key.as_str()) {
+            if !names.add(self.text.as_str(), key_at + 1, self.pos - 1, key.as_str()) {
                 return Result.Err(self.fail_at(format("duplicate key '{key}'"), key_at))
             }
-            names.push(key.clone())
             self.expect_byte(58, "expected ':'")?
             let value = self.parse_value(nested)?
             entries.push((key, value))
@@ -1099,4 +1088,19 @@ test "document syntax errors keep line and column" {
         "line 1, column 8: invalid escape",
     )?
     assert(Document.parse(r#"{"a": 1}"#).unwrap().root().kind() == ValueKind.Object)?
+}
+
+test "a large object with distinct names is read, and a repeated one is refused" {
+    let mut text = String.new()
+    text.push('{')
+    for i in 0..60000 {
+        text.push_str(format("\"{:05}\":0,", i).as_str())
+    }
+    let good = format("{}\"last\":0{}", text, '}')
+    let bad = format("{}\"00007\":0{}", text, '}')
+    let start = std.time.Instant.now()
+    assert(Document.parse(good.as_str()).is_ok())?
+    assert(Document.parse(bad.as_str()).is_err())?
+    // Comparing each name with every earlier one took over ten times this, even in a release build.
+    assert(start.elapsed().as_secs() < 5, "{:?}", start.elapsed())?
 }

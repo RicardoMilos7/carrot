@@ -1,0 +1,144 @@
+// Storage (TN20): keys that would leave the store are refused, and signed URLs expire and cannot be changed.
+
+use std.rw.{Cursor, Read}
+use testing.TestClient
+
+use app.App
+use clock.Clock
+use cookies_jar.CookieKeys
+use request.Request
+use storage.{LocalStorage, is_storage_key}
+
+priv fn keys(): CookieKeys {
+    CookieKeys.new("s".repeat(32).as_bytes())
+}
+
+priv fn store(dir: str, clock: Clock): LocalStorage {
+    LocalStorage.new(dir, "/files", keys()).unwrap().with_clock(clock)
+}
+
+test "a value is written, read, replaced, and deleted" {
+    let s = store("s1", Clock.manual(0))
+    assert(s.get("a/b.txt")?.is_none())?
+    s.put("a/b.txt", "one".as_bytes())?
+    s.put("a/b.txt", "three".as_bytes())?
+    assert_eq(s.size("a/b.txt")?, Option.Some(5))?
+    assert(s.delete("a/b.txt")?)?
+    assert(!s.delete("a/b.txt")?)?
+    let mut source = Cursor.from_text("0123456789")
+    assert(s.put_stream<Cursor>("big", &mut source, 4).is_err())?
+    assert(s.get("big")?.is_none())?
+}
+
+test "keys that would leave the store or name a device are refused" {
+    let s = store("s2", Clock.manual(0))
+    let bad = [
+        "",
+        "/etc/passwd",
+        "../x",
+        "a/../../x",
+        "a/./b",
+        "a\\..\\b",
+        "C:/x",
+        ".env",
+        "a//b",
+        "a/b/",
+        "nul",
+        "COM1.txt",
+        "CONIN$",
+        "a/conout$.log",
+        "COM0",
+        "com¹",
+        "CON .txt",
+        "x.",
+        "x ",
+        "a\0b",
+    ]
+    for key in bad {
+        assert(!is_storage_key(key), "{}", key)?
+        assert(s.put(key, "x".as_bytes()).is_err(), "{}", key)?
+        assert(s.get(key).is_err(), "{}", key)?
+    }
+    assert(is_storage_key("2024/01/photo of me.png"))?
+}
+
+test "a signed temporary URL works until it expires and only for its file" {
+    let clock = Clock.manual(1000000)
+    let s = store("s3", clock.clone())
+    s.put("docs/a b.pdf", "pdf".as_bytes())?
+    s.put("docs/secret", "no".as_bytes())?
+    let url = s.temporary_url("docs/a b.pdf", Duration.from_secs(60))?
+    let plain = s.url("docs/a b.pdf")?
+    assert(url.starts_with("/files/docs/a%20b.pdf?expires="), "{}", url)?
+    let app = App
+        .new()
+        .provide<LocalStorage>(s)
+        .get("/files/*path", |files: Shared<LocalStorage>, req: &Request| { files.get().serve(req) })
+    let client = TestClient.new(app)
+    let ok = client.get(url.as_str()).send().expect_status(200).expect_text("pdf")
+    let _ = ok.expect_header("Content-Type", "application/pdf").expect_header("X-Content-Type-Options", "nosniff")
+    let _ = client.get(plain.as_str()).send().expect_status(200)
+    let changed = url.replace("a%20b.pdf", "secret")
+    let _ = client.get(changed.as_str()).send().expect_status(403)
+    let _ = client.get("/files/docs/a%20b.pdf").send().expect_status(403)
+    clock.advance(120000)
+    let _ = client.get(url.as_str()).send().expect_status(403)
+}
+
+test "non-ASCII names are stored and served, and odd requests are refused without a panic" {
+    let clock = Clock.manual(1000000)
+    let s = store("s4", clock.clone())
+    s.put("é/\u{1F980}.é", "x".as_bytes())?
+    assert(!is_storage_key("é".repeat(200).as_str()))?
+    assert(is_storage_key("é.é"))?
+    let url = s.temporary_url("é/\u{1F980}.é", Duration.from_secs(60))?
+    let app = App
+        .new()
+        .provide<LocalStorage>(s)
+        .get("/*path", |files: Shared<LocalStorage>, req: &Request| { files.get().serve(req) })
+    let client = TestClient.new(app)
+    let _ = client.get(url.as_str()).send().expect_status(200)
+    for target in [
+        "/files",
+        "/f",
+        "/fil%C3%A9/x",
+        "/files/%FF?expires=18446744073709551615&signature=%C3%A9",
+        "/files/x?expires=%C3%A9",
+        "/files/x?signature=",
+    ] {
+        let status = client.get(target).send().status
+        assert(status == 403 || status == 404 || status == 400, "{}: {}", target, status)?
+    }
+}
+
+// A body that gives some bytes and then stops with an error, as an upload that is cut off does.
+priv struct CutOff {
+    sent: bool,
+}
+
+CutOff : Read {
+    fn read(&mut self, buf: &mut List<u8>, _max: usize): Result<usize, IoError> {
+        if self.sent {
+            return Result.Err(IoError.UnexpectedEof)
+        }
+        self.sent = true
+        buf.push(1)
+        Result.Ok(1)
+    }
+}
+
+test "a put that fails leaves no temporary file" {
+    let s = store("s5", Clock.manual(0))
+    s.put("a/b", "x".as_bytes())?
+    assert(s.put("a", "y".as_bytes()).is_err())?
+    let mut two = Cursor.from_text("zz")
+    assert(s.put_stream<Cursor>("a", &mut two, 10).is_err())?
+    let mut cut = CutOff { sent: false }
+    assert(s.put_stream<CutOff>("c/d", &mut cut, 100).is_err())?
+    let mut long = Cursor.from_text("0123456789")
+    assert(s.put_stream<Cursor>("e", &mut long, 3).is_err())?
+    for name in fs.walk("s5").unwrap().iter() {
+        assert(!name.contains(".tmp-"), "{}", name)?
+    }
+    assert_eq(s.get("a/b")?.unwrap().len(), 1)?
+}

@@ -1,0 +1,248 @@
+// `turnip make`: one new piece of an application, added to `src/` and registered in `main.ct`.
+
+use std.fs
+use std.process.{Command, Stdio}
+
+use db
+
+use names.{Name, parse_name}
+use project.{Project, carrot_program, read_file, write_file}
+
+/// The kinds `turnip make` writes.
+const KINDS: str = "controller,service,job,migration,layer,test"
+
+/// What `make` did: the files it wrote and what is left to do by hand.
+struct Made {
+    files: List<String>,
+    notes: List<String>,
+}
+
+// The route prefix of a resource: `/user-profiles`.
+priv fn prefix_of(name: &Name): String {
+    format("/{}", name.plural.replace("_", "-"))
+}
+
+// The words of a name in prose: `user profiles`.
+priv fn prose(snake: str): String {
+    snake.replace("_", " ")
+}
+
+priv fn controller_source(name: &Name): String {
+    let type_name = name.plural_pascal.as_str()
+    let prefix = prefix_of(name)
+    let _many = prose(name.plural.as_str())
+    format(
+        "use turnip.{{Controller, Json, get, routes}}\n\n/// The `{}` resource.\n#[routes(\"{}\")]\nstruct {} : Controller {{}}\n\n{} {{\n    /// Every {}.\n    #[get(\"/\")]\n    fn list(&self): Json<List<String>> {{\n        Json(List<String>.new())\n    }}\n}}\n\ntest \"GET {} answers\" {{\n    let client = turnip.TestClient.new(turnip.App.new().controller<{}>())\n    client.get(\"{}\").send().expect_status(200).expect_text(\"[]\")\n}}\n",
+        prefix,
+        prefix,
+        type_name,
+        type_name,
+        prose(name.snake.as_str()),
+        prefix,
+        type_name,
+        prefix,
+    )
+}
+
+priv fn service_source(name: &Name): String {
+    let type_name = format("{}Service", name.pascal)
+    let many = prose(name.plural.as_str())
+    format(
+        "use turnip.Service\n\n/// What can be done with {}.\nstruct {} : Service {{}}\n\n{} {{\n    /// Every {}.\n    fn list(&self): List<String> {{\n        List<String>.new()\n    }}\n}}\n\ntest \"a new {} has no {}\" {{\n    assert_eq({} {{}}.list().len(), 0)?\n}}\n",
+        many,
+        type_name,
+        type_name,
+        prose(name.snake.as_str()),
+        type_name,
+        many,
+        type_name,
+    )
+}
+
+priv fn job_source(name: &Name): String {
+    let type_name = format("{}Job", name.pascal)
+    format(
+        "use turnip.{{Error, Job, JobContext}}\n\n/// Work done outside a request; queue it with `Queue.push`.\nstruct {} : Serialize, Deserialize {{}}\n\n{} : Job {{\n    fn run(&self, ctx: &JobContext): Result<(), Error> {{\n        ctx.check()\n    }}\n}}\n\ntest \"the {} job runs\" {{\n    let queue = turnip.Queue.memory(turnip.Clock.manual(0))\n    queue.register<{}>()\n    let _ = queue.push(&{} {{}}).unwrap()\n    assert_eq(queue.work_off(), 1)?\n}}\n",
+        type_name,
+        type_name,
+        prose(name.snake.as_str()),
+        type_name,
+        type_name,
+    )
+}
+
+priv fn layer_source(name: &Name): String {
+    let type_name = name.pascal.as_str()
+    format(
+        "use turnip.{{Layer, Next, Request, Response}}\n\n/// Runs around the requests it is added to: `.layer({} {{}})`, or `#[layer({})]`.\nstruct {} {{}}\n\n{} : Layer {{\n    fn handle(&self, req: &mut Request, next: &Next): Response {{\n        next.run(req)\n    }}\n}}\n\ntest \"{} passes a request on\" {{\n    let app = turnip.App.new().layer({} {{}}).get(\"/\", || {{ \"ok\".to_string() }})\n    turnip.TestClient.new(app).get(\"/\").send().expect_text(\"ok\")\n}}\n",
+        type_name,
+        type_name,
+        type_name,
+        type_name,
+        type_name,
+        type_name,
+    )
+}
+
+priv fn test_source(name: &Name): String {
+    format(
+        "use turnip.TestClient\n\nuse main.app\n\ntest \"{}\" {{\n    let client = TestClient.new(app())\n    client.get(\"/health/live\").send().expect_status(200)\n}}\n",
+        prose(name.snake.as_str()),
+    )
+}
+
+/// `main.ct` with `use <module>.<item>` added and `call` put first in the chain of `fn app`, after `.new()`; the
+/// formatter lays it out. `None` when there is no such chain; the text unchanged when both are already there.
+fn with_registration(text: str, use_line: str, call: str): Option<String> {
+    let mut out = text.to_string()
+    if !out.contains(call) {
+        let body = out.find_str("fn app(")?
+        let at = body + out[body..out.len()].find_str(".new()")? + ".new()".len()
+        out = format("{}{}{}", out[0..at], call, out[at..out.len()])
+    }
+    let found = out.split("\n").any(|line| line.trim() == use_line)
+    if !found {
+        let at = match out.find_str("\nuse ") {
+            Option.Some(before) => before + 1,
+            Option.None => 0,
+        }
+        out = format("{}{}\n{}", out[0..at], use_line, out[at..out.len()])
+    }
+    Option.Some(out)
+}
+
+// Lays `path` out the way `carrot fmt` does; the file is valid either way, so a failure is left alone.
+priv fn tidy(path: str) {
+    let program = carrot_program()
+    let mut command = Command.new(program.as_str())
+    command.arg("fmt")
+    command.arg(path)
+    command.stdin(Stdio.Null)
+    command.stdout(Stdio.Null)
+    command.stderr(Stdio.Null)
+    let _ = command.status()
+}
+
+// Adds `use <module>.<item>` and `<call>` to main.ct.
+priv fn register(project: &Project, module: str, item: str, call: str, made: &mut Made): Result<(), String> {
+    let path = format("{}/src/main.ct", project.root)
+    let use_line = format("use {}.{}", module, item)
+    let changed = match read_file(path.as_str()) {
+        Result.Ok(text) => with_registration(text.as_str(), use_line.as_str(), call),
+        Result.Err(_) => Option.None,
+    }
+    match changed {
+        Option.Some(text) => {
+            write_file(path.as_str(), text.as_str())?
+            tidy(path.as_str())
+            made.files.push("src/main.ct".to_string())
+        }
+        Option.None => made.notes.push(
+            format("src/main.ct has no `fn app` with `App.new()`; add `{}` and `{}` yourself", use_line, call),
+        ),
+    }
+    Result.Ok(())
+}
+
+priv fn create(project: &Project, file: str, text: str, force: bool, made: &mut Made): Result<(), String> {
+    let path = format("{}/{}", project.root, file)
+    if fs.exists(path.as_str()) && !force {
+        return Result.Err(format("{} exists; use --force to overwrite it", file))
+    }
+    write_file(path.as_str(), text)?
+    made.files.push(file.to_string())
+    Result.Ok(())
+}
+
+/// Writes the `kind` called `text`. No file is overwritten without `force`.
+fn make(project: &Project, kind: str, text: str, force: bool): Result<Made, String> {
+    let name = parse_name(text, kind)?
+    let mut made = Made { files: List<String>.new(), notes: List<String>.new() }
+    let snake = name.snake.as_str()
+    match kind {
+        "controller" => {
+            let module = format("{}_controller", snake)
+            let file = format("src/{}.ct", module)
+            create(project, file.as_str(), controller_source(&name).as_str(), force, &mut made)?
+            let item = name.plural_pascal.as_str()
+            register(project, module.as_str(), item, format(".controller<{}>()", item).as_str(), &mut made)?
+        }
+        "service" => {
+            let module = format("{}_service", snake)
+            let file = format("src/{}.ct", module)
+            create(project, file.as_str(), service_source(&name).as_str(), force, &mut made)?
+            let item = format("{}Service", name.pascal)
+            register(project, module.as_str(), item.as_str(), format(".service<{}>()", item).as_str(), &mut made)?
+        }
+        "job" => {
+            let module = format("{}_job", snake)
+            let file = format("src/{}.ct", module)
+            create(project, file.as_str(), job_source(&name).as_str(), force, &mut made)?
+            let item = format("{}Job", name.pascal)
+            register(project, module.as_str(), item.as_str(), format(".job<{}>()", item).as_str(), &mut made)?
+        }
+        "layer" => {
+            let file = format("src/{}.ct", snake)
+            create(project, file.as_str(), layer_source(&name).as_str(), force, &mut made)?
+            let item = name.pascal.as_str()
+            register(project, snake, item, format(".layer({} {{}})", item).as_str(), &mut made)?
+        }
+        "test" => {
+            let file = format("src/{}_test.ct", snake)
+            create(project, file.as_str(), test_source(&name).as_str(), force, &mut made)?
+        }
+        "migration" => {
+            let dir = format("{}/migrations", project.root)
+            let (up, down) = db
+                .create_migration_files(dir.as_str(), snake)
+                .map_err(|e| { format("cannot create the migration: {}", e) })?
+            made.files.push(relative(project, up.as_str()))
+            made.files.push(relative(project, down.as_str()))
+        }
+        else => return Result.Err(format("`{}` is not one of {}", kind, KINDS)),
+    }
+    Result.Ok(made)
+}
+
+priv fn relative(project: &Project, path: str): String {
+    let path = path.replace("\\", "/")
+    let root = format("{}/", project.root.replace("\\", "/"))
+    if path.starts_with(root.as_str()) {
+        path[root.len()..path.len()].to_string()
+    } else {
+        path
+    }
+}
+
+test "a registration goes into the chain of `app` once" {
+    let text = "use turnip.App\n\nfn app(): App {{\n    App.new().get()\n}}\n"
+    let changed = with_registration(text, "use a.A", ".controller<A>()").unwrap()
+    assert_eq(
+        changed.as_str(),
+        "use a.A\nuse turnip.App\n\nfn app(): App {{\n    App.new().controller<A>().get()\n}}\n",
+    )?
+    assert_eq(with_registration(changed.as_str(), "use a.A", ".controller<A>()").unwrap(), changed)?
+    assert(with_registration("fn main() {{}}\n", "use a.A", ".x()").is_none())?
+}
+
+test "make writes, registers, and refuses to overwrite" {
+    let project = Project { root: "shop".to_string(), name: "shop".to_string() }
+    write_file("shop/src/main.ct", "use turnip.App\n\nfn app(): App {{\n    App.new()\n}}\n").unwrap()
+    let made = make(&project, "controller", "UserProfile", false).unwrap()
+    assert(made.files.contains(&"src/user_profile_controller.ct".to_string()))?
+    assert_eq(made.notes.len(), 0)?
+    let main = read_file("shop/src/main.ct").unwrap()
+    assert(main.contains("use user_profile_controller.UserProfiles"))?
+    assert(main.contains(".controller<UserProfiles>()"))?
+    assert(make(&project, "controller", "UserProfile", false).is_err())?
+    assert(make(&project, "controller", "UserProfile", true).is_ok())?
+    assert(make(&project, "widget", "x", false).is_err())?
+}
+
+test "a migration is numbered" {
+    let project = Project { root: "shop".to_string(), name: "shop".to_string() }
+    let made = make(&project, "migration", "create_users", false).unwrap()
+    assert_eq(made.files.len(), 2)?
+    assert(made.files[0].starts_with("migrations/"))?
+    assert(made.files[0].ends_with("create_users.up.sql"))?
+}

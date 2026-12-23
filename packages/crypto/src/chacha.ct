@@ -4,11 +4,12 @@
 use errors.CryptoError
 use util.constant_time_eq
 
-priv const NONCE_PREFIX: [u8; 4] = [0, 0, 0, 0]
-priv const CHACHA_SIGMA: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+priv static NONCE_PREFIX: [u8; 4] = [0, 0, 0, 0]
+priv static CHACHA_SIGMA: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
 
 priv fn le32(data: [u8], at: usize): u32 {
-    (data[at] as u32) | ((data[at + 1] as u32) << 8) | ((data[at + 2] as u32) << 16) | ((data[at + 3] as u32) << 24)
+    let word = data[at..at + 4]
+    (word[0] as u32) | ((word[1] as u32) << 8) | ((word[2] as u32) << 16) | ((word[3] as u32) << 24)
 }
 
 priv fn push_le32(out: &mut List<u8>, word: u32) {
@@ -18,30 +19,94 @@ priv fn push_le32(out: &mut List<u8>, word: u32) {
     out.push((word >> 24) as u8)
 }
 
-priv fn quarter_round(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    x[a] = x[a].wrapping_add(x[b])
-    x[d] = (x[d] ^ x[a]).rotate_left(16)
-    x[c] = x[c].wrapping_add(x[d])
-    x[b] = (x[b] ^ x[c]).rotate_left(12)
-    x[a] = x[a].wrapping_add(x[b])
-    x[d] = (x[d] ^ x[a]).rotate_left(8)
-    x[c] = x[c].wrapping_add(x[d])
-    x[b] = (x[b] ^ x[c]).rotate_left(7)
+priv fn quarter_round(a: u32, b: u32, c: u32, d: u32): (u32, u32, u32, u32) {
+    let a1 = a.wrapping_add(b)
+    let d1 = (d ^ a1).rotate_left(16)
+    let c1 = c.wrapping_add(d1)
+    let b1 = (b ^ c1).rotate_left(12)
+    let a2 = a1.wrapping_add(b1)
+    let d2 = (d1 ^ a2).rotate_left(8)
+    let c2 = c1.wrapping_add(d2)
+    let b2 = (b1 ^ c2).rotate_left(7)
+    (a2, b2, c2, d2)
 }
 
+// The twenty rounds, on sixteen locals that stay in registers.
 priv fn chacha_rounds(x: &mut [u32; 16]) {
-    let mut i: usize = 0
-    while i < 10 {
-        quarter_round(x, 0, 4, 8, 12)
-        quarter_round(x, 1, 5, 9, 13)
-        quarter_round(x, 2, 6, 10, 14)
-        quarter_round(x, 3, 7, 11, 15)
-        quarter_round(x, 0, 5, 10, 15)
-        quarter_round(x, 1, 6, 11, 12)
-        quarter_round(x, 2, 7, 8, 13)
-        quarter_round(x, 3, 4, 9, 14)
-        i = i + 1
+    let mut v0 = x[0]
+    let mut v1 = x[1]
+    let mut v2 = x[2]
+    let mut v3 = x[3]
+    let mut v4 = x[4]
+    let mut v5 = x[5]
+    let mut v6 = x[6]
+    let mut v7 = x[7]
+    let mut v8 = x[8]
+    let mut v9 = x[9]
+    let mut v10 = x[10]
+    let mut v11 = x[11]
+    let mut v12 = x[12]
+    let mut v13 = x[13]
+    let mut v14 = x[14]
+    let mut v15 = x[15]
+    for _ in 0..10 {
+        let (n0, n4, n8, n12) = quarter_round(v0, v4, v8, v12)
+        v0 = n0
+        v4 = n4
+        v8 = n8
+        v12 = n12
+        let (n1, n5, n9, n13) = quarter_round(v1, v5, v9, v13)
+        v1 = n1
+        v5 = n5
+        v9 = n9
+        v13 = n13
+        let (n2, n6, n10, n14) = quarter_round(v2, v6, v10, v14)
+        v2 = n2
+        v6 = n6
+        v10 = n10
+        v14 = n14
+        let (n3, n7, n11, n15) = quarter_round(v3, v7, v11, v15)
+        v3 = n3
+        v7 = n7
+        v11 = n11
+        v15 = n15
+        let (n0, n5, n10, n15) = quarter_round(v0, v5, v10, v15)
+        v0 = n0
+        v5 = n5
+        v10 = n10
+        v15 = n15
+        let (n1, n6, n11, n12) = quarter_round(v1, v6, v11, v12)
+        v1 = n1
+        v6 = n6
+        v11 = n11
+        v12 = n12
+        let (n2, n7, n8, n13) = quarter_round(v2, v7, v8, v13)
+        v2 = n2
+        v7 = n7
+        v8 = n8
+        v13 = n13
+        let (n3, n4, n9, n14) = quarter_round(v3, v4, v9, v14)
+        v3 = n3
+        v4 = n4
+        v9 = n9
+        v14 = n14
     }
+    x[0] = v0
+    x[1] = v1
+    x[2] = v2
+    x[3] = v3
+    x[4] = v4
+    x[5] = v5
+    x[6] = v6
+    x[7] = v7
+    x[8] = v8
+    x[9] = v9
+    x[10] = v10
+    x[11] = v11
+    x[12] = v12
+    x[13] = v13
+    x[14] = v14
+    x[15] = v15
 }
 
 priv fn chacha_state(key: [u8], counter: u32, nonce: [u8]): [u32; 16] {
@@ -105,18 +170,22 @@ fn chacha20_xor(key: [u8], nonce: [u8], counter: u32, data: [u8]): Result<List<u
     if nonce.len() != 12 {
         return Result.Err(CryptoError.InvalidNonceLength { expected: 12, got: nonce.len() })
     }
-    let mut out = List<u8>.new()
-    let mut block_counter = counter
+    let mut out = data.to_list()
+    let mut state = chacha_state(key, counter, nonce)
     let mut pos: usize = 0
     while pos < data.len() {
-        let stream = chacha20_block(key, block_counter, nonce)
-        let mut i: usize = 0
-        while i < 64 && pos + i < data.len() {
-            out.push(data[pos + i] ^ stream[i])
-            i = i + 1
+        let mut x = state
+        chacha_rounds(&mut x)
+        for i in 0..(16 as usize) {
+            x[i] = x[i].wrapping_add(state[i])
         }
-        pos = pos + 64
-        block_counter = block_counter.wrapping_add(1)
+        let left = data.len() - pos
+        let take = if left < 64 { left } else { 64 as usize }
+        for i in 0..take {
+            out[pos + i] = out[pos + i] ^ ((x[i / 4] >> ((i % 4) * 8) as u32) as u8)
+        }
+        pos = pos + take
+        state[12] = state[12].wrapping_add(1)
     }
     Result.Ok(out)
 }

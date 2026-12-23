@@ -19,6 +19,7 @@ use openssl.{
     SSL_CTX_get_cert_store,
     SSL_CTX_new,
     SSL_CTX_set_alpn_protos,
+    SSL_CTX_set_alpn_select_cb,
     SSL_CTX_set_default_verify_paths,
     SSL_CTX_set_verify,
     SSL_CTX_use_PrivateKey,
@@ -26,6 +27,8 @@ use openssl.{
     SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
     SSL_VERIFY_NONE,
     SSL_VERIFY_PEER,
+    SSL_select_next_proto,
+    Ssl,
     SslCtx,
     TLS1_2_VERSION,
     TLS1_3_VERSION,
@@ -179,6 +182,32 @@ priv unsafe fn set_alpn(ctx: CPtr<SslCtx>, protocols: &List<String>): Result<(),
         Result.Ok(())
     } else {
         Result.Err(no_openssl())
+    }
+}
+
+/// OpenSSL's ALPN callback of a server: the first of the server's protocols that the client offers. `argument` is
+/// `ServerConfig.protocols`, which outlives every handshake made with the configuration.
+priv c fn select_alpn(
+    _ssl: CPtr<Ssl>,
+    out: CPtr<CPtr<u8>>,
+    outlen: CPtr<u8>,
+    client: CPtr<u8>,
+    client_length: u32,
+    argument: CPtr<CVoid>,
+): i32 {
+    if target.os != target.Os.Windows && features.openssl {
+        unsafe {
+            let stored = argument as CPtr<u8>
+            let length = ((*stored as u32) << 8) | (*(stored + 1) as u32)
+            // `SSL_TLSEXT_ERR_OK` is 0, `SSL_TLSEXT_ERR_ALERT_FATAL` is 2, and `OPENSSL_NPN_NEGOTIATED` is 1.
+            if SSL_select_next_proto(out, outlen, stored + 2, length, client, client_length) == 1 {
+                0
+            } else {
+                2
+            }
+        }
+    } else {
+        2
     }
 }
 
@@ -423,6 +452,9 @@ ClientConfig : Drop {
 /// ```
 struct ServerConfig {
     priv ctx: CPtr<SslCtx>,
+    /// The protocols to choose from by ALPN, for OpenSSL's callback: their length (two bytes, big endian), then the
+    /// wire form.
+    priv protocols: List<u8>,
 }
 
 unsafe ServerConfig : Send {}
@@ -452,7 +484,7 @@ ServerConfig {
                         return Result.Err(failure)
                     }
                 }
-                Result.Ok(ServerConfig { ctx: ctx })
+                Result.Ok(ServerConfig { ctx: ctx, protocols: List<u8>.new() })
             }
         } else if features.openssl {
             unsafe {
@@ -464,7 +496,7 @@ ServerConfig {
                         return Result.Err(failure)
                     }
                 }
-                Result.Ok(ServerConfig { ctx: ctx })
+                Result.Ok(ServerConfig { ctx: ctx, protocols: List<u8>.new() })
             }
         } else {
             Result.Err(no_openssl())
@@ -484,6 +516,43 @@ ServerConfig {
         let chain = Certificate.chain_from_pem(chain_pem)?
         let key = PrivateKey.from_pem(key_pem)?
         ServerConfig.new(&chain, &key)
+    }
+
+    /// The application protocols the server accepts, most preferred first (`h2`, `http/1.1`). The first of them that
+    /// the client offers is chosen, and `TlsStream.alpn_protocol` reports it. A client that offers only other
+    /// protocols fails the handshake; one that offers none is accepted without a protocol. Set it before the
+    /// configuration is shared.
+    ///
+    /// ```
+    /// # use tls
+    /// # use tls.{ServerConfig}
+    /// fn offer_h2(config: &mut ServerConfig) {
+    ///     let mut protocols = List<String>.new()
+    ///     protocols.push("h2".to_string())
+    ///     protocols.push("http/1.1".to_string())
+    ///     config.alpn(&protocols).unwrap()
+    /// }
+    /// ```
+    fn alpn(&mut self, protocols: &List<String>): Result<(), TlsError> {
+        if target.os == target.Os.Windows {
+            unsafe { set_alpn(self.ctx, protocols) }
+        } else if features.openssl {
+            let wire = alpn_wire(protocols)?
+            if wire.len() > 65535 {
+                return Result.Err(TlsError.Config("too many ALPN protocols".to_string()))
+            }
+            let mut stored = List<u8>.new()
+            stored.push((wire.len() >> 8) as u8)
+            stored.push((wire.len() & 0xFF) as u8)
+            stored.extend_from_slice(wire.as_slice())
+            self.protocols = stored
+            unsafe {
+                SSL_CTX_set_alpn_select_cb(self.ctx, select_alpn, (&mut self.protocols[0]) as CPtr<u8> as CPtr<CVoid>)
+            }
+            Result.Ok(())
+        } else {
+            Result.Err(no_openssl())
+        }
     }
 
     /// The lowest protocol version the server accepts (TLS 1.2 unless raised).

@@ -1,0 +1,438 @@
+// Taking a connection over after an upgrade (spec/http-server.md, HS15): the handler gets the transport, the bytes
+// already read, and can split it into halves for two tasks.
+
+priv use io.{__io_stop, __read_some}
+
+priv use tls.{TlsStream}
+
+priv use poll.{__Waited, __socket_ready, __wait_readable}
+priv use response.{Transport}
+
+/// Runs a connection after its `101` response was sent, on the connection's task. When `run` returns the connection is
+/// closed.
+///
+/// ```
+/// use http
+/// struct Echo {}
+/// Echo : http.UpgradeHandler {
+///     fn run(&mut self, io: http.Upgraded) {
+///         let mut io = io
+///         let mut buf = List<u8>.new()
+///         while io.read(&mut buf, 4096).unwrap_or(0) > 0 {
+///             if io.write_all(buf.as_slice()).is_err() {
+///                 break
+///             }
+///             buf.clear()
+///         }
+///     }
+/// }
+/// let _ = http.ServerResponse.upgrade("echo").with_upgrade(Echo {})
+/// ```
+interface UpgradeHandler requires Send {
+    fn run(&mut self, io: Upgraded)
+}
+
+// `UpgradeHandler` requires `Send`, so every `any UpgradeHandler` is (see `__SourceCell`).
+struct __UpgradeCell {
+    handler: Option<any UpgradeHandler>,
+}
+
+unsafe __UpgradeCell : Send {}
+
+// An `UpgradeHandler` as a response holds it. Clones share it, and it runs once.
+struct __UpgradeSlot : Clone {
+    handler: Shared<Mutex<__UpgradeCell>>,
+}
+
+__UpgradeSlot {
+    fn new(handler: any UpgradeHandler): __UpgradeSlot {
+        __UpgradeSlot { handler: Shared.new(Mutex.new(__UpgradeCell { handler: Option.Some(handler) })) }
+    }
+
+    fn take(&self): Option<any UpgradeHandler> {
+        self.handler.get().lock(|cell: &mut __UpgradeCell| cell.handler.take())
+    }
+}
+
+__UpgradeSlot : Debug {
+    fn debug(&self, f: &mut Formatter) {
+        f.write_str("UpgradeHandler")
+    }
+}
+
+// The flags an upgraded connection watches.
+struct __Signals : Clone {
+    stop: Shared<AtomicBool>,
+    cut: Shared<AtomicBool>,
+}
+
+__Signals {
+    fn none(): __Signals {
+        __Signals { stop: Shared.new(AtomicBool.new(false)), cut: Shared.new(AtomicBool.new(false)) }
+    }
+}
+
+/// A connection that left HTTP: reading yields the bytes the server had already read, then the socket. Plain or TLS.
+///
+/// ```
+/// use http
+/// let listener = TcpListener.bind("127.0.0.1:0").unwrap()
+/// let client = TcpStream.connect(listener.local_addr().unwrap().to_text().as_str()).unwrap()
+/// let io = http.Upgraded.tcp(client)
+/// assert(!io.is_shutting_down())
+/// ```
+struct Upgraded {
+    priv transport: Transport,
+    priv fd: i64,
+    priv leftover: List<u8>,
+    priv taken: usize,
+    priv read_timeout: Option<Duration>,
+    priv signals: __Signals,
+    priv peer: String,
+}
+
+fn __upgraded(
+    transport: Transport,
+    fd: i64,
+    leftover: List<u8>,
+    signals: __Signals,
+    peer: String,
+): Upgraded {
+    Upgraded {
+        transport: transport,
+        fd: fd,
+        leftover: leftover,
+        taken: 0,
+        read_timeout: Option.None,
+        signals: signals,
+        peer: peer,
+    }
+}
+
+Upgraded {
+    /// A connection over a TCP stream the program opened or accepted itself.
+    ///
+    /// ```
+    /// use http
+    /// fn wrap(stream: TcpStream): http.Upgraded {
+    ///     http.Upgraded.tcp(stream)
+    /// }
+    /// ```
+    fn tcp(stream: TcpStream): Upgraded {
+        let fd = stream.as_raw_fd()
+        let mut transport = Transport.plain(stream)
+        transport.set_write_timeout(Option.Some(Duration.from_secs(30)))
+        __upgraded(transport, fd, List<u8>.new(), __Signals.none(), "".to_string())
+    }
+
+    /// A connection over a TLS stream the program opened or accepted itself.
+    ///
+    /// ```
+    /// use http
+    /// use tls
+    /// use tls.TlsStream
+    /// fn wrap(stream: TlsStream): http.Upgraded {
+    ///     http.Upgraded.tls(stream)
+    /// }
+    /// ```
+    fn tls(stream: TlsStream): Upgraded {
+        let mut transport = Transport.secure(stream)
+        transport.set_write_timeout(Option.Some(Duration.from_secs(30)))
+        __upgraded(transport, -1, List<u8>.new(), __Signals.none(), "".to_string())
+    }
+
+    /// The peer's address, when the server accepted the connection; empty otherwise.
+    ///
+    /// ```
+    /// use http
+    /// fn who(io: &http.Upgraded): str {
+    ///     io.peer()
+    /// }
+    /// ```
+    fn peer(&self): str {
+        self.peer.as_str()
+    }
+
+    /// Whether the server is shutting down. A handler that runs for long should finish when it is.
+    ///
+    /// ```
+    /// use http
+    /// fn keep_going(io: &http.Upgraded): bool {
+    ///     !io.is_shutting_down()
+    /// }
+    /// ```
+    fn is_shutting_down(&self): bool {
+        self.signals.stop.get().load()
+    }
+
+    /// Bytes already read from the socket and not yet returned by `read`.
+    ///
+    /// ```
+    /// use http
+    /// fn early(io: &http.Upgraded): usize {
+    ///     io.buffered_len()
+    /// }
+    /// ```
+    fn buffered_len(&self): usize {
+        self.leftover.len() - self.taken
+    }
+
+    /// Sets how long one `read` may wait; `None` (the default) waits for ever.
+    ///
+    /// ```
+    /// use http
+    /// fn impatient(io: &mut http.Upgraded) {
+    ///     io.set_read_timeout(Option.Some(time.Duration.from_secs(60)))
+    /// }
+    /// ```
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout
+    }
+
+    /// Sets how long one write may wait (30 seconds by default).
+    ///
+    /// ```
+    /// use http
+    /// fn patient(io: &mut http.Upgraded) {
+    ///     io.set_write_timeout(Option.None)
+    /// }
+    /// ```
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+        self.transport.set_write_timeout(timeout)
+    }
+
+    /// Splits the connection into a reading half and a writing half that two tasks can use at the same time. `timeout`
+    /// of the writer is the one set with `set_write_timeout`.
+    ///
+    /// ```
+    /// use http
+    /// fn halves(io: http.Upgraded) {
+    ///     let (reader, writer) = io.split()
+    ///     let _ = (reader, writer)
+    /// }
+    /// ```
+    fn split(self): (UpgradedReader, UpgradedWriter) {
+        let secure = self.transport.secure.is_some()
+        let write_timeout = self.transport.__write_timeout()
+        let duplex = Shared.new(__Duplex {
+            io: Mutex.new(self.transport),
+            fd: self.fd,
+            secure: secure,
+            signals: self.signals,
+        })
+        let reader = UpgradedReader {
+            duplex: duplex.clone(),
+            leftover: self.leftover,
+            taken: self.taken,
+            read_timeout: self.read_timeout,
+        }
+        (reader, UpgradedWriter { duplex: duplex, write_timeout: write_timeout })
+    }
+}
+
+fn __take_leftover(leftover: &List<u8>, taken: &mut usize, buf: &mut List<u8>, max: usize): usize {
+    let available = leftover.len() - *taken
+    let n = if available < max { available } else { max }
+    let start = *taken
+    buf.extend_from_slice(leftover[start..start + n])
+    *taken = start + n
+    n
+}
+
+priv fn __until(timeout: Option<Duration>): Option<Instant> {
+    match timeout {
+        Option.Some(d) => Instant.now().checked_add(d),
+        Option.None => Option.None,
+    }
+}
+
+Upgraded : Read {
+    fn read(&mut self, buf: &mut List<u8>, max: usize): Result<usize, IoError> {
+        if self.taken < self.leftover.len() {
+            return Result.Ok(__take_leftover(&self.leftover, &mut self.taken, &mut *buf, max))
+        }
+        if self.fd < 0 {
+            // A TLS stream the program made: it has no descriptor to wait on, so its own timeout applies.
+            self.transport.set_read_timeout(self.read_timeout)
+            return self.transport.read(&mut *buf, max)
+        }
+        __read_some(
+            &mut self.transport,
+            self.fd,
+            &mut *buf,
+            max,
+            Duration.zero(),
+            __until(self.read_timeout),
+            self.signals.cut.get(),
+            self.signals.cut.get(),
+        )
+    }
+}
+
+Upgraded : Write {
+    fn write(&mut self, data: [u8]): Result<usize, IoError> {
+        self.transport.write_all(data)?
+        Result.Ok(data.len())
+    }
+
+    fn flush(&mut self): Result<(), IoError> {
+        Result.Ok(())
+    }
+}
+
+struct __Duplex {
+    io: Mutex<Transport>,
+    fd: i64,
+    secure: bool,
+    signals: __Signals,
+}
+
+/// The reading half of an upgraded connection.
+///
+/// ```
+/// use http
+/// fn drain(reader: &mut http.UpgradedReader): Result<usize, IoError> {
+///     let mut buf = List<u8>.new()
+///     reader.read(&mut buf, 4096)
+/// }
+/// ```
+struct UpgradedReader {
+    priv duplex: Shared<__Duplex>,
+    priv leftover: List<u8>,
+    priv taken: usize,
+    priv read_timeout: Option<Duration>,
+}
+
+/// The writing half of an upgraded connection. Clones write to the same connection; whole frames are kept apart by
+/// the caller.
+///
+/// ```
+/// use http
+/// fn greet(writer: &mut http.UpgradedWriter): Result<(), IoError> {
+///     writer.write_all("hi".as_bytes())
+/// }
+/// ```
+struct UpgradedWriter : Clone {
+    priv duplex: Shared<__Duplex>,
+    priv write_timeout: Option<Duration>,
+}
+
+UpgradedReader {
+    /// Sets how long one `read` may wait; `None` waits for ever.
+    ///
+    /// ```
+    /// use http
+    /// fn impatient(reader: &mut http.UpgradedReader) {
+    ///     reader.set_read_timeout(Option.Some(time.Duration.from_secs(5)))
+    /// }
+    /// ```
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout
+    }
+
+    /// Whether the server is shutting down.
+    ///
+    /// ```
+    /// use http
+    /// fn keep_going(reader: &http.UpgradedReader): bool {
+    ///     !reader.is_shutting_down()
+    /// }
+    /// ```
+    fn is_shutting_down(&self): bool {
+        self.duplex.get().signals.stop.get().load()
+    }
+}
+
+UpgradedReader : Read {
+    fn read(&mut self, buf: &mut List<u8>, max: usize): Result<usize, IoError> {
+        if self.taken < self.leftover.len() {
+            return Result.Ok(__take_leftover(&self.leftover, &mut self.taken, &mut *buf, max))
+        }
+        let deadline = __until(self.read_timeout)
+        let duplex = self.duplex.get()
+        let cut = duplex.signals.cut.get()
+        // A plain socket is waited for without holding the lock, so a writer is never held up. A TLS connection may
+        // hold decrypted bytes the socket no longer shows, so it is polled with short reads and sleeps.
+        let mut pause: u64 = 1
+        loop {
+            if !duplex.secure {
+                match __wait_readable(duplex.fd, Duration.zero(), deadline, cut, cut) {
+                    __Waited.Ready => {}
+                    __Waited.TimedOut => return Result.Err(__io_stop(IoErrorKind.TimedOut)),
+                    __Waited.Cancelled => return Result.Err(__io_stop(IoErrorKind.ConnectionAborted)),
+                }
+            }
+            let (outcome, scratch) = duplex.io.lock(|transport: &mut Transport| {
+                let mut scratch = List<u8>.new()
+                transport.set_read_timeout(Option.Some(Duration.from_millis(1)))
+                let outcome = transport.read(&mut scratch, max)
+                (outcome, scratch)
+            })
+            match outcome {
+                Result.Ok(n) => {
+                    buf.extend_from_slice(scratch.as_slice())
+                    return Result.Ok(n)
+                }
+                Result.Err(failure) => {
+                    if failure.kind() != IoErrorKind.TimedOut {
+                        return Result.Err(failure)
+                    }
+                }
+            }
+            if duplex.secure {
+                if cut.load() {
+                    return Result.Err(__io_stop(IoErrorKind.ConnectionAborted))
+                }
+                if let Option.Some(end) = deadline {
+                    if Instant.now() >= end {
+                        return Result.Err(__io_stop(IoErrorKind.TimedOut))
+                    }
+                }
+                sleep(Duration.from_millis(pause))
+                if pause < 10 {
+                    pause = pause + 1
+                }
+            }
+        }
+    }
+}
+
+UpgradedWriter : Write {
+    fn write(&mut self, data: [u8]): Result<usize, IoError> {
+        let duplex = self.duplex.get()
+        let timeout = self.write_timeout
+        if duplex.secure {
+            duplex.io.lock(|transport: &mut Transport| {
+                transport.set_write_timeout(timeout)
+                transport.write_all(data)
+            })?
+            return Result.Ok(data.len())
+        }
+        // Only a socket with room is written to, so the lock is never held while waiting.
+        let deadline = __until(timeout)
+        let cut = duplex.signals.cut.get()
+        let mut pause: u64 = 1
+        loop {
+            if __socket_ready(duplex.fd, true) {
+                let sent = duplex.io.lock(|transport: &mut Transport| transport.__write_some(data))?
+                return Result.Ok(sent)
+            }
+            if cut.load() {
+                return Result.Err(__io_stop(IoErrorKind.ConnectionAborted))
+            }
+            if let Option.Some(end) = deadline {
+                if Instant.now() >= end {
+                    return Result.Err(__io_stop(IoErrorKind.TimedOut))
+                }
+            }
+            sleep(Duration.from_millis(pause))
+            if pause < 10 {
+                pause = pause + 1
+            }
+        }
+    }
+
+    fn flush(&mut self): Result<(), IoError> {
+        Result.Ok(())
+    }
+}

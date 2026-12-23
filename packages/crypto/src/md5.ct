@@ -1,7 +1,7 @@
 // MD5 (RFC 1321). BROKEN: collisions are cheap. Provided only for interoperability with old formats and protocols;
 // never use it to authenticate or fingerprint anything an attacker influences.
 
-priv const MD5_T: [u32; 64] = [
+priv static MD5_T: [u32; 64] = [
     0xd76aa478,
     0xe8c7b756,
     0x242070db,
@@ -68,7 +68,7 @@ priv const MD5_T: [u32; 64] = [
     0xeb86d391,
 ]
 
-priv const MD5_S: [u32; 64] = [
+priv static MD5_S: [u32; 64] = [
     7,
     12,
     17,

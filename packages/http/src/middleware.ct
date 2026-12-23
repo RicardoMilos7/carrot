@@ -1,5 +1,6 @@
 // Composable HTTP server middleware wrappers (spec/http-server.md, HS2, HS9; issue #316).
 
+priv use body.{BodyMode, RequestBody}
 priv use errors.{HttpError}
 priv use handler.{Handler, ServerRequest, ServerResponse}
 priv use method.{Method}
@@ -18,6 +19,17 @@ ErrorHandler<H> where H: Handler {
 }
 
 ErrorHandler<H> : Handler where H: Handler {
+    fn body_mode(&self, req: &ServerRequest): BodyMode {
+        self.inner.body_mode(req)
+    }
+
+    fn handle_body(&self, req: ServerRequest, body: &mut RequestBody): Result<ServerResponse, HttpError> {
+        match self.inner.handle_body(req, body) {
+            Result.Ok(resp) => Result.Ok(resp),
+            Result.Err(err) => Result.Ok(error_to_response(&err)),
+        }
+    }
+
     fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
         match self.inner.handle(req) {
             Result.Ok(resp) => Result.Ok(resp),
@@ -33,6 +45,7 @@ fn error_to_response(err: &HttpError): ServerResponse {
         HttpError.InvalidMethod(msg) => ServerResponse.error(400, msg.as_str()),
         HttpError.InvalidHeader(msg) => ServerResponse.error(400, msg.as_str()),
         HttpError.BadBody(msg) => ServerResponse.error(400, msg.as_str()),
+        HttpError.BodyTruncated => ServerResponse.error(400, "the request body ended early"),
         HttpError.BodyTooLarge { limit } => {
             ServerResponse.error(413, format("payload too large (limit: {} bytes)", limit).as_str())
         }
@@ -81,23 +94,29 @@ Cors<H> where H: Handler {
     }
 }
 
+Cors<H> where H: Handler {
+    priv fn allow(&self, resp: ServerResponse): ServerResponse {
+        resp
+            .with_header("Access-Control-Allow-Origin", self.allow_origin.as_str())
+            .with_header("Access-Control-Allow-Methods", self.allow_methods.as_str())
+            .with_header("Access-Control-Allow-Headers", self.allow_headers.as_str())
+    }
+}
+
 Cors<H> : Handler where H: Handler {
+    fn body_mode(&self, req: &ServerRequest): BodyMode {
+        self.inner.body_mode(req)
+    }
+
+    fn handle_body(&self, req: ServerRequest, body: &mut RequestBody): Result<ServerResponse, HttpError> {
+        Result.Ok(self.allow(self.inner.handle_body(req, body)?))
+    }
+
     fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
         if req.method == Method.Options {
-            let resp = ServerResponse
-                .empty(204)
-                .with_header("Access-Control-Allow-Origin", self.allow_origin.as_str())
-                .with_header("Access-Control-Allow-Methods", self.allow_methods.as_str())
-                .with_header("Access-Control-Allow-Headers", self.allow_headers.as_str())
-            return Result.Ok(resp)
+            return Result.Ok(self.allow(ServerResponse.empty(204)))
         }
-        let resp = self.inner.handle(req)?
-        Result.Ok(
-            resp
-                .with_header("Access-Control-Allow-Origin", self.allow_origin.as_str())
-                .with_header("Access-Control-Allow-Methods", self.allow_methods.as_str())
-                .with_header("Access-Control-Allow-Headers", self.allow_headers.as_str()),
-        )
+        Result.Ok(self.allow(self.inner.handle(req)?))
     }
 }
 
@@ -115,7 +134,32 @@ RequestLogger<H> where H: Handler {
     }
 }
 
+RequestLogger<H> where H: Handler {
+    priv fn record(&self, entry: String) {
+        self.sink.get().lock(|logs: &mut List<String>| { logs.push(entry) })
+    }
+}
+
 RequestLogger<H> : Handler where H: Handler {
+    fn body_mode(&self, req: &ServerRequest): BodyMode {
+        self.inner.body_mode(req)
+    }
+
+    fn handle_body(&self, req: ServerRequest, body: &mut RequestBody): Result<ServerResponse, HttpError> {
+        let line = format("{} {}", req.method.to_string(), req.path)
+        let result = self.inner.handle_body(req, body)
+        match result {
+            Result.Ok(resp) => {
+                self.record(format("{} {}", line, resp.status))
+                Result.Ok(resp)
+            }
+            Result.Err(err) => {
+                self.record(format("{} ERR", line))
+                Result.Err(err)
+            }
+        }
+    }
+
     fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
         let method_text = req.method.to_string()
         let path = req.path.clone()
@@ -150,6 +194,19 @@ Timeout<H> where H: Handler {
 }
 
 Timeout<H> : Handler where H: Handler {
+    fn body_mode(&self, req: &ServerRequest): BodyMode {
+        self.inner.body_mode(req)
+    }
+
+    fn handle_body(&self, req: ServerRequest, body: &mut RequestBody): Result<ServerResponse, HttpError> {
+        let started = Instant.now()
+        let resp = self.inner.handle_body(req, body)?
+        if started.elapsed() > self.limit {
+            return Result.Ok(ServerResponse.error(408, "request timeout"))
+        }
+        Result.Ok(resp)
+    }
+
     fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
         let started = Instant.now()
         let resp = self.inner.handle(req)?

@@ -1,0 +1,184 @@
+// Building the application (TN7, TN16, TN17) and the health endpoints.
+
+use std.fs
+use std.sync.Mutex
+use std.testing.TempDir
+use testing.TestClient
+
+use http
+
+use annotations.{get, routes, value}
+use app.App
+use appconfig.Profile
+use container.{Resolver, Service}
+use controller.Controller
+use cookies.Cookie
+use errors.Error
+use extract.State
+use request.Request
+use response.Response
+
+struct Greeter : Service {
+    #[value("greeting")] word: String,
+    times: u32,
+}
+
+struct Needs : Service {
+    repo: Shared<Mutex<i32>>,
+    count: Shared<u64>,
+}
+
+test "a service reads the configuration" {
+    let app = App
+        .new()
+        .set("greeting", "hej")
+        .service<Greeter>()
+        .get(
+            "/",
+            |g: State<Greeter>| { format("{}{}", g.value.get().word, g.value.get().times) },
+        )
+    TestClient.new(app).get("/").send().expect_text("hej0")
+}
+
+test "every missing dependency is listed with who asked" {
+    let app = App.new().service<Needs>().get("/", |_n: State<i16>| { String.new() })
+    let message = format("{}", app.build().unwrap_err())
+    assert(message.contains("field `repo`"), "{message}")?
+    assert(message.contains("field `count`"), "{message}")?
+    assert(message.contains("handler of `GET /`"), "{message}")?
+}
+
+test "a missing setting and an unreadable number are problems" {
+    let message = format("{}", App.new().service<Greeter>().build().unwrap_err())
+    assert(message.contains("`greeting` is not set"), "{message}")?
+    let message = format("{}", App.new().set("server.max_body_bytes", "big").build().unwrap_err())
+    assert(message.contains("server.max_body_bytes"), "{message}")?
+}
+
+test "health endpoints report failing checks" {
+    let client = TestClient.new(App.new().health_check("db", || { Result.Err("down".to_string()) }))
+    client.get("/health/live").send().expect_status(200)
+    client.get("/health/ready").send().expect_status(503).expect_contains("\"db\":\"down\"")
+    let off = TestClient.new(App.new().set("health.enabled", "false"))
+    off.get("/health/live").send().expect_status(404)
+}
+
+test "a server on a loopback socket answers and stops" {
+    let running = App.new().get("/", || { "over the socket".to_string() }).start("127.0.0.1:0").unwrap()
+    let url = format("http://{}/", running.address)
+    let mut response = http.Client.new().get(url.as_str()).unwrap()
+    assert_eq(response.status, 200)?
+    assert_eq(response.text().unwrap().as_str(), "over the socket")?
+    running.stop()
+}
+
+struct Store : Service {
+    #[value("store.name")] name: String,
+    #[value("store.size")] size: Option<u32>,
+}
+
+#[routes("/store")]
+struct StoreController : Controller {
+    store: Shared<Store>,
+    limit: Shared<u16>,
+}
+
+StoreController {
+    #[get("/")]
+    fn show(&self): String {
+        let store = self.store.get()
+        format("{} {} {}", store.name, store.size orelse 0, self.limit.get())
+    }
+}
+
+fn store_app(): App {
+    App.new().set("store.name", "nails").service<Store>().controller<StoreController>()
+}
+
+test "a controller's fields come from the container" {
+    let app = store_app().factory<u16>(|_r: &mut Resolver|: Option<Shared<u16>> { Option.Some(Shared.new(9)) })
+    TestClient.new(app).get("/store").send().expect_text("nails 0 9")
+    let message = format("{}", store_app().build().unwrap_err())
+    assert(message.contains("Shared<u16>"), "{}", message)?
+    assert(message.contains("StoreController"), "{}", message)?
+}
+
+test "a test replaces what the application provides" {
+    let app = store_app().provide<u16>(1).replace<u16>(2)
+    TestClient.new(app).get("/store").send().expect_text("nails 0 2")
+}
+
+test "`on_error` renders every rejection of the application" {
+    let app = App
+        .new()
+        .get("/n/:id", |id: u8| { format("{}", id) })
+        .on_error(
+            |_req: &Request, failed: &Error|: Response {
+                Response.text(format("{}:{}", failed.status.code, failed.code).as_str()).with_status(failed.status)
+            },
+        )
+    let client = TestClient.new(app)
+    client.get("/n/x").send().expect_status(404).expect_text("404:not_found")
+    client.get("/nothing").send().expect_status(404).expect_text("404:not_found")
+    client.post("/n/1").send().expect_status(405).expect_text("405:method_not_allowed")
+}
+
+test "the test client keeps cookies between requests" {
+    let app = App
+        .bare()
+        .get("/in", || { Response.text("in").with_cookie(&Cookie.new("sid", "42")) })
+        .get("/who", |req: &Request| { (req.cookie("sid") orelse "nobody").to_string() })
+    let client = TestClient.new(app)
+    client.get("/who").send().expect_text("nobody")
+    client.get("/in").send().expect_status(200)
+    assert_eq(client.cookie("sid"), Option.Some("42".to_string()))?
+    client.get("/who").send().expect_text("42")
+}
+
+test "configuration files of the profile override the base one, and code overrides both" {
+    let dir = TempDir.new()
+    let base = format("{}/turnip.toml", dir.path().to_string())
+    let over = format("{}/turnip.test.toml", dir.path().to_string())
+    fs.write(base.as_str(), "[store]\nname = \"base\"\nsize = 1\n".as_bytes()).unwrap()
+    fs.write(over.as_str(), "[store]\nsize = 2\n".as_bytes()).unwrap()
+    let app = || {
+        App
+            .new()
+            .config_dir(dir.path().to_string().as_str())
+            .profile(Profile.Test)
+            .provide<u16>(3)
+            .service<Store>()
+            .controller<StoreController>()
+    }
+    TestClient.new(app()).get("/store").send().expect_text("base 2 3")
+    TestClient.new(app().set("store.name", "code")).get("/store").send().expect_text("code 2 3")
+    fs.write(over.as_str(), "[store\n".as_bytes()).unwrap()
+    let message = format("{}", app().build().unwrap_err())
+    assert(message.contains("turnip"), "{}", message)?
+}
+
+test "`on_error` may leave an error to the usual answer, and a browser's 401 goes to the login page" {
+    let app = App
+        .new()
+        .login_redirect("/login")
+        .get("/me", || { Error.unauthorized("sign in") })
+        .on_error(
+            |_req: &Request, failed: &Error|: Option<Response> {
+                if failed.status.code == 404 {
+                    Option.Some(Response.text("gone").with_status(failed.status))
+                } else {
+                    Option.None
+                }
+            },
+        )
+    let client = TestClient.new(app)
+    client.get("/nothing").send().expect_status(404).expect_text("gone")
+    client.get("/me").header("Accept", "text/html").send().expect_status(303).expect_header("Location", "/login")
+    client.get("/me").send().expect_status(401)
+}
+
+test "a failing check's message stays inside a release application" {
+    let down: Fn(): Result<(), String> = || { Result.Err("cannot reach db.internal:5432".to_string()) }
+    let client = TestClient.new(App.new().profile(Profile.Release).health_check("db", down))
+    client.get("/health/ready").send().expect_status(503).expect_contains("\"db\":\"unavailable\"")
+}

@@ -1,0 +1,32 @@
+//@ compile-fail
+
+// A generic instance lists only the methods of the blocks that apply to it, and a body generic in `T` is checked for
+// each instance: a method that takes an argument cannot be called with none (spec/reflection.md, RFL23).
+
+struct Pair<T> {
+    a: T,
+}
+
+Pair<i32> {
+    fn double(&self): i32 {
+        self.a * 2
+    }
+}
+
+struct Game {}
+
+Game {
+    fn play(rounds: i32) {}
+}
+
+fn run<T>() {
+    for m in T.methods {
+        T.{m.name}() //~ E0004
+    }
+}
+
+fn main() {
+    let text = Pair<String> { a: String.from("a") }
+    text.{"double"}() //~ E0002
+    run<Game>()
+}

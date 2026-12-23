@@ -1,0 +1,503 @@
+// One request from the server to the answer (TN4, TN6, TN8): match once, read the body as the route says, run the
+// chain, and render errors. `Handler` implements `http.Handler`.
+
+use std.marker.{Send, Sync}
+use testing.{CsrfProbe}
+
+use http
+
+use app_state.{AppState, Table}
+use csrf.{csrf_token}
+use data_db.end_transaction
+use errors.Error
+use layer_cors.Cors
+use layers.{Chain, LayerCell, Next}
+use radix.Params
+use request.Request
+use response.{Response, accepts_json}
+use route_meta.Endpoint
+use statuses.Status
+
+priv enum Found {
+    Route { route: usize, params: Params },
+    Options(String),
+    NotAllowed(String),
+    Redirect(String),
+    BadPath,
+    NotFound,
+    // The body is over the route's limit; the application's layers still answer it.
+    TooLarge(u64),
+    Preflight(usize),
+}
+
+/// Decodes the escapes of a path, except `%2F`, which stays so that a value never gains a separator. `None` when the
+/// result is not UTF-8 or contains NUL.
+///
+/// ```
+/// assert_eq(turnip.dispatch.decode_path("/a%20b/%2F").unwrap().as_str(), "/a b/%2F")
+/// assert(turnip.dispatch.decode_path("/%ff").is_none())
+/// ```
+fn decode_path(path: str): Option<String> {
+    let bytes = path.as_bytes()
+    let mut out = List<u8>.with_capacity(bytes.len())
+    let mut i: usize = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 37 && i + 2 < bytes.len() {
+            let high = hex(bytes[i + 1])
+            let low = hex(bytes[i + 2])
+            if high < 16 && low < 16 {
+                let value = high * 16 + low
+                if value == 0 {
+                    return Option.None
+                }
+                if value == 47 {
+                    out.push(37)
+                    out.push(50)
+                    out.push(70)
+                } else {
+                    out.push(value)
+                }
+                i = i + 3
+                continue
+            }
+        }
+        out.push(b)
+        i = i + 1
+    }
+    String.from_utf8(out).ok()
+}
+
+priv fn hex(b: u8): u8 {
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else {
+        255
+    }
+}
+
+/// The application as `http.Handler`.
+///
+/// ```
+/// use http
+/// let app = turnip.App.new().get("/", || { "x".to_string() })
+/// let handler = app.build().unwrap()
+/// assert(implements<turnip.Handler, http.Handler>())
+/// ```
+struct Handler {
+    state: Shared<AppState>,
+}
+
+unsafe Handler : Send {}
+unsafe Handler : Sync {}
+
+priv fn find_in(table: &Table, method: &http.Method, path: str, params: &mut Params): Option<usize> {
+    match table.find(method, path, params) {
+        Option.Some(route) => Option.Some(route as usize),
+        Option.None => {
+            // `HEAD` runs the `GET` route when there is no `HEAD` route.
+            if *method == http.Method.Head {
+                match table.find(&http.Method.Get, path, params) {
+                    Option.Some(route) => return Option.Some(route as usize),
+                    Option.None => {}
+                }
+            }
+            Option.None
+        }
+    }
+}
+
+priv fn preflight_route(state: &AppState, req: &Request, path: str): Option<usize> {
+    let wanted = req.header("Access-Control-Request-Method") orelse ""
+    let Result.Ok(method) = http.Method.parse(wanted) else {
+        return Option.None
+    }
+    let mut params = Params.new()
+    for i in 0..state.tables.len() {
+        let table = &state.tables[i]
+        if i == 0 || host_matches(table.host.as_str(), req.host()) {
+            if let Option.Some(route) = find_in(table, &method, path, &mut params) {
+                if state.routes[route].def.meta.facts.contains<Cors>() {
+                    return Option.Some(route)
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn find(state: &AppState, req: &Request, path: str): Found {
+    let mut params = Params.new()
+    let method = req.method()
+    let host = if state.tables.len() > 1 { req.host() } else { "" }
+    let mut allowed = String.new()
+    // A table of the request's host comes first, then the routes of every host.
+    for i in 1..state.tables.len() {
+        let table = &state.tables[i]
+        if host_matches(table.host.as_str(), host) {
+            if let Option.Some(route) = find_in(table, method, path, &mut params) {
+                return Found.Route { route, params }
+            }
+            allowed = table.allow(path)
+        }
+    }
+    let table = &state.tables[0]
+    if let Option.Some(route) = find_in(table, method, path, &mut params) {
+        return Found.Route { route, params }
+    }
+    if allowed.len() == 0 {
+        allowed = table.allow(path)
+    }
+    if allowed.len() > 0 {
+        // A preflight for a route with `#[cors]` is answered by that route's policy.
+        if *method == http.Method.Options {
+            if let Option.Some(route) = preflight_route(state, req, path) {
+                return Found.Preflight(route)
+            }
+        }
+        return if *method == http.Method.Options { Found.Options(allowed) } else { Found.NotAllowed(allowed) }
+    }
+    Found.NotFound
+}
+
+/// Whether a request's host is the one a table answers for.
+///
+/// ```
+/// assert(turnip.dispatch.host_matches("*.example.com", "a.Example.com"))
+/// assert(!turnip.dispatch.host_matches("*.example.com", "example.com"))
+/// ```
+fn host_matches(pattern: str, host: str): bool {
+    if pattern.starts_with("*.") {
+        let suffix = pattern[1..pattern.len()]
+        return host.len() > suffix.len()
+            && (host.get(host.len() - suffix.len(), host.len()) orelse "").eq_ignore_ascii_case(suffix)
+    }
+    pattern.eq_ignore_ascii_case(host)
+}
+
+// The path with its trailing slash added or removed.
+priv fn toggled(path: str): String {
+    if path.ends_with("/") {
+        path[0..path.len() - 1].to_string()
+    } else {
+        format("{}/", path)
+    }
+}
+
+priv fn locate(state: &AppState, req: &Request): (Found, Option<String>) {
+    let raw = req.path()
+    if !raw.contains("%") {
+        return search(state, req, raw)
+    }
+    match decode_path(raw) {
+        Option.Some(decoded) => {
+            let (found, replaced) = search(state, req, decoded.as_str())
+            (found, if replaced.is_some() { replaced } else { Option.Some(decoded) })
+        }
+        Option.None => (Found.BadPath, Option.None),
+    }
+}
+
+// Looks `path` up; the second value is the path to use instead of it, after an ignored trailing slash.
+priv fn search(state: &AppState, req: &Request, path: str): (Found, Option<String>) {
+    let found = find(state, req, path)
+    match found {
+        Found.NotFound => {}
+        // lint: allow(else_on_local_enum)
+        else => return (found, Option.None),
+    }
+    if path.len() <= 1 || state.trailing_slash == app_state.TrailingSlash.Strict {
+        return (Found.NotFound, Option.None)
+    }
+    let other = toggled(path)
+    match find(state, req, other.as_str()) {
+        Found.Route { route, params } => {
+            if state.trailing_slash == app_state.TrailingSlash.Ignore {
+                return (Found.Route { route, params }, Option.Some(other))
+            }
+            // `//host` would be a protocol-relative URL, so such a path is never redirected.
+            let raw_other = toggled(req.path())
+            if !raw_other.starts_with("//") {
+                let target = match req.query_string() {
+                    Option.Some(q) => format("{}?{}", raw_other, q),
+                    Option.None => raw_other,
+                }
+                return (Found.Redirect(target), Option.None)
+            }
+        }
+        // lint: allow(else_on_local_enum)
+        else => {}
+    }
+    (Found.NotFound, Option.None)
+}
+
+priv fn not_found(): Endpoint {
+    Endpoint.respond(|_req: &Request|: Response { Response.from_error(Error.not_found("no such resource")) })
+}
+
+// Runs the matched route (or the answer for an unmatched request) inside the layers.
+priv fn run(state: &AppState, req: &mut Request, found: Found, normalized: Option<String>): Response {
+    // The request of `TestClient.csrf` matches no route: it is answered inside the application's layers.
+    let probe = req.get<CsrfProbe>().is_some()
+    let found = if probe { Found.NotFound } else { found }
+    match found {
+        Found.Route { route, params } => {
+            req.__matched(Option.Some(route), params, normalized)
+            let entry = &state.routes[route]
+            let mut response = match entry.chain {
+                Option.Some(chain) => Next.start(chain.clone()).run(req),
+                Option.None => entry.def.endpoint.run(&*req),
+            }
+            let status = entry.def.meta.status
+            if status != 200 && response.status().code == 200 && response.failure().is_none() {
+                response.set_status(Status { code: status })
+            }
+            response
+        }
+        // lint: allow(else_on_local_enum)
+        else => {
+            let endpoint = match found {
+                Found.Options(allow) => {
+                    Endpoint.respond(|_req: &Request|: Response {
+                        Response.new(Status.NO_CONTENT).with_header("Allow", allow.as_str())
+                    })
+                }
+                Found.NotAllowed(allow) => Endpoint.respond(|_req: &Request|: Response {
+                    Response.from_error(
+                        Error
+                            .new(Status.METHOD_NOT_ALLOWED, "method_not_allowed", "Method Not Allowed")
+                            .with_header("Allow", allow.as_str()),
+                    )
+                }),
+                Found.Redirect(target) => Endpoint.respond(|_req: &Request|: Response {
+                    Response.new(Status.PERMANENT_REDIRECT).with_header("Location", target.as_str())
+                }),
+                Found.BadPath => Endpoint.respond(|_req: &Request|: Response {
+                    Response.from_error(Error.bad_request("the path is not valid"))
+                }),
+                Found.NotFound if probe => Endpoint.respond(
+                    |req: &Request|: Response { Response.text((csrf_token(req) orelse String.new()).as_str()) },
+                ),
+                Found.NotFound => match state.fallback {
+                    Option.Some(fallback) => {
+                        let fallback = fallback.clone()
+                        Endpoint.respond(|req: &Request|: Response { fallback.get().run(req) })
+                    }
+                    Option.None => not_found(),
+                }
+                Found.TooLarge(limit) => Endpoint.respond(|_req: &Request|: Response { too_large(limit) }),
+                Found.Preflight(route) => {
+                    let policy = state.routes[route].def.meta.facts.get<Cors>()
+                    Endpoint.respond(|req: &Request|: Response {
+                        match policy.clone() {
+                            Option.Some(cors) => cors.preflight(req),
+                            Option.None => Response.new(Status.NO_CONTENT),
+                        }
+                    })
+                }
+                Found.Route { route: _, params: _ } => not_found(),
+            }
+            if state.layers.len() == 0 {
+                return endpoint.run(&*req)
+            }
+            let mut layers = List<Shared<LayerCell>>.new()
+            for l in state.layers.iter() {
+                layers.push(l.clone())
+            }
+            Next.start(Shared.new(Chain { layers, endpoint })).run(req)
+        }
+    }
+}
+
+// The last step: render an error for the client, negotiate, and log a 5xx.
+priv fn finish(state: &AppState, req: &Request, response: Response): http.ServerResponse {
+    let mut response = response.__settle(req)
+    if response.negotiated && response.failure().is_none() {
+        if !accepts_json(req.header("Accept") orelse "") {
+            response = Response.from_error(
+                Error
+                    .new(Status.NOT_ACCEPTABLE, "not_acceptable", "Not Acceptable")
+                    .with_detail("this resource is available as application/json"),
+            )
+        }
+    }
+    // Whatever can turn the answer into an error has run, so the transaction of a `Tx` ends here (TN20).
+    response = end_transaction(req, response)
+    if response.failure().is_some() {
+        response = render_error(state, req, response)
+    }
+    response.into_http()
+}
+
+priv fn render_error(state: &AppState, req: &Request, response: Response): Response {
+    let mut response = response
+    if response.failure().is_none() {
+        return response
+    }
+    let failed = (*response.failure().unwrap()).clone()
+    let request_id = req.header("X-Request-Id") orelse ""
+    if failed.status.is_server_error() {
+        let cause = failed.cause.clone() orelse failed.detail.clone()
+        eprintln(
+            "error: {} {} -> {}: {}{}",
+            req.method().to_text(),
+            req.path(),
+            failed.status.code,
+            cause,
+            if request_id.len() > 0 { format(" (request {})", request_id) } else { String.new() },
+        )
+    }
+    if let Option.Some(hook) = state.on_error {
+        if let Option.Some(answer) = (hook.call)(req, &failed) {
+            return answer
+        }
+    }
+    let mut login = String.new()
+    if failed.status.code == 401 && req.prefers_html() {
+        if let Option.Some(path) = state.login_page {
+            login = path.clone()
+        }
+    }
+    if login.len() > 0 {
+        response.set_status(Status.SEE_OTHER)
+        response.set_header("Location", login.as_str())
+        response.set_body(http.ServerBody.from_text(""))
+    } else if req.prefers_html() {
+        let page = failed.problem_html(state.dev, request_id)
+        response.set_body(http.ServerBody.from_text(page.as_str()))
+        response.set_header("Content-Type", "text/html; charset=utf-8")
+    } else if state.dev || request_id.len() > 0 {
+        let body = failed.problem_json(state.dev, request_id)
+        response.set_body(http.ServerBody.from_text(body.as_str()))
+    }
+    response
+}
+
+priv fn too_large(limit: u64): Response {
+    Response.from_error(
+        Error
+            .new(Status.PAYLOAD_TOO_LARGE, "body_too_large", "Payload Too Large")
+            .with_detail(format("the body is larger than {} bytes", limit).as_str()),
+    )
+}
+
+priv fn has_body(req: &http.ServerRequest): bool {
+    req.header_view("Content-Length").is_some() || req.header_view("Transfer-Encoding").is_some()
+}
+
+Handler {
+    /// Answers one request whose body, if any, is in `req.body`: what the server calls, and `TestClient`.
+    ///
+    /// ```
+    /// use http
+    /// let handler = turnip.App.new().get("/", || { "x".to_string() }).build().unwrap()
+    /// let head = http.RequestHead { method: http.Method.Get, target: "/".to_string(), minor: 1, headers: http.Headers.new() }
+    /// let raw = http.ServerRequest.from_head(head, List<u8>.new(), "127.0.0.1:1")
+    /// assert_eq(handler.dispatch(raw).status, 200)
+    /// ```
+    fn dispatch(&self, raw: http.ServerRequest): http.ServerResponse {
+        let mut req = Request.__new(raw, self.state.clone())
+        self.answer(&mut req)
+    }
+
+    /// `dispatch` after `steps` have changed the request: how `TestClient.acting_as` signs a user in.
+    ///
+    /// ```
+    /// use http
+    /// let app = turnip.App.new().build().unwrap()
+    /// let head = http.RequestHead { method: http.Method.Get, target: "/".to_string(), minor: 1, headers: http.Headers.new() }
+    /// let raw = http.ServerRequest.from_head(head, List<u8>.new(), "127.0.0.1:0")
+    /// assert_eq(app.dispatch_prepared(raw, &List<Fn(&mut turnip.Request)>.new()).status, 404)
+    /// ```
+    fn dispatch_prepared(&self, raw: http.ServerRequest, steps: &List<Fn(&mut Request)>): http.ServerResponse {
+        let mut req = Request.__new(raw, self.state.clone())
+        for step in steps.iter() {
+            step(&mut req)
+        }
+        self.answer(&mut req)
+    }
+
+    priv fn answer(&self, req: &mut Request): http.ServerResponse {
+        let state = self.state.get()
+        let (found, normalized) = locate(state, &*req)
+        let limit = limit_of(state, &found)
+        let size = req.body().len() as u64
+        if size > limit {
+            let response = run(state, req, Found.TooLarge(limit), Option.None)
+            return finish(state, &*req, response)
+        }
+        let response = run(state, req, found, normalized)
+        finish(state, &*req, response)
+    }
+
+    /// `dispatch` for a body still on the connection: matched once, then read (or left to the handler) as the route
+    /// says.
+    ///
+    /// ```
+    /// assert(turnip.App.new().build().unwrap().state.get().routes.len() >= 1)
+    /// ```
+    fn dispatch_body(&self, raw: http.ServerRequest, body: &mut http.RequestBody): http.ServerResponse {
+        let state = self.state.get()
+        let mut req = Request.__new(raw, self.state.clone())
+        let (found, normalized) = locate(state, &req)
+        let limit = limit_of(state, &found)
+        if let Option.Some(length) = body.content_length() {
+            if length > limit {
+                let response = run(state, &mut req, Found.TooLarge(limit), Option.None)
+                return finish(state, &req, response)
+            }
+        }
+        body.set_limit(limit)
+        let streamed = match found {
+            Found.Route { route, params: _ } => state.routes[route].def.policy.streamed,
+            // lint: allow(else_on_local_enum)
+            else => false,
+        }
+        if streamed {
+            req.__stream(unsafe { body as CPtr<http.RequestBody> })
+        } else {
+            match body.read_all() {
+                Result.Ok(bytes) => req.__set_body(bytes),
+                Result.Err(e) => return finish(state, &req, Response.from_error(Error.from(e))),
+            }
+        }
+        let response = run(state, &mut req, found, normalized)
+        finish(state, &req, response)
+    }
+}
+
+priv fn limit_of(state: &AppState, found: &Found): u64 {
+    match *found {
+        Found.Route { route, params: _ } => state.routes[route].def.policy.limit orelse state.max_body,
+        // lint: allow(else_on_local_enum)
+        else => state.max_body,
+    }
+}
+
+Handler : http.Handler {
+    fn handle(&self, req: http.ServerRequest): Result<http.ServerResponse, http.HttpError> {
+        Result.Ok(self.dispatch(req))
+    }
+
+    // Only a request with a body needs the route before it is read, and then `handle_body` does the one match.
+    fn body_mode(&self, req: &http.ServerRequest): http.BodyMode {
+        let state = self.state.get()
+        if state.custom_bodies && has_body(req) {
+            http.BodyMode.Streamed(state.max_body_of_all)
+        } else {
+            http.BodyMode.BufferedLimit(state.max_body as usize)
+        }
+    }
+
+    fn handle_body(
+        &self,
+        req: http.ServerRequest,
+        body: &mut http.RequestBody,
+    ): Result<http.ServerResponse, http.HttpError> {
+        Result.Ok(self.dispatch_body(req, body))
+    }
+}

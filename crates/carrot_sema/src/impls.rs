@@ -1235,7 +1235,7 @@ impl<'t> Sema<'t> {
             return;
         }
         for other in imp.methods.iter().filter(|x| x.name.name != method) {
-            self.add_method(key, self_ty, other, module, &MethodScope::plain(), false, diags);
+            self.add_method(key, self_ty, other, module, &MethodScope::plain(), false, false, diags);
         }
         let label = format!("{self_ty}.{method}<{source}>");
         let func = self.push_method(self_ty, m, module, &MethodScope::plain(), label, diags);
@@ -1474,8 +1474,10 @@ impl<'t> Sema<'t> {
             && iface.is_none()
             && !scope.symbolic
             && !self.globals.packages[self.globals.package_of(module)].is_root;
+        // What `Type.methods` lists: the methods of the type's own blocks (`spec/reflection.md`, RFL23).
+        let inherent = imp.interface.is_none();
         for m in &imp.methods {
-            self.add_method(key, self_ty, m, module, &scope, defer, diags);
+            self.add_method(key, self_ty, m, module, &scope, defer, inherent, diags);
         }
         let Some((iface, args)) = iface else { return };
         // Symbolic calls go through bounds. Iteration defaults are also on demand: eagerly adding
@@ -1581,7 +1583,7 @@ impl<'t> Sema<'t> {
         let scope = MethodScope { subst: &subst, bounds: &bounds, free: &[], symbolic: false, check_body };
         for method in &interface.methods {
             if method.has_body && !imp.methods.iter().any(|m| m.name.name == method.decl.name.name) {
-                self.add_method(key, self_ty, &method.decl, iface_module, &scope, false, diags);
+                self.add_method(key, self_ty, &method.decl, iface_module, &scope, false, false, diags);
             }
         }
     }
@@ -1595,6 +1597,7 @@ impl<'t> Sema<'t> {
         module: usize,
         scope: &MethodScope,
         defer: bool,
+        inherent: bool,
         diags: &mut Diagnostics,
     ) {
         // `Type.name`, `.size`, `.align`, `.fields`, and `.variants` are the reflection members, so a function
@@ -1630,6 +1633,7 @@ impl<'t> Sema<'t> {
             func: Func::Deferred(self.deferred_srcs.len()),
             is_priv: decl.is_priv,
             is_const: decl.is_const,
+            is_inherent: inherent,
             span: decl.name.span,
             package: self.globals.package_of(module),
         };

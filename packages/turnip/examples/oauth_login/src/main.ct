@@ -1,0 +1,250 @@
+// "Sign in with ..." by OpenID Connect: the authorization code flow with `state`, `nonce`, and PKCE, a session, and a
+// protected page. A mock provider in `provider.ct` makes it run with no account anywhere.
+// Run it from this folder (`carrot run .`) and open http://127.0.0.1:8080/login.
+
+use oauth
+use turnip.{
+    App,
+    AppConfig,
+    Auth,
+    Authenticate,
+    Controller,
+    Error,
+    Identity,
+    Json,
+    MemorySessionStore,
+    OAuthLogin,
+    Profile,
+    Redirect,
+    Request,
+    Resolver,
+    Session,
+    SessionGuard,
+    SessionLayer,
+    Settings,
+    TestClient,
+    authenticated,
+    get,
+    login,
+    logout,
+    post,
+    routes,
+    settings,
+}
+use turnip.Running
+
+use provider.provider
+
+/// The `[oauth]` table of `turnip.toml`, or `TURNIP_OAUTH__*`.
+#[settings("oauth")]
+struct OAuthSettings : Deserialize, Settings {
+    issuer: String,
+    client_id: String,
+    client_secret: String,
+    redirect_uri: String,
+}
+
+struct Me : Serialize {
+    id: String,
+    name: String,
+}
+
+#[routes("/")]
+struct SignInPages : Controller {
+    oauth: Shared<OAuthLogin>,
+}
+
+SignInPages {
+    #[get("/")]
+    fn home(&self, who: Option<Auth<Identity>>): String {
+        match who {
+            Option.Some(found) => format("Signed in as {}.\n", found.user.id),
+            Option.None => "Not signed in. Open /login.\n".to_string(),
+        }
+    }
+
+    /// `?back=/path` returns there afterwards; only a path of this application is accepted.
+    #[get("/login")]
+    fn start(&self, session: Session, back: Option<String>): Result<Redirect, Error> {
+        let back = back orelse "/me".to_string()
+        self.oauth.get().start(&session, back.as_str())
+    }
+
+    #[get("/callback")]
+    fn callback(&self, session: Session, req: &Request): Result<Redirect, Error> {
+        let (claims, back) = self.oauth.get().finish(req, &session)?
+        // The provider vouched for `sub`; rotate the session before trusting it.
+        login(req, &Identity.new(claims.sub.as_str()))
+        session.set("name", &(claims.name orelse claims.sub.clone()))
+        Result.Ok(Redirect.to(back.as_str()))
+    }
+
+    #[get("/me"), authenticated]
+    fn me(&self, who: Auth<Identity>, session: Session): Json<Me> {
+        let name = session.get<String>("name") orelse who.user.id.clone()
+        Json(Me { id: who.user.id.clone(), name })
+    }
+
+    #[post("/logout")]
+    fn sign_out(&self, req: &Request): Redirect {
+        logout(req)
+        Redirect.to("/")
+    }
+}
+
+// Discovers the provider when the application is built, so a wrong address stops the start, not the first visitor.
+fn connect(resolver: &mut Resolver): Option<Shared<OAuthLogin>> {
+    let settings = resolver.require<OAuthSettings>("OAuthLogin")?
+    let found = settings.get()
+    if resolver.config.get().profile == Profile.Release && found.client_secret.starts_with("dev-only-") {
+        resolver.problems.push(
+            "`oauth.client_secret` is a development value; set TURNIP_OAUTH__CLIENT_SECRET".to_string(),
+        )
+        return Option.None
+    }
+    let discovered = oauth.OidcClient.discover(
+        found.issuer.as_str(),
+        found.client_id.as_str(),
+        Option.Some(found.client_secret.as_str()),
+        Option.Some(found.redirect_uri.as_str()),
+    )
+    match discovered {
+        Result.Ok(client) => Option.Some(Shared.new(OAuthLogin.new(client))),
+        Result.Err(why) => {
+            resolver.problems.push(format("`oauth.issuer`: {}", why))
+            Option.None
+        }
+    }
+}
+
+fn signed_in(id: str): Option<Identity> {
+    Option.Some(Identity.new(id))
+}
+
+fn app(): App {
+    App
+        .new()
+        .layer(SessionLayer.new(MemorySessionStore.new(10000)))
+        .layer(Authenticate.new().guard<Identity, SessionGuard<Identity>>(SessionGuard<Identity>.new(signed_in)))
+        .factory<OAuthLogin>(connect)
+        .controller<SignInPages>()
+}
+
+// The mock provider listens where `oauth.issuer` points, when that is a port of this machine.
+fn start_mock(config: &AppConfig): Result<Option<Running>> {
+    let issuer = config.get("oauth.issuer") orelse String.new()
+    let Option.Some(address) = issuer.strip_prefix("http://127.0.0.1:") else {
+        return Result.Ok(Option.None)
+    }
+    let client_id = config.get("oauth.client_id") orelse String.new()
+    let secret = config.get("oauth.client_secret") orelse String.new()
+    let redirect = config.get("oauth.redirect_uri") orelse String.new()
+    let listen = format("127.0.0.1:{}", address)
+    let mock = provider(client_id.as_str(), secret.as_str(), redirect.as_str()).start(listen.as_str())?
+    Result.Ok(Option.Some(mock))
+}
+
+fn main(): Result<()> {
+    let config = AppConfig.load(".", Option.None)
+    // Outside the release profile the mock provider runs next to the application.
+    let mock: Option<Running> = if config.profile == Profile.Release { Option.None } else { start_mock(&config)? }
+    let served = app().run()
+    if let Option.Some(running) = mock {
+        running.stop()
+    }
+    served
+}
+
+// ----- tests -------------------------------------------------------------------------------------------------------
+
+use http
+
+const CALLBACK: str = "http://app.test/callback"
+
+// The tests run in an empty folder, without `turnip.toml`, so they give every setting.
+fn configured(app: App, issuer: str): App {
+    app
+        .set("oauth.issuer", issuer)
+        .set("oauth.client_id", "example")
+        .set("oauth.client_secret", "dev-only-client-secret")
+        .set("oauth.redirect_uri", CALLBACK)
+}
+
+// The mock provider on a free loopback port, and the application pointed at it. No network is used.
+fn start(): (Running, TestClient) {
+    let mock = provider("example", "dev-only-client-secret", CALLBACK).start("127.0.0.1:0").unwrap()
+    let issuer = format("http://{}", mock.address)
+    let client = TestClient.new(configured(app(), issuer.as_str()))
+    (mock, client)
+}
+
+// What a browser does at the provider: it follows the authorization address and gets sent back. Returns the path of
+// the callback at the application.
+fn approve(address: str): String {
+    let mut browser = http.Client.new()
+    browser.follow_redirects = false
+    let answer = browser.get(address).unwrap()
+    let to = answer.header("Location").expect("the provider redirects back")
+    let after = to.strip_prefix("http://app.test").expect("to this application")
+    after.to_string()
+}
+
+// The provider address `/login` sends the browser to.
+fn started(client: &TestClient): String {
+    let answer = client.get("/login").send().expect_status(303)
+    answer.header("Location").expect("a redirect").to_string()
+}
+
+test "sign in, see the protected page, and sign out" {
+    let (mock, client) = start()
+    let _ = client.get("/me").send().expect_status(401)
+    let address = started(&client)
+    for wanted in ["code_challenge_method=S256", "state=", "nonce=", "scope=openid"] {
+        assert(address.contains(wanted))?
+    }
+    let callback = approve(address.as_str())
+    let _ = client.get(callback.as_str()).send().expect_status(303).expect_header("Location", "/me")
+    let _ = client.get("/me").send().expect_status(200).expect_contains("Ada Lovelace")
+    let _ = client.post("/logout").send().expect_status(403)
+    mock.stop()
+}
+
+test "a callback works once" {
+    let (mock, client) = start()
+    let callback = approve(started(&client).as_str())
+    let _ = client.get(callback.as_str()).send().expect_status(303)
+    let _ = client.get(callback.as_str()).send().expect_status(401)
+    mock.stop()
+}
+
+test "a changed state, nonce, or PKCE challenge is refused" {
+    let (mock, client) = start()
+    // The callback's `state` is not the one kept in the session.
+    let callback = approve(started(&client).as_str())
+    let forged = format("{}x", callback)
+    let _ = client.get(forged.as_str()).send().expect_status(401).expect_contains("state")
+    // The provider signs a token with another `nonce`.
+    let other = started(&client).replace("&nonce=", "&nonce=other")
+    let _ = client.get(approve(other.as_str()).as_str()).send().expect_status(401).expect_contains("ID token")
+    // The provider was told another challenge, so the verifier does not match.
+    let weak = started(&client).replace("&code_challenge=", "&code_challenge=x")
+    let _ = client.get(approve(weak.as_str()).as_str()).send().expect_status(401).expect_contains("exchanged")
+    let _ = client.get("/me").send().expect_status(401)
+    mock.stop()
+}
+
+test "back must be a path of this application" {
+    let (mock, client) = start()
+    let answer = client.get("/login?back=https%3A%2F%2Fevil.example%2F").send()
+    let callback = approve(answer.header("Location").expect("a redirect"))
+    let _ = client.get(callback.as_str()).send().expect_header("Location", "/")
+    mock.stop()
+}
+
+test "the release profile refuses the development secret" {
+    let mock = provider("example", "dev-only-client-secret", CALLBACK).start("127.0.0.1:0").unwrap()
+    let issuer = format("http://{}", mock.address)
+    let built = configured(app().profile(Profile.Release), issuer.as_str()).build()
+    assert(format("{}", built.err().expect("refused")).contains("development value"))?
+    mock.stop()
+}

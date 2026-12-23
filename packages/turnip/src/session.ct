@@ -1,0 +1,666 @@
+// Sessions (TN11): lazy, typed values kept in a store, named by a cookie. A request that does not touch its session
+// costs no store access and sets no cookie.
+//
+// Concurrent requests of one session: each request sends the keys it set and removed, and the store applies them to the
+// record as it is then, so two requests that change different keys both keep their changes, and for one key the later
+// save wins. A request that finishes after the session was destroyed (a logout) does not bring it back.
+
+use std.serialize.{Deserialize, Serialize}
+use std.sync.Mutex
+
+use json
+
+use clock.Clock
+use cookies.Cookie
+use csrf
+use errors.Error
+use extract.FromRequest
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+use statuses.Status
+
+/// What a store keeps for one session: the values as JSON text, and when it was made and last used (seconds).
+///
+/// ```
+/// let r = turnip.SessionRecord.new(10)
+/// assert_eq(r.created, 10)
+/// ```
+struct SessionRecord : Clone, Serialize, Deserialize {
+    data: Map<String, String>,
+    created: i64,
+    seen: i64,
+}
+
+SessionRecord {
+    /// An empty record made now.
+    ///
+    /// ```
+    /// assert_eq(turnip.SessionRecord.new(5).data.len(), 0)
+    /// ```
+    fn new(now: i64): SessionRecord {
+        SessionRecord { data: Map<String, String>.new(), created: now, seen: now }
+    }
+}
+
+/// What one request changed.
+///
+/// ```
+/// let mut changes = turnip.SessionChanges.new()
+/// assert(changes.is_empty())
+/// changes.set.insert("a".to_string(), "1".to_string())
+/// let mut record = turnip.SessionRecord.new(0)
+/// changes.apply(&mut record)
+/// assert_eq(record.data.len(), 1)
+/// ```
+struct SessionChanges : Clone {
+    set: Map<String, String>,
+    removed: List<String>,
+    // Every earlier value is dropped first.
+    cleared: bool,
+}
+
+SessionChanges {
+    /// No change.
+    ///
+    /// ```
+    /// assert(turnip.SessionChanges.new().is_empty())
+    /// ```
+    fn new(): SessionChanges {
+        SessionChanges { set: Map<String, String>.new(), removed: List<String>.new(), cleared: false }
+    }
+
+    /// Whether nothing changed.
+    ///
+    /// ```
+    /// assert(turnip.SessionChanges.new().is_empty())
+    /// ```
+    fn is_empty(&self): bool {
+        self.set.len() == 0 && self.removed.len() == 0 && !self.cleared
+    }
+
+    /// Applies the changes to a record.
+    ///
+    /// ```
+    /// let mut c = turnip.SessionChanges.new()
+    /// c.cleared = true
+    /// let mut r = turnip.SessionRecord.new(0)
+    /// r.data.insert("x".to_string(), "1".to_string())
+    /// c.apply(&mut r)
+    /// assert_eq(r.data.len(), 0)
+    /// ```
+    fn apply(&self, record: &mut SessionRecord) {
+        if self.cleared {
+            record.data = Map<String, String>.new()
+        }
+        for key in self.removed.iter() {
+            let _ = record.data.remove(&key.clone())
+        }
+        for (key, value) in self.set.iter() {
+            record.data.insert((*key).clone(), (*value).clone())
+        }
+    }
+}
+
+/// Where sessions live. A token is what the cookie holds; a server store keeps only its hash. `ttl` is in seconds.
+/// `update` must not create a session that is gone: it returns `None` then.
+///
+/// ```
+/// let store = turnip.MemorySessionStore.new(10)
+/// let token = store.create(&turnip.SessionRecord.new(0), 60).unwrap()
+/// assert(store.load(token.as_str()).unwrap().is_some())
+/// ```
+interface SessionStore {
+    fn load(&self, token: str): Result<Option<SessionRecord>, String>
+    fn create(&self, record: &SessionRecord, ttl: i64): Result<String, String>
+    fn update(&self, token: str, changes: &SessionChanges, seen: i64, ttl: i64): Result<Option<String>, String>
+    fn delete(&self, token: str): Result<(), String>
+}
+
+/// A store as the sessions of an application share it.
+///
+/// ```
+/// let _ = turnip.StoreCell.new(turnip.MemorySessionStore.new(1))
+/// ```
+struct StoreCell {
+    store: any SessionStore,
+}
+
+unsafe StoreCell : Send {}
+unsafe StoreCell : Sync {}
+
+StoreCell {
+    /// Keeps a store safe to share between tasks.
+    ///
+    /// ```
+    /// let _ = turnip.StoreCell.new(turnip.MemorySessionStore.new(1))
+    /// ```
+    fn new<S: SessionStore + Send + Sync>(store: S): StoreCell {
+        StoreCell { store }
+    }
+}
+
+/// The lifetimes and the cookie of sessions.
+///
+/// ```
+/// let c = turnip.SessionConfig.new()
+/// assert_eq(c.idle_secs, 1800)
+/// assert_eq(c.absolute_secs, 43200)
+/// ```
+struct SessionConfig : Clone {
+    // A session unused this long ends.
+    idle_secs: i64,
+    // A session this old ends however much it is used.
+    absolute_secs: i64,
+    name: String,
+    secure: bool,
+    same_site: String,
+    clock: Clock,
+    // The origins besides this host that may send unsafe requests.
+    trusted: List<String>,
+    csrf: bool,
+    exempt: List<String>,
+}
+
+SessionConfig {
+    /// 30 minutes idle, 12 hours in all, the cookie `__Host-session` (`Secure`, `HttpOnly`, `SameSite=Lax`), CSRF on.
+    ///
+    /// ```
+    /// assert_eq(turnip.SessionConfig.new().name.as_str(), "__Host-session")
+    /// ```
+    fn new(): SessionConfig {
+        SessionConfig {
+            idle_secs: 1800,
+            absolute_secs: 43200,
+            name: "__Host-session".to_string(),
+            secure: true,
+            same_site: "Lax".to_string(),
+            clock: Clock.system(),
+            trusted: List<String>.new(),
+            csrf: true,
+            exempt: List<String>.new(),
+        }
+    }
+}
+
+priv struct State {
+    token: Option<String>,
+    loaded: bool,
+    record: Option<SessionRecord>,
+    changes: SessionChanges,
+    // Tokens to delete when the request ends: a rotated or destroyed session.
+    dead: List<String>,
+    had_cookie: bool,
+    destroyed: bool,
+    failed: Option<String>,
+}
+
+/// The session of a request: a handler takes `session: Session`. Values are stored as JSON.
+///
+/// ```
+/// use turnip.{App, MemorySessionStore, Session, SessionLayer, TestClient}
+/// let sessions = SessionLayer.new(MemorySessionStore.new(100))
+/// let app = App.bare().layer(sessions).get("/", |session: Session| {
+///     let seen: u32 = session.get<u32>("seen") orelse 0
+///     session.set("seen", &(seen + 1))
+///     format("{}", seen)
+/// })
+/// let client = TestClient.new(app)
+/// let _ = client.get("/").send().expect_text("0")
+/// let _ = client.get("/").send().expect_text("1")
+/// ```
+struct Session : Clone {
+    priv state: Shared<Mutex<State>>,
+    priv store: Shared<StoreCell>,
+    priv config: Shared<SessionConfig>,
+}
+
+priv fn load(s: &mut State, store: &StoreCell, config: &SessionConfig) {
+    if s.loaded {
+        return
+    }
+    s.loaded = true
+    let Option.Some(token) = s.token.clone() else {
+        return
+    }
+    let now = config.clock.now_secs()
+    match store.store.load(token.as_str()) {
+        Result.Ok(Option.Some(record)) => {
+            if now - record.seen > config.idle_secs || now - record.created > config.absolute_secs {
+                s.dead.push(token)
+                s.token = Option.None
+            } else {
+                s.record = Option.Some(record)
+            }
+        }
+        // A token the store does not know, such as one an attacker chose, starts no session.
+        Result.Ok(Option.None) => s.token = Option.None,
+        Result.Err(why) => s.failed = Option.Some(why),
+    }
+}
+
+priv fn value_of(s: &State, key: str): Option<String> {
+    let owned = key.to_string()
+    if let Option.Some(v) = s.changes.set.get(&owned) {
+        return Option.Some((*v).clone())
+    }
+    if s.changes.cleared || s.changes.removed.contains(&owned) {
+        return Option.None
+    }
+    match s.record {
+        Option.Some(record) => match record.data.get(&owned) {
+            Option.Some(v) => Option.Some((*v).clone()),
+            Option.None => Option.None,
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn put(s: &mut State, key: str, value: str) {
+    let owned = key.to_string()
+    s.changes.set.insert(owned, value.to_string())
+}
+
+priv fn drop_key(s: &mut State, key: str) {
+    let owned = key.to_string()
+    let _ = s.changes.set.remove(&owned)
+    if !s.changes.removed.contains(&owned) {
+        s.changes.removed.push(owned)
+    }
+}
+
+Session {
+    /// The session of a request that sent `token`, if any.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None)
+    /// assert(s.get<u32>("x").is_none())
+    /// ```
+    fn open(store: Shared<StoreCell>, config: Shared<SessionConfig>, token: Option<String>): Session {
+        let had = token.is_some()
+        let state = State {
+            token,
+            loaded: false,
+            record: Option.None,
+            changes: SessionChanges.new(),
+            dead: List<String>.new(),
+            had_cookie: had,
+            destroyed: false,
+            failed: Option.None,
+        }
+        Session { state: Shared.new(Mutex.new(state)), store, config }
+    }
+
+    priv fn read(&self, key: str): Option<String> {
+        let store = self.store.get()
+        let config = self.config.get()
+        self.state.get().lock(|s| {
+                load(s, store, config)
+                value_of(&*s, key)
+            })
+    }
+
+    /// The value of `key`, `None` when there is none or it is not a `T`.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None)
+    /// s.set("n", &4)
+    /// assert_eq(s.get<i32>("n"), Option.Some(4))
+    /// ```
+    fn get<T: Deserialize>(&self, key: str): Option<T> {
+        match self.read(key) {
+            Option.Some(text) => json.from_str<T>(text.as_str()).ok(),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Stores a value; a value that cannot be written as JSON is a failure of the request (500).
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None)
+    /// s.set("name", &"a".to_string())
+    /// assert(s.contains("name"))
+    /// ```
+    fn set<T: Serialize>(&self, key: str, value: &T) {
+        let store = self.store.get()
+        let config = self.config.get()
+        match json.to_string(value) {
+            Result.Ok(text) => self.state.get().lock(|s| {
+                    load(s, store, config)
+                    put(s, key, text.as_str())
+                }),
+            Result.Err(e) => {
+                let why = format("cannot store `{}` in the session: {}", key, e)
+                self.state.get().lock(|s| { s.failed = Option.Some(why.clone()) })
+            }
+        }
+    }
+
+    /// Whether `key` has a value.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None)
+    /// assert(!s.contains("a"))
+    /// ```
+    fn contains(&self, key: str): bool {
+        self.read(key).is_some()
+    }
+
+    /// Removes a value.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None)
+    /// s.set("a", &1)
+    /// s.remove("a")
+    /// assert(!s.contains("a"))
+    /// ```
+    fn remove(&self, key: str) {
+        let store = self.store.get()
+        let config = self.config.get()
+        self.state.get().lock(|s| {
+                load(s, store, config)
+                drop_key(s, key)
+            })
+    }
+
+    /// Removes every value, keeping the session.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None)
+    /// s.set("a", &1)
+    /// s.clear()
+    /// assert(!s.contains("a"))
+    /// ```
+    fn clear(&self) {
+        let store = self.store.get()
+        let config = self.config.get()
+        self.state.get().lock(|s| {
+                load(s, store, config)
+                s.changes = SessionChanges.new()
+                s.changes.cleared = true
+            })
+    }
+
+    /// Gives the session a new identifier and ends the old one, keeping the values: call it when a user signs in, so
+    /// an identifier somebody else knows is worthless.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.Some("x".to_string()))
+    /// s.rotate()
+    /// ```
+    fn rotate(&self) {
+        let store = self.store.get()
+        let config = self.config.get()
+        self.state.get().lock(|s| {
+                load(s, store, config)
+                if let Option.Some(token) = s.token.take() {
+                    s.dead.push(token)
+                }
+                let now = config.clock.now_secs()
+                if let Option.Some(mut record) = s.record.take() {
+                    record.created = now
+                    s.record = Option.Some(record)
+                }
+            })
+    }
+
+    /// Ends the session: its identifier stops working and the cookie is removed. Later writes start a new session.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None)
+    /// s.set("a", &1)
+    /// s.destroy()
+    /// assert(!s.contains("a"))
+    /// ```
+    fn destroy(&self) {
+        self.state.get().lock(|s| {
+                if let Option.Some(token) = s.token.take() {
+                    s.dead.push(token)
+                }
+                s.loaded = true
+                s.record = Option.None
+                s.changes = SessionChanges.new()
+                s.destroyed = true
+            })
+    }
+
+    /// A message for a later request, read once with `take_flash`.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None)
+    /// s.flash("notice", "saved")
+    /// assert_eq(s.take_flash("notice"), Option.Some("saved".to_string()))
+    /// assert_eq(s.take_flash("notice"), Option.None)
+    /// ```
+    fn flash(&self, key: str, message: str) {
+        let text = message.to_string()
+        let name = format("_flash.{}", key)
+        self.set(name.as_str(), &text)
+    }
+
+    /// The flash message, which is then gone.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None)
+    /// assert(s.take_flash("x").is_none())
+    /// ```
+    fn take_flash(&self, key: str): Option<String> {
+        let name = format("_flash.{}", key)
+        let found = self.get<String>(name.as_str())
+        if found.is_some() {
+            self.remove(name.as_str())
+        }
+        found
+    }
+
+    /// The session's CSRF token, made on first use (which starts the session).
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.None)
+    /// assert_eq(s.csrf_token(), s.csrf_token())
+    /// ```
+    fn csrf_token(&self): String {
+        match self.get<String>(csrf.FIELD) {
+            Option.Some(token) => token,
+            Option.None => {
+                let token = csrf.random_token()
+                self.set(csrf.FIELD, &token)
+                token
+            }
+        }
+    }
+
+    /// Whether the request's cookie named a session that still exists.
+    ///
+    /// ```
+    /// let cell = Shared.new(turnip.StoreCell.new(turnip.MemorySessionStore.new(4)))
+    /// let s = turnip.Session.open(cell, Shared.new(turnip.SessionConfig.new()), Option.Some("x".to_string()))
+    /// assert(!s.is_live())
+    /// ```
+    fn is_live(&self): bool {
+        let store = self.store.get()
+        let config = self.config.get()
+        self.state.get().lock(|s| {
+                load(s, store, config)
+                s.record.is_some()
+            })
+    }
+
+    // Why the store could not be asked, if it could not.
+    priv fn failure(&self): Option<String> {
+        self.state.get().lock(|s| { s.failed.clone() })
+    }
+
+    // Saves what changed. `Ok` is the cookie to send, if any.
+    priv fn commit(&self): Result<Option<Cookie>, String> {
+        let store = self.store.get()
+        let config = self.config.get()
+        self.state.get().lock(|s| { save(s, store, config) })
+    }
+}
+
+priv fn cookie_for(config: &SessionConfig, value: str): Cookie {
+    let mut cookie = Cookie.new(config.name.as_str(), value)
+    cookie.secure = config.secure
+    cookie.same_site = config.same_site.clone()
+    cookie
+}
+
+priv fn removal(config: &SessionConfig): Cookie {
+    let mut cookie = cookie_for(config, "")
+    cookie.max_age = Option.Some(0)
+    cookie
+}
+
+priv fn save(s: &mut State, store: &StoreCell, config: &SessionConfig): Result<Option<Cookie>, String> {
+    if let Option.Some(why) = s.failed {
+        return Result.Err(why.clone())
+    }
+    for token in s.dead.iter() {
+        store.store.delete(token.as_str())?
+    }
+    if !s.loaded {
+        return Result.Ok(Option.None)
+    }
+    let now = config.clock.now_secs()
+    if let Option.Some(token) = s.token {
+        let Option.Some(record) = s.record.clone() else {
+            return Result.Ok(Option.None)
+        }
+        // Reading a session keeps it alive; it is written at most once every tenth of the idle time.
+        if s.changes.is_empty() && now - record.seen < config.idle_secs / 10 {
+            return Result.Ok(Option.None)
+        }
+        let left = record.created + config.absolute_secs - now
+        let ttl = if left < config.idle_secs { left } else { config.idle_secs }
+        return match store.store.update(token.as_str(), &s.changes, now, ttl)? {
+            Option.Some(saved) => Result.Ok(Option.Some(cookie_for(config, saved.as_str()))),
+            // It was destroyed while this request ran.
+            Option.None => Result.Ok(Option.Some(removal(config))),
+        }
+    }
+    let mut record = match s.record {
+        Option.Some(r) => r.clone(),
+        Option.None => SessionRecord.new(now),
+    }
+    s.changes.apply(&mut record)
+    record.seen = now
+    if record.data.len() > 0 {
+        let ttl = if config.absolute_secs < config.idle_secs { config.absolute_secs } else { config.idle_secs }
+        let token = store.store.create(&record, ttl)?
+        return Result.Ok(Option.Some(cookie_for(config, token.as_str())))
+    }
+    if s.destroyed && s.had_cookie {
+        return Result.Ok(Option.Some(removal(config)))
+    }
+    Result.Ok(Option.None)
+}
+
+Session : FromRequest {
+    fn from_request(req: &Request, _name: str): Result<Session, Error> {
+        match req.get<Session>() {
+            Option.Some(s) => Result.Ok(s),
+            Option.None => Result.Err(Error.internal("`Session` needs a `SessionLayer`")),
+        }
+    }
+}
+
+/// Gives every request a `Session`, saves it after the handler, and (unless `no_csrf`) checks unsafe requests: the
+/// `Origin` and `Sec-Fetch-Site` headers, and, when the request carries a session cookie, the token of `csrf_field` in
+/// `X-CSRF-Token` or `_csrf`.
+///
+/// ```
+/// use turnip.{App, MemorySessionStore, Session, SessionLayer, TestClient}
+/// let app = App
+///     .bare()
+///     .layer(SessionLayer.new(MemorySessionStore.new(10)))
+///     .get("/token", |s: Session| { s.csrf_token() })
+///     .post("/", || {})
+/// let client = TestClient.new(app)
+/// let token = client.get("/token").send().text()
+/// let _ = client.post("/").send().expect_status(403)
+/// let _ = client.post("/").header("X-CSRF-Token", token.as_str()).send().expect_status(204)
+/// ```
+struct SessionLayer {
+    priv store: Shared<StoreCell>,
+    priv config: Shared<SessionConfig>,
+}
+
+SessionLayer {
+    /// Sessions in `store` with the default config.
+    ///
+    /// ```
+    /// let _ = turnip.SessionLayer.new(turnip.MemorySessionStore.new(10))
+    /// ```
+    fn new<S: SessionStore + Send + Sync>(store: S): SessionLayer {
+        SessionLayer.with_config(store, SessionConfig.new())
+    }
+
+    /// Sessions with the lifetimes, cookie, and CSRF settings of `config`.
+    ///
+    /// ```
+    /// let mut config = turnip.SessionConfig.new()
+    /// config.idle_secs = 60
+    /// let _ = turnip.SessionLayer.with_config(turnip.MemorySessionStore.new(10), config)
+    /// ```
+    fn with_config<S: SessionStore + Send + Sync>(store: S, config: SessionConfig): SessionLayer {
+        SessionLayer { store: Shared.new(StoreCell.new<S>(store)), config: Shared.new(config) }
+    }
+}
+
+priv fn unavailable(why: str): Response {
+    eprintln("error: session store: {}", why)
+    Response.from_error(Error.new(Status.SERVICE_UNAVAILABLE, "unavailable", "Service Unavailable"))
+}
+
+SessionLayer : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let config = self.config.get()
+        let token: Option<String> = match req.cookie(config.name.as_str()) {
+            Option.Some(value) => Option.Some(value.to_string()),
+            Option.None => Option.None,
+        }
+        let had_cookie = token.is_some()
+        let session = Session.open(self.store.clone(), self.config.clone(), token)
+        req.insert(session.clone())
+        if config.csrf && csrf.is_unsafe(req.method()) && !csrf.is_exempt(&*req, &config.exempt) {
+            if let Option.Some(why) = csrf.cross_site(&*req, &config.trusted) {
+                return csrf.rejected(why.as_str())
+            }
+            // Only a request that carries a session has something for another site to ride on.
+            if had_cookie {
+                let expected = session.get<String>(csrf.FIELD)
+                let live = session.is_live()
+                // Without the session there is no token to compare, so the request cannot be let through.
+                if let Option.Some(why) = session.failure() {
+                    return unavailable(why.as_str())
+                }
+                let sent = match csrf.sent_token(req) {
+                    Result.Ok(sent) => sent,
+                    Result.Err(refused) => return Response.from_error(refused),
+                }
+                let ok = csrf.matching(&expected, &sent)
+                if live && !ok {
+                    return csrf.rejected("the CSRF token is missing or wrong")
+                }
+            }
+        }
+        let response = next.run(req)
+        match session.commit() {
+            Result.Ok(Option.Some(cookie)) => response.with_cookie(&cookie),
+            Result.Ok(Option.None) => response,
+            Result.Err(why) => unavailable(why.as_str()),
+        }
+    }
+}

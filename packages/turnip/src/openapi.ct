@@ -1,0 +1,763 @@
+// The OpenAPI 3.1 document of an application (TN15): `App.openapi(info)` builds it from the routes when the
+// application is built, and serves it with a documentation page.
+//
+// Hook for authentication (TN12, TN15). The document takes what it needs from each route's facts, so guards register
+// nothing with it:
+//
+// - a route is secured when `def.meta.facts` holds an `Access` with `required` (the access annotations put it there),
+//   or when a handler parameter is a required `Auth<U>`. It documents a 401, and a 403 when the `Access` names roles
+//   or a permission;
+// - which schemes a secured route accepts is what the application says with `ApiInfo.secured_by` (a scheme cannot be
+//   read from a guard, which is a layer of the whole application).
+
+use http
+
+use auth.Access
+use docs_ui.docs_routes
+use openapi_schema.{Components, JsonWriter, status_text, write_schema}
+use pattern
+use request.Request
+use response.Response
+use route_meta.{Endpoint, ParamMeta, ParamSource, RouteDef}
+use shapes.{Schema, SchemaKind}
+
+// ----- annotations -------------------------------------------------------------------------------------------------
+
+/// The one-line title of an operation, in place of the first line of the method's doc comment.
+///
+/// ```
+/// use turnip.{Controller, get, summary}
+/// struct C : Controller {}
+/// C {
+///     #[get("/"), summary("List the things")]
+///     fn list(&self) {}
+/// }
+/// ```
+annotation summary on fn {
+    text: str,
+}
+
+/// The group of an operation, its tag in the document (without it, the controller's name). `#[tag(..)]` is the
+/// serialization annotation of enums, hence the longer name.
+///
+/// ```
+/// use turnip.{Controller, api_tag, get}
+/// struct C : Controller {}
+/// C {
+///     #[get("/"), api_tag("things")]
+///     fn list(&self) {}
+/// }
+/// ```
+annotation api_tag on struct, fn {
+    name: str,
+}
+
+/// Marks an operation, or a whole controller, as deprecated.
+///
+/// ```
+/// use turnip.{Controller, deprecated, get}
+/// struct C : Controller {}
+/// C {
+///     #[get("/old"), deprecated]
+///     fn old(&self) {}
+/// }
+/// ```
+annotation deprecated on struct, fn
+
+/// Leaves a route, or a controller, out of the document.
+///
+/// ```
+/// use turnip.{Controller, get, hidden}
+/// struct C : Controller {}
+/// C {
+///     #[get("/internal"), hidden]
+///     fn internal(&self) {}
+/// }
+/// ```
+annotation hidden on struct, fn
+
+/// An answer besides the successful one: `#[returns(status: 404, description: "no such user")]`, written once for
+/// each further answer.
+///
+/// ```
+/// use turnip.{Controller, get, returns}
+/// struct C : Controller {}
+/// C {
+///     #[get("/:id"), returns(status: 404, description: "no such thing"), returns(status: 409)]
+///     fn show(&self, id: u64) {}
+/// }
+/// ```
+annotation returns repeatable on fn {
+    status: u16,
+    description: str = "",
+}
+
+// What the annotations above say about one route.
+struct ApiFacts : Clone {
+    summary: String,
+    tag: String,
+    deprecated: bool,
+    hidden: bool,
+    returns: List<(u16, String)>,
+}
+
+// Records the annotations of the controller `C` and its method `m`.
+fn apply_api<C>(m: &MethodInfo, def: &mut RouteDef) {
+    let mut facts = ApiFacts {
+        summary: String.new(),
+        tag: String.new(),
+        deprecated: m.has<deprecated>() || C.has<deprecated>(),
+        hidden: m.has<hidden>() || C.has<hidden>(),
+        returns: List<(u16, String)>.new(),
+    }
+    if let Option.Some(a) = m.get<summary>() {
+        facts.summary = a.text.to_string()
+    }
+    if let Option.Some(a) = m.get<api_tag>() {
+        facts.tag = a.name.to_string()
+    } else if let Option.Some(a) = C.get<api_tag>() {
+        facts.tag = a.name.to_string()
+    }
+    for a in m.get_all<returns>() {
+        facts.returns.push((a.status, a.description.to_string()))
+    }
+    def.meta.facts.insert(facts)
+}
+
+// ----- what the application says -----------------------------------------------------------------------------------
+
+/// How a client authenticates.
+///
+/// ```
+/// let s = turnip.SecurityScheme.bearer("token")
+/// assert_eq(s.name.as_str(), "token")
+/// ```
+struct SecurityScheme : Clone {
+    // The name the document refers to it by.
+    name: String,
+    // `http`, `apiKey`, or `openIdConnect`.
+    kind: String,
+    // `bearer` or `basic` for `http`; `header`, `query`, or `cookie` for `apiKey`.
+    place: String,
+    // The header, query parameter, or cookie of an `apiKey`, or the discovery URL of `openIdConnect`.
+    key: String,
+}
+
+SecurityScheme {
+    priv fn of(name: str, kind: str, place: str, key: str): SecurityScheme {
+        SecurityScheme {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            place: place.to_string(),
+            key: key.to_string(),
+        }
+    }
+
+    /// `Authorization: Bearer` with a JWT.
+    ///
+    /// ```
+    /// assert_eq(turnip.SecurityScheme.bearer("b").place.as_str(), "bearer")
+    /// ```
+    fn bearer(name: str): SecurityScheme {
+        SecurityScheme.of(name, "http", "bearer", "")
+    }
+
+    /// HTTP Basic.
+    ///
+    /// ```
+    /// assert_eq(turnip.SecurityScheme.basic("b").place.as_str(), "basic")
+    /// ```
+    fn basic(name: str): SecurityScheme {
+        SecurityScheme.of(name, "http", "basic", "")
+    }
+
+    /// A key in the header `header`.
+    ///
+    /// ```
+    /// assert_eq(turnip.SecurityScheme.api_key("k", "X-Api-Key").key.as_str(), "X-Api-Key")
+    /// ```
+    fn api_key(name: str, header: str): SecurityScheme {
+        SecurityScheme.of(name, "apiKey", "header", header)
+    }
+
+    /// A session cookie.
+    ///
+    /// ```
+    /// assert_eq(turnip.SecurityScheme.cookie("s", "sid").place.as_str(), "cookie")
+    /// ```
+    fn cookie(name: str, cookie_name: str): SecurityScheme {
+        SecurityScheme.of(name, "apiKey", "cookie", cookie_name)
+    }
+
+    /// OpenID Connect with the discovery document at `url`.
+    ///
+    /// ```
+    /// assert_eq(turnip.SecurityScheme.openid("o", "https://x/.well-known").kind.as_str(), "openIdConnect")
+    /// ```
+    fn openid(name: str, url: str): SecurityScheme {
+        SecurityScheme.of(name, "openIdConnect", "", url)
+    }
+}
+
+/// What the document says about the application, and where it is served.
+///
+/// ```
+/// use turnip.{ApiInfo, App, TestClient}
+/// let app = App.new().openapi(ApiInfo.new("Shop", "1.0.0"))
+/// let _ = TestClient.new(app).get("/openapi.json").send().expect_contains("\"3.1.0\"")
+/// ```
+struct ApiInfo : Clone {
+    title: String,
+    version: String,
+    description: String,
+    servers: List<String>,
+    // Where the document is served; `/openapi.json` unless changed.
+    path: String,
+    // Where the documentation page is served; `/docs` unless changed, and no page when empty.
+    docs: String,
+    security: List<SecurityScheme>,
+}
+
+ApiInfo {
+    /// An application called `title`, at `version`.
+    ///
+    /// ```
+    /// assert_eq(turnip.ApiInfo.new("a", "2").path.as_str(), "/openapi.json")
+    /// ```
+    fn new(title: str, version: str): ApiInfo {
+        ApiInfo {
+            title: title.to_string(),
+            version: version.to_string(),
+            description: String.new(),
+            servers: List<String>.new(),
+            path: "/openapi.json".to_string(),
+            docs: "/docs".to_string(),
+            security: List<SecurityScheme>.new(),
+        }
+    }
+
+    /// Text about the whole application.
+    ///
+    /// ```
+    /// assert_eq(turnip.ApiInfo.new("a", "1").describe("x").description.as_str(), "x")
+    /// ```
+    fn describe(self, text: str): ApiInfo {
+        let mut info = self
+        info.description = text.to_string()
+        info
+    }
+
+    /// A base URL clients can call.
+    ///
+    /// ```
+    /// assert_eq(turnip.ApiInfo.new("a", "1").server("https://api.example").servers.len(), 1)
+    /// ```
+    fn server(self, url: str): ApiInfo {
+        let mut info = self
+        info.servers.push(url.to_string())
+        info
+    }
+
+    /// A way to sign in to the secured routes.
+    ///
+    /// ```
+    /// let info = turnip.ApiInfo.new("a", "1").secured_by(turnip.SecurityScheme.bearer("token"))
+    /// assert_eq(info.security.len(), 1)
+    /// ```
+    fn secured_by(self, scheme: SecurityScheme): ApiInfo {
+        let mut info = self
+        info.security.push(scheme)
+        info
+    }
+
+    /// Serves the document at `path` and the page at `docs` (empty for none).
+    ///
+    /// ```
+    /// assert_eq(turnip.ApiInfo.new("a", "1").at("/api.json", "").docs.len(), 0)
+    /// ```
+    fn at(self, path: str, docs: str): ApiInfo {
+        let mut info = self
+        info.path = path.to_string()
+        info.docs = docs.to_string()
+        info
+    }
+}
+
+// ----- the document ------------------------------------------------------------------------------------------------
+
+// Adds the routes of the document and of its page to `defs`, with the document rendered now.
+fn add_openapi_routes(defs: &mut List<RouteDef>, info: &ApiInfo) {
+    let text = render_document(&*defs, info)
+    let mut copy = List<u8>.new()
+    copy.extend_from_slice(text.as_bytes())
+    let bytes = Shared<List<u8>>.new(copy)
+    let endpoint = Endpoint.respond(|_r: &Request|: Response {
+        Response.shared("application/json", bytes.clone()).with_header("Cache-Control", "no-cache")
+    })
+    defs.push(RouteDef.new(http.Method.Get, info.path.as_str(), endpoint))
+    if info.docs.len() > 0 {
+        docs_routes(defs, info.docs.as_str(), info.path.as_str(), info.title.as_str())
+    }
+}
+
+// `/users/:id/*rest` as `/users/{id}/{rest}`.
+priv fn templated(path: str): String {
+    let mut out = String.new()
+    let mut first = true
+    for segment in path.split("/") {
+        if !first {
+            out.push('/')
+        }
+        first = false
+        if segment.starts_with(":") || segment.starts_with("*") {
+            out.push('{')
+            out.push_str(segment[1..segment.len()])
+            out.push('}')
+        } else {
+            out.push_str(segment)
+        }
+    }
+    out
+}
+
+priv fn verb(method: &http.Method): String {
+    method.to_text().to_lowercase()
+}
+
+priv fn documented(def: &RouteDef): bool {
+    let name = verb(&def.method)
+    let known =
+        name == "get"
+        || name == "put"
+        || name == "post"
+        || name == "delete"
+        || name == "options"
+        || name == "head"
+        || name == "patch"
+        || name == "trace"
+    let hidden = def.meta.facts.with<ApiFacts, bool>(|a: &ApiFacts|: bool { a.hidden }) orelse false
+    known && !hidden && def.host.is_none()
+}
+
+// The text of the OpenAPI document of `defs`.
+fn render_document(defs: &List<RouteDef>, info: &ApiInfo): String {
+    let mut components = Components.new()
+    let mut paths = List<String>.new()
+    for def in defs.iter() {
+        if documented(&def) {
+            let path = templated(def.pattern.as_str())
+            if !paths.contains(&path) {
+                paths.push(path)
+            }
+        }
+    }
+    let mut used = List<String>.new()
+    let mut out = JsonWriter.new()
+    out.open_object()
+    out.field_string("openapi", "3.1.0")
+    out.key("info")
+    out.open_object()
+    out.field_string("title", info.title.as_str())
+    out.field_string("version", info.version.as_str())
+    if info.description.len() > 0 {
+        out.field_string("description", info.description.as_str())
+    }
+    out.close_object()
+    if info.servers.len() > 0 {
+        out.key("servers")
+        out.open_array()
+        for url in info.servers.iter() {
+            out.open_object()
+            out.field_string("url", url.as_str())
+            out.close_object()
+        }
+        out.close_array()
+    }
+    out.key("paths")
+    out.open_object()
+    let mut any_problem = false
+    for path in paths.iter() {
+        out.key(path.as_str())
+        out.open_object()
+        let mut verbs = List<String>.new()
+        for def in defs.iter() {
+            if documented(&def) && templated(def.pattern.as_str()) == path.as_str() {
+                let name = verb(&def.method)
+                if !verbs.contains(&name) {
+                    out.key(name.as_str())
+                    verbs.push(name)
+                    write_operation(&mut out, &mut components, &mut used, &def, info, &mut any_problem)
+                }
+            }
+        }
+        out.close_object()
+    }
+    out.close_object()
+    out.key("components")
+    out.open_object()
+    out.key("schemas")
+    out.open_object()
+    if any_problem {
+        out.key("Problem")
+        out.raw(PROBLEM_SCHEMA)
+    }
+    components.write(&mut out)
+    out.close_object()
+    if info.security.len() > 0 {
+        out.key("securitySchemes")
+        out.open_object()
+        for scheme in info.security.iter() {
+            out.key(scheme.name.as_str())
+            write_scheme(&mut out, &scheme)
+        }
+        out.close_object()
+    }
+    out.close_object()
+    out.close_object()
+    out.finish()
+}
+
+priv const PROBLEM_SCHEMA: str = "{{\"type\":\"object\",\"description\":\"RFC 9457 problem details\",\"properties\":{{\"type\":{{\"type\":\"string\",\"format\":\"uri-reference\"}},\"title\":{{\"type\":\"string\"}},\"status\":{{\"type\":\"integer\",\"format\":\"int32\"}},\"code\":{{\"type\":\"string\"}},\"detail\":{{\"type\":\"string\"}},\"request_id\":{{\"type\":\"string\"}},\"errors\":{{\"type\":\"array\",\"items\":{{\"type\":\"object\",\"properties\":{{\"pointer\":{{\"type\":\"string\",\"format\":\"json-pointer\"}},\"code\":{{\"type\":\"string\"}},\"message\":{{\"type\":\"string\"}}}},\"required\":[\"pointer\",\"code\",\"message\"]}}}}}},\"required\":[\"type\",\"title\",\"status\",\"code\"]}}"
+
+priv fn write_scheme(out: &mut JsonWriter, scheme: &SecurityScheme) {
+    out.open_object()
+    out.field_string("type", scheme.kind.as_str())
+    if scheme.kind.as_str() == "http" {
+        out.field_string("scheme", scheme.place.as_str())
+        if scheme.place.as_str() == "bearer" {
+            out.field_string("bearerFormat", "JWT")
+        }
+    } else if scheme.kind.as_str() == "apiKey" {
+        out.field_string("in", scheme.place.as_str())
+        out.field_string("name", scheme.key.as_str())
+    } else {
+        out.field_string("openIdConnectUrl", scheme.key.as_str())
+    }
+    out.close_object()
+}
+
+// The first line of a doc comment, and the rest.
+priv fn split_doc(doc: &Option<String>): (String, String) {
+    let text = match *doc {
+        Option.Some(t) => t.clone(),
+        Option.None => return (String.new(), String.new()),
+    }
+    let whole = text.as_str().trim()
+    match whole.find('\n') {
+        Option.Some(end) => (whole[0..end].trim().to_string(), whole[end + 1..whole.len()].trim().to_string()),
+        Option.None => (whole.to_string(), String.new()),
+    }
+}
+
+priv fn unique_id(used: &mut List<String>, def: &RouteDef): String {
+    let named = def.name.len() > 0 && !def.name.starts_with("handler of ")
+    let base = if named {
+        def.name.clone()
+    } else {
+        let mut out = verb(&def.method)
+        for c in def.pattern.chars() {
+            out.push(if c.is_alphanumeric() { c } else { '_' })
+        }
+        out
+    }
+    let mut id = base.clone()
+    let mut n = 1
+    while used.contains(&id) {
+        n += 1
+        id = format("{}_{}", base, n)
+    }
+    used.push(id.clone())
+    id
+}
+
+// One parameter outside the body.
+priv struct Located {
+    name: String,
+    place: String,
+    required: bool,
+    schema: Schema,
+}
+
+priv fn is_auth(param: &ParamMeta): bool {
+    param.type_name.starts_with("Auth<")
+}
+
+priv fn skipped_extractor(param: &ParamMeta): bool {
+    param.type_name == "Headers" || param.type_name == "Cookies" || is_auth(param)
+}
+
+priv fn place_of(source: ParamSource): str {
+    match source {
+        ParamSource.Path => "path",
+        ParamSource.Query => "query",
+        ParamSource.Header => "header",
+        ParamSource.Cookie => "cookie",
+        ParamSource.Body | ParamSource.Service | ParamSource.Request | ParamSource.Custom => "",
+    }
+}
+
+priv fn located(def: &RouteDef): List<Located> {
+    let mut out = List<Located>.new()
+    let names = pattern.param_names(def.pattern.as_str())
+    for name in names.iter() {
+        let mut schema = Schema.string()
+        let mut found = false
+        for param in def.meta.params.iter() {
+            if param.source == ParamSource.Path
+                && param.name.as_str() == name.as_str()
+                && param.schema.kind != SchemaKind.Object {
+                schema = param.schema.clone()
+                found = true
+            }
+        }
+        if !found {
+            // A `Path<T>` describes the parameters as the fields of `T`; a closure's parameters take the path's in order.
+            for param in def.meta.params.iter() {
+                if param.source == ParamSource.Path {
+                    if let Option.Some(field) = param.schema.field(name.as_str()) {
+                        schema = field
+                        found = true
+                    }
+                }
+            }
+        }
+        if !found {
+            let mut position: usize = 0
+            for param in def.meta.params.iter() {
+                if param.source == ParamSource.Path && param.schema.kind != SchemaKind.Object {
+                    if position < names.len() && names[position].as_str() == name.as_str() {
+                        schema = param.schema.clone()
+                    }
+                    position += 1
+                }
+            }
+        }
+        out.push(Located { name: name.clone(), place: "path".to_string(), required: true, schema })
+    }
+    for param in def.meta.params.iter() {
+        let place = place_of(param.source)
+        if place.len() == 0 || place == "path" || skipped_extractor(&param) {
+            continue
+        }
+        if place == "query" && param.schema.kind == SchemaKind.Object && param.schema.path.len() > 0 {
+            // `Query<T>`: each field is a parameter.
+            for (name, schema) in param.schema.fields.iter() {
+                let required = !param.optional && param.schema.required.contains(&name)
+                out.push(Located {
+                    name: name.clone(),
+                    place: "query".to_string(),
+                    required,
+                    schema: schema.clone(),
+                })
+            }
+            continue
+        }
+        out.push(Located {
+            name: param.name.clone(),
+            place: place.to_string(),
+            required: !param.optional,
+            schema: param.schema.clone(),
+        })
+    }
+    out
+}
+
+priv fn write_operation(
+    out: &mut JsonWriter,
+    components: &mut Components,
+    used: &mut List<String>,
+    def: &RouteDef,
+    info: &ApiInfo,
+    any_problem: &mut bool,
+) {
+    let facts =
+        def.meta.facts.get<ApiFacts>()
+        orelse ApiFacts {
+            summary: String.new(),
+            tag: String.new(),
+            deprecated: false,
+            hidden: false,
+            returns: List<(u16, String)>.new(),
+        }
+    let access = def.meta.facts.get<Access>()
+    let (mut_summary, description) = split_doc(&def.doc)
+    let title = if facts.summary.len() > 0 { facts.summary.clone() } else { mut_summary }
+    out.open_object()
+    out.field_string("operationId", unique_id(used, def).as_str())
+    if title.len() > 0 {
+        out.field_string("summary", title.as_str())
+    }
+    if description.len() > 0 {
+        out.field_string("description", description.as_str())
+    }
+    let group = if facts.tag.len() > 0 { facts.tag.clone() } else { def.controller.clone() }
+    if group.len() > 0 {
+        out.key("tags")
+        out.open_array()
+        out.string(group.as_str())
+        out.close_array()
+    }
+    if facts.deprecated {
+        out.key("deprecated")
+        out.raw("true")
+    }
+    let params = located(def)
+    if params.len() > 0 {
+        out.key("parameters")
+        out.open_array()
+        for p in params.iter() {
+            out.open_object()
+            out.field_string("name", p.name.as_str())
+            out.field_string("in", p.place.as_str())
+            out.key("required")
+            out.raw(if p.required { "true" } else { "false" })
+            out.key("schema")
+            write_schema(out, components, &p.schema)
+            out.close_object()
+        }
+        out.close_array()
+    }
+    if let Option.Some(body) = def.meta.body {
+        out.key("requestBody")
+        out.open_object()
+        out.key("required")
+        out.raw(if body.optional { "false" } else { "true" })
+        out.key("content")
+        out.open_object()
+        out.key(body.content_type.as_str())
+        out.open_object()
+        out.key("schema")
+        if body.content_type.as_str() == "multipart/form-data" {
+            out.raw("{{\"type\":\"object\"}}")
+        } else {
+            write_schema(out, components, &body.schema)
+        }
+        out.close_object()
+        out.close_object()
+        out.close_object()
+    }
+
+    // The answers: the successful one, those the parameters can cause, what `#[returns]` says, and the rest.
+    let mut statuses = List<u16>.new()
+    let mut texts = List<String>.new()
+    let unit = def.meta.response.type_name == "()"
+    let success: u16 = if def.meta.status != 200 { def.meta.status } else if unit { 204 } else { 200 }
+    out.key("responses")
+    out.open_object()
+    out.key(format("{}", success).as_str())
+    out.open_object()
+    out.field_string("description", status_text(success))
+    if !unit && def.meta.response.content_type.len() > 0 {
+        out.key("content")
+        out.open_object()
+        out.key(def.meta.response.content_type.as_str())
+        out.open_object()
+        out.key("schema")
+        write_schema(out, components, &def.meta.response.schema)
+        out.close_object()
+        out.close_object()
+    }
+    out.close_object()
+    statuses.push(success)
+
+    let mut has_input = false
+    let mut has_path = false
+    let mut rejectable = false
+    for p in params.iter() {
+        if p.place.as_str() == "path" {
+            has_path = true
+        } else {
+            has_input = true
+        }
+        if p.schema.can_reject() {
+            rejectable = true
+        }
+    }
+    let mut secured = false
+    let mut forbidden = false
+    if let Option.Some(a) = access {
+        secured = a.required
+        forbidden = a.any_role.len() > 0 || a.needs.is_some()
+    }
+    for param in def.meta.params.iter() {
+        if is_auth(&param) && !param.optional {
+            secured = true
+        }
+        if param.source == ParamSource.Query && param.schema.can_reject() {
+            rejectable = true
+        }
+    }
+    if let Option.Some(body) = def.meta.body {
+        has_input = true
+        if body.schema.can_reject() {
+            rejectable = true
+        }
+    }
+    for (code, text) in facts.returns.iter() {
+        statuses.push(code)
+        texts.push(if text.len() > 0 { text.clone() } else { status_text(code).to_string() })
+    }
+    let mut automatic = List<u16>.new()
+    if has_input {
+        automatic.push(400)
+    }
+    if secured {
+        automatic.push(401)
+    }
+    if forbidden {
+        automatic.push(403)
+    }
+    if has_path || def.meta.response.type_name.starts_with("Option<") {
+        automatic.push(404)
+    }
+    if def.meta.body.is_some() {
+        automatic.push(413)
+        automatic.push(415)
+    }
+    if rejectable {
+        automatic.push(422)
+    }
+    // `#[returns]` wins over the automatic text of the same status.
+    let mut at: usize = 0
+    for (code, _) in facts.returns.iter() {
+        out.key(format("{}", code).as_str())
+        write_answer(out, texts[at].as_str(), code, any_problem)
+        at += 1
+    }
+    for code in automatic.iter() {
+        if !statuses.contains(&code) {
+            out.key(format("{}", code).as_str())
+            write_answer(out, status_text(code), code, any_problem)
+        }
+    }
+    out.key("default")
+    write_answer(out, "An error", 500, any_problem)
+    out.close_object()
+    if secured && info.security.len() > 0 {
+        out.key("security")
+        out.open_array()
+        for scheme in info.security.iter() {
+            out.open_object()
+            out.key(scheme.name.as_str())
+            out.open_array()
+            out.close_array()
+            out.close_object()
+        }
+        out.close_array()
+    }
+    out.close_object()
+}
+
+// An answer that is not the successful one: problem details for an error status.
+priv fn write_answer(out: &mut JsonWriter, description: str, status: u16, any_problem: &mut bool) {
+    out.open_object()
+    out.field_string("description", description)
+    if status >= 400 {
+        *any_problem = true
+        out.key("content")
+        out.raw(
+            "{{\"application/problem+json\":{{\"schema\":{{\"$ref\":\"#/components/schemas/Problem\"}}}}}}",
+        )
+    }
+    out.close_object()
+}

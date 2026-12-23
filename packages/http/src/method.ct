@@ -27,11 +27,26 @@ fn __is_token(text: str): bool {
     true
 }
 
+// `text` without the spaces and tabs around it: the optional white space of RFC 9110. Other white space, a
+// no-break space among it, is part of the value, so a peer that reads it differently cannot be fooled.
+fn __trim_ows(text: str): str {
+    let bytes = text.as_bytes()
+    let mut start: usize = 0
+    let mut end = bytes.len()
+    while start < end && (bytes[start] == 32 || bytes[start] == 9) {
+        start = start + 1
+    }
+    while end > start && (bytes[end - 1] == 32 || bytes[end - 1] == 9) {
+        end = end - 1
+    }
+    text[start..end]
+}
+
 /// Whether `text` has a comma-separated element equal to `token`, ignoring case: how `Connection: close, TE` and
 /// `Transfer-Encoding: gzip, chunked` are read.
 fn __has_list_token(text: str, token: str): bool {
     for piece in text.split_char(',') {
-        if piece.trim().eq_ignore_ascii_case(token) {
+        if __trim_ows(piece).eq_ignore_ascii_case(token) {
             return true
         }
     }

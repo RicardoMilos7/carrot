@@ -4,6 +4,7 @@
 
 use html
 
+use js_context.{JsCtx, JsState}
 use value.{Value, write_escaped, write_json}
 
 /// Where the output is in the HTML grammar: the state of the escaper.
@@ -30,11 +31,18 @@ struct HtmlState : Clone {
     tag: String,
     attr: String,
     quote: u8,
-    value_len: usize,
+    // What the attribute value holds so far, template text and values alike.
+    attr_text: String,
     dashes: u32,
     raw: String,
-    js_quote: u8,
-    js_escaped: bool,
+    js: JsState,
+    // The last bytes of a script, to see `<!--` and `<script` inside it.
+    recent: u64,
+    script_comment: bool,
+    // The HTML parser and this escaper may disagree about where a script ends; no value is written after that.
+    poisoned: bool,
+    // An unquoted attribute value began with an empty value; `""` goes in unless more of the value follows.
+    empty_value: bool,
 }
 
 HtmlState {
@@ -45,12 +53,53 @@ HtmlState {
             tag: String.new(),
             attr: String.new(),
             quote: 0,
-            value_len: 0,
+            attr_text: String.new(),
             dashes: 0,
             raw: String.new(),
-            js_quote: 0,
-            js_escaped: false,
+            js: JsState.new(),
+            recent: 0,
+            script_comment: false,
+            poisoned: false,
+            empty_value: false,
         }
+    }
+
+    // Whether no value can be written here because the script cannot be followed: a comment, a regular expression, or
+    // text that reads two ways. Template text alone decides it, so a template is checked when it is added.
+    fn unwritable_script(&self): Option<String> {
+        if self.mode != Mode.Script && !self.poisoned {
+            return Option.None
+        }
+        let mut probe = (*self).clone()
+        let value = Value.Str(String.from("x"))
+        match probe.escape(&value) {
+            Result.Ok(_) => Option.None,
+            Result.Err(message) => Option.Some(message),
+        }
+    }
+
+    // Whether what comes after reads the same from both states.
+    fn same_context(&self, other: &HtmlState): bool {
+        self.mode == other.mode && self.quote == other.quote && self.js.ctx == other.js.ctx
+    }
+
+    /// What has to be written before the template text `next`: the quotes of an empty unquoted value.
+    fn lead(&mut self, next: str): str {
+        if !self.empty_value || next.len() == 0 {
+            return ""
+        }
+        self.empty_value = false
+        let c = next.as_bytes()[0]
+        if is_space(c) || c == 62 || c == 47 {
+            self.advance("\"\"")
+            return "\"\""
+        }
+        ""
+    }
+
+    /// What has to be written at the end of the output.
+    fn finish(&mut self): str {
+        self.lead(">")
     }
 
     /// Follows `text`, written to the output as it is.
@@ -75,12 +124,19 @@ HtmlState {
             Mode.Text
         }
         self.raw.clear()
-        self.js_quote = 0
-        self.js_escaped = false
+        self.js = JsState.new()
+        self.recent = 0
+        self.script_comment = false
+    }
+
+    priv fn start_value(&mut self, quote: u8) {
+        self.mode = Mode.Value
+        self.quote = quote
+        self.attr_text.clear()
     }
 
     priv fn step(&mut self, c: u8) {
-        let space = c == 32 || c == 9 || c == 10 || c == 13 || c == 12
+        let space = is_space(c)
         let lower = if c >= 65 && c <= 90 { c + 32 } else { c }
         if self.mode == Mode.Text {
             if c == 60 {
@@ -124,6 +180,7 @@ HtmlState {
             if c == 61 {
                 self.mode = Mode.BeforeValue
                 self.quote = 0
+                self.attr_text.clear()
             } else if space {
                 self.mode = Mode.AfterName
             } else if c == 62 {
@@ -137,6 +194,7 @@ HtmlState {
             if c == 61 {
                 self.mode = Mode.BeforeValue
                 self.quote = 0
+                self.attr_text.clear()
             } else if c == 62 {
                 self.end_tag()
             } else if !space {
@@ -145,29 +203,21 @@ HtmlState {
             }
         } else if self.mode == Mode.BeforeValue {
             if c == 34 || c == 39 {
-                self.mode = Mode.Value
-                self.quote = c
-                self.value_len = 0
+                self.start_value(c)
             } else if c == 62 {
                 self.end_tag()
             } else if !space {
-                self.mode = Mode.Value
-                self.quote = 0
-                self.value_len = 1
+                self.start_value(0)
+                push_byte(&mut self.attr_text, c)
             }
         } else if self.mode == Mode.Value {
-            if self.quote != 0 {
-                if c == self.quote {
-                    self.mode = Mode.InTag
-                } else {
-                    self.value_len += 1
-                }
-            } else if space {
-                self.mode = Mode.InTag
-            } else if c == 62 {
+            let ends = if self.quote != 0 { c == self.quote } else { space || c == 62 }
+            if !ends {
+                push_byte(&mut self.attr_text, c)
+            } else if self.quote == 0 && c == 62 {
                 self.end_tag()
             } else {
-                self.value_len += 1
+                self.mode = Mode.InTag
             }
         } else if self.mode == Mode.Bang {
             if c == 45 {
@@ -189,85 +239,81 @@ HtmlState {
                 self.dashes = 0
             }
         } else {
-            // Script, Style, and RcData end at `</tag`.
-            let name = if self.mode == Mode.Script {
-                "</script"
-            } else if self.mode == Mode.Style {
-                "</style"
-            } else if self.tag.as_str() == "title" {
-                "</title"
-            } else {
-                "</textarea"
+            self.raw_text(c, lower)
+        }
+    }
+
+    // Script, style, textarea, and title end at `</tag` followed by a space, `/`, or `>`.
+    priv fn raw_text(&mut self, c: u8, lower: u8) {
+        let name = if self.mode == Mode.Script {
+            "</script"
+        } else if self.mode == Mode.Style {
+            "</style"
+        } else if self.tag.as_str() == "title" {
+            "</title"
+        } else {
+            "</textarea"
+        }
+        let ends = self.raw.as_str() == name && (is_space(c) || c == 47 || c == 62)
+        if ends {
+            self.raw.clear()
+            self.mode = if c == 62 { Mode.Text } else { Mode.CloseTag }
+            return
+        }
+        if self.raw.len() > 0 || c == 60 {
+            push_byte(&mut self.raw, lower)
+            if !name.starts_with(self.raw.as_str()) {
+                self.raw.clear()
+                if c == 60 {
+                    self.raw.push_str("<")
+                }
             }
-            if self.raw.len() > 0 || c == 60 {
-                self.raw.push_str(byte_text(lower).as_str())
-                let raw = self.raw.clone()
-                if raw.as_str() == name {
-                    self.mode = Mode.CloseTag
-                    self.raw.clear()
-                    return
-                }
-                if !name.starts_with(raw.as_str()) {
-                    self.raw.clear()
-                    if c == 60 {
-                        self.raw.push_str("<")
-                    }
-                }
-            }
-            if self.mode == Mode.Script && self.raw.len() == 0 {
-                // Follow JavaScript string literals, to know whether a value lands inside one.
-                if self.js_quote != 0 {
-                    if self.js_escaped {
-                        self.js_escaped = false
-                    } else if c == 92 {
-                        self.js_escaped = true
-                    } else if c == self.js_quote {
-                        self.js_quote = 0
-                    }
-                } else if c == 34 || c == 39 || c == 96 {
-                    self.js_quote = c
-                }
+        }
+        if self.mode == Mode.Script {
+            self.recent = (self.recent << 8) | (lower as u64)
+            self.js.step(c)
+            if ends_with_bytes(self.recent, "<!--") {
+                self.script_comment = true
+                self.js.lose("`<!--` inside a script")
+            } else if self.script_comment && ends_with_bytes(self.recent, "-->") {
+                self.script_comment = false
+            } else if self.script_comment && ends_with_bytes(self.recent, "<script") {
+                self.poisoned = true
             }
         }
     }
 
-    /// Notes that a value of `len` bytes was written by an interpolation.
-    fn wrote(&mut self, len: usize) {
-        if self.mode == Mode.BeforeValue {
-            self.mode = Mode.Value
-            self.quote = 0
-            self.value_len = len
-        } else if self.mode == Mode.Value {
-            self.value_len += len
-        }
-    }
-
-    /// The text of `value` made safe for the place the output is in, or why it cannot go there.
+    /// The text of `value` made safe for the place the output is in, or why it cannot go there. The state follows what
+    /// is returned, so the caller writes it and does not pass it to `advance`.
     fn escape(&mut self, value: &Value): Result<String, String> {
         let text = value.text()
         let safe = match *value {
             Value.Safe(_) => true,
             _ => false,
         }
+        if safe {
+            return Result.Ok(self.wrote(text))
+        }
+        if self.poisoned {
+            return Result.Err(
+                String.from(
+                    "cannot write a value here: a script holds `<!--` and `<script`, so where it ends is unclear",
+                ),
+            )
+        }
         let mode = self.mode
-        let out = if safe {
-            text
-        } else if mode == Mode.Text || mode == Mode.RcData {
-            html.escape_text(text.as_str())
-        } else if mode == Mode.Value || mode == Mode.BeforeValue {
-            self.attribute(value, text.as_str())?
-        } else if mode == Mode.Script {
-            let mut out = String.new()
-            if self.js_quote != 0 {
-                write_escaped(text.as_str(), true, &mut out)
-            } else {
-                out.push_str(" ")
-                write_json(value, true, &mut out)
-                out.push_str(" ")
-            }
+        let out = if mode == Mode.Text || mode == Mode.RcData {
+            let out = html.escape_text(text.as_str())
+            self.check_raw(out.as_str())?
             out
+        } else if mode == Mode.Value || mode == Mode.BeforeValue {
+            self.attribute(text.as_str())?
+        } else if mode == Mode.Script {
+            self.script(value, text.as_str())?
         } else if mode == Mode.Style {
-            css_value(text.as_str())
+            let out = css_value(text.as_str())
+            self.check_raw(out.as_str())?
+            out
         } else {
             return Result.Err(
                 String.from(
@@ -275,72 +321,300 @@ HtmlState {
                 ),
             )
         }
-        self.wrote(out.len())
+        let out = self.wrote(out)
+        if mode == Mode.Script && self.js.ctx == JsCtx.Code {
+            // What was written is a value, so a `/` after it divides.
+            self.js.value_written()
+        }
         Result.Ok(out)
     }
 
-    priv fn attribute(&self, value: &Value, text: str): Result<String, String> {
+    // Follows a written value and returns it.
+    priv fn wrote(&mut self, out: String): String {
+        if out.len() == 0 {
+            if self.mode == Mode.BeforeValue {
+                self.empty_value = true
+            }
+        } else {
+            self.empty_value = false
+            self.advance(out.as_str())
+        }
+        out
+    }
+
+    // After the start of an end tag, such as `</` in `"</{{{{ a }}}}"`, a value could name the tag and close the element.
+    priv fn check_raw(&self, out: str): Result<(), String> {
+        let slash = out.starts_with("/") || out.starts_with("!")
+        if self.raw.len() >= 2 || (self.raw.len() == 1 && slash) {
+            return Result.Err(String.from("cannot write a value here: it could end the element after `<`"))
+        }
+        Result.Ok(())
+    }
+
+    priv fn script(&mut self, value: &Value, text: str): Result<String, String> {
+        self.js.settle_slash()?
+        let ctx = self.js.ctx
+        let mut out = String.new()
+        if ctx == JsCtx.Code {
+            out.push_str(" ")
+            write_json(value, true, &mut out)
+            out.push_str(" ")
+        } else if ctx == JsCtx.Text || ctx == JsCtx.Template {
+            if self.js.escaped {
+                return Result.Err(String.from("cannot write a value here: it follows a `\\` in a JavaScript string"))
+            }
+            write_escaped(text, true, &mut out)
+            if ctx == JsCtx.Template {
+                out = out.as_str().replace("$", "\\u0024").replace("{{", "\\u007b")
+            }
+        } else if ctx == JsCtx.LineComment || ctx == JsCtx.BlockComment {
+            return Result.Err(String.from("cannot write a value here: it is inside a JavaScript comment"))
+        } else if ctx == JsCtx.Regex {
+            return Result.Err(String.from("cannot write a value here: it is inside a regular expression"))
+        } else {
+            return Result.Err(
+                "cannot write a value here: the script cannot be followed after {self.js.lost}; move the value before it",
+            )
+        }
+        self.check_raw(out.as_str())?
+        Result.Ok(out)
+    }
+
+    priv fn attribute(&mut self, text: str): Result<String, String> {
         let attr = self.attr.clone()
         let name = attr.as_str()
-        if name.starts_with("on") {
+        let tag = self.tag.clone()
+        let before = if self.mode == Mode.BeforeValue { String.new() } else { self.attr_text.clone() }
+        let quoted = self.mode == Mode.Value && self.quote != 0
+        if name.starts_with("on")
+            || name.starts_with("hx-on")
+            || name.starts_with("data-hx-on")
+            || name.starts_with(
+                "x-on",
+            )
+            || name.starts_with("@") {
             return Result.Err(
                 "cannot write a value in the event handler attribute `{name}`; build the handler with `safe` if it is trusted",
             )
         }
-        let at_start = self.mode == Mode.BeforeValue || self.value_len == 0
-        let mut out = String.new()
-        if name == "style" {
-            out.push_str(css_value(text).as_str())
-        } else if is_url_attribute(name) {
-            if at_start {
-                // The scheme decides what a URL does, so only a known-safe one is written.
-                let scheme = html.url_scheme(text)
-                let ok = match scheme {
-                    Option.None => true,
-                    Option.Some(s) =>
-                        s.as_str() == "http"
-                        || s.as_str() == "https"
-                        || s.as_str() == "mailto"
-                        || s.as_str() == "tel"
-                        || s.as_str() == "ftp",
-                }
-                if ok {
-                    out.push_str(html.escape_attr(text).as_str())
-                } else {
-                    out.push_str("#ZcarrotZ")
-                }
+        let out = if name == "style" {
+            css_value(text)
+        } else if name == "srcdoc" {
+            // The browser decodes the attribute and then reads it as a document, so it is escaped for both.
+            html.escape_attr(html.escape_text(text).as_str())
+        } else if tag.as_str() == "meta" && name == "content" {
+            refresh_value(before.as_str(), text)
+        } else if is_url_attribute(name) || is_animation_value(tag.as_str(), name) {
+            url_value(tag.as_str(), name, before.as_str(), text)?
+        } else {
+            html.escape_attr(text)
+        }
+        if quoted {
+            return Result.Ok(out)
+        }
+        // Unquoted: a space, `=`, or backtick would end the value or start something else.
+        let mut kept = String.new()
+        for c in out.chars() {
+            if c == ' ' || c == '=' || c == '`' || c == '\t' || c == '\n' || c == '\r' || (c as u32) == 12 {
+                kept.push_str("&#{c as u32};")
             } else {
-                out.push_str(percent_encode(text).as_str())
+                kept.push(c)
+            }
+        }
+        Result.Ok(kept)
+    }
+}
+
+// Whether the last bytes of `window`, the newest lowest, spell `text`, of at most 8 bytes.
+priv fn ends_with_bytes(window: u64, text: str): bool {
+    let mut wanted: u64 = 0
+    for b in text.bytes() {
+        wanted = (wanted << 8) | (b as u64)
+    }
+    let mask = if text.len() >= 8 { u64.MAX } else { (1 as u64 << (text.len() as u32 * 8)) - 1 }
+    window & mask == wanted
+}
+
+// A value in a URL attribute, after `before`, which the attribute holds already.
+priv fn url_value(tag: str, name: str, before: str, text: str): Result<String, String> {
+    let list = if name == "srcset" { "," } else if name == "values" { ";" } else if name == "ping" { " " } else { "" }
+    let trimmed = trim_ascii(before)
+    let starts = trimmed.len() == 0 || (list.len() > 0 && (before.ends_with(" ") || before.ends_with(list)))
+    if starts {
+        let mut ok = true
+        if list.len() > 0 {
+            for part in text.split(list) {
+                if !allowed_url(part.trim()) {
+                    ok = false
+                }
             }
         } else {
-            out.push_str(html.escape_attr(text).as_str())
+            ok = allowed_url(text)
         }
-        if self.mode == Mode.BeforeValue || self.quote == 0 {
-            // Unquoted: a space, `=`, or backtick would end the value or start something else.
-            let mut safe = String.new()
-            for c in out.chars() {
-                if c == ' ' || c == '=' || c == '`' || c == '\t' || c == '\n' || c == '\r' {
-                    safe.push_str("&#{c as u32};")
-                } else {
-                    safe.push(c)
+        return Result.Ok(if ok { html.escape_attr(text) } else { String.from("#ZcarrotZ") })
+    }
+    // The text before the value decides what the browser does with it.
+    let scheme = html.url_scheme(decode_references(trimmed).as_str()) orelse String.new()
+    let image = tag == "img" && trimmed.starts_with("data:image/") && !trimmed.starts_with("data:image/svg")
+    if scheme.as_str() == "javascript" || scheme.as_str() == "vbscript" || (scheme.as_str() == "data" && !image) {
+        return Result.Err("cannot write a value in a `{scheme}:` URL")
+    }
+    Result.Ok(percent_encode(text))
+}
+
+// The character references a browser would turn into the letters and the `:` of a scheme.
+priv fn decode_references(text: str): String {
+    let mut out = String.new()
+    let mut rest: str = text
+    while let Option.Some(found) = rest.match_indices("&").next() {
+        out.push_str(rest.get(0, found.0) orelse "")
+        rest = rest.get(found.0 + 1, rest.len()) orelse ""
+        let mut decoded = Option<char>.None
+        let mut used: usize = 0
+        if rest.starts_with("#") {
+            let hex = rest.starts_with("#x") || rest.starts_with("#X")
+            let radix: u32 = if hex { 16 } else { 10 }
+            let start: usize = if hex { 2 } else { 1 }
+            let end = digits_end(rest, start, hex)
+            decoded = (u32.parse_radix(rest.get(start, end) orelse "", radix) orelse 0x110000).to_char()
+            used = if rest.get(end, end + 1) == Option.Some(";") { end + 1 } else { end }
+        } else {
+            for (name, c) in [("colon;", ':'), ("Tab;", '\t'), ("NewLine;", '\n')] {
+                if rest.starts_with(name) {
+                    decoded = Option.Some(c)
+                    used = name.len()
                 }
             }
-            return Result.Ok(safe)
         }
-        let _ = value
-        Result.Ok(out)
+        match decoded {
+            Option.Some(c) => {
+                out.push(c)
+                rest = rest.get(used, rest.len()) orelse ""
+            }
+            Option.None => out.push('&'),
+        }
     }
+    out.push_str(rest)
+    out
+}
+
+// The end of the digits that begin at `start`.
+priv fn digits_end(text: str, start: usize, hex: bool): usize {
+    let b = text.as_bytes()
+    let mut end = start
+    while end < b.len() && is_digit(b[end], hex) {
+        end += 1
+    }
+    end
+}
+
+priv fn is_digit(c: u8, hex: bool): bool {
+    (c >= 48 && c <= 57) || (hex && ((c >= 65 && c <= 70) || (c >= 97 && c <= 102)))
+}
+
+// The scheme decides what a URL does, so only a known-safe one is written.
+priv fn allowed_url(text: str): bool {
+    match html.url_scheme(text) {
+        Option.None => true,
+        Option.Some(s) =>
+            s.as_str() == "http"
+            || s.as_str() == "https"
+            || s.as_str() == "mailto"
+            || s.as_str() == "tel"
+            || s.as_str() == "ftp",
+    }
+}
+
+// `content` of a `meta` element, which `http-equiv="refresh"` reads as `seconds;url=address`. The element's other
+// attributes may come later, so any value that reads as a refresh is checked.
+priv fn refresh_value(before: str, text: str): String {
+    let mut squeezed = String.new()
+    for c in before.chars() {
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\'' && c != '"' {
+            squeezed.push(c)
+        }
+    }
+    let squeezed = squeezed.to_lowercase()
+    let whole = "{squeezed}{text}".to_lowercase()
+    let mut address = Option<String>.None
+    if squeezed.ends_with("url=") {
+        address = Option.Some(text.to_string())
+    } else if is_refresh(whole.as_str()) {
+        // What follows the seconds, and `url=` when it is written.
+        let lowered = text.to_lowercase()
+        let mut rest: str = match lowered.match_indices("url").next() {
+            Option.Some(found) => lowered.as_str().get(found.0 + 3, lowered.len()) orelse "",
+            Option.None => lowered.as_str(),
+        }
+        rest = skip_refresh(rest)
+        address = Option.Some(rest.to_string())
+    }
+    if let Option.Some(address) = address {
+        let bare: str = skip_refresh(address.as_str())
+        if !allowed_url(bare) {
+            return String.from("ZcarrotZ")
+        }
+    }
+    html.escape_attr(text)
+}
+
+priv fn is_refresh(text: str): bool {
+    let text: str = skip_spaces(text)
+    let b = text.as_bytes()
+    if b.len() == 0 || !(b[0] == 46 || (b[0] >= 48 && b[0] <= 57)) {
+        return false
+    }
+    text.contains(";") || text.contains(",")
+}
+
+// Drops the digits, separators, `=`, quotes, and spaces in front of an address.
+priv fn skip_refresh(text: str): str {
+    let b = text.as_bytes()
+    let mut i: usize = 0
+    while i < b.len() {
+        let c = b[i]
+        if is_space(c) || (c >= 48 && c <= 57) || c == 46 || c == 59 || c == 44 || c == 61 || c == 34 || c == 39 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    text.get(i, b.len()) orelse ""
+}
+
+priv fn skip_spaces(text: str): str {
+    let b = text.as_bytes()
+    let mut i: usize = 0
+    while i < b.len() && is_space(b[i]) {
+        i += 1
+    }
+    text.get(i, b.len()) orelse ""
+}
+
+priv fn trim_ascii(text: str): str {
+    let b = text.as_bytes()
+    let mut start: usize = 0
+    while start < b.len() && b[start] <= 32 {
+        start += 1
+    }
+    let mut end = b.len()
+    while end > start && b[end - 1] <= 32 {
+        end -= 1
+    }
+    text.get(start, end) orelse ""
 }
 
 priv fn is_url_attribute(name: str): bool {
     for known in [
         "href",
         "src",
+        "srcset",
         "action",
         "formaction",
         "poster",
         "cite",
         "background",
+        "codebase",
         "data",
         "longdesc",
         "manifest",
@@ -352,6 +626,25 @@ priv fn is_url_attribute(name: str): bool {
         }
     }
     false
+}
+
+// The attributes of SVG animation elements that can give another attribute a URL.
+priv fn is_animation_value(tag: str, name: str): bool {
+    (tag == "animate" || tag == "set" || tag == "animatetransform" || tag == "animatemotion")
+        && (name == "values" || name == "to" || name == "from" || name == "by")
+}
+
+priv fn is_space(c: u8): bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 12
+}
+
+priv fn push_byte(out: &mut String, c: u8) {
+    // Only ASCII decides anything, so other bytes stand as one placeholder.
+    if c < 128 {
+        out.push_str(byte_text(c).as_str())
+    } else {
+        out.push('?')
+    }
 }
 
 priv fn is_alpha(c: u8): bool {

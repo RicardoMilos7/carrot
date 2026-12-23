@@ -149,6 +149,10 @@ pub fn children(e: &Expr) -> Vec<Child<'_>> {
             out.push(Child::Expr(Role::Operand, lo));
             out.push(Child::Expr(Role::Operand, hi));
         }
+        K::EachArg(each) => {
+            out.push(Child::Expr(Role::Plain, &each.iter));
+            out.push(Child::Expr(Role::Arg, &each.value));
+        }
         K::DynField(a, b) => {
             out.push(Child::Expr(Role::Operand, a));
             out.push(Child::Expr(Role::FieldName, b));

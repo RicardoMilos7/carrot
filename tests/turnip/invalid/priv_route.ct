@@ -1,0 +1,13 @@
+// a private route method
+use turnip.{App, Controller, get, post, routes}
+
+struct C : Controller {}
+
+C {
+    #[get("/a")]
+    priv fn show(&self) {}
+}
+
+fn main() {
+    let _ = App.new().controller<C>()
+}

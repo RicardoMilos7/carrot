@@ -39,9 +39,15 @@ fn flat_params(ty: BasicTypeEnum<'_>) -> u32 {
     }
 }
 
+/// Whether Carrot functions built for `triple` take an aggregate of more than [`MAX_FLAT_AGGREGATE_PARAMS`] scalars by
+/// address.
+pub(super) fn passes_large_params_indirectly(triple: &str) -> bool {
+    triple == "wasm32-unknown-unknown"
+}
+
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
     pub(super) fn indirect_carrot_param(&self, ty: BasicTypeEnum<'ctx>) -> bool {
-        self.triple == "wasm32-unknown-unknown"
+        passes_large_params_indirectly(&self.triple)
             && matches!(ty, BasicTypeEnum::StructType(_) | BasicTypeEnum::ArrayType(_))
             && flat_params(ty) > MAX_FLAT_AGGREGATE_PARAMS
     }

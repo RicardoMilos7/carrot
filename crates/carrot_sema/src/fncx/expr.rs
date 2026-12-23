@@ -212,6 +212,7 @@ impl FnCx<'_> {
             }
             K::Field(base, name) => self.field(base, name, expect, span),
             K::DynField(base, name) => self.dyn_field(base, name, expect, span),
+            K::EachArg(each) => self.each_arg_value(each, expect, span),
             K::TupleField(base, index, index_span) => {
                 let base = self.expr(base, None);
                 let base = self.auto_deref(base);

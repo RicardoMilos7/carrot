@@ -1,0 +1,87 @@
+// RequestId (TN9).
+
+use std.atomic.AtomicU64
+use std.encoding
+
+use crypto
+
+use client.peer_trusted
+use layers.{Layer, Next}
+use request.Request
+use response.Response
+
+/// The identifier of the request being served, also in `X-Request-Id` of the request and the response.
+///
+/// ```
+/// assert_eq(turnip.RequestIdValue { id: "a".to_string() }.id.as_str(), "a")
+/// ```
+struct RequestIdValue : Clone {
+    id: String,
+}
+
+/// Gives every request an identifier. An `X-Request-Id` sent by a trusted proxy is kept when it is 8 to 128
+/// characters of letters, digits, `-`, `_`, or `.`; anything else is replaced.
+///
+/// ```
+/// use turnip.{App, RequestId, TestClient}
+/// let app = App.bare().layer(RequestId.new()).get("/", || { "x".to_string() })
+/// let response = TestClient.new(app).get("/").header("X-Request-Id", "forged-id-123").send()
+/// assert(response.header("X-Request-Id") != Option.Some("forged-id-123"))
+/// ```
+struct RequestId {
+    priv prefix: String,
+    priv count: Shared<AtomicU64>,
+}
+
+RequestId {
+    /// Identifiers made of 8 random bytes for this process and a counter.
+    ///
+    /// ```
+    /// let _ = turnip.RequestId.new()
+    /// ```
+    fn new(): RequestId {
+        let random = crypto.random_bytes(8)
+        RequestId { prefix: encoding.hex_encode(random.as_slice()), count: Shared.new(AtomicU64.new(1)) }
+    }
+}
+
+/// Whether an incoming identifier may be kept.
+///
+/// ```
+/// assert(turnip.layer_request_id.well_formed("abcd-1234_x.y"))
+/// assert(!turnip.layer_request_id.well_formed("a b c d e f"))
+/// assert(!turnip.layer_request_id.well_formed("short"))
+/// ```
+fn well_formed(id: str): bool {
+    if id.len() < 8 || id.len() > 128 {
+        return false
+    }
+    for b in id.bytes() {
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+RequestId : Layer {
+    fn handle(&self, req: &mut Request, next: &Next): Response {
+        let mut id = String.new()
+        if let Option.Some(sent) = req.header("X-Request-Id") {
+            if well_formed(sent) && peer_trusted(&*req) {
+                id.push_str(sent)
+            }
+        }
+        if id.len() == 0 {
+            id.push_str(self.prefix.as_str())
+            id.push('-')
+            id.push_str(format("{}", self.count.get().fetch_add(1)).as_str())
+        }
+        req.set_header("X-Request-Id", id.as_str())
+        req.insert(RequestIdValue { id: id.clone() })
+        let mut response = next.run(req)
+        response.set_header("X-Request-Id", id.as_str())
+        response
+    }
+}

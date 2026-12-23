@@ -1,0 +1,55 @@
+// Header text whose bytes end inside a character where a parser looks: a slice there would end the process.
+
+use std.serialize.{Deserialize, Serialize}
+use testing.TestClient
+
+use jwt
+
+use app.App
+use auth_bearer.{BearerClaims, BearerGuard}
+use auth_guards.BasicGuard
+use cookies_jar.CookieKeys
+use csrf.Csrf
+use dispatch.host_matches
+use layer_trace.TraceContext
+use request.Request
+use response.Json
+
+test "an origin that is not ASCII is refused, not a panic" {
+    let keys = CookieKeys.new("k".repeat(32).as_bytes())
+    let client = TestClient.new(App.bare().layer(Csrf.new(keys)).post("/pay", || { "paid".to_string() }))
+    for origin in ["x/é", "/é", "é/", "https:/é", "/", "é"] {
+        client.post("/pay").header("Origin", origin).send().expect_status(403)
+    }
+}
+
+test "credentials that are not ASCII are no credentials" {
+    let basic = BasicGuard<u8>.new("app", |_: str, _: str|: Option<u8> { Option.Some(1) })
+    let key = jwt.VerifyingKey.from_hmac_secret("k".repeat(32).as_bytes())
+    let bearer = BearerGuard<u8>.new([jwt.Algorithm.HS256].to_list(), key, |_: &BearerClaims|: Option<u8> {
+        Option.Some(1)
+    })
+    for value in ["Beareré", "Basié x", "éééééééé", "Basicé", "Bearer", "Basic", ""] {
+        let req = Request.test("GET", "/", [("Authorization", value)])
+        assert(basic.authenticate(&req).unwrap().is_none(), "{value}")?
+        assert(bearer.authenticate(&req).unwrap().is_none(), "{value}")?
+    }
+}
+
+test "a content type, a host, and a trace header that are not ASCII do not match" {
+    let client = TestClient.new(App.bare().post("/n", |n: Json<Num>| { n.value.n.to_string() }))
+    client.post("/n").header("Content-Type", "aéjson").bytes("{{\"n\":1}}".as_bytes()).send().expect_status(415)
+    client
+        .post("/n")
+        .header("Content-Type", "application/é+json")
+        .bytes("{{\"n\":1}}".as_bytes())
+        .send()
+        .expect_status(200)
+    assert(!host_matches("*.a.co", "xé.co.a"))?
+    assert(!host_matches("*.aa", "xéaa"))?
+    assert(TraceContext.parse("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-0é").is_none())?
+}
+
+priv struct Num : Deserialize, Serialize {
+    n: i64,
+}

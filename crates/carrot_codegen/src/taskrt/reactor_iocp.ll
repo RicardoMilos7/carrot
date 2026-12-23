@@ -1,22 +1,24 @@
-; The reactor for Windows (spec/io.md, IO2): an I/O completion port carries the completed helper calls, Winsock
-; `WSAPoll` reports socket readiness, and a loopback UDP datagram wakes the poll. A wait record (`Wait` in
-; `std/src/reactor.ct`) is read through two fixed offsets: 0 is `next` (the runtime's result chain) and 24 is
-; `kind` (1 ready, 2 completed).
+; The reactor for Windows (spec/io.md, IO2): one I/O completion port carries everything the reactor thread waits
+; for. A socket wait is an `IOCTL_AFD_POLL` request on the Winsock driver (`\Device\Afd`), so the system completes a
+; packet on the port when the socket is ready: registering a wait is one system call, waking costs nothing per other
+; socket, and there is no limit on how many waits are pending. A finished helper call and a new timer are packets
+; posted to the same port. A wait record (`Wait` in `std/src/reactor.ct`) is read through two fixed offsets: 0 is
+; `next` (the runtime's result chain) and 24 is `kind` (1 ready, 2 completed).
 ;
-; Socket descriptors and handles are `i64`: `SOCKET` is pointer-sized on 64-bit Windows.
+; Socket descriptors and handles are `i64`: `SOCKET` is pointer-sized on 64-bit Windows. The `Nt` functions come from
+; `ntdll.dll`, which every process already has, so they are looked up at run time and no import library is needed.
 
 declare ptr @calloc(i64, i64)
 declare void @free(ptr)
 declare void @abort()
 declare i64 @CreateIoCompletionPort(i64, i64, i64, i32)
 declare i32 @PostQueuedCompletionStatus(i64, i32, i64, ptr)
-declare i32 @GetQueuedCompletionStatus(i64, ptr, ptr, ptr, i32)
-declare i64 @WSASocketA(i32, i32, i32, ptr, i32, i32)
-declare i32 @WSAPoll(ptr, i32, i32)
-declare i32 @bind(i64, ptr, i32)
-declare i32 @getsockname(i64, ptr, ptr)
-declare i64 @sendto(i64, ptr, i64, i32, ptr, i32)
-declare i64 @recv(i64, ptr, i64, i32)
+declare i32 @GetQueuedCompletionStatusEx(i64, ptr, i32, ptr, i32, i32)
+declare i32 @SetFileCompletionNotificationModes(i64, i8)
+declare ptr @GetModuleHandleA(ptr)
+declare ptr @GetProcAddress(ptr, ptr)
+declare i32 @WSAIoctl(i64, i32, ptr, i32, ptr, i32, ptr, ptr, ptr)
+declare void @WSASetLastError(i32)
 declare ptr @CreateThread(ptr, i64, ptr, ptr, i32, ptr)
 declare i32 @CloseHandle(ptr)
 declare i32 @WSAStartup(i32, ptr)
@@ -27,24 +29,36 @@ declare void @InitializeConditionVariable(ptr)
 declare i32 @SleepConditionVariableSRW(ptr, ptr, i32, i32)
 declare void @WakeConditionVariable(ptr)
 declare i32 @GetActiveProcessorCount(i16)
-declare i32 @ioctlsocket(i64, i32, ptr)
 
-; WSAPoll's event bits and the table's capacity.
-; POLLRDNORM = 0x0100, POLLWRNORM = 0x0010.
-; A `WSAPOLLFD` is 16 bytes: SOCKET fd, SHORT events, SHORT revents, padding.
 %Reactor = type {
   i64,    ; completion port
-  i64,    ; wake socket (the one `WSAPoll` waits on)
-  ptr,    ; wake address (`sockaddr_in`, 16 bytes)
-  ptr,    ; readiness table (`%Entry`)
+  i64,    ; the AFD device handle the socket polls are made on
+  ptr,    ; pending polls: a chained hash table by socket, `%Poll` chains
   ptr,    ; table lock (SRW)
-  i32,    ; entry count
+  ptr,    ; NtDeviceIoControlFile
+  ptr,    ; NtCancelIoFileEx
+  ptr,    ; RtlNtStatusToDosError
   ptr,    ; job-queue lock (SRW)
   ptr,    ; job-queue condition variable
   ptr,    ; job queue head
   ptr,    ; job queue tail
-  i32,    ; whether the helper threads were started
-  i64     ; sender socket: it wakes the poll without sending from the polled socket
+  i32     ; whether the helper threads were started
+}
+
+; One pending socket poll. The system writes `status` and the poll block until the completion is dequeued, so the
+; record is freed only then, also after the wait was given up.
+%Poll = type {
+  ptr,    ; next in the hash chain
+  i64,    ; socket
+  ptr,    ; wait record, null once the wait was given up
+  i64,    ; IO_STATUS_BLOCK.Status
+  i64,    ; IO_STATUS_BLOCK.Information
+  i64,    ; AFD_POLL_INFO.Timeout
+  i32,    ; AFD_POLL_INFO.NumberOfHandles
+  i32,    ; AFD_POLL_INFO.Exclusive
+  i64,    ; AFD_POLL_INFO.Handles[0].Handle
+  i32,    ; .Events
+  i32     ; .Status
 }
 
 %Job = type {
@@ -52,8 +66,16 @@ declare i32 @ioctlsocket(i64, i32, ptr)
   ptr,    ; the closure's code
   ptr,    ; the closure's record
   ptr,    ; the wait record to complete
-  ptr     ; the reactor to wake
+  ptr     ; the reactor to complete it on
 }
+
+@carrot.afd.ntdll = private constant [10 x i8] c"ntdll.dll\00"
+@carrot.afd.create = private constant [13 x i8] c"NtCreateFile\00"
+@carrot.afd.ioctl = private constant [22 x i8] c"NtDeviceIoControlFile\00"
+@carrot.afd.cancel = private constant [17 x i8] c"NtCancelIoFileEx\00"
+@carrot.afd.toerr = private constant [22 x i8] c"RtlNtStatusToDosError\00"
+; L"\Device\Afd\Carrot"
+@carrot.afd.name = private constant [18 x i16] [i16 92, i16 68, i16 101, i16 118, i16 105, i16 99, i16 101, i16 92, i16 65, i16 102, i16 100, i16 92, i16 67, i16 97, i16 114, i16 114, i16 111, i16 116], align 2
 
 define ptr @carrot_rt_io_new() {
 entry:
@@ -65,337 +87,294 @@ entry:
   %iocp = call i64 @CreateIoCompletionPort(i64 -1, i64 0, i64 0, i32 1)
   %at0 = getelementptr %Reactor, ptr %r, i32 0, i32 0
   store i64 %iocp, ptr %at0
-  ; The wake socket: a datagram socket bound to 127.0.0.1:0; `io_wake` sends one byte to it. Sending from the
-  ; same socket while another thread waits in `WSAPoll` or `recv` on it deadlocks Winsock, so a second socket is
-  ; the sender.
-  %wake = call i64 @WSASocketA(i32 2, i32 2, i32 0, ptr null, i32 0, i32 0)
-  %sender = call i64 @WSASocketA(i32 2, i32 2, i32 0, ptr null, i32 0, i32 0)
-  ; The sender never blocks: a full receive queue means a datagram is already waiting, so the poll will return and
-  ; take a fresh set without the one that would have been dropped.
-  %nb = alloca i32, align 4
-  store i32 1, ptr %nb
-  %nbr = call i32 @ioctlsocket(i64 %sender, i32 2147772030, ptr %nb)
-  %at11 = getelementptr %Reactor, ptr %r, i32 0, i32 11
-  store i64 %sender, ptr %at11
-  %addr = call ptr @calloc(i64 1, i64 16)
-  store i16 2, ptr %addr, align 2
-  %port_at = getelementptr i8, ptr %addr, i64 2
-  store i16 0, ptr %port_at, align 2
-  %b0 = getelementptr i8, ptr %addr, i64 4
-  store i8 127, ptr %b0
-  %b1 = getelementptr i8, ptr %addr, i64 5
-  store i8 0, ptr %b1
-  %b2 = getelementptr i8, ptr %addr, i64 6
-  store i8 0, ptr %b2
-  %b3 = getelementptr i8, ptr %addr, i64 7
-  store i8 1, ptr %b3
-  %br = call i32 @bind(i64 %wake, ptr %addr, i32 16)
-  %bad = icmp slt i32 %br, 0
-  br i1 %bad, label %fail, label %ok
+  %ntdll = call ptr @GetModuleHandleA(ptr @carrot.afd.ntdll)
+  %create = call ptr @GetProcAddress(ptr %ntdll, ptr @carrot.afd.create)
+  %ioctl = call ptr @GetProcAddress(ptr %ntdll, ptr @carrot.afd.ioctl)
+  %cancel = call ptr @GetProcAddress(ptr %ntdll, ptr @carrot.afd.cancel)
+  %toerr = call ptr @GetProcAddress(ptr %ntdll, ptr @carrot.afd.toerr)
+  %at4 = getelementptr %Reactor, ptr %r, i32 0, i32 4
+  store ptr %ioctl, ptr %at4
+  %at5 = getelementptr %Reactor, ptr %r, i32 0, i32 5
+  store ptr %cancel, ptr %at5
+  %at6 = getelementptr %Reactor, ptr %r, i32 0, i32 6
+  store ptr %toerr, ptr %at6
+  ; The AFD device: `NtCreateFile` with an `OBJECT_ATTRIBUTES` (48 bytes) naming it through a `UNICODE_STRING`.
+  %name = alloca { i16, i16, i32, ptr }, align 8
+  %name_len = getelementptr { i16, i16, i32, ptr }, ptr %name, i32 0, i32 0
+  store i16 36, ptr %name_len
+  %name_max = getelementptr { i16, i16, i32, ptr }, ptr %name, i32 0, i32 1
+  store i16 36, ptr %name_max
+  %name_pad = getelementptr { i16, i16, i32, ptr }, ptr %name, i32 0, i32 2
+  store i32 0, ptr %name_pad
+  %name_buf = getelementptr { i16, i16, i32, ptr }, ptr %name, i32 0, i32 3
+  store ptr @carrot.afd.name, ptr %name_buf
+  %attrs = alloca { i64, ptr, ptr, i64, ptr, ptr }, align 8
+  store { i64, ptr, ptr, i64, ptr, ptr } zeroinitializer, ptr %attrs
+  store i64 48, ptr %attrs
+  %attrs_name = getelementptr { i64, ptr, ptr, i64, ptr, ptr }, ptr %attrs, i32 0, i32 2
+  store ptr %name, ptr %attrs_name
+  %handle = alloca i64, align 8
+  %iosb = alloca [2 x i64], align 8
+  ; SYNCHRONIZE, share read and write, FILE_OPEN, overlapped (no synchronous option).
+  %opened = call i32 %create(ptr %handle, i32 1048576, ptr %attrs, ptr %iosb, ptr null, i32 0, i32 3, i32 1, i32 0, ptr null, i32 0)
+  %failed = icmp slt i32 %opened, 0
+  br i1 %failed, label %fail, label %ok
 fail:
   call void @abort()
   unreachable
 ok:
-  %length = alloca i32, align 4
-  store i32 16, ptr %length
-  %gr = call i32 @getsockname(i64 %wake, ptr %addr, ptr %length)
+  %afd = load i64, ptr %handle
   %at1 = getelementptr %Reactor, ptr %r, i32 0, i32 1
-  store i64 %wake, ptr %at1
+  store i64 %afd, ptr %at1
+  %bound = call i64 @CreateIoCompletionPort(i64 %afd, i64 %iocp, i64 0, i32 0)
+  ; FILE_SKIP_SET_EVENT_ON_HANDLE: nothing waits on the device handle itself.
+  %modes = call i32 @SetFileCompletionNotificationModes(i64 %afd, i8 2)
+  ; 16384 chains; the pages are only touched when used.
+  %table = call ptr @calloc(i64 16384, i64 8)
   %at2 = getelementptr %Reactor, ptr %r, i32 0, i32 2
-  store ptr %addr, ptr %at2
-  %table = call ptr @calloc(i64 256, i64 24)
-  %at3 = getelementptr %Reactor, ptr %r, i32 0, i32 3
-  store ptr %table, ptr %at3
+  store ptr %table, ptr %at2
   %tlock = call ptr @calloc(i64 1, i64 16)
   call void @InitializeSRWLock(ptr %tlock)
-  %at4 = getelementptr %Reactor, ptr %r, i32 0, i32 4
-  store ptr %tlock, ptr %at4
-  %at5 = getelementptr %Reactor, ptr %r, i32 0, i32 5
-  store i32 0, ptr %at5
+  %at3 = getelementptr %Reactor, ptr %r, i32 0, i32 3
+  store ptr %tlock, ptr %at3
   %jlock = call ptr @calloc(i64 1, i64 16)
   call void @InitializeSRWLock(ptr %jlock)
   %jcv = call ptr @calloc(i64 1, i64 16)
   call void @InitializeConditionVariable(ptr %jcv)
-  %at6 = getelementptr %Reactor, ptr %r, i32 0, i32 6
-  store ptr %jlock, ptr %at6
   %at7 = getelementptr %Reactor, ptr %r, i32 0, i32 7
-  store ptr %jcv, ptr %at7
+  store ptr %jlock, ptr %at7
   %at8 = getelementptr %Reactor, ptr %r, i32 0, i32 8
-  store ptr null, ptr %at8
-  %at9 = getelementptr %Reactor, ptr %r, i32 0, i32 9
-  store ptr null, ptr %at9
-  %at10 = getelementptr %Reactor, ptr %r, i32 0, i32 10
-  store i32 0, ptr %at10
+  store ptr %jcv, ptr %at8
   ret ptr %r
+}
+
+; The head of the hash chain of socket `fd`. Socket values are multiples of 4.
+define private ptr @carrot.afd.chain(ptr %io, i64 %fd) {
+entry:
+  %table_at = getelementptr %Reactor, ptr %io, i32 0, i32 2
+  %table = load ptr, ptr %table_at
+  %word = lshr i64 %fd, 2
+  %index = and i64 %word, 16383
+  %head = getelementptr ptr, ptr %table, i64 %index
+  ret ptr %head
+}
+
+; Unlinks and returns the poll of `fd` that has a wait, or null. The table lock must be held.
+define private ptr @carrot.afd.take(ptr %io, i64 %fd) {
+entry:
+  %head = call ptr @carrot.afd.chain(ptr %io, i64 %fd)
+  br label %step
+step:
+  %link = phi ptr [ %head, %entry ], [ %next_link, %advance ]
+  %poll = load ptr, ptr %link
+  %end = icmp eq ptr %poll, null
+  br i1 %end, label %none, label %look
+look:
+  %fd_at = getelementptr %Poll, ptr %poll, i32 0, i32 1
+  %have = load i64, ptr %fd_at
+  %same = icmp eq i64 %have, %fd
+  br i1 %same, label %found, label %advance
+advance:
+  %next_link = getelementptr %Poll, ptr %poll, i32 0, i32 0
+  br label %step
+found:
+  %next_at = getelementptr %Poll, ptr %poll, i32 0, i32 0
+  %next = load ptr, ptr %next_at
+  store ptr %next, ptr %link
+  ret ptr %poll
+none:
+  ret ptr null
+}
+
+; Gives up the pending poll of `fd`, if there is one: its completion still arrives, finds no wait, and frees it. The
+; table lock must be held.
+define private void @carrot.afd.give_up(ptr %io, i64 %fd) {
+entry:
+  %poll = call ptr @carrot.afd.take(ptr %io, i64 %fd)
+  %none = icmp eq ptr %poll, null
+  br i1 %none, label %done, label %cancel
+cancel:
+  %wait_at = getelementptr %Poll, ptr %poll, i32 0, i32 2
+  store ptr null, ptr %wait_at
+  %cancel_at = getelementptr %Reactor, ptr %io, i32 0, i32 5
+  %cancel_fn = load ptr, ptr %cancel_at
+  %afd_at = getelementptr %Reactor, ptr %io, i32 0, i32 1
+  %afd = load i64, ptr %afd_at
+  %status_at = getelementptr %Poll, ptr %poll, i32 0, i32 3
+  %cancel_iosb = alloca [2 x i64], align 8
+  %ignored = call i32 %cancel_fn(i64 %afd, ptr %status_at, ptr %cancel_iosb)
+  br label %done
+done:
+  ret void
 }
 
 define i32 @carrot_rt_io_watch(ptr %io, i64 %fd, i32 %events, ptr %wait) {
 entry:
-  %tlock_at = getelementptr %Reactor, ptr %io, i32 0, i32 4
-  %tlock = load ptr, ptr %tlock_at
-  call void @AcquireSRWLockExclusive(ptr %tlock)
-  %table_at = getelementptr %Reactor, ptr %io, i32 0, i32 3
-  %table = load ptr, ptr %table_at
-  %found = alloca ptr, align 8
-  store ptr null, ptr %found
-  %free = alloca ptr, align 8
-  store ptr null, ptr %free
-  %i = alloca i64, align 8
-  store i64 0, ptr %i
-  br label %scan
-scan:
-  %k = load i64, ptr %i
-  %more = icmp slt i64 %k, 256
-  br i1 %more, label %look, label %scanned
-look:
-  %offset = mul i64 %k, 24
-  %row = getelementptr i8, ptr %table, i64 %offset
-  %entry_fd = load i64, ptr %row
-  %same = icmp eq i64 %entry_fd, %fd
-  br i1 %same, label %hit, label %maybe_free
-maybe_free:
-  %is_free = icmp eq i64 %entry_fd, 0
-  %no_free = load ptr, ptr %free
-  %still_none = icmp eq ptr %no_free, null
-  %take_free = and i1 %is_free, %still_none
-  br i1 %take_free, label %remember, label %advance
-remember:
-  store ptr %row, ptr %free
-  br label %advance
-hit:
-  store ptr %row, ptr %found
-  br label %scanned
-advance:
-  %kn = add i64 %k, 1
-  store i64 %kn, ptr %i
-  br label %scan
-scanned:
-  %slot = load ptr, ptr %found
-  %missing = icmp eq ptr %slot, null
-  %fresh = load ptr, ptr %free
-  %chosen = select i1 %missing, ptr %fresh, ptr %slot
-  %none = icmp eq ptr %chosen, null
-  br i1 %none, label %full, label %store
-store:
-  store i64 %fd, ptr %chosen
-  %events_at = getelementptr i8, ptr %chosen, i64 8
-  %wide = sext i32 %events to i64
-  store i64 %wide, ptr %events_at
-  %wait_at = getelementptr i8, ptr %chosen, i64 16
-  store ptr %wait, ptr %wait_at
-  ; Count a fresh entry.
-  %was_new = icmp eq ptr %slot, null
-  br i1 %was_new, label %count, label %unlock
-count:
-  %count_at = getelementptr %Reactor, ptr %io, i32 0, i32 5
-  %n = load i32, ptr %count_at
-  %n1 = add i32 %n, 1
-  store i32 %n1, ptr %count_at
-  br label %unlock
-full:
-  call void @ReleaseSRWLockExclusive(ptr %tlock)
+  ; The base socket (`SIO_BASE_HANDLE`): a layered provider's socket is not one AFD knows. Anything that is not a
+  ; socket fails here, with `WSAENOTSOCK` as the last error.
+  %base = alloca i64, align 8
+  %returned = alloca i32, align 4
+  %ioc = call i32 @WSAIoctl(i64 %fd, i32 1207959586, ptr null, i32 0, ptr %base, i32 8, ptr %returned, ptr null, ptr null)
+  %not_socket = icmp ne i32 %ioc, 0
+  br i1 %not_socket, label %bad, label %make
+bad:
   ret i32 -1
-unlock:
-  call void @ReleaseSRWLockExclusive(ptr %tlock)
+make:
+  %poll = call ptr @calloc(i64 1, i64 72)
+  %fd_at = getelementptr %Poll, ptr %poll, i32 0, i32 1
+  store i64 %fd, ptr %fd_at
+  %wait_at = getelementptr %Poll, ptr %poll, i32 0, i32 2
+  store ptr %wait, ptr %wait_at
+  %status_at = getelementptr %Poll, ptr %poll, i32 0, i32 3
+  store i64 259, ptr %status_at
+  %timeout_at = getelementptr %Poll, ptr %poll, i32 0, i32 5
+  store i64 9223372036854775807, ptr %timeout_at
+  %count_at = getelementptr %Poll, ptr %poll, i32 0, i32 6
+  store i32 1, ptr %count_at
+  %handle_at = getelementptr %Poll, ptr %poll, i32 0, i32 8
+  %base_value = load i64, ptr %base
+  store i64 %base_value, ptr %handle_at
+  ; Readable: RECEIVE | DISCONNECT | ABORT | LOCAL_CLOSE | ACCEPT. Writable: SEND | ABORT | LOCAL_CLOSE |
+  ; CONNECT_FAIL.
+  %read_bit = and i32 %events, 1
+  %wants_read = icmp ne i32 %read_bit, 0
+  %read_mask = select i1 %wants_read, i32 185, i32 0
+  %write_bit = and i32 %events, 2
+  %wants_write = icmp ne i32 %write_bit, 0
+  %write_mask = select i1 %wants_write, i32 308, i32 0
+  %mask = or i32 %read_mask, %write_mask
+  %events_at = getelementptr %Poll, ptr %poll, i32 0, i32 9
+  store i32 %mask, ptr %events_at
+  %lock_at = getelementptr %Reactor, ptr %io, i32 0, i32 3
+  %lock = load ptr, ptr %lock_at
+  call void @AcquireSRWLockExclusive(ptr %lock)
+  ; A second watch of a socket replaces the first.
+  call void @carrot.afd.give_up(ptr %io, i64 %fd)
+  %head = call ptr @carrot.afd.chain(ptr %io, i64 %fd)
+  %first = load ptr, ptr %head
+  %next_at = getelementptr %Poll, ptr %poll, i32 0, i32 0
+  store ptr %first, ptr %next_at
+  store ptr %poll, ptr %head
+  %ioctl_at = getelementptr %Reactor, ptr %io, i32 0, i32 4
+  %ioctl = load ptr, ptr %ioctl_at
+  %afd_at = getelementptr %Reactor, ptr %io, i32 0, i32 1
+  %afd = load i64, ptr %afd_at
+  ; IOCTL_AFD_POLL, with the poll block as input and output and the record as the completion's context. The lock is
+  ; held across the call, so a deadline that passes at once cannot give the record up before it is issued.
+  %status = call i32 %ioctl(i64 %afd, ptr null, ptr null, ptr %poll, ptr %status_at, i32 73764, ptr %timeout_at, i32 32, ptr %timeout_at, i32 32)
+  %refused = icmp slt i32 %status, 0
+  br i1 %refused, label %undo, label %registered
+registered:
+  call void @ReleaseSRWLockExclusive(ptr %lock)
   ret i32 0
+undo:
+  %taken = call ptr @carrot.afd.take(ptr %io, i64 %fd)
+  call void @ReleaseSRWLockExclusive(ptr %lock)
+  call void @free(ptr %poll)
+  %toerr_at = getelementptr %Reactor, ptr %io, i32 0, i32 6
+  %toerr = load ptr, ptr %toerr_at
+  %code = call i32 %toerr(i32 %status)
+  call void @WSASetLastError(i32 %code)
+  ret i32 -1
 }
 
 define void @carrot_rt_io_unwatch(ptr %io, i64 %fd) {
 entry:
-  %tlock_at = getelementptr %Reactor, ptr %io, i32 0, i32 4
-  %tlock = load ptr, ptr %tlock_at
-  call void @AcquireSRWLockExclusive(ptr %tlock)
-  %table_at = getelementptr %Reactor, ptr %io, i32 0, i32 3
-  %table = load ptr, ptr %table_at
-  %i = alloca i64, align 8
-  store i64 0, ptr %i
-  br label %scan
-scan:
-  %k = load i64, ptr %i
-  %more = icmp slt i64 %k, 256
-  br i1 %more, label %look, label %done
-look:
-  %offset = mul i64 %k, 24
-  %row = getelementptr i8, ptr %table, i64 %offset
-  %entry_fd = load i64, ptr %row
-  %same = icmp eq i64 %entry_fd, %fd
-  br i1 %same, label %clear, label %advance
-clear:
-  store i64 0, ptr %row
-  %count_at = getelementptr %Reactor, ptr %io, i32 0, i32 5
-  %n = load i32, ptr %count_at
-  %n1 = sub i32 %n, 1
-  store i32 %n1, ptr %count_at
-  br label %done
-advance:
-  %kn = add i64 %k, 1
-  store i64 %kn, ptr %i
-  br label %scan
-done:
-  call void @ReleaseSRWLockExclusive(ptr %tlock)
+  %lock_at = getelementptr %Reactor, ptr %io, i32 0, i32 3
+  %lock = load ptr, ptr %lock_at
+  call void @AcquireSRWLockExclusive(ptr %lock)
+  call void @carrot.afd.give_up(ptr %io, i64 %fd)
+  call void @ReleaseSRWLockExclusive(ptr %lock)
   ret void
+}
+
+; Unlinks a completed poll from its chain (it is gone already when it was given up), and returns its wait record.
+define private ptr @carrot.afd.complete(ptr %io, ptr %poll) {
+entry:
+  %lock_at = getelementptr %Reactor, ptr %io, i32 0, i32 3
+  %lock = load ptr, ptr %lock_at
+  call void @AcquireSRWLockExclusive(ptr %lock)
+  %fd_at = getelementptr %Poll, ptr %poll, i32 0, i32 1
+  %fd = load i64, ptr %fd_at
+  %head = call ptr @carrot.afd.chain(ptr %io, i64 %fd)
+  br label %step
+step:
+  %link = phi ptr [ %head, %entry ], [ %next_link, %advance ]
+  %have = load ptr, ptr %link
+  %end = icmp eq ptr %have, null
+  br i1 %end, label %done, label %look
+look:
+  %same = icmp eq ptr %have, %poll
+  br i1 %same, label %found, label %advance
+advance:
+  %next_link = getelementptr %Poll, ptr %have, i32 0, i32 0
+  br label %step
+found:
+  %next_at = getelementptr %Poll, ptr %poll, i32 0, i32 0
+  %next = load ptr, ptr %next_at
+  store ptr %next, ptr %link
+  br label %done
+done:
+  %wait_at = getelementptr %Poll, ptr %poll, i32 0, i32 2
+  %wait = load ptr, ptr %wait_at
+  call void @ReleaseSRWLockExclusive(ptr %lock)
+  call void @free(ptr %poll)
+  ret ptr %wait
 }
 
 define ptr @carrot_rt_io_poll(ptr %io, i64 %timeout_ms) {
 entry:
-  %fds = alloca [4112 x i8], align 8
-  %count = alloca i64, align 8
-  store i64 0, ptr %count
-  ; The wake socket is the first entry.
-  %wake_at = getelementptr %Reactor, ptr %io, i32 0, i32 1
-  %wake = load i64, ptr %wake_at
-  store i64 %wake, ptr %fds
-  %events_at = getelementptr i8, ptr %fds, i64 8
-  store i16 256, ptr %events_at
-  %revents_at = getelementptr i8, ptr %fds, i64 10
-  store i16 0, ptr %revents_at
-  store i64 1, ptr %count
-  ; Snapshot the readiness table.
-  %tlock_at = getelementptr %Reactor, ptr %io, i32 0, i32 4
-  %tlock = load ptr, ptr %tlock_at
-  call void @AcquireSRWLockExclusive(ptr %tlock)
-  %table_at = getelementptr %Reactor, ptr %io, i32 0, i32 3
-  %table = load ptr, ptr %table_at
-  %i = alloca i64, align 8
-  store i64 0, ptr %i
-  br label %scan
-scan:
-  %k = load i64, ptr %i
-  %more = icmp slt i64 %k, 256
-  br i1 %more, label %look, label %scanned
-look:
-  %offset = mul i64 %k, 24
-  %row = getelementptr i8, ptr %table, i64 %offset
-  %entry_fd = load i64, ptr %row
-  %free = icmp eq i64 %entry_fd, 0
-  br i1 %free, label %advance, label %copy
-copy:
-  %n = load i64, ptr %count
-  %room = icmp slt i64 %n, 256
-  br i1 %room, label %add, label %advance
-add:
-  %slot_offset = mul i64 %n, 16
-  %slot = getelementptr i8, ptr %fds, i64 %slot_offset
-  store i64 %entry_fd, ptr %slot
-  %wanted_at = getelementptr i8, ptr %row, i64 8
-  %wanted = load i64, ptr %wanted_at
-  %read_bit = and i64 %wanted, 1
-  %write_bit = and i64 %wanted, 2
-  %read_ev = mul i64 %read_bit, 256
-  %write_ev = mul i64 %write_bit, 8
-  %ev = or i64 %read_ev, %write_ev
-  %ev16 = trunc i64 %ev to i16
-  %slot_events = getelementptr i8, ptr %slot, i64 8
-  store i16 %ev16, ptr %slot_events
-  %slot_revents = getelementptr i8, ptr %slot, i64 10
-  store i16 0, ptr %slot_revents
-  %n1 = add i64 %n, 1
-  store i64 %n1, ptr %count
-  br label %advance
-advance:
-  %kn = add i64 %k, 1
-  store i64 %kn, ptr %i
-  br label %scan
-scanned:
-  call void @ReleaseSRWLockExclusive(ptr %tlock)
-  %total = load i64, ptr %count
-  %total32 = trunc i64 %total to i32
-  %timeout = trunc i64 %timeout_ms to i32
-  %ready = call i32 @WSAPoll(ptr %fds, i32 %total32, i32 %timeout)
+  ; 128 `OVERLAPPED_ENTRY`: completion key, overlapped pointer, internal, byte count.
+  %entries = alloca [512 x i64], align 8
+  %count = alloca i32, align 4
+  store i32 0, ptr %count
   %head = alloca ptr, align 8
   store ptr null, ptr %head
-  ; Walk the ready entries: index 0 is the wake socket, the rest map back to the table.
-  %j = alloca i64, align 8
-  store i64 0, ptr %j
-  br label %collect
-collect:
-  %m = load i64, ptr %j
-  %mt = load i64, ptr %count
-  %more2 = icmp slt i64 %m, %mt
-  br i1 %more2, label %polled, label %completions
-polled:
-  %poffset = mul i64 %m, 16
-  %pfd = getelementptr i8, ptr %fds, i64 %poffset
-  %prevents_at = getelementptr i8, ptr %pfd, i64 10
-  %prevents = load i16, ptr %prevents_at
-  %was_ready = icmp ne i16 %prevents, 0
-  br i1 %was_ready, label %checked, label %next_poll
-checked:
-  %first = icmp eq i64 %m, 0
-  br i1 %first, label %drain_wake, label %claim
-drain_wake:
-  %byte = alloca [8 x i8], align 8
-  %got = call i64 @recv(i64 %wake, ptr %byte, i64 8, i32 0)
-  br label %next_poll
-claim:
-  ; Remove the table entry only if it still belongs to the same wait.
-  %pfd_fd = load i64, ptr %pfd
-  %claim_lock_at = getelementptr %Reactor, ptr %io, i32 0, i32 4
-  %claim_lock = load ptr, ptr %claim_lock_at
-  call void @AcquireSRWLockExclusive(ptr %claim_lock)
-  %ctable_at = getelementptr %Reactor, ptr %io, i32 0, i32 3
-  %ctable = load ptr, ptr %ctable_at
-  %ci = alloca i64, align 8
-  store i64 0, ptr %ci
-  br label %find
-find:
-  %ck = load i64, ptr %ci
-  %cmore = icmp slt i64 %ck, 256
-  br i1 %cmore, label %find_look, label %claim_done
-find_look:
-  %coffset = mul i64 %ck, 24
-  %centry = getelementptr i8, ptr %ctable, i64 %coffset
-  %cfd = load i64, ptr %centry
-  %same = icmp eq i64 %cfd, %pfd_fd
-  br i1 %same, label %found, label %find_next
-find_next:
-  %ckn = add i64 %ck, 1
-  store i64 %ckn, ptr %ci
-  br label %find
-found:
-  %cwait_at = getelementptr i8, ptr %centry, i64 16
-  %cwait = load ptr, ptr %cwait_at
-  store i64 0, ptr %centry
-  %count_at = getelementptr %Reactor, ptr %io, i32 0, i32 5
-  %cn = load i32, ptr %count_at
-  %cn1 = sub i32 %cn, 1
-  store i32 %cn1, ptr %count_at
-  call void @ReleaseSRWLockExclusive(ptr %claim_lock)
-  %old = load ptr, ptr %head
-  store ptr %old, ptr %cwait
-  %kind = getelementptr i8, ptr %cwait, i64 24
-  store i32 1, ptr %kind
-  store ptr %cwait, ptr %head
-  br label %next_poll
-claim_done:
-  call void @ReleaseSRWLockExclusive(ptr %claim_lock)
-  br label %next_poll
-next_poll:
-  %mn = add i64 %m, 1
-  store i64 %mn, ptr %j
-  br label %collect
-completions:
-  ; Drain the completion port: each entry is a helper call that finished.
   %iocp_at = getelementptr %Reactor, ptr %io, i32 0, i32 0
   %iocp = load i64, ptr %iocp_at
-  %bytes = alloca i32, align 4
-  %key = alloca i64, align 8
-  %overlapped = alloca ptr, align 8
-  store ptr null, ptr %overlapped
-  br label %drain_iocp
-drain_iocp:
-  %ok = call i32 @GetQueuedCompletionStatus(i64 %iocp, ptr %bytes, ptr %key, ptr %overlapped, i32 0)
-  %entry_ptr = load ptr, ptr %overlapped
-  %none = icmp eq ptr %entry_ptr, null
-  br i1 %none, label %done, label %take
-take:
+  %timeout = trunc i64 %timeout_ms to i32
+  %ok = call i32 @GetQueuedCompletionStatusEx(i64 %iocp, ptr %entries, i32 128, ptr %count, i32 %timeout, i32 0)
+  %nothing = icmp eq i32 %ok, 0
+  br i1 %nothing, label %done, label %some
+some:
+  %n32 = load i32, ptr %count
+  %n = zext i32 %n32 to i64
+  br label %collect
+collect:
+  %i = phi i64 [ 0, %some ], [ %next_i, %advance ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %entry_at, label %done
+entry_at:
+  %offset = mul i64 %i, 32
+  %at = getelementptr i8, ptr %entries, i64 %offset
+  %key = load i64, ptr %at
+  %context_at = getelementptr i8, ptr %at, i64 8
+  %context = load ptr, ptr %context_at
+  switch i64 %key, label %socket [
+    i64 1, label %advance
+    i64 2, label %helper
+  ]
+socket:
+  %wait = call ptr @carrot.afd.complete(ptr %io, ptr %context)
+  %gone = icmp eq ptr %wait, null
+  br i1 %gone, label %advance, label %ready
+ready:
+  %old = load ptr, ptr %head
+  store ptr %old, ptr %wait
+  %kind = getelementptr i8, ptr %wait, i64 24
+  store i32 1, ptr %kind
+  store ptr %wait, ptr %head
+  br label %advance
+helper:
   %prev = load ptr, ptr %head
-  store ptr %prev, ptr %entry_ptr
-  %ckind = getelementptr i8, ptr %entry_ptr, i64 24
+  store ptr %prev, ptr %context
+  %ckind = getelementptr i8, ptr %context, i64 24
   store i32 2, ptr %ckind
-  store ptr %entry_ptr, ptr %head
-  store ptr null, ptr %overlapped
-  br label %drain_iocp
+  store ptr %context, ptr %head
+  br label %advance
+advance:
+  %next_i = add i64 %i, 1
+  br label %collect
 done:
   %result = load ptr, ptr %head
   ret ptr %result
@@ -403,13 +382,9 @@ done:
 
 define void @carrot_rt_io_wake(ptr %io) {
 entry:
-  %sender_at = getelementptr %Reactor, ptr %io, i32 0, i32 11
-  %sender = load i64, ptr %sender_at
-  %addr_at = getelementptr %Reactor, ptr %io, i32 0, i32 2
-  %addr = load ptr, ptr %addr_at
-  %one = alloca [1 x i8], align 1
-  store i8 1, ptr %one
-  %r = call i64 @sendto(i64 %sender, ptr %one, i64 1, i32 0, ptr %addr, i32 16)
+  %iocp_at = getelementptr %Reactor, ptr %io, i32 0, i32 0
+  %iocp = load i64, ptr %iocp_at
+  %posted = call i32 @PostQueuedCompletionStatus(i64 %iocp, i32 0, i64 1, ptr null)
   ret void
 }
 
@@ -426,10 +401,10 @@ entry:
   store ptr %wait, ptr %waitp
   %iop = getelementptr i8, ptr %job, i64 32
   store ptr %io, ptr %iop
-  %lock_at = getelementptr %Reactor, ptr %io, i32 0, i32 6
+  %lock_at = getelementptr %Reactor, ptr %io, i32 0, i32 7
   %lock = load ptr, ptr %lock_at
   call void @AcquireSRWLockExclusive(ptr %lock)
-  %started_at = getelementptr %Reactor, ptr %io, i32 0, i32 10
+  %started_at = getelementptr %Reactor, ptr %io, i32 0, i32 11
   %started = load i32, ptr %started_at
   %need = icmp eq i32 %started, 0
   br i1 %need, label %start, label %enqueue
@@ -454,12 +429,12 @@ spawn:
   store i32 %kn, ptr %i
   br label %spawn_loop
 enqueue:
-  %tail_at = getelementptr %Reactor, ptr %io, i32 0, i32 9
+  %tail_at = getelementptr %Reactor, ptr %io, i32 0, i32 10
   %tail = load ptr, ptr %tail_at
   %empty = icmp eq ptr %tail, null
   br i1 %empty, label %first, label %link
 first:
-  %head_at = getelementptr %Reactor, ptr %io, i32 0, i32 8
+  %head_at = getelementptr %Reactor, ptr %io, i32 0, i32 9
   store ptr %job, ptr %head_at
   br label %linked
 link:
@@ -467,7 +442,7 @@ link:
   br label %linked
 linked:
   store ptr %job, ptr %tail_at
-  %cv_at = getelementptr %Reactor, ptr %io, i32 0, i32 7
+  %cv_at = getelementptr %Reactor, ptr %io, i32 0, i32 8
   %cv = load ptr, ptr %cv_at
   call void @WakeConditionVariable(ptr %cv)
   call void @ReleaseSRWLockExclusive(ptr %lock)
@@ -478,17 +453,17 @@ define i32 @carrot_rt_pool_main(ptr %io) {
 entry:
   br label %loop
 loop:
-  %lock_at = getelementptr %Reactor, ptr %io, i32 0, i32 6
+  %lock_at = getelementptr %Reactor, ptr %io, i32 0, i32 7
   %lock = load ptr, ptr %lock_at
   call void @AcquireSRWLockExclusive(ptr %lock)
   br label %check
 check:
-  %head_at = getelementptr %Reactor, ptr %io, i32 0, i32 8
+  %head_at = getelementptr %Reactor, ptr %io, i32 0, i32 9
   %job = load ptr, ptr %head_at
   %none = icmp eq ptr %job, null
   br i1 %none, label %idle, label %take
 idle:
-  %cv_at = getelementptr %Reactor, ptr %io, i32 0, i32 7
+  %cv_at = getelementptr %Reactor, ptr %io, i32 0, i32 8
   %cv = load ptr, ptr %cv_at
   %wr = call i32 @SleepConditionVariableSRW(ptr %cv, ptr %lock, i32 -1, i32 0)
   br label %check
@@ -499,7 +474,7 @@ take:
   %now_empty = icmp eq ptr %next, null
   br i1 %now_empty, label %clear_tail, label %unlocked
 clear_tail:
-  %tail_at = getelementptr %Reactor, ptr %io, i32 0, i32 9
+  %tail_at = getelementptr %Reactor, ptr %io, i32 0, i32 10
   store ptr null, ptr %tail_at
   br label %unlocked
 unlocked:
@@ -513,8 +488,7 @@ unlocked:
   %wait = load ptr, ptr %wait_at
   %iocp_at = getelementptr %Reactor, ptr %io, i32 0, i32 0
   %iocp = load i64, ptr %iocp_at
-  %posted = call i32 @PostQueuedCompletionStatus(i64 %iocp, i32 0, i64 0, ptr %wait)
-  call void @carrot_rt_io_wake(ptr %io)
+  %posted = call i32 @PostQueuedCompletionStatus(i64 %iocp, i32 0, i64 2, ptr %wait)
   call void @free(ptr %job)
   br label %loop
 }

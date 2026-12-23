@@ -1,0 +1,12 @@
+// `nested` on a type without checks
+use turnip.{App, Json, nested}
+use std.serialize.Deserialize
+use turnip.Validate
+
+struct Body : Deserialize, Validate {
+    #[nested] inner: u32,
+}
+
+fn main() {
+    let _ = App.new().post("/", |_body: Json<Body>| {})
+}

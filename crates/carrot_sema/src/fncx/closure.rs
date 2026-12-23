@@ -255,6 +255,18 @@ impl FnCx<'_> {
         );
         child.subst = subst;
         child.bounds = bounds;
+        // The variable of an unrolled reflection loop stands for one item while compiling, so the closure reads the
+        // item itself and captures nothing for it (`spec/reflection.md`, RFL4).
+        let mut outer = outer;
+        let items: Vec<(String, super::reflect::ReflectItem, Ty)> = outer
+            .iter()
+            .filter_map(|o| self.reflect.get(&o.id).map(|item| (o.name.clone(), item.clone(), o.ty.clone())))
+            .collect();
+        outer.retain(|o| !self.reflect.contains_key(&o.id));
+        for (name, item, ty) in items {
+            let local = child.declare(&name, ty, false, LocalKind::Owned, Span::new(span.file, span.lo, span.lo));
+            child.reflect.insert(local, item);
+        }
         child.infer_returns = self.infer_returns;
         child.generated = self.generated;
         child.assertions = self.assertions;
@@ -971,6 +983,12 @@ impl FreeNames {
                 self.expr(base);
                 self.expr(name);
             }
+            K::EachArg(each) => {
+                self.expr(&each.iter);
+                self.scopes.push(vec![each.var.name.clone()]);
+                self.expr(&each.value);
+                self.scopes.pop();
+            }
             // A `const assert` sees no local of the body, so it captures nothing (CE13); nor does an annotation's
             // value, which is only a constant's initializer.
             K::ConstAssert(_) | K::AnnotationValue(_) => {}
@@ -1176,6 +1194,7 @@ fn contains_return(e: &ast::Expr) -> bool {
         | K::AnnotationValue(_)
         | K::Continue(_) => false,
         K::Break { value, .. } => value.as_deref().is_some_and(contains_return),
+        K::EachArg(each) => contains_return(&each.value),
         K::Interp(parts) => parts.iter().any(|part| {
             matches!(part, ast::InterpPart::Hole(ast::Hole { arg: ast::HoleArg::Expr(e), .. }) if contains_return(e))
         }),

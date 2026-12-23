@@ -733,7 +733,7 @@ impl Globals {
         if !self.adt_instances.contains_key(&(g, resolved.clone())) {
             let depth = self.max_type_depth(&resolved);
             if depth > crate::instances::MAX_TYPE_DEPTH {
-                self.report_depth_limit(diags, span, "type", &info.name, Some(info.decl_span), depth);
+                self.report_depth_limit(diags, Some(span), "type", &info.name, info.decl_span, &resolved, depth);
                 return Ty::Error;
             }
         }
@@ -1157,9 +1157,10 @@ pub(crate) enum FieldName {
     Param(String),
 }
 
-/// A type path that names a type-valued reflection member: `f.Type` for the variable of an unrolled loop over fields
-/// or type arguments (an entry of `subst` named `f.Type`), and `.Element` of an array or slice type, after either or
-/// after a type parameter (`spec/reflection.md`, RFL2). For a type parameter of a symbolic check, `T.Element` is an
+/// A type path that names a type-valued reflection member: `f.Type` for the variable of an unrolled loop over fields,
+/// type arguments, or parameters and `m.Return` for one over methods (entries of `subst` named `f.Type` and
+/// `m.Return`), `F.Return` of a function type, and `.Element` of an array or slice type, after any of these or after a
+/// type parameter (`spec/reflection.md`, RFL2, RFL26). For a type parameter of a symbolic check, `T.Element` is an
 /// opaque type of its own, only equal to itself (RFL7).
 fn reflect_type_path(
     segments: &[ast::PathSegment],
@@ -1178,18 +1179,21 @@ fn reflect_type_path(
         [first, second, rest @ ..] if second.name.name == "Type" => {
             (lookup(&format!("{}.Type", first.name.name))?, rest)
         }
-        [first, rest @ ..] if rest.first().is_some_and(|s| s.name.name == "Element") => {
+        [first, second, rest @ ..]
+            if second.name.name == "Return" && lookup(&format!("{}.Return", first.name.name)).is_some() =>
+        {
+            (lookup(&format!("{}.Return", first.name.name))?, rest)
+        }
+        [first, rest @ ..] if rest.first().is_some_and(|s| matches!(s.name.name.as_str(), "Element" | "Return")) => {
             (lookup(&first.name.name).or_else(|| named(&first.name.name))?, rest)
         }
         _ => return None,
     };
     for segment in rest {
-        if segment.name.name != "Element" {
-            return None;
-        }
-        ty = match ty {
-            Ty::Array(elem, _) | Ty::Slice(elem) => *elem,
-            Ty::Param(name) => Ty::Param(format!("{name}.Element").into()),
+        ty = match (segment.name.name.as_str(), ty) {
+            ("Element", Ty::Array(elem, _) | Ty::Slice(elem)) => *elem,
+            ("Return", Ty::Fn { sig, .. }) => (*sig.ret).clone(),
+            (word @ ("Element" | "Return"), Ty::Param(name)) => Ty::Param(format!("{name}.{word}").into()),
             _ => return None,
         };
     }

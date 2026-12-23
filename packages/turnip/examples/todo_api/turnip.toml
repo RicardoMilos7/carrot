@@ -1,0 +1,3 @@
+# Read from the working directory. `TURNIP_DATABASE__URL` overrides it.
+[database]
+url = "todos.db"

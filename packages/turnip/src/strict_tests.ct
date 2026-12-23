@@ -1,0 +1,61 @@
+// What is done with a field nobody reads: a query string and a form leave it out, a JSON body refuses it, and each can
+// be told the other way.
+
+use std.serialize.{Deserialize, alias, deny_unknown_fields}
+use testing.TestClient
+
+use app.App
+use extract.{Form, Query}
+use response.Json
+
+struct Page : Deserialize {
+    page: u32,
+    #[alias("q")] search: Option<String>,
+}
+
+#[deny_unknown_fields]
+struct Exact : Deserialize {
+    page: u32,
+}
+
+struct Inner : Deserialize {
+    name: String,
+}
+
+struct Body : Deserialize {
+    items: List<Inner>,
+}
+
+priv fn app(): App {
+    App
+        .new()
+        .get("/loose", |q: Query<Page>| { format("{} {}", q.value.page, q.value.search.unwrap_or("-".to_string())) })
+        .get("/exact", |q: Query<Exact>| { format("{}", q.value.page) })
+        .post("/form", |f: Form<Page>| { format("{}", f.value.page) })
+        .post("/json", |b: Json<Body>| { format("{}", b.value.items.len()) })
+}
+
+test "a query and a form leave unknown fields out unless the type refuses them" {
+    let client = TestClient.new(app())
+    let _ = client.get("/loose?page=2&utm_source=mail&q=ink").send().expect_text("2 ink")
+    let _ = client.get("/exact?page=2&utm_source=mail").send().expect_status(400)
+    let _ = client.post("/form").form([("page", "3"), ("commit", "Save")]).send().expect_text("3")
+}
+
+test "a JSON body refuses unknown fields until the setting says to ignore them" {
+    let body = "{{\"items\":[{{\"name\":\"a\",\"extra\":1}}],\"more\":true}}"
+    let strict = TestClient.new(app())
+    let _ = strict
+        .post("/json")
+        .header("Content-Type", "application/json")
+        .bytes(body.as_bytes())
+        .send()
+        .expect_status(400)
+    let loose = TestClient.new(app().set("json.ignore_unknown_fields", "true"))
+    let _ = loose
+        .post("/json")
+        .header("Content-Type", "application/json")
+        .bytes(body.as_bytes())
+        .send()
+        .expect_text("1")
+}

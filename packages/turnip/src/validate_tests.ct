@@ -1,0 +1,300 @@
+// Validation (TN10): every rule and its pointer, nested values, renames, translation, and the 422 answer.
+
+use std.serialize.{Deserialize, rename, rename_all}
+use testing.TestClient
+
+use i18n.{Catalog, Locale}
+
+use app.App
+use extract.{Form, Query}
+use response.Json
+use validate.{Validate, Violations, check_valid}
+use validate_absent.read_json
+use validate_annotations.{
+    check,
+    check_number,
+    email,
+    items,
+    length,
+    matches_field,
+    nested,
+    not_blank,
+    one_of,
+    pattern,
+    range,
+    required,
+    url,
+}
+use validate_engine.is_email
+use validate_messages.ValidationMessages
+
+fn no_admin(text: str): Result<(), String> {
+    if text == "admin" {
+        Result.Err("is reserved".to_string())
+    } else {
+        Result.Ok(())
+    }
+}
+
+fn even(n: f64): Result<(), String> {
+    if n % 2.0 == 0.0 {
+        Result.Ok(())
+    } else {
+        Result.Err("must be even".to_string())
+    }
+}
+
+struct Everything : Deserialize, Validate {
+    #[length(min: 2, max: 4)] name: String,
+    #[not_blank] title: String,
+    #[email] mail: String,
+    #[url] home: String,
+    #[pattern("^[a-z]+$")] slug: String,
+    #[one_of("red, green")] color: String,
+    #[one_of("1,2")] level: u8,
+    #[range(min: 1.0, max: 10.0)] score: i64,
+    #[check(no_admin)] login: String,
+    #[check_number(even)] pairs: u32,
+    #[items(min: 1, max: 2)] tags: List<String>,
+    #[required] nick: Option<String>,
+    #[length(min: 3)] note: Option<String>,
+    password: String,
+    #[matches_field("password")] again: String,
+}
+
+priv fn everything_good(): String {
+    "{{\"name\":\"ada\",\"title\":\"t\",\"mail\":\"a@b.io\",\"home\":\"https://b.io\",\"slug\":\"abc\",\"color\":\"green\",\"level\":2,\"score\":5,\"login\":\"ada\",\"pairs\":4,\"tags\":[\"a\"],\"nick\":\"n\",\"password\":\"p\",\"again\":\"p\"}}".to_string()
+}
+
+priv fn pointers(body: str): List<String> {
+    let value = read_json<Everything>(body).unwrap()
+    let mut out = List<String>.new()
+    if let Result.Err(e) = check_valid(&value) {
+        for field in e.fields.iter() {
+            out.push(format("{} {}", field.pointer, field.code))
+        }
+    }
+    out
+}
+
+test "a good value has no violations" {
+    let found = pointers(everything_good().as_str())
+    assert_eq(found.len(), 0)?
+}
+
+test "each rule rejects its own field, and only it" {
+    let cases = [
+        ("\"name\":\"ada\"", "\"name\":\"a\"", "/name length"),
+        ("\"name\":\"ada\"", "\"name\":\"adaaa\"", "/name length"),
+        ("\"title\":\"t\"", "\"title\":\" \\t \"", "/title not_blank"),
+        ("\"mail\":\"a@b.io\"", "\"mail\":\"a@b\"", "/mail email"),
+        ("\"home\":\"https://b.io\"", "\"home\":\"ftp://b.io\"", "/home url"),
+        ("\"slug\":\"abc\"", "\"slug\":\"Abc\"", "/slug pattern"),
+        ("\"color\":\"green\"", "\"color\":\"blue\"", "/color one_of"),
+        ("\"level\":2", "\"level\":3", "/level one_of"),
+        ("\"score\":5", "\"score\":0", "/score range"),
+        ("\"score\":5", "\"score\":11", "/score range"),
+        ("\"login\":\"ada\"", "\"login\":\"admin\"", "/login check"),
+        ("\"pairs\":4", "\"pairs\":3", "/pairs check"),
+        ("\"tags\":[\"a\"]", "\"tags\":[]", "/tags items"),
+        ("\"tags\":[\"a\"]", "\"tags\":[\"a\",\"b\",\"c\"]", "/tags items"),
+        ("\"nick\":\"n\",", "", "/nick required"),
+        ("\"nick\":\"n\"", "\"nick\":\"n\",\"note\":\"ab\"", "/note length"),
+        ("\"again\":\"p\"", "\"again\":\"q\"", "/again matches_field"),
+    ]
+    let good = everything_good()
+    for (from, to, expected) in cases {
+        let body = good.replace(from, to)
+        assert(body.as_str() != good.as_str())?
+        let found = pointers(body.as_str())
+        assert_eq(found.len(), 1)?
+        assert_eq(found[0].as_str(), expected)?
+    }
+}
+
+test "length counts characters, not bytes" {
+    let found = pointers(everything_good().replace("\"name\":\"ada\"", "\"name\":\"éééé\"").as_str())
+    assert_eq(found.len(), 0)?
+}
+
+struct Item : Deserialize, Validate {
+    #[not_blank] name: String,
+}
+
+struct Line : Deserialize, Validate {
+    #[nested] item: Item,
+    #[range(min: 1.0)] count: u32,
+}
+
+#[rename_all("camelCase")]
+struct Order : Deserialize {
+    order_lines: List<Line>,
+    by_name: Map<String, Item>,
+    gift_to: Option<Item>,
+    #[rename("a/b~c"), not_blank] odd: String,
+    shared_item: Option<List<Option<Item>>>,
+}
+
+Order : Validate {
+    fn rules(&self, v: &mut Violations) {
+        if self.order_lines.len() == 0 {
+            v.add("/orderLines", "empty", "needs a line")
+        }
+    }
+}
+
+test "nested values, lists, maps, and options have JSON pointers under wire names" {
+    let body = "{{\"orderLines\":[{{\"item\":{{\"name\":\"ok\"}},\"count\":1}},{{\"item\":{{\"name\":\" \"}},\"count\":0}}],\"byName\":{{\"x~/y\":{{\"name\":\"\"}}}},\"giftTo\":{{\"name\":\"\"}},\"a/b~c\":\"\",\"sharedItem\":[null,{{\"name\":\"\"}}]}}"
+    let value = read_json<Order>(body).unwrap()
+    let e = check_valid(&value).unwrap_err()
+    let expected = [
+        "/orderLines/1/item/name",
+        "/orderLines/1/count",
+        "/byName/x~0~1y/name",
+        "/giftTo/name",
+        "/a~1b~0c",
+        "/sharedItem/1/name",
+    ]
+    assert_eq(e.fields.len(), expected.len())?
+    for i in 0..expected.len() {
+        assert_eq(e.fields[i].pointer.as_str(), expected[i])?
+    }
+    // The rules of the struct itself run with the field annotations.
+    let empty = read_json<Order>("{{\"orderLines\":[],\"byName\":{{}},\"a/b~c\":\"x\"}}").unwrap()
+    let failed = check_valid(&empty).unwrap_err()
+    assert_eq(failed.fields.len(), 1)?
+    assert_eq(failed.fields[0].code.as_str(), "empty")?
+}
+
+struct Node : Deserialize, Validate {
+    #[not_blank] name: String,
+    children: List<Node>,
+}
+
+test "a recursive type is checked at every depth" {
+    let tree = read_json<Node>(
+        "{{\"name\":\"a\",\"children\":[{{\"name\":\"b\",\"children\":[{{\"name\":\"\",\"children\":[]}}]}}]}}",
+    ).unwrap()
+    let e = check_valid(&tree).unwrap_err()
+    assert_eq(e.fields[0].pointer.as_str(), "/children/0/children/0/name")?
+}
+
+test "an absent Option member of a JSON body is None, at any depth and under its wire name" {
+    let order = read_json<Order>("{{\"orderLines\":[],\"byName\":{{}},\"a/b~c\":\"x\"}}").unwrap()
+    assert(order.gift_to.is_none() && order.shared_item.is_none())?
+    // A field that is not optional is still required, by its wire name.
+    let failed = read_json<Order>("{{\"byName\":{{}},\"a/b~c\":\"x\"}}").err().unwrap()
+    assert(format("{}", failed).contains("missing field 'orderLines'"))?
+}
+
+struct Signup : Deserialize, Validate {
+    #[rename("user_name"), length(min: 2)] name: String,
+    #[items(min: 1)] topics: List<String>,
+    age: Option<u8>,
+}
+
+priv fn signup_app(): App {
+    App
+        .bare()
+        .post("/json", |b: Json<Signup>| { b.value.name.clone() })
+        .post("/form", |b: Form<Signup>| { b.value.name.clone() })
+        .get("/query", |q: Query<Signup>| { q.value.name.clone() })
+}
+
+test "Json, Form, and Query validate and answer 422 with every violation" {
+    let client = TestClient.new(signup_app())
+    let expected = "{{\"type\":\"about:blank\",\"title\":\"Validation failed\",\"status\":422,\"code\":\"validation_failed\",\"errors\":[{{\"pointer\":\"/user_name\",\"code\":\"length\",\"message\":\"must have at least 2 characters\"}},{{\"pointer\":\"/topics\",\"code\":\"items\",\"message\":\"must have at least 1 items\"}}]}}"
+    let json = client
+        .post("/json")
+        .header("Content-Type", "application/json")
+        .bytes("{{\"user_name\":\"a\",\"topics\":[]}}".as_bytes())
+        .send()
+        .expect_status(422)
+    assert_eq(json.text().as_str(), expected)?
+    assert_eq(json.header("Content-Type"), Option.Some("application/problem+json"))?
+    let form = client.post("/form").form([("user_name", "a")]).send().expect_status(422)
+    assert_eq(form.text().as_str(), expected)?
+    let query = client.get("/query?user_name=a").send().expect_status(422)
+    assert_eq(query.text().as_str(), expected)?
+    // Renamed fields that are absent and optional, or lists, are read under their wire names.
+    let _ = client.get("/query?user_name=ab&topics=x").send().expect_status(200).expect_text("ab")
+    let _ = client.post("/form").form([("user_name", "ab"), ("topics", "x")]).send().expect_status(200)
+    // The handler is not run, and the body without the Option field is fine.
+    let _ = client
+        .post("/json")
+        .header("Content-Type", "application/json")
+        .bytes("{{\"user_name\":\"ab\",\"topics\":[\"t\"]}}".as_bytes())
+        .send()
+        .expect_status(200)
+        .expect_text("ab")
+}
+
+test "messages follow Accept-Language when the application has a catalog" {
+    let mut catalog = Catalog.new(Locale.parse("en").unwrap())
+    catalog
+        .add_ftl(
+            Locale.parse("es").unwrap(),
+            "validation-length-min = al menos {{ $min }} letras\nvalidation-items-min = elija uno\n",
+        )
+        .unwrap()
+    catalog.add_ftl(Locale.parse("fr").unwrap(), "validation-items-min = choisissez\n").unwrap()
+    let client = TestClient.new(signup_app().provide(ValidationMessages.new(catalog)))
+    let cases = [
+        ("es", "al menos 2 letras", "elija uno"),
+        ("de;q=0.9, es-MX;q=0.8", "al menos 2 letras", "elija uno"),
+        ("fr, es;q=0.1", "must have at least 2 characters", "choisissez"),
+        ("en", "must have at least 2 characters", "must have at least 1 items"),
+        ("", "must have at least 2 characters", "must have at least 1 items"),
+        ("zz, ,;q=1", "must have at least 2 characters", "must have at least 1 items"),
+    ]
+    for (language, first, second) in cases {
+        let answer = client.get("/query?user_name=a").header("Accept-Language", language).send().expect_status(422)
+        let _ = answer.expect_contains(first).expect_contains(second)
+    }
+}
+
+struct Note : Deserialize, Validate {
+    #[pattern("^\\d{{3}}$")] code: String,
+}
+
+test "a pattern compiled when the application was built is used by requests" {
+    let client = TestClient.new(App.bare().get("/", |q: Query<Note>| { q.value.code.clone() }))
+    let _ = client.get("/?code=123").send().expect_status(200)
+    let _ = client.get("/?code=12a").send().expect_status(422).expect_contains("\"code\":\"pattern\"")
+}
+
+struct Many : Deserialize, Validate {
+    values: List<Item>,
+}
+
+test "a list of violations is bounded" {
+    let mut body = String.from("{{\"values\":[")
+    for i in 0..1200 {
+        if i > 0 {
+            body.push(',')
+        }
+        body.push_str("{{\"name\":\"\"}}")
+    }
+    body.push_str("]}}")
+    let value = read_json<Many>(body.as_str()).unwrap()
+    assert_eq(check_valid(&value).unwrap_err().fields.len(), 1000)?
+}
+
+test "email and URL checks" {
+    let emails = [
+        ("a@b.co", true),
+        ("a.b+c@sub.example.org", true),
+        ("@b.co", false),
+        ("a@", false),
+        ("a@b", false),
+        ("a..b@c.de", false),
+        (".a@c.de", false),
+        ("a b@c.de", false),
+        ("a@-c.de", false),
+        ("a@c..de", false),
+        ("a@b@c.de", false),
+    ]
+    for (text, good) in emails {
+        assert_eq(is_email(text), good)?
+    }
+}

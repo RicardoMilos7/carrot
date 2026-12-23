@@ -36,6 +36,142 @@ test "http2 hpack rfc 7541 vectors" {
     assert_eq(dec2.decode(block.as_slice())?, hdrs1)?
 }
 
+// ----- RFC 7541, Appendix C ------------------------------------------------------------------------------------
+
+// `name: value` lines, to compare a whole header list at once.
+priv fn lines(fields: &List<HpackHeader>): String {
+    let mut out = String.new()
+    for field in fields.iter() {
+        out.push_str(format("{}: {}\n", field.name, field.value).as_str())
+    }
+    out
+}
+
+priv fn pairs(text: str): List<HpackHeader> {
+    let mut out = List<HpackHeader>.new()
+    for line in text.split("\n") {
+        if let Option.Some(at) = line.find('=') {
+            out.push(HpackHeader.new(line[0..at], line[at + 2..line.len()]))
+        }
+    }
+    out
+}
+
+// Decodes one block of a sequence, and, with an encoder, encodes the fields back to the same octets.
+priv fn example(
+    decoder: &mut HpackDecoder,
+    encoder: &mut HpackEncoder,
+    hex: str,
+    fields: str,
+    table: usize,
+): Result<()> {
+    let expected = pairs(fields)
+    let decoded = decoder.decode(hex_decode(hex)?.as_slice())?
+    assert_eq(lines(&decoded), lines(&expected))?
+    assert_eq(decoder.dynamic_table_size(), table)?
+    assert_eq(hex_encode(encoder.encode(expected.as_slice()).as_slice()), hex.to_string())?
+    assert_eq(encoder.dynamic_table_size(), table)?
+    Result.Ok(())
+}
+
+test "hpack C.2: each literal representation decodes" {
+    let mut decoder = HpackDecoder.new(4096)
+    let one = decoder.decode(hex_decode("400a637573746f6d2d6b65790d637573746f6d2d686561646572")?.as_slice())?
+    assert_eq(lines(&one), "custom-key: custom-header\n".to_string())?
+    assert_eq(decoder.dynamic_table_size(), 55)?
+    let mut decoder = HpackDecoder.new(4096)
+    let two = decoder.decode(hex_decode("040c2f73616d706c652f70617468")?.as_slice())?
+    assert_eq(lines(&two), ":path: /sample/path\n".to_string())?
+    let three = decoder.decode(hex_decode("100870617373776f726406736563726574")?.as_slice())?
+    assert_eq(lines(&three), "password: secret\n".to_string())?
+    let four = decoder.decode(hex_decode("82")?.as_slice())?
+    assert_eq(lines(&four), ":method: GET\n".to_string())?
+    assert_eq(decoder.dynamic_table_size(), 0)?
+}
+
+const REQUEST_1: str = ":method= GET\n:scheme= http\n:path= /\n:authority= www.example.com"
+const REQUEST_2: str = ":method= GET\n:scheme= http\n:path= /\n:authority= www.example.com\ncache-control= no-cache"
+const REQUEST_3: str = ":method= GET\n:scheme= https\n:path= /index.html\n:authority= www.example.com\ncustom-key= custom-value"
+
+test "hpack C.3: requests without Huffman coding" {
+    let mut decoder = HpackDecoder.new(4096)
+    let mut encoder = HpackEncoder.new(4096)
+    encoder.use_huffman = false
+    example(&mut decoder, &mut encoder, "828684410f7777772e6578616d706c652e636f6d", REQUEST_1, 57)?
+    example(&mut decoder, &mut encoder, "828684be58086e6f2d6361636865", REQUEST_2, 110)?
+    example(&mut decoder, &mut encoder, "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565", REQUEST_3, 164)?
+}
+
+test "hpack C.4: requests with Huffman coding" {
+    let mut decoder = HpackDecoder.new(4096)
+    let mut encoder = HpackEncoder.new(4096)
+    example(&mut decoder, &mut encoder, "828684418cf1e3c2e5f23a6ba0ab90f4ff", REQUEST_1, 57)?
+    example(&mut decoder, &mut encoder, "828684be5886a8eb10649cbf", REQUEST_2, 110)?
+    example(&mut decoder, &mut encoder, "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf", REQUEST_3, 164)?
+}
+
+const DATE_1: str = "date= Mon, 21 Oct 2013 20:13:21 GMT"
+const PLACE: str = "location= https://www.example.com"
+
+priv fn response_1(): String {
+    format(":status= 302\ncache-control= private\n{}\n{}", DATE_1, PLACE)
+}
+
+priv fn response_2(): String {
+    format(":status= 307\ncache-control= private\n{}\n{}", DATE_1, PLACE)
+}
+
+priv fn response_3(): String {
+    format(
+        ":status= 200\ncache-control= private\ndate= Mon, 21 Oct 2013 20:13:22 GMT\n{}\n{}\n{}",
+        PLACE,
+        "content-encoding= gzip",
+        "set-cookie= foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1",
+    )
+}
+
+test "hpack C.5: responses without Huffman coding, with eviction" {
+    let mut decoder = HpackDecoder.new(256)
+    let mut encoder = HpackEncoder.new(256)
+    encoder.use_huffman = false
+    let first = format(
+        "{}{}",
+        "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d54",
+        "6e1768747470733a2f2f7777772e6578616d706c652e636f6d",
+    )
+    example(&mut decoder, &mut encoder, first.as_str(), response_1().as_str(), 222)?
+    example(&mut decoder, &mut encoder, "4803333037c1c0bf", response_2().as_str(), 222)?
+    let third = format(
+        "{}{}{}",
+        "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d",
+        "4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b20766572",
+        "73696f6e3d31",
+    )
+    example(&mut decoder, &mut encoder, third.as_str(), response_3().as_str(), 215)?
+}
+
+test "hpack C.6: responses with Huffman coding, with eviction" {
+    let mut decoder = HpackDecoder.new(256)
+    let mut encoder = HpackEncoder.new(256)
+    let first = format(
+        "{}{}",
+        "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b",
+        "97c8e9ae82ae43d3",
+    )
+    example(&mut decoder, &mut encoder, first.as_str(), response_1().as_str(), 222)?
+    let second = decoder.decode(hex_decode("4883640effc1c0bf")?.as_slice())?
+    assert_eq(lines(&second), lines(&pairs(response_2().as_str())))?
+    // This encoder leaves a string plain when Huffman coding does not shorten it, as "307" here; both are valid.
+    let again = encoder.encode(pairs(response_2().as_str()).as_slice())
+    assert_eq(hex_encode(again.as_slice()), "4803333037c1c0bf".to_string())?
+    let third = format(
+        "{}{}",
+        "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdf",
+        "cd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007",
+    )
+    example(&mut decoder, &mut encoder, third.as_str(), response_3().as_str(), 215)?
+}
+
 test "http2 frames, flood limits, and flow control" {
     let f = H2Frame.Settings { ack: false, entries: H2Settings.default().to_pairs() }
     let wire = f.encode()

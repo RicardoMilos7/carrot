@@ -41,6 +41,19 @@ impl FnCx<'_> {
             }
             return self.simd_call(op, args, span, expect);
         }
+        // `f(for p in m.params { ... })`: the entries become one argument per parameter (RFL25).
+        if Self::has_each_arg(args) {
+            return self.each_call(callee, args, span, expect);
+        }
+        // `x.{m.name}(args)` and `Type.{m.name}(args)`: the method called by a compile-time name (RFL25). A field
+        // that holds a closure is called the same way, and a tuple's element is not a name.
+        if let ast::ExprKind::DynField(recv, name) = &callee.kind
+            && let Some(text) = self.computed_name(name)
+            && text.parse::<u32>().is_err()
+        {
+            let ident = ast::Ident { name: text, span: name.span };
+            return self.method_call(recv, &ident, &[], args, span, expect);
+        }
         // `.name(args)`: an associated function of the expected type (spec/target-typing.md, TT1).
         if let ast::ExprKind::Target(name) = &callee.kind {
             return self.target_call(name, args, span, expect);
@@ -2099,6 +2112,11 @@ impl FnCx<'_> {
                     return self.args_then_error(args, span);
                 }
             }
+            // `Option<T>: Show where T: Show` also covers `Option<!>`, because `!` meets every bound. No value of `!`
+            // exists, so the instance's `inner.show()` is never reached; the generic body has checked the call.
+            if recv_ty == Ty::Never && self.subst.iter().any(|(_, ty)| *ty == Ty::Never) {
+                return mk(tir::ExprKind::Builtin(Builtin::Unreachable, Vec::new()), Ty::Never, span);
+            }
             self.report_no_method(&recv_ty, &name.name, name.span);
             return self.args_then_error(args, span);
         };
@@ -2903,17 +2921,16 @@ impl FnCx<'_> {
         if name.name == "from" && matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char) {
             return self.primitive_from_call(ty, args, span);
         }
-        // `Type.size()` and `Type.align()`: the C layout of a type, for `C` layout size assertions (issue #490).
+        // `Type.size()` and `Type.align()`: the C layout of a type, for `C` layout size assertions (issue #490). A type
+        // cannot declare an associated function of either name (E0231), so a method called `size` or `align` changes
+        // nothing here: in particular not the `T.size()` of a generic container that holds the type.
         if matches!(name.name.as_str(), "size" | "align") && args.is_empty() {
-            let user_method = crate::globals::adt_key(ty).is_some_and(|key| self.globals.has_method(key, &name.name));
-            if !user_method {
-                let alignment = name.name == "align";
-                return mk(
-                    tir::ExprKind::LayoutOf { ty: ty.clone(), alignment, offset: None },
-                    Ty::Int(IntTy::Usize),
-                    span,
-                );
-            }
+            let alignment = name.name == "align";
+            return mk(
+                tir::ExprKind::LayoutOf { ty: ty.clone(), alignment, offset: None },
+                Ty::Int(IntTy::Usize),
+                span,
+            );
         }
         // A raw pointer has `null`; a pointer to `CChar` is how `CStr` is written, so it also reads the
         // NUL-terminated bytes into a `String`.

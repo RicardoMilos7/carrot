@@ -31,6 +31,7 @@ enum ExKind : Copy, Clone, Eq, Debug {
     Filter,
     ListLit,
     Test,
+    Call,
 }
 
 /// One expression node. `a` and `b` are operand ids, `name` is a variable, field, filter, or test name, `args` are the
@@ -153,6 +154,51 @@ Template {
                 if !known {
                     out.push(ex.name.clone())
                 }
+            }
+        }
+        out
+    }
+
+    /// The functions the template calls, each once with the byte offset of its first call.
+    ///
+    /// ```
+    /// # use template
+    /// let t = template.Template.parse("page", "{{{{ link(\"a\") }}}}").unwrap()
+    /// assert_eq(t.calls().len(), 1)
+    /// ```
+    fn calls(&self): List<(String, usize)> {
+        let mut out = List<(String, usize)>.new()
+        for ex in self.exprs.iter() {
+            if ex.kind == ExKind.Call {
+                let mut known = false
+                for o in out.iter() {
+                    if o.0.as_str() == ex.name.as_str() {
+                        known = true
+                    }
+                }
+                if !known {
+                    out.push((ex.name.clone(), ex.pos))
+                }
+            }
+        }
+        out
+    }
+
+    /// The templates this one needs: what `extends` and `include` name, with the byte offset of each `include`.
+    ///
+    /// ```
+    /// # use template
+    /// let t = template.Template.parse("page", "{{% include \"nav\" %}}").unwrap()
+    /// assert_eq(t.requires()[0].0.as_str(), "nav")
+    /// ```
+    fn requires(&self): List<(String, usize)> {
+        let mut out = List<(String, usize)>.new()
+        if let Option.Some(parent) = self.parent {
+            out.push((parent.clone(), 0))
+        }
+        for node in self.nodes.iter() {
+            if node.kind == NodeKind.Include {
+                out.push((node.name.clone(), node.pos))
             }
         }
         out
@@ -919,6 +965,38 @@ Parser {
         Result.Ok(left)
     }
 
+    // `name(arg, ...)`: a call of a function the environment has (`Environment.function`).
+    priv fn call(
+        &mut self,
+        toks: &List<Tok>,
+        ti: &mut usize,
+        depth: u32,
+        pos: usize,
+        name: String,
+    ): Result<usize, TemplateError> {
+        *ti += 1
+        let id = self.make(ExKind.ListLit, pos, 0, 0)
+        self.tpl.exprs[id].kind = ExKind.Call
+        self.tpl.exprs[id].name = name
+        if !self.is_op(toks, *ti, ")") {
+            loop {
+                let item = self.or_expr(toks, ti, depth + 1)?
+                self.tpl.exprs[id].args.push(item)
+                self.raise(id, item)
+                if self.is_op(toks, *ti, ",") {
+                    *ti += 1
+                    continue
+                }
+                break
+            }
+        }
+        if !self.is_op(toks, *ti, ")") {
+            return Result.Err(self.tpl.error(toks[*ti].pos, "expected `)`"))
+        }
+        *ti += 1
+        Result.Ok(id)
+    }
+
     priv fn primary(&mut self, toks: &List<Tok>, ti: &mut usize, depth: u32): Result<usize, TemplateError> {
         let pos = toks[*ti].pos
         let kind = toks[*ti].kind
@@ -949,6 +1027,9 @@ Parser {
         if kind == Tk.Name {
             let word = toks[*ti].text.clone()
             *ti += 1
+            if self.is_op(toks, *ti, "(") {
+                return self.call(toks, ti, depth, pos, word)
+            }
             let id = self.make(ExKind.Lit, pos, 0, 0)
             let is_true = word.as_str() == "true" || word.as_str() == "True"
             let is_false = word.as_str() == "false" || word.as_str() == "False"

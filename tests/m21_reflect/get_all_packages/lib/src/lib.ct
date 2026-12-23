@@ -1,0 +1,31 @@
+// Generic code of one package reads every value of a `repeatable` annotation another package writes (RFL18).
+
+annotation answer repeatable on fn {
+    status: u32,
+}
+
+/// The statuses of a method read at run time, by a function that is not generic.
+fn statuses(m: &MethodInfo): String {
+    let mut out = String.new()
+    for a in m.get_all<answer>() {
+        out.push_str(format(" {}", a.status))
+    }
+    out
+}
+
+/// The statuses each method of the implementing type names, in the order they are written.
+interface Answers {
+    fn answers(): String {
+        let mut out = String.new()
+        for m in Self.methods {
+            out.push_str(m.name)
+            for a in m.get_all<answer>() {
+                out.push_str(format(" {}", a.status))
+            }
+            out.push(';')
+            out.push_str(statuses(&m))
+            out.push(';')
+        }
+        out
+    }
+}

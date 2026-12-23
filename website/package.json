@@ -14,7 +14,7 @@
     "api-docs": "node scripts/build-api-docs.mjs",
     "astro": "astro",
     "build:pages": "node scripts/build-reference-pages.mjs && node scripts/build-radish-examples.mjs && astro build && node scripts/apply-base.mjs && pagefind --site dist",
-    "check:links": "node scripts/check-theme.mjs && node scripts/check-links.mjs && node scripts/check-radish.mjs && node scripts/check-docs-navigation.mjs"
+    "check:links": "node scripts/check-theme.mjs && node scripts/check-links.mjs && node scripts/check-radish.mjs && node scripts/check-docs-navigation.mjs && node scripts/check-turnip.mjs"
   },
   "dependencies": {
     "@astrojs/mdx": "8.1.6",

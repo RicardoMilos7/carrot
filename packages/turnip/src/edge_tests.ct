@@ -1,0 +1,332 @@
+// The rejections of TN3 and TN5 and the corners of TN6, TN7, and TN18, with the exact status and body of each.
+
+use std.atomic.AtomicBool
+use std.serialize.Deserialize
+use testing.{TestClient, TestResponse}
+
+use http
+
+use annotations.{get, value}
+use app.App
+use container.Service
+use controller.Controller
+use extract.{Form, Path, Query, State, Text}
+use multipart.Multipart
+use response.Bytes
+use response.Json
+
+struct Item : Deserialize {
+    name: String,
+    count: u32,
+}
+
+struct Id : Deserialize {
+    id: u32,
+}
+
+struct Needs : Controller {}
+
+Needs {
+    #[get("/need")]
+    fn need(&self, n: u32): String {
+        format("{}", n)
+    }
+}
+
+fn client(): TestClient {
+    // Without the default layers, whose request ID would be in every body.
+    let app = App
+        .bare()
+        .post("/json", |i: Json<Item>| { i.value.name.clone() })
+        .post("/form", |i: Form<Item>| { i.value.name.clone() })
+        .post("/text", |t: Text| { t.value })
+        .post("/bytes", |b: Bytes| { format("{}", b.data.len()) })
+        .post("/multipart", |_m: Multipart| {})
+        .get("/query", |q: Query<Item>| { q.value.name.clone() })
+        .get("/path/:id", |p: Path<Id>| { format("{}", p.value.id) })
+        .get("/u/:name", |name: str| { format("[{}]", name) })
+        .get("/n/:id", |id: u64| { format("{}", id) })
+        .get("/f/*rest", |rest: str| { format("[{}]", rest) })
+        .controller<Needs>()
+        .get("/", || { "root".to_string() })
+    TestClient.new(app)
+}
+
+// The body of a problem, as it goes out.
+fn problem(status: u16, code: str, title: str, detail: str): String {
+    format(
+        "{{\"type\":\"about:blank\",\"title\":\"{}\",\"status\":{},\"code\":\"{}\",\"detail\":\"{}\"}}",
+        title,
+        status,
+        code,
+        detail,
+    )
+}
+
+fn answer(method: str, target: str, content_type: str, body: [u8]): TestResponse {
+    let mut request = client().request(http.Method.parse(method).unwrap(), target)
+    if content_type.len() > 0 {
+        request = request.header("Content-Type", content_type)
+    }
+    if body.len() > 0 {
+        request = request.bytes(body)
+    }
+    request.send()
+}
+
+test "every extractor rejection has its status and body" {
+    let json = "application/json"
+    let cases = [
+        (
+            "POST",
+            "/json",
+            "text/plain",
+            "{{}}",
+            415,
+            "unsupported_media_type",
+            "Unsupported Media Type",
+            "the body must be application/json",
+        ),
+        (
+            "POST",
+            "/json",
+            "",
+            "{{}}",
+            415,
+            "unsupported_media_type",
+            "Unsupported Media Type",
+            "the body must be application/json",
+        ),
+        ("POST", "/json", "", "", 400, "bad_request", "Bad Request", "the request has no body"),
+        ("POST", "/json", json, "", 400, "bad_request", "Bad Request", "the request has no body"),
+        (
+            "POST",
+            "/form",
+            json,
+            "a=1",
+            415,
+            "unsupported_media_type",
+            "Unsupported Media Type",
+            "the body must be application/x-www-form-urlencoded",
+        ),
+        (
+            "POST",
+            "/multipart",
+            json,
+            "x",
+            415,
+            "unsupported_media_type",
+            "Unsupported Media Type",
+            "the body must be multipart/form-data",
+        ),
+        ("GET", "/need", "", "", 400, "bad_request", "Bad Request", "missing query parameter `n`"),
+        ("GET", "/n/18446744073709551616", "", "", 404, "not_found", "Not Found", "no such resource"),
+        ("GET", "/n/-1", "", "", 404, "not_found", "Not Found", "no such resource"),
+        ("GET", "/path/x", "", "", 404, "not_found", "Not Found", "no such resource"),
+        ("GET", "/nothing", "", "", 404, "not_found", "Not Found", "no such resource"),
+        ("GET", "/u/%ff", "", "", 400, "bad_request", "Bad Request", "the path is not valid"),
+        ("GET", "/u/%00", "", "", 400, "bad_request", "Bad Request", "the path is not valid"),
+        ("GET", "/f/%c3", "", "", 400, "bad_request", "Bad Request", "the path is not valid"),
+    ]
+    for (method, target, content_type, body, status, code, title, detail) in cases.iter() {
+        let response = answer(method, target, content_type, body.as_bytes())
+        assert_eq(response.status, status as u16)?
+        assert_eq(response.text(), problem(status as u16, code, title, detail))?
+    }
+}
+
+test "a rejection says what was wrong and where" {
+    let cases = [
+        ("POST", "/json", "application/json", "{{\"name\":\"a\",\"count\":-1}}", "invalid_body", "count"),
+        ("POST", "/json", "application/json", "{{\"name\":\"a\"}}", "invalid_body", "missing field 'count'"),
+        ("POST", "/json", "application/json", "[1]", "invalid_body", "detail"),
+        ("POST", "/json", "application/json", "{{\"name\":\"a\",\"count\":1}} x", "invalid_body", "detail"),
+        ("POST", "/form", "application/x-www-form-urlencoded", "name=a", "invalid_body", "count"),
+        ("GET", "/query?name=a&count=x", "", "", "invalid_query", "`x` is not a number here"),
+        ("GET", "/query", "", "", "invalid_query", "name"),
+        ("GET", "/need?n=no", "", "", "bad_request", "query parameter `n`"),
+    ]
+    for (method, target, content_type, body, code, part) in cases.iter() {
+        let response = answer(method, target, content_type, body.as_bytes())
+        assert_eq(response.status, 400)?
+        let text = response.text()
+        assert(text.contains(format("\"code\":\"{}\"", code).as_str()), "{}: {}", target, text)?
+        assert(text.contains(part), "{}: no `{}` in {}", target, part, text)?
+    }
+}
+
+test "bytes that are not UTF-8 are refused as text and taken as bytes" {
+    let mut bad = List<u8>.new()
+    bad.push(97)
+    bad.push(255)
+    bad.push(98)
+    let json = answer("POST", "/json", "application/json", bad.as_slice())
+    assert_eq(json.status, 400)?
+    assert_eq(json.text(), problem(400, "invalid_body", "Bad Request", "the body is not UTF-8"))?
+    let text = answer("POST", "/text", "text/plain", bad.as_slice())
+    assert_eq(text.status, 400)?
+    let bytes = answer("POST", "/bytes", "application/octet-stream", bad.as_slice())
+    assert_eq(bytes.text().as_str(), "3")?
+}
+
+test "empty bodies are fine where a body may be empty" {
+    let text = answer("POST", "/text", "", "".as_bytes())
+    assert_eq(text.status, 200)?
+    assert_eq(text.text().as_str(), "")?
+    assert_eq(answer("POST", "/bytes", "", "".as_bytes()).text().as_str(), "0")?
+}
+
+test "percent escapes, slashes, dots, and long paths" {
+    let long = "a".repeat(20000)
+    let target = format("/u/{}", long)
+    let found = client().get(target.as_str()).send()
+    assert_eq(found.status, 200)?
+    assert_eq(found.text().len(), long.len() + 2)?
+    let cases = [
+        ("/u/%41", 200, "[A]"),
+        ("/u/%2f", 200, "[%2F]"),
+        ("/u/a+b", 200, "[a+b]"),
+        // A `%` that is not an escape is text.
+        ("/u/100%", 200, "[100%]"),
+        ("/u/%zz", 200, "[%zz]"),
+        ("/u/..", 200, "[..]"),
+        ("/u/%2e%2e", 200, "[..]"),
+        ("/f/../../etc", 200, "[../../etc]"),
+        ("/f/a//b", 200, "[a//b]"),
+    ]
+    for (path, status, expected) in cases.iter() {
+        let response = client().get(path).send()
+        assert_eq(response.status, status as u16)?
+        assert_eq(response.text().as_str(), expected)?
+    }
+    for path in ["//", "//u/a", "/u//a", "/u/", "/n/", "/u/a/b"].iter() {
+        assert_eq(client().get(path).send().status, 404)?
+    }
+}
+
+test "repeated query keys: the first wins for one value" {
+    assert_eq(client().get("/need?n=1&n=2").send().text().as_str(), "1")?
+    let query = client().get("/query?name=a&name=b&count=1").send()
+    assert_eq(query.status, 200)?
+    assert_eq(query.text().as_str(), "a")?
+}
+
+test "HEAD and OPTIONS on every kind of path" {
+    let head = client().head("/need").send()
+    assert_eq(head.status, 400)?
+    assert_eq(client().head("/nothing").send().status, 404)?
+    let options = client().request(http.Method.Options, "/json").send()
+    assert_eq(options.status, 204)?
+    assert_eq(options.header("Allow"), Option.Some("POST, OPTIONS"))?
+    assert_eq(client().request(http.Method.Options, "/nothing").send().status, 404)?
+    let wrong = client().delete("/").send()
+    assert_eq(wrong.status, 405)?
+    assert_eq(wrong.header("Allow"), Option.Some("GET, HEAD, OPTIONS"))?
+    assert_eq(
+        wrong.text(),
+        format(
+            "{{\"type\":\"about:blank\",\"title\":\"Method Not Allowed\",\"status\":405,\"code\":\"method_not_allowed\"}}",
+        ),
+    )?
+}
+
+struct Alpha : Service {
+    beta: Shared<Beta>,
+}
+
+struct Beta : Service {
+    alpha: Shared<Alpha>,
+}
+
+struct Lone : Service {
+    #[value("lone.n")] n: u32,
+    maybe: Option<String>,
+}
+
+test "a cycle of services is named, and nothing hangs" {
+    let app = App.new().service<Alpha>().service<Beta>().get("/", |_a: State<Alpha>| {})
+    let message = format("{}", app.build().unwrap_err())
+    assert(message.contains("dependency cycle through `Alpha`"), "{}", message)?
+}
+
+test "every problem of an application is reported at once" {
+    let app = App
+        .new()
+        .set("server.max_body_bytes", "-1")
+        .set("router.trailing_slash", "sometimes")
+        .service<Lone>()
+        .get("/x/:a", |_a: str| {})
+        .get("/x/:b", |_b: str| {})
+        .get("/y", |_s: State<u8>| {})
+    let message = format("{}", app.build().unwrap_err())
+    let parts = [
+        "server.max_body_bytes",
+        "`router.trailing_slash` is strict, redirect, or ignore, not `sometimes`",
+        "`lone.n` is not set",
+        "route conflict: `GET /x/:a` and `GET /x/:b`",
+        "Shared<u8>",
+    ]
+    for part in parts.iter() {
+        assert(message.contains(part), "no `{}` in {}", part, message)?
+    }
+}
+
+test "TLS needs both files, and they must be readable" {
+    let only_cert = App.new().set("server.tls.cert", "no-such.pem").start("127.0.0.1:0")
+    let message = format("{}", only_cert.map(|_r| { 0 }).unwrap_err())
+    assert(message.contains("are set together"), "{}", message)?
+    let missing = App
+        .new()
+        .set("server.tls.cert", "no-such.pem")
+        .set("server.tls.key", "no-such.key")
+        .start("127.0.0.1:0")
+    let message = format("{}", missing.map(|_r| { 0 }).unwrap_err())
+    assert(message.contains("server.tls.cert"), "{}", message)?
+}
+
+test "a failing start hook stops the start" {
+    let app = App.new().on_start(|| { Result<(), String>.Err("no database".to_string()) })
+    let message = format("{}", app.start("127.0.0.1:0").map(|_r| { 0 }).unwrap_err())
+    assert(message.contains("no database"), "{}", message)?
+}
+
+priv struct Seen {
+    slow: Shared<AtomicBool>,
+}
+
+test "stopping drains the request in progress and runs the stop hooks" {
+    let stopped = Shared.new(AtomicBool.new(false))
+    let flag = stopped.clone()
+    let started = Shared.new(AtomicBool.new(false))
+    let running = App
+        .new()
+        .on_stop(|| { flag.get().store(true) })
+        .provide(Seen { slow: started.clone() })
+        .get("/slow", |seen: Shared<Seen>| {
+            seen.get().slow.get().store(true)
+            sleep(Duration.from_millis(300))
+            "done".to_string()
+        })
+        .start("127.0.0.1:0")
+        .unwrap()
+    let url = format("http://{}/slow", running.address)
+    let client = spawn(|| {
+        let mut response = http.Client.new().get(url.as_str()).unwrap()
+        response.text().unwrap()
+    })
+    let waiting = Instant.now()
+    while !started.get().load() && waiting.elapsed().as_secs() < 10 {
+        sleep(Duration.from_millis(5))
+    }
+    running.stop()
+    assert_eq(client.join().as_str(), "done")?
+    assert(stopped.get().load())?
+}
+
+test "a function takes path values in order; an extra one is refused when the app is built" {
+    let extra = App.new().get("/e", |n: u32| { format("{}", n) })
+    let message = format("{}", extra.build().unwrap_err())
+    assert(message.contains("takes more values than the path has parameters"), "{}", message)?
+    let optional = App.new().get("/o", |n: Option<u32>| { format("{}", n.is_some()) })
+    let _ = TestClient.new(optional).get("/o?n=1").send().expect_status(200)
+}

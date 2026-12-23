@@ -1,0 +1,375 @@
+// StaticFiles and Download (TN13): validators, ranges, compressed siblings, and every way out of the root.
+
+use testing.TestClient
+
+use app.App
+use static_files
+use static_files.{Download, StaticFiles}
+
+priv fn site(): TestClient {
+    fs.create_dir_all("site/docs").unwrap()
+    fs.create_dir_all("site/.git").unwrap()
+    fs.write("site/index.html", "<home>".as_bytes()).unwrap()
+    fs.write("site/docs/index.html", "<docs>".as_bytes()).unwrap()
+    fs.write("site/a.txt", "0123456789".as_bytes()).unwrap()
+    fs.write("site/a.txt.br", "BR".as_bytes()).unwrap()
+    fs.write("site/a.txt.gz", "GZ".as_bytes()).unwrap()
+    fs.write("site/app.3f9a1c2b.js", "js".as_bytes()).unwrap()
+    fs.write("site/.env", "SECRET".as_bytes()).unwrap()
+    fs.write("site/.git/config", "SECRET".as_bytes()).unwrap()
+    fs.write("outside.txt", "OUTSIDE".as_bytes()).unwrap()
+    fs.write("site/report-20240101.csv", "d".as_bytes()).unwrap()
+    TestClient.new(App.bare().assets("/s", StaticFiles.dir("site").hashed_names()))
+}
+
+test "a file is served with its type and validators, and conditions are honoured" {
+    let client = site()
+    let got = client.get("/s/a.txt").send()
+    assert_eq(got.text().as_str(), "0123456789")?
+    assert_eq(got.header("Content-Type"), Option.Some("text/plain; charset=utf-8"))?
+    assert_eq(got.header("Accept-Ranges"), Option.Some("bytes"))?
+    assert_eq(got.header("Cache-Control"), Option.Some("public, max-age=0, must-revalidate"))?
+    assert_eq(got.header("X-Content-Type-Options"), Option.Some("nosniff"))?
+    let tag = got.header("ETag").unwrap().to_string()
+    let date = got.header("Last-Modified").unwrap().to_string()
+    let same = client.get("/s/a.txt").header("If-None-Match", tag.as_str()).send()
+    assert_eq(same.status, 304)?
+    assert_eq(same.text(), "".to_string())?
+    let _ = client.get("/s/a.txt").header("If-None-Match", format("W/{}", tag).as_str()).send().expect_status(304)
+    let _ = client.get("/s/a.txt").header("If-Modified-Since", date.as_str()).send().expect_status(304)
+    let _ = client
+        .get("/s/a.txt")
+        .header("If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT")
+        .send()
+        .expect_status(200)
+    let _ = client.get("/s/a.txt").header("If-Match", "\"other\"").send().expect_status(412)
+    let _ = client
+        .get("/s/a.txt")
+        .header("If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT")
+        .send()
+        .expect_status(412)
+    let head = client.head("/s/a.txt").send()
+    assert_eq(head.status, 200)?
+    assert_eq(head.text(), "".to_string())?
+    assert_eq(head.header("ETag"), Option.Some(tag.as_str()))?
+    let _ = client.get("/s/app.3f9a1c2b.js").send().expect_status(200)
+    assert_eq(
+        client.get("/s/app.3f9a1c2b.js").send().header("Cache-Control"),
+        Option.Some("public, max-age=31536000, immutable"),
+    )?
+}
+
+test "one range, several ranges, and ranges that cannot be met" {
+    let client = site()
+    let one = client.get("/s/a.txt").header("Range", "bytes=2-4").send()
+    assert_eq(one.status, 206)?
+    assert_eq(one.text().as_str(), "234")?
+    assert_eq(one.header("Content-Range"), Option.Some("bytes 2-4/10"))?
+    let _ = client.get("/s/a.txt").header("Range", "bytes=7-").send().expect_text("789")
+    let _ = client.get("/s/a.txt").header("Range", "bytes=-2").send().expect_text("89")
+    let _ = client.get("/s/a.txt").header("Range", "bytes=8-99").send().expect_text("89")
+    let many = client.get("/s/a.txt").header("Range", "bytes=0-1,5-6").send()
+    assert_eq(many.status, 206)?
+    assert_eq(
+        many.header("Content-Type"),
+        Option.Some("multipart/byteranges; boundary=turnip_byteranges_8c1f4a7e2b"),
+    )?
+    let body = many.text()
+    assert(body.contains("Content-Range: bytes 0-1/10\r\n\r\n01\r\n--turnip_byteranges_8c1f4a7e2b\r\n"))?
+    assert(body.contains("Content-Range: bytes 5-6/10\r\n\r\n56\r\n--turnip_byteranges_8c1f4a7e2b--\r\n"))?
+    let none = client.get("/s/a.txt").header("Range", "bytes=10-").send()
+    assert_eq(none.status, 416)?
+    assert_eq(none.header("Content-Range"), Option.Some("bytes */10"))?
+    // Not understood, overlapping, or absurdly many: the whole file.
+    for odd in [
+        "bytes=a-b",
+        "lines=1-2",
+        "bytes=5-2",
+        "bytes=0-9,0-9",
+        "bytes=0-0,0-0,0-0,0-0,0-0,0-0,0-0,0-0,0-0,0-0,0-0,0-0,0-0,0-0,0-0,0-0,0-0",
+    ] {
+        let _ = client.get("/s/a.txt").header("Range", odd).send().expect_status(200).expect_text("0123456789")
+    }
+}
+
+test "If-Range keeps a range only for the same file" {
+    let client = site()
+    let got = client.get("/s/a.txt").send()
+    let tag = got.header("ETag").unwrap().to_string()
+    let date = got.header("Last-Modified").unwrap().to_string()
+    for current in [tag.as_str(), date.as_str()] {
+        let _ = client.get("/s/a.txt").header("Range", "bytes=0-0").header("If-Range", current).send().expect_text("0")
+    }
+    for stale in ["\"x\"", "Sun, 06 Nov 1994 08:49:37 GMT", format("W/{}", tag).as_str()] {
+        let _ = client.get("/s/a.txt").header("Range", "bytes=0-0").header("If-Range", stale).send().expect_status(200)
+    }
+}
+
+test "compressed siblings are chosen by the client's q values" {
+    let client = site()
+    for (accept, coding, body) in [
+        ("br, gzip", "br", "BR"),
+        ("gzip;q=1.0, br;q=0.5", "gzip", "GZ"),
+        ("gzip", "gzip", "GZ"),
+        ("*", "br", "BR"),
+        ("br;q=0, gzip;q=0", "", "0123456789"),
+        ("identity", "", "0123456789"),
+    ] {
+        let got = client.get("/s/a.txt").header("Accept-Encoding", accept).send()
+        assert_eq(got.text().as_str(), body)?
+        assert_eq(got.header("Content-Encoding") orelse "", coding)?
+        assert_eq(got.header("Vary"), Option.Some("Accept-Encoding"))?
+        assert_eq(got.header("Content-Type"), Option.Some("text/plain; charset=utf-8"))?
+    }
+    let ranged = client.get("/s/a.txt").header("Accept-Encoding", "br").header("Range", "bytes=0-1").send()
+    assert_eq(ranged.status, 206)?
+    assert_eq(ranged.text().as_str(), "01")?
+    assert(ranged.header("Content-Encoding").is_none())?
+    assert(client.get("/s/app.3f9a1c2b.js").send().header("Vary").is_none())?
+}
+
+test "directories answer with their index, and add the slash" {
+    let client = site()
+    let _ = client.get("/s").send().expect_status(301)
+    let _ = client.get("/s/").send().expect_text("<home>")
+    let docs = client.get("/s/docs").send()
+    assert_eq(docs.status, 301)?
+    assert_eq(docs.header("Location"), Option.Some("/s/docs/"))?
+    let _ = client.get("/s/docs/").send().expect_text("<docs>")
+    assert_eq(client.get("/s/docs/").send().header("Cache-Control"), Option.Some("no-cache"))?
+}
+
+test "nothing outside the root or hidden is served, however the path is written" {
+    let client = site()
+    for bad in [
+        "/s/.env",
+        "/s/.git/config",
+        "/s/%2eenv",
+        "/s/../outside.txt",
+        "/s/%2e%2e/outside.txt",
+        "/s/%2E%2E%2Foutside.txt",
+        "/s/..%2foutside.txt",
+        "/s/%252e%252e%252foutside.txt",
+        "/s/docs/../../outside.txt",
+        "/s/..%5coutside.txt",
+        "/s/..\\outside.txt",
+        "/s/C:%5cwindows%5cwin.ini",
+        "/s/C:/windows/win.ini",
+        "/s/a.txt::$DATA",
+        "/s/a.txt:stream",
+        "/s/a.txt.",
+        "/s/a.txt%20",
+        "/s/CON",
+        "/s/con.txt",
+        "/s/NUL",
+        "/s/COM1.log",
+        "/s/lpt9",
+        "/s/ENV~1",
+        "/s/%00",
+        "/s/a.txt/",
+        "/s/nothing",
+    ] {
+        let got = client.get(bad).send()
+        assert(got.status == 404 || got.status == 400)?
+        assert(!got.text().contains("SECRET") && !got.text().contains("OUTSIDE"))?
+    }
+}
+
+test "a symbolic link that leaves the root is not followed" {
+    let _ = site()
+    let mut command = process.Command.new(if target.os == target.Os.Windows { "cmd" } else { "ln" })
+    let words = if target.os == target.Os.Windows { "/c mklink /J site\\up ." } else { "-s .. site/up" }
+    for word in words.split(" ") {
+        command.arg(word)
+    }
+    let made = command.output().is_ok()
+    assert(made)?
+    assert(fs.exists("site/up/outside.txt"))?
+    let client = TestClient.new(App.bare().assets("/s", StaticFiles.dir("site")))
+    let _ = client.get("/s/up/outside.txt").send().expect_status(404)
+}
+
+test "a large file is streamed whole and in ranges" {
+    fs.create_dir_all("big").unwrap()
+    let mut data = List<u8>.with_capacity(200000)
+    for i in 0..200000 {
+        data.push((i % 251) as u8)
+    }
+    fs.write("big/b.bin", data.as_slice()).unwrap()
+    let client = TestClient.new(App.bare().assets("/", StaticFiles.dir("big")))
+    let all = client.get("/b.bin").send()
+    assert_eq(all.status, 200)?
+    assert_eq(all.body.len(), 200000)?
+    assert_eq(all.body[199999], (199999 % 251) as u8)?
+    let tail = client.get("/b.bin").header("Range", "bytes=100000-199999").send()
+    assert_eq(tail.status, 206)?
+    assert_eq(tail.body.len(), 100000)?
+    assert_eq(tail.body[0], (100000 % 251) as u8)?
+}
+
+test "embedded files, a single-page application, and versioned asset URLs" {
+    let files = StaticFiles
+        .embedded()
+        .file("index.html", "<app>")
+        .file("app.js", "run()")
+        .file("app.js.gz", "GZ")
+        .fallback_file("index.html")
+    let url = files.url_of("/", "app.js").unwrap()
+    let client = TestClient.new(App.bare().spa(files))
+    let _ = client.get("/").send().expect_text("<app>")
+    let _ = client.get("/users/7").send().expect_text("<app>")
+    let _ = client.get("/app.js").send().expect_text("run()")
+    let _ = client.get("/app.js").header("Accept-Encoding", "gzip").send().expect_text("GZ")
+    let _ = client.get("/x.js").send().expect_status(404)
+    let _ = client.post("/users/7").send().expect_status(404)
+    assert(url.starts_with("//app.js?v=") || url.starts_with("/app.js?v="))?
+    let at = url.match_indices("?").next().unwrap().0
+    let versioned = client.get(format("/app.js{}", url.as_str()[at..url.len()]).as_str()).send()
+    assert_eq(versioned.header("Cache-Control"), Option.Some("public, max-age=31536000, immutable"))?
+}
+
+test "a download names the file safely and answers ranges" {
+    fs.write("r.bin", "abcdef".as_bytes()).unwrap()
+    let app = App.bare().get("/d", || { Download.file("r.bin").map(|d: Download| { d.named("../é \"x\".bin") }) })
+    let client = TestClient.new(app)
+    let got = client.get("/d").send()
+    assert_eq(got.text().as_str(), "abcdef")?
+    assert_eq(
+        got.header("Content-Disposition"),
+        Option.Some("attachment; filename=\"_ _x_.bin\"; filename*=UTF-8''%C3%A9%20%22x%22.bin"),
+    )?
+    let _ = client.get("/d").header("Range", "bytes=1-2").send().expect_status(206).expect_text("bc")
+    assert_eq(
+        static_files.disposition("inline", "a\r\nSet-Cookie: x"),
+        "inline; filename=\"a__Set-Cookie: x\"; filename*=UTF-8''a%0D%0ASet-Cookie%3A%20x".to_string(),
+    )?
+}
+
+test "hostile header values are answered, never a crash" {
+    let client = site()
+    for (range, status) in [
+        ("bytes=é-", 200 as u16),
+        ("bytes=-é", 200),
+        ("bytes=é", 200),
+        ("é=0-1", 200),
+        ("bytes=0-é,1-2", 200),
+        ("bytes=18446744073709551615-", 200),
+        ("bytes=0-18446744073709551615", 200),
+        ("bytes=999999999999999999-", 416),
+        ("bytes=-999999999999999999", 206),
+        ("bytes=0-999999999999999999", 206),
+        ("bytes=-0", 416),
+        ("bytes=5-3", 200),
+        ("bytes=,,,", 200),
+        ("bytes=0-,0-,0-", 200),
+    ] {
+        assert_eq(client.get("/s/a.txt").header("Range", range).send().status, status)?
+    }
+    for value in ["é", "W/é", "\"é", "W/", "*é", ",,é,"] {
+        for name in ["If-None-Match", "If-Range", "If-Modified-Since", "Accept-Encoding", "If-Match"] {
+            let got = client.get("/s/a.txt").header(name, value).header("Range", "bytes=0-1").send()
+            assert(got.status == 200 || got.status == 206 || got.status == 412)?
+        }
+    }
+    for accept in ["br;é", "br;q=é", "br;q=0.é", "é;q=1", ";;;", "br;q=18446744073709551615"] {
+        assert_eq(client.get("/s/a.txt").header("Accept-Encoding", accept).send().status, 200)?
+    }
+    for path in ["/s/é", "/s/aé.txt", "/s/%c3%a9", "/s/%ff", "/s/COMé", "/s/LPT%c2%b9.txt", "/s/é/é/é.txt"] {
+        // An escape that is not UTF-8 is refused before any file is looked for.
+        assert_eq(client.get(path).send().status, if path == "/s/%ff" { 400 as u16 } else { 404 })?
+    }
+}
+
+// Each file is named after the test, since tests run side by side.
+priv fn cached(dir: str, every: Duration, limit: usize): (StaticFiles, TestClient) {
+    fs.create_dir_all(dir).unwrap()
+    fs.write(format("{}/a.txt", dir).as_str(), "0123456789".as_bytes()).unwrap()
+    fs.write(format("{}/a.txt.br", dir).as_str(), "BR".as_bytes()).unwrap()
+    let files = StaticFiles.dir(dir).revalidate_after(every).cache_bytes(limit)
+    let client = TestClient.new(App.bare().assets("/s", files.clone()))
+    (files, client)
+}
+
+test "a kept file changes and disappears after the revalidation time" {
+    let (files, client) = cached("kept-changes", Duration.from_secs(1), 1 << 20)
+    assert_eq(client.get("/s/a.txt").send().text().as_str(), "0123456789")?
+    assert_eq(files.__cache_usage().0, 1)?
+    fs.write("kept-changes/a.txt", "changed!".as_bytes()).unwrap()
+    assert_eq(client.get("/s/a.txt").send().text().as_str(), "0123456789")?
+    sleep(Duration.from_millis(1200))
+    assert_eq(client.get("/s/a.txt").send().text().as_str(), "changed!")?
+    fs.remove_file("kept-changes/a.txt.br").unwrap()
+    sleep(Duration.from_millis(1200))
+    let plain = client.get("/s/a.txt").header("Accept-Encoding", "br").send()
+    assert_eq(plain.text().as_str(), "changed!")?
+    assert(plain.header("Content-Encoding").is_none())?
+    fs.remove_file("kept-changes/a.txt").unwrap()
+    sleep(Duration.from_millis(1200))
+    assert_eq(client.get("/s/a.txt").send().status, 404)?
+    assert_eq(files.__cache_usage(), (0 as usize, 0 as usize))?
+}
+
+test "a kept file answers conditions, ranges, and codings without the disk" {
+    let (_, client) = cached("kept-answers", Duration.from_secs(60), 1 << 20)
+    let first = client.get("/s/a.txt").send()
+    let tag = first.header("ETag").unwrap().to_string()
+    let date = first.header("Last-Modified").unwrap().to_string()
+    fs.remove_file("kept-answers/a.txt").unwrap()
+    fs.remove_file("kept-answers/a.txt.br").unwrap()
+    let again = client.get("/s/a.txt").send()
+    assert_eq(again.header("ETag"), Option.Some(tag.as_str()))?
+    assert_eq(again.header("Last-Modified"), Option.Some(date.as_str()))?
+    assert_eq(again.header("Content-Type"), Option.Some("text/plain; charset=utf-8"))?
+    let _ = client.get("/s/a.txt").header("If-None-Match", tag.as_str()).send().expect_status(304)
+    let _ = client.get("/s/a.txt").header("If-Modified-Since", date.as_str()).send().expect_status(304)
+    let part = client.get("/s/a.txt").header("Range", "bytes=2-4").header("If-Range", date.as_str()).send()
+    assert_eq(part.status, 206)?
+    assert_eq(part.text().as_str(), "234")?
+    let packed = client.get("/s/a.txt").header("Accept-Encoding", "br").send()
+    assert_eq(packed.header("Content-Encoding"), Option.Some("br"))?
+    assert_eq(packed.text().as_str(), "BR")?
+}
+
+test "the kept files stay within the limit, and only real files spelled as they are fill it" {
+    let (files, client) = cached("kept-limit", Duration.from_secs(60), 3000)
+    for i in 0..10 {
+        fs.write(format("kept-limit/f{}.txt", i).as_str(), "x".repeat(400).as_bytes()).unwrap()
+    }
+    fs.write("kept-limit/big.bin", "x".repeat(70000).as_bytes()).unwrap()
+    fs.write("kept-limit/.env", "SECRET".as_bytes()).unwrap()
+    for i in 0..10 {
+        let _ = client.get(format("/s/f{}.txt", i).as_str()).send().expect_status(200)
+        let (entries, bytes) = files.__cache_usage()
+        assert(entries <= 3 && bytes <= 3000)?
+    }
+    // The one used last is still there once its file is gone; the first was dropped.
+    fs.remove_file("kept-limit/f9.txt").unwrap()
+    fs.remove_file("kept-limit/f0.txt").unwrap()
+    let _ = client.get("/s/f9.txt").send().expect_status(200)
+    let _ = client.get("/s/f0.txt").send().expect_status(404)
+    let before = files.__cache_usage()
+    let _ = client.get("/s/big.bin").send().expect_status(200)
+    for path in ["/s/.env", "/s/nothing", "/s/F8.TXT", "/s/%2e%2e/kept-limit/f8.txt"] {
+        let _ = client.get(path).send()
+    }
+    for i in 0..50 {
+        let _ = client.get(format("/s/missing{}", i).as_str()).send().expect_status(404)
+    }
+    assert_eq(files.__cache_usage(), before)?
+    let (off, without) = cached("kept-off", Duration.from_secs(60), 0)
+    let _ = without.get("/s/a.txt").send().expect_status(200)
+    assert_eq(off.__cache_usage(), (0 as usize, 0 as usize))?
+}
+
+test "a name with a date is not a content hash, and hashed names are opt-in" {
+    let client = site()
+    assert_eq(
+        client.get("/s/report-20240101.csv").send().header("Cache-Control"),
+        Option.Some("public, max-age=0, must-revalidate"),
+    )?
+    let plain = TestClient.new(App.bare().assets("/s", StaticFiles.embedded().file("app.3f9a1c2b.js", "js")))
+    assert_eq(
+        plain.get("/s/app.3f9a1c2b.js").send().header("Cache-Control"),
+        Option.Some("public, max-age=0, must-revalidate"),
+    )?
+}

@@ -1,7 +1,15 @@
 priv use std.io.IoError
-priv use std.mem.replace
 
-priv use http.{ParseMode, find_head_end_mode}
+priv use http.{
+    ParseMode,
+    ServerRequest,
+    ServerResponse,
+    UpgradeHandler,
+    Upgraded,
+    UpgradedReader,
+    UpgradedWriter,
+    find_head_end_mode,
+}
 priv use tls.{ClientConfig, TlsStream}
 
 // WebSocket connection, message framing, ping/pong, close handshake, and client/server entry points.
@@ -10,6 +18,7 @@ priv use errors.{WsError}
 priv use frame.{CloseCode, CloseFrame, Frame, Opcode, decode_frame, encode_frame}
 priv use handshake.{
     WsUrl,
+    __check_upgrade_request,
     build_client_request,
     build_server_response,
     generate_key,
@@ -66,75 +75,12 @@ priv fn random_mask(): [u8; 4] {
     ]
 }
 
-priv enum WsStream {
-    Tcp(TcpStream),
-    Tls(TlsStream),
-    Detached,
-}
-
-WsStream : Read {
-    fn read(&mut self, out: &mut List<u8>, limit: usize): Result<usize, IoError> {
-        match replace(self, WsStream.Detached) {
-            WsStream.Tcp(stream) => {
-                let mut stream = stream
-                let read = stream.read(out, limit)
-                *self = WsStream.Tcp(stream)
-                read
-            }
-            WsStream.Tls(stream) => {
-                let mut stream = stream
-                let read = stream.read(out, limit)
-                *self = WsStream.Tls(stream)
-                read
-            }
-            WsStream.Detached => Result.Err(IoError.InvalidData),
-        }
-    }
-}
-
-WsStream {
-    priv fn set_read_timeout(&mut self, timeout: Option<Duration>) {
-        match replace(self, WsStream.Detached) {
-            WsStream.Tcp(stream) => {
-                let mut stream = stream
-                stream.set_read_timeout(timeout)
-                *self = WsStream.Tcp(stream)
-            }
-            WsStream.Tls(stream) => {
-                let mut stream = stream
-                stream.set_read_timeout(timeout)
-                *self = WsStream.Tls(stream)
-            }
-            WsStream.Detached => {}
-        }
-    }
-
-    priv fn send_all(&mut self, data: [u8], op: str): Result<(), WsError> {
-        match replace(self, WsStream.Detached) {
-            WsStream.Tcp(stream) => {
-                let mut stream = stream
-                let sent = write_all_flushed(&mut stream, data, op)
-                *self = WsStream.Tcp(stream)
-                sent
-            }
-            WsStream.Tls(stream) => {
-                let mut stream = stream
-                let sent = write_all_flushed(&mut stream, data, op)
-                *self = WsStream.Tls(stream)
-                sent
-            }
-            WsStream.Detached => Result.Err(WsError.ConnectionClosed),
-        }
-    }
-}
-
 priv fn write_all_flushed<W: Write>(stream: &mut W, data: [u8], op: str): Result<(), WsError> {
     stream.write_all(data).map_err(|why| tls_io_error(op, format("{why}")))?
     stream.flush().map_err(|why| tls_io_error(op, format("{why}")))
 }
 
-/// Reads from `stream` into `buf` until `\r\n\r\n` is found (up to 64 KiB) and returns `(head_end, body_start)`.
-priv fn read_http_head(stream: &mut WsStream, buf: &mut List<u8>): Result<(usize, usize), WsError> {
+priv fn read_http_head(stream: &mut Upgraded, buf: &mut List<u8>): Result<(usize, usize), WsError> {
     let max_head: usize = 65536
     loop {
         match find_head_end_mode(&*buf, ParseMode.Strict) {
@@ -174,103 +120,349 @@ priv fn consume_prefix(buf: &mut List<u8>, count: usize) {
     *buf = rest
 }
 
-/// A live RFC 6455 WebSocket connection over TCP or TLS.
+// ----- the protocol, over whatever carries the bytes -----------------------------------------------------------
+
+// What the receiving side needs from a connection: bytes, and a way to send control frames back.
+priv interface Carrier {
+    fn read_more(&mut self, buf: &mut List<u8>): Result<usize, IoError>
+
+    fn send_frame(&mut self, fin: bool, opcode: Opcode, payload: List<u8>): Result<(), WsError>
+
+    // Sends a close frame unless one was sent.
+    fn send_close(&mut self, payload: List<u8>): Result<(), WsError>
+}
+
+// The state of the incoming messages: the unparsed bytes and a message still being reassembled.
+priv struct Incoming {
+    buf: List<u8>,
+    start: usize,
+    role: Role,
+    config: WsConfig,
+    assembling: bool,
+    opcode: Opcode,
+    payload: List<u8>,
+    close_received: bool,
+}
+
+priv fn __incoming(buf: List<u8>, role: Role, config: WsConfig): Incoming {
+    Incoming {
+        buf: buf,
+        start: 0,
+        role: role,
+        config: config,
+        assembling: false,
+        opcode: Opcode.Text,
+        payload: List<u8>.new(),
+        close_received: false,
+    }
+}
+
+priv fn __encode(role: Role, fin: bool, opcode: Opcode, payload: List<u8>): List<u8> {
+    let mask: Option<[u8; 4]> = match role {
+        Role.Client => Option.Some(random_mask()),
+        Role.Server => Option.None,
+    }
+    let frame = Frame { fin, opcode, mask, payload }
+    encode_frame(&frame)
+}
+
+priv fn __control_payload(data: [u8], name: str): Result<List<u8>, WsError> {
+    if data.len() > 125 {
+        return Result.Err(WsError.Protocol(format("{} payload exceeds 125 bytes", name)))
+    }
+    let mut out = List<u8>.new()
+    out.extend_from_slice(data)
+    Result.Ok(out)
+}
+
+priv fn __close_payload(code: CloseCode, reason: str): Result<List<u8>, WsError> {
+    let frame = CloseFrame { code, reason: reason.to_string() }
+    let payload = frame.to_bytes()
+    if payload.len() > 125 {
+        return Result.Err(WsError.Protocol("close frame payload exceeds 125 bytes".to_string()))
+    }
+    Result.Ok(payload)
+}
+
+// Fails the connection (RFC 6455, 7.1.7): tells the peer why, then reports the error.
+priv fn __fail<C: Carrier>(carrier: &mut C, problem: WsError): WsError {
+    let code: u16 = match problem {
+        WsError.MessageTooLarge { size: _, limit: _ } => 1009,
+        WsError.InvalidUtf8(_) => 1007,
+        _ => 1002,
+    }
+    let mut payload = List<u8>.new()
+    payload.push((code >> 8) as u8)
+    payload.push((code & 0xFF) as u8)
+    let _ = carrier.send_close(payload)
+    problem
+}
+
+priv fn __next_frame<C: Carrier>(carrier: &mut C, state: &mut Incoming): Result<Frame, WsError> {
+    loop {
+        let decoded = decode_frame(state.buf[state.start..state.buf.len()], state.config.max_frame_size)
+        match decoded {
+            Result.Ok(Option.Some((frame, consumed))) => {
+                state.start = state.start + consumed
+                // RFC 6455 Section 5.1: client->server frames MUST be masked; server->client MUST NOT be masked.
+                match state.role {
+                    Role.Server => {
+                        if frame.mask.is_none() {
+                            return Result.Err(
+                                __fail(&mut *carrier, WsError.Protocol("client frame was not masked".to_string())),
+                            )
+                        }
+                    }
+                    Role.Client => {
+                        if frame.mask.is_some() {
+                            return Result.Err(
+                                __fail(&mut *carrier, WsError.Protocol("server frame must not be masked".to_string())),
+                            )
+                        }
+                    }
+                }
+                return Result.Ok(frame)
+            }
+            Result.Ok(Option.None) => {}
+            Result.Err(e) => return Result.Err(__fail(&mut *carrier, e)),
+        }
+
+        if state.start > 0 {
+            let mut rest = List<u8>.new()
+            rest.extend_from_slice(state.buf[state.start..state.buf.len()])
+            state.buf = rest
+            state.start = 0
+        }
+        let n = match carrier.read_more(&mut state.buf) {
+            Result.Ok(n) => n,
+            Result.Err(e) => return Result.Err(
+                WsError.Io { op: "reading frame".to_string(), reason: format("{}", e) },
+            ),
+        }
+        if n == 0 {
+            return Result.Err(WsError.ConnectionClosed)
+        }
+    }
+}
+
+priv fn __text_message(payload: List<u8>): Result<Message, WsError> {
+    match from_utf8(payload.as_slice()) {
+        Result.Ok(text) => Result.Ok(Message.Text(text)),
+        Result.Err(e) => Result.Err(WsError.InvalidUtf8(format("{}", e))),
+    }
+}
+
+priv fn __receive<C: Carrier>(carrier: &mut C, state: &mut Incoming): Result<Message, WsError> {
+    if state.close_received {
+        return Result.Err(WsError.ConnectionClosed)
+    }
+    loop {
+        let frame = __next_frame(&mut *carrier, &mut *state)?
+        match frame.opcode {
+            Opcode.Ping => {
+                if state.config.auto_pong {
+                    carrier.send_frame(true, Opcode.Pong, frame.payload)?
+                    continue
+                }
+                return Result.Ok(Message.Ping(frame.payload))
+            }
+            Opcode.Pong => {
+                if !state.assembling {
+                    return Result.Ok(Message.Pong(frame.payload))
+                }
+                // Control frames interleaved in a fragmented message are allowed; continue reassembling.
+            }
+            Opcode.Close => {
+                state.close_received = true
+                let cf = CloseFrame.from_bytes(frame.payload.as_slice())?
+                let reply = match cf.clone() {
+                    Option.Some(c) => c.to_bytes(),
+                    Option.None => List<u8>.new(),
+                }
+                let _ = carrier.send_close(reply)
+                return Result.Ok(Message.Close(cf))
+            }
+            Opcode.Text | Opcode.Binary => {
+                if state.assembling {
+                    return Result.Err(
+                        __fail(
+                            &mut *carrier,
+                            WsError.Protocol(
+                                "received new data frame before previous fragmented message finished".to_string(),
+                            ),
+                        ),
+                    )
+                }
+                let size = frame.payload.len()
+                if size > state.config.max_message_size {
+                    let limit = state.config.max_message_size
+                    return Result.Err(__fail(&mut *carrier, WsError.MessageTooLarge { size: size, limit: limit }))
+                }
+                if frame.fin {
+                    if frame.opcode == Opcode.Text {
+                        return match __text_message(frame.payload) {
+                            Result.Ok(message) => Result.Ok(message),
+                            Result.Err(e) => Result.Err(__fail(&mut *carrier, e)),
+                        }
+                    }
+                    return Result.Ok(Message.Binary(frame.payload))
+                }
+                state.assembling = true
+                state.opcode = frame.opcode
+                state.payload = frame.payload
+            }
+            Opcode.Continuation => {
+                if !state.assembling {
+                    return Result.Err(
+                        __fail(&mut *carrier, WsError.Protocol("unexpected continuation frame".to_string())),
+                    )
+                }
+                let size = state.payload.len() + frame.payload.len()
+                if size > state.config.max_message_size {
+                    let limit = state.config.max_message_size
+                    return Result.Err(__fail(&mut *carrier, WsError.MessageTooLarge { size: size, limit: limit }))
+                }
+                state.payload.extend_from_slice(frame.payload.as_slice())
+                if frame.fin {
+                    state.assembling = false
+                    let mut whole = List<u8>.new()
+                    whole.extend_from_slice(state.payload.as_slice())
+                    state.payload = List<u8>.new()
+                    if state.opcode == Opcode.Text {
+                        return match __text_message(whole) {
+                            Result.Ok(message) => Result.Ok(message),
+                            Result.Err(e) => Result.Err(__fail(&mut *carrier, e)),
+                        }
+                    }
+                    return Result.Ok(Message.Binary(whole))
+                }
+            }
+        }
+    }
+}
+
+// ----- the unsplit connection ----------------------------------------------------------------------------------
+
+priv struct Single {
+    io: Upgraded,
+    role: Role,
+    close_sent: bool,
+}
+
+Single : Carrier {
+    fn read_more(&mut self, buf: &mut List<u8>): Result<usize, IoError> {
+        self.io.read(&mut *buf, 4096)
+    }
+
+    fn send_frame(&mut self, fin: bool, opcode: Opcode, payload: List<u8>): Result<(), WsError> {
+        let wire = __encode(self.role, fin, opcode, payload)
+        write_all_flushed(&mut self.io, wire.as_slice(), "writing frame")
+    }
+
+    fn send_close(&mut self, payload: List<u8>): Result<(), WsError> {
+        if self.close_sent {
+            return Result.Ok(())
+        }
+        self.close_sent = true
+        self.send_frame(true, Opcode.Close, payload)
+    }
+}
+
+/// A WebSocket connection, client or server side.
+///
+/// ```,no_run
+/// use websocket
+/// let mut ws = websocket.connect("ws://127.0.0.1:9000/chat").unwrap()
+/// ws.send_text("hi").unwrap()
+/// let _ = ws.recv()
+/// ```
 struct WebSocket {
-    priv stream: WsStream,
-    priv read_buf: List<u8>,
-    priv role: Role,
-    priv config: WsConfig,
+    priv link: Single,
+    priv incoming: Incoming,
     priv protocol: Option<String>,
     priv target: String,
-    priv close_sent: bool,
-    priv close_received: bool,
+}
+
+priv fn __websocket(
+    io: Upgraded,
+    read_buf: List<u8>,
+    role: Role,
+    config: WsConfig,
+    protocol: Option<String>,
+    target: String,
+): WebSocket {
+    WebSocket {
+        link: Single { io: io, role: role, close_sent: false },
+        incoming: __incoming(read_buf, role, config),
+        protocol: protocol,
+        target: target,
+    }
 }
 
 WebSocket {
-    /// The negotiated `Sec-WebSocket-Protocol`, if any.
     fn protocol(&self): Option<String> {
         self.protocol.clone()
     }
 
-    /// The request target path (e.g. `"/ws"`).
     fn target(&self): str {
         self.target.as_str()
     }
 
-    /// Whether this side is `Role.Client` or `Role.Server`.
     fn role(&self): Role {
-        self.role
+        self.link.role
     }
 
-    /// Sets the read timeout on the underlying TCP or TLS stream.
     fn set_read_timeout(&mut self, timeout: Option<Duration>) {
-        self.stream.set_read_timeout(timeout)
+        self.link.io.set_read_timeout(timeout)
     }
 
-    /// Writes a single frame to the underlying stream, applying a mask when `role == Role.Client`.
-    priv fn write_frame(&mut self, fin: bool, opcode: Opcode, payload: List<u8>): Result<(), WsError> {
-        let mask: Option<[u8; 4]> = match self.role {
-            Role.Client => Option.Some(random_mask()),
-            Role.Server => Option.None,
+    /// Whether the server this connection was upgraded by is shutting down.
+    ///
+    /// ```,no_run
+    /// use websocket
+    /// let ws = websocket.connect("ws://127.0.0.1:9000/chat").unwrap()
+    /// assert(!ws.is_shutting_down())
+    /// ```
+    fn is_shutting_down(&self): bool {
+        self.link.io.is_shutting_down()
+    }
+
+    /// Splits the connection into a receiving and a sending half that two tasks can use at the same time.
+    ///
+    /// ```,no_run
+    /// use websocket
+    /// let ws = websocket.connect("ws://127.0.0.1:9000/chat").unwrap()
+    /// let (receiver, sender) = ws.split()
+    /// let _ = (receiver, sender)
+    /// ```
+    fn split(self): (WsReceiver, WsSender) {
+        let (reader, writer) = self.link.io.split()
+        let gate = Channel<u8>.bounded(1)
+        let sender = WsSender {
+            writer: writer,
+            role: self.link.role,
+            gate: gate,
+            close_sent: Shared.new(AtomicBool.new(self.link.close_sent)),
         }
-        let frame = Frame { fin, opcode, mask, payload }
-        let wire = encode_frame(&frame)
-        self.stream.send_all(wire.as_slice(), "writing frame")
-    }
-
-    /// Reads the next complete frame from the stream and validates its masking bit for this role.
-    priv fn read_frame(&mut self): Result<Frame, WsError> {
-        loop {
-            match decode_frame(self.read_buf.as_slice(), self.config.max_frame_size)? {
-                Option.Some((frame, consumed)) => {
-                    consume_prefix(&mut self.read_buf, consumed)
-                    // RFC 6455 Section 5.1: client->server frames MUST be masked; server->client MUST NOT be masked.
-                    match self.role {
-                        Role.Server => {
-                            if frame.mask.is_none() {
-                                return Result.Err(WsError.Protocol("client frame was not masked".to_string()))
-                            }
-                        }
-                        Role.Client => {
-                            if frame.mask.is_some() {
-                                return Result.Err(WsError.Protocol("server frame must not be masked".to_string()))
-                            }
-                        }
-                    }
-                    return Result.Ok(frame)
-                }
-                Option.None => {}
-            }
-
-            let mut chunk = List<u8>.new()
-            let n = match self.stream.read(&mut chunk, 4096) {
-                Result.Ok(n) => n,
-                Result.Err(e) => return Result.Err(
-                    WsError.Io { op: "reading frame".to_string(), reason: format("{}", e) },
-                ),
-            }
-            if n == 0 {
-                return Result.Err(WsError.ConnectionClosed)
-            }
-            self.read_buf.extend_from_slice(chunk.as_slice())
+        let receiver = WsReceiver {
+            link: Halves { reader: reader, sender: sender.clone(), timed_out: false },
+            incoming: self.incoming,
         }
+        (receiver, sender)
     }
 
-    /// Sends a UTF-8 text message.
     fn send_text(&mut self, text: str): Result<(), WsError> {
         let mut payload = List<u8>.new()
         payload.extend_from_slice(text.as_bytes())
-        self.write_frame(true, Opcode.Text, payload)
+        self.link.send_frame(true, Opcode.Text, payload)
     }
 
-    /// Sends a binary message.
     fn send_binary(&mut self, data: [u8]): Result<(), WsError> {
         let mut payload = List<u8>.new()
         payload.extend_from_slice(data)
-        self.write_frame(true, Opcode.Binary, payload)
+        self.link.send_frame(true, Opcode.Binary, payload)
     }
 
-    /// Sends a text message split across multiple RFC 6455 fragments.
     fn send_fragmented_text(&mut self, chunks: [String]): Result<(), WsError> {
         if chunks.is_empty() {
             return self.send_text("")
@@ -282,47 +474,30 @@ WebSocket {
             let opcode = if i == 0 { Opcode.Text } else { Opcode.Continuation }
             let mut payload = List<u8>.new()
             payload.extend_from_slice(chunks[i].as_bytes())
-            self.write_frame(fin, opcode, payload)?
+            self.link.send_frame(fin, opcode, payload)?
             i = i + 1
         }
         Result.Ok(())
     }
 
-    /// Sends a Ping control frame (payload must be <= 125 bytes).
     fn ping(&mut self, payload: [u8]): Result<(), WsError> {
-        if payload.len() > 125 {
-            return Result.Err(WsError.Protocol("ping payload exceeds 125 bytes".to_string()))
-        }
-        let mut data = List<u8>.new()
-        data.extend_from_slice(payload)
-        self.write_frame(true, Opcode.Ping, data)
+        let data = __control_payload(payload, "ping")?
+        self.link.send_frame(true, Opcode.Ping, data)
     }
 
-    /// Sends a Pong control frame (payload must be <= 125 bytes).
     fn pong(&mut self, payload: [u8]): Result<(), WsError> {
-        if payload.len() > 125 {
-            return Result.Err(WsError.Protocol("pong payload exceeds 125 bytes".to_string()))
-        }
-        let mut data = List<u8>.new()
-        data.extend_from_slice(payload)
-        self.write_frame(true, Opcode.Pong, data)
+        let data = __control_payload(payload, "pong")?
+        self.link.send_frame(true, Opcode.Pong, data)
     }
 
-    /// Initiates or completes the WebSocket close handshake with a status code and UTF-8 reason.
     fn close(&mut self, code: CloseCode, reason: str): Result<(), WsError> {
-        if self.close_sent {
+        if self.link.close_sent {
             return Result.Ok(())
         }
-        let cf = CloseFrame { code, reason: reason.to_string() }
-        let payload = cf.to_bytes()
-        if payload.len() > 125 {
-            return Result.Err(WsError.Protocol("close frame payload exceeds 125 bytes".to_string()))
-        }
-        self.close_sent = true
-        self.write_frame(true, Opcode.Close, payload)
+        let payload = __close_payload(code, reason)?
+        self.link.send_close(payload)
     }
 
-    /// Sends a `Message`.
     fn send(&mut self, msg: Message): Result<(), WsError> {
         match msg {
             Message.Text(s) => self.send_text(s.as_str()),
@@ -331,109 +506,314 @@ WebSocket {
             Message.Pong(p) => self.pong(p.as_slice()),
             Message.Close(cf) => match cf {
                 Option.Some(c) => self.close(c.code, c.reason.as_str()),
-                Option.None => {
-                    if self.close_sent {
-                        return Result.Ok(())
-                    }
-                    self.close_sent = true
-                    self.write_frame(true, Opcode.Close, List<u8>.new())
-                }
+                Option.None => self.link.send_close(List<u8>.new()),
             }
         }
     }
 
-    /// Receives the next complete `Message`, reassembling fragmented data frames, automatically
-    /// replying with Pong on Ping when `config.auto_pong` is true, and echoing Close on peer close.
     fn recv(&mut self): Result<Message, WsError> {
-        if self.close_received {
-            return Result.Err(WsError.ConnectionClosed)
+        __receive(&mut self.link, &mut self.incoming)
+    }
+}
+
+// ----- split halves --------------------------------------------------------------------------------------------
+
+/// The sending half of a split WebSocket. Clones send on the same connection; frames are never interleaved.
+///
+/// ```,no_run
+/// use websocket
+/// let ws = websocket.connect("ws://127.0.0.1:9000/chat").unwrap()
+/// let (_receiver, sender) = ws.split()
+/// let mut other = sender.clone()
+/// other.send_text("from a second task").unwrap()
+/// ```
+struct WsSender {
+    priv writer: UpgradedWriter,
+    priv role: Role,
+    priv gate: Channel<u8>,
+    priv close_sent: Shared<AtomicBool>,
+}
+
+WsSender {
+    /// Another handle to the same sending half.
+    ///
+    /// ```,no_run
+    /// use websocket
+    /// let (_r, sender) = websocket.connect("ws://127.0.0.1:9000/").unwrap().split()
+    /// let second = sender.clone()
+    /// ```
+    fn clone(&self): WsSender {
+        WsSender {
+            writer: self.writer.clone(),
+            role: self.role,
+            gate: self.gate.clone(),
+            close_sent: self.close_sent.clone(),
         }
+    }
 
-        let mut assembling = false
-        let mut assembled_opcode = Opcode.Text
-        let mut assembled_payload = List<u8>.new()
+    priv fn frame(&mut self, fin: bool, opcode: Opcode, payload: List<u8>): Result<(), WsError> {
+        let wire = __encode(self.role, fin, opcode, payload)
+        // One sender at a time, so a frame goes out whole.
+        let _ = self.gate.send(0)
+        let sent = write_all_flushed(&mut self.writer, wire.as_slice(), "writing frame")
+        let _ = self.gate.recv()
+        sent
+    }
 
-        loop {
-            let frame = self.read_frame()?
-            match frame.opcode {
-                Opcode.Ping => {
-                    if self.config.auto_pong {
-                        self.pong(frame.payload.as_slice())?
-                        continue
-                    }
-                    return Result.Ok(Message.Ping(frame.payload))
-                }
-                Opcode.Pong => {
-                    if !assembling {
-                        return Result.Ok(Message.Pong(frame.payload))
-                    }
-                    // Control frames interleaved in a fragmented message are allowed; continue reassembling.
-                }
-                Opcode.Close => {
-                    self.close_received = true
-                    let cf = CloseFrame.from_bytes(frame.payload.as_slice())?
-                    if !self.close_sent {
-                        self.close_sent = true
-                        let reply_payload = match cf.clone() {
-                            Option.Some(c) => c.to_bytes(),
-                            Option.None => List<u8>.new(),
-                        }
-                        let _ = self.write_frame(true, Opcode.Close, reply_payload)
-                    }
-                    return Result.Ok(Message.Close(cf))
-                }
-                Opcode.Text | Opcode.Binary => {
-                    if assembling {
-                        return Result.Err(
-                            WsError.Protocol(
-                                "received new data frame before previous fragmented message finished".to_string(),
-                            ),
-                        )
-                    }
-                    if frame.fin {
-                        if frame.opcode == Opcode.Text {
-                            let text = match from_utf8(frame.payload.as_slice()) {
-                                Result.Ok(s) => s,
-                                Result.Err(e) => return Result.Err(WsError.InvalidUtf8(format("{}", e))),
-                            }
-                            return Result.Ok(Message.Text(text))
-                        } else {
-                            return Result.Ok(Message.Binary(frame.payload))
-                        }
-                    } else {
-                        assembling = true
-                        assembled_opcode = frame.opcode
-                        assembled_payload = frame.payload
-                    }
-                }
-                Opcode.Continuation => {
-                    if !assembling {
-                        return Result.Err(WsError.Protocol("unexpected continuation frame".to_string()))
-                    }
-                    let new_len = assembled_payload.len() + frame.payload.len()
-                    if new_len > self.config.max_message_size {
-                        return Result.Err(
-                            WsError.MessageTooLarge { size: new_len, limit: self.config.max_message_size },
-                        )
-                    }
-                    assembled_payload.extend_from_slice(frame.payload.as_slice())
-                    if frame.fin {
-                        if assembled_opcode == Opcode.Text {
-                            let text = match from_utf8(assembled_payload.as_slice()) {
-                                Result.Ok(s) => s,
-                                Result.Err(e) => return Result.Err(WsError.InvalidUtf8(format("{}", e))),
-                            }
-                            return Result.Ok(Message.Text(text))
-                        } else {
-                            return Result.Ok(Message.Binary(assembled_payload))
-                        }
-                    }
-                }
+    /// Sends a text message.
+    ///
+    /// ```,no_run
+    /// use websocket
+    /// let (_r, mut sender) = websocket.connect("ws://127.0.0.1:9000/").unwrap().split()
+    /// sender.send_text("hi").unwrap()
+    /// ```
+    fn send_text(&mut self, text: str): Result<(), WsError> {
+        let mut payload = List<u8>.new()
+        payload.extend_from_slice(text.as_bytes())
+        self.frame(true, Opcode.Text, payload)
+    }
+
+    /// Sends a binary message.
+    ///
+    /// ```,no_run
+    /// use websocket
+    /// let (_r, mut sender) = websocket.connect("ws://127.0.0.1:9000/").unwrap().split()
+    /// sender.send_binary("abc".as_bytes()).unwrap()
+    /// ```
+    fn send_binary(&mut self, data: [u8]): Result<(), WsError> {
+        let mut payload = List<u8>.new()
+        payload.extend_from_slice(data)
+        self.frame(true, Opcode.Binary, payload)
+    }
+
+    /// Sends a ping of at most 125 bytes.
+    ///
+    /// ```,no_run
+    /// use websocket
+    /// let (_r, mut sender) = websocket.connect("ws://127.0.0.1:9000/").unwrap().split()
+    /// sender.ping("alive?".as_bytes()).unwrap()
+    /// ```
+    fn ping(&mut self, payload: [u8]): Result<(), WsError> {
+        let data = __control_payload(payload, "ping")?
+        self.frame(true, Opcode.Ping, data)
+    }
+
+    /// Sends a pong of at most 125 bytes.
+    ///
+    /// ```,no_run
+    /// use websocket
+    /// let (_r, mut sender) = websocket.connect("ws://127.0.0.1:9000/").unwrap().split()
+    /// sender.pong("here".as_bytes()).unwrap()
+    /// ```
+    fn pong(&mut self, payload: [u8]): Result<(), WsError> {
+        let data = __control_payload(payload, "pong")?
+        self.frame(true, Opcode.Pong, data)
+    }
+
+    /// Starts the close handshake; the receiving half then yields the peer's `Message.Close`. A second close does
+    /// nothing.
+    ///
+    /// ```,no_run
+    /// use websocket
+    /// use websocket.CloseCode
+    /// let (_r, mut sender) = websocket.connect("ws://127.0.0.1:9000/").unwrap().split()
+    /// sender.close(CloseCode.Normal, "done").unwrap()
+    /// ```
+    fn close(&mut self, code: CloseCode, reason: str): Result<(), WsError> {
+        let payload = __close_payload(code, reason)?
+        self.close_with(payload)
+    }
+
+    priv fn close_with(&mut self, payload: List<u8>): Result<(), WsError> {
+        if self.close_sent.get().swap(true) {
+            return Result.Ok(())
+        }
+        self.frame(true, Opcode.Close, payload)
+    }
+}
+
+priv struct Halves {
+    reader: UpgradedReader,
+    sender: WsSender,
+    // The last read gave up because its time limit passed; nothing was lost.
+    timed_out: bool,
+}
+
+Halves : Carrier {
+    fn read_more(&mut self, buf: &mut List<u8>): Result<usize, IoError> {
+        match self.reader.read(&mut *buf, 4096) {
+            Result.Ok(n) => {
+                self.timed_out = false
+                Result.Ok(n)
             }
+            Result.Err(e) => {
+                self.timed_out = e.kind() == IoErrorKind.TimedOut
+                Result.Err(e)
+            }
+        }
+    }
+
+    fn send_frame(&mut self, fin: bool, opcode: Opcode, payload: List<u8>): Result<(), WsError> {
+        self.sender.frame(fin, opcode, payload)
+    }
+
+    fn send_close(&mut self, payload: List<u8>): Result<(), WsError> {
+        self.sender.close_with(payload)
+    }
+}
+
+/// The receiving half of a split WebSocket. It answers pings and close frames on its own.
+///
+/// ```,no_run
+/// use websocket
+/// let (mut receiver, _sender) = websocket.connect("ws://127.0.0.1:9000/").unwrap().split()
+/// let _ = receiver.recv()
+/// ```
+struct WsReceiver {
+    priv link: Halves,
+    priv incoming: Incoming,
+}
+
+WsReceiver {
+    /// The next message.
+    ///
+    /// ```,no_run
+    /// use websocket
+    /// let (mut receiver, _sender) = websocket.connect("ws://127.0.0.1:9000/").unwrap().split()
+    /// match receiver.recv() {
+    ///     Result.Ok(message) => println("{message:?}"),
+    ///     Result.Err(_) => {}
+    /// }
+    /// ```
+    fn recv(&mut self): Result<Message, WsError> {
+        __receive(&mut self.link, &mut self.incoming)
+    }
+
+    /// Sets how long one `recv` may wait for bytes; `None` waits for ever.
+    ///
+    /// ```,no_run
+    /// use websocket
+    /// let (mut receiver, _sender) = websocket.connect("ws://127.0.0.1:9000/").unwrap().split()
+    /// receiver.set_read_timeout(Option.Some(time.Duration.from_secs(60)))
+    /// ```
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.link.reader.set_read_timeout(timeout)
+    }
+
+    /// Like `recv`, but `None` when the read time limit (`set_read_timeout`) passes with no whole message. The
+    /// connection is unharmed and the part already read is kept, so the call can be made again.
+    ///
+    /// ```
+    /// use websocket
+    /// fn drain(r: &mut websocket.WsReceiver) {
+    ///     r.set_read_timeout(Option.Some(Duration.from_millis(10)))
+    ///     while let Result.Ok(Option.Some(_)) = r.try_recv() {}
+    /// }
+    /// ```
+    fn try_recv(&mut self): Result<Option<Message>, WsError> {
+        self.link.timed_out = false
+        match __receive(&mut self.link, &mut self.incoming) {
+            Result.Ok(message) => Result.Ok(Option.Some(message)),
+            Result.Err(e) => if self.link.timed_out { Result.Ok(Option.None) } else { Result.Err(e) }
+        }
+    }
+
+    /// Whether the server this connection was upgraded by is shutting down.
+    ///
+    /// ```,no_run
+    /// use websocket
+    /// let (receiver, _sender) = websocket.connect("ws://127.0.0.1:9000/").unwrap().split()
+    /// assert(!receiver.is_shutting_down())
+    /// ```
+    fn is_shutting_down(&self): bool {
+        self.link.reader.is_shutting_down()
+    }
+}
+
+// ----- behind `http.Server` ------------------------------------------------------------------------------------
+
+priv fn __choose_protocol(offered: &List<String>, allowed: &List<String>): Option<String> {
+    for name in offered.iter() {
+        for candidate in allowed.iter() {
+            if name == candidate {
+                return Option.Some(name.clone())
+            }
+        }
+    }
+    Option.None
+}
+
+priv struct Handoff<F: FnOnce(WebSocket)> {
+    config: WsConfig,
+    protocol: Option<String>,
+    target: String,
+    run: Option<F>,
+}
+
+Handoff<F> : UpgradeHandler where F: FnOnce(WebSocket) + Send {
+    fn run(&mut self, io: Upgraded) {
+        let mut io = io
+        io.set_read_timeout(self.config.read_timeout)
+        let socket = __websocket(
+            io,
+            List<u8>.new(),
+            Role.Server,
+            self.config.clone(),
+            self.protocol.clone(),
+            self.target.clone(),
+        )
+        if let Option.Some(run) = self.run.take() {
+            run(socket)
         }
     }
 }
 
+/// Answers a WebSocket opening handshake received by `http.Server`: the `101` response whose connection, once written,
+/// is given to `run` as a `WebSocket` on the connection's task. Works behind TLS. The error is for a request that is
+/// not a valid handshake; the handler answers it as it likes (usually `400`, or `426` for another version). Check the
+/// `Origin` header before calling this when browsers connect.
+///
+/// ```
+/// use http
+/// use websocket
+/// use websocket.{Message, WsConfig}
+/// struct Chat {}
+/// Chat : http.Handler {
+///     fn handle(&self, req: http.ServerRequest): Result<http.ServerResponse, http.HttpError> {
+///         let answer = websocket.upgrade(&req, WsConfig.default(), |ws| {
+///             let mut ws = ws
+///             while let Result.Ok(Message.Text(text)) = ws.recv() {
+///                 if ws.send_text(text.as_str()).is_err() {
+///                     break
+///                 }
+///             }
+///         })
+///         match answer {
+///             Result.Ok(response) => Result.Ok(response),
+///             Result.Err(_) => Result.Ok(http.ServerResponse.error(400, "expected a websocket")),
+///         }
+///     }
+/// }
+/// ```
+fn upgrade<F: FnOnce(WebSocket) + Send>(req: &ServerRequest, config: WsConfig, run: F): Result<
+    ServerResponse,
+    WsError,
+> {
+    validate_protocols(config.protocols.as_slice())?
+    let hs = __check_upgrade_request(req)?
+    let chosen = __choose_protocol(&hs.protocols, &config.protocols)
+    let mut response = ServerResponse.upgrade("websocket").with_header("Sec-WebSocket-Accept", hs.accept.as_str())
+    if let Option.Some(name) = chosen.clone() {
+        response = response.with_header("Sec-WebSocket-Protocol", name.as_str())
+    }
+    let handoff = Handoff {
+        config: config,
+        protocol: chosen,
+        target: req.target.clone(),
+        run: Option.Some(run),
+    }
+    Result.Ok(response.with_upgrade(handoff))
+}
 /// Connects to a ws:// or wss:// endpoint using defaults and system trust.
 fn connect(url: str): Result<WebSocket, WsError> {
     connect_with_config(url, WsConfig.default())
@@ -448,7 +828,7 @@ fn connect_with_config(url: str, config: WsConfig): Result<WebSocket, WsError> {
         connect_secure(parsed, config, &trust)
     } else {
         let tcp = connect_tcp(&parsed, config.read_timeout)?
-        client_upgrade(WsStream.Tcp(tcp), parsed, config)
+        client_upgrade(Upgraded.tcp(tcp), parsed, config)
     }
 }
 
@@ -496,7 +876,7 @@ priv fn connect_secure(parsed: WsUrl, config: WsConfig, trust: &ClientConfig): R
         .connect(tcp, name, trust)
         .map_err(|why| tls_io_error("negotiating WebSocket TLS", format("{why}")))?
     check_tls_http_protocol(&stream)?
-    client_upgrade(WsStream.Tls(stream), parsed, config)
+    client_upgrade(Upgraded.tls(stream), parsed, config)
 }
 
 priv fn check_tls_http_protocol(stream: &TlsStream): Result<(), WsError> {
@@ -530,26 +910,21 @@ priv fn validate_protocols(protocols: [String]): Result<(), WsError> {
     Result.Ok(())
 }
 
-priv fn client_upgrade(stream: WsStream, parsed: WsUrl, config: WsConfig): Result<WebSocket, WsError> {
+priv fn client_upgrade(stream: Upgraded, parsed: WsUrl, config: WsConfig): Result<WebSocket, WsError> {
     validate_protocols(config.protocols.as_slice())?
     let mut stream = stream
+    stream.set_read_timeout(config.read_timeout)
+    if config.read_timeout.is_some() {
+        stream.set_write_timeout(config.read_timeout)
+    }
     let key = generate_key()
     let (req_bytes, client_hs) = build_client_request(&parsed, key.as_str(), config.protocols.as_slice())
-    stream.send_all(req_bytes.as_slice(), "writing handshake request")?
+    write_all_flushed(&mut stream, req_bytes.as_slice(), "writing handshake request")?
     let mut read_buf = List<u8>.new()
     let (head_end, sep_len) = read_http_head(&mut stream, &mut read_buf)?
     let negotiated = validate_server_response(read_buf.as_slice()[0..head_end + sep_len], &client_hs)?
     consume_prefix(&mut read_buf, head_end + sep_len)
-    Result.Ok(WebSocket {
-        stream,
-        read_buf,
-        role: Role.Client,
-        config,
-        protocol: negotiated,
-        target: parsed.target,
-        close_sent: false,
-        close_received: false,
-    })
+    Result.Ok(__websocket(stream, read_buf, Role.Client, config, negotiated, parsed.target))
 }
 
 /// Accepts a WebSocket connection on an incoming `TcpStream` using default configuration.
@@ -559,7 +934,7 @@ fn accept(stream: TcpStream): Result<WebSocket, WsError> {
 
 /// Accepts a WebSocket connection on an incoming `TcpStream` with custom `WsConfig`.
 fn accept_with_config(stream: TcpStream, config: WsConfig): Result<WebSocket, WsError> {
-    server_upgrade(WsStream.Tcp(stream), config)
+    server_upgrade(Upgraded.tcp(stream), config)
 }
 
 /// Upgrades an already-negotiated server TLS stream without changing its trust
@@ -573,51 +948,28 @@ fn accept_with_config(stream: TcpStream, config: WsConfig): Result<WebSocket, Ws
 /// ```
 fn accept_tls(stream: TlsStream, config: WsConfig): Result<WebSocket, WsError> {
     check_tls_http_protocol(&stream)?
-    server_upgrade(WsStream.Tls(stream), config)
+    server_upgrade(Upgraded.tls(stream), config)
 }
 
-priv fn server_upgrade(stream: WsStream, config: WsConfig): Result<WebSocket, WsError> {
+priv fn server_upgrade(stream: Upgraded, config: WsConfig): Result<WebSocket, WsError> {
     validate_protocols(config.protocols.as_slice())?
     let mut stream = stream
-    if config.read_timeout.is_some() {
-        stream.set_read_timeout(config.read_timeout)
-    }
+    stream.set_read_timeout(config.read_timeout)
 
     let mut read_buf = List<u8>.new()
     let (head_end, sep_len) = read_http_head(&mut stream, &mut read_buf)?
     let server_hs = validate_client_request(read_buf.as_slice()[0..head_end])?
     consume_prefix(&mut read_buf, head_end + sep_len)
 
-    // Pick the first client-offered subprotocol that is also in `config.protocols`.
-    let mut chosen: Option<String> = Option.None
-    for offered in server_hs.protocols.iter() {
-        for allowed in config.protocols.iter() {
-            if offered == allowed {
-                chosen = Option.Some(offered.clone())
-                break
-            }
-        }
-        if chosen.is_some() {
-            break
-        }
-    }
+    let chosen = __choose_protocol(&server_hs.protocols, &config.protocols)
 
     let resp_bytes = match chosen.clone() {
         Option.Some(p) => build_server_response(server_hs.accept.as_str(), Option.Some(p.as_str())),
         Option.None => build_server_response(server_hs.accept.as_str(), Option.None),
     }
-    stream.send_all(resp_bytes.as_slice(), "writing handshake response")?
+    write_all_flushed(&mut stream, resp_bytes.as_slice(), "writing handshake response")?
 
-    Result.Ok(WebSocket {
-        stream,
-        read_buf,
-        role: Role.Server,
-        config,
-        protocol: chosen,
-        target: server_hs.target,
-        close_sent: false,
-        close_received: false,
-    })
+    Result.Ok(__websocket(stream, read_buf, Role.Server, config, chosen, server_hs.target))
 }
 
 /// A simple WebSocket server wrapping `TcpListener`.
@@ -737,5 +1089,34 @@ test "in-process subprotocol negotiation" {
     assert_eq(client.protocol(), Option.Some("v2.chat".to_string()))?
     assert_eq(client.recv().unwrap(), Message.Text("v2.chat".to_string()))?
     client.close(CloseCode.Normal, "bye").unwrap()
+    let _ = server_task.join()
+}
+
+test "try_recv gives nothing when the read limit passes, and the connection goes on" {
+    let server = WsServer.bind("127.0.0.1:0").unwrap()
+    let addr = server.local_addr()
+    let go = Channel<bool>.bounded(1)
+    let told = go.clone()
+
+    let server_task = spawn(|| {
+        let mut ws = server.accept().unwrap()
+        let _ = told.recv()
+        ws.send_text("late").unwrap()
+        let _ = ws.recv()
+    })
+
+    let client = connect(format("ws://{}/", addr).as_str()).unwrap()
+    let (receiver, sender) = client.split()
+    let mut receiver = receiver
+    let mut sender = sender
+    receiver.set_read_timeout(Option.Some(Duration.from_millis(20)))
+    assert(receiver.try_recv().unwrap().is_none())?
+    let _ = go.send(true)
+    let mut got = Option<Message>.None
+    while got.is_none() {
+        got = receiver.try_recv().unwrap()
+    }
+    assert_eq(got, Option.Some(Message.Text("late".to_string())))?
+    sender.close(CloseCode.Normal, "done").unwrap()
     let _ = server_task.join()
 }

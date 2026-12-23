@@ -1,0 +1,889 @@
+// The walk that applies the field annotations of a value and of everything nested in it (TN10), and the checks,
+// made while compiling, that each annotation suits its field.
+
+use std.reflect.TypeKind
+use std.serialize.{flatten, skip, skip_deserializing}
+
+use regex.Regex
+use url.Url
+
+use route_meta.RouteDef
+use shapes.{IsOption, Schema, SchemaKind}
+use shapes_names.{Direction, field_wire_name}
+use validate.{Validate, Violations}
+use validate_annotations.{
+    check,
+    check_number,
+    email,
+    items,
+    length,
+    matches_field,
+    nested,
+    not_blank,
+    one_of,
+    pattern,
+    range,
+    required,
+    url,
+}
+
+// ----- expressions, compiled once ----------------------------------------------------------------------------------
+
+/// The regular expressions of every `#[pattern]` a route can see, compiled when the application is built.
+struct Patterns {
+    priv compiled: Map<String, Regex>,
+}
+
+Patterns {
+    // The expressions that the routes' schemas name; an invalid one is a problem of the build.
+    fn collect(defs: &List<RouteDef>, problems: &mut List<String>): Patterns {
+        let mut out = Patterns { compiled: Map<String, Regex>.new() }
+        for def in defs.iter() {
+            for param in def.meta.params.iter() {
+                out.add(&param.schema, problems)
+            }
+        }
+        out
+    }
+
+    priv fn add(&mut self, schema: &Schema, problems: &mut List<String>) {
+        for text in schema.patterns.iter() {
+            if !self.compiled.contains_key(&text) {
+                match Regex.new(text.as_str()) {
+                    Result.Ok(expression) => { self.compiled.insert(text.clone(), expression) }
+                    Result.Err(e) => problems.push(format("`#[pattern(\"{}\")]`: {}", text, e)),
+                }
+            }
+        }
+        for (_, field) in schema.fields.iter() {
+            self.add(&field, problems)
+        }
+        for inner in schema.items.iter() {
+            self.add(&inner, problems)
+        }
+        for inner in schema.additional.iter() {
+            self.add(&inner, problems)
+        }
+        for inner in schema.prefix.iter() {
+            self.add(&inner, problems)
+        }
+        for inner in schema.variants.iter() {
+            self.add(&inner, problems)
+        }
+    }
+
+    // Whether `text` matches; `None` when the expression was not compiled here.
+    fn matches(&self, expression: str, text: str): Option<bool> {
+        match self.compiled.get(&expression.to_string()) {
+            Option.Some(found) => Option.Some(found.is_match(text)),
+            Option.None => Option.None,
+        }
+    }
+}
+
+// Whether `expression` compiles, asked while compiling.
+fn compiles(expression: str): bool {
+    Regex.new(expression).is_ok()
+}
+
+// ----- what a type can be checked for ------------------------------------------------------------------------------
+
+priv interface TextValue {
+    fn text_value(&self): Option<str>
+}
+
+String : TextValue {
+    fn text_value(&self): Option<str> {
+        Option.Some(self.as_str())
+    }
+}
+
+Option<T> : TextValue where T: TextValue {
+    fn text_value(&self): Option<str> {
+        match *self {
+            Option.Some(inner) => inner.text_value(),
+            Option.None => Option.None,
+        }
+    }
+}
+
+priv interface NumberValue {
+    fn number_value(&self): Option<f64>
+}
+
+i8 : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self as f64)
+    }
+}
+i16 : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self as f64)
+    }
+}
+i32 : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self as f64)
+    }
+}
+i64 : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self as f64)
+    }
+}
+isize : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self as f64)
+    }
+}
+u8 : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self as f64)
+    }
+}
+u16 : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self as f64)
+    }
+}
+u32 : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self as f64)
+    }
+}
+u64 : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self as f64)
+    }
+}
+usize : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self as f64)
+    }
+}
+f32 : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self as f64)
+    }
+}
+f64 : NumberValue {
+    fn number_value(&self): Option<f64> {
+        Option.Some(*self)
+    }
+}
+
+Option<T> : NumberValue where T: NumberValue {
+    fn number_value(&self): Option<f64> {
+        match *self {
+            Option.Some(inner) => inner.number_value(),
+            Option.None => Option.None,
+        }
+    }
+}
+
+priv interface Counted {
+    fn count(&self): Option<usize>
+}
+
+List<T> : Counted {
+    fn count(&self): Option<usize> {
+        Option.Some(self.len())
+    }
+}
+
+Set<T> : Counted {
+    fn count(&self): Option<usize> {
+        Option.Some(self.len())
+    }
+}
+
+Map<String, V> : Counted {
+    fn count(&self): Option<usize> {
+        Option.Some(self.len())
+    }
+}
+
+Option<T> : Counted where T: Counted {
+    fn count(&self): Option<usize> {
+        match *self {
+            Option.Some(inner) => inner.count(),
+            Option.None => Option.None,
+        }
+    }
+}
+
+// Containers whose content is checked too. The methods only give access: a walk written inside an implementation would
+// be checked for every `Option` and `List` of the program.
+priv interface ListItems {
+    type Elem
+
+    fn item_count(&self): usize
+
+    fn item(&self, index: usize): &Self.Elem
+}
+
+List<T> : ListItems {
+    type Elem = T
+
+    fn item_count(&self): usize {
+        self.len()
+    }
+
+    fn item(&self, index: usize): &T {
+        &self[index]
+    }
+}
+
+priv interface MapItems {
+    type Member
+
+    fn item_keys(&self): List<String>
+
+    fn item_at(&self, key: &String): &Self.Member
+}
+
+Map<String, V> : MapItems {
+    type Member = V
+
+    fn item_keys(&self): List<String> {
+        let mut out = List<String>.new()
+        for (key, _) in self.iter() {
+            out.push((*key).clone())
+        }
+        out
+    }
+
+    fn item_at(&self, key: &String): &V {
+        self.get(key).unwrap()
+    }
+}
+
+priv interface SharedItem {
+    type Content
+
+    fn content(&self): &Self.Content
+}
+
+Shared<T> : SharedItem {
+    type Content = T
+
+    fn content(&self): &T {
+        self.get()
+    }
+}
+
+// Whether a value of `T` has anything to check, itself or inside.
+fn has_checks<T>(): bool {
+    if implements<T, IsOption>() {
+        has_checks<T.Inner>()
+    } else if implements<T, ListItems>() {
+        has_checks<T.Elem>()
+    } else if implements<T, MapItems>() {
+        has_checks<T.Member>()
+    } else if implements<T, SharedItem>() {
+        has_checks<T.Content>()
+    } else {
+        implements<T, Validate>()
+    }
+}
+
+// Whether the struct `T` has a field with a validation annotation.
+fn has_rules<T>(): bool {
+    let mut found = false
+    for f in T.fields {
+        if annotated<T>(f) {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn annotated<T>(f: FieldInfo): bool {
+    f.has<length>()
+        || f.has<items>()
+        || f.has<range>()
+        || f.has<email>()
+        || f.has<url>()
+        || f.has<pattern>()
+        || f.has<one_of>()
+        || f.has<required>()
+        || f.has<not_blank>()
+        || f.has<nested>()
+        || f.has<matches_field>()
+        || f.has<check>()
+        || f.has<check_number>()
+}
+
+// Panics, while compiling, with what is wrong with an annotation.
+priv fn need(ok: bool, type_name: str, field: str, message: str): bool {
+    if !ok {
+        panic(format("`{}`, field `{}`: {}", type_name, field, message))
+    }
+    true
+}
+
+priv fn has_field(name: str, type_name: str, fields: List<(String, String)>): bool {
+    for (field, of) in fields.iter() {
+        if field.as_str() == name && of.as_str() == type_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn field_types<T>(): List<(String, String)> {
+    let mut out = List<(String, String)>.new()
+    for f in T.fields {
+        out.push((f.name.clone(), f.type_name.clone()))
+    }
+    out
+}
+
+// ----- the walk ----------------------------------------------------------------------------------------------------
+
+// Checks `value`, and everything in it that can be checked, adding to `violations`.
+fn validate_value<T>(value: &T, violations: &mut Violations) {
+    if implements<T, IsOption>() {
+        // Reaches into the `Option` without an implementation of its own (which every `Option` of the program would
+        // have to check).
+        for v in T.variants {
+            if let .{v.name}(payload) = *value {
+                for f in v.fields {
+                    validate_value<f.Type>(&payload.{f.name}, violations)
+                }
+            }
+        }
+    } else if implements<T, ListItems>() {
+        for i in 0..value.item_count() {
+            let from = violations.items.len()
+            validate_value<T.Elem>(value.item(i), violations)
+            if violations.items.len() > from {
+                violations.nest(from, format("{}", i).as_str())
+            }
+        }
+    } else if implements<T, MapItems>() {
+        for key in value.item_keys().iter() {
+            let from = violations.items.len()
+            validate_value<T.Member>(value.item_at(&key), violations)
+            if violations.items.len() > from {
+                violations.nest(from, key.as_str())
+            }
+        }
+    } else if implements<T, SharedItem>() {
+        validate_value<T.Content>(value.content(), violations)
+    } else if implements<T, Validate>() {
+        if T.kind == TypeKind.Struct {
+            validate_fields<T>(value, violations)
+        }
+        value.rules(violations)
+    } else if T.kind == TypeKind.Struct {
+        const assert(
+            need(!has_rules<T>(), T.name, "?", "has validation annotations but does not derive `turnip.Validate`"),
+        )
+    }
+}
+
+// The checks are written out here: a `FieldInfo` holds strings, and handing one to a function would copy them for every
+// field of every value.
+priv fn validate_fields<T>(value: &T, violations: &mut Violations) {
+    for f in T.fields {
+        // The conditions that guard a `const assert` are spelled out, not put in a function: the checker decides
+        // `has<A>()` itself (RFL11), and a call would leave both branches to be checked.
+        if !f.is_pub
+            && (
+                f.has<length>()
+                    || f.has<items>()
+                    || f.has<range>()
+                    || f.has<email>()
+                    || f.has<url>()
+                    || f.has<pattern>()
+                    || f.has<one_of>()
+                    || f.has<required>()
+                    || f.has<not_blank>()
+                    || f.has<nested>()
+                    || f.has<matches_field>()
+                    || f.has<check>()
+                    || f.has<check_number>()
+            ) {
+            const assert(need(false, T.name, f.name.as_str(), "a validated field cannot be `priv`"))
+        }
+        if f.is_pub {
+            let from = violations.items.len()
+            if !f.has<skip>() && !f.has<skip_deserializing>() {
+                if f.has<required>() {
+                    if implements<f.Type, IsOption>() {
+                        if value.{f.name}.is_none() {
+                            report(violations, "required", "is required", List<(String, String)>.new())
+                        }
+                    } else {
+                        const assert(
+                            need(
+                                false,
+                                T.name,
+                                f.name.as_str(),
+                                "`required` is for an `Option` field; a field that is not an `Option` is required already",
+                            ),
+                        )
+                    }
+                }
+                if f.has<length>() {
+                    const assert(
+                        need(
+                            ordered(f.get<length>().unwrap().min, f.get<length>().unwrap().max),
+                            T.name,
+                            f.name.as_str(),
+                            "`length` needs `min` or `max`, with `min` not above `max`",
+                        ),
+                    )
+                }
+                if f.has<pattern>() {
+                    const assert(
+                        need(
+                            compiles(f.get<pattern>().unwrap().regex),
+                            T.name,
+                            f.name.as_str(),
+                            format(
+                                "`pattern(\"{}\")` is not a regular expression",
+                                f.get<pattern>().unwrap().regex,
+                            ).as_str(),
+                        ),
+                    )
+                }
+                if f.has<length>()
+                    || f.has<email>()
+                    || f.has<url>()
+                    || f.has<pattern>()
+                    || f.has<not_blank>()
+                    || f.has<check>() {
+                    if implements<f.Type, TextValue>() {
+                        if let Option.Some(text) = value.{f.name}.text_value() {
+                            if f.has<not_blank>() && text.trim().len() == 0 {
+                                report(violations, "not_blank", "must not be blank", List<(String, String)>.new())
+                            }
+                            if f.has<length>() {
+                                let limits = f.get<length>().unwrap()
+                                let mut count: usize = 0
+                                for _ in text.chars() {
+                                    count += 1
+                                }
+                                check_count("length", "characters", count, limits.min, limits.max, violations)
+                            }
+                            if f.has<email>() && !is_email(text) {
+                                report(violations, "email", "must be an email address", List<(String, String)>.new())
+                            }
+                            if f.has<url>() && !is_web_url(text) {
+                                report(violations, "url", "must be an http or https URL", List<(String, String)>.new())
+                            }
+                            if f.has<pattern>() {
+                                let expression = f.get<pattern>().unwrap().regex
+                                let cached = match violations.patterns() {
+                                    Option.Some(all) => all.matches(expression, text),
+                                    Option.None => Option.None,
+                                }
+                                let matched = match cached {
+                                    Option.Some(yes) => yes,
+                                    // Outside an application (`check_valid`) there is nothing compiled to reuse.
+                                    Option.None => match Regex.new(expression) {
+                                        Result.Ok(found) => found.is_match(text),
+                                        Result.Err(_) => false,
+                                    }
+                                }
+                                if !matched {
+                                    report(
+                                        violations,
+                                        "pattern",
+                                        "does not have the expected format",
+                                        List<(String, String)>.new(),
+                                    )
+                                }
+                            }
+                            if f.has<check>() {
+                                match (f.get<check>().unwrap().function)(text) {
+                                    Result.Ok(_) => {}
+                                    Result.Err(why) => custom(violations, why.as_str()),
+                                }
+                            }
+                        }
+                    } else {
+                        const assert(
+                            need(
+                                false,
+                                T.name,
+                                f.name.as_str(),
+                                format(
+                                    "`length`, `email`, `url`, `pattern`, `not_blank`, and `check` apply to `String` or `Option<String>`, not `{}`; use `items` for a list and `range` or `check_number` for a number",
+                                    f.type_name,
+                                ).as_str(),
+                            ),
+                        )
+                    }
+                }
+                if f.has<one_of>() {
+                    let allowed = f.get<one_of>().unwrap().values
+                    if implements<f.Type, TextValue>() {
+                        if let Option.Some(text) = value.{f.name}.text_value() {
+                            check_one_of(allowed, text, violations)
+                        }
+                    } else if implements<f.Type, NumberValue>() {
+                        if let Option.Some(n) = value.{f.name}.number_value() {
+                            check_one_of(allowed, format("{}", n).as_str(), violations)
+                        }
+                    } else {
+                        const assert(
+                            need(false, T.name, f.name.as_str(), "`one_of` applies to a `String` or a number"),
+                        )
+                    }
+                }
+                if f.has<range>() {
+                    const assert(
+                        need(
+                            ordered_numbers(f.get<range>().unwrap().min, f.get<range>().unwrap().max),
+                            T.name,
+                            f.name.as_str(),
+                            "`range` needs `min` or `max`, with `min` not above `max`",
+                        ),
+                    )
+                }
+                if f.has<range>() || f.has<check_number>() {
+                    if implements<f.Type, NumberValue>() {
+                        if let Option.Some(n) = value.{f.name}.number_value() {
+                            if f.has<range>() {
+                                let limits = f.get<range>().unwrap()
+                                check_range(n, limits.min, limits.max, violations)
+                            }
+                            if f.has<check_number>() {
+                                match (f.get<check_number>().unwrap().function)(n) {
+                                    Result.Ok(_) => {}
+                                    Result.Err(why) => custom(violations, why.as_str()),
+                                }
+                            }
+                        }
+                    } else {
+                        const assert(
+                            need(
+                                false,
+                                T.name,
+                                f.name.as_str(),
+                                format(
+                                    "`range` and `check_number` apply to numbers, not `{}`; use `length` for text and `items` for a list",
+                                    f.type_name,
+                                ).as_str(),
+                            ),
+                        )
+                    }
+                }
+                if f.has<items>() {
+                    let limits = f.get<items>().unwrap()
+                    const assert(
+                        need(
+                            ordered(f.get<items>().unwrap().min, f.get<items>().unwrap().max),
+                            T.name,
+                            f.name.as_str(),
+                            "`items` needs `min` or `max`, with `min` not above `max`",
+                        ),
+                    )
+                    if implements<f.Type, Counted>() {
+                        if let Option.Some(n) = value.{f.name}.count() {
+                            check_count("items", "items", n, limits.min, limits.max, violations)
+                        }
+                    } else {
+                        const assert(
+                            need(
+                                false,
+                                T.name,
+                                f.name.as_str(),
+                                format("`items` applies to a list, set, or map, not `{}`", f.type_name).as_str(),
+                            ),
+                        )
+                    }
+                }
+                if f.has<matches_field>() {
+                    let other = f.get<matches_field>().unwrap().field
+                    const assert(
+                        need(
+                            f.get<matches_field>().unwrap().field != f.name.as_str()
+                                && has_field(f.get<matches_field>().unwrap().field, f.type_name, field_types<T>()),
+                            T.name,
+                            f.name.as_str(),
+                            format(
+                                "`matches_field(\"{}\")` needs another field of that name and of type `{}`",
+                                f.get<matches_field>().unwrap().field,
+                                f.type_name,
+                            ).as_str(),
+                        ),
+                    )
+                    for g in T.fields {
+                        if g.name.as_str() == other && g.is_pub {
+                            if fingerprint<f.Type>(&value.{f.name}) != fingerprint<g.Type>(&value.{g.name}) {
+                                let mut args = List<(String, String)>.new()
+                                let shown = field_wire_name<T>(g, Direction.Request)
+                                args.push(("other".to_string(), shown.clone()))
+                                report(violations, "matches_field", format("must match `{}`", shown).as_str(), args)
+                            }
+                        }
+                    }
+                }
+                validate_value<f.Type>(&value.{f.name}, violations)
+                if f.has<nested>() {
+                    const assert(
+                        need(
+                            has_checks<f.Type>(),
+                            T.name,
+                            f.name.as_str(),
+                            format(
+                                "`nested` needs a type that implements `turnip.Validate`, not `{}`",
+                                f.type_name,
+                            ).as_str(),
+                        ),
+                    )
+                }
+            }
+            if !f.has<flatten>() && violations.items.len() > from {
+                violations.nest(from, field_wire_name<T>(f, Direction.Request).as_str())
+            }
+        }
+    }
+}
+
+// A value as text, to compare two fields of one type.
+priv fn fingerprint<T>(value: &T): String {
+    if implements<T, Display>() {
+        format("{}", value)
+    } else if implements<T, Debug>() {
+        format("{:?}", value)
+    } else {
+        const assert(false, "`matches_field` compares fields that implement `Display` or `Debug`")
+        String.new()
+    }
+}
+
+// A violation at the current value.
+priv fn report(violations: &mut Violations, code: str, message: str, args: List<(String, String)>) {
+    let key = format("validation-{}", code)
+    violations.add_message("", code, message, key.as_str(), args)
+}
+
+priv fn ordered(min: Option<u64>, max: Option<u64>): bool {
+    match (min, max) {
+        (Option.Some(a), Option.Some(b)) => a <= b,
+        (Option.None, Option.None) => false,
+        else => true,
+    }
+}
+
+priv fn ordered_numbers(min: Option<f64>, max: Option<f64>): bool {
+    match (min, max) {
+        (Option.Some(a), Option.Some(b)) => a <= b,
+        (Option.None, Option.None) => false,
+        else => true,
+    }
+}
+
+// `length` and `items`: `code` is the violation's, `unit` names what is counted.
+priv fn check_count(
+    code: str,
+    unit: str,
+    count: usize,
+    min: Option<u64>,
+    max: Option<u64>,
+    violations: &mut Violations,
+) {
+    let n = count as u64
+    let low = match min {
+        Option.Some(m) => n < m,
+        Option.None => false,
+    }
+    let high = match max {
+        Option.Some(m) => n > m,
+        Option.None => false,
+    }
+    if !low && !high {
+        return
+    }
+    let mut args = List<(String, String)>.new()
+    let (suffix, text) = match (min, max) {
+        (Option.Some(a), Option.Some(b)) => {
+            args.push(("min".to_string(), format("{}", a)))
+            args.push(("max".to_string(), format("{}", b)))
+            ("", format("must have between {} and {} {}", a, b, unit))
+        }
+        (Option.Some(a), Option.None) => {
+            args.push(("min".to_string(), format("{}", a)))
+            ("-min", format("must have at least {} {}", a, unit))
+        }
+        (Option.None, Option.Some(b)) => {
+            args.push(("max".to_string(), format("{}", b)))
+            ("-max", format("must have at most {} {}", b, unit))
+        }
+        (Option.None, Option.None) => ("", String.new()),
+    }
+    let key = format("validation-{}{}", code, suffix)
+    violations.add_message("", code, text.as_str(), key.as_str(), args)
+}
+
+priv fn check_range(n: f64, min: Option<f64>, max: Option<f64>, violations: &mut Violations) {
+    let low = match min {
+        Option.Some(m) => !(n >= m),
+        Option.None => false,
+    }
+    let high = match max {
+        Option.Some(m) => !(n <= m),
+        Option.None => false,
+    }
+    if !low && !high {
+        return
+    }
+    let mut args = List<(String, String)>.new()
+    let (suffix, text) = match (min, max) {
+        (Option.Some(a), Option.Some(b)) => {
+            args.push(("min".to_string(), format("{}", a)))
+            args.push(("max".to_string(), format("{}", b)))
+            ("", format("must be between {} and {}", a, b))
+        }
+        (Option.Some(a), Option.None) => {
+            args.push(("min".to_string(), format("{}", a)))
+            ("-min", format("must be at least {}", a))
+        }
+        (Option.None, Option.Some(b)) => {
+            args.push(("max".to_string(), format("{}", b)))
+            ("-max", format("must be at most {}", b))
+        }
+        (Option.None, Option.None) => ("", String.new()),
+    }
+    let key = format("validation-range{}", suffix)
+    violations.add_message("", "range", text.as_str(), key.as_str(), args)
+}
+
+// The violation of a `check` function: its message, which the catalog can also name as an id.
+priv fn custom(violations: &mut Violations, message: str) {
+    violations.add_message("", "check", message, message, List<(String, String)>.new())
+}
+
+priv fn check_one_of(allowed: str, text: str, violations: &mut Violations) {
+    for choice in allowed.split(",") {
+        if choice.trim() == text {
+            return
+        }
+    }
+    let mut args = List<(String, String)>.new()
+    args.push(("values".to_string(), allowed.to_string()))
+    report(violations, "one_of", format("must be one of: {}", allowed).as_str(), args)
+}
+
+/// Whether `text` looks like an email address: one `@`, a local part of 1 to 64 characters, and a domain of labels
+/// of letters, digits, and `-` with at least one dot, in 254 characters at most. It does not say the address exists.
+///
+/// ```
+/// assert(turnip.is_email("a.b+c@example.co"))
+/// assert(!turnip.is_email("a@localhost"))
+/// ```
+fn is_email(text: str): bool {
+    if text.len() > 254 {
+        return false
+    }
+    let Option.Some(at) = text.find('@') else {
+        return false
+    }
+    let local = text[0..at]
+    let domain = text[at + 1..text.len()]
+    if local.len() == 0 || local.len() > 64 || local.starts_with(".") || local.ends_with(".") || local.contains("..") {
+        return false
+    }
+    for c in local.chars() {
+        if (c as u32) <= 32 || (c as u32) == 127 || "()<>[]:;,\\\"@".find(c).is_some() {
+            return false
+        }
+    }
+    let mut labels: usize = 0
+    for label in domain.split(".") {
+        if label.len() == 0 || label.len() > 63 || label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+        for c in label.chars() {
+            if !(c.is_alphanumeric() || c == '-') {
+                return false
+            }
+        }
+        labels += 1
+    }
+    labels >= 2
+}
+
+/// Whether `text` is an absolute `http` or `https` URL with a host.
+///
+/// ```
+/// assert(turnip.is_web_url("https://example.org/a?b=1"))
+/// assert(!turnip.is_web_url("javascript:alert(1)"))
+/// ```
+fn is_web_url(text: str): bool {
+    if text.trim().len() != text.len() {
+        return false
+    }
+    match Url.parse(text) {
+        Result.Ok(parsed) => (parsed.scheme() == "http" || parsed.scheme() == "https") && parsed.hostname().len() > 0,
+        Result.Err(_) => false,
+    }
+}
+
+// ----- the schema --------------------------------------------------------------------------------------------------
+
+// The JSON Schema keywords of the annotations of the field `f` of `T`.
+fn schema_rules<T>(f: FieldInfo, schema: &mut Schema) {
+    if f.has<length>() {
+        let limits = f.get<length>().unwrap()
+        bound(schema, "minLength", limits.min)
+        bound(schema, "maxLength", limits.max)
+    }
+    if f.has<items>() {
+        let limits = f.get<items>().unwrap()
+        if schema.kind == SchemaKind.Array {
+            bound(schema, "minItems", limits.min)
+            bound(schema, "maxItems", limits.max)
+        } else {
+            bound(schema, "minProperties", limits.min)
+            bound(schema, "maxProperties", limits.max)
+        }
+    }
+    if f.has<range>() {
+        let limits = f.get<range>().unwrap()
+        match limits.min {
+            Option.Some(m) => schema.keyword("minimum", format("{}", m).as_str()),
+            Option.None => {}
+        }
+        match limits.max {
+            Option.Some(m) => schema.keyword("maximum", format("{}", m).as_str()),
+            Option.None => {}
+        }
+    }
+    if f.has<email>() {
+        schema.format = "email".to_string()
+    }
+    if f.has<url>() {
+        schema.format = "uri".to_string()
+    }
+    if f.has<pattern>() {
+        let expression = f.get<pattern>().unwrap().regex
+        schema.patterns.push(expression.to_string())
+    } else if f.has<not_blank>() {
+        schema.patterns.push("\\S".to_string())
+    }
+    if f.has<one_of>() {
+        for choice in f.get<one_of>().unwrap().values.split(",") {
+            schema.values.push(choice.trim().to_string())
+        }
+    }
+    if f.has<required>() {
+        schema.nullable = false
+    }
+    if f.has<matches_field>() {
+        let other = f.get<matches_field>().unwrap().field
+        schema.description = format("{} Must equal `{}`.", schema.description, other).trim().to_string()
+    }
+}
+
+priv fn bound(schema: &mut Schema, name: str, value: Option<u64>) {
+    match value {
+        Option.Some(n) => schema.keyword(name, format("{}", n).as_str()),
+        Option.None => {}
+    }
+}

@@ -1,0 +1,757 @@
+// Socket-level tests of the server (spec/http-server.md): what a client on the wire sees.
+
+priv use tls.{ClientConfig, TlsStream, TrustStore}
+
+priv use body.{BodyMode, BodySource, RequestBody}
+priv use errors.{HttpError}
+priv use handler.{Handler, ServerRequest, ServerResponse}
+priv use headers.{Headers}
+priv use server.{Server, ServerConfig, ShutdownHandle}
+priv use upgrade.{UpgradeHandler, Upgraded}
+
+priv const ROOT: str = embed("testdata/root.pem")
+priv const CHAIN: str = embed("testdata/chain.pem")
+priv const KEY: str = embed("testdata/server.key")
+
+// ----- the test server -----------------------------------------------------------------------------------------
+
+priv struct Endless {
+    live: Shared<AtomicBool>,
+}
+
+Endless : BodySource {
+    fn next(&mut self, out: &mut List<u8>): Result<bool, HttpError> {
+        out.extend_from_slice("data: tick\n\n".as_bytes())
+        sleep(Duration.from_millis(10))
+        Result.Ok(true)
+    }
+}
+
+Endless : Drop {
+    fn drop(&mut self) {
+        self.live.get().store(false)
+    }
+}
+
+priv struct Silent {
+    live: Shared<AtomicBool>,
+}
+
+Silent : BodySource {
+    fn next(&mut self, _out: &mut List<u8>): Result<bool, HttpError> {
+        Result.Ok(true)
+    }
+}
+
+Silent : Drop {
+    fn drop(&mut self) {
+        self.live.get().store(false)
+    }
+}
+
+priv struct Parts {
+    parts: List<String>,
+    at: usize,
+    known: Option<u64>,
+}
+
+Parts : BodySource {
+    fn next(&mut self, out: &mut List<u8>): Result<bool, HttpError> {
+        out.extend_from_slice(self.parts[self.at].as_bytes())
+        self.at = self.at + 1
+        Result.Ok(self.at < self.parts.len())
+    }
+
+    fn length(&self): Option<u64> {
+        self.known
+    }
+
+    fn trailers(&mut self): Headers {
+        let mut headers = Headers.new()
+        let _ = headers.add("X-Parts", format("{}", self.at).as_str())
+        headers
+    }
+}
+
+priv fn parts(known: Option<u64>): Parts {
+    let mut list = List<String>.new()
+    list.push("one-".to_string())
+    list.push("two".to_string())
+    Parts { parts: list, at: 0, known: known }
+}
+
+priv struct Echo {
+    greeting: String,
+}
+
+Echo : UpgradeHandler {
+    fn run(&mut self, io: Upgraded) {
+        let mut io = io
+        if io.write_all(self.greeting.as_bytes()).is_err() {
+            return
+        }
+        let mut buf = List<u8>.new()
+        loop {
+            buf.clear()
+            let n = io.read(&mut buf, 4096).unwrap_or(0)
+            if n == 0 || io.write_all(buf.as_slice()).is_err() {
+                return
+            }
+        }
+    }
+}
+
+// Reads in one task and writes in another.
+priv struct SplitEcho {}
+
+SplitEcho : UpgradeHandler {
+    fn run(&mut self, io: Upgraded) {
+        let (reader, writer) = io.split()
+        let mut reader = reader
+        let ticker = writer.clone()
+        let messages = Channel<String>.bounded(8)
+        let inbox = messages.clone()
+        let talker = spawn(|| {
+            let mut out = ticker
+            let _ = out.write_all("hello;".as_bytes())
+            while let Option.Some(message) = inbox.recv() {
+                if out.write_all(message.as_bytes()).is_err() {
+                    break
+                }
+            }
+        })
+        let mut buf = List<u8>.new()
+        loop {
+            buf.clear()
+            let n = reader.read(&mut buf, 4096).unwrap_or(0)
+            if n == 0 {
+                break
+            }
+            let _ = messages.send(format("got {};", String.from_utf8_lossy(buf.as_slice())))
+        }
+        messages.close()
+        talker.join()
+    }
+}
+
+priv struct App {
+    live: Shared<AtomicBool>,
+}
+
+priv fn drain(body: &mut RequestBody): Result<String, HttpError> {
+    let bytes = body.read_all()?
+    Result.Ok(format("{} bytes", bytes.len()))
+}
+
+App : Handler {
+    fn body_mode(&self, req: &ServerRequest): BodyMode {
+        if req.path == "/upload" {
+            BodyMode.Streamed(64)
+        } else if req.path == "/refuse" {
+            BodyMode.Streamed(1000000)
+        } else if req.path == "/big" {
+            BodyMode.BufferedLimit(100000)
+        } else {
+            BodyMode.Buffered
+        }
+    }
+
+    fn handle_body(&self, req: ServerRequest, body: &mut RequestBody): Result<ServerResponse, HttpError> {
+        if req.path == "/refuse" {
+            return Result.Ok(ServerResponse.text(403, "no"))
+        }
+        Result.Ok(ServerResponse.ok(drain(body)?.as_str()))
+    }
+
+    fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
+        let resp = match req.path.as_str() {
+            "/stream" => ServerResponse.stream(200, "text/plain", parts(Option.None)),
+            "/sized" => ServerResponse.stream(200, "text/plain", parts(Option.Some(7))),
+            "/short" => ServerResponse.stream(200, "text/plain", parts(Option.Some(99))),
+            "/endless" => ServerResponse.stream(200, "text/event-stream", Endless { live: self.live.clone() }),
+            "/silent" => ServerResponse.stream(200, "text/event-stream", Silent { live: self.live.clone() }),
+            "/shared" => {
+                let mut page = List<u8>.new()
+                for _ in 0..50000 {
+                    page.push(120)
+                }
+                ServerResponse.shared(200, "text/plain", Shared.new(page))
+            }
+            "/echo" => ServerResponse.upgrade("echo").with_upgrade(Echo { greeting: "hi;".to_string() }),
+            "/split" => ServerResponse.upgrade("split").with_upgrade(SplitEcho {}),
+            "/slow" => {
+                // Tells the test that it runs, and ends once the test says so.
+                self.live.get().store(false)
+                for _ in 0..2000 {
+                    if self.live.get().load() {
+                        break
+                    }
+                    sleep(Duration.from_millis(5))
+                }
+                ServerResponse.ok("slow")
+            }
+            "/204" => ServerResponse.empty(204).with_header("Content-Length", "9"),
+            "/304" => ServerResponse.empty(304).with_header("Content-Length", "1234"),
+            "/reason" => {
+                let mut r = ServerResponse.ok("x")
+                r.reason = "OK\r\nX-Evil: 1".to_string()
+                let _ = r.headers.add("X-Bad", "a\r\nX-Evil: 1")
+                r.with_header("X-Also", "b\nc")
+            }
+            "/len" => ServerResponse.ok(format("{}", req.body.len()).as_str()),
+            else => ServerResponse.ok(format("path={}", req.path).as_str()),
+        }
+        Result.Ok(resp)
+    }
+}
+
+priv struct Running {
+    addr: String,
+    stop: ShutdownHandle,
+    live: Shared<AtomicBool>,
+    task: JoinHandle<bool>,
+}
+
+// Shuts the server down and waits for `serve` to return, so nothing is left running when the test ends.
+priv fn finish(server: Running) {
+    server.stop.shutdown()
+    let _ = server.task.join()
+}
+
+priv fn start(config: ServerConfig): Running {
+    let server = Server.with_config("127.0.0.1:0", config).unwrap()
+    let addr = server.local_addr()
+    let stop = server.shutdown_handle()
+    let live = Shared.new(AtomicBool.new(true))
+    let app = App { live: live.clone() }
+    let task = spawn(|| {
+        server.serve(app).unwrap()
+        true
+    })
+    Running { addr: addr, stop: stop, live: live, task: task }
+}
+
+priv fn quick(): ServerConfig {
+    ServerConfig
+        .new()
+        .header_read_timeout(Option.Some(Duration.from_secs(1)))
+        .idle_timeout(Option.Some(Duration.from_secs(1)))
+        .body_read_timeout(Option.Some(Duration.from_secs(1)))
+        .drain_timeout(Option.Some(Duration.from_secs(1)))
+}
+
+// ----- the test client -----------------------------------------------------------------------------------------
+
+priv fn dial(addr: str): TcpStream {
+    let mut stream = TcpStream.connect(addr).unwrap()
+    stream.set_read_timeout(Option.Some(Duration.from_secs(10)))
+    stream
+}
+
+priv fn text_of(bytes: &List<u8>): String {
+    String.from_utf8_lossy(bytes.as_slice())
+}
+
+// Reads until `needle` shows up, the connection closes, or the read times out.
+priv fn read_until<R: Read>(stream: &mut R, got: &mut List<u8>, needle: str) {
+    // Not a `while` over `text_of`: the compiler leaks a temporary of a loop condition.
+    loop {
+        let text = text_of(&*got)
+        if text.contains(needle) {
+            break
+        }
+        match stream.read(&mut *got, 65536) {
+            Result.Ok(0) => break,
+            Result.Ok(_) => {}
+            Result.Err(_) => break,
+        }
+    }
+}
+
+priv fn read_all<R: Read>(stream: &mut R): String {
+    let mut got = List<u8>.new()
+    loop {
+        match stream.read(&mut got, 65536) {
+            Result.Ok(0) => break,
+            Result.Ok(_) => {}
+            Result.Err(_) => break,
+        }
+    }
+    text_of(&got)
+}
+
+// Sends `request` and returns everything the server answers before closing.
+priv fn send(addr: str, request: str): String {
+    let mut stream = dial(addr)
+    stream.write_all(request.as_bytes()).unwrap()
+    read_all(&mut stream)
+}
+
+priv fn get(path: str): String {
+    format("GET {} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", path)
+}
+
+priv fn status_of(response: &String): str {
+    let text = response.as_str()
+    if text.len() < 12 {
+        text
+    } else {
+        text[9..12]
+    }
+}
+
+// Where `needle` first starts.
+priv fn position(text: &String, needle: str): usize {
+    text.as_str().split(needle).next().unwrap().len()
+}
+
+priv fn count(text: &String, needle: str): usize {
+    text.as_str().split(needle).count() - 1
+}
+
+// ----- tests ---------------------------------------------------------------------------------------------------
+
+test "pipelined requests are answered in order" {
+    let server = start(quick())
+    let mut request = String.from("GET /a HTTP/1.1\r\nHost: t\r\n\r\nGET /b HTTP/1.1\r\nHost: t\r\n\r\n")
+    request.push_str("POST /len HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\n\r\nabc")
+    request.push_str("\r\nGET /c HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    let answer = send(server.addr.as_str(), request.as_str())
+    assert_eq(count(&answer, "HTTP/1.1 200 OK"), 4)?
+    let a = position(&answer, "path=/a")
+    let b = position(&answer, "path=/b")
+    let c = position(&answer, "path=/c")
+    assert(a < b && b < c)?
+    assert(answer.as_str().contains("\r\n\r\n3"))?
+    finish(server)
+}
+
+test "HTTP 1.0 closes unless it asks to stay" {
+    let server = start(quick())
+    let answer = send(server.addr.as_str(), "GET /a HTTP/1.0\r\n\r\nGET /b HTTP/1.0\r\n\r\n")
+    assert_eq(count(&answer, "HTTP/1.1 200"), 1)?
+    assert(answer.as_str().contains("Connection: close\r\n"))?
+    let request = "GET /a HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /b HTTP/1.0\r\n\r\n"
+    assert_eq(count(&send(server.addr.as_str(), request), "HTTP/1.1 200"), 2)?
+    finish(server)
+}
+
+test "a Date header is added once, and can be turned off" {
+    let server = start(quick())
+    let answer = send(server.addr.as_str(), get("/a").as_str())
+    assert_eq(count(&answer, "Date: "), 1)?
+    assert(answer.as_str().contains(" GMT\r\n"))?
+    finish(server)
+    let plain = start(quick().date_header(false))
+    assert_eq(count(&send(plain.addr.as_str(), get("/a").as_str()), "Date: "), 0)?
+    finish(plain)
+}
+
+test "malformed heads get the right status and close" {
+    let server = start(quick().max_header_bytes(400).max_request_line(100).max_headers(4))
+    let addr = server.addr.as_str()
+    let mut long_target = String.from("GET /")
+    for _ in 0..150 {
+        long_target.push('a')
+    }
+    long_target.push_str(" HTTP/1.1\r\nHost: t\r\n\r\n")
+    let mut long_head = String.from("GET / HTTP/1.1\r\nHost: t\r\nX-A: ")
+    for _ in 0..450 {
+        long_head.push('a')
+    }
+    long_head.push_str("\r\n\r\n")
+    let cases: [(str, str); 12] = [
+        ("GET / HTTP/1.1\r\nHost: t\r\nBad Name: 1\r\n\r\n", "400"),
+        ("GET / HTTP/1.1\r\n\r\n", "400"),
+        ("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", "400"),
+        ("nonsense\r\n\r\n", "400"),
+        ("GET / HTTP/2.0\r\nHost: t\r\n\r\n", "505"),
+        ("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "400"),
+        ("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: -1\r\n\r\n", "400"),
+        ("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip\r\n\r\n", "501"),
+        ("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 2\r\nExpect: flying\r\n\r\nab", "417"),
+        ("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 2000000\r\n\r\n", "413"),
+        ("GET / HTTP/1.1\r\nHost: t\r\nA: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\n\r\n", "431"),
+        ("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", "400"),
+    ]
+    for (request, want) in cases {
+        let answer = send(addr, request)
+        assert_eq(status_of(&answer), want)?
+        assert(answer.as_str().contains("Connection: close\r\n"))?
+    }
+    assert_eq(status_of(&send(addr, long_target.as_str())), "414")?
+    assert_eq(status_of(&send(addr, long_head.as_str())), "431")?
+    finish(server)
+}
+
+test "slow senders run into a total deadline" {
+    let server = start(quick())
+    // A byte every 100 ms keeps each read short; the head as a whole is late.
+    let mut stream = dial(server.addr.as_str())
+    stream.set_read_timeout(Option.Some(Duration.from_millis(100)))
+    let mut got = List<u8>.new()
+    for byte in "GET / HTTP/1.1\r\n".as_bytes() {
+        let mut one = List<u8>.new()
+        one.push(byte)
+        if stream.write_all(one.as_slice()).is_err() || stream.read(&mut got, 4096).is_ok() {
+            break
+        }
+    }
+    stream.set_read_timeout(Option.Some(Duration.from_secs(10)))
+    read_until(&mut stream, &mut got, "timeout")
+    assert(text_of(&got).as_str().starts_with("HTTP/1.1 408"))?
+    let body = "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nabc"
+    assert_eq(status_of(&send(server.addr.as_str(), body)), "408")?
+    // A connection that sends nothing is closed without an answer.
+    assert_eq(send(server.addr.as_str(), ""), "".to_string())?
+    finish(server)
+}
+
+test "HEAD, 204 and 304 have no body" {
+    let server = start(quick())
+    let addr = server.addr.as_str()
+    let head = send(addr, "HEAD /a HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    assert(head.as_str().contains("Content-Length: 7\r\n"))?
+    assert(head.as_str().ends_with("\r\n\r\n"))?
+    let none = send(addr, get("/204").as_str())
+    assert_eq(status_of(&none), "204")?
+    assert(!none.as_str().contains("Content-Length"))?
+    assert(none.as_str().ends_with("\r\n\r\n"))?
+    let same = send(addr, get("/304").as_str())
+    assert(same.as_str().contains("Content-Length: 1234\r\n"))?
+    assert(same.as_str().ends_with("\r\n\r\n"))?
+    let streamed = send(addr, "HEAD /stream HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    assert(streamed.as_str().contains("Transfer-Encoding: chunked\r\n"))?
+    assert(streamed.as_str().ends_with("\r\n\r\n"))?
+    finish(server)
+}
+
+test "a response cannot be split through a header or the reason" {
+    let server = start(quick())
+    let answer = send(server.addr.as_str(), get("/reason").as_str())
+    assert(answer.as_str().starts_with("HTTP/1.1 200 OK\r\n"))?
+    assert(!answer.as_str().contains("X-Evil"))?
+    assert(!answer.as_str().contains("X-Also"))?
+    finish(server)
+}
+
+test "streamed bodies are chunked, sized, or end with the connection" {
+    let server = start(quick())
+    let addr = server.addr.as_str()
+    let chunked = send(addr, get("/stream").as_str())
+    assert(chunked.as_str().contains("Transfer-Encoding: chunked\r\n"))?
+    assert(chunked.as_str().ends_with("\r\n\r\n4\r\none-\r\n3\r\ntwo\r\n0\r\nX-Parts: 2\r\n\r\n"))?
+    let sized = send(addr, get("/sized").as_str())
+    assert(sized.as_str().contains("Content-Length: 7\r\n"))?
+    assert(sized.as_str().ends_with("\r\n\r\none-two"))?
+    let old = send(addr, "GET /stream HTTP/1.0\r\n\r\n")
+    assert(!old.as_str().contains("Transfer-Encoding"))?
+    assert(old.as_str().ends_with("\r\n\r\none-two"))?
+    // A source that yields less than it declared cuts the connection: no second response follows.
+    let request = "GET /short HTTP/1.1\r\nHost: t\r\n\r\nGET /a HTTP/1.1\r\nHost: t\r\n\r\n"
+    assert_eq(count(&send(addr, request), "HTTP/1.1"), 1)?
+    // The connection is used again after a chunked response.
+    let two = "GET /stream HTTP/1.1\r\nHost: t\r\n\r\nGET /a HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    assert_eq(count(&send(addr, two), "HTTP/1.1 200"), 2)?
+    let shared = send(addr, get("/shared").as_str())
+    assert(shared.as_str().contains("Content-Length: 50000\r\n"))?
+    let body = position(&shared, "\r\n\r\n") + 4
+    assert_eq(shared.len() - body, 50000)?
+    finish(server)
+}
+
+priv fn wait_until_false(flag: &Shared<AtomicBool>): bool {
+    let started = Instant.now()
+    while flag.get().load() {
+        if started.elapsed() > Duration.from_secs(5) {
+            return false
+        }
+        sleep(Duration.from_millis(5))
+    }
+    true
+}
+
+test "a client that leaves stops an endless stream" {
+    let server = start(quick())
+    for path in ["/endless", "/silent"] {
+        server.live.get().store(true)
+        let mut stream = dial(server.addr.as_str())
+        stream.write_all(get(path).as_str().as_bytes()).unwrap()
+        let mut got = List<u8>.new()
+        read_until(&mut stream, &mut got, "\r\n\r\n")
+        drop(stream)
+        assert(wait_until_false(&server.live))?
+    }
+    finish(server)
+}
+
+test "a stream outlives the write timeout and ends at shutdown" {
+    let server = start(quick().write_timeout(Option.Some(Duration.from_millis(200))))
+    let mut stream = dial(server.addr.as_str())
+    stream.write_all(get("/endless").as_str().as_bytes()).unwrap()
+    let mut got = List<u8>.new()
+    let started = Instant.now()
+    while started.elapsed() < Duration.from_millis(600) {
+        assert(stream.read(&mut got, 4096).unwrap_or(0) > 0)?
+    }
+    server.stop.shutdown()
+    loop {
+        if stream.read(&mut got, 65536).unwrap_or(0) == 0 {
+            break
+        }
+    }
+    assert(text_of(&got).as_str().ends_with("\r\n0\r\n\r\n"))?
+    assert(wait_until_false(&server.live))?
+    finish(server)
+}
+
+test "an upload is read as it arrives, and 100 Continue waits for the first read" {
+    let server = start(quick())
+    let addr = server.addr.as_str()
+    let mut stream = dial(addr)
+    let head = "POST /upload HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+    stream.write_all(head.as_bytes()).unwrap()
+    let mut got = List<u8>.new()
+    read_until(&mut stream, &mut got, "100 Continue\r\n\r\n")
+    assert(text_of(&got).as_str().starts_with("HTTP/1.1 100 Continue"))?
+    stream.write_all("abcd".as_bytes()).unwrap()
+    read_until(&mut stream, &mut got, "4 bytes")
+    assert(text_of(&got).as_str().contains("4 bytes"))?
+    // A handler that answers without reading never asks for the body.
+    let mut refused = dial(addr)
+    let head = "POST /refuse HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n"
+    refused.write_all(head.as_bytes()).unwrap()
+    let answer = read_all(&mut refused)
+    assert(answer.as_str().starts_with("HTTP/1.1 403"))?
+    assert(answer.as_str().contains("Connection: close\r\n"))?
+    // An unread body that was sent is skipped, and the connection stays.
+    let two = "POST /refuse HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\nabcdGET /a HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    let answer = send(addr, two)
+    assert(answer.as_str().contains("HTTP/1.1 403") && answer.as_str().contains("path=/a"))?
+    finish(server)
+}
+
+test "upload limits are per route" {
+    let server = start(quick())
+    let addr = server.addr.as_str()
+    let mut chunked = String.from(
+        "POST /upload HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    )
+    let mut piece = String.new()
+    for _ in 0..40 {
+        piece.push('a')
+    }
+    chunked.push_str(format("28\r\n{}\r\n28\r\n{}\r\n0\r\n\r\n", piece, piece).as_str())
+    assert_eq(status_of(&send(addr, chunked.as_str())), "413")?
+    let declared = "POST /upload HTTP/1.1\r\nHost: t\r\nContent-Length: 65\r\n\r\n"
+    assert_eq(status_of(&send(addr, declared)), "413")?
+    let small = start(quick().max_body_bytes(8))
+    let body = "POST /len HTTP/1.1\r\nHost: t\r\nContent-Length: 16\r\nConnection: close\r\n\r\n0123456789abcdef"
+    assert_eq(status_of(&send(small.addr.as_str(), body)), "413")?
+    let allowed = "POST /big HTTP/1.1\r\nHost: t\r\nContent-Length: 16\r\nConnection: close\r\n\r\n0123456789abcdef"
+    assert_eq(status_of(&send(small.addr.as_str(), allowed)), "200")?
+    finish(server)
+    finish(small)
+}
+
+test "an upgrade hands over the connection with the bytes already read" {
+    let server = start(quick())
+    let mut stream = dial(server.addr.as_str())
+    stream
+        .write_all("GET /echo HTTP/1.1\r\nHost: t\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\nearly;".as_bytes())
+        .unwrap()
+    let mut got = List<u8>.new()
+    read_until(&mut stream, &mut got, "hi;early;")
+    let answer = text_of(&got)
+    assert(answer.as_str().starts_with("HTTP/1.1 101 Switching Protocols\r\n"))?
+    assert(!answer.as_str().contains("Content-Length"))?
+    assert(answer.as_str().ends_with("\r\n\r\nhi;early;"))?
+    stream.write_all("late;".as_bytes()).unwrap()
+    read_until(&mut stream, &mut got, "late;")
+    assert(text_of(&got).as_str().ends_with("late;"))?
+    stream.close().unwrap()
+    finish(server)
+}
+
+test "upgraded halves read and write from two tasks" {
+    let server = start(quick())
+    let mut stream = dial(server.addr.as_str())
+    stream.write_all("GET /split HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\n\r\n".as_bytes()).unwrap()
+    let mut got = List<u8>.new()
+    // The writing task sends before anything is read, while the reading task waits.
+    read_until(&mut stream, &mut got, "hello;")
+    for i in 0..3 {
+        stream.write_all(format("m{}", i).as_bytes()).unwrap()
+        read_until(&mut stream, &mut got, format("got m{};", i).as_str())
+        assert(text_of(&got).as_str().ends_with(format("got m{};", i).as_str()))?
+    }
+    stream.close().unwrap()
+    server.stop.shutdown()
+    assert(server.stop.wait_drained(Duration.from_secs(5)))?
+    finish(server)
+}
+
+test "upgrades and streams work over TLS" {
+    let config = tls.ServerConfig.from_pem(CHAIN, KEY).unwrap()
+    let server = start(quick().tls(config))
+    let mut trust = TrustStore.empty()
+    trust.add_pem(ROOT).unwrap()
+    let client = ClientConfig.with_trust(&trust).unwrap()
+    for path in ["/echo", "/split"] {
+        let tcp = TcpStream.connect(server.addr.as_str()).unwrap()
+        let mut stream = TlsStream.connect(tcp, "localhost", &client).unwrap()
+        stream.set_read_timeout(Option.Some(Duration.from_secs(10)))
+        let request = format("GET {} HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\n\r\n", path)
+        stream.send_all(request.as_bytes()).unwrap()
+        let mut got = List<u8>.new()
+        read_until(&mut stream, &mut got, "101")
+        read_until(&mut stream, &mut got, ";")
+        stream.send_all("ping".as_bytes()).unwrap()
+        read_until(&mut stream, &mut got, "ping")
+        assert(text_of(&got).as_str().contains("ping"))?
+        let _ = stream.close()
+    }
+    let tcp = TcpStream.connect(server.addr.as_str()).unwrap()
+    let mut stream = TlsStream.connect(tcp, "localhost", &client).unwrap()
+    stream.send_all(get("/stream").as_str().as_bytes()).unwrap()
+    let answer = read_all(&mut stream)
+    assert(answer.as_str().ends_with("0\r\nX-Parts: 2\r\n\r\n"))?
+    finish(server)
+}
+
+test "shutdown closes idle connections promptly" {
+    let server = start(quick().idle_timeout(Option.Some(Duration.from_secs(60))))
+    let mut idle = dial(server.addr.as_str())
+    idle.write_all("GET /a HTTP/1.1\r\nHost: t\r\n\r\n".as_bytes()).unwrap()
+    let mut got = List<u8>.new()
+    read_until(&mut idle, &mut got, "path=/a")
+    let mut fresh = dial(server.addr.as_str())
+    let started = Instant.now()
+    server.stop.shutdown()
+    assert_eq(idle.read(&mut got, 16).unwrap_or(99), 0)?
+    assert_eq(fresh.read(&mut got, 16).unwrap_or(99), 0)?
+    assert(started.elapsed() < Duration.from_secs(3))?
+    finish(server)
+}
+
+test "a request in progress finishes, and the drain deadline cuts a stuck one" {
+    let server = start(quick().body_read_timeout(Option.None).header_read_timeout(Option.None))
+    let mut slow = dial(server.addr.as_str())
+    slow.write_all("GET /slow HTTP/1.1\r\nHost: t\r\n\r\n".as_bytes()).unwrap()
+    let mut stuck = dial(server.addr.as_str())
+    stuck.write_all("POST /len HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nab".as_bytes()).unwrap()
+    assert(wait_until_false(&server.live))?
+    // Time for the server to read the head of the stuck one too.
+    sleep(Duration.from_millis(500))
+    let started = Instant.now()
+    server.stop.shutdown()
+    server.live.get().store(true)
+    let answer = read_all(&mut slow)
+    assert(answer.as_str().contains("Connection: close\r\n") && answer.as_str().ends_with("slow"))?
+    let _ = read_all(&mut stuck)
+    assert(started.elapsed() >= Duration.from_millis(900))?
+    assert(started.elapsed() < Duration.from_secs(8))?
+    // The stuck connection was cut; `serve` has returned.
+    assert(server.task.join())?
+}
+
+test "a wildcard listener can be woken" {
+    let server = Server.bind("0.0.0.0:0").unwrap()
+    let stop = server.shutdown_handle()
+    let running = spawn(|| {
+        server.serve(App { live: Shared.new(AtomicBool.new(true)) }).unwrap()
+        true
+    })
+    sleep(Duration.from_millis(50))
+    stop.shutdown()
+    assert(running.join())?
+}
+
+test "max_connections holds new clients back" {
+    let server = start(quick().max_connections(1).idle_timeout(Option.Some(Duration.from_secs(60))))
+    let mut first = dial(server.addr.as_str())
+    first.write_all("GET /a HTTP/1.1\r\nHost: t\r\n\r\n".as_bytes()).unwrap()
+    let mut got = List<u8>.new()
+    read_until(&mut first, &mut got, "path=/a")
+    let mut second = dial(server.addr.as_str())
+    second.write_all(get("/b").as_str().as_bytes()).unwrap()
+    second.set_read_timeout(Option.Some(Duration.from_millis(300)))
+    let mut late = List<u8>.new()
+    assert(second.read(&mut late, 64).is_err())?
+    first.close().unwrap()
+    second.set_read_timeout(Option.Some(Duration.from_secs(5)))
+    read_until(&mut second, &mut late, "path=/b")
+    assert(text_of(&late).as_str().contains("path=/b"))?
+    finish(server)
+}
+
+test "more idle connections than the reactor holds are all served" {
+    let server = start(ServerConfig.new().idle_timeout(Option.Some(Duration.from_secs(60))))
+    let mut open = List<TcpStream>.new()
+    let request = "GET /a HTTP/1.1\r\nHost: t\r\n\r\n".as_bytes()
+    for _ in 0..320 {
+        let mut stream = dial(server.addr.as_str())
+        stream.write_all(request).unwrap()
+        let mut got = List<u8>.new()
+        read_until(&mut stream, &mut got, "path=/a")
+        open.push(stream)
+    }
+    let mut served: usize = 0
+    for i in 0..open.len() {
+        open[i].write_all(request).unwrap()
+        let mut got = List<u8>.new()
+        read_until(&mut open[i], &mut got, "path=/a")
+        if text_of(&got).as_str().contains("path=/a") {
+            served = served + 1
+        }
+    }
+    assert_eq(served, 320)?
+    finish(server)
+}
+
+fn __shareable<T: Send + Sync>() {}
+
+test "responses stay Send and Sync, so they can be stored and shared" {
+    __shareable<ServerResponse>()
+    __shareable<ServerRequest>()
+}
+
+test "empty lines before a request line neither renew the deadline nor go on forever" {
+    let server = start(quick())
+    // One empty line every 100 ms: the head is late all the same, and the connection is closed.
+    let mut stream = dial(server.addr.as_str())
+    stream.set_read_timeout(Option.Some(Duration.from_millis(100)))
+    let mut got = List<u8>.new()
+    let started = Instant.now()
+    let mut closed = false
+    while !closed && started.elapsed().as_secs() < 5 {
+        if stream.write_all("\r\n".as_bytes()).is_err() {
+            break
+        }
+        match stream.read(&mut got, 4096) {
+            Result.Ok(0) => closed = true,
+            _ => {}
+        }
+    }
+    assert(started.elapsed().as_millis() < 3000, "the connection outlived its deadline")?
+    // Many at once are refused.
+    let many = "\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n"
+    assert_eq(status_of(&send(server.addr.as_str(), many)), "400")?
+    finish(server)
+}
+
+test "only spaces and tabs are trimmed around header tokens" {
+    let server = start(quick())
+    // A no-break space is part of the coding, so it is not `chunked`; the next reader of the request may think so too.
+    for coding in ["chunked\u{a0}", "\u{a0}chunked", "chun\u{212a}ed"] {
+        let head = format("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: {}\r\n\r\n0\r\n\r\n", coding)
+        assert_eq(status_of(&send(server.addr.as_str(), head.as_str())), "501")?
+    }
+    let fine = "POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: \t CHUNKED \t\r\nConnection: close\r\n\r\n0\r\n\r\n"
+    assert_eq(status_of(&send(server.addr.as_str(), fine)), "200")?
+    let length = "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 1\u{a0}\r\n\r\nx"
+    assert_eq(status_of(&send(server.addr.as_str(), length)), "400")?
+    let expect = "POST / HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\u{a0}\r\nContent-Length: 1\r\n\r\nx"
+    assert_eq(status_of(&send(server.addr.as_str(), expect)), "417")?
+    finish(server)
+}

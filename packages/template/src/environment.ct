@@ -6,7 +6,12 @@ use std.io
 use errors.TemplateError
 use render
 use syntax.Template
-use value.Context
+use value.{Context, Value}
+
+priv struct Function {
+    name: String,
+    call: Fn(&List<Value>): Result<Value, String>,
+}
 
 /// A set of named templates and the settings they are rendered with.
 ///
@@ -23,19 +28,110 @@ struct Environment {
     html: bool,
     /// An undefined variable is an error (the default); when off it prints as nothing.
     strict: bool,
+    // The variables `allow_missing` named.
+    priv optional: List<String>,
     /// A directory to read a template from when its name is not added: `dir/name`.
     dir: Option<String>,
+    priv functions: List<Function>,
 }
 
 Environment {
     /// An environment for HTML: every interpolation is escaped for its context (`spec/template.md`, TP8).
     fn html(): Environment {
-        Environment { templates: List<Template>.new(), html: true, strict: true, dir: Option.None }
+        Environment {
+            templates: List<Template>.new(),
+            html: true,
+            strict: true,
+            optional: List<String>.new(),
+            dir: Option.None,
+            functions: List<Function>.new(),
+        }
     }
 
     /// An environment for plain text: nothing is escaped.
     fn text(): Environment {
-        Environment { templates: List<Template>.new(), html: false, strict: true, dir: Option.None }
+        Environment {
+            templates: List<Template>.new(),
+            html: false,
+            strict: true,
+            optional: List<String>.new(),
+            dir: Option.None,
+            functions: List<Function>.new(),
+        }
+    }
+
+    /// Adds a function templates call as `name(a, b)`. Its `Err` fails the render at the call. A function of that
+    /// name is replaced.
+    ///
+    /// ```
+    /// # use template
+    /// let mut env = template.Environment.text()
+    /// env.function("twice", |args: &List<template.Value>|: Result<template.Value, String> {
+    ///     Result.Ok(template.Value.Str("{args[0].text()}{args[0].text()}"))
+    /// })
+    /// assert_eq(env.render_str("{{{{ twice(\"a\") }}}}", &template.Context.new()).unwrap(), String.from("aa"))
+    /// ```
+    fn function(&mut self, name: str, call: Fn(&List<Value>): Result<Value, String>) {
+        let added = Function { name: name.to_string(), call }
+        for i in 0..self.functions.len() {
+            if self.functions[i].name.as_str() == name {
+                self.functions[i] = added
+                return
+            }
+        }
+        self.functions.push(added)
+    }
+
+    /// Whether a function of this name was added.
+    ///
+    /// ```
+    /// # use template
+    /// assert(!template.Environment.text().has_function("x"))
+    /// ```
+    fn has_function(&self, name: str): bool {
+        for f in self.functions.iter() {
+            if f.name.as_str() == name {
+                return true
+            }
+        }
+        false
+    }
+
+    // What the renderer does for `name(args)`.
+    fn call(&self, name: str, args: &List<Value>): Result<Value, String> {
+        for f in self.functions.iter() {
+            if f.name.as_str() == name {
+                return (f.call)(args)
+            }
+        }
+        Result.Err("the function `{name}` is not defined")
+    }
+
+    /// Lets a strict environment read a missing member of the variable `name` as an empty string, as a form's earlier
+    /// input and its errors are read on a form nobody has sent. `is defined` and `default` still see it as missing.
+    ///
+    /// ```
+    /// # use template
+    /// let mut env = template.Environment.text()
+    /// env.allow_missing("old")
+    /// let ctx = template.Context.new().with("old", template.Value.Map(List<(String, template.Value)>.new()))
+    /// assert_eq(env.render_str("[{{{{ old.title }}}}]", &ctx).unwrap(), String.from("[]"))
+    /// ```
+    fn allow_missing(&mut self, name: str) {
+        self.optional.push(name.to_string())
+    }
+
+    // Whether `path`, as `old.title`, is a member of a variable that may be missing.
+    fn allows_missing(&self, path: str): bool {
+        for name in self.optional.iter() {
+            if path.starts_with(name.as_str()) && path.len() > name.len() {
+                let next = path.as_bytes()[name.len()]
+                if next == 46 || next == 91 {
+                    return true
+                }
+            }
+        }
+        false
     }
 
     /// Chooses whether an undefined variable is an error.
@@ -64,6 +160,9 @@ Environment {
     /// Parses `source` and adds it as `name`, replacing a template of that name.
     fn add(&mut self, name: str, source: str): Result<(), TemplateError> {
         let parsed = Template.parse(name, source)?
+        if self.html {
+            render.check_contexts(&parsed)?
+        }
         match self.index(name) {
             Option.Some(i) => self.templates[i] = parsed,
             Option.None => self.templates.push(parsed),
@@ -110,6 +209,95 @@ Environment {
             }
         }
         Result.Ok(())
+    }
+
+    /// Whether a template of this name is added or preloaded.
+    ///
+    /// ```
+    /// # use template
+    /// assert(!template.Environment.text().has_template("a"))
+    /// ```
+    fn has_template(&self, name: str): bool {
+        self.index(name).is_some()
+    }
+
+    /// Parses the template `name` and everything it extends and includes, reading the files that are not added yet, so
+    /// that `render_loaded` needs no more.
+    ///
+    /// ```
+    /// # use template
+    /// let mut env = template.Environment.text()
+    /// env.add("a", "x").unwrap()
+    /// env.preload("a").unwrap()
+    /// assert_eq(env.render_loaded("a", &template.Context.new()).unwrap(), String.from("x"))
+    /// ```
+    fn preload(&mut self, name: str): Result<(), TemplateError> {
+        self.load(name, 0)
+    }
+
+    /// Renders a template that is added or preloaded, without changing the environment, so many tasks may render with
+    /// one environment at once.
+    ///
+    /// ```
+    /// # use template
+    /// let env = template.Environment.text()
+    /// assert(env.render_loaded("none", &template.Context.new()).is_err())
+    /// ```
+    fn render_loaded(&self, name: str, ctx: &Context): Result<String, TemplateError> {
+        let Option.Some(index) = self.index(name) else {
+            return Result.Err(TemplateError.new(name, 1, 1, "the template `{name}` is not defined"))
+        }
+        render.run(self, index, ctx)
+    }
+
+    /// Renders only the block `block` of a template that is added or preloaded, for a partial page. `None` when the
+    /// template and those it extends have no such block.
+    ///
+    /// ```
+    /// # use template
+    /// let mut env = template.Environment.html()
+    /// env.add("p", "<main>{{% block list %}}<li>{{{{ x }}}}</li>{{% endblock %}}</main>").unwrap()
+    /// let ctx = template.Context.new().with("x", template.Value.int(1))
+    /// assert_eq(env.render_block("p", "list", &ctx).unwrap(), Option.Some(String.from("<li>1</li>")))
+    /// ```
+    fn render_block(&self, name: str, block: str, ctx: &Context): Result<Option<String>, TemplateError> {
+        let Option.Some(index) = self.index(name) else {
+            return Result.Err(TemplateError.new(name, 1, 1, "the template `{name}` is not defined"))
+        }
+        render.run_block(self, index, block, ctx)
+    }
+
+    /// The variables the added or preloaded template `name` reads, with those of the templates it extends and
+    /// includes. A build step can then supply only what a page uses.
+    ///
+    /// ```
+    /// # use template
+    /// let mut env = template.Environment.text()
+    /// env.add("t", "{{{{ a }}}}").unwrap()
+    /// assert_eq(env.reads("t"), ["a"].iter().map(|s: str|: String { s.to_string() }).collect())
+    /// ```
+    fn reads(&self, name: str): List<String> {
+        let mut seen = List<String>.new()
+        let mut todo = List<String>.new()
+        todo.push(name.to_string())
+        let mut out = List<String>.new()
+        while let Option.Some(current) = todo.pop() {
+            if seen.contains(&current) {
+                continue
+            }
+            seen.push(current.clone())
+            if let Option.Some(i) = self.index(current.as_str()) {
+                for v in self.templates[i].variables().iter() {
+                    if !out.contains(&v) {
+                        out.push(v.clone())
+                    }
+                }
+                for (other, _) in self.templates[i].requires() {
+                    todo.push(other.clone())
+                }
+            }
+        }
+        out
     }
 
     /// Renders the template `name` with `ctx`.

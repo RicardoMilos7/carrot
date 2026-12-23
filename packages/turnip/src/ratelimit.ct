@@ -1,0 +1,185 @@
+// Rate limiting (TN9): the generic cell rate algorithm (GCRA), one number per key, in memory or in Redis.
+
+use std.sync.Mutex
+
+/// At most `limit` requests per `period_ms`, spread evenly; a full bucket allows a burst of `limit`.
+///
+/// ```
+/// assert_eq(turnip.Rate.per_seconds(60, 60).period_ms, 60000)
+/// ```
+struct Rate : Copy, Clone {
+    limit: u32,
+    period_ms: i64,
+}
+
+Rate {
+    /// `limit` requests every `seconds`. Panics on zero.
+    ///
+    /// ```
+    /// assert_eq(turnip.Rate.per_seconds(5, 1).limit, 5)
+    /// ```
+    fn per_seconds(limit: u32, seconds: u64): Rate {
+        if limit == 0 || seconds == 0 {
+            panic("a rate needs a limit and a period above zero")
+        }
+        Rate { limit, period_ms: (seconds * 1000) as i64 }
+    }
+}
+
+/// What a store decided about one request.
+///
+/// ```
+/// let d = turnip.RateDecision { allowed: true, remaining: 1, reset_ms: 10, retry_ms: 0 }
+/// assert(d.allowed)
+/// ```
+struct RateDecision : Copy, Clone {
+    allowed: bool,
+    // Requests left now.
+    remaining: u32,
+    // Until the bucket is full again.
+    reset_ms: i64,
+    // Until a denied request would be allowed.
+    retry_ms: i64,
+}
+
+/// Where the state of the keys lives. An error means the store could not decide.
+///
+/// ```
+/// let store = turnip.MemoryRateStore.new(100)
+/// assert(store.hit("k", turnip.Rate.per_seconds(1, 1), 0).unwrap().allowed)
+/// ```
+interface RateStore {
+    fn hit(&self, key: str, rate: Rate, now_ms: i64): Result<RateDecision, String>
+}
+
+priv fn max_i64(a: i64, b: i64): i64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// One step of GCRA: `tat` is the stored "theoretical arrival time" in microseconds (0 for a new key). Returns the
+/// decision and the new value to store (the old one when denied).
+///
+/// ```
+/// let rate = turnip.Rate.per_seconds(2, 1)
+/// let (first, tat) = turnip.ratelimit.gcra(0, rate, 1000)
+/// assert(first.allowed)
+/// assert_eq(first.remaining, 1)
+/// let (second, tat) = turnip.ratelimit.gcra(tat, rate, 1000)
+/// let (third, _) = turnip.ratelimit.gcra(tat, rate, 1000)
+/// assert(!third.allowed)
+/// assert_eq(third.retry_ms, 500)
+/// ```
+fn gcra(tat: i64, rate: Rate, now_ms: i64): (RateDecision, i64) {
+    let now = now_ms * 1000
+    let period = rate.period_ms * 1000
+    // More requests than microseconds in the period still cost one each.
+    let step = max_i64(period / rate.limit as i64, 1)
+    let start = if tat > now { tat } else { now }
+    let next = start + step
+    if next - period > now {
+        let retry = (next - period - now + 999) / 1000
+        return (
+            RateDecision { allowed: false, remaining: 0, reset_ms: (start - now + 999) / 1000, retry_ms: retry },
+            tat,
+        )
+    }
+    let remaining = ((period - (next - now)) / step) as u32
+    (RateDecision { allowed: true, remaining, reset_ms: (next - now + 999) / 1000, retry_ms: 0 }, next)
+}
+
+priv struct Shard {
+    tats: Map<String, i64>,
+}
+
+/// Keys in 16 shards, each with its own lock and at most `per_shard` keys, so a flood of made-up keys cannot use memory
+/// without end. A full shard first forgets the keys whose bucket is full again, then the quarter closest to it.
+///
+/// ```
+/// let store = turnip.MemoryRateStore.new(4)
+/// for i in 0..200 {
+///     let key = format("key{}", i)
+///     let _ = store.hit(key.as_str(), turnip.Rate.per_seconds(1, 60), 0)
+/// }
+/// assert(store.len() <= 64)
+/// ```
+struct MemoryRateStore : Clone {
+    priv shards: List<Shared<Mutex<Shard>>>,
+    priv per_shard: usize,
+}
+
+MemoryRateStore {
+    /// At most `per_shard` keys in each of the 16 shards.
+    ///
+    /// ```
+    /// assert_eq(turnip.MemoryRateStore.new(10).len(), 0)
+    /// ```
+    fn new(per_shard: usize): MemoryRateStore {
+        let mut shards = List<Shared<Mutex<Shard>>>.new()
+        for _ in 0..16 {
+            shards.push(Shared.new(Mutex.new(Shard { tats: Map<String, i64>.new() })))
+        }
+        MemoryRateStore { shards, per_shard: if per_shard == 0 { 1 } else { per_shard } }
+    }
+
+    /// How many keys are kept.
+    ///
+    /// ```
+    /// assert_eq(turnip.MemoryRateStore.new(1).len(), 0)
+    /// ```
+    fn len(&self): usize {
+        let mut total: usize = 0
+        for shard in self.shards.iter() {
+            total = total + shard.get().lock(|s| s.tats.len())
+        }
+        total
+    }
+}
+
+// FNV-1a, to pick a shard.
+priv fn shard_of(key: str): usize {
+    let mut h: u64 = 14695981039346656037
+    for b in key.bytes() {
+        h = (h ^ b as u64).wrapping_mul(1099511628211)
+    }
+    (h % 16) as usize
+}
+
+priv fn evict(shard: &mut Shard, now: i64, max: usize) {
+    shard.tats.retain(|_k: &String, tat: &i64|: bool { *tat > now })
+    if shard.tats.len() < max {
+        return
+    }
+    let mut all = List<i64>.with_capacity(shard.tats.len())
+    for (_, tat) in shard.tats.iter() {
+        all.push(*tat)
+    }
+    all.sort()
+    let cutoff = all[all.len() / 4]
+    shard.tats.retain(|_k: &String, tat: &i64|: bool { *tat > cutoff })
+}
+
+MemoryRateStore : RateStore {
+    fn hit(&self, key: str, rate: Rate, now_ms: i64): Result<RateDecision, String> {
+        let owned = key.to_string()
+        let max = self.per_shard
+        let decision = self.shards[shard_of(key)].get().lock(|shard| {
+                let tat = match shard.tats.get(&owned) {
+                    Option.Some(t) => *t,
+                    Option.None => 0,
+                }
+                let (decision, next) = gcra(tat, rate, now_ms)
+                if decision.allowed {
+                    if !shard.tats.contains_key(&owned) && shard.tats.len() >= max {
+                        evict(shard, now_ms * 1000, max)
+                    }
+                    shard.tats.insert(owned.clone(), next)
+                }
+                decision
+            })
+        Result.Ok(decision)
+    }
+}

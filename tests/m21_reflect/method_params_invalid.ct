@@ -1,0 +1,21 @@
+//@ compile-fail
+
+// A method's `params` and a parameter's `Type` exist only on the variables of unrolled loops (E0232), and a method's result is
+// `Return`, not `Type` (E0232) (spec/reflection.md, RFL24). The `const assert` over the parameters of a method is
+// checked in `method_params_assert_invalid`.
+
+struct Api {}
+
+Api {
+    fn run(&self, name: String, count: i32) {}
+}
+
+fn main() {
+    for m in Api.methods {
+        let kind: m.Type = 0 //~ E0232
+        let infos = m.params
+        for p in infos {
+            let size = p.Type.size //~ E0232
+        }
+    }
+}

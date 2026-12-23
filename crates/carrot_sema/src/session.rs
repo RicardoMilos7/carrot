@@ -766,6 +766,16 @@ impl<'t> Sema<'t> {
         Some(self.materialize_bodies(checked))
     }
 
+    /// The lowest layer whose round checked a query of an annotation on a run-time value before every use of it was
+    /// declared (`Globals::value_queries`), or `None` when every such query lists them all.
+    pub(crate) fn stale_value_queries(&self) -> Option<usize> {
+        let uses = &self.globals.annotation_uses;
+        (self.globals.value_queries.borrow().iter())
+            .filter(|&&(annotation, declared, _)| uses[declared..].iter().any(|u| u.annotation == annotation))
+            .map(|&(_, _, layer)| layer)
+            .min()
+    }
+
     /// The declaration-level checks that need every body done, and the finished program.
     pub(crate) fn finish(
         mut self,

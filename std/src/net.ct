@@ -10,7 +10,7 @@
 use encoding.{from_utf8, to_utf8}
 use fmt.{Debug, Display, Formatter}
 use io.{IoError, IoErrorKind}
-use reactor.{Interest, RawFd, offload, wait_io, wait_ready}
+use reactor.{Interest, RawFd, offload, wait_io, wait_would_block}
 use rw.{Read, Write}
 priv use target.Os
 use text.{chars, contains, ends_with}
@@ -20,8 +20,21 @@ use time.Duration
 priv const READABLE: Interest = Interest.Readable
 /// What a socket waits for when it is writable.
 priv const WRITABLE: Interest = Interest.Writable
-/// The backlog `bind` gives `listen`.
-priv const BACKLOG: i32 = 128
+/// The backlog that asks for the system's longest queue. Linux and macOS cut it to their own limit (`somaxconn`).
+priv const LONGEST_QUEUE: usize = 2147483647
+
+/// What `listen` is given for a queue of `backlog` connections. Windows cuts a plain positive number, `SOMAXCONN`
+/// too, to about 200, so a longer queue is asked for as `SOMAXCONN_HINT(n)`, which is `-n`, with `n` at most 65535.
+priv fn listen_backlog(backlog: usize): i32 {
+    if target.os == Os.Windows && backlog > 200 {
+        let hint: usize = if backlog > 65535 { 65535 } else { backlog }
+        return -(hint as i32)
+    }
+    if backlog > LONGEST_QUEUE {
+        return LONGEST_QUEUE as i32
+    }
+    backlog as i32
+}
 
 // ---- IP addresses and CIDR prefixes (issue #1787) ----------------------------------------------------------------
 
@@ -1321,8 +1334,8 @@ priv fn write_backoff(deadline: u64) {
     let _ = wait_io(-1, 0, nanos)
 }
 
-/// Waits for a socket event through the public readiness wait (`reactor.wait_ready`, `spec/io.md` IO9), so `std`
-/// and packages share one path. A failure names the socket operation and its address.
+/// Waits for a socket event after an operation returned `EAGAIN`, through the readiness wait of
+/// `reactor.wait_ready` (`spec/io.md` IO9), so `std` and packages share one path. A failure names the socket operation and its address.
 priv fn wait_socket(fd: i64, interest: Interest, deadline: u64, op: str, addr: str): Result<(), IoError> {
     let mut timeout: Option<Duration> = Option.None
     if deadline != 0 {
@@ -1339,8 +1352,8 @@ priv fn wait_socket(fd: i64, interest: Interest, deadline: u64, op: str, addr: s
         }
         timeout = Option.Some(Duration.from_nanos(remaining))
     }
-    match wait_ready(fd, interest, timeout) {
-        Result.Ok(_) => Result.Ok(()),
+    match wait_would_block(fd, interest, timeout) {
+        Result.Ok(()) => Result.Ok(()),
         Result.Err(failure) => Result.Err(IoError.Net {
             op: op.to_string(),
             addr: addr.to_string(),
@@ -1366,13 +1379,27 @@ struct TcpListener {
 }
 
 TcpListener {
-    /// Binds `host:port`. Port 0 asks the system for a free port, which `local_addr` reports.
+    /// Binds `host:port`. Port 0 asks the system for a free port, which `local_addr` reports. Connections that arrive
+    /// before `accept` takes them wait in a queue as long as the system allows; `bind_with_backlog` chooses another
+    /// length.
     ///
     /// ```
     /// let listener = TcpListener.bind("127.0.0.1:0").unwrap()
     /// assert(listener.local_addr().unwrap().port() > 0)
     /// ```
     fn bind(addr: str): Result<TcpListener, IoError> {
+        TcpListener.bind_with_backlog(addr, LONGEST_QUEUE)
+    }
+
+    /// `bind` with a queue of `backlog` connections that wait to be accepted. It is a request: the system may round
+    /// it up or cut it to its own limit (`somaxconn` on Linux and macOS, at most 65535 on Windows), and a client that
+    /// finds the queue full is refused or has to try again.
+    ///
+    /// ```
+    /// let listener = TcpListener.bind_with_backlog("127.0.0.1:0", 512).unwrap()
+    /// assert(listener.local_addr().unwrap().port() > 0)
+    /// ```
+    fn bind_with_backlog(addr: str, backlog: usize): Result<TcpListener, IoError> {
         match split_addr(addr) {
             Option.Some((host, port)) => unsafe {
                 let fd = __net_socket(1)
@@ -1384,7 +1411,7 @@ TcpListener {
                     let _ = __net_close(fd)
                     return Result.Err(failure)
                 }
-                if __net_listen(fd, BACKLOG) < 0 {
+                if __net_listen(fd, listen_backlog(backlog)) < 0 {
                     let failure = net_failure("listen", addr)
                     let _ = __net_close(fd)
                     return Result.Err(failure)

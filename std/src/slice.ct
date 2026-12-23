@@ -8,6 +8,7 @@
 
 use cmp.Ordering
 use iter.Iterator
+use sort.sort_raw
 
 c {
     priv fn memchr(s: CPtr<u8>, c: i32, n: usize): CPtr<u8>
@@ -363,8 +364,14 @@ fn [T].sort(&mut self) where T: Ord {
 /// ```
 fn [T].sort_by<F: FnMut(&T, &T): Ordering>(&mut self, f: F) {
     let mut f = f
-    let less = |a: &T, b: &T| f(a, b).is_lt()
-    self.__sort_by(less)
+    let n = self.len()
+    if n <= 20 {
+        // Short slices are insertion sorted by the compiler's method: no pointer and no scratch buffer.
+        let less = |a: &T, b: &T| f(a, b).is_lt()
+        self.__sort_by(less)
+        return
+    }
+    unsafe { sort_raw(&self[0] as CPtr<T>, n, &mut f) }
 }
 
 /// Sorts the elements in place by the key `key` computes for each element; keys compare with `Ord`. The sort is
@@ -379,8 +386,7 @@ fn [T].sort_by<F: FnMut(&T, &T): Ordering>(&mut self, f: F) {
 fn [T].sort_by_key<K: Ord, F: FnMut(&T): K>(&mut self, key: F) {
     // lint: allow(unused_mut): calling an `FnMut` needs a mutable place, whatever closure an instance gets (#1158)
     let mut key = key
-    let less = |a: &T, b: &T| key(a).cmp(&key(b)).is_lt()
-    self.__sort_by(less)
+    self.sort_by(|a: &T, b: &T| key(a).cmp(&key(b)))
 }
 
 /// Whether every element is not greater than the next one under the comparator `f`.

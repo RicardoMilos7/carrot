@@ -1,0 +1,13 @@
+// a parameter named in the path that no handler parameter reads
+use turnip.{App, Controller, get, post, routes}
+
+struct C : Controller {}
+
+C {
+    #[get("/users/:id")]
+    fn show(&self) {}
+}
+
+fn main() {
+    let _ = App.new().controller<C>()
+}

@@ -1,0 +1,47 @@
+//@ compile-fail
+
+// `any I` is `Send` only when `I` requires `Send`, and `Sync` only when it requires `Sync` (spec/shared.md, SH4).
+// A box of an interface that requires neither may hold anything, and one that requires only `Send` cannot be shared.
+// An interface that requires `Send` cannot be implemented by a type that is not.
+
+interface Plain {
+    fn run(&self): i32
+}
+
+interface Movable requires Send {
+    fn size(&self): i32
+}
+
+struct Count {
+    n: i32
+}
+
+struct Raw {
+    p: CPtr<u8>
+}
+
+Count: Plain {
+    fn run(&self): i32 {
+        self.n
+    }
+}
+
+Count: Movable {
+    fn size(&self): i32 {
+        self.n
+    }
+}
+
+Raw: Movable { //~ E0141
+    fn size(&self): i32 {
+        0
+    }
+}
+
+fn main() {
+    let plain: any Plain = Count { n: 1 }
+    let h = task.spawn(|| plain.run()) //~ E0280
+    let movable: any Movable = Count { n: 2 }
+    let shared = Shared.new(movable)
+    let g = task.spawn(|| shared.get().size()) //~ E0280
+}

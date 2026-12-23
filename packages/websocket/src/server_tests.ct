@@ -1,0 +1,214 @@
+// WebSockets behind `http.Server`, split halves, and the limits (spec/http-server.md, HS15).
+
+priv use http.{Handler, HttpError, Server, ServerConfig, ServerRequest, ServerResponse, ShutdownHandle}
+priv use tls.{ClientConfig, TrustStore}
+
+priv use conn.{Message, WebSocket, WsConfig, connect_with_config, connect_wss, upgrade}
+priv use frame.{CloseCode}
+
+priv const ROOT: str = embed("testdata/root.pem")
+priv const CHAIN: str = embed("testdata/chain.pem")
+priv const KEY: str = embed("testdata/server.key")
+
+// Echoes on one task while another sends.
+priv fn chat(ws: WebSocket) {
+    let (receiver, sender) = ws.split()
+    let mut receiver = receiver
+    let mut second = sender.clone()
+    let ticker = spawn(|| {
+        for i in 0..20 {
+            if second.send_text(format("tick {}", i).as_str()).is_err() {
+                break
+            }
+        }
+    })
+    let mut reply = sender
+    loop {
+        match receiver.recv() {
+            Result.Ok(Message.Text(text)) => {
+                if reply.send_text(format("echo {}", text).as_str()).is_err() {
+                    break
+                }
+            }
+            Result.Ok(Message.Close(_)) => break,
+            Result.Ok(_) => {}
+            Result.Err(_) => break,
+        }
+    }
+    ticker.join()
+}
+
+priv struct Endpoint {}
+
+Endpoint : Handler {
+    fn handle(&self, req: ServerRequest): Result<ServerResponse, HttpError> {
+        let mut config = WsConfig.default()
+        config.protocols.push("chat".to_string())
+        if req.path == "/small" {
+            config.max_message_size = 8
+        }
+        let answer = if req.path == "/split" {
+            upgrade(&req, config, |ws| { chat(ws) })
+        } else {
+            upgrade(&req, config, |ws| {
+                let mut ws = ws
+                loop {
+                    match ws.recv() {
+                        Result.Ok(Message.Text(text)) => {
+                            let reply = format("{} {}", ws.target(), text)
+                            if ws.send_text(reply.as_str()).is_err() {
+                                break
+                            }
+                        }
+                        Result.Ok(Message.Close(_)) => break,
+                        Result.Ok(_) => {}
+                        Result.Err(_) => break,
+                    }
+                }
+            })
+        }
+        match answer {
+            Result.Ok(response) => Result.Ok(response),
+            Result.Err(why) => Result.Ok(ServerResponse.error(400, format("{}", why).as_str())),
+        }
+    }
+}
+
+priv struct Running {
+    addr: String,
+    stop: ShutdownHandle,
+    task: JoinHandle<bool>,
+}
+
+priv fn start(config: ServerConfig): Running {
+    let server = Server.with_config("127.0.0.1:0", config.drain_timeout(Option.Some(Duration.from_secs(1)))).unwrap()
+    let addr = server.local_addr()
+    let stop = server.shutdown_handle()
+    let task = spawn(|| {
+        server.serve(Endpoint {}).unwrap()
+        true
+    })
+    Running { addr: addr, stop: stop, task: task }
+}
+
+priv fn finish(server: Running) {
+    server.stop.shutdown()
+    let _ = server.task.join()
+}
+
+priv fn patient(): WsConfig {
+    let mut config = WsConfig.default()
+    config.read_timeout = Option.Some(Duration.from_secs(10))
+    config
+}
+
+priv fn next_text(ws: &mut WebSocket): String {
+    match ws.recv() {
+        Result.Ok(Message.Text(text)) => text,
+        Result.Ok(_) => "another message".to_string(),
+        Result.Err(why) => format("{}", why),
+    }
+}
+
+test "a websocket endpoint behind the server" {
+    let server = start(ServerConfig.new())
+    let mut config = patient()
+    config.protocols.push("chat".to_string())
+    let mut ws = connect_with_config(format("ws://{}/room?a=1", server.addr).as_str(), config).unwrap()
+    assert_eq(ws.protocol(), Option.Some("chat".to_string()))?
+    ws.send_text("hi").unwrap()
+    assert_eq(next_text(&mut ws), "/room?a=1 hi".to_string())?
+    ws.ping("x".as_bytes()).unwrap()
+    let pong = ws.recv().unwrap()
+    let mut payload = List<u8>.new()
+    payload.push(120)
+    assert_eq(pong, Message.Pong(payload))?
+    ws.close(CloseCode.Normal, "bye").unwrap()
+    match ws.recv().unwrap() {
+        Message.Close(Option.Some(frame)) => assert_eq(frame.code, CloseCode.Normal)?,
+        _ => assert(false)?,
+    }
+    finish(server)
+}
+
+test "split halves are used from two tasks on both ends" {
+    let server = start(ServerConfig.new())
+    let ws = connect_with_config(format("ws://{}/split", server.addr).as_str(), patient()).unwrap()
+    let (receiver, sender) = ws.split()
+    let mut receiver = receiver
+    let mut writer = sender.clone()
+    let talker = spawn(|| {
+        for i in 0..20 {
+            writer.send_text(format("m{}", i).as_str()).unwrap()
+        }
+    })
+    let mut ticks: usize = 0
+    let mut echoes: usize = 0
+    while ticks < 20 || echoes < 20 {
+        let message = receiver.recv().unwrap()
+        match message {
+            Message.Text(text) => {
+                if text.as_str().starts_with("tick ") {
+                    ticks = ticks + 1
+                } else if text.as_str().starts_with("echo m") {
+                    echoes = echoes + 1
+                }
+            }
+            _ => {}
+        }
+    }
+    talker.join()
+    let mut closer = sender
+    closer.close(CloseCode.Normal, "done").unwrap()
+    match receiver.recv().unwrap() {
+        Message.Close(_) => {}
+        _ => assert(false)?,
+    }
+    finish(server)
+}
+
+test "a message over the limit is closed with 1009" {
+    let server = start(ServerConfig.new())
+    let mut ws = connect_with_config(format("ws://{}/small", server.addr).as_str(), patient()).unwrap()
+    ws.send_text("more than eight bytes").unwrap()
+    match ws.recv().unwrap() {
+        Message.Close(Option.Some(frame)) => assert_eq(frame.code.to_u16(), 1009)?,
+        _ => assert(false)?,
+    }
+    finish(server)
+}
+
+test "a plain request is refused and a shutdown ends an open socket" {
+    let server = start(ServerConfig.new())
+    let client = http.Client.new()
+    let mut response = client.get(format("http://{}/room", server.addr).as_str()).unwrap()
+    assert_eq(response.status, 400)?
+    let _ = response.text()
+    client.close_idle()
+    let mut ws = connect_with_config(format("ws://{}/room", server.addr).as_str(), patient()).unwrap()
+    let started = Instant.now()
+    finish(server)
+    assert(started.elapsed() < Duration.from_secs(8))?
+    assert(ws.recv().is_err())?
+}
+
+test "a websocket over TLS behind the server" {
+    let server = start(ServerConfig.new().tls(tls.ServerConfig.from_pem(CHAIN, KEY).unwrap()))
+    let mut trust = TrustStore.empty()
+    trust.add_pem(ROOT).unwrap()
+    let client = ClientConfig.with_trust(&trust).unwrap()
+    let port = server.addr.as_str().split(":").last().unwrap()
+    let url = format("wss://localhost:{}/secure", port)
+    let ws = connect_wss(url.as_str(), patient(), &client).unwrap()
+    let (receiver, sender) = ws.split()
+    let mut receiver = receiver
+    let mut sender = sender
+    sender.send_text("over tls").unwrap()
+    match receiver.recv().unwrap() {
+        Message.Text(text) => assert_eq(text, "/secure over tls".to_string())?,
+        _ => assert(false)?,
+    }
+    sender.close(CloseCode.Normal, "").unwrap()
+    let _ = receiver.recv()
+    finish(server)
+}

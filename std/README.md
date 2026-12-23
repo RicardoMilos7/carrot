@@ -15,7 +15,7 @@ program, then copies its public names into every module (the prelude). A project
 | `range.ct` | `Range<T>`, `RangeInclusive<T>`, and their iterators `RangeIter` and `RangeIterInclusive` |
 | `array.ct` | `ArrayIntoIter`, the owning iterator of an array, and `iter_mut()` on an array |
 | `cstring.ct` | `CStr` and `CString`, C strings for calling C |
-| `reflect.ct` | `FieldInfo` and `VariantInfo`, what `Type.fields` and `Type.variants` describe, and `TypeRef`, a type named in an annotation (`spec/reflection.md`) |
+| `reflect.ct` | `FieldInfo`, `VariantInfo`, `ParamInfo`, `MethodInfo`, and `MethodParamInfo`, what `Type.fields`, `.variants`, `.params`, `.methods`, and `m.params` describe, the enums `TypeKind`, `Receiver`, and `ParamConvention`, and `TypeRef`, a type named in an annotation (`spec/reflection.md`) |
 | `io.ct` | the `IoError` error enum and its `IoErrorKind`, `read_to_string`, `write_file`, and the `stdin`, `stdout`, and `stderr` handles (`spec/stdlib.md`, Streams) |
 | `rw.ct` | the `Read`, `Write`, `Seek`, and `BufRead` interfaces, `SeekFrom`, `Cursor`, `BufReader`, `BufWriter`, `Lines`, and `copy` (`spec/stdlib.md`, Readers and writers) |
 | `fs.ct` | `File` and `OpenOptions`, `read`, `write`, `append`, `copy_file`, `exists`, `read_dir`, `read_dir_iter`, `read_dir_entries`, `create_dir`, `create_dir_all`, `remove_dir`, `remove_dir_all`, `remove_file`, `rename`, `metadata`, `canonicalize`, `walk`, and `walk_glob`, with `Metadata`, `FileKind`, and `DirEntry` (`spec/stdlib.md`, "Directories, metadata, and walking" and "Files and file handles") |

@@ -3,6 +3,7 @@
 use crate::generics::{Bound, Request, nowhere};
 use crate::globals::Globals;
 use crate::impls::MethodScope;
+use crate::resolve::ty_has_error;
 use crate::session::{FnItem, ImplTemplate, Sema};
 use carrot_diag::{Code, Diagnostics, FileId, Span};
 use carrot_syntax::ast;
@@ -392,7 +393,9 @@ impl<'t> Sema<'t> {
             return true;
         }
         if !std::mem::replace(&mut self.instance_limit_reported, true) {
-            self.globals.report_depth_limit(diags, decl_span, what, name, None, depth);
+            let mut all = args.to_vec();
+            all.extend(extra.cloned());
+            self.globals.report_depth_limit(diags, None, what, name, decl_span, &all, depth);
         }
         false
     }
@@ -405,6 +408,11 @@ impl<'t> Sema<'t> {
     /// checked against them; the requests it drops come back as `Error` types, which add no diagnostics of their own.
     pub(crate) fn drain(&mut self, file: FileId, diags: &mut Diagnostics) -> bool {
         let requests = std::mem::take(&mut *self.globals.requests.borrow_mut());
+        // Nothing is allocated after a limit was reported. A type that grows with each instance would be asked for
+        // again by every pass, and what each pass then costs grows with it.
+        if self.instance_limit_reported {
+            return false;
+        }
         let mut any = false;
         for r in requests {
             if self.fn_items.len() + self.globals.structs.len() + self.globals.enums.len() > MAX_ITEMS {
@@ -431,6 +439,9 @@ impl<'t> Sema<'t> {
                         any = true;
                     }
                 }
+                // A body checked before an instance it names exists sees `Error` in its place, and may ask for a
+                // function of that type. That is not an instance of the program: the next round asks again.
+                Request::Func(_, ref args) | Request::Method(_, ref args) if args.iter().any(ty_has_error) => {}
                 Request::Func(template, args) => {
                     if !self.globals.fn_instances.contains_key(&(template, args.clone())) {
                         let (name, decl_span) = {

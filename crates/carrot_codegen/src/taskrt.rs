@@ -16,8 +16,8 @@ use inkwell::module::{Linkage, Module};
 
 const UNIX_IR: &str = include_str!("taskrt/unix.ll");
 const WINDOWS_IR: &str = include_str!("taskrt/windows.ll");
-/// The reactor of `spec/io.md` (IO2): epoll on Linux, kqueue on macOS, and a completion port with `WSAPoll` on
-/// Windows. Each defines the same `carrot_rt_io_*` functions and the helper pool.
+/// The reactor of `spec/io.md` (IO2): epoll on Linux, kqueue on macOS, and a completion port with per-socket AFD
+/// polls on Windows. Each defines the same `carrot_rt_io_*` functions and the helper pool.
 const EPOLL_IR: &str = include_str!("taskrt/reactor_epoll.ll");
 const KQUEUE_IR: &str = include_str!("taskrt/reactor_kqueue.ll");
 const IOCP_IR: &str = include_str!("taskrt/reactor_iocp.ll");

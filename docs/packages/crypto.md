@@ -1,6 +1,6 @@
 # crypto
 
-Hashes, message authentication, key derivation, authenticated encryption, and key agreement, written in pure Carrot. The package is an experiment (`spec/crypto.md`): its code is not audited, and it makes no security claim. Use an established library where the stakes are real.
+Hashes, message authentication, key derivation, password storage, authenticated encryption, and key agreement, written in pure Carrot. The package is an experiment (`spec/crypto.md`): its code is not audited, and it makes no security claim. Use an established library where the stakes are real.
 
 Version `0.1.0`. Use it with `use crypto`; it is an official package, so `carrot.toml` needs no entry for it. The package's own guide is [`packages/crypto/README.md`](../../packages/crypto/README.md).
 
@@ -33,6 +33,25 @@ fn main() {
 ```
 
 Save it as `main.ct` and run it with `carrot run main.ct`, or copy the body into a package that declares `use crypto`. Every example in the package's doc comments is also compiled and run by `carrot test --doc`.
+
+## Passwords
+
+`password.hash` makes the text to store (PHC or bcrypt format), `password.verify` checks it in constant time and refuses
+a stored hash that asks for more than `PasswordLimits`, and `password.needs_rehash` says when to replace it.
+
+```carrot
+use crypto.password
+use crypto.password.{PasswordParams}
+
+fn main() {
+    // `recommended()` is the OWASP choice; the small cost here keeps the example quick.
+    let params = PasswordParams.Argon2 { variant: crypto.Argon2Variant.Argon2id, memory_kib: 256, iterations: 1, parallelism: 1 }
+    let stored = password.hash("correct horse".as_bytes(), params).unwrap()
+    assert(password.verify("correct horse".as_bytes(), stored.as_str()).unwrap())
+    assert(!password.verify("battery staple".as_bytes(), stored.as_str()).unwrap())
+    assert(password.needs_rehash(stored.as_str(), PasswordParams.recommended()))
+}
+```
 
 ## Surface
 
@@ -69,6 +88,31 @@ Every public item and public method, in source order. Names are shown as `carrot
 | `curve25519.ed25519_generate` | `fn ed25519_generate(): (List<u8>, List<u8>)` | A new random Ed25519 key pair: the 32-byte secret seed and the 32-byte public key. |
 | `curve25519.ed25519_sign` | `fn ed25519_sign(seed: [u8], message: [u8]): Result<List<u8>, CryptoError>` | Signs `message` with a 32-byte secret seed; the signature is 64 bytes (R, then S). |
 | `curve25519.ed25519_verify` | `fn ed25519_verify(public_key: [u8], message: [u8], signature: [u8]): bool` | Whether `signature` is a valid Ed25519 signature of `message` under `public_key`. |
+| `argon2.Argon2Variant` | `enum Argon2Variant : Copy, Clone, Eq, Debug` | The three variants of Argon2. |
+| `argon2.Argon2Params` | `struct Argon2Params : Copy, Clone, Eq, Debug` | The cost of one Argon2 computation. |
+| `argon2.argon2` | `fn argon2( variant: Argon2Variant, password: [u8], salt: [u8], params: Argon2Params, ): Result<List<u8>, CryptoError>` | Derives `params.length` bytes from `password` and `salt` with Argon2 (RFC 9106). |
+| `argon2.argon2_keyed` | `fn argon2_keyed( variant: Argon2Variant, password: [u8], salt: [u8], secret: [u8], data: [u8], params: Argon2Params, ): Result<List<u8>, CryptoError>` | `argon2` with the optional secret key (a pepper) and associated data. |
+| `bcrypt.bcrypt` | `fn bcrypt(password: [u8], salt: [u8], cost: u32): Result<List<u8>, CryptoError>` | The 23-byte bcrypt hash of a password of at most 72 bytes. |
+| `blake2b.Blake2b` | `struct Blake2b` | An incremental BLAKE2b hasher. |
+| `blake2b.Blake2b.new` | `fn new(out_len: usize): Result<Blake2b, CryptoError>` | A hasher with a digest of 1 to 64 bytes and no key. |
+| `blake2b.Blake2b.keyed` | `fn keyed(out_len: usize, key: [u8]): Result<Blake2b, CryptoError>` | A hasher keyed with up to 64 bytes. |
+| `blake2b.Blake2b.update` | `fn update(&mut self, data: [u8])` | Hashes more input. |
+| `blake2b.Blake2b.finish` | `fn finish(&mut self): List<u8>` | Ends the hash and returns the digest. |
+| `blake2b.blake2b` | `fn blake2b(data: [u8], out_len: usize): Result<List<u8>, CryptoError>` | The BLAKE2b digest of `data` (RFC 7693). |
+| `password.PasswordParams` | `enum PasswordParams : Copy, Clone, Eq, Debug` | Which password hash to use, and its cost. |
+| `password.PasswordParams.recommended` | `fn recommended(): PasswordParams` | Argon2id with 19 MiB, two passes, and one lane. |
+| `password.PasswordParams.scrypt` | `fn scrypt(): PasswordParams` | scrypt with N = 2^17, r = 8, p = 1. |
+| `password.PasswordParams.bcrypt` | `fn bcrypt(): PasswordParams` | bcrypt at cost 10. |
+| `password.PasswordParams.pbkdf2` | `fn pbkdf2(): PasswordParams` | PBKDF2-HMAC-SHA-256 with 600,000 iterations. |
+| `password.PasswordLimits` | `struct PasswordLimits : Copy, Clone, Eq, Debug` | The most that `verify_with` will spend on a stored hash. |
+| `password.PasswordLimits.standard` | `fn standard(): PasswordLimits` | 256 MiB, 1 GiB of memory-passes, 16 lanes, bcrypt cost 15, ten million PBKDF2 iterations. |
+| `password.hash` | `fn hash(password: [u8], params: PasswordParams): Result<String, CryptoError>` | Hashes a password with a fresh random salt, returning the text to store. |
+| `password.hash_with_salt` | `fn hash_with_salt(password: [u8], salt: [u8], params: PasswordParams): Result<String, CryptoError>` | `hash` with a salt of the caller's choice, for tests and fixtures. |
+| `password.verify` | `fn verify(password: [u8], encoded: str): Result<bool, CryptoError>` | Whether a password matches a stored hash, within the standard limits. |
+| `password.verify_with` | `fn verify_with(password: [u8], encoded: str, limits: PasswordLimits): Result<bool, CryptoError>` | `verify` with limits of the caller's choice. |
+| `password.needs_rehash` | `fn needs_rehash(encoded: str, params: PasswordParams): bool` | Whether a stored hash should be replaced by one made with the given parameters. |
+| `scrypt.ScryptParams` | `struct ScryptParams : Copy, Clone, Eq, Debug` | The cost of one scrypt computation. |
+| `scrypt.scrypt` | `fn scrypt(password: [u8], salt: [u8], params: ScryptParams): Result<List<u8>, CryptoError>` | Derives bytes from a password and salt with scrypt (RFC 7914). |
 | `errors.CryptoError` | `error enum CryptoError : Eq, Debug` | The error every fallible function of this package reports. |
 | `hash.HashAlg` | `enum HashAlg : Copy, Clone, Eq, Debug` | A hash function. |
 | `hash.HashAlg.block_len` | `fn block_len(self): usize` | The input block size in bytes (the rate, for SHA-3). |

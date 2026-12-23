@@ -402,14 +402,14 @@ pub(super) fn value_position(ix: &FileIndex, end: usize) -> Option<(String, Stri
     }
 }
 
-/// Whether the tokens before `end` are `x.has<` or `x.get<`, and whether it is `get` (RFL18).
+/// Whether the tokens before `end` are `x.has<`, `x.get<`, or `x.get_all<`, and whether it reads values (RFL18).
 pub(super) fn query_position(ix: &FileIndex, end: usize) -> Option<bool> {
     if end < 3 || ix.tokens[end - 1].kind != Tk::Lt || ix.tokens[end - 3].kind != Tk::Dot {
         return None;
     }
     match ix.tokens[end - 2].ident()? {
         "has" => Some(false),
-        "get" => Some(true),
+        "get" | "get_all" => Some(true),
         _ => None,
     }
 }

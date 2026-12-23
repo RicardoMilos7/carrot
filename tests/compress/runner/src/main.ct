@@ -14,6 +14,7 @@ use std.fs
 use compress
 use compress.{
     BrotliReader,
+    BrotliWriter,
     Bzip2Reader,
     Bzip2Writer,
     CompressError,
@@ -263,6 +264,8 @@ fn encode(codec: str, data: [u8], level: u32): List<u8> {
         snappy.compress_framed(data)
     } else if codec == "bzip2" {
         bzip2.compress(data, level)
+    } else if codec == "brotli" {
+        brotli.compress(data, level)
     } else if codec == "lzw" {
         lzw.compress(data, level)
     } else {
@@ -301,6 +304,8 @@ fn write_stream(codec: str, data: [u8], level: u32): Option<Result<List<u8>, Any
         Option.Some(written_bzip2(data, level))
     } else if codec == "lzw" {
         Option.Some(written_lzw(data, level))
+    } else if codec == "brotli" {
+        Option.Some(written_brotli(data, level))
     } else {
         Option.None
     }
@@ -354,6 +359,29 @@ fn written_lzw(data: [u8], level: u32): Result<List<u8>, AnyError> {
     Result.Ok(w.finish()?.into_inner())
 }
 
+fn written_brotli(data: [u8], level: u32): Result<List<u8>, AnyError> {
+    let mut w = BrotliWriter.with_level(Cursor.empty(), level)
+    feed(&mut w, data)?
+    Result.Ok(w.finish()?.into_inner())
+}
+
+// The encoder's output, byte for byte, as a reference decoder accepted it (brotli_golden.py). A change to the encoder
+// that changes these files is verified against the reference again by rerunning that script.
+fn golden(t: &mut Tally, dir: str) {
+    for input in ["empty", "one", "text", "zeros", "random", "mixed", "x86"] {
+        let data = read_file("{dir}/inputs/{input}.bin")
+        for level in [0 as u32, 5, 9] {
+            let want = read_file("{dir}/brotli_golden/{input}.br{level}")
+            let got = brotli.compress(data.as_slice(), level)
+            t.check(
+                "golden_{input}_br{level}",
+                got == want,
+                "the encoder wrote {got.len()} bytes, the golden has {want.len()}",
+            )
+        }
+    }
+}
+
 fn roundtrip(t: &mut Tally, dir: str, out: str) {
     let inputs = ["empty", "one", "text", "zeros", "random", "mixed", "x86"]
     // codec and level; for lzw the level is the largest code width.
@@ -380,6 +408,9 @@ fn roundtrip(t: &mut Tally, dir: str, out: str) {
         ("snappyframed", 0),
         ("bzip2", 1),
         ("bzip2", 9),
+        ("brotli", 0),
+        ("brotli", 5),
+        ("brotli", 9),
         ("lzw", 9),
         ("lzw", 12),
         ("lzw", 16),
@@ -435,6 +466,7 @@ fn main() {
     let mut t = Tally { cases: 0, failures: 0 }
     if mode == "kat" {
         kat(&mut t, args[2].as_str())
+        golden(&mut t, args[2].as_str())
     } else if mode == "checksums" {
         checksums(&mut t, args[2].as_str())
     } else if mode == "roundtrip" {

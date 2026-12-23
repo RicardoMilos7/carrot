@@ -5,7 +5,7 @@ use crate::LibraryCode;
 use carrot_tir::{self as tir, LocalKind, Ty};
 use inkwell::basic_block::BasicBlock;
 use inkwell::module::Linkage;
-use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
+use inkwell::types::{AsTypeRef, BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
 use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
@@ -372,6 +372,20 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     pub(super) fn alloca(&self, ty: BasicTypeEnum<'ctx>, name: &str) -> GenResult<PointerValue<'ctx>> {
         self.entry_builder.build_alloca(ty, name).map_err(llvm_err)
+    }
+
+    /// The current function's one stack slot of this type and name, for a value that is built in memory and loaded
+    /// again before anything else is generated. Without sharing, every `return Result.Err(..)` has a slot as large as
+    /// the whole result, and an unoptimized frame grows with the square of a type's fields.
+    pub(super) fn scratch(&self, ty: BasicTypeEnum<'ctx>, name: &'static str) -> GenResult<PointerValue<'ctx>> {
+        let entry = self.entry_builder.get_insert_block().ok_or("a scratch slot needs a function")?;
+        let key = (entry, ty.as_type_ref() as usize, name);
+        if let Some(&slot) = self.scratch_slots.borrow().get(&key) {
+            return Ok(slot);
+        }
+        let slot = self.alloca(ty, name)?;
+        self.scratch_slots.borrow_mut().insert(key, slot);
+        Ok(slot)
     }
 
     /// `v`, or an undefined value of `ty` in unreachable code where the operand diverged.

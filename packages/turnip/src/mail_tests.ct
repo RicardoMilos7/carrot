@@ -1,0 +1,53 @@
+// Mail (TN19): the transports, the configuration, templates, and SMTP against `email`'s test server.
+
+use testing.TestClient
+
+use email
+
+use app.App
+use appconfig
+use mail.{Email, Mailer, SmtpSecurity, SmtpTransport}
+
+test "SMTP delivers to a server with blind copies only in the envelope" {
+    let mut server = email.TestServer.start()?
+    let transport = SmtpTransport.new("127.0.0.1", server.port, SmtpSecurity.Loopback)
+    let mail = Email.new("ada@example.com", "Hi").from("shop@example.com").text("x").bcc("boss@example.com")
+    transport.deliver(&mail).unwrap()
+    let got = server.finish()?
+    assert_eq(got.len(), 1)?
+    assert_eq(got[0].recipients.len(), 2)?
+    assert(!got[0].wire.contains("boss@example.com"), "{}", got[0].wire)?
+}
+
+test "bad addresses and header injection are refused" {
+    let mailer = Mailer.memory("a@b.test")
+    assert(mailer.send(&Email.new("x", "s")).is_err())?
+    assert(mailer.send(&Email.new("c@d.test", "s\r\nBcc: e@f.test")).is_err())?
+    for hostile in ["c@d.test\r\nBcc: e@f.test", "c@d.test\n", "Ana\r\nBcc: e@f.test <c@d.test>", "c@d.test\0"] {
+        assert(mailer.send(&Email.new(hostile, "s")).is_err())?
+        assert(mailer.send(&Email.new("c@d.test", "s").from(hostile)).is_err())?
+        assert(mailer.send(&Email.new("c@d.test", "s").reply_to(hostile)).is_err())?
+        assert(mailer.send(&Email.new("c@d.test", "s").cc(hostile)).is_err())?
+        assert(mailer.send(&Email.new("c@d.test", "s").bcc(hostile)).is_err())?
+        assert(mailer.send(&Email.new("c@d.test", hostile)).is_err())?
+    }
+    assert(mailer.sent().is_empty())?
+}
+
+test "the mail settings choose the transport and are checked at build" {
+    let smtp = App.new().set("mail.transport", "smtp").mail()
+    let failed = smtp.build()
+    assert(failed.is_err())?
+    assert(format("{}", failed.unwrap_err()).contains("mail.host"))?
+    let wrong = App.new().set("mail.transport", "pigeon").mail().build()
+    assert(format("{}", wrong.unwrap_err()).contains("pigeon"))?
+    let release = App.new().profile(turnip_profile()).mail().build()
+    let why = format("{}", release.unwrap_err())
+    assert(why.contains("mail.from") && why.contains("mail.transport"), "{}", why)?
+    let ok = TestClient.new(App.new().set("mail.from", "x@y.test").mail())
+    assert_eq(ok.resolve<Mailer>().unwrap().get().from.as_str(), "x@y.test")?
+}
+
+priv fn turnip_profile(): appconfig.Profile {
+    appconfig.Profile.Release
+}

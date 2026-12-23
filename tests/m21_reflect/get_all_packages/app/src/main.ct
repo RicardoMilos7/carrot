@@ -1,0 +1,18 @@
+//@ run
+//> show 404 409 429; 404 409 429;plain;;
+
+use lib.{Answers, answer}
+
+struct S: Answers {}
+
+S {
+    #[answer(404), answer(409)]
+    #[answer(429)]
+    fn show(&self) {}
+
+    fn plain(&self) {}
+}
+
+fn main() {
+    println(S.answers())
+}

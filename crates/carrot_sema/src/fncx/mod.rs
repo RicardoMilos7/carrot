@@ -133,6 +133,8 @@ struct FnCx<'a> {
     pub(super) ret_span: Option<Span>,
     /// The enclosing loops, innermost last (see `LoopScope`).
     loops: Vec<LoopScope>,
+    /// The `get_all` call a `for` is checking as its source (RFL18).
+    looped_query: Option<Span>,
     /// What `Self` means: the type of the enclosing method block.
     self_ty: Option<Ty>,
     /// The `self` parameter of the method being checked.
@@ -232,6 +234,7 @@ impl<'a> FnCx<'a> {
             ret,
             ret_span: None,
             loops: Vec::new(),
+            looped_query: None,
             self_ty,
             self_local: None,
             param_locals: Vec::new(),
@@ -715,6 +718,9 @@ impl<'a> FnCx<'a> {
     /// Checks a call argument for a parameter with the write-place mode its convention needs: the argument of a
     /// `mut` parameter may assign through an index, so its index expressions lower to `index_mut`.
     pub(super) fn expr_arg(&mut self, e: &ast::Expr, expect: Option<&Ty>, mutable: bool) -> tir::Expr {
+        if let ast::ExprKind::EachArg(each) = &e.kind {
+            return self.with_each_item(each, e.span, |cx| cx.expr_arg(&each.value, expect, mutable));
+        }
         let saved = self.write_place;
         self.write_place = mutable;
         let checked = self.expr(e, expect);

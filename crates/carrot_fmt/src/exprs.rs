@@ -334,7 +334,7 @@ impl Fmt<'_> {
                 parts.push(f.tok_doc());
                 parts.push(space());
             }
-            let value = value(f)?;
+            let value = if f.at(&TokenKind::For) { f.each_arg()? } else { value(f)? };
             hugs.push(value.hug);
             parts.push(value.doc);
             if f.at(&TokenKind::If) {
@@ -346,6 +346,29 @@ impl Fmt<'_> {
             Ok(concat(parts))
         })?;
         Ok(self.call_list(list, &hugs))
+    }
+
+    /// `for p in m.params { expr }`: one entry of an argument list that stands for one argument per item of a
+    /// reflection list (RFL25).
+    fn each_arg(&mut self) -> R<Ex> {
+        let kw = self.tok_doc();
+        let var = self.ident()?;
+        let in_kw = self.take(&TokenKind::In)?;
+        let iter = self.expr_r(Restriction::NoStructLiteral)?;
+        let open = self.open(&TokenKind::LBrace, true)?;
+        let value = self.expr()?;
+        let close = self.close(&TokenKind::RBrace)?;
+        let dangling = self.dangling(&close.lead, true);
+        let body = group(concat(vec![
+            open.text,
+            open.trail,
+            indent(concat(vec![Doc::Line, value.doc, dangling])),
+            Doc::Line,
+            close.text,
+        ]));
+        let doc =
+            concat(vec![kw, space(), var, space(), in_kw, space(), iter.doc, space(), open.lead, body, close.trail]);
+        Ok(Ex { hug: true, ..Ex::plain(doc) })
     }
 
     fn call_list(&mut self, list: Delimited, hugs: &[bool]) -> D {

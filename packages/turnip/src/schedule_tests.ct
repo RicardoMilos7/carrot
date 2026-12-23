@@ -1,0 +1,213 @@
+// Scheduling and events (TN19), with a manual clock: nothing here sleeps to make time pass.
+
+use std.channel.Channel
+use std.sync.Mutex
+use testing.TestClient
+
+use app.App
+use clock.Clock
+use container.Service
+use errors.Error
+use events.{Events, on_event}
+use schedule.{Schedule, Scheduler, scheduled}
+
+priv struct Log {
+    lines: Mutex<List<String>>,
+}
+
+unsafe Log : Send {}
+unsafe Log : Sync {}
+
+Log {
+    fn new(): Log {
+        Log { lines: Mutex.new(List<String>.new()) }
+    }
+
+    fn add(&self, line: str) {
+        let line = line.to_string()
+        self.lines.lock(|l| { l.push(line) })
+    }
+
+    fn all(&self): String {
+        self.lines.lock(|l|: String { l.join(",") })
+    }
+}
+
+priv struct Jobs : Service {
+    log: Shared<Log>,
+}
+
+Jobs {
+    #[scheduled(every_seconds: 60)]
+    fn minute(&self) {
+        self.log.get().add("minute")
+    }
+
+    #[scheduled(cron: "0 3 * * *")]
+    fn nightly(&self): Result<(), Error> {
+        self.log.get().add("nightly")
+        Result.Err(Error.internal("disk full"))
+    }
+}
+
+test "scheduled methods of a service run when the injected clock says so, and errors are not fatal" {
+    let clock = Clock.manual(0)
+    let app = App.new().provide(Log.new()).provide(clock.clone()).service<Jobs>()
+    let client = TestClient.new(app)
+    let log = client.resolve<Log>().unwrap()
+    let scheduler = client.resolve<Scheduler>().unwrap()
+    assert_eq(scheduler.get().len(), 2)?
+    assert_eq(client.run_scheduled(), 0)?
+    clock.advance(59999)
+    assert_eq(client.run_scheduled(), 0)?
+    clock.advance(1)
+    assert_eq(client.run_scheduled(), 1)?
+    // A long gap is one run, not one per missed period.
+    clock.advance(600000)
+    assert_eq(client.run_scheduled(), 1)?
+    assert_eq(log.get().all().as_str(), "minute,minute")?
+    clock.advance(3 * 3600 * 1000)
+    assert_eq(client.run_scheduled(), 2)?
+    assert_eq(scheduler.get().failures("Jobs.nightly"), 1)?
+    assert_eq(scheduler.get().runs("Jobs.nightly"), 1)?
+    assert_eq(scheduler.get().next_run("Jobs.nightly"), Option.Some(27 * 3600 * 1000))?
+}
+
+test "a cron expression is read in its time zone, and jitter delays without drifting" {
+    // 1970-01-01 in Tokyo is UTC+9, so 03:00 there is 18:00 UTC.
+    let scheduler = Scheduler.new(Clock.manual(0))
+    scheduler.add("tokyo", Schedule.cron("0 3 * * *").in_zone("Asia/Tokyo"), || { Result.Ok(()) }).unwrap()
+    assert_eq(scheduler.next_run("tokyo"), Option.Some(18 * 3600 * 1000))?
+    let jittered = Scheduler.new(Clock.manual(0))
+    jittered
+        .add("j", Schedule.every(Duration.from_secs(10)).jitter(Duration.from_secs(2)), || { Result.Ok(()) })
+        .unwrap()
+    let first = jittered.next_run("j").unwrap()
+    assert(first >= 10000 && first <= 12000, "{}", first)?
+    assert(scheduler.add("z", Schedule.cron("* * * * *").in_zone("Mars/Base"), || { Result.Ok(()) }).is_err())?
+}
+
+test "a run that is still going is skipped unless overlap is allowed, and stop waits for it" {
+    let clock = Clock.manual(0)
+    let gate = Channel<u8>.bounded(4)
+    let scheduler = Shared.new(Scheduler.new(clock.clone()))
+    let held = gate.clone()
+    scheduler
+        .get()
+        .add("slow", Schedule.every(Duration.from_secs(1)), || {
+            let _ = held.recv()
+            Result.Ok(())
+        })
+        .unwrap()
+    clock.advance(1000)
+    assert_eq(scheduler.get().tick(), 1)?
+    clock.advance(1000)
+    assert_eq(scheduler.get().tick(), 0)?
+    assert_eq(scheduler.get().skipped("slow"), 1)?
+    gate.send(1).unwrap()
+    scheduler.get().stop(Duration.from_secs(10))
+    assert_eq(scheduler.get().runs("slow"), 1)?
+}
+
+priv struct Signup : Clone, Serialize, Deserialize {
+    name: String,
+}
+
+priv struct Listeners : Service {
+    log: Shared<Log>,
+}
+
+Listeners {
+    #[on_event]
+    fn first(&self, event: &Signup) {
+        self.log.get().add(format("now {}", event.name).as_str())
+    }
+
+    #[on_event(queued: true)]
+    fn later(&self, event: &Signup): Result<(), Error> {
+        self.log.get().add(format("later {}", event.name).as_str())
+        Result.Ok(())
+    }
+}
+
+test "an emitted event reaches its listeners now or through the queue" {
+    let app = App.new().provide(Log.new()).service<Listeners>()
+    let client = TestClient.new(app)
+    let log = client.resolve<Log>().unwrap()
+    let events = client.resolve<Events>().unwrap()
+    events.get().emit(Signup { name: "ada".to_string() })?
+    assert_eq(log.get().all().as_str(), "now ada")?
+    assert_eq(client.work_jobs(), 1)?
+    assert_eq(log.get().all().as_str(), "now ada,later ada")?
+    events.get().expect_emitted<Signup>(|e| e.name.as_str() == "ada")
+    // Another type has no listeners.
+    events.get().emit<u8>(1)?
+}
+
+test "a failing listener does not stop the others and the error reaches the caller" {
+    let events = Events.new()
+    let seen = Shared.new(Log.new())
+    let kept = seen.clone()
+    events.on<u8>(|_n: &u8|: Result<(), String> { Result.Err("first".to_string()) })
+    events.on<u8>(|_n: &u8|: Result<(), String> {
+        kept.get().add("second")
+        Result.Ok(())
+    })
+    let failed = events.emit<u8>(1)
+    assert_eq(failed.unwrap_err().cause, Option.Some("first".to_string()))?
+    assert_eq(seen.get().all().as_str(), "second")?
+}
+
+// The minutes after `from_ms` at which `expression` runs in the next `hours` hours, ticking once a minute.
+priv fn runs(expression: str, from_ms: i64, hours: i64): String {
+    let clock = Clock.manual(from_ms)
+    let scheduler = Scheduler.new(clock.clone())
+    scheduler.add("x", Schedule.cron(expression).in_zone("Europe/Madrid"), || { Result.Ok(()) }).unwrap()
+    let mut out = List<String>.new()
+    for minute in 1..hours * 60 + 1 {
+        clock.advance(60000)
+        if scheduler.run_due() > 0 {
+            out.push(format("{}", minute))
+        }
+    }
+    out.join(",")
+}
+
+// 00:00 UTC on 2027-03-28, when Madrid's clocks go from 02:00 to 03:00 at 01:00 UTC.
+priv const SPRING: i64 = 1806192000000
+
+// 00:00 UTC on 2027-10-31, when Madrid's clocks go from 03:00 back to 02:00 at 01:00 UTC.
+priv const AUTUMN: i64 = 1824940800000
+
+test "a time the clocks skip runs once, right after the gap" {
+    assert_eq(runs("30 2 * * *", SPRING, 3).as_str(), "60")?
+    assert_eq(runs("0,30 2 * * *", SPRING, 3).as_str(), "60")?
+    // The next day it is at its own time again: 02:30 is 00:30 UTC.
+    assert_eq(runs("30 2 * * *", SPRING, 30).as_str(), "60,1470")?
+    // Through every hour, nothing is added for the hour that does not happen.
+    assert_eq(runs("0 * * * *", SPRING, 3).as_str(), "60,120,180")?
+}
+
+test "a time the clocks repeat runs once" {
+    assert_eq(runs("30 2 * * *", AUTUMN, 4).as_str(), "30")?
+    assert_eq(runs("30 2,3 * * *", AUTUMN, 4).as_str(), "30,150")?
+    // Through every hour, both passes of the repeated one are hours of their own.
+    assert_eq(runs("0 * * * *", AUTUMN, 3).as_str(), "60,120,180")?
+}
+
+test "a clock stepped back stops neither a period nor an hourly expression" {
+    let clock = Clock.manual(1000000000)
+    let scheduler = Scheduler.new(clock.clone())
+    scheduler.add("every", Schedule.every(Duration.from_secs(10)), || { Result.Ok(()) }).unwrap()
+    scheduler.add("often", Schedule.cron("* * * * *"), || { Result.Ok(()) }).unwrap()
+    clock.advance(60000)
+    assert_eq(scheduler.run_due(), 2)?
+    clock.advance(-3600000)
+    let _ = scheduler.run_due()
+    for _ in 0..10 {
+        clock.advance(60000)
+        let _ = scheduler.run_due()
+    }
+    assert_eq(scheduler.runs("every"), 11)?
+    assert(scheduler.runs("often") >= 10, "{}", scheduler.runs("often"))?
+}

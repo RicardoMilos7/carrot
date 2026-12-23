@@ -1,0 +1,352 @@
+// Turns a `Schema` into JSON Schema (draft 2020-12, as OpenAPI 3.1 uses it), with each named type once under
+// `components.schemas`, and writes the JSON of the document.
+
+use errors.json_string
+use shapes.{Schema, SchemaKind}
+
+// Writes JSON text; the caller keeps the nesting right.
+struct JsonWriter {
+    priv out: String,
+    priv fresh: bool,
+}
+
+JsonWriter {
+    fn new(): JsonWriter {
+        JsonWriter { out: String.new(), fresh: true }
+    }
+
+    fn finish(self): String {
+        self.out
+    }
+
+    priv fn separate(&mut self) {
+        if !self.fresh {
+            self.out.push(',')
+        }
+        self.fresh = false
+    }
+
+    fn open_object(&mut self) {
+        self.separate()
+        self.out.push('{')
+        self.fresh = true
+    }
+
+    fn close_object(&mut self) {
+        self.out.push('}')
+        self.fresh = false
+    }
+
+    fn open_array(&mut self) {
+        self.separate()
+        self.out.push('[')
+        self.fresh = true
+    }
+
+    fn close_array(&mut self) {
+        self.out.push(']')
+        self.fresh = false
+    }
+
+    // The name of a member; its value comes next.
+    fn key(&mut self, name: str) {
+        self.separate()
+        json_string(&mut self.out, name)
+        self.out.push(':')
+        self.fresh = true
+    }
+
+    fn string(&mut self, text: str) {
+        self.separate()
+        json_string(&mut self.out, text)
+    }
+
+    fn field_string(&mut self, name: str, text: str) {
+        self.key(name)
+        self.string(text)
+    }
+
+    // A value already written as JSON.
+    fn raw(&mut self, text: str) {
+        self.separate()
+        self.out.push_str(text)
+    }
+}
+
+// The named schemas of a document, in the order their first use was met.
+struct Components {
+    names: List<String>,
+    paths: List<String>,
+    bodies: List<String>,
+    // The named types being written, so that a recursive reference finds the name.
+    priv open: List<(String, String)>,
+}
+
+Components {
+    fn new(): Components {
+        Components {
+            names: List<String>.new(),
+            paths: List<String>.new(),
+            bodies: List<String>.new(),
+            open: List<(String, String)>.new(),
+        }
+    }
+
+    fn write(&self, out: &mut JsonWriter) {
+        for i in 0..self.names.len() {
+            if self.bodies[i].len() > 0 {
+                out.key(self.names[i].as_str())
+                out.raw(self.bodies[i].as_str())
+            }
+        }
+    }
+
+    // `Problem` is the document's own.
+    priv fn taken(&self, name: &String): bool {
+        self.names.contains(name) || name.as_str() == "Problem"
+    }
+
+    priv fn free_name(&self, base: str): String {
+        let mut clean = String.new()
+        for c in base.chars() {
+            clean.push(if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        }
+        let mut name = clean.clone()
+        let mut n = 1
+        while self.taken(&name) {
+            n += 1
+            name = format("{}_{}", clean, n)
+        }
+        name
+    }
+
+    // The component name of `schema`, writing it when it is new. A type whose request and response shapes differ
+    // gets a second component.
+    priv fn name_of(&mut self, schema: &Schema): String {
+        if schema.recursive {
+            for (path, name) in self.open.iter() {
+                if path.as_str() == schema.path.as_str() {
+                    return name.clone()
+                }
+            }
+        }
+        let mut known = String.new()
+        for i in 0..self.paths.len() {
+            if self.paths[i].as_str() == schema.path.as_str() {
+                known = self.names[i].clone()
+                break
+            }
+        }
+        if known.len() > 0 {
+            let body = self.render(schema, known)
+            for i in 0..self.names.len() {
+                if self.paths[i].as_str() == schema.path.as_str() && self.bodies[i] == body.as_str() {
+                    return self.names[i].clone()
+                }
+            }
+        }
+        let name = self.free_name(schema.type_name.as_str())
+        let at = self.names.len()
+        self.names.push(name.clone())
+        self.paths.push(schema.path.clone())
+        self.bodies.push(String.new())
+        let body = self.render(schema, name.clone())
+        self.bodies[at] = body
+        name
+    }
+
+    priv fn render(&mut self, schema: &Schema, name: String): String {
+        self.open.push((schema.path.clone(), name))
+        let mut out = JsonWriter.new()
+        write_body(&mut out, self, schema, false)
+        let _ = self.open.pop()
+        out.finish()
+    }
+}
+
+// The schema at a place of use: a reference for a named type, with what the field adds, and `null` when nullable.
+fn write_schema(out: &mut JsonWriter, components: &mut Components, schema: &Schema) {
+    if schema.path.len() > 0 {
+        let name = components.name_of(schema)
+        let reference = format("#/components/schemas/{}", name)
+        out.open_object()
+        if schema.nullable {
+            out.key("anyOf")
+            out.open_array()
+            out.open_object()
+            out.field_string("$ref", reference.as_str())
+            out.close_object()
+            out.raw("{{\"type\":\"null\"}}")
+            out.close_array()
+        } else {
+            out.field_string("$ref", reference.as_str())
+        }
+        if schema.description.len() > 0 {
+            out.field_string("description", schema.description.as_str())
+        }
+        out.close_object()
+    } else if schema.nullable && schema.variants.len() > 0 {
+        out.open_object()
+        out.key("anyOf")
+        out.open_array()
+        write_body(out, components, schema, false)
+        out.raw("{{\"type\":\"null\"}}")
+        out.close_array()
+        out.close_object()
+    } else {
+        write_body(out, components, schema, schema.nullable)
+    }
+}
+
+priv fn has_keyword(schema: &Schema, name: str): bool {
+    for (keyword, _) in schema.keywords.iter() {
+        if keyword.as_str() == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn type_of(kind: SchemaKind): str {
+    match kind {
+        SchemaKind.Boolean => "boolean",
+        SchemaKind.Integer => "integer",
+        SchemaKind.Number => "number",
+        SchemaKind.String | SchemaKind.Binary => "string",
+        SchemaKind.Array => "array",
+        SchemaKind.Object => "object",
+        SchemaKind.Null => "null",
+        SchemaKind.Any => "",
+    }
+}
+
+priv fn write_body(out: &mut JsonWriter, components: &mut Components, schema: &Schema, nullable: bool) {
+    out.open_object()
+    let kind = type_of(schema.kind)
+    if kind.len() > 0 {
+        if nullable && kind != "null" {
+            out.key("type")
+            out.open_array()
+            out.string(kind)
+            out.string("null")
+            out.close_array()
+        } else {
+            out.field_string("type", kind)
+        }
+    }
+    let format_name = schema.format.as_str()
+    if schema.kind == SchemaKind.Integer {
+        match format_name {
+            "i8" | "i16" | "i32" => out.field_string("format", "int32"),
+            "i64" | "isize" => out.field_string("format", "int64"),
+            "u8" | "u16" => out.field_string("format", "int32"),
+            "u32" | "u64" | "usize" => out.field_string("format", "int64"),
+            else => {}
+        }
+        if format_name.starts_with("u") && !has_keyword(schema, "minimum") {
+            out.key("minimum")
+            out.raw("0")
+        }
+    } else if schema.kind == SchemaKind.Number {
+        match format_name {
+            "f32" => out.field_string("format", "float"),
+            "f64" => out.field_string("format", "double"),
+            else => {}
+        }
+    } else if schema.kind == SchemaKind.Binary {
+        out.field_string("format", "binary")
+    } else if format_name.len() > 0 {
+        out.field_string("format", format_name)
+    }
+    if schema.description.len() > 0 && schema.path.len() == 0 {
+        out.field_string("description", schema.description.as_str())
+    }
+    if schema.values.len() > 0 {
+        out.key("enum")
+        out.open_array()
+        for value in schema.values.iter() {
+            out.string(value.as_str())
+        }
+        if nullable {
+            out.raw("null")
+        }
+        out.close_array()
+    }
+    if schema.patterns.len() > 0 {
+        out.field_string("pattern", schema.patterns[0].as_str())
+    }
+    for (name, value) in schema.keywords.iter() {
+        out.key(name.as_str())
+        out.raw(value.as_str())
+    }
+    if schema.items.len() > 0 {
+        out.key("items")
+        write_schema(out, components, &schema.items[0])
+    }
+    if schema.prefix.len() > 0 {
+        out.key("prefixItems")
+        out.open_array()
+        for item in schema.prefix.iter() {
+            write_schema(out, components, &item)
+        }
+        out.close_array()
+    }
+    if schema.fields.len() > 0 {
+        out.key("properties")
+        out.open_object()
+        for (name, field) in schema.fields.iter() {
+            out.key(name.as_str())
+            write_schema(out, components, &field)
+        }
+        out.close_object()
+    }
+    if schema.required.len() > 0 {
+        out.key("required")
+        out.open_array()
+        for name in schema.required.iter() {
+            out.string(name.as_str())
+        }
+        out.close_array()
+    }
+    if schema.additional.len() > 0 {
+        out.key("additionalProperties")
+        write_schema(out, components, &schema.additional[0])
+    }
+    if schema.variants.len() > 0 {
+        out.key("oneOf")
+        out.open_array()
+        for variant in schema.variants.iter() {
+            write_schema(out, components, &variant)
+        }
+        out.close_array()
+    }
+    out.close_object()
+}
+
+// The reason phrase of a status, for a response's description.
+fn status_text(status: u16): str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        else => "Response",
+    }
+}

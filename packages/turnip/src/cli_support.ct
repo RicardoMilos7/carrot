@@ -1,0 +1,449 @@
+// The part of the `turnip` command line (TN21) that runs inside the application.
+//
+// `turnip routes`, `openapi`, `config`, and `migrate` build the application and run it with `TURNIP_CLI` set to the
+// command. `App.run` then writes its answer to standard output, between two marker lines, and returns without
+// listening or running the `on_start` hooks. The variable is read once, from the process environment only: never from
+// `.env`, a configuration file, or a request, so nothing a client sends can reach this mode.
+
+use std.env
+
+use config.{ConfigNode, ConfigValue}
+use db.{Connection, DbError, Dialect, run_migrate_cli}
+
+use app.{App, StartError}
+use app_state.AppState
+use appconfig.{AppConfig, env_name}
+use auth.Access
+use csrf.CsrfExempt
+use layers.LayerCell
+use multipart.MultipartLimits
+use openapi.ApiInfo
+use redact
+use request.Request
+use response.push_json_string
+use route_meta.RouteDef
+
+priv const COMMAND_VARIABLE: str = "TURNIP_CLI"
+
+priv const ARGS_VARIABLE: str = "TURNIP_CLI_ARGS"
+
+priv const BEGIN_MARK: str = "--turnip-cli-answer--"
+
+priv const END_MARK: str = "--turnip-cli-end--"
+
+/// How `turnip migrate` reaches the database. Provide one to the application; the command then runs `db`'s migration
+/// commands (`up`, `down`, `status`, `reset`, `verify`, `schema`) over a connection from `connect`.
+///
+/// ```
+/// use db.{Connection, DbError, Dialect}
+/// fn wire<C: Connection>(connect: Fn(): Result<C, DbError>): turnip.App {
+///     turnip.App.new().provide(turnip.Migrations.new(Dialect.Sqlite, connect))
+/// }
+/// ```
+struct Migrations {
+    priv command: Fn(&List<String>): Result<String, String>,
+}
+
+// Only the command line runs a migration, on the main task.
+unsafe Migrations : Send {}
+unsafe Migrations : Sync {}
+
+Migrations {
+    /// Migrations of a `dialect` database; `connect` is called once for each command.
+    ///
+    /// ```
+    /// use db.{Connection, DbError, Dialect}
+    /// fn of<C: Connection>(connect: Fn(): Result<C, DbError>): turnip.Migrations {
+    ///     turnip.Migrations.new(Dialect.Postgres, connect)
+    /// }
+    /// ```
+    fn new<C: Connection>(dialect: Dialect, connect: Fn(): Result<C, DbError>): Migrations {
+        Migrations {
+            command: |args: &List<String>|: Result<String, String> {
+                let mut conn = match connect() {
+                    Result.Ok(found) => found,
+                    Result.Err(e) => return Result.Err(format("cannot connect to the database: {}", e)),
+                }
+                match run_migrate_cli(args.as_slice(), &mut conn, dialect) {
+                    Result.Ok(text) => Result.Ok(text),
+                    Result.Err(e) => Result.Err(format("{}", e)),
+                }
+            },
+        }
+    }
+}
+
+// The command the process was started with, when the `turnip` command line started it.
+priv fn requested(): Option<String> {
+    match env.get(COMMAND_VARIABLE) {
+        Option.Some(command) => if command.len() > 0 { Option.Some(command) } else { Option.None }
+        Option.None => Option.None,
+    }
+}
+
+// Answers `command` on standard output instead of serving.
+priv fn answer(app: App, command: str): Result<()> {
+    let text = match command {
+        "routes" => routes_of(app)?,
+        "openapi" => openapi_of(app)?,
+        "config" => config_of(app),
+        "migrate" => migrate_of(app)?,
+        else => return Result.Err(
+            failure(format("`{}` is not a command `App.run` answers (the variable {})", command, COMMAND_VARIABLE)),
+        ),
+    }
+    println("{}", BEGIN_MARK)
+    println("{}", text)
+    println("{}", END_MARK)
+    Result.Ok(())
+}
+
+priv fn failure(message: String): StartError {
+    StartError { message }
+}
+
+// `main.Users` as `Users`, and `turnip.layers.Timeout<A>` as `Timeout`.
+priv fn short_name(name: str): String {
+    let end = name.find('<') orelse name.len()
+    let head = name[0..end]
+    let start = match head.rfind('.') {
+        Option.Some(at) => at + 1,
+        Option.None => 0,
+    }
+    head[start..head.len()].to_string()
+}
+
+priv fn push_strings(out: &mut String, items: &List<String>) {
+    out.push('[')
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(',')
+        }
+        push_json_string(out, items[i].as_str())
+    }
+    out.push(']')
+}
+
+priv fn guards_of(def: &RouteDef): List<String> {
+    let mut out = List<String>.new()
+    if let Option.Some(access) = def.meta.facts.get<Access>() {
+        if access.required {
+            out.push("authenticated".to_string())
+        }
+        if access.any_role.len() > 0 {
+            out.push(format("roles({})", access.any_role.join(", ")))
+        }
+        if let Option.Some(need) = access.needs {
+            out.push(format("can({})", need))
+        }
+    }
+    if def.meta.facts.contains<CsrfExempt>() {
+        out.push("csrf-exempt".to_string())
+    }
+    out
+}
+
+priv fn layer_names(layers: &List<Shared<LayerCell>>, from: usize): List<String> {
+    let mut out = List<String>.new()
+    for i in from..layers.len() {
+        out.push(short_name(layers[i].get().name.as_str()))
+    }
+    out
+}
+
+priv fn routes_of(app: App): Result<String> {
+    let handler = app.build()?
+    let state: &AppState = handler.state.get()
+    let shared = state.layers.len()
+    let mut out = "{{\"app_layers\":".to_string()
+    push_strings(&mut out, &layer_names(&state.layers, 0))
+    out.push_str(",\"routes\":[")
+    for i in 0..state.routes.len() {
+        let def = &state.routes[i].def
+        if i > 0 {
+            out.push(',')
+        }
+        out.push_str("{{\"method\":")
+        push_json_string(&mut out, def.method.to_text().as_str())
+        out.push_str(",\"path\":")
+        push_json_string(&mut out, def.pattern.as_str())
+        out.push_str(",\"handler\":")
+        let handler_name = if def.controller.len() > 0 {
+            format("{}.{}", short_name(def.controller.as_str()), def.handler_name)
+        } else {
+            def.handler_name.clone()
+        }
+        push_json_string(&mut out, handler_name.as_str())
+        out.push_str(",\"name\":")
+        let name = if def.name.starts_with("handler of ") { "" } else { def.name.as_str() }
+        push_json_string(&mut out, name)
+        out.push_str(",\"host\":")
+        let host = def.host.clone() orelse String.new()
+        push_json_string(&mut out, host.as_str())
+        out.push_str(",\"guards\":")
+        push_strings(&mut out, &guards_of(def))
+        out.push_str(",\"layers\":")
+        // Every route's list starts with the application's layers.
+        let from = if def.layers.len() >= shared { shared } else { 0 }
+        push_strings(&mut out, &layer_names(&def.layers, from))
+        out.push('}')
+    }
+    out.push_str("]}}")
+    close(state)
+    Result.Ok(out)
+}
+
+// Ends the task of the request log, so the process can exit.
+priv fn close(state: &AppState) {
+    if let Option.Some(sink) = state.log_sink.clone() {
+        sink.shutdown()
+    }
+}
+
+priv fn openapi_of(app: App): Result<String> {
+    let mut app = app
+    let info = match mem.replace(&mut app.api, Option.None) {
+        Option.Some(found) => found,
+        Option.None => {
+            eprintln("turnip: the application does not call `App.openapi`; describing it as \"API\" 0.1.0")
+            ApiInfo.new("API", "0.1.0")
+        }
+    }
+    let path = info.path.clone()
+    app.api = Option.Some(info)
+    let handler = app.build()?
+    let state: &AppState = handler.state.get()
+    for route in state.routes.iter() {
+        if route.def.pattern == path && route.def.method == http.Method.Get {
+            let request = Request.test("GET", path.as_str(), [])
+            // The endpoint itself: the layers (a sign-in, say) are not part of the document.
+            let response = match route.chain {
+                Option.Some(chain) => chain.get().endpoint.run(&request),
+                Option.None => route.def.endpoint.run(&request),
+            }
+            let text = String.from_utf8(response.body_view().to_list())
+            close(state)
+            return match text {
+                Result.Ok(document) => Result.Ok(document),
+                Result.Err(_) => Result.Err(failure("the OpenAPI document is not text".to_string())),
+            }
+        }
+    }
+    close(state)
+    Result.Err(failure("the application has no OpenAPI route".to_string()))
+}
+
+priv fn migrate_of(app: App): Result<String> {
+    let mut config = AppConfig.load(app.dir.as_str(), app.profile)
+    for (key, value) in app.overrides.iter() {
+        config.set(key.as_str(), value.as_str())
+    }
+    let problems = config.take_problems()
+    if problems.len() > 0 {
+        return Result.Err(failure(problems.join("\n")))
+    }
+    // Only the container: no routes and no eager services, so a migration does not need them to work.
+    let mut resolver = container.Resolver.new(Shared<AppConfig>.new(config))
+    for setup in app.setups.iter() {
+        setup(&mut resolver)
+    }
+    for replace in app.replacements.iter() {
+        replace(&mut resolver)
+    }
+    let Option.Some(found) = resolver.resolve<Migrations>("turnip migrate") else {
+        let mut why = resolver.problems.join("\n")
+        if why.len() == 0 {
+            why = "the application provides no `turnip.Migrations`: add `.provide(Migrations.new(dialect, connect))`".to_string()
+        }
+        return Result.Err(failure(why))
+    }
+    let mut args = List<String>.new()
+    let given = env.get(ARGS_VARIABLE) orelse String.new()
+    for line in given.split("\n") {
+        if line.len() > 0 {
+            args.push(line.to_string())
+        }
+    }
+    match (found.get().command)(&args) {
+        Result.Ok(text) => Result.Ok(text),
+        Result.Err(why) => Result.Err(failure(why)),
+    }
+}
+
+// The settings every application has, with what applies when nothing sets them.
+priv fn core_settings(): List<(String, String)> {
+    let limits = MultipartLimits.new()
+    let mut out = List<(String, String)>.new()
+    out.push(("server.host".to_string(), "127.0.0.1".to_string()))
+    out.push(("server.port".to_string(), "8080".to_string()))
+    out.push(("server.max_body_bytes".to_string(), "1048576".to_string()))
+    out.push(("server.max_connections".to_string(), "10000".to_string()))
+    out.push(("server.max_requests_per_connection".to_string(), "1000000".to_string()))
+    out.push(("router.trailing_slash".to_string(), "strict".to_string()))
+    out.push(("multipart.max_part_bytes".to_string(), format("{}", limits.max_part)))
+    out.push(("multipart.max_memory_bytes".to_string(), format("{}", limits.max_memory)))
+    out.push(("multipart.max_parts".to_string(), format("{}", limits.max_parts)))
+    out.push(("health.enabled".to_string(), "true".to_string()))
+    out
+}
+
+priv const OPTIONAL_KEYS: [str; 10] = [
+    "server.header_timeout_ms",
+    "server.idle_timeout_ms",
+    "server.write_timeout_ms",
+    "server.body_timeout_ms",
+    "server.drain_timeout_ms",
+    "server.tls.cert",
+    "server.tls.key",
+    "server.http2",
+    "server.trusted_proxies",
+    "app.profile",
+]
+
+priv fn add_key(keys: &mut List<String>, key: str) {
+    let key = key.to_string()
+    if !keys.contains(&key) {
+        keys.push(key)
+    }
+}
+
+priv fn tree_keys(keys: &mut List<String>, node: &ConfigNode, prefix: str) {
+    match node.value {
+        ConfigValue.Table(entries) => {
+            for (name, child) in entries.iter() {
+                let dotted = if prefix.len() == 0 { name.clone() } else { format("{}.{}", prefix, name) }
+                tree_keys(&mut *keys, &child, dotted.as_str())
+            }
+        }
+        _ => add_key(keys, prefix),
+    }
+}
+
+// `TURNIP_MAIL__FROM` as `mail.from`.
+priv fn key_of_variable(name: str): Option<String> {
+    if !name.starts_with("TURNIP_") || name == COMMAND_VARIABLE || name == ARGS_VARIABLE || name == "TURNIP_PROFILE" {
+        return Option.None
+    }
+    Option.Some(name[7..name.len()].to_lowercase().replace("__", "."))
+}
+
+priv fn config_of(app: App): String {
+    let mut config = AppConfig.load(app.dir.as_str(), app.profile)
+    for (key, value) in app.overrides.iter() {
+        config.set(key.as_str(), value.as_str())
+    }
+    let problems = config.take_problems()
+    let defaults = core_settings()
+    let mut keys = List<String>.new()
+    for (key, _) in defaults.iter() {
+        add_key(&mut keys, key.as_str())
+    }
+    for key in OPTIONAL_KEYS {
+        add_key(&mut keys, key)
+    }
+    tree_keys(&mut keys, &config.tree.root, "")
+    for (name, _) in config.dotenv.iter() {
+        if let Option.Some(key) = key_of_variable(name.as_str()) {
+            add_key(&mut keys, key.as_str())
+        }
+    }
+    for (key, _) in config.code.iter() {
+        add_key(&mut keys, key.as_str())
+    }
+    keys.sort()
+
+    let mut out = "{{\"profile\":".to_string()
+    push_json_string(&mut out, config.profile.name())
+    out.push_str(",\"problems\":")
+    push_strings(&mut out, &problems)
+    out.push_str(",\"settings\":[")
+    let mut first = true
+    for key in keys.iter() {
+        let Option.Some((value, source)) = setting(&config, key.as_str(), &defaults) else {
+            continue
+        }
+        if !first {
+            out.push(',')
+        }
+        first = false
+        out.push_str("{{\"key\":")
+        push_json_string(&mut out, key.as_str())
+        out.push_str(",\"value\":")
+        push_json_string(&mut out, redact.shown(key.as_str(), value.as_str()).as_str())
+        out.push_str(",\"source\":")
+        push_json_string(&mut out, source.as_str())
+        out.push('}')
+    }
+    out.push_str("]}}")
+    out
+}
+
+// The value in effect and where it comes from, in the order of `AppConfig.get`.
+priv fn setting(config: &AppConfig, key: str, defaults: &List<(String, String)>): Option<(String, String)> {
+    let mut in_code: Option<String> = Option.None
+    for (name, value) in config.code.iter() {
+        if name.as_str() == key {
+            in_code = Option.Some(value.clone())
+        }
+    }
+    if let Option.Some(value) = in_code {
+        return Option.Some((value, "code".to_string()))
+    }
+    let variable = env_name(key)
+    if let Option.Some(value) = env.get(variable.as_str()) {
+        return Option.Some((value, format("env {}", variable)))
+    }
+    for (name, value) in config.dotenv.iter() {
+        if name == variable {
+            return Option.Some((value.clone(), ".env".to_string()))
+        }
+    }
+    if let Option.Some(value) = config.tree.get_str(key) {
+        let mut source = "file".to_string()
+        if let Option.Some(node) = config.tree.get(key) {
+            if let Option.Some(file) = node.origin.file {
+                source = file_name(file.as_str())
+            }
+        }
+        return Option.Some((value, source))
+    }
+    for (name, value) in defaults.iter() {
+        if name.as_str() == key {
+            return Option.Some((value.clone(), "default".to_string()))
+        }
+    }
+    Option.None
+}
+
+priv fn file_name(path: str): String {
+    let mut start: usize = 0
+    for i in 0..path.len() {
+        let byte = path.as_bytes()[i]
+        if byte == 47 || byte == 92 {
+            start = i + 1
+        }
+    }
+    path[start..path.len()].to_string()
+}
+
+test "secrets and URL passwords are masked" {
+    assert_eq(redact.shown("app.secret_key", "abc").as_str(), "********")?
+    assert_eq(redact.shown("mail.password", "p").as_str(), "********")?
+    assert_eq(redact.shown("server.tls.key", "certs/key.pem").as_str(), "certs/key.pem")?
+    assert_eq(
+        redact.shown("database.url", "postgres://ana:pw@db:5432/x").as_str(),
+        "postgres://ana:********@db:5432/x",
+    )?
+    assert_eq(redact.shown("database.url", "postgres://db/x").as_str(), "postgres://db/x")?
+    assert_eq(redact.shown("app.name", "monkey").as_str(), "monkey")?
+}
+
+test "the effective settings name their sources" {
+    let mut config = AppConfig.empty()
+    config.set("server.port", "9")
+    let defaults = core_settings()
+    assert_eq(setting(&config, "server.port", &defaults), Option.Some(("9".to_string(), "code".to_string())))?
+    let host = ("127.0.0.1".to_string(), "default".to_string())
+    assert_eq(setting(&config, "server.host", &defaults), Option.Some(host))?
+    assert_eq(setting(&config, "mail.from", &defaults), Option.None)?
+}

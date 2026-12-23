@@ -1,0 +1,98 @@
+// A JSON CRUD API over SQLite: migrations, an injected repository, validation, paging, sorting, `ETag`s, and OpenAPI.
+// Run it from this folder (`carrot run .`), then open http://127.0.0.1:8080/docs.
+
+use db
+use sqlite
+use turnip.{ApiInfo, App, ETag, TestClient}
+
+use todos.{Todo, TodoInput, TodoRepo, Todos, migrations}
+
+fn connector(url: str): Result<sqlite.Options, String> {
+    Result.Ok(sqlite.Options.new(url))
+}
+
+/// The application. `database.url` comes from `turnip.toml`, `TURNIP_DATABASE__URL`, or `set`.
+fn app(): App {
+    App
+        .new()
+        .layer(ETag {})
+        .database<sqlite.Options>(db.Dialect.Sqlite, connector)
+        .migrate(migrations())
+        .service<TodoRepo>()
+        .controller<Todos>()
+        .openapi(ApiInfo.new("Todo API", "1.0.0").describe("A small to-do list."))
+}
+
+fn main(): Result<()> {
+    app().run()
+}
+
+// Each test runs in its own empty directory, so each has its own database file.
+fn client(): TestClient {
+    TestClient.new(app().set("database.url", "test.db"))
+}
+
+fn add(client: &TestClient, title: str): Todo {
+    let input = TodoInput { title: title.to_string(), done: Option.None }
+    client.post("/api/todos").json(&input).send().expect_status(201).json<Todo>()
+}
+
+test "create, read, replace, and delete" {
+    let client = client()
+    let todo = add(&client, "write docs")
+    assert_eq(todo.version, 1)?
+    let found = client.get("/api/todos/1").send().expect_status(200).expect_contains("write docs")
+    let tag = (found.header("ETag") orelse "").to_string()
+    let _ = client.get("/api/todos/1").header("If-None-Match", tag.as_str()).send().expect_status(304)
+    let input = TodoInput { title: "write more docs".to_string(), done: Option.Some(true) }
+    let _ = client
+        .put("/api/todos/1")
+        .header("If-Match", tag.as_str())
+        .json(&input)
+        .send()
+        .expect_status(200)
+        .expect_contains("\"version\":2")
+    let _ = client.delete("/api/todos/1").send().expect_status(204)
+    let _ = client.get("/api/todos/1").send().expect_status(404)
+}
+
+test "a stale or missing ETag changes nothing" {
+    let client = client()
+    let _ = add(&client, "one")
+    let input = TodoInput { title: "two".to_string(), done: Option.None }
+    let _ = client.put("/api/todos/1").json(&input).send().expect_status(428)
+    let _ = client.put("/api/todos/1").header("If-Match", "\"old\"").json(&input).send().expect_status(412)
+    let _ = client.get("/api/todos/1").send().expect_contains("\"title\":\"one\"")
+}
+
+test "bad input is described, not stored" {
+    let client = client()
+    let blank = TodoInput { title: "  ".to_string(), done: Option.None }
+    let _ = client
+        .post("/api/todos")
+        .json(&blank)
+        .send()
+        .expect_status(422)
+        .expect_header("Content-Type", "application/problem+json")
+        .expect_contains("\"/title\"")
+    let _ = client.post("/api/todos").text("{{").send().expect_status(415)
+    let _ = client.get("/api/todos?sort=random").send().expect_status(400)
+    let _ = client.get("/api/todos?per_page=0").send().expect_status(400)
+    let _ = client.get("/api/todos").send().expect_contains("\"total\":0")
+}
+
+test "pages and sorting" {
+    let client = client()
+    for title in ["b", "c", "a"] {
+        let _ = add(&client, title)
+    }
+    let first = client.get("/api/todos?sort=title&per_page=2").send().expect_status(200)
+    let _ = first.expect_contains("\"total\":3").expect_contains("\"pages\":2")
+    let _ = client.get("/api/todos?sort=newest&per_page=1").send().expect_contains("\"title\":\"a\"")
+}
+
+test "the document and its page are served" {
+    let client = client()
+    let _ = client.get("/openapi.json").send().expect_status(200).expect_contains("/api/todos/{{id}}")
+    let _ = client.get("/docs").send().expect_status(200)
+}

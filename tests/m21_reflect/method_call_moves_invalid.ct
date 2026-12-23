@@ -1,0 +1,25 @@
+//@ compile-fail
+
+// Each copy of a `for` entry is an argument of its own, with the move rules of one: a value moved by the first copy is
+// gone for the second (E0100), and an exclusive borrow cannot be taken twice (E0110)
+// (spec/reflection.md, RFL25).
+
+struct Sink {}
+
+Sink {
+    fn take(a: String, b: String) {}
+
+    fn fill(a: &mut i32, b: &mut i32) {}
+}
+
+fn main() {
+    let text = String.from("one")
+    let mut n = 0
+    for m in Sink.methods {
+        if m.name == "take" {
+            Sink.{m.name}(for p in m.params { text }) //~ E0100
+        } else {
+            Sink.{m.name}(for p in m.params { &mut n }) //~ E0110
+        }
+    }
+}
