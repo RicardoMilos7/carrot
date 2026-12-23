@@ -264,6 +264,7 @@ Environment:
   CARROT_CC             The C compiler driver used to link against libc (default: cc; none on Windows)
   CARROT_CC_WASM32_WASI      WASI SDK's clang executable (falls back to CARROT_CC or clang)
   CARROT_SYSROOT_WASM32_WASI WASI SDK's sysroot (falls back to CARROT_SYSROOT or the driver's default)
+  CARROT_DIRECT_ARCHIVES     Set to 0 to use legacy whole-module dependency archives
   CARROT_WASI_RUNNER        Wasmtime-compatible executable for WASI run/test (default: wasmtime)
   CARROT_WASI_ENV           Comma-separated environment names to forward to a WASI program (default: none)
   CARROT_WASM_LD            wasm-ld executable for the freestanding browser target (default: wasm-ld)

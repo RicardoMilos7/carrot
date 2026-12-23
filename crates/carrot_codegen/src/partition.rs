@@ -64,7 +64,7 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// The LLVM pipeline selected for this unit, including a lower-tier cold shard.
+    /// The actual LLVM optimization tier after hot/cold ownership is settled; part of each IR key.
     pub(crate) fn unit_level(&self, index: usize) -> crate::OptLevel {
         self.levels[index]
     }
@@ -432,9 +432,20 @@ pub(crate) fn emit_unit(
 ) -> Result<Option<String>, String> {
     let level = plan.unit_level(index);
     info.level = Some(level);
+    let cached = plan.ir_keys.as_ref().and_then(|k| opts.object_cache.as_ref().map(|c| (c, &k[index])));
+    // A verified, bounded receipt names the same object key as fresh lowering. If it still
+    // exists there is no reason to create a target machine, read bitcode or invoke the LLVM
+    // parser. An absent/corrupt receipt or an independently pruned object is a normal miss.
+    if let Some((cache, key)) = cached
+        && let Some(original) = crate::unit_ir::fetch_object(cache, index, key, path)
+    {
+        if std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
+            eprintln!("unit-ir hit {index} (object receipt)");
+        }
+        return Ok(Some(original));
+    }
     let machine = crate::target_machine(level, opts.target_cpu)?;
     let context = Context::create();
-    let cached = plan.ir_keys.as_ref().and_then(|k| opts.object_cache.as_ref().map(|c| (c, &k[index])));
     if let Some((c, key)) = cached
         && let Some(bytes) = crate::unit_ir::read(c, index, key)
         && let Ok(module) = inkwell::module::Module::parse_bitcode_from_buffer(
@@ -448,7 +459,11 @@ pub(crate) fn emit_unit(
             eprintln!("unit-ir hit {index}");
         }
         let original = c.key(&bytes, level.spelling(), &machine.get_triple().as_str().to_string_lossy());
-        return crate::split::compile_unit_keyed(&module, &machine, level, path, Some(c), Some(original));
+        let result = crate::split::compile_unit_keyed(&module, &machine, level, path, Some(c), Some(original))?;
+        if let Some(original) = result.as_ref() {
+            crate::unit_ir::record_object(c, index, key, original);
+        }
+        return Ok(result);
     }
     if cached.is_some() && std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
         eprintln!("unit-ir lower {index}");
@@ -498,7 +513,11 @@ pub(crate) fn emit_unit(
         let bytes = buffer.as_slice();
         crate::unit_ir::write(c, index, key, bytes);
         let original = c.key(bytes, level.spelling(), &machine.get_triple().as_str().to_string_lossy());
-        return crate::split::compile_unit_keyed(&module, &machine, level, path, Some(c), Some(original));
+        let result = crate::split::compile_unit_keyed(&module, &machine, level, path, Some(c), Some(original))?;
+        if let Some(original) = result.as_ref() {
+            crate::unit_ir::record_object(c, index, key, original);
+        }
+        return Ok(result);
     }
     crate::split::compile_unit(&module, &machine, level, path, opts.object_cache.as_ref())
 }

@@ -12,7 +12,7 @@ use carrot_tir::{
     visit::{VisitMut, walk_expr_mut},
 };
 
-const MAGIC: &[u8; 8] = b"CTCGUIR2";
+const MAGIC: &[u8; 8] = b"CTCGUIR3";
 const MAX_UNITS: usize = 16;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 type Key = [u8; 32];
@@ -39,7 +39,12 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
     let c = o.object_cache.as_ref()?;
     let triple = crate::target_triple().ok()?;
     // Archive and link modes additionally return function/dependency summaries: never skip those.
-    if plan.units > MAX_UNITS || o.library_code != LibraryCode::Inline || o.library {
+    if plan.units > MAX_UNITS
+        || o.library_code != LibraryCode::Inline
+        || o.library
+        || o.safety_report.is_some()
+        || o.runtime_metrics
+    {
         return None;
     }
     let mut shared = Sha256::new();
@@ -224,6 +229,7 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
             .map(|(i, mut h)| {
                 part(&mut h, &digest);
                 typed(&mut h, &i);
+                part(&mut h, plan.unit_level(i).spelling().as_bytes());
                 h.finish()
             })
             .collect(),
@@ -276,6 +282,32 @@ fn entry(c: &ObjectCache, index: usize) -> std::path::PathBuf {
     c.dir.join(format!("lowered-{index}.cgu"))
 }
 
+const OBJECT_MAGIC: &[u8; 8] = b"CTCGUOBJ";
+
+fn object_receipt(c: &ObjectCache, index: usize) -> std::path::PathBuf {
+    c.dir.join(format!("lowered-{index}.object-key"))
+}
+
+/// Only accept the canonical ASCII keys the TG11 object cache produces. Never interpret
+/// cache payloads as paths, even when their record checksum is internally consistent.
+fn canonical_object_key(bytes: &[u8]) -> Option<&str> {
+    (bytes.len() == 64 && bytes.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)))
+        .then(|| std::str::from_utf8(bytes).ok())
+        .flatten()
+}
+
+pub(crate) fn fetch_object(c: &ObjectCache, index: usize, key: &Key, output: &std::path::Path) -> Option<String> {
+    let bytes = crate::cache_record::read(&object_receipt(c, index), OBJECT_MAGIC, 64, key)?;
+    let original = canonical_object_key(&bytes)?;
+    c.fetch(original, output).then(|| original.to_owned())
+}
+
+pub(crate) fn record_object(c: &ObjectCache, index: usize, key: &Key, original: &str) {
+    if canonical_object_key(original.as_bytes()).is_some() {
+        crate::cache_record::write(&object_receipt(c, index), OBJECT_MAGIC, 64, key, original.as_bytes());
+    }
+}
+
 /// A malformed or truncated cache entry is not LLVM input. Only read fixed-size headers
 /// and bounded payloads from ordinary files. The digest covers the key together with the bytes.
 pub(crate) fn read(c: &ObjectCache, index: usize, key: &Key) -> Option<Vec<u8>> {
@@ -289,6 +321,26 @@ pub(crate) fn write(c: &ObjectCache, index: usize, key: &Key, b: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fast_receipts_only_resolve_an_exact_existing_object() {
+        let c = ObjectCache {
+            dir: std::env::temp_dir().join(format!("carrot-unit-ir-receipt-test-{}", std::process::id())),
+            identity: "compiler".into(),
+        };
+        let key = [47; 32];
+        let object = "a".repeat(64);
+        let output = c.dir.join("program.o");
+        record_object(&c, 1, &key, &object);
+        assert!(fetch_object(&c, 1, &key, &output).is_none());
+        std::fs::write(c.dir.join(format!("{object}.o")), b"object").unwrap();
+        assert_eq!(fetch_object(&c, 1, &key, &output).as_deref(), Some(object.as_str()));
+        assert_eq!(std::fs::read(&output).unwrap(), b"object");
+        assert!(fetch_object(&c, 1, &[46; 32], &output).is_none());
+        crate::cache_record::write(&object_receipt(&c, 1), OBJECT_MAGIC, 64, &key, &[b'/'; 64]);
+        assert!(fetch_object(&c, 1, &key, &output).is_none());
+        let _ = std::fs::remove_dir_all(&c.dir);
+    }
+
     #[test]
     fn only_a_complete_matching_bounded_entry_reaches_llvm() {
         let c = ObjectCache {

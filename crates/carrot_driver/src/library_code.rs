@@ -373,7 +373,7 @@ impl Libraries<'_> {
                     .into_iter()
                     .chain(before.iter().flat_map(|l| [l.package.as_str(), &l.interface]))
                     .chain((opts.target_cpu != carrot_codegen::CpuBaseline::Generic).then_some(cpu))
-                    .chain(carrot_codegen::direct_archives_requested().then_some("direct-archive-experimental-v1")),
+                    .chain(carrot_codegen::direct_archives_requested().then_some("direct-archive-v2")),
             );
             let stem = library::file_stem(&layer.package, &key);
             let stale = match lookup(&stem) {

@@ -69,19 +69,30 @@ use std::path::{Path, PathBuf};
 
 pub use split::{MAX_UNITS, UNIT_INSTRUCTIONS};
 
-/// Direct lowering is still opt-in while the target/ABI parity matrix is incomplete. Native
-/// desktop targets are covered by paired runtime CI; Wasm and mobile have target-specific
-/// archive/link checks. Other desktop cross-targets use the existing whole-module archive builder. `CARROT_WHOLE_MODULE` always takes precedence.
+/// Independent archive-member lowering is the default for native, Wasm and mobile builds. A
+/// consuming build can still require whole-module codegen; a policy request never overrides that.
+/// The old experimental switch remains an alias, with the stable spelling taking precedence.
 pub fn direct_archives_requested() -> bool {
-    let target = carrot_tir::target::current();
-    (!carrot_tir::target::is_cross()
-        || target.is_wasm()
-        || matches!(
-            target.os,
-            carrot_tir::target::Os::Android | carrot_tir::target::Os::Ios | carrot_tir::target::Os::IosSimulator
-        ))
-        && std::env::var_os("CARROT_WHOLE_MODULE").is_none()
-        && std::env::var_os("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES").as_deref() == Some(std::ffi::OsStr::new("1"))
+    let mode =
+        std::env::var_os("CARROT_DIRECT_ARCHIVES").or_else(|| std::env::var_os("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES"));
+    archive_policy(
+        carrot_tir::target::current(),
+        carrot_tir::target::Target::host(),
+        std::env::var_os("CARROT_WHOLE_MODULE").is_some(),
+        mode.as_deref(),
+    )
+}
+
+fn archive_policy(
+    target: carrot_tir::target::Target,
+    host: carrot_tir::target::Target,
+    whole: bool,
+    mode: Option<&std::ffi::OsStr>,
+) -> bool {
+    use carrot_tir::target::Os;
+    !whole
+        && mode.is_none_or(|value| value == "1")
+        && (target == host || target.is_wasm() || matches!(target.os, Os::Android | Os::Ios | Os::IosSimulator))
 }
 
 /// About this many instructions make one member of the library archive, and the most members it has.
@@ -1023,6 +1034,35 @@ fn add_unwind_tables(module: &Module<'_>, force_frame_pointers: bool) {
             if darwin || force_frame_pointers {
                 function.add_attribute(AttributeLoc::Function, frame_pointer);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod archive_policy_tests {
+    use super::archive_policy;
+    use carrot_tir::target::Target;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn default_and_overrides_apply_to_the_destination_not_the_build_machine() {
+        let linux = Target::parse("x86_64-unknown-linux-gnu").unwrap();
+        for (target, _) in Target::SUPPORTED {
+            assert!(archive_policy(target, target, false, None));
+            assert!(archive_policy(target, target, false, Some(OsStr::new("1"))));
+            for invalid_or_disabled in ["0", "", "typo"] {
+                assert!(!archive_policy(target, target, false, Some(OsStr::new(invalid_or_disabled))));
+            }
+            assert!(!archive_policy(target, target, true, Some(OsStr::new("1"))));
+            let portable = target == linux
+                || target.is_wasm()
+                || matches!(
+                    target.os,
+                    carrot_tir::target::Os::Android
+                        | carrot_tir::target::Os::Ios
+                        | carrot_tir::target::Os::IosSimulator
+                );
+            assert_eq!(archive_policy(target, linux, false, None), portable);
         }
     }
 }
