@@ -215,8 +215,9 @@ cached objects (`lowered-<unit>.cgu`), at most 8 MiB each. Atomic replacement ke
 per slot; corrupt, interrupted, mismatched and oversized entries fall back to ordinary lowering.
 The key covers compiler identity, target, CPU baseline, optimization/overflow/assertion policies, the
 partition and its reachable graph, types, signatures, checked library identities, and source locations and
-snippets. Worker count does not affect it. An edit to the digits of a non-inlined literal-returning
-function reuses the other units when snippets are disabled and the source locations are unchanged;
+snippets. Worker count does not affect it. An edit to an integer/boolean expression over locals and literals (including operators and casts)
+in a non-inlined function can reuse the other units when snippets are disabled and its printable ASCII
+source span stays the same length and on one line;
 other changes currently invalidate conservatively, including the first transition from cold
 to installed/warm library metadata. Linked library/archive modes keep the existing object
 cache and do not read these slots. No cache directory is required. `CARROT_TRACE_UNIT_IR=1` prints

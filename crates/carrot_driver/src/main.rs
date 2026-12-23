@@ -1108,9 +1108,6 @@ fn driver_main() -> ExitCode {
         "fmt" => return fmt::run(rest),
         "daemon" => return daemon::run(rest),
         "check" if !watch::asks_for_watch(rest) => {
-            if let Some(code) = daemon::try_check(rest) {
-                return code;
-            }
             set_one_shot(true);
             return check::run(rest);
         }

@@ -414,4 +414,4 @@ share, put a `Mutex<T>` inside the `Shared`, as the [concurrency](/guide/concurr
 - A parameter `x: T` takes the value. `x: &T` borrows it, `x: &mut T` borrows it to change it, and the call writes the
   same `&` or `&mut`.
 - `&` and `&mut` borrow. A borrow is live until its last use, and a live borrow blocks conflicting access.
-- A function can return a view only of one borrowed parameter, and never of a local.
+- A function can return views from multiple borrowed inputs or static data, but never into its own local storage. Ordinary view-bearing fields and collections keep these source loans.

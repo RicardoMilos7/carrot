@@ -269,8 +269,8 @@ fn main() {
 | `std::shared_ptr<T>` | `Shared<T>` | `Shared.new(value)`, `clone()`, `get()`. |
 | raw `T*` at a C boundary | `CPtr<T>` | Only for `c` calls. |
 
-An index past the end is a checked panic, not a read past the buffer. A slice `[i32]` is a view: it cannot be stored in
-a struct or collection, and a function may return a slice only from its one borrowed parameter.
+An index past the end is a checked panic, not a read past the buffer. A slice `[i32]` is a view: it can be stored in
+an ordinary struct or collection, and a function may return a slice derived from borrowed inputs. The checker tracks all possible source loans.
 
 ## Errors and absence
 

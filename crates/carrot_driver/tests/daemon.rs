@@ -202,3 +202,65 @@ fn named_pipe_cli_lifecycle_concurrent_checks_edit_and_restart() {
     assert_ok(daemon("start"));
     assert_ok(daemon("status"));
 }
+
+/// Ordinary package checks must still run dependency resolution, select the same entry (including
+/// tests), honor the requested profile, and print exactly the standalone diagnostics. In
+/// particular, an invalid test must not make an otherwise valid executable fail its plain check.
+#[cfg(any(unix, windows))]
+#[test]
+fn ordinary_package_checks_preserve_cli_semantics() {
+    let temp = Temp::new();
+    let pkg = temp.0.join("app");
+    let source = pkg.join("src/main.ct");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(pkg.join("carrot.toml"), "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+        .unwrap();
+    std::fs::write(&source, "fn main() {}\ntest \"in tests only\" { let n: i32 = \"oops\" }\n").unwrap();
+    struct Stop<'a>(&'a Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = cmd(self.0).args(["daemon", "stop"]).output();
+        }
+    }
+    let _stop = Stop(&temp.0);
+    let daemon = cmd(&temp.0).args(["daemon", "start"]).output().unwrap();
+    assert!(daemon.status.success(), "{}", String::from_utf8_lossy(&daemon.stderr));
+    let check = |args: &[&str], want_success, should_forward| {
+        let run = |enabled| {
+            let mut c = cmd(&temp.0);
+            c.current_dir(&pkg)
+                .arg("check")
+                .arg(".")
+                .args(args)
+                .env_remove("CARROT_DAEMON")
+                .env_remove("CARROT_TRACE_DAEMON");
+            if enabled {
+                c.env("CARROT_DAEMON", "1").env("CARROT_TRACE_DAEMON", "1");
+            }
+            c.output().unwrap()
+        };
+        let resident = run(true);
+        let plain = run(false);
+        let traced = String::from_utf8(resident.stderr).unwrap();
+        let marker = "daemon: analyzed resident workspace";
+        let lines: Vec<_> = traced.lines().filter(|s| s.starts_with(marker)).collect();
+        assert_eq!(!lines.is_empty(), should_forward, "{args:?}: {traced}");
+        let stderr: String = traced.split_inclusive('\n').filter(|s| !s.starts_with(marker)).collect();
+        assert_eq!(resident.status.success(), want_success, "{args:?}: {stderr}");
+        assert_eq!(resident.status.code(), plain.status.code());
+        assert_eq!(resident.stdout, plain.stdout);
+        assert_eq!(stderr.as_bytes(), plain.stderr, "{args:?}");
+    };
+    check(&["--offline"], true, true);
+    assert!(pkg.join("carrot.lock").is_file(), "normal check writes a lockfile");
+    check(&["--tests", "--locked", "--release", "--offline"], false, true);
+    check(&["--tests", "--error-limit", "1"], false, false);
+    std::fs::write(&source, "fn main() { let n: i32 = \"bad\" }\n").unwrap();
+    check(&["--color", "never"], false, true);
+    std::fs::write(&source, "fn main() {}\n").unwrap();
+    check(&["--const-steps", "700000", "-j1"], true, true);
+    // A package needing an external build step has to go through the ordinary frontend exactly once.
+    std::fs::write(pkg.join("build.ct"), "fn main() {}\n").unwrap();
+    let normal = cmd(&temp.0).current_dir(&pkg).args(["check", ".", "--offline"]).output().unwrap();
+    check(&["--offline"], normal.status.success(), false);
+}

@@ -592,7 +592,7 @@ executable form. The design document leaves them open; where a rule says "deviat
    `spec/memory-rules.md` RF4.
 4. **String literals are static views.** A function may return a literal as `str` whatever its parameters are, in a
    tail expression, `return`, block, `if` branch, or `match` arm. A `str` constant whose value is a literal is static
-   too. Any other returned view or reference must derive from exactly one parameter.
+   too. Returned views or references can have multiple inferred input origins; storage owned by the returning frame cannot escape.
    `spec/memory-rules.md` RT1-RT4.
 5. **Pattern bindings** from a borrowed scrutinee are read-only places usable like plain values (no explicit `&`):
    assigning to one is E0005 and moving out of one is E0101. `*h` dereferences a `Heap<T>`; on an owned `Heap<T>`,
@@ -665,8 +665,8 @@ These extend the list above; they are settled in `spec/` and witnessed by the st
     __iter.next() { .Some(pattern) => body, .None => break } }`, keeps the stage 0 binding/drop/`break` semantics, and
     requires the pattern to match every item. The lazy adapters (`map`, `filter`, `take`, `skip`, `fold`, `count`,
     `any`, `all`, `find`, `to_list`) are default methods that allocate nothing, and the eager `List` methods borrow
-    the list and return owned results. A chain is second-class and may not be stored (E0120) or kept past a
-    temporary's statement (E0123). `spec/iterators.md` IT4-IT12, `tests/m13_iterators/`.
+    the list and return owned results. View-bearing chains keep their loans under SC1–SC3 and CL3; they cannot outlive a
+    temporary (E0123). `spec/iterators.md` IT4-IT12, `tests/m13_iterators/`.
 19. **Formatting is checked and lowered at compile time.** A string literal's `{...}` placeholders are part of the
     type-checked program: `{expr}` holds an expression evaluated where the string is, `{}` and `{n}` name the
     arguments of the enclosing `format`/`print`/`println`/`eprint`/`eprintln` call, and `{{`/`}}` are literal

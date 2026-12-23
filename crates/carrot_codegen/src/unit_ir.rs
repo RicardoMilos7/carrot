@@ -1,19 +1,23 @@
 //! Optional cache directly before unit lowering (#2029). The first format is deliberately
 //! conservative: shared TIR, source snippets, and inliner inputs invalidate every affected unit.
-//! It only separates values of plain terminal integer leaves with no codegen dependencies.
+//! Single-line scalar expressions without external dependencies can change inside an owned body
+//! without re-lowering unrelated units.
 
 use crate::{LibraryCode, ObjectCache, Options, partition::Plan};
 use carrot_ctlib::codec::{Encode, Encoder};
 use carrot_diag::{FileId, SourceMap, Span};
 use carrot_sha256::Sha256;
-use carrot_tir::{ExprKind, Program};
+use carrot_tir::{
+    Expr, ExprKind, Program, Ty,
+    visit::{VisitMut, walk_expr_mut},
+};
 use std::{
     io::{Read, Write},
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const MAGIC: &[u8; 8] = b"CTCGUIR1";
+const MAGIC: &[u8; 8] = b"CTCGUIR2";
 const MAX_UNITS: usize = 16;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 type Key = [u8; 32];
@@ -158,26 +162,22 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
     for (i, f) in functions.made() {
         count += 1;
         typed(&mut shared, &i);
-        // A small definition is copied into optimized callers. A CTFE result can reach
-        // another function. An edited literal that changes a byte offset can move diagnostics.
-        // In all these cases fall back to invalidating the complete graph.
+        // A small definition can be copied into an optimized caller, and a CTFE result can reach
+        // another function. Never hide those definitions from the shared digest. Preserve the full
+        // TIR shape, source layout and library effects outside the accepted pure subexpressions.
         if no_snippets
             && let Some(unit) = plan.owner[i]
             && (!o.opt_level.optimized() || !plan.small[i])
             && !evaluated.iter().any(|id| id.0 == i)
-            && f.body.stmts.is_empty()
-            && let Some(e) = f.body.tail.as_ref()
-            && let ExprKind::Int(n) = e.kind
-            && let Some(raw) = src.get(e.span.file).text.get(e.span.lo as usize..e.span.hi as usize)
-            && !raw.is_empty()
-            && raw.bytes().all(|c| c.is_ascii_digit())
+            && !src.get(f.span.file).path.starts_with("<std>")
         {
             let mut canonical = f.clone();
-            canonical.body.tail.as_mut()?.kind = ExprKind::Int(0);
-            typed(&mut shared, &canonical);
+            let before = normalized.len();
             typed(&mut private[unit], &i);
-            typed(&mut private[unit], &n);
-            normalized.push(e.span);
+            OwnedScalars { src, private: &mut private[unit], normalized: &mut normalized }.block(&mut canonical.body);
+            // Frames the successful substitutions distinctly from genuine zero literals.
+            typed(&mut shared, &normalized[before..].to_vec());
+            typed(&mut shared, &canonical);
         } else {
             typed(&mut shared, f);
         }
@@ -186,9 +186,22 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
         return None;
     }
     normalized.sort_by_key(|s| (s.file.0, s.lo, s.hi));
-    normalized.dedup();
+    // A default argument or a compiler-generated node can reuse source from another checked
+    // expression. Coalesce only touching/overlapping spans of printable bytes: all of their
+    // owners already hash the original subtrees, and the shared source still retains their width.
+    let mut ranges: Vec<Span> = Vec::new();
+    for span in normalized {
+        if let Some(last) = ranges.last_mut()
+            && last.file == span.file
+            && span.lo <= last.hi
+        {
+            last.hi = last.hi.max(span.hi);
+        } else {
+            ranges.push(span);
+        }
+    }
     typed(&mut shared, &src.len());
-    let mut spans = normalized.iter().peekable();
+    let mut spans = ranges.iter().peekable();
     for (id, file) in src.iter() {
         part(&mut shared, file.path.as_bytes());
         part(&mut shared, carrot_diag::portable_path(&file.path).as_bytes());
@@ -220,6 +233,48 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
             })
             .collect(),
     )
+}
+
+/// No global reads, calls, control flow, aggregate layout or references. The containing function
+/// alone uses the values of these operators, even though its parameter types and the remainder of
+/// its body still participate in shared metadata. The serialization retains overflow/cast types.
+fn independent_scalar(e: &Expr) -> bool {
+    if !matches!(e.ty, Ty::Int(_) | Ty::Bool) {
+        return false;
+    }
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) => true,
+        ExprKind::Unary(_, value) | ExprKind::Cast(value) => independent_scalar(value),
+        ExprKind::Binary(_, left, right) => independent_scalar(left) && independent_scalar(right),
+        _ => false,
+    }
+}
+
+struct OwnedScalars<'a> {
+    src: &'a SourceMap,
+    private: &'a mut Sha256,
+    normalized: &'a mut Vec<Span>,
+}
+
+impl VisitMut for OwnedScalars<'_> {
+    fn expr(&mut self, e: &mut Expr) {
+        if matches!(e.kind, ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Unary(..) | ExprKind::Binary(..) | ExprKind::Cast(_))
+            && independent_scalar(e)
+            && let Some(raw) = self.src.get(e.span.file).text.get(e.span.lo as usize..e.span.hi as usize)
+            && !raw.is_empty()
+            // Equal byte length preserves line, Unicode column and source offsets elsewhere. For
+            // multiline or Unicode expressions recurse: eligible individual children may still hit.
+            && raw.bytes().all(|c| c == b' ' || c.is_ascii_graphic())
+        {
+            typed(self.private, e);
+            part(self.private, raw.as_bytes());
+            self.normalized.push(e.span);
+            // Hash-only placeholder; the program sent to LLVM is never modified.
+            e.kind = ExprKind::Int(0);
+        } else {
+            walk_expr_mut(self, e);
+        }
+    }
 }
 
 fn entry(c: &ObjectCache, index: usize) -> std::path::PathBuf {

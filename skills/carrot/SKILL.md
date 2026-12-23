@@ -106,7 +106,7 @@ Do not assume Rust syntax. Carrot differs in these core ways:
   standard error and the program exits with a failure status.
 - **Tests** are top-level `test "name" { ... }` blocks using `assert(...)` /
   `assert_eq(a, b)?`. Attributes go before the test: `#[should_panic]`.
-- **References are second-class** and there is no `&str` or `&[T]` to write:
+- **Borrowed views** use `&T`, `&mut T`, `str` and `[T]`; there is no need to write `&str` or `&[T]`:
   `str` and `[T]` are the borrowed view types.
 
 ## Ownership, Borrowing, and Memory Rules
@@ -137,7 +137,7 @@ only—with **no lifetime annotations**.
 3. **Lexical borrows (`&x`, `&mut x`):** A borrow is live until its last use.
    Multiple readers are allowed; a `&mut` borrow or write is rejected while any
    borrow is still live (`E0111`).
-4. **Views (`str`, `[T]`, `&T`):** May be fields of ordinary structs/enums, but not C layouts or channels (`E0120`);
+4. **Views (`str`, `[T]`, `&T`):** May be fields of ordinary structs/enums or elements of local collections, but not C layouts or channels (`E0120`);
    they cannot be returned from a local or an owned
    parameter (`E0122`), cannot outlive a temporary (`E0123`: bind the owner to
    a `let` first), and a function returning a view may borrow

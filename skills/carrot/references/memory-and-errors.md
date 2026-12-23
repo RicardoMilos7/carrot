@@ -105,8 +105,8 @@ fn length(own s: String): usize {
 - `&x` creates a read-only reference; `&mut x` creates a mutable reference.
   Dereference with `*r`.
 - Borrow liveness follows control flow to the holder’s **last use**.
-- `str` and `[T]` are second-class views:
-  - Can be stored in ordinary struct fields and enum payloads, with the original owner still borrowed.
+- `str` and `[T]` are borrowed views:
+  - Can be stored in ordinary struct fields, enum payloads and local collection elements, with the original owner still borrowed.
   - May derive from multiple borrowed parameters; all possible sources remain borrowed.
     Local or temporary storage still cannot be returned (`E0122`).
   - Cannot outlive a temporary they were taken from (`E0123`): bind the owner
@@ -135,8 +135,26 @@ fn main() {
 
 ## Lexers, Parsers, and Other Cursors
 
-There are no lifetimes and no reference fields. Store the position, pass the
-input to each method, and record results as spans or `List` indices:
+Store a view directly in a cursor tied to its source. Its owner is borrowed until the cursor's last use:
+
+```carrot
+struct Cursor {
+    src: str
+    pos: usize
+}
+
+fn start_cursor(src: str): Cursor {
+    Cursor { src: src, pos: 0 }
+}
+
+fn main() {
+    let source = String.from("abc")
+    let cursor = start_cursor(source)
+    println("{cursor.pos} {cursor.src}")
+}
+```
+
+If positions must survive independently of the borrowed input, record spans or `List` indices instead:
 
 ```carrot
 struct Span: Copy, Clone {
@@ -199,11 +217,10 @@ test "literal-backed spec and owned report row" {
 }
 ```
 
-`LangSpec<str>` and `Option<LangSpec<str>>` are second-class. They can be
-locals, parameters, or return values under the usual view lifetime rules.
+`LangSpec<str>` and `Option<LangSpec<str>>` are view-bearing. They can be
+locals, parameters, return values, fields or ordinary collection elements under the same holder rules.
 `detect` returns literal views. When returning views into caller-owned text,
-the compiler infers contributing parameters. A view-bearing spec can be stored in a field or enum payload but cannot go into `Shared` (E0120). Use `LangSpec<String>` when you need
-to store the whole spec, or when it must outlive the text it came from.
+the compiler infers contributing parameters. A view-bearing spec can be stored in a field or enum payload but cannot go into `Shared` (E0120). Use `LangSpec<String>` when the whole spec must outlive the text it came from or cross an owned-only boundary.
 
 ## Heap and Shared Ownership
 

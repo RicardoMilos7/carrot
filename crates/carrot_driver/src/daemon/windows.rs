@@ -80,21 +80,9 @@ fn request(endpoint: &Endpoint, method: &str, target: Option<&Path>, test: bool)
     exchange(&stream, req, Duration::from_secs(if method == "analyze" { 120 } else { 5 }))
 }
 
-// Keep this identical to the Unix strict CLI request; both transports use Resident::respond.
-pub(super) fn check_cli(target: &Path) -> Option<Json> {
-    let render = crate::render_options(
-        &crate::DiagnosticOptions::default(),
-        std::io::IsTerminal::is_terminal(&std::io::stderr()),
-    );
+pub(super) fn check_cli(target: &Path, options: &crate::CompileOptions) -> Option<Json> {
     let stream = Endpoint::new().ok()?.connect(Duration::from_millis(250)).ok()?;
-    let req = message("analyze")
-        .with("path", package::source_path_text(target))
-        .with("strict_cli", true)
-        .with("config", config_stamp())
-        .with("color", render.color)
-        .with("width", render.width)
-        .with("hyperlinks", render.hyperlinks);
-    exchange(&stream, req, Duration::from_secs(120)).ok()
+    exchange(&stream, cli_request(message("analyze"), target, options), Duration::from_secs(120)).ok()
 }
 
 fn transaction(pipe: &Pipe, state: &mut Resident) -> io::Result<bool> {

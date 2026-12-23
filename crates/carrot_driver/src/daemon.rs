@@ -58,13 +58,13 @@ impl Drop for Session {
 /// The graph must match, even if the entry path did not change. Compare the structure that Db consumes,
 /// including generated source text; ordinary disk source texts are refreshed independently. An edit that
 /// adds or removes an import, file or package cannot reuse the old layout.
-fn shape(path: &Path, mode: EntryMode, release: bool, workspace: &package::Workspace) -> String {
+fn shape(path: &Path, mode: EntryMode, settings: &str, workspace: &package::Workspace) -> String {
     let mut sha = carrot_sha256::Sha256::new();
     let mut field = |s: &str| {
         sha.update(&(s.len() as u64).to_le_bytes());
         sha.update(s.as_bytes());
     };
-    field(&format!("{:?}:{mode:?}:{release}:{}:{}", path, workspace.entry_package, workspace.entry_module));
+    field(&format!("{:?}:{mode:?}:{settings}:{}:{}", path, workspace.entry_package, workspace.entry_module));
     for p in &workspace.packages {
         field(&format!(
             "{:?}",
@@ -155,37 +155,66 @@ impl Resident {
             "test" => EntryMode::Test,
             other => return Err(format!("unsupported analysis mode `{other}`")),
         };
-        let release = req.get("release").as_bool().unwrap_or(false);
-        let workspace = package::load_selected(&path, mode, &Default::default())?;
         let strict_cli = req.get("strict_cli").as_bool() == Some(true);
+        let release = req.get("release").as_bool().unwrap_or(false);
+        let debug_assertions = if strict_cli {
+            req.get("debug_assertions").as_bool().ok_or("missing resolved debug assertions")?
+        } else {
+            !release
+        };
+        let overflow_checks = if strict_cli {
+            req.get("overflow_checks").as_bool().ok_or("missing resolved overflow policy")?
+        } else {
+            !release
+        };
+        let profile = if strict_cli {
+            req.get("profile").as_str().filter(|s| !s.is_empty() && s.len() <= 255).ok_or("missing resolved profile")?
+        } else if release {
+            "release"
+        } else {
+            "dev"
+        };
+        let const_steps = if strict_cli {
+            req.get("const_steps")
+                .as_str()
+                .map(|s| s.parse::<u64>())
+                .transpose()
+                .map_err(|_| "invalid constexpr step limit")?
+        } else {
+            None
+        };
+        let jobs = if strict_cli { req.get("jobs").as_u32().ok_or("missing compile job count")? as usize } else { 1 };
         if strict_cli
-            && (!crate::library::standalone_source(&path)
-                || mode != EntryMode::Build
-                || release
-                || req.get("config").as_str() != Some(&config_stamp())
-                || workspace.packages.iter().any(|package| package.dir.is_some()))
+            && (req.get("config").as_str() != Some(&config_stamp())
+                || req.get("target").as_str() != Some(carrot_tir::target::current().triple())
+                || jobs == 0
+                || jobs > 1024)
         {
-            return Err("standalone compiler required for this request".into());
+            return Err("unsupported resident configuration: use the standalone compiler".into());
         }
-        // Profile introspection observes the selected dev/release profile, not a previous request.
-        carrot_tir::profile::set(if release { "release" } else { "dev" });
-        // Unlike the driver this endpoint never invokes scripts or foreign build tools. Refuse projects
-        // that require them rather than report a misleading successful build check.
-        for p in &workspace.packages {
-            if p.dir.as_ref().is_some_and(|dir| dir.join("build.ct").exists()) || !p.rust.crates.is_empty() {
-                return Err("build scripts and Rust interop require the standalone compiler".into());
-            }
+        carrot_tir::profile::set(profile);
+        let workspace = package::load_selected(&path, mode, &Default::default())?;
+        // Never execute build scripts or foreign tools in a long-lived analysis process. Validate
+        // the entry's library declaration too: the ordinary driver does so even for source-only checks.
+        if !workspace.foreign.aliases.is_empty()
+            || !workspace.foreign.issues.is_empty()
+            || crate::library::validate(&workspace.packages[workspace.entry_package]).is_err()
+            || workspace.packages.iter().any(|p| crate::build::has_script(p) || crate::rust_build::has_crates(p))
+        {
+            return Err("this package needs the standalone frontend".into());
         }
-        let identity = shape(&path, mode, release, &workspace);
+        let settings = format!("{profile:?}:{release}:{overflow_checks}:{debug_assertions}:{const_steps:?}:{jobs}");
+        let identity = shape(&path, mode, &settings, &workspace);
         let reused = self.current.as_ref().is_some_and(|session| session.identity == identity);
         if !reused {
             self.current = None;
             let options = Options {
                 mode,
                 release,
-                overflow_checks: !release,
-                debug_assertions: !release,
-                jobs: 1,
+                overflow_checks,
+                debug_assertions,
+                const_steps,
+                jobs,
                 lazy_methods: true,
                 ..Options::default()
             };
@@ -305,6 +334,30 @@ fn serve_stream(state: &mut Resident, input: &mut impl BufRead, output: &mut imp
     Ok(false)
 }
 
+#[cfg(any(unix, windows))]
+fn cli_request(base: Json, target: &Path, options: &crate::CompileOptions) -> Json {
+    let render = crate::render_options(options.diagnostics, std::io::IsTerminal::is_terminal(&std::io::stderr()));
+    let tests = options.mode == EntryMode::Test || crate::library::dir_is_library(target);
+    let mut req = base
+        .with("path", package::source_path_text(target))
+        .with("mode", if tests { "test" } else { "check" })
+        .with("strict_cli", true)
+        .with("config", config_stamp())
+        .with("target", carrot_tir::target::current().triple())
+        .with("profile", options.profile.name.clone())
+        .with("release", !options.profile.debug_assertions)
+        .with("debug_assertions", options.profile.debug_assertions)
+        .with("overflow_checks", options.profile.overflow_checks)
+        .with("jobs", options.jobs)
+        .with("color", render.color)
+        .with("width", render.width)
+        .with("hyperlinks", render.hyperlinks);
+    if let Some(steps) = options.const_steps {
+        req = req.with("const_steps", steps.to_string());
+    }
+    req
+}
+
 #[cfg(windows)]
 #[path = "daemon/windows.rs"]
 mod local;
@@ -363,23 +416,13 @@ mod local {
         Ok(response.get("result").clone())
     }
 
-    pub(super) fn check_cli(target: &Path) -> Option<Json> {
-        let render = crate::render_options(
-            &crate::DiagnosticOptions::default(),
-            std::io::IsTerminal::is_terminal(&std::io::stderr()),
-        );
-        let req = Json::obj()
+    pub(super) fn check_cli(target: &Path, options: &crate::CompileOptions) -> Option<Json> {
+        let base = Json::obj()
             .with("id", 1u32)
             .with("method", "analyze")
             .with("protocol", PROTOCOL)
-            .with("compiler", identity())
-            .with("path", package::source_path_text(target))
-            .with("strict_cli", true)
-            .with("config", config_stamp())
-            .with("color", render.color)
-            .with("width", render.width)
-            .with("hyperlinks", render.hyperlinks);
-        exchange(&socket().ok()?, req).ok()
+            .with("compiler", identity());
+        exchange(&socket().ok()?, cli_request(base, target, options)).ok()
     }
 
     fn serve(path: &Path) -> Result<(), String> {
@@ -510,37 +553,33 @@ mod local {
     }
 }
 
-/// Opt-in ordinary CLI forwarding is fail-closed. Until richer option negotiation is implemented,
-/// only an absolute standalone source with baseline options qualifies. Unknown or absent service,
-/// incompatible configuration, and any package/build-script request run the ordinary path.
-pub(crate) fn try_check(args: &[String]) -> Option<ExitCode> {
-    if std::env::var("CARROT_DAEMON").as_deref() != Ok("1") || crate::timings::is_active() {
-        return None;
-    }
+pub(crate) fn enabled() -> bool {
+    cfg!(any(unix, windows)) && std::env::var("CARROT_DAEMON").as_deref() == Ok("1") && !crate::timings::is_active()
+}
+
+/// The caller has parsed the existing CLI flags, resolved the profile and synchronized the exact graph.
+/// Normal package diagnostics use canonical source paths; preserve the caller's label in the summary.
+pub(crate) fn try_check(target: &Path, label: &Path, options: &crate::CompileOptions) -> Option<ExitCode> {
     #[cfg(any(unix, windows))]
     {
-        let target = match args {
-            [target] => Path::new(target),
-            [target, option] if option == "--offline" => Path::new(target),
-            [option, target] if option == "--offline" => Path::new(target),
-            _ => return None,
-        };
-        if !target.is_absolute() || !crate::library::standalone_source(target) {
-            return None;
-        }
-        // Windows adds a verbatim prefix during canonicalization. Accept that mechanical
-        // change but no redirection, alias, case or diagnostic-spelling change.
         let canonical = target.canonicalize().ok()?;
-        #[cfg(windows)]
-        let same = target.to_str().is_some()
-            && canonical.to_str().is_some()
-            && package::source_path_text(&canonical) == package::source_path_text(target);
-        #[cfg(not(windows))]
-        let same = canonical.as_path() == target;
-        if !same {
-            return None;
+        if !target.is_dir() {
+            // A standalone file's display path is the caller's spelling. Preserve that exactly;
+            // Windows alone adds a mechanical verbatim prefix during canonicalization.
+            if !target.is_absolute() || !crate::library::standalone_source(target) {
+                return None;
+            }
+            #[cfg(windows)]
+            let same = target.to_str().is_some()
+                && canonical.to_str().is_some()
+                && package::source_path_text(&canonical) == package::source_path_text(target);
+            #[cfg(not(windows))]
+            let same = canonical.as_path() == target;
+            if !same {
+                return None;
+            }
         }
-        let result = local::check_cli(target)?;
+        let result = local::check_cli(&canonical, options)?;
         let ok = result.get("ok").as_bool()?;
         let errors = result.get("errors").as_u32()?;
         let diagnostics = result.get("human").as_str()?;
@@ -550,14 +589,14 @@ pub(crate) fn try_check(args: &[String]) -> Option<ExitCode> {
         eprint!("{diagnostics}");
         if !ok {
             let suffix = if errors == 1 { "" } else { "s" };
-            eprintln!("error: could not check {} ({errors} error{suffix})", target.display());
+            eprintln!("error: could not check {} ({errors} error{suffix})", label.display());
             eprintln!("note: for an explanation of an error code, run `carrot explain <code>`");
         }
         Some(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = args;
+        let _ = (target, label, options);
         None
     }
 }

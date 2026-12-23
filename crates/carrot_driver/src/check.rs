@@ -452,7 +452,36 @@ fn check_one_bin(
     started: Instant,
     bin: Option<&str>,
 ) -> ExitCode {
-    let front = match crate::front_end_bin(target, options, &SourceOverrides::new(), bin) {
+    // Resolve the CLI profile/target first. Keep lockfile resolution and its diagnostics in this
+    // process; a refused/dead daemon must not repeat downloads, warnings or manifest updates.
+    let supports_resident = crate::daemon::enabled()
+        && !args.selects()
+        && bin.is_none()
+        && !args.all_targets
+        && !args.bins
+        && !args.print_instances
+        && !args.explain_ownership
+        && !args.explain
+        && !args.verbose
+        && args.cross.is_none()
+        && args.features.is_default()
+        && !args.diagnostics.quiet
+        && args.diagnostics.error_limit.is_none()
+        && args.diagnostics.format == DiagnosticFormat::Human;
+    let opened = if supports_resident {
+        if let Err(code) = crate::sync_dependencies(target, options.locked, options.offline, options.diagnostics.quiet)
+        {
+            return code;
+        }
+        if let Some(code) = crate::daemon::try_check(target, label, options) {
+            return code;
+        }
+        crate::open_front_end_impl(target, options, &SourceOverrides::new(), bin, true)
+            .and_then(|opened| opened.check(options))
+    } else {
+        crate::front_end_bin(target, options, &SourceOverrides::new(), bin)
+    };
+    let front = match opened {
         Ok(front) => front,
         Err(code) => return code,
     };

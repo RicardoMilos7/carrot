@@ -13,13 +13,15 @@ impl Drop for Fixture {
     }
 }
 
-fn program(value: i32) -> String {
+fn program(value: i32, operator: &str) -> String {
     let mut s = String::new();
     for i in 0..16 {
-        s.push_str(&format!("fn leaf{i}(): i32 {{ {} }}\n", if i == 0 { value } else { 10 + i }));
+        let rhs = if i == 0 { value } else { 10 + i };
+        let op = if i == 0 { operator } else { "+" };
+        s.push_str(&format!("fn leaf{i}(n: i32): i32 {{ let v = n {op} {rhs}\n v }}\n"));
     }
     s.push_str("fn main() {\n let n = ");
-    s.push_str(&(0..16).map(|i| format!("leaf{i}()")).collect::<Vec<_>>().join(" + "));
+    s.push_str(&(0..16).map(|i| format!("leaf{i}(0)")).collect::<Vec<_>>().join(" + "));
     s.push_str("\n println(\"{n}\")\n}\n");
     s
 }
@@ -35,7 +37,7 @@ fn build(dir: &Path, jobs: &str, expected: &str) -> String {
         .env("CARROT_CODEGEN_UNITS", "4")
         .env_remove("CARROT_WHOLE_MODULE")
         .env_remove("CARROT_NO_STD_CACHE")
-        .args(["build", "--offline", "--backend=llvm", "-j", jobs, ".", "-o"])
+        .args(["build", "-v", "--offline", "--backend=llvm", "-j", jobs, ".", "-o"])
         .arg(&exe)
         .output()
         .unwrap();
@@ -68,7 +70,7 @@ fn keys(root: &Path) -> Vec<String> {
 }
 
 #[test]
-fn edit_one_literal_reuses_only_unchanged_units_and_matches_fresh_objects() {
+fn edit_arithmetic_inside_a_local_reuses_unchanged_units_and_matches_fresh_objects() {
     let tmp = Fixture(std::env::temp_dir().join(format!("carrot-unit-ir-cli-{}", std::process::id())));
     fs::create_dir(&tmp.0).unwrap();
     fs::create_dir(tmp.0.join("src")).unwrap();
@@ -80,20 +82,20 @@ fn edit_one_literal_reuses_only_unchanged_units_and_matches_fresh_objects() {
     let src = tmp.0.join("src/main.ct");
     // A cold std build has all of its type tables materialized. An installed/warm std
     // decodes only the needed rows; the cache intentionally invalidates across that change.
-    fs::write(&src, program(20)).unwrap();
+    fs::write(&src, program(20, "+")).unwrap();
     build(&tmp.0, "1", "290");
     fs::remove_dir_all(tmp.0.join("target")).unwrap();
-    fs::write(&src, program(10)).unwrap();
+    fs::write(&src, program(10, "+")).unwrap();
     let cold = build(&tmp.0, "1", "280");
     assert_eq!(cold.matches("unit-ir lower ").count(), 4, "{cold}");
-    fs::write(&src, program(11)).unwrap();
-    let edited = build(&tmp.0, "4", "281");
+    fs::write(&src, program(11, "-")).unwrap();
+    let edited = build(&tmp.0, "4", "259");
     assert_eq!(edited.matches("unit-ir lower ").count(), 1, "{edited}");
     assert_eq!(edited.matches("unit-ir hit ").count(), 3, "{edited}");
     let target = tmp.0.join("target");
     let from_hit = keys(&target);
     fs::remove_dir_all(&target).unwrap();
-    let fresh = build(&tmp.0, "1", "281");
+    let fresh = build(&tmp.0, "1", "259");
     assert_eq!(fresh.matches("unit-ir lower ").count(), 4, "{fresh}");
     assert_eq!(from_hit.len(), 4);
     assert_eq!(from_hit, keys(&target), "fresh object keys and bytes must match");
