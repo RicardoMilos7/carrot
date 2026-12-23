@@ -12,10 +12,12 @@ impl Temp {
         let base = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
         let path = base.join(format!("carrot-daemon-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
-        // macOS /tmp is an alias for /private/tmp. Ordinary file checks must use the canonical
-        // spelling to preserve the same source labels as standalone diagnostics.
-        #[cfg(unix)]
+        // macOS /tmp and Windows short-name temporary directories may be aliases. A normal
+        // (non-verbatim) path to the *actual* source must reach the service so a fallback cannot
+        // make the integration tests pass; the service preserves the displayed diagnostic path.
         let path = path.canonicalize().unwrap();
+        #[cfg(windows)]
+        let path = PathBuf::from(carrot_query::package::source_path_text(&path));
         Self(path)
     }
 }
