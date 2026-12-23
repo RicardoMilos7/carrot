@@ -7,6 +7,7 @@ use subprocess.{Command, Stdio}
 
 const LIMIT: Duration = Duration.from_secs(10)
 const BINARY: [u8; 4] = [0, 10, 128, 255]
+const STDERR_BYTES: [u8; 4] = [255, 128, 10, 0]
 
 c {
     priv fn CreatePipe(read: CPtr<usize>, write: CPtr<usize>, attributes: usize, size: u32): i32
@@ -21,6 +22,15 @@ c {
         left: usize,
     ): i32
     priv fn GetLastError(): u32
+}
+
+fn wait_for_file(path: str): Result<()> {
+    let start = time.Instant.now()
+    while !fs.exists(path) {
+        assert(start.elapsed().as_nanos() < LIMIT.as_nanos(), "gate: timed out waiting for file")
+        time.sleep(Duration.from_millis(5))
+    }
+    Result.Ok(())
 }
 
 fn fixture(mode: str): Command {
@@ -60,12 +70,23 @@ fn child_main(args: &List<String>): Result<()> {
         }
         "gate" => {
             let path = args[2].as_str()
-            let start = time.Instant.now()
-            while !fs.exists(path) {
-                assert(start.elapsed().as_nanos() < LIMIT.as_nanos(), "gate: timed out waiting for file")
-                time.sleep(Duration.from_millis(5))
-            }
+            wait_for_file(path)?
             print("ready")
+        }
+        "bounded" => {
+            let _ = io.stdout().write(BINARY[0..4])?
+            let _ = io.stderr().write(STDERR_BYTES[0..4])?
+        }
+        "bounded-exit" => {
+            let _ = io.stdout().write(BINARY[0..4])?
+            let _ = io.stderr().write(STDERR_BYTES[0..4])?
+            process.exit(7)
+        }
+        "bounded-gate" => {
+            let _ = io.stdout().write(BINARY[0..4])?
+            let _ = io.stderr().write(STDERR_BYTES[0..4])?
+            io.write_file(args[2].as_str(), "ready")?
+            wait_for_file(args[3].as_str())?
         }
         "parent" => {
             let executable = fs.canonicalize(args[0].as_str())?
@@ -152,6 +173,109 @@ fn redirections(): Result<()> {
     assert(out.status.success())
     assert_eq(out.stdout.len(), 32 * 8192)
     assert_eq(out.stderr.len(), 32 * 8192)
+    Result.Ok(())
+}
+
+fn bytes(data: [u8]): List<u8> {
+    let mut out = List<u8>.new()
+    out.extend_from_slice(data)
+    out
+}
+
+fn bounded_capture(): Result<()> {
+    let mut exact = fixture("bounded")
+    exact.stdout(Stdio.Pipe)
+    exact.stderr(Stdio.Pipe)
+    let mut child = exact.spawn()?
+    let out = child.capture_bounded(LIMIT, 4, 4, 8)?
+    assert(out.status.success(), "bounded: exact fixture failed")
+    assert(!out.stdout_truncated && !out.stderr_truncated && !out.truncated())
+    let exact_stdout = bytes(BINARY[0..4])
+    let exact_stderr = bytes(STDERR_BYTES[0..4])
+    assert_eq(out.stdout, exact_stdout)
+    assert_eq(out.stderr, exact_stderr)
+
+    let mut cut_stdout = fixture("bounded")
+    cut_stdout.stdout(Stdio.Pipe)
+    cut_stdout.stderr(Stdio.Pipe)
+    let mut child = cut_stdout.spawn()?
+    let out = child.capture_bounded(LIMIT, 3, 4, 8)?
+    assert(out.status.success(), "bounded: stdout-cut fixture failed")
+    assert(out.stdout_truncated && !out.stderr_truncated && out.truncated())
+    let stdout_prefix = bytes(BINARY[0..3])
+    let stderr_full = bytes(STDERR_BYTES[0..4])
+    assert_eq(out.stdout, stdout_prefix)
+    assert_eq(out.stderr, stderr_full)
+
+    let mut cut_stderr = fixture("bounded")
+    cut_stderr.stdout(Stdio.Pipe)
+    cut_stderr.stderr(Stdio.Pipe)
+    let mut child = cut_stderr.spawn()?
+    let out = child.capture_bounded(LIMIT, 4, 3, 8)?
+    assert(out.status.success(), "bounded: stderr-cut fixture failed")
+    assert(!out.stdout_truncated && out.stderr_truncated && out.truncated())
+    let stdout_full = bytes(BINARY[0..4])
+    let stderr_prefix = bytes(STDERR_BYTES[0..3])
+    assert_eq(out.stdout, stdout_full)
+    assert_eq(out.stderr, stderr_prefix)
+
+    let mut total = fixture("bounded")
+    total.stdout(Stdio.Pipe)
+    total.stderr(Stdio.Pipe)
+    let mut child = total.spawn()?
+    let out = child.capture_bounded(LIMIT, 4, 4, 7)?
+    assert(out.status.success(), "bounded: total-cut fixture failed")
+    assert(out.truncated())
+    let stdout_len = out.stdout.len()
+    let stderr_len = out.stderr.len()
+    assert(stdout_len <= 4 && stderr_len <= 4)
+    assert_eq(stdout_len + stderr_len, 7)
+    let total_stdout = bytes(BINARY[0..stdout_len])
+    let total_stderr = bytes(STDERR_BYTES[0..stderr_len])
+    assert_eq(out.stdout, total_stdout)
+    assert_eq(out.stderr, total_stderr)
+
+    let mut zero = fixture("bounded")
+    zero.stdout(Stdio.Pipe)
+    zero.stderr(Stdio.Pipe)
+    let mut child = zero.spawn()?
+    let out = child.capture_bounded(LIMIT, 0, 0, 0)?
+    assert(out.status.success(), "bounded: zero-limit fixture failed")
+    assert(out.stdout.is_empty() && out.stderr.is_empty())
+    assert(out.stdout_truncated && out.stderr_truncated && out.truncated())
+
+    let mut fill = fixture("fill")
+    fill.stdout(Stdio.Pipe)
+    fill.stderr(Stdio.Pipe)
+    let mut child = fill.spawn()?
+    let out = child.capture_bounded(LIMIT, 4096, 4096, 6144)?
+    assert(out.status.success(), "bounded: noisy fixture failed to drain")
+    assert(out.stdout.len() <= 4096 && out.stderr.len() <= 4096)
+    assert_eq(out.stdout.len() + out.stderr.len(), 6144)
+    assert(out.stdout_truncated && out.stderr_truncated && out.truncated())
+
+    let mut failed = fixture("bounded-exit")
+    failed.stdout(Stdio.Pipe)
+    failed.stderr(Stdio.Pipe)
+    let mut child = failed.spawn()?
+    let out = child.capture_bounded(LIMIT, 2, 2, 4)?
+    assert(!out.status.success())
+    assert(out.status.code == Option.Some(7))
+    assert(out.stdout_truncated && out.stderr_truncated)
+    assert_eq(out.stdout.len() + out.stderr.len(), 4)
+
+    let mut timed = fixture("bounded-gate")
+    timed.arg("bounded-ready")
+    timed.arg("bounded-gate")
+    timed.stdout(Stdio.Pipe)
+    timed.stderr(Stdio.Pipe)
+    let mut child = timed.spawn()?
+    wait_for_file("bounded-ready")?
+    match child.capture_bounded(Duration.from_millis(50), 2, 2, 4) {
+        Result.Ok(_) => panic("bounded: capture should have timed out"),
+        Result.Err(e) => assert(e.kind() == io.IoErrorKind.TimedOut, "bounded: wrong timeout error kind"),
+    }
+    assert(child.try_wait()?.is_some(), "bounded: timeout did not reap child")
     Result.Ok(())
 }
 
@@ -273,6 +397,7 @@ fn main(): Result<()> {
     }
     pipelines()?
     redirections()?
+    bounded_capture()?
     worker_progress()?
     tree_timeout()?
     pipe_inheritance()?

@@ -34,5 +34,8 @@ clap.workspace = true
 miniz_oxide = "=0.9.1"
 crc32fast = "=1.5.6"
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 carrot_query.workspace = true

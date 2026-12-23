@@ -31,3 +31,13 @@ fn main() {
   backends) into `EventKind.Rename` with `from` and `path`.
 - **Channel delivery:** `watcher.events()` returns a `std.channel.Channel<Event>` usable with `.recv()`, `.try_recv()`,
   `for ev in events.iter()`, and `select`.
+- **Notification loss:** queue overflow on Linux or Windows emits `EventKind.RescanRequired` with the affected watch
+  root in `Event.path` (empty when unknown). Cached filesystem state should be rebuilt by scanning that root, or every
+  watched root when the path is empty. Stale rename and debounce state is discarded first, and recursive Linux watches
+  are repaired before the notification is delivered.
+
+## Closing
+
+`Watcher.close()` closes the event channel without waiting for a receiver. Events already queued on the channel remain
+receivable; events still pending in the backend, debounce buffer, or rename pairer are discarded. Closing again or
+dropping the watcher afterwards does nothing, and a bounded event channel never blocks shutdown while it is full.

@@ -31,7 +31,7 @@ pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
         .map(|(_, f)| (f.span, &f.body))
         .chain(program.closures.iter().map(|c| (c.span, &c.func.body)));
     for (span, body) in bodies {
-        if !cx.in_package(span) || cx.is_generated(span) {
+        if !cx.in_package(span) || !cx.is_active(span.file) || cx.is_generated(span) {
             continue;
         }
         let mut walk = Walk { cx, program, defs: &defs, info: &info, out: &mut found };
@@ -72,7 +72,9 @@ impl AstInfo {
                 }
             }
             for_each_fn(source.ast, &|span| cx.is_generated(span), &mut |_, f| {
-                Matches(&mut info.matches).block(&f.body)
+                if cx.is_active(source.file) {
+                    Matches(&mut info.matches).block(&f.body);
+                }
             });
         }
         info
@@ -108,7 +110,7 @@ impl Visit for Walk<'_> {
 impl Walk<'_> {
     /// An expression statement: its value is dropped on the spot.
     fn dropped(&mut self, e: &Expr) {
-        if !self.cx.in_package(e.span) || e.span.lo == e.span.hi {
+        if !self.cx.in_package(e.span) || !self.cx.is_active(e.span.file) || e.span.lo == e.span.hi {
             return;
         }
         match &e.ty {
@@ -163,7 +165,7 @@ impl Walk<'_> {
     /// `unreachable_pattern`: an arm that matches nothing the arms before it leave out.
     fn arms(&mut self, span: Span, scrutinee: &Ty, arms: &[Arm]) {
         let Some(spans) = self.info.matches.get(&key(span)) else { return };
-        if spans.len() != arms.len() || !self.cx.in_package(span) {
+        if spans.len() != arms.len() || !self.cx.in_package(span) || !self.cx.is_active(span.file) {
             return;
         }
         let mut ty = scrutinee;

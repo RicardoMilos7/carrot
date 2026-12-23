@@ -1,7 +1,7 @@
 //! `carrot update`, `carrot tree`, and `carrot metadata` (`spec/packages.md`, PKG44-PKG46).
 
 use carrot_pkg::metadata::{MetadataOptions, collect_metadata};
-use carrot_pkg::tree::{EdgeKind, TreeOptions, render_tree};
+use carrot_pkg::tree::{EdgeKind, OutputFormat, TreeOptions, render_tree};
 use carrot_pkg::update::{UpdateOptions, update};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -69,7 +69,8 @@ pub(crate) fn run_update(argv: &[String]) -> ExitCode {
     }
 }
 
-/// `carrot tree [<dir>] [--depth <n>] [--duplicates] [--invert <pkg>] [--edges <normal|dev|all>]`.
+/// `carrot tree [<dir>] [--depth <n>] [--duplicates] [--invert <pkg>] [--edges <normal|dev|all>]
+/// [--format <text|dot>]`.
 pub(crate) fn run_tree(argv: &[String]) -> ExitCode {
     let mut dir: Option<PathBuf> = None;
     let mut opts = TreeOptions::default();
@@ -141,6 +142,30 @@ pub(crate) fn run_tree(argv: &[String]) -> ExitCode {
                     }
                 }
             }
+            "--format" => {
+                i += 1;
+                let Some(val) = argv.get(i) else {
+                    eprintln!("error: `--format` requires `text` or `dot`");
+                    return ExitCode::from(2);
+                };
+                match parse_format(val) {
+                    Ok(format) => opts.format = format,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other if other.starts_with("--format=") => {
+                let val = &other["--format=".len()..];
+                match parse_format(val) {
+                    Ok(format) => opts.format = format,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             other if other.starts_with('-') => {
                 eprintln!("error: unknown option `{other}` for `carrot tree`");
                 return ExitCode::from(2);
@@ -160,6 +185,10 @@ pub(crate) fn run_tree(argv: &[String]) -> ExitCode {
         eprintln!("error: {} is not a package: it has no carrot.toml", carrot_query::package::source_path_text(&dir));
         return ExitCode::from(1);
     }
+    if opts.duplicates && opts.format == OutputFormat::Dot {
+        eprintln!("error: `--duplicates` cannot be combined with `--format dot`");
+        return ExitCode::from(2);
+    }
     match render_tree(&dir, &opts) {
         Ok(text) => {
             print!("{text}");
@@ -178,6 +207,14 @@ fn parse_edges(val: &str) -> Result<EdgeKind, String> {
         "dev" => Ok(EdgeKind::Dev),
         "all" => Ok(EdgeKind::All),
         _ => Err(format!("invalid `--edges` value `{val}`; expected `normal`, `dev`, or `all`")),
+    }
+}
+
+fn parse_format(val: &str) -> Result<OutputFormat, String> {
+    match val {
+        "text" => Ok(OutputFormat::Text),
+        "dot" => Ok(OutputFormat::Dot),
+        _ => Err(format!("invalid `--format` value `{val}`; expected `text` or `dot`")),
     }
 }
 

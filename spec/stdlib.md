@@ -96,6 +96,31 @@ rules for `std` types. Every struct below is `Clone, Eq, Debug`, and every enum 
 | `ParamConvention` | `Own`, `Ref`, `Mut` | `p.convention` |
 | `TypeKind` | `Struct`, `Enum`, `Int`, `Float`, `Bool`, `Char`, `Str`, `String`, `Unit`, `Tuple`, `Array`, `Slice`, `Ref`, `Fn`, `Other` | `Type.kind` |
 
+## Custom lints (`std.lint`)
+
+What a package's `lints/<name>.ct` script receives (`spec/lint.md`, LN45-LN53). The script imports the types from
+`std.lint` (for example `use std.lint.{LintDiagnostic, LintPackage}`) and exports
+`fn lint(package: &LintPackage): List<LintDiagnostic>`. All records are `Clone, Eq, Debug`, and the kind enums are
+also `Copy`. `LintSpan` is `{ file: String, line: usize, column: usize, length: usize }` with 1-based line and column
+in Unicode scalar values and `length` in scalar values.
+
+| Type | Members |
+| --- | --- |
+| `LintPackage` | `name: String`, `root_module: String`, `modules: List<LintModule>`, `unsafe_sites: List<LintUnsafeSite>` |
+| `LintModule` | `path: String`, `file: String`, `doc: Option<String>`, `items: List<LintItem>` |
+| `LintItem` | `kind: LintItemKind`, `name: String`, `owner: Option<String>`, `module: String`, `is_public: bool`, `is_unsafe: bool`, `doc: Option<String>`, `span: LintSpan`, `fields: List<LintField>`, `variants: List<LintVariant>`, `params: List<LintParam>`, `type_name: Option<String>`, `return_type: Option<String>` |
+| `LintField` | `name: String`, `type_name: String`, `is_public: bool`, `doc: Option<String>`, `span: LintSpan` |
+| `LintVariant` | `name: String`, `arity: usize`, `is_tuple: bool`, `doc: Option<String>`, `fields: List<LintField>`, `span: LintSpan` |
+| `LintParam` | `name: String`, `type_name: String`, `has_default: bool`, `span: LintSpan` |
+| `LintUnsafeSite` | `kind: LintUnsafeKind`, `module: String`, `item: String`, `span: LintSpan` |
+| `LintUnsafeKind` | `Function`, `Method`, `ExtensionMethod`, `Impl`, `Block`, `Static` |
+| `LintItemKind` | `Function`, `Method`, `ExtensionMethod`, `Struct`, `Enum`, `Interface`, `TypeAlias`, `Constant`, `Static`, `ExternFunction`, `Annotation` |
+| `LintDiagnostic` | `span: LintSpan`, `message: String`, `notes: List<String>`; `new(span, message)` and `note(note)` |
+
+Type names in the model are the checker's resolved types from the typed tree, not the source spelling. The
+`LintDiagnostic.new(span, message)` constructor takes a `LintSpan` and a `str` message, and `note(note)` returns a
+new diagnostic with that note appended.
+
 ## Output
 
 ```

@@ -326,3 +326,19 @@ fn flush_pipelines(
         let _ = events.send(ev)
     }
 }
+
+/// Discards stale rename and debounce state and reports that `scope` must be rescanned.
+fn notify_rescan_required(
+    pairer: &mut RenamePairer,
+    debouncer: &mut Debouncer,
+    events: &Channel<Event>,
+    scope: str,
+) {
+    pairer.clear()
+    debouncer.clear()
+    let _ = events.send(Event {
+        kind: EventKind.RescanRequired,
+        path: scope.to_string(),
+        from: Option.None,
+    })
+}

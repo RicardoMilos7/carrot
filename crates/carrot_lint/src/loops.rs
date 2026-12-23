@@ -17,6 +17,9 @@ const NEVER_RETURNS: [&str; 5] = ["panic", "unreachable", "todo", "unimplemented
 
 pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
     for source in &cx.input.files {
+        if !cx.is_active(source.file) {
+            continue;
+        }
         let mut finder = Finder { out: &mut *out };
         for_each_fn(source.ast, &|span| cx.is_generated(span), &mut |_, f| finder.block(&f.body));
     }

@@ -12,7 +12,7 @@ use crate::project::{Loc, Package};
 use crate::server::{Reply, ReqError, Server};
 use crate::text::{Encoding, LineIndex, position_json};
 use carrot_query::{Analysis, DefinitionKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// The semantic token types, in legend order.
@@ -3526,13 +3526,80 @@ fn item_token(kind: Kind) -> Option<(&'static str, u32)> {
     })
 }
 
-pub fn semantic_tokens(server: &mut Server, params: &Json, ranged: bool) -> Reply {
+const MAX_SEMANTIC_TOKEN_RESULTS: usize = 16;
+const MAX_SEMANTIC_TOKEN_BYTES: usize = 8 * 1024 * 1024;
+
+struct SemanticResult {
+    path: String,
+    result_id: String,
+    data: Vec<u32>,
+}
+
+/// The bounded most-recent semantic-token result of each open document, for negotiated deltas (LS14).
+pub struct SemanticResults {
+    entries: VecDeque<SemanticResult>,
+    next_id: u64,
+    max_results: usize,
+    max_bytes: usize,
+}
+
+impl Default for SemanticResults {
+    fn default() -> SemanticResults {
+        SemanticResults::new()
+    }
+}
+
+impl SemanticResults {
+    pub fn new() -> SemanticResults {
+        SemanticResults::with_limits(MAX_SEMANTIC_TOKEN_RESULTS, MAX_SEMANTIC_TOKEN_BYTES)
+    }
+
+    fn with_limits(max_results: usize, max_bytes: usize) -> SemanticResults {
+        SemanticResults { entries: VecDeque::new(), next_id: 0, max_results, max_bytes }
+    }
+
+    fn bytes(data: &[u32]) -> usize {
+        std::mem::size_of_val(data)
+    }
+
+    pub fn lookup(&self, path: &str, result_id: &str) -> Option<&[u32]> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.path == path && entry.result_id == result_id)
+            .map(|entry| entry.data.as_slice())
+    }
+
+    pub fn remember(&mut self, path: &str, data: Vec<u32>) -> Option<String> {
+        self.entries.retain(|entry| entry.path != path);
+        let bytes = SemanticResults::bytes(&data);
+        if bytes > self.max_bytes {
+            return None;
+        }
+        let mut total: usize = self.entries.iter().map(|entry| SemanticResults::bytes(&entry.data)).sum();
+        while !self.entries.is_empty() && (self.entries.len() >= self.max_results || total + bytes > self.max_bytes) {
+            if let Some(old) = self.entries.pop_front() {
+                total -= SemanticResults::bytes(&old.data);
+            }
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let result_id = format!("carrot-semantic-{}", self.next_id);
+        self.entries.push_back(SemanticResult { path: path.to_string(), result_id: result_id.clone(), data });
+        Some(result_id)
+    }
+
+    pub fn forget(&mut self, path: &str) {
+        self.entries.retain(|entry| entry.path != path);
+    }
+}
+
+fn semantic_token_data(server: &mut Server, params: &Json, ranged: bool) -> Result<(String, Vec<u32>), ReqError> {
     let (i, path) = server.document(params, true)?;
     let text = server.packages[i].text(&path).unwrap_or("").to_string();
     let index = LineIndex::new(&text, server.encoding);
     let (lo, hi) = if ranged { index.offsets(params.get("range")).unwrap_or((0, u32::MAX)) } else { (0, u32::MAX) };
     let classes = classify(&mut server.packages[i], &path);
-    let mut data: Vec<Json> = Vec::new();
+    let mut data: Vec<u32> = Vec::with_capacity(classes.len() * 5);
     let (mut last_line, mut last_char) = (0u32, 0u32);
     for (tlo, thi, ty, mods) in classes {
         if tlo < lo || thi > hi {
@@ -3542,13 +3609,91 @@ pub fn semantic_tokens(server: &mut Server, params: &Json, ranged: bool) -> Repl
         let (_, end) = index.position(thi);
         let delta_line = line - last_line;
         let delta_char = if delta_line == 0 { character - last_char } else { character };
-        for v in [delta_line, delta_char, end - character, ty, mods] {
-            data.push(Json::from(v));
-        }
+        data.extend([delta_line, delta_char, end - character, ty, mods]);
         last_line = line;
         last_char = character;
     }
-    Ok(Json::obj().with("data", Json::Arr(data)))
+    Ok((path, data))
+}
+
+fn data_json(data: &[u32]) -> Json {
+    Json::Arr(data.iter().map(|v| Json::from(*v)).collect())
+}
+
+fn tokens_response(result_id: Option<String>, data: Json) -> Json {
+    let mut response = Json::obj();
+    if let Some(id) = result_id {
+        response.set("resultId", id);
+    }
+    response.set("data", data);
+    response
+}
+
+/// One token-aligned splice transforming `previous` into `current` (both flat relative token data).
+fn delta_edits(previous: &[u32], current: &[u32]) -> Vec<Json> {
+    let old_tokens = previous.len() / 5;
+    let new_tokens = current.len() / 5;
+    fn token(data: &[u32], i: usize) -> &[u32] {
+        &data[i * 5..i * 5 + 5]
+    }
+    let mut prefix = 0;
+    while prefix < old_tokens && prefix < new_tokens && token(previous, prefix) == token(current, prefix) {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_tokens - prefix
+        && suffix < new_tokens - prefix
+        && token(previous, old_tokens - 1 - suffix) == token(current, new_tokens - 1 - suffix)
+    {
+        suffix += 1;
+    }
+    let start = prefix * 5;
+    let delete_count = (old_tokens - prefix - suffix) * 5;
+    let inserted = &current[prefix * 5..(new_tokens - suffix) * 5];
+    if delete_count == 0 && inserted.is_empty() {
+        return Vec::new();
+    }
+    let mut edit = Json::obj().with("start", start as u32).with("deleteCount", delete_count as u32);
+    if !inserted.is_empty() {
+        edit.set("data", data_json(inserted));
+    }
+    vec![edit]
+}
+
+pub fn semantic_tokens(server: &mut Server, params: &Json, ranged: bool) -> Reply {
+    let (path, data) = semantic_token_data(server, params, ranged)?;
+    let data_value = data_json(&data);
+    let result_id =
+        if !ranged && server.caps.semantic_tokens_delta { server.semantic_results.remember(&path, data) } else { None };
+    Ok(tokens_response(result_id, data_value))
+}
+
+/// `textDocument/semanticTokens/full/delta` (LS14): a token-aligned splice from the client's previous result, or a
+/// fresh full result when deltas were not negotiated or the result id is missing, stale, or from another document.
+pub fn semantic_tokens_delta(server: &mut Server, params: &Json) -> Reply {
+    let previous_id =
+        params.get("previousResultId").as_str().ok_or_else(|| ReqError::params("missing previousResultId"))?;
+    let (path, data) = semantic_token_data(server, params, false)?;
+    let previous = if server.caps.semantic_tokens_delta {
+        server.semantic_results.lookup(&path, previous_id).map(|data| data.to_vec())
+    } else {
+        None
+    };
+    let Some(previous) = previous else {
+        let data_value = data_json(&data);
+        let result_id =
+            if server.caps.semantic_tokens_delta { server.semantic_results.remember(&path, data) } else { None };
+        return Ok(tokens_response(result_id, data_value));
+    };
+    let edits = delta_edits(&previous, &data);
+    let result_id =
+        if server.caps.semantic_tokens_delta { server.semantic_results.remember(&path, data) } else { None };
+    let mut response = Json::obj();
+    if let Some(id) = result_id {
+        response.set("resultId", id);
+    }
+    response.set("edits", Json::Arr(edits));
+    Ok(response)
 }
 
 /// Every identifier of the file the server can classify: `(lo, hi, type, modifiers)` in source order.
@@ -3912,5 +4057,53 @@ mod tests {
         let new = "let a = 1\nlet b = a.\n";
         assert_eq!(map_to_old(old, new, 4), Some(4));
         assert_eq!(map_to_old(old, new, new.len() as u32), Some(old.len() as u32));
+    }
+
+    #[test]
+    fn semantic_delta_edits_are_token_aligned_and_apply_exactly() {
+        let old = [0, 0, 4, 9, 1, 0, 2, 3, 9, 0, 1, 0, 1, 7, 0];
+        let new = [0, 0, 4, 9, 1, 0, 2, 4, 9, 0, 1, 0, 1, 7, 0];
+        let edits = delta_edits(&old, &new);
+        assert_eq!(edits.len(), 1);
+        let edit = &edits[0];
+        assert_eq!(edit.get("start").as_u32(), Some(5));
+        assert_eq!(edit.get("deleteCount").as_u32(), Some(5));
+        let inserted: Vec<u32> = edit.get("data").as_array().iter().map(|n| n.as_u32().unwrap()).collect();
+        assert_eq!(inserted, [0, 2, 4, 9, 0]);
+        let mut applied = old.to_vec();
+        applied.splice(5..10, inserted);
+        assert_eq!(applied, new);
+        assert!(delta_edits(&old, &old).is_empty());
+
+        let deleted = [0, 0, 4, 9, 1];
+        let deletes = delta_edits(&old, &deleted);
+        assert_eq!(deletes[0].get("start").as_u32(), Some(5));
+        assert_eq!(deletes[0].get("deleteCount").as_u32(), Some(10));
+        assert!(deletes[0].get("data").is_null(), "a deletion omits the optional data");
+    }
+
+    #[test]
+    fn semantic_token_results_are_bounded_and_forget_closed_documents() {
+        let mut results = SemanticResults::with_limits(2, 40);
+        let a = results.remember("a", vec![1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(results.lookup("a", &a), Some(&[1, 2, 3, 4, 5][..]));
+        let b = results.remember("b", vec![1, 2, 3, 4, 5]).unwrap();
+        let c = results.remember("c", vec![1, 2, 3, 4, 5]).unwrap();
+        assert!(results.lookup("a", &a).is_none(), "the oldest result is evicted");
+        assert_eq!(results.lookup("b", &b), Some(&[1, 2, 3, 4, 5][..]));
+        assert_eq!(results.lookup("c", &c), Some(&[1, 2, 3, 4, 5][..]));
+
+        let b2 = results.remember("b", vec![6, 7, 8, 9, 10]).unwrap();
+        assert!(results.lookup("b", &b).is_none(), "a new result replaces the document's old id");
+        assert_eq!(results.lookup("b", &b2), Some(&[6, 7, 8, 9, 10][..]));
+
+        let mut bytes_bound = SemanticResults::with_limits(8, 20);
+        assert!(bytes_bound.remember("large", vec![1; 10]).is_none(), "oversized results are not retained");
+        let small = bytes_bound.remember("small", vec![1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(bytes_bound.lookup("small", &small), Some(&[1, 2, 3, 4, 5][..]));
+
+        results.forget("b");
+        assert!(results.lookup("b", &b2).is_none());
+        assert_eq!(results.lookup("c", &c), Some(&[1, 2, 3, 4, 5][..]));
     }
 }

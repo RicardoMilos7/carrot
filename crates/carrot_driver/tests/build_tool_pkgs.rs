@@ -3,6 +3,7 @@
 //! - #346: `carrot update`, `carrot tree`, and `carrot metadata`
 //! - #347: `carrot login`, `carrot publish`, `carrot yank`, and `carrot search`
 //! - #1783: doc tests reuse the package's pinned git dependency and honor `--offline`/`--locked`/`--frozen`
+//! - #1817: `carrot tree --format dot` deterministic Graphviz export
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -211,6 +212,208 @@ fn issue_346_update_tree_and_metadata() {
     // Unsupported format version fails with exit 2.
     let md_bad = carrot(&["metadata", "--format-version", "99"], &app, &home, &[]);
     assert_eq!(md_bad.status.code(), Some(2));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn issue_1817_tree_dot_export() {
+    let root = temp_dir("1817");
+    let home = root.join("home");
+
+    // Diamond app -> b, c -> d, plus app's dev-dependency testkit -> helper.
+    let d = root.join("d");
+    write_file(&d.join("carrot.toml"), "[package]\nname = \"d\"\nversion = \"0.4.0\"\n");
+    write_file(&d.join("src/lib.ct"), "fn d(): i64 { 4 }\n");
+    let b = root.join("b");
+    write_file(
+        &b.join("carrot.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.2.0\"\n\n[dependencies]\nd = { path = \"../d\" }\n",
+    );
+    write_file(&b.join("src/lib.ct"), "fn b(): i64 { 2 }\n");
+    let c = root.join("c");
+    write_file(
+        &c.join("carrot.toml"),
+        "[package]\nname = \"c\"\nversion = \"0.3.0\"\n\n[dependencies]\nd = { path = \"../d\" }\n",
+    );
+    write_file(&c.join("src/lib.ct"), "fn c(): i64 { 3 }\n");
+    let helper = root.join("helper");
+    write_file(&helper.join("carrot.toml"), "[package]\nname = \"helper\"\nversion = \"0.5.0\"\n");
+    write_file(&helper.join("src/lib.ct"), "fn helper(): i64 { 5 }\n");
+    let testkit = root.join("testkit");
+    write_file(
+        &testkit.join("carrot.toml"),
+        "[package]\nname = \"testkit\"\nversion = \"0.6.0\"\n\n[dependencies]\nhelper = { path = \"../helper\" }\n",
+    );
+    write_file(&testkit.join("src/lib.ct"), "fn testkit(): i64 { 6 }\n");
+    let app = root.join("app");
+    let manifest_bc = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+                       b = { path = \"../b\" }\nc = { path = \"../c\" }\n\n\
+                       [dev-dependencies]\ntestkit = { path = \"../testkit\" }\n";
+    write_file(&app.join("carrot.toml"), manifest_bc);
+    write_file(&app.join("src/main.ct"), "fn main() {}\n");
+
+    let dot = carrot(&["tree", "--format", "dot"], &app, &home, &[]);
+    assert!(
+        dot.status.success(),
+        "tree --format dot failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dot.stdout),
+        String::from_utf8_lossy(&dot.stderr)
+    );
+    let out = String::from_utf8(dot.stdout).unwrap();
+    assert_eq!(
+        out,
+        "digraph dependencies {\n  \"app@0.1.0 (path .)\" [label=\"app v0.1.0\\npath .\"];\n  \
+         \"b@0.2.0 (path ../b)\" [label=\"b v0.2.0\\npath ../b\"];\n  \
+         \"c@0.3.0 (path ../c)\" [label=\"c v0.3.0\\npath ../c\"];\n  \
+         \"d@0.4.0 (path ../d)\" [label=\"d v0.4.0\\npath ../d\"];\n  \
+         \"app@0.1.0 (path .)\" -> \"b@0.2.0 (path ../b)\" [label=\"normal\"];\n  \
+         \"app@0.1.0 (path .)\" -> \"c@0.3.0 (path ../c)\" [label=\"normal\"];\n  \
+         \"b@0.2.0 (path ../b)\" -> \"d@0.4.0 (path ../d)\" [label=\"normal\"];\n  \
+         \"c@0.3.0 (path ../c)\" -> \"d@0.4.0 (path ../d)\" [label=\"normal\"];\n}\n"
+    );
+
+    // Deterministic: a second run and a manifest with the dependencies in the opposite order agree.
+    let dot_again = carrot(&["tree", "--format=dot"], &app, &home, &[]);
+    assert!(dot_again.status.success());
+    assert_eq!(out, String::from_utf8(dot_again.stdout).unwrap());
+    write_file(
+        &app.join("carrot.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+         c = { path = \"../c\" }\nb = { path = \"../b\" }\n\n\
+         [dev-dependencies]\ntestkit = { path = \"../testkit\" }\n",
+    );
+    let reordered = carrot(&["tree", "--format", "dot"], &app, &home, &[]);
+    assert!(reordered.status.success());
+    assert_eq!(out, String::from_utf8(reordered.stdout).unwrap());
+
+    // Edge kinds: normal excludes dev edges, dev keeps only the root dev edge, all keeps both and
+    // transitive normal edges of dev-dependencies.
+    let normal = String::from_utf8(carrot(&["tree", "--format", "dot"], &app, &home, &[]).stdout).unwrap();
+    assert!(!normal.contains("testkit"), "{normal}");
+    let dev = carrot(&["tree", "--edges", "dev", "--format", "dot"], &app, &home, &[]);
+    assert!(dev.status.success(), "{}", String::from_utf8_lossy(&dev.stderr));
+    let dev_out = String::from_utf8(dev.stdout).unwrap();
+    assert!(dev_out.contains("\"testkit@0.6.0 (path ../testkit)\""), "{dev_out}");
+    assert!(dev_out.contains("[label=\"dev\", style=dashed]"), "{dev_out}");
+    assert!(!dev_out.contains("label=\"normal\""), "{dev_out}");
+    assert!(!dev_out.contains("helper") && !dev_out.contains("path ../b"), "{dev_out}");
+    let all = carrot(&["tree", "--edges", "all", "--format", "dot"], &app, &home, &[]);
+    assert!(all.status.success(), "{}", String::from_utf8_lossy(&all.stderr));
+    let all_out = String::from_utf8(all.stdout).unwrap();
+    assert!(all_out.contains("helper@0.5.0 (path ../helper)"), "{all_out}");
+    assert!(all_out.contains("[label=\"dev\", style=dashed]"), "{all_out}");
+    assert!(all_out.contains("[label=\"normal\"]"), "{all_out}");
+
+    // `--invert d` shows what depends on d with arrows reversed; `--invert testkit --edges all`
+    // preserves the dev edge kind in the reversed view.
+    let invert = carrot(&["tree", "--invert", "d", "--format", "dot"], &app, &home, &[]);
+    assert!(invert.status.success(), "{}", String::from_utf8_lossy(&invert.stderr));
+    let invert_out = String::from_utf8(invert.stdout).unwrap();
+    assert!(
+        invert_out.contains("\"d@0.4.0 (path ../d)\" -> \"b@0.2.0 (path ../b)\" [label=\"normal\"];"),
+        "{invert_out}"
+    );
+    assert!(
+        invert_out.contains("\"b@0.2.0 (path ../b)\" -> \"app@0.1.0 (path .)\" [label=\"normal\"];"),
+        "{invert_out}"
+    );
+    assert!(!invert_out.contains("testkit") && !invert_out.contains("helper"), "{invert_out}");
+    let invert_dev = carrot(&["tree", "--invert", "testkit", "--edges", "all", "--format", "dot"], &app, &home, &[]);
+    assert!(invert_dev.status.success(), "{}", String::from_utf8_lossy(&invert_dev.stderr));
+    let invert_dev_out = String::from_utf8(invert_dev.stdout).unwrap();
+    assert!(
+        invert_dev_out
+            .contains("\"testkit@0.6.0 (path ../testkit)\" -> \"app@0.1.0 (path .)\" [label=\"dev\", style=dashed];"),
+        "{invert_dev_out}"
+    );
+    assert!(!invert_dev_out.contains("helper"), "{invert_dev_out}");
+
+    // `--depth` limits the DOT view like the text tree; the text format is unchanged.
+    let depth0 = carrot(&["tree", "--depth", "0", "--format", "dot"], &app, &home, &[]);
+    assert!(depth0.status.success());
+    let depth0_out = String::from_utf8(depth0.stdout).unwrap();
+    assert!(depth0_out.contains("\"app@0.1.0 (path .)\"") && !depth0_out.contains(" -> "), "{depth0_out}");
+    let depth1 = carrot(&["tree", "--depth", "1", "--format", "dot"], &app, &home, &[]);
+    assert!(depth1.status.success());
+    let depth1_out = String::from_utf8(depth1.stdout).unwrap();
+    assert!(depth1_out.contains(" -> ") && !depth1_out.contains("path ../d"), "{depth1_out}");
+    let text = carrot(&["tree", "--format", "text"], &app, &home, &[]);
+    assert!(text.status.success());
+    assert_eq!(
+        String::from_utf8(text.stdout).unwrap(),
+        String::from_utf8(carrot(&["tree"], &app, &home, &[]).stdout).unwrap()
+    );
+
+    // Validation errors are usage errors (exit 2).
+    let bad_format = carrot(&["tree", "--format", "svg"], &app, &home, &[]);
+    assert_eq!(bad_format.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_format.stderr).contains("invalid `--format` value `svg`"));
+    let dup_dot = carrot(&["tree", "--duplicates", "--format", "dot"], &app, &home, &[]);
+    assert_eq!(dup_dot.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dup_dot.stderr).contains("cannot be combined"));
+
+    // Duplicate names and versions get distinct stable IDs, including the same version from two sources.
+    for (dir, version) in [("liba", "1.0.0"), ("libb", "2.0.0"), ("libc", "1.0.0")] {
+        let pkg = root.join(dir);
+        write_file(&pkg.join("carrot.toml"), &format!("[package]\nname = \"lib\"\nversion = \"{version}\"\n"));
+        write_file(&pkg.join("src/lib.ct"), "fn lib(): i64 { 1 }\n");
+    }
+    let dups = root.join("dups");
+    write_file(
+        &dups.join("carrot.toml"),
+        "[package]\nname = \"dups\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+         lib_a = { path = \"../liba\" }\nlib_b = { path = \"../libb\" }\nlib_c = { path = \"../libc\" }\n",
+    );
+    write_file(&dups.join("src/main.ct"), "fn main() {}\n");
+    let dup_dot = carrot(&["tree", "--format", "dot"], &dups, &home, &[]);
+    assert!(dup_dot.status.success(), "{}", String::from_utf8_lossy(&dup_dot.stderr));
+    let dup_out = String::from_utf8(dup_dot.stdout).unwrap();
+    for id in ["\"lib@1.0.0 (path ../liba)\"", "\"lib@2.0.0 (path ../libb)\"", "\"lib@1.0.0 (path ../libc)\""] {
+        assert!(dup_out.contains(&format!("  {id} [label=")), "{dup_out}");
+        assert!(dup_out.contains(&format!("\"dups@0.1.0 (path .)\" -> {id} [label=\"normal\"];")), "{dup_out}");
+    }
+    assert_eq!(dup_out.matches(" -> ").count(), 3, "{dup_out}");
+
+    // Unicode path escaping and an empty package (no dependencies).
+    let unicode = root.join("ünïcode-lib");
+    write_file(&unicode.join("carrot.toml"), "[package]\nname = \"uni\"\nversion = \"0.1.0\"\n");
+    write_file(&unicode.join("src/lib.ct"), "fn uni(): i64 { 1 }\n");
+    let uniapp = root.join("uniapp");
+    write_file(
+        &uniapp.join("carrot.toml"),
+        "[package]\nname = \"uniapp\"\nversion = \"0.1.0\"\n\n[dependencies]\nuni = { path = \"../ünïcode-lib\" }\n",
+    );
+    write_file(&uniapp.join("src/main.ct"), "fn main() {}\n");
+    let unicode_dot = carrot(&["tree", "--format", "dot"], &uniapp, &home, &[]);
+    assert!(unicode_dot.status.success(), "{}", String::from_utf8_lossy(&unicode_dot.stderr));
+    let unicode_out = String::from_utf8(unicode_dot.stdout).unwrap();
+    assert!(unicode_out.contains("\"uni@0.1.0 (path ../ünïcode-lib)\""), "{unicode_out}");
+    #[cfg(not(windows))]
+    {
+        let quoted = root.join("q\"uote-lib");
+        write_file(&quoted.join("carrot.toml"), "[package]\nname = \"quoted\"\nversion = \"0.1.0\"\n");
+        write_file(&quoted.join("src/lib.ct"), "fn quoted(): i64 { 1 }\n");
+        let quoteapp = root.join("quoteapp");
+        write_file(
+            &quoteapp.join("carrot.toml"),
+            "[package]\nname = \"quoteapp\"\nversion = \"0.1.0\"\n\n[dependencies]\nquoted = { path = \"../q\\\"uote-lib\" }\n",
+        );
+        write_file(&quoteapp.join("src/main.ct"), "fn main() {}\n");
+        let quote_dot = carrot(&["tree", "--format", "dot"], &quoteapp, &home, &[]);
+        assert!(quote_dot.status.success(), "{}", String::from_utf8_lossy(&quote_dot.stderr));
+        let quote_out = String::from_utf8(quote_dot.stdout).unwrap();
+        assert!(quote_out.contains("q\\\"uote-lib"), "{quote_out}");
+    }
+    let empty = root.join("empty");
+    write_file(&empty.join("carrot.toml"), "[package]\nname = \"empty\"\nversion = \"0.1.0\"\n");
+    write_file(&empty.join("src/main.ct"), "fn main() {}\n");
+    let empty_dot = carrot(&["tree", "--format", "dot"], &empty, &home, &[]);
+    assert!(empty_dot.status.success(), "{}", String::from_utf8_lossy(&empty_dot.stderr));
+    assert_eq!(
+        String::from_utf8(empty_dot.stdout).unwrap(),
+        "digraph dependencies {\n  \"empty@0.1.0 (path .)\" [label=\"empty v0.1.0\\npath .\"];\n}\n"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

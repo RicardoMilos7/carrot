@@ -25,6 +25,9 @@ pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
 
 fn check_files(cx: &Ctx, out: &mut Vec<Finding>) {
     for source in &cx.input.files {
+        if !cx.is_active(source.file) {
+            continue;
+        }
         let file = source.ast;
         let whole_file = Span::new(source.file, 0, 0);
         for segment in source.module {

@@ -217,6 +217,26 @@ carrot fmt --stdin [--stdin-filepath <path>] [--range <lo>:<hi>] [--check] [--di
   `?`, and `**`, as in `[package] exclude`); with no path it means the current directory. A file that is already
   formatted is not written (its modification time is unchanged). The path of every file the command changed is printed
   on standard output, one per line.
+- **Safe replacement.** A changed file is not truncated and rewritten in place. The formatted text is written and
+  synced to a hidden staging file created beside the resolved destination (in the same directory, so the rename stays
+  on one filesystem; on Unix it is created private with mode `0600`), the original's permissions are copied to the
+  staging file just before replacement (Unix mode bits; on Windows the read/write attribute; ownership, ACLs, and
+  extended attributes are not copied), and the staging file is then renamed over the destination. On platforms and
+  filesystems where rename replaces an existing entry atomically (POSIX same-filesystem rename; Windows'
+  replace-existing rename), readers see either the old file or the new one, never a partial write. If creating,
+  writing, syncing, setting permissions on, or renaming the staging file fails, the error is reported, the staging
+  file is removed, the original is left intact, the file is not listed as changed, and the run exits with status 2;
+  this includes a partial-parse write, whose syntax error and write error are both reported.
+- **Newer saves.** Immediately before publishing (after staging the new text), the destination is read again and
+  compared byte for byte with the text that was formatted. If it changed, `carrot fmt` refuses to overwrite it, reports
+  the file as changed while it was being formatted, removes the staging file, leaves the newer content in place, and
+  exits with status 2. This is best-effort protection, not a lock: there is a small window between the final check and
+  the rename in which another save can still land and be overwritten, and network filesystems or other platforms that
+  do not provide atomic same-directory replacement may expose other timing limits.
+- **Symlinks.** A symlink named on the command line, or in a formatted path, is followed: the symlink's target is
+  replaced atomically and the symlink itself remains in place pointing at it. A dangling symlink cannot be read and is
+  reported as an unreadable file. Replacing a hard-linked file replaces only that directory entry; the other hard links
+  keep the old content.
 - Files are read and formatted on up to `-j` threads (default: `CARROT_JOBS`, then the number of CPUs). Reports,
   writes, and the exit status follow the sorted file order whatever the thread count, so `-j 1` and `-j 8` print
   the same bytes and leave the same files.
@@ -224,7 +244,8 @@ carrot fmt --stdin [--stdin-filepath <path>] [--range <lo>:<hi>] [--check] [--di
   prints a one-line summary on standard error, and exits with status 1 when there is at least one. It is meant for CI.
 - `--diff` writes nothing and has the same exit status as `--check`. Instead of listing paths, it prints a unified diff
   of every file that would change on standard output (when combined with `--check`, the diff is printed instead of the
-  path list).
+  path list). Neither `--check` nor `--diff` creates a staging file, renames anything, or runs the replacement checks
+  (FM12's safe replacement and newer-save protection apply only when a file is actually written).
 - `--stdin` reads one source from standard input and writes the formatted source to standard output (nothing else is
   written there). `--stdin-filepath` says which file the source stands for: its name appears in diagnostics and the
   `carrot.toml` above it tells FM9 which names are dependencies. With `--check` or `--diff`, nothing is written to
@@ -250,6 +271,12 @@ internal formatter error. When some files fail, the others are still formatted. 
   `name.golden` text it must turn into. (The fixtures do not end in `.ct`, because the conformance runner treats every
   `.ct` file under `tests/` as a test.) The script checks the golden output, its idempotence, `--check`, `--stdin`,
   `--stdin-filepath`, `--range`, directories and packages, exit statuses, Windows line endings, syntax errors, and a
-  set of tricky sources (comments in awkward places and other inputs formatters get wrong).
+  set of tricky sources (comments in awkward places and other inputs formatters get wrong). It also checks
+  permission-based write/replace failures and partial-parse write errors, permission preservation (Unix), symlink
+  handling (Unix), read-only `--check`/`--diff`, and that no staging file is left behind. Unit tests in
+  `crates/carrot_driver/src/fmt.rs` use `#[cfg(test)]` fixtures (compiled only for `cargo test`, never into the
+  `carrot` binary) to inject staging-write and replace failures and a save that lands between staging and the final
+  check; they also assert that the Unix staging file is private (`0600`) before the original's mode is copied and
+  that a newer save is never overwritten.
 - A change to the style regenerates the goldens (`carrot fmt --stdin < tests/fmt/name.input > tests/fmt/name.golden`)
   and the diff is reviewed in the same change as this file.

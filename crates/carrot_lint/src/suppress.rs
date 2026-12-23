@@ -9,14 +9,14 @@
 //! The lexer drops comments, so they are read from the gaps between tokens: a gap holds only whitespace and
 //! comments, and a `//` inside a string is part of a token and never seen.
 
-use crate::registry::Lint;
+use crate::registry::{Config, Lint};
 use crate::walk::{Visit, for_each_fn, item_span, walk_block, walk_expr};
 use carrot_diag::{Diagnostics, FileId, Span};
 use carrot_syntax::ast::*;
 
 /// One suppression: the lints it names (`None` means `all`) and the byte range it covers.
 struct Rule {
-    lints: Vec<Lint>,
+    lints: Vec<String>,
     all: bool,
     lo: u32,
     hi: u32,
@@ -31,7 +31,14 @@ pub struct Suppressions {
 impl Suppressions {
     /// Whether a diagnostic of `lint` whose primary span is `span` is suppressed.
     pub fn covers(&self, lint: Lint, span: Span) -> bool {
-        self.rules.iter().any(|r| (r.all || r.lints.contains(&lint)) && span.lo >= r.lo && span.lo < r.hi.max(r.lo + 1))
+        self.covers_name(lint.name(), span)
+    }
+
+    /// Whether a diagnostic of the named lint (built-in or custom) whose primary span is `span` is suppressed.
+    pub fn covers_name(&self, name: &str, span: Span) -> bool {
+        self.rules.iter().any(|r| {
+            (r.all || r.lints.iter().any(|lint| lint == name)) && span.lo >= r.lo && span.lo < r.hi.max(r.lo + 1)
+        })
     }
 }
 
@@ -44,7 +51,20 @@ struct Comment {
 }
 
 /// Reads the suppressions of `file`. Names that are not lints become warnings in `problems`.
+#[cfg(test)]
 pub fn read(file: FileId, text: &str, ast: &File, problems: &mut Diagnostics) -> Suppressions {
+    let config = Config::default();
+    read_with_config(file, text, ast, &config, problems)
+}
+
+/// Reads the suppressions of `file`, accepting the custom lints declared in `config` as known names.
+pub fn read_with_config(
+    file: FileId,
+    text: &str,
+    ast: &File,
+    config: &Config,
+    problems: &mut Diagnostics,
+) -> Suppressions {
     let mut scratch = Diagnostics::default();
     let lexed = carrot_syntax::lexer::lex(file, text, &mut scratch);
     let mut comments = Vec::new();
@@ -70,7 +90,9 @@ pub fn read(file: FileId, text: &str, ast: &File, problems: &mut Diagnostics) ->
             if name == "all" {
                 all = true;
             } else if let Some(lint) = Lint::from_name(name) {
-                lints.push(lint);
+                lints.push(lint.name().to_string());
+            } else if config.is_custom(name) {
+                lints.push(name.clone());
             } else {
                 let at = Span::new(file, comment.lo as u32, comment.lo as u32 + 1);
                 problems.warning(

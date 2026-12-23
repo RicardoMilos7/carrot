@@ -78,6 +78,28 @@ A finding with a fix says so in its output. The command prints the change as a u
 package still compiles, and only then writes the files, all of them or none. `--fix --dry-run` prints the diff and
 writes nothing. Findings without a safe fix (renames, rewrites that change meaning) are reported and left alone.
 
+## Custom lints
+
+Besides the built-in lints, a package can declare its own in `lints/<name>.ct` next to `carrot.toml`. Each file is a
+Carrot script receiving the checked package through `std.lint` and returning diagnostics; it is run by `carrot lint`
+with the same levels, command-line options, and suppression comments as a built-in lint. A package's own scripts
+are trusted; a dependency's scripts run only when the entry package lists that dependency in `[lint] allow = [...]`
+next to the package's dependency entries. See [`spec/lint.md`](../spec/lint.md) for the full contract and the
+`std.lint` module for the reflection records.
+
+```toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+rules = { path = "../rules" }
+
+[lint]
+public_docs = "warn"
+allow = ["rules"]
+```
+
 ## L0000: unknown_lint
 
 A suppression comment names a lint that does not exist. It is always reported and cannot be turned off, because the

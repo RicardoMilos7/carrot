@@ -14,6 +14,11 @@ completion, navigation, and errors use the new version in every open package tha
 edits stay. If the new version is not downloaded yet, the error says to run `carrot build`. This needs an editor that
 reports changed files to the server.
 
+Semantic highlighting updates with deltas when your editor supports them. The server negotiates
+`textDocument/semanticTokens/full/delta`, keeps bounded per-document result state, and falls back to a full token
+response for missing or stale result IDs, so a small edit in a large file sends only the changed token data instead of
+the whole file's tokens. This reduces response size; it does not change how quickly the server analyzes the file.
+
 ## Visual Studio Code
 
 The repository has a VS Code extension in `editors/vscode`. It adds the Carrot language for `.ct` files, syntax

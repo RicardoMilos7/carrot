@@ -28,6 +28,28 @@ fn initialize_announces_the_capabilities() {
 }
 
 #[test]
+fn semantic_tokens_advertise_deltas_only_when_the_client_asks() {
+    let mut client = Client::start();
+    let result = client.call("initialize", initialize_params(default_caps()));
+    assert_eq!(result.at(&["capabilities", "semanticTokensProvider", "full"]), &Json::Bool(true));
+    client.notify("initialized", Json::obj());
+    assert_eq!(client.shutdown(), 0);
+
+    let mut caps = default_caps();
+    caps.set_at(
+        &["textDocument", "semanticTokens", "requests"],
+        Json::obj().with("full", Json::obj().with("delta", true)),
+    );
+    let mut client = Client::start();
+    let result = client.call("initialize", initialize_params(caps));
+    let full = result.at(&["capabilities", "semanticTokensProvider", "full"]);
+    assert_eq!(full.get("delta").as_bool(), Some(true), "{}", result.to_text());
+    assert!(full.as_bool().is_none(), "delta clients get the object form: {}", result.to_text());
+    client.notify("initialized", Json::obj());
+    assert_eq!(client.shutdown(), 0);
+}
+
+#[test]
 fn exit_after_shutdown_is_0_and_without_it_is_1() {
     let client = Client::new(&[]);
     assert_eq!(client.shutdown(), 0);

@@ -20,6 +20,7 @@ use linux.files.{
     IN_MOVED_TO,
     IN_MOVE_SELF,
     IN_NONBLOCK,
+    IN_Q_OVERFLOW,
     POLLIN,
     close,
     inotify_add_watch,
@@ -32,7 +33,7 @@ use linux.files.{
 }
 
 use debounce.{Debouncer, RawEvent, RawEventKind, RenamePairer}
-use poll.{emit_raw, flush_pipelines}
+use poll.{emit_raw, flush_pipelines, notify_rescan_required}
 use watch.{Config, Event, WatchCmd, WatchError, WatchMode}
 
 priv const IN_WATCH_MASK: u32 =
@@ -133,6 +134,110 @@ priv fn collect_matching_wds(wd_to_entry: &Map<i32, InotifyEntry>, path: str): L
         }
     }
     out
+}
+
+priv struct InotifyRecord {
+    wd: i32,
+    mask: u32,
+    cookie: u32,
+    name: String,
+}
+
+priv enum InotifyEffect {
+    None,
+    Emit {
+        raw: RawEvent,
+        add_dir: Option<(String, String)>,
+    },
+    Overflow {
+        scopes: List<String>,
+        repair_roots: List<String>,
+    },
+}
+
+priv fn push_unique(values: &mut List<String>, value: str) {
+    for item in values.iter() {
+        if item.as_str() == value {
+            return
+        }
+    }
+    values.push(value.to_string())
+}
+
+priv fn inotify_loss_scopes(wd_to_entry: &Map<i32, InotifyEntry>): (List<String>, List<String>) {
+    let mut scopes = List<String>.new()
+    let mut recursive_roots = List<String>.new()
+    for (_wd, entry) in wd_to_entry.iter() {
+        push_unique(&mut scopes, entry.root.as_str())
+        if entry.recursive {
+            push_unique(&mut recursive_roots, entry.root.as_str())
+        }
+    }
+    (scopes, recursive_roots)
+}
+
+priv fn notify_inotify_overflow(
+    scopes: &List<String>,
+    pairer: &mut RenamePairer,
+    debouncer: &mut Debouncer,
+    events: &Channel<Event>,
+) {
+    if scopes.len() == 0 {
+        notify_rescan_required(pairer, debouncer, events, "")
+    } else {
+        for scope in scopes.iter() {
+            notify_rescan_required(pairer, debouncer, events, scope.as_str())
+        }
+    }
+}
+
+priv fn handle_inotify_record(
+    record: InotifyRecord,
+    now: Instant,
+    wd_to_entry: &Map<i32, InotifyEntry>,
+): InotifyEffect {
+    let mask = record.mask
+    if (mask & IN_Q_OVERFLOW) != 0 {
+        let (scopes, repair_roots) = inotify_loss_scopes(wd_to_entry)
+        return InotifyEffect.Overflow { scopes: scopes, repair_roots: repair_roots }
+    }
+    let (base_path, is_recursive, root_path) = match lookup_wd_entry(wd_to_entry, record.wd) {
+        Option.Some(info) => info,
+        Option.None => return InotifyEffect.None,
+    }
+    let mut full_path = base_path.clone()
+    if record.name.len() > 0 {
+        full_path = Path.new(base_path.as_str()).join(record.name.as_str()).as_str().to_string()
+    }
+    let is_dir = (mask & IN_ISDIR) != 0
+    let mut add_dir: Option<(String, String)> = Option.None
+    if is_recursive && is_dir && ((mask & IN_CREATE) != 0 || (mask & IN_MOVED_TO) != 0) {
+        add_dir = Option.Some((full_path.clone(), root_path))
+    }
+    let raw_kind_opt: Option<RawEventKind> = if (mask & IN_MOVED_FROM) != 0 {
+        Option.Some(RawEventKind.RenameFrom)
+    } else if (mask & IN_MOVED_TO) != 0 {
+        Option.Some(RawEventKind.RenameTo)
+    } else if (mask & IN_CREATE) != 0 {
+        Option.Some(RawEventKind.Create)
+    } else if (mask & IN_DELETE) != 0 || (mask & IN_DELETE_SELF) != 0 {
+        Option.Some(RawEventKind.Remove)
+    } else if (mask & IN_MODIFY) != 0 || (mask & IN_CLOSE_WRITE) != 0 {
+        Option.Some(RawEventKind.Modify)
+    } else if (mask & IN_ATTRIB) != 0 {
+        Option.Some(RawEventKind.Metadata)
+    } else if (mask & IN_MOVE_SELF) != 0 {
+        Option.Some(RawEventKind.RenameFrom)
+    } else {
+        Option.None
+    }
+    match raw_kind_opt {
+        Option.Some(rk) => InotifyEffect.Emit {
+            raw: RawEvent.with_cookie(rk, full_path, record.cookie, now),
+            add_dir: add_dir,
+        },
+        Option.None => InotifyEffect.None,
+    }
 }
 
 fn run_inotify_loop(
@@ -254,16 +359,13 @@ fn run_inotify_loop(
                         let hdr = unsafe { *(((&buf[0]) as CPtr<u8> + offset) as CPtr<inotify_event>) }
                         let name_len = hdr.len as usize
                         let name_start = offset + hdr_size
+                        if name_start + name_len > total {
+                            break
+                        }
                         offset = name_start + name_len
 
-                        let (base_path, is_recursive, root_path) = match lookup_wd_entry(&wd_to_entry, hdr.wd) {
-                            Option.Some(info) => info,
-                            Option.None => continue,
-                        }
-
-                        // Extract null-terminated filename if present.
-                        let mut full_path = base_path.clone()
-                        if name_len > 0 && name_start + name_len <= total {
+                        let mut name = String.new()
+                        if name_len > 0 {
                             let mut actual_len: usize = 0
                             while actual_len < name_len && buf[name_start + actual_len] != 0 {
                                 actual_len = actual_len + 1
@@ -276,56 +378,51 @@ fn run_inotify_loop(
                                     j = j + 1
                                 }
                                 match from_utf8(name_bytes.as_slice()) {
-                                    Result.Ok(name_str) => {
-                                        full_path = Path.new(base_path.as_str()).join(name_str).as_str().to_string()
-                                    }
+                                    Result.Ok(name_str) => { name = name_str }
                                     Result.Err(_) => {}
                                 }
                             }
                         }
 
-                        let mask = hdr.mask
-                        let is_dir = (mask & IN_ISDIR) != 0
-
-                        // If a new directory was created or moved in under a recursive watch, watch it too.
-                        if is_recursive && is_dir && ((mask & IN_CREATE) != 0 || (mask & IN_MOVED_TO) != 0) {
-                            let _ = inotify_add_recursive(
-                                fd,
-                                full_path.as_str(),
-                                root_path.as_str(),
-                                &mut wd_to_entry,
-                                &mut path_to_wd,
-                            )
-                        }
-
-                        let raw_kind_opt: Option<RawEventKind> = if (mask & IN_MOVED_FROM) != 0 {
-                            Option.Some(RawEventKind.RenameFrom)
-                        } else if (mask & IN_MOVED_TO) != 0 {
-                            Option.Some(RawEventKind.RenameTo)
-                        } else if (mask & IN_CREATE) != 0 {
-                            Option.Some(RawEventKind.Create)
-                        } else if (mask & IN_DELETE) != 0 || (mask & IN_DELETE_SELF) != 0 {
-                            Option.Some(RawEventKind.Remove)
-                        } else if (mask & IN_MODIFY) != 0 || (mask & IN_CLOSE_WRITE) != 0 {
-                            Option.Some(RawEventKind.Modify)
-                        } else if (mask & IN_ATTRIB) != 0 {
-                            Option.Some(RawEventKind.Metadata)
-                        } else if (mask & IN_MOVE_SELF) != 0 {
-                            Option.Some(RawEventKind.RenameFrom)
-                        } else {
-                            Option.None
-                        }
-
-                        match raw_kind_opt {
-                            Option.Some(rk) => {
-                                emit_raw(
-                                    &mut pairer,
-                                    &mut debouncer,
-                                    &events,
-                                    RawEvent.with_cookie(rk, full_path, hdr.cookie, now),
-                                )
+                        let effect = handle_inotify_record(
+                            InotifyRecord {
+                                wd: hdr.wd,
+                                mask: hdr.mask,
+                                cookie: hdr.cookie,
+                                name: name,
+                            },
+                            now,
+                            &wd_to_entry,
+                        )
+                        match effect {
+                            InotifyEffect.Emit { raw, add_dir } => {
+                                match add_dir {
+                                    Option.Some((dir_path, root)) => {
+                                        let _ = inotify_add_recursive(
+                                            fd,
+                                            dir_path.as_str(),
+                                            root.as_str(),
+                                            &mut wd_to_entry,
+                                            &mut path_to_wd,
+                                        )
+                                    }
+                                    Option.None => {}
+                                }
+                                emit_raw(&mut pairer, &mut debouncer, &events, raw)
                             }
-                            Option.None => {}
+                            InotifyEffect.Overflow { scopes, repair_roots } => {
+                                for root in repair_roots.iter() {
+                                    let _ = inotify_add_recursive(
+                                        fd,
+                                        root.as_str(),
+                                        root.as_str(),
+                                        &mut wd_to_entry,
+                                        &mut path_to_wd,
+                                    )
+                                }
+                                notify_inotify_overflow(&scopes, &mut pairer, &mut debouncer, &events)
+                            }
+                            InotifyEffect.None => {}
                         }
                     }
                 }

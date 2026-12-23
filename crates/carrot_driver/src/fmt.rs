@@ -12,9 +12,11 @@ use crate::{render_options, source_path_text};
 use carrot_diag::SourceMap;
 use carrot_fmt::{FormatError, Options, PartialFormat, UseGroups};
 use std::collections::HashMap;
-use std::io::{IsTerminal, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What the command line asked for.
 #[derive(Debug, Default)]
@@ -302,6 +304,158 @@ fn run_stdin(args: &FmtArgs) -> ExitCode {
     }
 }
 
+/// Per-thread failure-injection fixtures, compiled only for `cargo test`; the production binary has no hooks.
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Failure {
+        Write,
+        Replace,
+    }
+
+    type BeforeCheck = Box<dyn FnOnce(&Path)>;
+
+    thread_local! {
+        static FAILURE: Cell<Option<Failure>> = const { Cell::new(None) };
+        static BEFORE_CHECK: RefCell<Option<BeforeCheck>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn set_failure(failure: Option<Failure>) {
+        FAILURE.with(|slot| slot.set(failure));
+    }
+
+    pub(super) fn failure() -> Option<Failure> {
+        FAILURE.with(|slot| slot.get())
+    }
+
+    pub(super) fn set_before_check(hook: Option<BeforeCheck>) {
+        BEFORE_CHECK.with(|slot| {
+            *slot.borrow_mut() = hook;
+        });
+    }
+
+    pub(super) fn before_check(path: &Path) {
+        let hook = BEFORE_CHECK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
+}
+
+/// Counter for sibling staging files, so two runs or two files never pick the same name.
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Creates a new hidden staging file beside the destination (same directory, so the final rename stays on one
+/// filesystem). `create_new` guarantees it does not overwrite an existing file or follow a link, and on Unix the
+/// file starts private (`0600`) until the original's permissions are copied just before replacement.
+fn create_staging(dir: &Path) -> io::Result<(PathBuf, File)> {
+    for _ in 0..1024 {
+        let sequence = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".carrot-fmt-{}-{sequence}.tmp", std::process::id());
+        let path = dir.join(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("could not create a unique staging file"))
+}
+
+fn stage_and_replace(
+    path: &Path,
+    target: &Path,
+    temp_path: &Path,
+    mut file: File,
+    permissions: fs::Permissions,
+    original: &str,
+    replacement: &str,
+) -> Result<(), String> {
+    let io_error = |e: io::Error| format!("cannot write {}: {e}", path.display());
+    #[cfg(test)]
+    if test_hooks::failure() == Some(test_hooks::Failure::Write) {
+        // A deterministic partial-write fixture: the destination must stay untouched and the staging file removed.
+        let bytes = replacement.as_bytes();
+        let _ = file.write_all(&bytes[..bytes.len() / 2]);
+        return Err(io_error(io::Error::other("simulated write failure")));
+    }
+    file.write_all(replacement.as_bytes()).map_err(io_error)?;
+    file.sync_all().map_err(io_error)?;
+    drop(file);
+    // Check again immediately before publishing, after the slower staging work, so a save that landed while the
+    // file was being formatted or staged is not overwritten.
+    #[cfg(test)]
+    test_hooks::before_check(path);
+    let current = fs::read(target).map_err(io_error)?;
+    if current != original.as_bytes() || fs::canonicalize(path).map_err(io_error)? != target {
+        return Err(format!(
+            "cannot write {}: it changed on disk while it was being formatted; not overwritten",
+            path.display()
+        ));
+    }
+    fs::set_permissions(temp_path, permissions).map_err(io_error)?;
+    #[cfg(test)]
+    if test_hooks::failure() == Some(test_hooks::Failure::Replace) {
+        // A deterministic rename-failure fixture: the original stays intact and the staging file is removed.
+        return Err(io_error(io::Error::other("simulated replace failure")));
+    }
+    fs::rename(temp_path, target).map_err(io_error)
+}
+
+/// Removes a staging file, clearing a read-only attribute first so Windows can delete it.
+fn remove_staging(path: &Path) {
+    #[cfg(windows)]
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && metadata.is_file()
+    {
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() {
+            // Only Windows needs the read-only attribute cleared for deletion.
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
+/// Replaces `path` with `replacement`, keeping the original when anything fails.
+///
+/// The new text is written and synced in a staging file beside the resolved destination, the destination's
+/// permissions are copied to it, the destination is checked to still contain `original`, and only then is the
+/// staging file renamed over the destination. Symlinks are followed: the target is replaced and the link remains.
+/// The check narrows the window for a concurrent save but cannot close it without a platform lock; see FM12.
+fn publish(path: &Path, original: &str, replacement: &str) -> Result<(), String> {
+    let io_error = |e: io::Error| format!("cannot write {}: {e}", path.display());
+    let target = fs::canonicalize(path).map_err(io_error)?;
+    let permissions = fs::metadata(&target).map_err(io_error)?.permissions();
+    let dir =
+        target.parent().ok_or_else(|| format!("cannot write {}: the path has no parent directory", path.display()))?;
+    let (temp_path, file) = create_staging(dir).map_err(io_error)?;
+    let result = stage_and_replace(path, &target, &temp_path, file, permissions, original, replacement);
+    if let Err(message) = result {
+        remove_staging(&temp_path);
+        return Err(message);
+    }
+    // Make the directory entry durable where the platform supports syncing a directory (best effort: the file is
+    // already replaced, so a failure here must not report the write as failed).
+    #[cfg(unix)]
+    if let Ok(directory) = File::open(dir) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
 fn run_files(args: &FmtArgs) -> ExitCode {
     let mut files: Vec<PathBuf> = Vec::new();
     for path in &args.paths {
@@ -331,8 +485,8 @@ fn run_files(args: &FmtArgs) -> ExitCode {
             Outcome::Formatted(out) if out == text => {}
             Outcome::Formatted(out) => {
                 differing += 1;
-                if !dry_run && let Err(e) = std::fs::write(file, &out) {
-                    eprintln!("error: cannot write {}: {e}", file.display());
+                if !dry_run && let Err(message) = publish(file, &text, &out) {
+                    eprintln!("error: {message}");
                     failed += 1;
                     continue;
                 }
@@ -346,9 +500,11 @@ fn run_files(args: &FmtArgs) -> ExitCode {
                 if let Some(out) = partial
                     && out != text
                     && !dry_run
-                    && std::fs::write(file, &out).is_ok()
                 {
-                    println!("{name}");
+                    match publish(file, &text, &out) {
+                        Ok(()) => println!("{name}"),
+                        Err(message) => eprintln!("error: {message}"),
+                    }
                 }
                 failed += 1;
             }
@@ -517,5 +673,101 @@ mod tests {
         assert!(args.diff && !args.check);
         let args = parse(&["--check", "--diff", "--stdin"]).unwrap();
         assert!(args.diff && args.check && args.stdin);
+    }
+
+    fn scratch_dir39(name: &str) -> PathBuf {
+        let sequence = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("carrot-fmt-test-{}-{sequence}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn staging_leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".carrot-fmt-"))
+            .collect()
+    }
+
+    #[test]
+    fn publish_refuses_to_overwrite_a_newer_save() {
+        let dir = scratch_dir39("changed");
+        let path = dir.join("a.ct");
+        fs::write(&path, "newer\n").unwrap();
+        let error = publish(&path, "old\n", "formatted\n").unwrap_err();
+        assert!(error.contains("changed on disk") && error.contains("not overwritten"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "newer\n");
+        assert!(staging_leftovers(&dir).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn publish_detects_an_intervening_save_after_staging() {
+        let dir = scratch_dir39("intervening");
+        let path = dir.join("a.ct");
+        fs::write(&path, "old\n").unwrap();
+        let hook_path = path.clone();
+        #[cfg(unix)]
+        let hook_dir = dir.clone();
+        test_hooks::set_before_check(Some(Box::new(move |_path: &Path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let staging: Vec<PathBuf> = fs::read_dir(&hook_dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|entry| entry.file_name().unwrap().to_string_lossy().starts_with(".carrot-fmt-"))
+                    .collect();
+                assert_eq!(staging.len(), 1);
+                assert_eq!(fs::metadata(&staging[0]).unwrap().permissions().mode() & 0o077, 0);
+            }
+            fs::write(&hook_path, "newer\n").unwrap();
+        })));
+        let result = publish(&path, "old\n", "formatted\n");
+        test_hooks::set_before_check(None);
+        let error = result.unwrap_err();
+        assert!(error.contains("changed on disk") && error.contains("not overwritten"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "newer\n");
+        assert!(staging_leftovers(&dir).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn publish_reports_write_and_replace_failures_and_cleans_up() {
+        for (failure, name, expected) in [
+            (test_hooks::Failure::Write, "write-fail", "simulated write failure"),
+            (test_hooks::Failure::Replace, "replace-fail", "simulated replace failure"),
+        ] {
+            let dir = scratch_dir39(name);
+            let path = dir.join("a.ct");
+            fs::write(&path, "old\n").unwrap();
+            test_hooks::set_failure(Some(failure));
+            let result = publish(&path, "old\n", "new\n");
+            test_hooks::set_failure(None);
+            let error = result.unwrap_err();
+            assert!(error.contains("cannot write") && error.contains(expected), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "old\n");
+            assert!(staging_leftovers(&dir).is_empty());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_preserves_permissions_and_follows_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = scratch_dir39("unix");
+        let target = dir.join("real.ct");
+        let link = dir.join("link.ct");
+        fs::write(&target, "old\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, &link).unwrap();
+        publish(&link, "old\n", "new\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o640);
+        assert!(staging_leftovers(&dir).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

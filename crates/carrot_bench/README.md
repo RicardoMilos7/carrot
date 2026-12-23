@@ -1,6 +1,7 @@
 # Compiler performance benchmarks
 
-Use `cargo bench -p carrot_bench` for generated frontend, codegen, and incremental-query workloads.
+Use `cargo bench -p carrot_bench` for generated frontend, codegen, incremental-query, and standard-library
+linting (`lint/std`) workloads; `-- --smoke` enforces the time budgets, including `std-lint`.
 Use `compare_driver.py` for end-to-end comparisons of two built Carrot drivers on the same Linux machine:
 
 ```sh

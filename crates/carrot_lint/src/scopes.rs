@@ -14,6 +14,9 @@ use std::collections::HashMap;
 
 pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
     for source in &cx.input.files {
+        if !cx.is_active(source.file) {
+            continue;
+        }
         imports(cx, source, out);
         for_each_fn(source.ast, &|span| cx.is_generated(span), &mut |origin, f| {
             let mut r = Resolver::new(origin);

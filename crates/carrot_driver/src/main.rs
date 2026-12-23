@@ -18,6 +18,7 @@ mod clean;
 mod cli;
 mod completions;
 mod cpu_profile;
+mod custom_lint;
 mod debug;
 mod dev_backend;
 mod doc;

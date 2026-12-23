@@ -529,7 +529,19 @@ the legend in the capabilities: `namespace` (modules), `type`, `struct`, `enum`,
 (annotations, where declared, written in `#[...]`, and queried with `has<A>` and `get<A>`), with the modifiers `declaration`, `readonly` (a
 constant), `mutable` (a `mut` binding), and `defaultLibrary` (the standard library and the built-ins). A range request answers the
 tokens that start inside the range. Keywords, strings, numbers, and comments are left to the editor's grammar.
-Tests: `semantic_tokens_cover_the_file_and_a_range` (`semantic-tokens.json`).
+When the client advertises `textDocument.semanticTokens.requests.full.delta`, the provider answers `full` with
+`{ "delta": true }` instead of `true`; otherwise `true`. A delta-capable client gets a `resultId` on full responses and
+may call `semanticTokens/full/delta` with its previous id: the server keeps the bounded most-recent full result of each
+open document (at most 16 results and 8 MiB of token data, dropped on open/close and evicted oldest-first) and answers
+one token-aligned `SemanticTokensEdit` splice that reproduces the full response. A missing, stale, evicted, or
+other-document `previousResultId`, a client that did not negotiate deltas, and range requests get a full response (range
+responses never replace full result state). Deltas shrink the response payload; they do not change the analysis.
+Tests: `semantic_tokens_cover_the_file_and_a_range` (`semantic-tokens.json`),
+`semantic_tokens_advertise_deltas_only_when_the_client_asks`,
+`semantic_token_deltas_reproduce_full_responses_with_edits_and_unicode` (UTF-16 and UTF-8),
+`semantic_token_deltas_fall_back_to_full_for_missing_or_stale_ids`,
+`semantic_token_delta_payload_is_small_for_a_tiny_edit_in_a_large_file`; the `edit.rs` unit tests for delta edits and
+bounded results.
 
 **LS15. Formatting.** `textDocument/formatting` and `rangeFormatting` format with the library `carrot fmt` uses
 (`spec/fmt.md`), with the package's dependencies grouped as `carrot fmt` groups them, and answer one minimal edit (the

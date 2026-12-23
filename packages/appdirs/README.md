@@ -3,7 +3,7 @@
 Shared per-user directories and atomic settings for Carrot CLIs, services, and desktop apps.
 This package has no UI dependency and follows the same storage layout as Radish’s preferences API.
 
-~~~carrot
+```carrot
 use appdirs.{StorageKind, create_storage_dir, load_settings_text, save_atomic, storage_dir}
 
 fn main() {
@@ -15,7 +15,7 @@ fn main() {
     }
     println(cache.as_str())
 }
-~~~
+```
 
 Linux selects the absolute XDG config/data/cache root or the corresponding HOME fallback.
 macOS uses Library/Application Support and Library/Caches. Windows uses roaming AppData
@@ -31,3 +31,8 @@ owns when reading and writing settings. `save_atomic` syncs a same-directory tem
 and replaces the destination, but does not guarantee directory-entry durability on power
 failure or serialization with other writers. The example's read followed by a save is not
 an exclusive-create operation.
+
+The package imports only `std` and the official `tempfile` package, so stand-alone CLIs and services
+using `appdirs` do not depend on Radish or a UI package. Radish re-exports these names and delegates to
+this package, preserving its existing API and path results. The full rules and test list are in
+[`spec/appdirs.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/appdirs.md).

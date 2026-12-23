@@ -171,6 +171,8 @@ pub struct ClientCaps {
     /// `textDocument.codeAction.resolveSupport` lists `edit`: a refactoring's edit is sent by `codeAction/resolve`
     /// (LS23).
     pub code_action_resolve: bool,
+    /// `textDocument.semanticTokens.requests.full.delta`: the client accepts semantic-token deltas (LS14).
+    pub semantic_tokens_delta: bool,
 }
 
 /// An open document.
@@ -257,6 +259,8 @@ pub struct Server {
     /// Bounded documentation for recent completion responses, identified by opaque batch id and label (LS23).
     completion_docs: VecDeque<CompletionDocs>,
     completion_id: u32,
+    /// Bounded semantic-token results of open documents for negotiated deltas (LS14).
+    pub semantic_results: crate::edit::SemanticResults,
     /// Package directories discovered under workspace folders, loaded lazily on demand.
     pub discovered_roots: BTreeSet<PathBuf>,
     /// Shared immutable `<std>/*.ct` and `<std>/builtins.ct` syntax indexes across all packages in this session.
@@ -358,6 +362,7 @@ impl Server {
             official: None,
             completion_docs: VecDeque::new(),
             completion_id: 0,
+            semantic_results: crate::edit::SemanticResults::new(),
             discovered_roots: BTreeSet::new(),
             shared_indexes: Rc::new(RefCell::new(HashMap::new())),
             workspace_symbols_cache: HashMap::new(),
@@ -547,6 +552,7 @@ impl Server {
             "textDocument/signatureHelp" => edit::signature_help(self, params),
             "textDocument/inlayHint" => edit::inlay_hints(self, params),
             "textDocument/semanticTokens/full" => edit::semantic_tokens(self, params, false),
+            "textDocument/semanticTokens/full/delta" => edit::semantic_tokens_delta(self, params),
             "textDocument/semanticTokens/range" => edit::semantic_tokens(self, params, true),
             "textDocument/formatting" => edit::formatting(self, params, false),
             "textDocument/rangeFormatting" => edit::formatting(self, params, true),
@@ -640,6 +646,7 @@ impl Server {
                 "documentation",
             ),
             code_action_resolve: lists(&["textDocument", "codeAction", "resolveSupport", "properties"], "edit"),
+            semantic_tokens_delta: flag(&["textDocument", "semanticTokens", "requests", "full", "delta"]),
         };
         self.config = self.config.apply(params.get("initializationOptions"));
         target::set(self.config.target);
@@ -725,7 +732,14 @@ impl Server {
                             .with("tokenTypes", strings(crate::edit::TOKEN_TYPES))
                             .with("tokenModifiers", strings(crate::edit::TOKEN_MODIFIERS)),
                     )
-                    .with("full", true)
+                    .with(
+                        "full",
+                        if self.caps.semantic_tokens_delta {
+                            Json::obj().with("delta", true)
+                        } else {
+                            Json::Bool(true)
+                        },
+                    )
                     .with("range", true),
             )
             .with("inlayHintProvider", true)
@@ -976,6 +990,7 @@ impl Server {
         let Some(key) = self.key_of_uri(uri) else { return };
         let version = doc.get("version").as_i64().unwrap_or(0);
         self.docs.insert(key.clone(), Doc { uri: uri.to_string(), text: text.to_string(), version });
+        self.semantic_results.forget(&key);
         if key.starts_with("<std>/") {
             return;
         }
@@ -1030,6 +1045,7 @@ impl Server {
         let Some(uri) = params.at(&["textDocument", "uri"]).as_str() else { return };
         let Some(key) = self.key_of_uri(uri) else { return };
         self.docs.remove(&key);
+        self.semantic_results.forget(&key);
         if key.starts_with("<std>/") {
             return;
         }

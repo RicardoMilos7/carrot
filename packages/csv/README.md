@@ -168,7 +168,8 @@ back as it is read, and compare with writing the whole list), `semicolon`, `nohe
 `\r\n` by the script), `raw` and `crlf_raw` and `cr_raw` (the text fields of every record), and `bad` and `bad_raw`
 (malformed input, one document per file), each with an `.expected` golden. It also checks the implicit `use csv` load and
 the official pin in `carrot.lock`. The `test` items in
-`src/csv.ct` run the writer errors, the hand-written sequence record, and the stream reader (CS1-CS6: equal records and
+`src/csv.ct` run the writer errors, the hand-written sequence record, the parallel batch helpers across multiple
+chunks (`check_source_tests`), and the stream reader (CS1-CS6: equal records and
 errors at nine chunk sizes, a CRLF, a doubled quote, and a byte order mark split across reads, the limits, a source that
 never ends, and the three kinds of failure) (`carrot_test_driver check_source_tests`). The same fixtures run a second
 time through `StreamReader` over a source that gives 1, 5, and 8192 bytes per read, and each must print its `.expected`
@@ -181,6 +182,11 @@ For large CSV tables, opt-in parallel helpers split rows across `std.task.scope`
 
 - `to_string_par`, `to_string_par_with`
 - `from_str_par`, `from_str_par_with`
+
+Decoding returns the same records and values as the serial functions across LF, CRLF, and lone CR line endings,
+leading and between-record blank lines, a byte order mark, UTF-8, multiline quoted fields, doubled quotes, and custom
+delimiters. Its first failure is the serial `DeError` with the same message, line and column counted from the start of
+the whole input, record index, and field path.
 
 ### Benchmarks
 

@@ -190,6 +190,33 @@ fn unescape(text: &str) -> String {
     out
 }
 
+/// The comma-separated test-path patterns `CARROT_TEST_PRIORITY` names, used by `carrot watch test` (spec/watch.md
+/// WT7). Empty when unset: every run is in declaration order.
+pub(super) fn priority_patterns() -> Vec<String> {
+    std::env::var("CARROT_TEST_PRIORITY")
+        .map(|value| value.split(',').filter(|pattern| !pattern.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Splits `runnable` into the tests whose full path contains any priority pattern and the rest, keeping the order
+/// of both lists. With no patterns every test is in the first list and the rest is empty.
+pub(super) fn prioritize(plan: &Plan, runnable: &[usize], patterns: &[String]) -> (Vec<usize>, Vec<usize>) {
+    if patterns.is_empty() {
+        return (runnable.to_vec(), Vec::new());
+    }
+    let mut first = Vec::new();
+    let mut rest = Vec::new();
+    for &index in runnable {
+        let path = &plan.tests[index].case.path;
+        if patterns.iter().any(|pattern| path.contains(pattern)) {
+            first.push(index);
+        } else {
+            rest.push(index);
+        }
+    }
+    (first, rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +331,26 @@ mod tests {
         let plan = plan_tests(&args, cases(), Some(&record), None);
         assert_eq!(paths(&plan), ["geometry.area"]);
         assert_eq!(plan.filtered_out, 3);
+    }
+
+    #[test]
+    fn priority_patterns_keep_the_affected_tests_first() {
+        let plan = plan_tests(&Args::default(), cases(), None, None);
+        let runnable: Vec<usize> = (0..plan.tests.len()).collect();
+        let (first, rest) = prioritize(&plan, &runnable, &["geometry.".to_string()]);
+        let names = |indices: &[usize]| -> Vec<String> {
+            indices.iter().map(|&index| plan.tests[index].case.path.clone()).collect()
+        };
+        assert_eq!(names(&first), ["geometry.area", "geometry.shapes.area of circle"]);
+        assert_eq!(names(&rest), ["alpha", "beta"]);
+
+        let (first, rest) = prioritize(&plan, &runnable, &[]);
+        assert_eq!(first, runnable);
+        assert!(rest.is_empty());
+
+        let (first, rest) = prioritize(&plan, &runnable, &["missing.".to_string()]);
+        assert!(first.is_empty());
+        assert_eq!(rest, runnable);
     }
 
     #[test]

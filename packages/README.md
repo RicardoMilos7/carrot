@@ -138,6 +138,8 @@ Official packages today:
   `List<T>`, with reproducible seeded streams (issue #570; `packages/rand/README.md`).
 - `tempfile` — secure temporary files and directories: unique names, owner-only permissions, removal on drop, and
   persisting by an atomic rename (issue #594; `spec/tempfile.md`, `packages/tempfile/README.md`).
+- [`appdirs`](appdirs/README.md) — per-user config/data/cache directory resolution and atomic settings helpers shared
+  with Radish without a UI dependency (issue #1804; `spec/appdirs.md`, `packages/appdirs/README.md`).
 - `mmap` — read-only and read-write memory maps, read through `[u8]` views the borrow rules tie to the map, and
   anonymous maps (issue #594; `spec/mmap.md`, `packages/mmap/README.md`).
 - `filelock` — shared and exclusive advisory file locks (`flock`, `LockFileEx`), released on drop (issue #594;
@@ -158,9 +160,10 @@ Official packages today:
   Unicode display width, terminal size and tty checks, task-redrawn progress bars, spinners, multi-bar displays,
   interactive prompts, and box-drawing tables (issue #562; `packages/console/README.md`, `spec/console.md`).
 - `window` — cross-platform windowing, DPI scaling, fullscreen, cursor control, keyboard/IME/mouse/touch/gamepad/drag-and-drop events, clipboard, and raw GPU surface handles with Win32, Cocoa, Wayland, X11, and headless backends (issue #623; `packages/window/README.md`, `spec/window.md`).
-- `watch` — cross-platform file and directory watching (`inotify` on Linux, `kqueue` on macOS,
+- `watch` - cross-platform file and directory watching (`inotify` on Linux, `kqueue` on macOS,
   `ReadDirectoryChangesW` on Windows, and a polling fallback) with recursive watches, event debouncing, rename pairing,
-  and `std.channel.Channel<Event>` delivery (issue #592; `packages/watch/README.md`).
+  `std.channel.Channel<Event>` delivery, receiver-independent close semantics, and `EventKind.RescanRequired` after
+  notification loss (issues #592, #1801, #1802; `spec/watch-package.md`, `packages/watch/README.md`).
 - `linux` — raw Linux (POSIX and Linux-specific) C ABI bindings generated with `carrot bindgen` for files, sockets,
   signals, memory, threads, and errno (issue #599; `packages/linux/README.md`).
 - `macos` — raw macOS (Darwin / BSD POSIX and kqueue) C ABI bindings generated with `carrot bindgen` for files,

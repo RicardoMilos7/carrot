@@ -97,6 +97,7 @@ tests/
                        by `carrot_test_driver regen_tls`); needs OpenSSL's development files installed (`libssl-dev`,
                        `brew install openssl@3`)
   s3_tui/              stage 3: replay terminal input, render a selected row, and compare consecutive frames (spec/tui.md)
+  s3_radish/           stage 3: Radish integration packages and the standalone appdirs consumer (spec/appdirs.md, spec/ui.md)
   s3_kv/               stage 3: the `kv` package (spec/kv.md): `basic.ct` opens a database, writes raw keys and a
                        typed table, commits, and checks ordered keys, an inclusive range, a prefix scan, and decoding;
                        its fixtures are in `tests/kv/vectors.txt` and run by `carrot_test_driver check_kv`

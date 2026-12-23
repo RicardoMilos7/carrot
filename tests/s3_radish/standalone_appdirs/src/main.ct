@@ -1,0 +1,63 @@
+use std.env
+use std.target.{Os, os}
+
+//@ run
+//> linux=/xdg/org.example.notes mac=/Users/ada/Library/Application Support/org.example.notes win=C:\Users\Ada\AppData\Roaming\org.example.notes saved=show_hints = true
+use appdirs.{
+    StorageKind,
+    create_storage_dir,
+    load_settings_text,
+    preferences_dir,
+    resolve_storage,
+    save_atomic,
+    storage_dir,
+}
+use tempfile.TempDir
+
+fn main() {
+    let id = "org.example.notes"
+    let linux = resolve_storage(Os.Linux, StorageKind.Config, id, "/xdg", "/home/ada").unwrap()
+    let mac = resolve_storage(Os.MacOs, StorageKind.Config, id, "/ignored", "/Users/ada").unwrap()
+    let win = resolve_storage(
+        Os.Windows,
+        StorageKind.Config,
+        id,
+        "C:\\Users\\Ada\\AppData\\Roaming",
+        "",
+    ).unwrap()
+    assert_eq(linux.as_str(), "/xdg/org.example.notes")
+    assert_eq(mac.as_str(), "/Users/ada/Library/Application Support/org.example.notes")
+    assert_eq(win.as_str(), "C:\\Users\\Ada\\AppData\\Roaming\\org.example.notes")
+
+    let root = TempDir.new().unwrap()
+    let uncreated = root.join("created-later")
+    let data = root.join("data")
+    if os == Os.Windows {
+        env.set("APPDATA", uncreated.as_str()).unwrap()
+        env.set("LOCALAPPDATA", data.as_str()).unwrap()
+    } else {
+        env.set("HOME", uncreated.as_str()).unwrap()
+        if os == Os.Linux {
+            env.set("XDG_CONFIG_HOME", "relative").unwrap()
+            env.set("XDG_DATA_HOME", data.as_str()).unwrap()
+        }
+    }
+    let resolved = preferences_dir(id).unwrap()
+    assert(resolved.as_str().starts_with(uncreated.as_str()))
+    assert(storage_dir(id, StorageKind.Data).unwrap().is_absolute())
+    assert(!fs.exists(uncreated.as_str()))
+
+    let created = create_storage_dir(id).unwrap()
+    assert(fs.metadata(created.as_str()).unwrap().is_dir())
+    let path = created.join("settings.toml")
+    save_atomic(path.as_str(), "show_hints = true".as_bytes()).unwrap()
+    let saved = load_settings_text(path.as_str()).unwrap().unwrap()
+    assert_eq(saved.as_str(), "show_hints = true")
+    println(
+        "linux={} mac={} win={} saved={}",
+        linux.as_str(),
+        mac.as_str(),
+        win.as_str(),
+        saved.as_str(),
+    )
+}

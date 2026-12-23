@@ -1,12 +1,18 @@
 use std.channel.{Channel, TryRecv}
 use std.fs.{create_dir, create_dir_all, remove_file, rename, write}
 use std.target.{Os, os}
+use std.thread.spawn
 use std.time.{Duration, Instant, sleep}
+
+use linux.files.{IN_CREATE, IN_Q_OVERFLOW}
 
 // Unit and integration tests for the `watch` official package.
 
 use debounce.{Debouncer, RawEvent, RawEventKind, RenamePairer}
+use inotify.{InotifyEffect, InotifyEntry, InotifyRecord, handle_inotify_record, notify_inotify_overflow}
+use poll.{emit_raw, flush_pipelines, notify_rescan_required}
 use watch.{Backend, Config, Event, EventKind, WatchError, WatchMode, Watcher, resolve_backend, watch_with}
+use win32.{ERROR_NOTIFY_ENUM_DIR, WinCompletionResult, classify_win_completion}
 
 priv fn wait_for_event<F: Fn(&Event): bool>(
     ch: &Channel<Event>,
@@ -234,5 +240,299 @@ test "watching nonexistent path returns NotFound" {
     match res {
         Result.Err(WatchError.NotFound { path: _ }) => assert(true)?,
         _ => assert(false)?,
+    }
+}
+
+test "watcher close and drop are idempotent" {
+    create_dir("idempotent").unwrap()
+    let cfg = Config.default().with_backend(Backend.Poll)
+    let mut watcher = watch_with("idempotent", WatchMode.NonRecursive, cfg).unwrap()
+    let events = watcher.events()
+    watcher.close()
+    watcher.close()
+    assert(events.is_closed())?
+    match events.try_recv() {
+        TryRecv.Closed => {}
+        _ => panic("closed watcher channel did not report Closed"),
+    }
+}
+
+test "poll watcher closes with a full one-slot queue without a consumer" {
+    create_dir("close_poll").unwrap()
+    let cfg = Config
+        .default()
+        .with_backend(Backend.Poll)
+        .with_channel_capacity(1)
+        .with_debounce(Duration.zero())
+        .with_poll_interval(Duration.from_millis(20))
+    let mut watcher = watch_with("close_poll", WatchMode.Recursive, cfg).unwrap()
+    let events = watcher.events()
+    write("close_poll/a.txt", "a".as_bytes()).unwrap()
+    write("close_poll/b.txt", "b".as_bytes()).unwrap()
+
+    let start = Instant.now()
+    while events.len() == 0 && start.elapsed() < Duration.from_secs(2) {
+        sleep(Duration.from_millis(5))
+    }
+    assert_eq(events.len(), 1)?
+    // Give the poll loop time to reach the second pending event and block on the full queue.
+    sleep(Duration.from_millis(120))
+
+    let mut closer = spawn(|| {
+        watcher.close()
+        watcher.close()
+    })
+    assert(closer.join_timeout(Duration.from_secs(2)).is_some())?
+    assert(events.is_closed())?
+
+    // Events already queued stay receivable; events still pending in the backend are discarded.
+    match events.try_recv() {
+        TryRecv.Value(_) => {}
+        _ => panic("queued event was discarded on close"),
+    }
+    match events.try_recv() {
+        TryRecv.Closed => {}
+        _ => panic("event channel did not close after queued events"),
+    }
+}
+
+test "poll watcher closes with pending debounced events and a full queue" {
+    create_dir("close_pending").unwrap()
+    let cfg = Config
+        .default()
+        .with_backend(Backend.Poll)
+        .with_channel_capacity(1)
+        .with_debounce(Duration.from_millis(400))
+        .with_poll_interval(Duration.from_millis(20))
+    let mut watcher = watch_with("close_pending", WatchMode.NonRecursive, cfg).unwrap()
+    let events = watcher.events()
+    write("close_pending/a.txt", "a".as_bytes()).unwrap()
+
+    let start = Instant.now()
+    while events.len() == 0 && start.elapsed() < Duration.from_secs(2) {
+        sleep(Duration.from_millis(5))
+    }
+    assert_eq(events.len(), 1)?
+
+    // The second edit is pending in the debouncer while the queue is already full.
+    write("close_pending/b.txt", "b".as_bytes()).unwrap()
+    sleep(Duration.from_millis(150))
+    assert_eq(events.len(), 1)?
+
+    let mut closer = spawn(|| { watcher.close() })
+    assert(closer.join_timeout(Duration.from_secs(2)).is_some())?
+    assert(events.is_closed())?
+}
+
+test "native watcher closes with a full one-slot queue without a consumer" {
+    create_dir("close_native").unwrap()
+    let cfg = Config
+        .default()
+        .with_backend(Backend.Auto)
+        .with_channel_capacity(1)
+        .with_debounce(Duration.zero())
+        .with_poll_interval(Duration.from_millis(20))
+        .with_rename_window(Duration.from_millis(20))
+    let mut watcher = watch_with("close_native", WatchMode.Recursive, cfg).unwrap()
+    let events = watcher.events()
+    write("close_native/a.txt", "a".as_bytes()).unwrap()
+    write("close_native/b.txt", "b".as_bytes()).unwrap()
+
+    let start = Instant.now()
+    while events.len() == 0 && start.elapsed() < Duration.from_secs(2) {
+        sleep(Duration.from_millis(5))
+    }
+    assert_eq(events.len(), 1)?
+    sleep(Duration.from_millis(150))
+
+    let mut closer = spawn(|| {
+        watcher.close()
+        watcher.close()
+    })
+    assert(closer.join_timeout(Duration.from_secs(2)).is_some())?
+    assert(events.is_closed())?
+}
+
+test "poll bounded channel preserves ordered delivery" {
+    create_dir("bounded_dir").unwrap()
+    let cfg = Config
+        .default()
+        .with_backend(Backend.Poll)
+        .with_channel_capacity(1)
+        .with_debounce(Duration.zero())
+        .with_poll_interval(Duration.from_millis(20))
+    let mut watcher = watch_with("bounded_dir", WatchMode.NonRecursive, cfg).unwrap()
+    let ch = watcher.events()
+
+    write("bounded_dir/a.txt", "one".as_bytes()).unwrap()
+    let created = wait_for_event(&ch, Duration.from_secs(2), |e: &Event|: bool {
+        e.kind == EventKind.Create && e.path.ends_with("a.txt")
+    })
+    assert(created.is_some())?
+
+    write("bounded_dir/a.txt", "two longer".as_bytes()).unwrap()
+    let modified = wait_for_event(&ch, Duration.from_secs(2), |e: &Event|: bool {
+        e.kind == EventKind.Modify && e.path.ends_with("a.txt")
+    })
+    assert(modified.is_some())?
+
+    remove_file("bounded_dir/a.txt").unwrap()
+    let removed = wait_for_event(&ch, Duration.from_secs(2), |e: &Event|: bool {
+        e.kind == EventKind.Remove && e.path.ends_with("a.txt")
+    })
+    assert(removed.is_some())?
+
+    watcher.close()
+}
+
+test "inotify overflow record requests rescan before watch descriptor lookup" {
+    let mut wd_to_entry = Map<i32, InotifyEntry>.new()
+    wd_to_entry.insert(
+        7,
+        InotifyEntry {
+            path: String.from("/root"),
+            recursive: true,
+            root: String.from("/root"),
+        },
+    )
+    wd_to_entry.insert(
+        8,
+        InotifyEntry {
+            path: String.from("/root/sub"),
+            recursive: true,
+            root: String.from("/root"),
+        },
+    )
+    let t0 = Instant.now()
+    let overflow = handle_inotify_record(
+        InotifyRecord {
+            wd: -1,
+            mask: IN_Q_OVERFLOW,
+            cookie: 0,
+            name: String.new(),
+        },
+        t0,
+        &wd_to_entry,
+    )
+    match overflow {
+        InotifyEffect.Overflow { scopes, repair_roots } => {
+            assert_eq(scopes.len(), 1)?
+            assert_eq(scopes[0], String.from("/root"))?
+            assert_eq(repair_roots.len(), 1)?
+            assert_eq(repair_roots[0], String.from("/root"))?
+        }
+        _ => panic("overflow record did not produce an overflow effect"),
+    }
+
+    let events: Channel<Event> = Channel.unbounded()
+    let mut pairer = RenamePairer.new(Duration.from_millis(50))
+    let mut debouncer = Debouncer.new(Duration.from_millis(50))
+    let _ = pairer.push(
+        RawEvent.with_cookie(
+            RawEventKind.RenameFrom,
+            String.from("/root/stale.txt"),
+            77,
+            t0,
+        ),
+    )
+    let _ = debouncer.push(
+        Event { kind: EventKind.Create, path: String.from("/root/pending.txt"), from: Option.None },
+        t0,
+    )
+    let scopes = List<String>.from([String.from("/root")])
+    notify_inotify_overflow(&scopes, &mut pairer, &mut debouncer, &events)
+    assert(pairer.is_empty())?
+    assert(debouncer.is_empty())?
+    match events.try_recv() {
+        TryRecv.Value(ev) => {
+            assert_eq(ev.kind, EventKind.RescanRequired)?
+            assert_eq(ev.path, String.from("/root"))?
+            assert(ev.from.is_none())?
+        }
+        _ => panic("overflow did not deliver RescanRequired"),
+    }
+
+    // Ordinary records after loss are still delivered in order.
+    let first = handle_inotify_record(
+        InotifyRecord {
+            wd: 7,
+            mask: IN_CREATE,
+            cookie: 0,
+            name: String.from("first.txt"),
+        },
+        t0,
+        &wd_to_entry,
+    )
+    match first {
+        InotifyEffect.Emit { raw, add_dir } => {
+            assert(add_dir.is_none())?
+            emit_raw(&mut pairer, &mut debouncer, &events, raw)
+        }
+        _ => panic("ordinary inotify record was not emitted"),
+    }
+    let second = handle_inotify_record(
+        InotifyRecord {
+            wd: 8,
+            mask: IN_CREATE,
+            cookie: 0,
+            name: String.from("second.txt"),
+        },
+        t0,
+        &wd_to_entry,
+    )
+    match second {
+        InotifyEffect.Emit { raw, add_dir } => {
+            assert(add_dir.is_none())?
+            emit_raw(&mut pairer, &mut debouncer, &events, raw)
+        }
+        _ => panic("second ordinary inotify record was not emitted"),
+    }
+    let t2 = t0.checked_add(Duration.from_millis(100)).unwrap()
+    flush_pipelines(&mut pairer, &mut debouncer, &events, t2)
+    match events.try_recv() {
+        TryRecv.Value(ev) => {
+            assert_eq(ev.kind, EventKind.Create)?
+            assert(ev.path.ends_with("first.txt"))?
+        }
+        _ => panic("first ordinary event missing"),
+    }
+    match events.try_recv() {
+        TryRecv.Value(ev) => {
+            assert_eq(ev.kind, EventKind.Create)?
+            assert(ev.path.ends_with("second.txt"))?
+        }
+        _ => panic("second ordinary event missing"),
+    }
+    match events.try_recv() {
+        TryRecv.Empty => {}
+        _ => panic("stale event survived overflow"),
+    }
+}
+
+test "windows overflow completion requests rescan and clears stale state" {
+    assert_eq(classify_win_completion(0, 0, ERROR_NOTIFY_ENUM_DIR), WinCompletionResult.RescanRequired)?
+    assert_eq(classify_win_completion(0, 0, 995), WinCompletionResult.Ignored)?
+    assert_eq(classify_win_completion(1, 0, 0), WinCompletionResult.Ignored)?
+    assert_eq(classify_win_completion(1, 16, 0), WinCompletionResult.Records)?
+
+    let events: Channel<Event> = Channel.unbounded()
+    let mut pairer = RenamePairer.new(Duration.from_millis(50))
+    let mut debouncer = Debouncer.new(Duration.from_millis(50))
+    let t0 = Instant.now()
+    let _ = pairer.push(RawEvent.with_cookie(RawEventKind.RenameTo, String.from("C:/root/new.txt"), 5, t0))
+    let _ = debouncer.push(
+        Event { kind: EventKind.Modify, path: String.from("C:/root/a.txt"), from: Option.None },
+        t0,
+    )
+    notify_rescan_required(&mut pairer, &mut debouncer, &events, "C:/root")
+    assert(pairer.is_empty())?
+    assert(debouncer.is_empty())?
+    match events.try_recv() {
+        TryRecv.Value(ev) => {
+            assert_eq(ev.kind, EventKind.RescanRequired)?
+            assert_eq(ev.path, String.from("C:/root"))?
+            assert(ev.from.is_none())?
+        }
+        _ => panic("overflow completion did not deliver RescanRequired"),
     }
 }

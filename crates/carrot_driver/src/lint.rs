@@ -127,7 +127,8 @@ pub(crate) fn run(argv: &[String]) -> ExitCode {
         emit_ir: None,
         emit: None,
         check_only: false,
-        incremental: false,
+        // The front end's memo (`spec/query.md`, QL13) and the linter's module cache (`spec/lint.md`, LN54).
+        incremental: true,
         link_libs: &[],
         // Test blocks are linted too, and a library package has no `main`.
         mode: EntryMode::Lint,
@@ -202,7 +203,14 @@ pub(crate) fn lint_once(
     levels: &[(String, Level)],
 ) -> Result<Outcome, ExitCode> {
     let front = front_end(target, options, overrides)?;
-    let config = match build_config(&front, levels) {
+    let scripts = match crate::custom_lint::plan(&front.loaded) {
+        Ok(scripts) => scripts,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return Err(ExitCode::from(2));
+        }
+    };
+    let config = match build_config(&front, levels, &scripts) {
         Ok(c) => c,
         Err(message) => {
             eprintln!("error: {message}");
@@ -240,14 +248,62 @@ pub(crate) fn lint_once(
                 is_root: root == Some(*file),
             })
             .collect();
-        lints = carrot_lint::run(&Input { sources: &front.sources, files, program, config: &config });
+        let input = Input { sources: &front.sources, files, program, config: &config };
+        let cache_path = overrides.is_empty().then(|| lint_cache_file(target, &front, options)).flatten();
+        let context = format!("edition:{:?}", front.loaded.packages[front.loaded.entry_package].edition);
+        let cache = cache_path.as_deref().map(|path| carrot_lint::Cache { path, context: &context });
+        lints = carrot_lint::run_cached(&input, cache.as_ref());
+        // Custom lints are compiled and run separately from the built-in findings cache (spec/lint.md, LN52).
+        if !scripts.is_empty() {
+            match crate::custom_lint::run_all(&front, &entry, &input, &scripts, options) {
+                Ok(custom) => {
+                    for d in custom.into_vec() {
+                        lints.push(d);
+                    }
+                }
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    return Err(ExitCode::from(1));
+                }
+            }
+        }
     }
     Ok(Outcome { front, entry, lints })
 }
 
+/// Where `carrot lint` keeps the built-in lints' findings for the next run (`spec/lint.md`, LN54), beside the front
+/// end's incremental memo (`target/carrot/incremental`). `None` for a single file, an edited copy, and when
+/// `CARROT_INCREMENTAL` is `0`.
+fn lint_cache_file(target: &Path, front: &FrontEnd, options: &CompileOptions) -> Option<PathBuf> {
+    if !options.incremental
+        || !target.join("carrot.toml").is_file()
+        || std::env::var_os("CARROT_INCREMENTAL").is_some_and(|v| v == "0")
+    {
+        return None;
+    }
+    let name = &front.loaded.packages[front.loaded.entry_package].name;
+    let triple = carrot_tir::target::current().triple();
+    let way = carrot_sha256::hex(
+        format!(
+            "lint\n{}:{}\n{:?}\n{:?}\n{triple}",
+            options.profile.debug_assertions, options.profile.overflow_checks, options.features, options.const_steps
+        )
+        .as_bytes(),
+    );
+    let dir = carrot_query::workspace::target_dir(target).join("carrot").join("incremental");
+    Some(dir.join(format!("{name}-lint-{}.ctlints", &way[..16])))
+}
+
 /// The levels for this run: the defaults, the manifest's `[lint]` table, then the command line.
-fn build_config(front: &FrontEnd, levels: &[(String, Level)]) -> Result<Config, String> {
+fn build_config(
+    front: &FrontEnd,
+    levels: &[(String, Level)],
+    scripts: &[crate::custom_lint::LintScript],
+) -> Result<Config, String> {
     let mut config = Config::default();
+    for script in scripts {
+        config.declare_custom(&script.name)?;
+    }
     let package = &front.loaded.packages[front.loaded.entry_package];
     for (name, level, line) in &package.lint {
         config.set_from_manifest(name, level).map_err(|e| {

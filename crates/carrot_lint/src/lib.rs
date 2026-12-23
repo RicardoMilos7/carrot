@@ -9,6 +9,7 @@
 //!
 //! The linter runs only on a program that compiles, so every name resolves and every type is known.
 
+mod cache;
 mod correctness;
 mod dead_code;
 mod else_enum;
@@ -24,12 +25,13 @@ mod tir_lints;
 mod unreachable;
 use carrot_syntax::walk;
 
+pub use cache::Cache;
 pub use registry::{Config, Level, Lint};
 
 use carrot_diag::{Diagnostic, Diagnostics, FileId, SourceMap, Span};
 use carrot_syntax::ast;
 use carrot_tir::Program;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// One module of the package being linted.
 pub struct Source<'a> {
@@ -71,6 +73,15 @@ pub struct Finding {
     pub fixes: Vec<Fix>,
 }
 
+/// A finding reported by a package's custom lint script: its lint name is dynamic instead of a built-in `Lint`.
+#[derive(Clone, Debug)]
+pub struct NamedFinding {
+    pub lint: String,
+    pub span: Span,
+    pub message: String,
+    pub notes: Vec<String>,
+}
+
 impl Finding {
     pub fn new(lint: Lint, span: Span, message: impl Into<String>) -> Finding {
         Finding { lint, span, message: message.into(), notes: Vec::new(), fixes: Vec::new() }
@@ -90,6 +101,15 @@ impl Finding {
 /// Shared state of one run.
 pub(crate) struct Ctx<'a> {
     pub input: &'a Input<'a>,
+    /// The modules to lint; `None` lints every module of the package, and a set left after an incremental run
+    /// lints only the dirty modules while still reading the others for cross-module context.
+    active: Option<HashSet<FileId>>,
+}
+
+impl<'a> Ctx<'a> {
+    fn new(input: &'a Input<'a>, active: Option<&HashSet<FileId>>) -> Ctx<'a> {
+        Ctx { input, active: active.cloned() }
+    }
 }
 
 impl Ctx<'_> {
@@ -114,26 +134,45 @@ impl Ctx<'_> {
     pub fn in_package(&self, span: Span) -> bool {
         self.input.files.iter().any(|f| f.file == span.file)
     }
+
+    /// Whether `file` is one of the modules this pass should report findings for.
+    pub fn is_active(&self, file: FileId) -> bool {
+        self.active.as_ref().is_none_or(|active| active.contains(&file))
+    }
 }
 
 /// Runs every lint that is not allowed and returns the diagnostics: a warning for a lint at `warn`, an error for one
 /// at `deny`. Suppression comments are applied here, so a suppressed finding is never reported.
 pub fn run(input: &Input) -> Diagnostics {
-    let cx = Ctx { input };
+    let mut findings: Vec<Finding> = Vec::new();
+    collect_findings(input, None, &mut findings);
+    finish_findings(input, findings)
+}
+
+/// Like [`run`], reusing the findings of the built-in lints kept for each module in `cache` (`spec/lint.md`, LN54).
+/// The diagnostics are the same as [`run`]'s, including their order, levels, suppressions, and unknown-lint
+/// diagnostics. A cache that is missing, damaged, or of another compiler or configuration is ignored.
+pub fn run_cached(input: &Input, cache: Option<&Cache>) -> Diagnostics {
+    cache::run_cached(input, cache)
+}
+
+/// Runs the enabled lints over the active modules and adds their raw findings, before configuration and suppression
+/// comments are applied. `active` names the modules to report for; `None` reports for every module of the package.
+pub(crate) fn collect_findings(input: &Input, active: Option<&HashSet<FileId>>, findings: &mut Vec<Finding>) {
+    let cx = Ctx::new(input, active);
     let config = input.config;
     let on = |lints: &[Lint]| lints.iter().any(|l| config.level(*l) != Level::Allow);
-    let mut findings: Vec<Finding> = Vec::new();
     if on(&[Lint::NonSnakeCase, Lint::NonPascalCase, Lint::NonScreamingCase]) {
-        naming::check(&cx, &mut findings);
+        naming::check(&cx, findings);
     }
     if on(&[Lint::ElseOnLocalEnum]) {
-        else_enum::check(&cx, &mut findings);
+        else_enum::check(&cx, findings);
     }
     if on(&[Lint::UnusedImports, Lint::UnusedVariables, Lint::UnusedParameters]) {
-        scopes::check(&cx, &mut findings);
+        scopes::check(&cx, findings);
     }
     if on(&[Lint::MissingDocs]) {
-        missing_docs::check(&cx, &mut findings);
+        missing_docs::check(&cx, findings);
     }
     if on(&[
         Lint::NeedlessReturn,
@@ -143,19 +182,19 @@ pub fn run(input: &Input) -> Diagnostics {
         Lint::RedundantParens,
         Lint::LetAndReturn,
     ]) {
-        style::check(&cx, &mut findings);
+        style::check(&cx, findings);
     }
     if on(&[Lint::UnreachableCode]) {
-        unreachable::check(&cx, &mut findings);
+        unreachable::check(&cx, findings);
     }
     if on(&[Lint::ConstantLoopCondition]) {
-        loops::check(&cx, &mut findings);
+        loops::check(&cx, findings);
     }
     if on(&[Lint::UnusedResult, Lint::UnusedMustUse, Lint::UnreachablePattern]) {
-        correctness::check(&cx, &mut findings);
+        correctness::check(&cx, findings);
     }
     if on(&[Lint::DeadCode]) {
-        dead_code::check(&cx, &mut findings);
+        dead_code::check(&cx, findings);
     }
     if on(&[
         Lint::RedundantClone,
@@ -165,8 +204,13 @@ pub fn run(input: &Input) -> Diagnostics {
         Lint::NeedlessToList,
         Lint::BorrowCouldOwn,
     ]) {
-        tir_lints::check(&cx, &mut findings);
+        tir_lints::check(&cx, findings);
     }
+}
+
+/// Applies the configuration and the suppression comments to raw findings and builds the diagnostics.
+pub(crate) fn finish_findings(input: &Input, findings: Vec<Finding>) -> Diagnostics {
+    let cx = Ctx::new(input, None);
     finish(&cx, findings)
 }
 
@@ -177,7 +221,10 @@ fn finish(cx: &Ctx, mut findings: Vec<Finding>) -> Diagnostics {
     let mut problems = Diagnostics::default();
     for source in &cx.input.files {
         let text = cx.text(source.file);
-        suppressions.insert(source.file, suppress::read(source.file, text, source.ast, &mut problems));
+        suppressions.insert(
+            source.file,
+            suppress::read_with_config(source.file, text, source.ast, cx.input.config, &mut problems),
+        );
     }
     // Findings come in a stable order, and a span reports each lint once (a generic body is checked once per
     // instance, so the typed lints can find the same span twice).
@@ -205,6 +252,53 @@ fn finish(cx: &Ctx, mut findings: Vec<Finding>) -> Diagnostics {
     }
     for d in problems.into_vec() {
         diags.push(d);
+    }
+    diags
+}
+
+/// A diagnostic code for a custom lint: its name, interned once per distinct name for the life of the process.
+fn intern_custom_code(name: &str) -> carrot_diag::Code {
+    use std::sync::{Mutex, OnceLock};
+    static CODES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let mut codes = CODES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    let code = *codes.entry(name.to_string()).or_insert_with(|| Box::leak(name.to_string().into_boxed_str()));
+    carrot_diag::Code(code)
+}
+
+/// Turns custom-lint findings into diagnostics with the same levels and suppression comments as built-in lints.
+/// The finding's code is its lint name (custom lints have no registry code).
+pub fn finish_named(input: &Input, mut findings: Vec<NamedFinding>) -> Diagnostics {
+    let cx = Ctx::new(input, None);
+    let mut diags = Diagnostics::default();
+    let mut suppressions: HashMap<FileId, suppress::Suppressions> = HashMap::new();
+    let mut problems = Diagnostics::default();
+    for source in &input.files {
+        let text = cx.text(source.file);
+        suppressions.insert(
+            source.file,
+            suppress::read_with_config(source.file, text, source.ast, input.config, &mut problems),
+        );
+    }
+    findings.sort_by(|a, b| {
+        (a.span.file.0, a.span.lo, a.span.hi, &a.lint).cmp(&(b.span.file.0, b.span.lo, b.span.hi, &b.lint))
+    });
+    findings.dedup_by(|a, b| a.lint == b.lint && a.span == b.span);
+    for finding in findings {
+        let Some(level) = input.config.custom_level(&finding.lint) else { continue };
+        if level == Level::Allow {
+            continue;
+        }
+        if suppressions.get(&finding.span.file).is_some_and(|s| s.covers_name(&finding.lint, finding.span)) {
+            continue;
+        }
+        let code = intern_custom_code(&finding.lint);
+        let d = match level {
+            Level::Deny => diags.error(code, finding.span, finding.message),
+            _ => diags.warning(code, finding.span, finding.message),
+        };
+        for note in finding.notes {
+            d.note_without_span(note);
+        }
     }
     diags
 }

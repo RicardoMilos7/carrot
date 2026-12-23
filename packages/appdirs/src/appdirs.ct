@@ -1,4 +1,7 @@
-//! Per-user storage paths and explicit, failure-safe saving for desktop apps.
+//! Per-user storage paths and explicit, failure-safe saving for desktop apps, CLIs, and services.
+//!
+//! This package resolves platform storage directories without touching the filesystem, and keeps
+//! explicit directory creation and atomic settings I/O separate. Radish re-exports the same API.
 
 priv use std.env
 priv use std.io.{IoError, IoErrorKind}
@@ -21,13 +24,28 @@ error enum PreferencesError : Copy, Clone, Eq, Debug {
 }
 
 /// Which kind of app-owned data determines the root and retention policy.
+///
+/// ```
+/// # use appdirs.StorageKind
+/// let kind = StorageKind.Cache
+/// assert_eq(kind, StorageKind.Cache)
+/// ```
 enum StorageKind : Copy, Clone, Eq, Debug {
+    /// Preferences and configuration; removable only by the user.
     Config,
+    /// Durable application data; not automatically reclaimable cache.
     Data,
+    /// Reconstructible cache data that the system may clear.
     Cache,
 }
 
 /// Errors from explicitly creating a storage directory or reading a settings file.
+///
+/// ```
+/// # use appdirs.StorageError
+/// let problem = StorageError.InvalidText
+/// assert(format("{problem}") == "Settings are not valid UTF-8")
+/// ```
 error enum StorageError : Clone, Eq, Debug {
     Resolve { reason: PreferencesError } "{reason}",
     File { reason: IoError } "{reason}",
@@ -51,6 +69,14 @@ priv fn reserved_first_part(part: str): bool {
 }
 
 /// Check whether an application ID is suitable for the portable storage layout.
+///
+/// ```
+/// # use appdirs.valid_identifier
+/// assert(valid_identifier("org.example.notes"))
+/// assert(valid_identifier("com.example.my-app"))
+/// assert(!valid_identifier("../shared"))
+/// assert(!valid_identifier("con.notes"))
+/// ```
 fn valid_identifier(id: str): bool {
     if id.len() > 128 {
         return false
@@ -89,6 +115,14 @@ priv fn next_separator(bytes: [u8], start: usize): usize {
 // Path.is_absolute accepts any leading double slash under Windows rules.
 // Require a complete ordinary UNC share; do not accept a device namespace.
 /// Validate an absolute Windows drive or UNC root independently of the current OS.
+///
+/// ```
+/// # use appdirs.windows_root
+/// assert(windows_root("C:\\Users\\Ada\\AppData").is_some())
+/// assert(windows_root("\\\\server\\share").is_some())
+/// assert(windows_root("relative").is_none())
+/// assert(windows_root("\\\\?\\C:\\prefs").is_none())
+/// ```
 fn windows_root(value: str): Option<Path> {
     let root = Path.windows(value)
     if !root.is_absolute() || value.contains("\0") {
@@ -119,14 +153,28 @@ priv fn unix_root(value: str): Option<Path> {
     Option.None
 }
 
-/// Apply the selected platform’s layout without reading the environment or filesystem.
+/// Apply the selected platform's layout without reading the environment or filesystem.
 /// Pass the storage-kind-specific environment value as `configured` and HOME as
 /// `home`. Relative XDG roots count as unset; macOS only uses `home`.
 /// Android and iOS return `UnsupportedPlatform` rather than guessing an app sandbox path.
-fn resolve_storage(system: Os, kind: StorageKind, id: str, configured: str, home: str): Result<
-    Path,
-    PreferencesError,
-> {
+///
+/// ```
+/// # use appdirs.{StorageKind, resolve_storage}
+/// # use std.target.Os
+/// let linux = resolve_storage(Os.Linux, StorageKind.Config, "org.example.notes", "/xdg", "/home/ada")
+/// let mac = resolve_storage(Os.MacOs, StorageKind.Data, "org.example.notes", "", "/Users/ada")
+/// let windows = resolve_storage(
+///     Os.Windows,
+///     StorageKind.Cache,
+///     "org.example.notes",
+///     "C:\\Users\\Ada\\AppData\\Local",
+///     "",
+/// )
+/// assert_eq(linux.unwrap().as_str(), "/xdg/org.example.notes")
+/// assert_eq(mac.unwrap().as_str(), "/Users/ada/Library/Application Support/org.example.notes/Data")
+/// assert_eq(windows.unwrap().as_str(), "C:\\Users\\Ada\\AppData\\Local\\org.example.notes\\Cache")
+/// ```
+fn resolve_storage(system: Os, kind: StorageKind, id: str, configured: str, home: str): Result<Path, PreferencesError> {
     if !valid_identifier(id) {
         return Result.Err(PreferencesError.InvalidIdentifier)
     }
@@ -168,6 +216,13 @@ fn resolve_storage(system: Os, kind: StorageKind, id: str, configured: str, home
 /// Windows configuration uses roaming AppData; data/cache use local AppData.
 /// A missing root never falls back to the working directory. On Android and
 /// iOS, use paths from the platform host for explicit reads and saves instead.
+///
+/// ```
+/// # use appdirs.{StorageKind, storage_dir}
+/// if let Result.Ok(cache) = storage_dir("org.example.notes", StorageKind.Cache) {
+///     assert(cache.is_absolute())
+/// }
+/// ```
 fn storage_dir(app_id: str, kind: StorageKind = StorageKind.Config): Result<Path, PreferencesError> {
     let variable = match (os, kind) {
         (Os.Linux, StorageKind.Config) => "XDG_CONFIG_HOME",
@@ -199,6 +254,15 @@ fn preferences_dir(app_id: str): Result<Path, PreferencesError> {
 
 /// Explicitly create the chosen app directory and any missing parents. An
 /// existing directory is success. Existing files are never removed to make room.
+///
+/// ```
+/// # use appdirs.{PreferencesError, StorageError, create_storage_dir}
+/// let failed = create_storage_dir("../shared")
+/// assert_eq(
+///     failed.err(),
+///     Option.Some(StorageError.Resolve { reason: PreferencesError.InvalidIdentifier }),
+/// )
+/// ```
 fn create_storage_dir(app_id: str, kind: StorageKind = StorageKind.Config): Result<Path, StorageError> {
     let path = storage_dir(app_id, kind).map_err(|reason| StorageError.Resolve { reason })?
     if let Result.Err(reason) = fs.create_dir_all(path.as_str()) {
@@ -266,6 +330,14 @@ fn save_atomic(path: str, bytes: [u8]): Result<(), IoError> {
 /// Read at most `max_bytes` of UTF-8 settings, plus one byte to detect oversize.
 /// Missing is `None`; invalid data and other I/O failures remain distinguishable
 /// so apps can choose defaults without silently overwriting the old contents.
+///
+/// ```
+/// # use appdirs.load_settings_text
+/// # use tempfile.TempDir
+/// let dir = TempDir.new().unwrap()
+/// let path = dir.join("missing.toml")
+/// assert(load_settings_text(path.as_str()).unwrap().is_none())
+/// ```
 fn load_settings_text(path: str, max_bytes: usize = 65536): Result<Option<String>, StorageError> {
     if path.contains("\0") {
         return Result.Err(StorageError.File { reason: IoError.InvalidInput })
@@ -448,6 +520,32 @@ priv fn remove_empty_owned_parents(path: Path, boundary: str) {
         }
         at = at.parent() orelse return
     }
+}
+
+test "App path fixtures cover XDG, macOS Library, and Windows AppData for every kind" {
+    let id = "org.example.fixtures"
+    let xdg = resolve_storage(Os.Linux, StorageKind.Config, id, "/xdg-config", "/home/ada").unwrap()
+    let xdg_data = resolve_storage(Os.Linux, StorageKind.Data, id, "/xdg-data", "/home/ada").unwrap()
+    let xdg_cache = resolve_storage(Os.Linux, StorageKind.Cache, id, "/xdg-cache", "/home/ada").unwrap()
+    let xdg_home = resolve_storage(Os.Linux, StorageKind.Config, id, "relative", "/home/ada").unwrap()
+    assert_eq(xdg.as_str(), "/xdg-config/org.example.fixtures")?
+    assert_eq(xdg_data.as_str(), "/xdg-data/org.example.fixtures")?
+    assert_eq(xdg_cache.as_str(), "/xdg-cache/org.example.fixtures")?
+    assert_eq(xdg_home.as_str(), "/home/ada/.config/org.example.fixtures")?
+
+    let mac = resolve_storage(Os.MacOs, StorageKind.Config, id, "/ignored", "/Users/ada").unwrap()
+    let mac_data = resolve_storage(Os.MacOs, StorageKind.Data, id, "/ignored", "/Users/ada").unwrap()
+    let mac_cache = resolve_storage(Os.MacOs, StorageKind.Cache, id, "/ignored", "/Users/ada").unwrap()
+    assert_eq(mac.as_str(), "/Users/ada/Library/Application Support/org.example.fixtures")?
+    assert_eq(mac_data.as_str(), "/Users/ada/Library/Application Support/org.example.fixtures/Data")?
+    assert_eq(mac_cache.as_str(), "/Users/ada/Library/Caches/org.example.fixtures")?
+
+    let win = resolve_storage(Os.Windows, StorageKind.Config, id, "C:\\Users\\Ada\\AppData\\Roaming", "").unwrap()
+    let win_data = resolve_storage(Os.Windows, StorageKind.Data, id, "C:\\Users\\Ada\\AppData\\Local", "").unwrap()
+    let win_cache = resolve_storage(Os.Windows, StorageKind.Cache, id, "C:\\Users\\Ada\\AppData\\Local", "").unwrap()
+    assert_eq(win.as_str(), "C:\\Users\\Ada\\AppData\\Roaming\\org.example.fixtures")?
+    assert_eq(win_data.as_str(), "C:\\Users\\Ada\\AppData\\Local\\org.example.fixtures\\Data")?
+    assert_eq(win_cache.as_str(), "C:\\Users\\Ada\\AppData\\Local\\org.example.fixtures\\Cache")?
 }
 
 test "App storage resolution is read-only and explicit directory creation preserves existing files" {

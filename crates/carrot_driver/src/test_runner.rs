@@ -618,11 +618,13 @@ pub(crate) fn run(args: &Args) -> ExitCode {
     } else {
         binaries.path.clone()
     };
+    let priority = select::priority_patterns();
     let started = Instant::now();
     let outcomes = match execute(
         &effective_args,
         &plan,
         &runnable,
+        &priority,
         effective_args.jobs,
         &capture_dir,
         &shared_dir,
@@ -1172,6 +1174,44 @@ fn shuffle_indices(indices: &mut [usize], seed: u64) {
 
 #[allow(clippy::too_many_arguments)]
 fn execute(
+    args: &Args,
+    plan: &Plan,
+    runnable: &[usize],
+    priority: &[String],
+    jobs: Option<usize>,
+    capture_dir: &Path,
+    shared_dir: &Path,
+    run_seed: u64,
+    stream: Option<&report::Stream>,
+    prefilled: Vec<Option<Outcome>>,
+) -> Result<Vec<Option<Outcome>>, String> {
+    let (first, rest) = select::prioritize(plan, runnable, priority);
+    let mut outcomes = execute_indices(args, plan, &first, jobs, capture_dir, shared_dir, run_seed, stream, prefilled)?;
+    if rest.is_empty() {
+        return Ok(outcomes);
+    }
+    let affected_failed = plan.tests.iter().enumerate().any(|(index, planned)| {
+        !planned.ignored
+            && priority.iter().any(|pattern| planned.case.path.contains(pattern))
+            && outcomes[index]
+                .as_ref()
+                .is_some_and(|outcome| !outcome.passed && outcome.skipped.is_none() && !outcome.not_run)
+    });
+    if affected_failed {
+        for index in rest {
+            let outcome = Outcome { not_run: true, ..Outcome::default() };
+            if let Some(stream) = stream {
+                stream.test_finished(&plan.tests[index], &outcome);
+            }
+            outcomes[index] = Some(outcome);
+        }
+        return Ok(outcomes);
+    }
+    execute_indices(args, plan, &rest, jobs, capture_dir, shared_dir, run_seed, stream, outcomes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_indices(
     args: &Args,
     plan: &Plan,
     runnable: &[usize],

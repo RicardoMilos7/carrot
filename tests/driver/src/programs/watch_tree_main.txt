@@ -1,0 +1,104 @@
+use std.env
+use std.io.write_file
+use std.net.TcpListener
+use std.process.Command
+use std.time.{Duration, sleep}
+
+c {
+    fn getppid(): i32
+    fn GetCurrentProcessId(): u32
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32): i64
+    fn Process32FirstW(snapshot: i64, entry: CPtr<ProcessEntry32W>): i32
+    fn Process32NextW(snapshot: i64, entry: CPtr<ProcessEntry32W>): i32
+    fn CloseHandle(handle: i64): i32
+}
+
+struct ProcessEntry32W : C {
+    dwSize: u32,
+    cntUsage: u32,
+    th32ProcessID: u32,
+    th32DefaultHeapID: usize,
+    th32ModuleID: u32,
+    cntThreads: u32,
+    th32ParentProcessID: u32,
+    pcPriClassBase: i32,
+    dwFlags: u32,
+    szExeFile: [u16; 260],
+}
+
+fn parent_pid(): i32 {
+    if target.os == Os.Windows {
+        let self_pid = unsafe { GetCurrentProcessId() }
+        let snapshot = unsafe { CreateToolhelp32Snapshot(2, 0) }
+        let mut entry = ProcessEntry32W {
+            dwSize: ProcessEntry32W.size() as u32,
+            cntUsage: 0,
+            th32ProcessID: 0,
+            th32DefaultHeapID: 0,
+            th32ModuleID: 0,
+            cntThreads: 0,
+            th32ParentProcessID: 0,
+            pcPriClassBase: 0,
+            dwFlags: 0,
+            szExeFile: [0; 260],
+        }
+        let mut ok = unsafe { Process32FirstW(snapshot, (&mut entry) as CPtr<ProcessEntry32W>) } != 0
+        while ok {
+            if entry.th32ProcessID == self_pid {
+                unsafe { CloseHandle(snapshot) }
+                return entry.th32ParentProcessID as i32
+            }
+            ok = unsafe { Process32NextW(snapshot, (&mut entry) as CPtr<ProcessEntry32W>) } != 0
+        }
+        unsafe { CloseHandle(snapshot) }
+        0
+    } else {
+        unsafe { getppid() }
+    }
+}
+
+fn helper(port: str, token: str, ready: str) {
+    let address = format("127.0.0.1:{port}")
+    match TcpListener.bind(address.as_str()) {
+        Result.Ok(listener) => {
+            let _ = listener.local_addr()
+            let _ = write_file(ready, format("bound {token}\n").as_str())
+            let mut remaining: i32 = 30
+            while remaining > 0 {
+                sleep(Duration.from_secs(1))
+                remaining = remaining - 1
+            }
+        }
+        Result.Err(failure) => {
+            let _ = write_file(ready, format("failed {token}: {failure}\n").as_str())
+        }
+    }
+}
+
+fn main() {
+    let args = env.args()
+    if args.len() >= 5 && args[1].as_str() == "helper" {
+        helper(args[2].as_str(), args[3].as_str(), args[4].as_str())
+        return
+    }
+    let port = args[1].clone()
+    let ready = args[2].clone()
+    let watcher_file = args[3].clone()
+    let token = "TOKEN"
+    let _ = write_file(watcher_file.as_str(), format("{}\n", parent_pid()).as_str())
+    let executable = args[0].clone()
+    let mut command = Command.new(executable.as_str())
+    command.arg("helper")
+    command.arg(port.as_str())
+    command.arg(token)
+    command.arg(ready.as_str())
+    match command.spawn() {
+        Result.Ok(child) => {
+            let mut child = child
+            let _ = child.wait()
+        }
+        Result.Err(failure) => {
+            let _ = write_file(ready.as_str(), format("failed {token}: could not start helper: {failure}\n").as_str())
+        }
+    }
+}

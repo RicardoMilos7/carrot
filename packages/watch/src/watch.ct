@@ -49,13 +49,31 @@ enum EventKind : Copy, Clone, Eq, Debug {
     Rename,
     Metadata,
     Other,
+    /// Notifications were lost; rebuild cached state by scanning the affected watch root.
+    ///
+    /// The event's `path` names the affected watch root or scope when known, and is empty when every
+    /// watched root must be scanned. Pending rename pairing and debounce state is discarded before
+    /// this notification is delivered, and recursive backend coverage is repaired first.
+    ///
+    /// ```
+    /// use watch.{Event, EventKind}
+    /// let event = Event {
+    ///     kind: EventKind.RescanRequired,
+    ///     path: String.from("/tmp/project"),
+    ///     from: Option.None,
+    /// }
+    /// assert_eq(event.kind, EventKind.RescanRequired)
+    /// assert_eq(event.path, String.from("/tmp/project"))
+    /// ```
+    RescanRequired,
 }
 
 /// A filesystem change notification delivered on `Watcher.events()`.
 struct Event : Clone, Eq, Debug {
     /// What kind of change occurred.
     kind: EventKind,
-    /// The affected path (for `EventKind.Rename`, this is the destination path).
+    /// The affected path (for `EventKind.Rename`, this is the destination path; for
+    /// `EventKind.RescanRequired`, the affected watch root or empty when unknown).
     path: String,
     /// For `EventKind.Rename`, the source path before the rename; `Option.None` otherwise.
     from: Option<String>,
@@ -201,7 +219,8 @@ fn resolve_backend(requested: Backend): Result<Backend, WatchError> {
 
 /// A live filesystem watcher that delivers `Event`s on a `Channel<Event>`.
 ///
-/// Dropping a `Watcher` stops its background thread and closes its event channel.
+/// Dropping a `Watcher` stops its background thread and closes its event channel without waiting
+/// for queued events to be drained.
 struct Watcher {
     priv backend_kind: Backend,
     priv cmds: Channel<WatchCmd>,
@@ -323,11 +342,25 @@ Watcher {
     }
 
     /// Stops the watcher, joins its background thread, and closes the event channel.
+    ///
+    /// Closing does not wait for a receiver. Events already queued on the event channel remain
+    /// available to receive; events still pending in the backend, debounce buffer, or rename
+    /// pairer are discarded. Closing again or dropping the watcher afterwards does nothing.
+    ///
+    /// ```
+    /// use watch.{Backend, Config, Watcher}
+    /// let mut watcher = Watcher.with_config(Config.default().with_backend(Backend.Poll)).unwrap()
+    /// watcher.close()
+    /// watcher.close()
+    /// assert(watcher.events().is_closed())
+    /// ```
     fn close(&mut self) {
         if self.closed {
             return
         }
         self.closed = true
+        // Close first so a backend blocked sending to a full bounded channel wakes up.
+        self.events_ch.close()
         let _ = self.cmds.send(WatchCmd.Stop)
         self.cmds.close()
         match self.worker.take() {
