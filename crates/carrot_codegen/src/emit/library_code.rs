@@ -140,10 +140,17 @@ impl Selection<'_> {
 impl<'ctx> Codegen<'ctx, '_> {
     /// Finds the functions other archives define, by the lists made with them.
     pub(super) fn find_library_owned(&mut self) {
+        // The partitioner already computed the deterministic archive symbol/inline maps before
+        // launching workers. Borrow its immutable proof rather than rewalking the TIR in each unit.
+        if let Some((plan, _)) = self.partition {
+            self.library_owned = std::borrow::Cow::Borrowed(&plan.library_owned);
+            self.library_imported = std::borrow::Cow::Borrowed(&plan.library_imported);
+            return;
+        }
         if let Some((owned, imported)) =
             library_flags(self.program, self.library_code, &self.library_functions, self.import_library, self.library)
         {
-            (self.library_owned, self.library_imported) = (owned, imported);
+            (self.library_owned, self.library_imported) = (owned.into(), imported.into());
         }
     }
 

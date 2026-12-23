@@ -155,10 +155,10 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// With [`crate::LibraryCode::Link`], the names of the functions the archive defines, and a flag per function
     /// of the program.
     pub(crate) library_functions: HashSet<String>,
-    library_owned: Vec<bool>,
+    library_owned: std::borrow::Cow<'a, [bool]>,
     /// Compile the small functions of other archives for the inliner, and which ones those are.
     pub(crate) import_library: bool,
-    library_imported: Vec<bool>,
+    library_imported: std::borrow::Cow<'a, [bool]>,
     /// The functions of the program whose bodies were compiled, by index.
     compiled: Vec<usize>,
     /// The functions and variables the runtime defines, by name.
@@ -374,9 +374,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             library: flags.library,
             library_code: flags.library_code,
             library_functions: HashSet::new(),
-            library_owned: Vec::new(),
+            library_owned: Default::default(),
             import_library: false,
-            library_imported: Vec::new(),
+            library_imported: Default::default(),
             compiled: Vec::new(),
             runtime_symbols: library_code::defined_symbols(module),
             builder: cx.create_builder(),

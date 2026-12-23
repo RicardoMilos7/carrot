@@ -48,7 +48,9 @@ const UNIT_STACK: usize = 256 << 20;
 pub(crate) struct Plan {
     pub(crate) units: usize,
     /// Per-unit pre-lowering content keys when this build enables their cache.
-    ir_keys: Option<Vec<[u8; 32]>>,
+    ir_keys: Option<crate::unit_ir::Keys>,
+    pub(crate) library_owned: Vec<bool>,
+    pub(crate) library_imported: Vec<bool>,
     levels: Vec<crate::OptLevel>,
     /// The unit that defines each function of the program, by index: `None` for one no unit defines (nothing
     /// reaches it, or a library's archive has it).
@@ -284,6 +286,8 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     let mut plan = Plan {
         units,
         ir_keys: None,
+        library_owned: owned,
+        library_imported: imported,
         levels: Vec::new(),
         owner: vec![None; count],
         small,
@@ -334,7 +338,7 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
 #[derive(Default)]
 pub(crate) struct UnitInfo {
     pub(crate) compiled: Vec<usize>,
-    level: Option<crate::OptLevel>,
+    pub(crate) level: Option<crate::OptLevel>,
     pub(crate) library_functions: Vec<String>,
     pub(crate) library_needs: Vec<String>,
     pub(crate) runs_tasks: bool,
@@ -419,6 +423,13 @@ pub(crate) fn finalize(
     }
     if let Some(cache) = &opts.object_cache {
         cache.prune(&keys);
+        if !matches!(opts.library_code, LibraryCode::Build { .. }) {
+            crate::unit_ir::prune_slots(
+                cache,
+                emitted.objects.len(),
+                crate::unit_ir::Limits::configured(emitted.objects.len()),
+            );
+        }
     }
     if opts.library_code != LibraryCode::Inline {
         emitted.compiled = compiled.into_iter().collect();
@@ -479,38 +490,62 @@ pub(crate) fn emit_unit(
 ) -> Result<Option<String>, String> {
     let level = plan.unit_level(index);
     info.level = Some(level);
-    let cached = plan.ir_keys.as_ref().and_then(|k| opts.object_cache.as_ref().map(|c| (c, &k[index])));
-    // A verified, bounded receipt names the same object key as fresh lowering. If it still
-    // exists there is no reason to create a target machine, read bitcode or invoke the LLVM
-    // parser. An absent/corrupt receipt or an independently pruned object is a normal miss.
-    if let Some((cache, key)) = cached
-        && let Some(original) = crate::unit_ir::fetch_object(cache, index, key, path)
-    {
-        if std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
-            eprintln!("unit-ir hit {index} (object receipt)");
+    let cached = plan.ir_keys.as_ref().and_then(|k| opts.object_cache.as_ref().map(|c| (c, &k.entries[index])));
+    let limits = plan.ir_keys.as_ref().map(|k| k.limits).unwrap_or_default();
+    let mut receipt = cached
+        .and_then(|(c, key)| crate::unit_ir::receipt::load(c, index, key, program.functions.len(), limits.receipt));
+    let mut corrupt = None;
+    if let Some((c, r)) = opts.object_cache.as_ref().zip(receipt.as_ref()) {
+        match r.fetch(c, path) {
+            crate::unit_ir::receipt::Fetch::Hit => {
+                let r = receipt.take().expect("a validated receipt just matched");
+                *info = r.info;
+                info.level = Some(level);
+                if std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
+                    eprintln!("unit-ir hit {index} (verified object)");
+                }
+                return Ok(Some(r.original));
+            }
+            crate::unit_ir::receipt::Fetch::Damaged => {
+                corrupt = Some(r.original.clone());
+            }
+            crate::unit_ir::receipt::Fetch::Missing => {}
         }
-        return Ok(Some(original));
     }
     let machine = crate::target_machine(level, opts.target_cpu)?;
     let context = Context::create();
     if let Some((c, key)) = cached
-        && let Some(bytes) = crate::unit_ir::read(c, index, key)
+        && let Some(bytes) = crate::unit_ir::read(c, index, key, limits.bitcode)
+        && let original = c.key(&bytes, level.spelling(), &machine.get_triple().as_str().to_string_lossy())
+        // A linked job needs the exact same auxiliary outputs as fresh lowering. A stale
+        // manifest, mismatched object key, or absent summary forces a normal rebuild.
+        && (opts.library_code == LibraryCode::Inline || receipt.as_ref().is_some_and(|r| r.original == original))
         && let Ok(module) = inkwell::module::Module::parse_bitcode_from_buffer(
-            &inkwell::memory_buffer::MemoryBuffer::create_from_memory_range(&bytes, module_name),
-            &context,
+            &inkwell::memory_buffer::MemoryBuffer::create_from_memory_range(&bytes, module_name), &context,
         )
         && module.get_triple() == machine.get_triple()
         && module.verify().is_ok()
     {
+        if let Some(r) = receipt.take() {
+            *info = r.info;
+            info.level = Some(level);
+        }
         if std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
-            eprintln!("unit-ir hit {index}");
+            eprintln!("unit-ir hit {index} (bitcode)");
         }
-        let original = c.key(&bytes, level.spelling(), &machine.get_triple().as_str().to_string_lossy());
-        let result = crate::split::compile_unit_keyed(&module, &machine, level, path, Some(c), Some(original))?;
-        if let Some(original) = result.as_ref() {
-            crate::unit_ir::record_object(c, index, key, original);
-        }
-        return Ok(result);
+        return publish_cached(
+            c,
+            index,
+            key,
+            &module,
+            &machine,
+            level,
+            path,
+            original,
+            corrupt.as_deref(),
+            info,
+            limits.receipt,
+        );
     }
     if cached.is_some() && std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
         eprintln!("unit-ir lower {index}");
@@ -558,15 +593,49 @@ pub(crate) fn emit_unit(
     if let Some((c, key)) = cached {
         let buffer = module.write_bitcode_to_memory();
         let bytes = buffer.as_slice();
-        crate::unit_ir::write(c, index, key, bytes);
+        crate::unit_ir::write(c, index, key, bytes, limits.bitcode);
         let original = c.key(bytes, level.spelling(), &machine.get_triple().as_str().to_string_lossy());
-        let result = crate::split::compile_unit_keyed(&module, &machine, level, path, Some(c), Some(original))?;
-        if let Some(original) = result.as_ref() {
-            crate::unit_ir::record_object(c, index, key, original);
-        }
-        return Ok(result);
+        return publish_cached(
+            c,
+            index,
+            key,
+            &module,
+            &machine,
+            level,
+            path,
+            original,
+            corrupt.as_deref(),
+            info,
+            limits.receipt,
+        );
     }
     crate::split::compile_unit(&module, &machine, level, path, opts.object_cache.as_ref())
+}
+
+/// Never feed a known-damaged object back through the ordinary unchecked object fast path.
+/// If replacement is blocked, the staged object is still a valid fresh build.
+#[allow(clippy::too_many_arguments)]
+fn publish_cached(
+    c: &crate::ObjectCache,
+    index: usize,
+    key: &[u8; 32],
+    module: &inkwell::module::Module<'_>,
+    machine: &inkwell::targets::TargetMachine,
+    level: crate::OptLevel,
+    path: &Path,
+    original: String,
+    corrupt: Option<&str>,
+    info: &UnitInfo,
+    receipt_limit: usize,
+) -> Result<Option<String>, String> {
+    if corrupt == Some(&original) {
+        crate::split::compile_unit_keyed(module, machine, level, path, None, None)?;
+        c.store(&original, path);
+    } else {
+        crate::split::compile_unit_keyed(module, machine, level, path, Some(c), Some(original.clone()))?;
+    }
+    crate::unit_ir::receipt::store(c, index, key, &original, path, info, receipt_limit);
+    Ok(Some(original))
 }
 
 #[cfg(test)]

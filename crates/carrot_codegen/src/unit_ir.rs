@@ -8,7 +8,7 @@ use carrot_diag::{FileId, SourceMap, Span};
 use carrot_sha256::Sha256;
 use carrot_tir::{Function, Program};
 
-const MAGIC: &[u8; 8] = b"CTCGUIR4";
+const MAGIC: &[u8; 8] = b"CTCGUIR5";
 const MAX_UNITS: usize = 16;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 type Key = [u8; 32];
@@ -22,13 +22,68 @@ fn typed<T: Encode + ?Sized>(h: &mut Sha256, v: &T) {
     part(h, &Encoder::encode(FileId(0), v));
 }
 
+pub(crate) struct Keys {
+    pub(crate) entries: Vec<Key>,
+    pub(crate) limits: Limits,
+}
+
+const TOTAL_LIMIT: usize = 128 << 20;
+const HEADER: usize = 72;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Limits {
+    pub(crate) bitcode: usize,
+    pub(crate) receipt: usize,
+}
+
+impl Limits {
+    pub(crate) fn configured(units: usize) -> Self {
+        let total =
+            std::env::var("CARROT_UNIT_IR_CACHE_BYTES").ok().and_then(|n| n.parse().ok()).unwrap_or(TOTAL_LIMIT);
+        Self::from_total(units, total)
+    }
+
+    /// Divide the total byte budget deterministically before workers start. Include both
+    /// receipt headers; old entries from larger plans may be discarded, never trusted.
+    fn from_total(units: usize, total: usize) -> Self {
+        if !(1..=MAX_UNITS).contains(&units) {
+            return Self::default();
+        }
+        let bytes = (total.min(TOTAL_LIMIT) / units).saturating_sub(2 * HEADER);
+        if bytes < 1024 {
+            return Self::default();
+        }
+        let receipt = (bytes / 8).min(receipt::MAX_BYTES);
+        Self { bitcode: (bytes - receipt).min(MAX_BYTES), receipt }
+    }
+}
+
+/// Remove only our fixed slot names. A racing build may observe a miss, never a partial
+/// publication. Archives manage their own backing; untouched user files are never removed.
+pub(crate) fn prune_slots(c: &ObjectCache, units: usize, limits: Limits) {
+    for index in 0..MAX_UNITS {
+        for (path, allowed) in [(entry(c, index), limits.bitcode), (object_receipt(c, index), limits.receipt)] {
+            if let Ok(meta) = path.symlink_metadata()
+                && meta.is_file()
+                && (index >= units || allowed == 0 || meta.len() > (allowed + HEADER) as u64)
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 /// The partition is already fixed. Compute the common and all unit-specific inputs once,
 /// on the planning thread, before workers can materialize lazy entries.
-pub(crate) fn keys(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -> Option<Vec<Key>> {
+pub(crate) fn keys(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -> Option<Keys> {
     if std::env::var_os("CARROT_UNIT_IR_CACHE").as_deref() != Some(std::ffi::OsStr::new("1")) {
         return None;
     }
-    compute(p, src, name, o, plan)
+    let limits = Limits::configured(plan.units);
+    if limits.bitcode == 0 {
+        return None;
+    }
+    Some(Keys { entries: compute(p, src, name, o, plan)?, limits })
 }
 
 /// Hash an item and collect *every* source interval in its deterministic encoding. The
@@ -166,9 +221,21 @@ fn declaration(h: &mut Sha256, f: &Function) {
 
 fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -> Option<Vec<Key>> {
     let c = o.object_cache.as_ref()?;
+    // Key construction is optional too. Bound the number of per-item span intervals and
+    // avoid duplicating arbitrarily large application text on a performance-only path.
+    if p.functions.len() > 200_000
+        || p.closures.len() > 200_000
+        || src
+            .iter()
+            .filter(|(_, s)| !s.path.starts_with("<std>"))
+            .try_fold(0usize, |n, (_, s)| n.checked_add(s.text.len()))?
+            > 64 << 20
+    {
+        return None;
+    }
     let triple = crate::target_triple().ok()?;
     if plan.units > MAX_UNITS
-        || o.library_code != LibraryCode::Inline
+        || matches!(o.library_code, LibraryCode::Build { .. })
         || o.library
         || o.safety_report.is_some()
         || o.runtime_metrics
@@ -200,12 +267,15 @@ fn compute(p: &Program, src: &SourceMap, name: &str, o: &Options, plan: &Plan) -
         part(&mut shared, f.dir.as_os_str().as_encoded_bytes());
         part(&mut shared, &[u8::from(f.debug_assertions), u8::from(f.overflow_checks)]);
     }
+    part(&mut shared, &[u8::from(o.library_code == LibraryCode::Link)]);
     let mut symbols: Vec<_> = o.library_functions.iter().collect();
     symbols.sort_unstable();
     typed(&mut shared, &symbols.len());
     for s in symbols {
         part(&mut shared, s.as_bytes());
     }
+    typed(&mut shared, &plan.library_owned);
+    typed(&mut shared, &plan.library_imported);
     typed(&mut shared, &plan.owner);
     typed(&mut shared, &plan.small);
     typed(&mut shared, &plan.local);
@@ -331,7 +401,7 @@ fn entry(c: &ObjectCache, index: usize) -> std::path::PathBuf {
     c.dir.join(format!("lowered-{index}.cgu"))
 }
 
-const OBJECT_MAGIC: &[u8; 8] = b"CTCGUOBJ";
+pub(crate) mod receipt;
 
 fn object_receipt(c: &ObjectCache, index: usize) -> std::path::PathBuf {
     c.dir.join(format!("lowered-{index}.object-key"))
@@ -345,48 +415,37 @@ fn canonical_object_key(bytes: &[u8]) -> Option<&str> {
         .flatten()
 }
 
-pub(crate) fn fetch_object(c: &ObjectCache, index: usize, key: &Key, output: &std::path::Path) -> Option<String> {
-    let bytes = crate::cache_record::read(&object_receipt(c, index), OBJECT_MAGIC, 64, key)?;
-    let original = canonical_object_key(&bytes)?;
-    c.fetch(original, output).then(|| original.to_owned())
-}
-
-pub(crate) fn record_object(c: &ObjectCache, index: usize, key: &Key, original: &str) {
-    if canonical_object_key(original.as_bytes()).is_some() {
-        crate::cache_record::write(&object_receipt(c, index), OBJECT_MAGIC, 64, key, original.as_bytes());
-    }
-}
-
 /// A malformed or truncated cache entry is not LLVM input. Only read fixed-size headers
 /// and bounded payloads from ordinary files. The digest covers the key together with the bytes.
-pub(crate) fn read(c: &ObjectCache, index: usize, key: &Key) -> Option<Vec<u8>> {
-    crate::cache_record::read(&entry(c, index), MAGIC, MAX_BYTES, key)
+pub(crate) fn read(c: &ObjectCache, index: usize, key: &Key, cap: usize) -> Option<Vec<u8>> {
+    crate::cache_record::read(&entry(c, index), MAGIC, cap.min(MAX_BYTES), key)
 }
 
-pub(crate) fn write(c: &ObjectCache, index: usize, key: &Key, b: &[u8]) {
-    crate::cache_record::write(&entry(c, index), MAGIC, MAX_BYTES, key, b);
+pub(crate) fn write(c: &ObjectCache, index: usize, key: &Key, b: &[u8], cap: usize) {
+    crate::cache_record::write(&entry(c, index), MAGIC, cap.min(MAX_BYTES), key, b);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn fast_receipts_only_resolve_an_exact_existing_object() {
+    fn total_budget_includes_headers_and_prunes_only_obsolete_slots() {
         let c = ObjectCache {
-            dir: std::env::temp_dir().join(format!("carrot-unit-ir-receipt-test-{}", std::process::id())),
+            dir: std::env::temp_dir().join(format!("carrot-unit-ir-budget-{}", std::process::id())),
             identity: "compiler".into(),
         };
-        let key = [47; 32];
-        let object = "a".repeat(64);
-        let output = c.dir.join("program.o");
-        record_object(&c, 1, &key, &object);
-        assert!(fetch_object(&c, 1, &key, &output).is_none());
-        std::fs::write(c.dir.join(format!("{object}.o")), b"object").unwrap();
-        assert_eq!(fetch_object(&c, 1, &key, &output).as_deref(), Some(object.as_str()));
-        assert_eq!(std::fs::read(&output).unwrap(), b"object");
-        assert!(fetch_object(&c, 1, &[46; 32], &output).is_none());
-        crate::cache_record::write(&object_receipt(&c, 1), OBJECT_MAGIC, 64, &key, &[b'/'; 64]);
-        assert!(fetch_object(&c, 1, &key, &output).is_none());
+        std::fs::create_dir_all(&c.dir).unwrap();
+        let k = [3; 32];
+        let limits = Limits::from_total(2, 8192);
+        assert!(2 * (limits.bitcode + limits.receipt + 2 * HEADER) <= 8192);
+        write(&c, 0, &k, b"current", limits.bitcode);
+        write(&c, 1, &k, &vec![0; limits.bitcode + 1], MAX_BYTES);
+        write(&c, 2, &k, b"retired", MAX_BYTES);
+        std::fs::write(c.dir.join("notes"), b"keep").unwrap();
+        prune_slots(&c, 2, limits);
+        assert!(entry(&c, 0).exists() && !entry(&c, 1).exists() && !entry(&c, 2).exists());
+        prune_slots(&c, 2, Limits::from_total(2, 0));
+        assert!(!entry(&c, 0).exists() && c.dir.join("notes").exists());
         let _ = std::fs::remove_dir_all(&c.dir);
     }
 
@@ -397,18 +456,18 @@ mod tests {
             "compiler".into(),
         );
         let key = [47; 32];
-        write(&c, 1, &key, b"bitcode");
-        assert_eq!(read(&c, 1, &key).as_deref(), Some(&b"bitcode"[..]));
-        assert!(read(&c, 1, &[46; 32]).is_none());
+        write(&c, 1, &key, b"bitcode", MAX_BYTES);
+        assert_eq!(read(&c, 1, &key, MAX_BYTES).as_deref(), Some(&b"bitcode"[..]));
+        assert!(read(&c, 1, &[46; 32], MAX_BYTES).is_none());
         let path = entry(&c, 1);
         let mut bytes = std::fs::read(&path).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
         std::fs::write(&path, &bytes).unwrap();
-        assert!(read(&c, 1, &key).is_none());
+        assert!(read(&c, 1, &key, MAX_BYTES).is_none());
         std::fs::write(&path, &bytes[..68]).unwrap();
-        assert!(read(&c, 1, &key).is_none());
+        assert!(read(&c, 1, &key, MAX_BYTES).is_none());
         std::fs::File::create(&path).unwrap().set_len((MAX_BYTES + 73) as u64).unwrap();
-        assert!(read(&c, 1, &key).is_none());
+        assert!(read(&c, 1, &key, MAX_BYTES).is_none());
         let _ = std::fs::remove_dir_all(&c.dir);
     }
 }
