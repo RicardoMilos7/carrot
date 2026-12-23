@@ -27,6 +27,8 @@ host need reproduction on an idle machine before making general performance prom
 | Edit one of 64 scalar helpers (optional Cranelift AOT backing on/off) | Codegen phase | 233.36 ms | 82.48 ms | [AOT fixture](../../docs/compiler-performance-1486.md#optional-aot-per-function-backing-2031) |
 | Same Cranelift edit/run | Whole CLI wall | 405.25 ms | 272.88 ms | [AOT fixture](../../docs/compiler-performance-1486.md#optional-aot-per-function-backing-2031) |
 | Reparse 126 generated built-in derives after an unrelated declaration edit | Parse phase | 42.58 ms | 27.00 ms | [Derive raw pairs](derive_cache/README.md) |
+| Validate 96 MiB of ASCII (main-to-branch) | Runtime CPU | 41.68 ms | 4.19 ms | [UTF-8 raw pairs](../ascii-dispatch/README.md) |
+| Validate 96 MiB of mixed UTF-8 (main-to-branch) | Runtime CPU | 51.05 ms | 50.30 ms | [UTF-8 raw pairs](../ascii-dispatch/README.md) |
 
 [Stored-view and official package integration checks](ownership-acceptance.md) document separate native correctness
 and package type-check evidence.

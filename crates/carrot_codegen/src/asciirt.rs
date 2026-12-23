@@ -195,6 +195,19 @@ mod tests {
     }
 
     #[test]
+    fn both_scanners_share_one_linked_program_cache() {
+        let cx = Context::create();
+        let module = cx.create_module("shared-byte-scanners");
+        let ascii = get(&module, CpuBaseline::Generic, Kernel::Ascii).unwrap();
+        let json = get(&module, CpuBaseline::Generic, Kernel::JsonString).unwrap();
+        assert_eq!(get(&module, CpuBaseline::Generic, Kernel::Ascii).unwrap(), ascii);
+        assert_eq!(get(&module, CpuBaseline::Generic, Kernel::JsonString).unwrap(), json);
+        module.verify().unwrap();
+        let ir = module.print_to_string().to_string();
+        assert_eq!(ir.lines().filter(|line| line.starts_with("@carrot.ascii.mask.")).count(), 1);
+    }
+
+    #[test]
     fn disabled_short_and_reentrant_calls_do_not_initialize_the_cache() {
         LlvmTarget::initialize_native(&InitializationConfig::default()).unwrap();
         let cx = Context::create();

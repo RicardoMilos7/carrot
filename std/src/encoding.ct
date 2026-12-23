@@ -54,18 +54,31 @@ error enum Utf8Error : Eq, Debug {
 /// sequence cut off by the end.
 priv fn utf8_error_at(data: [u8]): Option<usize> {
     let n = data.len()
+    if n < 32 { return utf8_error_scalar(data) }
+    let prefix = bytes_ascii_prefix(data)
+    if prefix == n { return Option.None }
+    // Dense multilingual text takes the unchanged scalar loop once, starting at zero. For a
+    // long initial ASCII run, decode only the suffix and restore the caller's byte offsets.
+    if prefix < 32 { return utf8_error_scalar(data) }
+    match utf8_error_scalar(data[prefix..n]) {
+        Option.Some(offset) => Option.Some(prefix + offset),
+        Option.None => Option.None,
+    }
+}
+
+/// The scalar UTF-8 rules shared by short inputs and the suffix after an ASCII prefix.
+priv fn utf8_error_scalar(data: [u8]): Option<usize> {
+    let n = data.len()
     let mut i: usize = 0
     while i < n {
-        let b = data[i]
+        let mut b = data[i]
         if b < 128 {
-            // Enter the tuned scanner only on an ASCII run. A single ASCII character between two
-            // multibyte characters and a tiny tail keep the cheap one-byte path.
-            if n - i >= 32 && data[i + 1] < 128 {
-                i = i + bytes_ascii_prefix(data[i..n])
-            } else {
-                i = i + 1
-            }
-            continue
+            // Look at the next byte once. Consume another ASCII byte immediately, or carry
+            // a non-ASCII lead straight into decoding rather than re-reading it on the next pass.
+            i += 1
+            if i == n { break }
+            b = data[i]
+            if b < 128 { i += 1; continue }
         }
         if b >= 194 && b <= 223 {
             if i + 1 >= n || (data[i + 1] & 192) != 128 {

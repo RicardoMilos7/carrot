@@ -155,8 +155,9 @@ UTF-8 remains ordinary content; escape decoding and error locations stay in the 
 stay on its small scalar path. The interpreter and Wasm use exactly the same predicates without optional ISA
 instructions. See the [paired validation and parsing workloads](../benches/ascii-dispatch/README.md).
 
-The guard caches a process-wide atomic feature mask; a concurrent or reentrant caller during initialization
-uses the scalar path without waiting. x86-64 always permits its architectural SSE2 baseline. AVX2 is only a
+Both guards share one atomic feature mask across the code units in a linked program. An independently
+loaded dynamic library may probe once for its own linked image. A concurrent or reentrant caller during
+initialization uses the scalar path without waiting. x86-64 always permits its architectural SSE2 baseline. AVX2 is only a
 candidate with an explicit x86-64-v3/v4 deployment promise or Windows' system-wide processor-feature flag.
 It additionally requires CPUID XSAVE, OSXSAVE, AVX, XCR0 XMM/YMM state and AVX2. A CPUID sample from one core
 is **not** enough to certify an entire heterogeneous Linux machine; a generic Linux build therefore stays

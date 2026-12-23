@@ -18,6 +18,25 @@ sample's monotonic wall time and process CPU time (user + system); compare media
 Pass `--matrix` to add three more 1 MiB cases with the same checked byte count: all four-byte scalars,
 alternating ASCII/three-byte scalars, and fourteen ASCII bytes followed by a two-byte scalar.
 
+**Measured on x86-64 Linux, AMD EPYC 9V45, LLVM 23, generic release; [all samples](results/utf8-main-to-branch.csv).**
+On a shared host, both release executables were pinned to the same logical CPU. Each pair alternated order.
+Against main `e2687c6`, the long ASCII case used **41.68 → 4.19 ms** median process CPU (about 10×), with
+all 21 pairs favoring the tuned build. This is the borrowed validator on the specified corpus, not generic
+compiler/runtime speed. Here are all five cases, not only the strongest result:
+
+| 96 × 1 MiB corpus | Main median CPU (ms) | Branch median CPU (ms) | Median paired ratio (branch/main) |
+| --- | ---: | ---: | ---: |
+| ASCII | 41.68 | 4.19 | 0.100 |
+| Mixed 1/2/3/4-byte scalars | 51.05 | 50.30 | 0.903 |
+| Four-byte scalars only | 60.50 | 64.44 | 0.997 |
+| Alternating ASCII and three-byte scalars | 61.35 | 59.14 | 0.977 |
+| Mostly ASCII (14 of each 16 bytes) | 31.85 | 28.74 | 0.885 |
+
+A median of per-pair ratios need not equal a ratio of two independent medians. The four-byte-only measurements
+were noisy: the branch median was higher, but its paired median was essentially level. We do not claim a
+Unicode-only win. An earlier scan-per-run implementation slowed dense text and was discarded. The shipped path
+probes an initial prefix once, then decodes the remainder without re-entering the dispatcher.
+
 ## JSON reader
 
 The JSON fixture exercises the public `json.from_str` API. It reads a 1 MiB multilingual string 48 times,
