@@ -17,6 +17,8 @@ host need reproduction on an idle machine before making general performance prom
 | Retain 400,000 short labels | Peak RSS | 22,400 KiB | 11,648 KiB | [SSO benchmark](../../crates/carrot_bench/README.md#retained-short-strings) |
 | Same retained strings | Runtime CPU | 22.75 ms | 11.94 ms | [SSO benchmark](../../crates/carrot_bench/README.md#retained-short-strings) |
 | 12M small Global allocation/free requests | Runtime CPU | 55.70 ms | 47.01 ms | [Allocator benchmark](../../crates/carrot_bench/README.md#native-small-block-churn-2035) |
+| IPv4 TCP fresh connection + echo | Runtime per round-trip | 19.720 µs | 23.150 µs (slower) | [21 loopback pairs](ipv4/README.md#recorded-run-ipv4-after-adding-ipv6-and-cooperative-deadlines) |
+| IPv4 UDP bound socket pair | Runtime per datagram | 1.256 µs | 1.391 µs (slower) | [21 loopback pairs](ipv4/README.md#recorded-run-ipv4-after-adding-ipv6-and-cooperative-deadlines) |
 | Parse 4.25 MB INI document (Turnip source baseline) | Peak RSS | 24,732 KiB | 19,100 KiB | [INI raw pairs](ini/README.md) |
 | Parse 4.25 MB TOML document | Peak RSS | 9,660 KiB | 8,960 KiB | [TOML raw pairs](toml/README.md) |
 | Same TOML document | Runtime CPU | 8.235 ms | 7.478 ms | [TOML raw pairs](toml/README.md) |
