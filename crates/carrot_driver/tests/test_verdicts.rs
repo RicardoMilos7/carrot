@@ -166,3 +166,77 @@ fn real_daemon_uses_the_same_receipts_across_restart_standalone_and_revocation()
     service("start");
     run(true, 1, 2, true, 1); // new daemon reads only current, verified disk evidence
 }
+
+#[test]
+fn stdio_daemon_replays_and_revokes_passes_written_by_real_runner_processes() {
+    use carrot_lsp::json::Json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let tmp = std::env::temp_dir();
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let project = Project(tmp.join(format!("carrot-verdict-stdio-{}-{unique}", std::process::id())));
+    let pkg = &project.0;
+    let target = pkg.join("custom-out");
+    let env = [("CARROT_TARGET_DIR", target.to_str().unwrap()), ("CARROT_DAEMON", "0")];
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("carrot.toml"), "[package]\nname = \"proofs\"\nedition = \"2027\"\n").unwrap();
+    let src = pkg.join("src/main.ct");
+    let good = "fn value(): i32 { 4 }\ntest \"value\" { assert(value() == 4)? }\n";
+    fs::write(&src, good).unwrap();
+    counts(&run(pkg, &[], &env, true), 1, 0);
+    let mut markers = Vec::new();
+    receipts(&target.join("carrot/verdicts/v1"), &mut markers);
+    assert_eq!(markers.len(), 1);
+    let shard = markers[0].parent().unwrap();
+    let id = format!(
+        "{}{}",
+        shard.parent().unwrap().file_name().unwrap().to_str().unwrap(),
+        shard.file_name().unwrap().to_str().unwrap()
+    );
+    let marker = fs::read_to_string(&markers[0]).unwrap();
+    let digest = marker.split_whitespace().last().unwrap();
+    for first in [true, false] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_carrot"))
+            .args(["daemon", "serve", "--stdio"])
+            .current_dir(pkg)
+            .env("CARROT_HOME", pkg.join("home"))
+            .envs(env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut send = |req: Json| {
+            writeln!(input, "{}", req.to_text()).unwrap();
+            input.flush().unwrap();
+            let mut line = String::new();
+            assert_ne!(output.read_line(&mut line).unwrap(), 0);
+            Json::parse(&line).unwrap()
+        };
+        let hello = send(Json::obj().with("method", "hello").with("id", 0u32));
+        let req = Json::obj()
+            .with("id", 1u32)
+            .with("method", "verdicts")
+            .with("protocol", hello.get("protocol").clone())
+            .with("compiler", hello.get("compiler").clone())
+            .with("config", hello.at(&["result", "config"]).clone())
+            .with("path", pkg.canonicalize().unwrap().to_str().unwrap())
+            .with("entries", Json::Arr(vec![Json::Arr(vec![Json::Str(id.clone()), Json::Str(digest.into())])]));
+        let mut assert_pass = |want| {
+            let response = send(req.clone());
+            assert_eq!(response.get("result"), &Json::Arr(vec![Json::Bool(want)]), "{response:?}");
+        };
+        assert_pass(true);
+        if first {
+            fs::write(&src, good.replace("{ 4 }", "{ 5 }")).unwrap();
+            counts(&run(pkg, &["--changed"], &env, false), 1, 0);
+            assert_pass(false); // immutable historical receipt is not enough after a real failure
+            fs::write(&src, good).unwrap();
+            counts(&run(pkg, &[], &env, true), 1, 0);
+            assert_pass(true);
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+}

@@ -1792,6 +1792,15 @@ fn collect_bindings(pat: &Pat, out: &mut Vec<LocalId>) {
     }
 }
 
+/// Several writers need shared storage: an atomic for integers/flags or a lock for larger values.
+fn shared_write_help(ty: &Ty) -> &'static str {
+    if matches!(ty, Ty::Int(_) | Ty::Bool) {
+        "for multiple writers, share an atomic number or flag in Shared; for a private copy, bind a fresh local per iteration"
+    } else {
+        "for multiple writers, use Shared<Mutex<T>>; for a private value, bind a fresh local per iteration"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1870,14 +1879,5 @@ mod tests {
         b.reinit(&[0]);
         a.merge_with(&b);
         assert!(a.paths.is_empty(), "an initialized place needs no entry");
-    }
-}
-
-/// Several writers need shared storage: an atomic for integers/flags or a lock for larger values.
-fn shared_write_help(ty: &Ty) -> &'static str {
-    if matches!(ty, Ty::Int(_) | Ty::Bool) {
-        "for multiple writers, share an atomic number or flag in Shared; for a private copy, bind a fresh local per iteration"
-    } else {
-        "for multiple writers, use Shared<Mutex<T>>; for a private value, bind a fresh local per iteration"
     }
 }
