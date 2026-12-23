@@ -87,6 +87,9 @@ pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
     loop {
         let mut changed = false;
         for (i, c) in program.closures.iter().enumerate() {
+            if !cx.is_active(c.func.span.file) {
+                continue;
+            }
             let written = analyze(cx, program, &defs, &ast_info, &c.func, &mutates, &mut Shared::default());
             for (k, capture) in c.captures.iter().enumerate() {
                 if written.contains(&capture.local) && !mutates[i][k] {
@@ -101,9 +104,15 @@ pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
     }
     let mut shared = Shared::default();
     for (_, f) in program.functions.made() {
+        if !cx.is_active(f.span.file) {
+            continue;
+        }
         analyze(cx, program, &defs, &ast_info, f, &mutates, &mut shared);
     }
     for c in &program.closures {
+        if !cx.is_active(c.func.span.file) {
+            continue;
+        }
         analyze(cx, program, &defs, &ast_info, &c.func, &mutates, &mut shared);
     }
     report(cx, &ast_info, shared, out);
@@ -170,6 +179,9 @@ impl AstInfo {
             }
         }
         for source in &cx.input.files {
+            if !cx.is_active(source.file) {
+                continue;
+            }
             for_each_fn(source.ast, &|span| cx.is_generated(span), &mut |origin, f: &ast::FnDecl| {
                 info.fns.insert(key(f.span), (origin, f.is_priv));
                 info.fns.insert(key(f.name.span), (origin, f.is_priv));
@@ -246,7 +258,7 @@ fn analyze(
     closure_writes: &[Vec<bool>],
     shared: &mut Shared,
 ) -> HashSet<LocalId> {
-    if !cx.in_package(f.span) {
+    if !cx.in_package(f.span) || !cx.is_active(f.span.file) {
         return HashSet::new();
     }
     let mut an = An {

@@ -64,6 +64,13 @@ declared, so one bad attribute does not cascade into follow-on diagnostics.
   binary (parsing and code generation); the report does not depend on it.
 - The report is deterministic: failures and the summary are printed after every test has finished, in package order
   and then declaration order, regardless of completion order.
+- **Prioritized runs (`CARROT_TEST_PRIORITY`).** When the environment has this variable set to comma-separated
+  substrings, the run still builds and discovers one plan and selects tests exactly as above, but tests whose full
+  path contains any pattern form a first phase, in declaration order. If any test in that phase fails (not skipped or
+  marked not run), every remaining selected test is reported as not run (JSON `test_not_run`) and does not run, so a
+  failing changed test fails fast; otherwise the remaining tests run once, in declaration order. Reports keep
+  declaration order, and the human summary adds `, <n> not run` when any test did not run. `--list` is unaffected.
+  `carrot watch test` uses this for the changed modules and their dependents (`spec/watch.md`, WT7).
 - A test's stdout and stderr are captured. By default they are printed only when the test fails, under
   `---- test "name" stdout ----` and `---- test "name" stderr ----` headings. The heading is followed by
   `---- test "name": <reason> ----` when the failure needs an explanation (a timeout, or an unmet
@@ -545,6 +552,7 @@ example is an ordinary program with no dispatcher to return an error.
 | `-p`, `--workspace`, `--filter`, dependency tests | `carrot_test_driver check_test_runner` |
 | The full path; positional filters, `--exact`, `--skip`, and the filtered-out count (#638) | `carrot_test_driver check_test_runner` (`tests/runner/selection/`, `tests/runner/workspace/`), unit tests in `crates/carrot_driver/src/test_runner/select.rs` |
 | `--list`, human and JSON (#639) | `carrot_test_driver check_test_runner` (golden listing, JSON fields), unit tests in `crates/carrot_driver/src/test_runner/report.rs` |
+| Priority order and fast failure from `CARROT_TEST_PRIORITY` (#1810, WT7) | `tests/driver/src/checks47.ct` (`check_watch`: one `suite_started`, each test once, changed test first, failing affected test stops the rest), unit tests in `crates/carrot_driver/src/test_runner/select.rs` and `crates/carrot_driver/src/watch.rs` |
 | `--format json` events and `--junit` (#640) | `carrot_test_driver check_test_runner` (event sequence, escaping, XML structure, an unwritable report), unit tests in `report.rs` |
 | `--failed`, `--shard`, `--slow-threshold` (#641) | `carrot_test_driver check_test_runner` (`tests/runner/selection/`, `tests/runner/slow/`), unit tests in `select.rs` |
 | Doc tests: extraction, wrapping, hoisting, and the line-true padding | `tests/runner/doctests/`, unit tests in `crates/carrot_driver/src/test_runner/doc_tests.rs` |

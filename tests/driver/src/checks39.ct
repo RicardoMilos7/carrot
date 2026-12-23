@@ -1,5 +1,6 @@
 use std.fs
 use std.process
+use std.target.{Os, os}
 use std.time.{Duration, sleep}
 
 // Driver checks, batch (issue #1446): fmt.
@@ -106,6 +107,20 @@ fn modified_ns39(path: str): i64 {
     match fs.metadata(path) {
         Result.Ok(m) => m.modified,
         Result.Err(_) => -1,
+    }
+}
+
+fn staging_file_left39(dir: str): bool {
+    match fs.read_dir(dir) {
+        Result.Ok(names) => {
+            for name in names.iter() {
+                if name.starts_with(".carrot-fmt-") {
+                    return true
+                }
+            }
+            false
+        }
+        Result.Err(_) => false,
     }
 }
 
@@ -566,6 +581,181 @@ fn check_fmt(_args: &List<String>): i32 {
             "",
         )
         checker.check(bad_result.code == Option.Some(2), "invalid [fmt] exclude pattern exits 2")
+    }
+
+    {
+        // Atomic replacement: permission-based failure fixtures, permissions, symlinks, partial-parse error
+        // reporting, and read-only --check/--diff.
+        let atom_work = temp_dir()
+        let apath = atom_work.path().to_string()
+        let source = unformatted
+        let partial_source = "fn  before( ){{1}}\n\nfn  broken( {{\n\nfn  after( ){{2}}\n"
+
+        let dry_run_file = format("{}/dry_run.ct", apath)
+        write_text(dry_run_file.as_str(), source)
+        let dry_before = modified_ns39(dry_run_file.as_str())
+        sleep(Duration.from_millis(20))
+        for dry_flag in ["--check", "--diff"] {
+            let dry_result = fmt_run(
+                carrot.as_str(),
+                &List<String>.from(["fmt".to_string(), dry_flag.to_string(), dry_run_file.clone()]),
+                apath.as_str(),
+                "",
+            )
+            checker.check(
+                dry_result.code == Option.Some(1) && dry_result.stderr.contains("would be reformatted"),
+                format("{} remains read-only: {:?}", dry_flag, dry_result.stderr).as_str(),
+            )
+            checker.check(
+                read_text(dry_run_file.as_str()).as_str() == source
+                    && modified_ns39(dry_run_file.as_str()) == dry_before,
+                format("{} leaves the file untouched", dry_flag).as_str(),
+            )
+            checker.check(!staging_file_left39(apath.as_str()), format("{} creates no staging file", dry_flag).as_str())
+        }
+
+        if os == Os.Windows {
+            for (name, content, marker) in [
+                ("readonly_write.ct", source, "cannot write"),
+                ("readonly_partial.ct", partial_source, "error[E0001]"),
+            ] {
+                let readonly = format("{}/{}", apath, name)
+                write_text(readonly.as_str(), content)
+                let _ = fs.set_permissions(readonly.as_str(), 0o400)
+                let readonly_result = fmt_run(
+                    carrot.as_str(),
+                    &List<String>.from(["fmt".to_string(), readonly.clone(), "--no-color".to_string()]),
+                    apath.as_str(),
+                    "",
+                )
+                let _ = fs.set_permissions(readonly.as_str(), 0o644)
+                checker.check(
+                    readonly_result.code == Option.Some(2)
+                        && readonly_result.stderr.contains("cannot write")
+                        && readonly_result.stderr.contains(marker)
+                        && readonly_result.stdout.len() == 0
+                        && read_text(readonly.as_str()).as_str() == content,
+                    format("a read-only destination fails cleanly ({}): {:?}", name, readonly_result.stderr).as_str(),
+                )
+                checker.check(
+                    !staging_file_left39(apath.as_str()),
+                    format("a read-only destination cleans up its staging file ({})", name).as_str(),
+                )
+            }
+        } else {
+            let locked_dir = format("{}/unwritable", apath)
+            let _ = fs.create_dir(locked_dir.as_str())
+            let fail_write = format("{}/fail_write.ct", locked_dir)
+            let fail_partial = format("{}/fail_partial.ct", locked_dir)
+            write_text(fail_write.as_str(), source)
+            write_text(fail_partial.as_str(), partial_source)
+            let _ = fs.set_permissions(locked_dir.as_str(), 0o555)
+            let probe = format("{}/probe", locked_dir)
+            let mut enforced = true
+            match fs.write(probe.as_str(), "x".as_bytes()) {
+                Result.Ok(_) => {
+                    let _ = fs.remove_file(probe.as_str())
+                    enforced = false
+                }
+                Result.Err(_) => {}
+            }
+            if enforced {
+                let fail_write_result = fmt_run(
+                    carrot.as_str(),
+                    &List<String>.from(["fmt".to_string(), fail_write.clone()]),
+                    apath.as_str(),
+                    "",
+                )
+                let partial_fail_result = fmt_run(
+                    carrot.as_str(),
+                    &List<String>.from(["fmt".to_string(), fail_partial.clone(), "--no-color".to_string()]),
+                    apath.as_str(),
+                    "",
+                )
+                checker.check(
+                    fail_write_result.code == Option.Some(2)
+                        && fail_write_result.stderr.contains("cannot write")
+                        && fail_write_result.stdout.len() == 0
+                        && read_text(fail_write.as_str()).as_str() == source,
+                    format(
+                        "a staging write failure is reported and leaves the file untouched: {:?}",
+                        fail_write_result.stderr,
+                    ).as_str(),
+                )
+                checker.check(
+                    partial_fail_result.code == Option.Some(2)
+                        && partial_fail_result.stderr.contains("cannot write")
+                        && partial_fail_result.stderr.contains("error[E0001]")
+                        && read_text(fail_partial.as_str()).as_str() == partial_source,
+                    format(
+                        "a partial-parse write failure reports both errors: {:?}",
+                        partial_fail_result.stderr,
+                    ).as_str(),
+                )
+                checker.check(!staging_file_left39(locked_dir.as_str()), "failed writes clean up staging files")
+            }
+            let _ = fs.set_permissions(locked_dir.as_str(), 0o755)
+        }
+
+        if os != Os.Windows {
+            let perm_file = format("{}/permissions.ct", apath)
+            write_text(perm_file.as_str(), source)
+            let _ = fs.set_permissions(perm_file.as_str(), 0o640)
+            let perm_result = fmt_run(
+                carrot.as_str(),
+                &List<String>.from(["fmt".to_string(), perm_file.clone()]),
+                apath.as_str(),
+                "",
+            )
+            let mut preserved = false
+            match fs.metadata(perm_file.as_str()) {
+                Result.Ok(m) => {
+                    if (m.mode & 0o7777) == 0o640 {
+                        preserved = true
+                    }
+                }
+                Result.Err(_) => {}
+            }
+            checker.check(
+                perm_result.code == Option.Some(0) && read_text(perm_file.as_str()).as_str() == formatted && preserved,
+                format("formatting preserves the file mode: {:?}", fs.metadata(perm_file.as_str())).as_str(),
+            )
+
+            let link_target = format("{}/symlink_target.ct", apath)
+            let link_path = format("{}/symlink_link.ct", apath)
+            write_text(link_target.as_str(), source)
+            let link_made = run_command(
+                "ln",
+                &List<String>.from(["-s".to_string(), "symlink_target.ct".to_string(), "symlink_link.ct".to_string()]),
+                apath.as_str(),
+                &List<String>.new(),
+                "",
+                1800,
+            )
+            if link_made.code == Option.Some(0) {
+                let link_result = fmt_run(
+                    carrot.as_str(),
+                    &List<String>.from(["fmt".to_string(), link_path.clone()]),
+                    apath.as_str(),
+                    "",
+                )
+                let mut link_still_link = false
+                match fs.metadata(link_path.as_str()) {
+                    Result.Ok(m) => {
+                        if m.is_symlink() {
+                            link_still_link = true
+                        }
+                    }
+                    Result.Err(_) => {}
+                }
+                checker.check(
+                    link_result.code == Option.Some(0)
+                        && link_still_link
+                        && read_text(link_target.as_str()).as_str() == formatted,
+                    "formatting a symlink replaces its target and keeps the link",
+                )
+            }
+        }
     }
 
     {

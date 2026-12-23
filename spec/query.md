@@ -267,10 +267,11 @@ which hold everything else, are kept in `libraries/` in the same places, under k
 - **Consumers.** `carrot_sema::check_cached` loads and populates the cache automatically, so `carrot check`,
   `carrot build`, `carrot run`, `carrot lsp`, and `carrot repl` all share it.
 
-**QL13. The memo between processes** (issue #1487). `carrot build`, `run`, `check`, `test`, `bench`, `fuzz`, and
-`debug` keep the memo in a file, so the next command checks only what an edit changed. The commands that only read a
-package (`fix`, `lint`, `doc`, `expand`, `asm`, and `bloat`) neither read nor write it. The ordinary one-shot path reads the file and replaces it when it is done. `Options::keep_in` names the file; the database then serves one
-analysis.
+**QL13. The memo between processes** (issue #1487). `carrot build`, `run`, `check`, `test`, `bench`, `fuzz`, `debug`,
+and `lint` keep the memo in a file, so the next command checks only what an edit changed. The commands that only
+read a package (`fix`, `doc`, `expand`, `asm`, and `bloat`) neither read nor write it. `lint` also keeps its own
+module-level findings cache beside the memo (`spec/lint.md`, LN54). The ordinary one-shot path reads the file,
+and replaces it when it is done. `Options::keep_in` names the file; the database then serves one analysis.
 
 - **What is kept.** For the entry package and the dependencies that no library holds (`spec/ctlib.md`): the text and the
   syntax tree of each file, each checked function and constant body, and the results of its memory checks. The keys are

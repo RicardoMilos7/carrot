@@ -316,7 +316,7 @@ The [workspaces specification](https://github.com/RicardoMilos7/carrot/blob/main
 ## Source replacement, updating, and registries
 
 - **Source replacement and offline builds**: configure `[source.<name>]` with `replace-with` in `.carrot/config.toml` (or `<CARROT_HOME>/config.toml`, or `CARROT_CONFIG`) to redirect git URLs or registries to a local mirror or a vendored `directory = "vendor"`. Combine with `carrot vendor` and `--offline` for air-gapped builds.
-- **Inspecting and updating**: run `carrot update [-p <name>] [--dry-run]` to re-resolve dependencies in `carrot.lock`, `carrot tree` to visualize the dependency graph, and `carrot metadata` to emit machine-readable JSON for editors and tooling.
+- **Inspecting and updating**: run `carrot update [-p <name>] [--dry-run]` to re-resolve dependencies in `carrot.lock`, `carrot tree` to visualize the dependency graph, and `carrot metadata` to emit machine-readable JSON for editors and tooling. `carrot tree --format dot` writes deterministic Graphviz DOT for the resolved graph (with stable package IDs, preserved edge kinds, and the same `--depth`, `--invert`, and `--edges` filters), so it can be piped to Graphviz without Carrot requiring Graphviz at runtime; `--duplicates` is text-format only.
 - **Publishing and searching**: store credentials outside your repository with `carrot login <token>` (or set `CARROT_REGISTRY_TOKEN` in CI), then use `carrot publish`, `carrot yank <name>@<version> [--undo]`, and `carrot search <query>`.
 
 For a local registry, `carrot owner add <package> <account>` and `carrot owner remove <package> <account>` update its

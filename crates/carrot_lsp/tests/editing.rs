@@ -1,9 +1,10 @@
-//! Editing help (issues #312, #313, #368, #369; `spec/lsp.md` LS11-LS15): hover, completion, signature help, inlay
-//! hints, semantic tokens, and formatting through `carrot fmt`.
+//! Editing help (issues #312, #313, #368, #369, #1809; `spec/lsp.md` LS11-LS15): hover, completion, signature help,
+//! inlay hints, semantic tokens and their negotiated deltas, and formatting through `carrot fmt`.
 
 mod common;
 
 use carrot_lsp::json::Json;
+use carrot_lsp::text::{Encoding, LineIndex};
 use common::*;
 
 fn open_geometry() -> (std::path::PathBuf, Client, String, String) {
@@ -267,6 +268,202 @@ fn semantic_tokens_cover_the_file_and_a_range() {
     let part: Vec<i64> = part.get("data").as_array().iter().map(|n| n.as_i64().unwrap()).collect();
     assert!(!part.is_empty() && part.len() < data.len());
     assert_eq!(part[0], 21, "the first token of the range is on line 22 (`Square: Shape`)");
+    assert_eq!(client.shutdown(), 0);
+}
+
+fn delta_caps() -> Json {
+    let mut caps = default_caps();
+    caps.set_at(&["textDocument", "semanticTokens", "requests", "full"], Json::obj().with("delta", true));
+    caps
+}
+
+fn semantic_data(result: &Json) -> Vec<u32> {
+    result.get("data").as_array().iter().map(|n| n.as_u32().unwrap()).collect()
+}
+
+fn decode_semantic(data: &[u32]) -> Vec<(u32, u32, u32, u32, u32)> {
+    let mut tokens = Vec::new();
+    let (mut line, mut start) = (0u32, 0u32);
+    for chunk in data.as_chunks::<5>().0 {
+        if chunk[0] > 0 {
+            line += chunk[0];
+            start = chunk[1];
+        } else {
+            start += chunk[1];
+        }
+        tokens.push((line, start, chunk[2], chunk[3], chunk[4]));
+    }
+    tokens
+}
+
+fn apply_semantic_delta(data: &[u32], result: &Json) -> Vec<u32> {
+    let mut out = data.to_vec();
+    for edit in result.get("edits").as_array() {
+        let start = edit.get("start").as_u32().expect("edit start") as usize;
+        let delete = edit.get("deleteCount").as_u32().expect("edit deleteCount") as usize;
+        let insert: Vec<u32> = edit.get("data").as_array().iter().map(|n| n.as_u32().unwrap()).collect();
+        assert!(
+            start <= out.len() && start + delete <= out.len(),
+            "invalid semantic token edit {edit:?} for {} elements",
+            out.len()
+        );
+        out.splice(start..start + delete, insert);
+    }
+    out
+}
+
+/// Deltas work across edits, Unicode, and both negotiated position encodings; applying the delta reproduces the full
+/// response exactly, and the token after the emoji counts bytes or UTF-16 units as negotiated (issue #1809).
+#[test]
+fn semantic_token_deltas_reproduce_full_responses_with_edits_and_unicode() {
+    for (offer, encoding) in [(None, Encoding::Utf16), (Some("utf-8"), Encoding::Utf8)] {
+        let root = fixture("geometry");
+        let main = root.join("src/main.ct");
+        let base = read(&main);
+        let initial = base.replace(
+            "    println(\"{label} 😀 {sum}\")",
+            "    /* 😀 */ let side = sq.side\n    println(\"{label} 😀 {sum}\")",
+        );
+        assert_ne!(initial, base);
+        std::fs::write(&main, &initial).unwrap();
+        let mut caps = delta_caps();
+        if let Some(offer) = offer {
+            caps.set("general", Json::obj().with("positionEncodings", Json::Arr(vec![Json::from(offer)])));
+        }
+        let mut client = Client::with(&[&root], caps.clone(), Json::Null);
+        let mut reference = Client::with(&[&root], caps, Json::Null);
+        let (uri, text) = client.open(&main);
+        let (ref_uri, _) = reference.open(&main);
+        assert_eq!(text, initial);
+        assert_eq!(client.encoding, encoding);
+
+        let full = client.call("textDocument/semanticTokens/full", doc(&uri));
+        let mut data = semantic_data(&full);
+        let mut result_id = full.get("resultId").as_str().expect("full delta response carries a resultId").to_string();
+
+        // The first token on the Unicode line starts after the emoji, in the negotiated units.
+        let unicode_line = text.lines().position(|line| line.contains("/* 😀 */ let side")).unwrap() as u32;
+        let prefix = "    /* 😀 */ let ";
+        let expected_char = match encoding {
+            Encoding::Utf8 => prefix.len() as u32,
+            Encoding::Utf16 => prefix.encode_utf16().count() as u32,
+        };
+        let tokens = decode_semantic(&data);
+        let token = tokens
+            .iter()
+            .find(|token| token.0 == unicode_line && token.1 == expected_char)
+            .unwrap_or_else(|| panic!("no token at {unicode_line}:{expected_char} in {tokens:?}"));
+        assert_eq!(token.2, "side".len() as u32);
+        assert_eq!(token.3, carrot_lsp::TOKEN_TYPES.iter().position(|t| *t == "variable").unwrap() as u32);
+        let index = LineIndex::new(&text, encoding);
+        let lo = index.offset(unicode_line, expected_char);
+        let hi = index.offset(unicode_line, expected_char + token.2);
+        assert_eq!(&text[lo as usize..hi as usize], "side");
+
+        let renamed = initial.replace("sq", "square");
+        let doubled_emoji = renamed.replace("/* 😀 */", "/* 😀😀 */");
+        let added_line = renamed.replace(
+            "    let mut sum = total(square.area(), r.area())",
+            "    let mut sum = total(square.area(), r.area())\n    let extra = square.side",
+        );
+        let edits = [renamed, doubled_emoji, added_line];
+        assert_eq!(edits[1].matches("😀😀").count(), 1);
+        let mut version = 1;
+        for edited in edits {
+            version += 1;
+            client.change(&uri, version, &edited);
+            let delta = client
+                .call("textDocument/semanticTokens/full/delta", doc(&uri).with("previousResultId", result_id.as_str()));
+            assert!(delta.get("data").is_null(), "expected a delta, got full response: {}", delta.to_text());
+            assert!(delta.get("edits").as_array().len() == 1, "{}", delta.to_text());
+            let applied = apply_semantic_delta(&data, &delta);
+            reference.change(&ref_uri, version, &edited);
+            let expected = reference.call("textDocument/semanticTokens/full", doc(&ref_uri));
+            assert_eq!(applied, semantic_data(&expected), "encoding {encoding:?}, version {version}");
+            data = applied;
+            result_id = delta.get("resultId").as_str().expect("delta carries a resultId").to_string();
+        }
+        assert_eq!(client.shutdown(), 0);
+        assert_eq!(reference.shutdown(), 0);
+    }
+}
+
+/// A missing or stale result id falls back to a full response, range responses do not disturb full result state,
+/// and clients that did not negotiate deltas never receive or use result ids (issue #1809).
+#[test]
+fn semantic_token_deltas_fall_back_to_full_for_missing_or_stale_ids() {
+    let root = fixture("geometry");
+    let mut client = Client::with(&[&root], delta_caps(), Json::Null);
+    let (uri, text) = client.open(&root.join("src/main.ct"));
+    let first = client.call("textDocument/semanticTokens/full", doc(&uri));
+    let first_id = first.get("resultId").as_str().expect("resultId").to_string();
+    let first_data = semantic_data(&first);
+
+    let missing = client
+        .call("textDocument/semanticTokens/full/delta", doc(&uri).with("previousResultId", "carrot-semantic-missing"));
+    assert!(missing.get("edits").is_null(), "missing id returns a full response: {}", missing.to_text());
+    assert_eq!(semantic_data(&missing), first_data);
+    let missing_id = missing.get("resultId").as_str().expect("full fallback carries a fresh resultId").to_string();
+    assert_ne!(missing_id, first_id);
+
+    let edited = text.replace("side: 4", "side: 5");
+    client.change(&uri, 2, &edited);
+    let stale =
+        client.call("textDocument/semanticTokens/full/delta", doc(&uri).with("previousResultId", first_id.as_str()));
+    assert!(stale.get("edits").is_null(), "stale id returns a full response: {}", stale.to_text());
+    assert!(!semantic_data(&stale).is_empty());
+    let current_id = stale.get("resultId").as_str().expect("full fallback carries a resultId").to_string();
+
+    let range = client.call("textDocument/semanticTokens/range", doc(&uri).with("range", whole(&edited)));
+    assert!(range.get("resultId").is_null(), "range responses carry no full result state: {}", range.to_text());
+    let after_range =
+        client.call("textDocument/semanticTokens/full/delta", doc(&uri).with("previousResultId", current_id.as_str()));
+    assert!(after_range.get("data").is_null(), "range did not disturb the full result: {}", after_range.to_text());
+    assert!(!after_range.get("edits").is_null(), "range did not disturb the full result: {}", after_range.to_text());
+
+    let mut plain = Client::new(&[&root]);
+    let (plain_uri, _) = plain.open(&root.join("src/main.ct"));
+    let plain_full = plain.call("textDocument/semanticTokens/full", doc(&plain_uri));
+    assert!(plain_full.get("resultId").is_null(), "plain clients get no resultId: {}", plain_full.to_text());
+    let plain_delta =
+        plain.call("textDocument/semanticTokens/full/delta", doc(&plain_uri).with("previousResultId", "anything"));
+    assert!(plain_delta.get("edits").is_null(), "plain clients fall back to full: {}", plain_delta.to_text());
+    assert_eq!(semantic_data(&plain_delta), semantic_data(&plain_full));
+
+    assert_eq!(client.shutdown(), 0);
+    assert_eq!(plain.shutdown(), 0);
+}
+
+/// A tiny change in a large file sends a small delta instead of the whole token array; this measures response JSON
+/// size only and makes no claim about analyzer time (issue #1809).
+#[test]
+fn semantic_token_delta_payload_is_small_for_a_tiny_edit_in_a_large_file() {
+    let root = fixture("geometry");
+    let main = root.join("src/main.ct");
+    let mut text = read(&main);
+    for i in 0..200 {
+        text.push_str(&format!("fn helper_{i}(input: i32): i32 {{\n    let value = input + {i}\n    value\n}}\n\n"));
+    }
+    std::fs::write(&main, &text).unwrap();
+    let mut client = Client::with(&[&root], delta_caps(), Json::Null);
+    let (uri, text) = client.open(&main);
+    let full = client.call("textDocument/semanticTokens/full", doc(&uri));
+    let result_id = full.get("resultId").as_str().expect("resultId").to_string();
+    assert!(full.get("data").as_array().len() > 5_000, "large fixture has a large token array");
+
+    let edited = text.replace("let value = input + 137", "let value_longer = input + 137");
+    assert_ne!(edited, text);
+    client.change(&uri, 2, &edited);
+    let delta =
+        client.call("textDocument/semanticTokens/full/delta", doc(&uri).with("previousResultId", result_id.as_str()));
+    let full_bytes = full.to_text().len();
+    let delta_bytes = delta.to_text().len();
+    println!("semantic-token payload: full {full_bytes} bytes, delta {delta_bytes} bytes");
+    assert!(delta.get("data").is_null(), "expected a delta: {}", delta.to_text());
+    assert!(delta_bytes * 20 < full_bytes, "delta {delta_bytes} bytes vs full {full_bytes} bytes");
+
+    let next_full = client.call("textDocument/semanticTokens/full", doc(&uri));
+    assert_eq!(apply_semantic_delta(&semantic_data(&full), &delta), semantic_data(&next_full));
     assert_eq!(client.shutdown(), 0);
 }
 

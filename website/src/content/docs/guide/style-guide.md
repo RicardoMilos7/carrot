@@ -221,8 +221,10 @@ test "division by zero panics" {
 
 ## Check your code
 
-Run these commands from the package directory before committing. `carrot fmt .` rewrites files in place;
-`carrot lint --fix .` applies the linter's safe fixes, and the checker prints the findings that still need a decision.
+Run these commands from the package directory before committing. `carrot fmt .` rewrites files in place through a
+staging file and atomic replacement, preserving permissions and refusing to overwrite a file that changed while it was
+being formatted (symlinks are followed to their target); `carrot lint --fix .` applies the linter's safe fixes, and the
+checker prints the findings that still need a decision.
 
 ```console
 $ carrot fmt --check .
@@ -233,3 +235,55 @@ $ carrot test .
 The linter levels can be configured per package in `[lint]`, and an individual exception can be suppressed above the
 item with `// lint: allow(<lint>)`. Use a suppression for a specific external constraint, not to silence a convention
 across a file.
+
+### Custom lints
+
+A package can add lints in `lints/<name>.ct` beside `carrot.toml`. Each script imports the reflection records from
+`std.lint` and exports `fn lint(package: &LintPackage): List<LintDiagnostic>`; `carrot lint` compiles and runs it
+against the checked package and reports its diagnostics with the configured level (`warn` by default, or `allow`,
+`warn`, `deny` in `[lint]` or with `-A`, `-W`, `-D`). Custom lint names work in `// lint: allow(<name>)` too, and
+diagnostics are printed with the custom lint's name in the code brackets (`warning[public_docs]`). The reflection
+model is the typed declaration tree: modules, items, docs, visibility, fields, variants, parameters, resolved type
+names, and unsafe sites, not raw syntax or expressions.
+
+```carrot
+use std.lint.{LintDiagnostic, LintItemKind, LintPackage}
+
+fn lint(package: &LintPackage): List<LintDiagnostic> {
+    let mut out = List<LintDiagnostic>.new()
+    for module in package.modules.iter() {
+        for item in module.items.iter() {
+            if item.kind == LintItemKind.Struct && item.is_public && item.doc.is_none() {
+                out.push(
+                    LintDiagnostic
+                        .new(item.span.clone(), "public struct `{item.name}` has no doc comment")
+                        .note("add a `///` comment above it"),
+                )
+            }
+        }
+    }
+    out
+}
+```
+
+Place that file at `lints/public_docs.ct` and set its level in `carrot.toml` with `[lint]`:
+
+```toml
+[lint]
+public_docs = "warn"
+```
+
+A dependency's `lints/` scripts are only run when the entry package grants them in `[lint]`:
+
+```toml
+[dependencies]
+rules = { path = "../rules" }
+
+[lint]
+allow = ["rules"]
+```
+
+The granted dependency's lints are named `<package>.<lint>` (for example `rules.no_main`). A script that does not
+compile, exits non-zero, or reports a span outside the package fails `carrot lint` with status 1. Custom lints are
+separate from the built-in lint cache and run every time the command runs. The full behavior is in
+[`spec/lint.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/lint.md).

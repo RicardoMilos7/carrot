@@ -1668,6 +1668,12 @@ the working directory. Call `create_storage_dir(id, kind)` explicitly when
 you're ready to write. Do not mix preferences with installed resources or
 keep the only copy of user data in the cache.
 
+These helpers are re-exported from the standalone [`appdirs`](/api/appdirs/index.html)
+official package and delegate to it, so a CLI or service can use the same paths and
+atomic settings I/O with `use appdirs` and no Radish or UI dependency. The
+[appdirs specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/appdirs.md)
+records the platform rules and tests.
+
 ```carrot
 use radish.{StorageKind, preferences_dir, storage_dir}
 

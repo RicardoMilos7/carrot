@@ -31,11 +31,38 @@ write stdout or stderr to a file. Output files are created or truncated at
 launch. Relative redirection paths are resolved before applying the child's
 working directory.
 
-`capture` drains both output pipes together. For incremental access, take the
-streams with `child.stdin()`, `child.stdout()`, or `child.stderr()`. Dropping
-the stdin writer sends EOF. Reads and waits park the task between checks, so
-other work can run on its worker. Pipe writes can block while the child consumes
-input.
+`capture` drains both output pipes together. Use
+`capture_bounded(timeout, stdout_limit, stderr_limit, total_limit)` when a
+child may write a lot of output: it retains at most the per-stream limits and
+the shared total limit, keeps draining both pipes after a bound is reached so
+the child cannot block on a full pipe, and reports truncation with
+`stdout_truncated`, `stderr_truncated`, and `truncated()` while keeping the
+exit status separate. A deadline still terminates and reaps the child and
+returns a timed-out error, even if output was truncated first.
+
+```carrot
+use subprocess.{Command, Stdio}
+use std.time.Duration
+
+fn main(): Result<()> {
+    let mut cmd = Command.new(if target.os == Os.Windows { "cmd" } else { "sh" })
+    cmd.arg(if target.os == Os.Windows { "/c" } else { "-c" })
+    cmd.arg("echo noisy")
+    cmd.stdout(Stdio.Pipe)
+    cmd.stderr(Stdio.Pipe)
+    let mut child = cmd.spawn()?
+    let output = child.capture_bounded(Duration.from_secs(5), 4096, 4096, 8192)?
+    if output.stdout_truncated || output.stderr_truncated {
+        eprintln("output was truncated")
+    }
+    Result.Ok(())
+}
+```
+
+For incremental access, take the streams with `child.stdin()`, `child.stdout()`,
+or `child.stderr()`. Dropping the stdin writer sends EOF. Reads and waits park
+the task between checks, so other work can run on its worker. Pipe writes can
+block while the child consumes input.
 
 ## Pipelines
 
@@ -54,12 +81,12 @@ fn pipeline(first: Command, second: Command, third: Command): subprocess.Pipelin
 ```
 
 Read piped output before waiting on a stage that may fill a pipe. Each child
-reports its own status. `wait_timeout` and `capture` kill and reap the child on
-deadline expiry. On Unix they signal its process group, and on Windows they
-terminate its job. A descendant that leaves a Unix process group can survive
-that group's termination. Use `child.signal(number)` for Unix signals and
-`child.interrupt()` for SIGINT on Unix or Ctrl+Break on Windows. The Windows
-caller and child must share a console for Ctrl+Break.
+reports its own status. `wait_timeout`, `capture`, and `capture_bounded` kill
+and reap the child on deadline expiry. On Unix they signal its process group,
+and on Windows they terminate its job. A descendant that leaves a Unix process
+group can survive that group's termination. Use `child.signal(number)` for Unix
+signals and `child.interrupt()` for SIGINT on Unix or Ctrl+Break on Windows.
+The Windows caller and child must share a console for Ctrl+Break.
 
 ## Pseudo-terminals
 

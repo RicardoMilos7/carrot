@@ -30,6 +30,8 @@ fn main(): Result<()> {
 ```
 
 Use `csv.StreamReader` instead when the source is a file or pipe that you don't want to read into memory first.
+For large in-memory tables, `csv.from_str_par` and `csv.to_string_par` (and their `_with` variants) run in parallel
+with the same records, order, and serial error line, column, record index, and field path.
 
 ## Structured and binary data
 

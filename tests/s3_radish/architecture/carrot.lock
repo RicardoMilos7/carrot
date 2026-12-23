@@ -3,6 +3,13 @@
 version = 1
 
 [[package]]
+name = "appdirs"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:3c40bf879c7e2516520afa4ee2d16577f8d01f429f2d558fab30102e03833682"
+dependencies = ["tempfile"]
+
+[[package]]
 name = "audio"
 version = "0.1.0"
 source = "official"
@@ -104,15 +111,15 @@ dependencies = ["html"]
 name = "math"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:bff4332b62dcf4f048f01a8874f4a63d23f93f73a564e739ebdf381268ba6101"
+checksum = "sha256:35dd5bcafb6e2ea194205f577e1dab098bced17cd56054ce495ded1fa3692a22"
 dependencies = []
 
 [[package]]
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:5b1e5a6380c28da73001dd358c6cdd143385fdf64dae18ce118a1269adcd9bc8"
-dependencies = ["audio", "collections", "datetime", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window"]
+checksum = "sha256:73b7f6a3ddf6a933edaec12deabbea1b1eef3515ac7b839143e0fe5cc2aa0e3b"
+dependencies = ["appdirs", "audio", "collections", "datetime", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window"]
 
 [[package]]
 name = "radish_architecture"
@@ -130,7 +137,7 @@ dependencies = []
 name = "subprocess"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:16eef5edd93be0b92da727acfe09d55b7ac6d0afa4deb788efec2e1990073c0d"
+checksum = "sha256:6866756bccb737134f5d7b519fd05b2e59e9c09844e36d40fe6db7f7b75bd44c"
 dependencies = []
 
 [[package]]

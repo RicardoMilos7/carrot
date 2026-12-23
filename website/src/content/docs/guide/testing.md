@@ -70,6 +70,12 @@ test result: 1 passed, 1 failed
 
 `carrot test . --list` prints each test's name, one per line, without running anything.
 
+When testing while developing, `carrot watch test .` reruns the suite after each edit. After a change it runs the tests of
+the changed modules and the modules that import them first, in one build and test run, and then the remaining tests;
+each selected test runs once. A failure in the changed modules stops before the remaining tests so the failure is not
+buried. The first run, and changes outside the package's `src/` or that reach `main`, run the whole suite in declaration
+order.
+
 Tests run in parallel by default. Use `-j 1` to run them one at a time when they share something outside the program.
 
 ## Attributes

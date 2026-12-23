@@ -27,6 +27,9 @@ pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
         return;
     }
     for source in &cx.input.files {
+        if !cx.is_active(source.file) {
+            continue;
+        }
         let mut finder = Finder { cx, enums: &enums, file: source.file, self_enum: None, out: &mut *out };
         for item in &source.ast.items {
             if cx.is_generated(item_span(item)) {

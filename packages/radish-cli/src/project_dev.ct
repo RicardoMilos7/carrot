@@ -11,7 +11,7 @@ priv use std.time.{Duration, Instant}
 priv use http.{Handler, HttpError, Method, Server, ServerConfig, ServerRequest, ServerResponse, ShutdownHandle}
 priv use subprocess.{Child, Command, Stdio}
 priv use tempfile.TempDir
-priv use watch.{Config, Event, WatchMode, Watcher}
+priv use watch.{Config, Event, EventKind, WatchMode, Watcher}
 
 priv use mobile_config.mobile_target
 priv use project_assets.{PROJECT_FILE_LIMIT, local_relative, read_local_file, slash_path, within_dir}
@@ -209,7 +209,7 @@ priv fn relevant(config: &ProjectConfig, full: str): bool {
 }
 
 priv fn changed(config: &ProjectConfig, event: &Event): bool {
-    if relevant(config, event.path.as_str()) {
+    if event.kind == EventKind.RescanRequired || relevant(config, event.path.as_str()) {
         return true
     }
     match event.from {

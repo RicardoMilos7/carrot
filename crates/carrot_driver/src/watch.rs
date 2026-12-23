@@ -4,17 +4,21 @@
 //! The watcher polls file modification times instead of using operating-system notifications, so it needs no
 //! dependency and behaves the same on every platform. Each run is the same `carrot` executable started as a child
 //! process with the command's own arguments, so a watched command prints exactly what the plain command prints and
-//! uses the same caches. `run` builds the program with `carrot build` and keeps the program as a child that the next
-//! change kills.
+//! uses the same caches. `run` builds the program with `carrot build` and keeps it as an owned process tree that the
+//! next change or Ctrl-C stops.
 
 use crate::TempDir;
 use crate::package::{self, ModuleFile};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, ExitStatus};
+use std::process::{Command, ExitCode, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
+
+mod process_tree;
 
 /// How often the files are looked at.
 const POLL: Duration = Duration::from_millis(50);
@@ -24,6 +28,10 @@ const QUIET: Duration = Duration::from_millis(150);
 const COMMANDS: [&str; 4] = ["check", "build", "test", "run"];
 /// The screen is cleared with these ANSI sequences: erase the screen and the scrollback, and go home.
 const CLEAR: &str = "\x1b[2J\x1b[3J\x1b[H";
+
+/// Set by the interrupt handler (`process_tree`). The watch loop leaves through its normal exit with the status of
+/// the last run.
+pub(super) static STOP: AtomicBool = AtomicBool::new(false);
 
 /// `carrot watch [check|build|test|run] <target> [OPTIONS]`. Without a command it watches `check`.
 pub(crate) fn run_watch(rest: &[String]) -> ExitCode {
@@ -125,6 +133,8 @@ struct Plan {
     package_dir: Option<PathBuf>,
     /// The files the command itself writes, which never trigger a rerun.
     ignore: Vec<PathBuf>,
+    /// The status of the last finished run, reported when the watch loop stops on Ctrl-C.
+    last_exit: Cell<u8>,
 }
 
 impl Plan {
@@ -159,26 +169,67 @@ impl Plan {
             ignore.push(absolute(Path::new(&stem)));
             ignore.push(absolute(Path::new(&format!("{stem}.exe"))));
         }
-        Ok(Plan { command: command.to_string(), args, no_clear, target, package_dir, ignore })
+        Ok(Plan { command: command.to_string(), args, no_clear, target, package_dir, ignore, last_exit: Cell::new(0) })
     }
 
-    /// The directories and files watched: the package directory and every path dependency's, or the one file.
-    fn roots(&self) -> Vec<PathBuf> {
+    /// The directories and files watched: the package directory, its workspace manifest, and every path
+    /// dependency's, or the one file. `false` in the second slot when a manifest is temporarily invalid, so the
+    /// caller keeps its previous subscriptions while the editor is mid-change.
+    fn roots(&self) -> (Vec<PathBuf>, bool) {
         let Some(dir) = &self.package_dir else {
-            return vec![absolute(&self.target)];
+            return (vec![absolute(&self.target)], true);
         };
         let mut roots = vec![dir.clone()];
+        let mut watched_dirs = vec![dir.clone()];
         let mut pending = vec![dir.clone()];
+        let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut complete = true;
         while let Some(current) = pending.pop() {
-            let Ok(manifest) = package::parse_manifest(&current.join("carrot.toml")) else { continue };
+            let canonical = std::fs::canonicalize(&current).unwrap_or_else(|_| current.clone());
+            if !visited.insert(canonical) {
+                continue;
+            }
+            match carrot_query::workspace::root_of(&current) {
+                Ok(Some(root)) => {
+                    let manifest = absolute(&root.join("carrot.toml"));
+                    if !roots.iter().any(|r| *r == manifest || (r.is_dir() && manifest.starts_with(r))) {
+                        roots.push(manifest);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => complete = false,
+            }
+            let Ok(manifest) = package::parse_manifest(&current.join("carrot.toml")) else {
+                complete = false;
+                continue;
+            };
             // Every declared path dependency is watched, whatever the build selects: a feature may turn it on.
             for dep in manifest.deps.into_iter().chain(manifest.dev_deps) {
                 if let package::DepSource::Path(path) = dep.source {
                     let dep = absolute(&current.join(path));
-                    if dep.is_dir() && !roots.iter().any(|r| dep.starts_with(r) || r.starts_with(&dep)) {
-                        roots.push(dep.clone());
+                    if dep.is_dir() {
+                        // A directory already covered by a watched root needs no second snapshot root, but its
+                        // manifest is still traversed for path dependencies outside that root.
+                        if !watched_dirs.iter().any(|r| dep.starts_with(r) || r.starts_with(&dep)) {
+                            roots.push(dep.clone());
+                            watched_dirs.push(dep.clone());
+                        }
                         pending.push(dep);
                     }
+                }
+            }
+        }
+        (roots, complete)
+    }
+
+    /// Refreshes the transitive subscriptions after a change. While a manifest is invalid the previous roots stay
+    /// watched, so fixing the manifest (or a dependency) is still seen.
+    fn refresh_roots(&self, previous: &[PathBuf]) -> Vec<PathBuf> {
+        let (mut roots, complete) = self.roots();
+        if !complete {
+            for root in previous {
+                if !roots.iter().any(|r| r == root || (r.is_dir() && root.starts_with(r))) {
+                    roots.push(root.clone());
                 }
             }
         }
@@ -210,23 +261,38 @@ impl Plan {
     }
 
     fn watch(&self) -> ExitCode {
+        match self.watch_loop() {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        }
+    }
+
+    fn watch_loop(&self) -> std::io::Result<ExitCode> {
         let Ok(exe) = std::env::current_exe() else {
             eprintln!("error: cannot find the carrot executable to rerun");
-            return ExitCode::from(2);
+            return Ok(ExitCode::from(2));
         };
         let scratch = match TempDir::new() {
             Ok(dir) => dir,
             Err(e) => {
                 eprintln!("error: cannot create a temporary directory: {e}");
-                return ExitCode::from(2);
+                return Ok(ExitCode::from(2));
             }
         };
-        let roots = self.roots();
+        STOP.store(false, Ordering::SeqCst);
+        process_tree::install_interrupt_handler()?;
+        let mut roots = self.refresh_roots(&[]);
         let mut extra: Vec<PathBuf> = Vec::new();
         let mut previous = self.snapshot(&roots, &extra);
         let mut changed: Option<Vec<PathBuf>> = None;
-        let mut program: Option<Child> = None;
-        loop {
+        let mut program: Option<process_tree::ProcessTree> = None;
+        'watch: loop {
+            if STOP.load(Ordering::SeqCst) {
+                break;
+            }
             // Edits made while a command runs are seen at the next look, because the baseline is taken first.
             let baseline = previous.clone();
             if !self.no_clear {
@@ -238,18 +304,28 @@ impl Plan {
             } else {
                 self.run_command(&exe, &scratch.path, &mut extra, changed.as_deref());
             }
+            if STOP.load(Ordering::SeqCst) {
+                break;
+            }
             eprintln!("watch: waiting for changes (Ctrl-C to stop)");
             let mut reported_exit = program.is_none();
             let mut current: Snapshot;
             // Wait for a change, then for the files to settle.
             loop {
+                if STOP.load(Ordering::SeqCst) {
+                    break 'watch;
+                }
                 std::thread::sleep(POLL);
                 if !reported_exit
                     && let Some(child) = program.as_mut()
                     && let Ok(Some(status)) = child.try_wait()
                 {
+                    self.last_exit.set(status_code(status));
                     eprintln!("watch: the program exited with {}", describe(status));
                     reported_exit = true;
+                }
+                if STOP.load(Ordering::SeqCst) {
+                    break 'watch;
                 }
                 let now = self.snapshot(&roots, &extra);
                 if now != baseline {
@@ -258,7 +334,13 @@ impl Plan {
                 }
             }
             loop {
+                if STOP.load(Ordering::SeqCst) {
+                    break 'watch;
+                }
                 std::thread::sleep(QUIET);
+                if STOP.load(Ordering::SeqCst) {
+                    break 'watch;
+                }
                 let now = self.snapshot(&roots, &extra);
                 if now == current {
                     break;
@@ -266,13 +348,19 @@ impl Plan {
                 current = now;
             }
             changed = Some(difference(&baseline, &current));
-            previous = current;
+            // A manifest or workspace edit may add, retarget, or remove path dependencies; refresh the graph and
+            // retire stale roots before taking the next baseline.
+            roots = self.refresh_roots(&roots);
+            previous = self.snapshot(&roots, &extra);
             if let Some(mut child) = program.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.terminate();
             }
             eprintln!("watch: {} changed, rerunning", describe_changes(changed.as_deref().unwrap_or(&[])));
         }
+        if let Some(mut child) = program.take() {
+            child.terminate();
+        }
+        Ok(ExitCode::from(self.last_exit.get()))
     }
 
     /// Runs `check`, `build`, or `test` once; a test run after a change runs the changed modules' tests first.
@@ -291,15 +379,10 @@ impl Plan {
             args.push("--changed".into());
         }
         if self.command == "test"
-            && bypass_verdicts
             && let Some(first) = changed.and_then(|c| self.changed_module_filters(c))
         {
             eprintln!("watch: running the tests of {} first", first.join(", "));
-            let mut phase = args.clone();
-            phase.extend(first);
-            if !self.child(exe, "test", &phase) {
-                return false;
-            }
+            return self.child_env(exe, "test", &args, &[("CARROT_TEST_PRIORITY", first.join(","))]);
         }
         let ok = self.child(exe, &self.command, &args);
         if wants_deps {
@@ -309,7 +392,13 @@ impl Plan {
     }
 
     /// Builds the program, then starts it and leaves it running in `program`.
-    fn run_program(&self, exe: &Path, scratch: &Path, extra: &mut Vec<PathBuf>, program: &mut Option<Child>) -> bool {
+    fn run_program(
+        &self,
+        exe: &Path,
+        scratch: &Path,
+        extra: &mut Vec<PathBuf>,
+        program: &mut Option<process_tree::ProcessTree>,
+    ) -> bool {
         let split = self.args.iter().position(|a| a == "--").unwrap_or(self.args.len());
         let mut build: Vec<String> = self.args[..split].to_vec();
         let program_args: Vec<OsString> = self.args.iter().skip(split + 1).map(OsString::from).collect();
@@ -325,12 +414,15 @@ impl Plan {
         if !built {
             return false;
         }
-        match Command::new(&output).args(&program_args).spawn() {
+        let mut command = Command::new(&output);
+        command.args(&program_args);
+        match process_tree::ProcessTree::spawn(&mut command) {
             Ok(child) => {
                 *program = Some(child);
                 true
             }
             Err(e) => {
+                self.last_exit.set(1);
                 eprintln!("error: cannot run {}: {e}", output.display());
                 false
             }
@@ -349,16 +441,29 @@ impl Plan {
         {
             let code = crate::check::run(args);
             if code == ExitCode::SUCCESS {
+                self.last_exit.set(0);
                 eprintln!("watch: {command} finished");
                 return true;
             }
             // check returns either 1 (failed check) or 2 (usage).
             let status = if code == ExitCode::from(2) { 2 } else { 1 };
+            self.last_exit.set(status);
             eprintln!("watch: {command} failed with exit status {status}");
             return false;
         }
-        match Command::new(exe).arg(command).args(args).status() {
+        self.child_env(exe, command, args, &[])
+    }
+
+    /// Runs `carrot <command> <args>` with extra environment variables, and reports how it finished.
+    fn child_env(&self, exe: &Path, command: &str, args: &[String], envs: &[(&str, String)]) -> bool {
+        let mut cmd = Command::new(exe);
+        cmd.arg(command).args(args);
+        for (name, value) in envs {
+            cmd.env(name, value);
+        }
+        match cmd.status() {
             Ok(status) => {
+                self.last_exit.set(status_code(status));
                 if status.success() {
                     eprintln!("watch: {command} finished");
                 } else {
@@ -367,6 +472,7 @@ impl Plan {
                 status.success()
             }
             Err(e) => {
+                self.last_exit.set(1);
                 eprintln!("error: cannot run {}: {e}", exe.display());
                 false
             }
@@ -521,8 +627,31 @@ fn describe(status: ExitStatus) -> String {
     }
 }
 
+fn status_code(status: ExitStatus) -> u8 {
+    match status.code() {
+        Some(code) => code as u8,
+        None => 1,
+    }
+}
+
+/// `path` made absolute with every `..` resolved, so that prefix tests between watched paths mean containment.
+/// (`std::path::absolute` keeps `..` on Unix.) A symlink is followed only where a `..` steps out of it.
 fn absolute(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut resolved = PathBuf::new();
+    for part in path.components() {
+        if part == std::path::Component::ParentDir {
+            if resolved.is_symlink()
+                && let Ok(target) = std::fs::canonicalize(&resolved)
+            {
+                resolved = target;
+            }
+            resolved.pop();
+        } else {
+            resolved.push(part);
+        }
+    }
+    resolved
 }
 
 #[cfg(test)]
@@ -573,6 +702,98 @@ mod tests {
         let affected = dependents(&modules, &[words(&["a"])]);
         assert_eq!(affected, vec![words(&["a"]), words(&["b"]), words(&["c"])]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changed_module_filters_names_affected_modules_and_steps_aside_for_selectors() {
+        let dir = std::env::temp_dir().join(format!("carrot-watch-filters-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for (name, text) in
+            [("main", "fn main() {}\n"), ("alpha", "fn one() {}\n"), ("beta", "use alpha.one\nfn two() {}\n")]
+        {
+            std::fs::write(dir.join("src").join(format!("{name}.ct")), text).unwrap();
+        }
+        let plan = |args: Vec<String>| Plan {
+            command: "test".to_string(),
+            args,
+            no_clear: true,
+            target: dir.clone(),
+            package_dir: Some(dir.clone()),
+            ignore: Vec::new(),
+            last_exit: std::cell::Cell::new(0),
+        };
+        let alpha = std::path::absolute(dir.join("src/alpha.ct")).unwrap();
+        let beta = std::path::absolute(dir.join("src/beta.ct")).unwrap();
+        let normal = plan(words(&["--no-clear"]));
+        assert_eq!(
+            normal.changed_module_filters(std::slice::from_ref(&alpha)),
+            Some(vec!["alpha.".to_string(), "beta.".to_string()])
+        );
+        assert_eq!(
+            normal.changed_module_filters(&[alpha.clone(), beta]),
+            Some(vec!["alpha.".to_string(), "beta.".to_string()])
+        );
+        for flag in ["--filter=x", "--exact", "--shard=1/2", "--failed", "--list", "--doc", "--ignored", "--workspace"]
+        {
+            assert_eq!(
+                plan(words(&["--no-clear", flag])).changed_module_filters(std::slice::from_ref(&alpha)),
+                None,
+                "explicit selector {flag} must not be prioritized"
+            );
+        }
+        assert_eq!(
+            plan(words(&["suite", "extra"])).changed_module_filters(std::slice::from_ref(&alpha)),
+            None,
+            "a positional filter must not be prioritized"
+        );
+        let main = std::path::absolute(dir.join("src/main.ct")).unwrap();
+        assert_eq!(normal.changed_module_filters(&[main]), None);
+        assert_eq!(normal.changed_module_filters(&[dir.join("carrot.toml")]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roots_follow_a_nested_dependency_under_a_watched_root() {
+        let base = std::env::temp_dir().join(format!("carrot-watch-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let app = base.join("app");
+        let alpha = app.join("vendor").join("alpha");
+        let sibling = base.join("sibling");
+        for dir in [&app, &alpha, &sibling] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.ct"), "fn x() {}\n").unwrap();
+        }
+        std::fs::write(
+            app.join("carrot.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nalpha = { path = \"vendor/alpha\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            alpha.join("carrot.toml"),
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n\n[dependencies]\nsibling = { path = \"../../../sibling\" }\n",
+        )
+        .unwrap();
+        std::fs::write(sibling.join("carrot.toml"), "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n").unwrap();
+        let plan = Plan::new("check", vec![app.display().to_string()], true).unwrap();
+        let (roots, complete) = plan.roots();
+        assert!(complete);
+        assert!(roots.contains(&std::path::absolute(&app).unwrap()));
+        assert!(!roots.contains(&std::path::absolute(&alpha).unwrap()), "covered dependency dir stays under app");
+        assert!(
+            roots.contains(&std::path::absolute(&sibling).unwrap()),
+            "external sibling of a dependency under a watched root is watched"
+        );
+        std::fs::write(app.join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        let refreshed = plan.refresh_roots(&roots);
+        assert!(!refreshed.contains(&std::path::absolute(&sibling).unwrap()), "stale root retired");
+        std::fs::write(app.join("carrot.toml"), "[package\nname = \"app\"\n").unwrap();
+        let fallback = plan.refresh_roots(&roots);
+        assert!(
+            fallback.contains(&std::path::absolute(&sibling).unwrap()),
+            "previous roots stay watched while the manifest is invalid"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

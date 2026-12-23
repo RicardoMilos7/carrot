@@ -21,6 +21,10 @@
 //! against catastrophic regressions (a hang or an accidental quadratic pass). The smoke run also makes one
 //! keystroke edit and asserts that exactly one body was checked again.
 //!
+//! `lint/std` times the built-in linter over the standard library (issue #783): one prepared checked `std` program
+//! and the `carrot_lint` run over its modules. The smoke run also budgets the check and lint of `std`, so a slow
+//! lint shows up in the benchmark numbers and in the CI budgets.
+//!
 //! A run can also be recorded and compared with a stored baseline: `--save FILE` writes the medians of this
 //! run, and `--baseline FILE` compares this run with them and exits 1 when a case is more than `--threshold`
 //! percent slower (default 25). CI runs both through `carrot_test_driver bench_regression`, with the baseline in a cache
@@ -48,6 +52,7 @@ use carrot_query::{Db, Options};
 use carrot_syntax::lexer;
 use carrot_syntax::lexer::LexResult;
 use carrot_syntax::parser;
+use std::rc::Rc;
 
 /// `(name, generated chunks)`. The chunk is the unit of the generator, not a line or a token, so these sizes
 /// describe growth rather than an exact program size (`small` is about 600 lines, `large` about 9,600).
@@ -445,6 +450,68 @@ fn measure(filter: Option<&str>) -> Vec<Measurement> {
         measurements.push(measurement("std", "check", stats.median));
     }
 
+    if enabled(filter, "lint", "std") {
+        // Lint the standard library's own package from disk (issue #783), with the front end prepared once so the
+        // measurement is the linter's work over the standard library and not the check that precedes it. The
+        // standard library declares no `main`; `EntryMode::Lint` checks its tests as the driver's `carrot lint std`
+        // does (`spec/lint.md`, LN1).
+        let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
+        let mut db =
+            Db::open(&std_dir, Options { mode: carrot_query::EntryMode::Lint, no_cache: true, ..Options::default() })
+                .expect("the standard library package opens");
+        let analysis = db.analyze().expect("the standard library package analyzes");
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "the standard library package has diagnostics:\n{}",
+            analysis.diagnostics.render(db.sources())
+        );
+        let packages = db.packages();
+        let entry = packages.iter().position(|p| p.is_entry).expect("an entry package");
+        let root_file = packages[entry].root_file.clone();
+        let modules: Vec<(String, Vec<String>, bool)> = db
+            .modules()
+            .into_iter()
+            .filter(|m| m.package == entry)
+            .map(|m| {
+                let root = root_file.as_deref() == Some(m.path.as_str());
+                (m.path, m.module, root)
+            })
+            .collect();
+        let parsed: Vec<(String, Vec<String>, bool, Rc<carrot_query::Parsed>)> = modules
+            .into_iter()
+            .map(|(path, module, root)| {
+                let tree = db.syntax(&path).expect("a module of the standard library parses");
+                assert!(tree.diags.is_empty(), "standard library module {path} has syntax diagnostics");
+                (path, module, root, tree)
+            })
+            .collect();
+        let program = analysis.program.as_ref().expect("the standard library checks cleanly");
+        let config = carrot_lint::Config::default();
+        let files: Vec<carrot_lint::Source<'_>> = parsed
+            .iter()
+            .map(|(path, module, root, tree)| {
+                let file = db.file_id(path).expect("a module file has an id");
+                carrot_lint::Source { file, module, ast: &tree.ast, is_root: *root }
+            })
+            .collect();
+        let input = carrot_lint::Input { sources: db.sources(), files, program, config: &config };
+        let stats = run_iterations(
+            || {
+                let diags = carrot_lint::run(&input);
+                assert!(
+                    diags.is_empty(),
+                    "the standard library lint reported diagnostics:\n{}",
+                    diags.render(db.sources())
+                );
+                black_box(diags.len());
+            },
+            1,
+            4,
+        );
+        report("lint", "std", stats);
+        measurements.push(measurement("lint", "std", stats.median));
+    }
+
     measurements
 }
 
@@ -636,6 +703,11 @@ fn smoke() -> i32 {
         black_box(analysis.program.as_ref().map_or(0, |p| p.functions.len()));
     });
 
+    let std_lint_time = time(|| {
+        let count = lint_std();
+        black_box(count);
+    });
+
     println!("bench smoke: {SMOKE_UNITS} generated chunks");
     // The measured times on the reference machine are ~0.3 ms, 2 ms, 1 ms, and 45 ms. These budgets are
     // hundreds of times those, so a slow or busy runner passes and only a hang or an accidental quadratic
@@ -649,6 +721,7 @@ fn smoke() -> i32 {
         ("query-cold", query_cold_time, Duration::from_secs(30)),
         ("query-edit", query_edit_time, Duration::from_secs(5)),
         ("std-check", std_check_time, Duration::from_secs(30)),
+        ("std-lint", std_lint_time, Duration::from_secs(30)),
     ] {
         let verdict = if elapsed <= budget { "ok" } else { "OVER BUDGET" };
         println!("  {stage:<8} {:>10} (budget {:>6}) {verdict}", format_duration(elapsed), format_duration(budget));
@@ -663,6 +736,55 @@ fn smoke() -> i32 {
         eprintln!("bench smoke: {failures} stage(s) exceeded their budget");
         1
     }
+}
+
+/// Checks and lints the standard library's package from disk, returning the number of lint diagnostics (zero).
+/// `lint/std` prepares the checked package once; this helper runs the whole path in `--smoke`, where its budget
+/// catches a slow standard-library lint.
+fn lint_std() -> usize {
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
+    let mut db =
+        Db::open(&std_dir, Options { mode: carrot_query::EntryMode::Lint, no_cache: true, ..Options::default() })
+            .expect("the standard library package opens");
+    let analysis = db.analyze().expect("the standard library package analyzes");
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "the standard library package has diagnostics:\n{}",
+        analysis.diagnostics.render(db.sources())
+    );
+    let packages = db.packages();
+    let entry = packages.iter().position(|p| p.is_entry).expect("an entry package");
+    let root_file = packages[entry].root_file.clone();
+    let modules: Vec<(String, Vec<String>, bool)> = db
+        .modules()
+        .into_iter()
+        .filter(|m| m.package == entry)
+        .map(|m| {
+            let root = root_file.as_deref() == Some(m.path.as_str());
+            (m.path, m.module, root)
+        })
+        .collect();
+    let parsed: Vec<(String, Vec<String>, bool, Rc<carrot_query::Parsed>)> = modules
+        .into_iter()
+        .map(|(path, module, root)| {
+            let tree = db.syntax(&path).expect("a module of the standard library parses");
+            assert!(tree.diags.is_empty(), "standard library module {path} has syntax diagnostics");
+            (path, module, root, tree)
+        })
+        .collect();
+    let program = analysis.program.as_ref().expect("the standard library checks cleanly");
+    let config = carrot_lint::Config::default();
+    let files: Vec<carrot_lint::Source<'_>> = parsed
+        .iter()
+        .map(|(path, module, root, tree)| {
+            let file = db.file_id(path).expect("a module file has an id");
+            carrot_lint::Source { file, module, ast: &tree.ast, is_root: *root }
+        })
+        .collect();
+    let input = carrot_lint::Input { sources: db.sources(), files, program, config: &config };
+    let diags = carrot_lint::run(&input);
+    assert!(diags.is_empty(), "the standard library lint reported diagnostics:\n{}", diags.render(db.sources()));
+    diags.len()
 }
 
 /// The benchmark input is generated, so a diagnostic means the generator is broken (the conformance suite is

@@ -104,8 +104,10 @@ transports, and Happy Eyeballs ordering (issue #552),
    `spec/toolchain.md` is the toolchain manager: `carrot
    toolchain`, the `carrot` proxy, `carrot-toolchain.toml`, components, and `self update`/`uninstall`, and `spec/debug.md` is debugging: the
    panic hook, symbolized panic frames, variable lifetimes, the gdb/lldb printers, the Windows Natvis file,
-   `carrot debug`, and the `carrot dap` debug adapter, and `spec/watch.md` is `carrot watch` and `--watch`: what is
-   watched, the debounce, restarting `run`, and the changed-modules-first `test` run; `spec/build-tool.md` is the
+   `carrot debug`, and the `carrot dap` debug adapter, `spec/watch.md` is `carrot watch` and `--watch`: what is
+   watched, the debounce, restarting `run`, and the changed-modules-first `test` run, and `spec/watch-package.md` is the
+   `watch` package: backends, closing without a receiver, notification loss and rescan, and debounce and rename pairing;
+   `spec/build-tool.md` is the
    build tool's command surface, the Cargo commands it does not copy, and the exit statuses; `spec/profiles.md`
    is named build profiles (`dev`, `release`, `test`, `bench`, and custom), their inheritance, settings, and
    per-package overrides; and `spec/workspaces.md` is workspaces: members, default members, excludes, the selection

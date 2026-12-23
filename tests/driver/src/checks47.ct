@@ -1,4 +1,5 @@
 use std.channel.{Channel, TryRecv}
+use std.net.TcpListener
 use std.process
 use std.process.{Child, Command, Stdio}
 use std.thread
@@ -13,12 +14,19 @@ use harness.{
     find_carrot,
     kill_pid,
     platform_name,
+    read_text,
     repo_root,
     report_problems,
     run_command,
     strip_cr,
     temp_dir,
+    which,
     write_text,
+}
+
+c {
+    fn kill(pid: i32, signal: i32): i32
+    fn GenerateConsoleCtrlEvent(event: u32, group: u32): i32
 }
 
 fn carrot_or_exit47(root: str): String {
@@ -77,6 +85,13 @@ fn since47(text: str, marker: str): String {
     }
 }
 
+fn comes_before47(text: str, first: str, second: str): bool {
+    match (text.find_str(first), text.find_str(second)) {
+        (Option.Some(a), Option.Some(b)) => a < b,
+        _ => false,
+    }
+}
+
 struct Watch47 {
     pid: i32,
     child: Child,
@@ -100,7 +115,7 @@ fn quote47(text: str): String {
     }
 }
 
-fn start_watch47(carrot: str, args: &List<String>, cwd: str): Watch47 {
+fn start_watch47(carrot: str, args: &List<String>, cwd: str, bypass: bool = false): Watch47 {
     // Spawn through a shell with stderr merged into stdout, as Python's STDOUT does: the two
     // streams interleave at write granularity (the clear sequence lands between "watch: " and
     // the rest of its line), which only the merged fd reproduces. Reader threads collect raw
@@ -115,6 +130,7 @@ fn start_watch47(carrot: str, args: &List<String>, cwd: str): Watch47 {
     let mut cmd = Command.new(if windows { "cmd" } else { "sh" })
     cmd.arg(if windows { "/c" } else { "-c" })
     cmd.arg(command_line.as_str())
+    cmd.env("CARROT_NO_VERDICT_CACHE", if bypass { "1" } else { "0" })
     if cwd.len() > 0 {
         cmd.cwd(cwd)
     }
@@ -260,6 +276,418 @@ fn watch_package47(dir: str, name: str) {
         format("{}/carrot.toml", dir).as_str(),
         format("[package]\nname = \"{}\"\nversion = \"0.1.0\"\n", name).as_str(),
     )
+}
+
+fn watch_dep_pkg47(base: str, dir: str, package_name: str, manifest_extra: str) {
+    write_text(
+        format("{}/{}/carrot.toml", base, dir).as_str(),
+        format("[package]\nname = \"{}\"\nversion = \"0.1.0\"\n{}", package_name, manifest_extra).as_str(),
+    )
+    write_text(
+        format("{}/{}/src/lib.ct", base, dir).as_str(),
+        format("fn value(): i32 {{\n    1\n}}\n// {}\n", dir).as_str(),
+    )
+}
+
+fn expect_run47(w: &mut Watch47, checker: &mut Checker, before: i64, message: str): i64 {
+    let ok = wait_runs47(w, before + 1, 60)
+    checker.check(ok, message)
+    let after = waiting47(w)
+    if after > before {
+        after
+    } else {
+        before
+    }
+}
+
+fn expect_no_run47(w: &mut Watch47, checker: &mut Checker, before: i64, message: str) {
+    sleep(Duration.from_millis(1500))
+    let after = waiting47(w)
+    checker.check(after == before, message)
+}
+
+/// The path-dependency root refresh regression (issue #1806): add, retarget, and remove sibling path
+/// dependencies, edit transitive dependency sources, survive an invalid manifest, and retarget an inherited
+/// workspace dependency, for `watch check` and `watch test`.
+fn watch_roots_scenario47(carrot: str, checker: &mut Checker, work_path: str, command: str) {
+    let base = format("{}/roots-{}", work_path, command)
+    let root_manifest = format("{}/carrot.toml", base)
+    write_text(
+        root_manifest.as_str(),
+        "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\ndep = {{ path = \"dep1\" }}\n",
+    )
+    watch_dep_pkg47(base.as_str(), "nested", "nested", "")
+    watch_dep_pkg47(base.as_str(), "alpha", "alpha", "\n[dependencies]\nnested = {{ path = \"../nested\" }}\n")
+    watch_dep_pkg47(base.as_str(), "beta", "beta", "")
+    watch_dep_pkg47(base.as_str(), "dep1", "dep", "")
+    watch_dep_pkg47(base.as_str(), "dep2", "dep", "")
+    let app_manifest = format("{}/app/carrot.toml", base)
+    let app_main = format("{}/app/src/main.ct", base)
+    let alpha_lib = format("{}/alpha/src/lib.ct", base)
+    let beta_lib = format("{}/beta/src/lib.ct", base)
+    let nested_lib = format("{}/nested/src/lib.ct", base)
+    let dep1_lib = format("{}/dep1/src/lib.ct", base)
+    let dep2_lib = format("{}/dep2/src/lib.ct", base)
+    let no_deps = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+    let with_alpha = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nalpha = {{ path = \"../alpha\" }}\n"
+    let with_beta = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nbeta = {{ path = \"../beta\" }}\n"
+    let with_workspace = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep.workspace = true\n"
+    write_text(app_manifest.as_str(), no_deps)
+    write_text(
+        app_main.as_str(),
+        "fn main() {{\n}}\n\ntest \"suite\" {{\n    assert_eq(1, 1)?\n}}\n",
+    )
+    let args = if command.as_str() == "check" {
+        List<String>.from(
+            [
+                "watch".to_string(),
+                "check".to_string(),
+                format("{}/app", base),
+                "--no-clear".to_string(),
+            ],
+        )
+    } else {
+        List<String>.from(
+            [
+                "watch".to_string(),
+                "test".to_string(),
+                format("{}/app", base),
+                "--no-clear".to_string(),
+            ],
+        )
+    }
+    let mut watcher = start_watch47(carrot, &args, work_path)
+    let first_ok = wait_runs47(&mut watcher, 1, 60)
+    checker.check(
+        first_ok,
+        format("`watch {}` did not finish its first run with workspace roots", command).as_str(),
+    )
+    let mut runs = waiting47(&mut watcher)
+    write47(app_manifest.as_str(), with_alpha)
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: adding a path dependency did not rerun", command).as_str(),
+    )
+    write47(nested_lib.as_str(), "fn value(): i32 {{\n    2\n}}\n")
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: editing a transitive dependency source did not rerun", command).as_str(),
+    )
+    write47(app_manifest.as_str(), with_beta)
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: retargeting a path dependency did not rerun", command).as_str(),
+    )
+    write47(beta_lib.as_str(), "fn value(): i32 {{\n    3\n}}\n")
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: editing the retargeted sibling dependency did not rerun", command).as_str(),
+    )
+    write47(alpha_lib.as_str(), "fn value(): i32 {{\n    4\n}}\n")
+    write47(nested_lib.as_str(), "fn value(): i32 {{\n    5\n}}\n")
+    expect_no_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: a retired dependency root still started a run", command).as_str(),
+    )
+    write47(app_manifest.as_str(), "[package\nname = \"app\"\n")
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: an invalid manifest edit did not rerun", command).as_str(),
+    )
+    write47(beta_lib.as_str(), "fn value(): i32 {{\n    6\n}}\n")
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: editing a dependency while the manifest is invalid did not rerun", command).as_str(),
+    )
+    write47(app_manifest.as_str(), with_beta)
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: fixing the manifest did not rerun", command).as_str(),
+    )
+    write47(app_manifest.as_str(), no_deps)
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: removing a path dependency did not rerun", command).as_str(),
+    )
+    write47(beta_lib.as_str(), "fn value(): i32 {{\n    7\n}}\n")
+    expect_no_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: the removed dependency root still started a run", command).as_str(),
+    )
+    write47(app_manifest.as_str(), with_workspace)
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: using an inherited workspace dependency did not rerun", command).as_str(),
+    )
+    write47(dep1_lib.as_str(), "fn value(): i32 {{\n    8\n}}\n")
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: editing the inherited workspace dependency did not rerun", command).as_str(),
+    )
+    write47(
+        root_manifest.as_str(),
+        "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\ndep = {{ path = \"dep2\" }}\n",
+    )
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: retargeting a workspace dependency did not rerun", command).as_str(),
+    )
+    write47(dep2_lib.as_str(), "fn value(): i32 {{\n    9\n}}\n")
+    runs = expect_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: editing the retargeted workspace dependency did not rerun", command).as_str(),
+    )
+    write47(dep1_lib.as_str(), "fn value(): i32 {{\n    10\n}}\n")
+    expect_no_run47(
+        &mut watcher,
+        checker,
+        runs,
+        format("`watch {}`: the retired workspace dependency root still started a run", command).as_str(),
+    )
+    let _ = stop47(&mut watcher)
+}
+
+fn free_port47(): u16 {
+    match TcpListener.bind("127.0.0.1:0") {
+        Result.Ok(listener) => match listener.local_addr() {
+            Result.Ok(address) => address.port(),
+            Result.Err(_) => 0,
+        }
+        Result.Err(_) => 0,
+    }
+}
+
+struct TreeWatcher47 {
+    child: Option<Child>,
+    pid: i32,
+}
+
+fn start_tree_watcher47(carrot: str, args: &List<String>, cwd: str): TreeWatcher47 {
+    if platform_name().as_str() == "windows" {
+        let mut python = which("python3")
+        if python.len() == 0 {
+            python = which("python")
+        }
+        let script = "import subprocess, sys\np = subprocess.Popen(sys.argv[1:], creationflags=0x200, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\nprint(p.pid)\n"
+        let mut py_args = List<String>.from(["-c".to_string(), script.to_string(), carrot.to_string()])
+        for arg in args.iter() {
+            py_args.push(arg.clone())
+        }
+        let started = run_command(python.as_str(), &py_args, cwd, &List<String>.new(), "", 60)
+        let mut pid: i32 = 0
+        if started.code == Option.Some(0) {
+            match i32.parse(started.stdout.trim()) {
+                Result.Ok(value) => { pid = value }
+                Result.Err(_) => {}
+            }
+        }
+        TreeWatcher47 { child: Option.None, pid: pid }
+    } else {
+        let mut command = Command.new(carrot)
+        for arg in args.iter() {
+            command.arg(arg.as_str())
+        }
+        if cwd.len() > 0 {
+            command.cwd(cwd)
+        }
+        command.stdin(Stdio.Null)
+        command.stdout(Stdio.Null)
+        command.stderr(Stdio.Null)
+        match command.spawn() {
+            Result.Ok(child) => {
+                let pid = child.id()
+                TreeWatcher47 { child: Option.Some(child), pid: pid }
+            }
+            Result.Err(_) => TreeWatcher47 { child: Option.None, pid: 0 },
+        }
+    }
+}
+
+fn wait_ready47(path: str, timeout_secs: i64): String {
+    let mut tries = timeout_secs * 20
+    while tries > 0 {
+        let text = read_text(path).trim().to_string()
+        if text.len() > 0 {
+            return text
+        }
+        sleep(Duration.from_millis(50))
+        tries = tries - 1
+    }
+    String.new()
+}
+
+fn wait_pid47(path: str, timeout_secs: i64): i32 {
+    let mut tries = timeout_secs * 20
+    while tries > 0 {
+        match i32.parse(read_text(path).trim()) {
+            Result.Ok(value) => return value,
+            Result.Err(_) => {}
+        }
+        sleep(Duration.from_millis(50))
+        tries = tries - 1
+    }
+    0
+}
+
+fn interrupt_watcher47(pid: i32): bool {
+    if target.os == Os.Windows {
+        unsafe { GenerateConsoleCtrlEvent(1, pid as u32) } != 0
+    } else {
+        unsafe { kill(pid, 2) } == 0
+    }
+}
+
+fn port_rebind47(port: u16, timeout_secs: i64): bool {
+    let address = format("127.0.0.1:{port}")
+    let mut tries = timeout_secs * 20
+    while tries > 0 {
+        match TcpListener.bind(address.as_str()) {
+            Result.Ok(listener) => {
+                let _ = listener.local_addr()
+                return true
+            }
+            Result.Err(_) => {}
+        }
+        sleep(Duration.from_millis(50))
+        tries = tries - 1
+    }
+    false
+}
+
+fn finish_tree_watcher47(watcher: TreeWatcher47) {
+    match watcher.child {
+        Option.Some(child) => {
+            let mut child = child
+            let _ = child.wait()
+        }
+        Option.None => { sleep(Duration.from_millis(200)) }
+    }
+}
+
+fn stop_tree_watcher47(watcher: TreeWatcher47) {
+    if watcher.pid > 0 {
+        if platform_name().as_str() == "windows" {
+            let _ = run_command(
+                "taskkill",
+                &List<String>.from(
+                    [
+                        "/PID".to_string(),
+                        format("{}", watcher.pid),
+                        "/F".to_string(),
+                        "/T".to_string(),
+                    ],
+                ),
+                "",
+                &List<String>.new(),
+                "",
+                60,
+            )
+        } else {
+            kill_pid(watcher.pid)
+        }
+    }
+    finish_tree_watcher47(watcher)
+}
+
+/// `watch run` owns the program's process tree (issue #1820): an app-owned helper holding a local listener
+/// disappears on restart and when the watcher stops, and the replacement binds the same port.
+fn watch_tree_scenario47(carrot: str, checker: &mut Checker, work_path: str) {
+    let app = format("{}/tree", work_path)
+    watch_package47(app.as_str(), "tree")
+    let ready = format("{}/tree-ready.txt", work_path)
+    let pid_file = format("{}/tree-watcher.pid", work_path)
+    let template: str = embed("programs/watch_tree_main.txt")
+    let first = template.replace("TOKEN", "one")
+    write47(format("{}/src/main.ct", app).as_str(), first.as_str())
+    write_text(ready.as_str(), "")
+    let port = free_port47()
+    let args = List<String>.from(
+        [
+            "watch".to_string(),
+            "run".to_string(),
+            app.clone(),
+            "--no-clear".to_string(),
+            "--".to_string(),
+            format("{}", port),
+            ready.clone(),
+            pid_file.clone(),
+        ],
+    )
+    let watcher = start_tree_watcher47(carrot, &args, work_path)
+    checker.check(
+        watcher.pid > 0,
+        "the test could not start `carrot watch run` for the process-tree check",
+    )
+    let reported_pid = wait_pid47(pid_file.as_str(), 60)
+    checker.check(
+        reported_pid > 0 && reported_pid == watcher.pid,
+        format("the app reported parent pid {} for watcher {}", reported_pid, watcher.pid).as_str(),
+    )
+    let first_ready = wait_ready47(ready.as_str(), 60)
+    checker.check(
+        first_ready.as_str() == "bound one",
+        format("the app-owned helper did not bind its listener: {first_ready:?}").as_str(),
+    )
+    let mut restarted = false
+    let mut stopped_gracefully = false
+    let mut interrupted = false
+    if first_ready.as_str() == "bound one" {
+        write_text(ready.as_str(), "")
+        let second = template.replace("TOKEN", "two")
+        write47(format("{}/src/main.ct", app).as_str(), second.as_str())
+        let second_ready = wait_ready47(ready.as_str(), 60)
+        checker.check(
+            second_ready.as_str() == "bound two",
+            format(
+                "the restart left the old helper or its listener behind, so the replacement could not bind: {second_ready:?}",
+            ).as_str(),
+        )
+        if second_ready.as_str() == "bound two" {
+            restarted = true
+            interrupted = interrupt_watcher47(watcher.pid)
+            checker.check(interrupted, "the test could not interrupt the watcher")
+            if interrupted {
+                stopped_gracefully = port_rebind47(port, 15)
+                checker.check(
+                    stopped_gracefully,
+                    "the app-owned listener was not released after the watcher stopped",
+                )
+            }
+        }
+    }
+    if restarted && interrupted {
+        finish_tree_watcher47(watcher)
+    } else {
+        stop_tree_watcher47(watcher)
+    }
 }
 
 /// `check_watch`: `carrot watch` and `--watch` against edited sources (issue #632).
@@ -409,7 +837,7 @@ fn check_watch(_args: &List<String>): i32 {
         let _ = stop47(&mut script_watcher)
     }
 
-    // test: an edit runs the affected test cones, not unaffected processes.
+    // test: the changed module and its dependents run first, in one plan, each test once.
     let testing = format("{}/suite", work_path)
     watch_package47(testing.as_str(), "suite")
     write47(format("{}/src/main.ct", testing).as_str(), "fn main() {{}}\n")
@@ -425,11 +853,16 @@ fn check_watch(_args: &List<String>): i32 {
         format("{}/src/gamma.ct", testing).as_str(),
         "fn three(): i32 {{\n    3\n}}\n\ntest \"gamma three\" {{\n    assert(three() == 3)?\n}}\n",
     )
-    {
+    for bypass in [false, true] {
+        write47(
+            format("{}/src/alpha.ct", testing).as_str(),
+            "fn one(): i32 {{\n    1\n}}\n\ntest \"alpha one\" {{\n    assert(one() == 1)?\n}}\n",
+        )
         let mut tester = start_watch47(
             carrot.as_str(),
             &List<String>.from(["watch".to_string(), "test".to_string(), testing.clone(), "--no-clear".to_string()]),
             work_path.as_str(),
+            bypass,
         )
         let test_ok = wait_runs47(&mut tester, 1, 60)
         checker.check(test_ok, "the first `watch test` run did not finish")
@@ -445,11 +878,135 @@ fn check_watch(_args: &List<String>): i32 {
         )
         let edit_ok = wait_runs47(&mut tester, 2, 120)
         checker.check(edit_ok, "the edit did not rerun the tests")
+        let finished_ok = wait_contains_count47(&mut tester, "watch: test finished", 2, 60)
+        checker.check(finished_ok, "the changed-module run did not finish as one test plan")
         let snapped = output47(&mut tester)
         let rerun = since47(snapped.as_str(), "watch: alpha.ct changed")
         checker.check(
-            rerun.contains("2 passed, 0 failed, 1 skipped (2 executed, 1 cached)"),
-            format("watch did not run exactly the changed test cones:\n{}", rerun).as_str(),
+            rerun.contains("running the tests of alpha., beta. first"),
+            format("the changed modules are not named:\n{}", rerun).as_str(),
+        )
+        if bypass {
+            checker.check(
+                rerun.contains("test result: 3 passed, 0 failed")
+                    && !rerun.contains("filtered out")
+                    && count47(rerun.as_str(), "test result:") == 1,
+                format("the changed-module run was split or ran tests twice:\n{}", rerun).as_str(),
+            )
+        } else {
+            checker.check(
+                rerun.contains("2 passed, 0 failed, 1 skipped (2 executed, 1 cached)"),
+                format("watch did not run exactly the changed test cones:\n{}", rerun).as_str(),
+            )
+        }
+        let _ = stop47(&mut tester)
+    }
+
+    // test: an explicit test selector keeps its selection and runs without changed-module priority.
+    {
+        let mut selected = start_watch47(
+            carrot.as_str(),
+            &List<String>.from(
+                [
+                    "watch".to_string(),
+                    "test".to_string(),
+                    testing.clone(),
+                    "--no-clear".to_string(),
+                    "-j".to_string(),
+                    "1".to_string(),
+                    "--format".to_string(),
+                    "json".to_string(),
+                    "--filter".to_string(),
+                    "alpha".to_string(),
+                ],
+            ),
+            work_path.as_str(),
+            true,
+        )
+        let first_ok = wait_runs47(&mut selected, 1, 60)
+        checker.check(first_ok, "the filtered `watch test` first run did not finish")
+        write47(
+            format("{}/src/gamma.ct", testing).as_str(),
+            "fn three(): i32 {{\n    3\n}}\n\ntest \"gamma three\" {{\n    assert_eq(three(), 3)?\n}}\n// selector edit\n",
+        )
+        let selector_ok = wait_runs47(&mut selected, 2, 120)
+        checker.check(selector_ok, "the filtered `watch test` edit did not rerun")
+        let selector_snapped = output47(&mut selected)
+        let selector_rerun = since47(selector_snapped.as_str(), "watch: gamma.ct changed")
+        checker.check(
+            !selector_rerun.contains("running the tests of")
+                && count47(selector_rerun.as_str(), "\"event\":\"suite_started\"") == 1
+                && count47(selector_rerun.as_str(), "\"event\":\"test_passed\"") == 1
+                && selector_rerun.contains("\"filtered_out\":2"),
+            format("an explicit selector was not preserved:\n{}", selector_rerun).as_str(),
+        )
+        let _ = stop47(&mut selected)
+    }
+
+    // test: one build/discovery pass prefers the affected test, executes each selected test once, and stops
+    // before the remaining tests when an affected test fails.
+    {
+        let mut tester = start_watch47(
+            carrot.as_str(),
+            &List<String>.from(
+                [
+                    "watch".to_string(),
+                    "test".to_string(),
+                    testing.clone(),
+                    "--no-clear".to_string(),
+                    "-j".to_string(),
+                    "1".to_string(),
+                    "--format".to_string(),
+                    "json".to_string(),
+                ],
+            ),
+            work_path.as_str(),
+            true,
+        )
+        let first_ok = wait_runs47(&mut tester, 1, 60)
+        checker.check(first_ok, "the first JSON `watch test` run did not finish")
+        write47(
+            format("{}/src/gamma.ct", testing).as_str(),
+            "fn three(): i32 {{\n    3\n}}\n\ntest \"gamma three\" {{\n    assert_eq(three(), 3)?\n}}\n// gamma edit\n",
+        )
+        let gamma_ok = wait_runs47(&mut tester, 2, 120)
+        checker.check(gamma_ok, "the gamma edit did not rerun the tests")
+        let gamma_snapped = output47(&mut tester)
+        let gamma_rerun = since47(gamma_snapped.as_str(), "watch: gamma.ct changed")
+        checker.check(
+            count47(gamma_rerun.as_str(), "\"event\":\"suite_started\"") == 1
+                && count47(gamma_rerun.as_str(), "\"event\":\"test_started\"") == 3
+                && count47(gamma_rerun.as_str(), "\"event\":\"test_passed\"") == 3,
+            format(
+                "the prioritized run did not use one plan and run each selected test once:\n{}",
+                gamma_rerun,
+            ).as_str(),
+        )
+        checker.check(
+            comes_before47(
+                gamma_rerun.as_str(),
+                "\"event\":\"test_started\",\"package\":\"suite\",\"module\":\"gamma\"",
+                "\"event\":\"test_started\",\"package\":\"suite\",\"module\":\"alpha\"",
+            ),
+            format("the changed test did not run before the remaining tests:\n{}", gamma_rerun).as_str(),
+        )
+
+        write47(
+            format("{}/src/alpha.ct", testing).as_str(),
+            "fn one(): i32 {{\n    1\n}}\n\ntest \"alpha one\" {{\n    assert_eq(one(), 2)?\n}}\n// fail\n",
+        )
+        let fail_ok = wait_runs47(&mut tester, 3, 120)
+        checker.check(fail_ok, "the failing edit did not rerun the tests")
+        let fail_snapped = output47(&mut tester)
+        let fail_rerun = since47(fail_snapped.as_str(), "watch: alpha.ct changed")
+        checker.check(
+            count47(fail_rerun.as_str(), "\"event\":\"suite_started\"") == 1
+                && count47(fail_rerun.as_str(), "\"event\":\"test_started\"") == 2
+                && count47(fail_rerun.as_str(), "\"event\":\"test_failed\"") == 1
+                && count47(fail_rerun.as_str(), "\"event\":\"test_passed\"") == 1
+                && count47(fail_rerun.as_str(), "\"event\":\"test_not_run\"") == 1
+                && !fail_rerun.contains("\"event\":\"test_started\",\"package\":\"suite\",\"module\":\"gamma\""),
+            format("a failing affected test did not stop before the remaining test:\n{}", fail_rerun).as_str(),
         )
         let _ = stop47(&mut tester)
     }
@@ -506,6 +1063,13 @@ fn check_watch(_args: &List<String>): i32 {
         )
         let _ = stop47(&mut featured_watcher)
     }
+
+    // Path-dependency roots refresh after manifest/workspace edits (issue #1806).
+    watch_roots_scenario47(carrot.as_str(), &mut checker, work_path.as_str(), "check")
+    watch_roots_scenario47(carrot.as_str(), &mut checker, work_path.as_str(), "test")
+
+    // `watch run` stops the whole owned process tree before restarting (issue #1820).
+    watch_tree_scenario47(carrot.as_str(), &mut checker, work_path.as_str())
 
     // Usage errors.
     {
@@ -570,4 +1134,19 @@ fn check_watch(_args: &List<String>): i32 {
     }
     println("No problems.")
     0
+}
+
+fn wait_contains_count47(w: &mut Watch47, needle: str, wanted: i64, timeout_secs: i64): bool {
+    let mut tries: i64 = 0
+    let max_tries = timeout_secs * 20
+    while tries < max_tries {
+        let text = output47(w)
+        if count47(text.as_str(), needle) >= wanted {
+            return true
+        }
+        sleep(Duration.from_millis(50))
+        tries = tries + 1
+    }
+    let text = output47(w)
+    count47(text.as_str(), needle) >= wanted
 }

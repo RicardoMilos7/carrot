@@ -33,10 +33,10 @@ use windows.fs.{
     WAIT_OBJECT_0,
     WaitForSingleObject,
 }
-use windows.types.CloseHandle
+use windows.types.{CloseHandle, GetLastError}
 
 use debounce.{Debouncer, RawEvent, RawEventKind, RenamePairer}
-use poll.{emit_raw, flush_pipelines}
+use poll.{emit_raw, flush_pipelines, notify_rescan_required}
 use watch.{Config, Event, WatchCmd, WatchError, WatchMode}
 
 priv const WIN_NOTIFY_FILTER: u32 =
@@ -45,6 +45,29 @@ priv const WIN_NOTIFY_FILTER: u32 =
     FILE_NOTIFY_CHANGE_ATTRIBUTES |
     FILE_NOTIFY_CHANGE_SIZE |
     FILE_NOTIFY_CHANGE_LAST_WRITE
+
+priv const ERROR_NOTIFY_ENUM_DIR: u32 = 1022
+
+priv enum WinCompletionResult : Copy, Eq, Debug {
+    Records,
+    RescanRequired,
+    Ignored,
+}
+
+/// Classifies a `ReadDirectoryChangesW` completion; an overflow comes back as a failed
+/// completion with `ERROR_NOTIFY_ENUM_DIR` and no transferred bytes.
+priv fn classify_win_completion(ok: i32, transferred: u32, last_error: u32): WinCompletionResult {
+    if ok == 0 {
+        if last_error == ERROR_NOTIFY_ENUM_DIR {
+            return WinCompletionResult.RescanRequired
+        }
+        return WinCompletionResult.Ignored
+    }
+    if transferred > 0 {
+        return WinCompletionResult.Records
+    }
+    WinCompletionResult.Ignored
+}
 
 priv fn utf16_z(s: str): List<u16> {
     let mut out = List<u16>.new()
@@ -239,39 +262,46 @@ fn run_windows_loop(
                     any_ready = true
                     let mut transferred: u32 = 0
                     let ok = unsafe { GetOverlappedResult(w.dir_handle, w.ov, &mut transferred as CPtr<u32>, 0) }
-                    if ok != 0 && transferred > 0 {
-                        let base = Path.new(w.path.as_str())
-                        let mut offset: usize = 0
-                        let hdr_size = FILE_NOTIFY_INFORMATION.size()
-                        loop {
-                            let hdr = unsafe { *((w.buf + offset) as CPtr<FILE_NOTIFY_INFORMATION>) }
-                            let rel_name = unsafe {
-                                let name_ptr = w.buf + offset + hdr_size
-                                decode_utf16_le(name_ptr, hdr.FileNameLength as usize)
-                            }
-                            let full_path = base.join(rel_name.as_str()).as_str().to_string()
+                    let last_error = if ok == 0 { unsafe { GetLastError() } } else { 0 }
+                    match classify_win_completion(ok, transferred, last_error) {
+                        WinCompletionResult.Records => {
+                            let base = Path.new(w.path.as_str())
+                            let mut offset: usize = 0
+                            let hdr_size = FILE_NOTIFY_INFORMATION.size()
+                            loop {
+                                let hdr = unsafe { *((w.buf + offset) as CPtr<FILE_NOTIFY_INFORMATION>) }
+                                let rel_name = unsafe {
+                                    let name_ptr = w.buf + offset + hdr_size
+                                    decode_utf16_le(name_ptr, hdr.FileNameLength as usize)
+                                }
+                                let full_path = base.join(rel_name.as_str()).as_str().to_string()
 
-                            let rk = if hdr.Action == FILE_ACTION_ADDED {
-                                RawEventKind.Create
-                            } else if hdr.Action == FILE_ACTION_REMOVED {
-                                RawEventKind.Remove
-                            } else if hdr.Action == FILE_ACTION_MODIFIED {
-                                RawEventKind.Modify
-                            } else if hdr.Action == FILE_ACTION_RENAMED_OLD_NAME {
-                                RawEventKind.RenameFrom
-                            } else if hdr.Action == FILE_ACTION_RENAMED_NEW_NAME {
-                                RawEventKind.RenameTo
-                            } else {
-                                RawEventKind.Other
-                            }
+                                let rk = if hdr.Action == FILE_ACTION_ADDED {
+                                    RawEventKind.Create
+                                } else if hdr.Action == FILE_ACTION_REMOVED {
+                                    RawEventKind.Remove
+                                } else if hdr.Action == FILE_ACTION_MODIFIED {
+                                    RawEventKind.Modify
+                                } else if hdr.Action == FILE_ACTION_RENAMED_OLD_NAME {
+                                    RawEventKind.RenameFrom
+                                } else if hdr.Action == FILE_ACTION_RENAMED_NEW_NAME {
+                                    RawEventKind.RenameTo
+                                } else {
+                                    RawEventKind.Other
+                                }
 
-                            emit_raw(&mut pairer, &mut debouncer, &events, RawEvent.new(rk, full_path, now))
+                                emit_raw(&mut pairer, &mut debouncer, &events, RawEvent.new(rk, full_path, now))
 
-                            if hdr.NextEntryOffset == 0 {
-                                break
+                                if hdr.NextEntryOffset == 0 {
+                                    break
+                                }
+                                offset = offset + (hdr.NextEntryOffset as usize)
                             }
-                            offset = offset + (hdr.NextEntryOffset as usize)
                         }
+                        WinCompletionResult.RescanRequired => {
+                            notify_rescan_required(&mut pairer, &mut debouncer, &events, w.path.as_str())
+                        }
+                        WinCompletionResult.Ignored => {}
                     }
                     let _ = win_issue_read(w)
                 }

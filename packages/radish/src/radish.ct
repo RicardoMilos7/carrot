@@ -4,15 +4,7 @@
 //! application loop, widgets, layout, and desktop/headless examples.
 //!
 //! <!-- carrot-doc: public-reexports -->
-use window.CursorIcon
-
-use adaptive.adaptive
-use animation.{Animation, AnimationSet, Easing, Motion, Timeline, lerp, mix_rect, mix_rgba}
-use announcements.{AnnouncementBackend, AnnouncementDelivery, AnnouncementPriority, Announcements}
-use app.{App, Derived, Effect, FrameTime, Poll, Program, Source, Subscription, Timer, WindowRequest}
-use app_annotation.{DesktopConfig, radish_app}
-use app_metadata.{BundleMetadata, BundleMetadataError, bundle_metadata, read_bundle_metadata}
-use app_preferences.{
+use appdirs.{
     PreferencesError,
     StorageError,
     StorageKind,
@@ -22,6 +14,14 @@ use app_preferences.{
     save_atomic,
     storage_dir,
 }
+use window.CursorIcon
+
+use adaptive.adaptive
+use animation.{Animation, AnimationSet, Easing, Motion, Timeline, lerp, mix_rect, mix_rgba}
+use announcements.{AnnouncementBackend, AnnouncementDelivery, AnnouncementPriority, Announcements}
+use app.{App, Derived, Effect, FrameTime, Poll, Program, Source, Subscription, Timer, WindowRequest}
+use app_annotation.{DesktopConfig, radish_app}
+use app_metadata.{BundleMetadata, BundleMetadataError, bundle_metadata, read_bundle_metadata}
 use assets.{AssetError, AssetFile, AssetFormat, Assets}
 use audio_service.{AudioBus, AudioConfig, AudioDevice, AudioEvent, AudioService}
 use browser_options.{BrowserOptions, BrowserRenderMode}

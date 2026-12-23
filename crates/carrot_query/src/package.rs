@@ -179,6 +179,7 @@ fn empty_manifest(name: &str) -> Manifest {
         features: Vec::new(),
         features_section: false,
         build_allow: Vec::new(),
+        lint_allow: Vec::new(),
         link: Vec::new(),
         lint: Vec::new(),
         lib: Vec::new(),
@@ -493,6 +494,7 @@ fn load_impl(
             features: Vec::new(),
             features_section: false,
             build_allow: Vec::new(),
+            lint_allow: Vec::new(),
             link: Vec::new(),
             lint: Vec::new(),
             lib: Vec::new(),
@@ -1516,6 +1518,8 @@ pub struct Manifest {
     pub features_section: bool,
     /// The dependency names whose build scripts the manifest grants (`[build] allow`).
     pub build_allow: Vec<String>,
+    /// The dependency names whose custom lint scripts the manifest grants (`[lint] allow`).
+    pub lint_allow: Vec<String>,
     /// The `[link]` and `[target.<platform>.link]` entries (PKG34): `(platform, library)` in file order.
     pub link: Vec<(Option<Platform>, String)>,
     /// The `[lint]` entries: `(name, level, line)`.
@@ -2309,6 +2313,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
     let mut features: Vec<Feature> = Vec::new();
     let mut features_section = false;
     let mut build_allow: Vec<String> = Vec::new();
+    let mut lint_allow: Vec<String> = Vec::new();
     let mut link: Vec<(Option<Platform>, String)> = Vec::new();
     let mut lint: Vec<(String, String, usize)> = Vec::new();
     let mut lib: Vec<(String, String, usize)> = Vec::new();
@@ -2635,8 +2640,29 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
                 features.push(Feature { name: key.to_string(), items, line: index + 1 });
             }
             "lint" => {
-                let level = parse_string(value).map_err(|e| format!("{}: {e}", where_()))?;
-                lint.push((key.to_string(), level, index + 1));
+                if key == "allow" {
+                    if !value.starts_with('[') {
+                        return Err(format!(
+                            "{}: `[lint] allow` must be an array of dependency package names, for example [\"lib\"]",
+                            where_()
+                        ));
+                    }
+                    let names = parse_string_array(value).map_err(|e| format!("{}: `allow`: {e}", where_()))?;
+                    for allowed in names {
+                        if !is_ident(&allowed) {
+                            return Err(format!(
+                                "{}: `{allowed}` is not a valid package name in `[lint] allow`",
+                                where_()
+                            ));
+                        }
+                        if !lint_allow.contains(&allowed) {
+                            lint_allow.push(allowed);
+                        }
+                    }
+                } else {
+                    let level = parse_string(value).map_err(|e| format!("{}: {e}", where_()))?;
+                    lint.push((key.to_string(), level, index + 1));
+                }
             }
             // The keys and values of `[lib]` are checked by the driver, which reports E0265 (`spec/library.md`).
             "lib" => lib.push((key.to_string(), value.to_string(), index + 1)),
@@ -2814,6 +2840,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
         features,
         features_section,
         build_allow,
+        lint_allow,
         link,
         lint,
         lib,
@@ -4324,6 +4351,20 @@ name = \"app\"
         assert_eq!(single.build_allow, vec!["lib".to_string()]);
         assert!(manifest("[package]\nname = \"app\"\n[build]\nallow = 3\n").is_err());
         assert!(manifest("[package]\nname = \"app\"\n[build]\nallow = [\"not an ident\"]\n").is_err());
+    }
+
+    #[test]
+    fn lint_allow_grants_are_parsed_with_lint_levels() {
+        let m = manifest(
+            "[package]\nname = \"app\"\n[lint]\nallow = [\"lib\", \"other\"]\nallow = [\"lib\"]\nunused_mut = \"deny\"\n",
+        )
+        .unwrap();
+        assert_eq!(m.lint_allow, vec!["lib".to_string(), "other".to_string()]);
+        assert_eq!(m.lint, vec![("unused_mut".to_string(), "deny".to_string(), 6)]);
+        let single = manifest("[package]\nname = \"app\"\n[lint]\nallow = \"lib\"\n");
+        assert!(single.unwrap_err().contains("`[lint] allow` must be an array"));
+        assert!(manifest("[package]\nname = \"app\"\n[lint]\nallow = [\"not an ident\"]\n").is_err());
+        assert!(manifest("[package]\nname = \"app\"\n[lint]\nallow = 3\n").is_err());
     }
 
     #[test]

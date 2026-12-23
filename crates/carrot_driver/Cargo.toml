@@ -34,6 +34,9 @@ clap.workspace = true
 miniz_oxide = "=0.9.1"
 crc32fast = "=1.5.6"
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 # Already pinned in the lockfile. Only the local Windows transport uses these Win32 APIs.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.60.2", features = [

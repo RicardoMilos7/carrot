@@ -25,6 +25,8 @@ fn parse_kind(s: str): EventKind {
         EventKind.Rename
     } else if s == "metadata" {
         EventKind.Metadata
+    } else if s == "rescan" {
+        EventKind.RescanRequired
     } else {
         EventKind.Other
     }
@@ -38,6 +40,7 @@ fn kind_name(k: EventKind): str {
         EventKind.Rename => "rename",
         EventKind.Metadata => "metadata",
         EventKind.Other => "other",
+        EventKind.RescanRequired => "rescan",
     }
 }
 

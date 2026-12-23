@@ -1,0 +1,299 @@
+//! The reflection model a custom lint sees (`spec/lint.md`, LN45-LN53).
+//!
+//! Import the types a script uses, for example `use std.lint.{LintDiagnostic, LintPackage}`, rather than importing
+//! the module name itself: a script exports `fn lint(...)`, and the module name `lint` would collide with it. The
+//! compiler builds a value of `LintPackage` for the package being linted and passes it to
+//! `fn lint(package: &LintPackage): List<LintDiagnostic>` in each `lints/<name>.ct` script.
+
+use fmt.{Debug, Formatter}
+
+/// A source location reported by a custom lint.
+///
+/// `line` and `column` are 1-based; `column` counts Unicode scalar values, and `length` is the number of
+/// Unicode scalar values in the span. `file` is the path the compiler displays for the source file.
+///
+/// ```
+/// use std.lint.LintSpan
+///
+/// let where_ = LintSpan {
+///     file: String.from("src/main.ct"),
+///     line: 3,
+///     column: 5,
+///     length: 4,
+/// }
+/// assert_eq(where_.line, 3)
+/// ```
+struct LintSpan : Clone, Eq, Debug {
+    file: String,
+    line: usize,
+    column: usize,
+    length: usize,
+}
+
+/// One field of a struct, tuple element, annotation, or variant payload.
+///
+/// ```
+/// use std.lint.{LintField, LintSpan}
+///
+/// let field = LintField {
+///     name: String.from("x"),
+///     type_name: String.from("i32"),
+///     is_public: true,
+///     doc: Option.None,
+///     span: LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 1 },
+/// }
+/// assert_eq(field.type_name, String.from("i32"))
+/// ```
+struct LintField : Clone, Eq, Debug {
+    name: String,
+    type_name: String,
+    is_public: bool,
+    doc: Option<String>,
+    span: LintSpan,
+}
+
+/// One variant of an enum, with its payload fields.
+///
+/// ```
+/// use std.lint.{LintSpan, LintVariant}
+///
+/// let variant = LintVariant {
+///     name: String.from("Dot"),
+///     arity: 0,
+///     is_tuple: false,
+///     doc: Option.None,
+///     fields: List<LintField>.new(),
+///     span: LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 3 },
+/// }
+/// assert_eq(variant.arity, 0)
+/// ```
+struct LintVariant : Clone, Eq, Debug {
+    name: String,
+    arity: usize,
+    is_tuple: bool,
+    doc: Option<String>,
+    fields: List<LintField>,
+    span: LintSpan,
+}
+
+/// One parameter of a function or method (the receiver is not listed).
+///
+/// ```
+/// use std.lint.{LintParam, LintSpan}
+///
+/// let param = LintParam {
+///     name: String.from("x"),
+///     type_name: String.from("i32"),
+///     has_default: false,
+///     span: LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 1 },
+/// }
+/// assert_eq(param.name, String.from("x"))
+/// ```
+struct LintParam : Clone, Eq, Debug {
+    name: String,
+    type_name: String,
+    has_default: bool,
+    span: LintSpan,
+}
+
+/// What a declaration in a module is.
+///
+/// ```
+/// use std.lint.LintItemKind
+///
+/// assert(LintItemKind.Function != LintItemKind.Struct)
+/// ```
+enum LintItemKind : Copy, Clone, Eq, Debug {
+    Function,
+    Method,
+    ExtensionMethod,
+    Struct,
+    Enum,
+    Interface,
+    TypeAlias,
+    Constant,
+    Static,
+    ExternFunction,
+    Annotation,
+}
+
+/// A kind of `unsafe` site reported in `LintPackage.unsafe_sites`.
+///
+/// ```
+/// use std.lint.LintUnsafeKind
+///
+/// assert(LintUnsafeKind.Function != LintUnsafeKind.Block)
+/// ```
+enum LintUnsafeKind : Copy, Clone, Eq, Debug {
+    Function,
+    Method,
+    ExtensionMethod,
+    Impl,
+    Block,
+    Static,
+}
+
+/// An `unsafe` site of the package: an `unsafe fn`, `unsafe` method, `unsafe` impl, `unsafe { ... }`
+/// block, or `static mut` declaration.
+///
+/// ```
+/// use std.lint.{LintSpan, LintUnsafeKind, LintUnsafeSite}
+///
+/// let site = LintUnsafeSite {
+///     kind: LintUnsafeKind.Block,
+///     module: String.from("main"),
+///     item: String.from("read_ptr"),
+///     span: LintSpan { file: String.from("src/main.ct"), line: 4, column: 5, length: 6 },
+/// }
+/// assert_eq(site.kind, LintUnsafeKind.Block)
+/// ```
+struct LintUnsafeSite : Clone, Eq, Debug {
+    kind: LintUnsafeKind,
+    module: String,
+    item: String,
+    span: LintSpan,
+}
+
+/// One declaration of a module, as a custom lint sees it.
+///
+/// `module` is the dotted module path (`"main"`, `"ffi"`, `"geometry.shapes"`). Methods and
+/// extension methods carry their receiver in `owner`; interface methods have `owner` set to the
+/// interface. `fields`, `variants`, and `params` are empty where a kind has none. `type_name` is
+/// the written type of a constant, static, or type alias; `return_type` is the written result
+/// type of a function or method, if any. `doc` is the text of the `///` comment attached to the
+/// declaration, if any.
+///
+/// ```
+/// use std.lint.{LintItem, LintItemKind, LintSpan}
+///
+/// let item = LintItem {
+///     kind: LintItemKind.Struct,
+///     name: String.from("Point"),
+///     owner: Option.None,
+///     module: String.from("main"),
+///     is_public: true,
+///     is_unsafe: false,
+///     doc: Option.Some(String.from("A point.")),
+///     span: LintSpan { file: String.from("src/main.ct"), line: 2, column: 8, length: 5 },
+///     fields: List<LintField>.new(),
+///     variants: List<LintVariant>.new(),
+///     params: List<LintParam>.new(),
+///     type_name: Option.None,
+///     return_type: Option.None,
+/// }
+/// assert(item.is_public)
+/// ```
+struct LintItem : Clone, Eq, Debug {
+    kind: LintItemKind,
+    name: String,
+    owner: Option<String>,
+    module: String,
+    is_public: bool,
+    is_unsafe: bool,
+    doc: Option<String>,
+    span: LintSpan,
+    fields: List<LintField>,
+    variants: List<LintVariant>,
+    params: List<LintParam>,
+    type_name: Option<String>,
+    return_type: Option<String>,
+}
+
+/// One source module of the package being linted.
+///
+/// `path` is the dotted module path relative to the package's `src/` (`"main"`, `"lib"`,
+/// `"ffi"`, `"geometry.shapes"`). `file` is the source path, and `doc` is the module's `//!` or
+/// leading header comment, if any.
+///
+/// ```
+/// use std.lint.LintModule
+///
+/// let module = LintModule {
+///     path: String.from("ffi"),
+///     file: String.from("src/ffi.ct"),
+///     doc: Option.None,
+///     items: List<LintItem>.new(),
+/// }
+/// assert_eq(module.path, String.from("ffi"))
+/// ```
+struct LintModule : Clone, Eq, Debug {
+    path: String,
+    file: String,
+    doc: Option<String>,
+    items: List<LintItem>,
+}
+
+/// The package a custom lint runs over.
+///
+/// `name` is the manifest's package name, `root_module` is the root module's dotted path, and
+/// `unsafe_sites` lists every `unsafe` boundary of the package in source order.
+///
+/// ```
+/// use std.lint.LintPackage
+///
+/// let package = LintPackage {
+///     name: String.from("app"),
+///     root_module: String.from("main"),
+///     modules: List<LintModule>.new(),
+///     unsafe_sites: List<LintUnsafeSite>.new(),
+/// }
+/// assert_eq(package.name, String.from("app"))
+/// ```
+struct LintPackage : Clone, Eq, Debug {
+    name: String,
+    root_module: String,
+    modules: List<LintModule>,
+    unsafe_sites: List<LintUnsafeSite>,
+}
+
+/// One finding a custom lint reports. The compiler attaches the lint's own name, level, and
+/// suppression handling when it turns this into a diagnostic.
+///
+/// ```
+/// use std.lint.{LintDiagnostic, LintSpan}
+///
+/// let finding = LintDiagnostic.new(
+///     LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 5 },
+///     "public struct `Point` has no doc comment",
+/// )
+/// assert_eq(finding.notes.len(), 0)
+/// ```
+struct LintDiagnostic : Clone, Eq, Debug {
+    span: LintSpan,
+    message: String,
+    notes: List<String>,
+}
+
+LintDiagnostic {
+    /// A finding at `span` with `message`.
+    ///
+    /// ```
+    /// use std.lint.{LintDiagnostic, LintSpan}
+    ///
+    /// let d = LintDiagnostic.new(
+    ///     LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 1 },
+    ///     "problem",
+    /// )
+    /// assert_eq(d.message, String.from("problem"))
+    /// ```
+    fn new(span: LintSpan, message: str): LintDiagnostic {
+        LintDiagnostic { span: span, message: String.from(message), notes: List<String>.new() }
+    }
+
+    /// Adds a free-standing note to this finding.
+    ///
+    /// ```
+    /// use std.lint.{LintDiagnostic, LintSpan}
+    ///
+    /// let d = LintDiagnostic.new(
+    ///     LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 1 },
+    ///     "problem",
+    /// ).note("write a `///` comment")
+    /// assert_eq(d.notes.len(), 1)
+    /// ```
+    fn note(self, note: str): LintDiagnostic {
+        let mut d = self
+        d.notes.push(String.from(note))
+        d
+    }
+}

@@ -41,6 +41,10 @@ explicit arenas and custom allocators keep their contracts. See the
 - **Numbers and parsing.** Integer and float functions, checked and wrapping arithmetic, and `parse` on each numeric type.
   Parsing returns a `Result`.
 - **Characters.** Classification and conversion of `char` values.
+- **Reflection.** `std.reflect` gives type metadata for compile-time reflection; `std.lint` is the typed declaration
+  reflection model a package's `lints/<name>.ct` script reads to report custom lint diagnostics. See
+  [custom lints](/guide/style-guide/#custom-lints) and
+  [`spec/stdlib.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/stdlib.md#custom-lints-stdlint).
 - **Operators.** Operator interfaces that a user type can implement; see
   [generics and interfaces](/guide/generics-and-interfaces/).
 - **Conversions.** `From`, `Into`, `TryFrom`, and the rules for `as` between numeric types.
@@ -292,7 +296,7 @@ standard input; `password` turns terminal echo off and restores it before return
 ## Official packages
 
 Some libraries ship with the compiler. A `use` line loads one, with no entry in `carrot.toml`: `use json`. The official
-packages are `json`, `bincode`, `toml`, `csv`, `yaml`, `xml`, `ini`, `dotenv`, `charset`, `config`, `datetime`, `log`, `metrics`, `msgpack`, `cbor`, `protobuf`, `http`, `proxy`, `tls`, `websocket`, `url`, `mime`, `checksum`, `console`, `jwt`, `oauth`, `semver`, `diff`, `dns`, `regex`, `parser`, `crypto`, `x509`, `args`, `math`, `bignum`, `rand`, `uuid`, `watch`, `collections`, `compress`, `archive`, `tempfile`, `mmap`, `filelock`, `kv`, `html`, `markdown`, `template`, `images`, `graphics`, `audio`, `tui`, `window`, `subprocess`, platform bindings (`linux`, `macos`, `windows`), and the database packages `db`, `sqlite`, `postgres`, `mysql`, `mssql`, `redis`, and `mongodb`. Their specifications are in the repository:
+packages are `json`, `bincode`, `toml`, `csv`, `yaml`, `xml`, `ini`, `dotenv`, `charset`, `config`, `datetime`, `log`, `metrics`, `msgpack`, `cbor`, `protobuf`, `http`, `proxy`, `tls`, `websocket`, `url`, `mime`, `checksum`, `console`, `jwt`, `oauth`, `semver`, `diff`, `dns`, `regex`, `parser`, `crypto`, `x509`, `args`, `math`, `bignum`, `rand`, `uuid`, `watch`, `collections`, `compress`, `archive`, `tempfile`, `appdirs`, `mmap`, `filelock`, `kv`, `html`, `markdown`, `template`, `images`, `graphics`, `audio`, `tui`, `window`, `subprocess`, platform bindings (`linux`, `macos`, `windows`), and the database packages `db`, `sqlite`, `postgres`, `mysql`, `mssql`, `redis`, and `mongodb`. Their specifications are in the repository:
 [packages](https://github.com/RicardoMilos7/carrot/blob/main/spec/packages.md),
 [http](https://github.com/RicardoMilos7/carrot/blob/main/spec/http-client.md),
 [crypto](https://github.com/RicardoMilos7/carrot/blob/main/spec/crypto.md),
@@ -303,6 +307,7 @@ packages are `json`, `bincode`, `toml`, `csv`, `yaml`, `xml`, `ini`, `dotenv`, `
 [compress](https://github.com/RicardoMilos7/carrot/blob/main/spec/compress.md),
 [archive](https://github.com/RicardoMilos7/carrot/blob/main/spec/archive.md),
 [tempfile](https://github.com/RicardoMilos7/carrot/blob/main/spec/tempfile.md),
+[appdirs](https://github.com/RicardoMilos7/carrot/blob/main/spec/appdirs.md),
 [mmap](https://github.com/RicardoMilos7/carrot/blob/main/spec/mmap.md),
 [filelock](https://github.com/RicardoMilos7/carrot/blob/main/spec/filelock.md),
 [kv](https://github.com/RicardoMilos7/carrot/blob/main/spec/kv.md),
@@ -314,6 +319,7 @@ packages are `json`, `bincode`, `toml`, `csv`, `yaml`, `xml`, `ini`, `dotenv`, `
 [checksum](https://github.com/RicardoMilos7/carrot/blob/main/spec/checksum.md),
 [console](https://github.com/RicardoMilos7/carrot/blob/main/spec/console.md),
 [semver](https://github.com/RicardoMilos7/carrot/blob/main/spec/semver.md),
+[watch](https://github.com/RicardoMilos7/carrot/blob/main/spec/watch-package.md),
 [diff](https://github.com/RicardoMilos7/carrot/blob/main/spec/diff.md),
 [dns](https://github.com/RicardoMilos7/carrot/blob/main/spec/dns.md),
 [jwt](https://github.com/RicardoMilos7/carrot/blob/main/spec/jwt.md),
@@ -386,6 +392,11 @@ fn main() {
     println("total {}", total)
 }
 ```
+
+`csv.from_str_par` and `csv.to_string_par` (and their `_with` variants) are opt-in parallel batch helpers for tables
+already in memory. They return the same records, order, and complete serial errors (line, column, record index, and
+field path) as `from_str` and `to_string`, including multiline quoted fields, UTF-8, blank lines, all three line
+endings, and custom delimiters.
 
 The package README has the full rules: [csv](https://github.com/RicardoMilos7/carrot/blob/main/packages/csv/README.md).
 

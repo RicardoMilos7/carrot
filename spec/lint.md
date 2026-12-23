@@ -313,6 +313,110 @@ Tests: every `fix/` and `fix_packages/` fixture (dry run leaves the file unchang
 writes the golden file; a second `--fix` finds nothing), the all-or-nothing check in `check_lint.py`, the `fix.rs` unit
 tests.
 
+## User-defined lints
+
+A package can add its own lints written in Carrot (issue #782). They read the checked package through the typed
+reflection model in `std.lint`, are configured and suppressed like built-in lints, and are compiled and run by
+`carrot lint` separately from the built-in passes and their cache.
+
+**LN45. Declaration syntax.** A package declares one lint per `.ct` file directly under `lints/` next to its
+`carrot.toml`: `lints/<name>.ct` is the lint `<name>`. The file stem must be a Carrot identifier and must not name a
+built-in lint (`unused_mut`, `missing_docs`, ...), `all`, `warnings`, `unknown_lint`, or `L0000`. The name of an entry
+package's lint is `<name>`; the name of a dependency's lint is `<package>.<name>`, and the same final name cannot be
+declared twice. A lint file is not a module of the package: it is a standalone Carrot script with the standard
+library and official packages, no imports of the package or its dependencies, and no `main`. It exports
+`fn lint(package: &LintPackage): List<LintDiagnostic>` (the types are imported from `std.lint`, for example
+`use std.lint.{LintDiagnostic, LintPackage}`). A one-file target has no `lints/` directory and no custom lints.
+Tests: `crates/carrot_driver/tests/custom_lints.rs`, `spec/stdlib.md` (`std.lint`).
+
+**LN46. What a custom lint sees.** The compiler builds one reflection model of the entry package from the program that
+passed the front end and passes it to each active script. `LintPackage` has the package's `name`, its `root_module`
+path, its `modules`, and its `unsafe_sites`; each `LintModule` has its dotted `path` relative to `src/`, its display
+`file`, its module `doc`, and its `items`. Each `LintItem` has:
+`kind` (`Function`, `Method`, `ExtensionMethod`, `Struct`, `Enum`, `Interface`, `TypeAlias`, `Constant`, `Static`,
+`ExternFunction`, `Annotation`), `name`, `owner` (the receiver for methods and extension methods, the interface for
+interface methods), `module`, `is_public`, `is_unsafe`, `doc` (the attached `///` text), `span` (the declared name),
+`fields`, `variants`, `params`, `type_name` (a constant, static, or alias), and `return_type`. Fields have `name`,
+`type_name`, `is_public`, `doc`, and `span`; variants have `name`, `arity`, `is_tuple`, `doc`, `fields`, and `span`;
+parameters have `name`, `type_name`, `has_default`, and `span`. The receiver is not listed as a parameter, and
+methods and extension methods are separate items in their module. Written declarations of the entry package are
+listed; generated code and test blocks are not, and `main` is an ordinary function. `unsafe_sites` lists every
+`unsafe fn`, `unsafe` method, `unsafe` extension method, `unsafe` impl, `unsafe { ... }` block, and `static mut`
+declaration of the written items, with its exact `span`, `kind`, `module`, and `item` name. Tests:
+`crates/carrot_driver/tests/custom_lints.rs` (`custom_lint_reports_unsafe_sites_outside_a_module`).
+
+**LN47. Typed, not syntax.** Types in the model are the checker's resolved types from the typed tree
+(`carrot_tir::Program`), not source spellings: a `type` alias is resolved to the type it names, and field, parameter,
+return, and constant types use the same display as `carrot_tir::Ty`. Tokens, expressions, statements, local
+variables, and raw syntax are not exposed; a body is summarized by its `unsafe_sites`. When a written declaration has
+no checked typed entry (for example an interface method without a body), its type text comes from the written type.
+The spans and documentation are the ones the compiler records for diagnostics and `carrot doc`. Tests:
+`crates/carrot_driver/tests/custom_lints.rs` (`custom_lint_sees_resolved_types_from_the_typed_tree`).
+
+**LN48. Trust and grants.** Running a lint script is arbitrary native code execution, like a build script
+([`build-scripts.md`](build-scripts.md), BS2, BS8), and it is not sandboxed. The entry package's own `lints/*.ct`
+scripts are trusted and run without a grant. A dependency's scripts run only when the entry package's manifest names
+that dependency in `[lint]`:
+
+```toml
+[lint]
+allow = ["rules"]
+```
+
+`allow` is an array of dependency package names, not a level; naming a dependency's lints is required even when that
+dependency is reached transitively, and an allowed dependency without lints is harmless. Without the grant the
+command exits with status 2 before any script runs and names the missing grant; a name in `allow` that is not a
+dependency in the build is also status 2 (naming the entry package itself is harmless). A dependency's manifest
+cannot grant itself or another package. All scripts lint the entry package; dependencies and the standard library
+are not linted. Tests: `crates/carrot_driver/tests/custom_lints.rs` (`dependency_lints_require_a_grant`),
+`crates/carrot_query/src/package.rs` (`lint_allow_grants_are_parsed_with_lint_levels`).
+
+**LN49. Levels.** A custom lint is a lint with its own name and default level `warn`. Its level comes from the same
+places as a built-in lint's (LN2-LN3): `[lint]` in `carrot.toml` by name (`public_docs = "deny"`), and `-A`, `-W`,
+`-D` (or `--allow`, `--warn`, `--deny`) on the command line; `all`, `warnings`, `--deny-warnings`, and `-D warnings`
+include the custom lints. An unknown name is still a manifest or command-line error. A custom lint at `allow` is not
+run at all: its script is not compiled or executed. Custom lints are not in `carrot lint --list` or
+`carrot lint --explain`, whose tables are the built-in registry (`L0000`-`L0027`). Tests:
+`crates/carrot_driver/tests/custom_lints.rs` (`custom_lint_reports_golden_diagnostic_and_honors_levels`),
+`crates/carrot_lint/src/registry.rs` (`custom_lints_have_levels_like_builtin_lints`).
+
+**LN50. Suppression comments.** `// lint: allow(<name>)`, `// lint: allow-file(<name>)`, `all`, and trailing
+suppression comments recognize custom lint names as well as built-in names (LN6-LN8), and so do `expect` comments,
+which are matched against built-in and custom findings together. A suppressed custom finding is
+not reported; a comment naming a custom lint does not also produce `L0000`. A custom lint can only report a span in a
+source file of the entry package using the exact `LintSpan` in the model. Tests:
+`crates/carrot_driver/tests/custom_lints.rs` (`custom_lint_reports_golden_diagnostic_and_honors_levels`).
+
+**LN51. Diagnostics.** Each `LintDiagnostic` has a primary `span` (`file`, 1-based `line` and `column` counted in
+Unicode scalar values, and `length` in scalar values), a `message`, and `notes`. The compiler resolves the span back
+to a byte span of the named package source file, gives the diagnostic the custom lint's configured level (warning
+for `warn`, error for `deny`), and reports it through the chosen diagnostic format. A custom lint has no registry
+code: its diagnostic's code is its own name (`warning[public_docs]`, `error[rules.no_main]`, JSON `"code"` equal to
+the name), has no online reference page, and offers no automatic fix. Findings of one lint are sorted by span and
+duplicates of the same lint and span are dropped; entries are reported in the same order as the built-in findings.
+The exit status is 1 when a custom lint at `deny` reports a finding or when a script fails, and is unchanged for
+warnings. Tests: `crates/carrot_driver/tests/custom_lints.rs` (golden diagnostic output, denied level, and the
+failure test).
+
+**LN52. Execution and failures.** Before the built-in findings are computed (or obtained from the built-in lint
+cache), the driver writes each active script into a private temporary package with a generated
+reflection module and driver, compiles it in the current profile, runs it with the entry package directory as
+`argv[1]` and a report path as `argv[2]` (also `CARROT_LINT_REPORT`, `CARROT_MANIFEST_DIR`, `CARROT_PROFILE`, and
+`CARROT`), and reads the structured report. `CARROT_INCREMENTAL=0` and the built-in findings cache never cache or
+skip custom lints: an active custom lint runs on every `carrot lint`, and `--fix` runs the active custom lints again
+after each fix round. A script that does not compile, cannot be run, writes an unreadable report, reports an invalid
+span or a file outside the package, or exits non-zero fails the command with exit status 1 and an error naming the
+lint; its stdout and stderr are forwarded to the command's stderr. A script whose own errors are reported by the
+compiler prints those diagnostics before the failure message. Tests: `crates/carrot_driver/tests/custom_lints.rs`
+(`custom_lint_failures_are_reported_and_exit_with_status_one`), `spec/lint.md` LN54 (custom lints are separate from
+the built-in cache).
+
+**LN53. Not a macro system.** User-defined lints are ordinary Carrot scripts operating on a reflection model; they
+cannot generate declarations, tokens, or code, and there is no syntax-tree or expression access (issue #1012). The
+command-line options and manifest parsing stay the same except for `[lint] allow`; editor integration of custom lint
+diagnostics is not part of this feature. Tests: the `tests/custom_lints.rs` cases above, the `std.lint` documentation
+checks, and `carrot_test_driver check_lint` for the built-in suite.
+
 ## Choices that are not obvious
 
 - **The linter does not run on a program with errors.** The checks it relies on (types, conventions, moves) are only
@@ -329,3 +433,25 @@ tests.
   `carrot_test_driver check_tests` and `docs/error-codes.md` do not know them; `docs/lints.md` is their registry.
 - **Not part of this issue.** Editor integration of the suggestions (the LSP) is stage 3 work of its own. `missing_docs`
   (L0017, LN33) came with `carrot doc` (issue #657); it shares the machinery here.
+
+**LN54. Incremental linting (issue #783).** `carrot lint` and `carrot lint --fix` use the front end's incremental memo
+(`spec/query.md`, QL13) and a lint cache beside it at `<target>/carrot/incremental/<name>-lint-<hash>.ctlints`, where
+the hash covers the lint options (feature selection, `--const-steps`, the debug assertion and overflow flags, and the
+target triple). The cache keeps, for each module of the entry package, a hash of its text, its root flag, the names it
+mentions and declares, and the raw findings of the built-in lints (`L0001`-`L0027`). A run re-lints only the modules
+that changed and the modules whose findings can depend on them: modules whose declarations they mention, modules whose
+`impl` blocks or extension methods mention one of their types, modules that mention one of their `priv` items
+(`dead_code` and `borrow_could_own`), and modules whose generic functions they call. The dirty set is the transitive
+closure over the union of the old and the new dependency graphs, so an added, removed, or renamed module, item, or
+variant cannot leave a stale finding behind, and cached spans are re-keyed to the current file ids so adding or removing
+a module does not move a diagnostic to another file. A changed header (compiler identity, lint levels, package edition,
+or any dependency's source text), a missing or damaged cache file, or `CARROT_INCREMENTAL=0` means no cache is used and
+the lints run in full; `CARROT_INCREMENTAL=0` also writes no cache. The cache stores built-in lint findings only;
+user-defined lints (`spec/lint.md`, LN45-LN53) are run separately and are never read from or written to it. A run that
+writes the cache writes it atomically after the findings are computed; an unwritable cache is not an error. The output
+(diagnostics, their order, exit status, `--fix` diffs, and the unknown-suppression diagnostics) must be identical to a
+run with no cache. `carrot_bench` has a `lint/std` benchmark case and a `std-lint` smoke budget for linting the standard
+library. Tests: `crates/carrot_driver/tests/lint_incremental.rs` (cache write and reuse, output parity with a full run,
+edited and added modules, dependency/type/declaration changes including a changed path dependency, reverse `dead_code`
+and `borrow_could_own` dependencies, damaged caches, level changes, compile errors, and `--fix --dry-run`) and the cache
+unit tests in `crates/carrot_lint/src/cache.rs`.

@@ -589,9 +589,10 @@ verified against the replaced source. Tests: `crates/carrot_pkg/src/source.rs`,
 all git dependencies within their manifest requirements and updates `carrot.lock`. Updating a single package preserves
 every other package's pinned commit. Tests: `crates/carrot_driver/tests/build_tool_pkgs.rs`.
 
-**PKG45. `carrot tree`.** `carrot tree [<dir>] [--depth <n>] [--duplicates] [--invert <pkg>] [--edges <normal|dev|all>]`
-prints the resolved dependency graph as a tree, deduplicating repeated subtrees with `(*)`. Tests:
-`crates/carrot_driver/tests/build_tool_pkgs.rs`.
+**PKG45. `carrot tree`.** `carrot tree [<dir>] [--depth <n>] [--duplicates] [--invert <pkg>] [--edges <normal|dev|all>] [--format <text|dot>]`
+prints the resolved dependency graph. The default `--format text` is the terminal tree, deduplicating repeated subtrees with `(*)`. `--format dot` renders deterministic Graphviz DOT without invoking or requiring Graphviz at runtime; an unknown `--format` value is a usage error (exit 2), and `--duplicates` with `--format dot` is a usage error (exit 2).
+
+In DOT output, node IDs are stable and distinguish duplicate package names, versions, and sources: `name@version (source)` (or `name (source)` without a version), where a path source is written relative to the entry package with `/` separators (`.` for the entry package, `../lib` outside it), an official source is `official`, and a git source is `git <url>#<full-commit>` plus ` (subdir <dir>)` when a subdirectory is selected. Node labels are `name vversion\nsource`. Every DOT string is double-quoted with `\`, `"`, newline, carriage return, and tab escaped; Unicode is preserved as UTF-8. Nodes are sorted by ID and edges by `(from, to, kind)`. A normal edge is labelled `label="normal"`; a dev edge is labelled `label="dev", style=dashed`, preserving its kind. `--edges` filters the graph before rendering: `normal` keeps normal edges, `dev` keeps only the entry package's dev edges, and `all` keeps both. `--invert <pkg>` accepts a stable ID or package name and keeps that package (or every same-named package) with its transitive dependents, reversing every arrow while preserving its kind. `--depth <n>` limits DOT nodes to those within `n` edges of the root (or inverted target); an empty graph renders `digraph dependencies {\n}\n`. Tests: `crates/carrot_pkg/src/tree.rs` (diamond ordering, duplicate names/versions/sources, quote/Unicode escaping, dev edges, empty graph) and `crates/carrot_driver/tests/build_tool_pkgs.rs` (`issue_1817_tree_dot_export`).
 
 **PKG46. `carrot metadata`.** `carrot metadata [<dir>] [--format-version 1] [--no-deps]` emits machine-readable JSON
 describing `workspace_root`, `target_directory`, `workspace_members`, `packages` (targets, features, dependencies), and
@@ -629,9 +630,10 @@ a value of the wrong type is an error naming the manifest line, with the closest
 `repository`, `homepage`, and `readme` are quoted strings, the rest arrays of quoted strings. `[build]` has only
 `allow`, `[fmt]` only `exclude`, `[test]` only `tags`, `exclude-tags`, `parallel`, and `jobs`, `[rust]` only
 `toolchain`, `[link]` only `libs` (PKG34), `[workspace]` only `members`, `exclude`, and `default-members`, and
-`[[bin]]` only `name` and `path`. The tables whose keys are names in their own right — `[dependencies]` and its
-kin, `[features]`, `[lint]`, `[lib]`, and `[rust.crates]` — stay open in their keys and are validated for those
-keys by their own rules, as before; a dependency table's *value* keys are closed (PKG2, PKG25). `[workspace.package]`
+`[[bin]]` only `name` and `path`. The tables whose keys are names in their own right - `[dependencies]` and its
+kin, `[features]`, `[lint]`, `[lib]`, and `[rust.crates]` - stay open in their keys and are validated for those
+keys by their own rules, as before; `[lint]` reserves `allow = ["<dependency>", ...]` for custom-lint grants
+(`spec/lint.md`, LN48), and a dependency table's *value* keys are closed (PKG2, PKG25). `[workspace.package]`
 may hold only the four inheritable keys (WS15). A value may span lines when its brackets are open (an array or
 inline table over several lines is one logical line, reported at its first line); comments run to the end of a
 line outside a string. Top-level dotted keys other than `name.workspace = true` are not part of the subset.

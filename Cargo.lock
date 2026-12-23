@@ -62,6 +62,7 @@ dependencies = [
  "carrot_ctlib",
  "carrot_diag",
  "carrot_fmt",
+ "carrot_lint",
  "carrot_query",
  "carrot_sema",
  "carrot_syntax",
@@ -158,6 +159,7 @@ dependencies = [
  "carrot_tir",
  "clap",
  "crc32fast",
+ "libc",
  "miniz_oxide",
  "windows-sys 0.60.2",
 ]
@@ -205,6 +207,8 @@ name = "carrot_lint"
 version = "0.11.0"
 dependencies = [
  "carrot_diag",
+ "carrot_sema",
+ "carrot_sha256",
  "carrot_syntax",
  "carrot_tir",
 ]

@@ -76,7 +76,10 @@ incremental `StreamReader` over a `Read`). Those choices belong to the format pa
 reported as a `DeError` when a value cannot be written. The in-memory CSV reader and writer may both opt in to
 `use_blank_single_nulls()`: a blank one-column record represents null
 and a quoted empty field represents empty text. The default dialect and
-the streaming reader still skip blank records.
+the streaming reader still skip blank records. The CSV package's opt-in
+parallel batch helpers (`to_string_par`, `from_str_par` and their `_with`
+forms) preserve serial output, record order, and every serial `DeError`'s
+line, column, record index, and field path.
 
 ## SER3. The two sides
 

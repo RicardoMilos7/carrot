@@ -44,6 +44,22 @@ Development, release, and test builds for the same target reuse the checked libr
 features are unchanged. Switching to `--release` still compiles optimized library code, but does not check the
 libraries again. Release builds still omit error trace frames.
 
+### Watching for changes
+
+`carrot watch [check|build|test|run] <target>` reruns a command when a watched source changes; `--watch` on `check`,
+`build`, `test`, or `run` does the same, and `--no-clear` keeps the screen between runs. `carrot watch run` starts the
+built program with the arguments after `--` and restarts it on a change.
+
+The launched program and the helpers it starts are an owned process tree (a process group on Unix, a job object on
+Windows). On a change or Ctrl-C, Carrot stops the whole tree with a bounded graceful request and then a forced stop
+before building or exiting, so a worker helper does not keep a port or file open across restarts. Carrot signals only
+that owned tree. A helper that deliberately detaches from it (a new Unix session or process group, or an allowed
+Windows job breakaway) is outside the managed tree and may survive a restart. Ctrl-C exits with the status of the
+last run. After a manifest or workspace edit, the watcher refreshes the transitive path-dependency roots, watching
+new and retargeted dependencies and retiring removed ones, and keeps the previous roots while a manifest is
+temporarily invalid. See the
+[watch specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/watch.md) for the exact rules.
+
 ### Experimental development backend
 
 On native Linux, a compiler built with `cargo build -p carrot_driver --features cranelift` can opt in
@@ -197,6 +213,19 @@ $ carrot test . --changed
 | `ssr` | Structural search and replace: match a pattern written as Carrot code across a package. |
 | `refactor` | Extract a function, inline one, change a signature, or move an item. |
 
+`carrot fmt` replaces a changed file atomically where the platform supports it: it writes the formatted text to a
+staging file beside the destination, preserves the file's permissions, and renames the staging file over the original.
+Before publishing, it checks that the file still contains the text it formatted; if a newer save changed it,
+`carrot fmt` reports an error and leaves the newer content alone instead of overwriting it. This check is best-effort:
+`carrot fmt` does not lock files, so a save that lands in the small window between the check and the rename can still
+be lost. Symlinks are followed, so the link's target is replaced and the link stays in place. A failed write or
+replacement is reported with exit status 2 and leaves the original file untouched. `--check` and `--diff` remain
+read-only and never create a staging file.
+
+A package can declare its own lints in `lints/<name>.ct`; `carrot lint` runs them over the typed reflection model
+from `std.lint` with the same levels and suppressions as the built-in lints. See the style guide's
+[custom lints](/guide/style-guide/#custom-lints) section and the specification.
+
 ## Packages and dependencies
 
 | Command | What it does |
@@ -207,7 +236,7 @@ $ carrot test . --changed
 | `remove` | Remove a dependency's line from `carrot.toml` and update `carrot.lock`, for example `carrot remove geo`. |
 | `vendor` | Copy the git dependencies into `vendor/` for offline builds. |
 | `update` | Update one or all dependencies in `carrot.lock` within their requirements. |
-| `tree` | Print the dependency tree of a package (`--depth`, `--duplicates`, `--invert`, `--edges`). |
+| `tree` | Print the dependency tree of a package (`--depth`, `--duplicates`, `--invert`, `--edges`, `--format <text|dot>`); `--format dot` writes deterministic Graphviz DOT with stable package IDs and keeps normal/dev edge kinds. |
 | `metadata` | Emit machine-readable JSON metadata (`--format-version 1`, `--no-deps`) for editors and tooling. |
 | `login` | Save a registry authentication token in `<CARROT_HOME>/credentials.toml`. |
 | `logout` | Remove a saved registry token, or all saved tokens. |
@@ -294,6 +323,12 @@ complex declarations, dynamic dispatch or borrowed return values are checked aga
 
 `carrot build -v` shows how many function bodies were checked and how many were kept. `carrot clean` removes the kept
 files, and `CARROT_INCREMENTAL=0` turns them off for one command.
+
+`carrot lint` and `carrot lint --fix` use the same incremental memo and keep the built-in lints' findings in
+`target/carrot/incremental/*.ctlints`. A lint after an edit re-lints only the modules that changed and the modules
+whose findings can depend on them (imports, types, `priv` items, and generic calls); its output is identical to a
+full lint. A changed dependency, lint level, or package edition, a damaged cache, or `CARROT_INCREMENTAL=0` runs the
+full lint again; `CARROT_INCREMENTAL=0` reads and writes neither cache.
 
 `carrot check -v` shows how many built-in `Debug`, `Serialize` and `Deserialize` implementations
 were parsed or replayed when a file needed a fresh parse. A changed field or serialization setting

@@ -9,7 +9,7 @@
 //! The lexer drops comments, so they are read from the gaps between tokens: a gap holds only whitespace and
 //! comments, and a `//` inside a string is part of a token and never seen.
 
-use crate::registry::Lint;
+use crate::registry::{Config, Lint};
 use crate::walk::{Visit, for_each_fn, item_span, walk_block, walk_expr};
 use carrot_diag::{Diagnostics, FileId, Span};
 use carrot_syntax::ast::*;
@@ -17,7 +17,7 @@ use carrot_syntax::ast::*;
 /// One suppression or expectation: the lints it names (`all` means every lint), the byte range it covers,
 /// and optional expectation metadata (`is_expect`, `reason`, `until`, fulfillment tracking; issue #1911).
 struct Rule {
-    lints: Vec<Lint>,
+    lints: Vec<String>,
     all: bool,
     lo: u32,
     hi: u32,
@@ -38,12 +38,17 @@ pub struct Suppressions {
 
 impl Suppressions {
     /// Whether a diagnostic of `lint` whose primary span is `span` is suppressed or fulfilled by an `expect`.
-    /// Records fulfillment on any matching `expect` rule (innermost matching rule first for nested scopes).
     pub fn covers(&mut self, lint: Lint, span: Span) -> bool {
+        self.covers_name(lint.name(), span)
+    }
+
+    /// [`Self::covers`] by name, for a built-in or a custom lint. Records fulfillment on the matching `expect`
+    /// rule (innermost matching rule first for nested scopes).
+    pub fn covers_name(&mut self, name: &str, span: Span) -> bool {
         let mut best_idx: Option<usize> = None;
         let mut best_len: u32 = u32::MAX;
         for (i, r) in self.rules.iter().enumerate() {
-            let matches_lint = r.all || r.lints.contains(&lint);
+            let matches_lint = r.all || r.lints.iter().any(|l| l == name);
             let in_range = span.lo >= r.lo && span.lo < r.hi.max(r.lo + 1);
             if matches_lint && in_range {
                 let len = r.hi.saturating_sub(r.lo);
@@ -56,7 +61,7 @@ impl Suppressions {
         if let Some(idx) = best_idx {
             let r = &mut self.rules[idx];
             r.matched_any = true;
-            if let Some(pos) = r.lints.iter().position(|l| *l == lint) {
+            if let Some(pos) = r.lints.iter().position(|l| l == name) {
                 r.matched[pos] = true;
             }
             return true;
@@ -101,17 +106,14 @@ impl Suppressions {
                         let d = diags.warning(
                             UNFULFILLED_EXPECT_CODE,
                             r.comment_span,
-                            format!(
-                                "unfulfilled lint expectation for `{}`: lint was not emitted{reason_suffix}",
-                                lint.name()
-                            ),
+                            format!("unfulfilled lint expectation for `{}`: lint was not emitted{reason_suffix}", lint),
                         );
                         if r.lints.len() == 1 {
                             d.suggest_safe(r.comment_span, "remove stale lint expectation", "");
                         } else {
                             d.help(format!(
                                 "remove `{}` from this expectation while keeping the reason for remaining lints",
-                                lint.name()
+                                lint
                             ));
                         }
                     }
@@ -152,7 +154,20 @@ struct Comment {
 }
 
 /// Reads the suppressions of `file`. Names that are not lints become warnings in `problems`.
+#[cfg(test)]
 pub fn read(file: FileId, text: &str, ast: &File, problems: &mut Diagnostics) -> Suppressions {
+    let config = Config::default();
+    read_with_config(file, text, ast, &config, problems)
+}
+
+/// Reads the suppressions of `file`, accepting the custom lints declared in `config` as known names.
+pub fn read_with_config(
+    file: FileId,
+    text: &str,
+    ast: &File,
+    config: &Config,
+    problems: &mut Diagnostics,
+) -> Suppressions {
     let mut scratch = Diagnostics::default();
     let lexed = carrot_syntax::lexer::lex(file, text, &mut scratch);
     let mut comments = Vec::new();
@@ -179,7 +194,9 @@ pub fn read(file: FileId, text: &str, ast: &File, problems: &mut Diagnostics) ->
             if name == "all" {
                 all = true;
             } else if let Some(lint) = Lint::from_name(name) {
-                lints.push(lint);
+                lints.push(lint.name().to_string());
+            } else if config.is_custom(name) {
+                lints.push(name.clone());
             } else {
                 problems.warning(
                     UNKNOWN_LINT_CODE,

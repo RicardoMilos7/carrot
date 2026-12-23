@@ -137,11 +137,13 @@ impl fmt::Display for Lint {
 #[derive(Clone, Debug)]
 pub struct Config {
     levels: Vec<Level>,
+    /// Custom lints declared by the package's `lints/` scripts, in declaration order, with their levels.
+    custom: Vec<(String, Level)>,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { levels: Lint::ALL.iter().map(|l| l.default_level()).collect() }
+        Config { levels: Lint::ALL.iter().map(|l| l.default_level()).collect(), custom: Vec::new() }
     }
 }
 
@@ -150,20 +152,55 @@ impl Config {
         self.levels[lint as usize]
     }
 
+    /// Declares a custom lint name; its default level is `warn` like most built-in lints.
+    pub fn declare_custom(&mut self, name: &str) -> Result<(), String> {
+        if Lint::from_name(name).is_some()
+            || matches!(name, "all" | "warnings" | "unknown_lint")
+            || name == crate::suppress::UNKNOWN_LINT_CODE.0
+        {
+            return Err(format!("`{name}` is not available as a custom lint name"));
+        }
+        if !self.custom.iter().any(|(existing, _)| existing == name) {
+            self.custom.push((name.to_string(), Level::Warn));
+        }
+        Ok(())
+    }
+
+    /// The level of a custom lint by exact name.
+    pub fn custom_level(&self, name: &str) -> Option<Level> {
+        self.custom.iter().find(|(existing, _)| existing == name).map(|(_, level)| *level)
+    }
+
+    /// Whether `name` was declared as a custom lint.
+    pub fn is_custom(&self, name: &str) -> bool {
+        self.custom.iter().any(|(existing, _)| existing == name)
+    }
+
     /// Sets the level of the lint called `name`. `all` names every lint. `warnings` names the lints that are
     /// currently at `warn`, so `-D warnings` makes every warning an error without touching the allowed lints.
     pub fn set(&mut self, name: &str, level: Level) -> Result<(), String> {
         match name {
-            "all" => self.levels.iter_mut().for_each(|l| *l = level),
+            "all" => {
+                self.levels.iter_mut().for_each(|l| *l = level);
+                self.custom.iter_mut().for_each(|(_, l)| *l = level);
+            }
             "warnings" => {
                 for l in self.levels.iter_mut().filter(|l| **l == Level::Warn) {
                     *l = level;
                 }
+                for (_, l) in self.custom.iter_mut().filter(|(_, l)| *l == Level::Warn) {
+                    *l = level;
+                }
             }
-            _ => match Lint::from_name(name).or_else(|| Lint::from_code(&name.to_ascii_uppercase())) {
-                Some(lint) => self.levels[lint as usize] = level,
-                None => return Err(unknown_lint(name)),
-            },
+            _ => {
+                if let Some(lint) = Lint::from_name(name).or_else(|| Lint::from_code(&name.to_ascii_uppercase())) {
+                    self.levels[lint as usize] = level;
+                } else if let Some((_, custom)) = self.custom.iter_mut().find(|(existing, _)| existing == name) {
+                    *custom = level;
+                } else {
+                    return Err(unknown_lint(name, &self.custom));
+                }
+            }
         }
         Ok(())
     }
@@ -180,10 +217,14 @@ impl Config {
     }
 }
 
-fn unknown_lint(name: &str) -> String {
-    let near = Lint::ALL.iter().find(|l| l.name().contains(name) || name.contains(l.name()));
+fn unknown_lint(name: &str, custom: &[(String, Level)]) -> String {
+    let near = Lint::ALL
+        .iter()
+        .map(|l| l.name())
+        .chain(custom.iter().map(|(n, _)| n.as_str()))
+        .find(|l| l.contains(name) || name.contains(l));
     match near {
-        Some(l) if !name.is_empty() => format!("unknown lint `{name}` (did you mean `{}`?)", l.name()),
+        Some(l) if !name.is_empty() => format!("unknown lint `{name}` (did you mean `{l}`?)"),
         _ => format!("unknown lint `{name}` (`carrot lint --list` shows every lint)"),
     }
 }
@@ -227,5 +268,23 @@ mod tests {
         assert!(config.set_from_manifest("unused_mut", "loud").is_err());
         assert!(config.set_from_manifest("warnings", "deny").is_err());
         assert!(config.set_from_manifest("unused", "deny").unwrap_err().contains("did you mean"));
+    }
+
+    #[test]
+    fn custom_lints_have_levels_like_builtin_lints() {
+        let mut config = Config::default();
+        assert!(config.declare_custom("public_docs").is_ok());
+        assert!(config.declare_custom("no_unsafe").is_ok());
+        assert_eq!(config.custom_level("public_docs"), Some(Level::Warn));
+        assert!(config.declare_custom("unused_mut").is_err(), "built-in names cannot be shadowed");
+        assert!(config.set("public_docs", Level::Deny).is_ok());
+        assert_eq!(config.custom_level("public_docs"), Some(Level::Deny));
+        assert!(config.set("warnings", Level::Deny).is_ok());
+        assert_eq!(config.custom_level("no_unsafe"), Some(Level::Deny));
+        assert!(config.set("all", Level::Allow).is_ok());
+        assert_eq!(config.custom_level("public_docs"), Some(Level::Allow));
+        assert!(config.set("no_such_custom", Level::Deny).is_err());
+        assert!(config.set_from_manifest("public_docs", "warn").is_ok());
+        assert_eq!(config.custom_level("public_docs"), Some(Level::Warn));
     }
 }

@@ -42,10 +42,39 @@ from your program's. Try `carrot run greet.ct -- --help` to see the generated he
   the screen.
 - [`tui`](/api/tui/index.html) — draw interactive terminal interfaces with layouts, styled text, widgets, charts, and
   an event loop. The [TUI guide](/packages/tui/) covers terminal setup and headless rendering.
-- [`config`](/api/config/index.html) — layer defaults, files, environment variables, and CLI flags into typed
+- [`config`](/api/config/index.html) - layer defaults, files, environment variables, and CLI flags into typed
   settings. It can report which source supplied a bad value.
 - [`dotenv`](/api/dotenv/index.html) — read `.env` files for a development environment or explicitly load their
   values into the process. Use `config` if you need more sources or typed precedence rules.
+- [`appdirs`](/api/appdirs/index.html) — resolve per-user config, data, and cache directories for a reverse-DNS
+  application ID, explicitly create the chosen directory, and atomically replace settings files. Radish uses the
+  same helpers; standalone CLIs and services can use them without a UI dependency.
+
+## Store per-user settings safely
+
+[`appdirs`](/api/appdirs/index.html) keeps path resolution separate from filesystem changes. `storage_dir` and
+`preferences_dir` only compute a path; `create_storage_dir` creates it explicitly, and `save_atomic` replaces one
+file through a synced temporary file in the same directory. `resolve_storage` takes explicit platform inputs for
+tests, and the path rules follow XDG on Linux, `Library` on macOS, and AppData on Windows.
+
+```carrot
+use appdirs.{StorageKind, load_settings_text, resolve_storage, save_atomic}
+use std.target.Os
+use tempfile.TempDir
+
+fn main() {
+    let path = resolve_storage(Os.Linux, StorageKind.Cache, "org.example.notes", "/xdg", "/home/ada").unwrap()
+    assert_eq(path.as_str(), "/xdg/org.example.notes")
+
+    let dir = TempDir.new().unwrap()
+    let target = dir.join("settings.toml")
+    save_atomic(target.as_str(), "show_hints = true\n".as_bytes()).unwrap()
+    assert_eq(load_settings_text(target.as_str()).unwrap().unwrap().as_str(), "show_hints = true\n")
+}
+```
+
+The [appdirs specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/appdirs.md) lists the platform
+roots, identifier rules, and atomic-rename guarantees. The package README covers the complete API.
 
 ## Processes and files
 
@@ -59,8 +88,45 @@ from your program's. Try `carrot run greet.ct -- --help` to see the generated he
   separate buffer first. Mind file lifetimes and concurrent modifications.
 - [`kv`](/api/kv/index.html) - keep durable ordered key-value state or small typed tables in a single crash-safe
   file without a database server. See the [embedded key-value guide](#embedded-key-value-storage) below.
-- [`watch`](/api/watch/index.html) — receive filesystem change events for reloaders, development tools, and
+- [`watch`](/api/watch/index.html) - receive filesystem change events for reloaders, development tools, and
   folder monitors.
+
+## Watch files
+
+[`watch`](/api/watch/index.html) delivers filesystem changes as `Event` values on a channel. A bounded channel
+(`Config.with_channel_capacity`) applies backpressure while preserving order, and `Config.with_debounce` coalesces
+rapid edits. If a backend loses notifications, it discards stale rename and debounce state and sends
+`EventKind.RescanRequired`; rebuild the affected tree by scanning `event.path` (or every watched root when the path is
+empty). `Watcher.close()` closes the event channel without waiting for a receiver: events already queued remain
+receivable, pending events are discarded, and closing again or dropping the watcher is safe.
+
+```carrot
+use std.channel.TryRecv
+use std.time.Duration
+use watch.{Backend, Config, EventKind, WatchMode, Watcher}
+
+fn main() {
+    let mut watcher = Watcher
+        .with_config(Config.default().with_backend(Backend.Poll).with_debounce(Duration.from_millis(50)))
+        .unwrap()
+    watcher.watch(".", WatchMode.Recursive).unwrap()
+    let events = watcher.events()
+    match events.recv_timeout(Duration.from_millis(10)) {
+        TryRecv.Value(event) => {
+            match event.kind {
+                EventKind.RescanRequired => println("rescan {}", event.path),
+                EventKind.Create => println("created {}", event.path),
+                EventKind.Modify => println("modified {}", event.path),
+                EventKind.Remove => println("removed {}", event.path),
+                _ => {}
+            }
+        }
+        TryRecv.Empty => {}
+        TryRecv.Closed => {}
+    }
+    watcher.close()
+}
+```
 
 ## Embedded key-value storage
 

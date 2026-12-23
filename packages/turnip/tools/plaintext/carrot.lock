@@ -20,7 +20,7 @@ dependencies = []
 name = "config"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:379a8e0ec358dfece4a43ef60c926c36a8dd0d17f7d1a206d525c23a5214a306"
+checksum = "sha256:97c03573bfed3adaac926962b24b1e5424298d2ca43f1c5d37a097b6956200ee"
 dependencies = ["dotenv", "ini", "toml"]
 
 [[package]]

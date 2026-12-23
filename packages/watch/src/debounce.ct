@@ -161,6 +161,11 @@ RenamePairer {
         out
     }
 
+    /// Discards pending unmatched rename halves without emitting them.
+    priv fn clear(&mut self) {
+        self.pending.clear()
+    }
+
     fn is_empty(&self): bool {
         self.pending.len() == 0
     }
@@ -263,6 +268,11 @@ Debouncer {
             out.push(item.event)
         }
         out
+    }
+
+    /// Discards pending coalesced events without emitting them.
+    priv fn clear(&mut self) {
+        self.pending.clear()
     }
 
     fn is_empty(&self): bool {

@@ -1097,7 +1097,8 @@ fn lint() -> Command {
             .after_help(
                 "Levels also come from the [lint] table of carrot.toml (name = \"allow\" | \"warn\" | \"deny\"); \
                  the command line wins. A comment `// lint: allow(name)` suppresses a lint at one item, statement, \
-                 or line. The lint reference is docs/lints.md.",
+                 or line. A package's lints/<name>.ct scripts are custom lints over the `std.lint` reflection model; \
+                 a dependency's scripts need [lint] allow = [\"<dep>\"]. The lint reference is docs/lints.md.",
             ),
     )
 }
@@ -1427,7 +1428,10 @@ fn update_cmd() -> Command {
 fn tree_cmd() -> Command {
     Command::new("tree")
         .about("Print the dependency tree of a package")
-        .override_usage("carrot tree [<dir>] [--depth <n>] [--duplicates] [--invert <pkg>] [--edges <normal|dev|all>]")
+        .override_usage(
+            "carrot tree [<dir>] [--depth <n>] [--duplicates] [--invert <pkg>] [--edges <normal|dev|all>] \
+             [--format <text|dot>]",
+        )
         .args([
             package_dir(),
             Arg::new("depth").long("depth").value_name("n").help("Maximum display depth of the dependency tree"),
@@ -1446,8 +1450,15 @@ fn tree_cmd() -> Command {
                 .long("edges")
                 .value_name("normal|dev|all")
                 .help("Dependency edges to include (default: normal)"),
+            Arg::new("format")
+                .long("format")
+                .value_name("text|dot")
+                .help("Output format: the terminal tree (default) or deterministic Graphviz DOT"),
         ])
-        .after_help("Prints the resolved dependency graph as a tree (spec/packages.md, PKG45).")
+        .after_help(
+            "Prints the resolved dependency graph as a tree, or as Graphviz DOT with `--format dot` \
+             (spec/packages.md, PKG45).",
+        )
 }
 
 fn audit_cmd() -> Command {

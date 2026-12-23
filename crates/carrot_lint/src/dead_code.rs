@@ -35,6 +35,7 @@ pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
     let mut units: Vec<Unit> = Vec::new();
     let mut candidates: Vec<Candidate> = Vec::new();
     for source in &cx.input.files {
+        let active = cx.is_active(source.file);
         for item in &source.ast.items {
             if cx.is_generated(item_span(item)) {
                 continue;
@@ -46,16 +47,16 @@ pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
                     header_mentions(b, &mut header);
                     units.push(Unit { owner_type: type_name.clone(), names: header.names });
                     for m in &b.methods {
-                        method_unit(m, &type_name, &mut units, &mut candidates, "method");
+                        method_unit(m, &type_name, &mut units, &mut candidates, "method", active);
                     }
                 }
-                Item::Fn(f) => method_unit(f, &None, &mut units, &mut candidates, "function"),
+                Item::Fn(f) => method_unit(f, &None, &mut units, &mut candidates, "function", active),
                 Item::Extension(x) => {
                     let recv = path_name(&x.recv);
                     let mut m = Mentions::default();
                     m.item(item);
                     units.push(Unit { owner_type: recv, names: m.names });
-                    if x.func.is_priv {
+                    if x.func.is_priv && active {
                         candidates.push(candidate(&x.func.name, "extension method", units.len() - 1, false));
                     }
                 }
@@ -64,7 +65,7 @@ pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
                     m.item(item);
                     let owner = declared(item);
                     units.push(Unit { owner_type: None, names: m.names });
-                    if let Some((name, what, true, is_type)) = owner {
+                    if active && let Some((name, what, true, is_type)) = owner {
                         candidates.push(candidate(name, what, units.len() - 1, is_type));
                     }
                 }
@@ -111,11 +112,12 @@ fn method_unit(
     units: &mut Vec<Unit>,
     cands: &mut Vec<Candidate>,
     what: &'static str,
+    active: bool,
 ) {
     let mut m = Mentions::default();
     m.function(f);
     units.push(Unit { owner_type: owner_type.clone(), names: m.names });
-    if f.is_priv {
+    if f.is_priv && active {
         cands.push(candidate(&f.name, what, units.len() - 1, false));
     }
 }

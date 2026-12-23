@@ -47,6 +47,44 @@ struct Output {
     stderr: List<u8>,
 }
 
+/// Byte-bounded captured output with the child's status and per-stream truncation flags.
+///
+/// ```
+/// let output = subprocess.BoundedOutput {
+///     status: subprocess.ExitStatus { code: Option.Some(0), signal: Option.None },
+///     stdout: List<u8>.new(),
+///     stderr: List<u8>.new(),
+///     stdout_truncated: false,
+///     stderr_truncated: true,
+/// }
+/// assert(output.truncated())
+/// ```
+struct BoundedOutput {
+    status: ExitStatus,
+    stdout: List<u8>,
+    stderr: List<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+BoundedOutput {
+    /// Whether either stream discarded bytes beyond its capture bound.
+    ///
+    /// ```
+    /// let output = subprocess.BoundedOutput {
+    ///     status: subprocess.ExitStatus { code: Option.Some(0), signal: Option.None },
+    ///     stdout: List<u8>.new(),
+    ///     stderr: List<u8>.new(),
+    ///     stdout_truncated: true,
+    ///     stderr_truncated: false,
+    /// }
+    /// assert(output.truncated())
+    /// ```
+    fn truncated(&self): bool {
+        self.stdout_truncated || self.stderr_truncated
+    }
+}
+
 /// An owned child output endpoint. Dropping it closes the endpoint.
 ///
 /// ```
@@ -290,6 +328,78 @@ Child {
         Result.Ok(Output { status: status, stdout: stdout, stderr: stderr })
     }
 
+    /// Drains both output pipes until EOF or `timeout`, retaining at most
+    /// `stdout_limit` stdout bytes, `stderr_limit` stderr bytes, and `total_limit`
+    /// bytes across both streams. Bytes beyond a bound are read and discarded so
+    /// the child can keep writing without blocking. Truncation is reported on the
+    /// affected stream; a deadline still terminates and reaps the child and
+    /// returns a timed-out error.
+    ///
+    /// ```
+    /// let mut cmd = subprocess.Command.new(if target.os == Os.Windows { "cmd" } else { "sh" })
+    /// cmd.arg(if target.os == Os.Windows { "/c" } else { "-c" })
+    /// cmd.arg("echo hello")
+    /// cmd.stdout(subprocess.Stdio.Pipe)
+    /// cmd.stderr(subprocess.Stdio.Pipe)
+    /// let mut child = cmd.spawn().unwrap()
+    /// let output = child.capture_bounded(time.Duration.from_secs(10), 1024, 1024, 2048).unwrap()
+    /// assert(output.status.success())
+    /// assert(!output.truncated())
+    /// ```
+    fn capture_bounded(
+        &mut self,
+        timeout: Duration,
+        stdout_limit: usize,
+        stderr_limit: usize,
+        total_limit: usize,
+    ): Result<BoundedOutput, IoError> {
+        drop_input(self.input.take())
+        let limit = after(timeout)
+        let deadline = Option.Some(limit)
+        let mut output = self.output.take()
+        let mut errors = self.errors.take()
+        let mut stdout = List<u8>.new()
+        let mut stderr = List<u8>.new()
+        let mut stdout_truncated = false
+        let mut stderr_truncated = false
+        let mut retained_total: usize = 0
+        let mut scratch = List<u8>.new()
+        while output.is_some() || errors.is_some() {
+            let got_output = drain_bounded(
+                &mut output,
+                &mut stdout,
+                stdout_limit,
+                total_limit,
+                &mut retained_total,
+                &mut stdout_truncated,
+                &mut scratch,
+            )?
+            let got_errors = drain_bounded(
+                &mut errors,
+                &mut stderr,
+                stderr_limit,
+                total_limit,
+                &mut retained_total,
+                &mut stderr_truncated,
+                &mut scratch,
+            )?
+            if (output.is_some() || errors.is_some()) && limit.start.elapsed().as_nanos() >= limit.nanos {
+                return Result.Err(self.expire("capture child output")?)
+            }
+            if !got_output && !got_errors && (output.is_some() || errors.is_some()) && !pause(deadline) {
+                return Result.Err(self.expire("capture child output")?)
+            }
+        }
+        let status = self.wait_until(deadline)?
+        Result.Ok(BoundedOutput {
+            status: status,
+            stdout: stdout,
+            stderr: stderr,
+            stdout_truncated: stdout_truncated,
+            stderr_truncated: stderr_truncated,
+        })
+    }
+
     /// Sends a signal to the Unix process group. On Windows use `interrupt` for Ctrl+Break
     /// or `kill` for termination.
     ///
@@ -420,6 +530,47 @@ priv fn drain(pipe: &mut Option<Endpoint>, out: &mut List<u8>): Result<bool, IoE
         }
         Option.Some(_) => Result.Ok(true),
         Option.None => Result.Ok(false),
+    }
+}
+
+priv fn drain_bounded(
+    pipe: &mut Option<Endpoint>,
+    out: &mut List<u8>,
+    stream_limit: usize,
+    total_limit: usize,
+    retained_total: &mut usize,
+    truncated: &mut bool,
+    scratch: &mut List<u8>,
+): Result<bool, IoError> {
+    let raw = match *pipe {
+        Option.Some(endpoint) => endpoint.raw,
+        Option.None => return Result.Ok(false),
+    }
+    scratch.clear()
+    let count = read_now(raw, &mut *scratch, 8192, false)?
+    match count {
+        Option.Some(0) => {
+            drop_input(pipe.take())
+            Result.Ok(true)
+        }
+        Option.Some(n) => {
+            let stream_room = stream_limit.saturating_sub(out.len())
+            let total_room = total_limit.saturating_sub(*retained_total)
+            let keep = n.min(stream_room).min(total_room)
+            if keep > 0 {
+                out.extend_from_slice(scratch.as_slice()[0..keep])
+                *retained_total = *retained_total + keep
+            }
+            if keep < n {
+                *truncated = true
+            }
+            scratch.clear()
+            Result.Ok(true)
+        }
+        Option.None => {
+            scratch.clear()
+            Result.Ok(false)
+        }
     }
 }
 

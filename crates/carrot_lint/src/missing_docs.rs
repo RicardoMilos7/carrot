@@ -9,6 +9,9 @@ use carrot_syntax::docs::public_items;
 
 pub fn check(cx: &Ctx, out: &mut Vec<Finding>) {
     for source in &cx.input.files {
+        if !cx.is_active(source.file) {
+            continue;
+        }
         for item in public_items(source.ast, source.file, cx.text(source.file)) {
             if item.docs.is_none() {
                 let message = format!("public {} `{}` has no documentation", item.kind, item.name);

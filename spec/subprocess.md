@@ -14,9 +14,14 @@ resolved in the parent directory.
 **SP2. Pipes and waiting.** Pipe reads append bytes and report the count,
 including zero at EOF. Process waits and pipe reads yield a task worker when
 they would otherwise block. Capture closes piped stdin before collecting both
-output streams. A timed-out process wait or capture terminates the child's
-process tree and reaps the direct child. Exit statuses retain platform exit
-codes and Unix termination signals.
+output streams. Bounded capture takes separate stdout and stderr byte limits
+and a combined retained-byte limit; it keeps draining both pipes after a limit
+is reached so the child cannot block on a full pipe, discards excess bytes, and
+reports truncation on each affected stream independently of the exit status. A
+timed-out process wait or capture terminates the child's process tree and
+reaps the direct child; a timeout is reported as a timed-out error rather than
+as truncation. Exit statuses retain platform exit codes and Unix termination
+signals.
 
 **SP3. Pipelines.** The `|` operator joins pipelines in order. Each connection
 is a native pipe from the left command's stdout to the right command's stdin.
@@ -46,11 +51,13 @@ inherit redirected streams.
 ## Verification
 
 `tests/s3_subprocess/lifecycle` starts the same executable in fixture modes for
-binary stdin and stdout, separate stderr capture, environment and working
-directory, three pipeline stages, single-worker task progress, descendant
-termination, pipe EOF across overlapping children, and a resizable interactive
-terminal. The Windows fixture also checks that a redirected command leaves an
-unrelated inheritable pipe handle in the parent. CI runs
-`target/carrot_test_driver s3_subprocess` and
-`target/carrot_test_driver --release s3_subprocess` as part of conformance on all
-three platforms.
+binary stdin and stdout, separate stderr capture, fixed binary output on both
+channels with exact per-stream and total capture bounds, noisy output that must
+keep draining after truncation, bounded-capture timeout and child reaping,
+environment and working directory, three pipeline stages, single-worker task
+progress, descendant termination, pipe EOF across overlapping children, and a
+resizable interactive terminal. The Windows fixture also checks that a
+redirected command leaves an unrelated inheritable pipe handle in the parent.
+CI runs `target/carrot_test_driver s3_subprocess` and
+`target/carrot_test_driver --release s3_subprocess` as part of conformance on
+all three platforms.

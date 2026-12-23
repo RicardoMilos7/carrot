@@ -86,6 +86,7 @@ When these disagree, the repository's files win over any copy hosted elsewhere, 
 | Language server | [`spec/lsp.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/lsp.md) |
 | Debugging and the debug adapter | [`spec/debug.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/debug.md) |
 | File watcher (`carrot watch`) | [`spec/watch.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/watch.md) |
+| `watch` package (closing and notification loss) | [`spec/watch-package.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/watch-package.md) |
 | Toolchain manager | [`spec/toolchain.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/toolchain.md) |
 
 ## Interop

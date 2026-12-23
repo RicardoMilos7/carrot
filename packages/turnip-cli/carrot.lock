@@ -55,7 +55,7 @@ dependencies = []
 name = "subprocess"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:16eef5edd93be0b92da727acfe09d55b7ac6d0afa4deb788efec2e1990073c0d"
+checksum = "sha256:6866756bccb737134f5d7b519fd05b2e59e9c09844e36d40fe6db7f7b75bd44c"
 dependencies = []
 
 [[package]]
@@ -67,7 +67,7 @@ dependencies = ["args", "crypto", "db", "diff", "json", "subprocess", "watch"]
 name = "watch"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:da7a68cce9a3cea40239887458c5dd0ccbbd35bcde2c3f6bfe78a1dc4c46bd3b"
+checksum = "sha256:06095b70f560cdf92d1ea7d35b6dd160f5b2a8607bf6f76248de8e1736c2cde9"
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]

@@ -20,6 +20,7 @@ mod compile_fail;
 mod completions;
 mod cpu_profile;
 mod ctlib_release;
+mod custom_lint;
 mod daemon;
 mod debug;
 mod dev_backend;

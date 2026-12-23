@@ -1,10 +1,14 @@
 //! Per-user storage paths and explicit, failure-safe saving for desktop apps.
+//!
+//! These helpers delegate to the standalone `appdirs` official package so Radish
+//! apps and headless tools share one implementation without a UI dependency.
 
 priv use std.env
 priv use std.io.{IoError, IoErrorKind}
 priv use std.path.Path
 priv use std.target.{Os, os}
 
+priv use appdirs
 priv use tempfile.TempFile
 
 /// Why a per-user app storage path could not be resolved.
@@ -14,107 +18,31 @@ priv use tempfile.TempFile
 /// let failed = preferences_dir("../shared")
 /// assert_eq(failed.err(), Option.Some(PreferencesError.InvalidIdentifier))
 /// ```
-error enum PreferencesError : Copy, Clone, Eq, Debug {
-    InvalidIdentifier "Use a lower-case reverse-DNS application identifier, such as org.example.notes",
-    MissingRoot "No absolute per-user storage directory is configured",
-    UnsupportedPlatform "Automatic mobile storage roots are not available; supply an app-private directory from the platform host",
-}
+type PreferencesError = appdirs.PreferencesError
 
 /// Which kind of app-owned data determines the root and retention policy.
-enum StorageKind : Copy, Clone, Eq, Debug {
-    Config,
-    Data,
-    Cache,
-}
+///
+/// ```
+/// # use radish.StorageKind
+/// assert_eq(StorageKind.Data, StorageKind.Data)
+/// ```
+type StorageKind = appdirs.StorageKind
 
 /// Errors from explicitly creating a storage directory or reading a settings file.
-error enum StorageError : Clone, Eq, Debug {
-    Resolve { reason: PreferencesError } "{reason}",
-    File { reason: IoError } "{reason}",
-    TooLarge { limit: usize } "Settings exceed the {limit}-byte limit",
-    InvalidText "Settings are not valid UTF-8",
-}
-
-priv fn alpha_numeric(value: u8): bool {
-    (value >= 97 && value <= 122) || (value >= 48 && value <= 57)
-}
-
-priv fn reserved_first_part(part: str): bool {
-    if part == "con" || part == "prn" || part == "aux" || part == "nul" {
-        return true
-    }
-    if part.len() == 4 && (part.starts_with("com") || part.starts_with("lpt")) {
-        let last = part.as_bytes()[3]
-        return last >= 48 && last <= 57
-    }
-    false
-}
+///
+/// ```
+/// # use radish.StorageError
+/// let problem = StorageError.InvalidText
+/// assert(format("{problem}") == "Settings are not valid UTF-8")
+/// ```
+type StorageError = appdirs.StorageError
 
 priv fn valid_identifier(id: str): bool {
-    if id.len() > 128 {
-        return false
-    }
-    let mut count: usize = 0
-    for part in id.split(".") {
-        let bytes = part.as_bytes()
-        if bytes.is_empty() || !alpha_numeric(bytes[0]) || !alpha_numeric(bytes[bytes.len() - 1]) {
-            return false
-        }
-        for b in bytes {
-            if !alpha_numeric(b) && b != 45 {
-                return false
-            }
-        }
-        if count == 0 && reserved_first_part(part) {
-            return false
-        }
-        count += 1
-    }
-    count >= 2
+    appdirs.valid_identifier(id)
 }
 
-priv fn separator(byte: u8): bool {
-    byte == 47 || byte == 92
-}
-
-priv fn next_separator(bytes: [u8], start: usize): usize {
-    let mut at = start
-    while at < bytes.len() && !separator(bytes[at]) {
-        at += 1
-    }
-    at
-}
-
-// Path.is_absolute accepts any leading double slash under Windows rules.
-// Require a complete ordinary UNC share; do not accept a device namespace.
 priv fn windows_root(value: str): Option<Path> {
-    let root = Path.windows(value)
-    if !root.is_absolute() || value.contains("\0") {
-        return Option.None
-    }
-    let bytes = value.as_bytes()
-    if bytes[1] == 58 {
-        return Option.Some(root)
-    }
-    let server_end = next_separator(bytes, 2)
-    if server_end == 2 || server_end == bytes.len() {
-        return Option.None
-    }
-    let server = value[2..server_end]
-    let share_start = server_end + 1
-    let share_end = next_separator(bytes, share_start)
-    let share = value[share_start..share_end]
-    if server == "?" || server == "." || server == ".." || share.is_empty() || share == "." || share == ".." {
-        return Option.None
-    }
-    Option.Some(root)
-}
-
-priv fn unix_root(value: str): Option<Path> {
-    if value.starts_with("/") && !value.contains("\0") {
-        return Option.Some(Path.unix(value))
-    }
-    Option.None
+    appdirs.windows_root(value)
 }
 
 // Inputs are explicit path strings so desktop resolution rules can be tested
@@ -123,39 +51,7 @@ priv fn resolve_storage(system: Os, kind: StorageKind, id: str, configured: str,
     Path,
     PreferencesError,
 > {
-    if !valid_identifier(id) {
-        return Result.Err(PreferencesError.InvalidIdentifier)
-    }
-    let root = match system {
-        Os.Linux => {
-            if let Option.Some(root) = unix_root(configured) {
-                return Result.Ok(root.join(id))
-            }
-            unix_root(home).map(|root| match kind {
-                StorageKind.Config => root.join(".config"),
-                StorageKind.Data => root.join(".local").join("share"),
-                StorageKind.Cache => root.join(".cache"),
-            })
-        }
-        Os.MacOs => unix_root(home).map(|root| {
-            let subtree = if kind == StorageKind.Cache { "Caches" } else { "Application Support" }
-            root.join("Library").join(subtree)
-        }),
-        Os.Windows => windows_root(configured),
-        Os.Android | Os.Ios => return Result.Err(PreferencesError.UnsupportedPlatform),
-        Os.Wasi | Os.Browser => Option.None,
-    }
-    if let Option.Some(base) = root {
-        let app = base.join(id)
-        if kind == StorageKind.Data && (system == Os.MacOs || system == Os.Windows) {
-            return Result.Ok(app.join("Data"))
-        }
-        if kind == StorageKind.Cache && system == Os.Windows {
-            return Result.Ok(app.join("Cache"))
-        }
-        return Result.Ok(app)
-    }
-    Result.Err(PreferencesError.MissingRoot)
+    appdirs.resolve_storage(system, kind, id, configured, home)
 }
 
 /// Resolve an absolute per-user app directory without creating anything. IDs
@@ -164,18 +60,15 @@ priv fn resolve_storage(system: Os, kind: StorageKind, id: str, configured: str,
 /// Windows configuration uses roaming AppData; data/cache use local AppData.
 /// A missing root never falls back to the working directory. On Android and
 /// iOS, use paths from the platform host for explicit reads and saves instead.
+///
+/// ```
+/// # use radish.{StorageKind, storage_dir}
+/// if let Result.Ok(cache) = storage_dir("org.example.notes", StorageKind.Cache) {
+///     assert(cache.is_absolute())
+/// }
+/// ```
 fn storage_dir(app_id: str, kind: StorageKind = StorageKind.Config): Result<Path, PreferencesError> {
-    let variable = match (os, kind) {
-        (Os.Linux, StorageKind.Config) => "XDG_CONFIG_HOME",
-        (Os.Linux, StorageKind.Data) => "XDG_DATA_HOME",
-        (Os.Linux, StorageKind.Cache) => "XDG_CACHE_HOME",
-        (Os.Windows, StorageKind.Config) => "APPDATA",
-        (Os.Windows, _) => "LOCALAPPDATA",
-        _ => "",
-    }
-    let configured = if variable.is_empty() { String.new() } else { env.get(variable) orelse String.new() }
-    let home = if os == Os.Linux || os == Os.MacOs { env.get("HOME") orelse String.new() } else { String.new() }
-    resolve_storage(os, kind, app_id, configured.as_str(), home.as_str())
+    appdirs.storage_dir(app_id, kind)
 }
 
 /// Resolve the same config directory as `storage_dir(app_id, StorageKind.Config)`.
@@ -190,24 +83,22 @@ fn storage_dir(app_id: str, kind: StorageKind = StorageKind.Config): Result<Path
 /// }
 /// ```
 fn preferences_dir(app_id: str): Result<Path, PreferencesError> {
-    storage_dir(app_id, StorageKind.Config)
+    appdirs.preferences_dir(app_id)
 }
 
 /// Explicitly create the chosen app directory and any missing parents. An
 /// existing directory is success. Existing files are never removed to make room.
+///
+/// ```
+/// # use radish.{PreferencesError, StorageError, create_storage_dir}
+/// let failed = create_storage_dir("../shared")
+/// assert_eq(
+///     failed.err(),
+///     Option.Some(StorageError.Resolve { reason: PreferencesError.InvalidIdentifier }),
+/// )
+/// ```
 fn create_storage_dir(app_id: str, kind: StorageKind = StorageKind.Config): Result<Path, StorageError> {
-    let path = storage_dir(app_id, kind).map_err(|reason| StorageError.Resolve { reason })?
-    if let Result.Err(reason) = fs.create_dir_all(path.as_str()) {
-        // Another process may have created the directory between the two
-        // operations in create_dir_all. Only accept that actual directory.
-        if let Result.Ok(info) = fs.metadata(path.as_str()) {
-            if info.is_dir() {
-                return Result.Ok(path)
-            }
-        }
-        return Result.Err(StorageError.File { reason })
-    }
-    Result.Ok(path)
+    appdirs.create_storage_dir(app_id, kind)
 }
 
 /// Save the whole value with a synced same-directory replacement. The parent
@@ -226,68 +117,22 @@ fn create_storage_dir(app_id: str, kind: StorageKind = StorageKind.Config): Resu
 /// assert_eq(load_settings_text(path.as_str()).unwrap().unwrap().as_str(), "show_hints = true")
 /// ```
 fn save_atomic(path: str, bytes: [u8]): Result<(), IoError> {
-    if path.contains("\0") {
-        return Result.Err(IoError.InvalidInput)
-    }
-    let requested = Path.new(path)
-    let name = requested.file_name() orelse return Result.Err(IoError.InvalidInput)
-    let parent = requested.parent() orelse return Result.Err(IoError.InvalidInput)
-    // Path.file_name normally skips final separators and dot components. Do
-    // not silently turn a caller's directory-shaped path into a file target.
-    if !path.ends_with(name.as_str()) {
-        return Result.Err(IoError.InvalidInput)
-    }
-    if os == Os.Windows {
-        if name.as_str().contains(":") || name.as_str().ends_with(".") || name.as_str().ends_with(" ") {
-            return Result.Err(IoError.InvalidInput)
-        }
-        if requested.is_absolute() {
-            if windows_root(parent.as_str()).is_none() {
-                return Result.Err(IoError.InvalidInput)
-            }
-        } else if requested.drive().is_some() || path.starts_with("\\") || path.starts_with("/") {
-            return Result.Err(IoError.InvalidInput)
-        }
-    }
-    let source_dir = if parent.as_str().is_empty() { "." } else { parent.as_str() }
-    // Stabilize the destination directory before staging, not the output file
-    // itself (which need not exist). One resolution covers both pathnames.
-    let directory = fs.canonicalize(source_dir)?
-    let target = Path.new(directory.as_str()).join(name.as_str())
-    let mut staged = TempFile.new_in(directory.as_str())?
-    staged.write_all(bytes)?
-    staged.persist_closed(target.as_str())
+    appdirs.save_atomic(path, bytes)
 }
 
 /// Read at most `max_bytes` of UTF-8 settings, plus one byte to detect oversize.
 /// Missing is `None`; invalid data and other I/O failures remain distinguishable
 /// so apps can choose defaults without silently overwriting the old contents.
+///
+/// ```
+/// # use radish.load_settings_text
+/// # use tempfile.TempDir
+/// let dir = TempDir.new().unwrap()
+/// let path = dir.join("missing.toml")
+/// assert(load_settings_text(path.as_str()).unwrap().is_none())
+/// ```
 fn load_settings_text(path: str, max_bytes: usize = 65536): Result<Option<String>, StorageError> {
-    if path.contains("\0") {
-        return Result.Err(StorageError.File { reason: IoError.InvalidInput })
-    }
-    let mut file = match fs.File.open(path) {
-        Result.Ok(open) => open,
-        Result.Err(reason) if reason.kind() == IoErrorKind.NotFound => return Result.Ok(Option.None),
-        Result.Err(reason) => return Result.Err(StorageError.File { reason }),
-    }
-    let budget = max_bytes.saturating_add(1)
-    let mut data = List<u8>.with_capacity(budget.min(4096))
-    while data.len() < budget {
-        let count = (budget - data.len()).min(8192)
-        match file.read(&mut data, count) {
-            Result.Ok(0) => break,
-            Result.Ok(_) => (),
-            Result.Err(reason) => return Result.Err(StorageError.File { reason }),
-        }
-    }
-    if data.len() > max_bytes {
-        return Result.Err(StorageError.TooLarge { limit: max_bytes })
-    }
-    if let Result.Ok(value) = str.from_utf8(data.as_slice()) {
-        return Result.Ok(Option.Some(value.to_string()))
-    }
-    Result.Err(StorageError.InvalidText)
+    appdirs.load_settings_text(path, max_bytes)
 }
 
 test "Radish settings use the host's absolute per-user config root without touching the filesystem" {
