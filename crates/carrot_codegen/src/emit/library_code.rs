@@ -312,7 +312,8 @@ pub fn library_defines(program: &carrot_tir::Program, opts: &crate::Options) -> 
         .functions
         .made()
         .filter(|&(i, f)| {
-            selection.is_own_library_function(i)
+            !f.exported
+                && selection.is_own_library_function(i)
                 && reach.functions[i]
                 && !layout.signature_is_large(program, f, indirect_params)
         })

@@ -196,24 +196,59 @@ fn run(exe: &Path) -> String {
 fn exported_c_fn_in_a_library_dependency_is_defined_once() {
     let dir = TempDir::new("exported-library");
     dir.write("base/carrot.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
-    dir.write(
-        "base/src/base.ct",
-        "c fn exported_answer(): i32 {\n    42\n}\n\nfn scaled(n: i64): i64 {\n    n * 2\n}\n",
-    );
+    let mut module = String::from("c fn exported_answer(): i32 { 42 }\nfn scaled(n: i64): i64 { n * 2 }\n");
+    // Force multiple actual archive members, not merely an opt-in whose planner returns one.
+    for i in 0..80 {
+        module.push_str(&format!("fn k{i}(n: i32): i32 {{\n    let mut a = n\n"));
+        for j in 0..32 {
+            module.push_str(&format!("    a = a ^ {}\n", i + j));
+        }
+        module.push_str("    a\n}\n");
+    }
+    dir.write("base/src/base.ct", &module);
     dir.write(
         "app/carrot.toml",
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nbase = { path = \"../base\" }\n",
     );
     dir.write(
         "app/src/main.ct",
-        "use base.scaled\n\nc {\n    priv fn exported_answer(): i32\n}\n\nfn main() {\n    let answer = unsafe { exported_answer() }\n    println(\"{} {answer}\", scaled(5))\n}\n",
+        "use base.{scaled, k0}\n\nc {\n    priv fn exported_answer(): i32\n}\n\nfn main() {\n    let answer = unsafe { exported_answer() }\n    println(\"{} {answer} {}\", scaled(5), k0(17))\n}\n",
     );
     let exe = dir.0.join(if cfg!(windows) { "app.exe" } else { "app.out" });
-    let out = dir.carrot(&["build", "app", "-o", exe.to_str().expect("a UTF-8 path")], false);
+    let build = |profile: &str, direct: bool| {
+        Command::new(env!("CARGO_BIN_EXE_carrot"))
+            .current_dir(&dir.0)
+            .env("CARROT_HOME", dir.0.join("home"))
+            .env("CARROT_TARGET_DIR", dir.0.join("target"))
+            .env_remove("CARROT_MAKE_BUNDLE")
+            .env_remove("CARROT_NO_LIBRARY_CODE")
+            .env_remove("CARROT_WHOLE_MODULE")
+            .env_remove("CARROT_CODEGEN_UNITS")
+            .env("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES", if direct { "1" } else { "0" })
+            .args(["build", "--backend", "llvm", "--offline", "--profile", profile, "-v", "-j1", "app", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap()
+    };
+    for profile in ["dev", "release"] {
+        for direct in [false, true] {
+            let out = build(profile, direct);
+            let log = text(&out.stderr);
+            assert!(out.status.success(), "{log}");
+            assert_eq!(log.contains("direct archive `base`"), direct, "{log}");
+            assert!(!log.contains("not kept"), "{log}");
+            assert_eq!(run(&exe), "10 42 17\n");
+        }
+    }
+    // This export takes a private C pointer: its wrapper must come from the normal
+    // archive builder until the direct planner can place it in exactly one member.
+    let private = module.replace("c fn exported_answer(): i32 { 42 }", "type Callback = c fn(i32): i32\npriv c fn plus_one(n: i32): i32 { n + 1 }\nc fn exported_answer(): i32 { unsafe { let f: Callback = plus_one; f(41) } }");
+    dir.write("base/src/base.ct", &private);
+    let out = build("dev", true);
     let log = text(&out.stderr);
     assert!(out.status.success(), "{log}");
-    assert!(!dir.archives().is_empty(), "the dependency archive was not built: {log}");
-    assert_eq!(run(&exe), "10 42\n");
+    assert!(!log.contains("direct archive `base`") && !log.contains("not kept"), "{log}");
+    assert_eq!(run(&exe), "10 42 17\n");
 }
 
 #[test]

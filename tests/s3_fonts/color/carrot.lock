@@ -95,7 +95,7 @@ dependencies = []
 name = "macos"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2db8f287bc12648d55e8024656708af4002e30deeea3a514bbc83658492ed133"
+checksum = "sha256:aa6baea991b3ee5ae243ba1761ccc0e2053b8e75096cc39a7bd1555f20b6cf04"
 dependencies = []
 
 [[package]]

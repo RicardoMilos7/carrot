@@ -108,6 +108,11 @@ Each job runs `target/carrot_test_driver build_release --target <triple> --out d
    with `CARROT_MAKE_BUNDLE=1`, which takes a few minutes and about 4 GB of memory;
 5. writes `carrot-<version>-<target>.tar.gz`, one archive per optional component, and their SHA-256 checksums.
 
+Bundled archives are read-only and keyed to the exact compiler, target, package and codegen settings. A mismatched
+or unavailable compatible archive is rebuilt in the user cache, not the installed tree (`spec/ctlib.md`, CL17).
+Do not set `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES` on only one side of the reproducibility comparison: the
+legacy and direct policies deliberately use distinct archive keys and may choose different member partitions.
+
 The Linux and Windows hosted jobs overlap the optimized official-package pass with the development/test passes
 (`CARROT_RELEASE_PACKAGE_JOBS=2`), splitting the available compiler threads between the two processes. The macOS
 arm64 and local builds default to serial passes so they can run with less memory. The optimized worker uses its own

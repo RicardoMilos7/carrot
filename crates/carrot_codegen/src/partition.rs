@@ -197,9 +197,16 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     let mut defined = Vec::new();
     let mut size = 0;
     for (i, f) in program.functions.made() {
-        if archive && (f.exported || reach.functions[i] && !selection.is_library_leaf(i) && contains_callback(&f.body))
+        // Final-program C exports can still take the address of a private library callback.
+        // Check the wrapper guard before skipping their bodies for archive partitioning.
+        if archive && (f.exported || reach.functions[i] && !selection.is_library_leaf(i)) && contains_callback(&f.body)
         {
             return None;
+        }
+        // The public C wrapper and its private Carrot body both belong to the executable.
+        // The archive only declares them: do not assign or inline their bodies here.
+        if archive && f.exported {
+            continue;
         }
         if !reach.functions[i] || selection.is_library_leaf(i) || imported.get(i).copied().unwrap_or(false) {
             continue;

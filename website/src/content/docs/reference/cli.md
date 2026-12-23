@@ -69,7 +69,7 @@ scalar path. No special profile is necessary. `generic` is the portable choice w
 
 ### Experimental direct library archives
 
-On native desktop and Wasm, `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` opts eligible multi-member libraries into
+On native desktop, Wasm, Android and iOS, `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` opts eligible multi-member libraries into
 direct code generation. Each member is lowered from the checked program instead of reading the
 whole archive's LLVM bitcode. This targets fresh archive builds, not executable cache hits.
 
@@ -77,8 +77,8 @@ whole archive's LLVM bitcode. This targets fresh archive builds, not executable 
 $ CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1 carrot build --release -v app.ct
 ```
 
-The legacy path remains the default; cross builds, unsupported archives, and builds forced through
-the whole-module route keep it. The experiment uses separate archive cache keys. Verbose output
+The legacy path remains the default. Desktop-to-desktop cross builds, archives with unsupported callback
+wrappers, and builds forced through the whole-module route keep it. The experiment uses separate archive cache keys. Verbose output
 names archives actually lowered directly. Switching this setting invalidates the package executable cache,
 so a previous build cannot silently hide which path you are measuring.
 It can change how code is optimized, so benchmark runtime-sensitive applications before shipping them.

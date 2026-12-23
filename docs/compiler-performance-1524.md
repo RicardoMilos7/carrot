@@ -30,20 +30,29 @@ the original-context and round-trip paths at O0, O1 and O3, for both ordinary an
 An earlier attempt to clone and prune each multi-unit module serially passed its split tests but was
 rejected: on the separate HTTP/JSON/regex workload it roughly doubled cold build time and used more RAM.
 
-## Experimental native Linux path for large archives
+## Experimental direct lowering of large archives
 
-Set `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` to let eligible native desktop and Wasm library archives lower each member
+Set `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` to let eligible native desktop, Wasm, Android and iOS library archives lower each member
 straight from the typed program. There is no full LLVM module to serialize or parse per worker. Archive member
 counts are estimated from TIR, not from already-emitted LLVM instructions; layout and archive keys intentionally
 differ from the legacy route. Archive-owned symbols and the linked dependency manifest are still collected in
 program order, and the first `std` member alone defines the runtime and context switch. This does not change how
 final-program library inliner copies are selected.
 
-This mode is off by default. Non-Wasm cross targets, `CARROT_WHOLE_MODULE`, C exports, internal C callback
-wrappers, and one-member estimates retain the existing path. The estimate can leave some small archives on the
-unchanged path. `-v` reports each archive actually lowered with the experiment, for example
+This mode is off by default pending full Linux, Windows and Apple release/SDK parity. Desktop-to-desktop
+cross targets, `CARROT_WHOLE_MODULE`, internal C function-pointer wrappers, and one-member estimates retain
+the existing path. Public `c fn` definitions stay in the final executable, not in every archive member. The estimate
+can leave some small archives on the unchanged path. `-v` reports each archive actually lowered with the experiment, for example
 ``direct archive `std`: 16 unit(s)``. A packaged compiler may already have the needed archives; use a development
 compiler without a bundled library cache to measure fresh archives.
+
+`python3 tests/check_portable_archives.py --carrot <driver> --target wasm32-browser` runs the same
+owned aggregate/closure program through Node in dev/release with fresh and reused real archives. Use
+`--target wasm32-wasi --wasmtime <runner>` with the WASI SDK for the matching Wasmtime check.
+`python3 tests/check_mobile_archives.py --carrot <driver> --llvm-bin <llvm-bin>` checks every member
+of the Android arm64/x86-64 and iOS device/Simulator arm64 archives and resolves their Carrot symbols.
+Without an SDK this last command performs relocatable or dynamic links, not device execution. With
+`--ndk-bin <NDK-bin>` or `--xcode` it requires real SDK executable links for the selected platform.
 
 On the native Linux x86_64 benchmark machine above, three alternating release pairs built the same
 HTTP/JSON/regex fixture from a clean Carrot cache, six workers per build, using one compiler binary with the

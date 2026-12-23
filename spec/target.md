@@ -145,8 +145,10 @@ whenever the artifact cache misses. Code generation covers the whole program exc
 (`spec/ctlib.md`, CL14). Each function the program compiles is owned by one unit, chosen by a hash of its symbol, and
 each unit is lowered from the typed tree into an LLVM module of its own and compiled, on `-j` threads
 (`crates/carrot_codegen/src/partition.rs`, issue #1483). A build that reads the whole module (`-g`, `--sanitize`,
-instrumentation, `--emit` of IR, bitcode, or assembly, a library, and the libraries' archives) lowers the program into
-one module and cuts it into units instead (`split.rs`). The object cache sits on top of either; it does not change
+instrumentation, `--emit` of IR, bitcode, or assembly, or a library) lowers the program into
+one module and cuts it into units instead (`split.rs`). Library dependency archives also take this route by default.
+`CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` opts eligible dependency archives into direct member lowering; see
+`spec/ctlib.md` for target eligibility, public C symbol ownership, cache identity, and fallbacks. The object cache sits on top of either; it does not change
 them.
 
 **TG11. Where.** A cacheable build (TG2) keeps the objects of its units in `<package>/target/carrot/<profile>/objects/<kind>/`

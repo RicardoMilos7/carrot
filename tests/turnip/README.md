@@ -23,3 +23,29 @@ CARROT="$(command -v carrot)" python3 tests/turnip/supervision.py /tmp/turnip
 ```
 
 The Linux run passed **5 socket tests**, the focused HTTP URL test, **14 DNS tests**, **246 Turnip tests**, and **11 transaction/pool tests** (including repeated 503 responses from silent sockets and exhausted pools, guard destruction, and immediately reusable pool capacity). The supervisor fixture checked in-flight request loss on a worker panic, correlated the panic to its request ID, observed service recovery and exponential backoff, and confirmed a clean shutdown. An IPv6 TCP/UDP/DNS probe also cross-compiled to Mach-O arm64 and Windows COFF x86-64/ARM64; only the Linux socket behavior was executed in that run.
+
+## Rechecking Turnip with an integrated compiler
+
+Run the package tests and documentation examples separately. Set `CARROT` to the compiler under test,
+`CARROT_PACKAGES` to the corresponding checkout's `packages` directory, and use an empty disposable
+`CARROT_HOME`. The tests need the native SQLite development library; on Linux the linker must be
+able to find `libsqlite3.so`. No PostgreSQL/MySQL/Redis service is needed for these two commands;
+the separate live-services fixture above is what tests those connections.
+
+```sh
+export CARROT_NO_VERDICT_CACHE=1 CARROT_JOBS=1
+"$CARROT" test packages/turnip --offline --locked --lib -j1
+"$CARROT" test packages/turnip --offline --locked --list --doc -j1
+for shard in $(seq 1 32); do
+    "$CARROT" test packages/turnip --offline --locked --doc --shard "$shard/32" -j1 || exit 1
+done
+```
+
+The 32 round-robin shards partition the same discovered list: every example is selected exactly
+once. Save the list before comparing compiler snapshots. Keep each shard's exit status and passed,
+failed and ignored counts, not just its build result. This runs the actual examples (including
+checking expected compile failures); it is not the website's static snippet check.
+
+On Linux x86-64 at `5074f28d`, the integrated compiler and its matching source executed **247/247
+native Turnip package tests** with the pass cache disabled (111.4 s, peak RSS 2,060,988 KiB). This is
+one correctness run, not a before/after compiler benchmark.
