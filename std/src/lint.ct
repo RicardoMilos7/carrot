@@ -42,7 +42,7 @@ struct LintSpan : Clone, Eq, Debug {
 ///     doc: Option.None,
 ///     span: LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 1 },
 /// }
-/// assert_eq!(field.type_name, String.from("i32"))
+/// assert_eq(field.type_name, String.from("i32"))
 /// ```
 struct LintField : Clone, Eq, Debug {
     name: String,
@@ -65,7 +65,7 @@ struct LintField : Clone, Eq, Debug {
 ///     fields: List<LintField>.new(),
 ///     span: LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 3 },
 /// }
-/// assert_eq!(variant.arity, 0)
+/// assert_eq(variant.arity, 0)
 /// ```
 struct LintVariant : Clone, Eq, Debug {
     name: String,
@@ -87,7 +87,7 @@ struct LintVariant : Clone, Eq, Debug {
 ///     has_default: false,
 ///     span: LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 1 },
 /// }
-/// assert_eq!(param.name, String.from("x"))
+/// assert_eq(param.name, String.from("x"))
 /// ```
 struct LintParam : Clone, Eq, Debug {
     name: String,
@@ -145,7 +145,7 @@ enum LintUnsafeKind : Copy, Clone, Eq, Debug {
 ///     item: String.from("read_ptr"),
 ///     span: LintSpan { file: String.from("src/main.ct"), line: 4, column: 5, length: 6 },
 /// }
-/// assert_eq!(site.kind, LintUnsafeKind.Block)
+/// assert_eq(site.kind, LintUnsafeKind.Block)
 /// ```
 struct LintUnsafeSite : Clone, Eq, Debug {
     kind: LintUnsafeKind,
@@ -214,7 +214,7 @@ struct LintItem : Clone, Eq, Debug {
 ///     doc: Option.None,
 ///     items: List<LintItem>.new(),
 /// }
-/// assert_eq!(module.path, String.from("ffi"))
+/// assert_eq(module.path, String.from("ffi"))
 /// ```
 struct LintModule : Clone, Eq, Debug {
     path: String,
@@ -237,7 +237,7 @@ struct LintModule : Clone, Eq, Debug {
 ///     modules: List<LintModule>.new(),
 ///     unsafe_sites: List<LintUnsafeSite>.new(),
 /// }
-/// assert_eq!(package.name, String.from("app"))
+/// assert_eq(package.name, String.from("app"))
 /// ```
 struct LintPackage : Clone, Eq, Debug {
     name: String,
@@ -256,7 +256,7 @@ struct LintPackage : Clone, Eq, Debug {
 ///     LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 5 },
 ///     "public struct `Point` has no doc comment",
 /// )
-/// assert_eq!(finding.notes.len(), 0)
+/// assert_eq(finding.notes.len(), 0)
 /// ```
 struct LintDiagnostic : Clone, Eq, Debug {
     span: LintSpan,
@@ -274,7 +274,7 @@ LintDiagnostic {
     ///     LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 1 },
     ///     "problem",
     /// )
-    /// assert_eq!(d.message, String.from("problem"))
+    /// assert_eq(d.message, String.from("problem"))
     /// ```
     fn new(span: LintSpan, message: str): LintDiagnostic {
         LintDiagnostic { span: span, message: String.from(message), notes: List<String>.new() }
@@ -289,7 +289,7 @@ LintDiagnostic {
     ///     LintSpan { file: String.from("src/main.ct"), line: 1, column: 1, length: 1 },
     ///     "problem",
     /// ).note("write a `///` comment")
-    /// assert_eq!(d.notes.len(), 1)
+    /// assert_eq(d.notes.len(), 1)
     /// ```
     fn note(self, note: str): LintDiagnostic {
         let mut d = self
