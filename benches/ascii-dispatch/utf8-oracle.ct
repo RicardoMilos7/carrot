@@ -1,0 +1,20 @@
+// A counted binary fixture avoids assuming the input is valid text. Each check prints either its
+// first invalid sequence-start offset or -1. The independent Python harness checks every result.
+use std.fs
+
+fn main() {
+    let args = env.args()
+    let storage = fs.read(args[1].as_str()).unwrap()
+    let bytes = storage.as_slice()
+    let mut at: usize = 0
+    while at < bytes.len() {
+        let len = (bytes[at] as usize) + (bytes[at + 1] as usize) * 256
+        at += 2
+        let offset: i64 = match str.from_utf8(bytes[at..at + len]) {
+            Result.Ok(_) => -1 as i64,
+            Result.Err(e) => match e { Utf8Error.Invalid { index: bad } => bad as i64 },
+        }
+        println("{offset}")
+        at += len
+    }
+}

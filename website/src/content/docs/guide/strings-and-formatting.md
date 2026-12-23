@@ -187,3 +187,10 @@ fn main() {
     println("point {Point { x: 3, y: 4 }}")
 }
 ```
+
+## Inspecting strings in a Windows debug build
+
+Build with `carrot build -g` on MSVC. In Visual Studio or WinDbg, the embedded Natvis formatter
+shows the UTF-8 text of an owning `String` whether it fits inline or lives on the heap. Expand the
+value to see its logical byte length and capacity; the raw three-word storage is not always a pointer,
+length and capacity.

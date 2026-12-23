@@ -457,6 +457,16 @@ fn check_debug_printers(_args: &List<String>): i32 {
         let mut parsed_ok = false
         if is_file(natvis.as_str()) {
             let text = read_text(natvis.as_str())
+            // Reading ptr is correct only on the heap branch: for inline UTF-8 use the owner's
+            // address. The expandable children present logical values, not the packed data words.
+            for path in [
+                "Condition=\"carrotInline()\">{{(char*)&amp;ptr,[carrotLen()]s8}}",
+                "Condition=\"!carrotInline()\">{{(char*)ptr,[len]s8}}",
+                "Name=\"[len]\">carrotLen()",
+                "Name=\"[cap]\">carrotCap()",
+            ] {
+                checker.check(text.contains(path), "Natvis must choose the correct owned String representation")
+            }
             if text.contains("<AutoVisualizer") && text.contains("</AutoVisualizer>") {
                 parsed_ok = true
                 let mut from: usize = 0

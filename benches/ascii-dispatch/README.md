@@ -44,3 +44,16 @@ escape-heavy strings **5.74 vs 5.67 ms**. Those small differences are not eviden
 The 13-pair comparison against main `e2687c6` includes other compiler and parser improvements: long strings
 **55.58 → 23.16 ms**, short **15.11 → 10.06 ms**, escaped **6.32 → 3.67 ms**. Do not attribute the full
 main-to-branch delta to this one change. These measurements do not establish native performance on ARM or Wasm.
+
+## Correctness oracle
+
+```sh
+python3 benches/ascii-dispatch/verify_utf8.py --compiler /path/to/carrot
+```
+
+This offline differential check builds the public `str.from_utf8` reader for generic debug and release and
+compares both acceptance and the exact first-invalid-sequence offset with an independent strict UTF-8 decoder.
+The 89,393 cases include all one- and two-byte inputs, shifted prefixes, truncated sequences, overlongs, UTF-16
+surrogates, the Unicode limit, and 2,000 deterministic valid/mutated/truncated samples. This is not exhaustive
+over arbitrarily long buffers. Representative vector-alignment and scalar-mask behavior is tested separately by
+`cargo test -p carrot_codegen --lib asciirt::`.
