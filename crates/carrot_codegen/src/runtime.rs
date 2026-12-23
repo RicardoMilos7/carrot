@@ -11013,6 +11013,15 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             } else {
                 dest
             };
+            // With an empty queue, macOS answers a zero-length receive with 0 and no sender, not `EWOULDBLOCK`. Ask
+            // for one byte, into the dummy, and report none below. Windows waits, and fails a truncated datagram.
+            let one_for_none = with_addr && !self.windows;
+            let max = if one_for_none {
+                let one = i64_ty.const_int(1, false);
+                self.b.build_select(empty, one, max, "recv.max").map_err(llvm_err)?.into_int_value()
+            } else {
+                max
+            };
             let raw = if with_peer {
                 let addr = if with_addr {
                     Self::ptr_param(f, 3)
@@ -11063,6 +11072,14 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
                 self.call(recv, &[fd.into(), dest.into(), max.into(), i32_ty.const_zero().into()])?
                     .expect("recv returns a count")
                     .into_int_value()
+            };
+            let raw = if one_for_none {
+                let none = raw.get_type().const_zero();
+                let got = self.b.build_int_compare(IntPredicate::SGT, raw, none, "").map_err(llvm_err)?;
+                let drop = self.b.build_and(empty, got, "recv.dropped").map_err(llvm_err)?;
+                self.b.build_select(drop, none, raw, "recv.count").map_err(llvm_err)?.into_int_value()
+            } else {
+                raw
             };
             let out_code = self.net_result(raw)?;
             let failed =

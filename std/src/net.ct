@@ -12,7 +12,7 @@ use fmt.{Debug, Display, Formatter}
 use io.{IoError, IoErrorKind}
 use reactor.{Interest, RawFd, offload, wait_io, wait_would_block}
 use rw.{Read, Write}
-priv use target.Os
+priv use target.{Os, os}
 use text.{bytes, chars, contains, ends_with}
 use time.Duration
 
@@ -2420,6 +2420,20 @@ test "IPv6 scope parsing canonical text and ordered fallback" {
     let c = SocketAddr.new(127, 0, 0, 1, 80)
     assert_eq(connection_order(&[a, b, c].to_list()), [a, c, b].to_list())?
     assert_eq(connection_order(&[c, b, a].to_list()), [c, b, a].to_list())?
+}
+
+test "a zero-length receive waits for a datagram and reports its sender" {
+    let mut rx = UdpSocket.bind("127.0.0.1:0").unwrap()
+    let tx = UdpSocket.bind("127.0.0.1:0").unwrap()
+    let mut buf = List<u8>.new()
+    rx.set_read_timeout(Option.Some(Duration.from_millis(20)))
+    assert(rx.recv_from(&mut buf, 0).err().unwrap().kind() == IoErrorKind.TimedOut)?
+    rx.set_read_timeout(Option.Some(Duration.from_secs(5)))
+    // Windows reports a datagram longer than the buffer as an error.
+    let text = if os == Os.Windows { "" } else { "dropped" }
+    tx.send_to(text.as_bytes(), rx.local_addr().unwrap().to_text().as_str()).unwrap()
+    assert_eq(rx.recv_from(&mut buf, 0).unwrap(), (0 as usize, tx.local_addr().unwrap()))?
+    assert(buf.is_empty())?
 }
 
 test "IPv6 TCP and UDP echo, local and peer addresses and explicit v6-only wildcard" {
