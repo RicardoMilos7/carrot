@@ -12,6 +12,8 @@ mod verdicts;
 const MAX_REQUEST: u64 = 64 * 1024;
 const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 const PROTOCOL: u32 = 1;
+// Source graphs and syntax trees are not measured in bodies. Cap their count independently.
+const MAX_WORKSPACES: usize = 2;
 
 fn identity() -> String {
     format!("{}\nquery: {}", crate::version_text(), carrot_query::library::compiler_identity())
@@ -54,12 +56,15 @@ fn config_stamp() -> String {
 
 #[derive(Default)]
 struct Resident {
-    current: Option<Session>,
+    /// Least recently used first, at most one graph/configuration per canonical entry path.
+    sessions: std::collections::VecDeque<Session>,
     verdicts: verdicts::Ledger,
 }
 struct Session {
     identity: String,
     path: PathBuf,
+    profile: String,
+    valid_revision: Option<u64>,
     published_revision: Option<u64>,
     db: Db,
     keep: Option<PathBuf>,
@@ -67,11 +72,35 @@ struct Session {
     // previous revision's program after a failed analysis.
     last: Option<Analysis>,
 }
+impl Session {
+    /// Saving an idle workspace must use the profile it was checked with, not the global profile
+    /// of the last request. Restore the caller's profile before it continues its serialized request.
+    fn publish(&mut self) -> Result<u64, &'static str> {
+        let revision = self.valid_revision.ok_or("no successful resident revision")?;
+        let file = self.keep.as_ref().ok_or("no private cache location")?;
+        if self.published_revision != Some(revision) || !file.is_file() {
+            let analysis = self.last.as_ref().ok_or("no resident checkpoint")?;
+            let previous = carrot_tir::profile::name();
+            carrot_tir::profile::set(&self.profile);
+            let saved = self.db.checkpoint_resident(file, analysis);
+            carrot_tir::profile::set(&previous);
+            if !saved {
+                return Err("checkpoint was not written");
+            }
+            self.published_revision = Some(revision);
+        }
+        Ok(revision)
+    }
+
+    fn park(&mut self) {
+        let _ = self.publish();
+        // Keep the reusable AST, checked bodies and origin cache, not a second full typed output.
+        self.last = None;
+    }
+}
 impl Drop for Session {
     fn drop(&mut self) {
-        if let (Some(path), Some(analysis)) = (&self.keep, &self.last) {
-            self.db.checkpoint_resident(path, analysis);
-        }
+        self.park();
     }
 }
 
@@ -121,8 +150,7 @@ fn shape(path: &Path, mode: EntryMode, settings: &str, workspace: &package::Work
 /// A client may reduce retention and request a cooperative deadline. Never let a client grow
 /// the default resident budget, or let its timer cancel a later request. The deadline covers
 /// query execution (not manifest loading or source I/O), and is polled at compiler boundaries.
-fn analyze_limited(db: &mut Db, timeout: Option<u32>, bodies: u32) -> Result<Analysis, String> {
-    db.set_budget(Budget { bodies: bodies as usize });
+fn analyze_limited(db: &mut Db, timeout: Option<u32>) -> Result<Analysis, String> {
     let Some(ms) = timeout else { return db.analyze().map_err(|e| e.to_string()) };
     let cancel = db.cancel_handle();
     if ms == 0 {
@@ -225,9 +253,20 @@ impl Resident {
         }
         let settings = format!("{profile:?}:{release}:{overflow_checks}:{debug_assertions}:{const_steps:?}:{jobs}");
         let identity = shape(&path, mode, &settings, &workspace);
-        let reused = self.current.as_ref().is_some_and(|session| session.identity == identity);
-        if !reused {
-            self.current = None;
+        if let Some(active) = self.sessions.back_mut()
+            && active.identity != identity
+        {
+            active.park();
+        }
+        let previous = self.sessions.iter().position(|s| s.path == path).and_then(|i| self.sessions.remove(i));
+        let reused = previous.as_ref().is_some_and(|s| s.identity == identity);
+        if let Some(previous) = previous.filter(|s| s.identity == identity) {
+            self.sessions.push_back(previous);
+        } else {
+            // Evict before building a third graph; the victim's last successful revision was parked.
+            if self.sessions.len() >= MAX_WORKSPACES {
+                self.sessions.pop_front();
+            }
             let options = Options {
                 mode,
                 release,
@@ -249,12 +288,31 @@ impl Resident {
             if let Some(path) = &keep {
                 db.restore_resident(path);
             }
-            self.current =
-                Some(Session { identity, path: path.clone(), db, keep, published_revision: None, last: None });
+            self.sessions.push_back(Session {
+                identity,
+                path,
+                profile: profile.to_owned(),
+                db,
+                keep,
+                valid_revision: None,
+                published_revision: None,
+                last: None,
+            });
         }
-        let session = self.current.as_mut().expect("created resident database");
+        // Split the caller's budget, not the default budget per open workspace. Reserve the odd
+        // final slot for the active workspace. Even a zero-budget/cancelled request trims idle DBs.
+        let count = self.sessions.len();
+        let quota = bodies as usize / count;
+        let active_quota = quota + bodies as usize % count;
+        for parked in self.sessions.iter_mut().take(count - 1) {
+            parked.db.set_budget(Budget { bodies: quota });
+        }
+        let parked_bodies: usize = self.sessions.iter().take(count - 1).map(|s| s.db.remembered_bodies()).sum();
+        let session = self.sessions.back_mut().expect("created resident database");
         let db = &mut session.db;
+        session.valid_revision = None;
         session.last = None;
+        db.set_budget(Budget { bodies: active_quota });
         if reused {
             // Read all ordinary sources before mutating any of them; an error must not leave a partial update.
             let changes = workspace
@@ -272,13 +330,18 @@ impl Resident {
                 db.set_file(&file, &text);
             }
         }
-        let analysis = analyze_limited(db, timeout, bodies)?;
+        let analysis = analyze_limited(db, timeout).inspect_err(|_| {
+            // Cancellation can leave entries created before the final ordinary eviction point.
+            db.set_budget(Budget { bodies: active_quota });
+        })?;
         let stats = db.stats();
         let mut response = Json::obj()
             .with("ok", !analysis.diagnostics.has_errors())
             .with("diagnostics", analysis.diagnostics.render(db.sources()))
             .with("revision", analysis.revision)
             .with("reused_workspace", reused)
+            .with("resident_workspaces", count)
+            .with("resident_bodies", parked_bodies + db.remembered_bodies())
             .with("files_parsed", stats.files_parsed.len())
             .with("body_checks", stats.body_checks)
             .with("bodies_reused", stats.bodies_reused)
@@ -294,6 +357,7 @@ impl Resident {
             response = response.with("human", display.text).with("errors", display.total);
         }
         if !analysis.diagnostics.has_errors() {
+            session.valid_revision = Some(analysis.revision);
             session.last = Some(analysis);
         }
         Ok(response)
@@ -311,16 +375,9 @@ impl Resident {
             return Err("checkpoint path must be absolute".into());
         }
         let root = path.canonicalize().map_err(|e| e.to_string())?;
-        let session = self.current.as_mut().filter(|s| s.path == root).ok_or("no warm workspace")?;
-        let analysis = session.last.as_ref().ok_or("no successful resident revision")?;
-        let file = session.keep.as_ref().ok_or("no private cache location")?;
-        if session.published_revision != Some(analysis.revision) || !file.is_file() {
-            if !session.db.checkpoint_resident(file, analysis) {
-                return Err("checkpoint was not written".into());
-            }
-            session.published_revision = Some(analysis.revision);
-        }
-        Ok(Json::obj().with("key", session.identity.clone()).with("revision", analysis.revision))
+        let session = self.sessions.iter_mut().find(|s| s.path == root).ok_or("no warm workspace")?;
+        let revision = session.publish()?;
+        Ok(Json::obj().with("key", session.identity.clone()).with("revision", revision))
     }
 
     fn respond(&mut self, req: &Json) -> (Json, bool) {
@@ -357,10 +414,21 @@ impl Resident {
             },
             "analyze" => match self.analyze(req) {
                 Ok(result) => (base.with("result", result), false),
-                Err(error) => (base.with("error", error), false),
+                Err(error) => {
+                    // A manifest, loader, or cancellation error must not leave the previous disk
+                    // revision advertised as current. Do not disturb an unrelated project's DB.
+                    if let Some(path) = req.get("path").as_str().map(Path::new).filter(|p| p.is_absolute())
+                        && let Ok(path) = path.canonicalize()
+                        && let Some(s) = self.sessions.iter_mut().find(|s| s.path == path)
+                    {
+                        s.valid_revision = None;
+                        s.last = None;
+                    }
+                    (base.with("error", error), false)
+                }
             },
             "stop" => {
-                self.current = None;
+                self.sessions.clear();
                 (base.with("result", Json::obj().with("ok", true)), true)
             }
             _ => (base.with("error", "unknown daemon method"), false),

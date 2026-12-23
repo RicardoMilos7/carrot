@@ -338,9 +338,13 @@ Checks: `carrot_query/tests/incremental.rs` (typed programs against fresh analys
 returns the compiler identity and protocol version. `analyze` requires that version, an absolute source/package
 path, and a request ID; `mode` selects `check` or `test` analysis (not execution). Replies report diagnostics,
 revision and parse/body reuse counters. Each request reloads the package graph, compares its structure, refreshes
-all disk source text, and rebuilds the database if module/package identity changes. A daemon retains only the
-last workspace and uses the ordinary query budget. Optional `retain_bodies` (0–40000) reduces the memo budget
-for that request, and `timeout_ms` (0–120000) cancels query execution cooperatively at compiler boundaries.
+all disk source text, and rebuilds the database if module/package identity changes. A daemon retains the two
+most recently analyzed entry roots, with one graph/configuration per root. Switching roots checkpoints the
+previous successful revision and releases its complete typed output; eviction keeps the ordinary disk memo.
+`retain_bodies` (0–40000, default 40000) is the **combined** checked-body budget, divided between the resident
+databases. The result exposes `resident_workspaces` and `resident_bodies` counts. A parked graph is refreshed
+from disk before reuse; a failed/expired analysis stops that root from advertising its old checkpoint.
+`timeout_ms` (0–120000) cancels query execution cooperatively at compiler boundaries.
 Zero timeout declines analysis immediately; a timed-out request publishes no successful analysis. These limits
 are not hard process-memory or I/O deadlines. Each request starts with a fresh timer and budget, so a late
 cancellation cannot affect the next request. `stop` ends the service. There is no network listener.

@@ -538,3 +538,67 @@ fn stdio_verdicts_check_config_batch_order_and_revocation() {
     drop(input);
     assert!(child.wait().unwrap().success());
 }
+
+/// Alternate real workspaces, edit one while parked, then force a cancellation and LRU eviction.
+/// Failure in one client cannot make the other's checkpoint unusable or advertise a stale success.
+#[test]
+fn stdio_workspace_lru_shares_budget_refreshes_parked_sources_and_expires_cleanly() {
+    let temp = Temp::new();
+    let paths = ["a.ct", "b.ct", "c.ct"].map(|name| temp.0.join(name));
+    let good = "fn value(): i32 { 4 }\nfn main() { let n = value() + 1 }\n";
+    for path in &paths {
+        std::fs::write(path, good).unwrap();
+    }
+    let mut child =
+        cmd(&temp.0).args(["daemon", "serve", "--stdio"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let hello = send(&mut input, &mut output, Json::obj().with("method", "hello").with("id", 1u32));
+    let request = |method, i: usize| {
+        Json::obj()
+            .with("id", 2u32)
+            .with("method", method)
+            .with("compiler", hello.get("compiler").clone())
+            .with("protocol", hello.get("protocol").clone())
+            .with("config", hello.at(&["result", "config"]).clone())
+            .with("path", paths[i].to_str().unwrap())
+    };
+    let mut run = |req| send(&mut input, &mut output, req);
+    let warm = run(request("analyze", 0));
+    assert_eq!(warm.at(&["result", "ok"]).as_bool(), Some(true), "{warm:?}");
+    assert_eq!(warm.at(&["result", "resident_workspaces"]).as_u32(), Some(1));
+    let b = run(request("analyze", 1));
+    assert_eq!(b.at(&["result", "reused_workspace"]).as_bool(), Some(false));
+    assert_eq!(b.at(&["result", "resident_workspaces"]).as_u32(), Some(2));
+    let a = run(request("analyze", 0));
+    assert_eq!(a.at(&["result", "reused_workspace"]).as_bool(), Some(true), "{a:?}");
+    assert_eq!(a.at(&["result", "files_parsed"]).as_u32(), Some(0));
+    assert_eq!(a.at(&["result", "body_checks"]).as_u32(), Some(0));
+    assert!(run(request("checkpoint", 1)).at(&["result", "key"]).as_str().is_some(), "parked B is checkpointable");
+    // A hit on the workspace **graph** cannot hide an edit to a parked file's text.
+    std::fs::write(&paths[1], good.replace("{ 4 }", "{ \"wrong\" }")).unwrap();
+    let edited = run(request("analyze", 1).with("retain_bodies", 7u32));
+    assert_eq!(edited.at(&["result", "reused_workspace"]).as_bool(), Some(true));
+    assert_eq!(edited.at(&["result", "ok"]).as_bool(), Some(false));
+    assert!(edited.at(&["result", "diagnostics"]).as_str().unwrap().contains("E0003"));
+    assert!(edited.at(&["result", "resident_bodies"]).as_u32().unwrap() <= 7);
+    assert!(run(request("checkpoint", 1)).get("error").as_str().is_some(), "no previous B success");
+    assert!(run(request("checkpoint", 0)).get("error").as_str().is_none(), "other root A remains valid");
+    std::fs::write(&paths[1], good).unwrap();
+    let repaired = run(request("analyze", 1));
+    assert_eq!(repaired.at(&["result", "ok"]).as_bool(), Some(true));
+    let expired = run(request("analyze", 1).with("timeout_ms", 0u32).with("retain_bodies", 0u32));
+    assert_eq!(expired.get("error").as_str(), Some("analysis deadline exceeded"));
+    assert!(run(request("checkpoint", 1)).get("error").as_str().is_some());
+    let zero = run(request("analyze", 0).with("retain_bodies", 0u32));
+    assert_eq!(zero.at(&["result", "resident_bodies"]).as_u32(), Some(0));
+    let c = run(request("analyze", 2)); // A is most recent; B must be evicted.
+    assert_eq!(c.at(&["result", "resident_workspaces"]).as_u32(), Some(2));
+    assert_eq!(run(request("checkpoint", 1)).get("error").as_str(), Some("no warm workspace"));
+    assert!(run(request("checkpoint", 0)).get("error").as_str().is_none());
+    let new_b = run(request("analyze", 1));
+    assert_eq!(new_b.at(&["result", "reused_workspace"]).as_bool(), Some(false));
+    assert_eq!(new_b.at(&["result", "ok"]).as_bool(), Some(true));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}

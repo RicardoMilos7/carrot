@@ -52,10 +52,14 @@ impl Cache {
             self.entries.clear();
         }
         let limit = limit.min(MAX_ENTRIES);
+        self.trim(limit);
+        Revision { cache: self, shape, functions: HashMap::new(), limit, hits: 0, misses: 0, writes: 0 }
+    }
+
+    pub(crate) fn trim(&mut self, limit: usize) {
         while self.entries.len() > limit {
             self.entries.pop_last();
         }
-        Revision { cache: self, shape, functions: HashMap::new(), limit, hits: 0, misses: 0, writes: 0 }
     }
 
     pub fn write(&self, e: &mut Encoder) {

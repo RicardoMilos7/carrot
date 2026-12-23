@@ -618,21 +618,14 @@ impl CheckCache {
         if self.entries.len() <= keep {
             return;
         }
-        let mut used: Vec<u64> = self.entries.values().map(|e| e.used).collect();
-        used.sort_unstable_by(|a, b| b.cmp(a));
-        let cutoff = used[keep - 1];
-        let mut kept = 0usize;
-        self.entries.retain(|_, e| {
-            if e.used > cutoff {
-                kept += 1;
-                return true;
-            }
-            if e.used == cutoff && kept < keep {
-                kept += 1;
-                return true;
-            }
-            false
-        });
+        // A tie at the cutoff must not occupy slots reserved for newer entries visited later in
+        // hash order. A per-key tiebreaker selects exactly the required number deterministically.
+        let discard = self.entries.len() - keep;
+        let mut ages: Vec<_> = self.entries.iter().map(|(key, entry)| (entry.used, *key)).collect();
+        ages.select_nth_unstable_by_key(discard, |(age, key)| (*age, key.wide()));
+        for (_, key) in &ages[..discard] {
+            self.entries.remove(key);
+        }
     }
 
     /// Moves every span an entry holds across the edits, and drops the entries an edit touches. Call it before a

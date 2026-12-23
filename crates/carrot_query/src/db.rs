@@ -605,7 +605,11 @@ impl Db {
         self.cancel.clone()
     }
 
+    /// Apply a reduced budget immediately, even when a client parks the database without another
+    /// analysis. A cancelled analysis can also reapply the bound before returning its database.
     pub fn set_budget(&mut self, budget: Budget) {
+        self.check_cache.evict(budget.bodies);
+        self.ctfe.trim(budget.bodies);
         self.budget = budget;
     }
 
