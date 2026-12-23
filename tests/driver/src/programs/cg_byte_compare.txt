@@ -1,0 +1,60 @@
+struct Marker { n: i32 }
+Marker : Drop { fn drop(&mut self) { if self.n != 0 { println("drop {}", self.n) } } }
+
+// Mismatch still performs the normal return cleanup. Bytes 0 and 33 are outside the span.
+fn same(a: [u8; 34], b: [u8; 34], tag: i32): bool {
+    let marker = Marker { n: tag }
+    for i in 1..33 {
+        if a[i as usize] != b[i as usize] { return false }
+    }
+    true
+}
+
+fn tiny(a: [u8; 34], b: [u8; 34]): bool {
+    for i in 1..3 { if a[i as usize] != b[i as usize] { return false } }
+    true
+}
+fn shifted(a: [u8; 34], b: [u8; 34]): bool {
+    for i in 1..33 { if a[i as usize] != b[(i + 1) as usize] { return false } }
+    true
+}
+fn counted(a: [u8; 34], b: [u8; 34], visits: &mut usize): bool {
+    for i in 1..33 {
+        *visits += 1
+        if a[i as usize] != b[i as usize] { return false }
+    }
+    true
+}
+fn dynamic(a: [u8], b: [u8], hi: usize): bool {
+    for i in 1..hi { if a[i] != b[i] { return false } }
+    true
+}
+
+fn past_end(a: [u8; 34], b: [u8; 34]): bool {
+    for i in 1..35 { if a[i as usize] != b[i as usize] { return false } }
+    true
+}
+
+fn main() {
+    let a: [u8; 34] = [7; 34]
+    let mut b: [u8; 34] = [7; 34]
+    b[0] = 100
+    b[33] = 99
+    println("{}", same(a, b, 1))
+    b[32] = 8
+    println("{}", same(a, b, 2))
+    b[32] = 7
+    b[1] = 6
+    println("{}", same(a, b, 3))
+    println("{}", same(a, a, 4))
+    // Every possible single-mismatch position, including just outside the span.
+    for k in 0..34 {
+        let mut other = a
+        other[k as usize] = 0
+        if same(a, other, 0) != (k == 0 || k == 33) { panic("mismatch boundary") }
+    }
+    // A later bad index is not evaluated after an earlier mismatch.
+    if past_end(a, b) { panic("missed early return") }
+    let mut n: usize = 0
+    println("{} {} {} {} {}", tiny(a, b), shifted(a, b), dynamic(a[0..34], b[0..34], 0), counted(a, b, &mut n), n)
+}

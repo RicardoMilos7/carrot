@@ -101,6 +101,43 @@ All candidate samples were faster, but this is an O0 fixed-array loop measuremen
 on a shared worker, not a release or compiler-wide claim. `check_codegen_opt` checks
 the emitted IR and exact output of partial, empty and self-overlapping loops.
 
+### Fixed byte-range comparisons at O0 (#2034)
+
+The [fixture](../crates/carrot_bench/fixtures/bounded_byte_compare.ct) compares an unaligned
+256-byte span one million times. Both executable outputs were checked on every run: `1000000`
+for equal spans, `0` for each mismatch. Native x86-64 Linux, LLVM 23.1.9, explicitly selected
+LLVM O0; one warm-up, 15 runs per binary per case, alternating order and pinned to one logical
+CPU on a shared host. These are medians, in milliseconds, not end-to-end compiler or application
+speedups. [Raw per-run samples](../benches/compiler/byte-compare/samples.csv) include CPU time.
+
+| First difference | Main (`e2687c6`) | Candidate |
+|---|---:|---:|
+| None | 545.88 | 9.01 |
+| First byte | 7.35 | 3.36 |
+| Second byte | 11.43 | 4.85 |
+| Third byte | 11.52 | 7.07 |
+| Middle | 379.27 | 8.39 |
+| Last byte | 746.93 | 10.35 |
+
+The implementation preserves the first two cheap scalar rejections and uses the existing target
+`memcmp` for the remaining proven span. An earlier unconditional runtime call regressed the first
+byte case and was not retained. The permanent checks cover all mismatch positions in a smaller
+span, short/shifted/effectful/dynamic bounds, a later out-of-bounds index not reached after an
+early return, and destruction on both the equal and unequal paths.
+
+To reproduce, build `bounded_byte_compare.ct` with each compiler using
+`build --backend llvm -o <binary>`, write `1000000\n` to an expected-output file for `equal` (or
+`0\n` for mismatches), then run:
+
+```sh
+python3 crates/carrot_bench/compare_programs.py ./main-exe ./candidate-exe expected.txt result.json --rounds 15 --arg equal
+```
+
+A separate experimental lowering of unaligned 16/32/64-bit little-endian reads was **not shipped**.
+Its 64-bit O0 fixture improved for immutable input (22.50 to 17.07 ms), but a one-byte update
+immediately before each load regressed from 21.77 to 47.37 ms, measured over 15 alternating runs
+against the previous working compiler. That experiment is not a reported branch speedup.
+
 ### Six runnable documentation examples (#2031)
 
 Six independent documented functions each printed a different literal from a fenced example.

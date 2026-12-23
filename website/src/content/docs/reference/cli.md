@@ -427,6 +427,11 @@ placing one-shot initialization and functions that only panic in a separate O1 u
 Multi-unit O2/O3 executable builds are eligible; other builds stay uniform.
 Use `carrot build --profile <name> -v` to see the level used by each unit.
 
+At O0, an uninstrumented build can also combine a statically in-bounds loop comparing two
+fixed byte arrays into a bulk comparison. The first two bytes still reject mismatches early,
+and extra effects or a dynamic bound keep the original loop. This does not change the result
+or skip return cleanup.
+
 ## Comparing remaining safety checks
 
 Use `carrot profile --static app.ct --json -o checks.json` to see which compiled functions still contain

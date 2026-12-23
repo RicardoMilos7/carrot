@@ -323,6 +323,31 @@ fn check_codegen_opt(_args: &List<String>): i32 {
     }
 
     {
+        let src: str = embed("programs/cg_byte_compare.txt")
+        write_text(format("{}/compare.ct", work_path).as_str(), src)
+        if build41(&mut checker, carrot.as_str(), work_path.as_str(), "compare.ct", "compare.ll", "compare", "compare.ct") {
+            let ir = read_text(format("{}/compare.ll", work_path).as_str())
+            let fast = named_ir_body41(ir.as_str(), "@carrot.same(")
+            checker.check(
+                fast.contains("byte.equal") && fast.contains("@memcmp(") && !fast.contains("for.cond"),
+                "proved byte compare retained its per-byte loop",
+            )
+            for name in ["tiny", "shifted", "counted", "dynamic", "past_end"].iter() {
+                let body = named_ir_body41(ir.as_str(), format("@carrot.{}(", name).as_str())
+                checker.check(
+                    body.contains("for.cond") && !body.contains("byte.equal"),
+                    "an unproved or short byte comparison lost its loop",
+                )
+            }
+            checker.check(
+                run_output41(work_path.as_str(), "compare").as_str() ==
+                    "drop 1\ntrue\ndrop 2\nfalse\ndrop 3\nfalse\ndrop 4\ntrue\nfalse false true false 1",
+                "bulk equality changed mismatch position, return cleanup or side effects",
+            )
+        }
+    }
+
+    {
         let src: str = embed("programs/cg_bounds.txt")
         write_text(format("{}/bounds.ct", work_path).as_str(), src)
         if build41(&mut checker, carrot.as_str(), work_path.as_str(), "bounds.ct", "bounds.ll", "bounds", "bounds.ct") {

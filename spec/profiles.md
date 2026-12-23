@@ -212,3 +212,12 @@ At O0 without debugger instrumentation, an exclusive literal range filling a fix
 When an `if` edge proves `i < xs.len()`, checked indexing into that array or slice can omit a
 second check on that edge. This covers either operand order and the complementary `else` after
 `i >= xs.len()`. A mutable index, reference indirection or reassignable slice keeps the check.
+
+
+An uninstrumented O0 build can also recognize the specific loop
+`for i in lo..hi { if a[i] != b[i] { return false } }` over two fixed byte arrays.
+Both bounds must be integer literals, the full exclusive range must fit both arrays,
+and the loop must not lose a scheduler poll. For ranges of at least 16 bytes the first
+two comparisons still reject mismatches immediately; the suffix uses the target's
+existing `memcmp` ABI. Early return retains the original destruction order. Slices,
+offsets that differ, extra effects and unproved bounds retain ordinary code.

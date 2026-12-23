@@ -1,0 +1,25 @@
+// Pass equal, first, second, third, middle or last. Every case uses the same fixed-size buffer and loop.
+use std.env
+
+fn same(a: [u8; 258], b: [u8; 258]): bool {
+    for i in 1..257 { if a[i as usize] != b[i as usize] { return false } }
+    true
+}
+fn main() {
+    let a: [u8; 258] = [19; 258]
+    let mut b: [u8; 258] = [19; 258]
+    let args = env.args()
+    if args.len() != 2 { panic("expected equal, first, second, third, middle or last") }
+    match args[1].as_str() {
+        "equal" => b[0] = 0,
+        "first" => b[1] = 0,
+        "second" => b[2] = 0,
+        "third" => b[3] = 0,
+        "middle" => b[128] = 0,
+        "last" => b[256] = 0,
+        _ => panic("expected equal, first, second, third, middle or last"),
+    }
+    let mut n: u64 = 0
+    for _ in 0..1000000 { if same(a, b) { n += 1 } }
+    println("{n}")
+}
