@@ -1414,8 +1414,8 @@ ThreadLocal<T> {
             (*entry).in_use = 1
             let val_slot = (*entry).value as CPtr<List<T>>
             __spin_unlock()
-            let list_ref = &mut (*val_slot)
-            let result: R = f(&mut list_ref[0])
+            // `in_use` keeps the entry alive and exclusive for exactly this synchronous call.
+            let result: R = f(&mut (*val_slot)[0])
             __spin_lock()
             (*entry).in_use = 0
             __spin_unlock()
@@ -1470,8 +1470,8 @@ ThreadLocal<T> {
             (*entry).in_use = 1
             let val_slot = (*entry).value as CPtr<List<T>>
             __spin_unlock()
-            let list_ref = &mut (*val_slot)
-            let result: R = f(&mut list_ref[0])
+            // `in_use` keeps the entry alive and exclusive for exactly this synchronous call.
+            let result: R = f(&mut (*val_slot)[0])
             __spin_lock()
             (*entry).in_use = 0
             __spin_unlock()
