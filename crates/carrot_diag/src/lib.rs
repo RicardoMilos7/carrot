@@ -682,6 +682,29 @@ impl Suggestion {
     }
 }
 
+/// One step in a structured causal ownership trace attached to a memory-rule diagnostic (issue #1891).
+///
+/// Uses stable per-trace string identifiers (`"step-1"`, `"step-2"`, ...) and existing source [`Span`]s so
+/// editors and external tools never depend on private compiler IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnershipTraceStep {
+    pub id: String,
+    pub kind: String,
+    pub symbol: Option<String>,
+    pub message: String,
+    pub span: Option<Span>,
+    pub caused_by: Option<String>,
+}
+
+/// Opt-in structured causal ownership trace attached to a memory diagnostic (issue #1891).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnershipTrace {
+    pub schema_version: u64,
+    pub rule: String,
+    pub symbol: Option<String>,
+    pub steps: Vec<OwnershipTraceStep>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
     pub code: Code,
@@ -696,6 +719,8 @@ pub struct Diagnostic {
     pub help: Vec<String>,
     /// Diagnostics that belong to this one, each with its own code, severity, and span.
     pub children: Vec<Diagnostic>,
+    /// Opt-in structured causal ownership trace (issue #1891); omitted from JSON when `None`.
+    pub ownership_trace: Option<OwnershipTrace>,
 }
 
 impl Diagnostic {
@@ -710,6 +735,7 @@ impl Diagnostic {
             labels: Vec::new(),
             help: Vec::new(),
             children: Vec::new(),
+            ownership_trace: None,
         }
     }
 
@@ -733,6 +759,13 @@ impl Diagnostic {
         }
         for child in &mut self.children {
             child.for_each_span_mut(f);
+        }
+        if let Some(trace) = &mut self.ownership_trace {
+            for step in &mut trace.steps {
+                if let Some(span) = &mut step.span {
+                    f(span);
+                }
+            }
         }
     }
 
@@ -858,6 +891,10 @@ impl Diagnostics {
     /// The number of warnings in the list, whatever an error limit shows.
     pub fn warning_count(&self) -> usize {
         self.list.iter().filter(|d| d.severity == Severity::Warning).count()
+    }
+
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Diagnostic> {
+        self.list.iter_mut()
     }
 
     pub fn len(&self) -> usize {

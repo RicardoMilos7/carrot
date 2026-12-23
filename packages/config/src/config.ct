@@ -5,4 +5,5 @@ use derives.{Config, Field}
 
 use errors.{ConfigError, ErrorKind, Origin, SourceKind}
 use loader.{ConfigLoader, ConfigSchema, ConfigWatcher}
+use schema.json_schema
 use value.{ConfigNode, ConfigTree, ConfigValue, Format, ListMerge}

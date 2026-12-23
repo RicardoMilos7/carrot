@@ -27,6 +27,10 @@ pub(crate) struct Args {
     pub(crate) test: Option<String>,
     /// `--break-on-panic`: start with a breakpoint on `carrot_panic_begin` (DBG1).
     pub(crate) break_on_panic: bool,
+    /// `--symbolize`: resolve call-site locations in a panic trace against the target binary (issue #1856).
+    pub(crate) symbolize: bool,
+    /// `--trace <file>`: panic trace file to symbolize (defaults to stdin when `--symbolize` is set).
+    pub(crate) trace: Option<PathBuf>,
     /// Everything after `--`, passed to the program.
     pub(crate) program_args: Vec<String>,
     pub(crate) release: bool,
@@ -45,6 +49,8 @@ impl Default for Args {
             debugger: None,
             test: None,
             break_on_panic: false,
+            symbolize: false,
+            trace: None,
             program_args: Vec::new(),
             release: false,
             profile_name: None,
@@ -96,6 +102,19 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                     return Err("`--break-on-panic` takes no value".to_string());
                 }
                 parsed.break_on_panic = true;
+            }
+            "--symbolize" => {
+                if inline.is_some() {
+                    return Err("`--symbolize` takes no value".to_string());
+                }
+                parsed.symbolize = true;
+            }
+            "--trace" => {
+                let value = match inline {
+                    Some(value) => value.to_string(),
+                    None => rest.next().cloned().ok_or("`--trace` needs a path")?,
+                };
+                parsed.trace = Some(PathBuf::from(value));
             }
             "--release" => {
                 if inline.is_some() {
@@ -285,6 +304,28 @@ pub(crate) fn run(words: &[String]) -> ExitCode {
         }
     };
     let target = args.target.clone();
+    if args.symbolize {
+        let trace_text = match &args.trace {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(error) => {
+                    eprintln!("error: cannot read `{}`: {error}", path.display());
+                    return ExitCode::from(1);
+                }
+            },
+            None => {
+                use std::io::Read as _;
+                let mut buf = String::new();
+                if let Err(error) = std::io::stdin().read_to_string(&mut buf) {
+                    eprintln!("error: cannot read stdin: {error}");
+                    return ExitCode::from(1);
+                }
+                buf
+            }
+        };
+        print!("{}", crate::symbolize::symbolize_trace(&target, &trace_text));
+        return ExitCode::SUCCESS;
+    }
     let requested = match (&args.profile_name, args.release) {
         (Some(name), true) if name != "release" => {
             return crate::cli::usage_error(

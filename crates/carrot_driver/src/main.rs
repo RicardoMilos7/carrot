@@ -16,8 +16,10 @@ mod build;
 mod check;
 mod clean;
 mod cli;
+mod compile_fail;
 mod completions;
 mod cpu_profile;
+mod ctlib_release;
 mod debug;
 mod dev_backend;
 mod doc;
@@ -46,12 +48,15 @@ mod registry;
 mod relink;
 mod remove;
 mod repl;
+mod repro;
 mod rust_build;
 mod rust_interop;
 mod sanitize;
 mod scripts;
 mod serve;
+mod symbolize;
 mod targets;
+mod tasks;
 mod test_runner;
 mod timings;
 mod vendor;
@@ -1145,6 +1150,12 @@ fn driver_main() -> ExitCode {
         "lsp" => return lsp(rest),
         "dap" => return dap(rest),
         "repl" => return repl::run(rest),
+        "repro" => return repro::run(rest),
+        "task" => return tasks::run(rest),
+        "compile-fail" => {
+            let target = rest.first().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+            return compile_fail::run(&target);
+        }
         "watch" => return watch::run_watch(rest),
         "build" | "run" | "test" | "check" if watch::asks_for_watch(rest) => return watch::run_flagged(&command, rest),
         _ => {}
@@ -2413,7 +2424,23 @@ fn compile_bin_with_policy(
     }
     // Pre-front-end freshness check (`spec/target.md`, TG4; issue #1122): if every input recorded in the fingerprint
     // still matches on disk and the cached executable is intact, skip the front end, codegen, and link.
-    if !script_library && let Some(hit) = artifact::try_fast_hit_bin(target, options, bin) {
+    let explain_rebuild = std::env::var("CARROT_EXPLAIN_REBUILD").ok();
+    let fast_hit = if !script_library {
+        if let Some(ref mode) = explain_rebuild {
+            let (hit, explanation) = artifact::explain_fast_hit_bin(target, options, bin);
+            if mode.eq_ignore_ascii_case("json") {
+                eprintln!("{}", explanation.to_json());
+            } else {
+                eprint!("{}", explanation.to_text());
+            }
+            hit
+        } else {
+            artifact::try_fast_hit_bin(target, options, bin)
+        }
+    } else {
+        None
+    };
+    if let Some(hit) = fast_hit {
         let hit = hit.map_err(|(path, error)| antivirus_error(&path, error))?;
         let out_path = match output {
             Some(path) => path.to_path_buf(),

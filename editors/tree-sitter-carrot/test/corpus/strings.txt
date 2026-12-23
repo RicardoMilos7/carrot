@@ -1,0 +1,35 @@
+========================================
+Interpolated and raw strings
+========================================
+
+fn greet(name: str, count: i32): String {
+    let a = "hello {name}, n={count:04}"
+    let b = r#"raw {not_interpolated} "quoted""#
+    let c = r##"nested "# delimiter"##
+    a
+}
+
+----------------------------------------
+
+(source_file
+  (function_declaration
+    (identifier))
+  (parenthesized
+    (identifier)
+    (identifier)
+    (identifier)
+    (identifier))
+  (identifier)
+  (block
+    (identifier)
+    (string
+      (interpolation
+        (identifier))
+      (interpolation
+        (identifier)
+        (format_spec)))
+    (identifier)
+    (raw_string)
+    (identifier)
+    (raw_string)
+    (identifier)))

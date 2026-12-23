@@ -2870,6 +2870,7 @@ fn is_known_section(section: &str) -> bool {
             | "patch"
     ) || section.starts_with("profile.")
         || section.starts_with("target.")
+        || section.starts_with("tasks.")
         || foreign::Kind::from_section(section).is_some()
         || is_radish_tool_section(section)
 }

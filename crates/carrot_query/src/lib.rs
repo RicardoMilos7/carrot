@@ -16,6 +16,7 @@ pub mod config;
 mod db;
 pub mod features;
 mod follow_on;
+pub mod index;
 mod keep;
 pub mod lockfile;
 mod memory;

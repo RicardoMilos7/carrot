@@ -1,0 +1,298 @@
+// Deterministic JSON Schema (Draft 2020-12) export from typed `Config` structs (issue #1894).
+//
+// Exports metadata purely from compile-time type reflection (`T.fields`, `T.variants`, `#[Field]`,
+// `#[rename]`) without reading environment variables, files, or runtime/secret values.
+//
+// Differences between JSON Schema preflight checks and runtime `ConfigLoader` validation:
+// - JSON Schema validates static JSON/TOML/YAML structure, types, enum variants, and required keys.
+// - Runtime `ConfigLoader` additionally merges environment variables, CLI flags, layered files,
+//   list-merge policies, and any post-load application invariants.
+
+use std.serialize.{rename, rename_deserialize}
+
+use derives.{Config, Field}
+use value.Format
+
+priv fn escape_json(out: &mut String, s: str) {
+    out.push('"')
+    for ch in s.chars() {
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push(ch)
+        }
+    }
+    out.push('"')
+}
+
+priv fn is_int_kind(path: str): bool {
+    path == "i8"
+        || path == "i16"
+        || path == "i32"
+        || path == "i64"
+        || path == "isize"
+        || path == "u8"
+        || path == "u16"
+        || path == "u32"
+        || path == "u64"
+        || path == "usize"
+}
+
+priv fn is_float_kind(path: str): bool {
+    path == "f32" || path == "f64"
+}
+
+priv fn write_static_default(out: &mut String, raw: str, type_path: str) {
+    if type_path == "bool" {
+        if raw == "true" || raw == "false" {
+            out.push_str(raw)
+            return
+        }
+    }
+    if is_int_kind(type_path) {
+        match i64.parse(raw) {
+            Result.Ok(_) => {
+                out.push_str(raw)
+                return
+            }
+            Result.Err(_) => {}
+        }
+    }
+    if is_float_kind(type_path) {
+        match f64.parse(raw) {
+            Result.Ok(_) => {
+                out.push_str(raw)
+                return
+            }
+            Result.Err(_) => {}
+        }
+    }
+    escape_json(out, raw)
+}
+
+priv fn write_type_schema<T>(out: &mut String) {
+    if T.kind == TypeKind.Bool {
+        out.push_str(r#"{"type":"boolean"}"#)
+        return
+    }
+    if T.kind == TypeKind.Int {
+        out.push_str(r#"{"type":"integer"}"#)
+        return
+    }
+    if T.kind == TypeKind.Float {
+        out.push_str(r#"{"type":"number"}"#)
+        return
+    }
+    if T.kind == TypeKind.String || T.kind == TypeKind.Str || T.kind == TypeKind.Char {
+        out.push_str(r#"{"type":"string"}"#)
+        return
+    }
+    if T.kind == TypeKind.Enum {
+        // Option<U> is represented as nullable / optional U.
+        if T.name.starts_with("Option") {
+            out.push_str(r#"{"type":["string","number","integer","boolean","array","object","null"]}"#)
+            return
+        }
+        out.push_str(r#"{"type":"string","enum":["#)
+        let mut idx: usize = 0
+        for v in T.variants {
+            if idx > 0 {
+                out.push(',')
+            }
+            escape_json(out, v.name.as_str())
+            idx = idx + 1
+        }
+        out.push_str(r#"]}"#)
+        return
+    }
+    if T.kind == TypeKind.Struct {
+        if T.name.starts_with("List") {
+            out.push_str(r#"{"type":"array"}"#)
+            return
+        }
+        if T.name.starts_with("Map") {
+            out.push_str(r#"{"type":"object","additionalProperties":true}"#)
+            return
+        }
+        if implements<T, Config>() {
+            write_object_schema<T>(out, false)
+            return
+        }
+        write_object_schema<T>(out, false)
+        return
+    }
+    out.push_str(r#"{}"#)
+}
+
+priv fn write_object_schema<T>(out: &mut String, include_header: bool) {
+    out.push('{')
+    if include_header {
+        out.push_str(r#""$schema":"https://json-schema.org/draft/2020-12/schema","#)
+        out.push_str(r#""title":"#)
+        escape_json(out, T.name.as_str())
+        out.push(',')
+    }
+    out.push_str(r#""type":"object","additionalProperties":false,"properties":{"#)
+
+    let mut required = List<String>.new()
+    let mut i: usize = 0
+    for f in T.fields {
+        if i > 0 {
+            out.push(',')
+        }
+        let mut key_name = f.name.clone()
+        if f.has<rename>() {
+            let r = f.get<rename>().unwrap()
+            key_name = String.from(r.name)
+        }
+        if f.has<rename_deserialize>() {
+            let r = f.get<rename_deserialize>().unwrap()
+            key_name = String.from(r.name)
+        }
+
+        escape_json(out, key_name.as_str())
+        out.push(':')
+
+        let mut field_schema = String.new()
+        write_type_schema<f.Type>(&mut field_schema)
+
+        // Inject static metadata (default, x-env, x-flag) into the field schema object without reading runtime values.
+        let mut has_default = false
+        let mut extra = String.new()
+        if f.has<Field>() {
+            let fa = f.get<Field>().unwrap()
+            match fa.default {
+                Option.Some(d) => {
+                    has_default = true
+                    extra.push_str(",\"default\":")
+                    write_static_default(&mut extra, d, f.Type.path.as_str())
+                }
+                Option.None => {}
+            }
+            match fa.env {
+                Option.Some(e) => {
+                    extra.push_str(",\"x-env\":")
+                    escape_json(&mut extra, e)
+                }
+                Option.None => {}
+            }
+            match fa.flag {
+                Option.Some(fl) => {
+                    extra.push_str(",\"x-flag\":")
+                    escape_json(&mut extra, fl)
+                }
+                Option.None => {}
+            }
+        }
+
+        if extra.len() > 0 && field_schema.ends_with("}}") {
+            let prefix_len = field_schema.len() - 1
+            out.push_str(field_schema.as_str()[0..prefix_len])
+            out.push_str(extra.as_str())
+            out.push('}')
+        } else {
+            out.push_str(field_schema.as_str())
+        }
+
+        let is_option = f.Type.kind == TypeKind.Enum && f.Type.name.starts_with("Option")
+        if !is_option && !has_default {
+            required.push(key_name)
+        }
+        i = i + 1
+    }
+
+    out.push('}')
+    if required.len() > 0 {
+        out.push_str(",\"required\":[")
+        let mut r_idx: usize = 0
+        while r_idx < required.len() {
+            if r_idx > 0 {
+                out.push(',')
+            }
+            escape_json(out, required[r_idx].as_str())
+            r_idx = r_idx + 1
+        }
+        out.push(']')
+    }
+    out.push('}')
+}
+
+/// Exports a deterministic JSON Schema (Draft 2020-12) string for a typed `Config` struct `T`.
+///
+/// Only static type metadata, enum variants, required fields, and static `#[Field(default: ...)]`
+/// annotations are emitted; runtime environment variables and secret values are never read.
+///
+/// ```
+/// use config.{Config, Field, json_schema}
+/// struct AppCfg : Clone, Config, Deserialize {
+///     host: String,
+///     #[Field(default: "8080")]
+///     port: u16,
+/// }
+/// let schema = json_schema<AppCfg>()
+/// assert(schema.contains("\"$schema\":\"https://json-schema.org/draft/2020-12/schema\""))
+/// assert(schema.contains("\"required\":[\"host\"]"))
+/// ```
+fn json_schema<T>(): String {
+    const assert(T.kind == TypeKind.Struct, "json_schema can only be exported for a struct")
+    let mut out = String.new()
+    write_object_schema<T>(&mut out, true)
+    out
+}
+
+priv enum LogLevel : Copy, Clone, Eq, Debug, Deserialize {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+priv struct DbSection : Clone, Config, Deserialize {
+    host: String,
+    #[Field(default: "5432")] port: u16,
+}
+
+priv struct ServiceConfig : Clone, Config, Deserialize {
+    name: String,
+    level: LogLevel,
+    #[Field(default: "true", env: "SERVICE_METRICS")] metrics: bool,
+    #[Field(flag: "workers")] workers: Option<u32>,
+    database: DbSection,
+}
+
+test "json_schema exports deterministic nested types, enums, required fields, and static defaults" {
+    let s1 = json_schema<ServiceConfig>()
+    let s2 = ServiceConfig.json_schema()
+    assert_eq(s1, s2)?
+
+    assert(s1.contains("\"$schema\":\"https://json-schema.org/draft/2020-12/schema\""))?
+    assert(s1.contains("\"title\":\"ServiceConfig\""))?
+    assert(s1.contains("\"enum\":[\"Debug\",\"Info\",\"Warn\",\"Error\"]"))?
+    assert(s1.contains("\"default\":true"))?
+    assert(s1.contains("\"x-env\":\"SERVICE_METRICS\""))?
+    assert(s1.contains("\"x-flag\":\"workers\""))?
+    assert(s1.contains("\"default\":5432"))?
+    assert(s1.contains("\"required\":[\"name\",\"level\",\"database\"]"))?
+    assert(s1.contains("\"required\":[\"host\"]"))?
+
+    // Cross-check with ConfigLoader: a JSON document matching the schema loads cleanly.
+    let loaded = ServiceConfig
+        .loader()
+        .str_source(r#"{"name":"api","level":"Info","workers":null,"database":{"host":"localhost"}}"#, Format.Json)
+        .no_env()
+        .no_cli()
+        .load()?
+    assert_eq(loaded.name.as_str(), "api")?
+    assert_eq(loaded.level, LogLevel.Info)?
+    assert_eq(loaded.metrics, true)?
+    assert_eq(loaded.database.host.as_str(), "localhost")?
+    assert_eq(loaded.database.port, 5432)?
+}

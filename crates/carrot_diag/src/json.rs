@@ -205,6 +205,35 @@ fn body(d: &Diagnostic, sources: &SourceMap, out: &mut Json) {
                 .collect(),
         ),
     );
+    if let Some(trace) = &d.ownership_trace {
+        out.set(
+            "ownership_trace",
+            Json::obj([
+                ("schema_version", Json::Num(trace.schema_version)),
+                ("rule", Json::str(trace.rule.as_str())),
+                ("symbol", trace.symbol.as_deref().map_or(Json::Null, Json::str)),
+                (
+                    "steps",
+                    Json::Arr(
+                        trace
+                            .steps
+                            .iter()
+                            .map(|step| {
+                                Json::obj([
+                                    ("id", Json::str(step.id.as_str())),
+                                    ("kind", Json::str(step.kind.as_str())),
+                                    ("symbol", step.symbol.as_deref().map_or(Json::Null, Json::str)),
+                                    ("message", Json::str(step.message.as_str())),
+                                    ("span", optional_location(sources, step.span)),
+                                    ("caused_by", step.caused_by.as_deref().map_or(Json::Null, Json::str)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]),
+        );
+    }
 }
 
 fn child_diagnostic(d: &Diagnostic, sources: &SourceMap) -> Json {

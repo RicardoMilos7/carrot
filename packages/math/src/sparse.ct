@@ -1,0 +1,641 @@
+// Sparse matrices in Compressed Sparse Row (CSR) format and iterative solvers (issue #1874).
+
+use dyn_matrix.DynMatrix
+
+/// Errors returned by sparse matrix construction and iterative solvers.
+///
+/// ```
+/// # use math
+/// # use math.{CsrMatrix, SparseError, Triplet}
+/// let bad = [Triplet { row: 3, col: 0, value: 1.0 }]
+/// assert_eq(CsrMatrix.from_triplets(2, 2, bad[0..1]).is_err(), true)
+/// ```
+error enum SparseError : Copy, Clone, Eq, Debug {
+    DimensionMismatch "vector or matrix dimensions do not match",
+    IndexOutOfBounds "triplet row or column index is out of bounds",
+    NotSquare "matrix must be square",
+    NonPositiveDefinite "matrix is not symmetric positive definite",
+    CapacityExceeded "nonzero count exceeds configured bound",
+    InvalidTolerance "tolerance must be finite and positive",
+}
+
+/// A single `(row, col, value)` entry used to assemble a `CsrMatrix`.
+///
+/// ```
+/// # use math
+/// # use math.Triplet
+/// let t = Triplet { row: 0, col: 1, value: 2.5 }
+/// assert_eq(t.value, 2.5)
+/// ```
+struct Triplet : Copy, Clone, Eq, Debug {
+    row: usize,
+    col: usize,
+    value: f64,
+}
+
+/// A canonical Compressed Sparse Row (CSR) matrix of `f64` values.
+///
+/// Column indices within every row are strictly sorted in ascending order, duplicate
+/// triplets are summed during assembly, and exact zero entries are dropped.
+///
+/// ```
+/// # use math
+/// # use math.{CsrMatrix, Triplet}
+/// let ts = [
+///     Triplet { row: 0, col: 0, value: 4.0 },
+///     Triplet { row: 0, col: 1, value: 1.0 },
+///     Triplet { row: 1, col: 0, value: 1.0 },
+///     Triplet { row: 1, col: 1, value: 3.0 },
+/// ]
+/// let m = CsrMatrix.from_triplets(2, 2, ts[0..4]).unwrap()
+/// assert_eq(m.nnz(), 4)
+/// assert_eq(m.get(0, 1), 1.0)
+/// ```
+struct CsrMatrix : Clone, Debug {
+    priv nrows: usize,
+    priv ncols: usize,
+    priv row_ptr: List<usize>,
+    priv col_idx: List<usize>,
+    priv values: List<f64>,
+}
+
+priv fn sort_triplets(items: &mut List<Triplet>) {
+    // Insertion sort within small buckets or merge-like in-place quicksort/heapsort.
+    // Heapsort is O(n log n) worst-case and needs no extra allocation.
+    let n = items.len()
+    if n <= 1 {
+        return
+    }
+    let mut start = n / 2
+    while start > 0 {
+        start = start - 1
+        sift_down(items, start, n)
+    }
+    let mut end = n
+    while end > 1 {
+        end = end - 1
+        let tmp = items[0]
+        items[0] = items[end]
+        items[end] = tmp
+        sift_down(items, 0, end)
+    }
+}
+
+priv fn triplet_less(a: Triplet, b: Triplet): bool {
+    if a.row != b.row {
+        return a.row < b.row
+    }
+    a.col < b.col
+}
+
+priv fn sift_down(items: &mut List<Triplet>, root_in: usize, end: usize) {
+    let mut root = root_in
+    while root * 2 + 1 < end {
+        let child = root * 2 + 1
+        let mut swap_idx = root
+        if triplet_less(items[swap_idx], items[child]) {
+            swap_idx = child
+        }
+        if child + 1 < end && triplet_less(items[swap_idx], items[child + 1]) {
+            swap_idx = child + 1
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp = items[root]
+        items[root] = items[swap_idx]
+        items[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+CsrMatrix {
+    /// Builds a canonical `CsrMatrix` from checked triplets.
+    ///
+    /// Duplicate `(row, col)` entries are summed and exact zeros are omitted.
+    /// When `max_nnz` is greater than zero, returns `SparseError.CapacityExceeded`
+    /// if the canonical nonzero count exceeds `max_nnz`.
+    ///
+    /// ```
+    /// # use math
+    /// # use math.{CsrMatrix, Triplet}
+    /// let ts = [
+    ///     Triplet { row: 0, col: 0, value: 1.5 },
+    ///     Triplet { row: 0, col: 0, value: 2.5 },
+    /// ]
+    /// let m = CsrMatrix.from_triplets(2, 2, ts[0..2]).unwrap()
+    /// assert_eq(m.get(0, 0), 4.0)
+    /// assert_eq(m.nnz(), 1)
+    /// ```
+    fn from_triplets(
+        nrows: usize,
+        ncols: usize,
+        triplets: [Triplet],
+        max_nnz: usize = 0,
+    ): Result<CsrMatrix, SparseError> {
+        let mut sorted = List<Triplet>.with_capacity(triplets.len())
+        for t in triplets {
+            if t.row >= nrows || t.col >= ncols {
+                return Result.Err(SparseError.IndexOutOfBounds)
+            }
+            sorted.push(t)
+        }
+        sort_triplets(&mut sorted)
+
+        let mut row_ptr = List<usize>.with_capacity(nrows + 1)
+        let mut r: usize = 0
+        while r <= nrows {
+            row_ptr.push(0)
+            r = r + 1
+        }
+        let mut col_idx = List<usize>.new()
+        let mut values = List<f64>.new()
+
+        let mut i: usize = 0
+        while i < sorted.len() {
+            let row = sorted[i].row
+            let col = sorted[i].col
+            let mut sum = sorted[i].value
+            i = i + 1
+            while i < sorted.len() && sorted[i].row == row && sorted[i].col == col {
+                sum = sum + sorted[i].value
+                i = i + 1
+            }
+            if sum != 0.0 {
+                if max_nnz > 0 && values.len() >= max_nnz {
+                    return Result.Err(SparseError.CapacityExceeded)
+                }
+                col_idx.push(col)
+                values.push(sum)
+                row_ptr[row + 1] = row_ptr[row + 1] + 1
+            }
+        }
+
+        let mut row_i: usize = 0
+        while row_i < nrows {
+            row_ptr[row_i + 1] = row_ptr[row_i + 1] + row_ptr[row_i]
+            row_i = row_i + 1
+        }
+
+        Result.Ok(CsrMatrix {
+            nrows: nrows,
+            ncols: ncols,
+            row_ptr: row_ptr,
+            col_idx: col_idx,
+            values: values,
+        })
+    }
+
+    /// Number of rows in the matrix.
+    ///
+    /// ```
+    /// # use math
+    /// # use math.{CsrMatrix, Triplet}
+    /// let empty: [Triplet; 0] = []
+    /// let m = CsrMatrix.from_triplets(3, 4, empty[0..0]).unwrap()
+    /// assert_eq(m.rows(), 3)
+    /// ```
+    fn rows(&self): usize {
+        self.nrows
+    }
+
+    /// Number of columns in the matrix.
+    ///
+    /// ```
+    /// # use math
+    /// # use math.{CsrMatrix, Triplet}
+    /// let empty: [Triplet; 0] = []
+    /// let m = CsrMatrix.from_triplets(3, 4, empty[0..0]).unwrap()
+    /// assert_eq(m.cols(), 4)
+    /// ```
+    fn cols(&self): usize {
+        self.ncols
+    }
+
+    /// Number of stored nonzero entries.
+    ///
+    /// ```
+    /// # use math
+    /// # use math.{CsrMatrix, Triplet}
+    /// let ts = [Triplet { row: 0, col: 0, value: 2.0 }]
+    /// let m = CsrMatrix.from_triplets(2, 2, ts[0..1]).unwrap()
+    /// assert_eq(m.nnz(), 1)
+    /// ```
+    fn nnz(&self): usize {
+        self.values.len()
+    }
+
+    /// Returns the CSR row pointer slice of length `rows() + 1`.
+    ///
+    /// ```
+    /// # use math
+    /// # use math.{CsrMatrix, Triplet}
+    /// let ts = [Triplet { row: 1, col: 0, value: 5.0 }]
+    /// let m = CsrMatrix.from_triplets(2, 2, ts[0..1]).unwrap()
+    /// assert_eq(m.row_ptr().len(), 3)
+    /// ```
+    fn row_ptr(&self): [usize] {
+        self.row_ptr.as_slice()
+    }
+
+    /// Returns the sorted column index slice of length `nnz()`.
+    ///
+    /// ```
+    /// # use math
+    /// # use math.{CsrMatrix, Triplet}
+    /// let ts = [Triplet { row: 0, col: 1, value: 5.0 }]
+    /// let m = CsrMatrix.from_triplets(2, 2, ts[0..1]).unwrap()
+    /// assert_eq(m.col_idx()[0], 1)
+    /// ```
+    fn col_idx(&self): [usize] {
+        self.col_idx.as_slice()
+    }
+
+    /// Returns the nonzero value slice of length `nnz()`.
+    ///
+    /// ```
+    /// # use math
+    /// # use math.{CsrMatrix, Triplet}
+    /// let ts = [Triplet { row: 0, col: 1, value: 5.0 }]
+    /// let m = CsrMatrix.from_triplets(2, 2, ts[0..1]).unwrap()
+    /// assert_eq(m.values()[0], 5.0)
+    /// ```
+    fn values(&self): [f64] {
+        self.values.as_slice()
+    }
+
+    /// Looks up the value at `(row, col)` using binary search within the row, returning `0.0` if absent.
+    ///
+    /// ```
+    /// # use math
+    /// # use math.{CsrMatrix, Triplet}
+    /// let ts = [Triplet { row: 0, col: 1, value: 7.0 }]
+    /// let m = CsrMatrix.from_triplets(2, 2, ts[0..1]).unwrap()
+    /// assert_eq(m.get(0, 1), 7.0)
+    /// assert_eq(m.get(0, 0), 0.0)
+    /// ```
+    fn get(&self, row: usize, col: usize): f64 {
+        if row >= self.nrows || col >= self.ncols {
+            return 0.0
+        }
+        let mut lo = self.row_ptr[row]
+        let mut hi = self.row_ptr[row + 1]
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let c = self.col_idx[mid]
+            if c == col {
+                return self.values[mid]
+            } else if c < col {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        0.0
+    }
+
+    /// Sparse matrix-vector multiplication `y = A * x`.
+    ///
+    /// ```
+    /// # use math
+    /// # use math.{CsrMatrix, Triplet}
+    /// let ts = [
+    ///     Triplet { row: 0, col: 0, value: 2.0 },
+    ///     Triplet { row: 0, col: 1, value: 1.0 },
+    ///     Triplet { row: 1, col: 1, value: 3.0 },
+    /// ]
+    /// let m = CsrMatrix.from_triplets(2, 2, ts[0..3]).unwrap()
+    /// let x = [4.0, 5.0]
+    /// let y = m.mul_vec(x[0..2]).unwrap()
+    /// assert_eq(y[0], 13.0)
+    /// assert_eq(y[1], 15.0)
+    /// ```
+    fn mul_vec(&self, x: [f64]): Result<List<f64>, SparseError> {
+        if x.len() != self.ncols {
+            return Result.Err(SparseError.DimensionMismatch)
+        }
+        let mut out = List<f64>.with_capacity(self.nrows)
+        let mut row: usize = 0
+        while row < self.nrows {
+            let start = self.row_ptr[row]
+            let end = self.row_ptr[row + 1]
+            let mut acc = 0.0
+            let mut idx = start
+            while idx < end {
+                acc = acc + self.values[idx] * x[self.col_idx[idx]]
+                idx = idx + 1
+            }
+            out.push(acc)
+            row = row + 1
+        }
+        Result.Ok(out)
+    }
+
+    /// Converts this sparse matrix to a dense `DynMatrix` for reference checks.
+    ///
+    /// ```
+    /// # use math
+    /// # use math.{CsrMatrix, Triplet}
+    /// let ts = [Triplet { row: 1, col: 0, value: 9.0 }]
+    /// let m = CsrMatrix.from_triplets(2, 2, ts[0..1]).unwrap()
+    /// let d = m.to_dense()
+    /// assert_eq(d.get(1, 0), 9.0)
+    /// ```
+    fn to_dense(&self): DynMatrix {
+        let total = self.nrows * self.ncols
+        let mut data = List<f64>.with_capacity(total)
+        let mut i: usize = 0
+        while i < total {
+            data.push(0.0)
+            i = i + 1
+        }
+        let mut row: usize = 0
+        while row < self.nrows {
+            let mut idx = self.row_ptr[row]
+            let end = self.row_ptr[row + 1]
+            while idx < end {
+                data[row * self.ncols + self.col_idx[idx]] = self.values[idx]
+                idx = idx + 1
+            }
+            row = row + 1
+        }
+        DynMatrix.from_list(self.nrows, self.ncols, data)
+    }
+}
+
+/// Configuration for `conjugate_gradient`.
+///
+/// ```
+/// # use math
+/// # use math.CgOptions
+/// let opts = CgOptions.default()
+/// assert_eq(opts.max_iters, 1000)
+/// ```
+struct CgOptions : Copy, Clone, Debug {
+    max_iters: usize,
+    tol: f64,
+}
+
+CgOptions {
+    /// Returns default conjugate gradient options (`max_iters: 1000`, `tol: 1e-10`).
+    ///
+    /// ```
+    /// # use math
+    /// # use math.CgOptions
+    /// let opts = CgOptions.default()
+    /// assert(opts.tol > 0.0)
+    /// ```
+    fn default(): CgOptions {
+        CgOptions { max_iters: 1000, tol: 1e-10 }
+    }
+}
+
+/// Result and convergence diagnostics returned by `conjugate_gradient`.
+///
+/// ```
+/// # use math
+/// # use math.{CgOptions, CsrMatrix, Triplet, conjugate_gradient}
+/// let ts = [
+///     Triplet { row: 0, col: 0, value: 4.0 },
+///     Triplet { row: 0, col: 1, value: 1.0 },
+///     Triplet { row: 1, col: 0, value: 1.0 },
+///     Triplet { row: 1, col: 1, value: 3.0 },
+/// ]
+/// let a = CsrMatrix.from_triplets(2, 2, ts[0..4]).unwrap()
+/// let b = [1.0, 2.0]
+/// let report = conjugate_gradient(&a, b[0..2], CgOptions.default()).unwrap()
+/// assert(report.converged)
+/// ```
+struct CgReport : Clone, Debug {
+    solution: List<f64>,
+    iterations: usize,
+    residual_norm: f64,
+    relative_residual: f64,
+    converged: bool,
+}
+
+priv fn dot_slices(a: [f64], b: [f64]): f64 {
+    let mut sum = 0.0
+    let mut i: usize = 0
+    while i < a.len() {
+        sum = sum + a[i] * b[i]
+        i = i + 1
+    }
+    sum
+}
+
+/// Solves a symmetric positive definite linear system `A * x = b` using the conjugate gradient method.
+///
+/// Reports `CgReport.converged == false` with the achieved `residual_norm` and `relative_residual`
+/// when `options.max_iters` is reached before the tolerance is met. Returns
+/// `SparseError.NonPositiveDefinite` if a search direction encounters non-positive curvature `p^T A p <= 0`.
+///
+/// ```
+/// # use math
+/// # use math.{CgOptions, CsrMatrix, Triplet, conjugate_gradient}
+/// let ts = [
+///     Triplet { row: 0, col: 0, value: 2.0 },
+///     Triplet { row: 1, col: 1, value: 4.0 },
+/// ]
+/// let a = CsrMatrix.from_triplets(2, 2, ts[0..2]).unwrap()
+/// let b = [6.0, 8.0]
+/// let report = conjugate_gradient(&a, b[0..2], CgOptions.default()).unwrap()
+/// assert(report.converged)
+/// assert((report.solution[0] - 3.0).abs() < 1e-9)
+/// assert((report.solution[1] - 2.0).abs() < 1e-9)
+/// ```
+fn conjugate_gradient(
+    a: &CsrMatrix,
+    b: [f64],
+    options: CgOptions = CgOptions.default(),
+): Result<CgReport, SparseError> {
+    if a.rows() != a.cols() {
+        return Result.Err(SparseError.NotSquare)
+    }
+    let n = a.rows()
+    if b.len() != n {
+        return Result.Err(SparseError.DimensionMismatch)
+    }
+    if !(options.tol > 0.0) {
+        return Result.Err(SparseError.InvalidTolerance)
+    }
+
+    let mut x = List<f64>.with_capacity(n)
+    let mut r = List<f64>.with_capacity(n)
+    let mut p = List<f64>.with_capacity(n)
+    let mut i: usize = 0
+    while i < n {
+        x.push(0.0)
+        r.push(b[i])
+        p.push(b[i])
+        i = i + 1
+    }
+
+    let b_norm = dot_slices(b, b).sqrt()
+    if b_norm == 0.0 {
+        return Result.Ok(CgReport {
+            solution: x,
+            iterations: 0,
+            residual_norm: 0.0,
+            relative_residual: 0.0,
+            converged: true,
+        })
+    }
+
+    let mut rs_old = dot_slices(r.as_slice(), r.as_slice())
+    let mut iters: usize = 0
+    while iters < options.max_iters {
+        let ap = a.mul_vec(p.as_slice())?
+        let denom = dot_slices(p.as_slice(), ap.as_slice())
+        if !(denom > 0.0) {
+            return Result.Err(SparseError.NonPositiveDefinite)
+        }
+        let alpha = rs_old / denom
+        let mut k: usize = 0
+        while k < n {
+            x[k] = x[k] + alpha * p[k]
+            r[k] = r[k] - alpha * ap[k]
+            k = k + 1
+        }
+        iters = iters + 1
+        let rs_new = dot_slices(r.as_slice(), r.as_slice())
+        let res_norm = rs_new.sqrt()
+        let rel_res = res_norm / b_norm
+        if rel_res <= options.tol || res_norm <= options.tol {
+            return Result.Ok(CgReport {
+                solution: x,
+                iterations: iters,
+                residual_norm: res_norm,
+                relative_residual: rel_res,
+                converged: true,
+            })
+        }
+        let beta = rs_new / rs_old
+        k = 0
+        while k < n {
+            p[k] = r[k] + beta * p[k]
+            k = k + 1
+        }
+        rs_old = rs_new
+    }
+
+    let final_norm = rs_old.sqrt()
+    Result.Ok(CgReport {
+        solution: x,
+        iterations: iters,
+        residual_norm: final_norm,
+        relative_residual: final_norm / b_norm,
+        converged: false,
+    })
+}
+
+test "csr canonical assembly sums duplicates and enforces bounds" {
+    let ts = [
+        Triplet { row: 1, col: 1, value: 3.0 },
+        Triplet { row: 0, col: 1, value: 1.0 },
+        Triplet { row: 0, col: 0, value: 2.0 },
+        Triplet { row: 0, col: 0, value: 2.0 },
+        Triplet { row: 1, col: 0, value: 5.0 },
+        Triplet { row: 1, col: 0, value: -5.0 },
+    ]
+    let m = CsrMatrix.from_triplets(2, 2, ts[0..6])?
+    assert_eq(m.nnz(), 3)?
+    assert_eq(m.get(0, 0), 4.0)?
+    assert_eq(m.get(0, 1), 1.0)?
+    assert_eq(m.get(1, 0), 0.0)?
+    assert_eq(m.get(1, 1), 3.0)?
+
+    let oob = [Triplet { row: 2, col: 0, value: 1.0 }]
+    assert(CsrMatrix.from_triplets(2, 2, oob[0..1]).is_err())?
+    assert(CsrMatrix.from_triplets(2, 2, ts[0..6], max_nnz: 2).is_err())?
+}
+
+test "csr spmv and cg match dense reference" {
+    let ts = [
+        Triplet { row: 0, col: 0, value: 4.0 },
+        Triplet { row: 0, col: 1, value: -1.0 },
+        Triplet { row: 1, col: 0, value: -1.0 },
+        Triplet { row: 1, col: 1, value: 4.0 },
+        Triplet { row: 1, col: 2, value: -1.0 },
+        Triplet { row: 2, col: 1, value: -1.0 },
+        Triplet { row: 2, col: 2, value: 4.0 },
+    ]
+    let sparse = CsrMatrix.from_triplets(3, 3, ts[0..7])?
+    let dense = sparse.to_dense()
+
+    let v = [1.0, 2.0, 3.0]
+    let y_sparse = sparse.mul_vec(v[0..3])?
+    let mut i: usize = 0
+    while i < 3 {
+        let mut expected = 0.0
+        let mut j: usize = 0
+        while j < 3 {
+            expected = expected + dense.get(i, j) * v[j]
+            j = j + 1
+        }
+        assert((y_sparse[i] - expected).abs() < 1e-12)?
+        i = i + 1
+    }
+
+    let b = [15.0, 10.0, 10.0]
+    let report = conjugate_gradient(&sparse, b[0..3])?
+    assert(report.converged)?
+    assert(report.residual_norm < 1e-10)?
+    let b_mat = DynMatrix.from_list(3, 1, List.from([15.0, 10.0, 10.0]))
+    let dense_sol = dense.solve(&b_mat).unwrap()
+    i = 0
+    while i < 3 {
+        assert((report.solution[i] - dense_sol.get(i, 0)).abs() < 1e-9)?
+        i = i + 1
+    }
+}
+
+test "cg detects non-spd and reports nonconvergence" {
+    let neg = [
+        Triplet { row: 0, col: 0, value: -2.0 },
+        Triplet { row: 1, col: 1, value: 3.0 },
+    ]
+    let m_neg = CsrMatrix.from_triplets(2, 2, neg[0..2])?
+    let b2 = [1.0, 1.0]
+    assert(conjugate_gradient(&m_neg, b2[0..2]).is_err())?
+
+    // Build a 100x100 tridiagonal SPD matrix (nnz = 298 vs 10000 dense entries).
+    let n: usize = 100
+    let mut triplets = List<Triplet>.new()
+    let mut rhs = List<f64>.with_capacity(n)
+    let mut row: usize = 0
+    while row < n {
+        triplets.push(Triplet { row: row, col: row, value: 2.0 })
+        if row > 0 {
+            triplets.push(Triplet { row: row, col: row - 1, value: -1.0 })
+        }
+        if row + 1 < n {
+            triplets.push(Triplet { row: row, col: row + 1, value: -1.0 })
+        }
+        rhs.push(1.0)
+        row = row + 1
+    }
+    let big = CsrMatrix.from_triplets(n, n, triplets.as_slice())?
+    assert_eq(big.nnz(), 298)?
+
+    // Tight iteration budget reports nonconvergence cleanly.
+    let short = conjugate_gradient(&big, rhs.as_slice(), CgOptions { max_iters: 2, tol: 1e-12 })?
+    assert(!short.converged)?
+    assert_eq(short.iterations, 2)?
+    assert(short.residual_norm > 0.0)?
+
+    // Full budget converges accurately.
+    let full = conjugate_gradient(&big, rhs.as_slice(), CgOptions { max_iters: 500, tol: 1e-10 })?
+    assert(full.converged)?
+    let check = big.mul_vec(full.solution.as_slice())?
+    let mut max_err = 0.0
+    row = 0
+    while row < n {
+        let err = (check[row] - rhs[row]).abs()
+        if err > max_err {
+            max_err = err
+        }
+        row = row + 1
+    }
+    assert(max_err < 1e-8)?
+}

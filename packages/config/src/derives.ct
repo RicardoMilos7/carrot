@@ -137,4 +137,8 @@ interface Config {
     fn watch(): Result<ConfigWatcher<Self>, ConfigError> {
         Self.loader().watch()
     }
+
+    fn json_schema(): String {
+        schema.json_schema<Self>()
+    }
 }
