@@ -272,6 +272,9 @@ fn embedded_bytes_materialized_constants_and_isolation_environment_invalidate_on
     let changed = changed.to_str().unwrap();
     counts(&run(pkg, &[], &[("PATH", changed)], true), 2, 0);
     counts(&run(pkg, &[], &[("PATH", changed)], true), 0, 2);
+    // Backend verification must execute even when both cases just passed in the same profile.
+    counts(&run(pkg, &["--backend", "llvm"], &[("PATH", changed)], true), 2, 0);
+    counts(&run(pkg, &["--changed", "--backend", "llvm"], &[("PATH", changed)], true), 2, 0);
     counts(&run(pkg, &["--seed", "42"], &[("PATH", changed)], true), 2, 0);
     counts(&run(pkg, &["--release"], &[("PATH", changed)], true), 2, 0);
     counts(&run(pkg, &["--release"], &[("PATH", changed)], true), 0, 2);

@@ -255,7 +255,7 @@ $ carrot test . --changed
 $ carrot watch test .
 ```
 
-With `--changed`, unchanged tests are **skipped**, not reported as new passes. Watch selects changed tests after the initial run. Human summaries distinguish executed and cached tests, and `--format json` includes the counts. Use an explicit name filter to debug one test, or set `CARROT_NO_VERDICT_CACHE=1` to execute all selected tests. Changing the compiler, target, profile or relevant environment requires a new pass. Metrics and allocation-budget runs always execute the tests.
+With `--changed`, unchanged tests are **skipped**, not reported as new passes. Watch selects changed tests after the initial run. Human summaries distinguish executed and cached tests, and `--format json` includes the counts. Use an explicit name filter to debug one test, or set `CARROT_NO_VERDICT_CACHE=1` to execute all selected tests. Changing the compiler, target, profile or relevant environment requires a new pass. Explicit backend checks (for example `carrot test --backend llvm`), metrics and allocation-budget runs always execute the tests.
 
 If you already use `carrot daemon start` with `CARROT_DAEMON=1`, ordinary and changed-only runs share the same verified pass records with the daemon. A pass is saved immediately, so restarting the daemon loses no results. A failed test in a standalone run revokes the same record; the next daemon-backed run has to execute it again.
 

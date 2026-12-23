@@ -628,7 +628,7 @@ failure revokes the last pass. Nothing from a failed, flaky, skipped or unexecut
 This is a positive proof over typed code, not a blacklist of function names. Dynamic or native calls,
 I/O, allocation with unproven destruction, asynchronous/unsafe code, test hooks, native link inputs,
 properties, external fixtures and unproven operations must run. Explicit filters, sharding, debugging, seeds,
-repeat/replay, sanitizer, snapshot update/review, timing overrides, operation metrics/budgets and `CARROT_NO_VERDICT_CACHE=1`
+repeat/replay, sanitizer, snapshot update/review, timing overrides, explicit `--backend` selection, operation metrics/budgets and `CARROT_NO_VERDICT_CACHE=1`
 force execution. A passing proof is not a replacement for rerunning tests on another target.
 
 `carrot test --changed` reports a proven unchanged test as *skipped*, not as a pass. Tests without an
