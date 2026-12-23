@@ -30,7 +30,7 @@
 //! The functions are internal to the module and keep the names they had as C functions (`carrot_rt_*`).
 
 use crate::emit::{GenResult, llvm_err};
-use crate::platform::SysLayout;
+use crate::platform::{self, SysLayout};
 use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
@@ -664,7 +664,7 @@ fn read_input_file<'ctx>(
     let ptr_ty = cx.ptr_type(AddressSpace::default());
     // C's `long` is 32 bits on Windows and 64 bits elsewhere; an input is far smaller than either limit.
     let long_ty = if windows { i32_ty } else { cx.i64_type() };
-    let fopen = libc(module, "fopen", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+    let fopen = platform::fopen(cx, module);
     let fseek = libc(module, "fseek", i32_ty.fn_type(&[ptr_ty.into(), long_ty.into(), i32_ty.into()], false));
     let ftell = libc(module, "ftell", long_ty.fn_type(&[ptr_ty.into()], false));
     let fread = libc(
@@ -765,7 +765,7 @@ pub(crate) fn define_test_main<'ctx>(
         unsafe { b.build_in_bounds_gep(ptr_ty, argv, &[i32_ty.const_int(1, false)], "arg") }.map_err(llvm_err)?;
     let arg = b.build_load(ptr_ty, slot, "arg").map_err(llvm_err)?.into_pointer_value();
     // `atoi` returns `int` on every CRT, so the index does not depend on the size of C's `long`.
-    let atoi = libc(module, "atoi", i32_ty.fn_type(&[ptr_ty.into()], false));
+    let atoi = platform::atoi(cx, module);
     let index = b
         .build_call(atoi, &[arg.into()], "index")
         .map_err(llvm_err)?
@@ -937,7 +937,7 @@ pub(crate) fn define_bench_main<'ctx>(
         unsafe { b.build_in_bounds_gep(ptr_ty, argv, &[i32_ty.const_int(1, false)], "arg") }.map_err(llvm_err)?;
     let arg = b.build_load(ptr_ty, slot, "index.arg").map_err(llvm_err)?.into_pointer_value();
     // `atoi` returns `int` on every CRT, so the index does not depend on the size of C's `long`.
-    let atoi = libc(module, "atoi", i32_ty.fn_type(&[ptr_ty.into()], false));
+    let atoi = platform::atoi(cx, module);
     let index = b
         .build_call(atoi, &[arg.into()], "index")
         .map_err(llvm_err)?
@@ -1356,15 +1356,9 @@ fn define_prepare_process_io<'ctx>(
     if let Some(global) = module.get_global("carrot_rt_argv") {
         b.build_store(global.as_pointer_value(), argv).map_err(llvm_err)?;
     }
-    if windows {
-        // Output is binary-safe: no newline translation (tests/README.md, assumption 10).
-        let setmode = libc(module, "_setmode", i32_ty.fn_type(&[i32_ty.into(), i32_ty.into()], false));
-        const O_BINARY: u64 = 0x8000;
-        for fd in 0..3 {
-            let args = [i32_ty.const_int(fd, false).into(), i32_ty.const_int(O_BINARY, false).into()];
-            b.build_call(setmode, &args, "").map_err(llvm_err)?;
-        }
-    }
+    // Output is binary-safe: no newline translation (tests/README.md, assumption 10).
+    let init_stdio = platform::init_stdio(cx, module, windows)?;
+    b.build_call(init_stdio, &[], "").map_err(llvm_err)?;
     // A terminal gets line buffering, so interactive programs see each prompt; a pipe or file is block buffered.
     if is_browser(module) {
         // Console output is line-buffered, including after a JavaScript callback.
@@ -1372,11 +1366,7 @@ fn define_prepare_process_io<'ctx>(
             b.build_store(global.as_pointer_value(), cx.bool_type().const_int(1, false)).map_err(llvm_err)?;
         }
     } else {
-        let isatty = if windows {
-            libc(module, "_isatty", i32_ty.fn_type(&[i32_ty.into()], false))
-        } else {
-            libc(module, "isatty", i32_ty.fn_type(&[i32_ty.into()], false))
-        };
+        let isatty = platform::isatty(cx, module, windows)?;
         let tty = b
             .build_call(isatty, &[i32_ty.const_int(1, false).into()], "isatty")
             .map_err(llvm_err)?
@@ -1781,7 +1771,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             char_to_string: self.char_to_string(&h)?,
             str_starts_with: self.str_starts_with()?,
             str_find_char: self.str_find_char()?,
-            strlen: libc(self.module, "strlen", self.usize_ty.fn_type(&[self.ptr_ty.into()], false)),
+            strlen: platform::strlen(self.cx, self.module, self.usize_ty),
             realloc,
             try_alloc,
             try_realloc,
@@ -1833,11 +1823,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     fn spin_functions(&mut self) -> GenResult<(FunctionValue<'ctx>, FunctionValue<'ctx>)> {
         let (i32_ty, ptr_ty) = (self.i32(), self.ptr_ty);
         let void = self.cx.void_type();
-        let yield_now = if self.windows {
-            libc(self.module, "SwitchToThread", i32_ty.fn_type(&[], false))
-        } else {
-            libc(self.module, "sched_yield", i32_ty.fn_type(&[], false))
-        };
+        let yield_now = platform::yield_thread(self.cx, self.module, self.windows)?;
         let acquire = self.function("carrot_rt_spin_acquire", void.fn_type(&[ptr_ty.into()], false));
         let lock = Self::ptr_param(acquire, 0);
         let attempt = self.block(acquire, "attempt");
@@ -2131,18 +2117,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     /// `write_all(fd: i32, ptr, len: usize)`: writes all bytes, in chunks of at most 1 GiB; stops on an error.
     fn write_all(&mut self) -> GenResult<FunctionValue<'ctx>> {
         let (i32_ty, usize_ty, ptr_ty) = (self.i32(), self.usize_ty, self.ptr_ty);
-        let write = if self.browser {
-            crate::browserrt::import(
-                self.cx,
-                self.module,
-                "write",
-                i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false),
-            )
-        } else if self.windows {
-            libc(self.module, "_write", i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), i32_ty.into()], false))
-        } else {
-            libc(self.module, "write", usize_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false))
-        };
+        let write = platform::write(self.cx, self.module, usize_ty, self.windows)?;
         let void = self.cx.void_type();
         let f =
             self.function("carrot_rt_write_all", void.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false));
@@ -2166,13 +2141,10 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let max = usize_ty.const_int(0x4000_0000, false);
         let big = self.b.build_int_compare(IntPredicate::UGT, len_v, max, "").map_err(llvm_err)?;
         let chunk = self.b.build_select(big, max, len_v, "chunk").map_err(llvm_err)?.into_int_value();
-        let written = if self.windows {
-            let c = self.b.build_int_truncate(chunk, i32_ty, "").map_err(llvm_err)?;
-            let r = self.call(write, &[fd.into(), ptr_v.into(), c.into()])?.expect("_write returns int");
-            self.b.build_int_s_extend(r.into_int_value(), usize_ty, "").map_err(llvm_err)?
-        } else {
-            self.call(write, &[fd.into(), ptr_v.into(), chunk.into()])?.expect("write returns ssize_t").into_int_value()
-        };
+        let written = self
+            .call(write, &[fd.into(), ptr_v.into(), chunk.into()])?
+            .expect("write returns ssize_t")
+            .into_int_value();
         let failed =
             self.b.build_int_compare(IntPredicate::SLE, written, usize_ty.const_zero(), "").map_err(llvm_err)?;
         self.b.build_conditional_branch(failed, done, next).map_err(llvm_err)?;
@@ -2367,11 +2339,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             self.b.build_return(Some(&bool_ty.const_zero())).map_err(llvm_err)?;
             return Ok(f);
         }
-        let isatty = if self.windows {
-            libc(self.module, "_isatty", i32_ty.fn_type(&[i32_ty.into()], false))
-        } else {
-            libc(self.module, "isatty", i32_ty.fn_type(&[i32_ty.into()], false))
-        };
+        let isatty = platform::isatty(self.cx, self.module, self.windows)?;
         let r = self.call(isatty, &[Self::int_param(f, 0).into()])?.expect("isatty returns an int").into_int_value();
         let tty = self.b.build_int_compare(IntPredicate::NE, r, i32_ty.const_zero(), "tty").map_err(llvm_err)?;
         self.b.build_return(Some(&tty)).map_err(llvm_err)?;
@@ -2405,28 +2373,16 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_return(Some(&i32_ty.const_int(1, false))).map_err(llvm_err)?;
 
         self.b.position_at_end(read);
-        let read_fn = if self.windows {
-            libc(self.module, "_read", i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), i32_ty.into()], false))
-        } else {
-            libc(self.module, "read", usize_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false))
-        };
-        let count: BasicMetadataValueEnum<'ctx> = if self.windows {
-            i32_ty.const_int(u64::from(IN_BUF), false).into()
-        } else {
-            usize_ty.const_int(u64::from(IN_BUF), false).into()
-        };
+        let read_fn = platform::read(self.cx, self.module, usize_ty, self.windows)?;
+        let count = usize_ty.const_int(u64::from(IN_BUF), false);
         let n = self
             .b
-            .build_call(read_fn, &[i32_ty.const_zero().into(), buf.into(), count], "n")
+            .build_call(read_fn, &[i32_ty.const_zero().into(), buf.into(), count.into()], "n")
             .map_err(llvm_err)?
             .try_as_basic_value()
             .basic()
-            .expect("read returns a count");
-        let n = if self.windows {
-            self.b.build_int_s_extend(n.into_int_value(), usize_ty, "n64").map_err(llvm_err)?
-        } else {
-            n.into_int_value()
-        };
+            .expect("read returns a count")
+            .into_int_value();
         let positive = self.b.build_int_compare(IntPredicate::SGT, n, usize_ty.const_zero(), "").map_err(llvm_err)?;
         let empty = self.b.build_int_compare(IntPredicate::EQ, n, usize_ty.const_zero(), "").map_err(llvm_err)?;
         self.b.build_conditional_branch(positive, got, none).map_err(llvm_err)?;
@@ -2851,24 +2807,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let f = self.function("carrot_rt_die", void.fn_type(&[], false));
         self.mark_noreturn(f);
         self.call(flush, &[])?;
-        if self.browser {
-            let code = self.i32().const_int(1, false);
-            let host_exit =
-                crate::browserrt::import(self.cx, self.module, "exit", void.fn_type(&[self.i32().into()], false));
-            self.call(host_exit, &[code.into()])?;
-            self.b.build_unreachable().map_err(llvm_err)?;
-            return Ok(f);
-        }
-        let abort = libc(self.module, "abort", void.fn_type(&[], false));
-        self.mark_noreturn(abort);
-        if self.windows {
-            let i32_ty = self.i32();
-            let set = libc(self.module, "_set_abort_behavior", i32_ty.fn_type(&[i32_ty.into(), i32_ty.into()], false));
-            const WRITE_ABORT_MSG_AND_CALL_REPORTFAULT: u64 = 0x1 | 0x2;
-            let args =
-                [i32_ty.const_zero().into(), i32_ty.const_int(WRITE_ABORT_MSG_AND_CALL_REPORTFAULT, false).into()];
-            self.call(set, &args)?;
-        }
+        let abort = platform::abort(self.cx, self.module, self.windows)?;
         self.call(abort, &[])?;
         self.b.build_unreachable().map_err(llvm_err)?;
         Ok(f)
@@ -3994,7 +3933,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     fn prof_open_fn(&mut self) -> GenResult<FunctionValue<'ctx>> {
         let (i32_ty, ptr_ty) = (self.i32(), self.ptr_ty);
         let getenv = libc(self.module, "getenv", ptr_ty.fn_type(&[ptr_ty.into()], false));
-        let fopen = libc(self.module, "fopen", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let fopen = platform::fopen(self.cx, self.module);
         let f = self.function("carrot_rt_prof_open", ptr_ty.fn_type(&[], false));
         let init_g = self.module.get_global("carrot_rt_prof_init").expect("prof_init").as_pointer_value();
         let fp_g = self.module.get_global("carrot_rt_prof_fp").expect("prof_fp").as_pointer_value();
@@ -5787,20 +5726,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let len = self.b.build_load(usize_ty, len_field, "len").map_err(llvm_err)?.into_int_value();
         let data = self.b.build_load(ptr_ty, ptr_field, "ptr").map_err(llvm_err)?.into_pointer_value();
         let dest = self.offset(data, len)?;
-        let n = if self.windows {
-            let read =
-                libc(self.module, "_read", i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), i32_ty.into()], false));
-            let count = self.b.build_int_truncate(max, i32_ty, "count").map_err(llvm_err)?;
-            let raw = self
-                .call(read, &[fd.into(), dest.into(), count.into()])?
-                .expect("_read returns an int")
-                .into_int_value();
-            self.b.build_int_s_extend(raw, usize_ty, "n").map_err(llvm_err)?
-        } else {
-            let read =
-                libc(self.module, "read", usize_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false));
-            self.call(read, &[fd.into(), dest.into(), max.into()])?.expect("read returns a size").into_int_value()
-        };
+        let read = platform::read(self.cx, self.module, usize_ty, self.windows)?;
+        let n = self.call(read, &[fd.into(), dest.into(), max.into()])?.expect("read returns a size").into_int_value();
         let failed = self.b.build_int_compare(IntPredicate::SLT, n, zero, "failed").map_err(llvm_err)?;
         let failed_block = self.block(f, "read.failed");
         let done = self.block(f, "read.done");
@@ -5825,20 +5752,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let f = self.function("carrot_rt_file_write", usize_ty.fn_type(&params, false));
         let (fd, data, len) = (Self::int_param(f, 0), Self::ptr_param(f, 1), Self::int_param(f, 2));
         let zero = usize_ty.const_zero();
-        let n = if self.windows {
-            let write =
-                libc(self.module, "_write", i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), i32_ty.into()], false));
-            let count = self.b.build_int_truncate(len, i32_ty, "count").map_err(llvm_err)?;
-            let raw = self
-                .call(write, &[fd.into(), data.into(), count.into()])?
-                .expect("_write returns an int")
-                .into_int_value();
-            self.b.build_int_s_extend(raw, usize_ty, "n").map_err(llvm_err)?
-        } else {
-            let write =
-                libc(self.module, "write", usize_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false));
-            self.call(write, &[fd.into(), data.into(), len.into()])?.expect("write returns a size").into_int_value()
-        };
+        let write = platform::write(self.cx, self.module, usize_ty, self.windows)?;
+        let n =
+            self.call(write, &[fd.into(), data.into(), len.into()])?.expect("write returns a size").into_int_value();
         let code = self.last_error(true)?;
         let failed = self.b.build_int_compare(IntPredicate::SLT, n, zero, "failed").map_err(llvm_err)?;
         let stored = self.b.build_select(failed, code, i32_ty.const_zero(), "file.code").map_err(llvm_err)?;
@@ -5891,15 +5807,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let params = [i32_ty.into(), i64_ty.into(), i32_ty.into()];
         let f = self.function("carrot_rt_file_seek", i64_ty.fn_type(&params, false));
         let (fd, offset, whence) = (Self::int_param(f, 0), Self::int_param(f, 1), Self::int_param(f, 2));
-        let position = if self.windows {
-            let seek =
-                libc(self.module, "_lseeki64", i64_ty.fn_type(&[i32_ty.into(), i64_ty.into(), i32_ty.into()], false));
-            self.call(seek, &[fd.into(), offset.into(), whence.into()])?
-        } else {
-            let seek =
-                libc(self.module, "lseek", i64_ty.fn_type(&[i32_ty.into(), i64_ty.into(), i32_ty.into()], false));
-            self.call(seek, &[fd.into(), offset.into(), whence.into()])?
-        };
+        let seek = platform::lseek(self.cx, self.module, self.windows)?;
+        let position = self.call(seek, &[fd.into(), offset.into(), whence.into()])?;
         let position = position.expect("lseek returns a position").into_int_value();
         let code = self.last_error(true)?;
         let minus_one = i64_ty.const_all_ones();
@@ -5915,13 +5824,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let i32_ty = self.i32();
         let f = self.function("carrot_rt_file_sync", i32_ty.fn_type(&[i32_ty.into()], false));
         let fd = Self::int_param(f, 0);
-        let sync = if self.windows {
-            let commit = libc(self.module, "_commit", i32_ty.fn_type(&[i32_ty.into()], false));
-            self.call(commit, &[fd.into()])?
-        } else {
-            let fsync = libc(self.module, "fsync", i32_ty.fn_type(&[i32_ty.into()], false));
-            self.call(fsync, &[fd.into()])?
-        };
+        let fsync = platform::fsync(self.cx, self.module, self.windows)?;
+        let sync = self.call(fsync, &[fd.into()])?;
         let status = sync.expect("sync returns an int").into_int_value();
         let code = self.last_error(true)?;
         let failed = self.b.build_int_compare(IntPredicate::NE, status, i32_ty.const_zero(), "").map_err(llvm_err)?;
@@ -5937,13 +5841,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let params = [i32_ty.into(), i64_ty.into()];
         let f = self.function("carrot_rt_file_set_len", i32_ty.fn_type(&params, false));
         let (fd, size) = (Self::int_param(f, 0), Self::int_param(f, 1));
-        let status = if self.windows {
-            let chsize = libc(self.module, "_chsize_s", i32_ty.fn_type(&[i32_ty.into(), i64_ty.into()], false));
-            self.call(chsize, &[fd.into(), size.into()])?
-        } else {
-            let truncate = libc(self.module, "ftruncate", i32_ty.fn_type(&[i32_ty.into(), i64_ty.into()], false));
-            self.call(truncate, &[fd.into(), size.into()])?
-        };
+        let truncate = platform::ftruncate(self.cx, self.module, self.windows)?;
+        let status = self.call(truncate, &[fd.into(), size.into()])?;
         let status = status.expect("the resize returns an int").into_int_value();
         let code = self.last_error(true)?;
         let failed = self.b.build_int_compare(IntPredicate::NE, status, i32_ty.const_zero(), "").map_err(llvm_err)?;
@@ -5958,13 +5857,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let i32_ty = self.i32();
         let f = self.function("carrot_rt_file_close", i32_ty.fn_type(&[i32_ty.into()], false));
         let fd = Self::int_param(f, 0);
-        let close = if self.windows {
-            let close = libc(self.module, "_close", i32_ty.fn_type(&[i32_ty.into()], false));
-            self.call(close, &[fd.into()])?
-        } else {
-            let close = libc(self.module, "close", i32_ty.fn_type(&[i32_ty.into()], false));
-            self.call(close, &[fd.into()])?
-        };
+        let close_fn = platform::close(self.cx, self.module, self.windows)?;
+        let close = self.call(close_fn, &[fd.into()])?;
         let status = close.expect("close returns an int").into_int_value();
         let code = self.last_error(true)?;
         let failed = self.b.build_int_compare(IntPredicate::NE, status, i32_ty.const_zero(), "").map_err(llvm_err)?;
@@ -6022,7 +5916,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let opendir = libc(self.module, "opendir", ptr_ty.fn_type(&[ptr_ty.into()], false));
         let readdir = libc(self.module, "readdir", ptr_ty.fn_type(&[ptr_ty.into()], false));
         let closedir = libc(self.module, "closedir", i32_ty.fn_type(&[ptr_ty.into()], false));
-        let strlen = libc(self.module, "strlen", usize_ty.fn_type(&[ptr_ty.into()], false));
+        let strlen = platform::strlen(self.cx, self.module, usize_ty);
         let dir = self.call(opendir, &[path.into()])?.expect("opendir returns a pointer").into_pointer_value();
         let missing = self.b.build_is_null(dir, "").map_err(llvm_err)?;
         let open = self.block(f, "read_dir.open");
@@ -6087,7 +5981,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         h: &Helpers<'ctx>,
     ) -> GenResult<()> {
         let (usize_ty, ptr_ty, i32_ty) = (self.usize_ty, self.ptr_ty, self.i32());
-        let strlen = libc(self.module, "strlen", usize_ty.fn_type(&[ptr_ty.into()], false));
+        let strlen = platform::strlen(self.cx, self.module, usize_ty);
         let find_first = libc(self.module, "FindFirstFileA", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         let find_next = libc(self.module, "FindNextFileA", i32_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         let find_close = libc(self.module, "FindClose", i32_ty.fn_type(&[ptr_ty.into()], false));
@@ -6168,8 +6062,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     /// The `FindFirstFileA` pattern for the NUL-terminated directory `path`: `path` + (`\` unless it already ends
     /// in a separator) + `*` + NUL, in a runtime block the caller frees.
     fn find_pattern(&mut self, path: PointerValue<'ctx>) -> GenResult<PointerValue<'ctx>> {
-        let (usize_ty, ptr_ty) = (self.usize_ty, self.ptr_ty);
-        let strlen = libc(self.module, "strlen", usize_ty.fn_type(&[ptr_ty.into()], false));
+        let usize_ty = self.usize_ty;
+        let strlen = platform::strlen(self.cx, self.module, usize_ty);
         let len = self.call(strlen, &[path.into()])?.expect("strlen returns a size").into_int_value();
         // `path` + (`\` unless it already ends in a separator) + `*` + NUL. The empty path reads its own
         // NUL byte as the "last" one, which never needs a separator.
@@ -6294,7 +6188,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     /// any other kind and 16 when the system did not say (`DT_UNKNOWN`), so `std` asks `metadata` instead.
     fn dir_next(&mut self) -> GenResult<FunctionValue<'ctx>> {
         let (usize_ty, ptr_ty, i32_ty, i64_ty) = (self.usize_ty, self.ptr_ty, self.i32(), self.i64());
-        let strlen = libc(self.module, "strlen", usize_ty.fn_type(&[ptr_ty.into()], false));
+        let strlen = platform::strlen(self.cx, self.module, usize_ty);
         let params = [i64_ty.into(), ptr_ty.into(), ptr_ty.into()];
         let f = self.function("carrot_rt_dir_next", i32_ty.fn_type(&params, false));
         let (handle, out, kind_out) = (Self::int_param(f, 0), Self::ptr_param(f, 1), Self::ptr_param(f, 2));
@@ -6728,7 +6622,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_return(Some(&code)).map_err(llvm_err)?;
 
         self.b.position_at_end(ok);
-        let strlen = libc(self.module, "strlen", usize_ty.fn_type(&[ptr_ty.into()], false));
+        let strlen = platform::strlen(self.cx, self.module, usize_ty);
         let len = self.call(strlen, &[resolved.into()])?.expect("strlen returns a size").into_int_value();
         self.call(h.alloc_string, &[out.into(), resolved.into(), len.into()])?;
         self.call(free, &[resolved.into()])?;
@@ -6854,9 +6748,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
     /// Opens the stream of a path `fs_path` made: `fopen`, or `_wfopen` with a UTF-16 mode on Windows.
     fn open_stream(&mut self, path: PointerValue<'ctx>, mode: &str) -> GenResult<PointerValue<'ctx>> {
-        let ptr_ty = self.ptr_ty;
-        let name = if self.windows { "_wfopen" } else { "fopen" };
-        let open = libc(self.module, name, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let open = platform::fopen_stream(self.cx, self.module, self.windows)?;
         let mode = if self.windows {
             let unit = self.cx.i16_type();
             let units: Vec<_> = mode.encode_utf16().chain([0]).map(|u| unit.const_int(u64::from(u), false)).collect();
@@ -6979,7 +6871,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         alloc_string: FunctionValue<'ctx>,
     ) -> GenResult<FunctionValue<'ctx>> {
         let (usize_ty, ptr_ty, i32_ty) = (self.usize_ty, self.ptr_ty, self.i32());
-        let strlen = libc(self.module, "strlen", usize_ty.fn_type(&[ptr_ty.into()], false));
+        let strlen = platform::strlen(self.cx, self.module, usize_ty);
         let f = self.function("carrot_rt_args", self.cx.void_type().fn_type(&[ptr_ty.into()], false));
         let out = Self::ptr_param(f, 0);
         let argc = self.b.build_load(i32_ty, argc_global, "argc").map_err(llvm_err)?.into_int_value();
@@ -7215,7 +7107,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let (usize_ty, ptr_ty, i32_ty) = (self.usize_ty, self.ptr_ty, self.i32());
         let malloc = libc(self.module, "malloc", ptr_ty.fn_type(&[usize_ty.into()], false));
         let free = libc(self.module, "free", self.cx.void_type().fn_type(&[ptr_ty.into()], false));
-        let system = libc(self.module, "system", i32_ty.fn_type(&[ptr_ty.into()], false));
+        let system = platform::system(self.cx, self.module);
         let params = [ptr_ty.into(), usize_ty.into(), ptr_ty.into()];
         let f = self.function("carrot_rt_run", i32_ty.fn_type(&params, false));
         let err = Self::ptr_param(f, 2);
@@ -7228,14 +7120,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let error = self.b.build_select(failed, code, i32_ty.const_zero(), "run.error").map_err(llvm_err)?;
         self.b.build_store(err, error).map_err(llvm_err)?;
         self.call(free, &[cpath.into()])?;
-        if self.windows {
-            self.b.build_return(Some(&status)).map_err(llvm_err)?;
-            return Ok(f);
-        }
-        // POSIX `system` returns a wait status: the exit code is its second byte. -1 stays -1.
-        let shift = self.b.build_right_shift(status, i32_ty.const_int(8, false), false, "").map_err(llvm_err)?;
-        let code = self.b.build_and(shift, i32_ty.const_int(0xff, false), "").map_err(llvm_err)?;
-        let result = self.b.build_select(failed, minus_one, code, "").map_err(llvm_err)?;
+        let decode = platform::system_decode_status(self.cx, self.module, self.windows)?;
+        let result = self.call(decode, &[status.into()])?.expect("status decode returns i32").into_int_value();
         self.b.build_return(Some(&result)).map_err(llvm_err)?;
         Ok(f)
     }
@@ -7339,7 +7225,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
         let environ = self.environ_global();
         let entries = self.b.build_load(ptr_ty, environ, "environ").map_err(llvm_err)?.into_pointer_value();
-        let strlen = libc(self.module, "strlen", usize_ty.fn_type(&[ptr_ty.into()], false));
+        let strlen = platform::strlen(self.cx, self.module, usize_ty);
         let index = self.b.build_alloca(usize_ty, "env.i").map_err(llvm_err)?;
         self.b.build_store(index, usize_ty.const_zero()).map_err(llvm_err)?;
         let count = self.b.build_alloca(usize_ty, "env.count").map_err(llvm_err)?;
@@ -7560,7 +7446,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(created);
         let slots = [out, self.offset(out, self.usize_ty.const_int(4, false))?];
         let fcntl = libc(self.module, "fcntl", i32_ty.fn_type(&[i32_ty.into(), i32_ty.into()], true));
-        let close = libc(self.module, "close", i32_ty.fn_type(&[i32_ty.into()], false));
+        let close = platform::close(self.cx, self.module, self.windows)?;
         for slot in slots {
             let fd = self.b.build_load(i32_ty, slot, "").map_err(llvm_err)?.into_int_value();
             let three = i32_ty.const_int(3, false);
@@ -7776,13 +7662,13 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let malloc = libc(self.module, "malloc", ptr_ty.fn_type(&[usize_ty.into()], false));
         let free = libc(self.module, "free", void.fn_type(&[ptr_ty.into()], false));
         let dup2 = libc(self.module, "dup2", i32_ty.fn_type(&[i32_ty.into(), i32_ty.into()], false));
-        let close = libc(self.module, "close", i32_ty.fn_type(&[i32_ty.into()], false));
+        let close = platform::close(self.cx, self.module, self.windows)?;
         let open = libc(self.module, "open", i32_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], true));
         let chdir = libc(self.module, "chdir", i32_ty.fn_type(&[ptr_ty.into()], false));
         let execvp = libc(self.module, "execvp", i32_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         let quit = libc(self.module, "_exit", void.fn_type(&[i32_ty.into()], false));
         self.mark_noreturn(quit);
-        let read = libc(self.module, "read", usize_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false));
+        let read = platform::read(self.cx, self.module, usize_ty, self.windows)?;
         let waitpid =
             libc(self.module, "waitpid", i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), i32_ty.into()], false));
 
@@ -8121,8 +8007,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let one = self.b.build_alloca(i8_ty, "one").map_err(llvm_err)?;
         self.b.build_store(one, i8_ty.const_int(1, false)).map_err(llvm_err)?;
         let wfd = load_i32(self, report_write)?;
-        let write =
-            libc(self.module, "write", usize_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false));
+        let write = platform::write(self.cx, self.module, usize_ty, self.windows)?;
         self.call(write, &[wfd.into(), one.into(), usize_ty.const_int(1, false).into()])?;
         self.call(quit, &[i32_ty.const_int(127, false).into()])?;
         self.b.build_unreachable().map_err(llvm_err)?;
@@ -8589,7 +8474,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             ),
         );
         let close_handle = libc(self.module, "CloseHandle", i32_ty.fn_type(&[i64_ty.into()], false));
-        let close_fd = libc(self.module, "_close", i32_ty.fn_type(&[i32_ty.into()], false));
+        let close_fd = platform::close(self.cx, self.module, self.windows)?;
         let start = self.b.get_insert_block().expect("the launcher is positioned");
         let make_stream_attributes = self.windows_stream_attributes()?;
         self.b.position_at_end(start);
@@ -9036,11 +8921,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let void = self.cx.void_type();
         let f = self.function("carrot_rt_pipe_close", void.fn_type(&[usize_ty.into()], false));
         let handle = Self::int_param(f, 0);
-        let close = if self.windows {
-            libc(self.module, "_close", i32_ty.fn_type(&[i32_ty.into()], false))
-        } else {
-            libc(self.module, "close", i32_ty.fn_type(&[i32_ty.into()], false))
-        };
+        let close = platform::close(self.cx, self.module, self.windows)?;
         let done = self.block(f, "pipe.close.done");
         let close_bb = self.block(f, "pipe.close.fd");
         let zero = self.b.build_int_compare(IntPredicate::EQ, handle, usize_ty.const_zero(), "").map_err(llvm_err)?;
@@ -9064,11 +8945,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let fd = self.b.build_int_truncate(Self::int_param(f, 0), i32_ty, "fd").map_err(llvm_err)?;
         let ptr0 = Self::ptr_param(f, 1);
         let len0 = Self::int_param(f, 2);
-        let write = if self.windows {
-            libc(self.module, "_write", i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), i32_ty.into()], false))
-        } else {
-            libc(self.module, "write", usize_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false))
-        };
+        let write = platform::write(self.cx, self.module, usize_ty, self.windows)?;
         let entry = self.b.get_insert_block().expect("positioned");
         let lp = self.block(f, "write.loop");
         let body = self.block(f, "write.body");
@@ -9087,13 +8964,10 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let max = usize_ty.const_int(0x4000_0000, false);
         let big = self.b.build_int_compare(IntPredicate::UGT, len_v, max, "").map_err(llvm_err)?;
         let chunk = self.b.build_select(big, max, len_v, "chunk").map_err(llvm_err)?.into_int_value();
-        let written = if self.windows {
-            let c = self.b.build_int_truncate(chunk, i32_ty, "").map_err(llvm_err)?;
-            let r = self.call(write, &[fd.into(), ptr_v.into(), c.into()])?.expect("_write returns an int");
-            self.b.build_int_s_extend(r.into_int_value(), usize_ty, "").map_err(llvm_err)?
-        } else {
-            self.call(write, &[fd.into(), ptr_v.into(), chunk.into()])?.expect("write returns a count").into_int_value()
-        };
+        let written = self
+            .call(write, &[fd.into(), ptr_v.into(), chunk.into()])?
+            .expect("write returns a count")
+            .into_int_value();
         let bad = self.b.build_int_compare(IntPredicate::SLE, written, usize_ty.const_zero(), "").map_err(llvm_err)?;
         self.b.build_conditional_branch(bad, failed, next).map_err(llvm_err)?;
         self.b.position_at_end(next);
@@ -9109,24 +8983,12 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         Ok(f)
     }
 
-    /// The CRT read for a pipe: `(fd, buffer, count)`, returning the signed byte count.
-    fn pipe_read_fn(&mut self) -> FunctionValue<'ctx> {
-        if self.windows {
-            libc(
-                self.module,
-                "_read",
-                self.i32().fn_type(&[self.i32().into(), self.ptr_ty.into(), self.i32().into()], false),
-            )
-        } else {
-            libc(
-                self.module,
-                "read",
-                self.usize_ty.fn_type(&[self.i32().into(), self.ptr_ty.into(), self.usize_ty.into()], false),
-            )
-        }
+    /// The platform read wrapper for a pipe: `(fd, buffer, count) -> isize`.
+    fn pipe_read_fn(&mut self) -> GenResult<FunctionValue<'ctx>> {
+        platform::read(self.cx, self.module, self.usize_ty, self.windows)
     }
 
-    /// `(fd, buffer, count)`, returning the count as a signed `usize` (Windows `_read` yields an int).
+    /// `(fd, buffer, count)`, returning the count as a signed `usize`.
     fn pipe_read_call(
         &mut self,
         read: FunctionValue<'ctx>,
@@ -9134,18 +8996,11 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         buf: PointerValue<'ctx>,
         count: u64,
     ) -> GenResult<IntValue<'ctx>> {
-        let (i32_ty, usize_ty) = (self.i32(), self.usize_ty);
-        if self.windows {
-            let n = self
-                .call(read, &[fd.into(), buf.into(), i32_ty.const_int(count, false).into()])?
-                .expect("_read returns an int");
-            self.b.build_int_s_extend(n.into_int_value(), usize_ty, "").map_err(llvm_err)
-        } else {
-            Ok(self
-                .call(read, &[fd.into(), buf.into(), usize_ty.const_int(count, false).into()])?
-                .expect("read returns a count")
-                .into_int_value())
-        }
+        let usize_ty = self.usize_ty;
+        Ok(self
+            .call(read, &[fd.into(), buf.into(), usize_ty.const_int(count, false).into()])?
+            .expect("read returns a count")
+            .into_int_value())
     }
 
     /// `pipe_read_to_string(handle: usize, out: *String) -> i32`: reads every byte left in the pipe.
@@ -9155,7 +9010,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             self.function("carrot_rt_pipe_read_to_string", i32_ty.fn_type(&[usize_ty.into(), ptr_ty.into()], false));
         let out = Self::ptr_param(f, 1);
         let fd = self.b.build_int_truncate(Self::int_param(f, 0), i32_ty, "fd").map_err(llvm_err)?;
-        let read = self.pipe_read_fn();
+        let read = self.pipe_read_fn()?;
         let buf = self.buffer(4096)?;
         let lp = self.block(f, "read.loop");
         let got = self.block(f, "read.got");
@@ -9186,7 +9041,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let f = self.function("carrot_rt_pipe_read_line", i32_ty.fn_type(&[usize_ty.into(), ptr_ty.into()], false));
         let out = Self::ptr_param(f, 1);
         let fd = self.b.build_int_truncate(Self::int_param(f, 0), i32_ty, "fd").map_err(llvm_err)?;
-        let read = self.pipe_read_fn();
+        let read = self.pipe_read_fn()?;
         let byte = self.b.build_alloca(i8_ty, "line.byte").map_err(llvm_err)?;
         let lp = self.block(f, "line.loop");
         let got = self.block(f, "line.got");
@@ -9296,7 +9151,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             let fd1 = self.b.build_int_truncate(second_handle, i32_ty, "fd1").map_err(llvm_err)?;
             let h0 = self.call(get, &[fd0.into()])?.expect("_get_osfhandle returns a handle").into_int_value();
             let h1 = self.call(get, &[fd1.into()])?.expect("_get_osfhandle returns a handle").into_int_value();
-            let read = self.pipe_read_fn();
+            let read = self.pipe_read_fn()?;
             let avail = self.b.build_alloca(i32_ty, "avail").map_err(llvm_err)?;
             let first_take = self.block(f, "both.first.take");
             let second_take = self.block(f, "both.second.take");
@@ -9358,21 +9213,19 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
                 )
                 .map_err(llvm_err)?
                 .into_int_value();
-            let got = self
-                .call(read, &[fd0.into(), buf.into(), cap.into()])?
-                .expect("_read returns a count")
-                .into_int_value();
+            let cap = self.b.build_int_z_extend(cap, usize_ty, "cap").map_err(llvm_err)?;
+            let got =
+                self.call(read, &[fd0.into(), buf.into(), cap.into()])?.expect("read returns a count").into_int_value();
             let positive =
-                self.b.build_int_compare(IntPredicate::SGT, got, i32_ty.const_zero(), "").map_err(llvm_err)?;
-            let zero = self.b.build_int_compare(IntPredicate::EQ, got, i32_ty.const_zero(), "").map_err(llvm_err)?;
+                self.b.build_int_compare(IntPredicate::SGT, got, usize_ty.const_zero(), "").map_err(llvm_err)?;
+            let zero = self.b.build_int_compare(IntPredicate::EQ, got, usize_ty.const_zero(), "").map_err(llvm_err)?;
             let read_ok = self.block(f, "both.first.read");
             let read_zero = self.block(f, "both.first.zero");
             self.b.build_conditional_branch(positive, read_ok, read_zero).map_err(llvm_err)?;
             self.b.position_at_end(read_zero);
             self.b.build_conditional_branch(zero, first_eof, failed).map_err(llvm_err)?;
             self.b.position_at_end(read_ok);
-            let count = self.b.build_int_z_extend(got, usize_ty, "count").map_err(llvm_err)?;
-            self.call(push, &[out0.into(), buf.into(), count.into()])?;
+            self.call(push, &[out0.into(), buf.into(), got.into()])?;
             self.b.build_store(progress, self.i8().const_int(1, false)).map_err(llvm_err)?;
             self.b.build_unconditional_branch(first_push).map_err(llvm_err)?;
 
@@ -9425,21 +9278,19 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
                 )
                 .map_err(llvm_err)?
                 .into_int_value();
-            let got = self
-                .call(read, &[fd1.into(), buf.into(), cap.into()])?
-                .expect("_read returns a count")
-                .into_int_value();
+            let cap = self.b.build_int_z_extend(cap, usize_ty, "cap").map_err(llvm_err)?;
+            let got =
+                self.call(read, &[fd1.into(), buf.into(), cap.into()])?.expect("read returns a count").into_int_value();
             let positive =
-                self.b.build_int_compare(IntPredicate::SGT, got, i32_ty.const_zero(), "").map_err(llvm_err)?;
-            let zero = self.b.build_int_compare(IntPredicate::EQ, got, i32_ty.const_zero(), "").map_err(llvm_err)?;
+                self.b.build_int_compare(IntPredicate::SGT, got, usize_ty.const_zero(), "").map_err(llvm_err)?;
+            let zero = self.b.build_int_compare(IntPredicate::EQ, got, usize_ty.const_zero(), "").map_err(llvm_err)?;
             let read_ok = self.block(f, "both.second.read");
             let read_zero = self.block(f, "both.second.zero");
             self.b.build_conditional_branch(positive, read_ok, read_zero).map_err(llvm_err)?;
             self.b.position_at_end(read_zero);
             self.b.build_conditional_branch(zero, second_eof, failed).map_err(llvm_err)?;
             self.b.position_at_end(read_ok);
-            let count = self.b.build_int_z_extend(got, usize_ty, "count").map_err(llvm_err)?;
-            self.call(push, &[out1.into(), buf.into(), count.into()])?;
+            self.call(push, &[out1.into(), buf.into(), got.into()])?;
             self.b.build_store(progress, self.i8().const_int(1, false)).map_err(llvm_err)?;
             self.b.build_unconditional_branch(second_push).map_err(llvm_err)?;
 
@@ -9483,7 +9334,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             }
             let poll =
                 libc(self.module, "poll", i32_ty.fn_type(&[ptr_ty.into(), usize_ty.into(), i32_ty.into()], false));
-            let read = self.pipe_read_fn();
+            let read = self.pipe_read_fn()?;
             let fd0 = self.b.build_int_truncate(first_handle, i32_ty, "fd0").map_err(llvm_err)?;
             let fd1 = self.b.build_int_truncate(second_handle, i32_ty, "fd1").map_err(llvm_err)?;
             let ready0 = self.b.build_alloca(i32_ty, "ready0").map_err(llvm_err)?;
@@ -9688,7 +9539,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let malloc = libc(self.module, "malloc", ptr_ty.fn_type(&[usize_ty.into()], false));
         let free = libc(self.module, "free", self.cx.void_type().fn_type(&[ptr_ty.into()], false));
         let getenv = libc(self.module, "getenv", ptr_ty.fn_type(&[ptr_ty.into()], false));
-        let strlen = libc(self.module, "strlen", usize_ty.fn_type(&[ptr_ty.into()], false));
+        let strlen = platform::strlen(self.cx, self.module, usize_ty);
         let cname = self.cstring_of(name, name_len, malloc)?;
         let value = self.call(getenv, &[cname.into()])?.expect("getenv returns a pointer").into_pointer_value();
         self.call(free, &[cname.into()])?;
@@ -9982,7 +9833,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let (ptr_ty, usize_ty, i32_ty) = (self.ptr_ty, self.usize_ty, self.i32());
         let free = libc(self.module, "free", self.cx.void_type().fn_type(&[ptr_ty.into()], false));
         let getcwd = libc(self.module, "getcwd", ptr_ty.fn_type(&[ptr_ty.into(), usize_ty.into()], false));
-        let strlen = libc(self.module, "strlen", usize_ty.fn_type(&[ptr_ty.into()], false));
+        let strlen = platform::strlen(self.cx, self.module, usize_ty);
         let buf = self
             .call(getcwd, &[ptr_ty.const_null().into(), usize_ty.const_zero().into()])?
             .expect("getcwd returns a pointer")
@@ -11105,7 +10956,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             let close = libc(self.module, "closesocket", i32_ty.fn_type(&[i64_ty.into()], false));
             self.call(close, &[fd.into()])?.expect("closesocket returns a code").into_int_value()
         } else {
-            let close = libc(self.module, "close", i32_ty.fn_type(&[i32_ty.into()], false));
+            let close = platform::close(self.cx, self.module, self.windows)?;
             let small = self.b.build_int_truncate(fd, i32_ty, "fd32").map_err(llvm_err)?;
             self.call(close, &[small.into()])?.expect("close returns a code").into_int_value()
         };
@@ -11346,7 +11197,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let append = self.block(f, "dns.append");
         self.b.build_conditional_branch(valid, append, advance).map_err(llvm_err)?;
         self.b.position_at_end(append);
-        let strlen = libc(self.module, "strlen", self.usize_ty.fn_type(&[ptr_ty.into()], false));
+        let strlen = platform::strlen(self.cx, self.module, self.usize_ty);
         let text_len = self.call(strlen, &[text.into()])?.expect("strlen returns a size").into_int_value();
         self.call(string_push_str, &[out.into(), text.into(), text_len.into()])?;
         let scoped = self.block(f, "dns.scoped");
@@ -11507,7 +11358,9 @@ mod tests {
                 assert!(io.contains("@carrot_rt_argc") && io.contains("@carrot_rt_argv"), "{io}");
                 assert!(io.contains("@carrot_rt_out_line_buffered"), "{io}");
                 assert!(io.contains("@atexit(ptr @carrot_rt_flush_locked)"), "{io}");
-                assert_eq!(io.matches("@_setmode(").count(), if windows { 3 } else { 0 }, "{io}");
+                assert!(io.contains("call void @carrot_plat_init_stdio()"), "{io}");
+                let init_stdio = module.get_function("carrot_plat_init_stdio").unwrap().print_to_string().to_string();
+                assert_eq!(init_stdio.matches("@_setmode(").count(), if windows { 3 } else { 0 }, "{init_stdio}");
                 assert!(!io.contains("prof_") && !io.contains("stack_guard"), "{io}");
 
                 let app = module.add_function("test_app", void, None);
