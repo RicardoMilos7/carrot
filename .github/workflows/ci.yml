@@ -398,6 +398,7 @@ jobs:
           tar -xJf "$runtime.tar.xz"
           {
             echo "CARROT_CC_WASM32_WASI=$install_dir/$sdk/bin/clang"
+            echo "CARROT_AR=$install_dir/$sdk/bin/llvm-ar"
             echo "CARROT_SYSROOT_WASM32_WASI=$install_dir/$sdk/share/wasi-sysroot"
             echo "CARROT_WASI_RUNNER=$install_dir/$runtime/wasmtime"
           } >> "$GITHUB_ENV"

@@ -447,7 +447,7 @@ fn check_debug_printers(_args: &List<String>): i32 {
                 "(Heap<String>) owned = Heap(\"owned\")",
                 "(Shared<String>) shared = Shared(\"shared\") (strong 2)",
                 "(any Measured) boxed = any Block = {{side = 4}}",
-                "(Fn(i32): i32) step = closure {{ code, env, drop }}",
+                "(Fn(i32): i32 + Send + Sync) step = closure {{ code, env, drop }}",
                 "(Range<i32>) range = 0..10",
             ] {
                 checker.bump()

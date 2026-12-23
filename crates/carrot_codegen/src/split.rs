@@ -265,6 +265,9 @@ pub(crate) fn emit_units(
 pub(crate) fn separate_functions(module: &Module<'_>, layer: usize) {
     let triple = module.get_triple();
     let triple = triple.as_str().to_string_lossy();
+    let windows = triple.contains("windows");
+    let mach_o = triple.contains("darwin") || triple.contains("apple");
+    let wasm = triple.contains("wasm");
     let defined = |f: &FunctionValue<'_>| f.count_basic_blocks() > 0 && f.get_linkage() != Linkage::AvailableExternally;
     for function in module.get_functions().filter(defined) {
         let global = function.as_global_value();
@@ -273,8 +276,13 @@ pub(crate) fn separate_functions(module: &Module<'_>, layer: usize) {
         if shared {
             global.set_linkage(Linkage::WeakODR);
         }
-        if triple.contains("windows") {
-            // `link.exe` leaves out sections only when they are COMDATs.
+        if !windows && !mach_o {
+            global.set_section(Some(&format!(".text.{name}")));
+        }
+        if !mach_o && !wasm {
+            // `link.exe` leaves out sections only when they are COMDATs. In ELF, LLVM gives the jump tables of a
+            // function a section of their own only when the function is in a group: in the member's one `.rodata`
+            // they name every function that has one, and the linker keeps them all.
             let comdat = module.get_or_insert_comdat(&name);
             // A private C callback is already WeakODR in every member that takes its address.
             // In particular, layer zero must not replace its coalescing COMDAT with NoDuplicates.
@@ -284,8 +292,6 @@ pub(crate) fn separate_functions(module: &Module<'_>, layer: usize) {
                 false => inkwell::comdat::ComdatSelectionKind::NoDuplicates,
             });
             global.set_comdat(comdat);
-        } else if !triple.contains("darwin") && !triple.contains("apple") {
-            global.set_section(Some(&format!(".text.{name}")));
         }
     }
 }

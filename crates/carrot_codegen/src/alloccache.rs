@@ -1,6 +1,7 @@
 //! Native executable-only small-block reuse. A host library that can be unloaded must not leave
 //! a thread destructor pointing into it. Checking, sanitizer, profiler, and freestanding targets
 //! continue using their usual allocator; custom allocators are not intercepted.
+use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::memory_buffer::MemoryBuffer;
 use inkwell::module::{Linkage, Module};
 
@@ -19,7 +20,12 @@ pub(crate) fn link(module: &Module<'_>, triple: &str) -> Result<(), String> {
     part.set_data_layout(&module.get_data_layout());
     module.link_in_module(part).map_err(|e| e.to_string())?;
     for name in ["carrot_rt_small_alloc", "carrot_rt_small_release"] {
-        module.get_function(name).ok_or("missing small allocator entry")?.set_linkage(Linkage::Internal);
+        let entry = module.get_function(name).ok_or("missing small allocator entry")?;
+        entry.set_linkage(Linkage::Internal);
+        // The cache is thread-local, and a task can resume on another thread. Inlined, both sides of the switch
+        // could use one computed address of the variable, as `carrot_rt_tls_get` (taskrt/unix.ll) guards against.
+        let noinline = Attribute::get_named_enum_kind_id("noinline");
+        entry.add_attribute(AttributeLoc::Function, module.get_context().create_enum_attribute(noinline, 0));
     }
     Ok(())
 }
@@ -61,7 +67,10 @@ mod tests {
             m.set_data_layout(&cpu.get_target_data().get_data_layout());
             link(&m, triple).unwrap();
             for name in ["carrot_rt_small_alloc", "carrot_rt_small_release"] {
-                m.get_function(name).unwrap().set_linkage(Linkage::External);
+                let entry = m.get_function(name).unwrap();
+                let noinline = Attribute::get_named_enum_kind_id("noinline");
+                assert!(entry.get_enum_attribute(AttributeLoc::Function, noinline).is_some(), "{triple}: {name}");
+                entry.set_linkage(Linkage::External);
             }
             m.verify().unwrap();
             let object = tmp.join(format!("{triple}.o"));

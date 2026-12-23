@@ -508,6 +508,9 @@ impl FnCx<'_> {
                 if !usage.used_as_value[i] && matches!(c.ty, Ty::Fn { .. }) && !c.ty.closure_retains_views() {
                     return false;
                 }
+                if matches!(mode, CaptureMode::Borrow | CaptureMode::Move) && !read_only_value_stores_views(&c.ty) {
+                    return false;
+                }
                 // Writing through a captured `&mut` leaves the slot of the reference alone (`to.write(data)`).
                 if matches!(mode, CaptureMode::Borrow | CaptureMode::Move) || !usage.written_in_record[i] {
                     match &c.ty {
@@ -1447,4 +1450,16 @@ pub(super) fn bound_hint(globals: &Globals, bounds: &[crate::generics::Bound]) -
         }),
         _ => None,
     })
+}
+
+/// Whether a view could be stored through a value that is itself only read: behind a reference or a slice to something
+/// that holds views. An array or a tuple that is only read offers no place of its own.
+fn read_only_value_stores_views(ty: &Ty) -> bool {
+    match ty {
+        Ty::Str => false,
+        Ty::Ref { inner, .. } | Ty::Slice(inner) => inner.is_second_class(),
+        Ty::Array(element, _) => read_only_value_stores_views(element),
+        Ty::Tuple(parts) => parts.iter().any(read_only_value_stores_views),
+        ty => ty.is_second_class(),
+    }
 }

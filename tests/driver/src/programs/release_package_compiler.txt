@@ -8,8 +8,8 @@ if [ "${CARROT_MAKE_BUNDLE:-}" != 1 ]; then
 fi
 [ "$(cat "$CARROT_STD_CACHE_DIR/std-marker")" = warmed ]
 case "$*" in
-    'build bundle.ct -o bundle') profile=dev; source=bundle.ct ;;
-    'build --release bundle.ct -o bundle') profile=optimized; source=bundle.ct ;;
+    'build --backend=llvm bundle.ct -o bundle') profile=dev; source=bundle.ct ;;
+    'build --backend=llvm --release bundle.ct -o bundle') profile=optimized; source=bundle.ct ;;
     'test bundle_test.ct') profile=test; source=bundle_test.ct ;;
     *) exit 2 ;;
 esac

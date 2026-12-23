@@ -36,8 +36,9 @@ c {
     priv fn WSAGetLastError(): i32
     priv fn ioctlsocket(socket: i64, cmd: i32, arg: CPtr<u32>): i32
     priv fn fcntl(fd: i32, cmd: i32, ...): i32
-    /// The calling thread's `errno`: `__errno_location` on Linux, `__error` on macOS.
+    /// The calling thread's `errno`: `__errno_location` on Linux, `__errno` on Android, `__error` on macOS and iOS.
     priv fn __errno_location(): CPtr<i32>
+    priv fn __errno(): CPtr<i32>
     priv fn __error(): CPtr<i32>
 }
 
@@ -896,12 +897,14 @@ priv fn release_fd(r: CPtr<Reactor>, fd: RawFd) {
     }
 }
 
-/// The calling thread's last system error: `errno` on Linux and macOS, `WSAGetLastError` on Windows.
+/// The calling thread's last system error: `errno` on Unix, `WSAGetLastError` on Windows.
 priv fn last_os_error(): i32 {
     if os == Os.Windows {
         unsafe { WSAGetLastError() }
-    } else if os == Os.MacOs {
+    } else if os == Os.MacOs || os == Os.Ios {
         unsafe { *__error() }
+    } else if os == Os.Android {
+        unsafe { *__errno() }
     } else {
         unsafe { *__errno_location() }
     }

@@ -236,8 +236,9 @@ a program of the same size.
 Tests: `crates/carrot_driver/tests/library_code.rs` (including an exported `c fn` in a library dependency).
 
 **CL15. What a program takes from an archive.** An archive has up to 64 members, and each function has a section of
-its own (a COMDAT on Windows), so the linker leaves out what the program does not reach: the MSVC linker by default,
-the others with `--gc-sections` and `-dead_strip`. A member is taken whole before that, so every C function it names
+its own (a COMDAT on Windows, and in ELF a section group that also holds the function's jump tables), so the linker
+leaves out what the program does not reach: the MSVC linker by default, the others with `--gc-sections` and
+`-dead_strip`. A member is taken whole before that, so every C function it names
 must exist on the platform. A public library function that calls a C function another platform lacks puts the call
 behind a test of `target.os`, as `std`'s do; the code after the test is removed before the archive is written. A build
 that compiles the libraries' functions itself emits only those the program reaches: the vtables and allocators the
