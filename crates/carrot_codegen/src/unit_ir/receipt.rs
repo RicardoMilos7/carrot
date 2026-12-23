@@ -186,10 +186,10 @@ mod tests {
     use super::*;
     #[test]
     fn exact_object_and_bounded_auxiliary_outputs_round_trip_or_miss() {
-        let c = ObjectCache {
-            dir: std::env::temp_dir().join(format!("carrot-unit-ir-receipt-test-{}", std::process::id())),
-            identity: "compiler".into(),
-        };
+        let c = ObjectCache::new(
+            std::env::temp_dir().join(format!("carrot-unit-ir-receipt-test-{}", std::process::id())),
+            "compiler".into(),
+        );
         std::fs::create_dir_all(&c.dir).unwrap();
         let k = [47; 32];
         let object = "a".repeat(64);

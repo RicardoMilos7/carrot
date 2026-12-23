@@ -430,10 +430,10 @@ mod tests {
     use super::*;
     #[test]
     fn total_budget_includes_headers_and_prunes_only_obsolete_slots() {
-        let c = ObjectCache {
-            dir: std::env::temp_dir().join(format!("carrot-unit-ir-budget-{}", std::process::id())),
-            identity: "compiler".into(),
-        };
+        let c = ObjectCache::new(
+            std::env::temp_dir().join(format!("carrot-unit-ir-budget-{}", std::process::id())),
+            "compiler".into(),
+        );
         std::fs::create_dir_all(&c.dir).unwrap();
         let k = [3; 32];
         let limits = Limits::from_total(2, 8192);
