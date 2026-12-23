@@ -23,6 +23,9 @@ host need reproduction on an idle machine before making general performance prom
 | Parse 16 MB JSON configuration input | Peak RSS | 32,280 KiB | 16,552 KiB | [Config raw pairs and fixed-compiler control](config/README.md) |
 | Same configuration fixture | Runtime CPU | 49.432 ms | 25.695 ms | [Config raw pairs and fixed-compiler control](config/README.md) |
 
+[Stored-view and official package integration checks](ownership-acceptance.md) document separate native correctness
+and package type-check evidence.
+
 **Limits and negative results:** CTFE cold interpretation is not proven faster; the declaration fixture's body-check
 phase itself was 2.51 → 2.83 ms although far fewer bodies ran. The small allocation benchmark had unchanged measured
 RSS. The IPv4 compatibility fixture is provided [here](ipv4/README.md); do not infer Internet or IPv6 throughput from
