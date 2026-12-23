@@ -59,7 +59,7 @@ def main():
             for direct in (False, True):
                 d = root / (profile + ("-direct" if direct else "-legacy"))
                 d.mkdir()
-                env = dict(os.environ, CARROT_HOME=str(d / "home"), CARROT_TARGET_DIR=str(d / "target"),
+                env = dict(os.environ, CARROT_HOME=str(d / "home"), XDG_CACHE_HOME=str(d / "xdg-cache"), CARROT_TARGET_DIR=str(d / "target"),
                            CARROT_PACKAGES=str(ROOT / "packages"), CARROT_AR=os.fspath(ar),
                            CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=str(int(direct)), NO_COLOR="1")
                 for name in ("CARROT_NO_LIBRARY_CODE", "CARROT_MAKE_BUNDLE", "CARROT_NO_STD_CACHE", "CARROT_STD_CACHE_DIR", "CARROT_CODEGEN_UNITS", "CARROT_WHOLE_MODULE"):

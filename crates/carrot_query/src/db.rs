@@ -238,6 +238,9 @@ pub struct Analysis {
     pub(crate) partial: Option<Program>,
     /// The revision this analysis is of.
     pub revision: u64,
+    /// Revision numbers are local to each database. Its existing cancellation allocation is a
+    /// stable identity; a result may not checkpoint a different resident workspace at the same revision.
+    owner: CancelHandle,
     /// The path of every file of the program, in module order (the ids the diagnostics' spans carry).
     pub(crate) files: Vec<String>,
 }
@@ -640,7 +643,8 @@ impl Db {
     /// Atomically checkpoint only a successful analysis of the current revision. A stale analysis,
     /// partial syntax tree or erroneous program must not replace the previous usable memo.
     pub fn checkpoint_resident(&mut self, path: &Path, analysis: &Analysis) -> bool {
-        if analysis.revision == self.revision
+        if Arc::ptr_eq(&analysis.owner.0, &self.cancel.0)
+            && analysis.revision == self.revision
             && !self.options.no_cache
             && !analysis.diagnostics.has_errors()
             // Revisions advance when analyzed. A file may already have a newer editor buffer,
@@ -1024,7 +1028,14 @@ impl Db {
         drop(packages);
         self.check_cache.evict(self.budget.bodies);
         let (program, partial) = if syntax_errors { (None, Some(program)) } else { (Some(program), None) };
-        Ok(Analysis { diagnostics: diags, program, partial, revision: self.revision, files: self.paths() })
+        Ok(Analysis {
+            diagnostics: diags,
+            program,
+            partial,
+            revision: self.revision,
+            owner: self.cancel.clone(),
+            files: self.paths(),
+        })
     }
 
     /// These three bundled binding packages describe their native OS ABIs. The generated private unit assertions

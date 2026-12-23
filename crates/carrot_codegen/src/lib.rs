@@ -74,7 +74,7 @@ pub use split::{MAX_UNITS, UNIT_INSTRUCTIONS};
 /// existing whole-module archive builder. `CARROT_WHOLE_MODULE` always takes precedence.
 pub fn direct_archives_requested() -> bool {
     let target = carrot_tir::target::current();
-    (!carrot_tir::target::is_cross() || target.is_browser())
+    (!carrot_tir::target::is_cross() || target.is_wasm())
         && std::env::var_os("CARROT_WHOLE_MODULE").is_none()
         && std::env::var_os("CARROT_EXPERIMENTAL_DIRECT_ARCHIVES").as_deref() == Some(std::ffi::OsStr::new("1"))
 }

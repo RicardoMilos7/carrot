@@ -134,7 +134,7 @@ impl Selection<'_> {
             for i in 0..program.functions.len() {
                 if self.is_own_library_function(i)
                     && program.precompiled.as_ref().is_some_and(|p| !p.private[i])
-                    && (!tir::target::current().is_browser() || wasm_archive_leaf(&program.functions[i]))
+                    && (!tir::target::current().is_wasm() || wasm_archive_leaf(&program.functions[i]))
                 {
                     mark(tir::FuncId(i), &mut reachable, &mut pending);
                 }
@@ -177,7 +177,7 @@ impl Selection<'_> {
         // allocators of everything the libraries hold (`spec/ctlib.md`, CL11), not only what it uses.
         // A `blocking` extern call goes through the standard library's offload shim, which no expression names
         // (`spec/io.md`, IO4). It is only rooted when the program actually declares one.
-        if !tir::target::current().is_browser()
+        if !tir::target::current().is_wasm()
             && program.externs.iter().any(|e| e.blocking)
             && let Some(shim) = find(program, "std.reactor.offload_blocking")
         {

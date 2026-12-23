@@ -404,7 +404,9 @@ jobs:
 
       - name: Verify native and WASI parity
         if: matrix.part == 'tools-build' && runner.arch == 'X64'
-        run: python3 tests/check_wasm.py --carrot target/ci/carrot
+        run: |
+          python3 tests/check_wasm.py --carrot target/ci/carrot
+          python3 tests/check_portable_archives.py --target wasm32-wasi --carrot target/ci/carrot
 
       # Browser WebAssembly (#1530) uses the SDK's wasm-ld but no WASI sysroot.
       - name: Install pinned Node for browser WebAssembly tests

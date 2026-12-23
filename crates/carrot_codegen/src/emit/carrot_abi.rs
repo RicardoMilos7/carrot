@@ -1,9 +1,9 @@
-//! Internal Carrot ABI for passing large browser WebAssembly aggregates without flattening them.
+//! Internal Carrot ABI for passing large WebAssembly aggregates without flattening them.
 //!
-//! LLVM expands first-class aggregate parameters into scalar Wasm parameters, and browsers limit
+//! LLVM expands first-class aggregate parameters into scalar Wasm parameters, and Wasm validators limit
 //! those independently of the size of the value. Pass large aggregates in a private caller slot
 //! instead. The callee uses the slot as its local storage (and drops an owned value normally).
-//! This does not change public JS or C signatures or the native and WASI calling conventions.
+//! This does not change public JS or C signatures or the native calling conventions.
 
 use super::{Codegen, GenResult, llvm_err};
 use carrot_tir::Ty;
@@ -42,7 +42,10 @@ fn flat_params(ty: BasicTypeEnum<'_>) -> u32 {
 /// Whether Carrot functions built for `triple` take an aggregate of more than [`MAX_FLAT_AGGREGATE_PARAMS`] scalars by
 /// address.
 pub(super) fn passes_large_params_indirectly(triple: &str) -> bool {
-    triple == "wasm32-unknown-unknown"
+    matches!(
+        triple,
+        "wasm32-unknown-unknown" | "wasm32-wasi" | "wasm32-wasip1" | "wasm32-unknown-wasi" | "wasm32-unknown-wasip1"
+    )
 }
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
@@ -98,5 +101,20 @@ mod tests {
         let aggregate = cx.struct_type(&[pair.into(), cx.i32_type().into(), cx.i8_type().array_type(0).into()], false);
         assert_eq!(flat_params(aggregate.into()), 4);
         assert_eq!(flat_params(aggregate.array_type(1_000_000).into()), 5);
+    }
+}
+
+#[cfg(test)]
+mod wasm_target_tests {
+    use super::passes_large_params_indirectly;
+
+    #[test]
+    fn wasm_validator_limits_apply_to_browser_and_preview_one_but_not_native_abi() {
+        for name in ["wasm32-unknown-unknown", "wasm32-wasi", "wasm32-unknown-wasip1"] {
+            assert!(passes_large_params_indirectly(name), "{name}");
+        }
+        for name in ["aarch64-apple-ios", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            assert!(!passes_large_params_indirectly(name), "{name}");
+        }
     }
 }

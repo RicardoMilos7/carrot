@@ -17,3 +17,9 @@ accept the repair. Output is per-request wall time (milliseconds), not a whole-p
 Resident counters distinguish an already-live graph from one restored from its durable memo. Group measured
 rows by compiler and change, and compare medians; the warm-up rows include service/cache startup and are excluded.
 The benchmark uses stdio so Unix-socket and Windows-named-pipe connection overhead are not measured.
+
+The `--retain-bodies N` option sets the resident checked-body budget (0–40000). When the daemon exposes
+aggregate counters the harness checks the limit after every request. On Linux the RSS column records process
+high-water memory: one CLI invocation for standalone, and the daemon lifetime so far for resident. macOS
+reports the standalone child's peak; unavailable measurements are blank. This includes syntax trees and the
+runtime, so it is **not** a byte interpretation of the checked-body limit.

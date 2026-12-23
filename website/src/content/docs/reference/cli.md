@@ -69,7 +69,7 @@ scalar path. No special profile is necessary. `generic` is the portable choice w
 
 ### Experimental direct library archives
 
-On native desktop and browser Wasm, `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` opts eligible multi-member libraries into
+On native desktop and Wasm, `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` opts eligible multi-member libraries into
 direct code generation. Each member is lowered from the checked program instead of reading the
 whole archive's LLVM bitcode. This targets fresh archive builds, not executable cache hits.
 

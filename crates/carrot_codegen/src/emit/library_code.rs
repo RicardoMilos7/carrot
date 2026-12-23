@@ -228,7 +228,7 @@ impl<'ctx> Codegen<'ctx, '_> {
         let build = self.library_code != LibraryCode::Link;
         let has_runtime = matches!(self.library_code, LibraryCode::Build { layer: 0, .. })
             && self.partition.is_none_or(|(_, unit)| unit == 0);
-        if has_runtime && !carrot_tir::target::current().is_browser() {
+        if has_runtime && !carrot_tir::target::current().is_wasm() {
             // A native archive has the task runtime whether or not a library body uses it: a program's may.
             self.rt_function("carrot_rt_thread_start")?;
         }

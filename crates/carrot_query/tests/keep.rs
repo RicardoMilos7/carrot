@@ -308,6 +308,11 @@ fn an_unanalyzed_buffer_change_cannot_checkpoint_a_previous_result() {
     let initial = db.analyze().unwrap();
     assert!(db.checkpoint_resident(&file, &initial));
     let bytes = std::fs::read(&file).unwrap();
+    let mut other = Db::from_files(&[("main.ct", "fn main() { let _ = 9 }\n")], Options::default()).unwrap();
+    let foreign = other.analyze().unwrap();
+    assert_eq!(foreign.revision, initial.revision);
+    assert!(!db.checkpoint_resident(&file, &foreign), "revisions are local to their database");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
     db.set_file("main.ct", "fn main() { unresolved_name() }\n");
     assert!(!db.checkpoint_resident(&file, &initial), "an edited source cannot reuse the previous verdict");
     assert_eq!(std::fs::read(&file).unwrap(), bytes);

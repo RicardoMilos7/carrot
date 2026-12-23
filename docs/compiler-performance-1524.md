@@ -32,14 +32,14 @@ rejected: on the separate HTTP/JSON/regex workload it roughly doubled cold build
 
 ## Experimental native Linux path for large archives
 
-Set `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` to let eligible native desktop and browser Wasm library archives lower each member
+Set `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` to let eligible native desktop and Wasm library archives lower each member
 straight from the typed program. There is no full LLVM module to serialize or parse per worker. Archive member
 counts are estimated from TIR, not from already-emitted LLVM instructions; layout and archive keys intentionally
 differ from the legacy route. Archive-owned symbols and the linked dependency manifest are still collected in
 program order, and the first `std` member alone defines the runtime and context switch. This does not change how
 final-program library inliner copies are selected.
 
-This mode is off by default. Non-browser cross targets, `CARROT_WHOLE_MODULE`, C exports, internal C callback
+This mode is off by default. Non-Wasm cross targets, `CARROT_WHOLE_MODULE`, C exports, internal C callback
 wrappers, and one-member estimates retain the existing path. The estimate can leave some small archives on the
 unchanged path. `-v` reports each archive actually lowered with the experiment, for example
 ``direct archive `std`: 16 unit(s)``. A packaged compiler may already have the needed archives; use a development
@@ -97,6 +97,6 @@ using this experiment for shipping applications.
 
 ### Target-safe archive roots
 
-`wasm32-browser` no longer attempts to pack the native thread scheduler/process/socket runtime into `std.a`. Both legacy and direct codegen seed the archive with closed, checked scalar library functions; the final app still instantiates everything else it needs from checked TIR, preserving its normal compile-time capability restrictions. All members of these archives are target-specific Wasm objects, never host machine code. A missing, damaged or stale archive recompiles; there is no new runtime dependency. For a live check, run `python3 tests/check_portable_archives.py --carrot /absolute/path/to/carrot --target wasm32-browser` with Node and `llvm-ar`. The test requires real archives, exact program output, and a verified warm reuse following a source edit.
+`wasm32-browser` and `wasm32-wasi` no longer attempt to pack the native thread scheduler/process/socket runtime into `std.a`. Both legacy and direct codegen seed the archive with closed, checked scalar library functions; the final app still instantiates everything else it needs from checked TIR, preserving its normal compile-time capability restrictions. All members of these archives are target-specific Wasm objects, never host machine code. A missing, damaged or stale archive recompiles; there is no new runtime dependency. For a live check, run `python3 tests/check_portable_archives.py --carrot /absolute/path/to/carrot --target wasm32-browser` with Node and `llvm-ar`, or select `wasm32-wasi` with the WASI SDK and Wasmtime. The test requires real archives, exact program output, and a verified warm reuse following a source edit.
 
 Hosted native Linux, Apple silicon and Windows compiled-library equivalence lanes request direct lowering; the normal archive integration tests still compare explicit legacy and direct across both profiles. Other cross targets and unsupported ABI cases retain the stable path. Universal default promotion requires these target/ABI gates, not just a fast Linux cold-build number.

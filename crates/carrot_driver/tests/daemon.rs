@@ -683,4 +683,27 @@ fn stdio_repeated_eviction_and_resave_match_fresh_typed_function_bodies() {
     assert!(bad.at(&["result", "diagnostics"]).as_str().unwrap().contains("E0003"));
     drop(input);
     assert!(child.wait().unwrap().success());
+    // Each run below starts a new process and restores/resaves a previously recovered program.
+    // In particular, repairing the last failed edit must never resurrect the previous diagnostics.
+    for revision in [4, 4, 5] {
+        std::fs::write(path, source(2, revision)).unwrap();
+        let mut restarted = cmd(&temp.0)
+            .env("CARROT_STD_CACHE_BUILD_ID", carrot_query::library::compiler_identity().split_once(' ').unwrap().1)
+            .args(["daemon", "serve", "--stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = restarted.stdin.take().unwrap();
+        let mut output = BufReader::new(restarted.stdout.take().unwrap());
+        let greeting = send(&mut input, &mut output, Json::obj().with("method", "hello").with("id", 1u32));
+        assert_eq!(greeting.get("compiler"), hello.get("compiler"));
+        assert_eq!(greeting.get("protocol"), hello.get("protocol"));
+        let checked = send(&mut input, &mut output, msg("analyze", path));
+        assert_eq!(checked.at(&["result", "ok"]).as_bool(), Some(true), "{checked:?}");
+        assert_eq!(checked.at(&["result", "reused_workspace"]).as_bool(), Some(false));
+        assert!(send(&mut input, &mut output, msg("checkpoint", path)).at(&["result", "key"]).as_str().is_some());
+        drop(input);
+        assert!(restarted.wait().unwrap().success());
+    }
 }
