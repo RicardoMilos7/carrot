@@ -118,7 +118,8 @@ fn main() {
 <!-- /error-example -->
 
 **How to fix:** declare the binding with `let mut`, and take the value as a `mut` parameter when a function must
-change its caller's place. Read-only parameters are immutable on purpose.
+change its caller's place. Read-only parameters are immutable on purpose. A `mut` pattern binding of a value that is only
+borrowed (`Option.Some(mut x)` on a `&Option<T>`) would write to that value, so match on a `&mut` value or clone the part.
 
 ## E0006: Non-exhaustive `match`
 
@@ -1029,9 +1030,10 @@ holds a pointer to storage it does not own. The same code reports a closure whos
 <!-- error-example: E0171 -->
 ```carrot
 fn main() {
-    let n = 1
-    let f = || n
-    let g: Fn(): i32 = f //~ E0171
+    let text = String.from("abc")
+    let view = text.as_str()
+    let f = || view.len() //~ E0171
+    let g: Fn(): usize = f
 }
 ```
 <!-- /error-example -->

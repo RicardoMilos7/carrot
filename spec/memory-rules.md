@@ -96,6 +96,16 @@ parameter, a `mut` parameter, behind a reference), bindings are views of the par
 mutable for a `mut` place; nothing moves. A binding from a borrowed scrutinee is a read-only place used like a plain
 value, with no `&` written: reading it, passing it to a read-only parameter, and taking fields of it work; assigning
 to it is E0005 and moving out of it is E0101. A binding is dropped at the end of its arm.
+A binding of a Copy part, `mut` or not, has the value the part had when the pattern matched: a later write to the
+matched value does not change it, and a write to a `mut` one leaves the matched value alone. The one exception is a part
+whose view leaves the arm (`Option.Some(x) => Option.Some(&x)`): the view is of the matched value, so the binding
+borrows it like a non-Copy one.
+A `mut` binding of a non-Copy part is a writable view of the matched value: it needs a `mut` place, and on a
+read-only one the binding itself is E0005.
+A view borrows the part it was bound to, shared or, for a `mut` binding, exclusively, and holds the loan until the last
+use of the binding and of every view made from it (RF2). Writing to, moving, or replacing that part in between is E0111.
+A field of a struct or a tuple is a part of its own; a payload borrows its whole enum, and an element borrows the field
+that owns its collection.
 A temporary scrutinee is moved into a compiler-made local of the same statement, so its untouched parts still drop
 once and a failed guard restores the parts an earlier arm bound.
 An or-pattern whose alternatives bind the same name (`spec/grammar.md`, rule 7.3) binds it once: only the alternative
@@ -107,6 +117,8 @@ Tests: `m05_ownership/unit/src/match_moves_owned_scrutinee`, `m05_ownership/matc
 `m05_ownership/unit/src/match_temporary_fields_drop`, `m05_ownership/unit/src/match_guard_temporary`,
 `m05_ownership/unit/src/match_guard_temporary_fields`, `m05_ownership/unit/src/match_heap_pointee_partial`,
 `m06_conventions/unit/src/match_borrowed_binding`, `m05_ownership/match_borrowed_binding_readonly`,
+`m06_conventions/unit/src/mut_binding_view`, `m06_conventions/mut_binding_of_readonly_value` (E0005),
+`m06_conventions/unit/src/pattern_copy_part`, `m06_conventions/pattern_view_borrows_scrutinee` (E0111), `m06_conventions/unit/src/pattern_view_loan_ends`,
 `m07_generics/unit/src/generic_stack`.
 
 **MV9 Block values.** The value of a block, an `if`, or a `match` (including the one a `?` lowers to) is an owned
@@ -264,17 +276,21 @@ See `holder_field`, `holder_tuple`, `holder_index`, and `holder_deref` in `tests
 **RF3 Conflicts.** While a shared borrow of `P` is live, an overlapping place may not be assigned, moved, borrowed with `&mut`,
 or passed as `mut`. While a mutable borrow of `P` is live, an overlapping place may not be read, assigned, borrowed, or moved
 at all. Violation: E0111, reported at the conflicting access.
+A view read through a shared view (`self.text[0..n]` of a `str` field) borrows what that one views, not the place that holds
+it, so `self.text = self.text[n..]` is allowed while the first is live (`m06_conventions/unit/src/view_field_moves_on`).
 For an explicit shared borrow through a single built-in index of an owned array or a standard Global-allocated
 List field, the loan keeps the owning container field prefix. This permits writes to a direct sibling field
 while the borrow is still live, including calls proved to write only that sibling (RF5b). Replacing the
 whole receiver still conflicts. The path still stops before the index: different elements and fields of
-indexed elements are not treated as distinct. The exception does not apply to compiler-synthesized borrows
+indexed elements are not treated as distinct. An access to an element of such a field keeps the field prefix too, so
+`self.items[i].hits += 1` is allowed while `&mut self.text` is live. The exception does not apply to compiler-synthesized borrows
 (such as repeated positional format arguments) or through stored references, slices, heap or raw dereferences,
 or user-defined indexing. Whole-owner and same-container conflicts, index-expression checks and the separate
 EX1 call-argument check are unchanged.
 Tests: `write_while_borrowed`, `two_mut_refs`, `shared_and_mut_ref`, `move_while_borrowed`, `derived_borrow_keeps_arg_borrowed`
 (all in `m06_conventions`).
-Also `edition2027/unit/src/indexed_owned_field_loans` and `edition2027/indexed_loan_conflicts`.
+Also `edition2027/unit/src/indexed_owned_field_loans`, `edition2027/indexed_loan_conflicts`,
+`m06_conventions/unit/src/indexed_access_beside_field_loan`, and `m06_conventions/indexed_access_conflicts` (E0111).
 
 **RF4 Copying.** `&T`, `str`, `[T]`, and `CPtr<T>` are Copy without deriving anything: reading one copies it, and it
 stays usable. `&mut T` is not: assigning it to another local without a type (`let b = a`), returning it, or storing
@@ -300,12 +316,34 @@ not the argument's own slot. A direct reference to the argument's storage still 
 A scalar result does not change either rule (e.g. advancing a `cycle` of a borrowed iterator).
 Tests: `holder_setter`, `holder_generic_put`, `holder_put`, `holder_call_scope`, `m24_stdlib/iter_cycle_view_chains`.
 
+The destination is the storage the view ends up in, not only the argument. A closure passed as the argument, written
+there or kept in a variable, stores into the places it captured exclusively; a value that holds a `&mut` stores into the
+place the reference points to. Those places keep the loans after the closure or the value is gone.
+
+The callee has the other half of the rule. A view it stored for its caller, through an exclusive parameter, a field of
+one, a callback, or a value made from one of these, can be read after it returns. So the loan is live from the store
+to the end of the function, on every path that goes on from the store, and changing, moving, or dropping the source
+there is E0111. A path that returned before is not affected. Slicing a `str` or slice copies out of the view, so only
+the storage it points to stays borrowed for the caller, not the place that held it.
+Tests: `holder_store_ok` (run); errors: `holder_callback_literal`, `holder_writer_field`, `holder_closure_push`,
+`holder_callee_changes_source`.
+
+**RF5c A callback that keeps its argument.** A callee that borrows a parameter exclusively may drop or move what is in
+it as soon as a callback returns, possibly in `unsafe` code the check does not see (`List.retain`, `Map.retain`). So a
+closure that stores its view argument cannot be passed to a function that calls it with a view of such a parameter's own
+storage (RT6). This is E0123, reported at the closure where it is written, also when it reaches the callee through other
+generic functions. The same holds when the callee calls it with a view of its own local (`List.sort_by_key`, which holds
+an element while it finds its place). A closure that keeps only owned data is accepted, and so is one given views of a shared
+parameter or views held by an iterator (`xs.iter().for_each(...)`), whose source stays borrowed by RF5a.
+Tests: `holder_callback_exclusive`, `holder_callback_callee_local`.
+
 **RF5b Disjoint aggregate fields at a call.** A checked function summarizes reads and writes
 through an exclusive aggregate parameter as field prefixes, including the effects of its callees.
 A shared loan conflicts only with overlapping writes; an exclusive loan also conflicts with reads.
-Unknown access or indexing conservatively covers the whole place. The summary is part of the checked
+Unknown access or indexing conservatively covers the whole place, and reading a raw pointer field counts as a write,
+because the callee can write through it. The summary is part of the checked
 interface, so editing only a setter body can require rechecking its unchanged callers.
-Tests: `holder_mutation_sibling`, `holder_mutation_overlap`; query tests in `projected_view_stores`.
+Tests: `holder_mutation_sibling`, `holder_mutation_overlap`, `raw_pointer_write_while_viewed`; query tests in `projected_view_stores`.
 
 **RF6 Reference parameters.** A parameter of type `&T` or `&mut T` is allowed. The call site passes `&x` or `&mut x`, with no `mut` marker. Inside the
 callee it is a reference like any other.
@@ -717,12 +755,23 @@ CU1 also covers field reads in union patterns. Destructuring an owned packed
 record copies or moves its fields by value using their byte offsets. Borrowed
 patterns on packed records or unions are E0162; copy the record before matching.
 
-### Pointer niches in aggregate payloads
+### Enums without a tag
 
-A two-variant Carrot enum with a fieldless variant and a payload whose first word is the pointer of a
-non-null, global `Heap<T>` can store the fieldless variant as null. This applies through the leading
-field of an ordinary native struct/tuple or the first element of a nonempty array. The representation
-has the size and alignment of the full payload, not just of one pointer. No change is made to how C
-records and raw C pointers (which **can** be null) are represented. In particular `Some(null)` and
-`None` remain distinct. This is native compiler layout, not a byte serialization or stable external
+A Carrot enum with exactly one fieldless variant and one variant with fields, such as `Option<T>`, is stored without
+a tag when a word of the fields has a bit pattern that no value has. That pattern stands for the fieldless variant,
+and the enum has the size and alignment of its fields. These words have one:
+
+- the pointer of a `Heap<T>` in the global allocator, of a reference to a type with a size, the code pointer of a
+  closure, and the vtable of an `any`: null;
+- the length of a `str`, a slice, a `List`, or a `Map`, and the last word of a `String`: all ones, then the patterns
+  below it;
+- a `char`: the numbers above 0x10FFFF;
+- the tag of another enum: the numbers after its last variant;
+- a `bool` that is the only field: 2 and up.
+
+The word is looked for in the fields in the order they are stored, through ordinary structs, tuples, and the first
+element of an array. An enum around one that already uses a pattern takes the next, so `Option<Option<bool>>` is one
+byte and `Option<Option<String>>` is as large as a `String`. Integers, floats, raw C pointers (which **can** be
+null), references to types without a size, C records, unions, and packed records have no spare pattern, so
+`Some(null)` and `None` of an `Option<CPtr<T>>` remain distinct and that enum keeps its tag. This is native compiler layout, not a byte serialization or stable external
 ABI. Rebuild compiled libraries with the same compiler, as for other private layouts.

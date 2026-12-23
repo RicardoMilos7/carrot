@@ -532,12 +532,19 @@ fn builds_at_the_same_time_share_one_cache() {
             }
         });
     }
-    // Nothing is left half written.
-    let left = fs::read_dir(dir.0.join("home/cache/std/libraries")).expect("read the cache");
-    for entry in left {
-        let name = entry.expect("read the cache").file_name().to_string_lossy().to_string();
-        let known = [".ctlib", ".code", ".lib", ".a"].iter().any(|end| name.ends_with(end));
-        assert!(known, "{name}");
+    // Nothing is left half written, in the cache or in its directory of archive members.
+    let mut directories = vec![dir.0.join("home/cache/std/libraries")];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).expect("read the cache") {
+            let entry = entry.expect("read the cache");
+            if entry.file_type().expect("read the cache").is_dir() {
+                directories.push(entry.path());
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let known = [".ctlib", ".code", ".lib", ".a", ".cobj"].iter().any(|end| name.ends_with(end));
+            assert!(known, "{name}");
+        }
     }
 }
 

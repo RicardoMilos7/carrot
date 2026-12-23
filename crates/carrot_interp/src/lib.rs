@@ -12,6 +12,7 @@ mod prims;
 mod reify;
 mod session;
 mod simd;
+mod structural;
 mod value;
 
 use carrot_diag::{Code, Diagnostics, FileId, Span};

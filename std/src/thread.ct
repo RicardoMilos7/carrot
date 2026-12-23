@@ -1101,7 +1101,11 @@ priv struct TlsThread : C {
 priv fn thread_wait_end(): u64 {
     unsafe {
         let th = __tls_user_get() as CPtr<TlsThread>
-        if th.is_null() { 0 } else { (*th).wait_end }
+        if th.is_null() {
+            0
+        } else {
+            (*th).wait_end
+        }
     }
 }
 

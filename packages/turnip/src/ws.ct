@@ -1,7 +1,6 @@
 // WebSockets (TN14): a handler takes `ws: WebSocketUpgrade` and returns `ws.on_upgrade(...)`. The `Origin` is checked,
 // the handler has the connection to itself, a ping goes out while it is quiet, and a silent or slow peer is let go.
 
-use std.marker.Send
 use std.serialize.{Deserialize, Serialize}
 
 use http
@@ -251,7 +250,6 @@ priv fn write_wire(wire: &mut websocket.WsSender, message: Message): bool {
 priv struct Job {
     run: FnOnce(Socket) + Send,
 }
-
 
 Job {
     fn start(self, socket: Socket, ping: Duration) {

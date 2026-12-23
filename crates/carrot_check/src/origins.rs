@@ -32,6 +32,16 @@ struct Origin {
     /// pointee of a pointer they hold. A parameter in `params` but not here is reached only through a view it holds
     /// (memory-rules.md, RT6).
     direct: BTreeSet<usize>,
+    /// The part of the origin the value reaches exclusively: the places a store through it can leave a view in
+    /// (RF5a). The other places are only read through it.
+    stores: Stores,
+}
+
+/// The parameters and locals a view can be stored in through a value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Stores {
+    params: BTreeSet<usize>,
+    locals: BTreeSet<usize>,
 }
 
 impl Origin {
@@ -76,6 +86,24 @@ impl Origin {
         self.temp |= other.temp;
         self.static_storage |= other.static_storage;
         self.direct.extend(other.direct.iter().copied());
+        self.join_stores(other);
+    }
+
+    fn join_stores(&mut self, other: &Origin) {
+        self.stores.params.extend(other.stores.params.iter().copied());
+        self.stores.locals.extend(other.stores.locals.iter().copied());
+    }
+
+    /// The value reaches its whole origin exclusively.
+    fn exclusive(mut self) -> Origin {
+        self.stores.params.extend(self.params.iter().copied());
+        self.stores.locals.extend(self.locals.iter().copied());
+        self
+    }
+
+    /// The places a store through the value can leave a view in, as the owner of the store.
+    fn stored_in(&self) -> Origin {
+        Origin { params: self.stores.params.clone(), locals: self.stores.locals.clone(), ..Origin::default() }
     }
 
     /// The parameters a second-class result derives from, if the signature can say it: none for static data
@@ -182,7 +210,7 @@ fn summarize(sigs: &LazyVec<'static, Signature>, i: usize, f: &tir::Function, de
         origin.summary(),
         !origin.escapes() && origin.through_only(),
         analyzer.stores.into_iter().collect(),
-        crate::effects::infer(sigs, &sigs[i], f),
+        crate::effects::infer(sigs, &sigs[i], f, defs),
     )
 }
 
@@ -327,6 +355,16 @@ impl<'a> Analyzer<'a> {
         self.f.locals[id.0].ref_param.then(|| self.param_index(*id))
     }
 
+    fn can_store_view(&self, ty: &tir::Ty) -> bool {
+        crate::can_store_view(self.defs, ty)
+    }
+
+    /// A value of type `ty` that the referent of a `&T` parameter holds: its views are the caller's (RT6).
+    fn held_by_param(&self, index: usize, ty: &tir::Ty) -> Origin {
+        let held = Origin::param(index);
+        if self.can_store_view(ty) { held.exclusive() } else { held }
+    }
+
     fn param_index(&self, id: LocalId) -> usize {
         self.f.params.iter().position(|p| *p == id).unwrap_or(0)
     }
@@ -341,13 +379,14 @@ impl<'a> Analyzer<'a> {
                 let param = matches!(local.kind, LocalKind::BorrowedParam | LocalKind::OwnParam);
                 // An edition 2027 `&T` parameter holds the address of the caller's place, not a view the caller
                 // holds, so what it points at is the parameter's own storage (BP14).
-                if local.ref_param {
+                let value = if local.ref_param {
                     Origin::param_storage(self.param_index(id))
                 } else if param && local.ty.is_second_class() {
                     Origin::param(self.param_index(id))
                 } else {
                     self.local_storage(id)
-                }
+                };
+                if param && self.can_store_view(&local.ty) { value.exclusive() } else { value }
             }
         }
     }
@@ -451,6 +490,7 @@ impl<'a> Analyzer<'a> {
     /// Write to the owner, not to the local containing the address used to reach it. Sources
     /// written through a caller-provided place must survive the *call*, not just this block.
     fn store(&mut self, place: &tir::Expr, origin: &Origin, span: Span, replacing: bool) {
+        let origin = &self.kept_by_caller(place, origin);
         // A projection of owned storage belongs to its local. An out parameter, proxy pattern
         // binding or reference dereference instead designates another owner's storage.
         let owner = match tir::place::place_root(place) {
@@ -463,6 +503,17 @@ impl<'a> Analyzer<'a> {
             }
             _ => self.place_origin(place),
         };
+        let mut owner = owner;
+        // What the place holds can lead further: a `&mut` in a field, or the captures of a closure. An assignment to
+        // the place replaces it instead of storing through it.
+        if !replacing {
+            if matches!(place.kind, tir::ExprKind::Closure { .. }) {
+                owner = Origin::default();
+            }
+            if self.can_store_view(&place.ty) {
+                owner.join(&self.expr(place).stored_in());
+            }
+        }
         let external = !owner.params.is_empty() || owner.static_storage;
         self.store_at(
             &owner,
@@ -521,6 +572,86 @@ impl<'a> Analyzer<'a> {
                 self.stores.insert((dest, source, origin.direct.contains(&source)));
             }
         }
+    }
+
+    /// The parameter `callback` is, when it is one that keeps the views it is given.
+    fn forwarded_callback(&self, callback: &tir::Expr) -> Option<usize> {
+        if !keeps_views(&callback.ty) {
+            return None;
+        }
+        // The parameter itself, or a local made from it: `let mut f = f`, or a closure around the caller's callback.
+        let param = |local: LocalId| {
+            self.f.params.iter().position(|&id| id == local).or_else(|| {
+                let made_from = &self.bindings[local.0].as_ref()?.params;
+                made_from.iter().copied().find(|&p| keeps_views(&self.f.locals[self.f.params[p].0].ty))
+            })
+        };
+        match &callback.kind {
+            tir::ExprKind::Ref { place, .. } => self.forwarded_callback(place),
+            // A closure written around the caller's callback (`List.sort_by_key`) keeps what that one keeps.
+            tir::ExprKind::Closure { captures, .. } => {
+                captures.iter().filter(|c| keeps_views(&c.ty)).find_map(|c| param(c.local))
+            }
+            _ => param(tir::place::place_root(callback)?),
+        }
+    }
+
+    /// What a store into `place` leaves to check here. When the place is a callback from the caller that keeps a view of
+    /// this function's own storage, the mistake is in the closure, which only the caller can point at: the summary
+    /// records it (RF5c), and the rest of the origin is stored as usual.
+    fn kept_by_caller<'o>(&mut self, place: &tir::Expr, origin: &'o Origin) -> std::borrow::Cow<'o, Origin> {
+        match self.forwarded_callback(place).filter(|_| origin.escapes()) {
+            Some(param) => {
+                self.stores.insert((param, param, true));
+                std::borrow::Cow::Owned(Origin { temp: false, locals: BTreeSet::new(), ..origin.clone() })
+            }
+            None => std::borrow::Cow::Borrowed(origin),
+        }
+    }
+
+    /// Reports a closure that keeps a view it may not (RF5c), at the closure.
+    fn kept_view(&mut self, callback: Span, source: Option<Span>) {
+        let Some(diags) = self.report.as_deref_mut() else { return };
+        let error = diags.error(
+            Code::VIEW_OUTLIVES_SOURCE,
+            callback,
+            "this closure keeps a view that is only valid while it runs",
+        );
+        error.label(callback, "stores its argument in a captured variable");
+        match source {
+            Some(source) => {
+                error.label(source, "the call may change or drop what the view points to");
+                error.note_without_span(
+                    "spec/memory-rules.md, RF5c: a callback cannot keep a view of storage its caller holds exclusively",
+                );
+            }
+            None => {
+                error.note_without_span(
+                    "spec/memory-rules.md, RF5c: a callback cannot keep a view of a local of the function that calls it",
+                );
+            }
+        }
+        error.help("keep an owned copy (`to_string()`, `clone()`), or collect the views from `iter()` first");
+    }
+
+    /// RF5c: a callback that keeps the views it is given cannot get one of storage the callee holds exclusively. The
+    /// callee may drop or move that storage as soon as the callback returns (`List.retain`), and only it sees that.
+    fn check_kept_argument(&mut self, callback: &tir::Expr, source: &tir::Expr, origin: &Origin) {
+        if !keeps_views(&callback.ty) {
+            return;
+        }
+        // A callback this function got from its caller, called with a view of what the caller lent exclusively, is
+        // the same mistake one call further out, and is reported where the closure is written. A view of a local is
+        // recorded by the store itself.
+        let forwarded = self.forwarded_callback(callback).is_some();
+        let sig_exclusive = |p: &usize| {
+            let local = &self.f.locals[self.f.params[*p].0];
+            matches!(local.ty, tir::Ty::Ref { mutable: true, .. }) || local.by_ref && local.mutable
+        };
+        if forwarded && (origin.escapes() || !origin.direct.is_empty() && origin.direct.iter().all(sig_exclusive)) {
+            return;
+        }
+        self.kept_view(callback.span, Some(source.span));
     }
 
     fn set_binding(
@@ -774,7 +905,7 @@ impl<'a> Analyzer<'a> {
             K::DerefRef(base) => {
                 let place = self.expr(base);
                 let payload = if e.ty.is_second_class() {
-                    self.ref_param_referent(e).map(Origin::param).unwrap_or_else(|| place.clone())
+                    self.ref_param_referent(e).map(|p| self.held_by_param(p, &e.ty)).unwrap_or_else(|| place.clone())
                 } else {
                     Origin::default()
                 };
@@ -784,7 +915,7 @@ impl<'a> Analyzer<'a> {
                 let (value, owner) = self.pattern_value_and_place(base);
                 let place = if matches!(base.ty, tir::Ty::Ref { .. }) { value.clone() } else { owner };
                 let payload = if e.ty.is_second_class() {
-                    self.ref_param_referent(base).map(Origin::param).unwrap_or(value)
+                    self.ref_param_referent(base).map(|p| self.held_by_param(p, &e.ty)).unwrap_or(value)
                 } else {
                     Origin::default()
                 };
@@ -840,13 +971,13 @@ impl<'a> Analyzer<'a> {
             // A view a `&T` parameter's referent holds (`self.source` of `&mut self`) is read through the parameter, as a
             // second-class parameter's own views are (RT6): the referent holds it, the parameter's storage does not.
             K::Field(base, _) if e.ty.is_second_class() && self.ref_param_referent(base).is_some() => {
-                Origin::param(self.ref_param_referent(base).unwrap_or_default())
+                self.held_by_param(self.ref_param_referent(base).unwrap_or_default(), &e.ty)
             }
             // The referent of a `&T` parameter, as a value that holds views (`*self` of `&mut self` on an iterator
             // over a slice, passed on to `self.next()`): its views are the caller's, so it is reached through the
             // parameter (RT6). Its place, which `&self.pos` borrows, is still the parameter's storage (`place_origin`).
             K::DerefRef(_) if e.ty.is_second_class() && self.ref_param_referent(e).is_some() => {
-                Origin::param(self.ref_param_referent(e).unwrap_or_default())
+                self.held_by_param(self.ref_param_referent(e).unwrap_or_default(), &e.ty)
             }
             // A field, an element, a pointee, or a referent derives from the storage of its base.
             K::Field(base, _) | K::DerefRef(base) => self.expr(base),
@@ -866,7 +997,12 @@ impl<'a> Analyzer<'a> {
                 self.expr(index);
                 self.expr(base)
             }
-            K::Ref { place, .. } | K::AnyView { place, .. } => self.place_origin(place),
+            K::Ref { place, mutable } | K::AnyView { place, mutable, .. } => {
+                let origin = self.place_origin(place);
+                // Through a view the origin already says which part is reached exclusively.
+                let known = tir::place::through_view(place) && origin.stores != Stores::default();
+                if *mutable && !known { origin.exclusive() } else { origin }
+            }
             K::Slice { base, lo, hi, .. } => {
                 self.expr(lo);
                 self.expr(hi);
@@ -908,9 +1044,14 @@ impl<'a> Analyzer<'a> {
                 // The concrete vtable entry isn't known here. Any mutable view-bearing
                 // out parameter may retain a compatible borrowed argument (RF5a).
                 for (i, dest) in args.iter().enumerate() {
-                    if params.get(i).is_some_and(|p| p.exclusive && p.ty.is_second_class()) {
+                    if params.get(i).is_some_and(|p| p.exclusive && p.ty.is_second_class())
+                        || self.can_store_view(&dest.ty)
+                    {
                         for (j, (o, possible)) in sources.iter().enumerate() {
                             if i != j && *possible {
+                                if params.get(j).is_some_and(|p| p.exclusive && !p.own) {
+                                    self.check_kept_argument(dest, &args[j], o);
+                                }
                                 self.store(dest, o, args[j].span, false);
                             }
                         }
@@ -937,7 +1078,11 @@ impl<'a> Analyzer<'a> {
                 for c in captures {
                     match c.mode {
                         tir::CaptureMode::Move | tir::CaptureMode::MoveMut => origin.join(&self.local_value(c.local)),
-                        _ => origin.join(&self.local_storage(c.local)),
+                        tir::CaptureMode::Borrow => origin.join(&self.local_storage(c.local)),
+                        tir::CaptureMode::BorrowMut => {
+                            origin.join(&self.local_storage(c.local).exclusive());
+                            origin.join_stores(&self.local_value(c.local));
+                        }
                     }
                 }
                 origin
@@ -953,28 +1098,17 @@ impl<'a> Analyzer<'a> {
                     // A borrowed, mutable environment can retain a value in a captured
                     // caller slot. Never attach the source just to the closure's temporary.
                     if *kind != tir::FnKind::Fn && callee.ty.closure_retains_views() {
-                        self.store_at(
-                            &environment,
-                            &values[i],
-                            !environment.params.is_empty() || environment.static_storage,
-                            source.span,
-                            None,
-                        );
+                        let owner = environment.stored_in();
+                        let kept = self.kept_by_caller(callee, &values[i]);
+                        self.store_at(&owner, &kept, !owner.params.is_empty(), source.span, None);
                     }
                     // A closure can also store through one of its explicit reference parameters.
                     for (j, dest) in args.iter().enumerate() {
-                        if i != j
-                            && let tir::Ty::Ref { mutable: true, inner } = &dest.ty
-                            && inner.is_second_class()
-                        {
-                            let owner = &values[j];
-                            self.store_at(
-                                owner,
-                                &values[i],
-                                !owner.params.is_empty() || owner.static_storage,
-                                source.span,
-                                None,
-                            );
+                        if i != j && self.can_store_view(&dest.ty) {
+                            let mut owner = values[j].stored_in();
+                            owner.static_storage = values[j].static_storage;
+                            let external = !owner.params.is_empty() || owner.static_storage;
+                            self.store_at(&owner, &values[i], external, source.span, None);
                         }
                     }
                 }
@@ -1032,13 +1166,30 @@ impl<'a> Analyzer<'a> {
                     let value = self.argument_storage(arg);
                     if returned {
                         result.join(&value);
+                        // `xs.iter_mut()` reaches its receiver exclusively.
+                        if sig.params.get(i).is_some_and(|p| p.exclusive && !p.own) && self.can_store_view(&sig.ret) {
+                            result.join_stores(&self.place_origin(arg).exclusive());
+                        }
                     }
                     carried.push(value);
                 }
                 for &(dest, source, direct) in &sig.view_stores {
+                    // The callee gives this callback views of its own storage.
+                    if dest == source && direct && args.get(dest).is_some_and(|a| keeps_views(&a.ty)) {
+                        match self.forwarded_callback(&args[dest]) {
+                            Some(param) => {
+                                self.stores.insert((param, param, true));
+                            }
+                            None => self.kept_view(args[dest].span, None),
+                        }
+                        continue;
+                    }
                     let (Some(place), Some(arg)) = (args.get(dest), args.get(source)) else { continue };
                     if direct {
                         let origin = self.place_origin(arg);
+                        if sig.params.get(source).is_some_and(|p| p.exclusive && !p.own) {
+                            self.check_kept_argument(place, arg, &origin);
+                        }
                         self.store(place, &origin, arg.span, false);
                     } else {
                         self.store(place, &carried[source], arg.span, false);
@@ -1388,6 +1539,14 @@ fn pattern_borrows_place(pat: &Pat) -> bool {
             prefix.iter().chain(rest.as_deref()).chain(suffix).any(pattern_borrows_place)
         }
         _ => false,
+    }
+}
+
+/// Whether a callback of this type, or one behind a reference, keeps the views it is given.
+pub(crate) fn keeps_views(ty: &tir::Ty) -> bool {
+    match ty {
+        tir::Ty::Ref { inner, .. } => inner.closure_retains_views(),
+        ty => ty.closure_retains_views(),
     }
 }
 

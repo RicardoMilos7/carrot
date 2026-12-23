@@ -427,6 +427,8 @@ pub struct Signature {
     pub ret_through: bool,
     /// Each (destination parameter, source parameter, borrows its own storage) is a possible
     /// outward view store in this body, including stores performed by callees (RF5a).
+    /// `(p, p, true)` for a callback `p` that keeps its views says that the body gives it one of the body's own
+    /// storage, which the caller reports at the closure (RF5c).
     /// Sorted, deduplicated and serialized with the interface; absent entries do not borrow.
     pub view_stores: Vec<(usize, usize, bool)>,
     /// Optional per-body access summary for exclusive aggregate parameters: parameter index,

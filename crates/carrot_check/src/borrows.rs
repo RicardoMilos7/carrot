@@ -41,9 +41,31 @@ struct Loan {
     pinned: bool,
     /// The receiver-result loan of a direct shared Map.get used as a synthetic match scrutinee.
     shared_map_result: bool,
+    /// The place is reached through a shared view (`self.text[a..b]` of a `str` field): what a value derived from it
+    /// borrows belongs to someone else, so replacing the slot the view is read from is no conflict (RF3).
+    through_view: bool,
+    /// Where the view was stored in a place that outlives the call: the caller can read it after the return, so the
+    /// loan is live from each store to the end of the function (RF5a).
+    escapes: Vec<*const tir::Expr>,
 }
 
 impl Loan {
+    fn new(root: LocalId, path: Vec<usize>, mutable: bool, start: usize, span: Span) -> Self {
+        Self {
+            root,
+            path,
+            mutable,
+            holders: Vec::new(),
+            holder_paths: Vec::new(),
+            start,
+            span,
+            pinned: false,
+            shared_map_result: false,
+            through_view: false,
+            escapes: Vec::new(),
+        }
+    }
+
     fn hold_at(&mut self, holder: LocalId, path: &[usize]) {
         if !self.holders.contains(&holder) {
             self.holders.push(holder);
@@ -85,6 +107,9 @@ struct Checker<'a> {
     diags: &'a mut Diagnostics,
     /// The borrow events of the body, in source order (`spec/check.md`, CK10).
     events: Vec<tir::OwnershipEvent>,
+    /// The locals through which this body can store a view for its caller: an exclusive parameter that can hold views,
+    /// a callback that keeps them, a capture, and the locals made from one (RF5a).
+    external: Vec<bool>,
     /// Set while a call the compiler generated (an interpolated string's formatter) is checked: its borrows are
     /// real, but they are not facts about the source the lens shows.
     suppress_events: bool,
@@ -119,6 +144,14 @@ pub(crate) fn check(
         reported: Vec::new(),
         diags,
         events: Vec::new(),
+        external: f
+            .locals
+            .iter()
+            .map(|l| {
+                let parameter = matches!(l.kind, tir::LocalKind::BorrowedParam | tir::LocalKind::OwnParam);
+                parameter && (l.by_ref && l.ty.is_second_class() || crate::can_store_view(env.defs, &l.ty))
+            })
+            .collect(),
         suppress_events: false,
     };
     cx.body(&f.body);
@@ -158,7 +191,7 @@ impl<'a> Checker<'a> {
         if loan.start > stmt {
             return false;
         }
-        if loan.pinned {
+        if loan.pinned || loan.escapes.iter().any(|&store| self.flow.reaches(store, point)) {
             return true;
         }
         if !loan.holders.is_empty() && loan.holders.iter().all(|h| self.flow.live(point, *h).is_some()) {
@@ -177,9 +210,13 @@ impl<'a> Checker<'a> {
     }
 
     fn conflict(&self, e: &tir::Expr, access: Access) -> Option<&Loan> {
-        let (root, path, _) = carrot_tir::place::tir_place(e)?;
+        // An element of an owned field is in storage only that field reaches, so its siblings' loans do not matter.
+        let (root, path) =
+            self.owned_index_field(e).or_else(|| tir::place::tir_place(e).map(|(root, path, _)| (root, path)))?;
         self.loans.iter().find(|loan| {
-            loan.root == root
+            // Replacing a shared view leaves what was read through it alone: its source has loans of its own.
+            !(loan.through_view && !loan.mutable)
+                && loan.root == root
                 && (path.starts_with(&loan.path) || loan.path.starts_with(&path))
                 && self.loan_live(loan, self.stmt, e)
                 && match access {
@@ -249,8 +286,8 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The place for a shared reference. Only a written borrow can gain the owning field prefix;
-    /// ordinary access places, exclusive loans and EX1 keep their conservative paths.
+    /// The place for a shared reference. Only a written borrow, and an access ([`Self::conflict`]), can gain the owning
+    /// field prefix; exclusive loans and EX1 keep their conservative paths.
     fn shared_ref_place(&self, reference: Span, place: &tir::Expr) -> Option<tir::place::Place> {
         let (root, path, direct) = tir::place::tir_place(place)?;
         // The unary expression includes a leading `&` (and possibly parentheses). Repeated
@@ -341,7 +378,15 @@ impl<'a> Checker<'a> {
     /// Records a loan on the place `e`, if it is one. Its holders are attached by the enclosing `let`.
     fn add_loan(&mut self, e: &tir::Expr, mutable: bool) {
         match tir::place::tir_place(e) {
-            Some((root, path, _)) => self.record_loan(root, path, e.span, mutable),
+            Some((root, path, _)) => {
+                self.record_loan(root, path, e.span, mutable);
+                if reads_shared_view(e)
+                    && let Some(loan) = self.loans.last_mut()
+                {
+                    loan.through_view = true;
+                }
+            }
+            // A view that a call returned (`map.as_slice()[0]`): the loan is on what the call viewed.
             None => {
                 for (root, path) in self.reference_origin(e) {
                     self.record_loan(root, path, e.span, mutable);
@@ -355,17 +400,7 @@ impl<'a> Checker<'a> {
         if !self.suppress_events && !self.locals[root.0].name.starts_with("__") {
             self.events.push(tir::OwnershipEvent { span, local: Some(root), path: path.clone(), kind });
         }
-        self.loans.push(Loan {
-            root,
-            path,
-            mutable,
-            holders: Vec::new(),
-            holder_paths: Vec::new(),
-            start: self.stmt,
-            span,
-            pinned: false,
-            shared_map_result: false,
-        });
+        self.loans.push(Loan::new(root, path, mutable, self.stmt, span));
     }
 
     /// Records an exclusive borrow that a call takes without a `&mut` expression in the source (`mut` arguments,
@@ -559,8 +594,9 @@ impl<'a> Checker<'a> {
                     if fresh(loan.root) {
                         continue;
                     }
+                    let escaped = loan.escapes.iter().any(|&store| cx.flow.reaches(store, head));
                     for &h in &loan.holders {
-                        if !fresh(h) && cx.flow.live(head, h) == Some(true) {
+                        if !fresh(h) && (escaped || cx.flow.live(head, h) == Some(true)) {
                             keys.insert((
                                 loan.root.0,
                                 loan.path.clone(),
@@ -607,7 +643,7 @@ impl<'a> Checker<'a> {
             let mut next = entry_len;
             for i in entry_len..self.loans.len() {
                 let loan = &self.loans[i];
-                if loan.pinned || !fresh(loan.root) && !loan.holders.is_empty() {
+                if loan.pinned || !fresh(loan.root) && !(loan.holders.is_empty() && loan.escapes.is_empty()) {
                     self.loans.swap(next, i);
                     next += 1;
                 }
@@ -651,7 +687,7 @@ impl<'a> Checker<'a> {
         while i < self.loans.len() {
             let loan = &self.loans[i];
             let held = loan.holders.iter().any(|h| self.last_use[h.0].is_some() || self.flow.dropped(*h));
-            if !loan.pinned && !held {
+            if !loan.pinned && loan.escapes.is_empty() && !held {
                 self.loans.remove(i);
             } else {
                 i += 1;
@@ -666,16 +702,59 @@ impl<'a> Checker<'a> {
         view_bindings(pat, self.locals, &mut holders);
         let mut used = Vec::new();
         locals_used(init, &mut used);
-        self.hold(&holders, &used, start);
+        self.hold(&holders, &used, start..self.loans.len());
+        self.lend_to_pattern(pat, init);
     }
 
-    /// Makes `holders` hold the loans created since `start` and the loans held by any of the locals in `used`.
-    fn hold(&mut self, holders: &[LocalId], used: &[LocalId], start: usize) {
+    /// Records what the view bindings of `pat` borrow when it is matched against the place `scrutinee` (MV8). A place
+    /// behind a shared reference needs no loan: nothing can write to it, and the bindings already hold the loans of
+    /// the reference.
+    fn lend_to_pattern(&mut self, pat: &Pat, scrutinee: &tir::Expr) {
+        if reads_shared_view(scrutinee) {
+            return;
+        }
+        if let Some((root, path, whole)) = view_storage(scrutinee) {
+            self.lend_parts(pat, root, &path, whole, scrutinee.span);
+        }
+    }
+
+    /// [`Self::lend_to_pattern`] for the part at `path`. Only the fields of a struct or a tuple have a path of their
+    /// own: `whole` is false below an index, and a view of a variant's payload borrows the whole enum, because
+    /// assigning another variant ends the payload.
+    fn lend_parts(&mut self, pat: &Pat, root: LocalId, path: &[usize], whole: bool, span: Span) {
+        if let (Pat::Product(parts), true) = (pat, whole) {
+            for (i, part) in parts.iter().enumerate() {
+                let mut path = path.to_vec();
+                path.push(i);
+                self.lend_parts(part, root, &path, true, span);
+            }
+            return;
+        }
+        let mut views = Vec::new();
+        pattern_views(pat, &mut views);
+        for mutable in [false, true] {
+            let holders: Vec<_> = views.iter().copied().filter(|id| self.locals[id.0].mutable == mutable).collect();
+            if holders.is_empty() {
+                continue;
+            }
+            let mut loan = Loan::new(root, path.to_vec(), mutable, self.stmt, span);
+            for holder in holders {
+                loan.hold_at(holder, &[]);
+            }
+            self.loans.push(loan);
+        }
+    }
+
+    /// Makes `holders` hold the loans in `made` and the loans held by any of the locals in `used`.
+    fn hold(&mut self, holders: &[LocalId], used: &[LocalId], made: std::ops::Range<usize>) {
         if holders.is_empty() {
             return;
         }
+        for &holder in holders {
+            self.reach_caller(holder, used);
+        }
         for (i, loan) in self.loans.iter_mut().enumerate() {
-            if i >= start || loan.holders.iter().any(|h| used.contains(h)) {
+            if made.contains(&i) || loan.holders.iter().any(|h| used.contains(h)) {
                 for &holder in holders {
                     loan.hold_at(holder, &[]);
                 }
@@ -689,14 +768,30 @@ impl<'a> Checker<'a> {
     /// aliases, not the reference variable itself. Follow re-borrows, with a visited set
     /// for loop-carried references; unknown element indices must never kill sibling loans.
     fn destinations(&self, place: &tir::Expr) -> Vec<(LocalId, Vec<usize>)> {
-        let Some((id, path, _)) = tir::place::tir_place(place) else {
-            return self.reference_origin(place);
+        let mut roots = if let tir::ExprKind::Closure { captures, .. } = &place.kind {
+            // A closure written as an argument stores into the places it captured, like one kept in a local, whose
+            // loans name them.
+            captures
+                .iter()
+                .filter(|c| match c.mode {
+                    tir::CaptureMode::BorrowMut => c.ty.is_second_class(),
+                    _ => crate::can_store_view(self.env.defs, &c.ty),
+                })
+                .map(|c| (c.local, Vec::new()))
+                .collect()
+        } else {
+            let Some((id, path, _)) = tir::place::tir_place(place) else {
+                return self.reference_origin(place);
+            };
+            if !tir::place::through_view(place)
+                && self.locals[id.0].kind != tir::LocalKind::View
+                && !crate::can_store_view(self.env.defs, &place.ty)
+            {
+                return vec![(id, path)];
+            }
+            vec![(id, path)]
         };
-        if !tir::place::through_view(place) && !matches!(place.ty, Ty::Fn { .. }) {
-            return vec![(id, path)];
-        }
-        let mut roots = vec![(id, path)];
-        let mut visited = vec![id];
+        let mut visited: Vec<LocalId> = roots.iter().map(|(id, _)| *id).collect();
         let mut i = 0;
         while let Some((holder, suffix)) = roots.get(i).cloned() {
             i += 1;
@@ -704,7 +799,11 @@ impl<'a> Checker<'a> {
                 if loan.mutable && loan.holders.contains(&holder) && !visited.contains(&loan.root) {
                     visited.push(loan.root);
                     let mut path = loan.path.clone();
-                    path.extend_from_slice(&suffix);
+                    // Below a reference the path goes on in the referent. Which field of an aggregate or capture of a
+                    // closure holds the reference is not recorded, so there the whole referent is meant.
+                    if matches!(self.locals[holder.0].ty, Ty::Ref { .. }) {
+                        path.extend_from_slice(&suffix);
+                    }
                     roots.push((loan.root, path));
                 }
             }
@@ -720,10 +819,40 @@ impl<'a> Checker<'a> {
         (0..end).filter(|&i| i >= start || self.loans[i].holders.iter().any(|h| used.contains(h))).collect()
     }
 
+    /// Records that `holder` was made from the locals in `used`: when one of them reaches the caller's storage and the
+    /// holder can still store through it, so does the holder.
+    fn reach_caller(&mut self, holder: LocalId, used: &[LocalId]) {
+        let local = &self.locals[holder.0];
+        if used.iter().any(|u| self.external[u.0])
+            && (local.kind == tir::LocalKind::View || crate::can_store_view(self.env.defs, &local.ty))
+        {
+            self.external[holder.0] = true;
+        }
+    }
+
+    /// Whether a store into `place` leaves the value where the caller can read it after this function returns.
+    /// Assigning a local that holds a `&mut` only points the local somewhere else.
+    fn stores_for_caller(&self, place: &tir::Expr, destinations: &[(LocalId, Vec<usize>)], assignment: bool) -> bool {
+        let own_slot = |id: LocalId| {
+            let local = &self.locals[id.0];
+            !local.by_ref && local.kind != tir::LocalKind::View
+        };
+        let rebinds = assignment && !tir::place::through_view(place);
+        destinations.iter().enumerate().any(|(i, (id, _))| self.external[id.0] && !(i == 0 && rebinds && own_slot(*id)))
+    }
+
     fn store(&mut self, place: &tir::Expr, sources: &[usize], replacing: bool) {
         if !place.ty.is_second_class() {
             return;
         }
+        // A callback from the caller that keeps a view of this function's own storage is reported where the closure is
+        // written (RF5c), not at each later use of that storage here.
+        let is_param =
+            |id: LocalId| matches!(self.locals[id.0].kind, tir::LocalKind::BorrowedParam | tir::LocalKind::OwnParam);
+        let forwarded = crate::origins::keeps_views(&place.ty)
+            && tir::place::place_root(place).is_some_and(|id| self.external[id.0]);
+        let sources: Vec<usize> =
+            sources.iter().copied().filter(|&i| !forwarded || is_param(self.loans[i].root)).collect();
         let destinations = self.destinations(place);
         let exact = replacing
             && self.loop_depth == 0
@@ -731,14 +860,26 @@ impl<'a> Checker<'a> {
             && destinations.len() == 1
             && !tir::place::through_view(place)
             && tir::place::tir_place(place).is_some_and(|(_, _, direct)| direct);
+        if self.stores_for_caller(place, &destinations, replacing) {
+            for &i in &sources {
+                if !self.loans[i].through_view {
+                    self.loans[i].escapes.push(place);
+                }
+            }
+        }
         for (id, path) in destinations {
             if exact {
                 for loan in &mut self.loans {
                     loan.overwrite(id, &path);
                 }
             }
-            for &i in sources {
-                self.loans[i].hold_at(id, &path);
+            // `cur = &mut (*cur).next`: from here on `cur` names the new referent, so what it borrowed from the old one
+            // cannot conflict with an access through `cur`. The loans of the storage behind both are still held.
+            let follows = matches!(self.locals[id.0].ty, Ty::Ref { .. });
+            for &i in &sources {
+                if !(follows && self.loans[i].root == id) {
+                    self.loans[i].hold_at(id, &path);
+                }
             }
         }
     }
@@ -783,7 +924,12 @@ impl<'a> Checker<'a> {
             }
             K::Slice { base, lo, hi, .. } => {
                 self.access_place(base, Access::Read);
+                let before = self.loans.len();
                 self.add_loan(base, false);
+                // Slicing a `str` or a slice copies out of the view: what it points to is not in this place.
+                if matches!(base.ty, Ty::Str | Ty::Slice(_)) {
+                    self.loans[before..].iter_mut().for_each(|loan| loan.through_view = true);
+                }
                 self.expr(lo, Mode::Use);
                 self.expr(hi, Mode::Use);
             }
@@ -836,24 +982,13 @@ impl<'a> Checker<'a> {
                     }
                     if *kind != tir::FnKind::Fn && callee.ty.closure_retains_views() {
                         self.store(callee, &inputs[i], false);
-                        if let K::Closure { captures, .. } = &callee.kind {
-                            for c in captures {
-                                if c.mode == tir::CaptureMode::BorrowMut && c.ty.is_second_class() {
-                                    for &loan in &inputs[i] {
-                                        self.loans[loan].hold_at(c.local, &[]);
-                                    }
-                                }
-                            }
-                        }
                     }
                     for (j, dst) in args.iter().enumerate() {
-                        if i != j
-                            && let Ty::Ref { mutable: true, inner } = &dst.ty
-                            && inner.is_second_class()
-                        {
+                        if i != j && crate::can_store_view(self.env.defs, &dst.ty) {
                             if let K::Ref { place, .. } = &dst.kind {
                                 self.store(place, &inputs[i], false);
                             } else {
+                                self.store(dst, &inputs[i], false);
                                 for loan in &inputs[j] {
                                     if self.loans[*loan].mutable {
                                         let (id, path) = (self.loans[*loan].root, self.loans[*loan].path.clone());
@@ -960,7 +1095,11 @@ impl<'a> Checker<'a> {
                 } else {
                     self.access_place(recv, Access::Read);
                 }
-                let has_dest = params.iter().any(|p| p.exclusive && p.ty.is_second_class());
+                let stores = |cx: &Self, i: usize| {
+                    params.get(i).is_some_and(|p| p.exclusive && p.ty.is_second_class())
+                        || crate::can_store_view(cx.env.defs, &args[i].ty)
+                };
+                let has_dest = (0..args.len()).any(|i| stores(self, i));
                 let mut inputs = vec![Vec::new(); args.len()];
                 for i in carrot_tir::eval_order(args.len(), eval_order) {
                     let a = &args[i];
@@ -985,7 +1124,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 for (i, dest) in args.iter().enumerate() {
-                    if params.get(i).is_some_and(|p| p.exclusive && p.ty.is_second_class()) {
+                    if stores(self, i) {
                         for (j, source) in inputs.iter().enumerate() {
                             if i != j {
                                 self.store(dest, source, false);
@@ -1101,6 +1240,7 @@ impl<'a> Checker<'a> {
             K::Match(scrutinee, arms) => {
                 let start = self.loans.len();
                 self.expr(scrutinee, Mode::Use);
+                let made = start..self.loans.len();
                 let mut used = Vec::new();
                 locals_used(scrutinee, &mut used);
                 // A failed guard can already have copied a view out of the pattern. Be conservative then.
@@ -1114,7 +1254,8 @@ impl<'a> Checker<'a> {
                     // collection borrowed (`held = x`).
                     let mut holders = Vec::new();
                     view_bindings(&arm.pat, self.locals, &mut holders);
-                    self.hold(&holders, &used, start);
+                    self.hold(&holders, &used, made.clone());
+                    self.lend_to_pattern(&arm.pat, scrutinee);
                     if let Some(guard) = &arm.guard {
                         self.expr(guard, Mode::Use);
                     }
@@ -1160,6 +1301,11 @@ impl<'a> Checker<'a> {
                 self.expr(value, Mode::Move);
                 if place.ty.is_second_class() {
                     let sources = self.source_loans(value, start, self.loans.len());
+                    if let Some(root) = tir::place::place_root(place) {
+                        let mut used = Vec::new();
+                        locals_used(value, &mut used);
+                        self.reach_caller(root, &used);
+                    }
                     self.store(place, &sources, true);
                 }
                 self.access_place(place, Access::Write);
@@ -1346,7 +1492,8 @@ impl<'a> Checker<'a> {
     fn end_unheld_loans(&mut self, start: usize) {
         let mut next = start;
         for i in start..self.loans.len() {
-            if self.loans[i].pinned || !self.loans[i].holders.is_empty() {
+            let loan = &self.loans[i];
+            if loan.pinned || !loan.holders.is_empty() || !loan.escapes.is_empty() {
                 self.loans.swap(next, i);
                 next += 1;
             }
@@ -1429,7 +1576,7 @@ impl<'a> Checker<'a> {
                 self.expr(arg, Mode::Use);
             }
             for &(dest, source, direct) in &sig.view_stores {
-                if source == i {
+                if source == i && dest != i {
                     let mut loans = self.source_loans(arg, start, self.loans.len());
                     if direct {
                         let j = self.loans.len();
@@ -1545,6 +1692,17 @@ impl Checker<'_> {
     }
 }
 
+/// Whether a place is read out of a shared view: below a `&T`, or an element of a slice.
+fn reads_shared_view(e: &tir::Expr) -> bool {
+    use tir::ExprKind as K;
+    match &e.kind {
+        K::DerefRef(base) => matches!(base.ty, Ty::Ref { mutable: false, .. }) || reads_shared_view(base),
+        K::Index(base, _) => matches!(base.ty, Ty::Slice(_)) || reads_shared_view(base),
+        K::Field(base, _) | K::Deref(base) => reads_shared_view(base),
+        _ => false,
+    }
+}
+
 fn plain_scalar(ty: &Ty) -> bool {
     matches!(ty, Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Char)
 }
@@ -1651,6 +1809,44 @@ impl tir::visit::Visit for ArmScalarLoans {
 enum Mode {
     Move,
     Use,
+}
+
+/// The place a pattern's views borrow: a root local, the fields down to the part, and whether that is the part itself
+/// (false when the path was cut at an index or a `Heap`, which name storage the field before them owns).
+fn view_storage(e: &tir::Expr) -> Option<(LocalId, Vec<usize>, bool)> {
+    use tir::ExprKind as K;
+    match &e.kind {
+        K::Local(id) => Some((*id, Vec::new(), true)),
+        K::DerefRef(base) => view_storage(base),
+        K::Field(base, i) => {
+            let (root, mut path, whole) = view_storage(base)?;
+            if whole {
+                path.push(*i);
+            }
+            Some((root, path, whole))
+        }
+        K::Index(base, _) | K::Deref(base) => view_storage(base).map(|(root, path, _)| (root, path, false)),
+        _ => None,
+    }
+}
+
+/// The bindings that alias a part of the matched place instead of taking its value.
+fn pattern_views(pat: &Pat, out: &mut Vec<LocalId>) {
+    match pat {
+        Pat::Binding(id, BindMode::View) => out.push(*id),
+        Pat::At(id, mode, inner) => {
+            if *mode == BindMode::View {
+                out.push(*id);
+            }
+            pattern_views(inner, out);
+        }
+        Pat::Or(alts) => alts.iter().for_each(|alt| pattern_views(alt, out)),
+        Pat::Product(parts) | Pat::Variant(_, parts) => parts.iter().for_each(|part| pattern_views(part, out)),
+        Pat::Slice { prefix, rest, suffix } => {
+            prefix.iter().chain(rest.as_deref()).chain(suffix).for_each(|part| pattern_views(part, out));
+        }
+        _ => {}
+    }
 }
 
 /// The bindings of a pattern whose value is a view of the initializer: view bindings, and bindings of a

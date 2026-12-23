@@ -1,6 +1,6 @@
 ; One zero-alloc, process-wide cache: 0=uninitialized, 1=initializing, 4=scalar, 5=128-bit, 7=128/256-bit.
 ; First-use races and reentrant calls during detection take the scalar path, never spin and never over-enable.
-@carrot.ascii.mask.v1 = weak_odr hidden global i32 0, align 4
+@carrot.ascii.mask.v1 = weak_odr hidden global i32 0@COMDAT@, align 4
 
 define internal i32 @carrot.@K@.available() nounwind {
 entry:

@@ -1,0 +1,29 @@
+//@ compile-fail
+
+// An implementation of `Debug` whose method has another name is missing `debug`, and formatting the type with it
+// reports nothing more.
+struct Point {
+    x: i32,
+}
+
+Point : Debug { //~ E0140
+    fn fmt(&self, f: &mut Formatter) {
+        f.write_str("P!")
+    }
+}
+
+struct Name {
+    text: String,
+}
+
+Name : Display { //~ E0140
+    fn write(&self, f: &mut Formatter) {
+        f.write_str(self.text)
+    }
+}
+
+fn main() {
+    let p = Point { x: 1 }
+    println("{:?} {p:?}", p)
+    println("{}", Name { text: "n".to_string() })
+}

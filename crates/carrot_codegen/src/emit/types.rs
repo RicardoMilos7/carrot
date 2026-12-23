@@ -1,6 +1,7 @@
 //! LLVM types for Carrot types, and the questions about them that code generation asks.
 
 use super::{Codegen, GenResult, llvm_err};
+use carrot_tir::record_layout::{Niche, SpareWord};
 use carrot_tir::{FloatTy, IntTy, Ty, TypeDefs};
 use inkwell::AddressSpace;
 use inkwell::types::{BasicType, BasicTypeEnum, IntType, StructType};
@@ -22,7 +23,6 @@ pub(super) fn int_const<'ctx>(t: IntType<'ctx>, v: i128) -> IntValue<'ctx> {
 pub(super) struct RecordShape<'ctx> {
     ty: StructType<'ctx>,
     logical_to_physical: Vec<u32>,
-    first: usize,
 }
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
@@ -160,11 +160,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             logical_to_physical[logical] = physical as u32;
         }
         let types: Vec<_> = order.iter().map(|&i| fields[i]).collect();
-        let shape = std::rc::Rc::new(RecordShape {
-            ty: self.cx.struct_type(&types, false),
-            logical_to_physical,
-            first: order.first().copied().unwrap_or(0),
-        });
+        let shape = std::rc::Rc::new(RecordShape { ty: self.cx.struct_type(&types, false), logical_to_physical });
         self.record_shapes.borrow_mut().insert(id, shape.clone());
         shape
     }
@@ -194,32 +190,89 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.product_ty(&self.variant_tys(enum_id, variant))
     }
 
-    /// One unit and one payload with a proven non-null first pointer, in either variant order.
-    pub(super) fn enum_niche(&self, enum_id: usize) -> Option<(usize, usize)> {
-        carrot_tir::record_layout::leading_heap_niche(self.program, enum_id, |id| self.record_shape(id).first)
+    /// How the enum is stored without a tag, when a word of its one payload has a pattern to spare.
+    pub(super) fn enum_niche(&self, enum_id: usize) -> Option<Niche> {
+        if let Some(&niche) = self.enum_niches.borrow().get(&enum_id) {
+            return niche;
+        }
+        let pointer = self.target_data.get_abi_size(&self.usize_ty);
+        let niche = carrot_tir::record_layout::enum_niche(self.program, enum_id, pointer, &mut |ty| {
+            let ty = self.storage_ty(ty);
+            (self.target_data.get_abi_size(&ty), u64::from(self.target_data.get_abi_alignment(&ty)))
+        });
+        self.enum_niches.borrow_mut().insert(enum_id, niche);
+        niche
+    }
+
+    /// The address of a niche's word in the enum value at `addr`, and the pattern that is its unit variant.
+    fn niche_word(&self, addr: PointerValue<'ctx>, niche: &Niche) -> GenResult<(PointerValue<'ctx>, IntValue<'ctx>)> {
+        let ty = match niche.word {
+            SpareWord::Bool => self.cx.i8_type(),
+            SpareWord::Char | SpareWord::Tag(_) => self.cx.i32_type(),
+            SpareWord::Size | SpareWord::Pointer => self.usize_ty,
+        };
+        let at = if niche.offset == 0 {
+            addr
+        } else {
+            let offset = self.usize_ty.const_int(niche.offset, false);
+            // The word is inside the value.
+            unsafe { self.builder.build_in_bounds_gep(self.cx.i8_type(), addr, &[offset], "niche.at") }
+                .map_err(llvm_err)?
+        };
+        Ok((at, ty.const_int(niche.pattern() as u64, true)))
+    }
+
+    /// Makes the enum value at `addr` its unit variant, by writing the niche's word.
+    pub(super) fn store_niche_unit(&self, addr: PointerValue<'ctx>, niche: &Niche) -> GenResult<()> {
+        let (at, pattern) = self.niche_word(addr, niche)?;
+        if niche.word == SpareWord::Pointer {
+            let null = self.cx.ptr_type(AddressSpace::default()).const_null();
+            self.builder.build_store(at, null).map_err(llvm_err)?;
+        } else {
+            self.builder.build_store(at, pattern).map_err(llvm_err)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the enum value at `addr` is its unit variant.
+    fn is_niche_unit(&self, addr: PointerValue<'ctx>, niche: &Niche) -> GenResult<IntValue<'ctx>> {
+        let (at, pattern) = self.niche_word(addr, niche)?;
+        if niche.word == SpareWord::Pointer {
+            let ptr_ty = self.cx.ptr_type(AddressSpace::default());
+            let ptr = self.builder.build_load(ptr_ty, at, "niche.ptr").map_err(llvm_err)?.into_pointer_value();
+            return self.builder.build_is_null(ptr, "niche.none").map_err(llvm_err);
+        }
+        let word = self.builder.build_load(pattern.get_type(), at, "niche.word").map_err(llvm_err)?.into_int_value();
+        self.builder.build_int_compare(inkwell::IntPredicate::EQ, word, pattern, "niche.none").map_err(llvm_err)
     }
 
     /// The tag of the enum value at `addr`, as an `i32` variant index: read from the tag word, or derived
-    /// from the null-ness of the pointer in a niche layout ([`Codegen::enum_niche`]).
+    /// from the word that has a pattern to spare in a niche layout ([`Codegen::enum_niche`]).
     pub(super) fn load_tag(&self, addr: PointerValue<'ctx>, enum_id: usize) -> GenResult<IntValue<'ctx>> {
-        let et = self.enum_ty(enum_id);
         let i32_ty = self.cx.i32_type();
         match self.enum_niche(enum_id) {
             None => {
+                let et = self.enum_ty(enum_id);
                 let tag_ptr = self.builder.build_struct_gep(et, addr, 0, "tag").map_err(llvm_err)?;
-                Ok(self.builder.build_load(i32_ty, tag_ptr, "tag").map_err(llvm_err)?.into_int_value())
+                let tag = self.builder.build_load(i32_ty, tag_ptr, "tag").map_err(llvm_err)?.into_int_value();
+                // Only the variants are ever stored. A reader that has not yet tested an outer tag, whose niche may be
+                // in this word, picks its answer with a `select`, so a value outside the range is never used.
+                let variants = self.program.enums[enum_id].variants.len() as u64;
+                if let (Some(load), 1..) = (tag.as_instruction(), variants) {
+                    let bounds = [i32_ty.const_zero().into(), i32_ty.const_int(variants, false).into()];
+                    load.set_metadata(self.cx.metadata_node(&bounds), self.cx.get_kind_id("range"))
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(tag)
             }
-            Some((unit, payload)) => {
-                let ptr_ty = self.cx.ptr_type(AddressSpace::default());
-                let ptr_ptr = self.builder.build_struct_gep(et, addr, 0, "niche.ptr").map_err(llvm_err)?;
-                let ptr = self.builder.build_load(ptr_ty, ptr_ptr, "niche.ptr").map_err(llvm_err)?.into_pointer_value();
-                let is_null = self.builder.build_is_null(ptr, "niche.none").map_err(llvm_err)?;
+            Some(niche) => {
+                let is_unit = self.is_niche_unit(addr, &niche)?;
                 Ok(self
                     .builder
                     .build_select(
-                        is_null,
-                        i32_ty.const_int(unit as u64, false),
-                        i32_ty.const_int(payload as u64, false),
+                        is_unit,
+                        i32_ty.const_int(niche.unit as u64, false),
+                        i32_ty.const_int(niche.payload as u64, false),
                         "tag",
                     )
                     .map_err(llvm_err)?
@@ -229,8 +282,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     /// A pointer to the payload slot of the enum value at `addr`: field 1 of the `{ tag, payload }` layout,
-    /// or the value itself in a niche layout (the pointer is the payload's field 0, as [`Codegen::variant_ty`]
-    /// lays it out).
+    /// or the value itself in a niche layout.
     pub(super) fn enum_payload_ptr(&self, addr: PointerValue<'ctx>, enum_id: usize) -> GenResult<PointerValue<'ctx>> {
         if self.enum_niche(enum_id).is_some() {
             Ok(addr)
@@ -250,9 +302,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     /// [`Codegen::enum_ty`], worked out from every variant's layout.
     fn enum_ty_uncached(&self, enum_id: usize) -> StructType<'ctx> {
-        if let Some((_, payload)) = self.enum_niche(enum_id) {
-            // Keep the *entire* payload, including alignment and tail fields. A null first word is the unit.
-            return self.variant_ty(enum_id, payload);
+        if let Some(niche) = self.enum_niche(enum_id) {
+            // A load of a `bool` keeps one bit, which would lose the pattern of the unit variant.
+            if self.variant_tys(enum_id, niche.payload) == [Ty::Bool] {
+                return self.cx.struct_type(&[self.cx.i8_type().into()], false);
+            }
+            // Keep the *entire* payload, including alignment and tail fields.
+            return self.variant_ty(enum_id, niche.payload);
         }
         let tag = self.cx.i32_type().into();
         let mut size = 0u64;

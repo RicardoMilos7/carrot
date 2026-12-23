@@ -1,6 +1,7 @@
 // CRC-32 (IEEE and Castagnoli), CRC-64 (ECMA-182 and XZ), and Adler-32.
 //
-// All CRC variants use slice-by-8 lookup tables computed at compile time.
+// All CRC variants use slice-by-8 lookup tables computed at compile time. The CRC-32s give the start of longer data to
+// the CPU's own instructions when it has them (`spec/cpu.md`, CPU6).
 
 priv fn make_crc32_table(poly: u32): [u32; 2048] {
     let mut t: [u32; 2048] = [0; 2048]
@@ -35,8 +36,18 @@ priv fn make_crc32_table(poly: u32): [u32; 2048] {
 priv static CRC32_IEEE_TABLE: [u32; 2048] = make_crc32_table(0xEDB88320)
 priv static CRC32_CASTAGNOLI_TABLE: [u32; 2048] = make_crc32_table(0x82F63B78)
 
-priv fn crc32_update_table(table: &[u32; 2048], crc: u32, data: [u8]): u32 {
-    let mut c = crc ^ 0xFFFFFFFF
+priv fn crc32_ieee_update(crc: u32, data: [u8]): u32 {
+    let (c, done) = __crc32_blocks(crc ^ 0xFFFFFFFF, data, 2)
+    crc32_table_update(&CRC32_IEEE_TABLE, c, data[done..data.len()]) ^ 0xFFFFFFFF
+}
+
+priv fn crc32_castagnoli_update(crc: u32, data: [u8]): u32 {
+    let (c, done) = __crc32c_blocks(crc ^ 0xFFFFFFFF, data, 4)
+    crc32_table_update(&CRC32_CASTAGNOLI_TABLE, c, data[done..data.len()]) ^ 0xFFFFFFFF
+}
+
+priv fn crc32_table_update(table: &[u32; 2048], start: u32, data: [u8]): u32 {
+    let mut c = start
     let mut i: usize = 0
     let n = data.len()
     while i + 8 <= n {
@@ -63,12 +74,12 @@ priv fn crc32_update_table(table: &[u32; 2048], crc: u32, data: [u8]): u32 {
         c = table[((c ^ (data[i] as u32)) & 0xff) as usize] ^ (c >> 8)
         i = i + 1
     }
-    c ^ 0xFFFFFFFF
+    c
 }
 
 /// Computes the CRC-32 (IEEE 802.3) checksum of `data`.
 fn crc32(data: [u8]): u32 {
-    crc32_update_table(&CRC32_IEEE_TABLE, 0, data)
+    crc32_ieee_update(0, data)
 }
 
 /// Incremental CRC-32 (IEEE 802.3) hasher.
@@ -84,7 +95,7 @@ Crc32 {
 
     /// Feeds `data` into the running CRC-32 checksum.
     fn update(&mut self, data: [u8]) {
-        self.state = crc32_update_table(&CRC32_IEEE_TABLE, self.state, data)
+        self.state = crc32_ieee_update(self.state, data)
     }
 
     /// Returns the current CRC-32 checksum without consuming the hasher.
@@ -100,7 +111,7 @@ Crc32 {
 
 /// Computes the CRC-32C (Castagnoli) checksum of `data`.
 fn crc32c(data: [u8]): u32 {
-    crc32_update_table(&CRC32_CASTAGNOLI_TABLE, 0, data)
+    crc32_castagnoli_update(0, data)
 }
 
 /// Incremental CRC-32C (Castagnoli) hasher.
@@ -116,7 +127,7 @@ Crc32c {
 
     /// Feeds `data` into the running CRC-32C checksum.
     fn update(&mut self, data: [u8]) {
-        self.state = crc32_update_table(&CRC32_CASTAGNOLI_TABLE, self.state, data)
+        self.state = crc32_castagnoli_update(self.state, data)
     }
 
     /// Returns the current CRC-32C checksum without consuming the hasher.
@@ -315,4 +326,22 @@ Adler32 {
         self.s1 = 1
         self.s2 = 0
     }
+}
+
+test "the CPU's instructions and the tables give the same crc32" {
+    let mut data = List<u8>.new()
+    for i in 0..(700 as usize) {
+        data.push((i * 7 + i / 5) as u8)
+    }
+    for len in 0..(300 as usize) {
+        for from in 0..(9 as usize) {
+            let part = data[from..from + len]
+            let start = 0x12345678 as u32
+            assert_eq(crc32_ieee_update(start, part), !crc32_table_update(&CRC32_IEEE_TABLE, !start, part))?
+            assert_eq(crc32_castagnoli_update(start, part), !crc32_table_update(&CRC32_CASTAGNOLI_TABLE, !start, part))?
+        }
+    }
+    let long = data.as_slice()
+    assert_eq(crc32(long), !crc32_table_update(&CRC32_IEEE_TABLE, 0xFFFFFFFF, long))?
+    assert_eq(crc32c(long), !crc32_table_update(&CRC32_CASTAGNOLI_TABLE, 0xFFFFFFFF, long))?
 }

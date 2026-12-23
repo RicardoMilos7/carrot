@@ -30,19 +30,19 @@ the original-context and round-trip paths at O0, O1 and O3, for both ordinary an
 An earlier attempt to clone and prune each multi-unit module serially passed its split tests but was
 rejected: on the separate HTTP/JSON/regex workload it roughly doubled cold build time and used more RAM.
 
-## Experimental direct lowering of large archives
+## Direct lowering of large archives
 
-Set `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` to let eligible native desktop, Wasm, Android and iOS library archives lower each member
+Eligible native desktop, Wasm, Android and iOS library archives lower each member
 straight from the typed program. There is no full LLVM module to serialize or parse per worker. Archive member
 counts are estimated from TIR, not from already-emitted LLVM instructions; layout and archive keys intentionally
 differ from the legacy route. Archive-owned symbols and the linked dependency manifest are still collected in
 program order, and the first `std` member alone defines the runtime and context switch. This does not change how
 final-program library inliner copies are selected.
 
-This mode is off by default pending full Linux, Windows and Apple release/SDK parity. Desktop-to-desktop
+This mode is on by default; `CARROT_DIRECT_ARCHIVES=0` turns it off. Desktop-to-desktop
 cross targets, `CARROT_WHOLE_MODULE`, internal C function-pointer wrappers, and one-member estimates retain
 the existing path. Public `c fn` definitions stay in the final executable, not in every archive member. The estimate
-can leave some small archives on the unchanged path. `-v` reports each archive actually lowered with the experiment, for example
+can leave some small archives on the unchanged path. `-v` reports each archive actually lowered this way, for example
 ``direct archive `std`: 16 unit(s)``. A packaged compiler may already have the needed archives; use a development
 compiler without a bundled library cache to measure fresh archives.
 
@@ -70,12 +70,11 @@ combining it with the earlier one-member and inliner changes; do not add their p
 All three cold elapsed comparisons improved (19.7%–27.2%). Warm elapsed medians were both about 398 ms.
 Some reported phases increased (including `http` by 5.4%); archive and program phase timings include time queued
 in the shared pool, so phase elapsed is not isolated CPU time. These measurements do not establish a general
-speedup for warm builds, every archive, native runtime speed, or other platforms. Full conformance and
-reproducible cross-platform archive checks remain gates for enabling the experiment by default.
+speedup for warm builds, every archive, native runtime speed, or other platforms.
 
 For paired runs with the same compiler, give [the timing harness](../crates/carrot_bench/compare_driver.py) two
-small launchers: the first runs `env -u CARROT_EXPERIMENTAL_DIRECT_ARCHIVES /path/to/carrot "$@"`, and the second
-runs `env CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1 /path/to/carrot "$@"`. Run from the repository root with
+small launchers: the first runs `env CARROT_DIRECT_ARCHIVES=0 /path/to/carrot "$@"`, and the second
+runs `env CARROT_DIRECT_ARCHIVES=1 /path/to/carrot "$@"`. Run from the repository root with
 `CARROT_PACKAGES="$PWD/packages"`, `--profile release --jobs 6 --pairs 3`, and an unused `--output` path.
 
 ### Integrated confirmation

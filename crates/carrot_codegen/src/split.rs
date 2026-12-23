@@ -38,6 +38,7 @@ use inkwell::memory_buffer::MemoryBuffer;
 use inkwell::module::{Linkage, Module};
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::FileType;
+use inkwell::values::AsValueRef;
 use inkwell::values::FunctionValue;
 
 use crate::{LibraryCode, ObjectCache, OptLevel};
@@ -335,6 +336,9 @@ pub(crate) fn isolate_unit(
         if owner == index {
             continue;
         }
+        // What is only here to be inlined, or turns into a declaration, is no longer a member of a COFF group.
+        // SAFETY: the function is a live value of `module`, and a null group is how LLVM removes it from one.
+        unsafe { inkwell::llvm_sys::comdat::LLVMSetComdat(function.as_value_ref(), std::ptr::null_mut()) };
         if level.optimized() && plan.small.contains(name) {
             imports.push(function);
         } else {

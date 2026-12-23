@@ -288,6 +288,14 @@ pub enum Builtin {
     AsciiPrefix,
     /// Number of leading bytes allowed literally inside a JSON string (including non-ASCII bytes).
     JsonStringPrefix,
+    /// `__sha256_blocks(state, data, allow)`: the SHA-256 state after the whole blocks at the start of `data`, and how
+    /// many bytes they are. Without the CPU's SHA instructions, or a mask that allows them, that is the state as it was
+    /// and 0 (`spec/cpu.md`, CPU6).
+    Sha256Blocks,
+    /// `__crc32_blocks(state, data, allow)`: the same for CRC-32 with the IEEE polynomial.
+    Crc32Blocks,
+    /// `__crc32c_blocks(state, data, allow)`: the same for CRC-32C.
+    Crc32cBlocks,
     /// `__xgetbv(index)`: an x86-64 extended control register. Caller must check that the OS enabled it.
     Xgetbv,
     /// `__int_step(x, delta)`: the integer `x` moved by `delta` (1 or -1), wrapping. `std`'s range iterators step

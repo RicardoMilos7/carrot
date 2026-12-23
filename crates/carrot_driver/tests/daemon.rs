@@ -222,6 +222,10 @@ fn ordinary_package_checks_preserve_cli_semantics() {
     std::fs::write(pkg.join("carrot.toml"), "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
         .unwrap();
     std::fs::write(&source, "fn main() {}\ntest \"in tests only\" { let n: i32 = \"oops\" }\n").unwrap();
+    // A package with nothing to pin gets no lockfile, but one that is there is kept current (PKG6).
+    let lock = pkg.join("carrot.lock");
+    std::fs::write(&lock, "version = 1\n\n[[package]]\nname = \"sample\"\nversion = \"0.0.1\"\ndependencies = []\n")
+        .unwrap();
     struct Stop<'a>(&'a Path);
     impl Drop for Stop<'_> {
         fn drop(&mut self) {
@@ -258,7 +262,8 @@ fn ordinary_package_checks_preserve_cli_semantics() {
         assert_eq!(stderr.as_bytes(), plain.stderr, "{args:?}");
     };
     check(&["--offline"], true, true);
-    assert!(pkg.join("carrot.lock").is_file(), "normal check writes a lockfile");
+    let updated = std::fs::read_to_string(&lock).unwrap();
+    assert!(updated.contains("version = \"0.1.0\""), "a resident check updates the lockfile: {updated}");
     check(&["--tests", "--locked", "--release", "--offline"], false, true);
     check(&["--tests", "--error-limit", "1"], false, false);
     std::fs::write(&source, "fn main() { let n: i32 = \"bad\" }\n").unwrap();
@@ -270,7 +275,7 @@ fn ordinary_package_checks_preserve_cli_semantics() {
     let exec = temp.0.join("execute.ct");
     std::fs::write(
         &exec,
-        "fn main() { println(\"from actual codegen\") }\ntest \"actually executes\" { assert(7 == 7) }\n",
+        "fn main() { println(\"from actual codegen\") }\ntest \"actually executes\" { assert(7 == 7)? }\n",
     )
     .unwrap();
     let invoke = |verb: &str, flags: &[&str]| {
@@ -293,7 +298,7 @@ fn ordinary_package_checks_preserve_cli_semantics() {
     invoke("check", &["--tests", "--profile", "test"]);
     let test = invoke("test", &[]);
     assert!(String::from_utf8_lossy(&test.stderr).contains("daemon: seeded compilation"), "{test:?}");
-    assert!(String::from_utf8_lossy(&test.stdout).contains("actually executes"), "{test:?}");
+    assert_eq!(String::from_utf8_lossy(&test.stdout).trim(), "test result: 1 passed, 0 failed");
     // A package needing an external build step has to go through the ordinary frontend exactly once.
     std::fs::write(pkg.join("build.ct"), "fn main() {}\n").unwrap();
     let normal = cmd(&temp.0).current_dir(&pkg).args(["check", ".", "--offline"]).output().unwrap();

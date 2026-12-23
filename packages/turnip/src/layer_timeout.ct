@@ -4,6 +4,7 @@
 use std.channel.{Channel, TryRecv}
 use std.marker.Send
 use std.time.Duration
+
 use clock.Clock
 use errors.Error
 use extract.FromRequest
@@ -86,10 +87,11 @@ Deadline {
     /// assert(!turnip.Deadline { at_ms: 1, clock: turnip.Clock.manual(0) }.expired())
     /// ```
     fn expired(&self): bool {
-        self.clock.now_ms() >= self.at_ms || match task.wait_remaining() {
-            Option.Some(left) => left.is_zero(),
-            Option.None => false,
-        }
+        self.clock.now_ms() >= self.at_ms
+            || match task.wait_remaining() {
+                Option.Some(left) => left.is_zero(),
+                Option.None => false,
+            }
     }
 
     /// `Ok` while there is time, the 503 once it is up: `deadline.check()?` between two steps of a handler.
@@ -165,7 +167,11 @@ Timeout : Layer {
         req.insert(deadline)
         task.with_wait_timeout(mine.budget(), || {
             let response = next.run(req)
-            if mine.expired() { Response.from_error(timed_out()) } else { response }
+            if mine.expired() {
+                Response.from_error(timed_out())
+            } else {
+                response
+            }
         })
     }
 }

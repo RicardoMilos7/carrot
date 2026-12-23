@@ -2,16 +2,21 @@
 //! This is an interface summary, not access to another function's body at its call sites.
 //! Imprecise aliasing and opaque operations widen to the owner rather than assuming disjointness.
 use carrot_tir::visit::Visit;
-use carrot_tir::{self as tir, Expr, ExprKind as K, Function, LazyVec, Signature};
+use carrot_tir::{self as tir, Expr, ExprKind as K, Function, LazyVec, Signature, TypeDefs};
 
 pub(crate) type Accesses = Vec<(usize, Vec<usize>, bool)>;
 
 /// Only functions with an exclusive, borrowed aggregate parameter benefit from this extra pass.
-pub(crate) fn infer(sigs: &LazyVec<'static, Signature>, sig: &Signature, f: &Function) -> Option<Accesses> {
+pub(crate) fn infer(
+    sigs: &LazyVec<'static, Signature>,
+    sig: &Signature,
+    f: &Function,
+    defs: TypeDefs,
+) -> Option<Accesses> {
     if !sig.params.iter().any(|p| p.exclusive && !p.own && matches!(p.ty, tir::Ty::Struct(_) | tir::Ty::Tuple(_))) {
         return None;
     }
-    let mut scan = Scan { sigs, sig, f, effects: Vec::new() };
+    let mut scan = Scan { sigs, sig, f, defs, effects: Vec::new() };
     scan.block(&f.body);
     scan.effects.sort_unstable();
     Some(scan.effects)
@@ -21,6 +26,7 @@ struct Scan<'a> {
     sigs: &'a LazyVec<'static, Signature>,
     sig: &'a Signature,
     f: &'a Function,
+    defs: TypeDefs<'a>,
     effects: Accesses,
 }
 
@@ -67,18 +73,37 @@ impl Scan<'_> {
     }
 }
 
+/// Whether a copy of a value of this type is enough to write to what the value reaches: a `&mut`, or a raw pointer,
+/// which a method of a collection writes its elements through (`*(self.ptr + i) = value`).
+fn can_write_through(defs: TypeDefs, ty: &tir::Ty) -> bool {
+    use tir::Ty;
+    match ty {
+        Ty::Ref { mutable, .. } => *mutable,
+        Ty::CPtr(_) => true,
+        // Only a Copy value is read out of a borrowed one, so this ends: a Copy type does not contain itself.
+        _ if !defs.is_copy(ty) => false,
+        Ty::Array(inner, _) => can_write_through(defs, inner),
+        Ty::Tuple(parts) => parts.iter().any(|t| can_write_through(defs, t)),
+        Ty::Struct(adt) => defs.structs[adt.id].fields.iter().any(|f| can_write_through(defs, &f.ty)),
+        Ty::Enum(adt) => {
+            defs.enums[adt.id].variants.iter().flat_map(|v| &v.fields).any(|f| can_write_through(defs, &f.ty))
+        }
+        _ => false,
+    }
+}
+
 impl Visit for Scan<'_> {
     fn expr(&mut self, e: &Expr) {
         match &e.kind {
             K::Local(id) => {
                 // A reference value that escapes into a local/closure could later be used to
                 // write an arbitrary field, even when this particular expression only copies it.
-                self.record(*id, Vec::new(), matches!(e.ty, tir::Ty::Ref { mutable: true, .. }));
+                self.record(*id, Vec::new(), can_write_through(self.defs, &e.ty));
             }
             K::Field(..) | K::Deref(..) | K::DerefRef(..) | K::Index(..) | K::PtrDeref(..)
                 if tir::place::tir_place(e).is_some() =>
             {
-                self.result_place(e, &[], matches!(e.ty, tir::Ty::Ref { mutable: true, .. }))
+                self.result_place(e, &[], can_write_through(self.defs, &e.ty))
             }
             K::Assign(place, value) | K::OpAssign(_, place, value) | K::CompoundAssign(_, place, value) => {
                 self.result_place(place, &[], true);

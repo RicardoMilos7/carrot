@@ -107,7 +107,7 @@ fn limited(d: &mut Decoder, limit: usize) -> DResult<usize> {
 fn fingerprint(anchor: Span, write: impl FnOnce(&mut Encoder)) -> Hash {
     // Relative positions permit reuse after inserting text before the declaration. Values that
     // embed a real source location include that literal independently of their diagnostic span.
-    let mut e = Encoder::new(anchor.file);
+    let mut e = Encoder::by_content(anchor.file);
     let bytes = e.anchored(anchor, write).0;
     let mut sha = carrot_sha256::Sha256::new();
     sha.update(&bytes);

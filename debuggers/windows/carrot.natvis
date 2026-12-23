@@ -64,10 +64,26 @@
     </Expand>
   </Type>
   <Type Name="Option&lt;*&gt;">
-    <DisplayString Condition="tag == 1">Some({payload.Some})</DisplayString>
-    <DisplayString Condition="tag != 1">None</DisplayString>
+    <DisplayString Condition="tag == 1" Optional="true">Some({payload.Some})</DisplayString>
+    <DisplayString Condition="tag != 1" Optional="true">None</DisplayString>
+    <!-- An `Option` without a tag names its niche after the pattern that is `None` (m1 is -1). -->
+    <DisplayString Condition="niche_0 == 0" Optional="true">None</DisplayString>
+    <DisplayString Condition="niche_0 != 0" Optional="true">Some({payload.Some})</DisplayString>
+    <DisplayString Condition="niche_m1 == -1" Optional="true">None</DisplayString>
+    <DisplayString Condition="niche_m1 != -1" Optional="true">Some({payload.Some})</DisplayString>
+    <DisplayString Condition="niche_m2 == -2" Optional="true">None</DisplayString>
+    <DisplayString Condition="niche_m2 != -2" Optional="true">Some({payload.Some})</DisplayString>
+    <DisplayString Condition="niche_2 == 2" Optional="true">None</DisplayString>
+    <DisplayString Condition="niche_2 != 2" Optional="true">Some({payload.Some})</DisplayString>
+    <DisplayString Condition="niche_1114112 == 1114112" Optional="true">None</DisplayString>
+    <DisplayString Condition="niche_1114112 != 1114112" Optional="true">Some({payload.Some})</DisplayString>
     <Expand>
-      <Item Condition="tag == 1" Name="[value]">payload.Some</Item>
+      <Item Condition="tag == 1" Optional="true" Name="[value]">payload.Some</Item>
+      <Item Condition="niche_0 != 0" Optional="true" Name="[value]">payload.Some</Item>
+      <Item Condition="niche_m1 != -1" Optional="true" Name="[value]">payload.Some</Item>
+      <Item Condition="niche_m2 != -2" Optional="true" Name="[value]">payload.Some</Item>
+      <Item Condition="niche_2 != 2" Optional="true" Name="[value]">payload.Some</Item>
+      <Item Condition="niche_1114112 != 1114112" Optional="true" Name="[value]">payload.Some</Item>
     </Expand>
   </Type>
   <Type Name="Result&lt;*&gt;">

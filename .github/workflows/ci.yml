@@ -963,7 +963,7 @@ jobs:
       - name: Check compiled libraries against source with direct archive lowering
         if: matrix.part == 'ctlib'
         env:
-          CARROT_EXPERIMENTAL_DIRECT_ARCHIVES: '1'
+          CARROT_DIRECT_ARCHIVES: '1'
         run: target/carrot_test_driver check_ctlib
 
       - name: Check host target
@@ -1907,7 +1907,7 @@ jobs:
       - name: Check compiled libraries against source with direct archive lowering
         if: matrix.part == 'ctlib'
         env:
-          CARROT_EXPERIMENTAL_DIRECT_ARCHIVES: '1'
+          CARROT_DIRECT_ARCHIVES: '1'
         run: target/carrot_test_driver check_ctlib
 
       # The LLVM target machine, isize/usize width, and generated object must follow the arm64 host.
@@ -2850,7 +2850,7 @@ jobs:
       - name: Check compiled libraries against source with direct archive lowering
         if: matrix.part == 'ctlib'
         env:
-          CARROT_EXPERIMENTAL_DIRECT_ARCHIVES: '1'
+          CARROT_DIRECT_ARCHIVES: '1'
         run: target/carrot_test_driver check_ctlib
 
       - name: Check host target

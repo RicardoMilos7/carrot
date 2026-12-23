@@ -94,9 +94,11 @@ built-in layouts that the printers read: an owning `String` occupies three targe
 `List` and `Map` are `{ ptr, len, cap }`, `Option` is `{ is_some, value }`, `Result` is `{ is_ok, ok, err }`, a
 range is `{ lo, hi }` (plus `done` for the iterator), `Heap` is a pointer, `Shared` is the pointer to its cell,
 `any I` is `{ data, vtable }`, a closure is `{ code, env, drop }`, and an enum is `{ tag: i32, payload }` where
-the payload is a union with one member per variant, so the printers can name the active variant from the tag —
-except a niche enum (one unit variant and one `Heap` variant, issue #1415), whose DWARF is the payload alone at
-offset 0, the null pointer reading as the unit variant.
+the payload is a union with one member per variant, so the printers can name the active variant from the tag.
+An enum stored without a tag (`spec/memory-rules.md`, "Enums without a tag", issues #1415 and #2035) has the member
+`niche_<pattern>` in the tag's place and its payload at offset 0. That member is the word inside the payload that
+tells the variants apart, and the value is the fieldless variant when the word holds `<pattern>`, a decimal number
+with `m` for a minus sign: `niche_0` is a pointer that would be null, `niche_m1` a length of all ones.
 A heap-backed `String` uses `ptr`, `len`, `cap` normally. On supported little-endian targets an inline
 `String` occupies those same three words: its last byte has bit 7 set, its low seven bits give the UTF-8
 byte length, and the payload begins at the owner itself. If the payload fills all but the tag byte,

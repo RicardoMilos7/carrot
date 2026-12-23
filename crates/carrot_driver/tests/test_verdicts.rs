@@ -93,6 +93,32 @@ fn actual_pass_replay_changed_selection_failure_revocation_and_corruption() {
     counts(&run(pkg, &[], &[], true), 2, 1);
 }
 
+/// The tests people write compare structs, text, and collections. A pass recorded by the run that checked the code is
+/// found by the next one, which reads the same code back from the check cache.
+#[test]
+fn value_tests_replay_after_the_run_that_checked_them() {
+    const VALUES: &str = r#"
+struct Point: Debug, Eq, Clone { x: i32, y: i32 }
+fn shift(p: &Point, by: i32): Point { Point { x: p.x + by, y: p.y } }
+fn words(text: str): List<String> { text.split(" ").map(|w| w.to_string()).collect() }
+test "struct" { assert_eq(shift(&Point { x: 1, y: 2 }, 3), Point { x: 4, y: 2 })? }
+test "text" { assert_eq(words("a b").len(), 2)? }
+test "format" { assert_eq(format("{:?}", shift(&Point { x: 1, y: 2 }, 0)).len(), 20)? }
+"#;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let project = Project(std::env::temp_dir().join(format!("carrot-vv-{}-{unique}", std::process::id())));
+    let pkg = &project.0;
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("carrot.toml"), "[package]\nname = \"values\"\nedition = \"2027\"\n").unwrap();
+    let src = pkg.join("src/main.ct");
+    fs::write(&src, VALUES).unwrap();
+    counts(&run(pkg, &[], &[], true), 3, 0);
+    counts(&run(pkg, &[], &[], true), 0, 3);
+    fs::write(&src, VALUES.replace("p.x + by", "by + p.x")).unwrap();
+    counts(&run(pkg, &[], &[], true), 2, 1);
+    counts(&run(pkg, &[], &[], true), 0, 3);
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn real_daemon_uses_the_same_receipts_across_restart_standalone_and_revocation() {

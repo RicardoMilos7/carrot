@@ -508,7 +508,8 @@ impl FnCx<'_> {
                 if !usage.used_as_value[i] && matches!(c.ty, Ty::Fn { .. }) && !c.ty.closure_retains_views() {
                     return false;
                 }
-                if matches!(mode, CaptureMode::Borrow | CaptureMode::Move) {
+                // Writing through a captured `&mut` leaves the slot of the reference alone (`to.write(data)`).
+                if matches!(mode, CaptureMode::Borrow | CaptureMode::Move) || !usage.written_in_record[i] {
                     match &c.ty {
                         Ty::Str => return false,
                         Ty::Ref { inner, .. } | Ty::Slice(inner) => return inner.is_second_class(),
@@ -526,6 +527,14 @@ impl FnCx<'_> {
             .iter()
             .zip(&modes)
             .any(|(c, mode)| mode.owns() && child.globals.defs().observes_views_on_drop(&c.ty));
+        send.held = ctx.captures.iter().zip(&modes).find_map(|(c, mode)| {
+            let name = &child.locals[c.local.0].name;
+            match mode {
+                _ if c.ty.is_second_class() => Some(format!("holds the view `{name}` of type `{}`", c.ty).into()),
+                CaptureMode::Borrow | CaptureMode::BorrowMut => Some(format!("borrows `{name}`").into()),
+                _ => None,
+            }
+        });
         let sig = FnSig { variadic: false, params: param_tys, ret: Box::new(ret_ty.clone()) };
         if let Some((_, expected_kind, _)) = &expected
             && !kind.at_least(*expected_kind)
@@ -564,6 +573,8 @@ impl FnCx<'_> {
             .zip(&modes)
             .map(|(c, mode)| tir::Capture { local: c.local, mode: *mode, ty: c.ty.clone(), decided_by: deciding_use })
             .collect();
+        let (mut block, mut locals) = (block, child.locals);
+        super::part_copies::copy_parts(&mut block, &mut locals, self.globals);
         let index = self.closures.borrow().len();
         let func = tir::Function {
             name: format!("closure.{index}"),
@@ -578,7 +589,7 @@ impl FnCx<'_> {
             memory_checked: false,
             no_const_conds: false,
             memory: Default::default(),
-            code: tir::Code::new(child.locals, block).into(),
+            code: tir::Code::new(locals, block).into(),
         };
         let closure =
             tir::Closure { name: func.name.clone(), span, kind, sig: sig.clone(), captures: captures.clone(), func };
@@ -912,7 +923,9 @@ fn walk(e: &tir::Expr, captures: &[tir::Capture], globals: &Globals, usage: &mut
             let sig = globals.sigs.get(f.0);
             for (i, a) in args.iter().enumerate() {
                 let param = sig.and_then(|s| s.params.get(i));
-                if param.is_some_and(|p| p.mut_param) {
+                // A `mut` parameter is marked at the call; an exclusive receiver (`out.push(x)`) is not, and
+                // writes the capture just the same (CL3).
+                if param.is_some_and(|p| p.exclusive && !p.own) {
                     mutated_place(a, usage);
                 }
                 let mode = if param.is_some_and(|p| p.own) { Mode::Move } else { Mode::Use };

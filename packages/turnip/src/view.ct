@@ -2,7 +2,6 @@
 // the application is built, and renders a `View` with the values every page shares. A view is rendered right after the
 // handler returns it, so the layers see the finished body.
 
-use std.marker.{Send, Sync}
 use std.serialize.Serialize
 use std.sync.RwLock
 

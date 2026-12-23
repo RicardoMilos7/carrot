@@ -213,6 +213,7 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// The LLVM layout of each enum, by id, made once: it is the widest of the variants' layouts (issue #1483).
     record_shapes: std::cell::RefCell<HashMap<usize, std::rc::Rc<types::RecordShape<'ctx>>>>,
     enum_tys: std::cell::RefCell<HashMap<usize, inkwell::types::StructType<'ctx>>>,
+    enum_niches: std::cell::RefCell<HashMap<usize, Option<carrot_tir::record_layout::Niche>>>,
     pending_glue: Vec<(Glue, Ty, FunctionValue<'ctx>)>,
     /// Set while generating a glue body; restored when the body is done.
     context: Option<SavedContext<'ctx, 'a>>,
@@ -405,6 +406,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             glue_keys: Default::default(),
             record_shapes: Default::default(),
             enum_tys: Default::default(),
+            enum_niches: Default::default(),
             pending_glue: Vec::new(),
             context: None,
             function: None,

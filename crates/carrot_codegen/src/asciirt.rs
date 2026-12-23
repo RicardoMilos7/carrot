@@ -114,7 +114,19 @@ fn ir(target: Target, cpu: CpuBaseline, kind: Kernel) -> String {
         };
         out.push_str(&format!("define internal i32 @carrot.@K@.probe() {{\n  {detection}\n  %mask = select i1 %ok, i32 5, i32 4\n  ret i32 %mask\n}}\n"));
     }
-    out.push_str(&include_str!("asciirt/dispatch.ll.in").replace("@WIDE@", wide).replace("@BASE@", baseline));
+    let comdat = if target.os == Os::Windows {
+        // COFF merges the weak definitions of several objects through their COMDAT.
+        out.push_str("$carrot.ascii.mask.v1 = comdat any\n");
+        ", comdat"
+    } else {
+        ""
+    };
+    out.push_str(
+        &include_str!("asciirt/dispatch.ll.in")
+            .replace("@WIDE@", wide)
+            .replace("@BASE@", baseline)
+            .replace("@COMDAT@", comdat),
+    );
     out.replace("@K@", kind.name())
 }
 

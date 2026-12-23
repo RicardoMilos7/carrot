@@ -531,6 +531,14 @@ fn check_codegen_opt(_args: &List<String>): i32 {
                 )
             }
             checker.bump()
+            let bounded = describe.lines().any(|line| line.contains("load i32") && line.contains(", !range "))
+                && ir.contains("= !{{i32 0, i32 64}}")
+            if !bounded {
+                checker.problems.push(
+                    "wide match: the tag load does not say that a tag is below the 64 variants (!range)".to_string(),
+                )
+            }
+            checker.bump()
             if enum_drops.len() != 1 || main_fn.contains("enum.drop") {
                 checker.problems.push(
                     format(

@@ -1,0 +1,20 @@
+declare @STATE@ @@CRC@(@STATE@, i64)
+define internal void @carrot.hash.@K@.kernel(ptr %state, ptr %data, i64 %len) noinline nounwind "target-features"="@FEATURES@" {
+entry:
+  %in = load i32, ptr %state, align 4
+  @ENTER@
+  br label %loop
+loop:
+  %at = phi i64 [ 0, %entry ], [ %then, %loop ]
+  %crc = phi @STATE@ [ %first, %entry ], [ %next, %loop ]
+  %p = getelementptr i8, ptr %data, i64 %at
+  %word = load i64, ptr %p, align 1
+  %next = call @STATE@ @@CRC@(@STATE@ %crc, i64 %word)
+  %then = add i64 %at, 8
+  %more = icmp ult i64 %then, %len
+  br i1 %more, label %loop, label %done
+done:
+  @LEAVE@
+  store i32 %out, ptr %state, align 4
+  ret void
+}

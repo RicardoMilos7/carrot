@@ -472,6 +472,13 @@ impl FnCx<'_> {
             }
             _ => {
                 let method = if debug { "debug" } else { "fmt" };
+                // An implementation without the method is E0140 at the implementation. Calling the method here would
+                // come back to this function for the built-in formatting, without end.
+                if let Some(key) = crate::globals::adt_key(&e.ty)
+                    && self.globals.methods.get(key, method).is_none()
+                {
+                    return error_expr(span);
+                }
                 let mut_arg = mut_name_arg(f_name, span);
                 self.method_call_on(e, &ident(method, span), &[mut_arg], span, None)
             }

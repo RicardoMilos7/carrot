@@ -97,7 +97,11 @@ struct BearerGuard<U> {
 }
 
 BearerGuard<U> {
-    priv fn make(algorithms: List<Algorithm>, source: Source, load: Fn(&BearerClaims): Option<U> + Send + Sync): BearerGuard<U> {
+    priv fn make(
+        algorithms: List<Algorithm>,
+        source: Source,
+        load: Fn(&BearerClaims): Option<U> + Send + Sync,
+    ): BearerGuard<U> {
         BearerGuard<U> {
             source,
             algorithms,

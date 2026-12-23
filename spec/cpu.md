@@ -164,3 +164,32 @@ is **not** enough to certify an entire heterogeneous Linux machine; a generic Li
 with SSE2 regardless of the build machine. ARM64 uses the system's Advanced SIMD indication (Linux/Android
 HWCAP, Windows processor-feature query, or Apple's arm64 ABI). Each vector kernel has a local LLVM feature
 attribute and is not inlined into the dispatcher. Missing evidence always selects the narrower path.
+
+## CPU6. Guarded hash kernels
+
+`crypto`'s SHA-256 (and SHA-224) and the CRC-32 and CRC-32C of `checksum` and `compress` give the start of their data to
+the CPU's own instructions when it has them. The kernel hashes whole blocks and returns how many bytes it took; the
+package's portable code hashes the rest, and all of it when the kernel took none. The result is the same either way.
+
+| kernel | x86-64 | arm64 | smallest length |
+| --- | --- | --- | ---: |
+| SHA-256 | SHA extensions and SSE4.1 | SHA-2 instructions | 64 bytes |
+| CRC-32 (IEEE) | PCLMULQDQ and SSE4.1 | CRC32 instructions | 64 bytes |
+| CRC-32C (Castagnoli) | SSE4.2 | CRC32 instructions | 16 bytes |
+
+- A program contains a kernel only when it uses that hash. Wasm and the compile-time interpreter always use the portable
+  code.
+- The first call of each kernel probes the CPU and keeps the answer in the kernel's atomic mask. Calls that race with it
+  probe again and store the same answer.
+- x86-64 reads CPUID on the current core, on every system. This is less strict than CPU5's rule for AVX2 and rests on
+  a judgement: these instructions need no operating-system state beyond the SSE registers that every x86-64 program
+  uses, and we know of no processor whose cores differ in them. On a machine where they did differ, a kernel could stop
+  the program with an illegal instruction.
+- arm64 asks the operating system: HWCAP on Linux and Android, `IsProcessorFeaturePresent` on Windows. Apple's arm64
+  processors all have both instructions.
+- Each kernel has its own LLVM feature attribute and is not inlined, so the rest of the program keeps the profile's
+  baseline.
+
+Witnessed by the tests of `crates/carrot_codegen/src/hashrt/`, which check each kernel against known answers and the cleared
+mask, and by the tests in `packages/crypto/src/sha256.ct` and `packages/checksum/src/crc.ct`, which compare it with
+the portable code at many lengths and alignments. See the [measurements](../benches/hash-dispatch/README.md).

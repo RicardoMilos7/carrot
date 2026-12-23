@@ -15,7 +15,7 @@ use std::io::IsTerminal as _;
 use std::io::Write as _;
 use std::rc::Rc;
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Whether `at` is a character boundary of the UTF-8 text: the start, the end, or a byte that does not continue a
@@ -248,7 +248,7 @@ fn seq_cmp<'t>(p: &Program, x: &[Value], y: &[Value], tys: impl IntoIterator<Ite
     x.len().cmp(&y.len())
 }
 
-fn mix(acc: u64, x: u64) -> u64 {
+pub(crate) fn mix(acc: u64, x: u64) -> u64 {
     (acc ^ x).wrapping_mul(FNV_PRIME)
 }
 
@@ -419,13 +419,9 @@ fn storage(p: &Program, ty: &Ty) -> Option<(u64, u64)> {
             }
         }
         Ty::Enum(a) => {
-            if let Some((_, payload)) = carrot_tir::record_layout::leading_heap_niche(p, a.id, |id| {
-                let r = &p.structs[id];
-                let sizes: Vec<_> = r.fields.iter().map(|f| member(p, &f.ty)).collect();
-                carrot_tir::record_layout::field_order(r, &sizes)[0]
-            }) {
+            if let Some(niche) = carrot_tir::record_layout::enum_niche(p, a.id, word, &mut |ty| member(p, ty)) {
                 return Some(product(
-                    &p.enums[a.id].variants[payload].fields.iter().map(|f| member(p, &f.ty)).collect::<Vec<_>>(),
+                    &p.enums[a.id].variants[niche.payload].fields.iter().map(|f| member(p, &f.ty)).collect::<Vec<_>>(),
                 ));
             }
             let mut size = 0;
@@ -576,6 +572,19 @@ impl<'p> Interp<'p, '_> {
         let out = f(shallow(&v));
         self.drop_value(v, &e.ty, e.span)?;
         Ok(out)
+    }
+
+    /// What `read` takes from the value under `key` in the map `recv`, if the map has the key.
+    fn map_entry<T>(&mut self, recv: &'p Expr, key: &Value, read: impl Fn(&Value) -> T, span: Span) -> R<Option<T>> {
+        let kt = map_parts(self.p, &recv.ty).map_or(Ty::Unit, |(k, _)| k);
+        if !self.has_by_hand(&kt) {
+            return self.peek(recv, |v| match v {
+                Value::Map(entries) => entries.iter().find(|(k, _)| value_eq(k, key)).map(|(_, v)| read(v)),
+                _ => None,
+            });
+        }
+        let Value::Map(entries) = self.peek(recv, Value::clone)? else { return Ok(None) };
+        Ok(self.position(&entries, key, &kt, span)?.map(|i| read(&entries[i].1)))
     }
 
     pub(crate) fn is_place_expr(e: &Expr) -> bool {
@@ -748,7 +757,7 @@ impl<'p> Interp<'p, '_> {
                 let failed = if compares {
                     let a = self.eval(&args[0], Mode::Use)?;
                     let b = self.eval(&args[1], Mode::Use)?;
-                    let equal = value_eq(&a, &b);
+                    let equal = self.eq_values(&a, &b, &args[0].ty, span)?;
                     // `assert_ne` fails when the values are equal, so its success is the negated comparison.
                     if kind.expects_difference() { equal } else { !equal }
                 } else {
@@ -829,6 +838,13 @@ impl<'p> Interp<'p, '_> {
                 self.eval(&args[1], Mode::Use)?;
                 self.charge(n as u64, span)?;
                 Value::Int(n as i128)
+            }
+            // No CPU instructions at compile time: the kernel takes no bytes and the package's own code hashes them all.
+            Builtin::Sha256Blocks | Builtin::Crc32Blocks | Builtin::Crc32cBlocks => {
+                let state = self.eval(&args[0], Mode::Use)?;
+                self.eval(&args[1], Mode::Use)?;
+                self.eval(&args[2], Mode::Use)?;
+                Value::Tuple(vec![state, Value::Int(0)])
             }
             // The unchecked bytes-to-text cast keeps the bytes: std validates the view first.
             Builtin::ViewAsText => {
@@ -1232,6 +1248,7 @@ impl<'p> Interp<'p, '_> {
                 let place = self.eval_place(recv)?;
                 let items = self.peek(&args[1], |v| v.elems().to_vec())?;
                 self.charge(items.len() as u64, span)?;
+                let items = self.clone_elements(&items, &recv.ty, span)?;
                 let list = list_mut(self.place_mut(&place, span)?, span)?;
                 list.extend(items);
                 Value::Unit
@@ -1263,9 +1280,17 @@ impl<'p> Interp<'p, '_> {
             }
             Method::ListContains => {
                 let needle = self.eval(&args[1], Mode::Use)?;
-                let n = self.peek(recv, |v| v.elems().len())?;
-                self.charge(n as u64, span)?;
-                Value::Bool(self.peek(recv, |v| v.elems().iter().any(|x| value_eq(x, &needle)))?)
+                let items = self.peek(recv, |v| v.elems().to_vec())?;
+                self.charge(items.len() as u64, span)?;
+                let elem = list_elem(self.p, &recv.ty).unwrap_or(Ty::Unit);
+                let mut found = false;
+                for x in &items {
+                    if self.eq_values(x, &needle, &elem, span)? {
+                        found = true;
+                        break;
+                    }
+                }
+                Value::Bool(found)
             }
             Method::ListSort => {
                 let place = self.eval_place(recv)?;
@@ -1273,10 +1298,10 @@ impl<'p> Interp<'p, '_> {
                 let Some(elem) = list_elem(p, &recv.ty) else {
                     return Err(internal(format!("sorting `{}`", recv.ty), span));
                 };
-                let list = list_mut(self.place_mut(&place, span)?, span)?;
-                list.sort_by(|x, y| value_cmp(p, x, y, &elem));
-                let n = list.len() as u64;
-                self.charge(n, span)?;
+                let items = std::mem::take(list_mut(self.place_mut(&place, span)?, span)?);
+                self.charge(items.len() as u64, span)?;
+                let items = self.sorted(items, &elem, span)?;
+                *list_mut(self.place_mut(&place, span)?, span)? = items;
                 Value::Unit
             }
             Method::Clear => {
@@ -1296,11 +1321,11 @@ impl<'p> Interp<'p, '_> {
                 let v = self.eval(&args[2], Mode::Move)?;
                 self.charge(1, span)?;
                 let (kt, vt) = map_parts(self.p, &recv.ty).unwrap_or((Ty::Unit, Ty::Unit));
-                let _ = &kt;
+                let at = self.position_at(&place, &k, &kt, span)?;
                 let map = map_mut(self.place_mut(&place, span)?, span)?;
-                match map.iter_mut().find(|(key, _)| value_eq(key, &k)) {
-                    Some((_, slot)) => {
-                        let old = std::mem::replace(slot, v);
+                match at {
+                    Some(i) => {
+                        let old = std::mem::replace(&mut map[i].1, v);
                         self.drop_value(old, &vt, span)?;
                         self.drop_value(k, &kt, span)?;
                     }
@@ -1310,10 +1335,7 @@ impl<'p> Interp<'p, '_> {
             }
             Method::MapGet => {
                 let k = self.eval(&args[1], Mode::Use)?;
-                let found = self.peek(recv, |v| match v {
-                    Value::Map(pairs) => pairs.iter().find(|(key, _)| value_eq(key, &k)).map(|(_, v)| v.clone()),
-                    _ => None,
-                })?;
+                let found = self.map_entry(recv, &k, |v| v.clone(), span)?;
                 Value::opt(found.map(|v| Value::Borrow(Box::new(v))))
             }
             Method::MapGetMut | Method::MapGetOrInsert | Method::MapGetOr => {
@@ -1330,21 +1352,16 @@ impl<'p> Interp<'p, '_> {
             }
             Method::MapContainsKey => {
                 let k = self.eval(&args[1], Mode::Use)?;
-                Value::Bool(self.peek(recv, |v| match v {
-                    Value::Map(pairs) => pairs.iter().any(|(key, _)| value_eq(key, &k)),
-                    _ => false,
-                })?)
+                Value::Bool(self.map_entry(recv, &k, |_| (), span)?.is_some())
             }
             Method::MapRemove => {
                 let place = self.eval_place(recv)?;
                 let k = self.eval(&args[1], Mode::Use)?;
-                let map = map_mut(self.place_mut(&place, span)?, span)?;
-                match map.iter().position(|(key, _)| value_eq(key, &k)) {
+                let kt = map_parts(self.p, &recv.ty).map_or(Ty::Unit, |(k, _)| k);
+                match self.position_at(&place, &k, &kt, span)? {
                     Some(i) => {
-                        let (key, v) = map.remove(i);
-                        if let Some((kt, _)) = map_parts(self.p, &recv.ty) {
-                            self.drop_value(key, &kt, span)?;
-                        }
+                        let (key, v) = map_mut(self.place_mut(&place, span)?, span)?.remove(i);
+                        self.drop_value(key, &kt, span)?;
                         Value::some(v)
                     }
                     None => Value::none(),
@@ -1353,10 +1370,10 @@ impl<'p> Interp<'p, '_> {
             Method::MapRemoveEntry => {
                 let place = self.eval_place(recv)?;
                 let k = self.eval(&args[1], Mode::Use)?;
-                let map = map_mut(self.place_mut(&place, span)?, span)?;
-                match map.iter().position(|(key, _)| value_eq(key, &k)) {
+                let kt = map_parts(self.p, &recv.ty).map_or(Ty::Unit, |(k, _)| k);
+                match self.position_at(&place, &k, &kt, span)? {
                     Some(i) => {
-                        let (key, v) = map.remove(i);
+                        let (key, v) = map_mut(self.place_mut(&place, span)?, span)?.remove(i);
                         Value::some(Value::Tuple(vec![key, v]))
                     }
                     None => Value::none(),
@@ -1392,17 +1409,18 @@ impl<'p> Interp<'p, '_> {
                 })?;
                 Value::Int(n as i128)
             }
-            Method::Clone => self.peek(recv, Value::clone)?,
+            Method::Clone => {
+                let v = self.peek(recv, Value::clone)?;
+                self.clone_value(&v, &recv.ty, span)?
+            }
             Method::Hash => {
-                let recv_ty = recv.ty.clone();
-                let p = self.p;
-                Value::Int(i128::from(self.peek(recv, |v| hash(p, v, &recv_ty, FNV_OFFSET))?))
+                let v = self.peek(recv, Value::clone)?;
+                Value::Int(i128::from(self.hash_value(&v, &recv.ty, FNV_OFFSET, span)?))
             }
             Method::HashFrom => {
-                let recv_ty = recv.ty.clone();
-                let p = self.p;
                 let state = self.eval(&args[1], Mode::Use)?.int() as u64;
-                Value::Int(i128::from(self.peek(recv, |v| hash(p, v, &recv_ty, state))?))
+                let v = self.peek(recv, Value::clone)?;
+                Value::Int(i128::from(self.hash_value(&v, &recv.ty, state, span)?))
             }
             Method::Iter | Method::IntoIter => self.iter_value(recv, m == Method::IntoIter, span)?,
             Method::IterNext => self.iter_next(recv, ty, span)?,
@@ -1449,7 +1467,7 @@ impl<'p> Interp<'p, '_> {
             Method::SliceToList => {
                 let v = self.eval(recv, Mode::Use)?.deref();
                 match &v {
-                    Value::Slice(xs, lo, hi) => Value::List(xs[*lo..*hi].to_vec()),
+                    Value::Slice(xs, lo, hi) => Value::List(self.clone_elements(&xs[*lo..*hi], &recv.ty, span)?),
                     other => return Err(internal(format!("`to_list` on {other:?}"), span)),
                 }
             }
@@ -1648,10 +1666,10 @@ impl<'p> Interp<'p, '_> {
             });
         }
         match op {
-            BinOp::Eq => return Ok(Value::Bool(value_eq(&a, &b))),
-            BinOp::Ne => return Ok(Value::Bool(!value_eq(&a, &b))),
+            BinOp::Eq => return Ok(Value::Bool(self.eq_values(&a, &b, &ty, span)?)),
+            BinOp::Ne => return Ok(Value::Bool(!self.eq_values(&a, &b, &ty, span)?)),
             BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
-                return Ok(Value::Bool(cmp(value_cmp(self.p, &a, &b, &ty))));
+                return Ok(Value::Bool(cmp(self.cmp_values(&a, &b, &ty, span)?)));
             }
             _ => {}
         }

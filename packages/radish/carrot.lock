@@ -20,7 +20,7 @@ dependencies = []
 name = "compress"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:82bba88caaf29e4e297b1a2e8209ace2a37ed501daf1d318680b829be8d716c8"
+checksum = "sha256:0b7e5927c1d38f0b1a5c7f29dd8ef71dcdc8e3419bba206e41de79b3dc4b5f53"
 dependencies = []
 
 [[package]]

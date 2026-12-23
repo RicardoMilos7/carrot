@@ -209,22 +209,49 @@ pub struct FnSend {
     pub sync_ok: bool,
     /// When not, which capture is to blame and why.
     pub sync_why: Option<Arc<str>>,
+    /// The first capture that keeps the closure from owning what it uses, such as "borrows `n`", for the diagnostic
+    /// of a use that needs an owned closure (E0171).
+    pub held: Option<Arc<str>>,
 }
 
 impl FnSend {
     /// A closure with nothing to block it: a function used as a value, or one whose captures are all `Send`.
     pub fn yes() -> FnSend {
-        FnSend { observes_drop: true, retains_views: true, ok: true, why: None, sync_ok: true, sync_why: None }
+        FnSend {
+            observes_drop: true,
+            retains_views: true,
+            ok: true,
+            why: None,
+            sync_ok: true,
+            sync_why: None,
+            held: None,
+        }
     }
 
     /// A closure whose captures are not known: a closure type written as an annotation or a bound.
     pub fn unknown() -> FnSend {
-        FnSend { observes_drop: true, retains_views: true, ok: false, why: None, sync_ok: false, sync_why: None }
+        FnSend {
+            observes_drop: true,
+            retains_views: true,
+            ok: false,
+            why: None,
+            sync_ok: false,
+            sync_why: None,
+            held: None,
+        }
     }
 
     /// An erased closure stores exactly the guarantees required in its signature.
     pub fn marked(send: bool, sync: bool) -> FnSend {
-        FnSend { observes_drop: true, retains_views: true, ok: send, sync_ok: sync, why: None, sync_why: None }
+        FnSend {
+            observes_drop: true,
+            retains_views: true,
+            ok: send,
+            sync_ok: sync,
+            why: None,
+            sync_why: None,
+            held: None,
+        }
     }
 
     /// The same closure with its `Sync` answer: `None` when every capture is `Sync`, else the reason one is not.
@@ -243,6 +270,7 @@ impl FnSend {
             why: Some(why.into()),
             sync_ok: true,
             sync_why: None,
+            held: None,
         }
     }
 }

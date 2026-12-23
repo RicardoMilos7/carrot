@@ -1,7 +1,5 @@
 // The built application: its routes, the router tables, and the container. Requests reach it through `Shared`.
 
-use std.marker.{Send, Sync}
-
 use log.NonBlockingSink
 
 use appconfig.{AppConfig}

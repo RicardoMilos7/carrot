@@ -191,6 +191,9 @@ evaluated expressions; it does not guess ranges for mutable locals. Division by 
 signed minimum divided by -1, invalid shifts, and out-of-range indices retain their
 normal checks whenever the corresponding condition cannot be ruled out.
 
+The load of an enum's tag carries LLVM `!range` metadata with the number of variants, in every profile: safe code can
+store no other tag. `check_codegen_opt` checks it on a 64-variant enum.
+
 
 ### Opting into cold units
 

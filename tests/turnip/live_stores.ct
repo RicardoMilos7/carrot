@@ -1,7 +1,7 @@
 // One set of repository, migration, transaction, lease and session assertions across three SQL engines.
 // Run in a disposable database. Individual runs use distinct tables, job queues and Redis prefixes.
 use std.concurrency.Barrier
-use std.marker.Sync
+use std.marker.{Send, Sync}
 
 use db.{Connection, Connector, Dialect, Migration, Pool, PoolConfig, Value}
 use mysql
@@ -97,7 +97,7 @@ NoteRepo {
     }
 }
 
-fn sql<K: Connector + Clone>(connector: K, dialect: Dialect, id: str) where K.Conn: Connection {
+fn sql<K: Connector + Clone + Send + Sync>(connector: K, dialect: Dialect, id: str) where K.Conn: Connection {
     let database = Shared.new(Db.new<K>(dialect, Pool.new(connector.clone(), PoolConfig.new())))
     let db = database.get()
     let name = format("tn_notes_{}", id)

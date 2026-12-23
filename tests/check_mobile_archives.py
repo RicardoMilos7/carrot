@@ -66,7 +66,7 @@ def check(a, triple, os_name, identity, profile):
             d.mkdir()
             output = d / 'program'
             env = dict(base, CARROT_HOME=str(d / 'home'), CARROT_TARGET_DIR=str(d / 'target'),
-                       CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=str(int(direct)))
+                       CARROT_DIRECT_ARCHIVES=str(int(direct)))
             log = run([a.carrot.resolve(), 'build', '--offline', '--backend', 'llvm', '--profile', profile,
                        '-j1', '-v', '--target', triple, root / 'app', '-o', output], cwd=root, env=env).stderr.decode()
             if 'not kept' in log or ('direct archive `kernels`' in log) != direct:

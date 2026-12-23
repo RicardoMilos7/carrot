@@ -20,6 +20,7 @@ pub(super) struct Flow {
     drops: Vec<bool>,
     words: usize,
     before: Vec<u64>,
+    succ: Vec<Vec<usize>>,
 }
 
 impl Flow {
@@ -31,6 +32,26 @@ impl Flow {
         let p = *self.points.get(&(std::ptr::from_ref(e) as usize))?;
         let i = self.slots[local.0]?;
         Some(self.before[p * self.words + i / 64] & (1 << (i % 64)) != 0)
+    }
+
+    /// Whether control can go from `from` to `to`. An expression the graph does not know is assumed to.
+    pub(super) fn reaches(&self, from: *const Expr, to: &Expr) -> bool {
+        let (Some(&from), Some(&to)) =
+            (self.points.get(&(from as usize)), self.points.get(&(std::ptr::from_ref(to) as usize)))
+        else {
+            return true;
+        };
+        let mut seen = vec![false; self.succ.len()];
+        let mut work = vec![from];
+        while let Some(p) = work.pop() {
+            if p == to {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[p], true) {
+                work.extend(&self.succ[p]);
+            }
+        }
+        false
     }
 
     pub(super) fn new(f: &tir::Function, defs: TypeDefs) -> Self {
@@ -97,7 +118,8 @@ impl Flow {
                 }
             }
         }
-        Self { points: b.points, slots: b.slots, drops: b.drop_view, words, before }
+        let succ = b.graph.into_iter().map(|n| n.succ).collect();
+        Self { points: b.points, slots: b.slots, drops: b.drop_view, words, before, succ }
     }
 }
 

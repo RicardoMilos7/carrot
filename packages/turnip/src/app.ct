@@ -609,7 +609,11 @@ App {
         }
         if health {
             let causes = config.get().profile != Profile.Release
-            add_health(&mut defs, mem.replace(&mut app.checks, List<(String, Fn(): Result<(), String> + Send + Sync)>.new()), causes)
+            add_health(
+                &mut defs,
+                mem.replace(&mut app.checks, List<(String, Fn(): Result<(), String> + Send + Sync)>.new()),
+                causes,
+            )
         }
         for p in resolver.problems.iter() {
             problems.push(p.clone())
@@ -951,7 +955,11 @@ priv fn has_path(defs: &List<RouteDef>, path: str): bool {
 }
 
 // `/health/live` and `/health/ready`, unless the application has those paths.
-priv fn add_health(defs: &mut List<RouteDef>, checks: List<(String, Fn(): Result<(), String> + Send + Sync)>, causes: bool) {
+priv fn add_health(
+    defs: &mut List<RouteDef>,
+    checks: List<(String, Fn(): Result<(), String> + Send + Sync)>,
+    causes: bool,
+) {
     if !has_path(&*defs, "/health/live") {
         let live = Endpoint.respond(|_r: &Request|: Response {
             Response.json_text("{{\"status\":\"ok\"}}".to_string())

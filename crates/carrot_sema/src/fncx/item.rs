@@ -416,6 +416,8 @@ fn check_function_pass(
     if item.symbolic {
         return (stub(item), candidates);
     }
+    let (mut body, mut locals) = (body, locals);
+    super::part_copies::copy_parts(&mut body, &mut locals, globals);
     let function = tir::Function {
         name: item.name.clone(),
         span: f.span,
@@ -519,7 +521,7 @@ impl FnCx<'_> {
 /// An instance made with a closure that borrows what it captures can fail where the generic body needs an owned
 /// closure (E0171). The body is right and the call is not, so those errors are reported at the call that brought the
 /// closure in, followed out through every generic function it was passed along, with the use in the body as a second
-/// label. In a body of `std` the call is only added as a label. Gives whether there was one.
+/// label. Gives whether there was one.
 fn move_closure_errors(sema: &Sema, item: &FnItem, diags: &mut Diagnostics, before: usize, mut call: Span) -> bool {
     let borrows = |item: &FnItem| item.subst.iter().any(|(_, ty)| matches!(ty, Ty::Fn { borrowed: true, .. }));
     if !borrows(item) || !diags.iter().skip(before).any(|d| d.code == Code::CLOSURE_ESCAPES) {
@@ -536,18 +538,25 @@ fn move_closure_errors(sema: &Sema, item: &FnItem, diags: &mut Diagnostics, befo
             _ => break,
         }
     }
+    let held = item.subst.iter().find_map(|(_, ty)| match ty {
+        Ty::Fn { borrowed: true, send, .. } => send.held.clone(),
+        _ => None,
+    });
     let tail: Vec<carrot_diag::Diagnostic> = diags.iter().skip(before).cloned().collect();
     diags.truncate(before);
     for mut d in tail {
-        // A body of `std` keeps its place, and the call is named beside it.
-        if d.code == Code::CLOSURE_ESCAPES && item.name.starts_with("std.") {
-            d.note(call, "in this instance, called from here");
-        } else if d.code == Code::CLOSURE_ESCAPES {
+        if d.code == Code::CLOSURE_ESCAPES {
             let used = d.span;
             d.span = call;
             d.labels.clear();
-            d.label(call, "this call passes a closure that borrows what it captures");
+            match &held {
+                Some(held) => d.label(call, format!("this call passes a closure that {held}")),
+                None => d.label(call, "this call passes a closure that borrows what it captures"),
+            };
             d.note(used, "the generic function needs an owned closure here");
+            if held.as_ref().is_some_and(|h| h.starts_with("holds")) {
+                d.help("capture an owned value (`to_string()`, `clone()`) instead of the view");
+            }
         }
         diags.push(d);
     }

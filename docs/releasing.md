@@ -110,8 +110,8 @@ Each job runs `target/carrot_test_driver build_release --target <triple> --out d
 
 Bundled archives are read-only and keyed to the exact compiler, target, package and codegen settings. A mismatched
 or unavailable compatible archive is rebuilt in the user cache, not the installed tree (`spec/ctlib.md`, CL17).
-Do not set `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES` on only one side of the reproducibility comparison: the
-legacy and direct policies deliberately use distinct archive keys and may choose different member partitions.
+Do not set `CARROT_DIRECT_ARCHIVES` on only one side of the reproducibility comparison: the
+whole-module and direct policies deliberately use distinct archive keys and may choose different member partitions.
 
 The Linux and Windows hosted jobs overlap the optimized official-package pass with the development/test passes
 (`CARROT_RELEASE_PACKAGE_JOBS=2`), splitting the available compiler threads between the two processes. The macOS

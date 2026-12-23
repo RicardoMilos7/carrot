@@ -105,6 +105,37 @@ impl Outcome {
     }
 }
 
+/// Whether code that holds a value of this type can store a view through it, into storage the value does not own: it
+/// reaches a `&mut` place that can hold views, or a closure that keeps what it is given (memory-rules.md, RF5a).
+pub(crate) fn can_store_view(defs: TypeDefs, ty: &carrot_tir::Ty) -> bool {
+    use carrot_tir::Ty;
+    fn go(defs: TypeDefs, ty: &Ty, seen: &mut Vec<(bool, usize)>) -> bool {
+        match ty {
+            Ty::Ref { mutable: true, inner } if inner.is_second_class() => true,
+            Ty::Ref { inner, .. } | Ty::Slice(inner) | Ty::Array(inner, _) | Ty::Heap(inner, _) | Ty::CPtr(inner) => {
+                go(defs, inner, seen)
+            }
+            Ty::Tuple(items) => items.iter().any(|t| go(defs, t, seen)),
+            Ty::Struct(adt) if adt.second_class => {
+                let key = (true, adt.id);
+                !seen.contains(&key) && {
+                    seen.push(key);
+                    defs.structs[adt.id].fields.iter().any(|f| go(defs, &f.ty, seen))
+                }
+            }
+            Ty::Enum(adt) if adt.second_class => {
+                let key = (false, adt.id);
+                !seen.contains(&key) && {
+                    seen.push(key);
+                    defs.enums[adt.id].variants.iter().flat_map(|v| &v.fields).any(|f| go(defs, &f.ty, seen))
+                }
+            }
+            _ => ty.closure_retains_views(),
+        }
+    }
+    go(defs, ty, &mut Vec::new())
+}
+
 /// What a caller knows from an earlier run of [`check_bodies_reusing`] on the same program: a program whose
 /// signatures, types, and function and closure numbering are those of that run, and in which only some bodies may
 /// differ.

@@ -124,6 +124,39 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .map_err(llvm_err)?;
                 return Ok(call.try_as_basic_value().basic());
             }
+            Builtin::Sha256Blocks | Builtin::Crc32Blocks | Builtin::Crc32cBlocks => {
+                let state = self.expr_mode(&args[0], Mode::Use)?.expect("a hash state has a value");
+                let slot = self.alloca(state.get_type(), "hash.state")?;
+                self.builder.build_store(slot, state).map_err(llvm_err)?;
+                let view = self.expr_mode(&args[1], Mode::Use)?.expect("a byte slice has a value").into_struct_value();
+                let ptr = self.builder.build_extract_value(view, 0, "bytes.ptr").map_err(llvm_err)?;
+                let len = self.builder.build_extract_value(view, 1, "bytes.len").map_err(llvm_err)?;
+                let allow = self.expr_mode(&args[2], Mode::Use)?.expect("a mask has a value");
+                let kernel = match b {
+                    Builtin::Sha256Blocks => crate::hashrt::Kernel::Sha256,
+                    Builtin::Crc32Blocks => crate::hashrt::Kernel::Crc32,
+                    _ => crate::hashrt::Kernel::Crc32c,
+                };
+                let f = crate::hashrt::get(self.module, kernel)?;
+                let call = self
+                    .builder
+                    .build_call(f, &[slot.into(), ptr.into(), len.into(), allow.into()], "hash.bytes")
+                    .map_err(llvm_err)?;
+                let took = call.try_as_basic_value().basic().expect("a hash kernel returns a length");
+                let state = self.builder.build_load(state.get_type(), slot, "hash.state").map_err(llvm_err)?;
+                let pair = self.llvm_ty(ty).expect("a tuple has a type").into_struct_type().get_undef();
+                let pair = self
+                    .builder
+                    .build_insert_value(pair, state, self.physical_index(ty, 0), "")
+                    .map_err(llvm_err)?
+                    .into_struct_value();
+                let pair = self
+                    .builder
+                    .build_insert_value(pair, took, self.physical_index(ty, 1), "hash.result")
+                    .map_err(llvm_err)?
+                    .into_struct_value();
+                return Ok(Some(pair.into()));
+            }
             // `__bytes_into_string(own bytes)`: `List<u8>` (Global) is `{ ptr, len, cap, {} }`; repack the first
             // three words as `String` (`{ ptr, len, cap }`) without copying the buffer.
             Builtin::BytesIntoString => {

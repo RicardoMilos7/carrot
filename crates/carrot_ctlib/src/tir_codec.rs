@@ -177,6 +177,9 @@ crate::codec_enum!(Builtin {
     116 => TargetTriple,
     117 => AsciiPrefix,
     118 => JsonStringPrefix,
+    119 => Sha256Blocks,
+    120 => Crc32Blocks,
+    121 => Crc32cBlocks,
 });
 crate::codec_enum!(BrowserOp {
     0 => Call,
@@ -692,7 +695,7 @@ crate::codec_enum!(FnKind {
     2 => FnOnce,
 });
 crate::codec_struct!(FnSig { variadic, params, ret });
-crate::codec_struct!(FnSend { ok, why, sync_ok, sync_why, retains_views, observes_drop });
+crate::codec_struct!(FnSend { ok, why, sync_ok, sync_why, retains_views, observes_drop, held });
 crate::codec_enum!(Ty {
     0 => Unit,
     1 => Bool,

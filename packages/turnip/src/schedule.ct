@@ -2,7 +2,6 @@
 
 priv use app.{HANDLER_STACK}
 use std.atomic.{AtomicBool, AtomicI64}
-use std.marker.{Send, Sync}
 use std.random.Random
 use std.sync.Mutex
 

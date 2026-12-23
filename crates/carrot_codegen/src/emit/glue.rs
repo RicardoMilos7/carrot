@@ -828,10 +828,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> GenResult<()> {
         let et = self.enum_ty(id);
         let tag = self.load_tag(src, id)?;
-        if self.enum_niche(id).is_some() {
-            // No tag word to copy: null first (the unit variant), then a payload case overwrites it below.
-            let null = self.cx.ptr_type(AddressSpace::default()).const_null();
-            self.builder.build_store(dst, null).map_err(llvm_err)?;
+        if let Some(niche) = self.enum_niche(id) {
+            // No tag word to copy: the unit variant first, then a payload case overwrites it below.
+            self.store_niche_unit(dst, &niche)?;
         } else {
             let dst_tag_ptr = self.builder.build_struct_gep(et, dst, 0, "").map_err(llvm_err)?;
             self.builder.build_store(dst_tag_ptr, tag).map_err(llvm_err)?;

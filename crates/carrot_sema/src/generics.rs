@@ -230,6 +230,7 @@ impl Globals {
         if pkg.name == "std" && matches!(info.name.rsplit('.').next(), Some("Shared")) {
             for arg in args.iter().take(1) {
                 crate::types::check_storable(arg, span, &format!("an element of a `{}`", info.name), diags);
+                ok &= !arg.is_second_class();
             }
         }
         for ((pname, bounds), arg) in info.params.iter().zip(&info.bounds).zip(args).take(checked) {

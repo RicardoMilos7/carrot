@@ -67,19 +67,18 @@ standard library's UTF-8 validator skips a long initial ASCII run, and the JSON 
 with guarded SIMD kernels on supported native machines. Short strings and targets without a verified ISA use a
 scalar path. No special profile is necessary. `generic` is the portable choice when distributing one binary.
 
-### Experimental direct library archives
+### Direct library archives
 
-On native desktop, Wasm, Android and iOS, `CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1` opts eligible multi-member libraries into
-direct code generation. Each member is lowered from the checked program instead of reading the
+On native desktop, Wasm, Android and iOS, eligible multi-member libraries use direct code generation. Each member is lowered from the checked program instead of reading the
 whole archive's LLVM bitcode. This targets fresh archive builds, not executable cache hits.
 
 ```console
-$ CARROT_EXPERIMENTAL_DIRECT_ARCHIVES=1 carrot build --release -v app.ct
+$ CARROT_DIRECT_ARCHIVES=0 carrot build --release -v app.ct
 ```
 
-The legacy path remains the default. Desktop-to-desktop cross builds, archives with unsupported callback
-wrappers, and builds forced through the whole-module route keep it. The experiment uses separate archive cache keys. Verbose output
-names archives actually lowered directly. Switching this setting invalidates the package executable cache,
+`CARROT_DIRECT_ARCHIVES=0`, as above, selects the older whole-module path. Desktop-to-desktop cross builds, archives
+with unsupported callback wrappers, and builds forced through the whole-module route always use it. The two paths have
+separate archive cache keys. Verbose output names archives actually lowered directly. Switching this setting invalidates the package executable cache,
 so a previous build cannot silently hide which path you are measuring.
 It can change how code is optimized, so benchmark runtime-sensitive applications before shipping them.
 

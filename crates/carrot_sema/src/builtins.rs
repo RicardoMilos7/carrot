@@ -83,6 +83,9 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "__cpuid" => Builtin::CpuId,
         "__ascii_prefix" => Builtin::AsciiPrefix,
         "__json_string_prefix" => Builtin::JsonStringPrefix,
+        "__sha256_blocks" => Builtin::Sha256Blocks,
+        "__crc32_blocks" => Builtin::Crc32Blocks,
+        "__crc32c_blocks" => Builtin::Crc32cBlocks,
         "__xgetbv" => Builtin::Xgetbv,
         "__debug_assertions" => Builtin::DebugAssertions,
         "__build_profile" => Builtin::BuildProfile,
@@ -242,6 +245,9 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         Builtin::TargetOs | Builtin::TargetArch | Builtin::TargetTriple | Builtin::BuildProfile => Ty::Str,
         Builtin::DebugAssertions => Ty::Bool,
         Builtin::AsciiPrefix | Builtin::JsonStringPrefix => Ty::Int(IntTy::Usize),
+        Builtin::Sha256Blocks | Builtin::Crc32Blocks | Builtin::Crc32cBlocks => {
+            Ty::Tuple(vec![hash_state(b), Ty::Int(IntTy::Usize)])
+        }
         Builtin::CpuId => Ty::Tuple(vec![Ty::Int(IntTy::U32); 4]),
         Builtin::Xgetbv => Ty::Int(IntTy::U64),
         Builtin::StringNew
@@ -477,6 +483,11 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         Builtin::AsciiPrefix | Builtin::JsonStringPrefix => {
             vec![ParamSig::plain(Ty::Slice(Box::new(Ty::Int(IntTy::U8)))), ParamSig::plain(Ty::Int(IntTy::U32))]
         }
+        Builtin::Sha256Blocks | Builtin::Crc32Blocks | Builtin::Crc32cBlocks => vec![
+            ParamSig::plain(hash_state(b)),
+            ParamSig::plain(Ty::Slice(Box::new(Ty::Int(IntTy::U8)))),
+            ParamSig::plain(Ty::Int(IntTy::U32)),
+        ],
         Builtin::CpuId => vec![ParamSig::plain(Ty::Int(IntTy::U32)); 2],
         Builtin::Xgetbv => vec![ParamSig::plain(Ty::Int(IntTy::U32))],
         Builtin::FloatFromBits(FloatTy::F32) => vec![ParamSig::plain(Ty::Int(IntTy::U32))],
@@ -494,6 +505,12 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         _ => vec![ParamSig::plain(Ty::Str)],
     };
     Signature::new(params, ret, false)
+}
+
+/// The state a hash kernel takes and gives back.
+fn hash_state(kernel: Builtin) -> Ty {
+    let word = Ty::Int(IntTy::U32);
+    if kernel == Builtin::Sha256Blocks { Ty::Array(Box::new(word), 8) } else { word }
 }
 
 pub(crate) fn int_ty(name: &str) -> Option<IntTy> {

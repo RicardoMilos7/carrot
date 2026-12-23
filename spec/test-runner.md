@@ -625,15 +625,19 @@ environment. The cache under `target/carrot/verdicts/v1/` has a per-test last-pa
 immutable per-input receipt. Both must match; errors and corrupt/missing entries always run. A later
 failure revokes the last pass. Nothing from a failed, flaky, skipped or unexecuted test is published.
 
-This is a positive proof over typed code, not a blacklist of function names. Dynamic or native calls,
-I/O, allocation with unproven destruction, asynchronous/unsafe code, test hooks, native link inputs,
-properties, external fixtures and unproven operations must run. Explicit filters, sharding, debugging, seeds,
+This is a positive proof over typed code, not a blacklist of function names. It follows every function the
+test calls, every closure it creates, the methods behind each `any` it boxes, and the drop, clone, comparison
+and hash methods of every type it touches, `std`'s included, so tests of structs, enums, strings, collections and
+formatting are proven like tests of numbers. Raw memory is trusted only in the `std` built into the compiler.
+C calls, I/O, the environment, the clock, randomness, threads and tasks, statics, `unsafe` code and raw pointers
+outside `std`, snapshots, test hooks, native link inputs, properties, external fixtures and unproven operations
+must run. Explicit filters, sharding, debugging, seeds,
 repeat/replay, sanitizer, snapshot update/review, timing overrides, explicit `--backend` selection, operation metrics/budgets and `CARROT_NO_VERDICT_CACHE=1`
 force execution. A passing proof is not a replacement for rerunning tests on another target.
 
 `carrot test --changed` reports a proven unchanged test as *skipped*, not as a pass. Tests without an
 eligible matching pass run. An ordinary run still selects the full suite and counts replayed passes
-separately. JSON suite summaries expose `executed` and `cached` counts. Watch can use this selector
+separately: `test result: 12 passed, 0 failed (2 executed, 10 cached)`. JSON suite summaries expose `executed` and `cached` counts. Watch can use this selector
 without starting every unchanged pure test on each subsequent change.
 
 With a running `carrot daemon start` and `CARROT_DAEMON=1`, the runner can ask the resident

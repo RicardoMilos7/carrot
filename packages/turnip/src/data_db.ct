@@ -173,7 +173,10 @@ Db {
     ///     Result.Ok(database.migrate([one].to_list().as_slice())?.len())
     /// }
     /// ```
-    fn migrate(&self, migrations: [Migration], table: str = "schema_migrations"): Result<List<AppliedMigration>, DbError> {
+    fn migrate(&self, migrations: [Migration], table: str = "schema_migrations"): Result<
+        List<AppliedMigration>,
+        DbError,
+    > {
         let mut conn = self.connect()?
         Migrator.new(self.dialect).with_table(table).up(&mut conn, migrations)
     }
@@ -187,11 +190,13 @@ Db {
     ///     database.migrate_down(versions, 1)
     /// }
     /// ```
-    fn migrate_down(&self, migrations: [Migration], steps: usize, table: str = "schema_migrations"): Result<List<i64>, DbError> {
+    fn migrate_down(&self, migrations: [Migration], steps: usize, table: str = "schema_migrations"): Result<
+        List<i64>,
+        DbError,
+    > {
         let mut conn = self.connect()?
         Migrator.new(self.dialect).with_table(table).down(&mut conn, migrations, steps)
     }
-
 }
 
 priv fn placeholders(dialect: Dialect, text: str): String {

@@ -138,6 +138,8 @@ pub(crate) struct Interp<'p, 'c> {
     pub(crate) out: Output,
     pub(crate) fault_trace: Vec<(String, Span)>,
     drop_cache: HashMap<Ty, bool>,
+    /// Whether a type holds one with a hand-written `Clone`, `Eq`, `Ord`, or `Hash` (`structural.rs`).
+    pub(crate) by_hand_cache: HashMap<Ty, bool>,
     /// The C heap the run models: `carrot test --interpret` (`spec/test-runner.md`, IN1). Elsewhere the allocation
     /// builtins stay impure, because constant evaluation is pure (CE6).
     pub(crate) mem: Memory,
@@ -172,6 +174,8 @@ enum SharedOp {
 pub(crate) enum ListModel {
     Builtin(Builtin),
     Method(Method),
+    /// `List.eq`, which `==` calls.
+    ListEq,
 }
 
 impl<'p, 'c> Interp<'p, 'c> {
@@ -245,10 +249,11 @@ impl<'p, 'c> Interp<'p, 'c> {
                 "swap_remove" => ListModel::Method(Method::ListSwapRemove),
                 "append" => ListModel::Method(Method::ListAppend),
                 "split_off" => ListModel::Method(Method::ListSplitOff),
-                "drain" => ListModel::Method(Method::ListDrain),
+                "drain" | "drain_inclusive" => ListModel::Method(Method::ListDrain),
                 "extend_from_slice" => ListModel::Method(Method::ListExtendFromSlice),
                 "contains" => ListModel::Method(Method::ListContains),
                 "sort" => ListModel::Method(Method::ListSort),
+                "eq" => ListModel::ListEq,
                 _ => return self.no_list_model(f),
             })
         } else if (name.starts_with("std.list.ListIntoIter<")
@@ -309,6 +314,7 @@ impl<'p, 'c> Interp<'p, 'c> {
             out,
             fault_trace: Vec::new(),
             drop_cache: HashMap::new(),
+            by_hand_cache: HashMap::new(),
             mem: Memory::default(),
             raw_memory: false,
             models: HashMap::new(),
@@ -1053,8 +1059,13 @@ impl<'p, 'c> Interp<'p, 'c> {
         match pat {
             Pat::Wild | Pat::Bool(_) | Pat::Int(_) | Pat::Char(_) | Pat::Str(_) | Pat::Range(..) => Ok(()),
             Pat::Binding(id, mode) => {
-                let v = self.read_place(p, take && *mode == BindMode::Move, span)?;
-                self.frame().slots[id.0] = Slot::Val(v);
+                // A `mut` view writes to the matched value itself (MV8).
+                let writes = *mode == BindMode::View && self.frame().locals[id.0].mutable;
+                self.frame().slots[id.0] = if writes {
+                    Slot::Alias(p.clone())
+                } else {
+                    Slot::Val(self.read_place(p, take && *mode == BindMode::Move, span)?)
+                };
                 self.frame().scope.push(id.0);
                 Ok(())
             }
@@ -1166,6 +1177,11 @@ impl<'p, 'c> Interp<'p, 'c> {
             return match op {
                 ListModel::Builtin(b) => self.builtin(b, args, ret, span),
                 ListModel::Method(m) => self.method(m, args, ret, span),
+                ListModel::ListEq => {
+                    let a = self.eval(&args[0], Mode::Use)?;
+                    let b = self.eval(&args[1], Mode::Use)?;
+                    Ok(Value::Bool(self.eq_values(&a, &b, &args[0].ty, span)?))
+                }
             };
         }
         let func = &self.p.functions[f.0];
@@ -1280,7 +1296,7 @@ impl<'p, 'c> Interp<'p, 'c> {
 
     /// Runs a body in a new frame; returns its value and the final slots. Owned parameters still holding a value
     /// are dropped when it returns (DR3).
-    fn run(
+    pub(crate) fn run(
         &mut self,
         name: &'p str,
         locals: &'p [Local],

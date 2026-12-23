@@ -39,6 +39,7 @@ mod cache_record;
 #[cfg(feature = "cranelift")]
 mod clif_leaf;
 mod cpu;
+mod hashrt;
 mod unit_ir;
 pub use cpu::CpuBaseline;
 mod emit;

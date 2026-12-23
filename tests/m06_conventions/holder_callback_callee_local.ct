@@ -1,0 +1,29 @@
+//@ compile-fail
+
+// A function that calls back with a view of its own local cannot be given a closure that keeps the view. The mistake is
+// in the closure, so it is reported there and not in the body of the function (spec/memory-rules.md, RF5c).
+fn with_local<F: FnMut(&String): ()>(f: &mut F) {
+    let text = "local".to_string()
+    f(&text)
+}
+
+fn forward<F: FnMut(&String): ()>(f: &mut F) {
+    with_local(f)
+}
+
+fn main() {
+    let mut kept = List<&String>.new()
+    let mut keep = |text: &String| { kept.push(text) }
+    forward(&mut keep) //~ E0123
+
+    let mut seen = List<&String>.new()
+    let mut words = List.from(["ccc".to_string(), "a".to_string()])
+    words.sort_by_key(|word| { //~ E0123
+        seen.push(word)
+        word.len()
+    })
+
+    let mut sizes = List<usize>.new()
+    let mut size = |text: &String| { sizes.push(text.len()) }
+    forward(&mut size)
+}

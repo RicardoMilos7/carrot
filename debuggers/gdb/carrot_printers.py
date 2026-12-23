@@ -153,7 +153,7 @@ class _LangEnumPrinter:
 
     def _active(self):
         variants = _variants(self.val)
-        tag = int(self.val["tag"])
+        tag = _tag(self.val, variants)
         if tag < 0 or tag >= len(variants):
             return f"<variant {tag}>", None
         member = self.val["payload"][variants[tag]]
@@ -186,7 +186,7 @@ class EnumPrinter:
         self.variants = variants
 
     def _active(self):
-        tag = int(self.val["tag"])
+        tag = _tag(self.val, self.variants)
         if tag < 0 or tag >= len(self.variants):
             return f"<variant {tag}>", None
         name = self.variants[tag]
@@ -338,7 +338,6 @@ class RangePrinter:
         return f"{_render(self.val['start'])}{op}{_render(self.val['end'])}"
 
 
-_ENUM_FIELDS = ["tag", "payload"]
 _CLOSURE_FIELDS = ["code", "env", "drop"]
 _LANG_ENUM = re.compile(r"^(std\.)?(Option|Result)<.*>$")
 _RANGE = re.compile(r"^Range(Inclusive)?<.*>$")
@@ -350,6 +349,24 @@ def _variants(val):
         return [f.name for f in payload.fields()]
     except (gdb.error, KeyError):
         return []
+
+
+def _is_enum(fields):
+    return len(fields) == 2 and fields[1] == "payload" and (fields[0] == "tag" or fields[0].startswith("niche_"))
+
+
+def _tag(val, variants):
+    """The index of the active variant. An enum without a tag has `niche_<pattern>` in its place: the word that holds
+    `<pattern>` (`m1` is -1) when the value is the variant without fields."""
+    name = _strip(val).fields()[0].name
+    word = int(val[name])
+    if name == "tag":
+        return word
+    is_unit = word == int(name[len("niche_"):].replace("m", "-"))
+    for index, variant in enumerate(variants):
+        if (len(_strip(val["payload"][variant]).fields()) == 0) == is_unit:
+            return index
+    return -1
 
 
 def carrot_lookup(val):
@@ -376,7 +393,7 @@ def carrot_lookup(val):
         tag = _strip(val)
         if tag.code == gdb.TYPE_CODE_STRUCT:
             fields = [f.name for f in tag.fields()]
-            if fields == _ENUM_FIELDS:
+            if _is_enum(fields):
                 return EnumPrinter(val, _variants(val))
             if fields == _CLOSURE_FIELDS:
                 return ClosurePrinter(val)

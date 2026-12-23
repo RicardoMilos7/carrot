@@ -78,7 +78,7 @@ def main():
             (install / "lib/carrot/compiler").write_text(identity, encoding="ascii")
             shutil.copytree(REPO / "packages/semver", install / "packages/semver")
         shipped = root / "shipped"
-        policy = {"CARROT_EXPERIMENTAL_DIRECT_ARCHIVES": "1" if args.direct else "0"}
+        policy = {"CARROT_DIRECT_ARCHIVES": "1" if args.direct else "0"}
         extra_path = {"PATH": str(driver.parent) + os.pathsep + os.environ.get("PATH", "")}
         env = {**isolate(root / "stage"), **extra_path, **policy, "CARROT_STD_CACHE_DIR": str(shipped / "lib/carrot")}
         _, seed_log, seed_hash = build(shipped / driver.name, source, exe, env, args.release)

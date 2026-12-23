@@ -440,19 +440,12 @@ impl LayoutCache {
             return cached;
         }
         let variants = &program.enums[enum_id].variants;
-        let layout = if let Some((_, payload)) = carrot_tir::record_layout::leading_heap_niche(program, enum_id, |id| {
-            let record = &program.structs[id];
-            let sizes: Vec<_> = record
-                .fields
-                .iter()
-                .map(|f| {
-                    let (n, a, _) = self.storage_layout(program, &f.ty);
-                    (n, a)
-                })
-                .collect();
-            carrot_tir::record_layout::field_order(record, &sizes)[0]
+        let layout = if let Some(niche) = carrot_tir::record_layout::enum_niche(program, enum_id, 8, &mut |ty| {
+            let (size, align, _) = self.storage_layout(program, ty);
+            (size, align)
         }) {
-            let fields: Vec<_> = variants[payload].fields.iter().map(|f| self.storage_layout(program, &f.ty)).collect();
+            let fields: Vec<_> =
+                variants[niche.payload].fields.iter().map(|f| self.storage_layout(program, &f.ty)).collect();
             Self::struct_layout(&fields)
         } else {
             let mut size = 0u64;

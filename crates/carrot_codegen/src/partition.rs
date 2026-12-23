@@ -306,6 +306,14 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
                 && (program.static_init.is_some_and(|id| id.0 == i) || panic_path(&f.body));
         }
         if seeds.contains(&true) {
+            // The plan owns the flags now, so the selection reads them from there.
+            let selection = Selection {
+                program,
+                library_code: opts.library_code,
+                library: opts.library,
+                owned: &plan.library_owned,
+                imported: &plan.library_imported,
+            };
             let classified = selection.cold_dependencies(&seeds, &plan.reach);
             defined.iter().map(|&i| classified[i]).collect()
         } else {

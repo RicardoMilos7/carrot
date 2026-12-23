@@ -167,7 +167,7 @@ enum Lookup {
     Missing,
     /// The library does not compile on its own: a program compiles what it uses of it.
     Refused,
-    Found(Stored),
+    Found(Box<Stored>),
 }
 
 /// The first line of the manifest of a library that does not compile on its own.
@@ -207,7 +207,7 @@ fn lookup_at(path: &std::path::Path, stem: &str, writable: bool) -> Lookup {
         library::mark_used(&archive_path);
         library::mark_used(path);
     }
-    Lookup::Found(Stored { path: archive_path, manifest })
+    Lookup::Found(Box::new(Stored { path: archive_path, manifest }))
 }
 
 fn lookup(stem: &str) -> Lookup {
@@ -382,7 +382,7 @@ impl Libraries<'_> {
                     let defs: HashSet<String> = stored.manifest.defines.iter().cloned().collect();
                     predicted_functions.extend(defs.iter().cloned());
                     defined.push(defs);
-                    entries.push(LayerPlan::Cached(stored));
+                    entries.push(LayerPlan::Cached(*stored));
                     through = index + 1;
                     continue;
                 }
@@ -422,7 +422,7 @@ impl Libraries<'_> {
                     let defs: HashSet<String> = stored.manifest.defines.iter().cloned().collect();
                     predicted_functions.extend(defs.iter().cloned());
                     defined.push(defs);
-                    entries.push(LayerPlan::Cached(stored));
+                    entries.push(LayerPlan::Cached(*stored));
                     through = index + 1;
                     continue;
                 }

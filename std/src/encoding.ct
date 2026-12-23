@@ -54,12 +54,18 @@ error enum Utf8Error : Eq, Debug {
 /// sequence cut off by the end.
 priv fn utf8_error_at(data: [u8]): Option<usize> {
     let n = data.len()
-    if n < 32 { return utf8_error_scalar(data) }
+    if n < 32 {
+        return utf8_error_scalar(data)
+    }
     let prefix = bytes_ascii_prefix(data)
-    if prefix == n { return Option.None }
+    if prefix == n {
+        return Option.None
+    }
     // Dense multilingual text takes the unchanged scalar loop once, starting at zero. For a
     // long initial ASCII run, decode only the suffix and restore the caller's byte offsets.
-    if prefix < 32 { return utf8_error_scalar(data) }
+    if prefix < 32 {
+        return utf8_error_scalar(data)
+    }
     match utf8_error_scalar(data[prefix..n]) {
         Option.Some(offset) => Option.Some(prefix + offset),
         Option.None => Option.None,
@@ -76,9 +82,14 @@ priv fn utf8_error_scalar(data: [u8]): Option<usize> {
             // Look at the next byte once. Consume another ASCII byte immediately, or carry
             // a non-ASCII lead straight into decoding rather than re-reading it on the next pass.
             i += 1
-            if i == n { break }
+            if i == n {
+                break
+            }
             b = data[i]
-            if b < 128 { i += 1; continue }
+            if b < 128 {
+                i += 1
+                continue
+            }
         }
         if b >= 194 && b <= 223 {
             if i + 1 >= n || (data[i + 1] & 192) != 128 {

@@ -133,7 +133,8 @@ To reproduce, build `bounded_byte_compare.ct` with each compiler using
 python3 crates/carrot_bench/compare_programs.py ./main-exe ./candidate-exe expected.txt result.json --rounds 15 --arg equal
 ```
 
-A separate experimental lowering of unaligned 16/32/64-bit little-endian reads was **not shipped**.
+The counted loops that read or write a little-endian 16, 32, or 64-bit word byte by byte become one unaligned load
+or store (`emit/idiom.rs`). The same lowering for an already unrolled expression was tried and **not shipped**.
 Its 64-bit O0 fixture improved for immutable input (22.50 to 17.07 ms), but a one-byte update
 immediately before each load regressed from 21.77 to 47.37 ms, measured over 15 alternating runs
 against the previous working compiler. That experiment is not a reported branch speedup.

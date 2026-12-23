@@ -19,7 +19,7 @@ fn part(h: &mut Sha256, b: &[u8]) {
 }
 
 fn typed<T: Encode + ?Sized>(h: &mut Sha256, v: &T) {
-    part(h, &Encoder::encode(FileId(0), v));
+    part(h, &Encoder::fingerprint(FileId(0), v));
 }
 
 pub(crate) struct Keys {
@@ -96,7 +96,7 @@ fn with_sources<T: Encode + ?Sized>(h: &mut Sha256, out: &mut SourceReads, value
     }
     const SENTINEL: FileId = FileId(u32::MAX);
     let anchor = Span::new(SENTINEL, 0, 0);
-    let (bytes, spans) = Encoder::new(SENTINEL).anchored(anchor, |e| value.encode(e));
+    let (bytes, spans) = Encoder::by_content(SENTINEL).anchored(anchor, |e| value.encode(e));
     part(h, &bytes);
     out.covered.extend(spans.into_iter().filter(|s| s.file != SENTINEL));
 }

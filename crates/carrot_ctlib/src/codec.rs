@@ -28,6 +28,8 @@ pub struct Encoder {
     /// it after that, so the reader shares it too.
     shared: std::collections::HashMap<usize, u32>,
     shared_strs: std::collections::HashMap<usize, u32>,
+    /// Every shared value is written where it is used ([`Encoder::by_content`]).
+    by_content: bool,
     /// With a table, an `Rc<str>` is its number in it. Then a value refers to nothing written before it, and can be
     /// read on its own ([`Encoder::lazy`]).
     table: Option<StrTable>,
@@ -67,6 +69,10 @@ pub struct Outer {
 impl Encoder {
     /// Writes the value at `address` once (tag 1 and the value) and a reference after that (tag 0 and its number).
     fn shared_once(&mut self, address: usize, write: impl FnOnce(&mut Encoder)) {
+        if self.by_content {
+            self.buf.push(1);
+            return write(self);
+        }
         if let Some(&n) = self.shared.get(&address) {
             self.buf.push(0);
             self.uint(u128::from(n));
@@ -87,9 +93,17 @@ impl Encoder {
             files: None,
             shared: Default::default(),
             shared_strs: Default::default(),
+            by_content: false,
             table: None,
             reuse: None,
         }
+    }
+
+    /// An encoder for a fingerprint: equal values are equal bytes. The bytes [`Encoder::new`] writes also say which
+    /// parts of a value share memory, which differs between a value the checker made and the same one read back from
+    /// a cache.
+    pub fn by_content(file: FileId) -> Encoder {
+        Encoder { by_content: true, ..Encoder::new(file) }
     }
 
     /// An encoder whose `Rc<str>` values go to a table, for a reader that leaves parts of the value encoded. What it
@@ -207,11 +221,18 @@ impl Encoder {
 
     /// A key that orders the entries of a hash map by what they are, so the same map is always the same bytes.
     fn sort_key<T: Encode + ?Sized>(&mut self, key: &T) -> Vec<u8> {
-        let mut alone = Encoder::new(self.file);
+        let mut alone = Encoder { by_content: self.by_content, ..Encoder::new(self.file) };
         alone.files = self.files.take();
         key.encode(&mut alone);
         self.files = alone.files;
         alone.buf
+    }
+
+    /// The bytes of `value` for a fingerprint ([`Encoder::by_content`]).
+    pub fn fingerprint<T: Encode + ?Sized>(file: FileId, value: &T) -> Vec<u8> {
+        let mut e = Encoder::by_content(file);
+        value.encode(&mut e);
+        e.buf
     }
 
     /// Encodes `value` into a fresh buffer.
@@ -1003,15 +1024,7 @@ impl<T: Decode + 'static> Decode for carrot_tir::Lazy<T> {
 impl<T: Encode + std::any::Any> Encode for std::rc::Rc<T> {
     fn encode(&self, e: &mut Encoder) {
         let address = std::rc::Rc::as_ptr(self) as *const () as usize;
-        if let Some(&n) = e.shared.get(&address) {
-            e.buf.push(0);
-            e.uint(u128::from(n));
-            return;
-        }
-        let n = e.shared.len() as u32;
-        e.shared.insert(address, n);
-        e.buf.push(1);
-        (**self).encode(e);
+        e.shared_once(address, |e| (**self).encode(e));
     }
 }
 
@@ -1045,7 +1058,9 @@ impl Encode for std::rc::Rc<str> {
             return;
         }
         let address = std::rc::Rc::as_ptr(self) as *const u8 as usize;
-        if let Some(&n) = e.shared_strs.get(&address) {
+        if !e.by_content
+            && let Some(&n) = e.shared_strs.get(&address)
+        {
             e.buf.push(0);
             e.uint(u128::from(n));
             return;
@@ -1565,6 +1580,23 @@ mod tests {
         let moved: Vec<Span> = context.anchored(FileId(1), 150).try_read(&part, Decode::decode).unwrap();
         assert_eq!(moved, [span(1, 170, 180), span(1, 140, 145), span(4, 7, 9), span(4, 20, 21), span(1, 0, 0)]);
         assert!(context.try_read(&part.slice(0..part.len() - 1), Vec::<Span>::decode).is_err());
+    }
+
+    #[test]
+    fn a_fingerprint_does_not_depend_on_what_shares_memory() {
+        use std::sync::Arc;
+        let text: Arc<str> = Arc::from("name");
+        let shared = vec![text.clone(), text];
+        let apart: Vec<Arc<str>> = vec![Arc::from("name"), Arc::from("name")];
+        let write = |mut e: Encoder, value: &Vec<Arc<str>>| {
+            value.encode(&mut e);
+            e.buf
+        };
+        assert_ne!(write(Encoder::new(FileId(0)), &shared), write(Encoder::new(FileId(0)), &apart));
+        assert_eq!(write(Encoder::by_content(FileId(0)), &shared), write(Encoder::by_content(FileId(0)), &apart));
+        let number = Arc::new(7u32);
+        let (shared, apart) = (vec![number.clone(), number], vec![Arc::new(7u32), Arc::new(7u32)]);
+        assert_eq!(Encoder::fingerprint(FileId(0), &shared), Encoder::fingerprint(FileId(0), &apart));
     }
 
     #[test]

@@ -1,0 +1,14 @@
+//@ compile-fail
+
+// A method with a `&mut self` receiver changes the capture it is called on, so the closure is `FnMut`.
+fn call(f: Fn(i32)) { f(1) }
+
+fn main() {
+    let mut out = List<i32>.new()
+    let add = |n: i32| { out.push(n) }
+    add(1) //~ E0113
+    println(out.len().to_string())
+
+    let mut more = List<i32>.new()
+    call(|n: i32| { more.push(n) }) //~ E0141
+}

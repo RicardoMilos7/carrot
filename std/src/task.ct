@@ -17,8 +17,8 @@ use marker.{Send, Sync}
 use option.take
 use reactor.{arm_waiter_timer, cancel_waiter_timer}
 use target.Os
+use thread.{thread_set_wait_end, thread_wait_end, tls_cleanup_current_thread}
 use thread.spawn as spawn_thread
-use thread.{tls_cleanup_current_thread, thread_wait_end, thread_set_wait_end}
 use time.{Duration, Instant}
 
 // The scheduler lives as long as the process, so its records come straight from the C allocator instead of the
@@ -1242,7 +1242,11 @@ fn write_diagnostic_context(prefix: str, suffix: str) {
 priv fn wait_end_nanos(): u64 {
     unsafe {
         let w = current_worker()
-        if w.is_null() { thread_wait_end() } else { (*(*w).current).wait_end }
+        if w.is_null() {
+            thread_wait_end()
+        } else {
+            (*(*w).current).wait_end
+        }
     }
 }
 

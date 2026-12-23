@@ -2,11 +2,15 @@
 //! without losing a buffered response, or hanging forever in FlushFileBuffers on a vanished client.
 use super::*;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED};
+use windows_sys::Win32::Foundation::{
+    ERROR_BROKEN_PIPE, ERROR_INVALID_HANDLE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, HANDLE_FLAG_INHERIT,
+    SetHandleInformation,
+};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[path = "windows_pipe.rs"]
@@ -140,6 +144,25 @@ fn serve(endpoint: &Endpoint) -> Result<(), String> {
     }
 }
 
+/// Keeps the daemon from inheriting this process's standard handles. `Command` lets a child inherit every handle marked
+/// for it, whatever the child's own streams are, and a caller that captures the output of `carrot daemon start` waits
+/// until the last copy of its pipe is closed: for as long as the daemon runs.
+fn keep_std_handles() -> io::Result<()> {
+    let handles =
+        [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()];
+    for handle in handles.into_iter().filter(|handle| !handle.is_null()) {
+        // SAFETY: the handle is this process's own and stays open; only its inherit flag changes.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            let error = io::Error::last_os_error();
+            // A caller may start this process with a stream it already closed; nothing is inherited then.
+            if error.raw_os_error() != Some(ERROR_INVALID_HANDLE as i32) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn start(endpoint: &Endpoint) -> Result<(), String> {
     // Don't spawn over a busy/incompatible endpoint or a pipe owned by a different principal.
     match endpoint.connect(Duration::from_secs(1)) {
@@ -151,6 +174,7 @@ fn start(endpoint: &Endpoint) -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
+    keep_std_handles().map_err(|e| e.to_string())?;
     let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
         .args(["daemon", "serve"])
         .creation_flags(CREATE_NO_WINDOW)

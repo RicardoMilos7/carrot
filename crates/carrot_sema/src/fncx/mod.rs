@@ -23,6 +23,7 @@ mod iterate;
 mod literals;
 mod opaque;
 mod operators;
+mod part_copies;
 mod pattern;
 mod realtime;
 pub(crate) mod reflect;
@@ -128,6 +129,8 @@ struct FnCx<'a> {
     locals: Vec<tir::Local>,
     scopes: Vec<HashMap<String, LocalId>>,
     or_frames: Vec<OrFrame>,
+    /// Whether the borrowed place a pattern is being matched against may be changed (`spec/memory-rules.md`, MV8).
+    scrutinee_mutable: bool,
     ret: Ty,
     /// Span of the function's return type annotation, when written.
     pub(super) ret_span: Option<Span>,
@@ -237,6 +240,7 @@ impl<'a> FnCx<'a> {
             locals: Vec::new(),
             scopes: vec![HashMap::default()],
             or_frames: Vec::new(),
+            scrutinee_mutable: false,
             ret,
             ret_span: None,
             capture_plan: None,

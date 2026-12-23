@@ -140,7 +140,7 @@ fn hash_sig(s: &Sema<'_>, i: usize, h: &mut Fingerprinter) {
     let sig = &s.globals.sigs[i];
     let anchor = s.fn_items[i].decl.span.file;
     if scalar(&sig.ret) && sig.params.iter().all(|p| scalar(&p.ty)) {
-        Encoder::encode(anchor, sig).hash(h);
+        Encoder::fingerprint(anchor, sig).hash(h);
         return;
     }
     let mut sig = sig.clone();
@@ -149,7 +149,7 @@ fn hash_sig(s: &Sema<'_>, i: usize, h: &mut Fingerprinter) {
             a.id = 0;
         }
     }
-    Encoder::encode(anchor, &sig).hash(h);
+    Encoder::fingerprint(anchor, &sig).hash(h);
 }
 
 /// Record every field/variant, ownership and visibility decision consumed by the proven syntax.
