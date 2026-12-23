@@ -10,7 +10,8 @@ pub(crate) const MAX_BATCH: usize = 256;
 
 pub(super) struct Receipt {
     directory: PathBuf,
-    digest: Option<String>,
+    // The logical test identity and proof digest are also the compact, path-free daemon request.
+    proof: Option<(String, String)>,
 }
 
 pub(super) struct Policy {
@@ -99,7 +100,58 @@ impl Policy {
         } else {
             None
         };
-        Some(Receipt { directory: root.join(&identity[..2]).join(&identity[2..]), digest })
+        let directory = root.join(&identity[..2]).join(&identity[2..]);
+        Some(Receipt { directory, proof: digest.map(|digest| (identity, digest)) })
+    }
+}
+
+/// Resolve eligible receipts in bounded batches. Indices stay attached to their requests so a miss,
+/// an ignored test, or a request boundary cannot accidentally authorize a different case. A missing
+/// response always falls back to the same disk validator used by a standalone test run.
+pub(super) fn verified_hits<'r>(
+    root: Option<&Path>,
+    size: usize,
+    eligible: impl Iterator<Item = (usize, &'r Receipt)>,
+) -> Vec<bool> {
+    resolve_batches(size, eligible, |keys| crate::daemon::probe_verdicts(root?, keys))
+}
+
+fn resolve_batches<'r>(
+    size: usize,
+    eligible: impl Iterator<Item = (usize, &'r Receipt)>,
+    mut probe: impl FnMut(&[(&str, &str)]) -> Option<Vec<bool>>,
+) -> Vec<bool> {
+    let mut hits = vec![false; size];
+    let mut eligible = eligible.filter(|(_, receipt)| receipt.proof.is_some());
+    let mut batch = Vec::with_capacity(MAX_BATCH.min(size));
+    let mut available = true;
+    loop {
+        batch.clear();
+        batch.extend((&mut eligible).take(MAX_BATCH));
+        if batch.is_empty() {
+            return hits;
+        }
+        if available {
+            let keys: Vec<_> = batch
+                .iter()
+                .map(|(_, r)| {
+                    let (id, digest) = r.proof.as_ref().expect("only proven receipts entered this batch");
+                    (id.as_str(), digest.as_str())
+                })
+                .collect();
+            if let Some(results) = probe(&keys).filter(|results| results.len() == batch.len()) {
+                for ((i, _), hit) in batch.iter().zip(results) {
+                    hits[*i] = hit;
+                }
+                continue;
+            }
+            // Avoid retrying an unavailable daemon for every batch of a large suite. The next run
+            // (including the next watch edit) can rediscover a freshly started daemon.
+            available = false;
+        }
+        for (i, receipt) in &batch {
+            hits[*i] = receipt.hit();
+        }
     }
 }
 
@@ -145,12 +197,12 @@ impl Receipt {
     }
 
     pub fn hit(&self) -> bool {
-        let Some(digest) = &self.digest else { return false };
+        let Some((_, digest)) = &self.proof else { return false };
         ProofFiles::new(&self.directory, digest).verified()
     }
 
     pub fn pass(&self) {
-        let Some(digest) = &self.digest else { return };
+        let Some((_, digest)) = &self.proof else { return };
         let content = Self::content(digest);
         let write = |path: &Path| std::fs::write(path, &content).map_err(|e| e.to_string());
         if carrot_query::library::store(&self.directory.join(digest), write).is_ok() {
@@ -160,5 +212,44 @@ impl Receipt {
 
     pub fn revoke(&self) {
         let _ = std::fs::remove_file(self.directory.join("current"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_alignment_and_fail_closed_fallback_are_per_eligible_case() {
+        let count = MAX_BATCH * 2 + 19;
+        let receipts: Vec<_> = (0..count)
+            .map(|i| Receipt {
+                directory: PathBuf::from("does-not-exist"),
+                // Valid cases here have no disk proof. The mock reports alternating verified hits.
+                proof: (i % 7 != 2).then(|| (i.to_string(), "digest".into())),
+            })
+            .collect();
+        let selected = || receipts.iter().enumerate().filter(|(i, _)| i % 11 != 3);
+        let mut frames = vec![];
+        let hits = resolve_batches(count, selected(), |rows| {
+            frames.push(rows.len());
+            Some(rows.iter().map(|(i, _)| i.parse::<usize>().unwrap() % 2 == 0).collect())
+        });
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], MAX_BATCH);
+        for (i, hit) in hits.into_iter().enumerate() {
+            assert_eq!(hit, i % 2 == 0 && i % 7 != 2 && i % 11 != 3);
+        }
+        // A truncated/malformed response is never zipped onto a prefix. All remaining cases use
+        // only real disk receipts, and disconnection costs one failed round trip, not one per test.
+        for result in [None, Some(vec![true])] {
+            let mut attempts = 0;
+            let hits = resolve_batches(count, selected(), |_| {
+                attempts += 1;
+                result.clone()
+            });
+            assert_eq!(attempts, 1);
+            assert!(hits.into_iter().all(|hit| !hit));
+        }
     }
 }

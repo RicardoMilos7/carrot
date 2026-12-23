@@ -566,11 +566,18 @@ pub(crate) fn run(args: &Args) -> ExitCode {
     }
     let policy = verdicts::Policy::new(args, record_path.as_deref());
     let receipts: Vec<_> = plan.tests.iter().map(|p| policy.receipt(p, &compiled)).collect();
-    for (index, planned) in plan.tests.iter().enumerate() {
-        if planned.ignored
-            || prefilled[index].is_some()
-            || !receipts[index].as_ref().is_some_and(verdicts::Receipt::hit)
-        {
+    let hits = verdicts::verified_hits(
+        shared_dir(&workspace, args).as_deref(),
+        receipts.len(),
+        receipts.iter().enumerate().filter_map(|(i, receipt)| {
+            if plan.tests[i].ignored || prefilled[i].is_some() {
+                return None;
+            }
+            Some((i, receipt.as_ref()?))
+        }),
+    );
+    for (index, hit) in hits.into_iter().enumerate() {
+        if !hit {
             continue;
         }
         let outcome = Outcome {

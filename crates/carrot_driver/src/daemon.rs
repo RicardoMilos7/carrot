@@ -535,23 +535,20 @@ mod local {
             connection.set_write_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
             let mut reader = io::BufReader::new(connection.try_clone().map_err(|e| e.to_string())?);
             // A single client request is serialized; close after the reply so idle clients cannot hold the daemon.
-            match line(&mut reader, MAX_REQUEST) {
-                Ok(Some(text)) => {
-                    let (response, stop) = match Json::parse(&text) {
-                        Ok(req) => state.respond(&req),
-                        Err(error) => (Json::obj().with("error", error), false),
-                    };
-                    let text = response.to_text();
-                    if text.len() as u64 >= MAX_RESPONSE {
-                        let _ = writeln!(connection, "{{\"error\":\"daemon response too large\"}}");
-                    } else {
-                        let _ = writeln!(connection, "{text}");
-                    }
-                    if stop {
-                        break;
-                    }
+            if let Ok(Some(text)) = line(&mut reader, MAX_REQUEST) {
+                let (response, stop) = match Json::parse(&text) {
+                    Ok(req) => state.respond(&req),
+                    Err(error) => (Json::obj().with("error", error), false),
+                };
+                let text = response.to_text();
+                if text.len() as u64 >= MAX_RESPONSE {
+                    let _ = writeln!(connection, "{{\"error\":\"daemon response too large\"}}");
+                } else {
+                    let _ = writeln!(connection, "{text}");
                 }
-                Ok(None) | Err(_) => {}
+                if stop {
+                    break;
+                }
             }
         }
         Ok(())

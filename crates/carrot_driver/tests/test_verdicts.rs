@@ -91,3 +91,78 @@ fn actual_pass_replay_changed_selection_failure_revocation_and_corruption() {
     fs::write(records[0].parent().unwrap().join(digest), b"corrupt").unwrap();
     counts(&run(pkg, &[], &[], true), 2, 1);
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn real_daemon_uses_the_same_receipts_across_restart_standalone_and_revocation() {
+    // Unix domain sockets have a short pathname limit. Do not rely on a system temp directory with
+    // a long CI/build prefix. Each runner uses a private, independently named package and daemon.
+    let tmp = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let project = Project(tmp.join(format!("cv-{}-{unique}", std::process::id())));
+    let pkg = &project.0;
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("carrot.toml"), "[package]\nname = \"ledger_client\"\nedition = \"2027\"\n").unwrap();
+    let src = pkg.join("src/main.ct");
+    fs::write(&src, SOURCE).unwrap();
+    let command = |root: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_carrot"));
+        cmd.current_dir(root)
+            .env("CARROT_HOME", root.join("home"))
+            .env("CARROT_TARGET_DIR", root.join("out"))
+            .env("CARROT_JOBS", "1")
+            .env("CARROT_TRACE_DAEMON", "1")
+            .env_remove("CARROT_NO_VERDICT_CACHE")
+            .env_remove("CARROT_TEST_TRACE");
+        cmd
+    };
+    let lifecycle = |verb: &str| command(pkg).args(["daemon", verb]).output().unwrap();
+    // Reap the daemon before removing the endpoint and fixture, including on assertion failures.
+    struct Finally<F: Fn()>(F);
+    impl<F: Fn()> Drop for Finally<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _stop = Finally(|| {
+        let _ = lifecycle("stop");
+    });
+    let service = |verb: &str| {
+        let out = lifecycle(verb);
+        assert!(out.status.success(), "{verb}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let run = |daemon: bool, exec, cached, ok, batches| {
+        let out = command(pkg)
+            .env("CARROT_DAEMON", if daemon { "1" } else { "0" })
+            .args(["test", ".", "--changed", "--format", "json", "-j", "1"])
+            .output()
+            .unwrap();
+        let summary = String::from_utf8_lossy(&out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), ok, "{summary}\n{err}");
+        counts(&summary, exec, cached);
+        assert_eq!(err.matches("daemon: verified test verdict batch").count(), batches, "{summary}\n{err}");
+        assert_eq!(summary.matches("\"event\":\"test_skipped\"").count(), cached as usize);
+    };
+    run(false, 3, 0, true, 0); // standalone pass is durable before the daemon exists
+    service("start");
+    run(true, 1, 2, true, 1);
+    let mut markers = Vec::new();
+    receipts(&pkg.join("out/carrot/verdicts/v1"), &mut markers);
+    assert_eq!(markers.len(), 2);
+    fs::remove_file(&markers[0]).unwrap();
+    run(true, 2, 1, true, 1); // cached positive was revoked outside the resident process
+    fs::write(&src, SOURCE.replace("x + 1", "x + 2")).unwrap();
+    run(false, 2, 1, false, 0); // ordinary failing run also revokes the old pass
+    fs::write(&src, SOURCE).unwrap();
+    run(true, 2, 1, true, 1);
+    service("stop");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while lifecycle("status").status.success() {
+        assert!(std::time::Instant::now() < deadline, "daemon failed to stop");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    run(true, 1, 2, true, 0); // transport unavailable: no lost receipts, no fabricated passes
+    service("start");
+    run(true, 1, 2, true, 1); // new daemon reads only current, verified disk evidence
+}

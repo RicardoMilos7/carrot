@@ -636,6 +636,14 @@ eligible matching pass run. An ordinary run still selects the full suite and cou
 separately. JSON suite summaries expose `executed` and `cached` counts. Watch can use this selector
 without starting every unchanged pure test on each subsequent change.
 
+With a running `carrot daemon start` and `CARROT_DAEMON=1`, the runner can ask the resident
+service to validate up to 256 proven test identities and input digests at a time. The daemon keeps
+bounded prepared records for one project; it checks both authoritative files on every hit so a
+standalone failure, deletion or corruption cannot be hidden by memory. A successful child writes
+through immediately rather than waiting for daemon shutdown. Stopping, restarting, changing the
+configured target directory or losing the connection never turns an unproven test into a pass.
+The ordinary runner still compiles and executes every test without a verified receipt.
+
 ### Native doc-test backend selection
 
 Feature-enabled native Linux x86-64 builds may compile runnable O0 doc examples with Cranelift
