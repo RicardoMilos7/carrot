@@ -61,3 +61,19 @@ labels, one per line, including a final LF).
   outer, local shell wrapper reported a syntax error after that final checker verdict; this last
   shell run did not exit cleanly. The label receipts were reconciled independently: **463 + 1 +
   171 = 635**, disjoint, with no missing or unexpected labels.
+
+## Later API and static-site snapshot
+
+At website/package revision `09b147566f99c03bf9d366688cf450c58974a8f9`,
+`bun run api-docs` with the feature-enabled Linux x86-64 compiler `ae0d9a593386` generated the
+embedded standard library and **117/117 official package references**: **12,812 HTML files**.
+The Radish re-export targets, search aliases and handbook checks ran as part of this gate. The
+compiler binary SHA-256 was `68fd4ea9d96fd2beb145ae7746db228675de7c653739e007de4761956d86df56`.
+
+The subsequent `/carrot/` static build generated 113 error pages and 27 lint pages, built the
+native Radish CLI and validated **11/14 release `wasm32-browser` apps**, through
+`delivery-calendar`; each produced the expected Wasm magic/version and a JavaScript loader.
+Local verification was deliberately stopped before compiling `chart-canvas` so CI could take
+over. The remaining three demos, Astro/Pagefind build, full built-site link sweep, and subsequent
+navigation/switcher checks were **not verified in this run**. No real-browser or GPU test is
+implied, and this is not a passing receipt for the complete website workflow.
