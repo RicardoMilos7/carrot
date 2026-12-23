@@ -634,8 +634,24 @@ fn status_code(status: ExitStatus) -> u8 {
     }
 }
 
+/// `path` made absolute with every `..` resolved, so that prefix tests between watched paths mean containment.
+/// (`std::path::absolute` keeps `..` on Unix.) A symlink is followed only where a `..` steps out of it.
 fn absolute(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut resolved = PathBuf::new();
+    for part in path.components() {
+        if part == std::path::Component::ParentDir {
+            if resolved.is_symlink()
+                && let Ok(target) = std::fs::canonicalize(&resolved)
+            {
+                resolved = target;
+            }
+            resolved.pop();
+        } else {
+            resolved.push(part);
+        }
+    }
+    resolved
 }
 
 #[cfg(test)]

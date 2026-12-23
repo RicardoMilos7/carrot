@@ -63,10 +63,13 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// Makes a diagnostic's absolute temporary paths stable for a golden comparison.
+/// Makes a diagnostic's absolute temporary paths stable for a golden comparison. The compiler may print the
+/// directory resolved (`/private/var` on macOS, the long form of a Windows short name), so that spelling goes
+/// first.
 fn normalize(dir: &Path, text: &str) -> String {
-    let root = dir.to_string_lossy().replace('\\', "/");
-    text.replace('\\', "/").replace(root.as_str(), "<pkg>")
+    let slashed = |path: &Path| path.to_string_lossy().replace('\\', "/").trim_start_matches("//?/").to_string();
+    let resolved = std::fs::canonicalize(dir).expect("the package directory exists");
+    text.replace('\\', "/").replace(&slashed(&resolved), "<pkg>").replace(&slashed(dir), "<pkg>")
 }
 
 fn lint(dir: &Path, extra: &[&str]) -> Output {
