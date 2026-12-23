@@ -1,6 +1,6 @@
 //! Statements, scopes, and temporaries: where values are dropped.
 
-use super::pattern::collect_bindings;
+use super::pattern::{collect_bindings, pattern_views};
 use super::place::{is_lvalue, is_place};
 use super::{Codegen, GenResult, Mode, TempSlot, llvm_err, undef};
 use carrot_tir::{self as tir, LocalKind, Pat, Ty};
@@ -18,10 +18,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 tir::Stmt::Expr(e) => e.span,
             };
             match s {
-                tir::Stmt::Let(Pat::Binding(local, _), init, None) => {
-                    let v = self.expr_mode(init, Mode::Move)?;
-                    if let (Some(slot), Some(v)) = (self.slots[local.0], v) {
-                        self.builder.build_store(slot, v).map_err(llvm_err)?;
+                tir::Stmt::Let(Pat::Binding(local, mode), init, None) => {
+                    if *mode == tir::BindMode::View && is_lvalue(init) {
+                        self.slots[local.0] = self.place_ptr(init)?;
+                    } else {
+                        let v = self.expr_mode(init, Mode::Move)?;
+                        if let (Some(slot), Some(v)) = (self.slots[local.0], v) {
+                            self.builder.build_store(slot, v).map_err(llvm_err)?;
+                        }
                     }
                     self.set_initialized(*local, &[]);
                     self.scopes.last_mut().expect("a scope is open").push(*local);
@@ -35,9 +39,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     }
                 }
                 tir::Stmt::Let(pat, init, else_block) => {
-                    let v = self.expr_mode(init, Mode::Move)?;
                     let temporary = !is_place(init);
-                    let place = self.spill(v, &init.ty)?;
+                    let borrowed_place = is_lvalue(init) && pattern_views(pat);
+                    let place = if borrowed_place {
+                        self.place_ptr(init)?
+                    } else {
+                        let v = self.expr_mode(init, Mode::Move)?;
+                        self.spill(v, &init.ty)?
+                    };
                     if let Some(else_block) = else_block {
                         let ok = self.pat_test(pat, place, &init.ty)?;
                         let bind_bb = self.new_block("let.bind");
@@ -52,7 +61,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     self.pat_bind(pat, place, &init.ty, None, &mut Vec::new())?;
                     // A temporary keeps the parts its pattern did not move, and they drop at the end of this
                     // statement, as the parts of a temporary `match` scrutinee do (MV8, DR5).
-                    if temporary {
+                    if temporary && !borrowed_place {
                         let mut moved = Vec::new();
                         self.pattern_moved_paths(pat, &init.ty, &mut Vec::new(), &mut moved);
                         if let Some(place) = place {

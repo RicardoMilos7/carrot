@@ -1,6 +1,6 @@
 //! Control flow: loops, `if`, and `match`.
 
-use super::pattern::{collect_bindings, pattern_moves};
+use super::pattern::{collect_bindings, pattern_moves, pattern_views};
 use super::place::is_lvalue;
 use super::{Codegen, GenResult, LoopTargets, Mode, SafepointMode, llvm_err};
 use carrot_tir::{self as tir, Pat, Ty};
@@ -496,7 +496,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         // A place scrutinee is matched in place: moving bindings take parts out of it (MV8). A temporary is
         // spilled; it is dropped at the end of the statement unless an arm moves parts out of it (which the
         // generated code cannot track), in which case its ownership passes to the bindings.
-        let direct = self.direct_place_ptr(scrutinee)?;
+        let direct = if super::place::is_lvalue(scrutinee) && arms.iter().any(|a| pattern_views(&a.pat)) {
+            self.place_ptr(scrutinee)?
+        } else {
+            self.direct_place_ptr(scrutinee)?
+        };
         let place = match direct {
             Some(ptr) => Some(ptr),
             None => {

@@ -483,3 +483,58 @@ fn stdio_checkpoint_seeds_codegen_bodies_and_respects_editor_buffers() {
     drop(input);
     assert!(child.wait().unwrap().success());
 }
+
+/// Test the actual framed protocol without an OS socket or a runnable Carrot target. An accepted
+/// batch must preserve row order; a lookup after revocation cannot reuse a previous affirmative reply.
+#[test]
+fn stdio_verdicts_check_config_batch_order_and_revocation() {
+    let temp = Temp::new();
+    let pkg = temp.0.join("application");
+    let target = temp.0.join("separate target");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(pkg.join("carrot.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+        .unwrap();
+    let mut child = cmd(&temp.0)
+        .env("CARROT_TARGET_DIR", &target)
+        .args(["daemon", "serve", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let hello = send(&mut input, &mut output, Json::obj().with("method", "hello").with("id", 1u32));
+    let identity = "a".repeat(64);
+    let digest = "b".repeat(64);
+    let directory = target.join("carrot/verdicts/v1").join(&identity[..2]).join(&identity[2..]);
+    std::fs::create_dir_all(&directory).unwrap();
+    let pass = format!("carrot-verdict 1 pass {digest}\n");
+    std::fs::write(directory.join(&digest), &pass).unwrap();
+    std::fs::write(directory.join("current"), &pass).unwrap();
+    let config = hello.at(&["result", "config"]);
+    let request = |rows, stamp: &Json| {
+        Json::obj()
+            .with("id", 2u32)
+            .with("method", "verdicts")
+            .with("compiler", hello.get("compiler").clone())
+            .with("protocol", hello.get("protocol").clone())
+            .with("config", stamp.clone())
+            .with("path", pkg.to_str().unwrap())
+            .with("entries", Json::Arr(rows))
+    };
+    let row = |hash: &str| Json::Arr(vec![Json::Str(identity.clone()), Json::Str(hash.into())]);
+    let req = request(vec![row(&digest)], &Json::Str("different-config".into()));
+    assert_eq!(send(&mut input, &mut output, req).get("error").as_str(), Some("incompatible verdict configuration"));
+    let batch = |count: usize| (0..count).map(|i| if i % 2 == 0 { row(&digest) } else { row(&identity) }).collect();
+    let valid = send(&mut input, &mut output, request(batch(256), config));
+    assert_eq!(valid.get("result"), &Json::Arr((0..256).map(|i| Json::Bool(i % 2 == 0)).collect()));
+    let over = send(&mut input, &mut output, request(batch(257), config));
+    assert!(over.get("error").as_str().unwrap().contains("256"));
+    let malformed = send(&mut input, &mut output, request(vec![Json::Bool(true)], config));
+    assert!(malformed.get("error").as_str().is_some());
+    std::fs::remove_file(directory.join("current")).unwrap();
+    let after_revoke = send(&mut input, &mut output, request(vec![row(&digest)], config));
+    assert_eq!(after_revoke.get("result"), &Json::Arr(vec![Json::Bool(false)]));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
