@@ -12,6 +12,8 @@ host need reproduction on an idle machine before making general performance prom
 | Same constant-heavy program | Whole CLI wall | 166.24 ms | 72.78 ms | [CTFE raw pairs](ctfe/README.md) |
 | Add/remove unrelated declaration | Body checks | 130/129 | 1/0 | [Declaration raw pairs](declaration_edits/README.md) |
 | Same declaration fixture | Whole CLI wall | 69.62 ms | 56.69 ms | [Declaration raw pairs](declaration_edits/README.md) |
+| Alternating two live roots, unchanged | Warm check wall | 77.44 ms | 44.44 ms | [Daemon raw samples and RSS tradeoff](daemon/README.md#recorded-run-warm-alternating-roots) |
+| Same roots after one edited body | Warm check wall | 83.45 ms | 47.74 ms | [Daemon raw samples](daemon/README.md#recorded-run-warm-alternating-roots) |
 | Retain 400,000 short labels | Peak RSS | 22,400 KiB | 11,648 KiB | [SSO benchmark](../../crates/carrot_bench/README.md#retained-short-strings) |
 | Same retained strings | Runtime CPU | 22.75 ms | 11.94 ms | [SSO benchmark](../../crates/carrot_bench/README.md#retained-short-strings) |
 | 12M small Global allocation/free requests | Runtime CPU | 55.70 ms | 47.01 ms | [Allocator benchmark](../../crates/carrot_bench/README.md#native-small-block-churn-2035) |
