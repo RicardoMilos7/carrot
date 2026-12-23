@@ -372,7 +372,7 @@ fn check_platform_support(_args: &List<String>): i32 {
     ps_claim(
         &mut checker,
         root.as_str(),
-        "crates/carrot_codegen/src/runtime.rs",
+        "crates/carrot_codegen/src/platform.rs",
         "_setmode",
         "the Windows standard handles are switched to binary mode",
     )

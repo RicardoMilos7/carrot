@@ -56,6 +56,23 @@ file-metadata symbol is `lstat` on Linux and arm64 macOS, `lstat$INODE64` on Int
 Unit tests check the host's table against the host's C headers; the other tables follow the same headers and are
 checked by the cross build's IR (`carrot_test_driver check_cross`), not by running the program.
 
+XC5a. Platform-varying runtime system calls are isolated in the generated platform layer
+(`crates/carrot_codegen/src/platform.rs`, internal `carrot_plat_*` wrappers) rather than branched inline across
+`crates/carrot_codegen/src/runtime.rs` (issue #336): `init_stdio` (`_setmode` on Windows, no-op elsewhere),
+`isatty`/`_isatty`, `write`/`_write` (and browser host `write`), `read`/`_read`, `close`/`_close`, `lseek`/`_lseeki64`,
+`fsync`/`_commit`, `ftruncate`/`_chsize_s`, `sched_yield`/`SwitchToThread`, `fopen`/`_wfopen`, `system` status
+decoding, and `abort`/`_set_abort_behavior` (and browser host `exit`).
+
+The five C-library functions below carry an explicit per-target contract enforced by the platform layer:
+
+| Function | Linux / Android (`glibc` / `bionic`) | macOS / iOS (`libSystem`) | Windows (`MSVC UCRT`) | WASI (`wasi-libc`) | Browser (`wasm32-unknown-unknown`) |
+| -------- | ------------------------------------ | ------------------------- | --------------------- | ------------------ | ---------------------------------- |
+| `atoi(ptr) -> i32` | Parses ASCII decimal into 32-bit `int` (independent of LP64 `long`); used only for test/bench harness indices. | Same as Linux. | Same (`int` is 32-bit on LLP64). | Same (`int` is 32-bit on wasm32). | Not emitted (no native test/bench harness). |
+| `strlen(ptr) -> usize` | Byte length to first NUL as 64-bit `size_t` (`i64`). | Same as Linux (`i64`). | Byte length to first NUL as 64-bit `size_t` (`i64`); UTF-16 paths use `wcslen`. | Byte length to first NUL as 32-bit `size_t` (`i32`). | Byte length to first NUL as 32-bit `size_t` (`i32`). |
+| `fopen(ptr, ptr) -> ptr` | UTF-8 path and binary mode (`"rb"`/`"wb"`), returns opaque `FILE*` or `NULL`. | Same as Linux. | Byte-path callers (fuzz/profile) call `fopen` in binary mode; runtime filesystem streams call `_wfopen` via `carrot_plat_fopen_stream` with UTF-16 path and mode. | Same as Linux (WASI preopened paths, binary mode). | Not emitted (no host filesystem). |
+| `system(ptr) -> i32` | Runs `/bin/sh -c`; returns `-1` on fork/exec failure (`errno` set), otherwise a `wait(2)` status decoded by `carrot_plat_system_decode_status` as `(status >> 8) & 0xff`. | Same as Linux. | Runs `cmd.exe /c`; returns `-1` on launch failure (`errno` set), otherwise the command's exit code directly (`carrot_plat_system_decode_status` returns `status` unchanged). | Declared with `i32(ptr)` signature when referenced; returns `-1` when no shell is available. | Not emitted (no host shell). |
+| `abort() -> !` | `noreturn`; calls `abort()` without running `atexit` handlers (`SIGABRT`). | Same as Linux. | `noreturn`; `carrot_plat_abort` first calls `_set_abort_behavior(0, _WRITE_ABORT_MSG \| _CALL_REPORTFAULT)` to suppress modal crash dialogs and WER, then calls `abort()`. | `noreturn`; calls `abort()` (Wasm trap). | `noreturn`; `carrot_plat_abort` calls the host `exit(1)` import (`browserrt`). |
+
 XC6. The task runtime (context switch and thread entry) and the stack-overflow and fault handlers are the target's: the
 architecture selects the assembly and the operating system the signal or exception code, exactly as in a native build
 for that platform (`spec/tasks.md`).

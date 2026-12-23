@@ -143,6 +143,10 @@ jobs:
         if: matrix.part == 'unit'
         run: cargo test --workspace --profile ci --exclude carrot_lsp -- --skip parity_shard_
 
+      - name: Check runtime platform layer
+        if: matrix.part == 'unit'
+        run: cargo test --profile ci -p carrot_codegen --lib platform::tests
+
       - name: Check LLVM, Cranelift AOT and JIT parity on Linux x86-64
         if: matrix.part == 'unit' && runner.arch == 'X64'
         run: cargo test --profile ci --locked -p carrot_driver --features cranelift --test dev_backend
@@ -1168,6 +1172,10 @@ jobs:
         if: matrix.part == 'unit'
         run: cargo test --workspace --profile ci --exclude carrot_lsp -- --skip parity_shard_
 
+      - name: Check runtime platform layer
+        if: matrix.part == 'unit'
+        run: cargo test --profile ci -p carrot_codegen --lib platform::tests
+
       - name: Check explicit Cranelift AOT on native macOS
         if: matrix.part == 'unit' && (runner.arch == 'ARM64' || runner.arch == 'X64')
         run: cargo test --profile ci --locked -p carrot_driver --features cranelift --test cranelift_native_apple_aot
@@ -2124,6 +2132,10 @@ jobs:
       - name: Unit tests
         if: matrix.part == 'unit'
         run: cargo test --workspace --profile ci --exclude carrot_lsp -- --skip parity_shard_
+
+      - name: Check runtime platform layer
+        if: matrix.part == 'unit'
+        run: cargo test --profile ci -p carrot_codegen --lib platform::tests
 
       - name: Check explicit Cranelift AOT on native Windows MSVC x64
         if: matrix.part == 'unit' && runner.os == 'Windows' && runner.arch == 'X64'
