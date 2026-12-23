@@ -550,6 +550,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
             &doc_indices,
             &plan.tests,
             &uninstrumented,
+            (args.backend, args.verbose),
             args.jobs,
             stream.as_ref(),
         ) {

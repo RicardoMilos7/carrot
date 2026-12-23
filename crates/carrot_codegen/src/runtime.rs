@@ -3788,7 +3788,11 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             .map_err(llvm_err)?;
         self.b.build_conditional_branch(empty, done, release).map_err(llvm_err)?;
         self.b.position_at_end(release);
-        self.call_rt_free(Self::ptr_param(f, 0))?;
+        if let Some(release) = self.module.get_function("carrot_rt_small_release") {
+            self.call(release, &[Self::ptr_param(f, 0).into(), Self::int_param(f, 1).into()])?;
+        } else {
+            self.call_rt_free(Self::ptr_param(f, 0))?;
+        }
         self.b.build_unconditional_branch(done).map_err(llvm_err)?;
         self.b.position_at_end(done);
         self.b.build_return(None).map_err(llvm_err)?;
@@ -4344,7 +4348,10 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     /// caller decides; the other one panics with `panic: out of memory`.
     fn heap_alloc_fn(&mut self, name: &str, h: &BaseHelpers<'ctx>, fallible: bool) -> GenResult<FunctionValue<'ctx>> {
         let (usize_ty, ptr_ty, i64_ty) = (self.usize_ty, self.ptr_ty, self.i64());
-        let malloc = libc(self.module, "malloc", ptr_ty.fn_type(&[usize_ty.into()], false));
+        let malloc = self
+            .module
+            .get_function("carrot_rt_small_alloc")
+            .unwrap_or_else(|| libc(self.module, "malloc", ptr_ty.fn_type(&[usize_ty.into()], false)));
         let f = self.function(name, ptr_ty.fn_type(&[usize_ty.into(), ptr_ty.into(), usize_ty.into()], false));
         let (size, site, site_len) = (Self::int_param(f, 0), Self::ptr_param(f, 1), Self::int_param(f, 2));
         let zero = self.b.build_int_compare(IntPredicate::EQ, size, usize_ty.const_zero(), "").map_err(llvm_err)?;

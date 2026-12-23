@@ -31,6 +31,7 @@
 #[cfg(feature = "cranelift")]
 pub mod cranelift;
 
+mod alloccache;
 mod asciirt;
 mod browserrt;
 mod cache;
@@ -743,6 +744,13 @@ fn new_codegen<'ctx, 'a>(
             packages: opts.package_flags.clone(),
             library: opts.library,
             profile_alloc: opts.profile_alloc,
+            // Static std archives are generated exclusively for executables (can_link_library_code
+            // rejects library outputs). Let the first archive own the executable's single heap state.
+            small_cache: !opts.library
+                && !opts.profile_alloc
+                && !opts.runtime_metrics
+                && !opts.sanitize.instruments()
+                && !opts.sanitize.needs_runtime(),
             library_code: opts.library_code,
         },
         debug,

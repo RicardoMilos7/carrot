@@ -204,3 +204,10 @@ fn patterns_distinguish_the_aggregate_slot_from_its_held_payload() {
 fn each_loop_iteration_has_fresh_local_owners() {
     assert_eq!(report(include_str!("../../../tests/m06_conventions/holder_loop_local_generation.ct")), "");
 }
+
+#[test]
+fn a_scrutinee_temporary_lives_inside_its_statement_not_after_it() {
+    assert_eq!(report(include_str!("../../../tests/m06_conventions/holder_pattern_temp_live.ct")), "");
+    let err = report(include_str!("../../../tests/m06_conventions/holder_pattern_temp_scope.ct"));
+    assert_eq!(err.matches("error[E0123]").count(), 1, "{err}");
+}

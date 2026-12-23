@@ -295,6 +295,7 @@ pub(crate) struct ProfileFlags {
     pub(crate) library: bool,
     /// Install the allocation-profiling tracking allocator (`carrot run --profile-alloc`).
     pub(crate) profile_alloc: bool,
+    pub(crate) small_cache: bool,
     pub(crate) library_code: crate::LibraryCode,
 }
 
@@ -341,6 +342,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             {
                 module.add_function(name, cx.void_type().fn_type(&[], false), None);
             }
+        }
+        if flags.small_cache && !checking && usize_ty.get_bit_width() == 64 {
+            crate::alloccache::link(module, &triple)?;
         }
         let rt = runtime::generate(
             cx,

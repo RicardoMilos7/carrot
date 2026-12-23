@@ -780,6 +780,7 @@ fn test() -> Command {
             .override_usage("carrot test [file.ct | package directory] [<filter>...] [OPTIONS]")
             .arg(target_or_here())
             .arg(filters("Run only tests whose full path (`module.test name`) contains any filter"))
+            .arg(option("backend", "llvm|cranelift", "Choose the code generator for runnable --doc examples"))
             .args(selection("tests"))
             .args(runtime_metrics())
             .args(

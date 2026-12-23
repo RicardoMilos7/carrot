@@ -74,6 +74,75 @@ pub(crate) fn automatic_requested(args: &Args, options: &CompileOptions) -> bool
             .all(|name| std::env::var_os(name).is_none())
 }
 
+/// Doc examples are checked programs with real executable entry points. Keep eligibility tied to
+/// uninstrumented native O0, and let the existing semantic/runtime gate inspect the checked TIR.
+/// A doc compile-fail/no-run case never reaches the backend.
+#[cfg(all(feature = "cranelift", target_os = "linux", target_arch = "x86_64"))]
+fn doc_profile(options: &CompileOptions) -> bool {
+    matches!(options.profile.name.as_str(), "test" | "dev")
+        && !options.profile.opt_level.optimized()
+        && options.profile.target_cpu == carrot_codegen::CpuBaseline::Generic
+        && options.profile.packages.is_empty()
+        && !options.debug
+        && !options.profile.debug
+        && !options.strip
+        && !options.lto
+        && !options.pgo_generate
+        && options.pgo_use.is_none()
+        && !options.sanitize.instruments()
+        && !options.sanitize.needs_runtime()
+        && options.link_libs.is_empty()
+        && options.const_steps.is_none()
+        && !carrot_tir::target::is_cross()
+        && ["CARROT_CODEGEN_UNITS", "CARROT_WHOLE_MODULE", "CARROT_VERIFY_IR"]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none())
+}
+
+/// Keep package test dispatch, process isolation, timeout, filtering and doc-output verification in
+/// the normal runner. Only swap the backend that produces one checked doc example's executable.
+#[cfg(all(feature = "cranelift", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn try_doc(
+    backend: Option<Backend>,
+    program: &carrot_tir::Program,
+    sources: &carrot_diag::SourceMap,
+    loaded: &crate::package::Workspace,
+    output: &std::path::Path,
+    options: &CompileOptions,
+) -> Result<bool, ExitCode> {
+    if backend != Some(Backend::Llvm)
+        && doc_profile(options)
+        && try_automatic(program, sources, loaded, output, options)?
+    {
+        return Ok(true);
+    }
+    if backend == Some(Backend::Cranelift) {
+        return Err(cli::usage_error(
+            "test",
+            "this doc example is outside Cranelift's native O0 runtime-parity subset; use --backend llvm",
+        ));
+    }
+    Ok(false)
+}
+
+#[cfg(not(all(feature = "cranelift", target_os = "linux", target_arch = "x86_64")))]
+pub(crate) fn try_doc(
+    backend: Option<Backend>,
+    _: &carrot_tir::Program,
+    _: &carrot_diag::SourceMap,
+    _: &crate::package::Workspace,
+    _: &std::path::Path,
+    _: &CompileOptions,
+) -> Result<bool, ExitCode> {
+    if backend == Some(Backend::Cranelift) {
+        return Err(cli::usage_error(
+            "test",
+            "Cranelift doc tests currently require a feature-enabled native Linux x86-64 compiler",
+        ));
+    }
+    Ok(false)
+}
+
 /// Reuses the normal checked frontend. `false` means the caller can still compile that same TIR with LLVM;
 /// no program has run, and no requested output has been touched. Once object emission succeeds, link/copy
 /// failures are ordinary build errors, not a reason to run a second linker or program.

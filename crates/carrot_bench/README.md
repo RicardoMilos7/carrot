@@ -44,3 +44,16 @@ the medians for nine interleaved pairs were 22,400 → 11,648 KiB peak RSS and 2
 The wall medians were 29.63 → 12.27 ms, but individual paired wall deltas ranged from −65.7% to
 +4.6% under contention. These are measurements of this retained-short-label workload, not of all
 strings, generated programs or compiler throughput.
+
+### Native small-block churn (#2035)
+
+Build `fixtures/global_small_churn.ct` with both compilers in `--release`, then use
+`compare_programs.py MAIN NEW fixtures/global_small_churn.stdout results.json --rounds 9`.
+Each process performs 12 million black-boxed `Global` requests and matching sized releases
+across four size classes. The compiler-generated program, not compilation or a C approximation,
+is timed. On x86-64 Linux against main e2687c6, the medians were 55.70 → 47.01 ms CPU and
+55.99 → 47.55 ms elapsed; the median paired CPU change was −18.5% (range −26.1% to +30.1%).
+Median measured peak RSS was unchanged (11,648 KiB). This is a short, controlled churn
+fixture, not a general application speedup. `CARROT_RT_NOCACHE=1` allows comparisons on one
+binary too. The native object tests separately verify actual system calls avoided, per-bin limits,
+thread-exit cleanup, transfers, realloc compatibility and guard/scrub behavior.

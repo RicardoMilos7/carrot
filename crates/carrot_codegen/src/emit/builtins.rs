@@ -459,9 +459,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Builtin::RawDealloc => {
                 let p = self.expr_mode(&args[0], Mode::Use)?;
                 let p = self.need(p, &args[0].ty).into_pointer_value();
-                let _size = self.expr_mode(&args[1], Mode::Use)?;
+                let size = self.expr_mode(&args[1], Mode::Use)?;
+                let size = self.need_int(size, &Ty::Int(carrot_tir::IntTy::Usize));
                 let _align = self.expr_mode(&args[2], Mode::Use)?;
-                self.global_dealloc(p)?;
+                self.global_dealloc(p, size)?;
                 return Ok(None);
             }
             Builtin::Swap => {

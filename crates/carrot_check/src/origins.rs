@@ -55,6 +55,21 @@ impl Origin {
         Origin { temp: true, ..Origin::default() }
     }
 
+    /// Match/for scrutinee temporaries live for the entire statement. A proxy can
+    /// take another view inside the arm, but its storage still dies before the
+    /// enclosing block continues. Name the scoped binding rather than treating
+    /// it as either an already-expired temporary or an immortal origin.
+    fn in_pattern_scope(&self, id: LocalId, extends_temp: bool) -> std::borrow::Cow<'_, Origin> {
+        if self.temp && extends_temp {
+            let mut scoped = self.clone();
+            scoped.temp = false;
+            scoped.locals.insert(id.0);
+            std::borrow::Cow::Owned(scoped)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+
     fn join(&mut self, other: &Origin) {
         self.params.extend(other.params.iter().copied());
         self.locals.extend(other.locals.iter().copied());
@@ -516,18 +531,22 @@ impl<'a> Analyzer<'a> {
         // view of a temporary in it is valid (RT5's arm-binding exception).
         let allow_temp = allow_temp || local.kind == LocalKind::Scrutinee;
         // A view binding, or any value of a view type, borrows from the same storage as the scrutinee.
-        let origin = if mode == BindMode::View {
-            self.view_places[id.0] = Some(place.clone());
+        let place = place.in_pattern_scope(id, allow_temp);
+        let value = value.in_pattern_scope(id, allow_temp);
+        let origin = if mode == BindMode::View && local.kind == LocalKind::View {
+            self.view_places[id.0] = Some(place.as_ref().clone());
             if ty.is_second_class() {
                 if place != value {
-                    self.check_stored_view(place, self.current_block, allow_temp, span);
+                    self.check_stored_view(&place, self.current_block, allow_temp, span);
                 }
-                value
+                value.as_ref()
             } else {
-                place
+                place.as_ref()
             }
         } else {
-            value
+            // Generated locals can hold an actual reference *value*, not a proxy
+            // to a slot (e.g. formatting the same field more than once).
+            value.as_ref()
         };
         if mode == BindMode::View || ty.is_second_class() {
             self.check_stored_view(origin, self.current_block, allow_temp, span);

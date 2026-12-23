@@ -635,3 +635,11 @@ force execution. A passing proof is not a replacement for rerunning tests on ano
 eligible matching pass run. An ordinary run still selects the full suite and counts replayed passes
 separately. JSON suite summaries expose `executed` and `cached` counts. Watch can use this selector
 without starting every unchanged pure test on each subsequent change.
+
+### Native doc-test backend selection
+
+Feature-enabled native Linux x86-64 builds may compile runnable O0 doc examples with Cranelift
+when their checked code meets the same runtime-parity rules as development programs. Ordinary
+test blocks, compile-fail/no-run checking, selection, timeouts, captured output and per-case
+process isolation keep their existing behavior. `carrot test --doc --backend llvm` disables the
+choice, and `--backend cranelift` rejects a runnable example outside the supported subset.

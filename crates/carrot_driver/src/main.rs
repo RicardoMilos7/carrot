@@ -341,7 +341,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         };
         match a {
             "--release" => args.release = flag_without_value(a, inline)?,
-            "--backend" if matches!(args.command.as_str(), "build" | "run") => {
+            "--backend" if matches!(args.command.as_str(), "build" | "run" | "test") => {
                 let name = option_value(&mut it, inline, a, "a backend name")?;
                 if args.backend.replace(dev_backend::Backend::parse(&name)?).is_some() {
                     return Err("`--backend` takes one backend".to_string());
@@ -1251,7 +1251,10 @@ fn driver_main() -> ExitCode {
         fuzz_target: None,
         verbose: args.verbose && matches!(args.command.as_str(), "build" | "run"),
     };
-    if jit_child || args.jit || args.backend == Some(dev_backend::Backend::Cranelift) {
+    if args.command == "test" && args.backend == Some(dev_backend::Backend::Cranelift) && !args.doc_only {
+        return cli::usage_error("test", "explicit Cranelift currently requires --doc; ordinary test blocks use LLVM");
+    }
+    if jit_child || args.jit || (args.command != "test" && args.backend == Some(dev_backend::Backend::Cranelift)) {
         return dev_backend::dispatch(&args, &options, &argv, jit_child);
     }
     match args.command.as_str() {

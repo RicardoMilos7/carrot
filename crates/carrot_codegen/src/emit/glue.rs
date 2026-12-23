@@ -972,6 +972,7 @@ mod tests {
             packages: Vec::new(),
             library: false,
             profile_alloc: false,
+            small_cache: false,
             library_code: Default::default(),
         };
         let mut cg = Codegen::new(&cx, &module, &machine, &program, &sources, flags, None).unwrap();

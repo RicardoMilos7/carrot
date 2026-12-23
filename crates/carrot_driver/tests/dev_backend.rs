@@ -656,3 +656,32 @@ fn workspace_members_and_examples_use_the_real_selected_package_in_all_modes() {
     assert_result("workspace build", "AOT", &built, 0, b"");
     assert_eq!(output(&mut Command::new(tmp.0.join("target/carrot/debug/bin/app"))).stdout, b"member\n");
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn documentation_tests_use_the_checked_runtime_subset_and_real_runner() {
+    let t = Temp::new();
+    let path = t.0.join("examples.ct");
+    std::fs::write(&path, "/// ```\n/// println(\"from actual doc test\")\n/// ```\nfn example() {}\n").unwrap();
+    for selection in [None, Some("llvm"), Some("cranelift")] {
+        let mut cmd = t.driver();
+        cmd.args(["test", "--doc", "-v", "-j1", "examples.ct"]);
+        if let Some(b) = selection {
+            cmd.args(["--backend", b]);
+        }
+        let out = cmd.output().unwrap();
+        let messages = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success() && messages.contains("1 passed") && messages.contains("from actual doc test"),
+            "{messages}"
+        );
+        assert_eq!(messages.contains("codegen backend: Cranelift"), selection != Some("llvm"), "{messages}");
+    }
+    std::fs::write(path, "/// ```\n/// let owned = String.from(\"unsupported owned value\")\n/// println(owned.as_str())\n/// ```\nfn example() {}\n").unwrap();
+    let auto = t.driver().args(["test", "--doc", "-v", "-j1", "examples.ct"]).output().unwrap();
+    assert!(auto.status.success(), "{}", String::from_utf8_lossy(&auto.stderr));
+    assert!(String::from_utf8_lossy(&auto.stdout).contains("unsupported owned value"));
+    let strict = t.driver().args(["test", "--doc", "--backend", "cranelift", "-j1", "examples.ct"]).output().unwrap();
+    assert!(!strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("outside Cranelift's native O0"));
+}

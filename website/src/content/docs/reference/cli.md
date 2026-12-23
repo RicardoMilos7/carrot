@@ -452,3 +452,11 @@ build/run and test execution are unchanged at this stage.
 `carrot test --changed` skips tests whose previous pass and transitive inputs are proven unchanged. Set `CARROT_NO_VERDICT_CACHE=1` to force execution. See [Warm tests and changed-only runs](/guide/testing/#warm-tests-and-changed-only-runs).
 
 When rechecking after an edit, the compiler can also reuse small scalar functions even after another function was added or moved. It rechecks a caller when a signature it uses changes. Bodies involving traits, borrows or other dependencies the compiler cannot prove unchanged still take the ordinary checking path.
+
+### Choosing a backend for documentation tests
+
+`carrot test --doc --backend llvm` forces LLVM. On a feature-enabled Linux x86-64 compiler,
+`carrot test --doc --backend cranelift` builds supported uninstrumented O0 examples using Cranelift
+and reports unsupported examples rather than silently using LLVM. Without an override, unsupported
+examples and ordinary test dispatchers keep LLVM. Each runnable example still executes in its own
+child process with the usual output checks and timeout.
