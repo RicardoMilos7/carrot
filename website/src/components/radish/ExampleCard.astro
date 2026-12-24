@@ -195,14 +195,13 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 		flex-direction: column;
 		min-width: 0;
 		overflow: hidden;
-        border: 2px solid #281a30;
+        border: 1px solid var(--ui-line);
         border-top: 0;
-        border-radius: 0 0 1.1rem 1.1rem;
+        border-radius: 0 0 .6rem .6rem;
         background: var(--ui-paper);
-        box-shadow: 4px 5px #281a30;
         scroll-margin-top: 12rem;
     }
-	:global(.desktop-ui[data-style='night']) .rdx-card,
+	:global(.radish-site[data-style='night']) .rdx-card,
 	:global(html[data-theme='dark']) .rdx-card {
 		--rdx-str: #9fe3ca;
 		--rdx-kw: #ff9bb3;
@@ -267,11 +266,11 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 	.rdx-shot-night {
 		display: none;
 	}
-	:global(.desktop-ui[data-style='night']) .rdx-shot-night,
+	:global(.radish-site[data-style='night']) .rdx-shot-night,
 	:global(html[data-theme='dark']) .rdx-shot-night {
 		display: block;
 	}
-	:global(.desktop-ui[data-style='night']) .rdx-shot-day.rdx-has-night,
+	:global(.radish-site[data-style='night']) .rdx-shot-day.rdx-has-night,
 	:global(html[data-theme='dark']) .rdx-shot-day.rdx-has-night {
 		display: none;
 	}
@@ -283,7 +282,7 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
         flex-direction: column;
         justify-content: center;
         gap: 0.5rem;
-        background: radial-gradient(ellipse at 18% 82%, color-mix(in srgb, var(--ui-accent) 18%, transparent), transparent 68%), var(--ui-bg);
+        background: var(--ui-bg);
         color: var(--ui-muted);
     }
     .rdx-live-cover strong {
@@ -385,7 +384,7 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 		border-radius: 0.55rem;
 		background: var(--ui-accent);
 		color: var(--ui-action-ink);
-		font: 700 0.86rem/1.2 'DM Sans Variable', sans-serif;
+		font: 700 0.86rem/1.2 var(--sl-font);
 		cursor: pointer;
 		transition:
 			filter 150ms ease,
@@ -450,7 +449,7 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
 		border-radius: 0.4rem;
 		background: var(--ui-paper);
 		color: var(--ui-ink);
-		font: 700 0.72rem/1.3 'DM Sans Variable', sans-serif;
+		font: 700 0.72rem/1.3 var(--sl-font);
 		cursor: pointer;
 	}
 	.rdx-copy:hover {
@@ -510,7 +509,7 @@ const guideHref = example.guide ? base + 'radish/' + example.guide.href : undefi
             column-gap:3rem;
             padding:1.15rem 1.5rem;
         }
-        .rdx-body h2 { grid-area:title; font:750 1.7rem/1.1 'Fraunces Variable',serif; }
+        .rdx-body h2 { grid-area:title; font-size:1.7rem; }
         .rdx-description { grid-area:description; margin:.42rem 0 .58rem; line-height:1.42; }
         .rdx-points {
             grid-area:points;

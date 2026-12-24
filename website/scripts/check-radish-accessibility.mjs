@@ -20,6 +20,12 @@ function checkLandmarks(html, where) {
     assert.ok(header[0].index < main[0].index, `${where}: banner outside main`);
     assert.ok(footer[0].index > end[0].index, `${where}: contentinfo outside main`);
     if (where !== 'fixture' && where !== 'broken fixture') {
+        const banner = html.slice(header[0].index, main[0].index);
+        const base = (process.env.CARROT_SITE_BASE || '/').replace(/\/?$/, '/');
+        const carrot = banner.match(/<a [^>]*class="radish-carrot"[^>]*>.*?<\/a>/s)?.[0];
+        assert.ok(carrot?.includes(`href="${base}"`), `${where}: header links to Carrot`);
+        assert.ok(carrot.includes(`src="${base}logo.svg"`), `${where}: header link shows the Carrot logo`);
+        assert.match(carrot, />Carrot</, `${where}: header link names Carrot`);
         assert.equal([...html.slice(main[0].index, end[0].index).matchAll(/<h1\b/g)].length, 1, `${where}: one page heading in main`);
     }
     assert.match(html.slice(0, header[0].index), /<a\b[^>]*class="skip"[^>]*href="#main"[^>]*>Skip to content<\/a>/, `${where}: skip link before navigation`);

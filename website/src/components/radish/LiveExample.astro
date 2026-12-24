@@ -242,11 +242,13 @@ const live = base + 'radish/live/';
         position: relative;
         height: 100%;
     }
+    :global(.radish-counter) .radish-live-viewport,
     :global(.radish-examples) .radish-live-viewport {
         display: flex;
         height: var(--stage-height);
         background: radial-gradient(var(--ui-line) .8px, transparent 1px) 0 0/16px 16px;
     }
+    :global(.radish-counter) .radish-live-mount,
     :global(.radish-examples) .radish-live-mount {
         width:var(--w);
         height:var(--h);
@@ -306,7 +308,7 @@ const live = base + 'radish/live/';
     :global(.radish-examples) .radish-live-controls {
         padding: .38rem 1rem;
         background: var(--ui-paper);
-        font: 800 .85rem 'Nunito Variable', sans-serif;
+        font: 500 .85rem var(--sl-font);
     }
     :global(.radish-examples) .radish-live-controls :is(button,select) {
         min-height: 2rem;
@@ -326,8 +328,7 @@ const live = base + 'radish/live/';
         height: .56rem;
         margin-right: .55rem;
         border-radius: 50%;
-        border: 1.5px solid #281a30;
-        background: #81dfa3;
+        background: var(--ui-accent);
     }
     .radish-live-pan { display: inline-flex; gap: 0.25rem; }
     .radish-live-pan button { min-width: 2.4rem; }

@@ -155,11 +155,11 @@ const base = import.meta.env.BASE_URL;
 <style>
     .radish-examples {
         --stage-height: clamp(17rem, 100dvh - 25.75rem, 39rem);
-        width: min(89vw, 85rem);
+        width: min(92%, 74rem);
         margin: 1.4rem auto 0;
         padding-bottom: 3rem;
     }
-    h1 { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+    h1 { margin-bottom: 1.25rem; font-size: clamp(2rem, 4vw, 2.8rem); }
     .example-toolbar,.browse,.picker,.viewer-actions,.example-toolbar button {
         display:flex;
         align-items:center;
@@ -167,12 +167,9 @@ const base = import.meta.env.BASE_URL;
     .example-toolbar {
         gap:.72rem;
         padding:.62rem .9rem;
-        background:#ffdc75;
-        color:#281a30;
-        border:2px solid #281a30;
-        border-radius:1.1rem 1.1rem 0 0;
-        color-scheme:light;
-        box-shadow:4px 5px #281a30;
+        background:var(--sl-color-gray-7);
+        border:1px solid var(--ui-line);
+        border-radius:.6rem .6rem 0 0;
     }
     .example-toolbar button[hidden] {display:none;}
     .example-toolbar svg {
@@ -194,46 +191,44 @@ const base = import.meta.env.BASE_URL;
         height:2.4rem;
         color:inherit;
         border:0;
-        border-radius:.6rem;
+        border-radius:.4rem;
         background:none;
-        font: 850 .93rem 'Nunito Variable',sans-serif;
+        font: 500 .93rem var(--sl-font);
         cursor:pointer;
         white-space:nowrap;
         padding:0 .6rem;
         gap:.46rem;
         justify-content:center;
     }
-    .example-toolbar :is(select,button):focus-visible {outline:3px solid #762445;outline-offset:2px;}
+    .example-toolbar :is(select,button):focus-visible {outline:3px solid var(--ui-accent);outline-offset:2px;}
     .example-toolbar select {
         appearance:none;
         width:100%;
         min-width:0;
         padding:0 2.4rem;
-        background:#fffdf6;
-        border:1.8px solid;
+        background:var(--ui-paper);
+        border:1px solid var(--ui-line);
         font-size:1rem;
     }
     .viewer-actions {
         margin-left:auto;
-        border:1.8px solid;
-        border-radius:.7rem;
-        background:#fffdf6;
+        border:1px solid var(--ui-line);
+        border-radius:.45rem;
+        background:var(--ui-paper);
         padding:2px;
     }
     .viewer-actions button {height:2rem;padding:0 .85rem;border-radius:.46rem;}
     .viewer-actions button[aria-pressed=true], .example-toolbar button[data-size][aria-pressed=true] {
-        color:#fffdf6;
-        background:#281a30;
+        color:var(--ui-action-ink);
+        background:var(--ui-accent);
     }
     .example-toolbar [data-download] {
-        background:#ff7180;
-        border:1.8px solid;
-        box-shadow:2px 2px;
+        background:var(--ui-paper);
+        border:1px solid var(--ui-line);
         padding-inline:.85rem;
     }
     .example-toolbar [data-size] {width:2.5rem;}
-    .example-toolbar button:hover,.picker:hover select {background:#ffe5cf;}
-    .example-toolbar [data-download]:active {transform:translate(2px,2px);box-shadow:none;}
+    .example-toolbar button:hover,.picker:hover select {background:var(--sl-color-gray-6);color:var(--ui-ink);}
     .rdx-closing {text-align:center; margin-top:1.75rem;color:var(--ui-muted);font-size:.9rem;}
     @media(max-width: 67rem) {
         .radish-examples {width:94%;}
