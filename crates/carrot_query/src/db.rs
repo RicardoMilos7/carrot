@@ -46,7 +46,8 @@ pub struct Options {
     /// Keep checked bodies between analyses. A language server or an editor wants this; a one-shot batch build
     /// (`carrot build`) turns it off, because it will never ask a second question.
     pub no_cache: bool,
-    /// The most threads the front end may use (`-j`); 0 means `CARROT_JOBS`, then the machine's parallelism.
+    /// The most threads parsing and the memory checks may use (`-j`); 0 means `CARROT_JOBS`, then the machine's
+    /// parallelism, up to a few.
     pub jobs: usize,
     /// Check the program on top of its checked libraries (`spec/ctlib.md`, CL11) and create the methods of concrete
     /// `std` and dependency instances only when a body names them (`spec/query.md`, QL12). A database that keeps
@@ -915,6 +916,7 @@ impl Db {
         }
         let packages = sema_packages(&self.layout, |file| &parsed[file.0 as usize].ast);
         self.check_cache.set_cancel(Some(self.cancel.0.clone()));
+        carrot_check::set_jobs(if self.options.jobs > 0 { self.options.jobs } else { env_jobs().unwrap_or(0) });
         // A debug build records error trace frames; `--release` records none (`spec/errors.md`, ERR7).
         let on_libraries = self.on_libraries();
         let checked = carrot_sema::check_cached_with(
@@ -1216,6 +1218,31 @@ impl Libraries {
                 Layer { package: package.name.clone(), key, content, interface, deps, extra: package.extra }
             })
             .collect()
+    }
+
+    /// Writes the `.ctlib` of the library `package` to `path` (`spec/library.md`, LB2). `parsed` and `sources` are what
+    /// [`Db::into_parts`] returned, and `embedded` the files the program's `embed`s read.
+    pub fn export(
+        &self,
+        package: &str,
+        parsed: &[(FileId, ast::File)],
+        sources: &SourceMap,
+        embedded: &[String],
+        path: &Path,
+    ) -> Result<(), String> {
+        let chain = self.layout.library_chain(|file| {
+            let file = sources.get(file);
+            (&file.path, &file.text)
+        });
+        let place = chain.order.iter().position(|&i| self.layout.packages[i].name == package);
+        let place = place.ok_or_else(|| {
+            format!(
+                "`{package}` cannot be a library: another package of the build has its name, or one it depends on does"
+            )
+        })?;
+        let packages = sema_packages(&self.layout, |file| &parsed[file.0 as usize].1);
+        let library = &packages[chain.order[place]];
+        library::export(library, &chain.keys[place], &chain.contents[place], sources, embedded, path)
     }
 
     /// The packages among `functions` (indices of `program`'s) whose body is not part of the package's interface:

@@ -93,8 +93,8 @@ impl LoopScope {
     }
 }
 
-/// How to resolve assertions while checking this body (#1585). Lint also visits test-only files, where
-/// top-level helpers can explicitly use a typed assertion without a surrounding `group`.
+/// How to resolve assertions while checking this body (#1585). Lint and the build of a library also visit test-only
+/// files, where top-level helpers can explicitly use a typed assertion without a surrounding `group`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AssertionScope {
     /// Normal prelude selection, including the complete ERR9 rules under `carrot test`.

@@ -292,13 +292,33 @@ fn check_library(_args: &List<String>): i32 {
         write_text(format("{}/carrot.toml", source).as_str(), "[package]\nname = \"greet\"\nversion = \"0.1.0\"\n")
         let result = build31(&source, &no_extra, "build")
         checker.check(
-            result.code == Option.Some(1) && output31(&result).contains("has no entry point"),
-            format("a source library did not fail with 'has no entry point': exit {}", code31(result.code)).as_str(),
+            result.code == Option.Some(0) && is_file(format("{}/greet.ctlib", source).as_str()),
+            format(
+                "a source library did not build its .ctlib (LB2): exit {}: {}",
+                code31(result.code),
+                output31(&result),
+            ).as_str(),
+        )
+        let run_source = run_command(
+            carrot.as_str(),
+            &List<String>.from(["run".to_string(), source.clone()]),
+            source.as_str(),
+            &List<String>.new(),
+            "",
+            1800,
+        )
+        checker.check(
+            run_source.code == Option.Some(1) && output31(&run_source).contains("has no entry point"),
+            format("`carrot run` of a source library did not refuse it: exit {}", code31(run_source.code)).as_str(),
         )
         let result2 = build31(&source, &no_extra, "check")
         checker.check(
-            result2.code == Option.Some(1) && output31(&result2).contains("has no entry point"),
-            "`carrot check` of a source library without `--tests` did not fail as it did before (spec/check.md)",
+            result2.code == Option.Some(0),
+            format(
+                "`carrot check` of a source library exited {}: {}",
+                code31(result2.code),
+                output31(&result2),
+            ).as_str(),
         )
         let result3 = build31(&source, &List<String>.from(["--tests".to_string()]), "check")
         checker.check(
@@ -640,7 +660,10 @@ fn check_library(_args: &List<String>): i32 {
             result.code == Option.Some(0),
             format("a workspace build exited {}: {}", code31(result.code), message).as_str(),
         )
-        checker.check(message.contains("skipped plain"), "the source member was not skipped with a note (LB10)")
+        checker.check(
+            find_artifact31(workspace.as_str(), "plain.ctlib").is_some(),
+            "the workspace wrote no .ctlib for the source member (LB10)",
+        )
         checker.check(
             find_artifact31(workspace.as_str(), artifact_name31("static").as_str()).is_some(),
             "the workspace wrote no library (LB10)",

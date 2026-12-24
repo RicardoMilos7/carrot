@@ -100,7 +100,7 @@ fn check_new(_args: &List<String>): i32 {
     let manifest_text: str = embed("programs/new_manifest.txt")
     let main_text: str = embed("programs/new_main.txt")
     let gitignore_text = "/target/\n/app\n/app.exe\n"
-    let lib_gitignore = "/target/\n"
+    let lib_gitignore = "/target/\n/greet.ctlib\n"
 
     {
         let created = new_cmd(&work_path, &List<String>.from(["app".to_string()]))
@@ -372,14 +372,10 @@ fn check_new(_args: &List<String>): i32 {
                 1800,
             )
             checker.check(
-                built_lib.code == Option.Some(1),
-                format("`carrot build greet` exited {}, expected 1", code36(built_lib.code)).as_str(),
-            )
-            checker.check(
-                err36(&built_lib).contains("package `greet` has no entry point")
-                    && err36(&built_lib).replace("\\", "/").contains("src/main.ct"),
+                built_lib.code == Option.Some(0) && is_file(format("{}/greet.ctlib", lib_path).as_str()),
                 format(
-                    "`carrot build greet` did not report the missing entry point: {}",
+                    "`carrot build greet` exited {} or wrote no greet.ctlib: {}",
+                    code36(built_lib.code),
                     head_text(err36(&built_lib).as_str(), 400),
                 ).as_str(),
             )

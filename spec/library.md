@@ -1,9 +1,8 @@
 # Libraries: the `[lib]` table, static and shared artifacts
 
-A package with `src/lib.ct` and no `src/main.ct` is a library: today `carrot build` of it fails with "has no entry
-point", and nothing it compiles can be linked by another program (issue #1000). The `[lib]` table of `carrot.toml`
-says what a build of the library writes: nothing (the default, today's behavior), a static archive, or a shared
-library, for callers written in C or any language with a C ABI. This page is the rule set, with a rule ID for each
+A package with a root module (`src/<package>.ct` or `src/lib.ct`) and no program is a library. The `[lib]` table of
+`carrot.toml` says what a build of it writes: the compiled Carrot library, a `.ctlib` file (the default), or a static
+archive or a shared library (issue #1000), for callers written in C or any language with a C ABI. This page is the rule set, with a rule ID for each
 point and the tests that cover it (`carrot_test_driver check_library`, fixtures in `tests/library/`).
 
 The pieces: the manifest table is read by the package loader (`crates/carrot_query/src/package.rs`, which keeps the
@@ -14,11 +13,11 @@ package, so the dependency rules (PKG25-PKG34) apply to it unchanged.
 
 ## The decisions
 
-- **Kinds.** `source` (the default) writes no artifact. `static` and `shared` write one. There is no `root` key (the
+- **Kinds.** `source` (the default) writes the package's `.ctlib`. `static` and `shared` write a C library. There is no `root` key (the
   library's root module is the one `use <package>` reaches, as today), and no per-profile `[lib]`.
 - **Carrot callers compile the source.** A Carrot package that depends on a library (PKG25) compiles the library's
-  source into its own program, as it does now. The artifact is for callers that link a C ABI; a Carrot program cannot
-  read a built artifact, since there is no interface file.
+  source, once, through the library cache (`spec/ctlib.md`, CL11-CL14); a build of the library fills the same cache.
+  The static and shared artifacts are for callers that link a C ABI. A manifest cannot name a `.ctlib` as a dependency.
 - **A library has no `main`.** A static or shared library with `src/main.ct` is an error, so the artifact is never
   ambiguous between a program and a library.
 - **The C surface is the `c fn` items.** A library exports the `c fn` items that have a body and are
@@ -39,13 +38,26 @@ c-header = "include/app.h"  # optional: the C header of the exports, relative to
 `kind` is a string, one of `source`, `static`, and `shared`. `c-header` is a string that is a relative path with no
 `..` and no leading `/`. Any other key, a `kind` that is not one of the three, a value of the wrong type, and a
 `c-header` on a `source` library are E0265 at the line of the entry, and the build stops before anything is written.
-A `c-header` on a `source` library is refused because a source library writes no C surface. A package with no `[lib]`
+A `c-header` on a `source` library is refused because its artifact has no C surface. A package with no `[lib]`
 table is a `source` library with no header.
 
-**LB2. `source`.** A `source` library behaves exactly as before: `carrot build` and `carrot run` fail with "has no entry
-point" and write nothing; `carrot check` fails the same way unless it is given `--tests` (`spec/check.md`), and
-`carrot check --tests` and `carrot test` check and run its modules. `carrot.lock`, `--locked`, and the target cache are
-unaffected.
+**LB2. `source`.** `carrot build` of a `source` library writes `NAME.ctlib` (`spec/ctlib.md`) to the current directory,
+or to the path `-o` names. A `source` library is a package with a root module, no binary target, and no other `kind`;
+the official packages are such packages, and so is `std`, which has no root module. The build:
+
+1. checks the package once, as a dependency of an empty program that takes all of it, and stops at an error of its
+   code, wherever in the package it is and whether or not anything uses it. The checked state stays in the library
+   cache (CL12). Its tests are not checked, as a build of a program does not check the program's: `carrot check` and
+   `carrot test` do. A helper that only tests call may use the assertions of a test (`assert(...)?`);
+2. compiles it into its code archive, also in the library cache (CL14), where the programs that use the package find
+   both;
+3. writes the `.ctlib`: the stored one, with the checked state, or one without that state when none was stored (the
+   cache is off, or a package before it in the chain does not check as a library).
+
+When no archive of its code could be kept, a note says so and the build succeeds: each program compiles what it uses of
+the package. `carrot build --tests` writes the program of its tests instead, as for any package. `carrot run` fails with
+"has no entry point"; `carrot check` checks it, its tests included (`spec/check.md`, CK5), and `carrot test` runs them.
+A package with neither a program nor a root module still fails to build with "has no entry point".
 
 **LB3. Static and shared libraries.** A standalone Carrot source can also be archived with
 `carrot build --lib bridge.ct -o libbridge.a`. It keeps the script's original source-relative embeds and path
@@ -102,11 +114,12 @@ build. A header with no exports is written and a warning says so, as `--export` 
 
 **LB9. Options.** The `[lib]` table is the same in every profile (`spec/profiles.md`). `--release`, `-g`, `--strip`,
 `-o`, `--emit`, and `-v` apply to a library as to a program. `--lto`, `--pgo-generate`, `--pgo-use`, and `--sanitize`
-do not: a library build with one of them is a usage error (exit status 2) that names the option.
+do not: a library build with one of them is a usage error (exit status 2) that names the option. `--emit` and
+`--emit-ir` do not apply to a `source` library either, and `-g` or per-package flags leave out its code archive (CL14).
 
-**LB10. Workspaces.** `carrot build` of a workspace builds every selected member that has `src/main.ct` or a static or
-shared `[lib]`. A member with neither is skipped with a note, as today. `-p <name>` of a member with neither is an
-error, as today. A workspace build writes each member's artifact under its own `target/`.
+**LB10. Workspaces.** `carrot build` of a workspace builds every selected member that has a program or is a library of any
+kind. A member that is neither is skipped with a note, and `-p <name>` of one is an error. With an option that names one
+file (`-o`, `--emit-ir`, `--emit-deps`), a `source` library is skipped with the note unless `-p` names it or it is the only member selected. A workspace build writes each member's artifact under its own `target/`.
 
 **LB11. What a library does not change.** `[lib]` is not part of the dependency graph: `carrot.lock` does not record
 it, and `--locked` does not check it (PKG8). A library's artifact is not stored in the target cache (`spec/target.md`):
@@ -124,7 +137,7 @@ executable's is, with the tool's output.
 
 `carrot_test_driver check_library` builds the fixtures in `tests/library/` with the driver and checks, for each rule:
 
-- LB1-LB4: a `source` library still fails `build` with "has no entry point" (LB2); a static and a shared library build
+- LB1-LB4: a `source` library builds its `.ctlib`, and `run` refuses it (LB2); a static and a shared library build
   (LB3, with the file names of the table, checked on the host's platform); each invalid `[lib]` entry, a `main` next to a
   library kind, and a `c-header` on a `source` library are E0265 with the line number (LB1, LB4).
 - LB5: the exports are the non-`priv` `c fn` items (`nm` reports them on Unix and macOS; the priv function is
@@ -137,8 +150,11 @@ executable's is, with the tool's output.
 - LB8: the `c-header` file matches `carrot bindgen --export`'s output for the same package, and the C program compiles
   against it.
 - LB9: `--lto` and `--sanitize` on a library exit with status 2.
-- LB10: a workspace build writes the artifacts of its library members and skips the `source` member.
+- LB10: a workspace build writes the artifacts of its library members the `.ctlib` of the `source` member included.
 - LB11: `--locked` accepts a changed `[lib]` table.
+
+`crates/carrot_driver/tests/source_library.rs` covers LB2: an error in a private function stops the build, a program
+reuses the archive the build made, the file without the cache, and a copy of `std`.
 
 The `nm` checks run on Unix and macOS. The C-program checks run on Linux only, where they were verified; on macOS and
 Windows they are skipped, because the macOS and MSVC links are not run in the checker's CI job yet. The Rust side is `crates/carrot_query/src/package.rs`'s unit tests for the parse (`lib_*`) and
@@ -147,7 +163,7 @@ Windows they are skipped, because the macOS and MSVC links are not run in the ch
 ## Not yet
 
 - A `root` key; a per-profile `[lib]`; and `--lto` and the sanitizers for a library.
-- Carrot programs that link a built artifact (an interface file is needed first).
+- Carrot programs that depend on a built `.ctlib` or C artifact instead of the package's source.
 - Two multi-unit static libraries (`CARROT_CODEGEN_UNITS`, or a program large enough to be split) linked into one
   program may both define the split's hidden helper symbols, since they are named by the unit split, not by the
   package. A single-unit library has no such symbols.

@@ -24,7 +24,7 @@ db.stats() / db.counters()                        what the analysis did
 **QL1. An in-house memo, not salsa.** The memo is a table of results keyed by fingerprints, in two places:
 `carrot_sema::CheckCache` for checked bodies (it shares the checker's private state), and `carrot_query::Db` for
 parsing and for the pipeline around the checker. Salsa and its relatives want `Send + Sync` values in their storage;
-`carrot_tir::Program` and the checker's registries are `Rc`/`RefCell` graphs, and the compiler holds no lock anywhere
+`carrot_tir::Program` and the checker's registries are `Rc`/`RefCell` graphs, and type checking runs on one thread
 today. Making them thread-safe would be a change to every stage for a cache that is used from one thread at a time,
 and the repository takes no new external dependency without a decision. The memo is therefore a plain table with a
 128-bit fingerprint per key, and it is enough: the questions are few, the keys are small, and the answers are what
@@ -60,6 +60,13 @@ is the return-origin summary of a function it calls, because a changed body chan
   summaries settle in);
 - a body keeps its return-origin, move, and borrow results when every function it calls ended with the summary it
   had before, and is checked again otherwise.
+
+The checks run on several threads: each phase checks independent bodies, up to `-j` of them at once (then `CARROT_JOBS`,
+then the machine's parallelism, up to 8), and puts the results together in body order, so diagnostics, inferred origins,
+and libraries are the same for any number of threads. The return-origin fixpoint summarizes together only functions that do not
+call each other, and in later passes only functions with a callee whose summary changed; each pass still finds what
+going through the functions one by one finds, which the replay needs. `crates/carrot_query/tests/parallel.rs` compares
+1, 2, and 8 threads.
 
 The kept results hold spans, which move with the text as the body cache's do; an edit that touches one drops it. A
 program checked without the body cache (one with syntax errors, or with `Options::no_cache`) is checked in

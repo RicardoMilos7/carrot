@@ -141,6 +141,7 @@ version = "0.12.0"
 dependencies = [
  "carrot_bindgen",
  "carrot_codegen",
+ "carrot_ctlib",
  "carrot_dap",
  "carrot_diag",
  "carrot_doc",

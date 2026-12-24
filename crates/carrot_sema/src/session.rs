@@ -309,6 +309,8 @@ pub(crate) struct Sema<'t> {
     pub(crate) library: bool,
     /// The functions whose bodies did not check in the last pass of a library round: they are not frozen.
     pub(crate) library_failed: Vec<usize>,
+    /// The package an [`crate::EntryMode::Library`] check is of: the program's round takes every function of it.
+    pub(crate) built_library: Option<usize>,
     /// The keys of the checked libraries this run starts from, in the order of their chain (the first packages).
     pub(crate) library_keys: Vec<String>,
     /// How many constants those libraries declare.
@@ -639,6 +641,7 @@ impl<'t> Sema<'t> {
             start: Start::default(),
             library: false,
             library_failed: Vec::new(),
+            built_library: None,
             library_keys: Vec::new(),
             library_consts: 0,
             bundled_consts: 0,

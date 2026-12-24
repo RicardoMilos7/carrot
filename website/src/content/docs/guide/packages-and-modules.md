@@ -186,8 +186,9 @@ adds it, and a bare `Client` gets "import http.Client", which adds `use http.Cli
 
 ## Libraries
 
-A library package has `src/lib.ct` and no `src/main.ct`. By default it has no build output: other Carrot packages
-compile its source into their own programs. To build an artifact that programs in other languages can link, set the
+A library package has `src/lib.ct` and no `src/main.ct`. `carrot build` checks and compiles it and
+writes `NAME.ctlib`, the compiled Carrot library. Programs that depend on the package reuse the compiled code from the
+compiler's cache; they still name the package's source in `carrot.toml`, not the `.ctlib`. To build an artifact that programs in other languages can link, set the
 `[lib]` table in `carrot.toml`:
 
 ```toml

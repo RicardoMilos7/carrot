@@ -12,6 +12,7 @@
 *.pdb
 *.ilk
 *.lib
+*.ctlib
 *.ll
 !crates/carrot_codegen/src/taskrt/*.ll
 !crates/carrot_codegen/src/profrt/*.ll

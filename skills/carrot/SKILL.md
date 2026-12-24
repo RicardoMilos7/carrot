@@ -242,7 +242,7 @@ Run commands against a single `.ct` file or a package directory (`.`, containing
 `carrot.toml`):
 
 - **Fast feedback:** `carrot check .` (type-check + memory-check, no codegen;
-  add `--tests` to check `test` blocks too)
+  add `--tests` to check a program's `test` blocks too; a library's always are)
 - **Build & run:** `carrot run .` / `carrot build .` (`--release`, `-o <out>`)
 - **Test & bench:** `carrot test .` (leaks fail tests automatically),
   `carrot test . <filter>`, `carrot bench .`. Use `carrot test . --max-heap-allocs 0` to enforce

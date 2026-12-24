@@ -402,7 +402,7 @@ fn check_target_list(
                     }
                 }
             }
-            if targets.is_empty() && crate::library::dir_is_library(target) {
+            if targets.is_empty() && crate::library::dir_is_any_library(target) {
                 targets.push(CheckTarget {
                     label: "lib".to_string(),
                     dir: target.to_path_buf(),
@@ -449,6 +449,12 @@ fn check_one(target: &Path, label: &Path, args: &CheckArgs, options: &CompileOpt
     check_one_bin(target, label, args, options, started, None)
 }
 
+/// The options `target` is checked with: a library has no `main`, so it is checked as `--tests` does (CK5).
+fn for_target<'a>(target: &Path, options: &CompileOptions<'a>, bin: Option<&str>) -> CompileOptions<'a> {
+    let library = bin.is_none() && options.mode == EntryMode::Build && crate::library::dir_is_any_library(target);
+    CompileOptions { mode: if library { EntryMode::Test } else { options.mode }, ..options.clone() }
+}
+
 /// [`check_one`] for one binary target of a package (`--bin`/`--bins`/`--all-targets`, BT11).
 fn check_one_bin(
     target: &Path,
@@ -458,6 +464,7 @@ fn check_one_bin(
     started: Instant,
     bin: Option<&str>,
 ) -> ExitCode {
+    let options = &for_target(target, options, bin);
     // Resolve the CLI profile/target first. Keep lockfile resolution and its diagnostics in this
     // process; a refused/dead daemon must not repeat downloads, warnings or manifest updates.
     let supports_resident = crate::daemon::enabled()
@@ -542,10 +549,10 @@ fn check_one_bin(
 }
 
 /// Whether a member has something a plain check can check: an entry point (`src/main.ct`, `src/bin/*.ct`, `[[bin]]`)
-/// or a static or shared `[lib]`, the members `carrot build` builds (WS9). A manifest that cannot be read counts, so
+/// or a library, the members `carrot build` builds (WS9). A manifest that cannot be read counts, so
 /// loading the member reports why.
 fn has_entry(dir: &Path) -> bool {
-    crate::package_bin_targets(dir).map_or(true, |bins| !bins.is_empty()) || crate::library::dir_is_library(dir)
+    crate::package_bin_targets(dir).map_or(true, |bins| !bins.is_empty()) || crate::library::dir_is_any_library(dir)
 }
 
 /// Checks the selected members of a workspace in one run (CK14): each member's front end runs in workspace order, and
@@ -570,16 +577,16 @@ fn check_members(
             entries.push(member);
         } else if named.contains(&member.name) {
             eprintln!(
-                "error: `{}` has no src/main.ct to check, and `-p` names it; `--tests` checks a library",
+                "error: `{}` has no program or library to check, and `-p` names it; `--tests` checks its modules",
                 member.name
             );
             return ExitCode::from(1);
         } else if notes {
-            eprintln!("note: skipped {}: it has no src/main.ct (`--tests` checks it)", member.name);
+            eprintln!("note: skipped {}: it has no program or library (`--tests` checks its modules)", member.name);
         }
     }
     let [first, rest @ ..] = entries.as_slice() else {
-        eprintln!("error: no selected package has a src/main.ct to check; `--tests` checks a library");
+        eprintln!("error: no selected package has a program or library to check; `--tests` checks their modules");
         return ExitCode::from(1);
     };
     if rest.is_empty() {
@@ -599,7 +606,7 @@ fn check_members(
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
     for member in &entries {
         // A member that cannot be loaded has printed its error already.
-        let Ok(front) = front_end(&member.dir, options, &SourceOverrides::new()) else {
+        let Ok(front) = front_end(&member.dir, &for_target(&member.dir, options, None), &SourceOverrides::new()) else {
             unloaded = true;
             continue;
         };

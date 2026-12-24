@@ -1,4 +1,4 @@
-// A library: a plain check skips it, `--tests` checks it and its `test` block. The mistake in `double` is reached
+// A library: a check includes its `test` block, with or without `--tests`. The mistake in `double` is reached
 // from `app` too, and a workspace check reports it once.
 
 fn double(n: i32): i32 {

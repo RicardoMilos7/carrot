@@ -1,4 +1,4 @@
-// A library package: no `src/main.ct`. `carrot check` needs `--tests`; the tests are checked too.
+// A library package: no `src/main.ct`. `carrot check` accepts it, and checks its tests with or without `--tests`.
 
 fn add(a: i32, b: i32): i32 {
     a + b

@@ -472,7 +472,7 @@ fn serve_stream(state: &mut Resident, input: &mut impl BufRead, output: &mut imp
 #[cfg(any(unix, windows))]
 fn cli_request(base: Json, target: &Path, options: &crate::CompileOptions) -> Json {
     let render = crate::render_options(options.diagnostics, std::io::IsTerminal::is_terminal(&std::io::stderr()));
-    let tests = options.mode == EntryMode::Test || crate::library::dir_is_library(target);
+    let tests = options.mode == EntryMode::Test || crate::library::dir_is_any_library(target);
     let mut req = base
         .with("path", package::source_path_text(target))
         .with("mode", if tests { "test" } else { "check" })

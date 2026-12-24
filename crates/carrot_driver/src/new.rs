@@ -69,11 +69,11 @@ impl Kind {
     }
 
     /// The `.gitignore`: the build output under `target/`, and for a program the executable `carrot build .` leaves
-    /// in the package directory (`name`, or `name.exe` on Windows). A library builds no executable.
+    /// in the package directory (`name`, or `name.exe` on Windows), for a library its `name.ctlib`.
     fn gitignore(self, name: &str) -> String {
         match self {
             Kind::Bin => format!("/target/\n/{name}\n/{name}.exe\n"),
-            Kind::Lib => "/target/\n".to_string(),
+            Kind::Lib => format!("/target/\n/{name}.ctlib\n"),
             Kind::Radish => format!("/target/\n/dist/\n/{name}\n/{name}.exe\n"),
         }
     }
@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(create(&dir, Kind::Lib).unwrap(), "greet");
         assert_eq!(std::fs::read_to_string(dir.join("src/lib.ct")).unwrap(), LIB);
         assert!(!dir.join("src/main.ct").exists());
-        assert_eq!(std::fs::read_to_string(dir.join(".gitignore")).unwrap(), "/target/\n");
+        assert_eq!(std::fs::read_to_string(dir.join(".gitignore")).unwrap(), "/target/\n/greet.ctlib\n");
         assert!(dir.join("carrot.toml").is_file());
     }
 

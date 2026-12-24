@@ -210,8 +210,8 @@ fn check_workspace(_args: &List<String>): i32 {
             format("`build --workspace` failed: {}", head_text(err27(&everything).as_str(), 400)).as_str(),
         )
         checker.check(
-            err27(&everything).contains("note: skipped kit: it has no src/main.ct"),
-            format("no skip note for kit: {:?}", err27(&everything)).as_str(),
+            is_file(format("{}/target/carrot/debug/bin/kit.ctlib", ws).as_str()),
+            format("`--workspace` did not build the library kit: {:?}", err27(&everything)).as_str(),
         )
         checker.check(
             built27(ws.as_str(), "cli", "debug") && built27(ws.as_str(), "tool", "debug"),
@@ -219,16 +219,16 @@ fn check_workspace(_args: &List<String>): i32 {
         )
         checker.check(!built27(ws.as_str(), "kit", "debug"), "a library was built as an executable")
 
-        let missing_entry = carrot_in(
+        let library_member = carrot_in(
             &ws,
             &List<String>.from(["build".to_string(), ".".to_string(), "-p".to_string(), "kit".to_string()]),
         )
         checker.check(
-            missing_entry.code == Option.Some(1) && err27(&missing_entry).contains("`kit` has no src/main.ct to build"),
+            library_member.code == Option.Some(0),
             format(
                 "`build -p kit` of a library: exit {}, {:?}",
-                code27(missing_entry.code),
-                head_text(err27(&missing_entry).as_str(), 300),
+                code27(library_member.code),
+                head_text(err27(&library_member).as_str(), 300),
             ).as_str(),
         )
 

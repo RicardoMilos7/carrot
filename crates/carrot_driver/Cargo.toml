@@ -45,4 +45,5 @@ windows-sys = { version = "=0.60.2", features = [
 ] }
 
 [dev-dependencies]
+carrot_ctlib.workspace = true
 carrot_query.workspace = true

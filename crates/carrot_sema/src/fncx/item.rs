@@ -335,7 +335,10 @@ fn check_function_pass(
         sema.sources,
         f.name.name.clone(),
     );
-    if sema.mode == crate::EntryMode::Lint && !sema.test_functions.contains(&index) {
+    if sema.built_library == Some(globals.package_of(item.module)) {
+        // Only the tests of a library may call a helper, and the build does not check those.
+        cx.assertions = AssertionScope::Helper(None);
+    } else if sema.mode == crate::EntryMode::Lint && !sema.test_functions.contains(&index) {
         let entry = &globals.modules[sema.entry];
         cx.assertions = if !sema.test_functions.is_empty()
             && globals.modules[item.module].package == entry.package

@@ -55,7 +55,7 @@ impl Sema<'_> {
             self.collect_prelude(std_id, &std_modules);
         }
         self.add_prelude(std_id);
-        if self.mode.includes_tests() {
+        if self.mode.includes_tests() || self.built_library.is_some() {
             let func = |name: &str| match std_value(&self.globals, &std_modules, name) {
                 Some(Global::Func(f)) => Some(f),
                 _ => None,
@@ -312,6 +312,8 @@ impl Sema<'_> {
     /// assertions: every standard module but the one that declares them gets the test forms under the public names
     /// when it binds nothing by those names (`spec/test-runner.md`, "Tests in the standard library"). No `std` code
     /// outside a `test` item calls an assertion, and a normal build strips the tests, so this changes nothing else.
+    ///
+    /// The build of a library binds them too, for the helpers only its tests call ([`crate::fncx`] picks the form).
     fn install_test_assertions(&mut self, std_modules: &[usize]) {
         let Some(&std_module) = std_modules.first() else { return };
         for (public, hidden) in
@@ -319,7 +321,11 @@ impl Sema<'_> {
         {
             let Some(test_global) = std_value(&self.globals, std_modules, hidden) else { continue };
             let panicking = std_value(&self.globals, std_modules, public);
-            for module in self.start.module..self.globals.modules.len() {
+            for module in 0..self.globals.modules.len() {
+                // The library a build is of may have been declared by an earlier round; no other package of one was.
+                if module < self.start.module && self.built_library != Some(self.globals.modules[module].package) {
+                    continue;
+                }
                 if self.globals.modules[module].package == self.globals.modules[std_module].package {
                     let declares = self.globals.exported_value(module, hidden).is_some();
                     if !declares && !self.globals.modules[module].values.contains_key(public) {

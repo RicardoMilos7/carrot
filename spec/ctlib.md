@@ -114,6 +114,10 @@ declared when its round checked it; when a later package writes that annotation 
 and it is checked with that package (`tests/m21_reflect/value_query_packages`). The program's round checks only its own bodies and the instances it asks for: a frozen body is replayed,
 and the closures of frozen bodies the program does not reach are emptied, keeping their ids.
 
+`carrot build` of a library (`spec/library.md`, LB2) has a program round over an empty program
+(`EntryMode::Library`). That round takes every function of the library: what the library's round froze is replayed, and
+what it left out, generic bodies and bodies that did not check, is checked and reported.
+
 An impl block a later package gives an instance of a library's generic type (`spec/impls.md`) has its functions created
 when something names them, because the library's round ended before the impl was known
 (`tests/m21_reflect/impl_for_library_instances.ct`).
