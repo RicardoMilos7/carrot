@@ -144,6 +144,7 @@ pub(crate) fn load(key: &str) -> Option<StdConstCache> {
     let path = cache_path(key);
     let bytes = std::fs::read(&path).ok()?;
     let cached = decode_file(&bytes, key)?;
+    crate::library::mark_used(&path);
     *mem_cache().write().unwrap_or_else(|e| e.into_inner()) = Some((key.to_string(), cached.clone()));
     Some(cached)
 }
@@ -164,6 +165,7 @@ pub(crate) fn save(key: &str, cached: &StdConstCache) {
     if std::fs::write(&tmp, &bytes).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
         let _ = std::fs::remove_file(&tmp);
+        crate::library::prune(&path);
     }
 }
 

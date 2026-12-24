@@ -180,8 +180,10 @@ and a propagation with its error value. The stored body is unchanged.
 
 **The cache.** The files are in `<cache>/std/libraries`, where `<cache>` is the directory `spec/query.md` (QL11) gives:
 one for every package and program of the user. Runs at the same time may write the same file; each leaves a whole one. A
-library notes in its modification time, at most once a day, that it was used. When one is stored, the files of the same
-package and kind beyond the 16 used last are removed, unless they were used in the last day.
+library notes in its modification time, at most once every ten minutes, that it was used. When one is stored, the files
+of the same package and kind beyond the 4 used last are removed, unless they were used in the last hour: a build that
+is running may be about to link those. Every rebuilt compiler has keys of its own, so without this the cache of someone
+who works on the compiler grows by a full set of libraries with each build.
 
 ## Compiling a library once
 

@@ -267,7 +267,7 @@ which hold everything else, are kept in `libraries/` in the same places, under k
   otherwise in the directory `CARROT_STD_CACHE_DIR` names, when it is set (the conformance runner shares one among
   its tests), otherwise under `<cache_root>/std/<key16>.bstd`, where `<cache_root>` is `$CARROT_HOME/cache` when `CARROT_HOME` is
   set, else `$XDG_CACHE_HOME/carrot`, else `$HOME/.cache/carrot`. `CARROT_NO_STD_CACHE=1` disables reading and writing
-  the cache.
+  the cache. Storing a file removes the old ones by the rule of the library cache (`spec/ctlib.md`, "The cache").
 - **Integrity.** Every cache file carries a magic header, the full 32-byte key, and a SHA-256 digest of its payload.
   A corrupt, truncated, or mismatched file is ignored and rebuilt atomically (written to a temporary file and renamed).
   Spans are remapped to the current `FileId`, so diagnostics pointing into `std` render with the exact file and line.

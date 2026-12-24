@@ -144,31 +144,37 @@ pub fn open(package: &str, key: &str) -> Option<LibraryFile> {
     Some(file)
 }
 
-const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long after its last use a cache file is safe from [`prune`]: a build that is running may be about to link it.
+const IN_USE: Duration = Duration::from_secs(60 * 60);
 
-/// Notes that the cache file at `path` was used, in its modification time, at most once a day. [`prune`] reads it.
+/// How old the noted use of a file may get before it is noted again. Well under [`IN_USE`], which relies on it.
+const NOTED: Duration = Duration::from_secs(10 * 60);
+
+/// Notes that the cache file at `path` was used, in its modification time, at most once every ten minutes. [`prune`]
+/// reads it.
 pub fn mark_used(path: &Path) {
     if std_cache::toolchain_dir().is_some_and(|install| path.starts_with(install)) {
         return;
     }
     let age = std::fs::metadata(path).and_then(|meta| meta.modified()).ok().and_then(|time| time.elapsed().ok());
-    if age.is_some_and(|age| age > DAY)
+    if age.is_some_and(|age| age > NOTED)
         && let Ok(file) = std::fs::File::options().append(true).open(path)
     {
         let _ = file.set_modified(SystemTime::now());
     }
 }
 
-/// How many files of one package and kind the cache always keeps.
-const KEPT: usize = 16;
+/// How many files of one package and kind the cache always keeps: enough for debug and release builds by two compilers.
+/// Every rebuilt compiler has keys of its own, so a file it replaced is never read again.
+const KEPT: usize = 4;
 
-/// Removes the files like `stored`, of the same package and extension, that no build used for a day, except the
+/// Removes the files like `stored`, of the same package and extension, that no build used for an hour, except the
 /// [`KEPT`] used last. Another compiler, or another set of packages, would make them again.
-fn prune(stored: &Path) {
+pub(crate) fn prune(stored: &Path) {
     let kind = |path: &Path| {
         let (stem, extension) = path.file_name()?.to_str()?.rsplit_once('.')?;
-        // `std-<key>.ctlib` and `std-<key>.code`, but `std-<key>-<hash>.a`.
-        let hashes = if matches!(extension, "ctlib" | "code") { 1 } else { 2 };
+        // `std-<key>.ctlib`, `std-<key>.code`, and `std-<key>.bstd`, but `std-<key>-<hash>.a`.
+        let hashes = if matches!(extension, "ctlib" | "code" | "bstd") { 1 } else { 2 };
         Some((stem.rsplitn(hashes + 1, '-').nth(hashes)?.to_string(), extension.to_string()))
     };
     let Some(entries) = stored.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else { return };
@@ -182,7 +188,7 @@ fn prune(stored: &Path) {
         .collect();
     files.sort_by(|a, b| b.cmp(a));
     for (used, path) in files.into_iter().skip(KEPT) {
-        if used.elapsed().is_ok_and(|age| age > DAY) {
+        if used.elapsed().is_ok_and(|age| age > IN_USE) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -575,23 +581,37 @@ mod tests {
     fn the_cache_drops_old_files_and_keeps_the_ones_used_last() {
         let dir = std::env::temp_dir().join(format!("carrot-prune-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = |name: &str, days: u32| {
+        let file = |name: &str, minutes: u64| {
             let path = dir.join(name);
             std::fs::write(&path, "x").unwrap();
             let file = std::fs::File::options().append(true).open(&path).unwrap();
-            file.set_modified(SystemTime::now() - DAY * days).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(60 * minutes)).unwrap();
             path
         };
-        let old: Vec<PathBuf> = (0..20).map(|i| file(&format!("std-{i:02}.ctlib"), i + 2)).collect();
-        let other = file("json-00.ctlib", 90);
-        let code = file("std-00.code", 90);
-        mark_used(&old[19]);
+        let old: Vec<PathBuf> = (0..8).map(|i| file(&format!("std-{i:02}.ctlib"), 61 + i)).collect();
+        let other = file("json-00.ctlib", 9000);
+        let code = file("std-00.code", 9000);
+        mark_used(&old[7]);
         store(&dir.join("std-new.ctlib"), |staged| std::fs::write(staged, "x").map_err(|e| e.to_string())).unwrap();
 
-        let left: Vec<usize> = (0..20).filter(|&i| old[i].is_file()).collect();
-        let expected: Vec<usize> = (0..14).chain([19]).collect();
-        assert_eq!(left, expected, "the new file, the one just used, and the 14 used last before them");
+        let left: Vec<usize> = (0..8).filter(|&i| old[i].is_file()).collect();
+        assert_eq!(left, [0, 1, 7], "with the new file: the one just used, and the two used last before them");
         assert!(other.is_file() && code.is_file(), "other packages and kinds are not counted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cache_keeps_every_file_a_running_build_may_use() {
+        let dir = std::env::temp_dir().join(format!("carrot-prune-recent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recent: Vec<PathBuf> = (0..8).map(|i| dir.join(format!("std-{i:02}.bstd"))).collect();
+        for (path, minutes) in recent.iter().zip(50..) {
+            std::fs::write(path, "x").unwrap();
+            let file = std::fs::File::options().append(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(60 * minutes)).unwrap();
+        }
+        prune(&recent[0]);
+        assert!(recent.iter().all(|path| path.is_file()), "all were used in the last hour");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
