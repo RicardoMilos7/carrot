@@ -1,0 +1,579 @@
+//! Small controls whose value stays in the application: buttons, check boxes, switches, radio groups and sliders.
+
+priv use text.Line
+
+priv use buffer.{Buffer, width}
+priv use events.{Input, KeyCode, MouseButton, MouseKind}
+priv use interaction.Outcome
+priv use layout.{Alignment, Rect}
+priv use style.Style
+priv use theme.Theme
+priv use widget.{Widget, WidgetRef}
+
+/// Whether an input activates the control drawn in `area`: Enter, Space or a left click inside it.
+fn is_activation(input: &Input, area: Rect): bool {
+    match *input {
+        Input.Key(key) => key.modifiers.is_empty() && (key.code == KeyCode.Enter || key.code == KeyCode.Char(' ')),
+        Input.Mouse(mouse) => mouse.kind == MouseKind.Press(MouseButton.Left) && area.contains(mouse.position()),
+        _ => false,
+    }
+}
+
+/// How a control looks: resting, focused or unavailable.
+enum ControlState : Copy, Clone, Eq, Debug {
+    Normal,
+    Focused,
+    Disabled,
+}
+
+ControlState {
+    fn focused(focused: bool): ControlState {
+        if focused {
+            ControlState.Focused
+        } else {
+            ControlState.Normal
+        }
+    }
+
+    priv fn style(self, theme: &Theme): Style {
+        match self {
+            ControlState.Normal => theme.base,
+            ControlState.Focused => theme.base.patch(theme.accent),
+            ControlState.Disabled => theme.base.patch(theme.disabled),
+        }
+    }
+}
+
+/// A push button. Use `is_activation` with the same area to react to it.
+struct Button {
+    priv label: Line,
+    priv state: ControlState,
+    priv theme: Theme,
+}
+
+Button {
+    fn new(label: str): Button {
+        Button { label: Line.raw(label), state: ControlState.Normal, theme: Theme.dark() }
+    }
+    fn state(self, state: ControlState): Button {
+        Button { state, ..self }
+    }
+    fn theme(self, theme: Theme): Button {
+        Button { theme, ..self }
+    }
+
+    /// Columns of the label with its brackets.
+    fn width(&self): usize {
+        self.label.width() + 4
+    }
+}
+
+Button : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area)
+        if area.is_empty() {
+            return
+        }
+        let style = match self.state {
+            ControlState.Focused => self.theme.base.patch(self.theme.selection),
+            _ => self.state.style(&self.theme),
+        }
+        buf.set_style(area, style)
+        // The brackets keep the button visible without color.
+        let row = Rect.new(area.x, area.y + (area.height - 1) / 2, area.width, 1)
+        buf.set_string(row.x, row.y, "[", style)
+        if row.width > 1 {
+            buf.set_string(row.right() - 1, row.y, "]", style)
+        }
+        self.label.draw(row.inner(2, 0), buf, style, Alignment.Center)
+    }
+}
+
+Button : Widget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_ref(area, buf)
+    }
+}
+
+priv enum ToggleKind : Copy, Eq {
+    Check,
+    Switch,
+}
+
+/// A labeled on or off value, drawn as a check box or as a switch.
+struct Toggle {
+    priv label: Line,
+    priv on: Option<bool>,
+    priv kind: ToggleKind,
+    priv state: ControlState,
+    priv theme: Theme,
+}
+
+Toggle {
+    /// `[x] label`
+    fn checkbox(label: str, on: bool): Toggle {
+        Toggle {
+            label: Line.raw(label),
+            on: Option.Some(on),
+            kind: ToggleKind.Check,
+            state: ControlState.Normal,
+            theme: Theme.dark(),
+        }
+    }
+
+    /// `[-] label`, for a group in which only some children are on.
+    fn mixed(label: str): Toggle {
+        Toggle { on: Option.None, ..Toggle.checkbox(label, false) }
+    }
+
+    /// `(  ●) label`
+    fn switch(label: str, on: bool): Toggle {
+        Toggle { kind: ToggleKind.Switch, ..Toggle.checkbox(label, on) }
+    }
+    fn state(self, state: ControlState): Toggle {
+        Toggle { state, ..self }
+    }
+    fn theme(self, theme: Theme): Toggle {
+        Toggle { theme, ..self }
+    }
+}
+
+Toggle : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area)
+        if area.is_empty() {
+            return
+        }
+        let style = self.state.style(&self.theme)
+        let on = self.on orelse false
+        let mark = if self.kind == ToggleKind.Switch {
+            if on {
+                "(  ●) "
+            } else {
+                "(●  ) "
+            }
+        } else if self.on.is_none() {
+            "[-] "
+        } else if on {
+            "[x] "
+        } else {
+            "[ ] "
+        }
+        let ink = if on && self.state == ControlState.Normal { style.patch(self.theme.success) } else { style }
+        let used = buf.put(area.x, area.y, mark, area.width, ink)
+        self.label.draw(Rect.new(area.x + used, area.y, area.width - used, 1), buf, style, Alignment.Left)
+    }
+}
+
+Toggle : Widget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_ref(area, buf)
+    }
+}
+
+/// One choice out of several, on one row per option or on a single row.
+struct RadioGroup {
+    priv options: List<Line>,
+    priv selected: Option<usize>,
+    priv horizontal: bool,
+    priv state: ControlState,
+    priv theme: Theme,
+}
+
+RadioGroup {
+    fn new(options: List<Line>, selected: Option<usize>): RadioGroup {
+        RadioGroup { options, selected, horizontal: false, state: ControlState.Normal, theme: Theme.dark() }
+    }
+    fn horizontal(self, horizontal: bool = true): RadioGroup {
+        RadioGroup { horizontal, ..self }
+    }
+    fn state(self, state: ControlState): RadioGroup {
+        RadioGroup { state, ..self }
+    }
+    fn theme(self, theme: Theme): RadioGroup {
+        RadioGroup { theme, ..self }
+    }
+
+    /// Where an option is drawn inside `area`. Empty when it does not fit.
+    fn option_area(&self, area: Rect, index: usize): Rect {
+        if index >= self.options.len() {
+            return Rect.new(area.x, area.y, 0, 0)
+        }
+        if !self.horizontal {
+            return Rect.new(area.x, area.y.saturating_add(index), area.width, 1).intersection(area)
+        }
+        let mut x = area.x
+        for i in 0..index {
+            x = x.saturating_add(self.options[i].width() + 6)
+        }
+        Rect.new(x, area.y, self.options[index].width() + 4, 1).intersection(area)
+    }
+
+    /// Move `selected` with the arrows, Home and End, or by clicking an option.
+    fn handle(&self, input: &Input, area: Rect, selected: &mut Option<usize>): Outcome {
+        let count = self.options.len()
+        if count == 0 {
+            return Outcome.Ignored
+        }
+        if let Option.Some(mouse) = input.mouse() {
+            if mouse.kind == MouseKind.Press(MouseButton.Left) {
+                for i in 0..count {
+                    if self.option_area(area, i).contains(mouse.position()) {
+                        return choose(selected, i)
+                    }
+                }
+            }
+            return Outcome.Ignored
+        }
+        let key = input.key() orelse return Outcome.Ignored
+        let current = *selected
+        let next: usize = match key.code {
+            KeyCode.Down | KeyCode.Right => match current {
+                Option.Some(at) => (at + 1) % count,
+                Option.None => 0,
+            }
+            KeyCode.Up | KeyCode.Left => (current orelse 0).checked_sub(1) orelse count - 1,
+            KeyCode.Home => 0,
+            KeyCode.End => count - 1,
+            _ => return Outcome.Ignored,
+        }
+        choose(selected, next)
+    }
+}
+
+priv fn choose(selected: &mut Option<usize>, index: usize): Outcome {
+    if *selected == Option.Some(index) {
+        return Outcome.Handled
+    }
+    *selected = Option.Some(index)
+    Outcome.Changed
+}
+
+RadioGroup : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area)
+        for i in 0..self.options.len() {
+            let row = self.option_area(area, i)
+            if row.is_empty() {
+                break
+            }
+            let on = self.selected == Option.Some(i)
+            let state = if on || self.state == ControlState.Disabled { self.state } else { ControlState.Normal }
+            let style = state.style(&self.theme)
+            let used = buf.put(row.x, row.y, if on { "(•) " } else { "( ) " }, row.width, style)
+            self.options[i].draw(Rect.new(row.x + used, row.y, row.width - used, 1), buf, style, Alignment.Left)
+        }
+    }
+}
+
+RadioGroup : Widget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_ref(area, buf)
+    }
+}
+
+/// A number between two bounds, moved in steps by the arrows or with the mouse.
+struct Slider : Copy, Clone {
+    priv low: f64,
+    priv high: f64,
+    priv step: f64,
+    priv value: f64,
+    priv state: ControlState,
+    priv theme: Theme,
+}
+
+Slider {
+    /// Bounds in the wrong order are swapped, and the value is clamped to them.
+    fn new(low: f64, high: f64, value: f64): Slider {
+        let (low, high) = if low <= high { (low, high) } else { (high, low) }
+        Slider {
+            low,
+            high,
+            step: (high - low) / 100.0,
+            value: bounded(value, low, high),
+            state: ControlState.Normal,
+            theme: Theme.dark(),
+        }
+    }
+    fn step(self, step: f64): Slider {
+        Slider { step, ..self }
+    }
+    fn state(self, state: ControlState): Slider {
+        Slider { state, ..self }
+    }
+    fn theme(self, theme: Theme): Slider {
+        Slider { theme, ..self }
+    }
+
+    /// Change `value`. The arrows move one step, Page Up and Page Down ten, and Home and End go to the bounds.
+    fn handle(self, input: &Input, area: Rect, value: &mut f64): Outcome {
+        let next = match *input {
+            Input.Key(key) => match key.code {
+                KeyCode.Right | KeyCode.Up => *value + self.step,
+                KeyCode.Left | KeyCode.Down => *value - self.step,
+                KeyCode.PageUp => *value + self.step * 10.0,
+                KeyCode.PageDown => *value - self.step * 10.0,
+                KeyCode.Home => self.low,
+                KeyCode.End => self.high,
+                _ => return Outcome.Ignored,
+            }
+            Input.Mouse(mouse) => match mouse.kind {
+                MouseKind.Press(MouseButton.Left) | MouseKind.Drag(MouseButton.Left) => {
+                    if area.is_empty() || (mouse.is_press() && !area.contains(mouse.position())) {
+                        return Outcome.Ignored
+                    }
+                    let cells = (area.width - 1).max(1) as f64
+                    let column = mouse.x.saturating_sub(area.x).min(area.width - 1) as f64
+                    let raw = (self.high - self.low) * column / cells
+                    let steps = if self.step > 0.0 { (raw / self.step + 0.5).floor() * self.step } else { raw }
+                    self.low + steps
+                }
+                _ => return Outcome.Ignored,
+            }
+            _ => return Outcome.Ignored,
+        }
+        let next = bounded(next, self.low, self.high)
+        if next == *value {
+            return Outcome.Handled
+        }
+        *value = next
+        Outcome.Changed
+    }
+}
+
+priv fn bounded(value: f64, low: f64, high: f64): f64 {
+    // NaN fails both comparisons and becomes the lower bound.
+    if value >= high {
+        high
+    } else if value > low {
+        value
+    } else {
+        low
+    }
+}
+
+Slider : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area)
+        if area.is_empty() {
+            return
+        }
+        let share = if self.high > self.low { (self.value - self.low) / (self.high - self.low) } else { 0.0 }
+        let knob = (share * (area.width - 1) as f64 + 0.5) as usize
+        let style = self.state.style(&self.theme)
+        for i in 0..area.width {
+            let (symbol, ink) = if i == knob {
+                ("●", style)
+            } else if i < knob {
+                ("━", style)
+            } else {
+                ("─", self.theme.base.patch(self.theme.muted))
+            }
+            buf.set_string(area.x + i, area.y, symbol, ink)
+        }
+    }
+}
+
+Slider : Widget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_ref(area, buf)
+    }
+}
+
+/// A horizontal or vertical rule with an optional label.
+struct Divider {
+    priv label: Line,
+    priv align: Alignment,
+    priv vertical: bool,
+    priv appearance: Style,
+}
+
+Divider {
+    fn horizontal(): Divider {
+        Divider {
+            label: Line.raw(""),
+            align: Alignment.Left,
+            vertical: false,
+            appearance: Theme.dark().border,
+        }
+    }
+    fn vertical(): Divider {
+        Divider { vertical: true, ..Divider.horizontal() }
+    }
+
+    /// Text on a horizontal rule.
+    fn label(self, text: str): Divider {
+        Divider { label: Line.raw(text), ..self }
+    }
+    fn alignment(self, align: Alignment): Divider {
+        Divider { align, ..self }
+    }
+    fn style(self, appearance: Style): Divider {
+        Divider { appearance, ..self }
+    }
+}
+
+Divider : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area)
+        if area.is_empty() {
+            return
+        }
+        if self.vertical {
+            for y in area.y..area.bottom() {
+                buf.set_string(area.x, y, "│", self.appearance)
+            }
+            return
+        }
+        for x in area.x..area.right() {
+            buf.set_string(x, area.y, "─", self.appearance)
+        }
+        let columns = self.label.width()
+        if columns == 0 || area.width < 5 {
+            return
+        }
+        // Keep one rule cell and one space on each side of the label.
+        let shown = columns.min(area.width - 4)
+        let slack = area.width - 4 - shown
+        let indent: usize = match self.align {
+            Alignment.Left => 0,
+            Alignment.Center => slack / 2,
+            Alignment.Right => slack,
+        }
+        let left = area.x + 1 + indent
+        buf.set_string(left, area.y, " ", self.appearance)
+        self.label.draw(Rect.new(left + 1, area.y, shown, 1), buf, self.appearance, Alignment.Left)
+        buf.set_string(left + 1 + shown, area.y, " ", self.appearance)
+    }
+}
+
+Divider : Widget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_ref(area, buf)
+    }
+}
+
+/// A row of shortcuts and what they do. Hints that do not fit whole are left out, so put the important ones first.
+struct KeyHints {
+    priv hints: List<(String, String)>,
+    priv theme: Theme,
+}
+
+KeyHints {
+    /// Pass `keymap.hints()` or your own pairs.
+    fn new(hints: List<(String, String)>): KeyHints {
+        KeyHints { hints, theme: Theme.dark() }
+    }
+    fn theme(self, theme: Theme): KeyHints {
+        KeyHints { theme, ..self }
+    }
+}
+
+KeyHints : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area)
+        if area.is_empty() {
+            return
+        }
+        let mut x = area.x
+        for (keys, help) in self.hints.iter() {
+            let gap: usize = if x == area.x { 0 } else { 2 }
+            let needed = gap + width(keys) + 1 + width(help)
+            if needed > area.right() - x {
+                break
+            }
+            x += gap
+            x += buf.put(x, area.y, keys, area.right() - x, self.theme.base.patch(self.theme.accent))
+            x += 1
+            x += buf.put(x, area.y, help, area.right() - x, self.theme.base.patch(self.theme.muted))
+        }
+    }
+}
+
+KeyHints : Widget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_ref(area, buf)
+    }
+}
+
+priv use events.{Modifiers, Mouse}
+priv use interaction.{KeyMap, key_script}
+
+priv fn drawn<W: Widget>(item: W, columns: usize, rows: usize): String {
+    let area = Rect.new(0, 0, columns, rows)
+    let mut buf = Buffer.empty(area)
+    item.render(area, &mut buf)
+    buf.plain()
+}
+
+priv fn click(x: usize, y: usize): Input {
+    Input.Mouse(Mouse { kind: MouseKind.Press(MouseButton.Left), x, y, modifiers: Modifiers.none() })
+}
+
+test "buttons, check boxes and switches stay readable without color" {
+    assert_eq(drawn(Button.new("Save"), 8, 1).as_str(), "[ Save ]")?
+    assert_eq(drawn(Button.new("Save"), 4, 3).as_str(), "    \n[  ]\n    ")?
+    assert_eq(Button.new("界").width(), 6)?
+    assert_eq(drawn(Toggle.checkbox("Wrap", true), 9, 1).as_str(), "[x] Wrap ")?
+    assert_eq(drawn(Toggle.mixed("All"), 7, 1).as_str(), "[-] All")?
+    assert_eq(drawn(Toggle.switch("On", false), 9, 1).as_str(), "(●  ) On ")?
+    assert_eq(drawn(Toggle.checkbox("x", false), 2, 1).as_str(), "[ ")?
+}
+
+test "activation takes Enter, Space and a click inside the control" {
+    let area = Rect.new(2, 2, 4, 1)
+    let keys = key_script("enter space x ctrl+space").unwrap()
+    assert(is_activation(&keys[0], area))?
+    assert(is_activation(&keys[1], area))?
+    assert(!is_activation(&keys[2], area))?
+    assert(!is_activation(&keys[3], area))?
+    assert(is_activation(&click(5, 2), area))?
+    assert(!is_activation(&click(6, 2), area))?
+}
+
+test "radio groups wrap around and accept clicks in both directions" {
+    let options = List.from([Line.raw("One"), Line.raw("Two"), Line.raw("Three")])
+    let group = RadioGroup.new(options.clone(), Option.Some(1))
+    let area = Rect.new(0, 0, 9, 3)
+    let mut picked: Option<usize> = Option.None
+    let keys = key_script("down up up x").unwrap()
+    assert_eq(group.handle(&keys[0], area, &mut picked), Outcome.Changed)?
+    assert_eq(picked, Option.Some(0))?
+    assert_eq(group.handle(&keys[1], area, &mut picked), Outcome.Changed)?
+    assert_eq(picked, Option.Some(2))?
+    assert_eq(group.handle(&keys[3], area, &mut picked), Outcome.Ignored)?
+    assert_eq(group.handle(&click(1, 1), area, &mut picked), Outcome.Changed)?
+    assert_eq(group.handle(&click(1, 1), area, &mut picked), Outcome.Handled)?
+    assert_eq(drawn(group, 9, 3).as_str(), "( ) One  \n(•) Two  \n( ) Three")?
+    let row = RadioGroup.new(options, Option.None).horizontal()
+    let area = Rect.new(0, 0, 20, 1)
+    assert_eq(row.handle(&click(9, 0), area, &mut picked), Outcome.Handled)?
+    assert_eq(row.handle(&click(8, 0), area, &mut picked), Outcome.Ignored)?
+    assert_eq(drawn(row, 20, 1).as_str(), "( ) One  ( ) Two  ( ")?
+}
+
+test "sliders step, clamp and follow the mouse" {
+    let slider = Slider.new(10.0, 0.0, 5.0).step(0.5)
+    let area = Rect.new(0, 0, 11, 1)
+    assert_eq(drawn(slider, 11, 1).as_str(), "━━━━━●─────")?
+    let mut value = 5.0
+    let keys = key_script("right pageup pageup left home left").unwrap()
+    assert_eq(slider.handle(&keys[0], area, &mut value), Outcome.Changed)?
+    assert(value == 5.5)?
+    let _ = slider.handle(&keys[1], area, &mut value)
+    assert(value == 10.0)?
+    assert_eq(slider.handle(&keys[2], area, &mut value), Outcome.Handled)?
+    assert_eq(slider.handle(&click(3, 0), area, &mut value), Outcome.Changed)?
+    assert(value == 3.0)?
+    assert_eq(slider.handle(&click(3, 1), area, &mut value), Outcome.Ignored)?
+    assert_eq(drawn(Slider.new(1.0, 1.0, f64.NAN), 2, 1).as_str(), "●─")?
+}
+
+test "dividers place labels and hints drop what does not fit" {
+    assert_eq(drawn(Divider.horizontal().label("A").alignment(Alignment.Center), 9, 1).as_str(), "─── A ───")?
+    assert_eq(drawn(Divider.horizontal().label("long"), 6, 1).as_str(), "─ lo ─")?
+    assert_eq(drawn(Divider.horizontal().label("long"), 4, 1).as_str(), "────")?
+    assert_eq(drawn(Divider.vertical(), 1, 2).as_str(), "│\n│")?
+    let map = KeyMap<i32>.new().bind("ctrl+s", 1, "save").bind("q", 2, "quit").bind("x", 3, "cut")
+    assert_eq(drawn(KeyHints.new(map.hints()), 20, 1).as_str(), "Ctrl+S save  q quit ")?
+}

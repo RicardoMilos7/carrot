@@ -328,9 +328,16 @@ Block {
         buf.set_style(area, self.appearance)
         let style = self.appearance.patch(self.border_appearance)
 
-        let [top_side, bottom_side, left_side, right_side, top_left, top_right, bottom_left, bottom_right] = self
-            .glyphs
-            .views()
+        let [
+            top_side,
+            bottom_side,
+            left_side,
+            right_side,
+            top_left,
+            top_right,
+            bottom_left,
+            bottom_right,
+        ] = self.glyphs.views()
         let right = area.right() - 1
         let bottom = area.bottom() - 1
         let vertical_start = area.y + self.sides.top as usize
@@ -965,7 +972,7 @@ ListView : Widget {
 }
 
 /// A row of rich cells, sized to the tallest cell by default.
-struct Row {
+struct Row : Clone {
     priv cells: List<Text>,
     priv rows: usize,
     priv above: usize,

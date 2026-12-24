@@ -1,0 +1,315 @@
+//! An optional application loop, and a harness that drives the same application without a terminal.
+
+use std.channel.{Channel, TryRecv}
+use std.time.Duration
+priv use buffer.{Buffer, width}
+priv use events.{Event, EventSender, Events, Input, Modifiers, Mouse, MouseButton, MouseKind}
+priv use frame.{Frame, Terminal}
+priv use interaction.key_script
+priv use layout.{Position, Rect}
+priv use terminal.{Session, TerminalError, TerminalSize}
+priv use theme.ColorLevel
+
+/// What the loop does after an update.
+enum Flow : Copy, Clone, Eq, Debug {
+    /// Something visible changed. Several changes in a row are drawn once.
+    Draw,
+    /// Nothing visible changed.
+    Wait,
+    /// Leave the application and restore the terminal.
+    Quit,
+}
+
+/// An application: state that changes with events, and a view of that state.
+interface App {
+    /// What tasks of the application send back to it.
+    type Message: Send
+
+    /// Runs once before the first draw. Keep the sender to start tasks that report their results.
+    fn start(&mut self, _sender: EventSender<Self.Message>) {}
+
+    fn update(&mut self, event: Event<Self.Message>): Flow
+    fn view(&mut self, frame: &mut Frame)
+}
+
+// Draw at least once per this many events, so a fast producer cannot freeze the screen.
+const BATCH: usize = 64
+
+/// Run an application on the terminal until an update returns `Flow.Quit`.
+///
+/// Waiting events are applied together and drawn once. A resize always draws. Colors that the terminal cannot show are
+/// replaced with the nearest ones it can. The terminal is restored on return, also after an error.
+fn run_app<A: App>(app: &mut A, tick: Option<Duration> = Option.None): Result<(), TerminalError> {
+    let events = Events<A.Message>.start(Session.open()?, tick)
+    let level = ColorLevel.detect()
+    app.start(events.sender())
+    let mut term = Terminal.new(0, 0)
+    let mut flow = Flow.Draw
+    loop {
+        if flow == Flow.Draw {
+            term.draw_on(events.session(), |frame: &mut Frame| {
+                app.view(&mut *frame)
+                frame.buffer.limit_colors(level)
+            })?
+            flow = Flow.Wait
+        }
+        let mut next = events.next()
+        for _ in 0..BATCH {
+            let event = next orelse break
+            if let Event.InputError(reason) = event {
+                return Result.Err(reason)
+            }
+            match step(&mut *app, event) {
+                Flow.Quit => return Result.Ok(()),
+                Flow.Draw => { flow = Flow.Draw }
+                Flow.Wait => {}
+            }
+            next = events.try_next()
+        }
+    }
+}
+
+priv fn step<A: App>(app: &mut A, event: Event<A.Message>): Flow {
+    let resized = match event {
+        Event.Resize(_) => true,
+        _ => false,
+    }
+    let flow = app.update(event)
+    if resized && flow == Flow.Wait {
+        Flow.Draw
+    } else {
+        flow
+    }
+}
+
+/// Runs an application in memory with scripted input, ticks and messages.
+///
+/// Every call draws when the application asks for it, so `screen` always shows what a user would see. Messages the
+/// application sends through its `EventSender` wait until `wait_message` applies them, so a test decides when the result
+/// of a task arrives.
+struct Harness<A: App> {
+    /// The application, for assertions about its state.
+    app: A,
+    priv term: Terminal,
+    priv queue: Channel<Event<A.Message>>,
+    priv running: bool,
+}
+
+Harness<A> {
+    /// Start the application and draw it once.
+    fn new(app: A, width: usize, height: usize): Harness<A> {
+        let queue = Channel<Event<A.Message>>.unbounded()
+        let mut harness = Harness { app, term: Terminal.new(width, height), queue, running: true }
+        harness.app.start(EventSender { queue: harness.queue.clone() })
+        harness.draw()
+        harness
+    }
+
+    priv fn draw(&mut self) {
+        let app = &mut self.app
+        let _ = self.term.draw(|frame: &mut Frame| { app.view(&mut *frame) })
+    }
+
+    /// Apply one event. Nothing happens after the application quits.
+    fn send(&mut self, event: Event<A.Message>) {
+        if !self.running {
+            return
+        }
+        match step(&mut self.app, event) {
+            Flow.Quit => { self.running = false }
+            Flow.Draw => self.draw(),
+            Flow.Wait => {}
+        }
+    }
+
+    /// Press keys written as in `key_script`, such as `"ctrl+a \"text\" enter"`. Panics on a script it cannot read.
+    fn press(&mut self, script: str) {
+        let inputs = key_script(script) orelse panic("unknown key in the script: {script}")
+        for input in inputs.into_iter() {
+            self.send(Event.Input(input))
+        }
+    }
+
+    fn paste(&mut self, text: str) {
+        self.send(Event.Input(Input.Paste(text.to_string())))
+    }
+
+    /// Press and release the left button.
+    fn click(&mut self, x: usize, y: usize) {
+        for kind in [MouseKind.Press(MouseButton.Left), MouseKind.Release(MouseButton.Left)] {
+            self.send(Event.Input(Input.Mouse(Mouse { kind, x, y, modifiers: Modifiers.none() })))
+        }
+    }
+
+    /// Click the first place that shows a text. Panics with the screen when there is none.
+    fn click_text(&mut self, text: str) {
+        let at = self.find(text) orelse panic("no {text:?} on the screen:\n{self.screen()}")
+        self.click(at.x, at.y)
+    }
+
+    fn message(&mut self, message: A.Message) {
+        self.send(Event.Message(message))
+    }
+
+    /// Wait for the next message sent through the application's `EventSender`, and apply it. Returns false after the
+    /// timeout.
+    fn wait_message(&mut self, timeout: Duration): bool {
+        if let TryRecv.Value(event) = self.queue.recv_timeout(timeout) {
+            self.send(event)
+            return true
+        }
+        false
+    }
+
+    fn tick(&mut self, count: usize = 1) {
+        for _ in 0..count {
+            self.send(Event.Tick)
+        }
+    }
+
+    fn resize(&mut self, width: usize, height: usize) {
+        self.term.resize(width, height)
+        self.send(Event.Resize(TerminalSize { width, height }))
+    }
+
+    /// Whether the application has not quit.
+    fn is_running(&self): bool {
+        self.running
+    }
+
+    /// How many frames were drawn.
+    fn frames(&self): usize {
+        self.term.frame_count()
+    }
+
+    /// The last frame, for assertions about styles.
+    fn buffer(&self): &Buffer {
+        self.term.current_buffer()
+    }
+
+    /// The last frame as text. Blanks at the ends of rows and empty rows at the bottom are left out.
+    fn screen(&self): String {
+        let plain = self.buffer().plain()
+        let mut out = String.new()
+        for line in plain.as_str().split("\n") {
+            out.push_str(line.trim_end())
+            out.push('\n')
+        }
+        out.as_str().trim_end().to_string()
+    }
+
+    /// The position of the first glyph of a text on one row.
+    fn find(&self, text: str): Option<Position> {
+        let plain = self.buffer().plain()
+        for (y, line) in plain.as_str().split("\n").enumerate() {
+            if let Option.Some(at) = line.find_str(text) {
+                return Option.Some(Position.new(width(line[0..at]), y))
+            }
+        }
+        Option.None
+    }
+}
+
+Harness<A> : Drop {
+    fn drop(&mut self) {
+        // Tasks that are still running learn that nobody listens.
+        self.queue.close()
+        while self.queue.recv().is_some() {}
+    }
+}
+
+priv use std.task.{JoinHandle, spawn}
+
+priv use controls.{Button, is_activation}
+priv use events.KeyCode
+priv use style.Style
+
+// A counter whose slow increment runs in a task.
+priv struct Counter {
+    count: i32,
+    waiting: bool,
+    sender: Option<EventSender<i32>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+priv fn counter(): Counter {
+    Counter { count: 0, waiting: false, sender: Option.None, worker: Option.None }
+}
+
+Counter : App {
+    type Message = i32
+
+    fn start(&mut self, sender: EventSender<i32>) {
+        let _ = sender.send(5)
+        self.sender = Option.Some(sender)
+    }
+
+    fn update(&mut self, event: Event<i32>): Flow {
+        match event {
+            Event.Input(input) => {
+                if is_activation(&input, Rect.new(0, 1, 7, 1)) {
+                    if let Option.Some(sender) = self.sender.clone() {
+                        self.waiting = true
+                        self.worker = Option.Some(spawn(|| {
+                                let _ = sender.send(10)
+                            }))
+                    }
+                    return Flow.Draw
+                }
+                if let Option.Some(key) = input.key() {
+                    if key.code == KeyCode.Escape {
+                        return Flow.Quit
+                    }
+                }
+                Flow.Wait
+            }
+            Event.Message(step) => {
+                self.count += step
+                self.waiting = false
+                Flow.Draw
+            }
+            _ => Flow.Wait,
+        }
+    }
+
+    fn view(&mut self, frame: &mut Frame) {
+        let note = if self.waiting { " …" } else { "" }
+        frame.buffer.set_string(0, 0, format("Count {self.count}{note}"), Style.new())
+        Button.new("Add").render(Rect.new(0, 1, 7, 1), &mut frame.buffer)
+    }
+}
+
+test "an application runs without a terminal" {
+    let mut harness = Harness.new(counter(), 12, 3)
+    assert_eq(harness.screen().as_str(), "Count 0\n[ Add ]")?
+    // The message sent while starting.
+    assert(harness.wait_message(Duration.from_secs(20)))?
+    assert_eq(harness.screen().as_str(), "Count 5\n[ Add ]")?
+    assert_eq(harness.frames(), 2)?
+    harness.press("x")
+    harness.tick(3)
+    assert_eq(harness.frames(), 2)?
+    harness.click_text("Add")
+    assert_eq(harness.find("…"), Option.Some(Position.new(8, 0)))?
+    assert(harness.wait_message(Duration.from_secs(20)))?
+    assert_eq(harness.app.count, 15)?
+    assert_eq(harness.find("Count 15"), Option.Some(Position.new(0, 0)))?
+    assert(harness.find("missing").is_none())?
+    let before = harness.frames()
+    harness.resize(5, 1)
+    assert_eq(harness.screen().as_str(), "Count")?
+    assert_eq(harness.frames(), before + 1)?
+    harness.message(1)
+    harness.press("esc")
+    assert(!harness.is_running())?
+    harness.message(1)
+    assert_eq(harness.app.count, 16)?
+    assert(!harness.wait_message(Duration.from_millis(1)))?
+}
+
+test "an application needs a terminal to run" {
+    let mut app = counter()
+    if Session.open().is_err() {
+        assert(run_app(&mut app).is_err())?
+    }
+}

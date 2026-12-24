@@ -166,7 +166,11 @@ priv const NAMED: [Color; 17] = [
 
 // An unset color shows the terminal default.
 priv fn shown(value: u32): u32 {
-    if value == UNSET { DEFAULT } else { value }
+    if value == UNSET {
+        DEFAULT
+    } else {
+        value
+    }
 }
 
 /// A composable foreground, background, and set of text attributes.

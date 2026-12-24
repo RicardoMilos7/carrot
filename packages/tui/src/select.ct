@@ -1,0 +1,630 @@
+//! Fuzzy matching, dropdowns with one or several choices, and suggestions for a text field.
+
+priv use buffer.{Buffer, width}
+priv use edit.{TextInput, TextState}
+priv use events.{Input, KeyCode, MouseButton, MouseKind}
+priv use interaction.Outcome
+priv use layout.{Rect}
+priv use theme.Theme
+priv use widget.{StatefulWidget, StatefulWidgetRef}
+priv use widgets.{Block, Clear, ListState, visible_offset}
+
+/// Match the characters of `query` in order, ignoring case. A higher score is a better match.
+///
+/// Matches at the start of a word and runs of consecutive characters score higher. An empty query matches everything.
+fn fuzzy_score(query: str, text: str): Option<usize> {
+    let mut wanted = query.chars()
+    let mut next = wanted.next()
+    let mut score: usize = 0
+    let mut run: usize = 0
+    let mut boundary = true
+    let mut skipped: usize = 0
+    for c in text.chars() {
+        let target = next orelse break
+        if c.to_lowercase() == target.to_lowercase() {
+            run += 1
+            score += 10 + run * 5 + if boundary { 15 } else { 0 }
+            next = wanted.next()
+        } else {
+            run = 0
+            skipped += 1
+        }
+        boundary = !c.is_alphanumeric()
+    }
+    if next.is_some() {
+        return Option.None
+    }
+    // Prefer matches near the start, without letting the penalty change the order of a much better match.
+    Option.Some((score + 20).saturating_sub(skipped.min(20)))
+}
+
+/// The indices of the matching options, best first. Equal scores keep their order.
+fn fuzzy_rank(query: str, options: [String]): List<usize> {
+    let mut found = List<(usize, usize)>.new()
+    for i in 0..options.len() {
+        if let Option.Some(score) = fuzzy_score(query, options[i]) {
+            found.push((i, score))
+        }
+    }
+    if !query.is_empty() {
+        found.sort_by(|a: &(usize, usize), b: &(usize, usize)|: Ordering { b.1.cmp(&a.1) })
+    }
+    let mut ranked = List<usize>.new()
+    for (index, _) in found.iter() {
+        ranked.push(index)
+    }
+    ranked
+}
+
+/// The choices of a dropdown and whether its list is open.
+struct SelectState {
+    priv chosen: List<usize>,
+    priv open: bool,
+    priv list: ListState,
+    priv query: TextState,
+    priv field: Rect,
+    // The rows of the open list, without its border and search field.
+    priv rows: Rect,
+}
+
+SelectState {
+    fn new(): SelectState {
+        SelectState {
+            chosen: List<usize>.new(),
+            open: false,
+            list: ListState.new(),
+            query: TextState.line(),
+            field: Rect.new(0, 0, 0, 0),
+            rows: Rect.new(0, 0, 0, 0),
+        }
+    }
+
+    fn with_selected(self, index: usize): SelectState {
+        let mut state = self
+        state.chosen = List.from([index])
+        state
+    }
+
+    /// The chosen index of a dropdown with one choice.
+    fn selected(&self): Option<usize> {
+        self.chosen.first().map(|index: &usize|: usize { *index })
+    }
+
+    /// The chosen indices in ascending order.
+    fn all_selected(&self): [usize] {
+        self.chosen.as_slice()
+    }
+
+    fn is_open(&self): bool {
+        self.open
+    }
+
+    fn clear(&mut self) {
+        self.chosen.clear()
+    }
+}
+
+/// A field that opens a list of options.
+///
+/// Render it in its place, and call `render_popup` after the rest of the screen so the list is on top.
+struct Select {
+    priv options: List<String>,
+    priv hint: String,
+    priv multiple: bool,
+    priv searchable: bool,
+    priv limit: usize,
+    priv focused: bool,
+    priv theme: Theme,
+}
+
+Select {
+    fn new(options: List<str>): Select {
+        let mut labels = List<String>.new()
+        for option in options.iter() {
+            labels.push(option.to_string())
+        }
+        Select {
+            options: labels,
+            hint: String.from("Select…"),
+            multiple: false,
+            searchable: false,
+            limit: 8,
+            focused: false,
+            theme: Theme.dark(),
+        }
+    }
+    fn placeholder(self, text: str): Select {
+        Select { hint: text.to_string(), ..self }
+    }
+
+    /// Allow several choices. Enter and Space toggle an option and the list stays open.
+    fn multiple(self, multiple: bool = true): Select {
+        Select { multiple, ..self }
+    }
+
+    /// Add a field that filters the options with `fuzzy_rank`.
+    fn searchable(self, searchable: bool = true): Select {
+        Select { searchable, ..self }
+    }
+
+    /// How many options are visible at once.
+    fn max_rows(self, limit: usize): Select {
+        Select { limit: limit.max(1), ..self }
+    }
+    fn focused(self, focused: bool): Select {
+        Select { focused, ..self }
+    }
+    fn theme(self, theme: Theme): Select {
+        Select { theme, ..self }
+    }
+
+    priv fn matches(&self, state: &SelectState): List<usize> {
+        if self.searchable {
+            fuzzy_rank(state.query.text(), self.options.as_slice())
+        } else {
+            fuzzy_rank("", self.options.as_slice())
+        }
+    }
+
+    priv fn show(&self, state: &mut SelectState) {
+        state.open = true
+        state.query.set_text("")
+        state.list = ListState.new().with_selected(Option.Some(state.selected() orelse 0))
+    }
+
+    /// Enter, Space, Down or a click opens the list. While it is open it takes every key.
+    ///
+    /// Returns `Changed` when the choice changes and `Cancelled` when Escape or a click outside closes the list.
+    fn handle(&self, input: &Input, state: &mut SelectState): Outcome {
+        if !state.open {
+            let opens = match *input {
+                Input.Key(key) =>
+                    key.modifiers.is_empty()
+                    && (key.code == KeyCode.Enter || key.code == KeyCode.Down || key.code == KeyCode.Char(' ')),
+                Input.Mouse(mouse) =>
+                    mouse.kind == MouseKind.Press(MouseButton.Left) && state.field.contains(mouse.position()),
+                _ => false,
+            }
+            if opens {
+                self.show(&mut *state)
+                return Outcome.Handled
+            }
+            return Outcome.Ignored
+        }
+        let matches = self.matches(&*state)
+        let mut accept = false
+        if let Option.Some(mouse) = input.mouse() {
+            if mouse.is_press() && !state.rows.contains(mouse.position()) {
+                state.open = false
+                return Outcome.Cancelled
+            }
+            let _ = state.list.handle(input, state.rows, matches.len())
+            accept = mouse.kind == MouseKind.Press(MouseButton.Left)
+        } else {
+            let mut typing = input.key().is_none()
+            if let Option.Some(key) = input.key() {
+                match key.code {
+                    KeyCode.Escape => {
+                        state.open = false
+                        return Outcome.Cancelled
+                    }
+                    KeyCode.Tab => {
+                        state.open = false
+                        return Outcome.Ignored
+                    }
+                    KeyCode.Enter => { accept = true }
+                    KeyCode.Char(' ') if !self.searchable => { accept = true }
+                    KeyCode.Up | KeyCode.Down | KeyCode.PageUp | KeyCode.PageDown => {
+                        let _ = state.list.handle(input, state.rows, matches.len())
+                    }
+                    _ => { typing = true }
+                }
+            }
+            if typing && self.searchable {
+                if state.query.handle(input) == Outcome.Changed {
+                    state.list = ListState.new().with_selected(Option.Some(0))
+                }
+            }
+        }
+        if !accept {
+            return Outcome.Handled
+        }
+        let row = state.list.selected orelse return Outcome.Handled
+        if row >= matches.len() {
+            return Outcome.Handled
+        }
+        self.pick(matches[row], &mut *state)
+    }
+
+    priv fn pick(&self, index: usize, state: &mut SelectState): Outcome {
+        if self.multiple {
+            let mut at: usize = 0
+            while at < state.chosen.len() && state.chosen[at] < index {
+                at += 1
+            }
+            if at < state.chosen.len() && state.chosen[at] == index {
+                let _ = state.chosen.remove(at)
+            } else {
+                state.chosen.insert(at, index)
+            }
+            return Outcome.Changed
+        }
+        state.open = false
+        if state.selected() == Option.Some(index) {
+            return Outcome.Handled
+        }
+        state.chosen = List.from([index])
+        Outcome.Changed
+    }
+
+    /// Draw the open list below the field, or above it when there is more room.
+    fn render_popup(&self, screen: Rect, buf: &mut Buffer, state: &mut SelectState) {
+        if !state.open {
+            return
+        }
+        let matches = self.matches(&*state)
+        let search: usize = if self.searchable { 1 } else { 0 }
+        let wanted = matches.len().max(1).min(self.limit) + search + 2
+        let place = popup_area(state.field, wanted, screen.intersection(buf.area))
+        let inner = draw_popup(place, &self.theme, buf)
+        state.rows = Rect.new(
+            inner.x,
+            inner.y + search.min(inner.height),
+            inner.width,
+            inner.height.saturating_sub(search),
+        )
+        if self.searchable && inner.height > 0 {
+            TextInput
+                .new()
+                .placeholder("Search")
+                .theme(self.theme)
+                .render_stateful(Rect.new(inner.x, inner.y, inner.width, 1), buf, &mut state.query)
+        }
+        let label = |index: usize|: String {
+            let option = matches[index]
+            if !self.multiple {
+                return self.options[option].clone()
+            }
+            let mark = if state.chosen.contains(&option) { "[x] " } else { "[ ] " }
+            format("{mark}{}", self.options[option])
+        }
+        let mut list = state.list
+        draw_options(matches.len(), label, state.rows, buf, &self.theme, &mut list)
+        state.list = list
+    }
+}
+
+Select : StatefulWidgetRef<SelectState> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut SelectState) {
+        let area = area.intersection(buf.area)
+        state.field = Rect.new(area.x, area.y, area.width, area.height.min(1))
+        if area.is_empty() {
+            return
+        }
+        let mut text = String.new()
+        for index in state.chosen.iter() {
+            if index < self.options.len() {
+                if !text.is_empty() {
+                    text.push_str(", ")
+                }
+                text.push_str(self.options[index])
+            }
+        }
+        let base = self.theme.base.patch(self.theme.field)
+        let style = if self.focused { base.patch(self.theme.accent) } else { base }
+        buf.set_style(state.field, base)
+        let room = area.width.saturating_sub(2)
+        if text.is_empty() {
+            buf.set_stringn(area.x, area.y, self.hint, room, base.patch(self.theme.placeholder))
+        } else {
+            buf.set_stringn(area.x, area.y, text, room, style)
+        }
+        buf.set_string(area.right() - 1, area.y, if state.open { "▴" } else { "▾" }, style)
+    }
+}
+
+Select : StatefulWidget<SelectState> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut SelectState) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+// A popup below its field, or above it when it does not fit below and there is more room above.
+priv fn popup_area(field: Rect, rows: usize, screen: Rect): Rect {
+    let below = screen.bottom().saturating_sub(field.bottom())
+    let above = field.y.saturating_sub(screen.y)
+    if rows <= below || below >= above {
+        Rect.new(field.x, field.bottom(), field.width, rows.min(below))
+    } else {
+        let height = rows.min(above)
+        Rect.new(field.x, field.y - height, field.width, height)
+    }
+}
+
+priv fn draw_popup(place: Rect, theme: &Theme, buf: &mut Buffer): Rect {
+    if place.is_empty() {
+        return Rect.new(place.x, place.y, 0, 0)
+    }
+    Clear.new().render(place, buf)
+    let panel = Block.bordered().border_type(theme.border_type).border_style(theme.focused_border).style(theme.base)
+    let inner = panel.inner(place)
+    panel.render(place, buf)
+    inner
+}
+
+priv fn draw_options<F: Fn(usize): String>(
+    count: usize,
+    label: F,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &Theme,
+    list: &mut ListState,
+) {
+    if area.is_empty() {
+        return
+    }
+    if count == 0 {
+        buf.set_stringn(area.x, area.y, "No matches", area.width, theme.base.patch(theme.placeholder))
+        return
+    }
+    let selected = list.selected.map(|index: usize|: usize { index.min(count - 1) })
+    let measure = |_index: usize|: usize { 1 }
+    list.selected = selected
+    list.offset = visible_offset(selected, list.offset, count, measure, area.height, 0)
+    for row in 0..area.height.min(count - list.offset) {
+        let index = list.offset + row
+        let line = Rect.new(area.x, area.y + row, area.width, 1)
+        let mut style = theme.base
+        if selected == Option.Some(index) {
+            style = style.patch(theme.selection)
+            buf.set_style(line, style)
+        }
+        buf.set_stringn(line.x, line.y, label(index), line.width, style)
+    }
+}
+
+/// Suggestions below a text field, from a fixed list or from a slower source.
+///
+/// Take a ticket with `request` when the text changes and hand the answer to `supply` with that ticket. Answers to
+/// older tickets are dropped, so a late reply never replaces the suggestions for newer text.
+struct Suggestions {
+    priv items: List<String>,
+    priv ticket: usize,
+    priv waiting: bool,
+    priv open: bool,
+    priv list: ListState,
+    priv rows: Rect,
+    priv limit: usize,
+    priv theme: Theme,
+}
+
+Suggestions {
+    fn new(): Suggestions {
+        Suggestions {
+            items: List<String>.new(),
+            ticket: 0,
+            waiting: false,
+            open: false,
+            list: ListState.new(),
+            rows: Rect.new(0, 0, 0, 0),
+            limit: 6,
+            theme: Theme.dark(),
+        }
+    }
+    fn theme(self, theme: Theme): Suggestions {
+        Suggestions { theme, ..self }
+    }
+    fn max_rows(self, limit: usize): Suggestions {
+        Suggestions { limit: limit.max(1), ..self }
+    }
+
+    /// Start a lookup and make every earlier one stale.
+    fn request(&mut self): usize {
+        self.ticket += 1
+        self.waiting = true
+        self.ticket
+    }
+
+    /// Whether the newest request still has no answer.
+    fn is_waiting(&self): bool {
+        self.waiting
+    }
+
+    /// Show the answer to a request. Returns false for a stale ticket. An empty answer closes the list.
+    fn supply(&mut self, ticket: usize, items: List<String>): bool {
+        if ticket != self.ticket || !self.waiting {
+            return false
+        }
+        self.waiting = false
+        self.open = !items.is_empty()
+        self.items = items
+        self.list = ListState.new()
+        true
+    }
+
+    /// Close the list and make a pending request stale.
+    fn close(&mut self) {
+        self.open = false
+        self.waiting = false
+        self.ticket += 1
+    }
+
+    fn is_open(&self): bool {
+        self.open
+    }
+
+    /// Offer an input before the text field gets it. Accepting a suggestion returns its text.
+    ///
+    /// Up and Down choose, Enter and Tab accept a chosen suggestion, and a click accepts one. The boolean says
+    /// whether the input was used. When it is false, pass the input to the field.
+    fn handle(&mut self, input: &Input): (bool, Option<String>) {
+        if !self.open {
+            return (false, Option.None)
+        }
+        if let Option.Some(mouse) = input.mouse() {
+            if !self.rows.contains(mouse.position()) {
+                if mouse.is_press() {
+                    self.close()
+                }
+                return (false, Option.None)
+            }
+            let _ = self.list.handle(input, self.rows, self.items.len())
+            if mouse.kind == MouseKind.Press(MouseButton.Left) {
+                return (true, self.accept())
+            }
+            return (true, Option.None)
+        }
+        let key = input.key() orelse return (false, Option.None)
+        match key.code {
+            KeyCode.Up | KeyCode.Down => {
+                let _ = self.list.handle(input, self.rows, self.items.len())
+                (true, Option.None)
+            }
+            KeyCode.Enter | KeyCode.Tab if self.list.selected.is_some() => (true, self.accept()),
+            KeyCode.Escape => {
+                self.close()
+                (true, Option.None)
+            }
+            _ => (false, Option.None),
+        }
+    }
+
+    priv fn accept(&mut self): Option<String> {
+        let index = self.list.selected?
+        if index >= self.items.len() {
+            return Option.None
+        }
+        let text = self.items[index].clone()
+        self.close()
+        Option.Some(text)
+    }
+
+    /// Draw the open list next to the field. Call it after the rest of the screen.
+    fn render_popup(&mut self, field: Rect, screen: Rect, buf: &mut Buffer) {
+        if !self.open {
+            return
+        }
+        let rows = self.items.len().min(self.limit) + 2
+        let place = popup_area(field, rows, screen.intersection(buf.area))
+        self.rows = draw_popup(place, &self.theme, buf)
+        let label = |index: usize|: String { self.items[index].clone() }
+        let mut list = self.list
+        draw_options(self.items.len(), label, self.rows, buf, &self.theme, &mut list)
+        self.list = list
+    }
+}
+
+priv use events.{Modifiers, Mouse}
+priv use interaction.key_script
+
+priv fn fruit(): Select {
+    Select.new(List.from(["Apple", "Banana", "Cherry", "Pineapple"]))
+}
+
+priv fn play(select: &Select, state: &mut SelectState, script: str): Outcome {
+    let mut last = Outcome.Ignored
+    for input in key_script(script).unwrap().iter() {
+        last = select.handle(&input, &mut *state)
+    }
+    last
+}
+
+test "fuzzy matching prefers word starts and runs, and keeps order for ties" {
+    let names = List.from([
+        String.from("src/buffer.ct"),
+        String.from("src/bar_buttons.ct"),
+        String.from("README"),
+        String.from("Buffer"),
+    ])
+    assert_eq(fuzzy_rank("buf", names.as_slice()), List.from([3, 0]))?
+    assert_eq(fuzzy_rank("bb", names.as_slice()), List.from([1]))?
+    assert_eq(fuzzy_rank("", names.as_slice()), List.from([0, 1, 2, 3]))?
+    assert(fuzzy_score("xyz", "xy").is_none())?
+    assert(fuzzy_score("É", "café").is_some())?
+}
+
+test "a dropdown opens below its field, or above it near the bottom" {
+    let select = fruit().max_rows(2)
+    let mut state = SelectState.new()
+    let area = Rect.new(0, 0, 10, 5)
+    let mut buf = Buffer.empty(area)
+    select.render_stateful_ref(Rect.new(0, 0, 10, 1), &mut buf, &mut state)
+    assert_eq(play(&select, &mut state, "enter down"), Outcome.Handled)?
+    select.render_popup(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "Select…  ▾\n╭────────╮\n│Apple   │\n│Banana  │\n╰────────╯")?
+    assert_eq(play(&select, &mut state, "enter"), Outcome.Changed)?
+    assert_eq(state.selected(), Option.Some(1))?
+    assert(!state.is_open())?
+    buf.reset()
+    select.render_stateful_ref(Rect.new(0, 4, 10, 1), &mut buf, &mut state)
+    assert_eq(play(&select, &mut state, "space end"), Outcome.Handled)?
+    select.render_popup(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "╭────────╮\n│Apple   │\n│Banana  │\n╰────────╯\nBanana   ▾")?
+    assert_eq(play(&select, &mut state, "esc"), Outcome.Cancelled)?
+    assert_eq(state.selected(), Option.Some(1))?
+}
+
+test "several choices stay sorted and a search narrows the options" {
+    let select = fruit().multiple().searchable()
+    let mut state = SelectState.new()
+    let _ = play(&select, &mut state, "enter down down enter")
+    assert_eq(play(&select, &mut state, "\"app\" enter"), Outcome.Changed)?
+    assert_eq(state.all_selected().len(), 2)?
+    assert_eq(state.all_selected()[0], 0)?
+    assert_eq(state.all_selected()[1], 2)?
+    let _ = play(&select, &mut state, "down enter")
+    let area = Rect.new(0, 0, 18, 6)
+    let mut buf = Buffer.empty(area)
+    select.render_stateful_ref(Rect.new(0, 0, 18, 1), &mut buf, &mut state)
+    select.render_popup(area, &mut buf, &mut state)
+    assert_eq(
+        buf.plain().as_str(),
+        "Apple, Cherry, P ▴\n╭────────────────╮\n│app             │\n│[x] Apple       │\n│[x] Pineapple   │\n╰────────────────╯",
+    )?
+    assert_eq(play(&select, &mut state, "\"zz\" enter"), Outcome.Handled)?
+    select.render_popup(area, &mut buf, &mut state)
+    assert(buf.plain().as_str().contains("No matches"))?
+    assert_eq(play(&select, &mut state, "tab"), Outcome.Ignored)?
+    assert(!state.is_open())?
+}
+
+test "a dropdown accepts a click and closes on a click outside" {
+    let select = fruit()
+    let mut state = SelectState.new()
+    let area = Rect.new(0, 0, 12, 8)
+    let mut buf = Buffer.empty(area)
+    let click = |x: usize, y: usize|: Input {
+        Input.Mouse(Mouse { kind: MouseKind.Press(MouseButton.Left), x, y, modifiers: Modifiers.none() })
+    }
+    select.render_stateful_ref(Rect.new(0, 0, 12, 1), &mut buf, &mut state)
+    assert_eq(select.handle(&click(3, 1), &mut state), Outcome.Ignored)?
+    assert_eq(select.handle(&click(3, 0), &mut state), Outcome.Handled)?
+    select.render_popup(area, &mut buf, &mut state)
+    assert_eq(select.handle(&click(3, 4), &mut state), Outcome.Changed)?
+    assert_eq(state.selected(), Option.Some(2))?
+    let _ = select.handle(&click(3, 0), &mut state)
+    select.render_popup(area, &mut buf, &mut state)
+    assert_eq(select.handle(&click(11, 7), &mut state), Outcome.Cancelled)?
+}
+
+test "late suggestions are dropped and an accepted one closes the list" {
+    let mut hints = Suggestions.new()
+    let first = hints.request()
+    let second = hints.request()
+    assert(!hints.supply(first, List.from([String.from("old")])))?
+    assert(hints.is_waiting())?
+    assert(hints.supply(second, List.from([String.from("json"), String.from("jwt")])))?
+    let keys = key_script("enter down down enter x").unwrap()
+    assert_eq(hints.handle(&keys[0]), (false, Option<String>.None))?
+    let _ = hints.handle(&keys[1])
+    let _ = hints.handle(&keys[2])
+    let area = Rect.new(0, 0, 8, 5)
+    let mut buf = Buffer.empty(area)
+    hints.render_popup(Rect.new(0, 0, 8, 1), area, &mut buf)
+    assert_eq(buf.plain().as_str(), "        \n╭──────╮\n│json  │\n│jwt   │\n╰──────╯")?
+    assert_eq(hints.handle(&keys[3]), (true, Option.Some(String.from("jwt"))))?
+    assert(!hints.is_open())?
+    let third = hints.request()
+    hints.close()
+    assert(!hints.supply(third, List.from([String.from("late")])))?
+}

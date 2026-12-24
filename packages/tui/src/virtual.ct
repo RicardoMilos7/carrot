@@ -1,0 +1,470 @@
+//! Lists and tables over any number of rows. A provider builds only the rows near the viewport.
+
+priv use text.Text
+
+priv use buffer.Buffer
+priv use events.{Input, KeyCode, MouseButton, MouseKind}
+priv use interaction.Outcome
+priv use layout.{Constraint, Flex, Rect}
+priv use style.Style
+priv use theme.Theme
+priv use widget.{StatefulWidget, StatefulWidgetRef}
+priv use widgets.{
+    Block,
+    HighlightSpacing,
+    ListState,
+    ListView,
+    Row,
+    Table,
+    TableState,
+    bounded_selection,
+    draw_block,
+    visible_offset,
+}
+
+/// A list whose items come from a function of their index.
+///
+/// Each frame asks for the visible items and a few beside them, whatever the count is. Items may have several lines.
+struct VirtualList<F: Fn(usize): Text> {
+    priv count: usize,
+    priv provider: F,
+    priv panel: Option<Block>,
+    priv appearance: Style,
+    priv highlight: Style,
+    priv marker: String,
+    priv padding: usize,
+}
+
+VirtualList<F> {
+    fn new(count: usize, provider: F): VirtualList<F> {
+        let theme = Theme.dark()
+        VirtualList {
+            count,
+            provider,
+            panel: Option.None,
+            appearance: theme.base,
+            highlight: theme.selection,
+            marker: String.new(),
+            padding: 0,
+        }
+    }
+    fn block(self, panel: Block): VirtualList<F> {
+        VirtualList { panel: Option.Some(panel), ..self }
+    }
+    fn style(self, appearance: Style): VirtualList<F> {
+        VirtualList { appearance, ..self }
+    }
+    fn highlight_style(self, highlight: Style): VirtualList<F> {
+        VirtualList { highlight, ..self }
+    }
+    fn highlight_symbol(self, symbol: str): VirtualList<F> {
+        VirtualList { marker: symbol.to_string(), ..self }
+    }
+    fn scroll_padding(self, padding: usize): VirtualList<F> {
+        VirtualList { padding, ..self }
+    }
+}
+
+VirtualList<F> : StatefulWidgetRef<ListState> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut ListState) {
+        let inner = draw_block(&self.panel, area, buf)
+        state.selected = bounded_selection(state.selected, self.count)
+        let measure = |index: usize|: usize { (self.provider)(index).height().max(1) }
+        state.offset = visible_offset(state.selected, state.offset, self.count, measure, inner.height, self.padding)
+        let mut items = List<Text>.new()
+        let mut used: usize = 0
+        while used < inner.height && state.offset + items.len() < self.count {
+            let item = (self.provider)(state.offset + items.len())
+            used += item.height().max(1)
+            items.push(item)
+        }
+        // Draw the window with the eager list, counting from its first item.
+        let first = state.offset
+        let mut window = ListState.new()
+        window.selected = window_selection(state.selected, first, items.len())
+        ListView
+            .from_texts(items)
+            .style(self.appearance)
+            .highlight_style(self.highlight)
+            .highlight_symbol(self.marker)
+            .render_stateful(inner, buf, &mut window)
+    }
+}
+
+VirtualList<F> : StatefulWidget<ListState> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut ListState) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+priv fn window_selection(selected: Option<usize>, first: usize, count: usize): Option<usize> {
+    let index = selected?.checked_sub(first)?
+    if index < count {
+        Option.Some(index)
+    } else {
+        Option.None
+    }
+}
+
+/// A table whose rows come from a function of their index. Columns use layout constraints.
+struct VirtualTable<F: Fn(usize): Row> {
+    priv count: usize,
+    priv provider: F,
+    priv rules: List<Constraint>,
+    priv distribution: Flex,
+    priv heading: Option<Row>,
+    priv panel: Option<Block>,
+    priv spacing: usize,
+    priv appearance: Style,
+    priv highlight: Style,
+    priv column_highlight: Style,
+    priv cell_highlight: Style,
+    priv marker: String,
+    priv padding: usize,
+}
+
+VirtualTable<F> {
+    fn new(count: usize, rules: List<Constraint>, provider: F): VirtualTable<F> {
+        let theme = Theme.dark()
+        VirtualTable {
+            count,
+            provider,
+            rules,
+            distribution: Flex.Start,
+            heading: Option.None,
+            panel: Option.None,
+            spacing: 1,
+            appearance: theme.base,
+            highlight: theme.selection,
+            column_highlight: Style.new(),
+            cell_highlight: Style.new(),
+            marker: String.new(),
+            padding: 0,
+        }
+    }
+    fn header(self, row: Row): VirtualTable<F> {
+        VirtualTable { heading: Option.Some(row), ..self }
+    }
+    fn block(self, panel: Block): VirtualTable<F> {
+        VirtualTable { panel: Option.Some(panel), ..self }
+    }
+    fn flex(self, distribution: Flex): VirtualTable<F> {
+        VirtualTable { distribution, ..self }
+    }
+    fn column_spacing(self, spacing: usize): VirtualTable<F> {
+        VirtualTable { spacing, ..self }
+    }
+    fn style(self, appearance: Style): VirtualTable<F> {
+        VirtualTable { appearance, ..self }
+    }
+    fn row_highlight_style(self, highlight: Style): VirtualTable<F> {
+        VirtualTable { highlight, ..self }
+    }
+    fn column_highlight_style(self, column_highlight: Style): VirtualTable<F> {
+        VirtualTable { column_highlight, ..self }
+    }
+    fn cell_highlight_style(self, cell_highlight: Style): VirtualTable<F> {
+        VirtualTable { cell_highlight, ..self }
+    }
+    fn highlight_symbol(self, symbol: str): VirtualTable<F> {
+        VirtualTable { marker: symbol.to_string(), ..self }
+    }
+    fn scroll_padding(self, padding: usize): VirtualTable<F> {
+        VirtualTable { padding, ..self }
+    }
+}
+
+VirtualTable<F> : StatefulWidgetRef<TableState> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut TableState) {
+        let inner = draw_block(&self.panel, area, buf)
+        state.selected = bounded_selection(state.selected, self.count)
+        state.selected_column = bounded_selection(state.selected_column, self.rules.len())
+        let header_rows: usize = match self.heading {
+            Option.Some(row) => row.extent().min(inner.height),
+            Option.None => 0,
+        }
+        let height = inner.height - header_rows
+        let measure = |index: usize|: usize { (self.provider)(index).extent() }
+        state.offset = visible_offset(state.selected, state.offset, self.count, measure, height, self.padding)
+        let mut rows = List<Row>.new()
+        let mut used: usize = 0
+        while used < height && state.offset + rows.len() < self.count {
+            let row = (self.provider)(state.offset + rows.len())
+            used += row.extent()
+            rows.push(row)
+        }
+        let first = state.offset
+        let mut window = TableState.new()
+        window.selected = window_selection(state.selected, first, rows.len())
+        window.selected_column = state.selected_column
+        // Keep the marker column while the selection exists, so the columns never jump.
+        let spacing = if state.selected.is_some() { HighlightSpacing.Always } else { HighlightSpacing.Never }
+        let mut table = Table
+            .responsive(rows, self.rules.clone())
+            .flex(self.distribution)
+            .column_spacing(self.spacing)
+            .style(self.appearance)
+            .row_highlight_style(self.highlight)
+            .column_highlight_style(self.column_highlight)
+            .cell_highlight_style(self.cell_highlight)
+            .highlight_symbol(self.marker)
+            .highlight_spacing(spacing)
+        if let Option.Some(row) = self.heading {
+            table = table.header(row.clone())
+        }
+        table.render_stateful(inner, buf, &mut window)
+    }
+}
+
+VirtualTable<F> : StatefulWidget<TableState> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut TableState) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+// The rows to move for a navigation key: the distance and whether it goes up. `usize.MAX` goes to an end.
+priv fn row_motion(input: &Input, page: usize): Option<(usize, bool)> {
+    let key = input.key()?
+    if !key.modifiers.is_empty() {
+        return Option.None
+    }
+    match key.code {
+        KeyCode.Down => Option.Some((1, false)),
+        KeyCode.Up => Option.Some((1, true)),
+        KeyCode.PageDown => Option.Some((page.max(1), false)),
+        KeyCode.PageUp => Option.Some((page.max(1), true)),
+        KeyCode.Home => Option.Some((usize.MAX, true)),
+        KeyCode.End => Option.Some((usize.MAX, false)),
+        _ => Option.None,
+    }
+}
+
+// Shared by lists and tables. `area` holds the rows only, one screen row each.
+priv fn navigate(
+    selected: &mut Option<usize>,
+    offset: usize,
+    input: &Input,
+    area: Rect,
+    count: usize,
+): Outcome {
+    if count == 0 {
+        return Outcome.Ignored
+    }
+    let before = *selected
+    if let Option.Some(mouse) = input.mouse() {
+        if !area.contains(mouse.position()) {
+            return Outcome.Ignored
+        }
+        match mouse.kind {
+            MouseKind.Press(MouseButton.Left) => {
+                let index = offset + (mouse.y - area.y)
+                if index >= count {
+                    return Outcome.Ignored
+                }
+                *selected = Option.Some(index)
+                // A click on the selected row accepts it, like Enter.
+                return if before == *selected { Outcome.Submitted } else { Outcome.Handled }
+            }
+            MouseKind.ScrollDown => { *selected = Option.Some(shifted(before, 3, false, count)) }
+            MouseKind.ScrollUp => { *selected = Option.Some(shifted(before, 3, true, count)) }
+            _ => return Outcome.Ignored,
+        }
+        return Outcome.Handled
+    }
+    if let Option.Some((amount, up)) = row_motion(input, area.height.saturating_sub(1)) {
+        *selected = Option.Some(shifted(before, amount, up, count))
+        return Outcome.Handled
+    }
+    match input.key() {
+        Option.Some(key) if key.code == KeyCode.Enter && before.is_some() => Outcome.Submitted,
+        _ => Outcome.Ignored,
+    }
+}
+
+priv fn shifted(selected: Option<usize>, amount: usize, up: bool, count: usize): usize {
+    let index = match selected {
+        Option.Some(index) => if up { index.saturating_sub(amount) } else { index.saturating_add(amount) }
+        // Without a selection, Up starts at the last row and every other key counts from the first.
+        Option.None => if up && amount == 1 { count } else if up { 0 } else { amount - 1 }
+    }
+    index.min(count - 1)
+}
+
+ListState {
+    /// Move the selection with the arrows, Page Up, Page Down, Home, End, the wheel or a click.
+    ///
+    /// `area` is the inside of the list without its border, and items are one row high. Enter, or a click on the
+    /// selected item, returns `Submitted`.
+    fn handle(&mut self, input: &Input, area: Rect, count: usize): Outcome {
+        navigate(&mut self.selected, self.offset, input, area, count)
+    }
+
+    /// Select the item that matches after the data was sorted, filtered or extended.
+    ///
+    /// The item keeps its distance from the top of the list. Returns false and clears the selection when no item
+    /// matches.
+    fn reselect<F: Fn(usize): bool>(&mut self, count: usize, matches: F): bool {
+        let (selected, offset) = relocate(self.selected, self.offset, count, matches)
+        self.selected = selected
+        self.offset = offset
+        selected.is_some()
+    }
+}
+
+TableState {
+    /// Move the row selection like `ListState.handle`, and the column selection with Left and Right once a column
+    /// is selected. `area` covers the data rows below the header.
+    fn handle(&mut self, input: &Input, area: Rect, count: usize): Outcome {
+        if self.selected_column.is_some() {
+            if let Option.Some(key) = input.key() {
+                if key.code == KeyCode.Left {
+                    self.scroll_left_by(1)
+                    return Outcome.Handled
+                }
+                if key.code == KeyCode.Right {
+                    self.scroll_right_by(1)
+                    return Outcome.Handled
+                }
+            }
+        }
+        navigate(&mut self.selected, self.offset, input, area, count)
+    }
+
+    /// Select the row that matches after the data changed. See `ListState.reselect`.
+    fn reselect<F: Fn(usize): bool>(&mut self, count: usize, matches: F): bool {
+        let (selected, offset) = relocate(self.selected, self.offset, count, matches)
+        self.selected = selected
+        self.offset = offset
+        selected.is_some()
+    }
+}
+
+priv fn relocate<F: Fn(usize): bool>(
+    selected: Option<usize>,
+    offset: usize,
+    count: usize,
+    matches: F,
+): (Option<usize>, usize) {
+    let lead = (selected orelse offset).saturating_sub(offset)
+    for index in 0..count {
+        if matches(index) {
+            return (Option.Some(index), index.saturating_sub(lead))
+        }
+    }
+    (Option.None, offset.min(count.saturating_sub(1)))
+}
+
+priv use std.atomic.AtomicUsize
+priv use text.Line
+
+priv use events.{Modifiers, Mouse}
+priv use interaction.key_script
+
+test "a million rows draw like an eager list and ask only for rows near the viewport" {
+    let area = Rect.new(0, 0, 12, 5)
+    let calls = AtomicUsize.new(0)
+    let mut state = ListState.new().with_selected(Option.Some(500000))
+    let mut buf = Buffer.empty(area)
+    VirtualList
+        .new(1000000, |index: usize|: Text {
+            calls.fetch_add(1)
+            Text.raw(format("row {index}"))
+        })
+        .highlight_symbol(">")
+        .highlight_style(Style.new())
+        .render_stateful(area, &mut buf, &mut state)
+    assert(calls.load() < 30)?
+    assert_eq(buf.plain().as_str(), " row 499996 \n row 499997 \n row 499998 \n row 499999 \n>row 500000 ")?
+    let mut lines = List<Line>.new()
+    for i in 0..(40 as usize) {
+        lines.push(Line.raw(format("row {i}")))
+    }
+    let eager = ListView.new(lines).highlight_symbol(">").scroll_padding(1).highlight_style(Style.new())
+    for selected in [0 as usize, 3, 4, 20, 19, 39, 7] {
+        let mut expected = Buffer.empty(area)
+        let mut actual = Buffer.empty(area)
+        let mut eager_state = ListState.new().with_selected(Option.Some(selected)).with_offset(3)
+        let mut lazy_state = eager_state
+        eager.render_stateful_ref(area, &mut expected, &mut eager_state)
+        VirtualList
+            .new(40, |index: usize|: Text { Text.raw(format("row {index}")) })
+            .highlight_symbol(">")
+            .highlight_style(Style.new())
+            .scroll_padding(1)
+            .render_stateful(area, &mut actual, &mut lazy_state)
+        assert_eq(actual.plain(), expected.plain())?
+        assert_eq(lazy_state.offset, eager_state.offset)?
+    }
+}
+
+test "a virtual table pins its header and keeps the marker column while scrolled" {
+    let area = Rect.new(0, 0, 11, 3)
+    let mut buf = Buffer.empty(area)
+    let mut state = TableState.new().with_selected(Option.Some(998))
+    VirtualTable
+        .new(1000, List.from([Constraint.Length(4), Constraint.Fill(1)]), |index: usize|: Row {
+            Row.new(List.from([Line.raw(format("{index}")), Line.raw("ok")]))
+        })
+        .header(Row.new(List.from([Line.raw("Id"), Line.raw("State")])))
+        .highlight_symbol(">")
+        .render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), " Id   State\n 997  ok   \n>998  ok   ")?
+    assert_eq(state.offset, 997)?
+}
+
+test "items of several lines and an empty list are safe" {
+    let area = Rect.new(0, 0, 3, 3)
+    let mut buf = Buffer.empty(area)
+    let mut state = ListState.new().with_selected(Option.Some(2))
+    VirtualList
+        .new(4, |index: usize|: Text { Text.raw(format("a{index}\nb")) })
+        .render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "a2 \nb  \na3 ")?
+    VirtualList.new(0, |_index: usize|: Text { Text.raw("never") }).render_stateful(area, &mut buf, &mut state)
+    assert(state.selected.is_none())?
+}
+
+test "navigation keys, clicks and the wheel share one rule" {
+    let area = Rect.new(0, 1, 10, 4)
+    let mut state = ListState.new()
+    let keys = key_script("up home pagedown end enter x").unwrap()
+    let mut seen = List<Option<usize>>.new()
+    for key in keys.iter() {
+        let _ = state.handle(&key, area, 20)
+        seen.push(state.selected)
+    }
+    assert_eq(
+        seen,
+        List.from([
+            Option.Some(19),
+            Option.Some(0),
+            Option.Some(3),
+            Option.Some(19),
+            Option.Some(19),
+            Option.Some(19),
+        ]),
+    )?
+    assert_eq(state.handle(&keys[4], area, 20), Outcome.Submitted)?
+    assert_eq(state.handle(&keys[5], area, 20), Outcome.Ignored)?
+    state.offset = 10
+    let at = |kind: MouseKind, y: usize|: Input { Input.Mouse(Mouse { kind, x: 0, y, modifiers: Modifiers.none() }) }
+    assert_eq(state.handle(&at(MouseKind.Press(MouseButton.Left), 2), area, 20), Outcome.Handled)?
+    assert_eq(state.selected, Option.Some(11))?
+    assert_eq(state.handle(&at(MouseKind.Press(MouseButton.Left), 2), area, 20), Outcome.Submitted)?
+    assert_eq(state.handle(&at(MouseKind.ScrollUp, 2), area, 20), Outcome.Handled)?
+    assert_eq(state.selected, Option.Some(8))?
+    assert_eq(state.handle(&at(MouseKind.ScrollUp, 0), area, 20), Outcome.Ignored)?
+    assert_eq(state.handle(&keys[0], area, 0), Outcome.Ignored)?
+}
+
+test "a selection follows its item when rows are inserted, removed or filtered" {
+    let mut names = List.from(["b", "d", "f"])
+    let mut state = ListState.new().with_selected(Option.Some(2)).with_offset(1)
+    names.insert(0, "a")
+    assert(state.reselect(names.len(), |index: usize|: bool { names[index] == "f" }))?
+    assert_eq(state.selected, Option.Some(3))?
+    assert_eq(state.offset, 2)?
+    let _ = names.pop()
+    assert(!state.reselect(names.len(), |index: usize|: bool { names[index] == "f" }))?
+    assert(state.selected.is_none())?
+}

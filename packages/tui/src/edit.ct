@@ -1,0 +1,1307 @@
+//! Text editing: one state for a single-line field and for a multiline editor, and the two widgets that draw it.
+
+priv use buffer.{Buffer, next_glyph, width}
+priv use events.{Input, Key, KeyCode, Mouse, MouseButton, MouseKind}
+priv use interaction.Outcome
+priv use layout.{Position, Rect}
+priv use style.Style
+priv use theme.Theme
+priv use widget.{StatefulWidget, StatefulWidgetRef}
+priv use widgets.{Block, draw_block}
+
+priv const TAB: usize = 4
+priv const HISTORY: usize = 1000
+
+/// A place in the text: a zero-based line and a byte offset in it, always between two complete glyphs.
+struct TextPosition : Copy, Clone, Eq, Debug {
+    line: usize,
+    offset: usize,
+}
+
+TextPosition {
+    priv fn before(self, other: TextPosition): bool {
+        self.line < other.line || (self.line == other.line && self.offset < other.offset)
+    }
+}
+
+// Replacing `removed` at `start` with `inserted`. Undo swaps the two.
+priv struct Edit {
+    start: TextPosition,
+    removed: String,
+    inserted: String,
+    cursor: TextPosition,
+}
+
+// A visual row: the bytes of one line from `start` to `end`.
+priv struct Segment : Copy {
+    start: usize,
+    end: usize,
+}
+
+/// The text, cursor, selection, scroll position and undo history of a field.
+///
+/// Keep it in the application. Pass inputs to `handle` and draw it with `TextInput` or `TextArea`.
+struct TextState {
+    priv lines: List<String>,
+    priv cursor: TextPosition,
+    priv anchor: Option<TextPosition>,
+    priv multiline: bool,
+    priv locked: bool,
+    priv limit: usize,
+    priv mask: Option<char>,
+    priv undone: List<Edit>,
+    priv done: List<Edit>,
+    // Whether the next typed character may join the last edit.
+    priv joining: bool,
+    priv goal: Option<usize>,
+    priv top: usize,
+    priv top_segment: usize,
+    priv left: usize,
+    // Scroll to the cursor on the next draw. Wheel scrolling leaves the cursor behind.
+    priv reveal: bool,
+    // From the last draw, for the mouse and for moving by rows and pages.
+    priv view: Rect,
+    priv wrap: usize,
+    priv point: Option<Position>,
+}
+
+TextState {
+    priv fn with(text: str, multiline: bool): TextState {
+        let mut state = TextState {
+            lines: List.from([String.new()]),
+            cursor: TextPosition { line: 0, offset: 0 },
+            anchor: Option.None,
+            multiline,
+            locked: false,
+            limit: usize.MAX,
+            mask: Option.None,
+            undone: List<Edit>.new(),
+            done: List<Edit>.new(),
+            joining: false,
+            goal: Option.None,
+            top: 0,
+            top_segment: 0,
+            left: 0,
+            reveal: true,
+            view: Rect.new(0, 0, 0, 0),
+            wrap: 0,
+            point: Option.None,
+        }
+        state.set_text(text)
+        state
+    }
+
+    /// A one-line field with the cursor after `text`. Line breaks become spaces.
+    fn line(text: str = ""): TextState {
+        TextState.with(text, false)
+    }
+
+    /// An editor for several lines with the cursor at the start.
+    fn multiline(text: str = ""): TextState {
+        let mut state = TextState.with(text, true)
+        state.cursor = TextPosition { line: 0, offset: 0 }
+        state
+    }
+
+    /// Allow moving and selecting and refuse changes from input.
+    fn read_only(self, locked: bool = true): TextState {
+        TextState { locked, ..self }
+    }
+
+    /// Refuse to grow beyond a number of visible glyphs. A longer paste is cut.
+    fn max_length(self, limit: usize): TextState {
+        TextState { limit, ..self }
+    }
+
+    /// Draw `symbol` in place of every glyph. Moving by words jumps to the ends, so it reveals no word boundary.
+    fn masked(self, symbol: char = '•'): TextState {
+        TextState { mask: Option.Some(symbol), ..self }
+    }
+
+    /// The whole text, with lines joined by `\n`.
+    fn text(&self): String {
+        let last = self.lines.len() - 1
+        self.between(TextPosition { line: 0, offset: 0 }, TextPosition { line: last, offset: self.lines[last].len() })
+    }
+
+    /// Replace the text, put the cursor at the end and forget the history.
+    fn set_text(&mut self, text: str) {
+        self.lines = List.from([String.new()])
+        self.cursor = TextPosition { line: 0, offset: 0 }
+        self.anchor = Option.None
+        self.done.clear()
+        self.undone.clear()
+        self.joining = false
+        self.top = 0
+        self.top_segment = 0
+        self.left = 0
+        let cleaned = self.clean(text)
+        let start = self.cursor
+        self.cursor = self.splice(start, start, cleaned)
+        self.moved()
+    }
+
+    fn is_empty(&self): bool {
+        self.lines.len() == 1 && self.lines[0].is_empty()
+    }
+
+    fn line_count(&self): usize {
+        self.lines.len()
+    }
+
+    /// One line without its line break.
+    fn line_text(&self, index: usize): Option<str> {
+        if index < self.lines.len() {
+            Option.Some(self.lines[index].as_str())
+        } else {
+            Option.None
+        }
+    }
+
+    fn cursor(&self): TextPosition {
+        self.cursor
+    }
+
+    /// Move the cursor, clamped to the text and to the start of a glyph. Clears the selection.
+    fn set_cursor(&mut self, position: TextPosition) {
+        self.anchor = Option.None
+        self.cursor = self.valid(position)
+        self.moved()
+    }
+
+    /// Where the cursor was drawn, for `Frame.set_cursor_position`. `None` without focus or when scrolled away.
+    fn cursor_position(&self): Option<Position> {
+        self.point
+    }
+
+    /// The first visible line.
+    fn first_line(&self): usize {
+        self.top
+    }
+
+    /// The selection from its start to its end, or `None` when it is empty.
+    fn selection(&self): Option<(TextPosition, TextPosition)> {
+        let anchor = self.anchor?
+        if anchor == self.cursor {
+            Option.None
+        } else if anchor.before(self.cursor) {
+            Option.Some((anchor, self.cursor))
+        } else {
+            Option.Some((self.cursor, anchor))
+        }
+    }
+
+    /// The selected text, for a clipboard the application provides. A masked field returns nothing.
+    fn selected_text(&self): String {
+        if self.mask.is_none() {
+            if let Option.Some((start, end)) = self.selection() {
+                return self.between(start, end)
+            }
+        }
+        String.new()
+    }
+
+    fn select_all(&mut self) {
+        let last = self.lines.len() - 1
+        self.anchor = Option.Some(TextPosition { line: 0, offset: 0 })
+        self.cursor = TextPosition { line: last, offset: self.lines[last].len() }
+        self.moved()
+    }
+
+    /// Replace the selection, or insert at the cursor. Works on a read-only field too.
+    /// Control characters are dropped, except tabs and the line breaks of a multiline field.
+    fn insert(&mut self, text: str): bool {
+        self.type_text(text, false)
+    }
+
+    priv fn type_text(&mut self, text: str, join: bool): bool {
+        let (start, end) = self.selection() orelse (self.cursor, self.cursor)
+        let mut added = self.clean(text)
+        if self.limit != usize.MAX {
+            let kept = self.glyph_count().saturating_sub(count_glyphs(self.between(start, end)))
+            added = take_glyphs(added, self.limit.saturating_sub(kept))
+        }
+        self.replace(start, end, added, join)
+    }
+
+    /// Delete the selection. Returns false when nothing is selected.
+    fn delete_selection(&mut self): bool {
+        match self.selection() {
+            Option.Some((start, end)) => self.replace(start, end, String.new(), false),
+            Option.None => false,
+        }
+    }
+
+    fn undo(&mut self): bool {
+        let edit = self.done.pop() orelse return false
+        let end = end_of(edit.start, edit.inserted)
+        let _ = self.splice(edit.start, end, edit.removed.clone())
+        self.cursor = edit.cursor
+        self.anchor = Option.None
+        self.undone.push(edit)
+        self.moved()
+        true
+    }
+
+    fn redo(&mut self): bool {
+        let edit = self.undone.pop() orelse return false
+        let end = end_of(edit.start, edit.removed)
+        self.cursor = self.splice(edit.start, end, edit.inserted.clone())
+        self.anchor = Option.None
+        self.done.push(edit)
+        self.moved()
+        true
+    }
+
+    /// Apply a key, a paste or a mouse event inside the last drawn area.
+    ///
+    /// Enter submits a one-line field and breaks the line in an editor. Tab, Escape, Ctrl+C and keys without a
+    /// meaning here are ignored, so the application can use them.
+    fn handle(&mut self, input: &Input): Outcome {
+        match *input {
+            Input.Key(key) => self.press(key),
+            Input.Paste(text) => {
+                if self.locked || !self.type_text(text, false) {
+                    Outcome.Handled
+                } else {
+                    Outcome.Changed
+                }
+            }
+            Input.Mouse(mouse) => self.point_at(mouse),
+            Input.Focus(_) => Outcome.Ignored,
+        }
+    }
+
+    priv fn press(&mut self, key: Key): Outcome {
+        let command = key.modifiers.control || key.modifiers.alt
+        let select = key.modifiers.shift
+        let edited = match key.code {
+            KeyCode.Char(c) => {
+                if !command {
+                    if self.locked {
+                        false
+                    } else {
+                        self.type_text(c.to_string(), true)
+                    }
+                } else if key.modifiers.control && !key.modifiers.alt {
+                    match c.to_ascii_lowercase() {
+                        'a' => {
+                            self.select_all()
+                            false
+                        }
+                        'z' => !self.locked && if select { self.redo() } else { self.undo() },
+                        'y' => !self.locked && self.redo(),
+                        'w' => self.erase(true, true),
+                        'u' => {
+                            let start = TextPosition { line: self.cursor.line, offset: 0 }
+                            self.erase_to(start)
+                        }
+                        'k' => {
+                            let end = self.line_end(self.cursor.line)
+                            self.erase_to(end)
+                        }
+                        _ => return Outcome.Ignored,
+                    }
+                } else {
+                    return Outcome.Ignored
+                }
+            }
+            KeyCode.Enter => {
+                if !self.multiline {
+                    return Outcome.Submitted
+                }
+                if command {
+                    return Outcome.Submitted
+                }
+                !self.locked && self.type_text("\n", false)
+            }
+            KeyCode.Backspace => self.erase(true, command),
+            KeyCode.Delete => self.erase(false, command),
+            KeyCode.Left => {
+                if let Option.Some((start, _)) = self.collapsing(select) {
+                    self.go(start, false)
+                } else {
+                    let target = self.neighbor(true, command)
+                    self.go(target, select)
+                }
+                false
+            }
+            KeyCode.Right => {
+                if let Option.Some((_, end)) = self.collapsing(select) {
+                    self.go(end, false)
+                } else {
+                    let target = self.neighbor(false, command)
+                    self.go(target, select)
+                }
+                false
+            }
+            KeyCode.Home => {
+                let line: usize = if command { 0 } else { self.cursor.line }
+                self.go(TextPosition { line, offset: 0 }, select)
+                false
+            }
+            KeyCode.End => {
+                let line = if command { self.lines.len() - 1 } else { self.cursor.line }
+                let target = self.line_end(line)
+                self.go(target, select)
+                false
+            }
+            KeyCode.Up | KeyCode.Down | KeyCode.PageUp | KeyCode.PageDown => {
+                if !self.multiline {
+                    return Outcome.Ignored
+                }
+                let page = self.view.height.saturating_sub(1).max(1)
+                match key.code {
+                    KeyCode.Up => self.move_rows(1, true, select),
+                    KeyCode.Down => self.move_rows(1, false, select),
+                    KeyCode.PageUp => self.move_rows(page, true, select),
+                    _ => self.move_rows(page, false, select),
+                }
+                false
+            }
+            _ => return Outcome.Ignored,
+        }
+        if edited {
+            Outcome.Changed
+        } else {
+            Outcome.Handled
+        }
+    }
+
+    priv fn point_at(&mut self, mouse: Mouse): Outcome {
+        let inside = self.view.contains(Position.new(mouse.x, mouse.y))
+        match mouse.kind {
+            MouseKind.Press(MouseButton.Left) => {
+                if !inside {
+                    return Outcome.Ignored
+                }
+                let target = self.position_at(mouse.x, mouse.y)
+                self.go(target, mouse.modifiers.shift)
+                if self.anchor.is_none() {
+                    self.anchor = Option.Some(target)
+                }
+                Outcome.Handled
+            }
+            MouseKind.Drag(MouseButton.Left) => {
+                if self.anchor.is_none() || self.view.is_empty() {
+                    return Outcome.Ignored
+                }
+                let target = self.position_at(mouse.x, mouse.y)
+                self.go(target, true)
+                Outcome.Handled
+            }
+            MouseKind.ScrollUp | MouseKind.ScrollDown => {
+                if !inside || !self.multiline {
+                    return Outcome.Ignored
+                }
+                self.scroll(3, mouse.kind == MouseKind.ScrollUp)
+                Outcome.Handled
+            }
+            _ => Outcome.Ignored,
+        }
+    }
+
+    /// Scroll by visual rows without moving the cursor.
+    fn scroll(&mut self, rows: usize, up: bool) {
+        for _ in 0..rows {
+            let next = self.row_beside(self.top, self.top_segment, up)
+            let (line, segment) = next orelse break
+            self.top = line
+            self.top_segment = segment
+        }
+        self.reveal = false
+    }
+
+    // Editing.
+
+    priv fn clean(&self, text: str): String {
+        let mut out = String.with_capacity(text.len())
+        let mut previous = ' '
+        for c in text.chars() {
+            if c == '\n' || c == '\r' {
+                if c == '\r' || previous != '\r' {
+                    out.push(if self.multiline { '\n' } else { ' ' })
+                }
+            } else if c == '\t' || !c.is_control() {
+                out.push(c)
+            }
+            previous = c
+        }
+        out
+    }
+
+    priv fn between(&self, start: TextPosition, end: TextPosition): String {
+        if start.line == end.line {
+            return self.lines[start.line].as_str()[start.offset..end.offset].to_string()
+        }
+        let first = self.lines[start.line].as_str()
+        let mut out = first[start.offset..first.len()].to_string()
+        for line in start.line + 1..end.line {
+            out.push('\n')
+            out.push_str(self.lines[line])
+        }
+        out.push('\n')
+        out.push_str(self.lines[end.line].as_str()[0..end.offset])
+        out
+    }
+
+    // Put `text` in place of a range and return the position after it.
+    priv fn splice(&mut self, start: TextPosition, end: TextPosition, text: String): TextPosition {
+        let last = self.lines[end.line].as_str()
+        let suffix = last[end.offset..last.len()].to_string()
+        let after = end_of(start, text)
+        if start.line == end.line && after.line == start.line {
+            self.lines[start.line].replace_range(start.offset, end.offset, text)
+            return after
+        }
+        let mut first = self.lines[start.line].as_str()[0..start.offset].to_string()
+        let tail = self.lines.split_off(end.line + 1)
+        self.lines.truncate(start.line)
+        let mut rows = text.as_str().split_char('\n')
+        first.push_str(rows.next() orelse "")
+        self.lines.push(first)
+        for row in rows {
+            self.lines.push(row.to_string())
+        }
+        let joined = self.lines.len() - 1
+        self.lines[joined].push_str(suffix)
+        self.lines.append(tail)
+        after
+    }
+
+    priv fn replace(&mut self, start: TextPosition, end: TextPosition, text: String, join: bool): bool {
+        if start == end && text.is_empty() {
+            return false
+        }
+        let removed = self.between(start, end)
+        let cursor = self.cursor
+        let blank = text.as_str().trim().is_empty()
+        let mut joined = false
+        if join && self.joining && removed.is_empty() && !self.done.is_empty() {
+            let index = self.done.len() - 1
+            let last = &mut self.done[index]
+            // A word and the space after it form one step.
+            if end_of(last.start, last.inserted) == start && (blank || !last.inserted.as_str().ends_with(" ")) {
+                last.inserted.push_str(text)
+                joined = true
+            }
+        }
+        if !joined {
+            if self.done.len() == HISTORY {
+                let _ = self.done.remove(0)
+            }
+            self.done.push(Edit { start, removed, inserted: text.clone(), cursor })
+        }
+        self.undone.clear()
+        self.cursor = self.splice(start, end, text)
+        self.anchor = Option.None
+        self.moved()
+        self.joining = join
+        true
+    }
+
+    priv fn erase(&mut self, backward: bool, word: bool): bool {
+        if self.locked {
+            return false
+        }
+        if self.selection().is_some() {
+            return self.delete_selection()
+        }
+        let target = self.neighbor(backward, word)
+        self.erase_to(target)
+    }
+
+    priv fn erase_to(&mut self, target: TextPosition): bool {
+        if self.locked {
+            return false
+        }
+        let cursor = self.cursor
+        if target.before(cursor) {
+            self.replace(target, cursor, String.new(), false)
+        } else {
+            self.replace(cursor, target, String.new(), false)
+        }
+    }
+
+    priv fn glyph_count(&self): usize {
+        let mut count = self.lines.len() - 1
+        for line in self.lines.iter() {
+            count += count_glyphs(line)
+        }
+        count
+    }
+
+    // Movement.
+
+    priv fn moved(&mut self) {
+        self.reveal = true
+        self.joining = false
+        self.goal = Option.None
+    }
+
+    priv fn go(&mut self, target: TextPosition, select: bool) {
+        if !select {
+            self.anchor = Option.None
+        } else if self.anchor.is_none() {
+            self.anchor = Option.Some(self.cursor)
+        }
+        self.cursor = target
+        self.moved()
+    }
+
+    // An unshifted arrow leaves a selection at its edge.
+    priv fn collapsing(&self, select: bool): Option<(TextPosition, TextPosition)> {
+        if select {
+            Option.None
+        } else {
+            self.selection()
+        }
+    }
+
+    priv fn line_end(&self, line: usize): TextPosition {
+        TextPosition { line, offset: self.lines[line].len() }
+    }
+
+    priv fn valid(&self, position: TextPosition): TextPosition {
+        let line = position.line.min(self.lines.len() - 1)
+        let text = self.lines[line].as_str()
+        let mut offset: usize = 0
+        while offset < text.len() {
+            let end = next_glyph(text, offset).end
+            if end > position.offset {
+                break
+            }
+            offset = end
+        }
+        TextPosition { line, offset }
+    }
+
+    priv fn neighbor(&self, backward: bool, word: bool): TextPosition {
+        let at = self.cursor
+        let text = self.lines[at.line].as_str()
+        if backward && at.offset == 0 {
+            return if at.line == 0 { at } else { self.line_end(at.line - 1) }
+        }
+        if !backward && at.offset == text.len() {
+            return if at.line + 1 == self.lines.len() { at } else { TextPosition { line: at.line + 1, offset: 0 } }
+        }
+        let start: usize = 0
+        let offset = if word && self.mask.is_some() {
+            if backward {
+                start
+            } else {
+                text.len()
+            }
+        } else if word {
+            word_boundary(text, at.offset, backward)
+        } else if backward {
+            glyph_before(text, at.offset)
+        } else {
+            next_glyph(text, at.offset).end
+        }
+        TextPosition { line: at.line, offset }
+    }
+
+    // Visual rows.
+
+    priv fn segments(&self, line: usize): List<Segment> {
+        let text = self.lines[line].as_str()
+        let mut rows = List<Segment>.new()
+        if self.wrap == 0 {
+            rows.push(Segment { start: 0, end: text.len() })
+            return rows
+        }
+        let mut start: usize = 0
+        let mut offset: usize = 0
+        let mut column: usize = 0
+        let mut break_at: usize = 0
+        while offset < text.len() {
+            let glyph = next_glyph(text, offset)
+            let columns = shown_width(text, offset, glyph.columns, column)
+            if column + columns > self.wrap && offset > start {
+                let end = if break_at > start { break_at } else { offset }
+                rows.push(Segment { start, end })
+                start = end
+                offset = end
+                column = 0
+                continue
+            }
+            column += columns
+            offset = glyph.end
+            if text[glyph.start..glyph.end].trim().is_empty() {
+                break_at = offset
+            }
+        }
+        rows.push(Segment { start, end: text.len() })
+        rows
+    }
+
+    priv fn segment_of(&self, position: TextPosition): usize {
+        let rows = self.segments(position.line)
+        let mut index: usize = 0
+        while index + 1 < rows.len() && position.offset >= rows[index].end {
+            index += 1
+        }
+        index
+    }
+
+    priv fn row_beside(&self, line: usize, segment: usize, up: bool): Option<(usize, usize)> {
+        if up {
+            if segment > 0 {
+                Option.Some((line, segment - 1))
+            } else if line > 0 {
+                Option.Some((line - 1, self.segments(line - 1).len() - 1))
+            } else {
+                Option.None
+            }
+        } else if segment + 1 < self.segments(line).len() {
+            Option.Some((line, segment + 1))
+        } else if line + 1 < self.lines.len() {
+            Option.Some((line + 1, 0))
+        } else {
+            Option.None
+        }
+    }
+
+    priv fn move_rows(&mut self, count: usize, up: bool, select: bool) {
+        let mut line = self.cursor.line
+        let mut segment = self.segment_of(self.cursor)
+        let row = self.segments(line)[segment]
+        let goal = self.goal orelse self.columns_between(line, row.start, self.cursor.offset)
+        let mut steps: usize = 0
+        while steps < count {
+            if let Option.Some((next_line, next_segment)) = self.row_beside(line, segment, up) {
+                line = next_line
+                segment = next_segment
+                steps += 1
+            } else {
+                break
+            }
+        }
+        let target = if steps == 0 {
+            // Up on the first row goes to its start, and Down on the last row to its end.
+            if up {
+                TextPosition { line: 0, offset: 0 }
+            } else {
+                self.line_end(line)
+            }
+        } else {
+            TextPosition { line, offset: self.offset_at(line, segment, goal) }
+        }
+        self.go(target, select)
+        self.goal = Option.Some(goal)
+    }
+
+    priv fn columns_between(&self, line: usize, start: usize, end: usize): usize {
+        let text = self.lines[line].as_str()
+        let mut offset = start
+        let mut column: usize = 0
+        while offset < end {
+            let glyph = next_glyph(text, offset)
+            column += self.glyph_width(text, offset, glyph.columns, column)
+            offset = glyph.end
+        }
+        column
+    }
+
+    priv fn glyph_width(&self, text: str, offset: usize, columns: usize, column: usize): usize {
+        match self.mask {
+            Option.Some(c) => width(c.to_string()),
+            Option.None => shown_width(text, offset, columns, column),
+        }
+    }
+
+    // The offset of the glyph under a column of a visual row.
+    priv fn offset_at(&self, line: usize, segment: usize, goal: usize): usize {
+        let rows = self.segments(line)
+        let row = rows[segment]
+        let text = self.lines[line].as_str()
+        let mut offset = row.start
+        let mut column: usize = 0
+        while offset < row.end {
+            let glyph = next_glyph(text, offset)
+            column += self.glyph_width(text, offset, glyph.columns, column)
+            // The end of a wrapped row is the start of the next one.
+            if column > goal || (glyph.end == row.end && segment + 1 < rows.len()) {
+                break
+            }
+            offset = glyph.end
+        }
+        offset
+    }
+
+    priv fn position_at(&self, x: usize, y: usize): TextPosition {
+        let mut line = self.top
+        let mut segment = self.top_segment
+        if self.multiline {
+            for _ in 0..y.min(self.view.bottom() - 1).saturating_sub(self.view.y) {
+                if let Option.Some((next_line, next_segment)) = self.row_beside(line, segment, false) {
+                    line = next_line
+                    segment = next_segment
+                }
+            }
+        }
+        let column = x.min(self.view.right()).saturating_sub(self.view.x) + self.left
+        TextPosition { line, offset: self.offset_at(line, segment, column) }
+    }
+
+    // Fit the scroll position to a new area. Only rows near the viewport are measured.
+    priv fn arrange(&mut self, view: Rect, wrap: usize) {
+        if view.dimensions() != self.view.dimensions() || wrap != self.wrap {
+            self.reveal = true
+        }
+        self.view = view
+        self.wrap = wrap
+        self.top = self.top.min(self.lines.len() - 1)
+        self.top_segment = self.top_segment.min(self.segments(self.top).len() - 1)
+        if !self.reveal || view.is_empty() {
+            return
+        }
+        self.reveal = false
+        let line = self.cursor.line
+        let segment = self.segment_of(self.cursor)
+        if line < self.top || (line == self.top && segment < self.top_segment) {
+            self.top = line
+            self.top_segment = segment
+        } else {
+            // Walk up from the cursor. Stop at the current top when it is close enough.
+            let mut first = (line, segment)
+            for _ in 1..view.height {
+                if first == (self.top, self.top_segment) {
+                    break
+                }
+                let (at, part) = first
+                first = self.row_beside(at, part, true) orelse break
+            }
+            let (at, part) = first
+            self.top = at
+            self.top_segment = part
+        }
+        if wrap > 0 {
+            self.left = 0
+            return
+        }
+        let column = self.columns_between(line, 0, self.cursor.offset)
+        if column < self.left {
+            self.left = column
+        } else if column >= self.left + view.width {
+            self.left = column + 1 - view.width
+        }
+    }
+
+    // Draw a visual row and return the screen column of the cursor when it is on this row.
+    priv fn draw_row(
+        &self,
+        line: usize,
+        segment: usize,
+        area: Rect,
+        buf: &mut Buffer,
+        style: Style,
+        selected: Style,
+    ): Option<usize> {
+        let rows = self.segments(line)
+        let row = rows[segment]
+        let text = self.lines[line].as_str()
+        let selection = self.selection()
+        let mut cursor: Option<usize> = Option.None
+        let mut offset = row.start
+        let mut column: usize = 0
+        loop {
+            let here = TextPosition { line, offset }
+            let last = offset == row.end
+            if here == self.cursor && (!last || segment + 1 == rows.len()) {
+                cursor = Option.Some(column)
+            }
+            let marked = match selection {
+                Option.Some((start, end)) => !here.before(start) && here.before(end),
+                Option.None => false,
+            }
+            let style = if marked { style.patch(selected) } else { style }
+            if last {
+                // Show that the line break is part of the selection.
+                if marked && column >= self.left && column - self.left < area.width {
+                    buf.set_string(area.x + column - self.left, area.y, " ", style)
+                }
+                break
+            }
+            if column >= self.left + area.width {
+                break
+            }
+            let glyph = next_glyph(text, offset)
+            let columns = self.glyph_width(text, offset, glyph.columns, column)
+            if column >= self.left {
+                let x = area.x + column - self.left
+                let room = area.right() - x
+                if let Option.Some(symbol) = self.mask {
+                    buf.set_stringn(x, area.y, symbol.to_string(), room, style)
+                } else if text.as_bytes()[offset] == 9 {
+                    for i in 0..columns.min(room) {
+                        buf.set_string(x + i, area.y, " ", style)
+                    }
+                } else {
+                    buf.set_stringn(x, area.y, text[glyph.start..glyph.end], room, style)
+                }
+            }
+            column += columns
+            offset = glyph.end
+        }
+        let at = cursor?
+        if at >= self.left && at - self.left < area.width {
+            Option.Some(area.x + at - self.left)
+        } else {
+            Option.None
+        }
+    }
+}
+
+priv fn shown_width(text: str, offset: usize, columns: usize, column: usize): usize {
+    if text.as_bytes()[offset] == 9 {
+        TAB - column % TAB
+    } else {
+        columns
+    }
+}
+
+priv fn end_of(start: TextPosition, text: str): TextPosition {
+    let mut line = start.line
+    let mut offset = start.offset + text.len()
+    let bytes = text.as_bytes()
+    for i in 0..bytes.len() {
+        if bytes[i] == 10 {
+            line += 1
+            offset = text.len() - i - 1
+        }
+    }
+    TextPosition { line, offset }
+}
+
+priv fn glyph_before(text: str, offset: usize): usize {
+    let mut previous: usize = 0
+    let mut at: usize = 0
+    while at < offset {
+        previous = at
+        at = next_glyph(text, at).end
+    }
+    previous
+}
+
+priv fn count_glyphs(text: str): usize {
+    let mut count: usize = 0
+    let mut at: usize = 0
+    while at < text.len() {
+        at = next_glyph(text, at).end
+        count += 1
+    }
+    count
+}
+
+priv fn take_glyphs(text: str, limit: usize): String {
+    let mut at: usize = 0
+    let mut count: usize = 0
+    while at < text.len() && count < limit {
+        at = next_glyph(text, at).end
+        count += 1
+    }
+    text[0..at].to_string()
+}
+
+// 0 for space, 1 for a word and 2 for punctuation.
+priv fn word_class(glyph: str): i32 {
+    let c = glyph.chars().next() orelse ' '
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+// The start of the word before the offset, or the end of the word after it.
+priv fn word_boundary(text: str, offset: usize, backward: bool): usize {
+    let mut at: usize = if backward { 0 } else { offset }
+    let mut start: usize = 0
+    let mut before = 0
+    let mut inside = false
+    while at < (if backward { offset } else { text.len() }) {
+        let glyph = next_glyph(text, at)
+        let class = word_class(text[glyph.start..glyph.end])
+        if backward {
+            if class != 0 && class != before {
+                start = at
+            }
+        } else {
+            if inside && class != before {
+                return at
+            }
+            inside = class != 0
+        }
+        before = class
+        at = glyph.end
+    }
+    if backward {
+        start
+    } else {
+        text.len()
+    }
+}
+
+/// A one-line text field.
+struct TextInput {
+    priv theme: Theme,
+    priv focused: bool,
+    priv panel: Option<Block>,
+    priv hint: String,
+    priv prefix: String,
+}
+
+TextInput {
+    fn new(): TextInput {
+        TextInput {
+            theme: Theme.dark(),
+            focused: true,
+            panel: Option.None,
+            hint: String.new(),
+            prefix: String.new(),
+        }
+    }
+
+    fn theme(self, theme: Theme): TextInput {
+        TextInput { theme, ..self }
+    }
+
+    /// Only a focused field shows its cursor.
+    fn focused(self, focused: bool): TextInput {
+        TextInput { focused, ..self }
+    }
+
+    fn block(self, panel: Block): TextInput {
+        TextInput { panel: Option.Some(panel), ..self }
+    }
+
+    /// Text to show while the field is empty.
+    fn placeholder(self, text: str): TextInput {
+        TextInput { hint: text.to_string(), ..self }
+    }
+
+    /// Fixed text before the field, such as `"> "`.
+    fn prompt(self, text: str): TextInput {
+        TextInput { prefix: text.to_string(), ..self }
+    }
+}
+
+TextInput : StatefulWidgetRef<TextState> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut TextState) {
+        let inner = draw_block(&self.panel, area, buf)
+        state.point = Option.None
+        if inner.is_empty() {
+            return
+        }
+        let style = self.theme.base.patch(self.theme.field)
+        let row = Rect.new(inner.x, inner.y, inner.width, 1)
+        buf.set_style(row, style)
+        let used = buf.put(row.x, row.y, self.prefix, row.width, self.theme.accent)
+        let field = Rect.new(row.x + used, row.y, row.width - used, 1)
+        state.arrange(field, 0)
+        if field.is_empty() {
+            return
+        }
+        if state.is_empty() {
+            buf.set_stringn(field.x, field.y, self.hint, field.width, style.patch(self.theme.placeholder))
+        }
+        let selected = self.theme.selection_for(self.focused)
+        if let Option.Some(x) = state.draw_row(state.top, 0, field, buf, style, selected) {
+            if self.focused {
+                state.point = Option.Some(Position.new(x, field.y))
+                buf.set_style(Rect.new(x, field.y, 1, 1), self.theme.cursor)
+            }
+        }
+    }
+}
+
+TextInput : StatefulWidget<TextState> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut TextState) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+/// A multiline text editor. Only visible rows are measured, so long documents stay cheap to draw.
+struct TextArea {
+    priv theme: Theme,
+    priv focused: bool,
+    priv panel: Option<Block>,
+    priv hint: String,
+    priv numbers: bool,
+    priv wrapping: bool,
+}
+
+TextArea {
+    fn new(): TextArea {
+        TextArea {
+            theme: Theme.dark(),
+            focused: true,
+            panel: Option.None,
+            hint: String.new(),
+            numbers: false,
+            wrapping: false,
+        }
+    }
+
+    fn theme(self, theme: Theme): TextArea {
+        TextArea { theme, ..self }
+    }
+    fn focused(self, focused: bool): TextArea {
+        TextArea { focused, ..self }
+    }
+    fn block(self, panel: Block): TextArea {
+        TextArea { panel: Option.Some(panel), ..self }
+    }
+    fn placeholder(self, text: str): TextArea {
+        TextArea { hint: text.to_string(), ..self }
+    }
+    fn line_numbers(self, numbers: bool): TextArea {
+        TextArea { numbers, ..self }
+    }
+
+    /// Break long lines at spaces and keep the last column free for the cursor. Without it, the view scrolls sideways.
+    fn wrap(self, wrapping: bool): TextArea {
+        TextArea { wrapping, ..self }
+    }
+}
+
+TextArea : StatefulWidgetRef<TextState> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut TextState) {
+        let inner = draw_block(&self.panel, area, buf)
+        state.point = Option.None
+        if inner.is_empty() {
+            return
+        }
+        let style = self.theme.base.patch(self.theme.field)
+        buf.set_style(inner, style)
+        let gutter = if self.numbers { (digits(state.lines.len()) + 1).min(inner.width - 1) } else { 0 }
+        let text = Rect.new(inner.x + gutter, inner.y, inner.width - gutter, inner.height)
+        state.arrange(text, if self.wrapping { text.width.saturating_sub(1).max(1) } else { 0 })
+        if state.is_empty() {
+            buf.set_stringn(text.x, text.y, self.hint, text.width, style.patch(self.theme.placeholder))
+        }
+        let selected = self.theme.selection_for(self.focused)
+        let mut row = (state.top, state.top_segment)
+        for y in text.y..text.bottom() {
+            let (line, segment) = row
+            if gutter > 0 && segment == 0 {
+                let label = format("{}", line + 1)
+                let current = line == state.cursor.line
+                let ink = if current { self.theme.accent } else { self.theme.muted }
+                let x = inner.x + (gutter - 1).saturating_sub(label.len())
+                buf.set_stringn(x, y, label, gutter, style.patch(ink))
+            }
+            let area = Rect.new(text.x, y, text.width, 1)
+            if let Option.Some(x) = state.draw_row(line, segment, area, buf, style, selected) {
+                if self.focused {
+                    state.point = Option.Some(Position.new(x, y))
+                    buf.set_style(Rect.new(x, y, 1, 1), self.theme.cursor)
+                }
+            }
+            row = state.row_beside(line, segment, false) orelse break
+        }
+    }
+}
+
+TextArea : StatefulWidget<TextState> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut TextState) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+priv fn digits(value: usize): usize {
+    let mut count: usize = 1
+    let mut rest = value / 10
+    while rest > 0 {
+        count += 1
+        rest /= 10
+    }
+    count
+}
+
+priv use events.Modifiers
+priv use interaction.key_script
+
+priv fn play(state: &mut TextState, script: str) {
+    for input in key_script(script).unwrap().iter() {
+        let _ = state.handle(&input)
+    }
+}
+
+priv fn shown(state: &mut TextState, columns: usize, rows: usize, wrap: bool): String {
+    let area = Rect.new(0, 0, columns, rows)
+    let mut buf = Buffer.empty(area)
+    TextArea.new().wrap(wrap).render_stateful(area, &mut buf, state)
+    buf.plain()
+}
+
+test "a field edits complete glyphs and keeps a combining mark with its letter" {
+    let mut state = TextState.line("ae\u{301}👩🏽‍💻界")
+    play(&mut state, "left left backspace")
+    assert_eq(state.text().as_str(), "a👩🏽‍💻界")?
+    play(&mut state, "delete x")
+    assert_eq(state.text().as_str(), "ax界")?
+    state.set_cursor(TextPosition { line: 7, offset: 3 })
+    assert_eq(state.cursor(), TextPosition { line: 0, offset: 2 })?
+    assert_eq(state.handle(&Input.Paste(String.from("1\r\n2\n3\u{1b}[2J"))), Outcome.Changed)?
+    assert_eq(state.text().as_str(), "ax1 2 3[2J界")?
+}
+
+test "words, punctuation and lines are movement units" {
+    let mut state = TextState.multiline("let foo_bar = a.b\nnext")
+    play(&mut state, "ctrl+right ctrl+right")
+    assert_eq(state.cursor().offset, 11)?
+    play(&mut state, "ctrl+left")
+    assert_eq(state.cursor().offset, 4)?
+    play(&mut state, "end ctrl+w ctrl+w")
+    assert_eq(state.line_text(0), Option.Some("let foo_bar = a"))?
+    play(&mut state, "right")
+    assert_eq(state.cursor(), TextPosition { line: 1, offset: 0 })?
+    play(&mut state, "backspace")
+    assert_eq(state.text().as_str(), "let foo_bar = anext")?
+    play(&mut state, "ctrl+k ctrl+u")
+    assert(state.is_empty())?
+}
+
+test "typing undoes by word, other edits one at a time, and a new edit drops the redo steps" {
+    let mut state = TextState.line()
+    play(&mut state, "\"one two\" home delete")
+    assert_eq(state.text().as_str(), "ne two")?
+    assert(state.undo())?
+    assert(state.undo())?
+    assert_eq(state.text().as_str(), "one ")?
+    play(&mut state, "ctrl+z")
+    assert(state.is_empty())?
+    assert(!state.undo())?
+    play(&mut state, "ctrl+y ctrl+y")
+    assert_eq(state.text().as_str(), "one two")?
+    play(&mut state, "ctrl+z !")
+    assert_eq(state.text().as_str(), "one !")?
+    assert(!state.redo())?
+}
+
+test "a selection is replaced, collapses at its edge and spans lines" {
+    let mut state = TextState.multiline("ab\ncd\nef")
+    play(&mut state, "right shift+down shift+down")
+    assert_eq(state.selected_text().as_str(), "b\ncd\ne")?
+    play(&mut state, "left")
+    assert_eq(state.cursor(), TextPosition { line: 0, offset: 1 })?
+    assert(state.selection().is_none())?
+    play(&mut state, "shift+down enter")
+    assert_eq(state.text().as_str(), "a\nd\nef")?
+    assert(state.undo())?
+    assert_eq(state.text().as_str(), "ab\ncd\nef")?
+    play(&mut state, "ctrl+a x")
+    assert_eq(state.text().as_str(), "x")?
+    assert(state.undo())?
+    assert_eq(state.line_count(), 3)?
+}
+
+test "a short row keeps the column of a longer one while moving vertically" {
+    let mut state = TextState.multiline("wide 界 text\nab\n0123456789")
+    state.set_cursor(TextPosition { line: 0, offset: 9 })
+    play(&mut state, "down")
+    assert_eq(state.cursor(), TextPosition { line: 1, offset: 2 })?
+    play(&mut state, "down")
+    assert_eq(state.cursor(), TextPosition { line: 2, offset: 8 })?
+    play(&mut state, "down")
+    assert_eq(state.cursor(), TextPosition { line: 2, offset: 10 })?
+}
+
+test "wrapped rows break at spaces, move by row and follow the cursor" {
+    let mut state = TextState.multiline("the quick brown\n\nfox")
+    assert_eq(shown(&mut state, 8, 3, true).as_str(), "the     \nquick   \nbrown   ")?
+    play(&mut state, "down down")
+    assert_eq(state.cursor(), TextPosition { line: 0, offset: 10 })?
+    play(&mut state, "down down")
+    assert_eq(state.cursor(), TextPosition { line: 2, offset: 0 })?
+    assert_eq(shown(&mut state, 8, 3, true).as_str(), "brown   \n        \nfox     ")?
+    assert_eq(state.cursor_position(), Option.Some(Position.new(0, 2)))?
+    assert_eq(
+        shown(&mut state, 20, 3, true).as_str(),
+        "the quick brown     \n                    \nfox                 ",
+    )?
+    state.scroll(9, false)
+    assert_eq(shown(&mut state, 20, 1, true).as_str(), "fox                 ")?
+}
+
+test "a field scrolls sideways, blanks half a wide glyph and shows its placeholder" {
+    let area = Rect.new(0, 0, 6, 1)
+    let mut buf = Buffer.empty(area)
+    let mut state = TextState.line("abc界def")
+    TextInput.new().prompt(">").render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "> def ")?
+    assert_eq(state.cursor_position(), Option.Some(Position.new(5, 0)))?
+    buf.reset()
+    play(&mut state, "home")
+    TextInput.new().focused(false).render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "abc界d")?
+    assert(state.cursor_position().is_none())?
+    buf.reset()
+    let mut empty = TextState.line()
+    TextInput.new().placeholder("name").render_stateful(area, &mut buf, &mut empty)
+    assert_eq(buf.plain().as_str(), "name  ")?
+}
+
+test "a masked field shows neither its text nor its words" {
+    let area = Rect.new(0, 0, 8, 1)
+    let mut buf = Buffer.empty(area)
+    let mut state = TextState.line("p界 w").masked('*')
+    TextInput.new().render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "****    ")?
+    play(&mut state, "ctrl+left")
+    assert_eq(state.cursor().offset, 0)?
+    state.select_all()
+    assert(state.selected_text().is_empty())?
+    assert_eq(state.text().as_str(), "p界 w")?
+}
+
+test "limits cut a paste and a read-only field refuses input but not the program" {
+    let mut state = TextState.line("ab").max_length(4)
+    assert_eq(state.handle(&Input.Paste(String.from("cdef"))), Outcome.Changed)?
+    assert_eq(state.text().as_str(), "abcd")?
+    play(&mut state, "ctrl+a x")
+    assert_eq(state.text().as_str(), "x")?
+    let mut fixed = TextState.multiline("keep").read_only()
+    play(&mut fixed, "x enter backspace delete ctrl+k ctrl+w ctrl+a")
+    assert_eq(fixed.text().as_str(), "keep")?
+    assert_eq(fixed.selected_text().as_str(), "keep")?
+    assert(fixed.insert("new"))?
+    assert_eq(fixed.text().as_str(), "new")?
+    let keys = key_script("tab esc ctrl+c up enter").unwrap()
+    for i in 0..(4 as usize) {
+        assert_eq(state.handle(&keys[i]), Outcome.Ignored)?
+    }
+    assert_eq(state.handle(&keys[4]), Outcome.Submitted)?
+}
+
+test "the mouse places the cursor, drags a selection and scrolls" {
+    let mut state = TextState.multiline("one\n\ttwo\nthree\nfour")
+    assert_eq(shown(&mut state, 8, 2, false).as_str(), "one     \n    two ")?
+    let at = |kind: MouseKind, x: usize, y: usize|: Input {
+        Input.Mouse(Mouse { kind, x, y, modifiers: Modifiers.none() })
+    }
+    assert_eq(state.handle(&at(MouseKind.Press(MouseButton.Left), 5, 1)), Outcome.Handled)?
+    assert_eq(state.cursor(), TextPosition { line: 1, offset: 2 })?
+    assert_eq(state.handle(&at(MouseKind.Drag(MouseButton.Left), 40, 40)), Outcome.Handled)?
+    assert_eq(state.selected_text().as_str(), "wo")?
+    assert_eq(state.handle(&at(MouseKind.ScrollDown, 0, 0)), Outcome.Handled)?
+    assert_eq(shown(&mut state, 8, 2, false).as_str(), "four    \n        ")?
+    assert_eq(state.handle(&at(MouseKind.Press(MouseButton.Left), 9, 9)), Outcome.Ignored)?
+}
+
+test "line numbers align and long lines scroll as one" {
+    let area = Rect.new(0, 0, 8, 3)
+    let mut buf = Buffer.empty(area)
+    let mut state = TextState.multiline("0123456789\nb\nc")
+    play(&mut state, "end")
+    TextArea.new().line_numbers(true).render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "1 56789 \n2       \n3       ")?
+    TextArea.new().line_numbers(true).render_stateful(Rect.new(0, 0, 1, 1), &mut buf, &mut state)
+    TextArea.new().render_stateful(Rect.new(0, 0, 0, 0), &mut buf, &mut state)
+    assert(state.cursor_position().is_none())?
+}

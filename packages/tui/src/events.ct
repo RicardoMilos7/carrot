@@ -510,6 +510,14 @@ Events<M> {
         self.queue.recv()
     }
 
+    /// Takes an event that is already waiting, without blocking.
+    fn try_next(&self): Option<Event<M>> {
+        match self.queue.try_recv() {
+            TryRecv.Value(event) => Option.Some(event),
+            _ => Option.None,
+        }
+    }
+
     /// Closes the queue, wakes waiting producers, joins the input task, and restores the terminal.
     fn shutdown(self) {
         drop(self)

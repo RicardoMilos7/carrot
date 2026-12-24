@@ -1,0 +1,279 @@
+// The interactive components on one screen: a menu bar, a tree, controls, a dropdown, notifications and a spinner.
+// Without a terminal it prints one frame.
+use std.time.Duration
+
+use tui.{
+    Animation,
+    App,
+    Button,
+    ControlState,
+    Divider,
+    Event,
+    Flow,
+    Focus,
+    Frame,
+    Gauge,
+    Harness,
+    Input,
+    KeyCode,
+    Line,
+    MenuBar,
+    MenuBarState,
+    MenuEvent,
+    MenuItem,
+    Outcome,
+    RadioGroup,
+    Rect,
+    Select,
+    SelectState,
+    Slider,
+    Spinner,
+    TerminalError,
+    Theme,
+    ToastLevel,
+    Toasts,
+    Toggle,
+    Tree,
+    TreeNode,
+    TreeState,
+    is_activation,
+    run_app,
+}
+
+const FRAME: Duration = Duration.from_millis(50)
+
+enum Part : Copy, Eq {
+    Outline,
+    Wrap,
+    Theme,
+    Volume,
+    Font,
+    Save,
+}
+
+enum Action : Copy, Eq {
+    Save,
+    Quit,
+}
+
+struct Gallery {
+    menu: MenuBar<Action>,
+    menu_state: MenuBarState,
+    focus: Focus<Part>,
+    nodes: List<TreeNode<usize>>,
+    outline: TreeState<usize>,
+    wrap: bool,
+    scheme: Option<usize>,
+    volume: f64,
+    font: SelectState,
+    toasts: Toasts,
+    progress: Animation,
+    elapsed: Duration,
+    // Where each part was drawn last.
+    places: List<(Part, Rect)>,
+}
+
+fn node(id: usize, label: str, children: List<TreeNode<usize>>): TreeNode<usize> {
+    TreeNode.branch(id, Line.raw(label), children)
+}
+
+fn fonts(): Select {
+    Select.new(List.from(["Fira Code", "Iosevka", "JetBrains Mono", "Source Code Pro"])).searchable()
+}
+
+Gallery {
+    fn new(): Gallery {
+        let none = || List<TreeNode<usize>>.new()
+        let file = List.from([
+            MenuItem.new("Save", Action.Save).hint("Enter"),
+            MenuItem<Action>.separator(),
+            MenuItem.new("Quit", Action.Quit).hint("Esc"),
+        ])
+        let nodes = List.from([
+            node(1, "src", List.from([node(2, "app.ct", none()), node(3, "menu.ct", none())])),
+            node(4, "README.md", none()),
+        ])
+        let mut outline = TreeState<usize>.new()
+        outline.expand(1)
+        Gallery {
+            menu: MenuBar<Action>.new().menu("File", file),
+            menu_state: MenuBarState.new(),
+            focus: Focus.new(List.from([Part.Outline, Part.Wrap, Part.Theme, Part.Volume, Part.Font, Part.Save])),
+            nodes,
+            outline,
+            wrap: true,
+            scheme: Option.Some(0),
+            volume: 40.0,
+            font: SelectState.new().with_selected(1),
+            toasts: Toasts.new(),
+            progress: Animation.still(0.25),
+            elapsed: Duration.from_millis(0),
+            places: List<(Part, Rect)>.new(),
+        }
+    }
+
+    fn theme(&self): Theme {
+        if (self.scheme orelse 0) == 1 {
+            Theme.light()
+        } else {
+            Theme.dark()
+        }
+    }
+
+    fn place(&self, part: Part): Rect {
+        for (owner, area) in self.places.iter() {
+            if owner == part {
+                return area
+            }
+        }
+        Rect.new(0, 0, 0, 0)
+    }
+
+    fn save(&mut self) {
+        self.toasts.push("Settings saved", ToastLevel.Success, Duration.from_secs(3))
+        let target = if self.progress.target() < 1.0 { 1.0 } else { 0.25 }
+        self.progress.retarget(target)
+    }
+
+    fn schemes(&self): RadioGroup {
+        RadioGroup.new(List.from([Line.raw("Dark"), Line.raw("Light")]), self.scheme).horizontal()
+    }
+
+    fn input(&mut self, input: Input): Flow {
+        // Open popups take the input first.
+        match self.menu_state.handle(&self.menu, &input) {
+            MenuEvent.Chosen(Action.Quit) => return Flow.Quit,
+            MenuEvent.Chosen(Action.Save) => {
+                self.save()
+                return Flow.Draw
+            }
+            MenuEvent.Ignored => {}
+            _ => return Flow.Draw,
+        }
+        if self.font.is_open() {
+            let _ = fonts().handle(&input, &mut self.font)
+            return Flow.Draw
+        }
+        if self.focus.handle(&input) != Outcome.Ignored {
+            return Flow.Draw
+        }
+        if let Option.Some(mouse) = input.mouse() {
+            for i in 0..self.places.len() {
+                let (part, area) = self.places[i]
+                if mouse.is_press() && area.contains(mouse.position()) {
+                    let _ = self.focus.set(part)
+                }
+            }
+        }
+        let part = self.focus.current() orelse return Flow.Wait
+        let area = self.place(part)
+        let outcome = match part {
+            Part.Outline => self.outline.handle(self.nodes.as_slice(), &input, area),
+            Part.Theme => {
+                let group = self.schemes()
+                group.handle(&input, area, &mut self.scheme)
+            }
+            Part.Volume => {
+                let slider = Slider.new(0.0, 100.0, self.volume).step(5.0)
+                slider.handle(&input, area, &mut self.volume)
+            }
+            Part.Font => fonts().handle(&input, &mut self.font),
+            _ if !is_activation(&input, area) => Outcome.Ignored,
+            Part.Wrap => {
+                self.wrap = !self.wrap
+                Outcome.Changed
+            }
+            Part.Save => {
+                self.save()
+                Outcome.Handled
+            }
+        }
+        if let Option.Some(key) = input.key() {
+            if key.code == KeyCode.Escape && outcome == Outcome.Ignored {
+                return Flow.Quit
+            }
+        }
+        Flow.Draw
+    }
+}
+
+Gallery : App {
+    type Message = ()
+
+    fn update(&mut self, event: Event<()>): Flow {
+        match event {
+            Event.Input(input) => self.input(input),
+            Event.Tick => {
+                self.elapsed += FRAME
+                let _ = self.toasts.advance(FRAME)
+                let _ = self.progress.advance(FRAME)
+                Flow.Draw
+            }
+            _ => Flow.Wait,
+        }
+    }
+
+    fn view(&mut self, frame: &mut Frame) {
+        let theme = self.theme()
+        let all = frame.area()
+        let focus = self.focus.current()
+        let state = |part: Part|: ControlState { ControlState.focused(focus == Option.Some(part)) }
+        self.menu.set_theme(theme)
+        frame.render_stateful_widget_ref(&self.menu, Rect.new(all.x, all.y, all.width, 1), &mut self.menu_state)
+
+        let body = Rect.new(all.x, all.y + 1, all.width, all.height.saturating_sub(1))
+        let side = Rect.new(body.x, body.y, body.width / 3, body.height)
+        let main = Rect.new(side.right(), body.y, body.width - side.width, body.height)
+        let outline = theme.panel("Files", focus == Option.Some(Part.Outline))
+        let settings = theme.panel("Settings")
+        let inner = settings.inner(main).inner(1, 0)
+        self.places.clear()
+        self.places.push((Part.Outline, outline.inner(side)))
+        let rows: [(Part, usize); 5] = [
+            (Part.Wrap, 0),
+            (Part.Theme, 1),
+            (Part.Volume, 2),
+            (Part.Font, 3),
+            (Part.Save, 7),
+        ]
+        for (part, y) in rows {
+            self.places.push((part, Rect.new(inner.x, inner.y + y, inner.width, 1).intersection(inner)))
+        }
+
+        let tree = Tree.new(self.nodes.as_slice()).theme(theme).focused(focus == Option.Some(Part.Outline))
+        frame.render_stateful_widget(tree.block(outline), side, &mut self.outline)
+        frame.render_widget(settings, main)
+        let wrap = Toggle.switch("Wrap long lines", self.wrap).state(state(Part.Wrap)).theme(theme)
+        frame.render_widget(wrap, self.place(Part.Wrap))
+        frame.render_widget(self.schemes().state(state(Part.Theme)).theme(theme), self.place(Part.Theme))
+        let volume = Slider.new(0.0, 100.0, self.volume).state(state(Part.Volume)).theme(theme)
+        frame.render_widget(volume, self.place(Part.Volume))
+        let font = fonts().focused(focus == Option.Some(Part.Font)).theme(theme)
+        let place = self.place(Part.Font)
+        frame.render_stateful_widget_ref(&font, place, &mut self.font)
+        let row = |y: usize|: Rect { Rect.new(inner.x, inner.y + y, inner.width, 1).intersection(inner) }
+        frame.render_widget(Divider.horizontal().label("Progress").style(theme.muted), row(4))
+        frame.render_widget(Gauge.new().ratio(self.progress.value()), row(5))
+        frame.render_widget(Button.new("Save").state(state(Part.Save)).theme(theme), self.place(Part.Save))
+        frame.render_widget(Spinner.new(self.elapsed).label("Watching files").style(theme.accent), row(9))
+
+        // Popups go on top of everything else.
+        font.render_popup(all, &mut frame.buffer, &mut self.font)
+        self.menu.render_popup(all, &mut frame.buffer, &mut self.menu_state)
+        frame.render_widget_ref(&self.toasts, all)
+    }
+}
+
+fn main(): Result<()> {
+    let mut app = Gallery.new()
+    match run_app(&mut app, tick: Option.Some(FRAME)) {
+        Result.Err(TerminalError.NotTerminal) => {
+            let mut harness = Harness.new(Gallery.new(), 66, 18)
+            harness.press("shift+tab enter")
+            harness.click_text("Iosevka")
+            println(harness.screen())
+        }
+        result => result?,
+    }
+    Result.Ok(())
+}

@@ -1,0 +1,778 @@
+//! A directory browser and file picker.
+//!
+//! `FileBrowser` holds the state and works without a screen. `FileView` draws it.
+
+use std.fs.{FileKind, canonicalize, metadata, read_dir_entries}
+use std.path.Path
+priv use text.Line
+
+priv use buffer.{Buffer, width}
+priv use events.{Input, KeyCode}
+priv use interaction.Outcome
+priv use layout.{Alignment, Rect}
+priv use theme.Theme
+priv use widget.{StatefulWidget, StatefulWidgetRef}
+priv use widgets.{Block, ListState, draw_block, visible_offset}
+
+/// An entry of a directory. A link says what it points to.
+struct FileEntry : Clone, Eq, Debug {
+    name: String,
+    is_directory: bool,
+    is_link: bool,
+    /// A link without a target, or an entry whose details cannot be read.
+    is_broken: bool,
+    /// The size in bytes. Directories report 0.
+    size: u64,
+    /// The modification time in seconds since the Unix epoch.
+    modified: i64,
+}
+
+FileEntry {
+    /// An ordinary file, for sources other than the file system.
+    fn file(name: str, size: u64 = 0): FileEntry {
+        FileEntry {
+            name: name.to_string(),
+            is_directory: false,
+            is_link: false,
+            is_broken: false,
+            size,
+            modified: 0,
+        }
+    }
+
+    fn directory(name: str): FileEntry {
+        FileEntry { is_directory: true, ..FileEntry.file(name) }
+    }
+
+    /// Whether the name starts with a dot.
+    fn is_hidden(&self): bool {
+        self.name.as_str().starts_with(".")
+    }
+}
+
+/// Read a directory, or explain why it cannot be read. An entry whose details cannot be read is marked as broken.
+///
+/// Call it from a task for slow disks, and give the result to `FileBrowser.supply`.
+fn list_directory(path: str): Result<List<FileEntry>, String> {
+    let entries = match read_dir_entries(path) {
+        Result.Ok(entries) => entries,
+        Result.Err(reason) => return Result.Err(format("{reason}")),
+    }
+    let mut found = List<FileEntry>.new()
+    for item in entries {
+        let entry = match item {
+            Result.Ok(entry) => entry,
+            Result.Err(reason) => return Result.Err(format("{reason}")),
+        }
+        let is_link = entry.kind == FileKind.Symlink
+        // The listing describes the link itself, so follow it.
+        let target = if is_link { canonicalize(entry.path).ok() } else { Option.Some(entry.path.clone()) }
+        let details = match target {
+            Option.Some(path) => metadata(path).ok(),
+            Option.None => Option.None,
+        }
+        if let Option.Some(info) = details {
+            let is_directory = info.kind == FileKind.Dir
+            found.push(FileEntry {
+                name: entry.name,
+                is_directory,
+                is_link,
+                is_broken: false,
+                size: if is_directory { 0 } else { info.size },
+                modified: info.modified,
+            })
+        } else {
+            // Windows can report a name outside its code page as bytes that are not UTF-8.
+            let name = String.from_utf8_lossy(entry.name.as_bytes())
+            found.push(FileEntry { is_link, is_broken: true, ..FileEntry.file(name) })
+        }
+    }
+    Result.Ok(found)
+}
+
+/// The order of the files. Directories always come first.
+enum FileSort : Copy, Clone, Eq, Debug {
+    Name,
+    /// The largest first.
+    Size,
+    /// The newest first.
+    Modified,
+}
+
+/// The result of an input in a browser.
+enum FileEvent : Clone, Eq, Debug {
+    Ignored,
+    Handled,
+    /// The full path of the file, or directory, that the user chose.
+    Chosen(String),
+    Cancelled,
+}
+
+priv enum Step : Copy, Eq {
+    Visit,
+    Back,
+    Forward,
+}
+
+priv struct Request {
+    path: String,
+    step: Step,
+    ticket: usize,
+}
+
+/// The directory a user is looking at, with its history, filter and selection.
+///
+/// A directory that cannot be read leaves the browser where it was, and `problem` explains why.
+struct FileBrowser {
+    priv directory: String,
+    priv entries: List<FileEntry>,
+    // Indices into `entries` in display order.
+    priv shown: List<usize>,
+    priv list: ListState,
+    priv rows: Rect,
+    priv back: List<String>,
+    priv forward: List<String>,
+    priv hidden: bool,
+    priv directories: bool,
+    priv query: String,
+    priv extensions: List<String>,
+    priv order: FileSort,
+    priv failure: Option<String>,
+    priv request: Option<Request>,
+    priv ticket: usize,
+    priv deferred: bool,
+}
+
+FileBrowser {
+    /// Read a directory and select its first entry.
+    fn open(path: str): FileBrowser {
+        let mut browser = FileBrowser.later(path)
+        browser.deferred = false
+        browser.load()
+        browser
+    }
+
+    /// Start without reading anything. Take each `pending` directory, read it in a task, and `supply` the result.
+    fn later(path: str): FileBrowser {
+        let mut browser = FileBrowser {
+            directory: path.to_string(),
+            entries: List<FileEntry>.new(),
+            shown: List<usize>.new(),
+            list: ListState.new(),
+            rows: Rect.new(0, 0, 0, 0),
+            back: List<String>.new(),
+            forward: List<String>.new(),
+            hidden: false,
+            directories: false,
+            query: String.new(),
+            extensions: List<String>.new(),
+            order: FileSort.Name,
+            failure: Option.None,
+            request: Option.None,
+            ticket: 0,
+            deferred: true,
+        }
+        browser.go(path.to_string(), Step.Visit)
+        browser
+    }
+
+    /// Show only directories, and choose one with Alt+Enter.
+    fn choose_directory(self): FileBrowser {
+        let mut browser = self
+        browser.directories = true
+        browser.arrange(Option.None)
+        browser
+    }
+
+    /// Show only files with one of these extensions, such as `"ct"`. Case does not matter.
+    fn with_extensions(self, extensions: List<str>): FileBrowser {
+        let mut browser = self
+        browser.extensions.clear()
+        for extension in extensions.iter() {
+            browser.extensions.push(extension.to_lowercase())
+        }
+        browser.arrange(Option.None)
+        browser
+    }
+
+    /// The directory on display.
+    fn directory(&self): str {
+        self.directory
+    }
+
+    /// Why the last directory could not be read.
+    fn problem(&self): Option<String> {
+        self.failure.clone()
+    }
+
+    /// The highlighted entry.
+    fn selected(&self): Option<&FileEntry> {
+        let row = self.list.selected?
+        Option.Some(&self.entries[*self.shown.get(row)?])
+    }
+
+    /// The names on display, in order.
+    fn names(&self): List<String> {
+        let mut names = List<String>.new()
+        for index in self.shown.iter() {
+            names.push(self.entries[index].name.clone())
+        }
+        names
+    }
+
+    priv fn path_of(&self, name: str): String {
+        Path.new(self.directory).join(name).as_str().to_string()
+    }
+
+    // Loading.
+
+    /// The directory that waits to be read, with the ticket for `supply`.
+    fn pending(&self): Option<(usize, String)> {
+        match self.request {
+            Option.Some(request) => Option.Some((request.ticket, request.path.clone())),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Whether the browser waits for a directory.
+    fn is_loading(&self): bool {
+        self.request.is_some()
+    }
+
+    priv fn go(&mut self, path: String, step: Step) {
+        self.ticket += 1
+        self.request = Option.Some(Request { path, step, ticket: self.ticket })
+        if !self.deferred {
+            self.load()
+        }
+    }
+
+    priv fn load(&mut self) {
+        if let Option.Some((ticket, path)) = self.pending() {
+            let _ = self.supply(ticket, list_directory(path))
+        }
+    }
+
+    /// Show the entries of the pending directory. Returns false for a stale ticket, which changes nothing.
+    fn supply(&mut self, ticket: usize, result: Result<List<FileEntry>, String>): bool {
+        let current = match self.request {
+            Option.Some(request) => request.ticket == ticket,
+            Option.None => false,
+        }
+        if !current {
+            return false
+        }
+        let request = self.request.take() orelse return false
+        let entries = match result {
+            Result.Ok(entries) => entries,
+            Result.Err(reason) => {
+                self.failure = Option.Some(reason)
+                return true
+            }
+        }
+        self.failure = Option.None
+        let previous = self.directory.clone()
+        let mut keep = self.selected().map(|entry: &FileEntry|: String { entry.name.clone() })
+        if request.path != previous {
+            match request.step {
+                Step.Visit => {
+                    self.back.push(previous.clone())
+                    self.forward.clear()
+                }
+                Step.Back => {
+                    let _ = self.back.pop()
+                    self.forward.push(previous.clone())
+                }
+                Step.Forward => {
+                    let _ = self.forward.pop()
+                    self.back.push(previous.clone())
+                }
+            }
+            // Coming from a child, select it.
+            keep = Path.new(previous).file_name()
+            self.query.clear()
+            self.directory = request.path
+            self.list = ListState.new()
+        }
+        self.entries = entries
+        self.arrange(keep)
+        true
+    }
+
+    // Filter and sort, and keep an entry selected by name.
+    priv fn arrange(&mut self, keep: Option<String>) {
+        let query = self.query.to_lowercase()
+        let mut shown = List<usize>.new()
+        for i in 0..self.entries.len() {
+            let entry = &self.entries[i]
+            let name = entry.name.to_lowercase()
+            let wanted =
+                entry.is_directory
+                || (!self.directories && (self.extensions.is_empty() || matches_extension(name, &self.extensions)))
+            if wanted && (self.hidden || !entry.is_hidden()) && name.contains(query) {
+                shown.push(i)
+            }
+        }
+        let order = self.order
+        let entries = &self.entries
+        shown.sort_by(|a: &usize, b: &usize|: Ordering { compare(&entries[*a], &entries[*b], order) })
+        let mut row: usize = 0
+        if let Option.Some(name) = keep {
+            for i in 0..shown.len() {
+                if entries[shown[i]].name == name {
+                    row = i
+                }
+            }
+        }
+        self.list.selected = if shown.is_empty() { Option.None } else { Option.Some(row) }
+        self.shown = shown
+    }
+
+    priv fn rearrange(&mut self) {
+        let keep = self.selected().map(|entry: &FileEntry|: String { entry.name.clone() })
+        self.arrange(keep)
+    }
+
+    // Navigation.
+
+    /// Go to a directory.
+    fn visit(&mut self, path: str) {
+        self.go(path.to_string(), Step.Visit)
+    }
+
+    /// Go to the parent directory. Returns false at the root.
+    fn go_up(&mut self): bool {
+        let mut parent =
+            Path.new(self.directory).parent().map(|path: Path|: String { path.as_str().to_string() })
+            orelse String.new()
+        // A relative path such as `src` or `.` runs out of parents before the file system does.
+        if parent.is_empty() {
+            let full = canonicalize(self.directory).ok() orelse return false
+            let above = Path.new(full).parent() orelse return false
+            parent = above.as_str().to_string()
+        }
+        self.go(parent, Step.Visit)
+        true
+    }
+
+    /// Return to the directory before this one.
+    fn go_back(&mut self): bool {
+        let path = self.back.last().map(|path: &String|: String { (*path).clone() }) orelse return false
+        self.go(path, Step.Back)
+        true
+    }
+
+    /// Undo `go_back`.
+    fn go_forward(&mut self): bool {
+        let path = self.forward.last().map(|path: &String|: String { (*path).clone() }) orelse return false
+        self.go(path, Step.Forward)
+        true
+    }
+
+    /// Read the directory again.
+    fn refresh(&mut self) {
+        let path = self.directory.clone()
+        self.go(path, Step.Visit)
+    }
+
+    /// Show or hide names that start with a dot.
+    fn show_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden
+        self.rearrange()
+    }
+
+    fn sort(&mut self, order: FileSort) {
+        self.order = order
+        self.rearrange()
+    }
+
+    /// Show only names that contain a text. Case does not matter.
+    fn filter(&mut self, query: str) {
+        self.query = query.to_string()
+        self.rearrange()
+    }
+
+    /// Handle an input.
+    ///
+    /// The arrows, Page Up, Page Down, Home, End and the mouse select. Enter opens a directory or chooses a file.
+    /// Typing filters, and Backspace shortens the filter or goes to the parent. Alt+Left and Alt+Right move through
+    /// the history, Alt+. shows hidden files, Alt+S changes the order and F5 reads the directory again. Escape clears
+    /// the filter and then cancels.
+    fn handle(&mut self, input: &Input): FileEvent {
+        let plain = match input.key() {
+            Option.Some(key) => key.modifiers.is_empty(),
+            Option.None => true,
+        }
+        if plain && self.list.handle(input, self.rows, self.shown.len()) == Outcome.Submitted {
+            return self.accept(false)
+        }
+        if input.mouse().is_some() {
+            return FileEvent.Handled
+        }
+        let key = input.key() orelse return FileEvent.Ignored
+        if key.modifiers.alt {
+            match key.code {
+                KeyCode.Left => {
+                    let _ = self.go_back()
+                }
+                KeyCode.Right => {
+                    let _ = self.go_forward()
+                }
+                KeyCode.Up => {
+                    let _ = self.go_up()
+                }
+                KeyCode.Enter => return self.accept(true),
+                KeyCode.Char('.') => {
+                    let hidden = !self.hidden
+                    self.show_hidden(hidden)
+                }
+                KeyCode.Char('s') => {
+                    let next = match self.order {
+                        FileSort.Name => FileSort.Size,
+                        FileSort.Size => FileSort.Modified,
+                        FileSort.Modified => FileSort.Name,
+                    }
+                    self.sort(next)
+                }
+                _ => return FileEvent.Ignored,
+            }
+            return FileEvent.Handled
+        }
+        match key.code {
+            KeyCode.Escape => {
+                if self.query.is_empty() {
+                    return FileEvent.Cancelled
+                }
+                self.filter("")
+            }
+            KeyCode.Backspace => {
+                if self.query.is_empty() {
+                    let _ = self.go_up()
+                } else {
+                    let mut query = self.query.clone()
+                    let _ = query.pop()
+                    self.filter(query)
+                }
+            }
+            KeyCode.Function(5) => self.refresh(),
+            KeyCode.Up
+                | KeyCode.Down
+                | KeyCode.PageUp
+                | KeyCode.PageDown
+                | KeyCode.Home
+                | KeyCode.End
+                | KeyCode.Enter => {}
+            _ => {
+                let c = key.typed() orelse return FileEvent.Ignored
+                let mut query = self.query.clone()
+                query.push(c)
+                self.filter(query)
+            }
+        }
+        FileEvent.Handled
+    }
+
+    // Open or choose the selection. `direct` chooses a directory instead of opening it.
+    priv fn accept(&mut self, direct: bool): FileEvent {
+        let (name, is_directory, is_broken) = match self.selected() {
+            Option.Some(entry) => (entry.name.clone(), entry.is_directory, entry.is_broken),
+            Option.None => {
+                // An empty directory can still be chosen.
+                return if direct && self.directories {
+                    FileEvent.Chosen(self.directory.clone())
+                } else {
+                    FileEvent.Handled
+                }
+            }
+        }
+        let path = self.path_of(name)
+        if is_broken {
+            self.failure = Option.Some(format("{name} cannot be opened"))
+            return FileEvent.Handled
+        }
+        if is_directory && !(direct && self.directories) {
+            self.go(path, Step.Visit)
+            return FileEvent.Handled
+        }
+        FileEvent.Chosen(path)
+    }
+}
+
+priv fn matches_extension(name: str, extensions: &List<String>): bool {
+    let extension = Path.new(name).extension() orelse return false
+    extensions.contains(&extension)
+}
+
+priv fn compare(a: &FileEntry, b: &FileEntry, order: FileSort): Ordering {
+    let kinds = b.is_directory.cmp(&a.is_directory)
+    if kinds != Ordering.Equal {
+        return kinds
+    }
+    let values = match order {
+        FileSort.Name => Ordering.Equal,
+        FileSort.Size => b.size.cmp(&a.size),
+        FileSort.Modified => b.modified.cmp(&a.modified),
+    }
+    if values != Ordering.Equal {
+        return values
+    }
+    let names = a.name.to_lowercase().cmp(&b.name.to_lowercase())
+    if names == Ordering.Equal {
+        a.name.cmp(&b.name)
+    } else {
+        names
+    }
+}
+
+/// A size with one decimal, such as `1.5 KiB`.
+fn format_size(bytes: u64): String {
+    if bytes < 1024 {
+        return format("{bytes} B")
+    }
+    let mut value = bytes as f64
+    let mut unit = "B"
+    for name in ["KiB", "MiB", "GiB", "TiB"] {
+        if value < 1024.0 {
+            break
+        }
+        value /= 1024.0
+        unit = name
+    }
+    format("{value:.1} {unit}")
+}
+
+/// Draws a browser: its directory, its entries with sizes, and a last row with the filter or a problem.
+struct FileView {
+    priv panel: Option<Block>,
+    priv focused: bool,
+    priv theme: Theme,
+}
+
+FileView {
+    fn new(): FileView {
+        FileView { panel: Option.None, focused: true, theme: Theme.dark() }
+    }
+    fn block(self, panel: Block): FileView {
+        FileView { panel: Option.Some(panel), ..self }
+    }
+    fn focused(self, focused: bool): FileView {
+        FileView { focused, ..self }
+    }
+    fn theme(self, theme: Theme): FileView {
+        FileView { theme, ..self }
+    }
+}
+
+// The end of a path matters most, so cut its start.
+priv fn tail(path: str, columns: usize): String {
+    if width(path) <= columns {
+        return path.to_string()
+    }
+    let room = columns.saturating_sub(1)
+    let mut start = path.len()
+    let mut used: usize = 0
+    for (at, c) in path.char_indices().rev() {
+        used += width(c.to_string())
+        if used > room {
+            break
+        }
+        start = at
+    }
+    format("…{}", path[start..path.len()])
+}
+
+FileView : StatefulWidgetRef<FileBrowser> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut FileBrowser) {
+        let inner = draw_block(&self.panel, area, buf)
+        state.rows = Rect.new(inner.x, inner.y, 0, 0)
+        if inner.is_empty() {
+            return
+        }
+        let base = self.theme.base
+        buf.set_style(inner, base)
+        let heading = Rect.new(inner.x, inner.y, inner.width, 1)
+        Line.raw(tail(state.directory, inner.width)).draw(heading, buf, base.patch(self.theme.accent), Alignment.Left)
+        if inner.height < 2 {
+            return
+        }
+        let footer = if let Option.Some(reason) = state.failure {
+            (reason.clone(), self.theme.danger)
+        } else if state.is_loading() {
+            (String.from("Loading…"), self.theme.muted)
+        } else if !state.query.is_empty() {
+            (format("Filter: {state.query}"), self.theme.accent)
+        } else {
+            (String.new(), self.theme.muted)
+        }
+        let note: usize = if footer.0.is_empty() || inner.height < 3 { 0 } else { 1 }
+        if note > 0 {
+            buf.set_stringn(inner.x, inner.bottom() - 1, footer.0, inner.width, base.patch(footer.1))
+        }
+        let rows = Rect.new(inner.x, inner.y + 1, inner.width, inner.height - 1 - note)
+        state.rows = rows
+        let count = state.shown.len()
+        if count == 0 {
+            if !state.is_loading() {
+                let text = if state.entries.is_empty() { "Empty directory" } else { "No matching files" }
+                buf.set_stringn(rows.x, rows.y, text, rows.width, base.patch(self.theme.muted))
+            }
+            return
+        }
+        let one = |_index: usize|: usize { 1 }
+        state.list.offset = visible_offset(state.list.selected, state.list.offset, count, one, rows.height, 0)
+        for row in 0..rows.height.min(count - state.list.offset) {
+            let index = state.list.offset + row
+            let entry = &state.entries[state.shown[index]]
+            let place = Rect.new(rows.x, rows.y + row, rows.width, 1)
+            let ink = if entry.is_broken {
+                self.theme.danger
+            } else if entry.is_directory {
+                self.theme.accent
+            } else {
+                base
+            }
+            let mut style = base.patch(ink)
+            if state.list.selected == Option.Some(index) {
+                style = base.patch(self.theme.selection_for(self.focused))
+                buf.set_style(place, style)
+            }
+            let size = if entry.is_directory || entry.is_broken { String.new() } else { format_size(entry.size) }
+            let mark = if entry.is_link { "→" } else if entry.is_directory { "/" } else { "" }
+            // Names come first. The size is only shown beside a name that fits.
+            let used = buf.put(place.x, place.y, format("{entry.name}{mark}"), place.width, style)
+            if used + size.len() < place.width {
+                buf.set_string(place.right() - size.len(), place.y, size, style)
+            }
+        }
+    }
+}
+
+FileView : StatefulWidget<FileBrowser> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut FileBrowser) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+priv use std.fs.{create_dir_all, write}
+
+priv use interaction.key_script
+
+priv fn play(browser: &mut FileBrowser, script: str): FileEvent {
+    let mut last = FileEvent.Ignored
+    for input in key_script(script).unwrap().iter() {
+        last = browser.handle(&input)
+    }
+    last
+}
+
+priv fn shown(browser: &FileBrowser): String {
+    let names = browser.names()
+    names.join(" ")
+}
+
+test "a browser lists, opens and chooses real files" {
+    create_dir_all("top/sub/empty").unwrap()
+    write("top/b.txt", "12345".as_bytes()).unwrap()
+    write("top/A.CT", "1".as_bytes()).unwrap()
+    write("top/.hidden", "".as_bytes()).unwrap()
+    let mut browser = FileBrowser.open("top")
+    assert_eq(browser.problem(), Option<String>.None)?
+    assert_eq(shown(&browser).as_str(), "sub A.CT b.txt")?
+    let _ = play(&mut browser, "alt+.")
+    assert_eq(shown(&browser).as_str(), "sub .hidden A.CT b.txt")?
+    let _ = play(&mut browser, "alt+. alt+s")
+    assert_eq(shown(&browser).as_str(), "sub b.txt A.CT")?
+    let _ = play(&mut browser, "enter enter")
+    assert_eq(browser.directory(), Path.new("top").join("sub").join("empty").as_str())?
+    assert(browser.selected().is_none())?
+    assert_eq(play(&mut browser, "enter"), FileEvent.Handled)?
+    // Going up selects the directory it came from.
+    let _ = play(&mut browser, "backspace backspace")
+    assert_eq(browser.directory(), "top")?
+    assert_eq(browser.selected().unwrap().name.as_str(), "sub")?
+    let _ = play(&mut browser, "\"B.T\"")
+    assert_eq(shown(&browser).as_str(), "b.txt")?
+    let chosen = Path.new("top").join("b.txt").as_str().to_string()
+    assert_eq(play(&mut browser, "enter"), FileEvent.Chosen(chosen))?
+    assert_eq(play(&mut browser, "esc"), FileEvent.Handled)?
+    assert_eq(play(&mut browser, "esc"), FileEvent.Cancelled)?
+    let only = FileBrowser.open("top").with_extensions(List.from(["ct"]))
+    assert_eq(shown(&only).as_str(), "sub A.CT")?
+}
+
+test "a name outside ASCII is listed even where the system cannot open it" {
+    create_dir_all("top/Ünï").unwrap()
+    let mut browser = FileBrowser.open("top")
+    assert_eq(browser.names().len(), 1)?
+    let area = Rect.new(0, 0, 12, 3)
+    let mut buf = Buffer.empty(area)
+    FileView.new().render_stateful(area, &mut buf, &mut browser)
+    if !browser.selected().unwrap().is_broken {
+        assert_eq(shown(&browser).as_str(), "Ünï")?
+    }
+}
+
+test "a directory that cannot be read keeps the browser where it was" {
+    write("file.txt", "x".as_bytes()).unwrap()
+    let mut browser = FileBrowser.open(".")
+    browser.visit("missing")
+    assert_eq(browser.directory(), ".")?
+    assert(browser.problem().is_some())?
+    assert_eq(shown(&browser).as_str(), "file.txt")?
+    browser.refresh()
+    assert(browser.problem().is_none())?
+}
+
+test "history moves both ways and late answers are dropped" {
+    let mut browser = FileBrowser.later("a")
+    let (first, path) = browser.pending() orelse (0, String.new())
+    assert_eq(path.as_str(), "a")?
+    assert(browser.supply(first, Result.Ok(List.from([FileEntry.directory("x"), FileEntry.file("y", 2048)]))))?
+    browser.visit("b")
+    let (stale, _) = browser.pending() orelse (0, String.new())
+    browser.visit("c")
+    let (new, _) = browser.pending() orelse (0, String.new())
+    assert(browser.is_loading())?
+    assert(!browser.supply(stale, Result.Ok(List<FileEntry>.new())))?
+    assert_eq(browser.directory(), "a")?
+    assert(browser.supply(new, Result.Ok(List<FileEntry>.new())))?
+    assert_eq(browser.directory(), "c")?
+    for (script, wanted) in [("alt+left", "a"), ("alt+right", "c"), ("alt+left", "a")] {
+        let _ = play(&mut browser, script)
+        let (ticket, path) = browser.pending() orelse (0, String.new())
+        assert_eq(path.as_str(), wanted)?
+        let _ = browser.supply(ticket, Result.Ok(List<FileEntry>.new()))
+        assert_eq(browser.directory(), wanted)?
+    }
+    assert(!browser.go_back())?
+}
+
+test "a browser draws links, sizes, the filter and problems" {
+    let mut browser = FileBrowser.later("/home/someone/projects")
+    let (ticket, _) = browser.pending() orelse (0, String.new())
+    let mut broken = FileEntry.file("gone")
+    broken.is_link = true
+    broken.is_broken = true
+    let mut linked = FileEntry.directory("link")
+    linked.is_link = true
+    let _ = browser.supply(ticket, Result.Ok(List.from([FileEntry.file("notes.md", 1536), broken, linked])))
+    let area = Rect.new(0, 0, 18, 5)
+    let mut buf = Buffer.empty(area)
+    FileView.new().render_stateful(area, &mut buf, &mut browser)
+    assert_eq(
+        buf.plain().as_str(),
+        "…/someone/projects\nlink→             \ngone→             \nnotes.md   1.5 KiB\n                  ",
+    )?
+    assert_eq(play(&mut browser, "down enter"), FileEvent.Handled)?
+    assert(browser.problem().unwrap().as_str().contains("gone cannot be opened"))?
+    let _ = play(&mut browser, "\"zz\"")
+    buf.reset()
+    FileView.new().render_stateful(area, &mut buf, &mut browser)
+    assert(buf.plain().as_str().contains("No matching files"))?
+    let mut folder = FileBrowser.later("d").choose_directory()
+    let (ticket, _) = folder.pending() orelse (0, String.new())
+    let _ = folder.supply(ticket, Result.Ok(List.from([FileEntry.file("f"), FileEntry.directory("sub")])))
+    let path = Path.new("d").join("sub").as_str().to_string()
+    assert_eq(play(&mut folder, "alt+enter"), FileEvent.Chosen(path))?
+    FileView.new().render_stateful(Rect.new(0, 0, 1, 1), &mut buf, &mut folder)
+}
