@@ -28,6 +28,9 @@ pub struct Snapshot {
 /// Editor-facing cache metadata. Source text stays in the corresponding ModuleFile.
 #[derive(Default)]
 pub struct Metadata {
+    /// Verified registry Rust bindings, distinguished from incidental files under the build directory.
+    /// The documentation command can publish these imported modules without scanning the cache.
+    pub rust_binding_files: BTreeSet<PathBuf>,
     pub modules: BTreeMap<String, BTreeMap<String, Origin>>,
     pub aliases: BTreeMap<PathBuf, BTreeSet<String>>,
     /// Exact path-binding inputs, including not-yet-produced artifacts and custom target directories.

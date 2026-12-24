@@ -1373,6 +1373,13 @@ impl Loader {
                         });
                         continue;
                     }
+                    if manifest.foreign.iter().any(|dep| {
+                        dep.kind == foreign::Kind::Crates
+                            && dep.alias == binding.alias
+                            && dep.active_on(carrot_tir::target::current().triple())
+                    }) {
+                        foreign.rust_binding_files.insert(binding.path.clone());
+                    }
                     foreign.modules.insert(source_path_text(&binding.path), binding.origins);
                     modules.push(ModuleFile {
                         path: vec![binding.alias],

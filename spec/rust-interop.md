@@ -100,7 +100,11 @@ value; `<crate>_string_free` is generated once when a function returns a `String
 
 The module has a header comment (the crate's name and version and the rustdoc format version, never a path or a
 date), the notes, then the constants, types, layout assertions, and one `c` block, each group in a fixed
-order. It imports nothing, so a package uses it as a generated module (RI7): `use geometry.{Vec2, Segment}`.
+order. All entry points (standalone bindgen, path crates and registry crates) carry upstream rustdoc as
+`///` comments on corresponding declarations. Paragraph breaks and Markdown headings are preserved;
+control characters are filtered and at most 48 lines are emitted per declaration.
+`carrot doc` includes the bound modules named in the manifest, not arbitrary build output.
+It imports nothing, so a package uses it as a generated module (RI7): `use geometry.{Vec2, Segment}`.
 
 ## RI6. The shim crate
 

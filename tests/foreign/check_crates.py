@@ -233,6 +233,52 @@ fn main() {
     assert not (no_runtime / "carrot.foreign.lock").exists()
 
 
+def rustdoc_parity(carrot, root, index, toolchain, env):
+    """Same crate, three production entry points; no live registry or hand-edited binding."""
+    fixture = Path(__file__).resolve().parents[1] / "rust"
+    crate = root / "geometry"
+    shutil.copytree(fixture / "geometry", crate, ignore=shutil.ignore_patterns("target"))
+    files = {path.relative_to(crate).as_posix(): path.read_text(encoding="utf-8")
+             for path in [crate / "Cargo.toml", *sorted((crate / "src").rglob("*.rs"))]}
+    package(index, root / "download", "geometry", "0.1.0", files)
+    standalone = root / "geometry.ct"
+    run(carrot, root, "bindgen", "--rust", str(crate / "Cargo.toml"), "--out", str(standalone),
+        "--shim", str(root / "geometry-shim"), "--rust-toolchain", toolchain, env=env)
+    golden = (fixture / "expected/geometry.ct").read_text(encoding="utf-8")
+    assert standalone.read_text(encoding="utf-8") == golden, "standalone bindgen differs from the golden"
+
+    for source in ("path", "registry"):
+        app = root / ("docs-" + source)
+        (app / "src").mkdir(parents=True)
+        (app / "src/main.ct").write_text(
+            'use geo.geometry_native_add\nfn main() { println("{}", unsafe { geometry_native_add(20, 22) }) }\n',
+            encoding="utf-8")
+        dependency = ('[rust.crates]\ngeo = {path = "../geometry"}\n' if source == "path" else
+                      f'[foreign.crates]\ngeo = {{package = "geometry", version = "=0.1.0", registry = "{index.as_uri()}"}}\n')
+        (app / "carrot.toml").write_text('[package]\nname = "docs"\nversion = "0.1.0"\nedition = "2027"\n'
+                                       f'[rust]\ntoolchain = "{toolchain}"\n' + dependency, encoding="utf-8")
+        assert run(carrot, app, "run", ".", "--offline", env=env).splitlines()[-1] == "42"
+        if source == "path":
+            binding = app / "target/carrot/debug/rust-src/geo.ct"
+        else:
+            snapshot = next(app.glob("target/carrot/foreign/v1/*/index.json"))
+            module, = json.loads(snapshot.read_text(encoding="utf-8"))["modules"]
+            binding = snapshot.parent / module["file"]
+        # Rustdoc may prefix locations in skip notes with the vendor directory when
+        # documenting a registry dependency. Declarations and documentation must be identical.
+        def declarations(text):
+            return [line for line in text.splitlines() if not line.startswith("// bindgen:")]
+        assert declarations(binding.read_text(encoding="utf-8")) == declarations(golden), source
+        api = json.loads(run(carrot, app, "doc", ".", "--output-format", "json", env=env))
+        geo, = [module for module in api["modules"] if module["segments"] == ["geo"]]
+        assert geo["file"] == "rust-bindings/geo.ct", geo["file"]
+        items = {item["name"]: item for item in geo["items"]}
+        assert "laid out as C" in items["Vec2"]["docs"], items["Vec2"]
+        for name in ("geometry_native_len", "geometry_fill"):
+            assert "\n\n# Safety\n" in items[name]["docs"], (source, items[name])
+    print("PASS Rust path / registry / standalone declarations, rustdoc paragraphs and published docs")
+
+
 def smoke(carrot, root, toolchain):
     index, archive = metadata(root)
     source = project(root / "app", index, toolchain)
@@ -272,6 +318,7 @@ def smoke(carrot, root, toolchain):
     assert subprocess.check_output([target], cwd=source, text=True, timeout=10).strip() == "42"
     assert snapshot.read_bytes() == snapshot_bytes, "a warm native build changed binding source links"
 
+    rustdoc_parity(carrot, root, index, toolchain, env)
     specialization(carrot, root, index, toolchain, env)
 
     # A transitive Carrot crate can never make the entry application's build
