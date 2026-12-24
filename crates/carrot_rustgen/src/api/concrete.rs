@@ -60,7 +60,7 @@ impl Builder<'_> {
             }
             let alias = (0u32..)
                 .map(|i| if i == 0 { stem.clone() } else { format!("{stem}{}", i + 1) })
-                .find(|name| !self.names.contains(name))
+                .find(|name| !self.names.contains(name) && super::names::available(&self.type_families, name))
                 .expect("finite public namespace");
             let mut spec = Instantiation {
                 alias,

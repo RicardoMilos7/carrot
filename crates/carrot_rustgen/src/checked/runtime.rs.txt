@@ -1,5 +1,6 @@
 // Recursive return values never cross the ABI in their Rust layout. A private, owning tree
 // lives in this shim until the generated Carrot caller has copied or taken every value.
+#[allow(dead_code)]
 enum CarrotRustValue {
     Unit,
     Bits(u64),
@@ -98,4 +99,24 @@ impl CarrotRustValue {
     fn consume<T: 'static>(&mut self) -> T {
         match std::mem::replace(self, Self::Unit) { Self::Owned(b) => *b.downcast().expect("invalid owned Rust parameter"), _ => unreachable!("invalid owned Rust parameter") }
     }
+}
+
+// The concrete return type is known here, not at bindgen time. Rust method lookup
+// selects Display, then Debug, then the type name without guessing trait support.
+// Never box a non-'static error, copy its layout, or return a pointer into it.
+#[allow(dead_code)]
+struct CarrotRustErrorText<'a, T: ?Sized>(&'a T);
+#[allow(dead_code)]
+impl<T: ::std::fmt::Display + ?Sized> CarrotRustErrorText<'_, T> {
+    fn message(&self) -> String { self.0.to_string() }
+}
+#[allow(dead_code)]
+trait CarrotRustDebugError { fn message(&self) -> String; }
+impl<T: ::std::fmt::Debug + ?Sized> CarrotRustDebugError for CarrotRustErrorText<'_, T> {
+    fn message(&self) -> String { format!("{:?}", self.0) }
+}
+#[allow(dead_code)]
+trait CarrotRustUnknownError { fn message(&self) -> String; }
+impl<T: ?Sized> CarrotRustUnknownError for &CarrotRustErrorText<'_, T> {
+    fn message(&self) -> String { format!("Rust error: {}", ::std::any::type_name::<T>()) }
 }

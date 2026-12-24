@@ -36,6 +36,9 @@ impl Leaf {
 }
 
 impl Record {
+    pub fn expansion_cost(&self) -> usize {
+        self.fields.iter().map(|(_, t)| t.shape().expansion_cost()).fold(1, usize::saturating_add)
+    }
     pub fn decl(&self, native: &[Field]) -> String {
         let mut out = format!("struct {} : Copy, Clone {{\n", self.name);
         // register_checked_records preserves the original struct's public field order.

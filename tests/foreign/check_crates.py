@@ -233,6 +233,22 @@ fn main() {
     assert not (no_runtime / "carrot.foreign.lock").exists()
 
 
+def data_only(carrot, root, index, toolchain, env):
+    """A crate with no exported functions must still be a usable, linked Carrot dependency."""
+    files = {
+        "Cargo.toml": '[package]\nname="just-data"\nversion="1.0.0"\nedition="2024"\n',
+        "src/lib.rs": "#[repr(C)] pub struct Point { pub x: i32 }\npub enum Mode { Idle, Ready }\n",
+    }
+    package(index, root / "download", "just-data", "1.0.0", files)
+    app = project(root / "data-only", index, toolchain, "just-data", features="[]")
+    (app / "src/main.ct").write_text(
+        "use arithmetic.{PointValue, ModeValue}\n"
+        "fn main() {\n    let p = PointValue { x: 42 }\n"
+        "    assert(ModeValue.Ready() != ModeValue.Idle())\n    println(\"{}\", p.x)\n}\n",
+        encoding="utf-8")
+    assert run(carrot, app, "run", ".", "--offline", env=env).splitlines()[-1] == "42"
+
+
 def rustdoc_parity(carrot, root, index, toolchain, env):
     """Same crate, three production entry points; no live registry or hand-edited binding."""
     fixture = Path(__file__).resolve().parents[1] / "rust"
@@ -334,6 +350,7 @@ def smoke(carrot, root, toolchain):
 
     rustdoc_parity(carrot, root, index, toolchain, env)
     specialization(carrot, root, index, toolchain, env)
+    data_only(carrot, root, index, toolchain, env)
 
     # A transitive Carrot crate can never make the entry application's build
     # run its Rust build scripts without an explicit allow entry.

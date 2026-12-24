@@ -68,3 +68,22 @@ pub fn sample_sum(input: &[Sample]) -> u32 {
 pub fn text_sum(input: &[String]) -> usize {
     input.iter().map(|x| x.len()).sum()
 }
+
+pub fn sample_cow(v: &Sample) -> std::borrow::Cow<'_, Sample> {
+    std::borrow::Cow::Borrowed(v)
+}
+pub fn borrowed_pairs() -> &'static [(&'static str, Sample)] {
+    &[("beta", Sample(11))]
+}
+
+pub fn fallible_io(input: bool) -> Result<u8, std::io::Error> {
+    if input { Ok(42) } else { Err(std::io::Error::other("retained I/O context")) }
+}
+pub fn debug_error() -> Result<(), std::ops::RangeFrom<usize>> {
+    Err(12..)
+}
+/// A proc macro can hide a non-Debug, non-Display concrete error even from rustdoc.
+pub fn opaque_error() -> Result<(), impl Sized> {
+    struct Hidden;
+    Err(Hidden)
+}

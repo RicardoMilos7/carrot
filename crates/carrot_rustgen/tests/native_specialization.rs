@@ -708,7 +708,9 @@ fn checked_records_are_field_directed_and_do_not_admit_pointer_or_private_constr
     let json = fixture(&temp.0, include_str!("../../../tests/rust/checked_records/lib.rs"));
     let out = generated(&json, &[]).unwrap();
     assert!(out.module.contains("struct FrameValue : Copy, Clone"));
-    assert!(out.module.contains("mode: ModeValue,"));
+    assert!(out.module.contains("/// One frame of puzzle data.\nstruct FrameValue"));
+    assert!(out.module.contains("/// The current playback direction.\n    mode: ModeValue,"));
+    assert!(out.origins.iter().any(|(name, loc)| name == "FrameValue.mode" && loc.line > 0));
     assert!(!out.module.contains("struct IncompleteValue"));
     assert!(!out.module.contains("struct PointerValue"));
     assert_ok(compile(
@@ -748,4 +750,45 @@ pub enum Mode { Off, On }",
     assert!(out.module.contains("fn On(): ModeValue"));
     assert!(out.origins.iter().any(|(s, _)| s == "PointValue.x"));
     assert!(!out.module.contains("_rv_free") && !out.shim_source.contains("_rv_free"));
+}
+
+#[test]
+fn generated_companions_prelude_and_explicit_aliases_cannot_shadow_one_another() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub struct Item(pub i32);
+        pub struct ItemOwned(pub i32);
+        pub struct ItemRef(pub i32);
+        pub struct ItemValue(pub i32);
+        pub struct CarrotRustValue;
+        pub struct String;
+        pub struct Option;
+        pub struct Boxed<T>(pub T);
+        pub fn make(x:i32) -> ItemOwned { ItemOwned(x) }
+        pub fn echo(_o: Option,_s:String)->std::option::Option<std::string::String>{Some("unchanged".into())}
+    "#,
+    );
+    let generated_api = generated(&json, &[]).unwrap();
+    let m = &generated_api.module;
+    assert!(m.contains("struct ItemOwned {"), "owned Item companion exists");
+    assert!(
+        m.contains("struct RootItemOwned: C")
+            && m.contains("struct RootItemRef: C")
+            && m.contains("struct RootItemValue: C")
+    );
+    assert!(
+        m.contains("struct RootCarrotRustValue: C")
+            && m.contains("struct RootString: C")
+            && m.contains("struct RootOption: C")
+    );
+    assert!(m.contains(": Option<String> {"));
+    assert!(generated(&json, &["type ItemRef = Boxed::<i32> { new }"]).is_err());
+    assert_ok(compile(
+        &temp.0,
+        &generated_api,
+        "let p=fixture_make(11);assert_eq!(unsafe{(*p).0},11);fixture_root_item_owned_free(p);",
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
 }

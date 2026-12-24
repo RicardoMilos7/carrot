@@ -148,9 +148,24 @@ C layout. A fieldless type with a custom destructor remains an owned handle. Onl
 static storage is not backed by a temporary. Static handles have no free operation, mutable methods or consuming
 methods. Cloning a static via a bound `Clone` method returns a new owned handle, not a way to take the static.
 
-For the raw ABI conformance example, run
+For the combined checked and raw ABI example, run
 `carrot run tests/m22_build/rust_trait_registry` (also `--release`). The fixture exercises a no-repr registry,
 two traits with a colliding method, an inherited default, an owned mutable receiver, and payload constructors.
+A normal Carrot caller can borrow a generated enum without passing a pointer:
+
+```carrot
+use puzzle_api.{PuzzleRegistryValue}
+
+fn main() {
+    let mut tag = PuzzleRegistryValue.Three()
+    println("{}", tag.number()) // 3: calls Rust with &self
+    tag.switch()                // Rust's &mut self changes this value to Two
+    println("{}", tag.number()) // 2
+}
+```
+
+The shim matches the tag to its Rust variant for each call. For a mutable borrow it writes the resulting variant's
+tag back before returning, without depending on the enum's layout or on its explicit Rust discriminants.
 
 ## RI6. The shim crate
 

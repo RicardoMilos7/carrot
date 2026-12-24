@@ -1,6 +1,10 @@
-use typed_values.{Sample, SampleOwned, sample_sum, text_sum, Ticket, TicketOwned, borrowed_slice, drops, flip, increment, nested, round_trip, text, total, words}
+use typed_values.{fallible_io, debug_error, opaque_error, Sample, SampleOwned, sample_cow, borrowed_pairs, sample_sum, text_sum, Ticket, TicketOwned, borrowed_slice, drops, flip, increment, nested, round_trip, text, total, words}
 
 fn main() {
+    assert(fallible_io(true).unwrap() == 42)
+    assert(fallible_io(false).unwrap_err() == "retained I/O context".to_string())
+    assert(debug_error().unwrap_err() == "12..".to_string())
+    assert(opaque_error().unwrap_err().len() > 0)
     assert(drops() == 0)
     {
         let mut ticket = Ticket.new(17)
@@ -31,6 +35,11 @@ fn main() {
     samples.push(Sample.new(6))
     assert(sample_sum(samples.as_slice()) == 14)
     assert(sample_sum(samples.as_slice()) == 14)
+    let entries = borrowed_pairs()
+    assert(entries.len() == 1)
+    let clone = sample_cow(&samples[0])
+    samples.push(clone)
+    assert(sample_sum(samples.as_slice()) == 22)
     let (first, rest) = words(strings)
     assert(first.unwrap() == unicode)
     assert(rest[0] == unicode)

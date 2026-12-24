@@ -1,5 +1,5 @@
 // All of these calls are checked value operations: no "unsafe", raw pointers, or integer enum tags.
-use records.{FrameValue, PointValue, ModeValue, list, peek, flip}
+use records.{FrameValue, PointValue, ModeValue, list, peek, flip, public_frame_value, root_number}
 
 fn main() {
     let mut f = FrameValue.first()
@@ -16,5 +16,6 @@ fn main() {
     assert(!f.enabled)
     let dates = f.finish()
     assert(dates[0] == -1 && dates[1] == 9)
+    assert(root_number(public_frame_value(19)) == 19)
     println("CHECKED_RECORDS_OK")
 }

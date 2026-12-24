@@ -9,10 +9,12 @@ pub(super) enum Shape {
     Unit,
     Scalar(String),
     Text,
+    ErrorText,
     Enum(String, String, Vec<(String, i128)>),
     Handle(String),
     Static(String),
     Borrow(Box<Shape>),
+    Cow(Box<Shape>),
     Seq(Box<Shape>),
     Array(Box<Shape>, usize),
     Tuple(Vec<Shape>),
@@ -26,11 +28,11 @@ impl Shape {
             Self::Record(r) => r.name.clone(),
             Self::Unit => "()".into(),
             Self::Scalar(p) => p.clone(),
-            Self::Text => "String".into(),
+            Self::Text | Self::ErrorText => "String".into(),
             Self::Enum(n, ..) => format!("{n}Value"),
             Self::Handle(n) => format!("{n}Owned"),
             Self::Static(n) => format!("{n}Ref"),
-            Self::Borrow(e) => e.ty(),
+            Self::Borrow(e) | Self::Cow(e) => e.ty(),
             Self::Seq(e) => format!("List<{}>", e.ty()),
             Self::Array(e, n) => format!("[{}; {n}]", e.ty()),
             Self::Tuple(es) => format!("({})", es.iter().map(Self::ty).collect::<Vec<_>>().join(", ")),
@@ -50,6 +52,7 @@ impl Shape {
             Self::Unit => format!("{{ let () = {scalar}; {r}::Unit }}"),
             Self::Scalar(p) if p == "f32" || p == "f64" => format!("{r}::Real({scalar} as f64)"),
             Self::Scalar(_) => format!("{r}::Bits({scalar} as u64)"),
+            Self::ErrorText => format!("{r}::Text((&CarrotRustErrorText(&{v})).message())"),
             Self::Text => format!("{r}::Text({v}.to_string())"),
             Self::Enum(_, path, variants) => {
                 let arms = variants
@@ -61,9 +64,11 @@ impl Shape {
                     "{r}::Bits(match {v} {{ {arms}, #[allow(unreachable_patterns)] _ => panic!(\"unrecognized enum variant\") }})"
                 )
             }
+            Self::Handle(_) if borrowed => format!("{r}::Owned(Box::new((*{v}).clone()))"),
             Self::Handle(_) => format!("{r}::Owned(Box::new({v}))"),
             Self::Static(_) => format!("{r}::Static({v} as *const _ as *const ())"),
             Self::Borrow(e) => e.encode(&v, true),
+            Self::Cow(e) => e.encode(&format!("{v}.into_owned()"), false),
             Self::Seq(e) | Self::Array(e, _) => {
                 let op = if borrowed { "iter" } else { "into_iter" };
                 format!("{r}::Seq({v}.{op}().map(|x| {}).collect())", e.encode("x", borrowed))
@@ -73,7 +78,7 @@ impl Shape {
                 let xs = es
                     .iter()
                     .enumerate()
-                    .map(|(i, e)| e.encode(&format!("{v}.{i}"), borrowed))
+                    .map(|(i, e)| e.encode(&format!("{}{v}.{i}", if borrowed { "&" } else { "" }), borrowed))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("{r}::Seq(vec![{xs}])")
@@ -95,12 +100,14 @@ impl Shape {
         let child = |i: &str| format!("{prefix}_rv_child({v}, {i})");
         match self {
             Self::Record(r) => r.decode(cx, &v, prefix),
-            Self::Borrow(e) => e.decode(cx, &v, prefix),
+            Self::Borrow(e) | Self::Cow(e) => e.decode(cx, &v, prefix),
             Self::Unit => "()".into(),
             Self::Scalar(p) if p == "bool" => format!("{prefix}_rv_bits({v}) != 0"),
             Self::Scalar(p) if p == "f32" || p == "f64" => format!("{prefix}_rv_real({v}) as {p}"),
             Self::Scalar(p) => format!("{prefix}_rv_bits({v}) as {p}"),
-            Self::Text => format!("String.from_utf8_lossy(__slice_raw({prefix}_rv_data({v}), {prefix}_rv_len({v})))"),
+            Self::Text | Self::ErrorText => {
+                format!("String.from_utf8_lossy(__slice_raw({prefix}_rv_data({v}), {prefix}_rv_len({v})))")
+            }
             Self::Enum(n, _, _) => format!("{n}Value {{ bits: {prefix}_rv_bits({v}) }}"),
             Self::Handle(n) => format!("{n}Owned {{ ptr: {prefix}_rv_take({v}) as CPtr<{n}> }}"),
             Self::Static(n) => format!("{n}Ref {{ ptr: {prefix}_rv_static({v}) as CPtr<{n}> }}"),
@@ -188,8 +195,11 @@ impl Builder<'_> {
             }
             Ty::Ref { inner, .. } => match &**inner {
                 Ty::Prim(p) if p == "str" => Some(Shape::Text),
-                Ty::Slice(e) if safe_borrowed_leaf(e, api, by_id) => {
-                    Some(Shape::Borrow(Box::new(Shape::Seq(Box::new(nested(e)?)))))
+                Ty::Slice(e) => {
+                    let element = nested(e)?;
+                    element
+                        .copyable_from_borrow(&api.checked)
+                        .then_some(Shape::Borrow(Box::new(Shape::Seq(Box::new(element)))))
                 }
                 Ty::Path { id: Some(id), .. } if api.checked.records.contains_key(id) => {
                     Some(Shape::Borrow(Box::new(nested(inner)?)))
@@ -197,8 +207,10 @@ impl Builder<'_> {
                 Ty::Path { id, .. } if static_ref && matches!(known(id)?.class, Class::Handle) => {
                     Some(Shape::Static(known(id)?.name.clone()))
                 }
-                Ty::Prim(_) => Some(Shape::Borrow(Box::new(nested(inner)?))),
-                _ => None,
+                _ => {
+                    let contents = nested(inner)?;
+                    contents.copyable_from_borrow(&api.checked).then_some(Shape::Borrow(Box::new(contents)))
+                }
             },
             Ty::Array(e, n) => {
                 let n = n.parse::<usize>().ok()?;
@@ -207,9 +219,19 @@ impl Builder<'_> {
             Ty::Path { args, .. } if self.standard_shape(ty).is_some() => {
                 match (self.standard_shape(ty)?, args.as_slice()) {
                     ("String", []) => Some(Shape::Text),
+                    ("Cow", [Ty::Prim(s)]) if s == "str" => Some(Shape::Cow(Box::new(Shape::Text))),
+                    ("Cow", [t]) => {
+                        let shape = nested(t)?;
+                        // Blanket ToOwned via Clone guarantees the owned type is T. Other ToOwned
+                        // implementations may have an unrelated associated type; do not infer them.
+                        matches!(&shape,Shape::Handle(n) if api.checked.cloneable.contains(n))
+                            .then_some(Shape::Cow(Box::new(shape)))
+                    }
                     ("Vec", [e]) => Some(Shape::Seq(Box::new(nested(e)?))),
                     ("Option", [e]) => Some(Shape::Option(Box::new(nested(e)?))),
-                    ("Result", [t, e]) => Some(Shape::Result(Box::new(nested(t)?), Box::new(nested(e)?))),
+                    ("Result", [t, e]) => {
+                        Some(Shape::Result(Box::new(nested(t)?), Box::new(nested(e).unwrap_or(Shape::ErrorText))))
+                    }
                     _ => None,
                 }
             }
@@ -227,13 +249,31 @@ impl Builder<'_> {
         }
     }
 }
-fn safe_borrowed_leaf(ty: &Ty, api: &Api, by_id: &HashMap<u32, usize>) -> bool {
-    match ty {
-        Ty::Prim(_) => true,
-        Ty::Array(x, _) => safe_borrowed_leaf(x, api, by_id),
-        Ty::Path { id: Some(id), args, .. } if args.is_empty() => {
-            by_id.get(id).is_some_and(|i| matches!(api.types[*i].class, Class::Enum { .. }))
+
+impl Shape {
+    /// Only these fields can be reconstructed as independent Carrot results. A Rust
+    /// borrow is never turned into an owning handle for the borrowed allocation.
+    fn copyable_from_borrow(&self, checked: &super::Checked) -> bool {
+        match self {
+            Self::Unit | Self::Text | Self::ErrorText | Self::Scalar(_) | Self::Enum(..) | Self::Record(_) => true,
+            Self::Handle(n) => checked.cloneable.contains(n),
+            Self::Array(e, _) | Self::Seq(e) | Self::Option(e) => e.copyable_from_borrow(checked),
+            Self::Result(t, e) => t.copyable_from_borrow(checked) && e.copyable_from_borrow(checked),
+            Self::Tuple(es) => es.iter().all(|e| e.copyable_from_borrow(checked)),
+            Self::Static(_) | Self::Borrow(_) | Self::Cow(_) => false,
         }
-        _ => false,
+    }
+
+    /// The fixed-array syntax emits one expression per element. Bound the total, not just
+    /// each dimension: [[T; 128]; 128] must not produce an unbounded generated module.
+    pub fn expansion_cost(&self) -> usize {
+        match self {
+            Self::Array(t, n) => t.expansion_cost().saturating_mul(*n).saturating_add(1),
+            Self::Borrow(t) | Self::Cow(t) | Self::Seq(t) | Self::Option(t) => t.expansion_cost().saturating_add(1),
+            Self::Result(t, e) => t.expansion_cost().saturating_add(e.expansion_cost()).saturating_add(1),
+            Self::Tuple(es) => es.iter().map(Shape::expansion_cost).fold(1, usize::saturating_add),
+            Self::Record(r) => r.expansion_cost(),
+            _ => 1,
+        }
     }
 }

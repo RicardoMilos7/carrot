@@ -267,6 +267,7 @@ pub fn build(
         type_names: HashMap::new(),
         in_progress: HashSet::new(),
         names: HashSet::new(),
+        type_families: names::support_names(),
         concrete_handles: Vec::new(),
         trait_paths: HashMap::new(),
         shared_receivers: HashSet::new(),
@@ -314,6 +315,7 @@ struct Builder<'a> {
     in_progress: HashSet<u32>,
     /// The names already taken in the Carrot module.
     names: HashSet<String>,
+    type_families: std::collections::BTreeSet<String>,
     concrete_handles: Vec<ConcreteHandle>,
     trait_paths: HashMap<u32, String>,
     shared_receivers: HashSet<String>,
@@ -506,6 +508,9 @@ impl<'a> Builder<'a> {
         }
         // Names of types are claimed before functions and constants, so a clash is reported against the later one.
         api.types = type_defs;
+        for d in &api.types {
+            self.type_families.extend(names::family(&d.name));
+        }
         for def in &api.types {
             if let Some(location) = self.krate.item(def.id).and_then(Item::location) {
                 api.origins.push((def.name.clone(), location));
@@ -633,9 +638,12 @@ impl<'a> Builder<'a> {
         }) {
             return Err("this concrete Rust type already has a Carrot handle".into());
         }
-        if !self.names.insert(key.clone()) {
-            return Err(format!("another item already has the name `{key}`"));
+        if !names::available(&self.type_families, &key) || !self.names.insert(key.clone()) {
+            return Err(format!(
+                "the Rust binding name `{key}` conflicts with an existing type or generated companion"
+            ));
         }
+        self.type_families.extend(names::family(&key));
         let synthetic = (1..=u32::MAX)
             .rev()
             .find(|id| !by_id.contains_key(id) && self.krate.item(*id).is_none())

@@ -443,6 +443,10 @@ impl Builder<'_> {
             .map(|x| self.recognized_handle(&substitute_self(x, self_ty)))
             .unwrap_or(Ty::Tuple(Vec::new()));
         let Some(shape) = self.output_shape(&t, api, ids, static_result, 0) else { return false };
+        if shape.expansion_cost() > 4096 {
+            self.notes.push(format!("checked `{symbol}` exceeds the fixed-array expansion budget"));
+            return false;
+        }
         let receiver = func.inputs.first().is_some_and(|(n, _)| n == "self");
         let (block, mut mname, mut static_copy) = if let Some(i) = owner {
             let d = &api.types[i];
