@@ -59,7 +59,7 @@ def main():
         env = os.environ.copy()
         peer = (
             args.macos_peripheral if args.macos_peripheral is not None
-            else env.get("CARROT_TEST_BLUETOOTH") or env.get("BURDIN_TEST_BLUETOOTH")
+            else env.get("CARROT_TEST_BLUETOOTH")
         )
         try:
             with tempfile.TemporaryDirectory(prefix="carrot-ble-mac-") as work:
@@ -151,7 +151,7 @@ def main():
             print("macOS: CoreBluetooth fixtures linked and delegate tests ran without opening a radio", flush=True)
 
         check_virtual(tool, profile, work, env, args.require_virtual_hci)
-        address = env.get("CARROT_TEST_BLUETOOTH") or env.get("BURDIN_TEST_BLUETOOTH")
+        address = env.get("CARROT_TEST_BLUETOOTH")
         if not address:
             print("SKIP radio: no explicit CARROT_TEST_BLUETOOTH peripheral", flush=True)
         elif host in {"Linux", "Windows"}:

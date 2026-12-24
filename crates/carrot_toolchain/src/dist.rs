@@ -13,7 +13,7 @@ use crate::home::io_error;
 use crate::version::{Channel, Version};
 
 /// The GitHub repository the releases are published from (the same one `install.sh` names).
-pub const REPO: &str = "RicardoMilos7/burdin";
+pub const REPO: &str = "RicardoMilos7/carrot";
 
 /// The release source: GitHub, or a distribution root named by `CARROT_DIST_ROOT` (a local directory, a `file://`
 /// URL, or an `http(s)://` URL) laid out as `channels/<channel>` and `v<version>/<file>`.

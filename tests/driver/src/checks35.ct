@@ -530,7 +530,7 @@ fn check_tls(_args: &List<String>): i32 {
                     "pkey".to_string(),
                     "-noout".to_string(),
                     "-passin".to_string(),
-                    "pass:burdin".to_string(),
+                    "pass:carrot".to_string(),
                     "-in".to_string(),
                     format("{}/encrypted.key", certs),
                 ],
@@ -540,7 +540,7 @@ fn check_tls(_args: &List<String>): i32 {
         checker.check(
             status6 == Option.Some(0),
             format(
-                "encrypted.key does not open with the password `burdin`: {}",
+                "encrypted.key does not open with the password `carrot`: {}",
                 head_text(output6.as_str(), 200),
             ).as_str(),
         )

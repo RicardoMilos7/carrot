@@ -235,7 +235,7 @@ fn regen_tls(_args: &List<String>): i32 {
     if !new_key67(work.as_str(), "root", "ec") {
         return 1
     }
-    if !csr67(work.as_str(), "root", "Burdin Test Root") {
+    if !csr67(work.as_str(), "root", "Carrot Test Root") {
         return 1
     }
     if !issue67(
@@ -251,7 +251,7 @@ fn regen_tls(_args: &List<String>): i32 {
     if !new_key67(work.as_str(), "inter", "ec") {
         return 1
     }
-    if !csr67(work.as_str(), "inter", "Burdin Test Intermediate") {
+    if !csr67(work.as_str(), "inter", "Carrot Test Intermediate") {
         return 1
     }
     if !issue67(
@@ -331,7 +331,7 @@ fn regen_tls(_args: &List<String>): i32 {
         work.as_str(),
         "client",
         "ec",
-        "burdin client",
+        "carrot client",
         "root",
         "subjectAltName=DNS:client.test",
         "clientAuth",
@@ -387,7 +387,7 @@ fn regen_tls(_args: &List<String>): i32 {
             "ec_paramgen_curve:P-256".to_string(),
             "-aes256".to_string(),
             "-pass".to_string(),
-            "pass:burdin".to_string(),
+            "pass:carrot".to_string(),
             "-out".to_string(),
             "encrypted.key".to_string(),
         ]),
@@ -1056,6 +1056,9 @@ fn describe67(ctx: &mut X509Ctx67, key_path: str): String {
     if out.contains("NIST CURVE: P-384") {
         return "EC P-384".to_string()
     }
+    if out.contains("NIST CURVE: P-521") {
+        return "EC P-521".to_string()
+    }
     format("RSA {}", bits)
 }
 
@@ -1081,7 +1084,7 @@ fn spki_of67(ctx: &mut X509Ctx67, key_path: str, public: bool): List<u8> {
 
 fn sign_message67(ctx: &mut X509Ctx67, key_path: str, alg: str): List<u8> {
     let msg_path = format("{}/message.txt", ctx.work)
-    write_bytes(msg_path.as_str(), "burdin x509 fixture message\n".as_bytes().to_list().as_slice())
+    write_bytes(msg_path.as_str(), "carrot x509 fixture message\n".as_bytes().to_list().as_slice())
     let sig_path = format("{}/sig.bin", ctx.work)
     let mut args = List<String>.new()
     if alg.as_str() == "ed25519" {
@@ -1528,13 +1531,13 @@ fn build_keys67(ctx: &mut X509Ctx67): bool {
                 "-iter".to_string(),
                 "2000".to_string(),
                 "-passout".to_string(),
-                "pass:burdin-fixture".to_string(),
+                "pass:carrot-fixture".to_string(),
             ]),
             "enc.pem",
         )
         let kind = describe67(ctx, k.as_str())
         let spki = spki_of67(ctx, k.as_str(), false)
-        key_fixture67(ctx, name, &enc_bytes, "private", "burdin-fixture", kind.as_str(), &spki, "-", &List<u8>.new())
+        key_fixture67(ctx, name, &enc_bytes, "private", "carrot-fixture", kind.as_str(), &spki, "-", &List<u8>.new())
     }
     let p384_key = key_path67(ctx, "p384")
     let legacy = out_file67(
@@ -1547,7 +1550,7 @@ fn build_keys67(ctx: &mut X509Ctx67): bool {
             "-v1".to_string(),
             "PBE-SHA1-3DES".to_string(),
             "-passout".to_string(),
-            "pass:burdin-fixture".to_string(),
+            "pass:carrot-fixture".to_string(),
         ]),
         "enc.pem",
     )
@@ -1558,7 +1561,7 @@ fn build_keys67(ctx: &mut X509Ctx67): bool {
         "p384_enc_legacy",
         &legacy,
         "private",
-        "burdin-fixture",
+        "carrot-fixture",
         p384_kind.as_str(),
         &p384_spki,
         "-",
@@ -1586,7 +1589,7 @@ fn build_keys67(ctx: &mut X509Ctx67): bool {
         "p256_enc_wrong_password",
         &wrong_bytes,
         "private",
-        "burdin-fixture",
+        "carrot-fixture",
         "error:BadPassword",
         &List<u8>.new(),
         "-",
@@ -1668,9 +1671,13 @@ fn signature_name67(text: str): String {
     match text.find_str("Signature Algorithm: ") {
         Option.Some(at) => {
             let rest = text.get(at + 21, text.len()).unwrap().to_string()
-            match rest.find(' ') {
-                Option.Some(sp) => { alg = rest.get(0, sp).unwrap().to_string() }
-                Option.None => { alg = rest.trim().to_string() }
+            let line = match rest.find('\n') {
+                Option.Some(nl) => rest.get(0, nl).unwrap().trim().to_string(),
+                Option.None => rest.trim().to_string(),
+            }
+            match line.find(' ') {
+                Option.Some(sp) => { alg = line.get(0, sp).unwrap().trim().to_string() }
+                Option.None => { alg = line.clone() }
             }
         }
         Option.None => {}
@@ -2033,7 +2040,7 @@ fn build_certs67(ctx: &mut X509Ctx67): bool {
         cert_spec67(
             "root",
             "root_rsa",
-            "/O=Burdin Fixtures/CN=Burdin Root CA",
+            "/O=Carrot Fixtures/CN=Carrot Root CA",
             "",
             "0x1001",
             &ca_ext,
@@ -2052,7 +2059,7 @@ fn build_certs67(ctx: &mut X509Ctx67): bool {
         cert_spec67(
             "inter",
             "inter_p384",
-            "/O=Burdin Fixtures/CN=Burdin Intermediate CA",
+            "/O=Carrot Fixtures/CN=Carrot Intermediate CA",
             "root",
             "0x2001",
             &List<String>.from([
@@ -2087,7 +2094,7 @@ fn build_certs67(ctx: &mut X509Ctx67): bool {
                 "IP:2001:db8:0:0:0:0:0:1".to_string(),
             ]), "ee", &List<String>.from(["digitalSignature".to_string()]), &List<String>.from(["serverAuth".to_string()]), 3, ""))
     specs.push(
-        cert_spec67("client", "client_ed25519", "/O=Burdin Fixtures/CN=client", "root", "0x3002", &List<String>.from([
+        cert_spec67("client", "client_ed25519", "/O=Carrot Fixtures/CN=client", "root", "0x3002", &List<String>.from([
                 "keyUsage=critical,digitalSignature".to_string(),
                 "extendedKeyUsage=clientAuth".to_string(),
                 "subjectAltName=email:client@example.test".to_string(),
@@ -2099,7 +2106,7 @@ fn build_certs67(ctx: &mut X509Ctx67): bool {
         cert_spec67(
             "root_ed25519",
             "root_ed25519",
-            "/CN=Burdin Ed25519 Root",
+            "/CN=Carrot Ed25519 Root",
             "",
             "0x1002",
             &ca_ext,
@@ -2232,7 +2239,7 @@ fn build_certs67(ctx: &mut X509Ctx67): bool {
                 "authorityKeyIdentifier=keyid:always".to_string(),
             ]), validity0.as_str(), validity1.as_str(), &no_ext, &List<String>.from(["DNS:revoked.example.test".to_string()]), "-", &no_ku, &no_eku, 3, ""))
     specs.push(
-        cert_spec67("too_deep_ca", "p384", "/O=Burdin Fixtures/CN=Too Deep CA", "inter", "0x4006", &List<String>.from([
+        cert_spec67("too_deep_ca", "p384", "/O=Carrot Fixtures/CN=Too Deep CA", "inter", "0x4006", &List<String>.from([
                 "basicConstraints=critical,CA:TRUE".to_string(),
                 "keyUsage=critical,keyCertSign,cRLSign".to_string(),
                 "subjectKeyIdentifier=hash".to_string(),
@@ -2278,7 +2285,7 @@ fn build_certs67(ctx: &mut X509Ctx67): bool {
         cert_spec67(
             "no_certsign_ca",
             "p256",
-            "/O=Burdin Fixtures/CN=No CertSign CA",
+            "/O=Carrot Fixtures/CN=No CertSign CA",
             "root",
             "0x400a",
             &List<String>.from([
@@ -2325,7 +2332,7 @@ fn build_certs67(ctx: &mut X509Ctx67): bool {
         cert_spec67(
             "inter_expired_copy",
             "inter_p384",
-            "/O=Burdin Fixtures/CN=Burdin Intermediate CA",
+            "/O=Carrot Fixtures/CN=Carrot Intermediate CA",
             "root",
             "0x2002",
             &List<String>.from([
@@ -2451,10 +2458,11 @@ fn make_crl67(
     write_text(format("{}/index.txt", cadir).as_str(), "")
     write_text(format("{}/crlnumber", cadir).as_str(), format("{}\n", number).as_str())
     let md = if ca.contains("ed25519") { "default" } else { "sha256" }
+    let cadir_conf = cadir.replace("\\", "/")
     let conf_text = format(
         "[ca]\ndefault_ca = d\n[d]\ndatabase = {}/index.txt\ncrlnumber = {}/crlnumber\ndefault_md = {}\ncrl_extensions = crlext\n[crlext]\nauthorityKeyIdentifier = keyid:always\n",
-        cadir,
-        cadir,
+        cadir_conf,
+        cadir_conf,
         md,
     )
     let conf_path = format("{}/ca.cnf", cadir)
@@ -2662,7 +2670,7 @@ fn build_csrs67(ctx: &mut X509Ctx67): bool {
         (
             "rsa".to_string(),
             "rsa2048".to_string(),
-            "/C=ES/O=Burdin/CN=rsa.example.test".to_string(),
+            "/C=ES/O=Carrot/CN=rsa.example.test".to_string(),
             List<String>.from(["DNS:rsa.example.test".to_string(), "DNS:www.rsa.example.test".to_string()]),
         ),
         (
@@ -2834,7 +2842,7 @@ fn build_p12_67(ctx: &mut X509Ctx67): bool {
         "leaf_p256",
         "leaf",
         &List<String>.from(["inter".to_string(), "root".to_string()]),
-        "burdin-fixture",
+        "carrot-fixture",
         &List<String>.new(),
         "",
     )
@@ -2844,7 +2852,7 @@ fn build_p12_67(ctx: &mut X509Ctx67): bool {
         "client_ed25519",
         "client",
         &List<String>.from(["root".to_string()]),
-        "burdin-fixture",
+        "carrot-fixture",
         &List<String>.from([
             "-keypbe".to_string(),
             "AES-128-CBC".to_string(),
@@ -2861,7 +2869,7 @@ fn build_p12_67(ctx: &mut X509Ctx67): bool {
         "rsa2049",
         "pss",
         &List<String>.new(),
-        "burdin-fixture",
+        "carrot-fixture",
         &List<String>.from(["-macalg".to_string(), "sha512".to_string()]),
         "",
     )
@@ -2871,7 +2879,7 @@ fn build_p12_67(ctx: &mut X509Ctx67): bool {
         "leaf_p256",
         "leaf",
         &List<String>.from(["inter".to_string()]),
-        "burdin-fixture",
+        "carrot-fixture",
         &List<String>.from([
             "-keypbe".to_string(),
             "NONE".to_string(),
@@ -2880,7 +2888,7 @@ fn build_p12_67(ctx: &mut X509Ctx67): bool {
         ]),
         "",
     )
-    make_p12_67(ctx, "nomac", "client_ed25519", "client", &List<String>.new(), "burdin-fixture", &List<String>.from([
+    make_p12_67(ctx, "nomac", "client_ed25519", "client", &List<String>.new(), "carrot-fixture", &List<String>.from([
             "-keypbe".to_string(),
             "NONE".to_string(),
             "-certpbe".to_string(),
@@ -2888,7 +2896,7 @@ fn build_p12_67(ctx: &mut X509Ctx67): bool {
             "-nomac".to_string(),
         ]), "")
     make_p12_67(ctx, "empty_password", "leaf_p256", "leaf", &List<String>.new(), "", &List<String>.new(), "")
-    make_p12_67(ctx, "legacy_3des", "leaf_p256", "leaf", &List<String>.new(), "burdin-fixture", &List<String>.from([
+    make_p12_67(ctx, "legacy_3des", "leaf_p256", "leaf", &List<String>.new(), "carrot-fixture", &List<String>.from([
             "-keypbe".to_string(),
             "PBE-SHA1-3DES".to_string(),
             "-certpbe".to_string(),
@@ -2908,7 +2916,7 @@ fn build_p12_67(ctx: &mut X509Ctx67): bool {
     )
     if !ctx.p12_rows.is_empty() {
         let last_index = ctx.p12_rows.len() - 1
-        let fixed = ctx.p12_rows[last_index].replace("|not-the-password|", "|burdin-fixture|")
+        let fixed = ctx.p12_rows[last_index].replace("|not-the-password|", "|carrot-fixture|")
         ctx.p12_rows[last_index] = fixed
     }
     true

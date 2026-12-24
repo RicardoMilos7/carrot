@@ -194,13 +194,13 @@ platform, but byte equality of Mach-O and PE binaries is not claimed across buil
 Unix (Linux and macOS):
 
 ```console
-$ curl -fsSL https://raw.githubusercontent.com/RicardoMilos7/burdin/main/install.sh | sh
+$ curl -fsSL https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.sh | sh
 ```
 
 Windows PowerShell:
 
 ```console
-> irm https://raw.githubusercontent.com/RicardoMilos7/burdin/main/install.ps1 | iex
+> irm https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.ps1 | iex
 ```
 
 Both installers:

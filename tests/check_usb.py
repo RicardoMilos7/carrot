@@ -53,7 +53,7 @@ def main():
     if args.release and not args.emulator_only:
         parser.error("--release applies only with --emulator-only")
     carrot = str(args.carrot.resolve())
-    selected = os.environ.get("CARROT_TEST_USB") or os.environ.get("BURDIN_TEST_USB")
+    selected = os.environ.get("CARROT_TEST_USB")
     if selected and not re.fullmatch(r"[a-fA-F0-9]{4}:[a-fA-F0-9]{4}", selected):
         parser.error("CARROT_TEST_USB must be a four-digit VID:PID")
     with tempfile.TemporaryDirectory(prefix="carrot-usb-check-") as work:

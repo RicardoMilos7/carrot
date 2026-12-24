@@ -1,6 +1,6 @@
 //@ run
 //> == certificates, keys, and configurations (TLS3, TLS4)
-//> root: subject=/CN=Burdin Test Root issuer=/CN=Burdin Test Root
+//> root: subject=/CN=Carrot Test Root issuer=/CN=Carrot Test Root
 //> root validity: true to true
 //> root fingerprint length: 64
 //> expired validity: Jan  1 00:00:00 2020 GMT to Jan  2 00:00:00 2020 GMT
@@ -9,9 +9,9 @@
 //> garbage der: BadCertificate (bad certificate: the bytes are not a DER certificate)
 //> empty der: BadCertificate (bad certificate: the DER input is empty)
 //> chain: 2 certificates
-//>   /CN=localhost issued by /CN=Burdin Test Intermediate
-//>   /CN=Burdin Test Intermediate issued by /CN=Burdin Test Root
-//> first of a chain: subject=/CN=localhost issuer=/CN=Burdin Test Intermediate
+//>   /CN=localhost issued by /CN=Carrot Test Intermediate
+//>   /CN=Carrot Test Intermediate issued by /CN=Carrot Test Root
+//> first of a chain: subject=/CN=localhost issuer=/CN=Carrot Test Intermediate
 //> bundle: 2 roots
 //> plain text: BadCertificate (bad certificate: no certificate found in the PEM text)
 //> empty text: BadCertificate (bad certificate: no certificate found in the PEM text)
@@ -19,7 +19,7 @@
 //> chain of plain text: BadCertificate
 //> trust of plain text: BadCertificate
 //> missing file: Io (I/O error: cannot read no/such/dir/root.pem: not found)
-//> file: subject=/CN=Burdin Test Root issuer=/CN=Burdin Test Root
+//> file: subject=/CN=Carrot Test Root issuer=/CN=Carrot Test Root
 //> file chain: 1 certificate
 //> missing key file: Io
 //> ec key: loaded
@@ -47,7 +47,7 @@
 //> echo: version=TLSv1.3 cipher known=true
 //> echo: reply="hello tls"
 //> echo: reply="second message"
-//> echo: peer subject=/CN=localhost issuer=/CN=Burdin Test Intermediate
+//> echo: peer subject=/CN=localhost issuer=/CN=Carrot Test Intermediate
 //> echo: alpn=None
 //> server: handshake ok version=TLSv1.3 sni=localhost peer=-
 //> server: client ended cleanly
@@ -105,7 +105,7 @@
 //> server: handshake ok version=TLSv1.3 sni=localhost peer=-
 //> == mutual TLS (TLS3)
 //> mutual with a certificate: echo="mutual"
-//> server: handshake ok version=TLSv1.3 sni=localhost peer=/CN=burdin client
+//> server: handshake ok version=TLSv1.3 sni=localhost peer=/CN=carrot client
 //> server: client ended cleanly
 //> mutual without a certificate: rejected
 //> server: handshake failed
