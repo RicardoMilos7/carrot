@@ -2,7 +2,7 @@
 //
 // Every function is exported with the C ABI. A Rust panic in one of them aborts the process, because a panic
 // must not unwind into a caller that is not Rust.
-#![allow(unused_unsafe, improper_ctypes_definitions, clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
+#![allow(unused_parens, unused_unsafe, improper_ctypes_definitions, clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
 
 // The layouts `carrot bindgen` computed are the layouts rustc chose; a mismatch stops the build here
 // instead of becoming a wrong read in Carrot.
@@ -185,6 +185,12 @@ pub extern "C" fn geometry_counter_free(this: *mut ::geometry::Counter) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn geometry_kind_clone(this: u8) -> u8 {
+    let this = match this { 0 => ::geometry::Kind::Point, 5 => ::geometry::Kind::Line, 6 => ::geometry::Kind::Poly, _ => panic!("`this` is not a `Kind` value: {}", this), };
+    <::geometry::Kind as ::core::clone::Clone>::clone(&this) as u8
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn geometry_rect_new(width: i32, height: i32) -> *mut ::geometry::Rect {
     ::std::boxed::Box::into_raw(::std::boxed::Box::new(::geometry::Rect::new(width, height)))
 }
@@ -206,10 +212,305 @@ pub extern "C" fn geometry_rect_free(this: *mut ::geometry::Rect) {
     if !this.is_null() { drop(unsafe { ::std::boxed::Box::from_raw(this) }); }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn geometry_vec2_clone(this: *const ::geometry::Vec2, result: *mut ::geometry::Vec2) {
+    let this = unsafe { this.as_ref() }.expect("`this` must not be null");
+    let value = <::geometry::Vec2 as ::core::clone::Clone>::clone(this);
+    assert!(!result.is_null(), "`result` must not be null");
+    unsafe { result.write(value) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn geometry_segment_clone(this: *const ::geometry::Segment, result: *mut ::geometry::Segment) {
+    let this = unsafe { this.as_ref() }.expect("`this` must not be null");
+    let value = <::geometry::Segment as ::core::clone::Clone>::clone(this);
+    assert!(!result.is_null(), "`result` must not be null");
+    unsafe { result.write(value) };
+}
+
 /// Frees a string a shim function returned.
 #[unsafe(no_mangle)]
 pub extern "C" fn geometry_string_free(text: *mut ::core::ffi::c_char) {
     if !text.is_null() {
         drop(unsafe { ::std::ffi::CString::from_raw(text) });
     }
+}
+// Recursive return values never cross the ABI in their Rust layout. A private, owning tree
+// lives in this shim until the generated Carrot caller has copied or taken every value.
+#[allow(dead_code)]
+enum CarrotRustValue {
+    Unit,
+    Bits(u64),
+    Real(f64),
+    Text(String),
+    Seq(Vec<CarrotRustValue>),
+    Arm(bool, Box<CarrotRustValue>),
+    Owned(Box<dyn ::std::any::Any>),
+    Static(*const ()),
+}
+impl CarrotRustValue {
+    fn boxed(self) -> *mut Self { Box::into_raw(Box::new(self)) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_free(v: *mut CarrotRustValue) {
+    if !v.is_null() { drop(unsafe { Box::from_raw(v) }); }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_bits(v: *const CarrotRustValue) -> u64 {
+    match unsafe { &*v } { CarrotRustValue::Bits(n) => *n, _ => unreachable!("invalid Rust scalar") }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_real(v: *const CarrotRustValue) -> f64 {
+    match unsafe { &*v } { CarrotRustValue::Real(n) => *n, _ => unreachable!("invalid Rust float") }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_data(v: *const CarrotRustValue) -> *const u8 {
+    match unsafe { &*v } { CarrotRustValue::Text(s) => s.as_ptr(), _ => unreachable!("invalid Rust string") }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_len(v: *const CarrotRustValue) -> usize {
+    match unsafe { &*v } {
+        CarrotRustValue::Text(s) => s.len(), CarrotRustValue::Seq(s) => s.len(),
+        _ => unreachable!("invalid Rust collection"),
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_tag(v: *const CarrotRustValue) -> u8 {
+    match unsafe { &*v } { CarrotRustValue::Arm(tag, _) => u8::from(*tag), _ => unreachable!("invalid Rust tag") }
+}
+// A child is borrowed from the root. The Carrot caller never frees a child or uses it after its root.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_child(v: *mut CarrotRustValue, i: usize) -> *mut CarrotRustValue {
+    match unsafe { &mut *v } {
+        CarrotRustValue::Seq(s) => &mut s[i], CarrotRustValue::Arm(_, child) if i == 0 => &mut **child,
+        _ => unreachable!("invalid Rust aggregate"),
+    }
+}
+// The generated caller knows the precise Rust type from the rustdoc signature. Removing its Box
+// from the tree transfers ownership exactly once; dropping an unread tree still destroys every Box.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_take(v: *mut CarrotRustValue) -> *mut () {
+    match ::core::mem::replace(unsafe { &mut *v }, CarrotRustValue::Unit) {
+        CarrotRustValue::Owned(b) => Box::into_raw(b) as *mut (),
+        _ => unreachable!("invalid Rust owned value"),
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_static(v: *const CarrotRustValue) -> *const () {
+    match unsafe { &*v } { CarrotRustValue::Static(p) => *p, _ => unreachable!("invalid Rust static borrow") }
+}
+
+// Input trees obey the same ownership rule: every push adopts precisely one boxed
+// child and the generated wrapper retains the root until its function returns.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_make_bits(bits: u64) -> *mut CarrotRustValue { CarrotRustValue::Bits(bits).boxed() }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_make_real(real: f64) -> *mut CarrotRustValue { CarrotRustValue::Real(real).boxed() }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_make_text(p: *const u8, len: usize) -> *mut CarrotRustValue {
+    let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(p, len) } };
+    CarrotRustValue::Text(std::str::from_utf8(bytes).expect("invalid UTF-8").into()).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_make_seq(n: usize) -> *mut CarrotRustValue {
+    CarrotRustValue::Seq(Vec::with_capacity(n)).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_push(parent: *mut CarrotRustValue, owned_child: *mut CarrotRustValue) {
+    match unsafe { &mut *parent } {
+        CarrotRustValue::Seq(s) => s.push(*unsafe { Box::from_raw(owned_child) }),
+        _ => unreachable!("invalid Rust sequence"),
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_arm(tag: u8, owned_child: *mut CarrotRustValue) -> *mut CarrotRustValue {
+    let child = if owned_child.is_null() { Box::new(CarrotRustValue::Unit) } else { unsafe { Box::from_raw(owned_child) } };
+    CarrotRustValue::Arm(tag != 0, child).boxed()
+}
+impl CarrotRustValue {
+    fn bits(&self) -> u64 { match self { Self::Bits(n) => *n, _ => unreachable!("invalid numeric parameter") } }
+    fn real(&self) -> f64 { match self { Self::Real(n) => *n, _ => unreachable!("invalid float parameter") } }
+    fn text(&mut self) -> &mut String { match self { Self::Text(s) => s, _ => unreachable!("invalid text parameter") } }
+    fn sequence(&mut self) -> &mut [Self] { match self { Self::Seq(s) => s.as_mut_slice(), _ => unreachable!("invalid sequence parameter") } }
+    fn arm(&mut self) -> (bool, &mut Self) { match self { Self::Arm(t, v) => (*t, v), _ => unreachable!("invalid tagged parameter") } }
+    fn consume<T: 'static>(&mut self) -> T {
+        match std::mem::replace(self, Self::Unit) { Self::Owned(b) => *b.downcast().expect("invalid owned Rust parameter"), _ => unreachable!("invalid owned Rust parameter") }
+    }
+}
+
+// The concrete return type is known here, not at bindgen time. Rust method lookup
+// selects Display, then Debug, then the type name without guessing trait support.
+// Never box a non-'static error, copy its layout, or return a pointer into it.
+#[allow(dead_code)]
+struct CarrotRustErrorText<'a, T: ?Sized>(&'a T);
+#[allow(dead_code)]
+impl<T: ::std::fmt::Display + ?Sized> CarrotRustErrorText<'_, T> {
+    fn message(&self) -> String { self.0.to_string() }
+}
+#[allow(dead_code)]
+trait CarrotRustDebugError { fn message(&self) -> String; }
+impl<T: ::std::fmt::Debug + ?Sized> CarrotRustDebugError for CarrotRustErrorText<'_, T> {
+    fn message(&self) -> String { format!("{:?}", self.0) }
+}
+#[allow(dead_code)]
+trait CarrotRustUnknownError { fn message(&self) -> String; }
+impl<T: ?Sized> CarrotRustUnknownError for &CarrotRustErrorText<'_, T> {
+    fn message(&self) -> String { format!("Rust error: {}", ::std::any::type_name::<T>()) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_own_canvas(ptr:*mut ::geometry::Canvas) -> *mut CarrotRustValue {assert!(!ptr.is_null()); CarrotRustValue::Owned(unsafe { Box::from_raw(ptr) }).boxed() }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_own_counter(ptr:*mut ::geometry::Counter) -> *mut CarrotRustValue {assert!(!ptr.is_null()); CarrotRustValue::Owned(unsafe { Box::from_raw(ptr) }).boxed() }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_rv_own_rect(ptr:*mut ::geometry::Rect) -> *mut CarrotRustValue {assert!(!ptr.is_null()); CarrotRustValue::Owned(unsafe { Box::from_raw(ptr) }).boxed() }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_add(arg_0_a: *mut CarrotRustValue, arg_1_b: *mut CarrotRustValue) -> *mut CarrotRustValue {
+let carrot_value = ::geometry::add({ let mut i=((unsafe { &mut *arg_0_a })).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } }, { let mut i=((unsafe { &mut *arg_1_b })).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } });
+(CarrotRustValue::Seq(vec![CarrotRustValue::Real(*(&((carrot_value)).r#x) as f64), CarrotRustValue::Real(*(&((carrot_value)).r#y) as f64)])).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_describe(arg_0_kind: u64) -> u32 {
+::geometry::describe(match arg_0_kind { 0 => ::geometry::Kind::Point, 5 => ::geometry::Kind::Line, 6 => ::geometry::Kind::Poly, _ => unreachable!("invalid checked enum") })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_double_all(arg_0_values: *mut (), arg_0_values_len: usize) {
+::geometry::double_all(if arg_0_values_len == 0 { &mut [] } else { unsafe { ::core::slice::from_raw_parts_mut(arg_0_values.cast::<i32>(), arg_0_values_len) } });
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_greeting(arg_0_name: *const u8, arg_0_name_len: usize) -> *mut CarrotRustValue {
+let carrot_value = ::geometry::greeting((if arg_0_name_len == 0 { "" } else { ::core::str::from_utf8(unsafe { ::core::slice::from_raw_parts(arg_0_name, arg_0_name_len) }).expect("invalid UTF-8") }));
+(CarrotRustValue::Text((carrot_value).to_string())).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_is_even(arg_0_n: i64) -> u8 {
+u8::from(::geometry::is_even(arg_0_n))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_kind_of(arg_0_sides: u32) -> *mut CarrotRustValue {
+let carrot_value = ::geometry::kind_of(arg_0_sides);
+(CarrotRustValue::Bits(match (carrot_value) { ::geometry::Kind::Point => (0i128) as u64, ::geometry::Kind::Line => (5i128) as u64, ::geometry::Kind::Poly => (6i128) as u64, #[allow(unreachable_patterns)] _ => panic!("unrecognized enum variant") })).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_length(arg_0_v: *mut CarrotRustValue) -> f64 {
+let carrot_arg_0_v_record = { let mut i=(unsafe { &mut *arg_0_v }).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } };
+::geometry::length(&carrot_arg_0_v_record)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_make_rect(arg_0_width: i32, arg_1_height: i32) -> *mut CarrotRustValue {
+let carrot_value = ::geometry::make_rect(arg_0_width, arg_1_height);
+(CarrotRustValue::Owned(Box::new((carrot_value)))).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_not(arg_0_flag: u8) -> u8 {
+u8::from(::geometry::not(arg_0_flag != 0))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_pair() -> *mut CarrotRustValue {
+let carrot_value = ::geometry::pair();
+(CarrotRustValue::Seq(vec![CarrotRustValue::Bits(((carrot_value).0) as u64), CarrotRustValue::Bits(((carrot_value).1) as u64)])).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_parse(arg_0_text: *const u8, arg_0_text_len: usize) -> *mut CarrotRustValue {
+let carrot_value = ::geometry::parse((if arg_0_text_len == 0 { "" } else { ::core::str::from_utf8(unsafe { ::core::slice::from_raw_parts(arg_0_text, arg_0_text_len) }).expect("invalid UTF-8") }));
+(match (carrot_value) { Ok(x) => CarrotRustValue::Arm(true, Box::new(CarrotRustValue::Bits((x) as u64))), Err(x) => CarrotRustValue::Arm(false, Box::new(CarrotRustValue::Text((x).to_string()))) }).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_scale(arg_0_v: *mut CarrotRustValue, arg_1_by: f64) {
+let mut carrot_arg_0_v_record = { let mut i=(unsafe { &mut *arg_0_v }).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } };
+let carrot_call_result={ ::geometry::scale(&mut carrot_arg_0_v_record, arg_1_by); };
+unsafe { *arg_0_v = CarrotRustValue::Seq(vec![CarrotRustValue::Real(*(&(carrot_arg_0_v_record).r#x) as f64), CarrotRustValue::Real(*(&(carrot_arg_0_v_record).r#y) as f64)]) };
+carrot_call_result
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_sum(arg_0_values: *const (), arg_0_values_len: usize) -> i64 {
+::geometry::sum(if arg_0_values_len == 0 { &[] } else { unsafe { ::core::slice::from_raw_parts(arg_0_values.cast::<i32>(), arg_0_values_len) } })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_util_clamp(arg_0_value: i32, arg_1_low: i32, arg_2_high: i32) -> i32 {
+::geometry::util::clamp(arg_0_value, arg_1_low, arg_2_high)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_canvas_new(arg_0_name: *const u8, arg_0_name_len: usize) -> *mut CarrotRustValue {
+let carrot_value = ::geometry::Canvas::new((if arg_0_name_len == 0 { "" } else { ::core::str::from_utf8(unsafe { ::core::slice::from_raw_parts(arg_0_name, arg_0_name_len) }).expect("invalid UTF-8") }));
+(CarrotRustValue::Owned(Box::new((carrot_value)))).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_canvas_push(this: *mut ::geometry::Canvas, arg_1_segment: *mut CarrotRustValue) {
+::geometry::Canvas::push(unsafe { &mut *this }, { let mut i=((unsafe { &mut *arg_1_segment })).sequence().iter_mut(); ::geometry::Segment { r#a: { let mut i=((i.next().expect("missing Rust record field"))).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } }, r#b: { let mut i=((i.next().expect("missing Rust record field"))).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } }, r#tag: (i.next().expect("missing Rust record field")).bits() as u8, r#weight: (i.next().expect("missing Rust record field")).real() as f32 } });
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_canvas_len(this: *const ::geometry::Canvas) -> usize {
+::geometry::Canvas::len(unsafe { &*this })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_canvas_first(this: *const ::geometry::Canvas) -> *mut CarrotRustValue {
+let carrot_value = ::geometry::Canvas::first(unsafe { &*this });
+(CarrotRustValue::Seq(vec![CarrotRustValue::Seq(vec![CarrotRustValue::Real(*(&((&((carrot_value)).r#a)).r#x) as f64), CarrotRustValue::Real(*(&((&((carrot_value)).r#a)).r#y) as f64)]), CarrotRustValue::Seq(vec![CarrotRustValue::Real(*(&((&((carrot_value)).r#b)).r#x) as f64), CarrotRustValue::Real(*(&((&((carrot_value)).r#b)).r#y) as f64)]), CarrotRustValue::Bits(*(&((carrot_value)).r#tag) as u64), CarrotRustValue::Real(*(&((carrot_value)).r#weight) as f64)])).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_canvas_name(this: *const ::geometry::Canvas) -> *mut CarrotRustValue {
+let carrot_value = ::geometry::Canvas::name(unsafe { &*this });
+(CarrotRustValue::Text((carrot_value).to_string())).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_canvas_total_weight(this: *const ::geometry::Canvas) -> f32 {
+::geometry::Canvas::total_weight(unsafe { &*this })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_counter_new(arg_0_start: u32) -> *mut CarrotRustValue {
+let carrot_value = ::geometry::Counter::new(arg_0_start);
+(CarrotRustValue::Owned(Box::new((carrot_value)))).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_counter_inc(this: *mut ::geometry::Counter) -> u32 {
+::geometry::Counter::inc(unsafe { &mut *this })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_counter_get(this: *const ::geometry::Counter) -> u32 {
+::geometry::Counter::get(unsafe { &*this })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_counter_add_all(this: *mut ::geometry::Counter, arg_1_values: *const (), arg_1_values_len: usize) {
+::geometry::Counter::add_all(unsafe { &mut *this }, if arg_1_values_len == 0 { &[] } else { unsafe { ::core::slice::from_raw_parts(arg_1_values.cast::<u32>(), arg_1_values_len) } });
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_counter_into_total(this: *mut ::geometry::Counter) -> u32 {
+::geometry::Counter::into_total(*unsafe { Box::from_raw(this) })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_counter_peek(this: *const ::geometry::Counter) -> *mut CarrotRustValue {
+let carrot_value = ::geometry::Counter::peek(unsafe { &*this });
+(CarrotRustValue::Bits(*((carrot_value)) as u64)).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_kind_clone(this: u64) -> *mut CarrotRustValue {
+let carrot_this_tag = match this { 0 => ::geometry::Kind::Point, 5 => ::geometry::Kind::Line, 6 => ::geometry::Kind::Poly, _ => unreachable!("invalid checked enum") };
+let carrot_value = <::geometry::Kind as ::core::clone::Clone>::clone(&carrot_this_tag);
+(CarrotRustValue::Bits(match (carrot_value) { ::geometry::Kind::Point => (0i128) as u64, ::geometry::Kind::Line => (5i128) as u64, ::geometry::Kind::Poly => (6i128) as u64, #[allow(unreachable_patterns)] _ => panic!("unrecognized enum variant") })).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_rect_new(arg_0_width: i32, arg_1_height: i32) -> *mut CarrotRustValue {
+let carrot_value = ::geometry::Rect::new(arg_0_width, arg_1_height);
+(CarrotRustValue::Owned(Box::new((carrot_value)))).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_rect_area(this: *const ::geometry::Rect) -> i64 {
+::geometry::Rect::area(unsafe { &*this })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_rect_grow(this: *mut ::geometry::Rect, arg_1_by: i32) {
+::geometry::Rect::grow(unsafe { &mut *this }, arg_1_by);
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_vec2_clone(this: *mut CarrotRustValue) -> *mut CarrotRustValue {
+let carrot_this_record = { let mut i=(unsafe { &mut *this }).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } };
+let carrot_value = <::geometry::Vec2 as ::core::clone::Clone>::clone(&carrot_this_record);
+(CarrotRustValue::Seq(vec![CarrotRustValue::Real(*(&((carrot_value)).r#x) as f64), CarrotRustValue::Real(*(&((carrot_value)).r#y) as f64)])).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_segment_clone(this: *mut CarrotRustValue) -> *mut CarrotRustValue {
+let carrot_this_record = { let mut i=(unsafe { &mut *this }).sequence().iter_mut(); ::geometry::Segment { r#a: { let mut i=((i.next().expect("missing Rust record field"))).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } }, r#b: { let mut i=((i.next().expect("missing Rust record field"))).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } }, r#tag: (i.next().expect("missing Rust record field")).bits() as u8, r#weight: (i.next().expect("missing Rust record field")).real() as f32 } };
+let carrot_value = <::geometry::Segment as ::core::clone::Clone>::clone(&carrot_this_record);
+(CarrotRustValue::Seq(vec![CarrotRustValue::Seq(vec![CarrotRustValue::Real(*(&((&((carrot_value)).r#a)).r#x) as f64), CarrotRustValue::Real(*(&((&((carrot_value)).r#a)).r#y) as f64)]), CarrotRustValue::Seq(vec![CarrotRustValue::Real(*(&((&((carrot_value)).r#b)).r#x) as f64), CarrotRustValue::Real(*(&((&((carrot_value)).r#b)).r#y) as f64)]), CarrotRustValue::Bits(*(&((carrot_value)).r#tag) as u64), CarrotRustValue::Real(*(&((carrot_value)).r#weight) as f64)])).boxed()
 }
