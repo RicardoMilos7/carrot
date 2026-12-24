@@ -1,0 +1,109 @@
+// Time complete frames on a 200x60 screen, including the ANSI output of the changes.
+use std.time.Instant
+
+use tui.{
+    Block,
+    BorderType,
+    Code,
+    CodeView,
+    Frame,
+    Line,
+    ListState,
+    ListView,
+    MarkdownState,
+    MarkdownView,
+    Paragraph,
+    Rect,
+    Row,
+    ScrollState,
+    Style,
+    Table,
+    TableState,
+    Terminal,
+    Wrap,
+}
+
+fn measure<F: FnMut(&mut Frame, usize)>(name: str, frames: usize, paint: F) {
+    let mut paint = paint
+    let mut term = Terminal.new(200, 60)
+    let mut bytes: usize = 0
+    let start = Instant.now()
+    for i in 0..frames {
+        bytes += term.draw(|frame: &mut Frame| { paint(&mut *frame, i) }).len()
+    }
+    println("{name}: {start.elapsed().as_micros() as usize / frames} us, {bytes / frames} bytes per frame")
+}
+
+fn main() {
+    measure("blank", 200, |_frame: &mut Frame, _i: usize| {})
+
+    let text = "the quick brown fox jumps over the lazy dog ".repeat(5)
+    measure("text", 200, |frame: &mut Frame, i: usize| {
+        let style = if i % 2 == 0 { Style.new().red() } else { Style.new().on_blue() }
+        for y in 0..frame.area().height {
+            frame.buffer.set_string(0, y, text, style)
+        }
+    })
+    measure("100 panels", 200, |frame: &mut Frame, _i: usize| {
+        for i in 0..100 {
+            let area = Rect.new(i as usize % 10 * 20, i as usize / 10 * 6, 20, 6)
+            frame.render_widget(Block.bordered().title("panel").border_type(BorderType.Rounded), area)
+        }
+    })
+
+    let mut lines = List<Line>.new()
+    let mut rows = List<Row>.new()
+    let mut prose = String.new()
+    let mut source = String.new()
+    for i in 0..10000 {
+        lines.push(Line.raw(format("item number {i} with some text")))
+        rows.push(Row.new(List.from([Line.raw(format("{i}")), Line.raw("name of thing"), Line.raw("ok")])))
+        prose.push_str(format("Paragraph {i} has **several words** that wrap when the terminal is narrow.\n\n"))
+        source.push_str(format("let value{i} = compute({i}, \"text\") // note\n"))
+    }
+    let list = ListView.new(lines).wrap(Wrap { trim: true })
+    let mut state = ListState.new()
+    measure("list of 10,000", 200, |frame: &mut Frame, i: usize| {
+        state.select(Option.Some(i * 40))
+        let area = frame.area()
+        frame.render_stateful_widget_ref(&list, area, &mut state)
+    })
+    let table = Table.new(rows, List<usize>.from([8, 20, 10]))
+    let mut state = TableState.new()
+    measure("table of 10,000", 200, |frame: &mut Frame, i: usize| {
+        state.select(Option.Some(i * 40))
+        let area = frame.area()
+        frame.render_stateful_widget_ref(&table, area, &mut state)
+    })
+    let paragraph = Paragraph.new(prose).wrap(Wrap { trim: true }).scroll(50)
+    measure("paragraph of 20,000 lines", 200, |frame: &mut Frame, _i: usize| {
+        let area = frame.area()
+        frame.render_widget_ref(&paragraph, area)
+    })
+
+    let start = Instant.now()
+    let code = Code.new(source, "ct")
+    println("highlight 10,000 lines: {start.elapsed().as_micros() / 1000} ms")
+    let mut scroll = ScrollState.new()
+    measure("code of 10,000 lines", 200, |frame: &mut Frame, i: usize| {
+        scroll.scroll_to(0, i * 40)
+        let area = frame.area()
+        frame.render_stateful_widget(CodeView.new(&code).line_numbers(), area, &mut scroll)
+    })
+
+    let start = Instant.now()
+    let mut document = MarkdownState.new(prose)
+    println("parse 20,000 lines of Markdown: {start.elapsed().as_micros() / 1000} ms")
+    let mut term = Terminal.new(200, 60)
+    let start = Instant.now()
+    let _ = term.draw(|frame: &mut Frame| {
+        let area = frame.area()
+        frame.render_stateful_widget(MarkdownView.new(), area, &mut document)
+    })
+    println("lay the Markdown out: {start.elapsed().as_micros() / 1000} ms")
+    measure("Markdown of 20,000 lines", 200, |frame: &mut Frame, i: usize| {
+        document.scroll.scroll_to(0, i * 40)
+        let area = frame.area()
+        frame.render_stateful_widget(MarkdownView.new(), area, &mut document)
+    })
+}

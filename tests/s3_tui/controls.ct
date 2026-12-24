@@ -1,0 +1,121 @@
+//@ run
+//> naïve |naïve |
+//> naïve |
+//> [x].Wrap............
+//> ....................
+//> ....................
+//> Handled
+//> Changed
+//> Handled
+//> Handled
+//> Name................
+//> ......Required......
+//> Size..‹.M.›.........
+//> false true
+//> true
+//> Some(1)
+//> true
+//> ...╭───────────╮
+//> ...│.Copy...^C.│
+//> ...│.Paste.....│
+//> ...╰───────────╯
+//> ................
+//> true false
+//> ...╭Hi──────╮...
+//> ...│.ok?....│...
+//> ...│........│...
+//> ...│.[.OK.].│...
+//> ...╰────────╯...
+//> true
+
+use tui.{
+    Buffer,
+    Dialog,
+    DialogState,
+    Form,
+    FormView,
+    Menu,
+    MenuEvent,
+    MenuItem,
+    MenuState,
+    Outcome,
+    Position,
+    Rect,
+    Select,
+    SelectState,
+    StatefulWidget,
+    StatefulWidgetRef,
+    TextState,
+    Toggle,
+    Widget,
+    key_script,
+}
+
+enum Field : Copy, Eq {
+    Name,
+    Size,
+}
+
+fn show(buf: &Buffer) {
+    println(buf.plain().as_str().replace(" ", "."))
+}
+
+fn main() {
+    let area = Rect.new(0, 0, 20, 3)
+    let mut buf = Buffer.empty(area)
+
+    // Editing works by grapheme, with undo and a selection.
+    let mut text = TextState.line("naïve 👩‍💻")
+    for input in key_script("backspace left ctrl+left shift+end").unwrap().iter() {
+        let _ = text.handle(&input)
+    }
+    println("{text.text()}|{text.selected_text()}|")
+    for input in key_script("x ctrl+z").unwrap().iter() {
+        let _ = text.handle(&input)
+    }
+    println("{text.text()}|")
+
+    Toggle.checkbox("Wrap", true).render(area, &mut buf)
+    show(&buf)
+
+    let mut form = Form<Field>
+        .new()
+        .text_field(Field.Name, "Name")
+        .choice_field(Field.Size, "Size", List.from(["S", "M"]))
+        .required(Field.Name, "Required")
+    for input in key_script("tab right enter enter").unwrap().iter() {
+        println("{form.handle(&input):?}")
+    }
+    buf.reset()
+    FormView<Field>.new().render_stateful(area, &mut buf, &mut form)
+    show(&buf)
+    println("{form.submit()} {form.is_dirty()}")
+    form.set_text(Field.Name, "a")
+    println("{form.submit()}")
+
+    let select = Select.new(List.from(["one", "two"]))
+    let mut state = SelectState.new()
+    buf.reset()
+    select.render_stateful_ref(Rect.new(0, 0, 8, 1), &mut buf, &mut state)
+    for input in key_script("enter down enter").unwrap().iter() {
+        let _ = select.handle(&input, &mut state)
+    }
+    println("{state.selected():?}")
+
+    let items = List.from([MenuItem.new("Copy", 1).hint("^C"), MenuItem.new("Paste", 2).enabled(false)])
+    let screen = Rect.new(0, 0, 16, 5)
+    let mut buf = Buffer.empty(screen)
+    let mut menu = MenuState.new()
+    menu.open(Position.new(9, 0))
+    let keys = key_script("down enter").unwrap()
+    println("{menu.handle(items.as_slice(), &keys[0]) == MenuEvent<i32>.Handled}")
+    Menu.new(items.as_slice()).render_stateful(screen, &mut buf, &mut menu)
+    show(&buf)
+    println("{menu.handle(items.as_slice(), &keys[1]) == MenuEvent.Chosen(1)} {menu.is_open()}")
+
+    let mut dialog = DialogState.new()
+    buf.reset()
+    Dialog.message("Hi", "ok?").render_stateful(screen, &mut buf, &mut dialog)
+    show(&buf)
+    println("{dialog.handle(&key_script("space").unwrap()[0]) == Outcome.Submitted}")
+}

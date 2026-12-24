@@ -1,0 +1,281 @@
+//! Regions larger than the screen and regions the user can resize.
+
+priv use buffer.{Buffer, Cell}
+priv use events.{Input, KeyCode, MouseButton, MouseKind}
+priv use interaction.Outcome
+priv use layout.{Direction, Position, Rect, Size}
+priv use style.Style
+
+Buffer {
+    /// Copy part of another buffer to a position in this one. A wide glyph cut by an edge becomes blank.
+    fn copy_area(&mut self, source: &Buffer, from: Rect, to: Position) {
+        let from = from.intersection(source.area)
+        let space = Rect.new(to.x, to.y, from.width, from.height).intersection(self.area)
+        self.clear(space)
+        for y in space.y..space.bottom() {
+            for x in space.x..space.right() {
+                let cell = source.cell(from.x + (x - to.x), from.y + (y - to.y)).unwrap()
+                let index = (y - self.area.y) * self.area.width + (x - self.area.x)
+                let columns = cell.width()
+                if (columns == 0 && x == space.x) || columns > space.right() - x {
+                    self.cells[index] = Cell.blank(cell.style)
+                } else {
+                    self.cells[index] = (*cell).clone()
+                }
+            }
+        }
+    }
+}
+
+/// The scroll position of content that may be larger than its viewport, in cells.
+struct ScrollState : Copy, Clone, Debug {
+    offset: Position,
+    /// The content and viewport of the last draw. They bound the offset.
+    content: Size,
+    viewport: Size,
+}
+
+ScrollState {
+    fn new(): ScrollState {
+        ScrollState { offset: Position.new(0, 0), content: Size.new(0, 0), viewport: Size.new(0, 0) }
+    }
+
+    /// The largest useful offset.
+    fn limit(&self): Position {
+        Position.new(
+            self.content.width.saturating_sub(self.viewport.width),
+            self.content.height.saturating_sub(self.viewport.height),
+        )
+    }
+
+    fn scroll_to(&mut self, x: usize, y: usize) {
+        let limit = self.limit()
+        self.offset = Position.new(x.min(limit.x), y.min(limit.y))
+    }
+
+    /// Record the sizes before drawing, when you draw the content yourself. The offset stays inside the content.
+    fn measure(&mut self, content: Size, viewport: Size) {
+        self.content = content
+        self.viewport = viewport
+        let Position { x, y } = self.offset
+        self.scroll_to(x, y)
+    }
+
+    /// Scroll as little as possible to show a region of the content, such as a focused field.
+    fn reveal(&mut self, region: Rect) {
+        let x = nearest(self.offset.x, self.viewport.width, region.x, region.width)
+        let y = nearest(self.offset.y, self.viewport.height, region.y, region.height)
+        self.scroll_to(x, y)
+    }
+
+    /// Whether the last row is visible. Check it before appending to a log to keep following the end.
+    fn at_end(&self): bool {
+        self.offset.y >= self.limit().y
+    }
+
+    /// Scroll with the arrows, Page Up, Page Down, Home, End and the wheel. Shift turns the wheel sideways.
+    fn handle(&mut self, input: &Input): Outcome {
+        let Position { x, y } = self.offset
+        let page = self.viewport.height.saturating_sub(1).max(1)
+        let (x, y) = match *input {
+            Input.Key(key) => match key.code {
+                KeyCode.Up => (x, y.saturating_sub(1)),
+                KeyCode.Down => (x, y + 1),
+                KeyCode.Left => (x.saturating_sub(1), y),
+                KeyCode.Right => (x + 1, y),
+                KeyCode.PageUp => (x, y.saturating_sub(page)),
+                KeyCode.PageDown => (x, y + page),
+                KeyCode.Home => (0 as usize, 0 as usize),
+                KeyCode.End => (x, usize.MAX),
+                _ => return Outcome.Ignored,
+            }
+            Input.Mouse(mouse) => match mouse.kind {
+                MouseKind.ScrollUp => if mouse.modifiers.shift {
+                    (x.saturating_sub(3), y)
+                } else {
+                    (x, y.saturating_sub(3))
+                }
+                MouseKind.ScrollDown => if mouse.modifiers.shift { (x + 3, y) } else { (x, y + 3) }
+                MouseKind.ScrollLeft => (x.saturating_sub(3), y),
+                MouseKind.ScrollRight => (x + 3, y),
+                _ => return Outcome.Ignored,
+            }
+            _ => return Outcome.Ignored,
+        }
+        let before = self.offset
+        self.scroll_to(x, y)
+        // At an edge, an outer view can take the input.
+        if self.offset == before {
+            Outcome.Ignored
+        } else {
+            Outcome.Handled
+        }
+    }
+}
+
+priv fn nearest(offset: usize, length: usize, start: usize, size: usize): usize {
+    let end = start.saturating_add(size)
+    if start < offset || size >= length {
+        start
+    } else if end > offset.saturating_add(length) {
+        end - length
+    } else {
+        offset
+    }
+}
+
+/// Draw content of any size and show the part at the scroll offset.
+///
+/// `paint` draws into a buffer of the whole content, starting at (0, 0), so any widgets work inside. The buffer is
+/// allocated on each draw: use `VirtualList` or `Paragraph.scroll` for thousands of rows.
+fn scroll_view<F: FnMut(&mut Buffer)>(
+    area: Rect,
+    buf: &mut Buffer,
+    content: Size,
+    state: &mut ScrollState,
+    paint: F,
+) {
+    let area = area.intersection(buf.area)
+    state.measure(content, area.dimensions())
+    if area.is_empty() || content.width == 0 || content.height == 0 {
+        return
+    }
+    let mut paint = paint
+    let mut surface = Buffer.empty(Rect.new(0, 0, content.width, content.height))
+    paint(&mut surface)
+    let window = Rect.new(state.offset.x, state.offset.y, area.width, area.height)
+    buf.copy_area(&surface, window, Position.new(area.x, area.y))
+}
+
+/// Two panes with a bar between them that the user can drag.
+struct SplitState : Copy, Clone, Debug {
+    direction: Direction,
+    /// The share of the first pane, from 0 to 1.
+    ratio: f64,
+    /// The smallest size of each pane while there is room for both.
+    minimum: usize,
+    priv dragging: bool,
+}
+
+SplitState {
+    /// Panes side by side.
+    fn horizontal(ratio: f64 = 0.5): SplitState {
+        SplitState { direction: Direction.Horizontal, ratio, minimum: 3, dragging: false }
+    }
+
+    /// Panes above each other.
+    fn vertical(ratio: f64 = 0.5): SplitState {
+        SplitState { direction: Direction.Vertical, ..SplitState.horizontal(ratio) }
+    }
+
+    /// The first pane, the one-cell bar and the second pane.
+    fn split(&self, area: Rect): (Rect, Rect, Rect) {
+        let sideways = self.direction == Direction.Horizontal
+        let total = if sideways { area.width } else { area.height }
+        let bar = total.min(1)
+        let room = total - bar
+        let least = self.minimum.min(room / 2)
+        let wanted = if self.ratio > 0.0 { (self.ratio.min(1.0) * room as f64 + 0.5) as usize } else { 0 }
+        let first = wanted.max(least).min(room - least)
+        if sideways {
+            (
+                Rect.new(area.x, area.y, first, area.height),
+                Rect.new(area.x + first, area.y, bar, area.height),
+                Rect.new(area.x + first + bar, area.y, room - first, area.height),
+            )
+        } else {
+            (
+                Rect.new(area.x, area.y, area.width, first),
+                Rect.new(area.x, area.y + first, area.width, bar),
+                Rect.new(area.x, area.y + first + bar, area.width, room - first),
+            )
+        }
+    }
+
+    /// Drag the bar with the left button. Pass the area given to `split`.
+    fn handle(&mut self, input: &Input, area: Rect): Outcome {
+        let mouse = input.mouse() orelse return Outcome.Ignored
+        match mouse.kind {
+            MouseKind.Press(MouseButton.Left) => {
+                let (_, bar, _) = self.split(area)
+                self.dragging = bar.contains(mouse.position())
+                if self.dragging {
+                    Outcome.Handled
+                } else {
+                    Outcome.Ignored
+                }
+            }
+            MouseKind.Drag(MouseButton.Left) if self.dragging => {
+                let sideways = self.direction == Direction.Horizontal
+                let (at, start, total) = if sideways {
+                    (mouse.x, area.x, area.width)
+                } else {
+                    (mouse.y, area.y, area.height)
+                }
+                let room = total.saturating_sub(1).max(1)
+                self.ratio = at.saturating_sub(start).min(room) as f64 / room as f64
+                Outcome.Changed
+            }
+            MouseKind.Release(_) if self.dragging => {
+                self.dragging = false
+                Outcome.Handled
+            }
+            _ => Outcome.Ignored,
+        }
+    }
+}
+
+priv use events.{Modifiers, Mouse}
+priv use interaction.key_script
+priv use widgets.Block
+
+test "a scroll view shows whole widgets through a small window" {
+    let mut buf = Buffer.empty(Rect.new(0, 0, 6, 3))
+    let area = Rect.new(1, 1, 4, 2)
+    let mut state = ScrollState.new()
+    state.offset = Position.new(3, 9)
+    scroll_view(area, &mut buf, Size.new(8, 4), &mut state, |surface: &mut Buffer| {
+        let whole = surface.area
+        Block.bordered().render(whole, surface)
+        surface.set_string(1, 2, "a界b界c", Style.new())
+    })
+    assert_eq(state.offset, Position.new(3, 2))?
+    assert_eq(buf.plain().as_str(), "      \n  b界 \n ──── ")?
+    state.reveal(Rect.new(0, 0, 2, 1))
+    assert_eq(state.offset, Position.new(0, 0))?
+    state.reveal(Rect.new(5, 1, 2, 2))
+    assert_eq(state.offset, Position.new(3, 1))?
+}
+
+test "scrolling stops at the edges and passes unused input on" {
+    let mut state = ScrollState.new()
+    state.measure(Size.new(10, 20), Size.new(10, 5))
+    let keys = key_script("up down pagedown end down home right").unwrap()
+    let mut rows = List<usize>.new()
+    let mut used = List<bool>.new()
+    for key in keys.iter() {
+        used.push(state.handle(&key).is_used())
+        rows.push(state.offset.y)
+    }
+    assert_eq(rows, List.from([0, 1, 5, 15, 15, 0, 0]))?
+    assert_eq(used, List.from([false, true, true, true, false, true, false]))?
+    assert(!state.at_end())?
+}
+
+test "split panes keep their minimum and follow a drag outside the bar" {
+    let area = Rect.new(2, 0, 21, 4)
+    let mut split = SplitState.horizontal()
+    let (first, bar, second) = split.split(area)
+    assert_eq(first, Rect.new(2, 0, 10, 4))?
+    assert_eq(bar, Rect.new(12, 0, 1, 4))?
+    assert_eq(second, Rect.new(13, 0, 10, 4))?
+    let at = |kind: MouseKind, x: usize|: Input { Input.Mouse(Mouse { kind, x, y: 1, modifiers: Modifiers.none() }) }
+    assert_eq(split.handle(&at(MouseKind.Drag(MouseButton.Left), 5), area), Outcome.Ignored)?
+    assert_eq(split.handle(&at(MouseKind.Press(MouseButton.Left), 12), area), Outcome.Handled)?
+    assert_eq(split.handle(&at(MouseKind.Drag(MouseButton.Left), 0), area), Outcome.Changed)?
+    let (first, _, _) = split.split(area)
+    assert_eq(first.width, 3)?
+    assert_eq(split.handle(&at(MouseKind.Release(MouseButton.Left), 0), area), Outcome.Handled)?
+    let (first, bar, second) = SplitState.vertical(2.0).split(Rect.new(0, 0, 3, 1))
+    assert_eq((first.height, bar.height, second.height), (0, 1, 0))?
+}

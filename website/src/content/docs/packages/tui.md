@@ -124,6 +124,7 @@ has runnable programs for each topic.
 
 ## Explore the library
 
+- [Add controls, forms and documents](/packages/tui-components/), or run a complete application with `run_app`.
 - [Port a Ratatui application](/packages/tui-migration/) and compare widget names.
 - [Arrange panels](/packages/tui-layout/) with overlap and cached splits.
 - [Style borders, tabs and scrollbars](/packages/tui-panels/) for a shared theme.

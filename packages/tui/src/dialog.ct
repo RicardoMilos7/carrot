@@ -1,0 +1,313 @@
+//! Modal dialogs and short notifications.
+
+use std.time.Duration
+priv use text.{Text}
+
+priv use buffer.{Buffer, width}
+priv use controls.{Button, ControlState}
+priv use events.{Input, KeyCode, MouseButton, MouseKind}
+priv use interaction.Outcome
+priv use layout.{Rect}
+priv use style.Style
+priv use theme.Theme
+priv use widget.{StatefulWidget, StatefulWidgetRef, WidgetRef}
+priv use widgets.{Block, Clear, Padding, Paragraph, Wrap}
+
+/// The focused button of a dialog.
+struct DialogState {
+    /// The index of the focused button. It is the answer after `Submitted`.
+    selected: usize,
+    priv buttons: List<Rect>,
+}
+
+DialogState {
+    /// Focus a button, such as the safe answer to a question.
+    fn new(selected: usize = 0): DialogState {
+        DialogState { selected, buttons: List<Rect>.new() }
+    }
+
+    /// Move between buttons with the arrows and Tab. Enter, Space or a click returns `Submitted` and Escape
+    /// `Cancelled`. Other input returns `Handled`, because a modal dialog keeps it from the screen below.
+    fn handle(&mut self, input: &Input): Outcome {
+        let count = self.buttons.len().max(1)
+        if let Option.Some(mouse) = input.mouse() {
+            if mouse.kind == MouseKind.Press(MouseButton.Left) {
+                for i in 0..self.buttons.len() {
+                    if self.buttons[i].contains(mouse.position()) {
+                        self.selected = i
+                        return Outcome.Submitted
+                    }
+                }
+            }
+            return Outcome.Handled
+        }
+        let key = input.key() orelse return Outcome.Handled
+        match key.code {
+            KeyCode.Enter | KeyCode.Char(' ') => return Outcome.Submitted,
+            KeyCode.Escape => return Outcome.Cancelled,
+            KeyCode.Left | KeyCode.Up => { self.selected = (self.selected.min(count - 1) + count - 1) % count }
+            KeyCode.Right | KeyCode.Down => { self.selected = (self.selected.min(count - 1) + 1) % count }
+            KeyCode.Tab => {
+                let step: usize = if key.modifiers.shift { count - 1 } else { 1 }
+                self.selected = (self.selected.min(count - 1) + step) % count
+            }
+            _ => {}
+        }
+        Outcome.Handled
+    }
+}
+
+/// A centered message with buttons. Render it last, with the whole screen as its area.
+struct Dialog {
+    priv title: String,
+    priv content: Paragraph,
+    priv buttons: List<String>,
+    priv columns: usize,
+    priv theme: Theme,
+}
+
+Dialog {
+    /// A message with an OK button.
+    fn message(title: str, text: str): Dialog {
+        Dialog.new(title, Text.raw(text), List.from(["OK"]))
+    }
+
+    /// A question with a Yes and a No button.
+    fn confirm(title: str, text: str): Dialog {
+        Dialog.new(title, Text.raw(text), List.from(["Yes", "No"]))
+    }
+
+    fn new(title: str, content: Text, buttons: List<str>): Dialog {
+        let mut labels = List<String>.new()
+        for label in buttons.iter() {
+            labels.push(label.to_string())
+        }
+        Dialog {
+            title: title.to_string(),
+            content: Paragraph.from_text(content).wrap(Wrap { trim: true }),
+            buttons: labels,
+            columns: 50,
+            theme: Theme.dark(),
+        }
+    }
+
+    /// The widest the dialog may be. It shrinks to fit the text and the screen.
+    fn max_width(self, columns: usize): Dialog {
+        Dialog { columns, ..self }
+    }
+    fn theme(self, theme: Theme): Dialog {
+        Dialog { theme, ..self }
+    }
+
+    priv fn buttons_width(&self): usize {
+        let mut columns: usize = 0
+        for label in self.buttons.iter() {
+            columns += width(label) + 6
+        }
+        columns.saturating_sub(2)
+    }
+
+    /// The region the dialog covers on a screen.
+    fn area(&self, screen: Rect): Rect {
+        let wanted = self.content.line_width().max(self.buttons_width()).max(width(self.title)) + 4
+        let columns = wanted.min(self.columns).min(screen.width)
+        let rows = self.content.line_count(columns.saturating_sub(4))
+        screen.centered(columns, rows + if self.buttons.is_empty() { 2 } else { 4 })
+    }
+}
+
+Dialog : StatefulWidgetRef<DialogState> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut DialogState) {
+        let place = self.area(area.intersection(buf.area))
+        state.buttons.clear()
+        state.selected = state.selected.min(self.buttons.len().saturating_sub(1))
+        if place.is_empty() {
+            return
+        }
+        Clear.new().render(place, buf)
+        let panel = Block
+            .bordered()
+            .title(self.title)
+            .title_style(self.theme.accent)
+            .border_type(self.theme.border_type)
+            .border_style(self.theme.focused_border)
+            .style(self.theme.base)
+            .padding(Padding { left: 1, right: 1, top: 0, bottom: 0 })
+        let inner = panel.inner(place)
+        panel.render(place, buf)
+        let footer: usize = if self.buttons.is_empty() { 0 } else { 1 }
+        // The buttons stay visible when the message does not fit.
+        self.content.render_ref(Rect.new(inner.x, inner.y, inner.width, inner.height.saturating_sub(footer)), buf)
+        if inner.height == 0 {
+            return
+        }
+        let mut x = inner.x + inner.width.saturating_sub(self.buttons_width()) / 2
+        for i in 0..self.buttons.len() {
+            let button = Button.new(self.buttons[i]).state(ControlState.focused(i == state.selected)).theme(self.theme)
+            let place = Rect.new(x, inner.bottom() - 1, button.width(), 1).intersection(inner)
+            state.buttons.push(place)
+            x += button.width() + 2
+            button.render(place, buf)
+        }
+    }
+}
+
+Dialog : StatefulWidget<DialogState> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut DialogState) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+/// How important a notification is.
+enum ToastLevel : Copy, Clone, Eq, Debug {
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+ToastLevel {
+    priv fn mark(self, theme: &Theme): (str, Style) {
+        match self {
+            ToastLevel.Info => ("i", theme.accent),
+            ToastLevel.Success => ("✓", theme.success),
+            ToastLevel.Warning => ("!", theme.warning),
+            ToastLevel.Danger => ("✗", theme.danger),
+        }
+    }
+}
+
+priv struct Toast {
+    text: String,
+    level: ToastLevel,
+    left: Duration,
+}
+
+/// Notifications that disappear on their own, stacked in the top right corner with the newest on top.
+struct Toasts {
+    priv items: List<Toast>,
+    priv capacity: usize,
+    priv theme: Theme,
+}
+
+Toasts {
+    /// Keep at most `capacity` notifications. A new one replaces the oldest.
+    fn new(capacity: usize = 4): Toasts {
+        Toasts { items: List<Toast>.new(), capacity: capacity.max(1), theme: Theme.dark() }
+    }
+    fn theme(self, theme: Theme): Toasts {
+        Toasts { theme, ..self }
+    }
+
+    fn push(&mut self, text: str, level: ToastLevel, duration: Duration) {
+        if self.items.len() == self.capacity {
+            let _ = self.items.remove(0)
+        }
+        self.items.push(Toast { text: text.to_string(), level, left: duration })
+    }
+
+    /// Let time pass. Returns whether one expired, so the screen needs another draw.
+    fn advance(&mut self, delta: Duration): bool {
+        let before = self.items.len()
+        for item in mut self.items {
+            item.left = if item.left > delta { item.left - delta } else { Duration.from_millis(0) }
+        }
+        self.items.retain(|item: &Toast|: bool { !item.left.is_zero() })
+        self.items.len() != before
+    }
+
+    fn is_empty(&self): bool {
+        self.items.is_empty()
+    }
+    fn len(&self): usize {
+        self.items.len()
+    }
+    fn clear(&mut self) {
+        self.items.clear()
+    }
+}
+
+Toasts : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area)
+        let mut y = area.y
+        let mut index = self.items.len()
+        while index > 0 && y + 3 <= area.bottom() && area.width > 6 {
+            index -= 1
+            let toast = &self.items[index]
+            let columns = (width(toast.text) + 6).min(area.width)
+            let place = Rect.new(area.right() - columns, y, columns, 3)
+            let (mark, style) = toast.level.mark(&self.theme)
+            Clear.new().render(place, buf)
+            Block
+                .bordered()
+                .border_type(self.theme.border_type)
+                .border_style(style)
+                .style(self.theme.base)
+                .render(place, buf)
+            buf.set_string(place.x + 2, y + 1, mark, self.theme.base.patch(style))
+            buf.set_stringn(place.x + 4, y + 1, toast.text, columns - 6, self.theme.base)
+            y += 3
+        }
+    }
+}
+
+priv use events.{Modifiers, Mouse}
+priv use interaction.key_script
+
+test "a dialog wraps its message, moves between buttons and keeps other input" {
+    let area = Rect.new(0, 0, 26, 7)
+    let mut buf = Buffer.empty(area)
+    buf.set_string(0, 3, "background background back", Style.new())
+    let dialog = Dialog.confirm("Delete", "Remove three files?").max_width(20)
+    let mut state = DialogState.new(1)
+    dialog.render_stateful_ref(area, &mut buf, &mut state)
+    assert_eq(
+        buf.plain().as_str(),
+        "   ╭Delete────────────╮   \n   │ Remove three     │   \n   │ files?           │   \nbac│                  │ack\n   │ [ Yes ]  [ No ]  │   \n   ╰──────────────────╯   \n                          ",
+    )?
+    let keys = key_script("tab x esc enter").unwrap()
+    assert_eq(state.handle(&keys[0]), Outcome.Handled)?
+    assert_eq(state.selected, 0)?
+    assert_eq(state.handle(&keys[1]), Outcome.Handled)?
+    assert_eq(state.handle(&keys[2]), Outcome.Cancelled)?
+    assert_eq(state.handle(&keys[3]), Outcome.Submitted)?
+    let click = Input.Mouse(Mouse {
+        kind: MouseKind.Press(MouseButton.Left),
+        x: 15,
+        y: 4,
+        modifiers: Modifiers.none(),
+    })
+    assert_eq(state.handle(&click), Outcome.Submitted)?
+    assert_eq(state.selected, 1)?
+}
+
+test "a dialog keeps its buttons on a small screen" {
+    let area = Rect.new(0, 0, 12, 4)
+    let mut buf = Buffer.empty(area)
+    let mut state = DialogState.new(5)
+    Dialog.message("Long title here", "a\nb\nc\nd").render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "╭Long title╮\n│ a        │\n│  [ OK ]  │\n╰──────────╯")?
+    assert_eq(state.selected, 0)?
+    Dialog.message("x", "y").render_stateful(Rect.new(0, 0, 1, 1), &mut buf, &mut state)
+}
+
+test "toasts expire, stack with the newest first and drop the oldest" {
+    let mut toasts = Toasts.new(2)
+    toasts.push("one", ToastLevel.Info, Duration.from_secs(1))
+    toasts.push("two", ToastLevel.Danger, Duration.from_secs(3))
+    toasts.push("three", ToastLevel.Success, Duration.from_secs(2))
+    assert_eq(toasts.len(), 2)?
+    let area = Rect.new(0, 0, 13, 7)
+    let mut buf = Buffer.empty(area)
+    toasts.render_ref(area, &mut buf)
+    assert_eq(
+        buf.plain().as_str(),
+        "  ╭─────────╮\n  │ ✓ three │\n  ╰─────────╯\n    ╭───────╮\n    │ ✗ two │\n    ╰───────╯\n             ",
+    )?
+    assert(!toasts.advance(Duration.from_millis(1999)))?
+    assert(toasts.advance(Duration.from_millis(1)))?
+    assert_eq(toasts.len(), 1)?
+    assert(toasts.advance(Duration.from_secs(60)))?
+    assert(toasts.is_empty())?
+}

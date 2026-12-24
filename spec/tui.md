@@ -101,11 +101,75 @@ operations from transport errors. Scroll intervals are half-open, and counts
 are clipped to the available rows. Unsupported queries return no value.
 The event reader handles cursor reports without discarding unrelated input.
 
+## TUI6. Components and input (#1391-1396)
+
+The components live in the same package and are optional. Each is a widget plus a
+state value that the application owns. `handle` takes one input and returns an
+`Outcome`; `Ignored` means that nothing changed and another component may use the
+input. No component opens a session, starts a task or reads a clock. Mouse input
+is compared with the areas of the last draw.
+
+A shortcut matches the character that a key produces, so Shift is not part of a
+printable shortcut. `Focus` keeps one current id per scope, and closing a scope
+restores the id from before it. `HitMap` returns the region that was added last
+and gives drags and the release to the component that received the press.
+
+Text is edited by grapheme cluster. Line breaks in a paste become spaces in a
+one-line field, and other control characters except tabs are removed. Typing in a
+row is one undo step. A virtual list or table calls its provider only for rows
+near the viewport. A disabled menu entry is never highlighted or chosen.
+
+A form shows an error once its field has been left or a submission was tried. It
+reports a submission only when every check of every enabled field passes and no
+slow check is running. Slow checks, suggestions and directory listings carry a
+ticket: an answer with an old ticket changes nothing.
+
+## TUI7. Files, documents and pictures (#1397-1399)
+
+A file browser changes its directory only after the listing succeeded. Directories
+come first, then the chosen order, then names without regard to case. A link
+reports the kind of its target, and an entry whose details cannot be read is
+listed as broken and cannot be chosen.
+
+Markdown is parsed by the official `markdown` package and laid out once per width.
+Raw HTML, unknown languages and control characters are shown as plain text; no
+part of a document can emit a terminal command. A highlighter gives ordered byte
+ranges, and ranges that overlap, leave the text or cut a character are ignored.
+
+Pictures use the upper and lower half block for two pixels per cell, or shaded
+blocks at `ColorLevel.Monochrome`. A cell whose pixels are both mostly transparent
+is not written. Terminal graphics protocols are outside this package.
+
+## TUI8. Themes, color levels and motion (#1400-1401)
+
+A theme is a `Copy` set of styles by role. `ColorLevel.detect` reads `NO_COLOR`,
+`COLORTERM` and `TERM`. `Buffer.limit_colors` replaces colors above a level with
+the nearest one below it. Animations and spinners are functions of the elapsed
+time that the caller passes in.
+
+## TUI9. Application loop and harness (#1389-1390, #1402)
+
+`run_app` owns the session, the event stream and the terminal, and needs a
+terminal like `Session.open`. It calls `start` once, draws, and then applies the
+waiting events, at most 64, before it draws again. It draws only after an update
+returned `Flow.Draw`, or after a resize. `Flow.Quit` and an input error leave the
+loop, and the session is restored in both cases. `Harness` applies the same rules
+in memory. It applies a message from an `EventSender` only in `wait_message`.
+Nothing else in the package depends on the loop.
+
+## TUI10. Cost of a frame
+
+Drawing measures only visible content: a list, a table, wrapped text, code or a
+laid out document costs a screenful of work at any length, apart from locating
+the scroll offset. A list or table with a selection measures items near it and
+at the end. Cells hold up to four bytes of text inline, so ordinary text does not
+allocate per cell. `packages/tui/benchmarks/render.ct` times complete frames.
+
 ## Verification
 
 Run `target/carrot_test_driver s3_tui` and repeat with `--release` for the
 [public API cases](../tests/s3_tui/). Run
-`target/carrot_test_driver check_tui` for the package and integration suite. The package source tests exercise TUI1–TUI4 in
+`target/carrot_test_driver check_tui` for the package and integration suite. The package source tests exercise TUI1–TUI10 in
 debug and release. The public examples exercise implicit loading, lockfile
 pinning, the [dashboard fixture](../tests/tui/dashboard.txt), exact ANSI changes
 and redirected-stream errors. Unix pseudo-terminals additionally check raw

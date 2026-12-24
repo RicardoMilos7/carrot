@@ -74,12 +74,16 @@ Line {
         if area.width == 0 || area.height == 0 {
             return
         }
-        let columns = self.width().saturating_sub(skip)
-        let slack = if columns < area.width { area.width - columns } else { 0 }
-        let offset: usize = match self.align orelse alignment {
-            Alignment.Left => 0,
-            Alignment.Center => slack / 2,
-            Alignment.Right => slack,
+        let align = self.align orelse alignment
+        let offset: usize = if align == Alignment.Left {
+            0
+        } else {
+            let slack = area.width.saturating_sub(self.width().saturating_sub(skip))
+            if align == Alignment.Center {
+                slack / 2
+            } else {
+                slack
+            }
         }
         let style = style.patch(self.appearance)
         let mut x = area.x + offset
@@ -103,12 +107,7 @@ Line {
             }
             let remaining = area.right() - x
             let visible = value[start..value.len()]
-            buf.set_stringn(x, area.y, visible, remaining, style.patch(span.appearance))
-            let span_width = width(visible)
-            if span_width > remaining {
-                break
-            }
-            x += span_width
+            x += buf.put(x, area.y, visible, remaining, style.patch(span.appearance))
         }
     }
 }
@@ -121,17 +120,111 @@ priv struct GlyphPosition : Copy {
     whitespace: bool,
 }
 
-Line {
-    priv fn wrap_into(&self, columns: usize, trim: bool, out: &mut List<Line>) {
-        let mut glyphs = List<GlyphPosition>.new()
-        for index in 0..self.spans.len() {
-            let value = self.spans[index].content.as_str()
+// Wraps lines one at a time and builds only the requested rows, so a long document costs little more than its
+// visible part. The glyph list is reused between lines.
+priv struct Wrapper {
+    columns: usize,
+    trim: bool,
+    first: usize,
+    limit: usize,
+    // Rows seen so far, including those that were not built.
+    rows: usize,
+    glyphs: List<GlyphPosition>,
+    lines: List<Line>,
+}
+
+Wrapper {
+    fn new(columns: usize, trim: bool, first: usize, limit: usize): Wrapper {
+        Wrapper { columns, trim, first, limit, rows: 0, glyphs: List<GlyphPosition>.new(), lines: List<Line>.new() }
+    }
+
+    fn is_full(&self): bool {
+        self.lines.len() >= self.limit
+    }
+
+    fn add(&mut self, line: &Line) {
+        if self.add_short(line) {
+            return
+        }
+        self.measure(line)
+        let mut first: usize = 0
+        let mut emitted = false
+        while first < self.glyphs.len() && !self.is_full() {
+            if self.trim && self.glyphs[first].whitespace {
+                first += 1
+                continue
+            }
+            let mut stop = first
+            let mut last_break = first
+            let mut remaining = self.columns
+            while stop < self.glyphs.len() && self.glyphs[stop].width <= remaining {
+                remaining -= self.glyphs[stop].width
+                if self.glyphs[stop].whitespace {
+                    last_break = stop + 1
+                }
+                stop += 1
+            }
+            if stop < self.glyphs.len()
+                && !self.glyphs[stop].whitespace
+                && !self.glyphs[stop - 1].whitespace
+                && last_break > first {
+                stop = last_break
+            }
+            let mut end = stop
+            if self.trim {
+                while end > first && self.glyphs[end - 1].whitespace {
+                    end -= 1
+                }
+            }
+            self.emit(line, first, end)
+            emitted = true
+            first = stop
+        }
+        if !emitted {
+            self.emit(line, 0, 0)
+        }
+    }
+
+    // A line of plain ASCII that already fits needs no segmentation.
+    fn add_short(&mut self, line: &Line): bool {
+        let mut length: usize = 0
+        for span in line.spans.iter() {
+            length += span.content.len()
+            if length > self.columns {
+                return false
+            }
+        }
+        for span in line.spans.iter() {
+            for byte in span.content.as_bytes() {
+                if byte < 32 || byte > 126 {
+                    return false
+                }
+            }
+        }
+        if self.trim && length > 0 {
+            let first = line.spans[0].content.as_bytes()
+            let last = line.spans[line.spans.len() - 1].content.as_bytes()
+            if first.len() == 0 || last.len() == 0 || first[0] == 32 || last[last.len() - 1] == 32 {
+                return false
+            }
+        }
+        if self.rows >= self.first && !self.is_full() {
+            self.lines.push((*line).clone())
+        }
+        self.rows += 1
+        true
+    }
+
+    fn measure(&mut self, line: &Line) {
+        self.glyphs.clear()
+        for index in 0..line.spans.len() {
+            let value = line.spans[index].content.as_str()
             let mut cursor: usize = 0
             while cursor < value.len() {
                 let glyph = next_glyph(value, cursor)
                 cursor = glyph.end
-                if glyph.columns > 0 && glyph.columns <= columns {
-                    glyphs.push(GlyphPosition {
+                if glyph.columns > 0 && glyph.columns <= self.columns {
+                    self.glyphs.push(GlyphPosition {
                         span: index,
                         start: glyph.start,
                         end: glyph.end,
@@ -141,53 +234,28 @@ Line {
                 }
             }
         }
+    }
 
-        let mut first: usize = 0
-        let mut emitted = false
-        while first < glyphs.len() {
-            if trim && glyphs[first].whitespace {
-                first += 1
-                continue
-            }
-            let mut stop = first
-            let mut last_break = first
-            let mut remaining = columns
-            while stop < glyphs.len() && glyphs[stop].width <= remaining {
-                remaining -= glyphs[stop].width
-                if glyphs[stop].whitespace {
-                    last_break = stop + 1
-                }
-                stop += 1
-            }
-            if stop < glyphs.len() && !glyphs[stop].whitespace && !glyphs[stop - 1].whitespace && last_break > first {
-                stop = last_break
-            }
-            let mut end = stop
-            if trim {
-                while end > first && glyphs[end - 1].whitespace {
-                    end -= 1
-                }
-            }
-            let mut spans = List<Span>.new()
-            while first < end {
-                let start = glyphs[first]
-                let mut last = start
-                first += 1
-                while first < end && glyphs[first].span == start.span && glyphs[first].start == last.end {
-                    last = glyphs[first]
-                    first += 1
-                }
-                let source = &self.spans[start.span]
-                let content = source.content.as_str()
-                spans.push(Span.styled(content[start.start..last.end], source.appearance))
-            }
-            out.push(Line { spans, appearance: self.appearance, align: self.align })
-            emitted = true
-            first = stop
+    fn emit(&mut self, line: &Line, from: usize, end: usize) {
+        self.rows += 1
+        if self.rows <= self.first || self.is_full() {
+            return
         }
-        if !emitted {
-            out.push(Line { spans: List<Span>.new(), appearance: self.appearance, align: self.align })
+        let mut first = from
+        let mut spans = List<Span>.new()
+        while first < end {
+            let start = self.glyphs[first]
+            let mut last = start
+            first += 1
+            while first < end && self.glyphs[first].span == start.span && self.glyphs[first].start == last.end {
+                last = self.glyphs[first]
+                first += 1
+            }
+            let source = &line.spans[start.span]
+            let content = source.content.as_str()
+            spans.push(Span.styled(content[start.start..last.end], source.appearance))
         }
+        self.lines.push(Line { spans, appearance: line.appearance, align: line.align })
     }
 }
 
@@ -235,13 +303,32 @@ Text {
     }
 
     fn wrapped(&self, columns: usize, trim: bool): Text {
-        let mut lines = List<Line>.new()
+        self.wrapped_rows(columns, trim, 0, usize.MAX)
+    }
+
+    /// Wrap to `columns` and keep at most `limit` rows, starting at row `first`. Later lines are not measured.
+    fn wrapped_rows(&self, columns: usize, trim: bool, first: usize, limit: usize): Text {
+        let mut wrapper = Wrapper.new(columns, trim, first, limit)
         if columns > 0 {
             for line in self.lines.iter() {
-                line.wrap_into(columns, trim, &mut lines)
+                if wrapper.is_full() {
+                    break
+                }
+                wrapper.add(&line)
             }
         }
-        Text { lines, appearance: self.appearance, align: self.align }
+        Text { lines: wrapper.lines, appearance: self.appearance, align: self.align }
+    }
+
+    /// Count the rows after wrapping without building them.
+    fn wrapped_height(&self, columns: usize, trim: bool): usize {
+        let mut wrapper = Wrapper.new(columns, trim, usize.MAX, 1)
+        if columns > 0 {
+            for line in self.lines.iter() {
+                wrapper.add(&line)
+            }
+        }
+        wrapper.rows
     }
 
     fn width(&self): usize {

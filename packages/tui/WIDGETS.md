@@ -27,6 +27,9 @@ Import `Widget` for direct rendering and `StatefulWidget` for direct stateful re
 | `Table` | Supply rows and their column widths in terminal columns. Each `Row` holds a list of single-line cells. `header(row)` pins a header above the scrollable data rows. |
 | `Scrollbar` | Pick a `ScrollbarOrientation` edge. The thumb represents the visible fraction of the content. |
 
+Text fields, buttons, menus, dialogs, forms, trees, files and documents are in the
+[components guide](COMPONENTS.md).
+
 ## Panels and overlays
 
 `Block` accepts multiple top and bottom titles, custom `BorderSet` glyphs and

@@ -2,7 +2,8 @@
 
 Build terminal applications in Carrot with a Ratatui-style immediate-mode API.
 The package includes the native console driver, a task-based event stream,
-layout, styled text, widgets, charts and a headless renderer. It ships with the
+layout, styled text, widgets, interactive components, charts and a headless
+renderer. It ships with the
 compiler. Import the types you use from `tui`.
 
 ## Draw a screen
@@ -68,6 +69,7 @@ exclude their right and bottom edges.
 - [Buffers and styles](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/BUFFER.md) explains Unicode width, color, modifiers and ANSI deltas.
 - [Text and widgets](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/WIDGETS.md) covers panels, wrapping, lists, tables and scrollbars.
 - [Navigation](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/NAVIGATION.md) covers selection, scrolling and highlighting.
+- [Components](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/COMPONENTS.md) covers text fields, forms, menus, dialogs, trees, files, Markdown, themes and the application loop.
 - [Charts, canvas and calendars](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/CHARTS.md) covers progress, datasets, drawing primitives and dates.
 
 ## Examples
@@ -105,6 +107,15 @@ four need a terminal. The others also work with redirected output.
 | [maps](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/maps.ct) | Compare [map detail levels](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/MAPS.md) |
 | [agenda](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/agenda.ct) | Style calendar events |
 | [gallery](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/gallery.ct) | Preview Carrot branding |
+
+The next four are complete applications. Without a terminal they print one frame.
+
+| Example | What to look for |
+| --- | --- |
+| [components](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/components.ct) | A menu bar, a tree, controls, a searchable dropdown, notifications and an animation |
+| [signup](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/signup.ct) | A form with checks that compare fields and a slow lookup in a task |
+| [documents](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/documents.ct) | A file browser beside Markdown and highlighted source, with a movable divider |
+| [million_rows](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/million_rows.ct) | Filter and scroll a table of a million rows |
 
 ## Coming from Ratatui
 
