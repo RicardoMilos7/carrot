@@ -113,13 +113,12 @@ or unavailable compatible archive is rebuilt in the user cache, not the installe
 Do not set `CARROT_DIRECT_ARCHIVES` on only one side of the reproducibility comparison: the
 whole-module and direct policies deliberately use distinct archive keys and may choose different member partitions.
 
-The Linux and Windows hosted jobs overlap the optimized official-package pass with the development/test passes
-(`CARROT_RELEASE_PACKAGE_JOBS=2`), splitting the available compiler threads between the two processes. The macOS
-arm64 and local builds default to serial passes so they can run with less memory. The optimized worker uses its own
-staged compiler, working directory and cache, seeded with the same standard library. The packager joins both workers
-and compares shared cache files byte for byte with two fixed 64 KiB buffers before building an archive. A conflict
-still aborts the merge. The independent Linux reproducibility job deliberately uses
-`CARROT_RELEASE_PACKAGE_JOBS=1` to check that execution order does not change the release archive.
+The hosted jobs run the package passes one at a time (`CARROT_RELEASE_PACKAGE_JOBS=1`): two passes at once ran the
+Linux runners out of memory as the official packages grew. A local build with more memory can set 2 to overlap the
+optimized pass with the development and test passes, splitting the compiler threads between the two processes. The
+optimized worker then uses its own staged compiler, working directory and cache, seeded with the same standard
+library; the packager joins both workers and compares shared cache files byte for byte before building an archive,
+and a conflict aborts the merge.
 The packager explicitly builds its archive seeds with LLVM: an eligible Cranelift dev executable
 can otherwise succeed without having produced the std or official native archives being packaged.
 
