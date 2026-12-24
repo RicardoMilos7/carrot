@@ -1,0 +1,126 @@
+priv use window.CursorIcon
+
+priv use app.App
+priv use driver.Driver
+priv use events.Input
+priv use retained.Tree
+priv use tree.{Align, Element, Kind, button, column}
+priv use widgets.dialog
+
+priv struct Covering {
+    covered: bool,
+}
+
+Covering : App<i32> {
+    fn view(&self): Element<i32> {
+        let mut parts = List<Element<i32>>.new()
+        parts.push(button("Open").on_press(1).key("open").width(60.0).height(20.0).at(0.0, 0.0))
+        if self.covered {
+            parts.push(
+                button("Cover")
+                    .on_press(2)
+                    .key("cover")
+                    .cursor(CursorIcon.Pointer)
+                    .width(200.0)
+                    .height(100.0)
+                    .at(0.0, 0.0),
+            )
+        }
+        let mut el = Element<i32>.new(Kind.Stack)
+        el.children = parts
+        el
+    }
+
+    fn update(&mut self, msg: i32) {
+        self.covered = msg == 1
+    }
+}
+
+test "a control that opens under a still pointer takes the hover, and gives it back" {
+    let mut d = Driver<Covering, i32>.new(Covering { covered: false }, 200.0, 100.0)
+    assert(d.click("open"))?
+    let open = d.program.tree.find_key("open").unwrap()
+    let cover = d.program.tree.find_key("cover").unwrap()
+    assert(!d.program.tree.nodes[open].hovered)?
+    assert(d.program.tree.nodes[cover].hovered)?
+    assert_eq(d.program.tree.cursor(), CursorIcon.Pointer)?
+    // The click on the cover lands outside the small button.
+    assert(d.click("cover"))?
+    let open = d.program.tree.find_key("open").unwrap()
+    assert(!d.program.tree.nodes[open].hovered)?
+    assert_eq(d.program.tree.hover_id, d.program.tree.nodes[0].id)?
+}
+
+priv fn tracked(name: str, base: i32): Element<i32> {
+    button(name)
+        .on_press(base)
+        .key(name)
+        .width(80.0)
+        .height(20.0)
+        .on_event(
+            |event| match event {
+                Input.Enter => Option.Some(base + 1),
+                Input.Leave => Option.Some(base + 2),
+                _ => Option.None,
+            },
+        )
+}
+
+test "a shorter list moves the hover once, and an unchanged target stays quiet" {
+    let mut tree = Tree<i32>.new(80.0, 60.0)
+    tree.rebuild(column([tracked("a", 10), tracked("b", 20), tracked("c", 30)]))
+    let _ = tree.dispatch(Input.Move(5.0, 25.0))
+    assert_eq(tree.queued.len(), 1)?
+    tree.rebuild(column([tracked("a", 10), tracked("b", 20), tracked("c", 30)]))
+    assert_eq(tree.queued.len(), 1)?
+    tree.queued.clear()
+    tree.rebuild(column([tracked("b", 20), tracked("c", 30)]))
+    assert_eq(tree.queued.len(), 2)?
+    assert_eq((tree.queued[0], tree.queued[1]), (22, 31))?
+    // Once the pointer left the window, a new view invents nothing.
+    let _ = tree.dispatch(Input.Leave)
+    tree.queued.clear()
+    tree.rebuild(column([tracked("c", 30)]))
+    assert(tree.queued.is_empty())?
+    assert_eq(tree.hover_id, 0)?
+}
+
+test "a dialog over the hovered control sends it Leave" {
+    let mut tree = Tree<i32>.new(200.0, 120.0)
+    tree.rebuild(column([tracked("a", 10)]))
+    let _ = tree.dispatch(Input.Move(5.0, 5.0))
+    tree.queued.clear()
+    let body = tracked("inside", 40)
+    tree.rebuild(column([tracked("a", 10), dialog("Review", body, 0)]))
+    let a = tree.find_key("a").unwrap()
+    assert(!tree.nodes[a].hovered)?
+    assert(tree.hover_id != tree.nodes[a].id)?
+    assert_eq(tree.queued.len(), 1)?
+    assert_eq(tree.queued[0], 12)?
+}
+
+test "a held press keeps its target until release" {
+    let mut tree = Tree<i32>.new(80.0, 60.0)
+    tree.rebuild(column([tracked("a", 10), tracked("b", 20)]))
+    let _ = tree.dispatch(Input.Down(5.0, 5.0))
+    let held = tree.capture_id
+    tree.queued.clear()
+    tree.rebuild(column([tracked("b", 20), tracked("a", 10)]))
+    assert_eq(tree.capture_id, held)?
+    assert_eq(tree.hover_id, held)?
+    assert(tree.queued.is_empty())?
+}
+
+test "a resize moves the hover" {
+    let mut tree = Tree<i32>.new(80.0, 60.0)
+    tree.rebuild(column([tracked("a", 10)]).align_children(Align.Center))
+    let _ = tree.dispatch(Input.Move(40.0, 10.0))
+    let a = tree.find_key("a").unwrap()
+    assert(tree.nodes[a].hovered)?
+    tree.queued.clear()
+    tree.resize(400.0, 300.0)
+    let a = tree.find_key("a").unwrap()
+    assert(!tree.nodes[a].hovered)?
+    assert_eq(tree.queued.len(), 1)?
+    assert_eq(tree.queued[0], 12)?
+}

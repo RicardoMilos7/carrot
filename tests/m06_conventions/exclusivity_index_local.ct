@@ -1,0 +1,18 @@
+//@ compile-fail
+
+fn both(value: &mut i32, at: &mut usize) {
+    *value = 7
+    *at = 1
+}
+
+// The index only reads `i`, but the other argument borrows `i` exclusively for the call.
+fn main() {
+    let mut xs = [1, 2]
+    let mut i: usize = 0
+    both(&mut xs[i], &mut i) //~ E0110
+
+    // The indexed value itself is still borrowed.
+    let mut lists: List<List<usize>> = .new()
+    lists.push(List<usize>.new())
+    lists[i].push(lists.len()) //~ E0110
+}

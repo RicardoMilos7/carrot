@@ -145,6 +145,14 @@ new tooltip delay starts at that transition. A wheel at the scroll limit,
 a model-consumed wheel, keyboard reveal and assistive scrolling do not
 synthesize pointer transitions. See `wheel_hover_tests.ct`.
 
+When a new view, a resize or a scale change puts another control under a pointer
+that has not moved, the hover follows it in the same way: Leave goes to the old
+control (if it is still mounted and enabled), then Enter to the new one, and the
+tooltip, the scrollbar highlight and the cursor follow. The last position the
+pointer reported is used, until it leaves the window. Nothing happens while a
+press or a scrollbar drag holds the pointer, or when the target is unchanged,
+and no move or click is synthesized. See `still_pointer_hover_tests.ct`.
+
 `on_event` can consume a signal with `Option.Some(message)`; `Option.None` allows
 normal bubbling and defaults. `on_local_event` instead receives pointer positions
 relative to the current node bounds plus a zero-origin allocation rectangle;

@@ -10,6 +10,8 @@ use std.env
 use std.target.{Os, os}
 use std.thread
 
+priv use platform_events.wheel_lines
+
 c {
     priv fn calloc(count: usize, size: usize): CPtr<u8>
     priv fn malloc(size: usize): CPtr<u8>
@@ -5658,13 +5660,9 @@ c fn carrot_ui_next(wait_ms: i32, out: CPtr<f64>): u32 {
             } else if kind == 12 {
                 *(out + 1) = (*h).mouse_x
                 *(out + 2) = (*h).mouse_y
-                if vals[2] == 1 {
-                    *(out + 3) = coords[0] / (32.0 * scale)
-                    *(out + 4) = -coords[1] / (32.0 * scale)
-                } else {
-                    *(out + 3) = coords[0]
-                    *(out + 4) = -coords[1]
-                }
+                let (dx, dy) = wheel_lines(vals[2] == 1, coords[0], coords[1], scale)
+                *(out + 3) = dx
+                *(out + 4) = dy
                 return 0x403
             } else if kind == 13 || kind == 20 {
                 let sb = staged_text_buf()

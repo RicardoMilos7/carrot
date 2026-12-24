@@ -61,6 +61,11 @@ enum Stdio : Copy, Clone, Eq {
 }
 
 /// The Windows process creation flag that runs a console program without a console window (`Command.creation_flags`).
+///
+/// ```
+/// let mut c = Command.new("carrot")
+/// c.creation_flags(CREATE_NO_WINDOW)
+/// ```
 const CREATE_NO_WINDOW: u32 = 0x08000000
 
 /// A program to start, with its arguments, environment, working directory, and standard streams. Build one with

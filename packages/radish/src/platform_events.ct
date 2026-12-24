@@ -946,6 +946,35 @@ test "file drop rejects invalid counts and never returns a partial list" {
     assert(decode(0x20005, [0.0; 8]).is_none())?
 }
 
+// `native_bridge.ct` packs a wheel with this: the two values of event 0x403, in lines of 32 logical pixels. They keep
+// the window's sign (positive is up); `decode` alone turns it into a scroll
+// distance, so negating here too would reverse the wheel.
+fn wheel_lines(pixels: bool, x: f64, y: f64, scale: f64): (f64, f64) {
+    let unit = if pixels { 32.0 * scale } else { 1.0 }
+    (x / unit, y / unit)
+}
+
+test "a native wheel scrolls the same way as the window event it came from" {
+    let mut events = WindowInput.new(1.5)
+    let turns = [(false, 0.0, -4.0), (false, 1.0, 2.0), (true, 6.0, -48.0), (true, 0.0, 24.0)]
+    for (pixels, x, y) in turns {
+        let (dx, dy) = wheel_lines(pixels, x, y, 1.5)
+        let packed = decode(0x403, [1.0, 5.0, 7.0, dx, dy, 1.0, 0.0, 0.0])
+        let Option.Some(DesktopAction.Input(Input.Scroll(_, _, got_x, got_y))) = packed else {
+            panic("a wheel record is a scroll")
+        }
+        let delta = if pixels { ScrollDelta.PixelDelta { x, y } } else { ScrollDelta.LineDelta { x, y } }
+        let translated = events.translate(&WindowEvent.MouseWheel { delta, modifiers: window.Modifiers.none() })
+        let Option.Some(DesktopAction.Input(Input.Scroll(_, _, want_x, want_y))) = translated else {
+            panic("a wheel event is a scroll")
+        }
+        // Down is a negative wheel and a positive distance.
+        assert(y == 0.0 || (want_y > 0.0) == (y < 0.0))?
+        assert(got_x - want_x < 0.001 && want_x - got_x < 0.001)?
+        assert(got_y - want_y < 0.001 && want_y - got_y < 0.001)?
+    }
+}
+
 test "native input keeps fractional coordinates and scroll sign at high DPI" {
     let wheel = decode(0x403, [6.0, 25.0, 11.0, 1.5, 2.0, 2.0, 0.0, 0.0])
     if let Option.Some(DesktopAction.Input(Input.Scroll(x, y, dx, dy))) = wheel {

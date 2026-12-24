@@ -1473,6 +1473,17 @@ test "TLS chooses HTTP/2 by ALPN, and HTTP/1.1 otherwise" {
     }
     assert_eq(upload.minor, 2)?
     assert_eq(upload.bytes().unwrap().len(), 200000)?
+    // `user_agent` is sent as over HTTP/1.1, and a request's own `User-Agent` replaces it.
+    client.user_agent = "seen/1.0".to_string()
+    let shown = format("https://{}/headers", target)
+    let mut plain = client.send(&Request.get(shown.as_str()).unwrap()).unwrap()
+    let fields = plain.text().unwrap()
+    assert(fields.contains("user-agent=seen/1.0\n"))?
+    let named = Request.get(shown.as_str()).unwrap().header("User-Agent", "own/2")
+    let mut custom = client.send(&named).unwrap()
+    let fields = custom.text().unwrap()
+    assert(fields.contains("user-agent=own/2\n"))?
+    assert(!fields.contains("seen/1.0"))?
     client.close_idle()
     finish(server)
 }

@@ -439,6 +439,8 @@ struct Pointer : Copy, Clone, Debug {
     priv custom: bool,
     bar_hover: Option<(usize, Axis)>,
     bar_grab: Option<(usize, Axis, f64)>,
+    // Where the pointer was last seen, until it leaves.
+    priv at: Option<(f64, f64)>,
     // The button other than the primary one whose press an element handled,
     // and that element.
     priv held: Option<(PointerButton, usize)>,
@@ -462,6 +464,7 @@ Pointer {
             custom: false,
             bar_hover: Option.None,
             bar_grab: Option.None,
+            at: Option.None,
             held: Option.None,
         }
     }
@@ -995,6 +998,26 @@ Tree<M> {
         hit
     }
 
+    // The view or the viewport changed under a pointer that did not move:
+    // look again at what lies below it. A press or a grabbed bar keeps its
+    // target. `covered` is the control that had the hover when a new modal
+    // surface took it out of reach, so that it still receives Leave.
+    priv fn rehover(&mut self, covered: usize) {
+        let (x, y) = self.pointer.at orelse return
+        if self.nodes.is_empty()
+            || self.capture_id != 0
+            || self.pointer.bar_grab.is_some()
+            || self.pointer.held.is_some() {
+            return
+        }
+        if self.hover_id == 0 && covered != 0 {
+            self.hover_id = covered
+        }
+        if self.hover_bar(x, y).is_none() {
+            let _ = self.hover_at(x, y)
+        }
+    }
+
     priv fn route(&self, target: usize, input: &Input): Option<M> {
         let mut i = target
         loop {
@@ -1261,6 +1284,10 @@ Tree<M> {
     }
 
     priv fn handle_wheel(&mut self, x: f64, y: f64, dx: f64, dy: f64, event: &Input): (Option<M>, bool) {
+        // A wheel alone does not start tracking a pointer.
+        if self.pointer.at.is_some() {
+            self.pointer.at = Option.Some((x, y))
+        }
         let target = self.pointer_index(x, y) orelse return (Option.None, false)
         let scrolled = if self.enabled_at(target) {
             let message = self.route(target, event)
@@ -1642,6 +1669,14 @@ Tree<M> where M: Clone {
     /// Route one physical event. Synthesized enter/leave messages precede the
     /// returned message in the public queue; Program drains both in order.
     fn dispatch(&mut self, input: Input): Option<M> {
+        match input {
+            Input.Move(x, y) | Input.Down(x, y) | Input.ShiftDown(x, y) | Input.Up(x, y) => {
+                self.pointer.at = Option.Some((x, y))
+            }
+            Input.PointerDown(_, x, y, _) | Input.PointerUp(_, x, y, _) => self.pointer.at = Option.Some((x, y)),
+            Input.Leave => self.pointer.at = Option.None,
+            _ => {}
+        }
         match input.clone() {
             Input.Move(x, y) => self.handle_move(x, y, &input),
             Input.Down(x, y) | Input.ShiftDown(x, y) | Input.PointerDown(PointerButton.Primary, x, y, _) => {

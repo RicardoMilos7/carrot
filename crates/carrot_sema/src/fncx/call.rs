@@ -9,7 +9,7 @@ use crate::builtins::{builtin, builtin_sig, method};
 use crate::globals::{Callee, Global, Globals, adt_key};
 use carrot_diag::{Code, Span};
 use carrot_syntax::ast;
-use carrot_tir::place::{Place, is_place_expr, place_mentions, place_root, places_overlap};
+use carrot_tir::place::{Place, borrowed_mentions, is_place_expr, place_mentions, place_root, places_overlap};
 use carrot_tir::{self as tir, AssertKind, Builtin, FloatTy, FuncId, IntTy, Method, ParamSig, Pat, Ty};
 
 /// Source arguments, defaults and inference must never consume the hidden
@@ -1578,27 +1578,29 @@ impl FnCx<'_> {
         args: &[tir::Expr],
         span: Span,
     ) {
-        let mut entries: Vec<(bool, Span, Vec<Place>)> = Vec::new();
+        // Every place each argument mentions, and the places it borrows exclusively (none for a shared or owned one).
+        let mut entries: Vec<(Span, Vec<Place>, Vec<Place>)> = Vec::new();
+        let mut add = |e: &tir::Expr, exclusive: bool| {
+            let (mut mentioned, mut borrowed) = (Vec::new(), Vec::new());
+            place_mentions(e, &mut mentioned);
+            if exclusive {
+                borrowed_mentions(e, &mut borrowed);
+            }
+            entries.push((e.span, mentioned, borrowed));
+        };
         if let Some((receiver, exclusive)) = receiver {
-            let mut places = Vec::new();
-            place_mentions(receiver, &mut places);
             // An exclusive receiver that is a temporary, e.g. `Label.new("row {i}")`, consumes or mutates
             // the result, not the places read to produce it. Keep those reads for conflicts with a different
             // exclusive argument. Loans through a temporary view such as `xs.iter()` are checked by RF5.
-            entries.push((exclusive && is_place_expr(receiver), receiver.span, places));
+            add(receiver, exclusive && is_place_expr(receiver));
         }
         for (p, a) in params.iter().zip(args) {
-            let mut places = Vec::new();
-            place_mentions(a, &mut places);
-            entries.push((p.mut_param, a.span, places));
+            add(a, p.mut_param);
         }
         for i in 0..entries.len() {
-            if !entries[i].0 {
-                continue;
-            }
             for j in 0..entries.len() {
-                if i != j && entries[i].2.iter().any(|p| entries[j].2.iter().any(|q| places_overlap(p, q))) {
-                    let other = entries[j].1;
+                if i != j && entries[i].2.iter().any(|p| entries[j].1.iter().any(|q| places_overlap(p, q))) {
+                    let other = entries[j].0;
                     let exclusive = if self.explicit_borrows() { "&mut" } else { "mut" };
                     let d = self.diags.error(
                         Code::EXCLUSIVITY,
