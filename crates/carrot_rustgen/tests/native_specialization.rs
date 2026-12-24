@@ -565,6 +565,10 @@ fn variant_tags_static_ownership_trait_default_and_disambiguation() {
         assert!(shim.module.lines().any(|s| s.trim() == expected), "missing {expected}\n{}", shim.module);
     }
     assert!(shim.origins.iter().any(|(n, loc)| n == "fixture_cube_puzzle_faces" && loc.line > 32));
+    assert!(shim.module.contains("/// Use the three-layer test puzzle."));
+    assert!(shim.origins.iter().any(|(n, _)| n == "PUZZLE_REGISTRY_THREE"));
+    assert!(!shim.module.contains("fn fixture_retain_forever"));
+    assert!(!shim.module.contains("fn fixture_retain_nested"));
     assert!(!shim.module.contains("fn fixture_cube_static_finish"));
     assert!(!shim.module.contains("fn fixture_cube_static_increment"));
     assert!(!shim.module.contains("fn fixture_cube_static_free"));
@@ -573,6 +577,9 @@ fn variant_tags_static_ownership_trait_default_and_disambiguation() {
         &temp.0,
         &shim,
         r#"
+        let mut changing = 1u32;
+        assert_eq!(fixture_puzzle_registry_switch(&mut changing),2);
+        assert_eq!(changing,0);
         let shared = fixture_puzzle_registry_scrambler(1);
         assert!(std::ptr::eq(shared,fixture_puzzle_registry_scrambler(1)));
         assert_eq!(fixture_cube_static_puzzle_faces(shared),3);

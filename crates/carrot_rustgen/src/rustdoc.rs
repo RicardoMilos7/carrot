@@ -408,15 +408,26 @@ fn parse_attrs(json: &Json) -> Attrs {
     attrs
 }
 
-/// A short-lived Carrot reference cannot satisfy an API that may store that reference forever.
-fn contains_static_borrow(node: &Json) -> bool {
-    if node.at(&["borrowed_ref", "lifetime"]).as_str() == Some("'static") {
+/// Rust erases lifetime parameters at the ABI, but a safe wrapper cannot turn a temporary into storage
+/// valid for the entire process. Check nested arguments and named lifetime bounds before erasing them.
+fn mentions_static(value: &Json) -> bool {
+    match value {
+        Json::Str(s) => s == "'static",
+        Json::Arr(items) => items.iter().any(mentions_static),
+        Json::Obj(fields) => fields.iter().any(|(_, v)| mentions_static(v)),
+        _ => false,
+    }
+}
+fn has_borrow(value: &Json) -> bool {
+    if !value.get("borrowed_ref").is_null() {
         return true;
     }
-    node.as_object().iter().any(|(_, v)| contains_static_borrow(v))
-        || node.as_array().iter().any(contains_static_borrow)
+    match value {
+        Json::Arr(items) => items.iter().any(has_borrow),
+        Json::Obj(fields) => fields.iter().any(|(_, v)| has_borrow(v)),
+        _ => false,
+    }
 }
-
 fn parse_function(body: &Json) -> Func {
     let sig = body.get("sig");
     let inputs = sig
@@ -426,16 +437,13 @@ fn parse_function(body: &Json) -> Func {
         .map(|pair| {
             let pair = pair.as_array();
             let name = pair.first().and_then(Json::as_str).unwrap_or("_").to_string();
-            let ty = pair
-                .get(1)
-                .map(|ty| {
-                    if contains_static_borrow(ty) {
-                        Ty::Other("an argument requiring a static borrow".into())
-                    } else {
-                        parse_ty(ty)
-                    }
-                })
-                .unwrap_or(Ty::Other("missing".into()));
+            let ty = match pair.get(1) {
+                Some(raw) if has_borrow(raw) && (mentions_static(raw) || mentions_static(body.get("generics"))) => {
+                    Ty::Other("a reference requiring static storage".into())
+                }
+                Some(raw) => parse_ty(raw),
+                None => Ty::Other("missing".into()),
+            };
             (name, ty)
         })
         .collect();

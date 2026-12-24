@@ -223,6 +223,7 @@ pub struct Api {
     pub crate_name: String,
     pub crate_version: Option<String>,
     pub consts: Vec<ConstDef>,
+    pub variant_docs: BTreeMap<String, String>,
     pub types: Vec<TypeDef>,
     pub wrappers: Vec<Wrapper>,
     pub direct: Vec<DirectFn>,
@@ -444,6 +445,7 @@ impl<'a> Builder<'a> {
             crate_name: self.krate.name.clone(),
             crate_version: self.krate.version.clone(),
             consts: Vec::new(),
+            variant_docs: BTreeMap::new(),
             types: Vec::new(),
             wrappers: Vec::new(),
             direct: Vec::new(),
@@ -978,7 +980,11 @@ impl<'a> Builder<'a> {
                     .pointee(inner)
                     .map(|p| p.1)
                     .or_else(|| match &**inner {
-                        Ty::Path { id: Some(id), .. } => by_id.get(id).map(|&i| types[i].name.clone()),
+                        Ty::Path { id: Some(id), .. } => by_id.get(id).and_then(|&i| {
+                            // A pointer into Rust enum storage does not point to a synthetic wire tag.
+                            (!matches!(types[i].class, Class::Enum { repr_layout: false, .. }))
+                                .then(|| types[i].name.clone())
+                        }),
                         _ => None,
                     })
                     .unwrap_or_else(|| "CVoid".to_string());
@@ -999,9 +1005,21 @@ impl<'a> Builder<'a> {
     fn enum_constants(&mut self, api: &mut Api) {
         for def in &mut api.types {
             let Class::Enum { variants, constants, .. } = &mut def.class else { continue };
-            for (variant, _) in variants.iter() {
+            let variant_items = match self.krate.item(def.id).map(|i| &i.kind) {
+                Some(Kind::Enum { variants, .. }) => variants.as_slice(),
+                _ => &[],
+            };
+            for (i, (variant, _)) in variants.iter().enumerate() {
                 let name = format!("{}_{}", snake(&def.name).to_ascii_uppercase(), snake(variant).to_ascii_uppercase());
                 if self.names.insert(name.clone()) {
+                    if let Some(item) = variant_items.get(i).and_then(|id| self.krate.item(*id)) {
+                        if let Some(docs) = &item.docs {
+                            api.variant_docs.insert(name.clone(), docs.clone());
+                        }
+                        if let Some(loc) = item.location() {
+                            api.origins.push((name.clone(), loc));
+                        }
+                    }
                     constants.push(name);
                 } else {
                     constants.push(String::new());
@@ -1170,6 +1188,9 @@ impl<'a> Builder<'a> {
         for (ordinal, &id) in variants.iter().enumerate() {
             let Some(variant) = self.krate.item(id) else { return Class::Handle };
             let Kind::Variant { plain, discriminant, .. } = &variant.kind else { return Class::Handle };
+            if variant.attrs.non_exhaustive {
+                return Class::Handle;
+            }
             if !plain {
                 self.remark(item, &format!("the enum `{name}`"), "has variants with fields, so it is an opaque handle");
                 return Class::Handle;
@@ -1553,7 +1574,7 @@ impl<'a> Builder<'a> {
             && let Some(Ty::Ref { mutable: false, inner }) = &output
             && let Ty::Path { id: Some(id), .. } = inner.as_ref()
             && let Some(&i) = by_id.get(id)
-            && matches!(api.types[i].class, Class::Handle)
+            && matches!(api.types[i].class, Class::Handle | Class::Value { .. })
         {
             let base = api.types[i].name.clone();
             let stat = api.static_handles.entry(base.clone()).or_insert_with(|| {
@@ -1570,7 +1591,15 @@ impl<'a> Builder<'a> {
             }
             doc.push_str("Returns a shared handle to Rust-owned static storage. It remains valid for the life of the process; never free or mutate it.");
         }
-        let Lowering { shim, carrot, prelude, shim_ret, carrot_ret, body, .. } = lowering;
+        let result_name = unique_name("__carrot_return", &lowering.names);
+        let Lowering { shim, carrot, prelude, shim_ret, carrot_ret, mut body, writeback, .. } = lowering;
+        if !writeback.is_empty() {
+            // Complete the Rust call before publishing in/out tags to the caller, including with a separate result.
+            let value = format!("let {result_name} = {{ {} }};", body.join("\n    "));
+            body = vec![value];
+            body.extend(writeback);
+            body.push(result_name);
+        }
         let mut statements = prelude;
         statements.extend(body);
         if let Some(location) = item.location() {
@@ -1630,6 +1659,26 @@ impl<'a> Builder<'a> {
                 // A pointer into Rust enum storage cannot cross; reconstruct a validated local for the call.
                 self.lower_param(out, api, by_id, name, inner)?;
                 *out.args.last_mut().expect("a lowered enum argument") = format!("&{name}");
+            }
+            Ty::Ref { mutable: true, inner }
+                if class_of(inner).is_some_and(|d| matches!(d.class, Class::Enum { .. })) =>
+            {
+                let def = class_of(inner).expect("matched an enum");
+                let Class::Enum { int, variants, .. } = &def.class else { unreachable!() };
+                let rust = &def.rust_path;
+                out.param(name, &format!("*mut {}", int.name()), &format!("CPtr<{}>", int.name()));
+                let var = unique_name(&format!("__carrot_enum_{name}"), &out.names);
+                out.names.push(var.clone());
+                let read = variants.iter().map(|(v, n)| format!("{n} => {rust}::{v},")).collect::<Vec<_>>().join(" ");
+                let write = variants.iter().map(|(v, n)| format!("{rust}::{v} => {n},")).collect::<Vec<_>>().join(" ");
+                out.prelude
+                    .push(format!("let {name} = unsafe {{ {name}.as_mut() }}.expect(\"`{name}` must not be null\");"));
+                out.prelude.push(format!(
+                    "let mut {var}=match *{name} {{ {read} _=>panic!(\"invalid enum tag for {}\"), }};",
+                    def.name
+                ));
+                out.args.push(format!("&mut {var}"));
+                out.writeback.push(format!("#[allow(unreachable_patterns)] {{ *{name}=match {var} {{ {write} _=>panic!(\"unrecognized Rust enum variant\"), }}; }}"));
             }
             Ty::Ref { mutable, inner } => {
                 let (rust, carrot) = self.element(inner, api, by_id).ok_or_else(|| unsupported(ty))?;
@@ -1829,6 +1878,7 @@ pub struct Lowering {
     carrot: Vec<(String, String)>,
     prelude: Vec<String>,
     args: Vec<String>,
+    writeback: Vec<String>,
     shim_ret: Option<String>,
     carrot_ret: Option<String>,
     body: Vec<String>,
