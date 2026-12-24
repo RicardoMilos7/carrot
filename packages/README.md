@@ -155,7 +155,7 @@ Official packages today:
 - `turnip` — the web framework: annotated controllers and function routes, extractors, a radix router, dependency
   injection, layers, configuration, problem-details errors, and a socket-free test client, on `http` (issue #664;
   `spec/turnip.md`, `packages/turnip/README.md`). An experiment, not a security claim.
-- [`tui`](tui/README.md) — native terminal sessions, task-driven input, double-buffered rendering, layout, widgets, charts and headless tests (issue #270).
+- [`tui`](tui/README.md) — native terminal sessions, task-driven input, double-buffered rendering, layout, widgets, interactive components, forms, documents, charts and headless tests (issue #270).
 - `console` — small terminal helpers: ANSI styles with `NO_COLOR`/`CLICOLOR_FORCE` and Windows virtual-terminal mode,
   Unicode display width, terminal size and tty checks, task-redrawn progress bars, spinners, multi-bar displays,
   interactive prompts, and box-drawing tables (issue #562; `packages/console/README.md`, `spec/console.md`).

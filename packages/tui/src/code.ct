@@ -1,0 +1,602 @@
+//! Source code with highlighting, line numbers and a pluggable token source.
+
+priv use text.{Line, Span}
+
+priv use buffer.{Buffer, width}
+priv use layout.{Alignment, Rect, Size}
+priv use panes.ScrollState
+priv use style.Style
+priv use theme.Theme
+priv use widget.{StatefulWidget, StatefulWidgetRef}
+priv use widgets.{Block, draw_block}
+
+/// What a piece of source text is.
+enum TokenKind : Copy, Clone, Eq, Debug {
+    Plain,
+    Keyword,
+    TypeName,
+    Function,
+    Text,
+    Number,
+    Comment,
+}
+
+/// A piece of source text as byte offsets. Tokens come in order and do not overlap. Text between them is plain.
+struct Token : Copy, Clone, Eq, Debug {
+    start: usize,
+    end: usize,
+    kind: TokenKind,
+}
+
+/// The rules the built-in highlighter needs to know about a language.
+struct Language : Copy, Clone {
+    name: str,
+    /// File extensions and other names, separated by spaces.
+    aliases: str,
+    /// Separated by spaces.
+    keywords: str,
+    /// Text that starts a comment up to the end of the line, separated by spaces.
+    line_comments: str,
+    /// The start and end of a comment over several lines, or empty.
+    block_comment: (str, str),
+    /// Characters that open and close a text.
+    quotes: str,
+    /// Quotes from `quotes` whose text may continue on the next line. A tripled quote always may.
+    long_quotes: str,
+    /// Whether `'` encloses one character, as in C, so that a Rust lifetime is not the start of a text.
+    single_characters: bool,
+}
+
+const LANGUAGES: [Language; 9] = [
+    Language {
+        name: "carrot",
+        aliases: "ct",
+        keywords: "any as break c const continue derive else enum error extern false fn for if impl in interface let loop match mut orelse priv return self Self static struct test true type unsafe use where while",
+        line_comments: "//",
+        block_comment: ("/*", "*/"),
+        quotes: "\"'",
+        long_quotes: "",
+        single_characters: true,
+    },
+    Language {
+        name: "rust",
+        aliases: "rs",
+        keywords: "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while",
+        line_comments: "//",
+        block_comment: ("/*", "*/"),
+        quotes: "\"'",
+        long_quotes: "\"",
+        single_characters: true,
+    },
+    Language {
+        name: "c",
+        aliases: "h cpp cc hpp c++",
+        keywords: "auto bool break case char class const constexpr continue default delete do double else enum extern false float for goto if inline int long namespace new nullptr operator private protected public return short signed sizeof static struct switch template this throw true try typedef typename union unsigned using virtual void volatile while",
+        line_comments: "//",
+        block_comment: ("/*", "*/"),
+        quotes: "\"'",
+        long_quotes: "",
+        single_characters: true,
+    },
+    Language {
+        name: "javascript",
+        aliases: "js jsx mjs ts tsx typescript",
+        keywords: "as async await break case catch class const continue default delete do else enum export extends false finally for from function if implements import in instanceof interface let new null of return static super switch this throw true try type typeof undefined var void while yield",
+        line_comments: "//",
+        block_comment: ("/*", "*/"),
+        quotes: "\"'`",
+        long_quotes: "`",
+        single_characters: false,
+    },
+    Language {
+        name: "go",
+        aliases: "golang",
+        keywords: "break case chan const continue default defer else fallthrough false for func go goto if import interface map nil package range return select struct switch true type var",
+        line_comments: "//",
+        block_comment: ("/*", "*/"),
+        quotes: "\"'`",
+        long_quotes: "`",
+        single_characters: true,
+    },
+    Language {
+        name: "python",
+        aliases: "py",
+        keywords: "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield",
+        line_comments: "#",
+        block_comment: ("", ""),
+        quotes: "\"'",
+        long_quotes: "",
+        single_characters: false,
+    },
+    Language {
+        name: "shell",
+        aliases: "sh bash zsh console",
+        keywords: "case do done elif else esac export fi for function if in local return then until while",
+        line_comments: "#",
+        block_comment: ("", ""),
+        quotes: "\"'",
+        long_quotes: "\"'",
+        single_characters: false,
+    },
+    Language {
+        name: "json",
+        aliases: "jsonc",
+        keywords: "true false null",
+        line_comments: "//",
+        block_comment: ("/*", "*/"),
+        quotes: "\"",
+        long_quotes: "",
+        single_characters: true,
+    },
+    Language {
+        name: "toml",
+        aliases: "ini cfg",
+        keywords: "true false",
+        line_comments: "#",
+        block_comment: ("", ""),
+        quotes: "\"'",
+        long_quotes: "",
+        single_characters: false,
+    },
+]
+
+Language {
+    /// Look a built-in language up by its name or file extension. Case does not matter.
+    fn find(name: str): Option<Language> {
+        let wanted = name.to_lowercase()
+        for language in LANGUAGES {
+            if language.name == wanted.as_str() || has_word(language.aliases, wanted) {
+                return Option.Some(language)
+            }
+        }
+        Option.None
+    }
+
+    /// Split source text into tokens. Malformed text gives fewer tokens, never an error.
+    fn tokens(self, source: str): List<Token> {
+        let mut found = List<Token>.new()
+        let bytes = source.as_bytes()
+        let mut at: usize = 0
+        while at < bytes.len() {
+            let start = at
+            let byte = bytes[at]
+            if byte <= 32 {
+                at += 1
+                continue
+            }
+            let rest = source[at..bytes.len()]
+            if let Option.Some(kind) = self.comment(rest) {
+                at = if kind {
+                    end_after(source, at + self.block_comment.0.len(), self.block_comment.1)
+                } else {
+                    end_of_line(bytes, at)
+                }
+                found.push(Token { start, end: at, kind: TokenKind.Comment })
+            } else if byte < 128 && self.quotes.find(byte as char).is_some() {
+                if let Option.Some(end) = self.quoted(source, at) {
+                    at = end
+                    found.push(Token { start, end, kind: TokenKind.Text })
+                } else {
+                    at += 1
+                }
+            } else if is_digit(byte) {
+                while at < bytes.len() && (is_word(bytes[at]) || is_decimal_point(bytes, at)) {
+                    at += 1
+                }
+                found.push(Token { start, end: at, kind: TokenKind.Number })
+            } else if is_word(byte) {
+                while at < bytes.len() && is_word(bytes[at]) {
+                    at += 1
+                }
+                let word = source[start..at]
+                let kind = if has_word(self.keywords, word) {
+                    TokenKind.Keyword
+                } else if at < bytes.len() && bytes[at] == 40 {
+                    TokenKind.Function
+                } else if byte >= 65 && byte <= 90 {
+                    TokenKind.TypeName
+                } else {
+                    TokenKind.Plain
+                }
+                if kind != TokenKind.Plain {
+                    found.push(Token { start, end: at, kind })
+                }
+            } else {
+                at += 1
+            }
+        }
+        found
+    }
+
+    // `true` for a block comment, `false` for one that ends with the line.
+    priv fn comment(self, rest: str): Option<bool> {
+        if !self.block_comment.0.is_empty() && rest.starts_with(self.block_comment.0) {
+            return Option.Some(true)
+        }
+        for opening in self.line_comments.split_whitespace() {
+            if rest.starts_with(opening) {
+                return Option.Some(false)
+            }
+        }
+        Option.None
+    }
+
+    // The end of the text that opens at `at`, or `None` when the quote is something else, such as a Rust lifetime.
+    priv fn quoted(self, source: str, at: usize): Option<usize> {
+        let bytes = source.as_bytes()
+        let quote = bytes[at]
+        if quote == 39 && self.single_characters {
+            let mut end = at + 1
+            let first = source[end..bytes.len()].chars().next() orelse return Option.None
+            if first == '\\' {
+                end += 1
+                while end < bytes.len() && bytes[end] != 10 && (bytes[end] != 39 || end == at + 2) {
+                    end += 1
+                }
+            } else {
+                end += first.len_utf8()
+            }
+            return if end < bytes.len() && bytes[end] == 39 { Option.Some(end + 1) } else { Option.None }
+        }
+        if at + 2 < bytes.len() && bytes[at + 1] == quote && bytes[at + 2] == quote {
+            return Option.Some(end_after(source, at + 3, source[at..at + 3]))
+        }
+        let long = self.long_quotes.find(quote as char).is_some()
+        let mut end = at + 1
+        while end < bytes.len() {
+            if bytes[end] == 92 {
+                end += 1
+            } else if bytes[end] == quote {
+                return Option.Some(end + 1)
+            } else if bytes[end] == 10 && !long {
+                break
+            }
+            end += 1
+        }
+        Option.Some(end.min(bytes.len()))
+    }
+}
+
+priv fn has_word(words: str, wanted: str): bool {
+    words.split_whitespace().any(|word: str|: bool { word == wanted })
+}
+
+priv fn is_digit(byte: u8): bool {
+    byte >= 48 && byte <= 57
+}
+
+// Bytes above ASCII belong to letters, so an identifier is never cut inside a character.
+priv fn is_word(byte: u8): bool {
+    is_digit(byte) || byte == 95 || byte >= 128 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+// `1.5` is one number, but `0..9` and `1.max(2)` are not.
+priv fn is_decimal_point(bytes: [u8], at: usize): bool {
+    bytes[at] == 46 && at + 1 < bytes.len() && is_digit(bytes[at + 1])
+}
+
+priv fn end_of_line(bytes: [u8], from: usize): usize {
+    let mut at = from
+    while at < bytes.len() && bytes[at] != 10 {
+        at += 1
+    }
+    at
+}
+
+priv fn end_after(source: str, from: usize, closing: str): usize {
+    match source[from..source.len()].find_str(closing) {
+        Option.Some(offset) => from + offset + closing.len(),
+        Option.None => source.len(),
+    }
+}
+
+/// Source text prepared for drawing. Make it once and keep it: preparing reads the whole text, drawing only the
+/// visible lines.
+struct Code {
+    priv lines: List<String>,
+    // The tokens of each line, with offsets into the line.
+    priv tokens: List<List<Token>>,
+    priv columns: usize,
+}
+
+Code {
+    /// Text without highlighting.
+    fn plain(source: str): Code {
+        Code.with_tokens(source, List<Token>.new())
+    }
+
+    /// Highlight with a built-in language, by name or file extension. An unknown one gives plain text.
+    fn new(source: str, language: str): Code {
+        match Language.find(language) {
+            Option.Some(known) => Code.with_tokens(source, known.tokens(source)),
+            Option.None => Code.plain(source),
+        }
+    }
+
+    /// Highlight with tokens from any source, such as a parser. A token may cover several lines.
+    ///
+    /// Tokens that are empty, out of order, outside the text or inside a character are ignored.
+    fn with_tokens(source: str, tokens: List<Token>): Code {
+        let mut code = Code { lines: List<String>.new(), tokens: List<List<Token>>.new(), columns: 0 }
+        let mut next: usize = 0
+        let mut start: usize = 0
+        let mut used: usize = 0
+        for raw in source.split("\n") {
+            let end = start + raw.len()
+            let mut line = Prepared { text: String.with_capacity(raw.len()), tokens: List<Token>.new(), column: 0 }
+            let mut at = start
+            while next < tokens.len() {
+                let token = tokens[next]
+                if token.start < used
+                    || token.end <= token.start
+                    || token.end > source.len()
+                    || !source.is_char_boundary(token.start)
+                    || !source.is_char_boundary(token.end) {
+                    next += 1
+                    continue
+                }
+                if token.start >= end {
+                    break
+                }
+                let from = token.start.max(at)
+                let to = token.end.min(end)
+                line.add(source[at..from], TokenKind.Plain)
+                line.add(source[from..to], token.kind)
+                at = to
+                if token.end > end {
+                    break
+                }
+                used = token.end
+                next += 1
+            }
+            line.add(source[at..end], TokenKind.Plain)
+            code.columns = code.columns.max(line.column)
+            code.lines.push(line.text)
+            code.tokens.push(line.tokens)
+            start = end + 1
+        }
+        code
+    }
+
+    fn line_count(&self): usize {
+        self.lines.len()
+    }
+
+    /// The width of the longest line.
+    fn width(&self): usize {
+        self.columns
+    }
+
+    /// A line as styled text, for other widgets.
+    fn line(&self, index: usize, colors: &CodeColors): Option<Line> {
+        let text = self.lines.get(index)?.as_str()
+        let mut spans = List<Span>.new()
+        let mut at: usize = 0
+        for token in self.tokens[index].iter() {
+            if token.start > at {
+                spans.push(Span.raw(text[at..token.start]))
+            }
+            spans.push(Span.styled(text[token.start..token.end], colors.style(token.kind)))
+            at = token.end
+        }
+        if at < text.len() {
+            spans.push(Span.raw(text[at..text.len()]))
+        }
+        Option.Some(Line.from_spans(spans))
+    }
+}
+
+priv struct Prepared {
+    text: String,
+    tokens: List<Token>,
+    column: usize,
+}
+
+Prepared {
+    // Expand tabs and leave control characters out, so nothing in the text can act on the terminal.
+    priv fn add(&mut self, piece: str, kind: TokenKind) {
+        let start = self.text.len()
+        for c in piece.chars() {
+            if c == '\t' {
+                let columns = 4 - self.column % 4
+                for _ in 0..columns {
+                    self.text.push(' ')
+                }
+                self.column += columns
+            } else if !c.is_control() {
+                self.text.push(c)
+                self.column += if (c as u32) < 128 { 1 } else { width(c.to_string()) }
+            }
+        }
+        if kind != TokenKind.Plain && self.text.len() > start {
+            self.tokens.push(Token { start, end: self.text.len(), kind })
+        }
+    }
+}
+
+/// The styles of tokens.
+struct CodeColors : Copy, Clone {
+    keyword: Style,
+    type_name: Style,
+    function: Style,
+    text: Style,
+    number: Style,
+    comment: Style,
+}
+
+CodeColors {
+    /// Styles that fit the other controls of a theme.
+    fn from_theme(theme: &Theme): CodeColors {
+        CodeColors {
+            keyword: theme.accent,
+            type_name: theme.warning,
+            function: theme.focused_border,
+            text: theme.success,
+            number: theme.warning,
+            comment: theme.muted,
+        }
+    }
+
+    fn style(&self, kind: TokenKind): Style {
+        match kind {
+            TokenKind.Plain => Style.new(),
+            TokenKind.Keyword => self.keyword,
+            TokenKind.TypeName => self.type_name,
+            TokenKind.Function => self.function,
+            TokenKind.Text => self.text,
+            TokenKind.Number => self.number,
+            TokenKind.Comment => self.comment,
+        }
+    }
+}
+
+/// Draws prepared code. The `ScrollState` moves in both directions, and long lines are cut at the edge.
+struct CodeView {
+    priv code: &Code,
+    priv panel: Option<Block>,
+    priv numbers: bool,
+    priv marked: Option<usize>,
+    priv theme: Theme,
+    priv colors: CodeColors,
+}
+
+CodeView {
+    fn new(code: &Code): CodeView {
+        let theme = Theme.dark()
+        CodeView {
+            code,
+            panel: Option.None,
+            numbers: false,
+            marked: Option.None,
+            theme,
+            colors: CodeColors.from_theme(&theme),
+        }
+    }
+    fn block(self, panel: Block): CodeView {
+        CodeView { panel: Option.Some(panel), ..self }
+    }
+    fn line_numbers(self, numbers: bool = true): CodeView {
+        CodeView { numbers, ..self }
+    }
+
+    /// Mark a line, counted from zero, such as the one with an error.
+    fn mark_line(self, line: Option<usize>): CodeView {
+        CodeView { marked: line, ..self }
+    }
+
+    /// Use a theme, also for the colors of the tokens.
+    fn theme(self, theme: Theme): CodeView {
+        CodeView { theme, colors: CodeColors.from_theme(&theme), ..self }
+    }
+    fn colors(self, colors: CodeColors): CodeView {
+        CodeView { colors, ..self }
+    }
+}
+
+CodeView : StatefulWidgetRef<ScrollState> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut ScrollState) {
+        let inner = draw_block(&self.panel, area, buf)
+        let count = self.code.line_count()
+        let digits = format("{count}").len()
+        let gutter = if self.numbers { (digits + 1).min(inner.width) } else { 0 }
+        let text = Rect.new(inner.x + gutter, inner.y, inner.width - gutter, inner.height)
+        state.measure(Size.new(self.code.columns, count), text.dimensions())
+        if inner.is_empty() {
+            return
+        }
+        buf.set_style(inner, self.theme.base)
+        for row in 0..inner.height.min(count - state.offset.y) {
+            let index = state.offset.y + row
+            let y = inner.y + row
+            let mut style = self.theme.base
+            if self.marked == Option.Some(index) {
+                style = style.patch(self.theme.inactive_selection)
+                buf.set_style(Rect.new(inner.x, y, inner.width, 1), style)
+            }
+            if gutter > 0 {
+                let label = format("{index + 1}")
+                let x = inner.x + (gutter - 1).saturating_sub(label.len())
+                buf.set_stringn(x, y, label, gutter, style.patch(self.theme.muted))
+            }
+            if let Option.Some(line) = self.code.line(index, &self.colors) {
+                line.draw(Rect.new(text.x, y, text.width, 1), buf, style, Alignment.Left, state.offset.x)
+            }
+        }
+    }
+}
+
+CodeView : StatefulWidget<ScrollState> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut ScrollState) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+priv fn describe(language: str, source: str): String {
+    let mut out = String.new()
+    for token in Language.find(language).unwrap().tokens(source).iter() {
+        out.push_str(format("{token.kind:?}({source[token.start..token.end]}) "))
+    }
+    out.as_str().trim_end().to_string()
+}
+
+test "tokens follow the rules of the language" {
+    assert_eq(
+        describe("ct", "fn add(a: List): i32 {{ a + 1.5 }} // \"no\"").as_str(),
+        "Keyword(fn) Function(add) TypeName(List) Number(1.5) Comment(// \"no\")",
+    )?
+    assert_eq(
+        describe("RS", "&'a str 'é' '\\'' '\\n' /* a\nb */ \"q\\\"\" 0..9").as_str(),
+        "Text('é') Text('\\'') Text('\\n') Comment(/* a\nb */) Text(\"q\\\"\") Number(0) Number(9)",
+    )?
+    assert_eq(
+        describe("py", "'''a\n#b''' # c\ndef é1(): 'x").as_str(),
+        "Text('''a\n#b''') Comment(# c) Keyword(def) Function(é1) Text('x)",
+    )?
+    assert_eq(describe("json", "{{\"a\": \"open").as_str(), "Text(\"a\") Text(\"open)")?
+    assert_eq(describe("c", "/* open").as_str(), "Comment(/* open)")?
+    assert(Language.find("cobol").is_none())?
+}
+
+test "code keeps tokens over lines, expands tabs and drops controls" {
+    let esc = 27 as u32 as char
+    let code = Code.new("let\ta = 1\n/* x\r\n\ty{esc}[2J */", "ct")
+    assert_eq(code.line_count(), 3)?
+    assert_eq(code.lines[0].as_str(), "let a = 1")?
+    assert_eq(code.lines[2].as_str(), "    y[2J */")?
+    assert_eq(code.tokens[1].len(), 1)?
+    assert_eq(code.tokens[2][0], Token { start: 0, end: 11, kind: TokenKind.Comment })?
+    assert_eq(code.width(), 11)?
+    // Bad tokens from a custom source are ignored.
+    let bad = List.from([
+        Token { start: 1, end: 2, kind: TokenKind.Text },
+        Token { start: 3, end: 3, kind: TokenKind.Text },
+        Token { start: 3, end: 4, kind: TokenKind.Number },
+        Token { start: 0, end: 4, kind: TokenKind.Text },
+        Token { start: 4, end: 99, kind: TokenKind.Text },
+    ])
+    let custom = Code.with_tokens("é 12", bad)
+    assert_eq(custom.tokens[0].len(), 1)?
+    assert_eq(Code.new("fn", "unknown").tokens[0].len(), 0)?
+    assert_eq(Code.plain("").line_count(), 1)?
+}
+
+test "a code view numbers lines and scrolls both ways" {
+    let mut source = String.new()
+    for i in 0..12 {
+        source.push_str(format("let line{i} = \"界 value\"\n"))
+    }
+    let code = Code.new(source, "ct")
+    let area = Rect.new(0, 0, 14, 3)
+    let mut buf = Buffer.empty(area)
+    let mut state = ScrollState.new()
+    let view = CodeView.new(&code).line_numbers().mark_line(Option.Some(9))
+    view.render_stateful_ref(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), " 1 let line0 =\n 2 let line1 =\n 3 let line2 =")?
+    assert_eq(buf.cell(3, 0).unwrap().style, Theme.dark().accent)?
+    state.scroll_to(4, 8)
+    buf.reset()
+    view.render_stateful_ref(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), " 9 line8 = \"界\n10 line9 = \"界\n11 line10 = \" ")?
+    view.render_stateful_ref(Rect.new(0, 0, 2, 1), &mut buf, &mut state)
+    view.render_stateful_ref(Rect.new(0, 0, 0, 0), &mut buf, &mut state)
+}

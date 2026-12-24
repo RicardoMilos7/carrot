@@ -71,6 +71,7 @@ export const order = [
 export const tuiGroups = {
 	'Start here': ['tui', 'tui-migration'],
 	'Compose a screen': ['terminal-buffers', 'tui-layout', 'tui-panels', 'tui-widgets', 'tui-styles'],
+	'Handle input': ['tui-components'],
 	'Visualize data': ['tui-charts', 'tui-maps'],
 	'Control the terminal': ['tui-terminal', 'tui-operations'],
 };

@@ -1,6 +1,6 @@
 use layout.Rect
 use style.{Style, write_style}
-priv use style.{Color, Modifier}
+priv use style.{Color, Modifier, push_number}
 
 /// Control whether a complete glyph participates in the next terminal update.
 enum DiffOption : Copy, Clone, Eq, Debug {
@@ -10,33 +10,74 @@ enum DiffOption : Copy, Clone, Eq, Debug {
 }
 
 /// A screen cell. A wide symbol occupies one leading cell and a continuation.
+///
+/// A single character lives inside the cell. Only a cluster of several characters allocates.
 struct Cell : Clone {
-    priv text: String,
-    priv columns: usize,
+    priv bytes: [u8; 4],
+    priv length: u8,
+    priv columns: u8,
+    priv cluster: Option<Heap<String>>,
     priv policy: DiffOption,
     style: Style,
 }
 
 Cell {
     priv fn blank(style: Style): Cell {
-        Cell { policy: DiffOption.Normal, text: String.new(), columns: 1, style: style }
+        Cell {
+            bytes: [32, 0, 0, 0],
+            length: 1,
+            columns: 1,
+            cluster: Option.None,
+            policy: DiffOption.Normal,
+            style: style,
+        }
+    }
+
+    priv fn glyph(symbol: str, columns: usize, style: Style): Cell {
+        let mut cell = Cell.blank(style)
+        cell.columns = columns as u8
+        let source = symbol.as_bytes()
+        if source.len() > cell.bytes.len() {
+            cell.cluster = Option.Some(Heap.new(symbol.to_string()))
+            return cell
+        }
+        cell.bytes = [0; 4]
+        for i in 0..source.len() {
+            cell.bytes[i] = source[i]
+        }
+        cell.length = source.len() as u8
+        cell
     }
 
     /// The cell's text, a space for a blank, or an empty view for a continuation.
     fn symbol(&self): str {
-        if self.columns == 1 && self.text.len() == 0 {
-            return " "
+        if let Option.Some(text) = self.cluster {
+            return (*text).as_str()
         }
-        self.text.as_str()
+        str.from_utf8(self.bytes[0..self.length as usize]) orelse ""
     }
 
     /// Zero for a continuation. Otherwise the number of columns the symbol occupies.
     fn width(&self): usize {
-        self.columns
+        self.columns as usize
     }
 
     priv fn same(&self, other: &Cell): bool {
-        self.columns == other.columns && self.symbol() == other.symbol() && self.style.renders_as(other.style)
+        if self.columns != other.columns || self.length != other.length || self.bytes != other.bytes {
+            return false
+        }
+        if (self.cluster.is_some() || other.cluster.is_some()) && self.symbol() != other.symbol() {
+            return false
+        }
+        self.style == other.style || self.style.renders_as(other.style)
+    }
+
+    priv fn write_symbol(&self, out: &mut String) {
+        if self.length == 1 && self.cluster.is_none() {
+            out.push(self.bytes[0] as char)
+        } else {
+            out.push_str(self.symbol())
+        }
     }
 }
 
@@ -91,26 +132,39 @@ Buffer {
 
     /// Draw one line in at most `max_width` terminal columns.
     fn set_stringn(&mut self, x: usize, y: usize, text: str, max_width: usize, style: Style) {
+        let _ = self.put(x, y, text, max_width, style)
+    }
+
+    // Returns the columns consumed, counting glyphs hidden before the left edge. Clipped text consumes `max_width`.
+    priv fn put(&mut self, x: usize, y: usize, text: str, max_width: usize, style: Style): usize {
         if y < self.area.y || y - self.area.y >= self.area.height {
-            return
+            return width(text).min(max_width)
         }
         let row = (y - self.area.y) * self.area.width
         let left_skip = self.area.x.saturating_sub(x)
         let first = x.saturating_sub(self.area.x)
         let limit = max_width.min(left_skip.saturating_add(self.area.width.saturating_sub(first)))
         if limit <= left_skip {
-            return
+            return width(text).min(max_width)
         }
         let mut at: usize = 0
         let mut column: usize = 0
-        while at < text.len() && column < limit {
+        let bytes = text.as_bytes()
+        while at < bytes.len() && column < limit {
+            let byte = bytes[at]
+            if byte >= 32 && byte < 127 && column >= left_skip && (at + 1 == bytes.len() || bytes[at + 1] < 128) {
+                self.write_ascii(row + first + (column - left_skip), byte, style)
+                at += 1
+                column += 1
+                continue
+            }
             let glyph = next_glyph(text, at)
             at = glyph.end
             if glyph.columns == 0 {
                 continue
             }
             if glyph.columns > limit - column {
-                break
+                return max_width
             }
             if column >= left_skip {
                 let index = row + first + (column - left_skip)
@@ -118,21 +172,32 @@ Buffer {
             }
             column = column + glyph.columns
         }
+        column
+    }
+
+    priv fn write_ascii(&mut self, index: usize, byte: u8, patch: Style) {
+        let style = self.cells[index].style.patch(patch)
+        if self.cells[index].columns != 1 {
+            self.clear_glyph(index)
+        }
+        let cell = &mut self.cells[index]
+        cell.style = style
+        cell.bytes = [byte, 0, 0, 0]
+        cell.length = 1
+        cell.policy = DiffOption.Normal
+        cell.cluster = Option.None
     }
 
     priv fn write_glyph(&mut self, index: usize, symbol: str, columns: usize, patch: Style) {
         let style = self.cells[index].style.patch(patch)
         for offset in 0..columns {
-            self.clear_glyph(index + offset)
+            if self.cells[index + offset].columns != 1 {
+                self.clear_glyph(index + offset)
+            }
         }
-        self.cells[index] = Cell {
-            policy: DiffOption.Normal,
-            text: String.from(symbol),
-            columns: columns,
-            style: style,
-        }
+        self.cells[index] = Cell.glyph(symbol, columns, style)
         if columns == 2 {
-            self.cells[index + 1] = Cell { policy: DiffOption.Normal, text: String.new(), columns: 0, style: style }
+            self.cells[index + 1] = Cell.glyph("", 0, style)
         }
     }
 
@@ -163,7 +228,7 @@ Buffer {
             }
             while column < right {
                 let index = base + column
-                let columns = self.cells[index].columns
+                let columns = self.cells[index].columns as usize
                 let patched = self.cells[index].style.patch(style)
                 self.cells[index].style = patched
                 if columns == 2 {
@@ -206,9 +271,9 @@ Buffer {
         for y in visible.y..visible.bottom() {
             for x in visible.x..visible.right() {
                 let cell = other.cell(x, y).unwrap()
-                if cell.columns != 0 && cell.columns <= visible.right() - x {
+                if cell.columns != 0 && cell.width() <= visible.right() - x {
                     let index = (y - self.area.y) * self.area.width + (x - self.area.x)
-                    self.write_glyph(index, cell.symbol(), cell.columns, cell.style)
+                    self.write_glyph(index, cell.symbol(), cell.width(), cell.style)
                     self.set_diff_option(x, y, cell.policy)
                 }
             }
@@ -237,7 +302,7 @@ Buffer {
             for x in area.x..area.right() {
                 let cell = source.cell(x, y).unwrap()
                 if cell.policy != DiffOption.Skip && cell.columns > 0 {
-                    self.clear(Rect.new(x, y, cell.columns, 1))
+                    self.clear(Rect.new(x, y, cell.width(), 1))
                     self.set_string(x, y, cell.symbol(), cell.style)
                 }
             }
@@ -262,8 +327,8 @@ Buffer {
 
     /// Restore blank cells and the default style.
     fn reset(&mut self) {
-        for index in 0..self.cells.len() {
-            self.cells[index] = Cell.blank(Style.new())
+        for cell in mut self.cells {
+            *cell = Cell.blank(Style.new())
         }
     }
 
@@ -313,17 +378,21 @@ Buffer {
                 }
                 if cell.policy == DiffOption.Force || (cell.policy == DiffOption.Normal && !unchanged) {
                     if end_of_run != Option.Some(column) {
-                        let y = self.area.y as u128 + row as u128 + 1
-                        let x = self.area.x as u128 + column as u128 + 1
                         out.push(27 as u32 as char)
-                        out.push_str(format("[{y};{x}H"))
+                        out.push('[')
+                        push_number(&mut out, self.area.y as u128 + row as u128 + 1)
+                        out.push(';')
+                        push_number(&mut out, self.area.x as u128 + column as u128 + 1)
+                        out.push('H')
                     }
-                    write_style(&mut out, active, cell.style)
-                    out.push_str(cell.symbol())
-                    active = cell.style
-                    end_of_run = Option.Some(column + cell.columns)
+                    if active != cell.style {
+                        write_style(&mut out, active, cell.style)
+                        active = cell.style
+                    }
+                    cell.write_symbol(&mut out)
+                    end_of_run = Option.Some(column + cell.width())
                 }
-                column = column + cell.columns
+                column = column + cell.width()
             }
         }
         write_style(&mut out, active, Style.new())
@@ -349,9 +418,40 @@ struct Glyph : Copy {
     columns: usize,
 }
 
+// The byte length of a one-character cluster that needs no table lookup: ASCII, or a box-drawing or block
+// character, followed by another of these or by the end. Zero sends the caller to the full segmentation.
+priv fn simple_length(bytes: [u8], start: usize): usize {
+    let length = simple_scalar(bytes, start)
+    if length != 0 && (start + length == bytes.len() || simple_scalar(bytes, start + length) != 0) {
+        return length
+    }
+    0
+}
+
+priv fn simple_scalar(bytes: [u8], at: usize): usize {
+    let first = bytes[at]
+    if first < 128 {
+        return 1
+    }
+    // U+2500 to U+257F and U+2580 to U+259F.
+    if first == 0xE2 && at + 2 < bytes.len() {
+        let second = bytes[at + 1]
+        if second == 0x94 || second == 0x95 || (second == 0x96 && bytes[at + 2] < 0xA0) {
+            return 3
+        }
+    }
+    0
+}
+
 // Take one printable cluster. Controls and unattached zero-width scalars consume
 // input but occupy no column. An emoji joiner only joins pictographic bases.
 fn next_glyph(text: str, start: usize): Glyph {
+    let bytes = text.as_bytes()
+    let quick = simple_length(bytes, start)
+    if quick != 0 {
+        let columns: usize = if is_control(bytes[start] as u32 & 127) && quick == 1 { 0 } else { 1 }
+        return Glyph { start: start, end: start + quick, columns: columns }
+    }
     let mut iter = text[start..text.len()].char_indices()
     let (_, first) = iter.next() orelse panic("glyph offset is at end of text")
     let base = first as u32

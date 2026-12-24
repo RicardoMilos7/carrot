@@ -1,0 +1,559 @@
+//! Markdown documents in the terminal, laid out for the width of the view.
+
+priv use text.{Line, Span, Text}
+
+priv use markdown
+priv use markdown.NodeKind
+
+priv use buffer.{Buffer, width}
+priv use code.{Code, CodeColors}
+priv use events.Input
+priv use interaction.Outcome
+priv use layout.{Alignment, Rect, Size}
+priv use panes.ScrollState
+priv use style.Style
+priv use theme.Theme
+priv use widget.{StatefulWidget, StatefulWidgetRef}
+priv use widgets.{Block, draw_block}
+
+// Text nested deeper than this is shown as its source.
+const DEEPEST: usize = 48
+
+/// A heading outside quotes and lists, and the row where it starts in the last layout.
+struct Heading : Clone, Eq, Debug {
+    level: usize,
+    title: String,
+    row: usize,
+}
+
+/// A parsed document with its scroll position. The layout is kept until the width, the text or the theme changes.
+///
+/// Raw HTML and control characters are shown as text and never act on the terminal.
+struct MarkdownState {
+    /// The scroll position, for scrollbars and for jumping to a heading.
+    scroll: ScrollState,
+    priv document: markdown.Document,
+    priv theme: Theme,
+    priv lines: List<Line>,
+    priv columns: Option<usize>,
+    priv headings: List<Heading>,
+}
+
+MarkdownState {
+    fn new(source: str): MarkdownState {
+        MarkdownState {
+            scroll: ScrollState.new(),
+            document: markdown.parse(source),
+            theme: Theme.dark(),
+            lines: List<Line>.new(),
+            columns: Option.None,
+            headings: List<Heading>.new(),
+        }
+    }
+
+    /// Replace the text and keep the scroll position, for example while someone edits it.
+    fn set_text(&mut self, source: str) {
+        self.document = markdown.parse(source)
+        self.columns = Option.None
+    }
+
+    fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme
+        self.columns = Option.None
+    }
+
+    /// The headings, once the document has been drawn. Scroll to `row` to jump to one.
+    fn headings(&self): [Heading] {
+        self.headings.as_slice()
+    }
+
+    /// The destinations of the links in reading order.
+    fn links(&self): List<String> {
+        let mut found = List<String>.new()
+        for id in 0..self.document.len() {
+            if self.document.kind(id) == NodeKind.Link {
+                found.push(self.document.destination(id))
+            }
+        }
+        found
+    }
+
+    /// Scroll with the arrows, Page Up, Page Down, Home, End and the wheel.
+    fn handle(&mut self, input: &Input): Outcome {
+        self.scroll.handle(input)
+    }
+
+    priv fn arrange(&mut self, columns: usize) {
+        if self.columns == Option.Some(columns) {
+            return
+        }
+        let writer = Writer { document: &self.document, theme: self.theme, colors: CodeColors.from_theme(&self.theme) }
+        let mut lines = List<Line>.new()
+        let mut headings = List<Heading>.new()
+        for id in self.document.children(self.document.root()).iter() {
+            if !lines.is_empty() {
+                lines.push(Line.raw(""))
+            }
+            if self.document.kind(id) == NodeKind.Heading {
+                let level = self.document.heading_level(id) as usize
+                headings.push(Heading { level, title: writer.title(id), row: lines.len() })
+            }
+            lines.extend(writer.block(id, columns.max(1), 0))
+        }
+        self.lines = lines
+        self.headings = headings
+        self.columns = Option.Some(columns)
+    }
+}
+
+priv struct Writer {
+    document: &markdown.Document,
+    theme: Theme,
+    colors: CodeColors,
+}
+
+Writer {
+    // The rows of one block, without the blank row after it.
+    priv fn block(&self, id: usize, columns: usize, depth: usize): List<Line> {
+        let doc = self.document
+        if depth > DEEPEST {
+            return Text.raw(doc.source_text(id)).wrapped(columns, false).lines
+        }
+        match doc.kind(id) {
+            NodeKind.Heading => {
+                let level = doc.heading_level(id)
+                let mut lines = self.paragraph(id, columns, depth, self.theme.accent)
+                if level <= 2 {
+                    let mut longest: usize = 0
+                    for line in lines.iter() {
+                        longest = longest.max(line.width())
+                    }
+                    let glyph = if level == 1 { "━" } else { "─" }
+                    lines.push(Line.from_span(Span.styled(glyph.repeat(longest), self.theme.border)))
+                }
+                lines
+            }
+            NodeKind.CodeBlock => {
+                let info = doc.info(id)
+                let source = doc.literal(id)
+                let language = info.split_whitespace().next() orelse ""
+                let code = Code.new(without_break(source), language)
+                let mut lines = List<Line>.new()
+                for index in 0..code.line_count() {
+                    if let Option.Some(line) = code.line(index, &self.colors) {
+                        lines.push(line)
+                    }
+                }
+                let lines = Text.from_lines(lines).wrapped(columns.saturating_sub(2).max(1), false).lines
+                prefixed(lines, Span.styled("│ ", self.theme.border), Option.None)
+            }
+            NodeKind.HtmlBlock => {
+                let source = doc.literal(id)
+                let mut lines = Text.raw(without_break(source)).wrapped(columns, false).lines
+                for i in 0..lines.len() {
+                    lines[i] = lines[i].clone().style(self.theme.muted)
+                }
+                lines
+            }
+            NodeKind.ThematicBreak => List.from([Line.from_span(Span.styled("─".repeat(columns), self.theme.border))]),
+            NodeKind.BlockQuote => {
+                let lines = self.blocks(id, columns.saturating_sub(2).max(1), false, depth + 1)
+                prefixed(lines, Span.styled("▎ ", self.theme.muted), Option.None)
+            }
+            NodeKind.List => {
+                let tight = doc.is_tight(id)
+                let items = doc.children(id)
+                let ordered = doc.is_ordered(id)
+                let first = doc.list_start(id) as usize
+                // Numbers line up on their right side.
+                let digits = if ordered { format("{first + items.len().saturating_sub(1)}").len() } else { 0 }
+                let mut lines = List<Line>.new()
+                for (at, item) in items.iter().enumerate() {
+                    if at > 0 && !tight {
+                        lines.push(Line.raw(""))
+                    }
+                    let mark = if ordered {
+                        let number = format("{first + at}.")
+                        format("{" ".repeat(digits + 1 - number.len())}{number} ")
+                    } else {
+                        let bullets: [str; 3] = ["• ", "◦ ", "▪ "]
+                        bullets[depth % 3].to_string()
+                    }
+                    let room = columns.saturating_sub(width(mark)).max(1)
+                    let body = self.blocks(item, room, tight, depth + 1)
+                    let blank = Span.raw(" ".repeat(width(mark)))
+                    lines.extend(prefixed(body, blank, Option.Some(Span.styled(mark, self.theme.accent))))
+                }
+                lines
+            }
+            NodeKind.FootnoteDefinition => {
+                let mark = format("[{doc.literal(id)}] ")
+                let body = self.blocks(id, columns.saturating_sub(width(mark)).max(1), false, depth + 1)
+                let blank = Span.raw(" ".repeat(width(mark)))
+                prefixed(body, blank, Option.Some(Span.styled(mark, self.theme.accent)))
+            }
+            NodeKind.Table => self.table(id, columns, depth),
+            _ => self.paragraph(id, columns, depth, Style.new()),
+        }
+    }
+
+    // The children of a container. A tight list has no blank rows between its blocks.
+    priv fn blocks(&self, id: usize, columns: usize, tight: bool, depth: usize): List<Line> {
+        let mut lines = List<Line>.new()
+        let children = self.document.children(id)
+        for (at, child) in children.iter().enumerate() {
+            if at > 0 && !tight {
+                lines.push(Line.raw(""))
+            }
+            lines.extend(self.block(child, columns, depth))
+        }
+        // An empty item still shows its mark.
+        if lines.is_empty() {
+            lines.push(Line.raw(""))
+        }
+        lines
+    }
+
+    priv fn paragraph(&self, id: usize, columns: usize, depth: usize, style: Style): List<Line> {
+        Text.from_lines(self.inlines(id, style, depth)).wrapped(columns, true).lines
+    }
+
+    // The inline content of a block, one line per hard break.
+    priv fn inlines(&self, id: usize, style: Style, depth: usize): List<Line> {
+        let mut lines = List<List<Span>>.new()
+        lines.push(List<Span>.new())
+        for child in self.document.children(id).iter() {
+            self.inline(child, style, depth, &mut lines)
+        }
+        let mut out = List<Line>.new()
+        for spans in lines.into_iter() {
+            out.push(Line.from_spans(spans))
+        }
+        out
+    }
+
+    priv fn inline(&self, id: usize, style: Style, depth: usize, lines: &mut List<List<Span>>) {
+        let doc = self.document
+        let last = lines.len() - 1
+        if depth > DEEPEST {
+            lines[last].push(Span.styled(doc.source_text(id), style))
+            return
+        }
+        let inner = match doc.kind(id) {
+            NodeKind.SoftBreak => {
+                lines[last].push(Span.styled(" ", style))
+                return
+            }
+            NodeKind.HardBreak => {
+                lines.push(List<Span>.new())
+                return
+            }
+            NodeKind.Text => {
+                lines[last].push(Span.styled(doc.literal(id), style))
+                return
+            }
+            NodeKind.Code => {
+                lines[last].push(Span.styled(doc.literal(id), style.patch(self.colors.text)))
+                return
+            }
+            NodeKind.HtmlInline => {
+                lines[last].push(Span.styled(doc.literal(id), style.patch(self.theme.muted)))
+                return
+            }
+            NodeKind.FootnoteReference => {
+                lines[last].push(Span.styled(format("[{doc.literal(id)}]"), style.patch(self.theme.accent)))
+                return
+            }
+            NodeKind.TaskMarker => {
+                let mark = if doc.is_checked(id) { "[x] " } else { "[ ] " }
+                lines[last].push(Span.styled(mark, style.patch(self.theme.accent)))
+                return
+            }
+            NodeKind.Emphasis => style.italic(),
+            NodeKind.Strong => style.bold(),
+            NodeKind.Strikethrough => style.crossed_out(),
+            NodeKind.Link => style.patch(self.theme.accent).underlined(),
+            NodeKind.Image => {
+                lines[last].push(Span.styled("[image: ", style.patch(self.theme.muted)))
+                style.patch(self.theme.muted)
+            }
+            _ => style,
+        }
+        for child in doc.children(id).iter() {
+            self.inline(child, inner, depth + 1, &mut *lines)
+        }
+        let last = lines.len() - 1
+        if doc.kind(id) == NodeKind.Image {
+            lines[last].push(Span.styled("]", inner))
+        } else if doc.kind(id) == NodeKind.Link {
+            // A terminal cannot follow the link, so show where it goes unless the text already does.
+            let destination = doc.destination(id)
+            if !destination.is_empty()
+                && !doc.source_text(id).as_str().starts_with("<")
+                && self.title(id) != destination {
+                lines[last].push(Span.styled(format(" ({destination})"), style.patch(self.theme.muted)))
+            }
+        }
+    }
+
+    // The text of a node without styles.
+    priv fn title(&self, id: usize): String {
+        let mut out = String.new()
+        let mut waiting = List.from([id])
+        while let Option.Some(at) = waiting.pop() {
+            match self.document.kind(at) {
+                NodeKind.Text | NodeKind.Code => out.push_str(self.document.literal(at)),
+                NodeKind.SoftBreak | NodeKind.HardBreak => out.push(' '),
+                _ => {}
+            }
+            let children = self.document.children(at)
+            for i in 0..children.len() {
+                waiting.push(children[children.len() - 1 - i])
+            }
+        }
+        out
+    }
+
+    priv fn table(&self, id: usize, columns: usize, depth: usize): List<Line> {
+        let doc = self.document
+        let mut cells = List<List<Text>>.new()
+        let mut widths = List<usize>.new()
+        let rows = doc.children(id)
+        for row in rows.iter() {
+            let mut line = List<Text>.new()
+            let entries = doc.children(row)
+            for (at, cell) in entries.iter().enumerate() {
+                let style = if doc.is_header(row) { Style.new().bold() } else { Style.new() }
+                let align = match doc.alignment(cell) {
+                    markdown.Alignment.Center => Alignment.Center,
+                    markdown.Alignment.Right => Alignment.Right,
+                    _ => Alignment.Left,
+                }
+                let text = Text.from_lines(self.inlines(cell, style, depth + 1)).alignment(align)
+                if at == widths.len() {
+                    widths.push(1)
+                }
+                widths[at] = widths[at].max(text.width())
+                line.push(text)
+            }
+            cells.push(line)
+        }
+        let bars = 3 * widths.len().saturating_sub(1)
+        shrink(&mut widths, columns.saturating_sub(bars))
+        let mut lines = List<Line>.new()
+        for (at, row) in cells.iter().enumerate() {
+            let mut wrapped = List<Text>.new()
+            let mut height: usize = 1
+            for i in 0..row.len() {
+                let text = row[i].wrapped(widths[i], true)
+                height = height.max(text.height())
+                wrapped.push(text)
+            }
+            for y in 0..height {
+                let mut spans = List<Span>.new()
+                for i in 0..wrapped.len() {
+                    if i > 0 {
+                        spans.push(Span.styled(" │ ", self.theme.border))
+                    }
+                    pad(&wrapped[i], y, widths[i], &mut spans)
+                }
+                lines.push(Line.from_spans(spans))
+            }
+            if at == 0 {
+                let mut rule = String.new()
+                for i in 0..widths.len() {
+                    if i > 0 {
+                        rule.push_str("─┼─")
+                    }
+                    rule.push_str("─".repeat(widths[i]))
+                }
+                lines.push(Line.from_span(Span.styled(rule, self.theme.border)))
+            }
+        }
+        lines
+    }
+}
+
+// A block's text ends with the line break before its closing fence.
+priv fn without_break(text: str): str {
+    text.strip_suffix("\n") orelse text
+}
+
+// Take columns from the widest ones until a table fits.
+priv fn shrink(widths: &mut List<usize>, room: usize) {
+    loop {
+        let mut total: usize = 0
+        let mut widest: usize = 0
+        let mut second: usize = 1
+        for i in 0..widths.len() {
+            total += widths[i]
+            if widths[i] > widths[widest] {
+                widest = i
+            }
+        }
+        if total <= room || widths.is_empty() || widths[widest] <= 1 {
+            return
+        }
+        for i in 0..widths.len() {
+            if i != widest {
+                second = second.max(widths[i])
+            }
+        }
+        // Go down to the next widest column at once, so a very long cell does not take a step per character.
+        let step = (widths[widest].saturating_sub(second)).max(1).min(total - room)
+        widths[widest] -= step
+    }
+}
+
+// Append one row of a cell, padded to the width of its column.
+priv fn pad(cell: &Text, row: usize, columns: usize, spans: &mut List<Span>) {
+    let line = cell.lines.get(row)
+    let used = match line {
+        Option.Some(line) => line.width().min(columns),
+        Option.None => 0,
+    }
+    let slack = columns - used
+    let before: usize = match cell.align {
+        Alignment.Left => 0,
+        Alignment.Center => slack / 2,
+        Alignment.Right => slack,
+    }
+    spans.push(Span.raw(" ".repeat(before)))
+    if let Option.Some(line) = line {
+        spans.extend(line.spans.clone())
+    }
+    spans.push(Span.raw(" ".repeat(slack - before)))
+}
+
+// Put a mark before the first row and another before the rest.
+priv fn prefixed(lines: List<Line>, rest: Span, first: Option<Span>): List<Line> {
+    let mut out = List<Line>.with_capacity(lines.len())
+    for (at, line) in lines.into_iter().enumerate() {
+        let mut spans = List<Span>.with_capacity(line.spans.len() + 1)
+        let mark = if at == 0 { first.clone() orelse rest.clone() } else { rest.clone() }
+        spans.push(mark)
+        let mut line = line
+        spans.extend(std.mem.replace(&mut line.spans, List<Span>.new()))
+        line.spans = spans
+        out.push(line)
+    }
+    out
+}
+
+/// Draws a `MarkdownState`, wrapped to the width of the area.
+struct MarkdownView {
+    priv panel: Option<Block>,
+}
+
+MarkdownView {
+    fn new(): MarkdownView {
+        MarkdownView { panel: Option.None }
+    }
+    fn block(self, panel: Block): MarkdownView {
+        MarkdownView { panel: Option.Some(panel) }
+    }
+}
+
+MarkdownView : StatefulWidgetRef<MarkdownState> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut MarkdownState) {
+        let inner = draw_block(&self.panel, area, buf)
+        if inner.is_empty() {
+            return
+        }
+        state.arrange(inner.width)
+        state.scroll.measure(Size.new(inner.width, state.lines.len()), inner.dimensions())
+        buf.set_style(inner, state.theme.base)
+        let first = state.scroll.offset.y
+        for row in 0..inner.height.min(state.lines.len() - first) {
+            let place = Rect.new(inner.x, inner.y + row, inner.width, 1)
+            state.lines[first + row].draw(place, buf, state.theme.base, Alignment.Left)
+        }
+    }
+}
+
+MarkdownView : StatefulWidget<MarkdownState> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut MarkdownState) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+priv use interaction.key_script
+
+// Draw a document as tall as it is and return its text without blanks at the ends of rows.
+priv fn show(source: str, columns: usize): String {
+    let mut state = MarkdownState.new(source)
+    state.arrange(columns)
+    let area = Rect.new(0, 0, columns, state.lines.len())
+    let mut buf = Buffer.empty(area)
+    MarkdownView.new().render_stateful(area, &mut buf, &mut state)
+    let mut out = String.new()
+    let plain = buf.plain()
+    for line in plain.as_str().split("\n") {
+        out.push_str(line.trim_end())
+        out.push('\n')
+    }
+    out
+}
+
+test "blocks are laid out for the width of the view" {
+    let source = "# Big *title*\n\nSome **bold** text that wraps.\n\n> quoted\n> - one\n>   1. deep\n\n9. nine\n10. ten\n\n```ct\nlet a = 1\n```\n\n---\n\n- [x] done\n- [ ] open"
+    assert_eq(
+        show(source, 16).as_str(),
+        "Big title\n━━━━━━━━━\n\nSome bold text\nthat wraps.\n\n▎ quoted\n▎\n▎ ◦ one\n▎   1. deep\n\n 9. nine\n10. ten\n\n│ let a = 1\n\n────────────────\n\n• [x] done\n• [ ] open\n",
+    )?
+}
+
+test "tables align their cells and shrink to fit" {
+    let source = "| Name | Size |\n|:--|--:|\n| a | 1 |\n| long name here | 1234 |"
+    assert_eq(
+        show(source, 40).as_str(),
+        "Name           │ Size\n───────────────┼─────\na              │    1\nlong name here │ 1234\n",
+    )?
+    assert_eq(
+        show(source, 12).as_str(),
+        "Name  │ Size\n──────┼─────\na     │    1\nlong  │ 1234\nname  │\nhere  │\n",
+    )?
+    assert(!show(source, 1).is_empty())?
+}
+
+test "links show where they go and markup stays inert" {
+    let esc = 27 as u32 as char
+    assert_eq(
+        show(
+            format("[docs](https://x.y) <https://z.w> ![alt](i.png) <b>raw</b> a{esc}[2Jb[^1]\n\n[^1]: note"),
+            90,
+        ).as_str(),
+        "docs (https://x.y) https://z.w [image: alt] <b>raw</b> a[2Jb[1]\n\n[1] note\n",
+    )?
+    let state = MarkdownState.new("[a](b) [c](d)")
+    assert_eq(state.links(), List.from([String.from("b"), String.from("d")]))?
+    let mut nested = String.new()
+    for _ in 0..200 {
+        nested.push_str("> ")
+    }
+    nested.push_str("x")
+    assert(!show(nested, 10).is_empty())?
+}
+
+test "headings give rows to jump to and a new width lays out again" {
+    let mut state = MarkdownState.new("# One\n\naaa bbb ccc\n\n## Two\n\nend")
+    let area = Rect.new(0, 0, 4, 2)
+    let mut buf = Buffer.empty(area)
+    MarkdownView.new().render_stateful(area, &mut buf, &mut state)
+    assert_eq(state.headings()[1], Heading { level: 2, title: String.from("Two"), row: 7 })?
+    let row = state.headings()[1].row
+    state.scroll.scroll_to(0, row)
+    MarkdownView.new().render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "Two \n─── ")?
+    assert_eq(state.handle(&key_script("home").unwrap()[0]), Outcome.Handled)?
+    let wide = Rect.new(0, 0, 20, 2)
+    let mut buf = Buffer.empty(wide)
+    MarkdownView.new().block(Block.new()).render_stateful(wide, &mut buf, &mut state)
+    assert_eq(state.headings()[1].row, 5)?
+    state.set_text("plain")
+    state.set_theme(Theme.light())
+    buf.reset()
+    MarkdownView.new().render_stateful(wide, &mut buf, &mut state)
+    assert(buf.plain().as_str().starts_with("plain"))?
+    assert_eq(state.headings().len(), 0)?
+}

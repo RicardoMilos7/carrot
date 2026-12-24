@@ -1,0 +1,607 @@
+//! Popup menus with submenus, and a menu bar.
+
+priv use text.Line
+
+priv use buffer.{Buffer, width}
+priv use events.{Input, KeyCode, MouseButton, MouseKind}
+priv use layout.{Alignment, Position, Rect}
+priv use theme.Theme
+priv use widget.{StatefulWidget, StatefulWidgetRef}
+priv use widgets.{Block, Clear}
+
+priv enum MenuKind : Copy, Eq {
+    Action,
+    Submenu,
+    Separator,
+}
+
+/// An entry of a menu: an action, a submenu or a separator.
+struct MenuItem<A: Copy> {
+    priv label: String,
+    priv hint: String,
+    priv action: Option<A>,
+    priv children: List<MenuItem<A>>,
+    priv kind: MenuKind,
+    priv enabled: bool,
+    priv mark: Option<bool>,
+}
+
+MenuItem<A> {
+    fn new(label: str, action: A): MenuItem<A> {
+        MenuItem {
+            label: label.to_string(),
+            hint: String.new(),
+            action: Option.Some(action),
+            children: List<MenuItem<A>>.new(),
+            kind: MenuKind.Action,
+            enabled: true,
+            mark: Option.None,
+        }
+    }
+    fn submenu(label: str, children: List<MenuItem<A>>): MenuItem<A> {
+        MenuItem {
+            label: label.to_string(),
+            hint: String.new(),
+            action: Option<A>.None,
+            children,
+            kind: MenuKind.Submenu,
+            enabled: true,
+            mark: Option.None,
+        }
+    }
+    fn separator(): MenuItem<A> {
+        MenuItem { kind: MenuKind.Separator, enabled: false, ..MenuItem<A>.submenu("", List<MenuItem<A>>.new()) }
+    }
+
+    /// Text on the right side, usually the shortcut of the action.
+    fn hint(self, text: str): MenuItem<A> {
+        MenuItem { hint: text.to_string(), ..self }
+    }
+
+    /// A disabled entry is drawn, skipped by the arrows and never chosen.
+    fn enabled(self, enabled: bool): MenuItem<A> {
+        MenuItem { enabled, ..self }
+    }
+
+    /// Show the entry as an option that is on or off.
+    fn checked(self, on: bool): MenuItem<A> {
+        MenuItem { mark: Option.Some(on), ..self }
+    }
+}
+
+/// The result of an input in a menu.
+enum MenuEvent<A> : Copy, Eq, Debug {
+    /// The menu is closed or has no use for the input.
+    Ignored,
+    /// The highlight moved or a submenu opened or closed.
+    Handled,
+    /// The user picked an action. The menu is closed.
+    Chosen(A),
+    /// The user left the menu with Escape or a click outside.
+    Closed,
+}
+
+/// Where a menu is open and which entry of each level is highlighted.
+struct MenuState {
+    priv anchor: Option<Position>,
+    // The highlighted entry of each open level, outermost first.
+    priv path: List<Option<usize>>,
+    priv areas: List<Rect>,
+}
+
+MenuState {
+    fn new(): MenuState {
+        MenuState { anchor: Option.None, path: List<Option<usize>>.new(), areas: List<Rect>.new() }
+    }
+
+    /// Open with the top left corner at a position, for example below a button or at the mouse.
+    fn open(&mut self, at: Position) {
+        self.anchor = Option.Some(at)
+        self.path.clear()
+        self.path.push(Option.None)
+        self.areas.clear()
+    }
+
+    fn close(&mut self) {
+        self.anchor = Option.None
+        self.path.clear()
+        self.areas.clear()
+    }
+
+    fn is_open(&self): bool {
+        self.anchor.is_some()
+    }
+
+    /// Handle an input while the menu is open. An open menu takes every key and mouse press.
+    ///
+    /// Up and Down skip disabled entries, Right opens a submenu, Left closes one, a letter jumps to the next entry
+    /// that starts with it, and Enter or a click chooses.
+    fn handle<A: Copy>(&mut self, items: [MenuItem<A>], input: &Input): MenuEvent<A> {
+        if !self.is_open() {
+            return MenuEvent.Ignored
+        }
+        if input.mouse().is_some() {
+            return self.point(items, input)
+        }
+        let key = input.key() orelse return MenuEvent.Ignored
+        let depth = self.path.len() - 1
+        // The level borrows the path it was found with, and the path changes below.
+        let open = self.path.clone()
+        let level = level_items(items, open.as_slice(), depth)
+        let current = self.path[depth]
+        match key.code {
+            KeyCode.Down | KeyCode.Tab => { self.path[depth] = next_enabled(level, current, true) }
+            KeyCode.Up => { self.path[depth] = next_enabled(level, current, false) }
+            KeyCode.Home => { self.path[depth] = next_enabled(level, Option.None, true) }
+            KeyCode.End => { self.path[depth] = next_enabled(level, Option.None, false) }
+            KeyCode.Right => if let Option.Some(index) = current {
+                if level[index].kind == MenuKind.Submenu {
+                    self.descend(level[index].children.as_slice())
+                }
+            }
+            KeyCode.Left => if depth > 0 {
+                let _ = self.path.pop()
+            }
+            KeyCode.Escape => {
+                if depth > 0 {
+                    let _ = self.path.pop()
+                } else {
+                    self.close()
+                    return MenuEvent.Closed
+                }
+            }
+            KeyCode.Enter | KeyCode.Char(' ') => if let Option.Some(index) = current {
+                return self.choose(&level[index])
+            }
+            KeyCode.Char(c) => {
+                let mut at = current
+                for _ in 0..level.len() {
+                    at = next_enabled(level, at, true)
+                    let index = at orelse break
+                    let first = level[index].label.as_str().chars().next()
+                    if first.is_some_and(|letter: &char|: bool { letter.to_lowercase() == c.to_lowercase() }) {
+                        self.path[depth] = at
+                        break
+                    }
+                }
+            }
+            _ => {}
+        }
+        MenuEvent.Handled
+    }
+
+    priv fn descend<A: Copy>(&mut self, children: [MenuItem<A>]) {
+        self.path.push(next_enabled(children, Option.None, true))
+    }
+
+    priv fn choose<A: Copy>(&mut self, item: &MenuItem<A>): MenuEvent<A> {
+        if !item.enabled {
+            return MenuEvent.Handled
+        }
+        if item.kind == MenuKind.Submenu {
+            self.descend(item.children.as_slice())
+            return MenuEvent.Handled
+        }
+        let action = item.action orelse return MenuEvent.Handled
+        self.close()
+        MenuEvent.Chosen(action)
+    }
+
+    priv fn point<A: Copy>(&mut self, items: [MenuItem<A>], input: &Input): MenuEvent<A> {
+        let mouse = input.mouse() orelse return MenuEvent.Ignored
+        let press = mouse.is_press()
+        let moving = mouse.kind == MouseKind.Move || mouse.kind == MouseKind.Drag(MouseButton.Left)
+        if !press && !moving {
+            return MenuEvent.Handled
+        }
+        let mut depth = self.areas.len().min(self.path.len())
+        while depth > 0 {
+            depth -= 1
+            let area = self.areas[depth]
+            if !area.contains(mouse.position()) {
+                continue
+            }
+            let open = self.path.clone()
+            let level = level_items(items, open.as_slice(), depth)
+            let row = mouse.y.checked_sub(area.y + 1) orelse return MenuEvent.Handled
+            if row >= level.len() || mouse.y + 1 >= area.bottom() || !level[row].enabled {
+                return MenuEvent.Handled
+            }
+            if self.path[depth] != Option.Some(row) {
+                self.path.truncate(depth + 1)
+                self.path[depth] = Option.Some(row)
+            }
+            if press && self.path.len() == depth + 1 {
+                return self.choose(&level[row])
+            }
+            return MenuEvent.Handled
+        }
+        if press {
+            self.close()
+            return MenuEvent.Closed
+        }
+        MenuEvent.Handled
+    }
+}
+
+priv fn level_items<A: Copy>(items: [MenuItem<A>], path: [Option<usize>], depth: usize): [MenuItem<A>] {
+    let mut level = items
+    for i in 0..depth {
+        let index = path[i] orelse break
+        level = level[index].children.as_slice()
+    }
+    level
+}
+
+priv fn next_enabled<A: Copy>(items: [MenuItem<A>], current: Option<usize>, forward: bool): Option<usize> {
+    let count = items.len()
+    let mut at = current orelse if forward { count.saturating_sub(1) } else { 0 }
+    for _ in 0..count {
+        at = (at + if forward { 1 } else { count - 1 }) % count
+        if items[at].enabled {
+            return Option.Some(at)
+        }
+    }
+    Option.None
+}
+
+/// Draws an open menu over the rest of the screen. Render it last, with the whole screen as its area.
+struct Menu<A: Copy> {
+    priv items: [MenuItem<A>],
+    priv theme: Theme,
+}
+
+Menu<A> {
+    fn new(items: [MenuItem<A>]): Menu<A> {
+        Menu { items, theme: Theme.dark() }
+    }
+    fn theme(self, theme: Theme): Menu<A> {
+        Menu { theme, ..self }
+    }
+
+    priv fn draw_level(&self, level: [MenuItem<A>], highlighted: Option<usize>, area: Rect, buf: &mut Buffer) {
+        Clear.new().render(area, buf)
+        Block
+            .bordered()
+            .border_type(self.theme.border_type)
+            .border_style(self.theme.focused_border)
+            .style(self.theme.base)
+            .render(area, buf)
+        let marks = level.iter().any(|item: &MenuItem<A>|: bool { item.mark.is_some() })
+        let inner = area.inner(1, 1)
+        for i in 0..level.len().min(inner.height) {
+            let item = &level[i]
+            let y = inner.y + i
+            if item.kind == MenuKind.Separator {
+                for x in area.x..area.right() {
+                    let glyph = if x == area.x { "├" } else if x + 1 == area.right() { "┤" } else { "─" }
+                    buf.set_string(x, y, glyph, self.theme.focused_border)
+                }
+                continue
+            }
+            let mut style = self.theme.base
+            if !item.enabled {
+                style = style.patch(self.theme.disabled)
+            }
+            if highlighted == Option.Some(i) {
+                style = style.patch(self.theme.selection)
+            }
+            buf.set_style(Rect.new(inner.x, y, inner.width, 1), style)
+            let mut x = inner.x + 1
+            let right = inner.right().saturating_sub(1)
+            if marks {
+                x += buf.put(x, y, if item.mark orelse false { "✓ " } else { "  " }, right.saturating_sub(x), style)
+            }
+            buf.set_stringn(x, y, item.label, right.saturating_sub(x), style)
+            let hint = if item.kind == MenuKind.Submenu { "▸" } else { item.hint.as_str() }
+            let columns = width(hint)
+            if columns > 0 && right >= x + width(item.label) + 1 + columns {
+                buf.set_string(right - columns, y, hint, style)
+            }
+        }
+    }
+}
+
+priv fn menu_size<A: Copy>(level: [MenuItem<A>]): (usize, usize) {
+    let mut label: usize = 0
+    let mut hint: usize = 0
+    let mut mark: usize = 0
+    for item in level {
+        label = label.max(width(item.label))
+        hint = hint.max(if item.kind == MenuKind.Submenu { 1 } else { width(item.hint) })
+        if item.mark.is_some() {
+            mark = 2
+        }
+    }
+    // Borders and one space on each side, and a gap before the hints.
+    (label + mark + 4 + if hint > 0 { hint + 2 } else { 0 }, level.len() + 2)
+}
+
+Menu<A> : StatefulWidgetRef<MenuState> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut MenuState) {
+        let screen = area.intersection(buf.area)
+        state.areas.clear()
+        let anchor = state.anchor orelse return
+        let mut previous: Option<Rect> = Option.None
+        for depth in 0..state.path.len() {
+            let level = level_items(self.items, state.path.as_slice(), depth)
+            let (columns, rows) = menu_size(level)
+            let place = match previous {
+                Option.None => Rect.new(anchor.x, anchor.y, columns, rows).clamp(screen),
+                Option.Some(parent) => {
+                    let row = parent.y + (state.path[depth - 1] orelse 0)
+                    // Open to the left when the right side has no room.
+                    let right = parent.right().saturating_sub(1)
+                    let x = if right + columns <= screen.right() || parent.x < screen.x + columns {
+                        right
+                    } else {
+                        parent.x + 1 - columns
+                    }
+                    Rect.new(x, row, columns, rows).clamp(screen)
+                }
+            }
+            state.areas.push(place)
+            self.draw_level(level, state.path[depth], place, buf)
+            previous = Option.Some(place)
+        }
+    }
+}
+
+Menu<A> : StatefulWidget<MenuState> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut MenuState) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+/// Which menu of a bar is open.
+struct MenuBarState {
+    priv active: Option<usize>,
+    priv menu: MenuState,
+    priv titles: List<Rect>,
+}
+
+/// Titles on one row. Each opens a menu below it.
+struct MenuBar<A: Copy> {
+    priv menus: List<(String, List<MenuItem<A>>)>,
+    priv theme: Theme,
+}
+
+MenuBarState {
+    fn new(): MenuBarState {
+        MenuBarState { active: Option.None, menu: MenuState.new(), titles: List<Rect>.new() }
+    }
+
+    fn is_open(&self): bool {
+        self.active.is_some()
+    }
+
+    fn close(&mut self) {
+        self.active = Option.None
+        self.menu.close()
+    }
+
+    /// Open a menu by index, for example on F10 or Alt and a letter. Needs one draw to know the position.
+    fn open(&mut self, index: usize) {
+        if index < self.titles.len() {
+            let title = self.titles[index]
+            self.active = Option.Some(index)
+            self.menu.open(Position.new(title.x, title.y + 1))
+        }
+    }
+
+    /// Clicks on a title open and close its menu. With a menu open, Left and Right change menus.
+    fn handle<A: Copy>(&mut self, bar: &MenuBar<A>, input: &Input): MenuEvent<A> {
+        if let Option.Some(mouse) = input.mouse() {
+            for i in 0..self.titles.len() {
+                if !self.titles[i].contains(mouse.position()) {
+                    continue
+                }
+                if mouse.is_press() {
+                    if self.active == Option.Some(i) {
+                        self.close()
+                        return MenuEvent.Closed
+                    }
+                    self.open(i)
+                    return MenuEvent.Handled
+                }
+                // Moving along the bar with a menu open switches menus.
+                if mouse.kind == MouseKind.Move && self.is_open() && self.active != Option.Some(i) {
+                    self.open(i)
+                    return MenuEvent.Handled
+                }
+            }
+        }
+        let active = self.active orelse return MenuEvent.Ignored
+        let count = bar.menus.len()
+        if active >= count {
+            self.close()
+            return MenuEvent.Closed
+        }
+        let items = &bar.menus[active].1
+        if let Option.Some(key) = input.key() {
+            let outer = self.menu.path.len() == 1
+            let on_submenu = match self.menu.path.last() {
+                Option.Some(index) => {
+                    let level = level_items(items.as_slice(), self.menu.path.as_slice(), self.menu.path.len() - 1)
+                    match *index {
+                        Option.Some(at) => level[at].kind == MenuKind.Submenu,
+                        Option.None => false,
+                    }
+                }
+                Option.None => false,
+            }
+            if key.code == KeyCode.Left && outer {
+                self.open((active + count - 1) % count)
+                return MenuEvent.Handled
+            }
+            if key.code == KeyCode.Right && !on_submenu {
+                self.open((active + 1) % count)
+                return MenuEvent.Handled
+            }
+        }
+        let event = self.menu.handle(items.as_slice(), input)
+        if !self.menu.is_open() {
+            self.active = Option.None
+        }
+        event
+    }
+}
+
+MenuBar<A> {
+    fn new(): MenuBar<A> {
+        MenuBar { menus: List<(String, List<MenuItem<A>>)>.new(), theme: Theme.dark() }
+    }
+    fn menu(self, title: str, items: List<MenuItem<A>>): MenuBar<A> {
+        let mut bar = self
+        bar.menus.push((title.to_string(), items))
+        bar
+    }
+    fn theme(self, theme: Theme): MenuBar<A> {
+        MenuBar { theme, ..self }
+    }
+
+    /// Change the theme of a bar that is kept between frames.
+    fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme
+    }
+
+    /// Draw the open menu below the bar. Call it after everything else, with the whole screen.
+    fn render_popup(&self, screen: Rect, buf: &mut Buffer, state: &mut MenuBarState) {
+        if let Option.Some(index) = state.active {
+            if index < self.menus.len() {
+                let items = &self.menus[index].1
+                Menu.new(items.as_slice()).theme(self.theme).render_stateful(screen, buf, &mut state.menu)
+            }
+        }
+    }
+}
+
+MenuBar<A> : StatefulWidgetRef<MenuBarState> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut MenuBarState) {
+        let area = area.intersection(buf.area)
+        state.titles.clear()
+        if area.is_empty() {
+            return
+        }
+        buf.set_style(Rect.new(area.x, area.y, area.width, 1), self.theme.base)
+        let mut x = area.x
+        for i in 0..self.menus.len() {
+            let title = &self.menus[i].0
+            let columns = (width(title.as_str()) + 2).min(area.right() - x)
+            let place = Rect.new(x, area.y, columns, 1)
+            let open = state.active == Option.Some(i)
+            let style = if open { self.theme.base.patch(self.theme.selection) } else { self.theme.base }
+            buf.set_style(place, style)
+            Line.raw(title.as_str()).draw(place.inner(1, 0), buf, style, Alignment.Left)
+            state.titles.push(place)
+            x += columns
+        }
+    }
+}
+
+MenuBar<A> : StatefulWidget<MenuBarState> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut MenuBarState) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+priv use events.{Modifiers, Mouse}
+priv use interaction.key_script
+
+priv fn sample(): List<MenuItem<i32>> {
+    List.from([
+        MenuItem.new("Open", 1).hint("Ctrl+O"),
+        MenuItem.new("Close", 2).enabled(false),
+        MenuItem<i32>.separator(),
+        MenuItem.submenu("Recent", List.from([MenuItem.new("a.ct", 10), MenuItem.new("b.ct", 11)])),
+        MenuItem.new("Wrap", 3).checked(true),
+    ])
+}
+
+priv fn play(items: &List<MenuItem<i32>>, state: &mut MenuState, script: str): MenuEvent<i32> {
+    let mut last = MenuEvent<i32>.Ignored
+    for input in key_script(script).unwrap().iter() {
+        last = state.handle(items.as_slice(), &input)
+    }
+    last
+}
+
+priv fn mouse_at(kind: MouseKind, x: usize, y: usize): Input {
+    Input.Mouse(Mouse { kind, x, y, modifiers: Modifiers.none() })
+}
+
+test "a menu skips what cannot be chosen and opens submenus beside the parent" {
+    let items = sample()
+    let mut state = MenuState.new()
+    assert_eq(play(&items, &mut state, "down"), MenuEvent.Ignored)?
+    state.open(Position.new(0, 0))
+    let _ = play(&items, &mut state, "down down right down")
+    let area = Rect.new(0, 0, 30, 7)
+    let mut buf = Buffer.empty(area)
+    Menu.new(items.as_slice()).render_stateful(area, &mut buf, &mut state)
+    assert_eq(
+        buf.plain().as_str(),
+        "╭──────────────────╮          \n│   Open    Ctrl+O │          \n│   Close          │          \n├──────────────────╭──────╮   \n│   Recent       ▸ │ a.ct │   \n│ ✓ Wrap           │ b.ct │   \n╰──────────────────╰──────╯   ",
+    )?
+    assert_eq(play(&items, &mut state, "enter"), MenuEvent.Chosen(11))?
+    assert(!state.is_open())?
+}
+
+test "letters jump, Escape leaves one level and an outside click closes" {
+    let items = sample()
+    let mut state = MenuState.new()
+    state.open(Position.new(0, 0))
+    let _ = play(&items, &mut state, "w")
+    assert_eq(state.path[0], Option.Some(4))?
+    let _ = play(&items, &mut state, "c")
+    assert_eq(state.path[0], Option.Some(4))?
+    assert_eq(play(&items, &mut state, "up right esc"), MenuEvent.Handled)?
+    assert(state.is_open())?
+    assert_eq(play(&items, &mut state, "esc"), MenuEvent.Closed)?
+    state.open(Position.new(25, 5))
+    let area = Rect.new(0, 0, 30, 8)
+    let mut buf = Buffer.empty(area)
+    Menu.new(items.as_slice()).render_stateful(area, &mut buf, &mut state)
+    assert_eq(state.areas[0], Rect.new(10, 1, 20, 7))?
+    let hover = mouse_at(MouseKind.Move, 12, 2)
+    assert_eq(state.handle(items.as_slice(), &hover), MenuEvent.Handled)?
+    assert_eq(state.path[0], Option.Some(0))?
+    let disabled = mouse_at(MouseKind.Press(MouseButton.Left), 12, 3)
+    assert_eq(state.handle(items.as_slice(), &disabled), MenuEvent.Handled)?
+    // Click the submenu, draw it, then click its first entry. It opens to the left.
+    let parent = mouse_at(MouseKind.Press(MouseButton.Left), 12, 5)
+    assert_eq(state.handle(items.as_slice(), &parent), MenuEvent.Handled)?
+    Menu.new(items.as_slice()).render_stateful(area, &mut buf, &mut state)
+    assert_eq(state.areas[1], Rect.new(3, 4, 8, 4))?
+    let child = mouse_at(MouseKind.Press(MouseButton.Left), 5, 5)
+    assert_eq(state.handle(items.as_slice(), &child), MenuEvent.Chosen(10))?
+    state.open(Position.new(0, 0))
+    Menu.new(items.as_slice()).render_stateful(area, &mut buf, &mut state)
+    let outside = mouse_at(MouseKind.Press(MouseButton.Left), 29, 7)
+    assert_eq(state.handle(items.as_slice(), &outside), MenuEvent.Closed)?
+}
+
+test "a menu bar opens below its title and moves between menus" {
+    let bar = MenuBar<i32>.new().menu("File", sample()).menu("Help", List.from([MenuItem.new("About", 9)]))
+    let mut state = MenuBarState.new()
+    let area = Rect.new(0, 0, 24, 5)
+    let mut buf = Buffer.empty(area)
+    bar.render_stateful_ref(Rect.new(0, 0, 24, 1), &mut buf, &mut state)
+    let title = mouse_at(MouseKind.Press(MouseButton.Left), 1, 0)
+    assert_eq(state.handle(&bar, &title), MenuEvent.Handled)?
+    let keys = key_script("right down enter left").unwrap()
+    assert_eq(state.handle(&bar, &keys[0]), MenuEvent.Handled)?
+    assert_eq(state.handle(&bar, &keys[1]), MenuEvent.Handled)?
+    buf.reset()
+    bar.render_stateful_ref(Rect.new(0, 0, 24, 1), &mut buf, &mut state)
+    bar.render_popup(area, &mut buf, &mut state)
+    assert_eq(
+        buf.plain().as_str(),
+        " File  Help             \n      ╭───────╮         \n      │ About │         \n      ╰───────╯         \n                        ",
+    )?
+    assert_eq(state.handle(&bar, &keys[2]), MenuEvent.Chosen(9))?
+    assert(!state.is_open())?
+    assert_eq(state.handle(&bar, &keys[3]), MenuEvent.Ignored)?
+    assert_eq(state.handle(&bar, &title), MenuEvent.Handled)?
+    assert_eq(state.handle(&bar, &title), MenuEvent.Closed)?
+}

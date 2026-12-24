@@ -1,0 +1,786 @@
+//! Forms: labeled fields, validation, asynchronous checks and submission.
+//!
+//! A `Form` works without a screen. `FormView` draws it.
+
+priv use buffer.{Buffer, width}
+priv use controls.{Button, ControlState, Toggle, is_activation}
+priv use edit.{TextArea, TextInput, TextState}
+priv use events.{Input, KeyCode, MouseButton, MouseKind}
+priv use interaction.Outcome
+priv use layout.Rect
+priv use theme.Theme
+priv use widget.{StatefulWidget, StatefulWidgetRef}
+priv use widgets.visible_offset
+
+priv enum FieldKind : Copy, Eq {
+    Text,
+    Toggle,
+    Choice,
+}
+
+// Every field has the parts of all kinds, and `kind` says which ones count.
+priv struct Field<T: Copy + Eq> {
+    id: T,
+    label: String,
+    kind: FieldKind,
+    text: TextState,
+    rows: usize,
+    on: bool,
+    options: List<String>,
+    chosen: usize,
+    first_text: String,
+    first_on: bool,
+    first_chosen: usize,
+    enabled: bool,
+    // Errors stay hidden until the user leaves the field or submits.
+    touched: bool,
+    problem: Option<String>,
+    // The answer of the last asynchronous check of the present value.
+    remote: Option<String>,
+    ticket: usize,
+    checking: bool,
+    area: Rect,
+}
+
+Field<T> {
+    priv fn new(id: T, label: str, kind: FieldKind, text: TextState): Field<T> {
+        Field {
+            id,
+            label: label.to_string(),
+            kind,
+            first_text: text.text(),
+            text,
+            rows: 1,
+            on: false,
+            options: List<String>.new(),
+            chosen: 0,
+            first_on: false,
+            first_chosen: 0,
+            enabled: true,
+            touched: false,
+            problem: Option.None,
+            remote: Option.None,
+            ticket: 0,
+            checking: false,
+            area: Rect.new(0, 0, 0, 0),
+        }
+    }
+
+    priv fn is_dirty(&self): bool {
+        match self.kind {
+            FieldKind.Text => self.text.text() != self.first_text,
+            FieldKind.Toggle => self.on != self.first_on,
+            FieldKind.Choice => self.chosen != self.first_chosen,
+        }
+    }
+
+    // The value changed, so an answer about the old one means nothing.
+    priv fn changed(&mut self) {
+        self.remote = Option.None
+        self.checking = false
+        self.ticket += 1
+    }
+}
+
+priv struct Rule<T: Copy + Eq> {
+    id: T,
+    check: Fn(&Form<T>, T): Option<String>,
+}
+
+/// Labeled fields identified by values of `T`, usually a small enum.
+///
+/// Asking for an id that has no field, or for the wrong kind of value, gives an empty text, `false` or `None`.
+struct Form<T: Copy + Eq> {
+    priv fields: List<Field<T>>,
+    priv rules: List<Rule<T>>,
+    // A field index, or the number of fields for the submit button.
+    priv focus: usize,
+    priv offset: usize,
+    priv button: Rect,
+}
+
+Form<T> {
+    fn new(): Form<T> {
+        Form {
+            fields: List<Field<T>>.new(),
+            rules: List<Rule<T>>.new(),
+            focus: 0,
+            offset: 0,
+            button: Rect.new(0, 0, 0, 0),
+        }
+    }
+
+    priv fn with(self, field: Field<T>): Form<T> {
+        let mut form = self
+        form.fields.push(field)
+        form
+    }
+
+    /// Add a one-line text field.
+    fn text_field(self, id: T, label: str, value: str = ""): Form<T> {
+        self.with(Field.new(id, label, FieldKind.Text, TextState.line(value)))
+    }
+
+    /// Add a one-line text field that shows a symbol for every character.
+    fn secret_field(self, id: T, label: str): Form<T> {
+        self.with(Field.new(id, label, FieldKind.Text, TextState.line().masked()))
+    }
+
+    /// Add a text field with several rows.
+    fn text_area(self, id: T, label: str, rows: usize, value: str = ""): Form<T> {
+        let field = Field.new(id, label, FieldKind.Text, TextState.multiline(value))
+        self.with(Field { rows: rows.max(1), ..field })
+    }
+
+    /// Add a check box.
+    fn toggle_field(self, id: T, label: str, on: bool = false): Form<T> {
+        let field = Field.new(id, label, FieldKind.Toggle, TextState.line())
+        self.with(Field { on, first_on: on, ..field })
+    }
+
+    /// Add one choice out of several. Left and Right change it.
+    fn choice_field(self, id: T, label: str, options: List<str>, selected: usize = 0): Form<T> {
+        let mut names = List<String>.new()
+        for option in options.iter() {
+            names.push(option.to_string())
+        }
+        let chosen = selected.min(names.len().saturating_sub(1))
+        let field = Field.new(id, label, FieldKind.Choice, TextState.line())
+        self.with(Field { options: names, chosen, first_chosen: chosen, ..field })
+    }
+
+    /// Attach a check to a field. It returns the message to show, or `None` for a valid value.
+    ///
+    /// The check gets the whole form, so it can compare fields, and the id it is attached to, so several fields can
+    /// share it. The first failing check of a field wins.
+    fn rule(self, id: T, check: Fn(&Form<T>, T): Option<String>): Form<T> {
+        let mut form = self
+        form.rules.push(Rule { id, check })
+        form.validate()
+        form
+    }
+
+    /// Reject an empty or blank text, or a check box that is off.
+    fn required(self, id: T, message: str): Form<T> {
+        let message = message.to_string()
+        self.rule(id, |form: &Form<T>, id: T|: Option<String> {
+            if form.is_on(id) || !form.text(id).as_str().trim().is_empty() || form.choice(id).is_some() {
+                Option.None
+            } else {
+                Option.Some(message.clone())
+            }
+        })
+    }
+
+    priv fn index(&self, id: T): Option<usize> {
+        for i in 0..self.fields.len() {
+            if self.fields[i].id == id {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    /// The text of a text field.
+    fn text(&self, id: T): String {
+        match self.index(id) {
+            Option.Some(at) if self.fields[at].kind == FieldKind.Text => self.fields[at].text.text(),
+            _ => String.new(),
+        }
+    }
+
+    /// Whether a check box is on.
+    fn is_on(&self, id: T): bool {
+        match self.index(id) {
+            Option.Some(at) => self.fields[at].kind == FieldKind.Toggle && self.fields[at].on,
+            Option.None => false,
+        }
+    }
+
+    /// The index of the chosen option.
+    fn choice(&self, id: T): Option<usize> {
+        let field = &self.fields[self.index(id)?]
+        if field.kind == FieldKind.Choice && !field.options.is_empty() {
+            Option.Some(field.chosen)
+        } else {
+            Option.None
+        }
+    }
+
+    /// Replace the text of a text field.
+    fn set_text(&mut self, id: T, value: str) {
+        let at = self.index(id) orelse return
+        self.fields[at].text.set_text(value)
+        self.fields[at].changed()
+        let _ = self.validate()
+    }
+
+    /// Turn a check box on or off.
+    fn set_on(&mut self, id: T, on: bool) {
+        let at = self.index(id) orelse return
+        self.fields[at].on = on
+        self.fields[at].changed()
+        let _ = self.validate()
+    }
+
+    /// Choose an option. An index past the end is ignored.
+    fn set_choice(&mut self, id: T, index: usize) {
+        let at = self.index(id) orelse return
+        if index < self.fields[at].options.len() {
+            self.fields[at].chosen = index
+            self.fields[at].changed()
+            let _ = self.validate()
+        }
+    }
+
+    /// Enable or disable a field. A disabled field is skipped by focus, checks and submission.
+    fn set_enabled(&mut self, id: T, enabled: bool) {
+        let at = self.index(id) orelse return
+        self.fields[at].enabled = enabled
+        if !enabled && self.focus == at {
+            self.move_focus(true)
+        }
+        let _ = self.validate()
+    }
+
+    /// Run every check now. It runs on its own after each change made through the form.
+    fn validate(&mut self): bool {
+        let mut errors = List<Option<String>>.new()
+        let mut valid = true
+        for field in self.fields.iter() {
+            let mut found = Option<String>.None
+            if field.enabled {
+                for rule in self.rules.iter() {
+                    if rule.id == field.id {
+                        found = (rule.check)(&*self, field.id)
+                        if found.is_some() {
+                            break
+                        }
+                    }
+                }
+                if found.is_none() {
+                    found = field.remote.clone()
+                }
+            }
+            valid = valid && found.is_none()
+            errors.push(found)
+        }
+        for i in 0..errors.len() {
+            self.fields[i].problem = errors[i].clone()
+        }
+        valid
+    }
+
+    /// Whether no enabled field has an error.
+    fn is_valid(&self): bool {
+        self.fields.iter().all(|field: &Field<T>|: bool { field.problem.is_none() })
+    }
+
+    /// The error of a field, also while the form does not show it yet.
+    fn problem(&self, id: T): Option<String> {
+        self.fields[self.index(id)?].problem.clone()
+    }
+
+    /// The error of a field once the user has left it or tried to submit.
+    fn visible_problem(&self, id: T): Option<String> {
+        let field = &self.fields[self.index(id)?]
+        if field.touched {
+            field.problem.clone()
+        } else {
+            Option.None
+        }
+    }
+
+    /// Whether a value differs from the start, or from the last `mark_saved`.
+    fn is_dirty(&self): bool {
+        self.fields.iter().any(|field: &Field<T>|: bool { field.is_dirty() })
+    }
+
+    /// Make the present values the ones that `reset` returns to.
+    fn mark_saved(&mut self) {
+        for i in 0..self.fields.len() {
+            let field = &mut self.fields[i]
+            field.first_text = field.text.text()
+            field.first_on = field.on
+            field.first_chosen = field.chosen
+        }
+    }
+
+    /// Go back to the first or last saved values, hide the errors and focus the first field.
+    fn reset(&mut self) {
+        for i in 0..self.fields.len() {
+            let field = &mut self.fields[i]
+            let text = field.first_text.clone()
+            field.text.set_text(text)
+            field.on = field.first_on
+            field.chosen = field.first_chosen
+            field.touched = false
+            field.changed()
+        }
+        self.focus = self.fields.len()
+        self.move_focus(true)
+        let _ = self.validate()
+    }
+
+    /// Start a slow check of a field, such as a lookup of a user name. Give the ticket to `finish_check`.
+    fn begin_check(&mut self, id: T): Option<usize> {
+        let at = self.index(id)?
+        let field = &mut self.fields[at]
+        field.ticket += 1
+        field.checking = true
+        Option.Some(field.ticket)
+    }
+
+    /// Finish a slow check with an error message, or with `None` for a valid value.
+    ///
+    /// Returns false and changes nothing when the field has changed since the check began.
+    fn finish_check(&mut self, id: T, ticket: usize, answer: Option<String>): bool {
+        let at = self.index(id) orelse return false
+        let field = &mut self.fields[at]
+        if !field.checking || field.ticket != ticket {
+            return false
+        }
+        field.checking = false
+        field.remote = answer
+        let _ = self.validate()
+        true
+    }
+
+    /// Whether a slow check of an enabled field is still running. The form cannot be submitted meanwhile.
+    fn is_checking(&self): bool {
+        self.fields.iter().any(|field: &Field<T>|: bool { field.enabled && field.checking })
+    }
+
+    /// The focused field, or `None` when the submit button has the focus.
+    fn focused(&self): Option<T> {
+        self.fields.get(self.focus).map(|field: &Field<T>|: T { field.id })
+    }
+
+    /// Focus an enabled field.
+    fn set_focus(&mut self, id: T): bool {
+        let at = self.index(id) orelse return false
+        if !self.fields[at].enabled {
+            return false
+        }
+        self.leave()
+        self.focus = at
+        true
+    }
+
+    // The user is done with the focused field for now, so its error may show.
+    priv fn leave(&mut self) {
+        if self.focus < self.fields.len() {
+            let at = self.focus
+            self.fields[at].touched = true
+        }
+    }
+
+    // The submit button is always enabled, so this ends.
+    priv fn move_focus(&mut self, forward: bool) {
+        let count = self.fields.len() + 1
+        loop {
+            self.focus = (self.focus + if forward { 1 } else { count - 1 }) % count
+            if self.focus == count - 1 || self.fields[self.focus].enabled {
+                return
+            }
+        }
+    }
+
+    /// Check everything and show every error. Returns true when the values may be used.
+    ///
+    /// An invalid form focuses its first invalid field. A form with a slow check still running is not submitted.
+    fn submit(&mut self): bool {
+        for i in 0..self.fields.len() {
+            self.fields[i].touched = true
+        }
+        if !self.validate() {
+            for i in 0..self.fields.len() {
+                if self.fields[i].problem.is_some() {
+                    self.focus = i
+                    break
+                }
+            }
+            return false
+        }
+        !self.is_checking()
+    }
+
+    /// Handle an input. `Submitted` means that the user submitted a valid form, and `Changed` that a value changed.
+    ///
+    /// Tab, Shift+Tab, Up and Down move between fields. Enter goes to the next field, and submits on the button.
+    /// Escape returns `Cancelled`.
+    fn handle(&mut self, input: &Input): Outcome {
+        if let Option.Some(mouse) = input.mouse() {
+            if mouse.kind == MouseKind.Press(MouseButton.Left) {
+                if self.button.contains(mouse.position()) {
+                    self.leave()
+                    self.focus = self.fields.len()
+                    return if self.submit() { Outcome.Submitted } else { Outcome.Handled }
+                }
+                let mut hit = Option<usize>.None
+                for i in 0..self.fields.len() {
+                    if self.fields[i].enabled && self.fields[i].area.contains(mouse.position()) {
+                        hit = Option.Some(i)
+                    }
+                }
+                let at = hit orelse return Outcome.Ignored
+                if at != self.focus {
+                    self.leave()
+                    self.focus = at
+                }
+            }
+        }
+        if let Option.Some(key) = input.key() {
+            match key.code {
+                KeyCode.Escape => return Outcome.Cancelled,
+                KeyCode.Tab => {
+                    self.leave()
+                    self.move_focus(!key.modifiers.shift)
+                    return Outcome.Handled
+                }
+                _ => {}
+            }
+        }
+        let outcome = self.edit(input)
+        if outcome == Outcome.Changed {
+            let at = self.focus
+            self.fields[at].changed()
+            let _ = self.validate()
+        }
+        if outcome != Outcome.Ignored {
+            return outcome
+        }
+        let key = input.key() orelse return Outcome.Ignored
+        match key.code {
+            KeyCode.Down | KeyCode.Enter => {
+                self.leave()
+                self.move_focus(true)
+                Outcome.Handled
+            }
+            KeyCode.Up => {
+                self.leave()
+                self.move_focus(false)
+                Outcome.Handled
+            }
+            _ => Outcome.Ignored,
+        }
+    }
+
+    // Offer an input to the focused field. `Ignored` lets the form use it to move the focus.
+    priv fn edit(&mut self, input: &Input): Outcome {
+        let at = self.focus
+        if at >= self.fields.len() {
+            if !is_activation(input, self.button) {
+                return Outcome.Ignored
+            }
+            return if self.submit() { Outcome.Submitted } else { Outcome.Handled }
+        }
+        let field = &mut self.fields[at]
+        match field.kind {
+            FieldKind.Text => {
+                let outcome = field.text.handle(input)
+                if outcome == Outcome.Submitted {
+                    Outcome.Ignored
+                } else {
+                    outcome
+                }
+            }
+            FieldKind.Toggle => {
+                let enter = match input.key() {
+                    Option.Some(key) => key.code == KeyCode.Enter,
+                    Option.None => false,
+                }
+                if enter || !is_activation(input, field.area) {
+                    return Outcome.Ignored
+                }
+                field.on = !field.on
+                Outcome.Changed
+            }
+            FieldKind.Choice => {
+                let count = field.options.len()
+                if count == 0 {
+                    return Outcome.Ignored
+                }
+                let back = match input.key() {
+                    Option.Some(key) => match key.code {
+                        KeyCode.Left => true,
+                        KeyCode.Right | KeyCode.Char(' ') => false,
+                        _ => return Outcome.Ignored,
+                    }
+                    Option.None => {
+                        if !is_activation(input, field.area) {
+                            return Outcome.Ignored
+                        }
+                        false
+                    }
+                }
+                field.chosen = (field.chosen + if back { count - 1 } else { 1 }) % count
+                Outcome.Changed
+            }
+        }
+    }
+}
+
+/// Draws a form: labels on the left, values on the right, and a row for the error below each field.
+///
+/// A form that is taller than its area scrolls to keep the focused field visible.
+struct FormView<T: Copy + Eq> {
+    priv submit: String,
+    priv focused: bool,
+    priv theme: Theme,
+}
+
+FormView<T> {
+    fn new(submit: str = "Submit"): FormView<T> {
+        FormView { submit: submit.to_string(), focused: true, theme: Theme.dark() }
+    }
+    fn focused(self, focused: bool): FormView<T> {
+        FormView { focused, ..self }
+    }
+    fn theme(self, theme: Theme): FormView<T> {
+        FormView { theme, ..self }
+    }
+
+    priv fn draw_field(&self, field: &mut Field<T>, area: Rect, labels: usize, focused: bool, buf: &mut Buffer) {
+        let base = self.theme.base
+        let problem = if field.touched { field.problem.clone() } else { Option.None }
+        let label = if !field.enabled {
+            base.patch(self.theme.disabled)
+        } else if focused {
+            base.patch(self.theme.accent)
+        } else {
+            base
+        }
+        let x = area.x + labels.min(area.width)
+        let place = Rect.new(x, area.y, area.right() - x, field.rows.min(area.height))
+        field.area = place
+        // A check box carries its own label.
+        if field.kind != FieldKind.Toggle {
+            buf.set_stringn(area.x, area.y, field.label, labels.saturating_sub(1), label)
+        }
+        match field.kind {
+            FieldKind.Text => {
+                let mut theme = self.theme
+                if !field.enabled {
+                    theme.field = theme.disabled
+                }
+                if field.rows == 1 {
+                    TextInput.new().theme(theme).focused(focused).render_stateful(place, buf, &mut field.text)
+                } else {
+                    TextArea.new().theme(theme).focused(focused).wrap(true).render_stateful(place, buf, &mut field.text)
+                }
+            }
+            FieldKind.Toggle => {
+                let state = if field.enabled { ControlState.focused(focused) } else { ControlState.Disabled }
+                Toggle.checkbox(field.label, field.on).state(state).theme(self.theme).render(place, buf)
+            }
+            FieldKind.Choice => {
+                let name = if field.options.is_empty() { "" } else { field.options[field.chosen].as_str() }
+                buf.set_stringn(place.x, place.y, format("‹ {name} ›"), place.width, label)
+            }
+        }
+        if field.rows < area.height {
+            let (note, style) = if field.enabled && field.checking {
+                (String.from("Checking…"), self.theme.muted)
+            } else {
+                (problem orelse String.new(), self.theme.danger)
+            }
+            buf.set_stringn(x, area.y + field.rows, note, place.width, base.patch(style))
+        }
+    }
+}
+
+FormView<T> : StatefulWidgetRef<Form<T>> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut Form<T>) {
+        let area = area.intersection(buf.area)
+        let none = Rect.new(area.x, area.y, 0, 0)
+        state.button = none
+        let mut heights = List<usize>.new()
+        let mut labels: usize = 0
+        for i in 0..state.fields.len() {
+            state.fields[i].area = none
+            heights.push(state.fields[i].rows + 1)
+            if state.fields[i].kind != FieldKind.Toggle {
+                labels = labels.max(width(state.fields[i].label) + 2)
+            }
+        }
+        if area.is_empty() {
+            return
+        }
+        buf.set_style(area, self.theme.base)
+        heights.push(1)
+        let measure = |index: usize|: usize { heights[index] }
+        let focus = state.focus
+        state.offset = visible_offset(Option.Some(focus), state.offset, heights.len(), measure, area.height, 0)
+        // A narrow form gives most of its width to the values.
+        labels = labels.min(area.width / 2)
+        let mut y = area.y
+        for index in state.offset..heights.len() {
+            if y >= area.bottom() {
+                break
+            }
+            let row = Rect.new(area.x, y, area.width, heights[index].min(area.bottom() - y))
+            let focused = self.focused && index == focus
+            if index < state.fields.len() {
+                self.draw_field(&mut state.fields[index], row, labels, focused, buf)
+            } else {
+                let button = Button.new(self.submit).state(ControlState.focused(focused)).theme(self.theme)
+                let x = area.x + labels
+                state.button = Rect.new(x, y, button.width(), 1).intersection(area)
+                button.render(state.button, buf)
+            }
+            y += heights[index]
+        }
+    }
+}
+
+FormView<T> : StatefulWidget<Form<T>> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut Form<T>) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+priv use events.{Modifiers, Mouse}
+priv use interaction.key_script
+
+priv enum Id : Copy, Eq, Debug {
+    Name,
+    Password,
+    Again,
+    Plan,
+    Terms,
+}
+
+priv fn account(): Form<Id> {
+    Form<Id>
+        .new()
+        .text_field(Id.Name, "Name")
+        .secret_field(Id.Password, "Password")
+        .secret_field(Id.Again, "Repeat")
+        .choice_field(Id.Plan, "Plan", List.from(["Free", "Pro"]))
+        .toggle_field(Id.Terms, "I agree")
+        .required(Id.Name, "Enter a name")
+        .rule(Id.Password, |form: &Form<Id>, id: Id|: Option<String> {
+            if form.text(id).len() < 3 {
+                Option.Some(String.from("Too short"))
+            } else {
+                Option.None
+            }
+        })
+        .rule(Id.Again, |form: &Form<Id>, id: Id|: Option<String> {
+            if form.text(id) != form.text(Id.Password) {
+                Option.Some(String.from("Not the same"))
+            } else {
+                Option.None
+            }
+        })
+        .required(Id.Terms, "Please agree")
+}
+
+priv fn play(form: &mut Form<Id>, script: str): Outcome {
+    let mut last = Outcome.Ignored
+    for input in key_script(script).unwrap().iter() {
+        last = form.handle(&input)
+    }
+    last
+}
+
+test "a form is completed and submitted with the keyboard" {
+    let mut form = account()
+    assert_eq(play(&mut form, "\"Ada\" tab \"abc\" enter \"abd\" enter right enter space tab enter"), Outcome.Handled)?
+    assert_eq(form.focused(), Option.Some(Id.Again))?
+    assert_eq(form.visible_problem(Id.Again), Option.Some(String.from("Not the same")))?
+    // Changing the other field also clears an error that compares both.
+    assert_eq(play(&mut form, "backspace \"c\""), Outcome.Changed)?
+    assert(form.is_valid())?
+    assert_eq(play(&mut form, "shift+tab shift+tab shift+tab enter"), Outcome.Submitted)?
+    assert_eq(form.text(Id.Name), String.from("Ada"))?
+    assert_eq(form.choice(Id.Plan), Option.Some(1))?
+    assert(form.is_on(Id.Terms))?
+    assert_eq(play(&mut form, "esc"), Outcome.Cancelled)?
+}
+
+test "invalid values never submit and errors wait until a field is left" {
+    let mut form = account()
+    assert_eq(form.problem(Id.Name), Option.Some(String.from("Enter a name")))?
+    assert_eq(form.visible_problem(Id.Name), Option<String>.None)?
+    let _ = play(&mut form, "tab")
+    assert(form.visible_problem(Id.Name).is_some())?
+    assert(form.visible_problem(Id.Password).is_none())?
+    let _ = play(&mut form, "shift+tab shift+tab")
+    assert_eq(form.focused(), Option<Id>.None)?
+    assert_eq(play(&mut form, "enter"), Outcome.Handled)?
+    assert_eq(form.focused(), Option.Some(Id.Name))?
+    assert(form.visible_problem(Id.Terms).is_some())?
+    form.set_text(Id.Name, "x")
+    form.set_text(Id.Password, "abc")
+    form.set_text(Id.Again, "abc")
+    assert(!form.submit())?
+    form.set_enabled(Id.Terms, false)
+    assert(form.submit())?
+}
+
+test "a late answer about an old value is dropped" {
+    let mut form = Form<Id>.new().text_field(Id.Name, "Name", "ada")
+    let old = form.begin_check(Id.Name) orelse 0
+    assert(form.is_checking())?
+    assert(!form.submit())?
+    let _ = play(&mut form, "shift+tab \"x\"")
+    form.set_text(Id.Name, "bob")
+    assert(!form.is_checking())?
+    assert(!form.finish_check(Id.Name, old, Option.Some(String.from("taken"))))?
+    assert(form.is_valid())?
+    let new = form.begin_check(Id.Name) orelse 0
+    assert(form.finish_check(Id.Name, new, Option.Some(String.from("taken"))))?
+    assert(!form.submit())?
+    assert_eq(form.visible_problem(Id.Name), Option.Some(String.from("taken")))?
+    form.set_text(Id.Name, "eve")
+    assert(form.submit())?
+}
+
+test "a form knows its changes and returns to the saved values" {
+    let mut form = account()
+    assert(!form.is_dirty())?
+    let _ = play(&mut form, "\"Ada\"")
+    form.set_choice(Id.Plan, 1)
+    form.set_choice(Id.Plan, 7)
+    assert(form.is_dirty())?
+    form.mark_saved()
+    assert(!form.is_dirty())?
+    form.set_text(Id.Name, "Bob")
+    form.set_on(Id.Terms, true)
+    form.reset()
+    assert_eq(form.text(Id.Name), String.from("Ada"))?
+    assert_eq(form.choice(Id.Plan), Option.Some(1))?
+    assert(!form.is_on(Id.Terms))?
+    assert_eq(form.focused(), Option.Some(Id.Name))?
+    assert_eq(form.text(Id.Terms), String.new())?
+    assert_eq(form.choice(Id.Name), Option<usize>.None)?
+}
+
+test "a form draws labels, values and errors, and scrolls to the focus" {
+    let mut form = account()
+    let _ = play(&mut form, "\"Ada\" tab \"ab\" tab")
+    let area = Rect.new(0, 0, 24, 11)
+    let mut buf = Buffer.empty(area)
+    let view = FormView<Id>.new("Create")
+    view.render_stateful_ref(area, &mut buf, &mut form)
+    assert_eq(
+        buf.plain().as_str(),
+        "Name      Ada           \n                        \nPassword  ••            \n          Too short     \nRepeat                  \n                        \nPlan      ‹ Free ›      \n                        \n          [ ] I agree   \n                        \n          [ Create ]    ",
+    )?
+    let click = |x: usize, y: usize|: Input {
+        Input.Mouse(Mouse { kind: MouseKind.Press(MouseButton.Left), x, y, modifiers: Modifiers.none() })
+    }
+    assert_eq(form.handle(&click(12, 8)), Outcome.Changed)?
+    assert_eq(form.handle(&click(12, 6)), Outcome.Changed)?
+    assert_eq(form.handle(&click(1, 1)), Outcome.Ignored)?
+    assert_eq(form.handle(&click(12, 10)), Outcome.Handled)?
+    assert_eq(form.focused(), Option.Some(Id.Password))?
+    let small = Rect.new(0, 0, 24, 3)
+    let mut buf = Buffer.empty(small)
+    let _ = play(&mut form, "shift+tab shift+tab")
+    view.render_stateful_ref(small, &mut buf, &mut form)
+    assert_eq(buf.plain().as_str(), "          [x] I agree   \n                        \n          [ Create ]    ")?
+    view.render_stateful_ref(Rect.new(0, 0, 1, 1), &mut buf, &mut form)
+}
