@@ -136,42 +136,71 @@ pub type Summary = (Vec<usize>, bool, Vec<(usize, usize, bool)>, Option<crate::e
 /// pass, which it has again: they are set instead of computed.
 ///
 /// The signatures are found by iterating in function order, each function reading the summaries of the ones before it
-/// in the same pass (Gauss-Seidel).
+/// in the same pass (Gauss-Seidel). Two things make that cheap without changing what any pass finds: a function none of
+/// whose callees changed since it was last summarized keeps its summary, and functions that do not call each other are
+/// summarized together, on several threads ([`independent`]).
 pub(crate) fn fixpoint(
     sigs: &mut LazyVec<'static, Signature>,
     functions: &LazyVec<'static, tir::Function>,
     checked: &[usize],
+    callees: &[Vec<usize>],
     replay: &[Option<&[Summary]>],
     defs: tir::TypeDefs,
 ) -> Vec<Vec<Summary>> {
     let mut history: Vec<Vec<Summary>> = vec![Vec::new(); checked.len()];
+    let groups = independent(checked, callees);
+    // Time counts the changes of signatures: when each one last changed, and when each function last read them.
+    let mut now = 0usize;
+    let mut changed_at = vec![0usize; sigs.len()];
+    let mut read_at = vec![0usize; checked.len()];
     // The summary of one function can feed the next, so iterate until nothing changes.
     for pass in 0..=checked.len() {
-        let mut changed = false;
-        for k in 0..checked.len() {
-            let i = checked[k];
-            let (summary, through, stores, accesses) = match replay[k] {
-                // What the earlier run found in this pass; past its last pass, the summary stayed what it was.
-                Some(earlier) => earlier[pass.min(earlier.len() - 1)].clone(),
-                None => {
-                    let summary = summarize(sigs, i, &functions[i], defs);
-                    history[k].push(summary.clone());
-                    summary
+        let before = now;
+        for group in &groups {
+            // A summary reads the signatures of its callees, and of its own only what no pass changes.
+            let todo: Vec<usize> = (group.iter().copied())
+                .filter(|&k| {
+                    let newer = |&i: &usize| changed_at[i] > read_at[k];
+                    replay[k].is_none() && (pass == 0 || callees[k].iter().any(newer))
+                })
+                .collect();
+            let mut found = crate::map((&*sigs, functions, defs), todo.len(), |(sigs, functions, defs), n| {
+                let i = checked[todo[n]];
+                summarize(sigs, i, &functions[i], defs)
+            })
+            .into_iter();
+            todo.iter().for_each(|&k| read_at[k] = now);
+            let mut computed = todo.iter().copied().peekable();
+            for &k in group {
+                let summary = match replay[k] {
+                    // What the earlier run found in this pass; past its last pass, the summary stayed what it was.
+                    Some(earlier) => earlier[pass.min(earlier.len() - 1)].clone(),
+                    None => {
+                        let summary = match computed.next_if_eq(&k) {
+                            Some(_) => found.next().expect("one summary per function"),
+                            None => history[k].last().expect("the first pass summarizes every function").clone(),
+                        };
+                        history[k].push(summary.clone());
+                        summary
+                    }
+                };
+                let i = checked[k];
+                let (origins, through, stores, accesses) = summary;
+                if sigs[i].ret_origins != origins
+                    || sigs[i].ret_through != through
+                    || sigs[i].borrow_accesses != accesses
+                    || sigs[i].view_stores != stores
+                {
+                    sigs[i].ret_origins = origins;
+                    sigs[i].ret_through = through;
+                    sigs[i].view_stores = stores;
+                    sigs[i].borrow_accesses = accesses;
+                    now += 1;
+                    changed_at[i] = now;
                 }
-            };
-            if sigs[i].ret_origins != summary
-                || sigs[i].ret_through != through
-                || sigs[i].borrow_accesses != accesses
-                || sigs[i].view_stores != stores
-            {
-                sigs[i].ret_origins = summary;
-                sigs[i].ret_through = through;
-                sigs[i].view_stores = stores;
-                sigs[i].borrow_accesses = accesses;
-                changed = true;
             }
         }
-        if !changed {
+        if now == before {
             break;
         }
     }
@@ -183,6 +212,34 @@ pub(crate) fn fixpoint(
     history
 }
 
+/// The positions of `checked` in groups, such that going through the groups, in any order within one, gives each
+/// function the signatures that going through `checked` in order gives it. When one function calls another, the
+/// earlier of the two is in an earlier group: a function reads what its earlier callees have just become, and what its
+/// later ones still were.
+fn independent(checked: &[usize], callees: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let position: tir::FxHashMap<usize, usize> = checked.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+    // For each function, the functions before it that it calls or that call it.
+    let mut earlier: Vec<Vec<usize>> = vec![Vec::new(); checked.len()];
+    for (k, callees) in callees.iter().enumerate() {
+        for &j in callees.iter().filter_map(|i| position.get(i)) {
+            if j != k {
+                earlier[j.max(k)].push(j.min(k));
+            }
+        }
+    }
+    let mut group_of = vec![0usize; checked.len()];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for k in 0..checked.len() {
+        let group = earlier[k].iter().map(|&j| group_of[j] + 1).max().unwrap_or(0);
+        group_of[k] = group;
+        if group == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[group].push(k);
+    }
+    groups
+}
+
 /// Reports E0122 and E0123 for each function of `todo`, from the stable summaries: what each one reports, in
 /// order.
 pub(crate) fn report(
@@ -191,7 +248,7 @@ pub(crate) fn report(
     todo: &[usize],
     defs: tir::TypeDefs,
 ) -> Vec<Vec<carrot_diag::Diagnostic>> {
-    crate::map(todo.len(), |k| {
+    crate::map((sigs, functions, defs), todo.len(), |(sigs, functions, defs), k| {
         let f = &functions[todo[k]];
         let mut found = Diagnostics::default();
         let mut a = Analyzer::new(sigs, f, defs, Some(&mut found));
@@ -1587,6 +1644,21 @@ mod tests {
         b.join(&Origin::temp());
         assert!(b.temp);
         assert!(!Origin::param(0).summary().is_empty());
+    }
+
+    #[test]
+    fn a_group_holds_no_two_functions_that_call_each_other_and_groups_keep_their_order() {
+        // Functions 10 to 15: a chain up, a call down, a cycle, a self-call, and calls out of the checked functions.
+        let checked: Vec<usize> = (10..16).collect();
+        let callees = [vec![11, 13], vec![12], vec![3, 11], vec![10], vec![14, 99], vec![]];
+        let groups = independent(&checked, &callees);
+        assert_eq!(groups, vec![vec![0, 4, 5], vec![1, 3], vec![2]]);
+        let group_of = |k: usize| groups.iter().position(|g| g.contains(&k)).expect("every function is in a group");
+        for (k, callees) in callees.iter().enumerate() {
+            for j in callees.iter().filter_map(|c| checked.iter().position(|i| i == c)).filter(|&j| j != k) {
+                assert!(group_of(k.min(j)) < group_of(k.max(j)), "{k} calls {j}");
+            }
+        }
     }
 
     #[test]

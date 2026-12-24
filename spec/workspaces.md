@@ -73,9 +73,9 @@ an error that points at its members and the flags that select them (exit status 
 to check. `check` without a selection flag is such a command too.
 Tests: `carrot_test_driver check_workspace` (the virtual root under `check`), `carrot_test_driver check_check` (CK14).
 
-**WS9. `carrot build`.** Builds one executable per selected package that has a `src/main.ct`. A selected package without
-one is skipped with `note: skipped <name>: it has no src/main.ct` when the default or `--workspace` selected it, and is an
-error (exit 1) when `-p` named it. If nothing selected has an entry point, the command fails (exit 1) and says so. The
+**WS9. `carrot build`.** Builds the executables of each selected package that has a program, and the artifact of each that
+is a library (`spec/library.md`, LB10). A selected package that is neither is skipped with `note: skipped <name>: it has no program or library to build` when the default or `--workspace` selected it, and is an
+error (exit 1) when `-p` named it. If nothing selected can be built, the command fails (exit 1) and says so. The
 output options that name one file (`-o`, `--emit-ir`, `--emit-deps`) need exactly one package to build, and are a usage
 error otherwise. Each executable is written under the workspace's shared `target/carrot/<profile>/bin/`
 (WS19). The profile is resolved from the target's manifest (`spec/profiles.md`): a workspace root

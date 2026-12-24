@@ -259,6 +259,10 @@ fn named_fields(fields: &[FieldDef], args: &[String]) -> String {
 
 /// Whether some vector of values of types `tys` matches none of `rows`.
 fn missing(rows: Vec<Vec<P>>, tys: &[Ty], adts: &TypeDefs) -> bool {
+    // A row of wildcards matches every vector. Most arms bind whole fields, so most of the matrix ends here.
+    if rows.iter().any(|row| row.iter().all(|p| matches!(p, P::Wild))) {
+        return false;
+    }
     let Some((first, rest)) = tys.split_first() else { return rows.is_empty() };
     let rows = expand_or(rows);
     if let Some(lengths) = seq_lengths(first, &rows) {

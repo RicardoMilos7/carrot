@@ -334,6 +334,7 @@ carrot_ctlib::codec_enum!(EntryMode {
     2 => Bench,
     3 => Fuzz,
     4 => Lint,
+    5 => Library,
 });
 carrot_ctlib::codec_struct!(Start {
     module,
@@ -793,6 +794,7 @@ pub(crate) fn save(sema: &Sema) -> Vec<u8> {
         start,
         library,
         library_failed,
+        built_library: _,
         library_keys: _,
         library_consts: _,
         bundled_consts,
@@ -1146,6 +1148,7 @@ fn read<'t>(
         start,
         library,
         library_failed,
+        built_library: None,
         library_keys: Vec::new(),
         library_consts: 0,
         bundled_consts,

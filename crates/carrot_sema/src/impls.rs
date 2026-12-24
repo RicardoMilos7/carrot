@@ -1473,7 +1473,7 @@ impl<'t> Sema<'t> {
             && !(self.library && scope.subst.is_empty())
             && iface.is_none()
             && !scope.symbolic
-            && !self.globals.packages[self.globals.package_of(module)].is_root;
+            && !self.is_own_module(module);
         // What `Type.methods` lists: the methods of the type's own blocks (`spec/reflection.md`, RFL23).
         let inherent = imp.interface.is_none();
         for m in &imp.methods {

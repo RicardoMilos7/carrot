@@ -72,9 +72,10 @@ Tests: `err_syntax_declared.ct` (a broken function is not reported, and neither 
 **CK5. `test` blocks: `--tests`.** A plain check does not declare or check `test` blocks, and neither does a build. With
 `--tests` the package is loaded the way `carrot test` loads it: the `test` blocks and their attributes are checked, and a
 package without `src/main.ct` is accepted (a library package; its entry module is the one other packages import, or its
-first module), so `--tests` is also how a library is checked. In this mode `main` is not looked up, so a wrong
+first module). A library (`spec/library.md`, LB2 and LB3) has no `main` to look up, so it is always checked this way, with
+or without `--tests`; a package with neither a program nor a root module needs the flag. In this mode `main` is not looked up, so a wrong
 signature of `main` is not reported; check without `--tests` for that.
-Tests: `lib_tests` and `tests_error` packages, the `test-compile-fail` and `carrot-test` conformance tests.
+Tests: `lib_tests` (the same with and without the flag) and `tests_error` packages, the `test-compile-fail` and `carrot-test` conformance tests.
 
 **CK6. The profile.** The profile changes what the front end does in two places: error trace frames are recorded only
 when the profile's `debug-assertions` is on (`spec/errors.md`, ERR7), and compile-time evaluation follows its
@@ -206,11 +207,12 @@ workspace, so a virtual root is a valid target with a flag, `-p` and `--workspac
 root is rejected (WS8).
 
 - **What is checked.** Without `--tests`, a selected member is checked when `carrot build` would build it: it has an
-  entry point (`src/main.ct`, `src/bin/*.ct`, `[[bin]]`) or a static or shared `[lib]` (WS9). Another member is skipped
-  with `note: skipped <name>: it has no src/main.ct (`--tests` checks it)` when the default or `--workspace` selected
+  entry point (`src/main.ct`, `src/bin/*.ct`, `[[bin]]`) or is a library (WS9), which is checked with its `test` blocks
+  (CK5). Another member is skipped
+  with `note: skipped <name>: it has no program or library (`--tests` checks its modules)` when the default or `--workspace` selected
   it, and is an error (exit 1) when `-p` named it; if nothing selected can be checked, the command fails (exit 1) and
   says so. The note is printed in the human and short formats only, and not with `-q`. With `--tests` every selected
-  member is loaded the way `carrot test` loads it (CK5), so libraries and their `test` blocks are checked too.
+  member is loaded the way `carrot test` loads it (CK5), so the `test` blocks of programs are checked too.
 - **One report.** Every selected member is checked, in workspace order, even after one fails: a member's errors never
   hide another's. The diagnostics of all of them are printed together, in the one order DG1 gives (by file in the order
   the members first report them, then by position), and a diagnostic two members both report (an error in a library
@@ -224,7 +226,7 @@ root is rejected (WS8).
 
 Tests: `carrot_test_driver check_check` (the `workspaces` section, over `tests/check/workspace/` copied to a temporary
 directory): `--workspace` with and without `--tests` (goldens `workspace.txt`, `workspace.tests.txt`), the shared
-error printed once, `-p` of a clean member (silent), of a library (the error, and with `--tests` the golden
+error printed once, `-p` of a clean member (silent), of a library (with and without `--tests`, the golden
 `workspace_kit.tests.txt`), `--exclude`, a member's directory as the target, the JSON summary, the usage errors, and
 the parser test in `crates/carrot_driver/src/check.rs` (`workspace_selection_flags_are_read`); the virtual root without
 a flag in `carrot_test_driver check_workspace`.
@@ -241,9 +243,8 @@ a flag in `carrot_test_driver check_workspace`.
   problem list wants. Unlike `carrot build`, the run does not stop at the first failing member: a check produces only
   diagnostics, so there is nothing later members depend on.
 - **`--tests` is explicit.** Checking `test` blocks needs the test-mode front end, which changes how the entry package
-  is loaded and drops the `main` lookup. Doing it silently would hide errors of `main`; doing it only for a package
-  without `main.ct` would make the same command check different things in a library and a program. One flag says what
-  is checked.
+  is loaded and drops the `main` lookup. Doing it silently for a program would hide errors of `main`. A library has no
+  `main` to hide, and `carrot build` checks its tests too, so there it needs no flag.
 - **Silence on success.** A build prints nothing when it succeeds, and a check is the part of a build that needs no
   output at all. A summary line would only be noise in a CI log and in an editor's problem list. The JSON format is the exception: a
 tool reads it line by line and needs the counts on every run, so it always ends with the check summary (CK12).

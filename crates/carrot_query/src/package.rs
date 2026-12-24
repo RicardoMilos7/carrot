@@ -87,6 +87,43 @@ pub struct Workspace {
     pub foreign: foreign_cache::Metadata,
 }
 
+impl Workspace {
+    /// Makes the entry package a dependency of an empty program, which becomes the entry. The package is then checked,
+    /// stored, and compiled as every program that uses it does it (`spec/library.md`, LB2). Returns its index.
+    pub fn add_library_program(&mut self) -> usize {
+        let library = self.entry_package;
+        let name = self.packages[library].name.clone();
+        let mut deps = vec![(name.clone(), library)];
+        if name != "std"
+            && let Some(std) = self.packages.iter().position(|p| p.name == "std")
+        {
+            deps.push(("std".to_string(), std));
+        }
+        let edition = self.packages[library].edition;
+        self.entry_package = self.packages.len();
+        self.entry_module = 0;
+        self.packages.push(PackageFiles {
+            // No package has a name with a space, and the chain of libraries needs distinct names.
+            name: format!("{name} library"),
+            dir: None,
+            modules: vec![ModuleFile {
+                path: vec!["main".to_string()],
+                file: PathBuf::from("<library>/main.ct"),
+                text: Some(Cow::Borrowed("fn main() {}\n")),
+            }],
+            deps,
+            build_allow: Vec::new(),
+            link_libs: Vec::new(),
+            root_module: None,
+            lint: Vec::new(),
+            lib: Vec::new(),
+            rust: RustConfig::default(),
+            edition,
+        });
+        library
+    }
+}
+
 /// What a command asks for beyond the manifests: the feature flags of the command line (PKG29, PKG31).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FeatureRequest {
@@ -369,6 +406,25 @@ pub fn script_manifest(text: &str) -> Result<Option<ScriptManifest>, String> {
 /// an invalid table is reported as E0265 rather than as a missing entry point.
 pub fn lib_is_not_source(lib: &[(String, String, usize)]) -> bool {
     lib.iter().any(|(key, value, _)| !(key == "kind" && parse_string(value).ok().as_deref() == Some("source")))
+}
+
+/// Whether the package in `dir` is a source library: other packages reach it as `use <name>` (it has a root module, or
+/// it is `std`), it has no program, and its `[lib]` table asks for no other artifact. `carrot build` writes its
+/// `.ctlib` (`spec/library.md`, LB2).
+pub fn is_source_library(dir: &Path) -> bool {
+    let Ok(manifest) = parse_manifest(&dir.join(workspace::MANIFEST)) else { return false };
+    let src = dir.join("src");
+    let has_root = manifest.name == "std"
+        || [manifest.name.as_str(), "lib"].iter().any(|root| src.join(format!("{root}.ct")).is_file());
+    has_root
+        && !lib_is_not_source(&manifest.lib)
+        && discover_bin_targets(dir, &manifest).is_ok_and(|bins| bins.is_empty())
+}
+
+/// Loads the source library in `dir` to build it: like a program, without its dev-dependencies, but it needs no entry
+/// point. [`Workspace::add_library_program`] then makes it a dependency.
+pub fn load_library(dir: &Path, request: &FeatureRequest) -> Result<Workspace, String> {
+    load_impl(dir, false, false, request, &HashMap::new(), None)
 }
 
 /// The lockfile in `dir`, when there is one: a directory without a manifest has none.

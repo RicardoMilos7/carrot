@@ -1501,7 +1501,7 @@ fn check_check(args: &List<String>): i32 {
     // The packages.
     let packages_modes: List<(String, List<(List<String>, i64, bool, String)>)> = List.from([
         ("lib_tests".to_string(), List.from([
-                (List<String>.new(), 1, false, "package `lib_tests` has no entry point".to_string()),
+                (List<String>.new(), 0, false, "".to_string()),
                 (List.from(["--tests".to_string()]), 0, false, "".to_string()),
             ])),
         ("tests_error".to_string(), List.from([
@@ -2628,7 +2628,7 @@ fn check_check(args: &List<String>): i32 {
             &diag_key61(want.0.as_str(), want.1, want.2.as_str()),
         )
 
-        // `--workspace`: `app` is checked, `kit` is skipped with a note.
+        // `--workspace`: `app` and `tool` are checked, and the library `kit` with its tests.
         {
             let (output, status) = check_workspace(
                 carrot.as_str(),
@@ -2642,15 +2642,20 @@ fn check_check(args: &List<String>): i32 {
             }
             let diags = diagnostics61(root, output.as_str(), "error")
             checker.bump()
-            if !(diags.len() == 2 && has_diag(&diags, &app_diag) && has_diag(&diags, &kit_diag)) {
+            if !(
+                diags.len() == 3
+                    && has_diag(&diags, &app_diag)
+                    && has_diag(&diags, &kit_diag)
+                    && has_diag(&diags, &kit_test_diag)
+            ) {
                 checker.problems.push(format("`check --workspace` reported {:?}", diags))
             }
             checker.bump()
-            if !output.contains("note: skipped kit: it has no src/main.ct") {
-                checker.problems.push(format("`check --workspace` did not skip kit:\n{}", output))
+            if output.contains("note: skipped") {
+                checker.problems.push(format("`check --workspace` skipped a member:\n{}", output))
             }
             checker.bump()
-            if !output.contains("error: could not check app (2 errors)") {
+            if !output.contains("error: could not check app, kit (3 errors)") {
                 checker.problems.push(format("`check --workspace` closing line:\n{}", output))
             }
             compare_golden61(&mut checker, root, bless, "workspace", output.as_str())
@@ -2710,7 +2715,7 @@ fn check_check(args: &List<String>): i32 {
                 &mut checker,
             )
             checker.bump()
-            if !(status == 1 && output.contains("`kit` has no src/main.ct to check")) {
+            if !(status == 1 && output.contains("error: could not check kit (2 errors)")) {
                 checker.problems.push(format("`check -p kit`: exit {}\n{}", status, output))
             }
         }
@@ -2762,7 +2767,7 @@ fn check_check(args: &List<String>): i32 {
                 )
             }
         }
-        // `--exclude` leaves a member out; `-q` leaves out the skip note.
+        // `--exclude` leaves a member out.
         {
             let (output, status) = check_workspace(
                 carrot.as_str(),
@@ -2773,7 +2778,7 @@ fn check_check(args: &List<String>): i32 {
                 &mut checker,
             )
             checker.bump()
-            if !(status == 0 && output.starts_with("note: skipped kit")) {
+            if !(status == 1 && output.contains("error: could not check kit (2 errors)")) {
                 checker.problems.push(format("`--exclude app`: exit {}, {:?}", status, output))
             }
             let (output2, status2) = check_workspace(
@@ -2784,6 +2789,8 @@ fn check_check(args: &List<String>): i32 {
                         "--workspace".to_string(),
                         "--exclude".to_string(),
                         "app".to_string(),
+                        "--exclude".to_string(),
+                        "kit".to_string(),
                         ".".to_string(),
                     ],
                 ),
@@ -2792,7 +2799,7 @@ fn check_check(args: &List<String>): i32 {
             )
             checker.bump()
             if !(status2 == 0 && output2.len() == 0) {
-                checker.problems.push(format("`-q --exclude app`: exit {}, {:?}", status2, output2))
+                checker.problems.push(format("`-q --exclude app --exclude kit`: exit {}, {:?}", status2, output2))
             }
         }
         // A member's directory locates the workspace.

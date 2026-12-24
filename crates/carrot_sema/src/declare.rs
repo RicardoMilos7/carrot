@@ -605,7 +605,7 @@ impl<'t> Sema<'t> {
             }
         }
         match self.mode {
-            crate::EntryMode::Build => {}
+            crate::EntryMode::Build | crate::EntryMode::Library => {}
             crate::EntryMode::Test | crate::EntryMode::Lint => {
                 let first = self.fn_items.len();
                 self.declare_tests(diags);

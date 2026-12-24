@@ -245,6 +245,7 @@ fn run_shard(shard: usize) {
                                 carrot_query::EntryMode::Bench => "bench",
                                 carrot_query::EntryMode::Fuzz => "fuzz",
                                 carrot_query::EntryMode::Lint => "lint",
+                                carrot_query::EntryMode::Library => unreachable!("no case builds a library"),
                             };
                             let output = Command::new(binary)
                                 .arg(command)

@@ -159,9 +159,9 @@ impl Sema<'_> {
         }
         // Check concrete-typed defaults on uncalled generic functions of the entry package so errors in them are
         // still reported.
-        for i in self.start.func..self.fn_items.len() {
+        for i in self.functions_to_check() {
             let item = &self.fn_items[i];
-            if !item.symbolic || !self.is_root_module(item.module) {
+            if !item.symbolic || !self.is_own_module(item.module) {
                 continue;
             }
             let sig = &self.globals.sigs[i];
@@ -194,13 +194,13 @@ impl Sema<'_> {
         let mut library_failed: Vec<usize> = Vec::new();
         let mut demand = DemandWalker::new(&self.globals, n_fns);
 
-        for i in self.start.func..n_fns {
+        for i in self.functions_to_check() {
             let item = &self.fn_items[i];
             // A library round checks every body that has code, as the build of any program could need it (CL11).
             if self.on_demand_fns.contains(&i) {
                 continue;
             }
-            if self.is_root_module(item.module) || (self.library && !item.symbolic) {
+            if self.is_own_module(item.module) || (self.library && !item.symbolic) {
                 demand.enqueue(tir::FuncId(i));
             }
         }
@@ -232,11 +232,8 @@ impl Sema<'_> {
                 None => self.clean_consts[i].as_ref().expect("clean const slot"),
             };
             if maybe_c.is_none() && i < self.clean_const_deps.len() {
-                demand.start_recording();
-                for local in &c.locals {
-                    demand.note_ty(&local.ty);
-                }
-                demand.expr(&c.value);
+                let mut uses = Uses::new(&self.globals);
+                uses.constant(c);
                 // No body creates the closure of a constant (an annotation's function field, `spec/reflection.md`,
                 // RFL20), so one that an earlier round froze is walked from here.
                 let closures = closures.borrow();
@@ -244,16 +241,18 @@ impl Sema<'_> {
                 let mut seen: HashSet<usize> = HashSet::default();
                 while let Some(id) = stack.pop() {
                     if seen.insert(id) {
-                        demand.walk_function(&closures[id].func);
+                        uses.function(&closures[id].func);
                         stack.extend(closure_ids(&closures[id].func.body));
                     }
                 }
-                self.clean_const_deps[i] = Some(demand.take_recording());
+                let (fns, adts) = uses.take();
+                demand.replay(&fns, &adts);
+                self.clean_const_deps[i] = Some((fns, adts));
             } else {
-                for local in &c.locals {
-                    demand.note_ty(&local.ty);
-                }
-                demand.expr(&c.value);
+                let mut uses = Uses::new(&self.globals);
+                uses.constant(c);
+                let (fns, adts) = uses.take();
+                demand.replay(&fns, &adts);
             }
         }
         // Closures created while checking constants are walked as well. A frozen closure is walked through the body
@@ -338,12 +337,11 @@ impl Sema<'_> {
             // A body taken from the cache comes with what there is to know about it, so its code is not read.
             let facts = cache.facts(key).or_else(|| {
                 cache.note_facts(key, || {
-                    let mut recorder = DemandWalker::new(&self.globals, 0);
                     let made = if item.symbolic { 0..0 } else { sink_len..closures.borrow().len() };
                     Facts {
-                        reaches: if item.symbolic { Default::default() } else { recorder.reached_by(&f) },
+                        reaches: if item.symbolic { Default::default() } else { Uses::of(&self.globals, &f) },
                         closures: (closures.borrow()[made].iter())
-                            .map(|c| (recorder.reached_by(&c.func), tir::visit::has_const_conds(&c.func.body)))
+                            .map(|c| (Uses::of(&self.globals, &c.func), tir::visit::has_const_conds(&c.func.body)))
                             .collect(),
                         has_error: fn_has_error(&f),
                         const_conds: tir::visit::has_const_conds(&f.body),
@@ -367,16 +365,10 @@ impl Sema<'_> {
             }
             if !item.symbolic {
                 let (direct_fns, direct_adts) = match &facts {
-                    Some(facts) => {
-                        demand.replay(&facts.reaches.0, &facts.reaches.1);
-                        facts.reaches.clone()
-                    }
-                    None => {
-                        demand.start_recording();
-                        demand.walk_function(&f);
-                        demand.take_recording()
-                    }
+                    Some(facts) => facts.reaches.clone(),
+                    None => Uses::of(&self.globals, &f),
                 };
+                demand.replay(&direct_fns, &direct_adts);
                 let borrowed = closures.borrow();
                 walked_closures = demand.walk_closures(&borrowed, walked_closures, facts.as_deref());
                 drop(borrowed);
@@ -602,7 +594,6 @@ impl Sema<'_> {
         self.const_clean = vec![true; self.const_decls.len()];
         self.clean_consts = consts.into_iter().map(Some).collect();
         let first = self.start.func;
-        let mut demand = DemandWalker::new(&self.globals, functions.len());
         let mut frozen = Vec::with_capacity(functions.len() - first);
         let failed: HashSet<usize> = self.library_failed.iter().copied().collect();
         for (i, mut f) in functions.into_made().skip_while(|&(i, _)| i < first) {
@@ -610,18 +601,18 @@ impl Sema<'_> {
                 frozen.push(None);
                 continue;
             }
-            demand.start_recording();
-            demand.walk_function(&f);
+            let mut uses = Uses::new(&self.globals);
+            uses.function(&f);
             let mut stack = closure_ids(&f.body);
             let mut seen: HashSet<usize> = HashSet::default();
             while let Some(c) = stack.pop() {
                 if seen.insert(c) {
-                    demand.walk_function(&closures[c].func);
+                    uses.function(&closures[c].func);
                     stack.extend(closure_ids(&closures[c].func.body));
                 }
             }
-            self.codegen_calls(&self.fn_items[i]).for_each(|poll| demand.enqueue(poll));
-            let (direct_fns, direct_adts) = demand.take_recording();
+            self.codegen_calls(&self.fn_items[i]).for_each(|poll| uses.enqueue(poll));
+            let (direct_fns, direct_adts) = uses.take();
             let own_closures = closure_ids(&f.body);
             settle_function(&mut f);
             frozen.push(Some(crate::session::FrozenBody {
@@ -650,16 +641,23 @@ impl Sema<'_> {
     /// them. `std` has such bodies, the helpers of its tests.
     fn thaw_callers(&self, frozen: &mut [Option<crate::session::FrozenBody>]) {
         let first = self.start.func;
-        let mut callers: HashMap<usize, Vec<usize>> = HashMap::default();
+        let mut demand = DemandWalker::new(&self.globals, self.fn_items.len());
         // An earlier round already left out the callers of what did not check in it.
+        let left_out = |f: usize| f < first && !self.is_frozen(f) && !self.fn_items[f].symbolic;
+        // Nearly every library checks whole and reaches nothing left out: there is nothing to drop.
+        frozen.iter().flatten().for_each(|body| demand.replay(&body.direct_fns, &body.direct_adts));
+        let none_left_out = !demand.take_asked().into_iter().any(left_out);
+        if self.library_failed.is_empty() && none_left_out {
+            return;
+        }
+        let mut callers: HashMap<usize, Vec<usize>> = HashMap::default();
         let mut stack = self.library_failed.clone();
         for (i, body) in frozen.iter().enumerate() {
             let Some(body) = body else { continue };
-            let mut demand = DemandWalker::new(&self.globals, self.fn_items.len());
             demand.replay(&body.direct_fns, &body.direct_adts);
-            for callee in demand.worklist {
+            for callee in demand.take_asked() {
                 callers.entry(callee).or_default().push(i);
-                if callee < first && !self.is_frozen(callee) && !self.fn_items[callee].symbolic {
+                if left_out(callee) {
                     stack.push(callee);
                 }
             }
@@ -673,10 +671,18 @@ impl Sema<'_> {
         }
     }
 
-    /// Whether `module` belongs to the entry package (`is_root`).
-    fn is_root_module(&self, module: usize) -> bool {
-        let pkg = self.globals.modules[module].package;
-        self.globals.packages[pkg].is_root
+    /// The functions this round may have to check whether or not anything calls them: the ones it added, and all of
+    /// them when it takes the whole of a library that an earlier round may have checked.
+    fn functions_to_check(&self) -> std::ops::Range<usize> {
+        let first = if self.built_library.is_some() { 0 } else { self.start.func };
+        first..self.fn_items.len()
+    }
+
+    /// Whether `module` belongs to the package being built: the entry package (`is_root`), or the library the check is
+    /// of.
+    pub(crate) fn is_own_module(&self, module: usize) -> bool {
+        let package = self.globals.modules[module].package;
+        self.globals.packages[package].is_root || self.built_library == Some(package)
     }
 
     /// Whether `module` belongs to the non-root standard library package.
@@ -767,43 +773,18 @@ impl VisitMut for StripTraces<'_> {
     }
 }
 
-/// Discovers dependency functions reachable from checked bodies (`spec/check.md`, CK13), mirroring codegen's
-/// reachability walker (`carrot_codegen::emit::reach`) plus compile-time `ConstCond` expressions.
+/// Discovers dependency functions reachable from checked bodies (`spec/check.md`, CK13): it asks for the functions a
+/// body names ([`Uses`]) and for the methods code generation may call on the types it mentions.
 struct DemandWalker<'a> {
     globals: &'a Globals,
     queued: Vec<bool>,
     worklist: VecDeque<usize>,
     seen_types: HashSet<(bool, usize)>,
-    rec_fns: Option<Vec<tir::FuncId>>,
-    rec_adts: Option<Vec<(bool, usize)>>,
 }
 
 impl<'a> DemandWalker<'a> {
     fn new(globals: &'a Globals, n_fns: usize) -> Self {
-        DemandWalker {
-            globals,
-            queued: vec![false; n_fns],
-            worklist: VecDeque::new(),
-            seen_types: HashSet::default(),
-            rec_fns: None,
-            rec_adts: None,
-        }
-    }
-
-    fn start_recording(&mut self) {
-        self.rec_fns = Some(Vec::new());
-        self.rec_adts = Some(Vec::new());
-    }
-
-    fn take_recording(&mut self) -> (Vec<tir::FuncId>, Vec<(bool, usize)>) {
-        (self.rec_fns.take().unwrap_or_default(), self.rec_adts.take().unwrap_or_default())
-    }
-
-    /// What `f` reaches, without asking for it.
-    fn reached_by(&mut self, f: &tir::Function) -> Reaches {
-        self.start_recording();
-        self.walk_function(f);
-        self.take_recording()
+        DemandWalker { globals, queued: vec![false; n_fns], worklist: VecDeque::new(), seen_types: HashSet::default() }
     }
 
     /// Asks for what the closures from `first` on reach, which are the ones a body just added: `facts` are the body's.
@@ -816,6 +797,12 @@ impl<'a> DemandWalker<'a> {
         closures.len()
     }
 
+    /// Asks for what `f` reaches.
+    fn walk_function(&mut self, f: &tir::Function) {
+        let (fns, adts) = Uses::of(self.globals, f);
+        self.replay(&fns, &adts);
+    }
+
     fn replay(&mut self, fns: &[tir::FuncId], adts: &[(bool, usize)]) {
         for &id in fns {
             self.enqueue(id);
@@ -826,15 +813,20 @@ impl<'a> DemandWalker<'a> {
     }
 
     fn enqueue(&mut self, id: tir::FuncId) {
-        if let Some(rec) = &mut self.rec_fns {
-            rec.push(id);
-        }
         if let Some(slot) = self.queued.get_mut(id.0)
             && !*slot
         {
             *slot = true;
             self.worklist.push_back(id.0);
         }
+    }
+
+    /// The functions asked for since the last call; the walker then starts over.
+    fn take_asked(&mut self) -> VecDeque<usize> {
+        let asked = std::mem::take(&mut self.worklist);
+        asked.iter().for_each(|&f| self.queued[f] = false);
+        self.seen_types.clear();
+        asked
     }
 
     fn drain_registries(&mut self, walked_vtables: &mut usize, walked_allocators: &mut usize) {
@@ -859,12 +851,108 @@ impl<'a> DemandWalker<'a> {
         }
     }
 
-    fn walk_function(&mut self, f: &tir::Function) {
+    fn note_adt(&mut self, is_enum: bool, id: usize) {
+        if !self.seen_types.insert((is_enum, id)) {
+            return;
+        }
+        let globals = self.globals;
+        let (drop_method, derives) = if is_enum {
+            let e = &globals.enums[id];
+            (e.drop_method, &e.derives)
+        } else {
+            let s = &globals.structs[id];
+            (s.drop_method, &s.derives)
+        };
+        let key = (is_enum, id);
+        let written = |derived: bool, name: &str| if derived { None } else { globals.methods.func(key, name) };
+        [
+            drop_method,
+            derives.clone_method,
+            written(derives.eq, "eq"),
+            written(derives.ord, "lt"),
+            written(derives.clone, "clone"),
+            written(derives.hash, "hash_from"),
+        ]
+        .into_iter()
+        .flatten()
+        .for_each(|f| self.enqueue(f));
+        let mut note = |ty: &tir::Ty| each_adt(ty, &mut |is_enum, id| self.note_adt(is_enum, id));
+        if is_enum {
+            globals.enums[id].variants.iter().flat_map(|v| &v.fields).for_each(|f| note(&f.ty));
+        } else {
+            globals.structs[id].fields.iter().for_each(|f| note(&f.ty));
+        }
+    }
+}
+
+/// Calls `note` on every struct and enum `ty` holds or points to, as written: not on the ones inside those.
+fn each_adt(ty: &tir::Ty, note: &mut dyn FnMut(bool, usize)) {
+    use tir::Ty;
+    match ty {
+        Ty::Struct(a) => note(false, a.id),
+        Ty::Enum(a) => note(true, a.id),
+        Ty::Ref { inner: t, .. } | Ty::Slice(t) | Ty::Array(t, _) | Ty::CPtr(t) | Ty::Heap(t, _) => each_adt(t, note),
+        Ty::Tuple(ts) => ts.iter().for_each(|t| each_adt(t, note)),
+        _ => {}
+    }
+}
+
+/// The functions and the types a body names itself, each once, in the order it names them. What the types bring with
+/// them is not here, because it does not depend on the body: [`DemandWalker::note_adt`] finds it once per pass.
+/// It mirrors codegen's reachability walker (`carrot_codegen::emit::reach`) and adds compile-time `ConstCond`
+/// expressions.
+struct Uses<'a> {
+    globals: &'a Globals,
+    fns: Vec<tir::FuncId>,
+    adts: Vec<(bool, usize)>,
+    seen_fns: HashSet<usize>,
+    seen_adts: HashSet<(bool, usize)>,
+}
+
+impl<'a> Uses<'a> {
+    fn new(globals: &'a Globals) -> Self {
+        Uses { globals, fns: Vec::new(), adts: Vec::new(), seen_fns: HashSet::default(), seen_adts: HashSet::default() }
+    }
+
+    /// What `f` names.
+    fn of(globals: &'a Globals, f: &tir::Function) -> Reaches {
+        let mut uses = Uses::new(globals);
+        uses.function(f);
+        uses.take()
+    }
+
+    fn take(self) -> Reaches {
+        (self.fns, self.adts)
+    }
+
+    fn enqueue(&mut self, id: tir::FuncId) {
+        if self.seen_fns.insert(id.0) {
+            self.fns.push(id);
+        }
+    }
+
+    fn note_ty(&mut self, ty: &tir::Ty) {
+        each_adt(ty, &mut |is_enum, id| {
+            if self.seen_adts.insert((is_enum, id)) {
+                self.adts.push((is_enum, id));
+            }
+        });
+    }
+
+    fn function(&mut self, f: &tir::Function) {
         for local in &f.locals {
             self.note_ty(&local.ty);
         }
         self.note_ty(&f.ret);
         self.block(&f.body);
+    }
+
+    /// A constant's value, whose names are its own.
+    fn constant(&mut self, c: &tir::Const) {
+        for local in &c.locals {
+            self.note_ty(&local.ty);
+        }
+        self.expr(&c.value);
     }
 
     fn block(&mut self, b: &tir::Block) {
@@ -887,71 +975,6 @@ impl<'a> DemandWalker<'a> {
     fn all(&mut self, es: &[tir::Expr]) {
         for e in es {
             self.expr(e);
-        }
-    }
-
-    fn note_ty(&mut self, ty: &tir::Ty) {
-        use tir::Ty;
-        match ty {
-            Ty::Struct(a) | Ty::Enum(a) => {
-                let is_enum = matches!(ty, Ty::Enum(_));
-                if let Some(rec) = &mut self.rec_adts {
-                    rec.push((is_enum, a.id));
-                }
-                self.note_adt(is_enum, a.id);
-            }
-            Ty::Ref { inner: t, .. } | Ty::Slice(t) | Ty::Array(t, _) | Ty::CPtr(t) | Ty::Heap(t, _) => {
-                self.note_ty(t);
-            }
-            Ty::Tuple(ts) => {
-                for t in ts {
-                    self.note_ty(t);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn note_adt(&mut self, is_enum: bool, id: usize) {
-        if !self.seen_types.insert((is_enum, id)) {
-            return;
-        }
-        let (drop_method, derives, fields): (Option<tir::FuncId>, &tir::Derives, Vec<&tir::Ty>) = if is_enum {
-            let e = &self.globals.enums[id];
-            (e.drop_method, &e.derives, e.variants.iter().flat_map(|v| v.fields.iter().map(|f| &f.ty)).collect())
-        } else {
-            let s = &self.globals.structs[id];
-            (s.drop_method, &s.derives, s.fields.iter().map(|f| &f.ty).collect())
-        };
-        if let Some(d) = drop_method {
-            self.enqueue(d);
-        }
-        if let Some(c) = derives.clone_method {
-            self.enqueue(c);
-        }
-        let key = (is_enum, id);
-        if !derives.eq
-            && let Some(eq) = self.globals.methods.func(key, "eq")
-        {
-            self.enqueue(eq);
-        }
-        if !derives.ord
-            && let Some(lt) = self.globals.methods.func(key, "lt")
-        {
-            self.enqueue(lt);
-        }
-        if !derives.clone
-            && let Some(c) = self.globals.methods.func(key, "clone")
-        {
-            self.enqueue(c);
-        }
-        if !derives.hash
-            && let Some(h) = self.globals.methods.func(key, "hash_from")
-        {
-            self.enqueue(h);
-        }
-        for f in fields {
-            self.note_ty(f);
         }
     }
 

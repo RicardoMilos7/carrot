@@ -359,6 +359,53 @@ pub(crate) fn save(
         // Cache is disabled: do not retain unreachable entries in `memo()` (issue #2010).
         return state;
     };
+    let (data, inputs) = library_data(package, key, content, sources, embedded);
+    memo().write().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), (state.clone(), inputs));
+    let checked = [(format::CHECKED, state.as_slice())];
+    let sections = if keep_state { checked.as_slice() } else { &[] };
+    let _ = store(&path, |staged| write_library(&data, sections, staged));
+    state
+}
+
+/// Writes the library `package` of the chain, whose key is `key`, to `path`: a copy of its stored file, or without one
+/// (the cache is off, or a package before it does not check as a library) the package without a checked state
+/// (`spec/library.md`, LB2). `embedded` are the files its `embed`s read.
+pub fn export(
+    package: &crate::Package<'_>,
+    key: &str,
+    content: &str,
+    sources: &SourceMap,
+    embedded: &[String],
+    path: &Path,
+) -> Result<(), String> {
+    if !is_disabled()
+        && open(&package.name, key).is_some()
+        && let Some(stored) = library_file(&format!("{}.ctlib", file_stem(&package.name, key)))
+    {
+        return std::fs::copy(stored, path).map(|_| ()).map_err(|e| e.to_string());
+    }
+    let (data, _) = library_data(package, key, content, sources, embedded);
+    write_library(&data, &[], path)
+}
+
+fn write_library(data: &LibraryData, sections: &[([u8; 4], &[u8])], path: &Path) -> Result<(), String> {
+    std::fs::File::create(path)
+        .and_then(|file| {
+            let mut file = std::io::BufWriter::new(file);
+            format::write_to(data, &mut file, sections)?;
+            std::io::Write::flush(&mut file)
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// What the file of the library `package` holds besides its checked state, and its inputs.
+fn library_data(
+    package: &crate::Package<'_>,
+    key: &str,
+    content: &str,
+    sources: &SourceMap,
+    embedded: &[String],
+) -> (LibraryData, Inputs) {
     let mut modules = Vec::with_capacity(package.modules.len());
     for m in &package.modules {
         let file = sources.get(m.file);
@@ -378,7 +425,6 @@ pub(crate) fn save(
         embedded: embedded.iter().filter_map(|path| Some((path.clone(), content_hash(path)?))).collect(),
         link_libs: package.link_libs.clone(),
     };
-    memo().write().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), (state.clone(), inputs.clone()));
     let data = LibraryData {
         name: package.name.clone(),
         edition: package.edition.as_str().to_string(),
@@ -389,18 +435,7 @@ pub(crate) fn save(
         modules,
         extra: vec![(format::INPUTS, Encoder::encode(FileId(0), &inputs))],
     };
-    let checked = [(format::CHECKED, state.as_slice())];
-    let sections = if keep_state { checked.as_slice() } else { &[] };
-    let _ = store(&path, |staged| {
-        std::fs::File::create(staged)
-            .and_then(|file| {
-                let mut file = std::io::BufWriter::new(file);
-                format::write_to(&data, &mut file, sections)?;
-                std::io::Write::flush(&mut file)
-            })
-            .map_err(|e| e.to_string())
-    });
-    state
+    (data, inputs)
 }
 
 /// Writes a file beside `path` with `write` and renames it into place, so a reader never sees half of it, and two

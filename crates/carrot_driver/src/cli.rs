@@ -610,10 +610,10 @@ fn build() -> Command {
             .args([
                 option("bin", "name", "Build only the named binary target (spec/build-tool.md, BT11)"),
                 flag("bins", "Build every binary target (the default when a package has several)"),
-                flag("lib", "Build a `[lib]` package artifact, or archive a standalone .ct file (BT11)"),
+                flag("lib", "Build a library package's artifact, or archive a standalone .ct file (BT11)"),
                 flag(
                     "all-targets",
-                    "Build every target: the binaries, the examples, and a `[lib]` package's artifact (BT11)",
+                    "Build every target: the binaries, the examples, and a library package's artifact (BT11)",
                 ),
             ])
             .args(member_selection())
@@ -991,7 +991,7 @@ fn check() -> Command {
                     "fmt",
                     "With --print-instances: human (default) or json; with --explain-ownership: text (default) or json",
                 ),
-                jobs("Parse on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
+                jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
                 const_steps(),
             ])
             .args(
@@ -1091,7 +1091,7 @@ fn lint() -> Command {
                 flag("dry-run", "With --fix: print the diff and write nothing"),
                 flag("list", "Print every lint with its code and default level"),
                 option("explain", "lint", "Print the reference entry for a lint (a name or a code)"),
-                jobs("Parse on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
+                jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
                 const_steps(),
             ])
             .after_help(
@@ -1113,7 +1113,7 @@ fn fix() -> Command {
                 flag("dry-run", "Print the changes as a unified diff and write nothing"),
                 flag("allow-dirty", "Write even when the version-control working tree has uncommitted changes"),
                 flag("migrate", "Also move the package to the next edition, after checking it compiles there"),
-                jobs("Parse on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
+                jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
                 const_steps(),
             ])
             .after_help(
@@ -1136,7 +1136,7 @@ fn ssr() -> Command {
             .args([
                 flag("dry-run", "Print the changes as a unified diff and write nothing"),
                 flag("allow-dirty", "Write even when the version-control working tree has uncommitted changes"),
-                jobs("Parse on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
+                jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
             ])
             .after_help(
                 "A match is a whole expression, so nothing inside a string or a comment changes. Names match by what \
@@ -1180,7 +1180,7 @@ fn refactor() -> Command {
                 option("rename", "old=new", "A parameter to rename"),
                 flag("dry-run", "Print the changes as a unified diff and write nothing"),
                 flag("allow-dirty", "Write even when the version-control working tree has uncommitted changes"),
-                jobs("Parse on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
+                jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
             ])
             .after_help(
                 "Every refactoring checks its result before it is written: the package must still compile, with no \
@@ -1217,7 +1217,7 @@ fn doc() -> Command {
                 flag("private", "Document `priv` items, fields, and methods too"),
                 flag("coverage", "Print how much of the public interface is documented, per module"),
                 flag("deny-warnings", "Exit with status 1 when a doc comment has a broken link"),
-                jobs("Parse on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
+                jobs("Parse and check on at most n threads (default: CARROT_JOBS, then the number of CPUs)"),
                 const_steps(),
             ])
             .after_help("The behavior is spec/doc.md."),

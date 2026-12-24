@@ -131,6 +131,12 @@ pub(crate) fn dir_is_library(dir: &Path) -> bool {
         .is_ok_and(|manifest| lib_is_not_source(&manifest.lib))
 }
 
+/// Whether the package in `dir` is a library of any kind: `carrot build` writes its artifact, and `carrot check` checks
+/// it as `--tests` does, since it has no `main` (`spec/check.md`, CK5).
+pub(crate) fn dir_is_any_library(dir: &Path) -> bool {
+    dir_is_library(dir) || carrot_query::package::is_source_library(dir)
+}
+
 /// The file name of `kind`'s artifact for the package `stem`, on the host the compiler builds for (`spec/library.md`,
 /// LB3): `NAME.lib` and `NAME.dll` on Windows, `libNAME.dylib` on macOS, `libNAME.so` elsewhere, and `libNAME.a` for a
 /// static library on Unix.

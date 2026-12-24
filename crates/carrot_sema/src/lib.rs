@@ -168,6 +168,10 @@ pub enum EntryMode {
     /// Analyze ordinary code with build assertions and test-only declarations with test assertions
     /// (`lint`, `fix`, `doc` and the language server).
     Lint,
+    /// An empty program over the library being built, the first dependency of the entry package (`carrot build` of a
+    /// library, `spec/library.md`, LB2). The library is checked as a dependency is, once; the program's round then
+    /// takes all of it, not only what the program uses, so everything the library's own round left out is reported.
+    Library,
 }
 
 impl EntryMode {
@@ -179,7 +183,7 @@ impl EntryMode {
     /// Whether `main` is required and called. Test and bench builds replace the entry point with their own
     /// dispatcher, so a package whose items all live in other files needs none.
     pub fn wants_main(self) -> bool {
-        self == EntryMode::Build
+        matches!(self, EntryMode::Build | EntryMode::Library)
     }
 }
 
@@ -266,7 +270,7 @@ pub fn check_cached_with<'a>(
             return None;
         }
         if let Some(program) = program
-            && !reports_in_library(packages, &lazy_diags)
+            && !reports_in_library(packages, entry_package, mode, &lazy_diags)
         {
             diags.absorb(lazy_diags);
             return Some(program);
@@ -316,10 +320,21 @@ fn reached_only<'a>(packages: &[Package<'a>], entry_package: usize) -> (Vec<Pack
     (kept, new_index[entry_package])
 }
 
+/// The library an [`EntryMode::Library`] check is of: all of it is checked and reported.
+fn built_library(packages: &[Package], entry_package: usize, mode: EntryMode) -> Option<usize> {
+    if mode != EntryMode::Library {
+        return None;
+    }
+    packages[entry_package].deps.first().map(|&(_, library)| library)
+}
+
 /// Whether an error of `diags` points into a package other than the one being built.
-fn reports_in_library(packages: &[Package], diags: &Diagnostics) -> bool {
+fn reports_in_library(packages: &[Package], entry_package: usize, mode: EntryMode, diags: &Diagnostics) -> bool {
     diags.has_errors() && {
-        let own = |file| packages.iter().any(|p| p.is_root && p.modules.iter().any(|m| m.file == file));
+        let built = built_library(packages, entry_package, mode).map(|library| &packages[library]);
+        let own = |file| {
+            (packages.iter().filter(|p| p.is_root).chain(built)).any(|p| p.modules.iter().any(|m| m.file == file))
+        };
         diags.iter().any(|d| d.severity == carrot_diag::Severity::Error && !own(d.span.file))
     }
 }
@@ -344,6 +359,7 @@ fn run_check<'a>(
     );
     let mut sema = Sema::new(packages, entry_package, entry_module, mode, traces, sources);
     sema.lazy_methods = lazy_methods;
+    sema.built_library = built_library(packages, entry_package, mode);
     sema.declare_all(diags);
     let (functions, consts, closures) = sema.settle(diags, cache)?;
     let r = sema.finish(functions, consts, closures, diags);
@@ -571,6 +587,7 @@ fn program_round<'a>(
     let libraries = sema.globals.packages.len();
     sema.add_packages(packages, libraries..packages.len());
     sema.entry = sema.first_module_of(entry_package) + entry_module;
+    sema.built_library = built_library(packages, entry_package, mode);
     sema.declare_all(diags);
     let (functions, consts, closures) = sema.settle(diags, cache)?;
     let stale = sema.stale_value_queries();

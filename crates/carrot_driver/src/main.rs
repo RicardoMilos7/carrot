@@ -57,6 +57,7 @@ mod rust_interop;
 mod sanitize;
 mod scripts;
 mod serve;
+mod source_library;
 mod static_profile;
 mod symbolize;
 mod targets;
@@ -1374,8 +1375,11 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
                     Err(code) => code,
                 };
             }
+            if package::is_source_library(&args.target) {
+                return exit_code(source_library::build(&args.target, Path::new("."), args.output.as_deref(), options));
+            }
             eprintln!(
-                "error: {} has no library target to build with `--lib`: `--lib` builds a `[lib]` package's \
+                "error: {} has no library target to build with `--lib`: `--lib` builds a library package's \
                  artifact or archives a standalone .ct file (spec/library.md); use `carrot check --lib` to check \
                  the library modules of a package without a library artifact",
                 args.target.display()
@@ -1433,6 +1437,9 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
             }
         }
         set_one_shot(true);
+        if package::is_source_library(&args.target) {
+            return exit_code(source_library::build(&args.target, Path::new("."), args.output.as_deref(), options));
+        }
         return match compile_bin_with_policy(
             &args.target,
             Path::new("."),
@@ -1457,12 +1464,14 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
                 return ExitCode::from(1);
             }
             let result = if let Some(ref bin_name) = args.bin_target {
-                compile_binary(&member.dir, &out_dir, None, options, Some(bin_name))
+                compile_binary(&member.dir, &out_dir, None, options, Some(bin_name)).map(|_| ())
             } else if library::dir_is_library(&member.dir) {
-                compile(&member.dir, &out_dir, None, options)
+                compile(&member.dir, &out_dir, None, options).map(|_| ())
+            } else if package::is_source_library(&member.dir) {
+                source_library::build(&member.dir, &out_dir, None, options)
             } else {
                 eprintln!(
-                    "error: `{}` has no library target to build with `--lib`: `--lib` builds a `[lib]` \
+                    "error: `{}` has no library target to build with `--lib`: `--lib` builds a library \
                      package's artifact (spec/library.md)",
                     member.name
                 );
@@ -1475,24 +1484,27 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let mut entries = Vec::new();
+    let one_file = args.output.is_some() || args.emit_ir.is_some() || args.emit_deps.is_some();
     for member in members {
-        // A member builds when it has a binary target (`src/main.ct`, `src/bin/*.ct`, `[[bin]]`), or a static or shared `[lib]` (`spec/library.md`, LB10).
+        // A member builds when it has a binary target (`src/main.ct`, `src/bin/*.ct`, `[[bin]]`) or is a library
+        // (`spec/library.md`, LB10). An option that names one file is for the program: a source library then builds
+        // only when `-p` names it.
         let bins = package_bin_targets(&member.dir).unwrap_or_default();
-        if !bins.is_empty() || library::dir_is_library(&member.dir) {
+        let source_library = (!one_file || named.contains(&member.name)) && package::is_source_library(&member.dir);
+        if !bins.is_empty() || library::dir_is_library(&member.dir) || source_library {
             entries.push((member, bins));
         } else if named.contains(&member.name) {
-            eprintln!("error: `{}` has no src/main.ct to build, and `-p` names it", member.name);
+            eprintln!("error: `{}` has no program or library to build, and `-p` names it", member.name);
             return ExitCode::from(1);
         } else if !options.diagnostics.quiet {
-            eprintln!("note: skipped {}: it has no src/main.ct", member.name);
+            eprintln!("note: skipped {}: it has no program or library to build", member.name);
         }
     }
     if entries.is_empty() {
-        eprintln!("error: no selected package has a src/main.ct to build");
+        eprintln!("error: no selected package has a program or library to build");
         return ExitCode::from(1);
     }
     let total_outputs: usize = entries.iter().map(|(_, bins)| bins.len().max(1)).sum();
-    let one_file = args.output.is_some() || args.emit_ir.is_some() || args.emit_deps.is_some();
     if one_file && total_outputs > 1 {
         return cli::usage_error(
             "build",
@@ -1508,7 +1520,11 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
             eprintln!("error: cannot create {}: {e}", package::source_path_text(&out_dir));
             return ExitCode::from(1);
         }
-        if bins.is_empty() {
+        if bins.is_empty() && package::is_source_library(&member.dir) {
+            if let Err(code) = source_library::build(&member.dir, &out_dir, args.output.as_deref(), options) {
+                return code;
+            }
+        } else if bins.is_empty() {
             if let Err(code) = compile(&member.dir, &out_dir, args.output.as_deref(), options) {
                 return code;
             }
@@ -1525,7 +1541,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `carrot build --all-targets` (BT11): every binary, every example, and a `[lib]` package's artifact, in
+/// `carrot build --all-targets` (BT11): every binary, every example, and a library package's artifact, in
 /// member order for a workspace. Each target is built even when an earlier one failed — its diagnostics are
 /// printed by its own compile — and the run ends with one summary naming the targets that failed.
 fn build_all_targets(args: &Args, options: &CompileOptions) -> ExitCode {
@@ -1594,6 +1610,11 @@ fn build_all_targets_in(options: &CompileOptions, pkg_dir: &Path, bins_out: &Pat
         if compile(pkg_dir, bins_out, None, options).is_err() {
             failed.push("lib".to_string());
         }
+    } else if package::is_source_library(pkg_dir) {
+        total += 1;
+        if source_library::build(pkg_dir, bins_out, None, options).is_err() {
+            failed.push("lib".to_string());
+        }
     }
     let target_root = carrot_query::workspace::target_dir(pkg_dir).join("carrot").join(&options.profile.dir);
     let stage_root = target_root.join("targets");
@@ -1620,6 +1641,10 @@ fn build_all_targets_in(options: &CompileOptions, pkg_dir: &Path, bins_out: &Pat
         }
     }
     (total, failed)
+}
+
+fn exit_code(result: Result<(), ExitCode>) -> ExitCode {
+    result.err().unwrap_or(ExitCode::SUCCESS)
 }
 
 pub(crate) fn package_bin_targets(dir: &Path) -> Result<Vec<package::ResolvedBin>, String> {
@@ -1661,7 +1686,7 @@ fn run(args: &Args, options: &CompileOptions) -> ExitCode {
     if let Some(ref ex_name) = args.example {
         return run_example(args, options, ex_name);
     }
-    // A library has no entry point to run; `carrot build` writes its artifact (`spec/library.md`, LB3).
+    // A library has no entry point to run; `carrot build` writes its artifact (`spec/library.md`, LB2 and LB3).
     // `--bin <name>` names a binary of a package that is also a library's source, so it runs that binary.
     if args.bin_target.is_none() && library::dir_is_library(&args.target) {
         eprintln!(
@@ -2193,6 +2218,7 @@ pub(crate) fn open_front_end(
     open_front_end_impl(target, options, overrides, bin, false)
 }
 
+/// In [`EntryMode::Library`], the package is opened as a dependency of an empty program ([`source_library::build`]).
 fn open_front_end_impl(
     target: &Path,
     options: &CompileOptions,
@@ -2215,7 +2241,12 @@ fn open_front_end_impl(
         sync_dependencies(target, options.locked, options.offline, options.diagnostics.quiet)?;
         phases.mark("dependencies");
     }
-    let mut loaded = match package::load_selected_bin(target, mode, &options.features, bin) {
+    let source_library = mode == EntryMode::Library;
+    let load = || match source_library {
+        true => package::load_library(target, &options.features),
+        false => package::load_selected_bin(target, mode, &options.features, bin),
+    };
+    let mut loaded = match load() {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("error: {message}");
@@ -2231,7 +2262,7 @@ fn open_front_end_impl(
     };
     if foreign.aliases > 0 {
         // Generated import roots must be visible to the same query loader that serves the language server.
-        loaded = report_error(package::load_selected_bin(target, mode, &options.features, bin))?;
+        loaded = report_error(load())?;
         phases.mark("foreign dependencies");
     }
     if let Some(issue) = loaded.foreign.issues.first() {
@@ -2318,6 +2349,9 @@ fn open_front_end_impl(
                 }
             }
         }
+    }
+    if source_library {
+        loaded.add_library_program();
     }
     // One file per module, in module order: the ids the source map hands out are the ids `files` indexes.
     let mut file_info: Vec<(PathBuf, bool)> = Vec::new();
@@ -2899,16 +2933,7 @@ fn write_library(
     rust_libs: &[String],
     kind: library::Kind,
 ) -> Result<(), ExitCode> {
-    let refused = [
-        ("--lto", options.lto),
-        ("--pgo-generate", options.pgo_generate),
-        ("--pgo-use", options.pgo_use.is_some()),
-        ("--sanitize", options.sanitize.instruments() || options.sanitize.needs_runtime()),
-    ];
-    if let Some((flag, _)) = refused.iter().find(|(_, set)| *set) {
-        eprintln!("error: `{flag}` does not apply to a library (spec/library.md, LB9)");
-        return Err(ExitCode::from(2));
-    }
+    refuse_program_options(options)?;
     emit_program_cached(
         program,
         sources,
@@ -2922,6 +2947,21 @@ fn write_library(
         None,
         None,
     )
+}
+
+/// Refuses the options that only a program's build has (`spec/library.md`, LB9).
+fn refuse_program_options(options: &CompileOptions) -> Result<(), ExitCode> {
+    let refused = [
+        ("--lto", options.lto),
+        ("--pgo-generate", options.pgo_generate),
+        ("--pgo-use", options.pgo_use.is_some()),
+        ("--sanitize", options.sanitize.instruments() || options.sanitize.needs_runtime()),
+    ];
+    if let Some((flag, _)) = refused.iter().find(|(_, set)| *set) {
+        eprintln!("error: `{flag}` does not apply to a library (spec/library.md, LB9)");
+        return Err(ExitCode::from(2));
+    }
+    Ok(())
 }
 
 /// Writes the C header of a library's exports to `header`, a path relative to the package directory `target`
