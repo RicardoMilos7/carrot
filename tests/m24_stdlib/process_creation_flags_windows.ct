@@ -1,0 +1,33 @@
+//@ run
+//@ skip-platform: linux macos
+//> no window hello
+//> suspended true ended Some(1)
+//> suspended true ended Some(1)
+
+// `Command.creation_flags` reaches `CreateProcessW` (issue #2055): a child started suspended never runs, with and
+// without redirected streams, and `CREATE_NO_WINDOW` leaves the pipes working.
+
+use std.process.{CREATE_NO_WINDOW, Command}
+
+const CREATE_SUSPENDED: u32 = 4
+
+fn main() {
+    let mut quiet = Command.new("cmd")
+    quiet.arg("/c")
+    quiet.arg("echo hello")
+    quiet.creation_flags(CREATE_NO_WINDOW)
+    println("no window {}", quiet.output().unwrap().stdout.trim())
+
+    for mode in [Stdio.Inherit, Stdio.Null] {
+        let mut stopped = Command.new("cmd")
+        stopped.arg("/c")
+        stopped.arg("exit 5")
+        stopped.stdout(mode)
+        stopped.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+        let mut child = stopped.spawn().unwrap()
+        sleep(Duration.from_millis(300))
+        let suspended = child.try_wait().unwrap().is_none()
+        child.kill().unwrap()
+        println("suspended {suspended} ended {:?}", child.wait().unwrap().code())
+    }
+}

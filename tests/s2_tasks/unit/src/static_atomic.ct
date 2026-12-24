@@ -1,0 +1,13 @@
+// Tasks count in one atomic that a static holds. The leak check of the test passes: the atomic's cell is made before the
+// test and lasts as long as the process (spec/globals.md, GL2, GL5, and GL6; issue #2056).
+
+use std.atomic.AtomicU64
+
+priv static COUNT: AtomicU64 = AtomicU64.new(10)
+
+test "tasks share an atomic in a static" {
+    let a = task.spawn(|| COUNT.fetch_add(1))
+    let b = task.spawn(|| COUNT.fetch_add(2))
+    assert(a.join() >= 10 && b.join() >= 10)?
+    assert_eq(COUNT.load(), 13)?
+}

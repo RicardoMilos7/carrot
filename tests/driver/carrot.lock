@@ -18,7 +18,7 @@ dependencies = []
 name = "crypto"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:6ecfe5274a66e6e8423b55e65a312650ed8fcbabedf105dc617a5314d4f6aa57"
+checksum = "sha256:b7c1413d967e92462379f252ae2cbcc82d673d297c2f9bb2cb9ca498368f0b1a"
 dependencies = []
 
 [[package]]
@@ -46,5 +46,5 @@ dependencies = ["linux", "macos", "windows"]
 name = "windows"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b6c69298185ff7940027d32f442333df25fe87be8e7f4e6b2e3dbbe46f393eee"
+checksum = "sha256:247ab354b9ea65123b21aa65df26a8caee9a49862e4e53283b66005a5006d94f"
 dependencies = []

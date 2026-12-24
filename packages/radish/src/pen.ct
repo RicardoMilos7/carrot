@@ -176,6 +176,7 @@ Tree<M> {
             _ => {
                 // Give up the press without activating anything or moving focus.
                 self.release()
+                self.pointer.at = Option.None
                 self.hover(Option.None)
                 Option.None
             }

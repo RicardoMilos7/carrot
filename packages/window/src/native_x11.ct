@@ -95,6 +95,7 @@ use native_common.{
 }
 use native_file_uri.{CW_URI_MAX_BYTES, CwUriBatch, cw_decode_uri_list, cw_file_utf8}
 use native_linux_services.{
+    CW_PAD_LIMIT,
     CwDesktop,
     CwGamepads,
     CwPortal,
@@ -139,6 +140,9 @@ const CWX_RTLD_NOW: i32 = 2
 const CWX_LC_CTYPE: i32 = 0
 const CWX_CLOCK_MONOTONIC: i32 = 1
 const CWX_POLLIN: i16 = 1
+const CWX_WAIT_IDLE_MS: i32 = 250
+const CWX_WAIT_SERVICE_MS: i32 = 50
+const CWX_WAIT_PAD_MS: i32 = 16
 const CWX_MASK_KEY: i64 = 1
 const CWX_MASK_KEY_RELEASE: i64 = 2
 const CWX_MASK_BUTTON: i64 = 4
@@ -6665,6 +6669,48 @@ priv fn x11_poll(state: CPtr<CVoid>, out: CPtr<CwEvent>): i32 {
             )
         }
         cwx_text_next(lp, out)
+    }
+}
+
+/// The longest wait that still notices what does not arrive on the display connection: gamepads, the portal and
+/// desktop services, and the deadlines of selection transfers.
+priv unsafe fn cwx_wait_limit(lp: CPtr<CwxLoop>, timeout_ms: i32): i32 {
+    let mut limit = timeout_ms.min(CWX_WAIT_IDLE_MS)
+    if !(*lp).desktop.context.is_null() || !(*lp).portal.jobs.is_null() {
+        limit = limit.min(CWX_WAIT_SERVICE_MS)
+    }
+    for i in 0..CW_PAD_LIMIT {
+        if (*lp).gamepads.devices[i].path[0] != 0 {
+            limit = limit.min(CWX_WAIT_PAD_MS)
+        }
+    }
+    limit
+}
+
+priv fn x11_wait(state: CPtr<CVoid>, timeout_ms: i32): i32 {
+    unsafe {
+        let lp = state as CPtr<CwxLoop>
+        // XPending also flushes the requests a reply could depend on.
+        if (*lp).count != 0 || (*lp).text_failed != 0 || ((*lp).api.Pending)((*lp).display) != 0 {
+            return 1
+        }
+        if timeout_ms <= 0 {
+            return 0
+        }
+        let poll_fn = cwx_poll_fn()
+        if (poll_fn as CPtr<CVoid>).is_null() {
+            return 0
+        }
+        let mut fd = CPollFd {
+            fd: ((*lp).api.ConnectionNumber)((*lp).display),
+            events: CWX_POLLIN,
+            revents: 0,
+        }
+        if poll_fn((&mut fd) as CPtr<CPollFd>, 1, cwx_wait_limit(lp, timeout_ms)) > 0 {
+            1
+        } else {
+            0
+        }
     }
 }
 

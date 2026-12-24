@@ -45,4 +45,4 @@ Both = [80, 443]
 
 [weights]
 a = 1
-reread: missing field 'backup'
+reread: name=edge servers=2 backup=none

@@ -655,12 +655,15 @@ fn default_expr(
     ty: &Type,
     field_default: &Option<Option<String>>,
     container_has_default: bool,
+    custom_reader: bool,
     field_name: &str,
 ) -> Option<String> {
     match field_default {
         Some(Some(path)) => Some(format!("{path}()")),
         Some(None) => Some(format!("{}.default()", type_text(ty))),
         None if container_has_default => Some(format!("__default_val.{field_name}")),
+        // A field written `Option<T>` that never appeared is `Option.None` (SER6), unless its own reader decides.
+        None if !custom_reader && matches!(container(ty), Some(Container::Option)) => Some("Option.None".to_string()),
         None => None,
     }
 }
@@ -671,7 +674,7 @@ fn skipped_default_expr(
     container_has_default: bool,
     field_name: &str,
 ) -> String {
-    default_expr(ty, field_default, container_has_default, field_name)
+    default_expr(ty, field_default, container_has_default, false, field_name)
         .unwrap_or_else(|| format!("{}.default()", type_text(ty)))
 }
 
@@ -1188,7 +1191,8 @@ fn deserialize_struct_impl_with(s: &StructDecl, cattrs: &ContainerAttrs, fattrs:
         let de_name = escape_str(&field_de_name(f, fa, cattrs.rename_all));
         body.push_str(&format!("        let __v{i} = match __f{i} {{\n"));
         body.push_str("            Option.Some(value) => value,\n");
-        if let Some(def) = default_expr(&f.ty, &fa.default, container_has_default, field) {
+        if let Some(def) = default_expr(&f.ty, &fa.default, container_has_default, fa.deserialize_with.is_some(), field)
+        {
             body.push_str(&format!("            Option.None => {def},\n"));
         } else {
             body.push_str("            Option.None => {\n");
@@ -1289,7 +1293,7 @@ fn deserialize_struct_variant_fields(
         let de_name = escape_str(&field_de_name(f, fa, field_rule));
         out.push_str(&format!("{indent}let __v{i} = match __f{i} {{\n"));
         out.push_str(&format!("{indent}    Option.Some(value) => value,\n"));
-        if let Some(def) = default_expr(&f.ty, &fa.default, false, field) {
+        if let Some(def) = default_expr(&f.ty, &fa.default, false, fa.deserialize_with.is_some(), field) {
             out.push_str(&format!("{indent}    Option.None => {def},\n"));
         } else {
             out.push_str(&format!("{indent}    Option.None => return Result.Err(missing_field(\"{de_name}\")),\n"));

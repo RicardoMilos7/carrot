@@ -1,0 +1,523 @@
+//! One running copy of an application per user. A second copy hands its
+//! arguments to the first one and leaves.
+priv use std.atomic.AtomicBool
+priv use std.channel.{Channel, TryRecv, TrySend}
+priv use std.env
+priv use std.fs
+priv use std.net.{TcpListener, TcpStream}
+priv use std.path.Path
+priv use std.random.random_seed
+priv use std.target.{Os, os}
+priv use std.thread.{Thread, spawn}
+priv use std.time.{Duration, Instant, sleep}
+
+priv use appdirs.{StorageKind, create_storage_dir, load_settings_text, save_atomic}
+priv use filelock.{FileLock, LockMode}
+priv use windows.types.GetCurrentProcessId
+
+priv use app.{Poll, Source}
+
+// The same limits as LaunchActivation, for what another process sends.
+priv const FORWARD_ITEMS: usize = 64
+priv const FORWARD_BYTES: usize = 32 * 1024
+priv const FORWARD_QUEUE: usize = 16
+priv const TOKEN_LEN: usize = 32
+priv const CLIENT_MS: u64 = 1000
+// Longer, so one stuck connection ahead in the queue does not look like a refusal.
+priv const ANSWER_MS: u64 = 2500
+priv const RETRY_MS: u64 = 20
+priv const ACCEPTED: u8 = 6
+
+c {
+    // user32
+    priv fn AllowSetForegroundWindow(process: u32): i32
+}
+
+/// Why a single-instance request failed. The application can still start: these
+/// say that it does not know about other copies.
+error enum InstanceError : Copy, Clone, Eq, Debug {
+    InvalidIdentifier "the application identifier is not usable as a folder name",
+    InvalidArguments "the arguments exceed 64 items or 32 KiB",
+    Storage "the per-user data directory cannot be used",
+    Network "the local connection between copies cannot be opened",
+    NotResponding "another copy is running but did not accept the arguments in time",
+}
+
+/// What a second copy of the application was started with.
+///
+/// ```
+/// use radish.ForwardedLaunch
+/// let launch = ForwardedLaunch {
+///     arguments: List.from(["notes.txt".to_string()]),
+///     directory: "/home/ana".to_string(),
+/// }
+/// assert_eq(launch.arguments.len(), 1)
+/// ```
+struct ForwardedLaunch : Clone, Eq, Debug {
+    /// The arguments it passed, in order.
+    arguments: List<String>,
+    /// Its current directory, where its relative paths start. Empty when unknown.
+    directory: String,
+}
+
+/// The result of `single_instance`.
+enum InstanceRole {
+    /// This is the only copy. Keep the value while the application runs.
+    Primary(PrimaryInstance),
+    /// Another copy accepted the arguments. Leave without opening a window.
+    Forwarded,
+}
+
+/// The claim of the only running copy. Later copies reach it until it is
+/// dropped. Turn it into messages with `launches`.
+struct PrimaryInstance {
+    priv arrivals: Channel<ForwardedLaunch>,
+    priv stopping: Shared<AtomicBool>,
+    priv address: String,
+    priv endpoint: String,
+    priv server: Option<Thread<()>>,
+    // Last, so the claim ends after the endpoint is gone.
+    priv lock: FileLock,
+}
+
+/// Become the only copy of this application for the current user, or pass
+/// `arguments` to the copy that is already running. Call it first in `main`.
+///
+/// The claim is a file lock in the application's data directory, which the
+/// system releases even after a crash. Arguments travel over a loopback
+/// connection that needs a secret from a file only this user can read. Treat
+/// what arrives like any command line: it is not checked for meaning.
+///
+/// ```no_run
+/// use radish.{InstanceRole, single_instance}
+///
+/// fn main(): Result<()> {
+///     let arguments = std.env.args()
+///     match single_instance("com.example.notes", arguments.as_slice())? {
+///         InstanceRole.Forwarded => println("Opened in the running window."),
+///         InstanceRole.Primary(instance) => {
+///             println("Start the application and keep the instance.")
+///             drop(instance)
+///         }
+///     }
+///     Result.Ok(())
+/// }
+/// ```
+fn single_instance(
+    app_id: str,
+    arguments: [String],
+    timeout_ms: u64 = 3000,
+): Result<InstanceRole, InstanceError> {
+    let folder = match create_storage_dir(app_id, StorageKind.Data) {
+        Result.Ok(path) => path,
+        Result.Err(appdirs.StorageError.Resolve { reason: appdirs.PreferencesError.InvalidIdentifier }) => {
+            return Result.Err(InstanceError.InvalidIdentifier)
+        }
+        Result.Err(_) => return Result.Err(InstanceError.Storage),
+    }
+    claim_instance(folder.as_str(), arguments, timeout_ms)
+}
+
+priv fn claim_instance(folder: str, arguments: [String], timeout_ms: u64): Result<InstanceRole, InstanceError> {
+    let total = arguments.iter().fold(0 as usize, |sum: usize, item| sum + item.len())
+    if arguments.len() > FORWARD_ITEMS || total > FORWARD_BYTES {
+        return Result.Err(InstanceError.InvalidArguments)
+    }
+    let base = Path.new(folder)
+    let lock_path = base.join("instance.lock")
+    let endpoint = base.join("instance.address")
+    let started = Instant.now()
+    // The same for every attempt, so a launch that was taken but not answered
+    // in time is not delivered twice.
+    let id = secret()
+    loop {
+        match FileLock.try_lock(lock_path.as_str(), LockMode.Exclusive) {
+            Result.Ok(Option.Some(lock)) => { return Result.Ok(InstanceRole.Primary(serve(lock, endpoint.as_str())?)) }
+            Result.Ok(Option.None) => (),
+            Result.Err(_) => return Result.Err(InstanceError.Storage),
+        }
+        // The first copy may still be starting, or just about to leave.
+        if forward(endpoint.as_str(), id.as_str(), arguments) {
+            return Result.Ok(InstanceRole.Forwarded)
+        }
+        if started.elapsed().as_millis() >= timeout_ms {
+            return Result.Err(InstanceError.NotResponding)
+        }
+        sleep(Duration.from_millis(RETRY_MS))
+    }
+}
+
+priv fn secret(): String {
+    "{random_seed():016x}{random_seed():016x}"
+}
+
+priv fn serve(lock: FileLock, endpoint: str): Result<PrimaryInstance, InstanceError> {
+    // Left by a copy that crashed.
+    let _ = fs.remove_file(endpoint)
+    let listener = TcpListener.bind("127.0.0.1:0").map_err(|_| InstanceError.Network)?
+    let address = listener.local_addr().map_err(|_| InstanceError.Network)?.to_text()
+    let token = secret()
+    // Only Windows needs it, to hand over the right to come forward.
+    let owner = if os == Os.Windows { unsafe { GetCurrentProcessId() } } else { 0 }
+    let record = "{address}\n{token}\n{owner}\n"
+    save_atomic(endpoint, record.as_bytes()).map_err(|_| InstanceError.Storage)?
+    let arrivals = Channel<ForwardedLaunch>.bounded(FORWARD_QUEUE)
+    let stopping = Shared.new(AtomicBool.new(false))
+    let sender = arrivals.clone()
+    let stop = stopping.clone()
+    let server = spawn(|| {
+        let mut seen = List<List<u8>>.new()
+        while !stop.get().load() {
+            match listener.accept() {
+                Result.Ok((client, _)) => {
+                    if !stop.get().load() {
+                        let mut client = client
+                        receive(&mut client, token.as_str(), &sender, &mut seen)
+                    }
+                }
+                Result.Err(_) => sleep(Duration.from_millis(RETRY_MS)),
+            }
+        }
+    })
+    Result.Ok(PrimaryInstance {
+        arrivals,
+        stopping,
+        address,
+        endpoint: endpoint.to_string(),
+        server: Option.Some(server),
+        lock,
+    })
+}
+
+// Any local program can connect. Without the token it gets no answer, and it
+// can hold the only server thread for no longer than CLIENT_MS.
+priv fn receive(
+    client: &mut TcpStream,
+    token: str,
+    arrivals: &Channel<ForwardedLaunch>,
+    seen: &mut List<List<u8>>,
+) {
+    let started = Instant.now()
+    let sent = read_part(client, TOKEN_LEN, &started) orelse return
+    let mut difference: u8 = 0
+    for (a, b) in sent.iter().zip(token.as_bytes().iter()) {
+        difference |= a ^ b
+    }
+    if difference != 0 {
+        return
+    }
+    let id = read_part(client, TOKEN_LEN, &started) orelse return
+    let launch = read_launch(client, &started) orelse return
+    if !seen.contains(&id) {
+        match arrivals.try_send(launch) {
+            TrySend.Sent => (),
+            _ => return,
+        }
+        if seen.len() == FORWARD_QUEUE {
+            let _ = seen.remove(0)
+        }
+        seen.push(id)
+    }
+    let _ = client.write_with_timeout([ACCEPTED][0..1], Duration.from_millis(CLIENT_MS))
+}
+
+priv fn read_part(client: &mut TcpStream, count: usize, started: &Instant): Option<List<u8>> {
+    let mut data = List<u8>.new()
+    while data.len() < count {
+        let left = CLIENT_MS.saturating_sub(started.elapsed().as_millis())
+        if left == 0 {
+            return Option.None
+        }
+        client.set_read_timeout(Option.Some(Duration.from_millis(left)))
+        let missing = count - data.len()
+        match client.read(&mut data, missing) {
+            Result.Ok(0) => return Option.None,
+            Result.Ok(_) => (),
+            Result.Err(_) => return Option.None,
+        }
+    }
+    Option.Some(data)
+}
+
+priv fn read_number(client: &mut TcpStream, started: &Instant): Option<usize> {
+    let bytes = read_part(client, 4, started)?
+    let mut value: usize = 0
+    for byte in bytes.iter() {
+        value = value << 8 | (byte as usize)
+    }
+    Option.Some(value)
+}
+
+priv fn read_launch(client: &mut TcpStream, started: &Instant): Option<ForwardedLaunch> {
+    let count = read_number(client, started)?
+    // The directory comes first, then the arguments.
+    if count == 0 || count > FORWARD_ITEMS + 1 {
+        return Option.None
+    }
+    let mut left = FORWARD_BYTES * 2
+    let mut items = List<String>.new()
+    for _ in 0..count {
+        let size = read_number(client, started)?
+        if size > left {
+            return Option.None
+        }
+        left -= size
+        items.push(String.from_utf8(read_part(client, size, started)?).ok()?)
+    }
+    let directory = items.remove(0)
+    Option.Some(ForwardedLaunch { arguments: items, directory })
+}
+
+priv fn put(message: &mut List<u8>, value: str) {
+    put_number(message, value.len())
+    message.extend_from_slice(value.as_bytes())
+}
+
+priv fn put_number(message: &mut List<u8>, value: usize) {
+    for shift in [24, 16, 8, 0] {
+        message.push((value >> shift & 255) as u8)
+    }
+}
+
+priv fn forward(endpoint: str, id: str, arguments: [String]): bool {
+    let text = match load_settings_text(endpoint, 512) {
+        Result.Ok(Option.Some(text)) => text,
+        _ => return false,
+    }
+    let mut lines = text.as_str().lines()
+    let address = lines.next() orelse return false
+    let token = lines.next() orelse return false
+    let owner = lines.next() orelse return false
+    if !address.starts_with("127.0.0.1:") || token.len() != TOKEN_LEN {
+        return false
+    }
+    let limit = Duration.from_millis(CLIENT_MS)
+    let mut stream = match TcpStream.connect_timeout(address, limit) {
+        Result.Ok(stream) => stream,
+        Result.Err(_) => return false,
+    }
+    stream.set_write_timeout(Option.Some(limit))
+    stream.set_read_timeout(Option.Some(Duration.from_millis(ANSWER_MS)))
+    if os == Os.Windows {
+        // Only the copy the user just started may bring a window forward, so
+        // it passes that right on.
+        let id = u32.parse(owner).unwrap_or(0)
+        let _ = unsafe { AllowSetForegroundWindow(id) }
+    }
+    let here = env.current_dir().unwrap_or(String.new())
+    let directory = if here.len() <= FORWARD_BYTES { here.as_str() } else { "" }
+    let mut message = List<u8>.new()
+    message.extend_from_slice(token.as_bytes())
+    message.extend_from_slice(id.as_bytes())
+    put_number(&mut message, arguments.len() + 1)
+    put(&mut message, directory)
+    for argument in arguments {
+        put(&mut message, argument.as_str())
+    }
+    if stream.write_all(message.as_slice()).is_err() {
+        return false
+    }
+    let mut answer = List<u8>.new()
+    stream.read_exact(&mut answer, 1).is_ok() && answer[0] == ACCEPTED
+}
+
+PrimaryInstance {
+    /// The next launch that another copy sent, without waiting.
+    ///
+    /// ```no_run
+    /// use radish.PrimaryInstance
+    ///
+    /// fn show(instance: &PrimaryInstance) {
+    ///     while let Option.Some(launch) = instance.take_launch() {
+    ///         println("{launch.arguments.len()} arguments")
+    ///     }
+    /// }
+    /// ```
+    fn take_launch(&self): Option<ForwardedLaunch> {
+        match self.arrivals.try_recv() {
+            TryRecv.Value(launch) => Option.Some(launch),
+            _ => Option.None,
+        }
+    }
+
+    /// Deliver every later launch as a message. Pass the source to
+    /// `Effect.stream`: the application stays the only copy while that stream
+    /// is live. Answer the message with `Effect.raise_window()` to come forward.
+    ///
+    /// ```no_run
+    /// use radish.{Effect, ForwardedLaunch, PrimaryInstance}
+    ///
+    /// enum Msg : Clone {
+    ///     Launched(ForwardedLaunch),
+    /// }
+    ///
+    /// fn listen(instance: PrimaryInstance): Effect<Msg> {
+    ///     Effect<Msg>.stream("instance", instance.launches(|launch| Msg.Launched(launch)))
+    /// }
+    /// ```
+    fn launches<M>(self, wrap: Fn(ForwardedLaunch): M): any Source<M> {
+        LaunchSource<M> { instance: self, wrap }
+    }
+}
+
+PrimaryInstance : Drop {
+    fn drop(&mut self) {
+        self.stopping.get().store(true)
+        let _ = fs.remove_file(self.endpoint.as_str())
+        // The server waits in accept, and any connection wakes it.
+        let _ = TcpStream.connect_timeout(self.address.as_str(), Duration.from_millis(CLIENT_MS))
+        if let Option.Some(server) = self.server.take() {
+            server.join()
+        }
+    }
+}
+
+priv struct LaunchSource<M> {
+    instance: PrimaryInstance,
+    wrap: Fn(ForwardedLaunch): M,
+}
+
+LaunchSource<M> : Source<M> {
+    fn poll(&mut self): Poll<M> {
+        match self.instance.take_launch() {
+            Option.Some(launch) => {
+                let wrap = &self.wrap
+                Poll.Ready(wrap(launch))
+            }
+            Option.None => Poll.Pending,
+        }
+    }
+
+    // Nobody notices a tenth of a second here, and an idle window stays idle.
+    fn poll_every_ms(&self): u64 {
+        100
+    }
+}
+
+priv use tempfile.TempDir
+
+priv fn words<const N: usize>(values: [str; N]): List<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+priv fn first_copy(folder: str): PrimaryInstance {
+    match claim_instance(folder, List<String>.new().as_slice(), 1000) {
+        Result.Ok(InstanceRole.Primary(instance)) => instance,
+        _ => panic("expected to be the only copy"),
+    }
+}
+
+priv fn handed_over(folder: str, arguments: [String]): bool {
+    if let Result.Ok(InstanceRole.Forwarded) = claim_instance(folder, arguments, 4000) {
+        return true
+    }
+    false
+}
+
+priv fn received(poll: Poll<usize>): Option<usize> {
+    match poll {
+        Poll.Ready(value) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+test "a later copy hands over its arguments and directory" {
+    let dir = TempDir.new()?
+    let instance = first_copy(dir.path())
+    assert(instance.take_launch().is_none())?
+    let given = words(["--open", "", "año 🥕.txt", "two\nlines"])
+    assert(handed_over(dir.path(), given.as_slice()))?
+    let launch = instance.take_launch().unwrap()
+    assert_eq(launch.arguments, given)?
+    assert_eq(launch.directory, env.current_dir().unwrap())?
+    assert(instance.take_launch().is_none())?
+}
+
+test "closing the first copy lets the next one take its place" {
+    let dir = TempDir.new()?
+    drop(first_copy(dir.path()))
+    assert(!fs.exists(dir.join("instance.address").as_str()))?
+    let next = first_copy(dir.path())
+    assert(next.take_launch().is_none())?
+}
+
+test "an address left by a crash is replaced" {
+    let dir = TempDir.new()?
+    fs.write(dir.join("instance.address").as_str(), "127.0.0.1:1\n{"0".repeat(32)}\n1\n".as_bytes())?
+    let instance = first_copy(dir.path())
+    assert(handed_over(dir.path(), List<String>.new().as_slice()))?
+    assert(instance.take_launch().unwrap().arguments.is_empty())?
+}
+
+test "a copy that does not answer is reported in time" {
+    let dir = TempDir.new()?
+    let lock = FileLock.try_lock(dir.join("instance.lock").as_str(), LockMode.Exclusive)?
+    assert(lock.is_some())?
+    assert_eq(
+        claim_instance(dir.path(), List<String>.new().as_slice(), 60).err(),
+        Option.Some(InstanceError.NotResponding),
+    )?
+}
+
+test "a full queue refuses a launch instead of losing it" {
+    let dir = TempDir.new()?
+    let instance = first_copy(dir.path())
+    for _ in 0..FORWARD_QUEUE {
+        assert(handed_over(dir.path(), List<String>.new().as_slice()))?
+    }
+    assert_eq(
+        claim_instance(dir.path(), List<String>.new().as_slice(), 40).err(),
+        Option.Some(InstanceError.NotResponding),
+    )?
+    assert(instance.take_launch().is_some())?
+    assert(handed_over(dir.path(), List<String>.new().as_slice()))?
+}
+
+test "a connection without the secret delivers nothing and holds nobody up" {
+    let dir = TempDir.new()?
+    let instance = first_copy(dir.path())
+    let mut stranger = TcpStream.connect(instance.address.as_str())?
+    stranger.write_all("{"0".repeat(32)}\0\0\0\u{1}\0\0\0\0".as_bytes())?
+    let mut answer = List<u8>.new()
+    assert(stranger.read_exact(&mut answer, 1).is_err())?
+    // This one says nothing at all.
+    let silent = TcpStream.connect(instance.address.as_str())?
+    assert(handed_over(dir.path(), words(["real"]).as_slice()))?
+    assert_eq(instance.take_launch().unwrap().arguments, words(["real"]))?
+    assert(instance.take_launch().is_none())?
+    drop(silent)
+}
+
+test "a launch that is sent again is delivered once" {
+    let dir = TempDir.new()?
+    let instance = first_copy(dir.path())
+    let endpoint = dir.join("instance.address")
+    let id = secret()
+    for _ in 0..3 {
+        assert(forward(endpoint.as_str(), id.as_str(), words(["same"]).as_slice()))?
+    }
+    assert(instance.take_launch().is_some())?
+    assert(instance.take_launch().is_none())?
+}
+
+test "invalid identifiers and oversized arguments are refused first" {
+    assert_eq(
+        single_instance("../notes", List<String>.new().as_slice()).err(),
+        Option.Some(InstanceError.InvalidIdentifier),
+    )?
+    let dir = TempDir.new()?
+    let many: List<String> = (0..65).map(|_| String.new()).collect()
+    assert_eq(claim_instance(dir.path(), many.as_slice(), 0).err(), Option.Some(InstanceError.InvalidArguments))?
+    let long = words(["x".repeat(FORWARD_BYTES + 1).as_str()])
+    assert_eq(claim_instance(dir.path(), long.as_slice(), 0).err(), Option.Some(InstanceError.InvalidArguments))?
+    assert(fs.read_dir(dir.path())?.is_empty())?
+}
+
+test "launches arrive as messages and let an idle window sleep" {
+    let dir = TempDir.new()?
+    let mut source = first_copy(dir.path()).launches(|launch: ForwardedLaunch| launch.arguments.len())
+    assert(received(source.poll()).is_none())?
+    assert_eq(source.poll_every_ms(), 100)?
+    assert(handed_over(dir.path(), words(["a", "b"]).as_slice()))?
+    assert_eq(received(source.poll()), Option.Some(2 as usize))?
+}

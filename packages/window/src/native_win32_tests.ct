@@ -4,6 +4,7 @@
 
 priv use std.cstring.CString
 priv use std.target.{Os, os}
+priv use std.time.Instant
 
 priv use native_common.{
     CW_IMAGE_RGBA,
@@ -13,6 +14,7 @@ priv use native_common.{
     CW_PEN_TILT,
     CW_TOUCH,
     CW_WORK_AREA_ERROR,
+    CwEvent,
     CwImage,
     cw_free_ptr,
     cw_zalloc,
@@ -26,7 +28,10 @@ priv use native_win32.{
     CwWin32Loop,
     CwWin32Rumble,
     CwWin32Window,
+    GetCurrentThreadId,
     POINTER_PEN_INFO,
+    PostMessageW,
+    WM_NULL,
     cw_win32_dib_decode,
     cw_win32_emulated,
     cw_win32_monitor_work_area,
@@ -38,6 +43,9 @@ priv use native_win32.{
     cw_win32_touch_cancel,
     cw_win32_touch_sample,
     cw_win32_tray_tip,
+    cw_win32_wait_limit,
+    win32_poll,
+    win32_wait,
 }
 
 priv fn write_u32_le(out: CPtr<u8>, at: usize, value: u32) {
@@ -242,6 +250,44 @@ test "native win32 pen data reports only what the device masks allow" {
             info.tiltY = -400
             let flags = CW_WIN32_PEN | CW_PEN_PRESSURE | CW_PEN_TILT | CW_PEN_ERASER
             assert_eq(cw_win32_pen_detail(&info), (flags, 1024 | (110 << 11)))?
+        }
+    }
+}
+
+test "native win32 wait sleeps until a message or the timeout and samples a connected gamepad" {
+    if os == Os.Windows {
+        unsafe {
+            let lp = cw_zalloc(1, CwWin32Loop.size()) as CPtr<CwWin32Loop>
+            assert_eq(win32_wait(lp as CPtr<CVoid>, 100), -1)?
+            (*lp).owner = GetCurrentThreadId()
+            let state = lp as CPtr<CVoid>
+            let event = cw_zalloc(1, CwEvent.size()) as CPtr<CwEvent>
+            while win32_wait(state, 0) == 0 && win32_wait(state, 1) == 1 {
+                assert_eq(win32_poll(state, event), 0)?
+            }
+            let start = Instant.now()
+            assert_eq(win32_wait(state, 120), 0)?
+            // The system timer may end a wait a little early.
+            assert(start.elapsed().as_millis() >= 90)?
+            // A message ends the wait at once, also when nothing has taken it out of the queue yet.
+            assert(PostMessageW(CPtr.null(), WM_NULL, 0, 0) != 0)?
+            let start = Instant.now()
+            assert_eq(win32_wait(state, 20000), 1)?
+            assert_eq(win32_wait(state, 20000), 1)?
+            assert(start.elapsed().as_millis() < 10000)?
+            assert_eq(win32_poll(state, event), 0)?
+            // So does an event this loop has already queued.
+            (*lp).event_count = 1
+            assert_eq(win32_wait(state, 20000), 1)?
+            (*lp).event_count = 0
+            assert_eq(cw_win32_wait_limit(lp, 20000), 20000)?
+            (*lp).gamepad_get = lp as CPtr<CVoid>
+            assert_eq(cw_win32_wait_limit(lp, 20000), 2000)?
+            assert_eq(cw_win32_wait_limit(lp, 250), 250)?
+            (*lp).gamepads[2].connected = 1
+            assert_eq(cw_win32_wait_limit(lp, 250), 16)?
+            cw_free_ptr(event as CPtr<u8>)
+            cw_free_ptr(lp as CPtr<u8>)
         }
     }
 }

@@ -181,5 +181,6 @@ priv fn map_extra<M, N>(extra: Option<Heap<ElementExtra<M>>>, route: &Shared<Fn(
             neighbors: item.neighbors,
             thresholds: item.thresholds,
             branches,
+            cursor: item.cursor,
         }))
 }

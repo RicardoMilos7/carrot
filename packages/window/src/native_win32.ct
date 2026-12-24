@@ -126,6 +126,7 @@ const CW_WIN32_SIZING_CURSOR: u32 = 1
 const CW_WIN32_MENU_CURSOR: u32 = 2
 const CW_WIN32_PAD_SAMPLE_MS: u64 = 16
 const CW_WIN32_PAD_PROBE_MS: u64 = 2000
+const CW_WIN32_DIALOG_WAIT_MS: u64 = 50
 const CW_WIN32_DIALOG_THREADS: u32 = 8
 const CW_WIN32_DIALOG_PENDING: usize = 32
 const CW_WIN32_DIALOG_FILTERS: u32 = 32
@@ -217,6 +218,9 @@ const SM_CYVIRTUALSCREEN: i32 = 79
 const MONITOR_DEFAULTTONULL: u32 = 0
 const MONITOR_DEFAULTTONEAREST: u32 = 2
 const WM_NULL: u32 = 0x0000
+const WAIT_OBJECT_0: u32 = 0
+const QS_ALLINPUT: u32 = 0x04ff
+const MWMO_INPUTAVAILABLE: u32 = 0x0004
 const WM_DESTROY: u32 = 0x0002
 const WM_MOVE: u32 = 0x0003
 const WM_SIZE: u32 = 0x0005
@@ -983,6 +987,7 @@ c {
     fn ChangeWindowMessageFilterEx(hwnd: CPtr<u8>, msg: u32, action: u32, change_filter: CPtr<CVoid>): i32
     fn PostQuitMessage(code: i32)
     fn PostMessageW(hwnd: CPtr<u8>, msg: u32, wparam: usize, lparam: isize): i32
+    fn MsgWaitForMultipleObjectsEx(count: u32, handles: CPtr<u8>, milliseconds: u32, wake_mask: u32, flags: u32): u32
     fn SendMessageW(hwnd: CPtr<u8>, msg: u32, wparam: usize, lparam: isize): isize
     fn RevokeDragDrop(hwnd: CPtr<u8>): i32
     fn RegisterDragDrop(hwnd: CPtr<u8>, target: CPtr<CVoid>): i32
@@ -6210,6 +6215,46 @@ priv fn win32_poll(loop_ptr: CPtr<CVoid>, out: CPtr<CwEvent>): i32 {
             return -1
         }
         0
+    }
+}
+
+/// The longest wait that still notices what posts no message: a connected gamepad is sampled, an absent one is
+/// probed, and a dialog thread sets a flag.
+priv unsafe fn cw_win32_wait_limit(lp: CPtr<CwWin32Loop>, timeout_ms: u64): u64 {
+    let mut limit = timeout_ms
+    if !(*lp).dialogs.is_null() {
+        limit = limit.min(CW_WIN32_DIALOG_WAIT_MS)
+    }
+    if !(*lp).gamepad_get.is_null() {
+        limit = limit.min(CW_WIN32_PAD_PROBE_MS)
+        for id in 0..CW_WIN32_XUSER_MAX_COUNT {
+            if (*lp).gamepads[id as usize].connected != 0 {
+                limit = limit.min(CW_WIN32_PAD_SAMPLE_MS)
+            }
+        }
+    }
+    limit
+}
+
+priv fn win32_wait(loop_ptr: CPtr<CVoid>, timeout_ms: i32): i32 {
+    unsafe {
+        let lp = loop_ptr as CPtr<CwWin32Loop>
+        if !cw_win32_owner(lp) {
+            return -1
+        }
+        if (*lp).event_count != 0 || (*lp).overflowed != 0 || !(*lp).active_drop.is_null() {
+            return 1
+        }
+        if timeout_ms <= 0 {
+            return 0
+        }
+        let limit = cw_win32_wait_limit(lp, timeout_ms as u64) as u32
+        // MWMO_INPUTAVAILABLE also returns for a message an earlier peek saw and left in the queue.
+        if MsgWaitForMultipleObjectsEx(0, CPtr.null(), limit, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 {
+            1
+        } else {
+            0
+        }
     }
 }
 

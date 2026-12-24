@@ -905,6 +905,135 @@ fn a_packaged_compiler_uses_the_official_packages_it_came_with() {
     assert!(log.contains("phase library code `mark`:"), "{log}");
 }
 
+/// An official package the program does not use can implement an interface for a type of `std`. Its methods for the
+/// program's own instances of that type are not compiled into the program's libraries, so the program does not need
+/// the native libraries of that package (issue #2057). A program that does use the package has the methods.
+#[test]
+fn an_unused_official_package_adds_no_methods_to_a_librarys_types() {
+    let dir = TempDir::new("dormant-impl");
+    let manifest = |name: &str, rest: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{rest}")
+    };
+    dir.write("packages/mark/carrot.toml", &manifest("mark", ""));
+    dir.write("packages/mark/src/mark.ct", "fn bang(): i32 {\n    33\n}\n");
+    dir.write("packages/keeper/carrot.toml", &manifest("keeper", ""));
+    // Nothing defines the C function, as when the package's `[link]` libraries are not on the command line.
+    dir.write(
+        "packages/keeper/src/keeper.ct",
+        "c {\n    priv fn carrot_test_no_such_function(): i32\n}\n\ninterface Keep {\n    fn count(&self): i32\n    \
+         fn native(&self): i32\n}\n\nShared<T>: Keep {\n    fn count(&self): i32 {\n        9\n    }\n\n    \
+         fn native(&self): i32 {\n        unsafe { carrot_test_no_such_function() }\n    }\n}\n\nfn kept<T: Keep>(value: &T): i32 \
+         {\n    value.count()\n}\n",
+    );
+    dir.write("core/carrot.toml", &manifest("core", ""));
+    dir.write(
+        "core/src/lib.ct",
+        "use mark\n\nstruct Progress {\n    done: List<i32>,\n}\n\nfn start(): Shared<Progress> {\n    let mut done = \
+         List<i32>.new()\n    done.push(mark.bang())\n    Shared.new(Progress { done })\n}\n",
+    );
+    for app in ["plain", "keeping"] {
+        dir.write(&format!("{app}/carrot.toml"), &manifest(app, "\n[dependencies]\ncore = { path = \"../core\" }\n"));
+    }
+    let main = "use core\n\nfn main() {\n    println(\"{core.start().get().done[0]}\")\n}\n";
+    dir.write("plain/src/main.ct", main);
+    dir.write(
+        "keeping/src/main.ct",
+        "use core\nuse keeper.{Keep, kept}\n\nfn main() {\n    println(\"{core.start().count()} \
+         {kept(&core.start())}\")\n}\n",
+    );
+    dir.write("uses_all.ct", "use keeper\nuse mark\n\nfn main() {\n    println(\"{mark.bang()}\")\n}\n");
+    let exe = dir.0.join(if cfg!(windows) { "main.exe" } else { "main" });
+    let carrot = |program: &str, bundle: bool| -> String {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carrot"));
+        command.args(["build", "--backend", "llvm", "-v", program, "-o"]).arg(&exe).current_dir(&dir.0);
+        command
+            .env_remove("CARROT_NO_LIBRARY_CODE")
+            .env_remove("CARROT_NO_STD_CACHE")
+            .env_remove("CARROT_MAKE_BUNDLE")
+            .env("CARROT_HOME", dir.0.join("home"))
+            .env("CARROT_STD_CACHE_DIR", dir.0.join("cache"))
+            .env("CARROT_PACKAGES", dir.0.join("packages"));
+        if bundle {
+            command.env("CARROT_MAKE_BUNDLE", "1");
+        }
+        let out = command.output().expect("run carrot");
+        assert!(out.status.success(), "{program}: {}", text(&out.stderr));
+        run(&exe)
+    };
+    assert_eq!(carrot("uses_all.ct", true), "33\n");
+    assert_eq!(carrot("plain", false), "33\n");
+    let archives = fs::read_dir(dir.0.join("cache/libraries")).expect("read the libraries");
+    let code = archives
+        .map(|entry| entry.expect("read an entry").path())
+        .find(|path| {
+            path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("core-"))
+                && path.extension().is_some_and(|extension| extension == "code")
+        })
+        .expect("the library was compiled");
+    let defined = fs::read_to_string(code).expect("read what the archive defines");
+    assert!(!defined.contains("keeper"), "{defined}");
+    assert_eq!(carrot("keeping", false), "9 9\n");
+}
+
+/// Libraries are checked in layers, and each layer knows more packages than the one before. What a layer can use is
+/// worked out again for it, not kept from the layer below (issue #2057).
+#[test]
+fn library_layers_that_extend_one_std_type_each_see_their_own_packages() {
+    let dir = TempDir::new("layered-impl");
+    let manifest = |name: &str, dependency: &str| {
+        let table = if dependency.is_empty() {
+            String::new()
+        } else {
+            format!("\n[dependencies]\n{dependency} = {{ path = \"../{dependency}\" }}\n")
+        };
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n{table}")
+    };
+    let mut below = String::new();
+    for (value, name) in ["one", "two", "three"].into_iter().enumerate() {
+        dir.write(&format!("{name}/carrot.toml"), &manifest(name, &below));
+        let (import, sum) = if below.is_empty() {
+            (String::new(), "0".to_string())
+        } else {
+            (format!("use {below}\n\n"), format!("{below}.total()"))
+        };
+        dir.write(
+            &format!("{name}/src/lib.ct"),
+            &format!(
+                "{import}interface In_{name} {{\n    fn from_{name}(&self): i32\n}}\n\nShared<T>: In_{name} {{\n    \
+                 fn from_{name}(&self): i32 {{\n        {value} + 1\n    }}\n}}\n\nstruct Held_{name} {{\n    \
+                 value: i32,\n}}\n\nfn total(): i32 {{\n    Shared.new(Held_{name} {{ value: 1 }}).from_{name}() + \
+                 {sum}\n}}\n"
+            ),
+        );
+        below = name.to_string();
+    }
+    dir.write("app/carrot.toml", &manifest("app", &below));
+    // The program's own block is on the same type, in the round that follows the last library's without a reload.
+    dir.write(
+        "app/src/main.ct",
+        "use three\n\ninterface InApp {\n    fn from_app(&self): i32\n}\n\nShared<T>: InApp {\n    fn from_app(&self): \
+         i32 {\n        10\n    }\n}\n\nfn main() {\n    println(\"{three.total() + \
+         Shared.new(true).from_app()}\")\n}\n",
+    );
+    let exe = dir.0.join(if cfg!(windows) { "main.exe" } else { "main" });
+    for arguments in [["check", "app", "--tests"].as_slice(), ["build", "app"].as_slice()] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carrot"));
+        command.args(arguments).current_dir(&dir.0);
+        if arguments[0] == "build" {
+            command.args(["--backend", "llvm"]).arg("-o").arg(&exe);
+        }
+        let out = command
+            .env_remove("CARROT_NO_LIBRARY_CODE")
+            .env_remove("CARROT_NO_STD_CACHE")
+            .env("CARROT_HOME", dir.0.join("home"))
+            .env("CARROT_STD_CACHE_DIR", dir.0.join("cache"))
+            .output()
+            .expect("run carrot");
+        assert!(out.status.success(), "{arguments:?}: {}", text(&out.stderr));
+    }
+    assert_eq!(run(&exe), "16\n");
+}
+
 #[test]
 fn parallel_library_and_program_builds_match_single_job() {
     let dir = TempDir::new("parallel-match");

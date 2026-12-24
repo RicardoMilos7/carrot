@@ -60,6 +60,14 @@ enum Stdio : Copy, Clone, Eq {
     Null,
 }
 
+/// The Windows process creation flag that runs a console program without a console window (`Command.creation_flags`).
+///
+/// ```
+/// let mut c = Command.new("carrot")
+/// c.creation_flags(CREATE_NO_WINDOW)
+/// ```
+const CREATE_NO_WINDOW: u32 = 0x08000000
+
 /// A program to start, with its arguments, environment, working directory, and standard streams. Build one with
 /// `Command.new`, change it, and start it with `spawn`, `status`, or `output`; nothing runs until then.
 ///
@@ -89,6 +97,7 @@ struct Command : Clone {
     priv stdin_mode: Stdio,
     priv stdout_mode: Stdio,
     priv stderr_mode: Stdio,
+    priv windows_flags: u32,
 }
 
 Command {
@@ -122,6 +131,7 @@ Command {
             stdin_mode: Stdio.Inherit,
             stdout_mode: Stdio.Inherit,
             stderr_mode: Stdio.Inherit,
+            windows_flags: 0,
         }
     }
 
@@ -368,6 +378,33 @@ Command {
         self.stderr_mode = mode
     }
 
+    /// Windows: adds `flags` to the process creation flags of `CreateProcessW`, such as `CREATE_NO_WINDOW`, which
+    /// keeps a console program started by a program without a console from opening a window. They replace the flags of
+    /// an earlier call. `CREATE_SUSPENDED` starts a child that nothing here can resume. The other systems have no such
+    /// flags and ignore them.
+    ///
+    /// ```
+    /// fn shell(unix: str, windows: str): Command {
+    ///     if target.os == Os.Windows {
+    ///         let mut c = Command.new("cmd")
+    ///         c.arg("/c")
+    ///         c.arg(windows)
+    ///         c
+    ///     } else {
+    ///         let mut c = Command.new("sh")
+    ///         c.arg("-c")
+    ///         c.arg(unix)
+    ///         c
+    ///     }
+    /// }
+    /// let mut c = shell("echo quiet", "echo quiet")
+    /// c.creation_flags(CREATE_NO_WINDOW)
+    /// assert(c.output().unwrap().stdout.starts_with("quiet"))
+    /// ```
+    fn creation_flags(&mut self, flags: u32) {
+        self.windows_flags = flags
+    }
+
     /// Starts the child and returns the handle that waits for it. The command's stream modes decide which handles
     /// are present on the `Child`.
     ///
@@ -478,6 +515,8 @@ struct Child {
     priv pid: i32,
     priv process: usize,
     priv waited: bool,
+    /// The exit status, once `try_wait` or `wait` has read it: the system tells it only once.
+    priv ended: Option<ExitStatus>,
     priv input: Option<ChildStdin>,
     priv output: Option<ChildStdout>,
     priv errors: Option<ChildStderr>,
@@ -623,13 +662,105 @@ Child {
             Option.Some(_) => {}
             Option.None => {}
         }
+        if let Option.Some(status) = self.ended {
+            return Result.Ok(status)
+        }
         let raw = __process_wait(self.pid, self.process)
         if raw == -1 {
             return Result.Err(
                 IoError.Run { command: self.command.clone(), kind: IoErrorKind.Other, os_code: Option.None },
             )
         }
-        Result.Ok(exit_status(raw))
+        let status = exit_status(raw)
+        self.ended = Option.Some(status)
+        Result.Ok(status)
+    }
+
+    /// The child's exit status if it has ended, or `None` while it runs. It does not wait and leaves the child's
+    /// standard input open. It can be called again, also after the child has ended and after `wait`, and `wait` still
+    /// works after it.
+    ///
+    /// ```
+    /// fn shell(unix: str, windows: str): Command {
+    ///     if target.os == Os.Windows {
+    ///         let mut c = Command.new("cmd")
+    ///         c.arg("/c")
+    ///         c.arg(windows)
+    ///         c
+    ///     } else {
+    ///         let mut c = Command.new("sh")
+    ///         c.arg("-c")
+    ///         c.arg(unix)
+    ///         c
+    ///     }
+    /// }
+    /// let mut child = shell("exit 3", "exit 3").spawn().unwrap()
+    /// let mut status = child.try_wait().unwrap()
+    /// while status.is_none() {
+    ///     sleep(Duration.from_millis(5))
+    ///     status = child.try_wait().unwrap()
+    /// }
+    /// assert_eq(status.unwrap().code(), Option.Some(3))
+    /// ```
+    fn try_wait(&mut self): Result<Option<ExitStatus>, IoError> {
+        if self.ended.is_none() {
+            self.ended = match poll_process(self.pid, self.process) {
+                Result.Ok(status) => status,
+                Result.Err(code) => return Result.Err(self.failure(code)),
+            }
+        }
+        Result.Ok(self.ended)
+    }
+
+    /// Ends the child at once: `SIGKILL` on Unix, `TerminateProcess` with exit code 1 on Windows. It does not wait, so
+    /// call `wait` for the status, and it does not reach processes the child started. A child that has already ended is
+    /// not an error.
+    ///
+    /// ```
+    /// fn shell(unix: str, windows: str): Command {
+    ///     if target.os == Os.Windows {
+    ///         let mut c = Command.new("cmd")
+    ///         c.arg("/c")
+    ///         c.arg(windows)
+    ///         c
+    ///     } else {
+    ///         let mut c = Command.new("sh")
+    ///         c.arg("-c")
+    ///         c.arg(unix)
+    ///         c
+    ///     }
+    /// }
+    /// let mut child = shell("exec sleep 30", "ping -n 30 127.0.0.1 >nul").spawn().unwrap()
+    /// child.kill().unwrap()
+    /// assert(!child.wait().unwrap().success())
+    /// ```
+    fn kill(&mut self): Result<(), IoError> {
+        // Once the status was read, the system may have given the process id to another program.
+        if self.try_wait()?.is_some() {
+            return Result.Ok(())
+        }
+        let code = if os == Os.Windows {
+            if unsafe { TerminateProcess(self.process, 1) } != 0 {
+                0
+            } else {
+                unsafe { GetLastError() as i32 }
+            }
+        } else {
+            if unsafe { kill(self.pid, SIGKILL) } == 0 {
+                0
+            } else {
+                __file_error()
+            }
+        }
+        // It may have ended between the check and the call, which Windows reports as a denied access.
+        if code == 0 || self.try_wait()?.is_some() {
+            return Result.Ok(())
+        }
+        Result.Err(self.failure(code))
+    }
+
+    priv fn failure(&self, code: i32): IoError {
+        IoError.Run { command: self.command.clone(), kind: failure_kind(code), os_code: failure_code(code) }
     }
 
     /// Closes the child's standard input, reads the piped standard output and standard error to the end, and waits,
@@ -1288,6 +1419,62 @@ struct Output {
     stderr: String,
 }
 
+c {
+    /// Unix: reads the status of a child that ended. Returns the process id, 0 while it runs, or -1.
+    priv fn waitpid(pid: i32, status: CPtr<i32>, options: i32): i32
+    /// Unix: sends a signal to a process. Returns 0 or -1.
+    priv fn kill(pid: i32, signal: i32): i32
+    /// Windows: waits for a process at most the milliseconds given. Returns 0 when it ended and 258 when it runs.
+    priv fn WaitForSingleObject(process: usize, milliseconds: u32): u32
+    /// Windows: stores the exit code of a process. Returns 0 on failure.
+    priv fn GetExitCodeProcess(process: usize, code: CPtr<u32>): i32
+    /// Windows: ends a process with an exit code. Returns 0 on failure.
+    priv fn TerminateProcess(process: usize, code: u32): i32
+    /// Windows: the code of the last failure on this thread.
+    priv fn GetLastError(): u32
+}
+
+priv const SIGKILL: i32 = 9
+priv const EINTR: i32 = 4
+priv const WNOHANG: i32 = 1
+priv const WAIT_TIMEOUT: u32 = 258
+
+/// The status of a child that has ended, or `None` while it runs, without waiting; or the system's error code.
+priv fn poll_process(pid: i32, process: usize): Result<Option<ExitStatus>, i32> {
+    if os == Os.Windows {
+        let state = unsafe { WaitForSingleObject(process, 0) }
+        if state == WAIT_TIMEOUT {
+            return Result.Ok(Option.None)
+        }
+        let mut code: u32 = 0
+        if state != 0 || unsafe { GetExitCodeProcess(process, (&mut code) as CPtr<u32>) } == 0 {
+            return Result.Err(unsafe { GetLastError() as i32 })
+        }
+        Result.Ok(Option.Some(exit_status(code as i64)))
+    } else {
+        let mut status: i32 = 0
+        loop {
+            let ended = unsafe { waitpid(pid, (&mut status) as CPtr<i32>, WNOHANG) }
+            if ended == 0 {
+                return Result.Ok(Option.None)
+            }
+            if ended > 0 {
+                break
+            }
+            let code = __file_error()
+            if code != EINTR {
+                return Result.Err(code)
+            }
+        }
+        let signal = status & 0x7F
+        if signal == 0 {
+            return Result.Ok(Option.Some(exit_status(((status >> 8) & 0xFF) as i64)))
+        }
+        // The encoding `__process_wait` uses for a signal.
+        Result.Ok(Option.Some(exit_status(-(signal as i64) - 1)))
+    }
+}
+
 // ---- the spawn machinery ---------------------------------------------------------------
 
 /// Starts `command` with the given stream modes and wraps the primitive's result.
@@ -1300,7 +1487,12 @@ priv fn spawn_child(
     let (pid, process, input, output, errors) = spawn_raw(
         command,
         [mode(stdin_mode), mode(stdout_mode), mode(stderr_mode)],
-        0,
+        // On Windows a launch without a prepared startup info takes the creation flags here.
+        if os == Os.Windows {
+            command.windows_flags as i32
+        } else {
+            0
+        },
         0,
         0,
     )?
@@ -1309,6 +1501,7 @@ priv fn spawn_child(
         pid,
         process,
         waited: false,
+        ended: Option.None,
         input: child_stdin(input),
         output: child_stdout(output),
         errors: child_stderr(errors),

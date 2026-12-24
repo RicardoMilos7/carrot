@@ -140,8 +140,16 @@ impl Fmt<'_> {
     }
 
     /// Entries between braces that fit on one line when they are short: `{ a, b }`, as a struct literal or a
-    /// struct pattern. Broken, one per line with a trailing comma.
-    pub fn inline_braces_doc(&mut self, open: Parts, elems: Vec<Elem>, keep_broken: bool, close: Closer) -> D {
+    /// struct pattern. Broken, one per line with a trailing comma, unless `last_comma` says the grammar allows none after
+    /// the last entry (the `..base` of a struct literal).
+    pub fn inline_braces_doc(
+        &mut self,
+        open: Parts,
+        elems: Vec<Elem>,
+        keep_broken: bool,
+        last_comma: bool,
+        close: Closer,
+    ) -> D {
         let dangling = self.dangling(&close.lead, !elems.is_empty());
         let has_dangling = !close.lead.is_empty();
         if elems.is_empty() && !has_dangling {
@@ -152,7 +160,9 @@ impl Fmt<'_> {
         for (i, e) in elems.into_iter().enumerate() {
             inner.push(e.doc);
             if i == last {
-                inner.push(if_break(text(","), Doc::Nil));
+                if last_comma {
+                    inner.push(if_break(text(","), Doc::Nil));
+                }
                 inner.push(e.after);
             } else {
                 inner.push(text(","));

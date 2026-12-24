@@ -908,6 +908,7 @@ error enum DecodeError : Copy, Clone, Eq, Debug {
 
 fn str.to_utf8(self): List<u8>             fn String.to_utf8(self): List<u8>
 fn from_utf8(data: [u8]): Result<String, DecodeError>
+fn to_utf16(text: str): List<u16>              fn from_utf16(units: [u16]): Option<String>   // None: unpaired surrogate
 
 fn hex_encode(data: [u8]): String              fn hex_encode_upper(data: [u8]): String
 fn hex_encode_to(data: [u8], out: &mut String) fn hex_encode_upper_to(data: [u8], out: &mut String)
@@ -1609,7 +1610,7 @@ struct Path: Clone, Eq {
     fn parent(self): Option<Path>           fn file_name(self): Option<String>
     fn file_stem(self): Option<String>      fn extension(self): Option<String>
     fn with_file_name(self, name: str): Path        fn with_extension(self, extension: str): Path
-    fn normalize(self): Path
+    fn normalize(self): Path                fn starts_with(self, base: str): bool
     fn exists(self): bool                   // the only function that asks the operating system
 }
 Path: Display    Path: Debug                // `Path("a/b")`
@@ -1631,7 +1632,11 @@ resolves symbolic links.
 - `normalize` removes `.` and empty pieces, cancels `name/..`, keeps a leading `..` of a relative path, drops `..` at a
   root, and writes the rules' separator; an empty result is `.`. It is lexical, so it can change what a path with
   symbolic links names.
-- `exists` is true when the system can see the path (the C library's `access`, or `_access` on Windows, with no mode bits). It is impure, so a
+- `starts_with` compares whole names, not text (issue #2055): `/usr/lib` starts with `/usr` and `/usrlib` does not.
+  `base` is read by the path's rules; separators and `.` pieces do not matter, and `..` is a name like any other. Both
+  must be rooted, or shares, or neither, and an empty `base` is a prefix of every path. Names compare exactly under both
+  rules; only a Windows drive letter ignores case. It allocates nothing.
+- `exists` is true when the system can see the path (the C library's `access`, or `_waccess` on Windows, with no mode bits). It is impure, so a
   compile-time evaluation that reaches it fails with E0224. Directory listing, metadata, and walking are the next section.
 
 **Cost (issue #1020).** Every operation reads the text's bytes in place: separators, the drive colon, and dots are
@@ -1684,6 +1689,7 @@ fn create_dir(path: str): Result<(), IoError>          fn create_dir_all(path: s
 fn remove_dir(path: str): Result<(), IoError>          fn remove_dir_all(path: str): Result<(), IoError>
 fn remove_file(path: str): Result<(), IoError>
 fn rename(from: str, to: str): Result<(), IoError>
+fn hard_link(original: str, link: str): Result<(), IoError>
 fn metadata(path: str): Result<Metadata, IoError>
 fn canonicalize(path: str): Result<String, IoError>
 fn walk(root: str): Result<List<String>, IoError>
@@ -1710,7 +1716,11 @@ in the error. `remove_dir_all` on a path that is not a directory has kind `NotAD
 `std` saw the kind before any system call failed.
 
 - `read_dir` returns the entry names, not paths, without `.` and `..`, in the order the system returns them; sort the
-  list for a deterministic order. A missing path or a file is an error. The names join with `Path.join`.
+  list for a deterministic order. A missing path or a file is an error. The names join with `Path.join`. On Windows
+  every listing reads the names as UTF-16 and gives them as UTF-8, so a listed name opens, renames, and removes its
+  file whatever the active code page is (issue #2060, `m24_stdlib/dir_unicode_names`). A name with an unpaired
+  surrogate has no UTF-8 form: the listing that meets it fails with `InvalidData` and the system's code 1113, as no
+  replacement text could name that file and one could name another (`m24_stdlib/dir_unpaired_surrogate_windows`).
 - `read_dir_iter` is `read_dir` read lazily (issue #1021): the same names in the same order, one per `next`, so a
   caller that stops early does not read the rest. Opening a missing path or a file is an error at once; a failure
   later in the listing is an `Err` item, after which the iterator yields nothing. Dropping the `ReadDir` closes the
@@ -1720,13 +1730,16 @@ in the error. `remove_dir_all` on a path that is not a directory has kind `NotAD
   drains up to `max` names, refilling in one `offload` for the number still wanted; `max` 0 reads nothing.
 - `read_dir_entries` is `read_dir_iter` with each entry's kind (issue #1127): the same names in the same order, each
   as a `DirEntry` with its name, its path, and its `FileKind`. The kind is what the listing itself reports (`d_type`
-  on Unix, `dwFileAttributes` in `WIN32_FIND_DATAA` on Windows), so telling files from directories costs no system
+  on Unix, `dwFileAttributes` in `WIN32_FIND_DATAW` on Windows), so telling files from directories costs no system
   call per entry. It is the entry's own kind, as `metadata` reports it: a symbolic link is `Symlink`, and on Windows
   every reparse point is. Only when the file system does not report a kind (`DT_UNKNOWN`) does the entry read its
   metadata, and a failure there is that entry's `Err` item. `DirEntry.metadata` reads the full metadata of the path
   when the size or the times are needed. Opening, errors, and dropping are `read_dir_iter`'s, including the batched
   refill and `next_batch` (issue #1458): the entries of one batch are built on the helper the one `offload` paid
   for.
+- `hard_link` gives a file a second name (issue #2055): `linkat` on Unix, which links a symbolic link itself, and
+  `CreateHardLinkW` on Windows. Both names must be on one file system, `link` must not exist, and a directory is
+  refused. The error names `link`.
 - `create_dir` creates one directory and requires the parent to exist; an existing directory is an error.
   `create_dir_all` creates every missing parent, treats an existing directory as success, and reports a path that
   exists as a file.
@@ -1792,6 +1805,7 @@ struct File {
     fn create(path: str): Result<File, IoError>        // write, create, and truncate
     fn sync_all(self): Result<(), IoError>
     fn set_len(mut self, size: u64): Result<(), IoError>
+    fn set_modified(self, time: SystemTime): Result<(), IoError>
     fn copy_range_to(&mut self, source_offset: u64, destination: &mut File,
         destination_offset: u64, length: u64, kernel: bool = true): Result<(u64, bool), IoError>
     fn as_raw_fd(self): RawFd                          // the C runtime descriptor (io.md IO9)
@@ -1824,6 +1838,9 @@ fn exists(path: str): bool
   other reader or writer.
 - `flush` succeeds without doing anything, because a file handle has no buffer; `sync_all` is the durability call
   (`fsync` on Unix, `_commit` on Windows). `set_len` cuts the file or extends it with zero bytes.
+- `set_modified` sets the time of the last modification and leaves the access time alone (issue #2055): `futimens` on
+  Unix, `SetFileTime` on Windows. The handle must be open for writing, the file system rounds to what it stores, and a
+  later write sets the time again.
 - `copy_range_to` copies up to the requested byte count between non-overlapping ranges on exclusive handles.
   The destination must not use append mode. The count is short at EOF; errors may leave partial output. Both
   cursors are restored on the bounded buffered path, including on failure. With `kernel: true`, the Linux
@@ -2629,6 +2646,7 @@ error enum EnvError {
     Access { name: String }      "cannot access environment variable {name}"
     WorkingDirectory             "cannot read the working directory"
     SetWorkingDirectory          "cannot set the working directory"
+    Executable                   "cannot read the path of the running program"
 }
 
 fn env.get(name: str): Option<String>              fn env.get_bytes(name: str): Option<Bytes>
@@ -2638,6 +2656,7 @@ fn env.remove(name: str): Result<(), EnvError>
 fn env.current_dir(): Result<String, EnvError>     fn env.current_dir_bytes(): Result<Bytes, EnvError>
 fn env.set_current_dir(path: str): Result<(), EnvError>
 fn env.set_current_dir_bytes(path: [u8]): Result<(), EnvError>
+fn env.current_exe(): Result<String, EnvError>
 ```
 
 **Encoding.** A name is valid when it is not empty and contains neither `=` nor a NUL byte; a value may be any bytes
@@ -2651,6 +2670,11 @@ present. `set` replaces an existing value, and `remove` succeeds when the variab
 `Name` for an invalid name, `Value` for an invalid value, and `Access` when the system refuses. `current_dir` has no
 trailing separator except at a root, and `set_current_dir` reports `SetWorkingDirectory` when the path is not a
 directory. A change is visible to a child started with `process.run`.
+
+`current_exe` is the absolute path of the running program's file (issue #2055): `GetModuleFileNameW` on Windows,
+`/proc/self/exe` on Linux, and `_NSGetExecutablePath` on macOS. It does not depend on `args()` or the working
+directory, and it is not resolved further, so `fs.canonicalize` is the way to follow symbolic links. It reports
+`Executable` when the system does not tell, when the path is not valid Unicode, and on the other targets.
 
 None of these runs at compile time: a compile-time evaluation that reaches one fails with E0224 (`const-eval.md`, CE6).
 
@@ -2679,6 +2703,7 @@ Command {
     fn stdin(mut self, mode: Stdio)
     fn stdout(mut self, mode: Stdio)
     fn stderr(mut self, mode: Stdio)
+    fn creation_flags(mut self, flags: u32)          // Windows only; CREATE_NO_WINDOW is declared
     fn spawn(own self): Result<Child, IoError>
     fn status(own self): Result<ExitStatus, IoError>
     fn output(own self): Result<Output, IoError>
@@ -2690,6 +2715,8 @@ Child {
     fn stdout(mut self): Option<ChildStdout>
     fn stderr(mut self): Option<ChildStderr>
     fn wait(mut self): Result<ExitStatus, IoError>
+    fn try_wait(mut self): Result<Option<ExitStatus>, IoError>
+    fn kill(mut self): Result<(), IoError>
     fn wait_with_output(mut self): Result<Output, IoError>
 }
 
@@ -2726,6 +2753,14 @@ struct Output { status: ExitStatus   stdout: String   stderr: String }
   `signal()` (Unix only) and no code. Waiting for the same child twice is an error. `wait_with_output` closes the
   child's standard input, reads the piped output streams together, so a child writing a lot to one of them cannot
   block the other, and then waits; a stream that was not piped is empty in the result.
+- **Polling and ending (issue #2055).** `try_wait` never blocks: it is `Option.None` while the child runs and its
+  status afterwards, as often as it is called. It leaves the standard input open, and `wait` still returns the status
+  once after it. `kill` ends the child at once (`SIGKILL` on Unix; `TerminateProcess` with exit code 1 on Windows) and
+  does not wait; it does not reach the child's own children (the `subprocess` package does), and a child that has
+  ended is not an error. Tests: `m24_stdlib/process_try_wait_kill`.
+- **Creation flags (issue #2055).** `creation_flags` adds bits to the flags `CreateProcessW` gets, beside the ones
+  `Command` sets itself. `process.CREATE_NO_WINDOW` runs a console program from a windowed one without a console window.
+  Other systems ignore the flags. Tests: `m24_stdlib/process_creation_flags_windows`.
 - **Pipes.** A write to `ChildStdin` is unbuffered and writes every byte. `read_to_string` reads to the end of the
   stream; `read_line` returns one line without its terminator (`\n`, or the `\r` of a `\r\n`), `Result.Ok(Option.None)` at the
   end, and the last line may have no terminator. A handle closes when it is dropped; dropping the `ChildStdin`
@@ -2782,7 +2817,12 @@ enum build.Profile: Copy, Clone, Eq { Dev  Release  Test  Bench  Custom }
 const build.profile: build.Profile          // the profile the program is compiled with
 const build.profile_name: str               // its name: "dev", "release", "test", "bench", or a custom name
 const build.debug: bool                     // the profile's `debug-assertions` setting
+static build.package_version: str           // `[package] version` of the program being built, "" when it has none
 ```
+
+`build.package_version` is the version of the package the build starts from, also when a dependency reads it. It is a
+static so that a library compiled once reports each program's version (`const-eval.md`, CE4a;
+`tests/m20_const/build_package_version`).
 
 `build.profile` is `Dev` for `carrot build` and `run`, `Release` with `--release`, `Test` for `carrot test`, `Bench`
 for `carrot bench`, and `Custom` for a profile the manifest declares, whose name is `build.profile_name`.
@@ -2799,6 +2839,8 @@ fn mem.swap(mut a: T, mut b: T)
 fn mem.replace(mut place: T, own value: T): T   // moves the value in; returns the old one
 fn mem.take<T: Default>(mut place: T): T        // stores T.default() in the place and returns the old value
 fn mem.drop<T>(own value: T)                    // ends the value's life at the call
+fn mem.size_of<T>(): usize                      // T.size(); also at compile time
+fn mem.align_of<T>(): usize                     // T.align()
 fn Type.size(): usize                           // the C layout of a type (also `Type.align()`)
 fn panic(msg: str): !
 fn assert(cond: bool)
@@ -2883,6 +2925,8 @@ selection. A `CPtr` does not distinguish `const`: writing through the pointer is
 whatever the parameter convention that produced the pointer. `c fn(...): R` is a typed C function pointer
 (CF1), and `union Name: C` declares a C union (CU1).
 `CString` owns its buffer, has `Drop`, and `clone` deep-copies the NUL-terminated buffer.
+`WideCString` is its UTF-16 counterpart for the Windows functions whose names end in `W`: `from(text: str)` converts and
+adds a NUL, `as_ptr(self): CPtr<u16>` is the address, and `len(self)` counts the code units without the NUL.
 
 **`CStr` is an alias, not a view type (issue #83).** `CStr` is a `std` type alias for `CPtr<CChar>`: one type
 under two names, with no length, no origin, and no conversion rules of its own. A `CPtr<T>` is a plain

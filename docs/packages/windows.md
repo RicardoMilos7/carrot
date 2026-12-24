@@ -193,6 +193,34 @@ use windows
 | `registry.RegDeleteKeyW` | `c fn RegDeleteKeyW(hKey: u64, lpSubKey: CPtr<u16>): i32` |
 | `registry.RegEnumKeyExW` | `c fn RegEnumKeyExW( hKey: u64, dwIndex: u32, lpName: CPtr<u16>, lpcchName: CPtr<u32>, lpReserved: CPtr<u32>, lpClass: CPtr<u16>, lpcchClass: CPtr<u32>, lpftLastWriteTime: CPtr<CVoid>, ): i32` |
 | `registry.RegEnumValueW` | `c fn RegEnumValueW( hKey: u64, dwIndex: u32, lpValueName: CPtr<u16>, lpcchValueName: CPtr<u32>, lpReserved: CPtr<u32>, lpType: CPtr<u32>, lpData: CPtr<u8>, lpcbData: CPtr<u32>, ): i32` |
+| `shell.SW_HIDE` | `const SW_HIDE: i32 = 0` |
+| `shell.SW_SHOWNORMAL` | `const SW_SHOWNORMAL: i32 = 1` |
+| `shell.SE_ERR_FNF` | `const SE_ERR_FNF: i32 = 2` |
+| `shell.SE_ERR_PNF` | `const SE_ERR_PNF: i32 = 3` |
+| `shell.SE_ERR_ACCESSDENIED` | `const SE_ERR_ACCESSDENIED: i32 = 5` |
+| `shell.SE_ERR_ASSOCINCOMPLETE` | `const SE_ERR_ASSOCINCOMPLETE: i32 = 27` |
+| `shell.SE_ERR_NOASSOC` | `const SE_ERR_NOASSOC: i32 = 31` |
+| `shell.SEE_MASK_NOCLOSEPROCESS` | `const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40` |
+| `shell.SEE_MASK_NOASYNC` | `const SEE_MASK_NOASYNC: u32 = 0x100` |
+| `shell.SEE_MASK_FLAG_NO_UI` | `const SEE_MASK_FLAG_NO_UI: u32 = 0x400` |
+| `shell.FO_MOVE` | `const FO_MOVE: u32 = 1` |
+| `shell.FO_COPY` | `const FO_COPY: u32 = 2` |
+| `shell.FO_DELETE` | `const FO_DELETE: u32 = 3` |
+| `shell.FO_RENAME` | `const FO_RENAME: u32 = 4` |
+| `shell.FOF_SILENT` | `const FOF_SILENT: u16 = 0x4` |
+| `shell.FOF_NOCONFIRMATION` | `const FOF_NOCONFIRMATION: u16 = 0x10` |
+| `shell.FOF_ALLOWUNDO` | `const FOF_ALLOWUNDO: u16 = 0x40` |
+| `shell.FOF_NOERRORUI` | `const FOF_NOERRORUI: u16 = 0x400` |
+| `shell.FOF_WANTNUKEWARNING` | `const FOF_WANTNUKEWARNING: u16 = 0x4000` |
+| `shell.SHFILEOPSTRUCTW` | `struct SHFILEOPSTRUCTW: C, Copy` |
+| `shell.SHELLEXECUTEINFOW` | `struct SHELLEXECUTEINFOW: C, Copy` |
+| `shell.ShellExecuteW` | `c fn ShellExecuteW( hwnd: CPtr<CVoid>, lpOperation: CPtr<u16>, lpFile: CPtr<u16>, lpParameters: CPtr<u16>, lpDirectory: CPtr<u16>, nShowCmd: i32, ): isize` |
+| `shell.ShellExecuteExW` | `c fn ShellExecuteExW(pExecInfo: CPtr<SHELLEXECUTEINFOW>): i32` |
+| `shell.SHFileOperationW` | `c fn SHFileOperationW(lpFileOp: CPtr<SHFILEOPSTRUCTW>): i32` |
+| `shell.SHParseDisplayName` | `c fn SHParseDisplayName( pszName: CPtr<u16>, pbc: CPtr<CVoid>, ppidl: CPtr<CPtr<CVoid>>, sfgaoIn: u32, psfgaoOut: CPtr<u32>, ): i32` |
+| `shell.SHOpenFolderAndSelectItems` | `c fn SHOpenFolderAndSelectItems( pidlFolder: CPtr<CVoid>, cidl: u32, apidl: CPtr<CPtr<CVoid>>, dwFlags: u32, ): i32` |
+| `shell.ILFree` | `c fn ILFree(pidl: CPtr<CVoid>)` |
+| `shell.SetCurrentProcessExplicitAppUserModelID` | `c fn SetCurrentProcessExplicitAppUserModelID(AppID: CPtr<u16>): i32` |
 | `sockets.AF_UNSPEC` | `const AF_UNSPEC: i32 = 0` |
 | `sockets.AF_INET` | `const AF_INET: i32 = 2` |
 | `sockets.AF_INET6` | `const AF_INET6: i32 = 23` |

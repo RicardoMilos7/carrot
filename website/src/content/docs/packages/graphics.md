@@ -87,6 +87,19 @@ fn main() {
 }
 ```
 
+Icon sets such as Lucide, Feather, and Heroicons paint with `currentColor`. It is the inherited `color` property,
+black unless the document sets one. Pass `color` to draw the same icon in a theme color:
+
+```carrot
+use graphics.{Rgba, render_svg_with_size}
+
+fn main() {
+    let icon = "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M12 5v14\"/></svg>"
+    let image = render_svg_with_size(icon, 24, 24, color: Rgba.rgb(43, 108, 176)).unwrap()
+    assert_eq(image.get_pixel(12, 12).unwrap(), Rgba.rgb(43, 108, 176))
+}
+```
+
 ## Compare reference images
 
 `compare_images` compares two `images.Image` values channel by channel with a tolerance from 0 to 255. The

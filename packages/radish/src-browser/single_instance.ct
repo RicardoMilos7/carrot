@@ -1,0 +1,61 @@
+//! A page has no processes or file locks to find another copy with.
+
+priv use app.{Poll, Source}
+
+/// Why a single-instance request failed. The application can still start: these
+/// say that it does not know about other copies.
+error enum InstanceError : Copy, Clone, Eq, Debug {
+    InvalidIdentifier "the application identifier is not usable as a folder name",
+    InvalidArguments "the arguments exceed 64 items or 32 KiB",
+    Storage "the per-user data directory cannot be used",
+    Network "the local connection between copies cannot be opened",
+    NotResponding "another copy is running but did not accept the arguments in time",
+}
+
+/// What a second copy of the application was started with.
+struct ForwardedLaunch : Clone, Eq, Debug {
+    arguments: List<String>,
+    directory: String,
+}
+
+/// The result of `single_instance`. A page never gets one.
+enum InstanceRole {
+    Primary(PrimaryInstance),
+    Forwarded,
+}
+
+struct PrimaryInstance {
+    priv unused: (),
+}
+
+/// Browser targets always return `InstanceError.Storage`.
+fn single_instance(
+    _app_id: str,
+    _arguments: [String],
+    timeout_ms: u64 = 3000,
+): Result<InstanceRole, InstanceError> {
+    let _ = timeout_ms
+    Result.Err(InstanceError.Storage)
+}
+
+PrimaryInstance {
+    fn take_launch(&self): Option<ForwardedLaunch> {
+        Option.None
+    }
+
+    fn launches<M>(self, wrap: Fn(ForwardedLaunch): M): any Source<M> {
+        LaunchSource<M> { wrap }
+    }
+}
+
+priv struct LaunchSource<M> {
+    // Never called: no launch arrives.
+    // lint: allow(dead_code)
+    wrap: Fn(ForwardedLaunch): M,
+}
+
+LaunchSource<M> : Source<M> {
+    fn poll(&mut self): Poll<M> {
+        Poll.Pending
+    }
+}

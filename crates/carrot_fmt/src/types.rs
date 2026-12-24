@@ -526,6 +526,6 @@ impl Fmt<'_> {
         }
         let keep_broken = trailing_comma && self.tok().nl_before;
         let close = self.close(&TokenKind::RBrace)?;
-        Ok(self.inline_braces_doc(open, elems, keep_broken, close))
+        Ok(self.inline_braces_doc(open, elems, keep_broken, true, close))
     }
 }

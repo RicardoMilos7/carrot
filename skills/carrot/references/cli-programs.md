@@ -26,6 +26,7 @@ becomes an argument according to its type and annotation:
 `choices: "a,b"`, `required`, `optional`, and `hidden: true`.
 `#[Command(name, version, about, after_help)]` goes on the struct; `-h/--help`
 and `-V/--version` (when `version` is set) are added automatically.
+`package_version: true` takes the version from `carrot.toml`.
 
 There is no alias field. For a second spelling of an option, add a hidden
 field and merge the two:

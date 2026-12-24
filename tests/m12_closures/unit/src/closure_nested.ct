@@ -13,3 +13,44 @@ test "a nested closure captures from the enclosing closure" {
     }
     assert_eq(add(4), 12)?
 }
+
+fn pick(id: i32): Fn(i32): Fn(i32): i32 {
+    |kind: i32|: Fn(i32): i32 {
+        match kind {
+            0 => |x: i32| x + id,
+            1 => |x: i32| x - id,
+            _ => {
+                let twice = |x: i32| x * id * 2
+                |x: i32| twice(x)
+            }
+        }
+    }
+}
+
+test "nested closures in different blocks capture the same variable" {
+    let made = pick(3)
+    assert_eq(made(0)(10), 13)?
+    assert_eq(made(1)(10), 7)?
+    assert_eq(made(2)(10), 60)?
+}
+
+test "a nested closure captures the enclosing closure's own variable, not the outer one it shadows" {
+    let id = 3
+    let shadowed: Fn(i32): i32 = |k: i32|: i32 {
+        let id = 100
+        let add = |x: i32| x + id
+        add(k)
+    }
+    let both: Fn(i32): i32 = |k: i32|: i32 {
+        let first = {
+            let id = 100
+            let add = |x: i32| x + id
+            add(k)
+        }
+        let second = |x: i32| x + id
+        first * 1000 + second(k)
+    }
+    assert_eq(shadowed(1), 101)?
+    assert_eq(both(1), 101004)?
+    assert_eq(id, 3)?
+}

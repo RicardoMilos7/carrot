@@ -670,7 +670,7 @@ Keymap {
 Progress {
     priv fn route(&mut self, bound: &List<(u32, KeyChord)>, last: bool, input: &Input): Option<KeymapEvent> {
         match *input {
-            Input.KeyDown(Key.Other, _) => Option.None,
+            Input.KeyDown(key, _) if key == Key.Other || key.is_modifier() => Option.None,
             Input.KeyDown(key, mods) => {
                 let stroke = KeyStroke { key: normalize_key(key), modifiers: mods }
                 self.swallow = false

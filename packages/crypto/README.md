@@ -46,12 +46,19 @@ Sha256.new() / Sha256.new224() / Sha512.new() / Sha512.new384() / Sha3.new256() 
 hasher.update(data: [u8])        hasher.finish(): List<u8>        hasher.block_len()      hasher.output_len()
 
 enum HashAlg { Md5, Sha1, Sha224, Sha256, Sha384, Sha512, Sha3_224, Sha3_256, Sha3_384, Sha3_512 }
+blake3(data): List<u8>                      blake3_xof(data, out_len): List<u8>
+blake3_keyed(key32, data): Result<List<u8>, CryptoError>
+blake3_derive_key(context, material, out_len): List<u8>
+Blake3.new() / Blake3.keyed(key32)? / Blake3.derive_key(context)   .update(data)   .finish()   .finish_xof(out_len)
+
 alg.digest(data)    alg.block_len()    alg.output_len()    alg.name()
 ```
 
 `md5` and `sha1` are **broken for collision resistance**. They are here for old protocols and formats (Git, legacy
 HMAC-SHA1) and are named so in the code; do not use them to fingerprint input an attacker controls. A hasher must not
-be used after `finish`.
+be used after `finish`, except `Blake3`, which can be read and then updated again.
+
+`blake3` has no known weakness and is the fastest hash here without SHA-256 instructions, so it suits file fingerprints and content addresses. It is not a password hash.
 
 ### MACs and key derivation
 
@@ -158,6 +165,7 @@ Measured on one machine (WSL on an ordinary x86-64 desktop; yours will differ), 
 | --- | --- |
 | SHA-256, portable code | about 180 MB/s |
 | SHA-256 with the CPU's instructions (Windows, Ryzen 7 5800X3D) | about 1,850 MB/s |
+| BLAKE3 (Windows, one thread, portable code) | about 300 MB/s |
 | SHA-512 of 1 MB | 14 ms |
 | HMAC-SHA-256 of 1 KB messages | about 140 MB/s |
 | ChaCha20-Poly1305 of 1 KB messages | about 150 MB/s |

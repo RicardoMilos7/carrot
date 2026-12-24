@@ -49,11 +49,12 @@ pub(crate) fn whole(text: &str, span: Span) -> String {
     between(text, span.lo, span.hi)
 }
 
-/// `const NAME: Type = value`, with the value left out when it is long or spans lines.
+/// `const NAME: Type = value`, with the value left out when it is long, spans lines, or calls one of the compiler's
+/// internal functions (`__x`, DC7).
 pub(crate) fn const_head(text: &str, c: &ConstDecl) -> String {
     let head = between(text, c.span.lo, c.value.span.lo);
     let value = collapse(slice(text, c.value.span));
-    if value.len() <= 60 && !slice(text, c.value.span).contains('\n') {
+    if value.len() <= 60 && !value.starts_with("__") && !slice(text, c.value.span).contains('\n') {
         format!("{head} {value}")
     } else {
         head.trim_end().trim_end_matches('=').trim_end().to_string()
@@ -182,6 +183,11 @@ mod tests {
         assert_eq!(whole(src, a.span), "type Pair<T> = (T, T)");
         let Item::Const(c) = &ast.items[3] else { panic!() };
         assert_eq!(const_head(src, c), "const N: i32 = 10");
+
+        let src = "static version: str = __package_version()\n";
+        let ast = parse(src);
+        let Item::Const(c) = &ast.items[0] else { panic!() };
+        assert_eq!(const_head(src, c), "static version: str");
     }
 
     #[test]

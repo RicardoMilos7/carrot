@@ -1,0 +1,56 @@
+//@ run
+//> runs true
+//> killed true
+//> killed again true
+//> codes Some(7) Some(7) Some(7)
+//> second wait is an error true
+//> kill after the end true
+
+// `Child.try_wait` never blocks and can be repeated, `Child.kill` ends the child, and `wait` still gives the status
+// that `try_wait` read (issue #2055).
+
+use std.process.{Child, Command}
+use std.target.{Os, os}
+
+fn shell(unix: str, windows: str): Command {
+    let mut c = Command.new(if os == Os.Windows { "cmd" } else { "sh" })
+    c.arg(if os == Os.Windows { "/c" } else { "-c" })
+    c.arg(if os == Os.Windows { windows } else { unix })
+    c
+}
+
+fn wait_for_end(child: &mut Child) {
+    while child.try_wait().unwrap().is_none() {
+        sleep(Duration.from_millis(5))
+    }
+}
+
+fn main() {
+    let mut slow = Command.new(if os == Os.Windows { "ping" } else { "sleep" })
+    if os == Os.Windows {
+        slow.arg("-n")
+    }
+    slow.arg("60")
+    if os == Os.Windows {
+        slow.arg("127.0.0.1")
+    }
+    slow.stdout(Stdio.Null)
+    let mut child = slow.spawn().unwrap()
+    println("runs {}", child.try_wait().unwrap().is_none())
+    child.kill().unwrap()
+    let status = child.wait().unwrap()
+    println(
+        "killed {}",
+        if os == Os.Windows { status.code() == Option.Some(1) } else { status.signal() == Option.Some(9) },
+    )
+    println("killed again {}", child.kill().is_ok())
+
+    let mut quick = shell("exit 7", "exit 7").spawn().unwrap()
+    wait_for_end(&mut quick)
+    let first = quick.try_wait().unwrap().unwrap()
+    let waited = quick.wait().unwrap()
+    let after = quick.try_wait().unwrap().unwrap()
+    println("codes {:?} {:?} {:?}", first.code(), waited.code(), after.code())
+    println("second wait is an error {}", quick.wait().is_err())
+    println("kill after the end {}", quick.kill().is_ok())
+}

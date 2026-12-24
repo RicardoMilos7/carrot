@@ -69,10 +69,11 @@ to the automatic arguments (ARG9) unless the command declares them itself.
 
 ## ARG4. Commands and the check of a definition
 
-`#[Command(name, version, about, after_help, hidden, subcommand_required)]` on a `struct`, subcommand `enum`, or
+`#[Command(name, version, about, after_help, hidden, subcommand_required, package_version)]` on a `struct`, subcommand `enum`, or
 subcommand `enum` variant sets the command-level options. Without `name`, the command is named after the struct, enum,
 or variant in kebab case. `hidden: true` leaves a subcommand out of help and completions without disabling it;
 `subcommand_required: true` makes a command without a subcommand a usage error (`MissingSubcommand`).
+`package_version: true` takes the version from the program's manifest (ARG9).
 
 Definition errors are checked at compile time by annotations (`E0214` for an unknown annotation field, `E0237` for
 conflicting annotations) and by `const assert` in `derive Args` (`E0226`):
@@ -164,6 +165,12 @@ argument with a default is present. A `required` argument that has an environmen
 Every command has `-h`/`--help`, and `-V`/`--version` when it has a version (`.version(text)`); a subcommand gets
 `--version` only when it has its own version. A command that declares an argument with the long name `help` or `version`
 or the short name `h` or `V` keeps its own, and the automatic one for that name is dropped.
+
+`#[Command(package_version: true)]` gives a command the version of the program being built (issue #2048):
+`build.package_version`, the `[package] version` of the manifest the build starts from, never the version of `args` or of
+the library that declares the command. It is opt-in, so a command that says nothing still has no `--version`. A `version`
+in the same annotation wins, and a program without a version in its manifest (a single file, for example) gets no
+`--version`. Test: `m20_const/build_package_version`.
 
 `try_parse` never exits and never prints. `--help` and `--version` are returned as an `ArgsError` of kind `Help` or
 `Version` (`e.is_info()` is true, `e.exit_code()` is 0), and `e.message` is the text to print: the help of the command

@@ -1,1 +1,6 @@
-missing field 'backup'
+name=edge servers=2 note=é
+protocol=Both 80 443
+backup=none
+weights=1
+a=1
+first=a.example 80 false 0.25

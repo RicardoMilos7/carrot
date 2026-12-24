@@ -62,6 +62,32 @@ fn main() {
 Assigning to an immutable static is `E0005`, as assigning to an immutable variable is. Moving a value that is not `Copy`
 out of a static is `E0101`: a static is never emptied, so its value must be copied or borrowed.
 
+## Shared counters and flags
+
+An immutable `static` may hold the atomics of `std.atomic`. Their operations work through a shared view, so any function
+or task can change the value, with no `unsafe`:
+
+```carrot
+use std.atomic.AtomicUsize
+
+static REQUESTS: AtomicUsize = AtomicUsize.new(0)
+
+fn handle() {
+    let _ = REQUESTS.fetch_add(1)
+}
+
+fn main() {
+    task.scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| handle())
+        }
+    })
+    println("{REQUESTS.load()} requests")
+}
+```
+
+An atomic may also be a field of a struct, or an element of a tuple or an array, that a static holds.
+
 ## Mutable statics
 
 A `static mut` can be read and written, but only inside an `unsafe` block or an `unsafe` function. Outside one, the
@@ -102,9 +128,8 @@ that write it at once race, and keeping them from doing so is your job inside th
 - **Statics are module items.** A `static` declared inside a function body is `E0302`.
 - **Compile-time code cannot read a static.** A `const` initializer that names one is `E0220` and
   `E0224`, and a static cannot give an array length, which is `E0251`.
-- **Atomics and `Mutex` cannot be statics yet.** They cannot be built at compile time, so
-  `static COUNT: AtomicI64 = ...` is `E0221`. Pass a counter to the tasks that share it instead, as a `Shared<T>` or an
-  atomic value they receive.
+- **`Mutex` and `RwLock` cannot be statics yet.** `static LOG: Mutex<...> = ...` is `E0221`. Pass the lock to the tasks
+  that share it instead, in a `Shared<T>`.
 - **`carrot test --interpret` skips tests that use a static.** The interpreter does not model them.
 
 | Code | Meaning |

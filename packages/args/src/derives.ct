@@ -13,6 +13,9 @@ use errors.ArgsError
 /// }
 /// assert_eq(Cli.command().name.as_str(), "tool")
 /// ```
+///
+/// `package_version: true` takes the version from `[package] version` in the program's `carrot.toml`, so it is
+/// written once. A `version` in the annotation wins, and a program without a version has no `--version`.
 annotation Command on struct, enum, variant {
     name: Option<str> = Option.None,
     version: Option<str> = Option.None,
@@ -20,6 +23,7 @@ annotation Command on struct, enum, variant {
     after_help: Option<str> = Option.None,
     hidden: bool = false,
     subcommand_required: bool = false,
+    package_version: bool = false,
 }
 
 /// Option or flag configuration on a struct field.

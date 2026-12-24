@@ -49,6 +49,32 @@ fn drop<T>(value: T) {
     let _ = value
 }
 
+/// The bytes one value of type `T` takes, padding included: the same as `T.size()`. It works at compile time, so a
+/// `const` can pin a layout.
+///
+/// ```
+/// struct Node {
+///     id: u32,
+///     parent: u32,
+///     size: u64,
+/// }
+/// const NODE_FITS: bool = size_of<Node>() == 16
+/// assert(NODE_FITS)
+/// assert_eq(size_of<u8>(), 1)
+/// ```
+fn size_of<T>(): usize {
+    T.size()
+}
+
+/// The alignment of type `T` in bytes: the same as `T.align()`.
+///
+/// ```
+/// assert_eq(align_of<u32>(), 4)
+/// ```
+fn align_of<T>(): usize {
+    T.align()
+}
+
 /// A value that drop glue never drops: whoever holds one decides what becomes of the value inside, by reading it out
 /// with `__read` or dropping it by hand.
 ///

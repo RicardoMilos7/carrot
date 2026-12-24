@@ -298,7 +298,7 @@ The codes that matter are:
 | `NotADirectory` | `ENOTDIR` | `ERROR_DIRECTORY` |
 | `DirectoryNotEmpty` | `ENOTEMPTY` (39 on Linux, 66 on macOS) | `ERROR_DIR_NOT_EMPTY` |
 | `InvalidInput` | `EINVAL`, `ENAMETOOLONG`, `ELOOP` | `ERROR_INVALID_PARAMETER`, `ERROR_INVALID_NAME`, `ERROR_FILENAME_EXCED_RANGE` |
-| `InvalidData` | `EILSEQ`, `ENOEXEC` | `ERROR_INVALID_DATA`, `ERROR_CRC` |
+| `InvalidData` | `EILSEQ`, `ENOEXEC` | `ERROR_INVALID_DATA`, `ERROR_CRC`, `ERROR_NO_UNICODE_TRANSLATION` |
 | `UnexpectedEof` | none | `ERROR_HANDLE_EOF` |
 | `Interrupted` | `EINTR` | `ERROR_OPERATION_ABORTED` |
 | `BrokenPipe` | `EPIPE` | `ERROR_BROKEN_PIPE`, `ERROR_NO_DATA` |

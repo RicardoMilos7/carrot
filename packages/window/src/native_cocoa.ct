@@ -134,6 +134,7 @@ use native_cocoa_desktop.{
 }
 use native_cocoa_dialogs.{cw_cocoa_base_filters_valid, cw_cocoa_cancel_dialogs, cw_cocoa_dialog}
 use native_cocoa_gamepad.{
+    CW_COCOA_PADS,
     cw_cocoa_base_pad_normal,
     cw_cocoa_gamepads_close,
     cw_cocoa_gamepads_open,
@@ -2274,6 +2275,60 @@ priv fn cocoa_present(
         cw_cocoa_void((*host).view, "displayIfNeeded")
         cw_cocoa_void(pool, "drain")
         1
+    }
+}
+
+/// Dialog, tray, theme, and drag callbacks queue events without an `NSEvent`, and gamepads are sampled, so one wait
+/// never lasts longer than this.
+const CW_COCOA_WAIT_MS: i32 = 50
+const CW_COCOA_PAD_WAIT_MS: i32 = 16
+
+priv fn cocoa_wait(loop_ptr: CPtr<CVoid>, timeout_ms: i32): i32 {
+    unsafe {
+        let lp = loop_ptr as CPtr<CwCocoaLoop>
+        if lp.is_null() || cw_cocoa_main() == 0 {
+            let _ = cw_fail_str("Invalid AppKit event wait")
+            return -1
+        }
+        if (*lp).count != 0 || (*lp).failed != 0 {
+            return 1
+        }
+        if timeout_ms <= 0 {
+            return 0
+        }
+        let mut limit = timeout_ms.min(CW_COCOA_WAIT_MS)
+        let pads = (*lp).gamepads
+        if !pads.is_null() {
+            for i in 0..CW_COCOA_PADS {
+                if !(*pads).slots[i].controller.is_null() {
+                    limit = limit.min(CW_COCOA_PAD_WAIT_MS)
+                }
+            }
+        }
+        let pool = cw_cocoa_pool()
+        let send = (*cw_cocoa_rt()).send
+        let from_now = send as c fn(CPtr<CVoid>, CPtr<CVoid>, f64): CPtr<CVoid>
+        let until = from_now(
+            cw_cocoa_get_class("NSDate"),
+            cw_cocoa_sel("dateWithTimeIntervalSinceNow:"),
+            limit as f64 / 1000.0,
+        )
+        let next = send as c fn(CPtr<CVoid>, CPtr<CVoid>, usize, CPtr<CVoid>, CPtr<CVoid>, u8): CPtr<CVoid>
+        // The event stays queued: cocoa_poll takes and dispatches it.
+        let event = next(
+            (*lp).app,
+            cw_cocoa_sel("nextEventMatchingMask:untilDate:inMode:dequeue:"),
+            usize.MAX,
+            until,
+            (*cw_cocoa_rt()).run_mode,
+            0,
+        )
+        cw_cocoa_void(pool, "drain")
+        if !event.is_null() || (*lp).count != 0 {
+            1
+        } else {
+            0
+        }
     }
 }
 

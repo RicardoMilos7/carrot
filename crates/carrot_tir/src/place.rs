@@ -211,6 +211,23 @@ pub fn place_mentions(e: &Expr, out: &mut Vec<Place>) {
     }
 }
 
+/// The places a `mut` argument borrows for the call (EX1): its place, and every place mentioned while computing it
+/// except the reads inside an integer index. The index is evaluated before the call and only its value is kept, so
+/// `lists[i].push(i)` borrows `lists`, not `i`. A key of any other type may be borrowed itself and stays in.
+pub fn borrowed_mentions(e: &Expr, out: &mut Vec<Place>) {
+    use ExprKind as K;
+    let base = match &e.kind {
+        K::Ref { place, .. } => return borrowed_mentions(place, out),
+        K::Index(base, index) if matches!(index.ty, Ty::Int(_)) => base,
+        K::Field(base, _) | K::Deref(base) | K::PtrDeref(base) | K::DerefRef(base) => base,
+        _ => return place_mentions(e, out),
+    };
+    match tir_place(e) {
+        Some((root, path, _)) => out.push((root, path)),
+        None => borrowed_mentions(base, out),
+    }
+}
+
 pub fn place_mentions_block(b: &Block, out: &mut Vec<Place>) {
     for s in &b.stmts {
         match s {
@@ -409,6 +426,19 @@ mod tests {
         let mut out = Vec::new();
         place_mentions(&call(vec![arg, indexed]), &mut out);
         assert_eq!(out, vec![(LocalId(0), vec![1]), (LocalId(1), vec![]), (LocalId(2), vec![])]);
+    }
+
+    #[test]
+    fn borrowed_mentions_leave_out_an_integer_index() {
+        let by_int = index(local(1, array(i32_())), local(2, i32_()));
+        let mut out = Vec::new();
+        borrowed_mentions(&by_int, &mut out);
+        assert_eq!(out, vec![(LocalId(1), vec![])]);
+
+        let by_text = index(local(1, array(i32_())), local(2, Ty::Str));
+        let mut out = Vec::new();
+        borrowed_mentions(&by_text, &mut out);
+        assert_eq!(out, vec![(LocalId(1), vec![]), (LocalId(2), vec![])]);
     }
 
     #[test]

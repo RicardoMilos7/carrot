@@ -532,6 +532,15 @@ priv fn parse_color(text: str): Option<Rgba> {
     }
 }
 
+/// A color in the place of an element whose `color` property is `current`.
+priv fn named_color(text: str, current: Rgba): Option<Rgba> {
+    if text.trim().to_lowercase().as_str() == "currentcolor" {
+        Option.Some(current)
+    } else {
+        parse_color(text)
+    }
+}
+
 priv fn is_paint_none(spec: str): bool {
     spec.trim().to_lowercase().as_str() == "none"
 }
@@ -685,6 +694,8 @@ priv fn parse_transform(text: str): Result<Transform, GraphicsError> {
 // ----- style and gradient resolution -----------------------------------------------------------------------
 
 priv struct SvgStyle : Clone {
+    // What `currentColor` means here: the inherited `color` property.
+    color: Rgba,
     fill: String,
     stroke: String,
     fill_opacity: f64,
@@ -704,8 +715,9 @@ priv struct SvgStyle : Clone {
     fill_rule: FillRule,
 }
 
-priv fn default_style(): SvgStyle {
+priv fn default_style(color: Rgba): SvgStyle {
     SvgStyle {
+        color,
         fill: "black".to_string(),
         stroke: "none".to_string(),
         fill_opacity: 1.0,
@@ -729,7 +741,9 @@ priv fn default_style(): SvgStyle {
 priv fn apply_property(style: &mut SvgStyle, name: str, value: str) {
     let n = name.trim()
     let v = value.trim()
-    if n == "fill" {
+    if n == "color" {
+        style.color = named_color(v, style.color) orelse style.color
+    } else if n == "fill" {
         style.fill = v.to_lowercase()
     } else if n == "stroke" {
         style.stroke = v.to_lowercase()
@@ -810,6 +824,8 @@ priv struct CssRule : Clone {
 priv struct SvgRenderContext {
     ids: List<xml.Element>,
     rules: List<CssRule>,
+    // The `color` of the root element, for content that is resolved without its ancestors.
+    color: Rgba,
     allow_raster_images: bool,
 }
 
@@ -836,6 +852,7 @@ priv fn parse_declarations(text: str): List<CssDecl> {
 
 priv fn apply_presentation_attrs(style: &mut SvgStyle, el: &xml.Element) {
     let props = [
+        "color",
         "fill",
         "stroke",
         "fill-opacity",
@@ -1224,8 +1241,13 @@ priv fn stop_list(el: &xml.Element, rctx: &SvgRenderContext): List<GradientStop>
                     Option.Some(v) => parse_ratio(v.as_str(), 0.0).clamp(0.0, 1.0),
                     Option.None => 0.0,
                 }
+                let mut style = default_style(rctx.color)
+                for source in [&current, &child] {
+                    apply_presentation_attrs(&mut style, source)
+                    apply_inline_style(&mut style, source)
+                }
                 let mut color = match child.attr("stop-color") {
-                    Option.Some(v) => match parse_color(v.as_str()) {
+                    Option.Some(v) => match named_color(v.as_str(), style.color) {
                         Option.Some(c) => c,
                         Option.None => Rgba.rgb(0, 0, 0),
                     }
@@ -1443,7 +1465,7 @@ priv fn pattern_from_def(
         Transform.scale(sx, sy).mul(&Transform.translate(-x, -y))
     }
     let mut tile = Canvas.new(tw, th)?
-    let mut pstyle = default_style()
+    let mut pstyle = default_style(rctx.color)
     pstyle.fill = "black".to_string()
     apply_presentation_attrs(&mut pstyle, el)
     apply_inline_style(&mut pstyle, el)
@@ -1465,6 +1487,7 @@ priv fn pattern_from_def(
 
 priv fn resolve_paint(
     spec: str,
+    current: Rgba,
     opacity: f64,
     bounds: &Rect,
     rctx: &SvgRenderContext,
@@ -1500,7 +1523,7 @@ priv fn resolve_paint(
             }
             Option.None => Result.Ok(Option.None),
         }
-        Option.None => match parse_color(spec) {
+        Option.None => match named_color(spec, current) {
             Option.Some(c) => {
                 let alpha = color_byte((c.a as f64) * opacity.clamp(0.0, 1.0))
                 Result.Ok(Option.Some(Paint.Solid(Rgba.new(c.r, c.g, c.b, alpha))))
@@ -1656,12 +1679,21 @@ priv fn render_path_with_style(
     }
     ctx.save()
     ctx.set_transform(&local)
-    let fill = resolve_paint(style.fill.as_str(), style.fill_opacity, &bounds, rctx, out_w, out_h, depth)?
+    let fill = resolve_paint(style.fill.as_str(), style.color, style.fill_opacity, &bounds, rctx, out_w, out_h, depth)?
     match fill {
         Option.Some(paint) => ctx.fill_with(path, &paint, style.fill_rule, BlendMode.SourceOver),
         Option.None => {}
     }
-    let stroke_paint = resolve_paint(style.stroke.as_str(), style.stroke_opacity, &bounds, rctx, out_w, out_h, depth)?
+    let stroke_paint = resolve_paint(
+        style.stroke.as_str(),
+        style.color,
+        style.stroke_opacity,
+        &bounds,
+        rctx,
+        out_w,
+        out_h,
+        depth,
+    )?
     match stroke_paint {
         Option.Some(paint) => {
             let mut stroke = Stroke
@@ -1987,7 +2019,7 @@ priv fn make_mask_canvas(
         }
         Option.None => {}
     }
-    let mut mstyle = default_style()
+    let mut mstyle = default_style(rctx.color)
     mstyle.fill = "black".to_string()
     apply_presentation_attrs(&mut mstyle, &mask_el)
     apply_css_rules(&mut mstyle, &mask_el, ancestors, &rctx.rules)
@@ -2353,6 +2385,7 @@ priv fn render_svg_internal(
     explicit_w: Option<u32>,
     explicit_h: Option<u32>,
     allow_raster_images: bool,
+    color: Rgba,
 ): Result<Image, GraphicsError> {
     let doc = match xml.parse(text) {
         Result.Ok(d) => d,
@@ -2368,13 +2401,19 @@ priv fn render_svg_internal(
     collect_ids(&root, &mut ids)
     let mut css = String.new()
     collect_css(&root, &mut css)
-    let rctx = SvgRenderContext { ids, rules: parse_css_rules(css.as_str()), allow_raster_images }
+    let rules = parse_css_rules(css.as_str())
     let base = view_box_transform(&size)
     let empty_anc = List<xml.Element>.new()
+    let start = default_style(color)
+    let mut root_style = start.clone()
+    apply_presentation_attrs(&mut root_style, &root)
+    apply_css_rules(&mut root_style, &root, &empty_anc, &rules)
+    apply_inline_style(&mut root_style, &root)
+    let rctx = SvgRenderContext { ids, rules, color: root_style.color, allow_raster_images }
     render_element(
         &mut canvas,
         &root,
-        &default_style(),
+        &start,
         base,
         &empty_anc,
         &rctx,
@@ -2394,7 +2433,8 @@ priv fn render_svg_internal(
 /// with tag, class, id, and descendant selectors support `fill`, `stroke`, `fill-opacity`, `stroke-opacity`,
 /// `opacity` (group compositing), `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`,
 /// `stroke-dasharray`, `stroke-dashoffset`, `fill-rule`, `font-size`, `text-anchor`, `transform`, `clip-path`,
-/// `mask`, and `display`. `preserveAspectRatio` supports `none`, all alignments, `meet`, and `slice`. Unknown
+/// `mask`, `color`, and `display`. `currentColor` is the inherited `color`, which starts as the `color` argument, so
+/// one icon can be drawn in any theme color. `preserveAspectRatio` supports `none`, all alignments, `meet`, and `slice`. Unknown
 /// elements are ignored.
 ///
 /// ```
@@ -2403,12 +2443,17 @@ priv fn render_svg_internal(
 /// let image = graphics.render_svg(svg).unwrap()
 /// assert_eq(image.width(), 8)
 /// assert_eq(image.get_pixel(4, 4).unwrap(), graphics.Rgba.rgb(255, 0, 0))
+///
+/// let icon = "<svg width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"currentColor\"/></svg>"
+/// let blue = graphics.Rgba.rgb(0, 0, 255)
+/// assert_eq(graphics.render_svg(icon, color: blue).unwrap().get_pixel(4, 4).unwrap(), blue)
 /// ```
-fn render_svg(text: str): Result<Image, GraphicsError> {
-    render_svg_internal(text, Option.None, Option.None, true)
+fn render_svg(text: str, color: Rgba = Rgba.rgb(0, 0, 0)): Result<Image, GraphicsError> {
+    render_svg_internal(text, Option.None, Option.None, true, color)
 }
 
-/// Parses and renders an SVG document into an image of exactly `width` by `height` pixels.
+/// Parses and renders an SVG document into an image of exactly `width` by `height` pixels. `color` is what
+/// `currentColor` means where the document sets no `color` of its own.
 ///
 /// ```
 /// # use graphics
@@ -2417,16 +2462,22 @@ fn render_svg(text: str): Result<Image, GraphicsError> {
 /// assert_eq(image.width(), 20)
 /// assert_eq(image.height(), 20)
 /// ```
-fn render_svg_with_size(text: str, width: u32, height: u32): Result<Image, GraphicsError> {
+fn render_svg_with_size(
+    text: str,
+    width: u32,
+    height: u32,
+    color: Rgba = Rgba.rgb(0, 0, 0),
+): Result<Image, GraphicsError> {
     if width == 0 || height == 0 {
         return Result.Err(GraphicsError.InvalidCanvas("SVG output size must be non-zero".to_string()))
     }
-    render_svg_internal(text, Option.Some(width), Option.Some(height), true)
+    render_svg_internal(text, Option.Some(width), Option.Some(height), true, color)
 }
 
 /// Render a self-contained SVG at an explicit pixel size. Document geometry,
 /// gradients and internal references work normally; raster image references
 /// are rejected rather than reading another file or decoding an embedded image.
+/// `color` is what `currentColor` means where the document sets no `color`.
 ///
 /// ```
 /// # use graphics
@@ -2434,9 +2485,14 @@ fn render_svg_with_size(text: str, width: u32, height: u32): Result<Image, Graph
 /// let icon = graphics.render_svg_standalone_with_size(source, 16, 16).unwrap()
 /// assert_eq(icon.width(), 16)
 /// ```
-fn render_svg_standalone_with_size(text: str, width: u32, height: u32): Result<Image, GraphicsError> {
+fn render_svg_standalone_with_size(
+    text: str,
+    width: u32,
+    height: u32,
+    color: Rgba = Rgba.rgb(0, 0, 0),
+): Result<Image, GraphicsError> {
     if width == 0 || height == 0 {
         return Result.Err(GraphicsError.InvalidCanvas("SVG output size must be non-zero".to_string()))
     }
-    render_svg_internal(text, Option.Some(width), Option.Some(height), false)
+    render_svg_internal(text, Option.Some(width), Option.Some(height), false, color)
 }

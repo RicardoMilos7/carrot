@@ -8,6 +8,7 @@ use anyerror.Error
 use fmt.{Debug, Display, Formatter}
 use mem.take
 use slice.bytes_ascii_prefix
+use text.chars
 use unicode.to_char
 
 /// What went wrong while decoding.
@@ -159,6 +160,54 @@ fn str.to_utf8(self): List<u8> {
 /// ```
 fn String.to_utf8(&self): List<u8> {
     self.as_bytes().to_list()
+}
+
+/// The UTF-16 code units of `text`, without a terminator: one per character up to U+FFFF and a surrogate pair for the
+/// others. Windows' wide functions take this form (`WideCString` adds the terminator).
+///
+/// ```
+/// assert_eq(to_utf16("é")[0], 233)
+/// assert_eq(to_utf16("🥕").len(), 2)
+/// ```
+fn to_utf16(text: str): List<u16> {
+    let mut out = List<u16>.with_capacity(text.len())
+    for c in text.chars() {
+        let code = c as u32
+        if code < 0x10000 {
+            out.push(code as u16)
+        } else {
+            let rest = code - 0x10000
+            out.push((0xD800 + (rest >> 10)) as u16)
+            out.push((0xDC00 + (rest & 0x3FF)) as u16)
+        }
+    }
+    out
+}
+
+/// The text that UTF-16 `units` spell, or `None` when a surrogate has no partner: it has no UTF-8 form.
+///
+/// ```
+/// assert_eq(from_utf16(to_utf16("é🥕").as_slice()), Option.Some(String.from("é🥕")))
+/// let unpaired: [u16; 1] = [0xD800]
+/// assert_eq(from_utf16(unpaired[0..1]), Option.None)
+/// ```
+fn from_utf16(units: [u16]): Option<String> {
+    let mut out = String.with_capacity(units.len())
+    let mut i: usize = 0
+    while i < units.len() {
+        let unit = units[i] as u32
+        i = i + 1
+        let mut code = unit
+        if unit >= 0xD800 && unit < 0xE000 {
+            if unit >= 0xDC00 || i == units.len() || (units[i] as u32) < 0xDC00 || units[i] as u32 >= 0xE000 {
+                return Option.None
+            }
+            code = 0x10000 + ((unit - 0xD800) << 10) + (units[i] as u32 - 0xDC00)
+            i = i + 1
+        }
+        out.push(code.to_char()?)
+    }
+    Option.Some(out)
 }
 
 /// The text the bytes spell, or `InvalidUtf8` with the offset of the first byte that is not valid UTF-8 (a bad
@@ -3128,4 +3177,18 @@ test "percent decoding" {
         assert_eq(percent_decode_str(percent_encode(text, set).as_str()), Result.Ok(String.from(text)))?
     }
     assert_eq(form_decode(form_encode(text).as_str()), Result.Ok(String.from(text)))?
+}
+
+test "UTF-16 round trips, and an unpaired surrogate has no text" {
+    for text in ["", "plain", "größe", "植木", "🥕a🥕", "\u{FFFF}\u{10000}\u{10FFFF}"] {
+        assert_eq(from_utf16(to_utf16(text).as_slice()), Option.Some(text.to_string()))?
+    }
+    let carrot: [u16; 2] = [0xD83E, 0xDD55]
+    assert_eq(to_utf16("🥕"), carrot.to_list())?
+    let cut: [u16; 2] = [0x61, 0xD83E]
+    let alone: [u16; 2] = [0xD83E, 0x61]
+    let swapped: [u16; 2] = [0xDD55, 0xD83E]
+    for units in [cut, alone, swapped] {
+        assert_eq(from_utf16(units[0..2]), Option.None)?
+    }
 }

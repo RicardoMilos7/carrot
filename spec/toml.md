@@ -194,12 +194,10 @@ The reader works on the `Value` tree that `parse` returns. It is strict about ty
 - Bytes are an array whose elements are integers from 0 to 255.
 - An enum is a string (a unit variant) or a table with exactly one key, which names the variant; `{ Rect = [1.5, 2.5] }`
   is the variant `Rect` with two payload values. Any other form is `expected a variant: a string or a table with one key`.
-- An `Option` reads a present value as `Option.Some`. An absent key is not a value at all: a derived struct reports
-  `missing field` for it (SER6). A hand-written reader may treat an absent key as `Option.None`. This is the one place
-  where the TOML form of `Option.None` (its omission, TOML14) and the framework's rule for an absent field disagree, so the
-  case is pinned by `tests/toml/write/sample.expected` (the second sample has no `backup`, and reading it back is
-  `missing field 'backup'`) and by `tests/toml/config/missing_option`, and is an open decision for the framework, not
-  for TOML.
+- An `Option` reads a present value as `Option.Some`. A derived struct reads an absent key as `Option.None` when the field
+  is written `Option<T>` (SER6, issue #2054), so what the writer omits (TOML14) reads back as it was. Every other absent
+  field is `missing field`. Pinned by `tests/toml/write/sample.expected` (the second sample has no `backup`) and by
+  `tests/toml/config/missing_option`.
 
 A mismatch is `expected <what>, found <what>` (for example `expected a string, found an integer`), reported at the
 line and column of the value (TOML16), with the path of the value added by the framework (SER9).

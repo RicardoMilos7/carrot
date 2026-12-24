@@ -1,0 +1,507 @@
+//! What a desktop application asks of the system shell: open something with
+//! the user's own program, show it in the file manager, or put it in the trash.
+//!
+//! Every call talks to another program or to the disk, so it can take a
+//! moment. Run it from `Effect.perform` to keep the window responsive.
+priv use std.cstring.{CString, WideCString}
+priv use std.encoding.url_encode
+priv use std.env
+priv use std.fs
+priv use std.io.{IoError, IoErrorKind}
+priv use std.path.Path
+priv use std.process.{Command, Stdio}
+priv use std.target.{Os, os}
+priv use std.thread
+priv use std.time.{Duration, Instant, SystemTime, sleep}
+
+priv use windows.com.{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize}
+priv use windows.shell.{
+    FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION,
+    FOF_NOERRORUI,
+    FOF_SILENT,
+    FOF_WANTNUKEWARNING,
+    FO_DELETE,
+    ILFree,
+    SE_ERR_ACCESSDENIED,
+    SE_ERR_ASSOCINCOMPLETE,
+    SE_ERR_FNF,
+    SE_ERR_NOASSOC,
+    SE_ERR_PNF,
+    SHFILEOPSTRUCTW,
+    SHFileOperationW,
+    SHOpenFolderAndSelectItems,
+    SHParseDisplayName,
+    SW_SHOWNORMAL,
+    ShellExecuteW,
+}
+
+c {
+    // In native_bridge.ct, which a browser build leaves out.
+    priv fn carrot_ui_trash(path: CPtr<CChar>): i32
+}
+
+// SHFileOperationW does not accept a longer path.
+priv const WINDOWS_TRASH_LIMIT: usize = 259
+priv const URL_LIMIT: usize = 8192
+// How long a launcher that is still running is watched for a failure.
+priv const LAUNCH_WAIT_MS: u64 = 1500
+
+/// Why the system shell did not do what was asked.
+error enum ShellError : Copy, Clone, Eq, Debug {
+    InvalidTarget "the path or address is empty, malformed or not allowed here",
+    NotFound "the file or folder does not exist",
+    NoHandler "no program is set up to open this",
+    PermissionDenied "the system refused access",
+    Cancelled "the user cancelled the request",
+    Unsupported "this desktop has no such service",
+    Failed "the system shell reported a failure",
+}
+
+priv fn shell_error(reason: &IoError): ShellError {
+    match reason.kind() {
+        IoErrorKind.NotFound => ShellError.NotFound,
+        IoErrorKind.PermissionDenied => ShellError.PermissionDenied,
+        IoErrorKind.InvalidInput => ShellError.InvalidTarget,
+        _ => ShellError.Failed,
+    }
+}
+
+// An absolute path, so the program that receives it cannot read it as an
+// option and does not depend on this process's directory.
+priv fn absolute_target(path: str): Result<String, ShellError> {
+    if path.is_empty() || path.contains("\0") {
+        return Result.Err(ShellError.InvalidTarget)
+    }
+    let given = Path.new(path)
+    let full = if given.is_absolute() {
+        given
+    } else {
+        let here = env.current_dir().map_err(|_| ShellError.Failed)?
+        Path.new(here.as_str()).join(path)
+    }
+    // `..` after a symbolic link means something else on Unix, so only Windows,
+    // which resolves it in the text itself, gets a shorter path.
+    if os == Os.Windows {
+        return Result.Ok(full.normalize().as_str().to_string())
+    }
+    Result.Ok(full.as_str().to_string())
+}
+
+priv fn existing_target(path: str): Result<String, ShellError> {
+    let full = absolute_target(path)?
+    if let Result.Err(reason) = fs.metadata(full.as_str()) {
+        return Result.Err(shell_error(&reason))
+    }
+    Result.Ok(full)
+}
+
+priv fn url_ok(url: str): bool {
+    if url.len() > URL_LIMIT || url.chars().any(|c| c <= ' ' || c == '\u{7f}' || c == '"' || c == '\\') {
+        return false
+    }
+    let at = url.find(':') orelse return false
+    let scheme = url[0..at]
+    // One letter is a Windows drive. A `file:` address would open a local
+    // program, so paths go through open_path, where that is explicit.
+    scheme.len() > 1
+        && url.len() > at + 1
+        && scheme.chars().next().unwrap().is_ascii_alphabetic()
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+        && !["file", "javascript", "data", "vbscript"].contains(&scheme.to_lowercase().as_str())
+}
+
+// The shell's COM objects need an apartment on the calling thread. One that
+// already has another kind keeps it.
+priv fn with_apartment<R, F: FnOnce(): R>(call: F): R {
+    let started = unsafe { CoInitializeEx(CPtr.null(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
+    let result = call()
+    if started >= 0 {
+        unsafe { CoUninitialize() }
+    }
+    result
+}
+
+priv fn windows_open(target: str): Result<(), ShellError> {
+    let wide = WideCString.from(target)
+    let code = with_apartment(|| unsafe {
+        ShellExecuteW(CPtr.null(), CPtr.null(), wide.as_ptr(), CPtr.null(), CPtr.null(), SW_SHOWNORMAL)
+    })
+    if code > 32 {
+        return Result.Ok(())
+    }
+    let code = code as i32
+    Result.Err(
+        if code == SE_ERR_FNF || code == SE_ERR_PNF {
+            ShellError.NotFound
+        } else if code == SE_ERR_ACCESSDENIED {
+            ShellError.PermissionDenied
+        } else if code == SE_ERR_NOASSOC || code == SE_ERR_ASSOCINCOMPLETE {
+            ShellError.NoHandler
+        } else {
+            ShellError.Failed
+        },
+    )
+}
+
+priv fn windows_reveal(target: str): Result<(), ShellError> {
+    let wide = WideCString.from(target)
+    let done = with_apartment(|| unsafe {
+        let mut item: CPtr<CVoid> = CPtr.null()
+        if SHParseDisplayName(wide.as_ptr(), CPtr.null(), (&mut item) as CPtr<CPtr<CVoid>>, 0, CPtr.null()) < 0 {
+            false
+        } else {
+            // With no children listed, the item itself is selected in its folder.
+            let result = SHOpenFolderAndSelectItems(item, 0, CPtr.null(), 0)
+            ILFree(item)
+            result >= 0
+        }
+    })
+    if done {
+        Result.Ok(())
+    } else {
+        Result.Err(ShellError.Failed)
+    }
+}
+
+priv fn windows_trash(target: str): Result<(), ShellError> {
+    // SHFileOperationW expands wildcards, and a name can't hold these anyway.
+    if target.contains("*") || target.contains("?") {
+        return Result.Err(ShellError.InvalidTarget)
+    }
+    let mut names = String.from(target)
+    names.push('\0')
+    let wide = WideCString.from(names.as_str())
+    if wide.len() - 1 > WINDOWS_TRASH_LIMIT {
+        return Result.Err(ShellError.InvalidTarget)
+    }
+    // Without the warning flag, an item the Recycle Bin can't hold is deleted
+    // for good and nothing says so.
+    let (code, aborted) = with_apartment(|| unsafe {
+        let mut request = SHFILEOPSTRUCTW {
+            hwnd: CPtr.null(),
+            wFunc: FO_DELETE,
+            pFrom: wide.as_ptr(),
+            pTo: CPtr.null(),
+            fFlags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING,
+            fAnyOperationsAborted: 0,
+            hNameMappings: CPtr.null(),
+            lpszProgressTitle: CPtr.null(),
+        }
+        let code = SHFileOperationW((&mut request) as CPtr<SHFILEOPSTRUCTW>)
+        (code, request.fAnyOperationsAborted != 0)
+    })
+    // 1223 is ERROR_CANCELLED.
+    if aborted || code == 1223 {
+        return Result.Err(ShellError.Cancelled)
+    }
+    match code {
+        0 => Result.Ok(()),
+        2 | 3 => Result.Err(ShellError.NotFound),
+        // ERROR_ACCESS_DENIED and DE_ACCESSDENIEDSRC.
+        5 | 0x78 => Result.Err(ShellError.PermissionDenied),
+        _ => Result.Err(ShellError.Failed),
+    }
+}
+
+// Run a launcher. Some desktops keep it alive as long as the program it
+// started, so only a failure that comes quickly can be reported.
+priv fn launch<const N: usize>(program: str, arguments: [str; N]): Result<(), ShellError> {
+    let mut command = Command.new(program)
+    for argument in arguments {
+        command.arg(argument)
+    }
+    command.stdin(Stdio.Null)
+    command.stdout(Stdio.Null)
+    command.stderr(Stdio.Null)
+    let mut child = match command.spawn() {
+        Result.Ok(child) => child,
+        Result.Err(_) => return Result.Err(ShellError.Unsupported),
+    }
+    let started = Instant.now()
+    while started.elapsed().as_millis() < LAUNCH_WAIT_MS {
+        match child.try_wait() {
+            Result.Ok(Option.Some(status)) => {
+                return match status.code() {
+                    Option.Some(0) => Result.Ok(()),
+                    // xdg-open: 2 is a missing file and 3 a missing program.
+                    Option.Some(2) => Result.Err(ShellError.NotFound),
+                    Option.Some(3) => Result.Err(ShellError.NoHandler),
+                    _ => Result.Err(ShellError.Failed),
+                }
+            }
+            Result.Ok(Option.None) => sleep(Duration.from_millis(10)),
+            Result.Err(_) => return Result.Err(ShellError.Failed),
+        }
+    }
+    // Collect its status whenever it ends, or it stays behind as a zombie.
+    let _ = thread.spawn(|| {
+        let mut child = child
+        let _ = child.wait()
+    })
+    Result.Ok(())
+}
+
+/// Open an existing file or folder the way a double click in the file manager
+/// does. A relative path starts at the current directory. Opening a program or
+/// a script runs it: do not pass a path that somebody else chose.
+///
+/// ```
+/// use radish.{ShellError, open_path}
+/// assert_eq(open_path("no-such-report.pdf"), Result.Err(ShellError.NotFound))
+/// assert_eq(open_path(""), Result.Err(ShellError.InvalidTarget))
+/// ```
+fn open_path(path: str): Result<(), ShellError> {
+    let target = existing_target(path)?
+    if os == Os.Windows {
+        windows_open(target.as_str())
+    } else if os == Os.MacOs {
+        launch("/usr/bin/open", [target.as_str()])
+    } else if os == Os.Linux {
+        launch("xdg-open", [target.as_str()])
+    } else {
+        Result.Err(ShellError.Unsupported)
+    }
+}
+
+/// Open an address in the program the user chose for its scheme, such as the
+/// browser for `https:` or the mail program for `mailto:`. `file:`, `data:` and
+/// script addresses are refused; use `open_path` for a file. Any other scheme
+/// reaches whatever program registered it, so check the scheme of an address
+/// that came from a document or the network.
+///
+/// ```
+/// use radish.{ShellError, open_url}
+/// assert_eq(open_url("file:///etc/passwd"), Result.Err(ShellError.InvalidTarget))
+/// assert_eq(open_url("example.com"), Result.Err(ShellError.InvalidTarget))
+/// ```
+fn open_url(url: str): Result<(), ShellError> {
+    if !url_ok(url) {
+        return Result.Err(ShellError.InvalidTarget)
+    }
+    if os == Os.Windows {
+        windows_open(url)
+    } else if os == Os.MacOs {
+        launch("/usr/bin/open", [url])
+    } else if os == Os.Linux {
+        launch("xdg-open", [url])
+    } else {
+        Result.Err(ShellError.Unsupported)
+    }
+}
+
+/// Show an existing file or folder selected in Explorer, Finder or the Linux
+/// file manager. A Linux desktop whose file manager can't select an item opens
+/// the folder that holds it.
+///
+/// ```
+/// use radish.{ShellError, reveal_path}
+/// assert_eq(reveal_path("no-such-report.pdf"), Result.Err(ShellError.NotFound))
+/// ```
+fn reveal_path(path: str): Result<(), ShellError> {
+    let target = existing_target(path)?
+    if os == Os.Windows {
+        windows_reveal(target.as_str())
+    } else if os == Os.MacOs {
+        launch("/usr/bin/open", ["-R", target.as_str()])
+    } else if os == Os.Linux {
+        let items = "array:string:{file_url(target.as_str())}"
+        let shown = launch(
+            "dbus-send",
+            [
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.FileManager1",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+                items.as_str(),
+                "string:",
+            ],
+        )
+        if shown.is_ok() {
+            return Result.Ok(())
+        }
+        let folder = Path.new(target.as_str()).parent() orelse Path.new("/")
+        launch("xdg-open", [folder.as_str()])
+    } else {
+        Result.Err(ShellError.Unsupported)
+    }
+}
+
+// dbus-send splits an array at commas, which this encoding also covers.
+priv fn file_url(path: str): String {
+    "file://{url_encode(path).replace("%2F", "/")}"
+}
+
+/// Move one file or folder to the Recycle Bin or the Trash, where the user can
+/// get it back. Nothing is asked first, except on Windows when the item can't
+/// be recycled and would be deleted for good: refusing that returns
+/// `Cancelled`. Windows accepts paths of up to 259 characters here.
+///
+/// ```
+/// use radish.{ShellError, move_to_trash}
+/// assert_eq(move_to_trash("no-such-draft.txt"), Result.Err(ShellError.NotFound))
+/// ```
+fn move_to_trash(path: str): Result<(), ShellError> {
+    let mut trimmed = path
+    while trimmed.len() > 1 && (trimmed.ends_with("/") || (os == Os.Windows && trimmed.ends_with("\\"))) {
+        trimmed = trimmed[0..trimmed.len() - 1]
+    }
+    // These name a folder by where it is, not by its name in its parent.
+    let last = if os == Os.Windows { trimmed.replace("\\", "/") } else { trimmed.to_string() }
+    let name = last.as_str().split("/").last() orelse ""
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(":") {
+        return Result.Err(ShellError.InvalidTarget)
+    }
+    let target = existing_target(trimmed)?
+    if os == Os.Windows {
+        windows_trash(target.as_str())
+    } else if os == Os.MacOs {
+        let path = CString.from(target.as_str())
+        match unsafe { carrot_ui_trash(path.as_ptr()) } {
+            1 => Result.Ok(()),
+            0 => Result.Err(ShellError.Failed),
+            _ => Result.Err(ShellError.Unsupported),
+        }
+    } else if os == Os.Linux {
+        let root = linux_trash_root() orelse return Result.Err(ShellError.Unsupported)
+        if trash_into(root.as_str(), target.as_str(), SystemTime.now()).is_ok() {
+            return Result.Ok(())
+        }
+        // Another disk has its own trash folder, which GIO knows how to find.
+        launch("gio", ["trash", "--", target.as_str()])
+    } else {
+        Result.Err(ShellError.Unsupported)
+    }
+}
+
+priv fn linux_trash_root(): Option<String> {
+    if let Option.Some(data) = env.get("XDG_DATA_HOME") {
+        if data.as_str().starts_with("/") {
+            return Option.Some(Path.new(data.as_str()).join("Trash").as_str().to_string())
+        }
+    }
+    let home = env.get("HOME")?
+    if !home.as_str().starts_with("/") {
+        return Option.None
+    }
+    Option.Some(Path.new(home.as_str()).join(".local/share/Trash").as_str().to_string())
+}
+
+// The freedesktop.org home trash. The `.trashinfo` file is made first and must
+// be new, which reserves the name against another program doing the same.
+priv fn trash_into(root: str, target: str, when: SystemTime): Result<(), IoError> {
+    let base = Path.new(root)
+    let files = base.join("files")
+    let info = base.join("info")
+    for folder in [files.as_str(), info.as_str()] {
+        if !fs.exists(folder) {
+            fs.create_dir_all(folder)?
+            if os != Os.Windows {
+                fs.set_permissions(folder, 0o700)?
+            }
+        }
+    }
+    let name = Path.new(target).file_name() orelse return Result.Err(IoError.InvalidInput)
+    let date = when.to_utc().format("%Y-%m-%dT%H:%M:%S")
+    let record = "[Trash Info]\nPath={url_encode(target).replace("%2F", "/")}\nDeletionDate={date}\n"
+    let mut attempt = 1
+    loop {
+        let stored = if attempt == 1 { name.clone() } else { "{name}.{attempt}" }
+        attempt += 1
+        let note = info.join("{stored}.trashinfo")
+        let place = files.join(stored.as_str())
+        let mut options = fs.OpenOptions.new()
+        options.write(true)
+        options.create_new(true)
+        let mut file = match options.open(note.as_str()) {
+            Result.Ok(file) => file,
+            Result.Err(reason) if reason.kind() == IoErrorKind.AlreadyExists && attempt < 10000 => continue,
+            Result.Err(reason) => return Result.Err(reason),
+        }
+        // A file without its note, left by another program, keeps its place.
+        let taken = fs.metadata(place.as_str()).is_ok()
+        let moved: Result<(), IoError> = if taken {
+            Result.Ok(())
+        } else {
+            file.write_all(record.as_bytes()).and_then(|_| fs.rename(target, place.as_str()))
+        }
+        let _ = file.close()
+        if taken || moved.is_err() {
+            let _ = fs.remove_file(note.as_str())
+        }
+        if !taken {
+            return moved
+        }
+    }
+}
+
+priv use tempfile.TempDir
+
+test "an address needs a scheme that cannot reach a local file" {
+    for good in ["https://example.com/a?b=c", "mailto:someone@example.com", "vscode://file/x", "HTTP://a"] {
+        assert(url_ok(good))?
+    }
+    for bad in [
+        "",
+        "example.com",
+        "https:",
+        "C:\\Windows\\notepad.exe",
+        "c:/tools/run.exe",
+        "file:///etc/passwd",
+        "FILE:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,x",
+        "https://a b",
+        "https://a\nb",
+        "https://a\" --flag",
+        "-flag:x",
+        "1a:x",
+    ] {
+        assert(!url_ok(bad))?
+        assert_eq(open_url(bad), Result.Err(ShellError.InvalidTarget))?
+    }
+}
+
+test "a missing or malformed path never reaches the system shell" {
+    assert_eq(open_path("a\0b"), Result.Err(ShellError.InvalidTarget))?
+    assert_eq(reveal_path("missing"), Result.Err(ShellError.NotFound))?
+    for path in ["", ".", "..", "/", "folder/..", "folder/.", "folder/../"] {
+        assert_eq(move_to_trash(path), Result.Err(ShellError.InvalidTarget))?
+    }
+    if os == Os.Windows {
+        assert_eq(move_to_trash("C:\\"), Result.Err(ShellError.InvalidTarget))?
+        assert_eq(windows_trash("C:\\a\\*.txt"), Result.Err(ShellError.InvalidTarget))?
+        assert_eq(windows_trash("C:\\{"a".repeat(300)}"), Result.Err(ShellError.InvalidTarget))?
+    }
+}
+
+test "the file address keeps folders and encodes everything a list would split" {
+    assert_eq(file_url("/home/a b/x,y#1.txt").as_str(), "file:///home/a%20b/x%2Cy%231.txt")?
+}
+
+test "the home trash keeps both files of the same name and where they came from" {
+    let dir = TempDir.new()?
+    let root = dir.join("Trash")
+    let when = SystemTime.from_unix_secs(0)
+    for text in ["first", "second"] {
+        let draft = dir.join("my draft.txt")
+        fs.write(draft.as_str(), text.as_bytes())?
+        trash_into(root.as_str(), draft.as_str(), when)?
+        assert(!fs.exists(draft.as_str()))?
+    }
+    let base = Path.new(root.as_str())
+    assert_eq(String.from_utf8(fs.read(base.join("files/my draft.txt").as_str())?).unwrap().as_str(), "first")?
+    assert_eq(String.from_utf8(fs.read(base.join("files/my draft.txt.2").as_str())?).unwrap().as_str(), "second")?
+    let note = String.from_utf8(fs.read(base.join("info/my draft.txt.2.trashinfo").as_str())?).unwrap()
+    assert(note.starts_with("[Trash Info]\nPath="))?
+    assert(note.contains("my%20draft.txt\nDeletionDate=1970-01-01T00:00:00\n"))?
+}
+
+test "a failed move leaves no note in the trash" {
+    let dir = TempDir.new()?
+    let root = dir.join("Trash")
+    assert(trash_into(root.as_str(), dir.join("missing").as_str(), SystemTime.now()).is_err())?
+    let info = Path.new(root.as_str()).join("info")
+    assert(fs.read_dir(info.as_str())?.is_empty())?
+}

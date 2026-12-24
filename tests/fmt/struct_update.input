@@ -1,0 +1,30 @@
+fn change(base: Settings): Settings {
+    Settings { first_much_longer_name: 1000000000, second_much_longer_name: 2000000000, third_long_name: 1000000000, ..base }
+}
+
+fn one(): Settings {
+    Settings { first_much_longer_name: "a value that is long enough to push the base well past the line width", ..defaults }
+}
+
+fn call(): Settings {
+    Settings { first_much_longer_name: 1000000000, ..Settings.with_a_long_constructor_name(second_value, third_value, fourth) }
+}
+
+fn nested(): Settings {
+    Settings { first_much_longer_name: 1000000000, ..Settings { second_much_longer_name: 1, third_long_name: 2, ..base } }
+}
+
+fn short(): Settings {
+    Settings { first: 1, ..base }
+}
+
+fn commented(): Settings {
+    Settings {
+        first: 1, // the first
+        ..base // the rest
+    }
+}
+
+fn only(): Settings {
+    Settings { ..Settings.with_a_long_constructor_name(first_long_value, second_long_value, third_long_value, fourth_long_value) }
+}

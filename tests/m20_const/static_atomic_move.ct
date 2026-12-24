@@ -1,0 +1,12 @@
+//@ compile-fail
+
+// An atomic cannot be moved out of its static (spec/globals.md, GL3).
+
+use std.atomic.AtomicI32
+
+static COUNT: AtomicI32 = AtomicI32.new(1)
+
+fn main() {
+    let mine = COUNT //~ E0101
+    println("{mine.load()}")
+}

@@ -93,7 +93,8 @@ hides its `use` line), `tests.rs`.
 enums, `error enums`, interfaces and their methods, type aliases, constants, `derive` declarations, and `extern`
 functions; the non-`priv` methods of an inherent `impl` block; the non-`priv` extension methods; and the fields and
 variants of the types that are documented. Items the parser generated (the impls of an `error enum`, a `: Debug`
-in a declaration, the `main` wrapper) and the compiler's internal names (`main`, `__x`) are never documented. The members of a
+in a declaration, the `main` wrapper) and the compiler's internal names (`main`, `__x`) are never documented; a constant or `static` whose value
+is a call of such a name is shown without its value. The members of a
 `priv` type are left out even with `--private`: nothing outside the package can name them.
 Tests: `docs.rs` (`public_items_skip_private_and_generated`, `error_enums_are_recognized`), `tests/doc/geometry`.
 

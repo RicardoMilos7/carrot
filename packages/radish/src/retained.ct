@@ -578,6 +578,7 @@ Tree<M> {
             self.nodes[modal].return_focus = previous_focus
         }
         let mut requested: usize = 0
+        let mut hovered: usize = 0
         for i in 0..self.nodes.len() {
             if requested == 0
                 && self.nodes[i].focus_requested
@@ -588,6 +589,9 @@ Tree<M> {
                 requested = self.nodes[i].id
             }
             self.nodes[i].focus_requested = false
+            if self.nodes[i].hovered && self.enabled_at(i) {
+                hovered = self.nodes[i].id
+            }
             if self.nodes[i].focused || self.nodes[i].hovered || self.nodes[i].pressed {
                 if !self.enabled_at(i) || i < modal || i >= self.nodes[modal].end {
                     self.nodes[i].focused = false
@@ -624,6 +628,7 @@ Tree<M> {
                 self.reveal_target(index)
             }
         }
+        self.rehover(hovered)
         if let Option.Some(notify) = self.lifecycle {
             for i in 0..self.changes.len() {
                 notify(self.changes[i])

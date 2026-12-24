@@ -165,14 +165,17 @@ pub(crate) fn check_const(
             cx.expect_ty(value, ty)
         }
     };
-    if !(globals.materializable(ty) || hidden && globals.annotation_materializable(ty)) {
+    if decl.kind == ast::ConstKind::Static && globals.holds_static_atomics(ty) {
+        // An atomic is written through a shared view, and its cell is made once, before `main` (GL2).
+    } else if !(globals.materializable(ty) || hidden && globals.annotation_materializable(ty)) {
         cx.diags.error(
             Code::NOT_MATERIALIZABLE,
             decl.ty.span,
             format!(
-                "a `const` of type `{ty}` cannot be evaluated at compile time: its value is computed by the \
+                "a `{}` of type `{ty}` cannot be evaluated at compile time: its value is computed by the \
                  compiler and copied into every use, so it must be a scalar, `str`, `String`, or a struct, enum, \
-                 tuple, array, `Option`, or `Result` of those (spec/const-eval.md, CE3)"
+                 tuple, array, `Option`, or `Result` of those (spec/const-eval.md, CE3)",
+                if decl.kind == ast::ConstKind::Const { "const" } else { "static" }
             ),
         );
     } else if decl.kind != ast::ConstKind::Const {
@@ -184,8 +187,8 @@ pub(crate) fn check_const(
                 decl.ty.span,
                 format!(
                     "a static cannot have type `{ty}`: it is never dropped, so its type must own no memory and have \
-                     no destructor (a scalar, `str`, or a struct, enum, tuple, array, `Option`, or `Result` of those) \
-                     (spec/globals.md, GL2)"
+                     no destructor (a scalar, `str`, or a struct, enum, tuple, array, `Option`, or `Result` of those; \
+                     an immutable static may also hold atomics) (spec/globals.md, GL2)"
                 ),
             );
         }

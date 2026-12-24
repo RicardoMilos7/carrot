@@ -1,4 +1,7 @@
-// C strings for calling C (spec/stdlib.md): the borrowed `CStr` and the owned, NUL-terminated `CString`.
+// C strings for calling C (spec/stdlib.md): the borrowed `CStr` and the owned, NUL-terminated `CString`,
+// and `WideCString` for the UTF-16 functions of Windows.
+
+use encoding.to_utf16
 
 /// A borrowed C string: a pointer to NUL-terminated bytes. `CStr.to_string(ptr)` copies them into a `String`.
 ///
@@ -78,5 +81,49 @@ CString {
 CString : Drop {
     fn drop(&mut self) {
         unsafe { __dealloc(self.ptr as CPtr<u8>, self.len + 1, 1) }
+    }
+}
+
+/// An owned, NUL-terminated UTF-16 copy of some text, for the Windows functions whose names end in `W`. Their `A`
+/// counterparts read bytes in the active code page, so a name outside ASCII does not survive them.
+///
+/// ```
+/// let name = WideCString.from("é")
+/// assert_eq(unsafe { *name.as_ptr() }, 233)
+/// assert_eq(unsafe { *(name.as_ptr() + 1) }, 0)
+/// ```
+struct WideCString : Clone {
+    priv units: List<u16>,
+}
+
+WideCString {
+    /// The UTF-16 code units of `text` and a NUL.
+    ///
+    /// ```
+    /// assert_eq(WideCString.from("🥕").len(), 2)
+    /// ```
+    fn from(text: str): WideCString {
+        let mut units = to_utf16(text)
+        units.push(0)
+        WideCString { units: units }
+    }
+
+    /// The address of the NUL-terminated code units; the `WideCString` must outlive its use.
+    ///
+    /// ```
+    /// let name = WideCString.from("a")
+    /// assert_eq(unsafe { *name.as_ptr() }, 97)
+    /// ```
+    fn as_ptr(&self): CPtr<u16> {
+        unsafe { (&self.units[0]) as CPtr<u16> }
+    }
+
+    /// The number of code units, without the NUL.
+    ///
+    /// ```
+    /// assert_eq(WideCString.from("abc").len(), 3)
+    /// ```
+    fn len(&self): usize {
+        self.units.len() - 1
     }
 }
