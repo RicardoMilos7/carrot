@@ -167,6 +167,7 @@ Use features that the selected Rust crate actually exposes.
 | `carrot fetch .` | Resolves the sparse index, verifies crate archives against their SHA-256 digests, and records the graph in `carrot.foreign.lock`. It doesn't execute Rust build scripts or procedural macros. |
 | `carrot add <alias> --foreign crates …` | Resolves, verifies, and documents the explicitly selected native Rust crate (and its Cargo dependencies), then publishes the binding and dependency edits together. Rust build scripts and proc macros may run. |
 | First trusted `carrot build`, `run`, or `test` | Builds and links the shim using the pinned Rust tools and generates missing or stale bindings. For registry crates, Cargo works offline from the verified archives. |
+| `carrot doc` | Publishes the binding's API documentation; like a trusted build, this explicit command may compile package build inputs and native shims. |
 | `carrot check` and the language server | Read previously generated local or registry bindings without executing Cargo. An explicitly added crate is ready immediately. For a fresh checkout or a manually edited manifest, run a trusted native build once if bindings are missing. |
 
 **Add and build only Rust code you trust.** The explicit Rust add and

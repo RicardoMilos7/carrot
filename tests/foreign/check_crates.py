@@ -308,9 +308,12 @@ def rustdoc_parity(carrot, root, index, toolchain, env):
                 "    assert(canvas.len() == 0 && KindValue.Line() != KindValue.Point())\n"
                 "    println(\"{}\", (point.x + point.y) as i32)\n}\n", encoding="utf-8")
             run(carrot, app, "check", ".", "--locked", "--offline", env=env)
+            assert_no_native_shim(app, "geometry")
         # Includes skip notes: even spans from a vendored sparse-registry crate are
         # relative to its verified source root, never the transient build directory.
         assert binding.read_text(encoding="utf-8") == golden, source
+        # Unlike passive check and LSP, the explicit documentation command may
+        # run native build tooling as part of its established semantic docs path.
         api = json.loads(run(carrot, app, "doc", ".", "--output-format", "json", env=env))
         geo, = [module for module in api["modules"] if module["segments"] == ["geo"]]
         assert geo["file"] == "rust-bindings/geo.ct", geo["file"]
@@ -327,7 +330,6 @@ def rustdoc_parity(carrot, root, index, toolchain, env):
         for name in ("geometry_native_len", "geometry_fill"):
             assert "\n\n# Safety\n" in items[name]["docs"], (source, items[name])
         if source == "registry":
-            assert_no_native_shim(app, "geometry")
             receipt = snapshot.read_bytes()
             # The first native build reuses the already published declarations.
             assert run(carrot, app, "run", ".", "--offline", "--locked", env=env).splitlines()[-1] == "42"
