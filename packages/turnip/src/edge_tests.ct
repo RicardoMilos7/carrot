@@ -15,16 +15,16 @@ use multipart.Multipart
 use response.Bytes
 use response.Json
 
-struct Item : Deserialize {
+priv struct Item : Deserialize {
     name: String,
     count: u32,
 }
 
-struct Id : Deserialize {
+priv struct Id : Deserialize {
     id: u32,
 }
 
-struct Needs : Controller {}
+priv struct Needs : Controller {}
 
 Needs {
     #[get("/need")]
@@ -33,7 +33,7 @@ Needs {
     }
 }
 
-fn client(): TestClient {
+priv fn client(): TestClient {
     // Without the default layers, whose request ID would be in every body.
     let app = App
         .bare()
@@ -53,7 +53,7 @@ fn client(): TestClient {
 }
 
 // The body of a problem, as it goes out.
-fn problem(status: u16, code: str, title: str, detail: str): String {
+priv fn problem(status: u16, code: str, title: str, detail: str): String {
     format(
         "{{\"type\":\"about:blank\",\"title\":\"{}\",\"status\":{},\"code\":\"{}\",\"detail\":\"{}\"}}",
         title,
@@ -63,7 +63,7 @@ fn problem(status: u16, code: str, title: str, detail: str): String {
     )
 }
 
-fn answer(method: str, target: str, content_type: str, body: [u8]): TestResponse {
+priv fn answer(method: str, target: str, content_type: str, body: [u8]): TestResponse {
     let mut request = client().request(http.Method.parse(method).unwrap(), target)
     if content_type.len() > 0 {
         request = request.header("Content-Type", content_type)
@@ -230,15 +230,15 @@ test "HEAD and OPTIONS on every kind of path" {
     )?
 }
 
-struct Alpha : Service {
+priv struct Alpha : Service {
     beta: Shared<Beta>,
 }
 
-struct Beta : Service {
+priv struct Beta : Service {
     alpha: Shared<Alpha>,
 }
 
-struct Lone : Service {
+priv struct Lone : Service {
     #[value("lone.n")] n: u32,
     maybe: Option<String>,
 }

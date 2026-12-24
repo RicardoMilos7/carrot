@@ -58,7 +58,7 @@ test "a test client hands out a CSRF token that the application accepts" {
     let _ = client.post("/").form([("_csrf", token.as_str())]).send().expect_text("in")
 }
 
-struct Made : Serialize {
+priv struct Made : Serialize {
     id: u32,
 }
 

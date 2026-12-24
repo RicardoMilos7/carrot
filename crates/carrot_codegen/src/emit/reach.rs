@@ -175,7 +175,8 @@ impl Selection<'_> {
             mark(root, &mut reachable, &mut pending);
         }
         // The library archive holds what the libraries' public functions reach (`spec/ctlib.md`, CL14). A private
-        // function they do not reach may be another platform's, and name C functions this one lacks.
+        // function they do not reach may be another platform's, and name C functions this one lacks, or be there for
+        // the library's tests only.
         if matches!(self.library_code, LibraryCode::Build { .. }) {
             for i in 0..program.functions.len() {
                 if self.is_own_library_function(i)

@@ -8,7 +8,7 @@ priv use popover.popover
 priv use replay.{FakeReplies, Replay, ReplayError, ReplayRun, ReplayStep}
 priv use tree.{Element, button, column, column_of, text}
 
-enum Message : Clone {
+priv enum Message : Clone {
     Open,
     Close,
     Query(String),
@@ -16,7 +16,7 @@ enum Message : Clone {
     Found(String),
 }
 
-struct Finder {
+priv struct Finder {
     fakes: FakeReplies<Message>,
     open: bool,
     query: String,

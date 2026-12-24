@@ -9,7 +9,7 @@ use app.{App, Running}
 use response.Json
 
 // The shape of an ID token's claims: a derived `Deserialize` of it takes hundreds of KiB of stack in a debug build.
-struct Claims : Deserialize {
+priv struct Claims : Deserialize {
     iss: String,
     sub: String,
     aud: Option<String>,
@@ -26,7 +26,7 @@ struct Claims : Deserialize {
     zoneinfo: Option<String>,
 }
 
-struct Node : Deserialize {
+priv struct Node : Deserialize {
     children: List<Node>,
 }
 
@@ -51,7 +51,7 @@ priv fn nested(levels: usize): String {
 }
 
 // Every level of this one takes hundreds of KiB of stack in a debug build.
-struct Deep : Deserialize {
+priv struct Deep : Deserialize {
     a: Option<String>,
     b: Option<String>,
     c: Option<String>,

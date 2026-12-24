@@ -15,7 +15,7 @@ use session.{SessionConfig, SessionLayer}
 use session_memory.MemorySessionStore
 use view.{View, ViewResponse, Views}
 
-struct Person : Serialize {
+priv struct Person : Serialize {
     name: String,
     tags: List<String>,
 }
@@ -128,7 +128,7 @@ test "a view without views, or with a template that is not there, is a 500" {
     let _ = TestClient.new(app).get("/").send().expect_status(500)
 }
 
-struct Signup : Serialize, Deserialize {
+priv struct Signup : Serialize, Deserialize {
     name: String,
 }
 

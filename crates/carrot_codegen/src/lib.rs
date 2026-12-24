@@ -52,6 +52,7 @@ mod profrt;
 mod runtime;
 mod runtime_abi;
 mod safety_report;
+mod share;
 mod split;
 mod stringrt;
 mod taskrt;
@@ -446,6 +447,8 @@ pub struct Emitted {
     pub unit_levels: Vec<OptLevel>,
     /// Archive members generated directly from TIR (zero for the legacy whole-module route).
     pub direct_archive_units: usize,
+    /// The functions of those members left out because another one is the same (`share.rs`).
+    pub shared_functions: usize,
     /// With [`LibraryCode::Build`], the functions the objects define for a program, by name.
     pub library_functions: Vec<String>,
     /// The functions of other archives the objects use, by name.

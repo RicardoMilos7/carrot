@@ -251,7 +251,7 @@ test "a spoofed forwarded address does not dodge the rate limit" {
     client.get("/").header("X-Forwarded-For", "2.2.2.2").send().expect_status(429)
 }
 
-struct Broken {}
+priv struct Broken {}
 
 Broken : RateStore {
     fn hit(&self, _key: str, _rate: Rate, _now_ms: i64): Result<RateDecision, String> {
@@ -294,7 +294,7 @@ test "a trace context is parsed strictly" {
 }
 
 #[routes("/c"), rate_limit(limit: 1, per_seconds: 60)]
-struct Limited : Controller {}
+priv struct Limited : Controller {}
 
 Limited {
     #[get("/strict")]

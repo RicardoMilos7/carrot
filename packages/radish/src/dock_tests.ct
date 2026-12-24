@@ -6,7 +6,7 @@ priv use events.{Input, Key, Modifiers}
 priv use platform_access.Role
 priv use tree.{Element, button, column}
 
-struct Desk {
+priv struct Desk {
     dock: Dock,
     saves: usize,
 }

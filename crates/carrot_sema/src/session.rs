@@ -196,7 +196,7 @@ pub(crate) struct Sema<'t> {
     pub(crate) tpl: Templates<'t>,
     pub(crate) src: AdtSrc<'t>,
     pub(crate) fn_items: tir::LazyVec<'t, FnItem<'t>>,
-    /// Parallel to `fn_items`: whether the function is package-private.
+    /// Parallel to `fn_items`: whether no other package can name the function ([`tir::Precompiled::private`]).
     pub(crate) fn_private: Vec<bool>,
     /// What the program says of the first functions when it uses no more of them than their place: the functions of
     /// the libraries this run starts from. Empty when they were checked by this run.
@@ -661,7 +661,10 @@ impl<'t> Sema<'t> {
         self.globals.sigs.push(Signature::placeholder());
         self.globals.fn_unsafe.push(item.is_unsafe);
         self.globals.fn_spans.push(item.decl.name.span);
-        self.fn_private.push(item.decl.is_priv);
+        // A method of a private type, or an instance for one, cannot be named by another package either.
+        let mut types = item.self_ty.iter().chain(item.subst.iter().map(|(_, ty)| ty));
+        let private = item.decl.is_priv || types.any(|ty| self.globals.private_adt_key(ty).is_some());
+        self.fn_private.push(private);
         match item.name.as_str() {
             "std.task.yield_if_needed" => self.task_poll = Some(id),
             "std.reactor.offload_blocking" => self.offload_shim = Some(id),

@@ -30,12 +30,12 @@ priv fn two(first: char, second: char): Option<KeyChord> {
     Option.Some(KeyChord.new(ctrl(first)).then(plain(second)))
 }
 
-enum Message : Clone {
+priv enum Message : Clone {
     Keys(KeymapEvent),
     Typed(String),
 }
 
-struct Desk {
+priv struct Desk {
     keymap: Keymap,
     ran: List<u32>,
     typed: String,

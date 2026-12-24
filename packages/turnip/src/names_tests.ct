@@ -8,7 +8,7 @@ use controller.Controller
 use request.Request
 use view.Views
 
-struct PostsController : Controller {}
+priv struct PostsController : Controller {}
 
 PostsController {
     #[get("/posts/:id")]
@@ -23,7 +23,7 @@ PostsController {
 }
 
 #[route_name("posts")]
-struct Other : Controller {}
+priv struct Other : Controller {}
 
 Other {
     #[get("/other")]

@@ -28,7 +28,7 @@ use validate_annotations.{
 use validate_engine.is_email
 use validate_messages.ValidationMessages
 
-fn no_admin(text: str): Result<(), String> {
+priv fn no_admin(text: str): Result<(), String> {
     if text == "admin" {
         Result.Err("is reserved".to_string())
     } else {
@@ -36,7 +36,7 @@ fn no_admin(text: str): Result<(), String> {
     }
 }
 
-fn even(n: f64): Result<(), String> {
+priv fn even(n: f64): Result<(), String> {
     if n % 2.0 == 0.0 {
         Result.Ok(())
     } else {
@@ -44,7 +44,7 @@ fn even(n: f64): Result<(), String> {
     }
 }
 
-struct Everything : Deserialize, Validate {
+priv struct Everything : Deserialize, Validate {
     #[length(min: 2, max: 4)] name: String,
     #[not_blank] title: String,
     #[email] mail: String,
@@ -117,17 +117,17 @@ test "length counts characters, not bytes" {
     assert_eq(found.len(), 0)?
 }
 
-struct Item : Deserialize, Validate {
+priv struct Item : Deserialize, Validate {
     #[not_blank] name: String,
 }
 
-struct Line : Deserialize, Validate {
+priv struct Line : Deserialize, Validate {
     #[nested] item: Item,
     #[range(min: 1.0)] count: u32,
 }
 
 #[rename_all("camelCase")]
-struct Order : Deserialize {
+priv struct Order : Deserialize {
     order_lines: List<Line>,
     by_name: Map<String, Item>,
     gift_to: Option<Item>,
@@ -166,7 +166,7 @@ test "nested values, lists, maps, and options have JSON pointers under wire name
     assert_eq(failed.fields[0].code.as_str(), "empty")?
 }
 
-struct Node : Deserialize, Validate {
+priv struct Node : Deserialize, Validate {
     #[not_blank] name: String,
     children: List<Node>,
 }
@@ -187,7 +187,7 @@ test "an absent Option member of a JSON body is None, at any depth and under its
     assert(format("{}", failed).contains("missing field 'orderLines'"))?
 }
 
-struct Signup : Deserialize, Validate {
+priv struct Signup : Deserialize, Validate {
     #[rename("user_name"), length(min: 2)] name: String,
     #[items(min: 1)] topics: List<String>,
     age: Option<u8>,
@@ -253,7 +253,7 @@ test "messages follow Accept-Language when the application has a catalog" {
     }
 }
 
-struct Note : Deserialize, Validate {
+priv struct Note : Deserialize, Validate {
     #[pattern("^\\d{{3}}$")] code: String,
 }
 
@@ -263,7 +263,7 @@ test "a pattern compiled when the application was built is used by requests" {
     let _ = client.get("/?code=12a").send().expect_status(422).expect_contains("\"code\":\"pattern\"")
 }
 
-struct Many : Deserialize, Validate {
+priv struct Many : Deserialize, Validate {
     values: List<Item>,
 }
 

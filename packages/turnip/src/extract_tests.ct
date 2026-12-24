@@ -10,21 +10,21 @@ use multipart.Multipart
 use request.Request
 use response.{Html, Json, Negotiated, Redirect}
 
-struct Item : Serialize, Deserialize, Clone {
+priv struct Item : Serialize, Deserialize, Clone {
     name: String,
     count: u32,
 }
 
-struct Page : Deserialize {
+priv struct Page : Deserialize {
     page: Option<u32>,
     tag: List<String>,
 }
 
-struct Id : Deserialize {
+priv struct Id : Deserialize {
     id: u32,
 }
 
-fn client(): TestClient {
+priv fn client(): TestClient {
     let app = App
         .new()
         .post("/items", |item: Json<Item>| { Json(item.value.clone()) })

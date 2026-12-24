@@ -790,7 +790,7 @@ unsafe fn param_types(fn_ty: LLVMTypeRef) -> Vec<LLVMTypeRef> {
     }
 }
 
-unsafe fn copy_attributes(from: LLVMValueRef, from_index: u32, to: LLVMValueRef, to_index: u32) {
+pub(crate) unsafe fn copy_attributes(from: LLVMValueRef, from_index: u32, to: LLVMValueRef, to_index: u32) {
     unsafe {
         let count = LLVMGetAttributeCountAtIndex(from, from_index);
         let mut attributes = vec![std::ptr::null_mut(); count as usize];

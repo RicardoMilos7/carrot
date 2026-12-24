@@ -224,7 +224,7 @@ priv fn parse_command(bytes: &List<u8>): Option<(String, usize)> {
 }
 
 // A scripted Redis: one connection, one reply per command read, the commands collected.
-fn serve(listener: &net.TcpListener, replies: &List<String>, seen: &Mutex<List<String>>) {
+priv fn serve(listener: &net.TcpListener, replies: &List<String>, seen: &Mutex<List<String>>) {
     let (conn, _) = listener.accept().unwrap()
     let mut conn = conn
     let mut pending = List<u8>.new()

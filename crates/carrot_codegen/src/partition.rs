@@ -402,7 +402,7 @@ pub(crate) fn emit(
         Ok(())
     })?;
     drop(readers);
-    finalize(program, opts, paths, results.into_inner().expect("a unit thread panicked"))
+    finalize(program, opts, paths, results.into_inner().expect("a unit thread panicked"), None)
 }
 
 /// Combines the per-unit results of a partitioned build into an [`Emitted`].
@@ -411,6 +411,7 @@ pub(crate) fn finalize(
     opts: &Options,
     paths: Vec<PathBuf>,
     results: Vec<Option<(UnitResult, UnitInfo)>>,
+    shared: Option<&crate::share::Shared>,
 ) -> Result<Emitted, String> {
     let mut emitted = Emitted { objects: paths, ..Default::default() };
     let mut keys = std::collections::HashSet::new();
@@ -460,6 +461,20 @@ pub(crate) fn finalize(
             let names: Vec<_> = emitted.library_functions.iter().chain(&emitted.library_needs).cloned().collect();
             emitted.library_uses = uses_among(program, &names);
             emitted.library_uses.truncate(emitted.library_functions.len());
+            // A function that jumps to another uses it, and with it what that one uses.
+            if let Some(shared) = shared {
+                emitted.shared_functions = shared.count();
+                let places: std::collections::HashMap<String, usize> =
+                    names.iter().enumerate().map(|(i, name)| (format!("carrot.{name}"), i)).collect();
+                for (from, name) in emitted.library_functions.iter().enumerate() {
+                    let compiled = shared.compiled_for(&format!("carrot.{name}"));
+                    if let Some(&to) = compiled.and_then(|symbol| places.get(symbol))
+                        && !emitted.library_uses[from].contains(&to)
+                    {
+                        emitted.library_uses[from].push(to);
+                    }
+                }
+            }
         }
     }
     Ok(emitted)
@@ -558,10 +573,50 @@ pub(crate) fn emit_unit(
     if cached.is_some() && std::env::var_os("CARROT_TRACE_UNIT_IR").is_some() {
         eprintln!("unit-ir lower {index}");
     }
+    let module = lower(&context, program, sources, module_name, opts, plan, index, &machine, info)?;
+    if let LibraryCode::Build { layer, .. } = opts.library_code {
+        crate::split::separate_functions(&module, layer);
+    }
+    verify(&module, index)?;
+    if let Some((c, key)) = cached {
+        let buffer = module.write_bitcode_to_memory();
+        let bytes = buffer.as_slice();
+        crate::unit_ir::write(c, index, key, bytes, limits.bitcode);
+        let original = c.key(bytes, level.spelling(), &machine.get_triple().as_str().to_string_lossy());
+        return publish_cached(
+            c,
+            index,
+            key,
+            &module,
+            &machine,
+            level,
+            path,
+            original,
+            corrupt.as_deref(),
+            info,
+            limits.receipt,
+        );
+    }
+    crate::split::compile_unit(&module, &machine, level, path, opts.object_cache.as_ref())
+}
+
+/// Lowers unit `index` of `plan` into a module, up to what splitting it into objects needs.
+#[allow(clippy::too_many_arguments)]
+fn lower<'ctx>(
+    context: &'ctx Context,
+    program: &Program,
+    sources: &SourceMap,
+    module_name: &str,
+    opts: &Options,
+    plan: &Plan,
+    index: usize,
+    machine: &inkwell::targets::TargetMachine,
+    info: &mut UnitInfo,
+) -> Result<inkwell::module::Module<'ctx>, String> {
     let module = context.create_module(module_name);
     module.set_triple(&machine.get_triple());
     module.set_data_layout(&machine.get_target_data().get_data_layout());
-    let mut cg = crate::new_codegen(&context, &module, &machine, program, sources, opts, None)?;
+    let mut cg = crate::new_codegen(context, &module, machine, program, sources, opts, None)?;
     cg.partition = Some((plan, index));
     cg.program()?;
     if opts.library_code != LibraryCode::Inline {
@@ -582,41 +637,75 @@ pub(crate) fn emit_unit(
     let carrot: std::collections::HashSet<String> = program.functions.made().map(|(i, f)| plan.symbol(i, f)).collect();
     crate::legalize::legalize_large_aggregates(&module, &exported, &carrot);
     crate::add_unwind_tables(&module, false);
-    crate::add_codegen_attributes(&module, level, opts.target_cpu);
+    crate::add_codegen_attributes(&module, plan.unit_level(index), opts.target_cpu);
     module
         .run_passes(
             crate::cleanup_passes(opts.library_code, import_library),
-            &machine,
+            machine,
             inkwell::passes::PassBuilderOptions::create(),
         )
         .map_err(|e| e.to_string_lossy().to_string())?;
-    if let LibraryCode::Build { layer, .. } = opts.library_code {
-        crate::split::separate_functions(&module, layer);
-    }
+    Ok(module)
+}
+
+fn verify(module: &inkwell::module::Module<'_>, index: usize) -> Result<(), String> {
     if crate::verify_ir() {
         module
             .verify()
             .map_err(|e| format!("LLVM verification of codegen unit {index} failed:\n{}", e.to_string_lossy()))?;
     }
-    if let Some((c, key)) = cached {
-        let buffer = module.write_bitcode_to_memory();
-        let bytes = buffer.as_slice();
-        crate::unit_ir::write(c, index, key, bytes, limits.bitcode);
-        let original = c.key(bytes, level.spelling(), &machine.get_triple().as_str().to_string_lossy());
-        return publish_cached(
-            c,
-            index,
-            key,
-            &module,
-            &machine,
-            level,
-            path,
-            original,
-            corrupt.as_deref(),
-            info,
-            limits.receipt,
-        );
+    Ok(())
+}
+
+/// A lowered unit of an archive, before it is known which of its functions the archive compiles once for several
+/// (`share.rs`). The module waits as bitcode, so that any thread can go on with it.
+pub(crate) struct Lowered {
+    pub(crate) bitcode: Vec<u8>,
+    pub(crate) bodies: Vec<crate::share::Body>,
+    pub(crate) info: UnitInfo,
+    pub(crate) took: Duration,
+}
+
+/// The first half of [`emit_unit`] for an archive that shares identical functions.
+pub(crate) fn lower_unit(
+    program: &Program,
+    sources: &SourceMap,
+    module_name: &str,
+    opts: &Options,
+    plan: &Plan,
+    index: usize,
+) -> Result<Lowered, String> {
+    let started = Instant::now();
+    let level = plan.unit_level(index);
+    let mut info = UnitInfo { level: Some(level), ..Default::default() };
+    let machine = crate::target_machine(level, opts.target_cpu)?;
+    let context = Context::create();
+    let module = lower(&context, program, sources, module_name, opts, plan, index, &machine, &mut info)?;
+    let bodies = crate::share::bodies(&module.print_to_string().to_string_lossy());
+    let bitcode = module.write_bitcode_to_memory().as_slice().to_vec();
+    Ok(Lowered { bitcode, bodies, info, took: started.elapsed() })
+}
+
+/// The second half: leaves out what `shared` says is compiled elsewhere, and compiles the rest to `path`.
+pub(crate) fn compile_lowered(
+    bitcode: &[u8],
+    shared: &crate::share::Shared,
+    opts: &Options,
+    plan: &Plan,
+    index: usize,
+    path: &Path,
+) -> Result<Option<String>, String> {
+    let level = plan.unit_level(index);
+    let machine = crate::target_machine(level, opts.target_cpu)?;
+    let context = Context::create();
+    let buffer = inkwell::memory_buffer::MemoryBuffer::create_from_memory_range(bitcode, "carrot-unit");
+    let module = inkwell::module::Module::parse_bitcode_from_buffer(&buffer, &context)
+        .map_err(|e| e.to_string_lossy().to_string())?;
+    crate::share::apply(&module, shared, index);
+    if let LibraryCode::Build { layer, .. } = opts.library_code {
+        crate::split::separate_functions(&module, layer);
     }
+    verify(&module, index)?;
     crate::split::compile_unit(&module, &machine, level, path, opts.object_cache.as_ref())
 }
 

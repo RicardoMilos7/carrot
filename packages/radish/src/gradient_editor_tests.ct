@@ -9,7 +9,7 @@ priv use gradient_editor.{ColorStop, GradientEditor, GradientError, GradientEven
 priv use platform_access.Role
 priv use tree.Element
 
-struct Sketch {
+priv struct Sketch {
     editor: GradientEditor,
     saves: usize,
 }

@@ -84,7 +84,8 @@ pub struct Precompiled {
     /// whose round checked its body, which for an instance of a generic function is the first that used it. Functions
     /// added later (the static initializer) are past its end and belong to the program.
     pub owners: Vec<Option<u32>>,
-    /// Which of them are `priv`: a library may have one that nothing calls on this platform.
+    /// Which of them no other package can name: the `priv` ones, the methods of a `priv` type, and the instances for
+    /// one. A library may have one that only its tests call, or that nothing calls on this platform.
     pub private: Vec<bool>,
     /// The first `consts` entries of [`Program::consts`] are the libraries'.
     pub consts: usize,

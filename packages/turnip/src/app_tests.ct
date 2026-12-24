@@ -19,12 +19,12 @@ use extract.State
 use request.Request
 use response.Response
 
-struct Greeter : Service {
+priv struct Greeter : Service {
     #[value("greeting")] word: String,
     times: u32,
 }
 
-struct Needs : Service {
+priv struct Needs : Service {
     repo: Shared<Mutex<i32>>,
     count: Shared<u64>,
 }
@@ -73,13 +73,13 @@ test "a server on a loopback socket answers and stops" {
     running.stop()
 }
 
-struct Store : Service {
+priv struct Store : Service {
     #[value("store.name")] name: String,
     #[value("store.size")] size: Option<u32>,
 }
 
 #[routes("/store")]
-struct StoreController : Controller {
+priv struct StoreController : Controller {
     store: Shared<Store>,
     limit: Shared<u16>,
 }
@@ -92,7 +92,7 @@ StoreController {
     }
 }
 
-fn store_app(): App {
+priv fn store_app(): App {
     App.new().set("store.name", "nails").service<Store>().controller<StoreController>()
 }
 

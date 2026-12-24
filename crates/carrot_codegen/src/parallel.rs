@@ -7,6 +7,8 @@
 //! - Single-module jobs (library archives and unpartitioned programs) lower their LLVM module on a worker thread;
 //!   when split (`split.rs`), that worker pushes the split codegen units into the same shared queue so idle threads
 //!   pick them up immediately.
+//! - The units of an optimized archive are lowered first. The worker that lowers the last one finds the functions they
+//!   have in common (`share.rs`) and pushes every unit again, to be compiled without its copies.
 //! - As each job finishes its last unit, `on_done` runs immediately so library archives and manifests can be written
 //!   while other libraries and the main program are still compiling.
 
@@ -18,7 +20,8 @@ use std::time::{Duration, Instant};
 use carrot_diag::SourceMap;
 use carrot_tir::Program;
 
-use crate::partition::{self, UnitInfo};
+use crate::partition::{self, Lowered, UnitInfo};
+use crate::share::{self, Shared};
 use crate::split::{self, UnitResult, unit_path};
 use crate::{Emitted, LibraryCode, OptLevel, Options, PreparedModule, prepare_module, resolve_jobs, set_asm_syntax};
 
@@ -61,8 +64,22 @@ struct PartitionData {
 
 enum JobState {
     PendingModule,
-    Split { emitted: Emitted, data: Arc<SplitData>, results: Vec<Option<UnitResult>>, remaining: usize },
-    Partition { data: Arc<PartitionData>, results: Vec<Option<(UnitResult, UnitInfo)>>, remaining: usize },
+    Split {
+        emitted: Emitted,
+        data: Arc<SplitData>,
+        results: Vec<Option<UnitResult>>,
+        remaining: usize,
+    },
+    Lowering {
+        lowered: Vec<Option<Result<Lowered, String>>>,
+        remaining: usize,
+    },
+    Partition {
+        data: Arc<PartitionData>,
+        results: Vec<Option<(UnitResult, UnitInfo)>>,
+        remaining: usize,
+        shared: Option<Arc<Shared>>,
+    },
     Finished,
 }
 
@@ -70,6 +87,15 @@ enum WorkItem {
     PrepareModule { job_idx: usize },
     SplitUnit { job_idx: usize, unit_idx: usize, data: Arc<SplitData> },
     PartitionUnit { job_idx: usize, unit_idx: usize, data: Arc<PartitionData> },
+    LowerUnit { job_idx: usize, unit_idx: usize, data: Arc<PartitionData> },
+    CompileUnit { job_idx: usize, unit_idx: usize, data: Arc<PartitionData>, lowered: Lowered, shared: Arc<Shared> },
+}
+
+impl WorkItem {
+    /// Whether the item pushes others when it is done.
+    fn leads_to_more(&self) -> bool {
+        matches!(self, WorkItem::PrepareModule { .. } | WorkItem::LowerUnit { .. })
+    }
 }
 
 /// Shared batch work with a real worker lane and three monotonic timestamps. The elapsed worker interval is
@@ -92,6 +118,10 @@ pub enum CodegenWorkKind {
     SplitUnit { index: usize, total: usize },
     /// Independently lowers from TIR, optimizes and emits this unit.
     PartitionUnit { index: usize, total: usize },
+    /// Lowers this unit of an archive whose units share identical functions, which are found after the last one.
+    LowerUnit { index: usize, total: usize },
+    /// Optimizes and emits this unit without the functions another one compiles for it.
+    CompileUnit { index: usize, total: usize },
 }
 
 struct QueuedWork {
@@ -153,13 +183,25 @@ where
             let paths: Vec<PathBuf> = (0..plan.units).map(|index| unit_path(&job.object, index)).collect();
             let units = plan.units;
             let data = Arc::new(PartitionData { plan, paths });
+            let shares = share::enabled(job.opts);
+            has_prepare |= shares;
             for unit_idx in 0..units {
-                queue.push_back(QueuedWork::new(
-                    WorkItem::PartitionUnit { job_idx, unit_idx, data: Arc::clone(&data) },
-                    traced,
-                ));
+                let data = Arc::clone(&data);
+                let item = match shares {
+                    true => WorkItem::LowerUnit { job_idx, unit_idx, data },
+                    false => WorkItem::PartitionUnit { job_idx, unit_idx, data },
+                };
+                queue.push_back(QueuedWork::new(item, traced));
             }
-            states.push(JobState::Partition { data, results: (0..units).map(|_| None).collect(), remaining: units });
+            states.push(match shares {
+                true => JobState::Lowering { lowered: (0..units).map(|_| None).collect(), remaining: units },
+                false => JobState::Partition {
+                    data,
+                    results: (0..units).map(|_| None).collect(),
+                    remaining: units,
+                    shared: None,
+                },
+            });
         } else {
             has_prepare = true;
             queue.push_back(QueuedWork::new(WorkItem::PrepareModule { job_idx }, traced));
@@ -192,7 +234,7 @@ where
                             let mut state = pool.lock().expect("a codegen thread panicked");
                             loop {
                                 if let Some(item) = state.queue.pop_front() {
-                                    if matches!(item.item, WorkItem::PrepareModule { .. }) {
+                                    if item.item.leads_to_more() {
                                         state.active_prepares += 1;
                                     }
                                     break Some(item);
@@ -320,27 +362,121 @@ where
                                     final_results.lock().expect("a codegen thread panicked")[job_idx] = Some(res);
                                 }
                             }
-                            WorkItem::PartitionUnit { job_idx, unit_idx, data } => {
+                            WorkItem::LowerUnit { job_idx, unit_idx, data } => {
                                 let job = shared.get(job_idx);
-                                let started = Instant::now();
-                                let mut info = UnitInfo::default();
-                                let res = partition::emit_unit(
+                                let lowered = partition::lower_unit(
                                     job.program,
                                     job.sources,
                                     job.module_name,
                                     job.opts,
                                     &data.plan,
                                     unit_idx,
-                                    &data.paths[unit_idx],
-                                    &mut info,
                                 );
-                                let took = started.elapsed();
                                 record(
                                     job_idx,
-                                    CodegenWorkKind::PartitionUnit { index: unit_idx, total: data.plan.units },
-                                    res.is_ok(),
+                                    CodegenWorkKind::LowerUnit { index: unit_idx, total: data.plan.units },
+                                    lowered.is_ok(),
                                 );
-                                let entry = ((res, took), info);
+                                let all = {
+                                    let mut state = pool.lock().expect("a codegen thread panicked");
+                                    let JobState::Lowering { lowered: units, remaining, .. } = &mut state.jobs[job_idx]
+                                    else {
+                                        unreachable!("a unit is lowered while its job is lowering")
+                                    };
+                                    units[unit_idx] = Some(lowered);
+                                    *remaining -= 1;
+                                    (*remaining == 0).then(|| std::mem::take(units))
+                                };
+                                // The workers with nothing to do wait for this one until `active_prepares` says so.
+                                let next = all.map(|units| {
+                                    let units: Result<Vec<Lowered>, String> = units
+                                        .into_iter()
+                                        .map(|u| u.expect("the last unit is lowered after the others"))
+                                        .collect();
+                                    units.map(|mut units| {
+                                        let bodies: Vec<_> =
+                                            units.iter_mut().map(|u| std::mem::take(&mut u.bodies)).collect();
+                                        (units, Arc::new(share::plan(&bodies, &job.opts.local_prefix)))
+                                    })
+                                });
+                                let mut state = pool.lock().expect("a codegen thread panicked");
+                                state.active_prepares -= 1;
+                                let failed = match next {
+                                    None => None,
+                                    Some(Err(e)) => {
+                                        state.jobs[job_idx] = JobState::Finished;
+                                        Some(e)
+                                    }
+                                    Some(Ok((units, found))) => {
+                                        state.jobs[job_idx] = JobState::Partition {
+                                            data: Arc::clone(&data),
+                                            results: units.iter().map(|_| None).collect(),
+                                            remaining: units.len(),
+                                            shared: Some(Arc::clone(&found)),
+                                        };
+                                        // Before what is queued: these units hold their modules until they are done.
+                                        for (unit_idx, lowered) in units.into_iter().enumerate().rev() {
+                                            state.queue.push_front(QueuedWork::new(
+                                                WorkItem::CompileUnit {
+                                                    job_idx,
+                                                    unit_idx,
+                                                    data: Arc::clone(&data),
+                                                    lowered,
+                                                    shared: Arc::clone(&found),
+                                                },
+                                                traced,
+                                            ));
+                                        }
+                                        None
+                                    }
+                                };
+                                wake.notify_all();
+                                drop(state);
+                                if let Some(e) = failed {
+                                    let res = Err(e);
+                                    on_done(job_idx, job.program, &res);
+                                    final_results.lock().expect("a codegen thread panicked")[job_idx] = Some(res);
+                                }
+                            }
+                            item @ (WorkItem::PartitionUnit { .. } | WorkItem::CompileUnit { .. }) => {
+                                let started = Instant::now();
+                                let (job_idx, unit_idx, entry) = match item {
+                                    WorkItem::PartitionUnit { job_idx, unit_idx, data } => {
+                                        let job = shared.get(job_idx);
+                                        let mut info = UnitInfo::default();
+                                        let res = partition::emit_unit(
+                                            job.program,
+                                            job.sources,
+                                            job.module_name,
+                                            job.opts,
+                                            &data.plan,
+                                            unit_idx,
+                                            &data.paths[unit_idx],
+                                            &mut info,
+                                        );
+                                        let total = data.plan.units;
+                                        let kind = CodegenWorkKind::PartitionUnit { index: unit_idx, total };
+                                        record(job_idx, kind, res.is_ok());
+                                        (job_idx, unit_idx, ((res, started.elapsed()), info))
+                                    }
+                                    WorkItem::CompileUnit { job_idx, unit_idx, data, lowered, shared: found } => {
+                                        let res = partition::compile_lowered(
+                                            &lowered.bitcode,
+                                            &found,
+                                            shared.get(job_idx).opts,
+                                            &data.plan,
+                                            unit_idx,
+                                            &data.paths[unit_idx],
+                                        );
+                                        let total = data.plan.units;
+                                        let kind = CodegenWorkKind::CompileUnit { index: unit_idx, total };
+                                        record(job_idx, kind, res.is_ok());
+                                        let took = lowered.took + started.elapsed();
+                                        (job_idx, unit_idx, ((res, took), lowered.info))
+                                    }
+                                    _ => unreachable!("the pattern above has only these two"),
+                                };
+                                let job = shared.get(job_idx);
                                 let finished = {
                                     let mut state = pool.lock().expect("a codegen thread panicked");
                                     match &mut state.jobs[job_idx] {
@@ -349,7 +485,9 @@ where
                                             *remaining -= 1;
                                             if *remaining == 0 {
                                                 match std::mem::replace(&mut state.jobs[job_idx], JobState::Finished) {
-                                                    JobState::Partition { data, results, .. } => Some((data, results)),
+                                                    JobState::Partition { data, results, shared, .. } => {
+                                                        Some((data, results, shared))
+                                                    }
                                                     _ => unreachable!(),
                                                 }
                                             } else {
@@ -359,8 +497,10 @@ where
                                         _ => unreachable!(),
                                     }
                                 };
-                                if let Some((data, results)) = finished {
-                                    let res = partition::finalize(job.program, job.opts, data.paths.clone(), results);
+                                if let Some((data, results, found)) = finished {
+                                    let paths = data.paths.clone();
+                                    let res =
+                                        partition::finalize(job.program, job.opts, paths, results, found.as_deref());
                                     on_done(job_idx, job.program, &res);
                                     final_results.lock().expect("a codegen thread panicked")[job_idx] = Some(res);
                                 }

@@ -195,9 +195,11 @@ archive of `std` also has the generated runtime and the task runtime. The object
   state, so they are the same in every program (`tir::Precompiled`). A library function whose signature the
   large-aggregate pass rewrites is compiled by the program as well, as a local function, because it cannot be called
   through a declaration.
-- An archive has what the library's public functions reach. A `priv` function they do not reach is left out: it may
-  be another platform's and name C functions this one lacks. A program can still reach one through a generic function,
-  and then compiles it.
+- An archive has what the library's public functions reach. A private function they do not reach is left out: it may
+  be another platform's and name C functions this one lacks, or be there for the library's tests only. A function is
+  private when no other package can name it: it is `priv`, it is a method of a `priv` type, or it is an instance of a
+  generic function or type for one (`show<Hidden>`). A program can still reach one through a generic function, and then
+  compiles it.
 - The runtime's functions and variables are in `std`'s archive, so a program has one standard-output buffer, one
   allocator, and one scheduler.
 - An exported `c fn` of a library package is not defined by its archive: the program that uses that package defines
@@ -232,6 +234,17 @@ copy deeper library bodies. The archives themselves retain their transitive impo
 earlier library. A call that was not inlined goes to the optimized archive; copies are dropped after the last pass
 (`crates/carrot_codegen/src/emit/library_code.rs`). `-v` reports how many library bodies were copied for the inliner
 (a body copied into two codegen units counts twice). This is not a count of successful inline decisions.
+
+*An optimized archive has one copy of identical code.* Many instances of a generic function are the same function:
+`List<Meters>.push` and `List<Grams>.push` when both types have one layout and are copied and dropped alike. An archive of
+several units compiles one of them, and one of each piece of glue its units would all have. Two functions are the same
+when LLVM's text of them is, before it is optimized, and what they call and refer to is the same in turn. The others
+keep their symbols and jump to it, so what an archive defines does not change, and an address taken of one is still its own.
+Calls inside the archive go to it directly. A function of fewer than 40 instructions is left alone, since the inliner
+copies it. A panic backtrace can then name another instance of the same generic function, so an unoptimized archive
+keeps every copy. The one compiled has the name that sorts first in every archive, so that jumps in two of them cannot
+form a loop when both have the instances and the linker keeps one of each. `-v` says how many functions were left out
+(`crates/carrot_codegen/src/share.rs`).
 
 *`--lto` does not use the archives* (decided). They could hold bitcode, and did for a time: the linker then optimizes
 whole libraries instead of the functions the program reaches, and hello world took about 1.4 times as long to build, for

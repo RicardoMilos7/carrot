@@ -90,7 +90,7 @@ test "two routes of the same shape do not build" {
     assert(message.contains("route conflict: `GET /a/:x` and `GET /a/:y`"), "{message}")?
 }
 
-struct Posted : Deserialize {
+priv struct Posted : Deserialize {
     n: u32,
 }
 

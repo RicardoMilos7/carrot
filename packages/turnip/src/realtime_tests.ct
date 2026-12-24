@@ -57,7 +57,7 @@ test "a producer learns that the client left" {
     )?
 }
 
-struct Note : Serialize, Deserialize {
+priv struct Note : Serialize, Deserialize {
     text: String,
 }
 
