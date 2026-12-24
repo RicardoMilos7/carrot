@@ -1070,3 +1070,37 @@ fn standard_from_str_returns_a_checked_result_with_its_actual_error_type() {
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
 }
+
+#[test]
+fn standard_formatting_impls_project_checked_strings_not_opaque_formatters() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        #[derive(Debug)]
+        pub struct Label(u32);
+        impl Label { pub fn new(v: u32) -> Self { Self(v) } }
+        impl std::fmt::Display for Label {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "n={}",self.0) }
+        }
+        "#,
+    );
+    let out = generated(&json, &[]).unwrap();
+    assert!(out.module.contains("fn display(&self): String"));
+    assert!(out.module.contains("fn debug(&self): String"));
+    assert_ok(compile(
+        &temp.0,
+        &out,
+        r#"
+        unsafe {
+            let item=fixture_label_new(42);
+            let d=fixture_typed_label_display(item);
+            let x=fixture_typed_label_debug(item);
+            assert_eq!(std::slice::from_raw_parts(fixture_rv_data(d), fixture_rv_len(d)), b"n=42");
+            assert_eq!(std::slice::from_raw_parts(fixture_rv_data(x), fixture_rv_len(x)), b"Label(42)");
+            fixture_rv_free(d); fixture_rv_free(x); fixture_label_free(item);
+        }
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}

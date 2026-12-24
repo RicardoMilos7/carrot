@@ -216,6 +216,59 @@ impl<'a> Builder<'a> {
                 self.shared_receivers.insert(symbol);
             }
         }
+        // Display/Debug's Rust fmt(&self, &mut Formatter) signature is not a
+        // standalone ABI value. Project the useful format operation instead, using
+        // a real concrete standard-library impl as proof, not a similarly named trait.
+        for &impl_id in impls {
+            let Some(impl_item) = self.krate.item(impl_id) else { continue };
+            let Kind::Impl(block) = &impl_item.kind else { continue };
+            if !block.positive_concrete || block.generic || block.for_id != Some(id) {
+                continue;
+            }
+            let Some(trait_path) = block.trait_id.and_then(|id| self.krate.external_traits.get(&id)) else { continue };
+            let (mut name, format_spec, docs) = match trait_path.as_str() {
+                "core::fmt::Display" => {
+                    ("display".to_string(), "{}", "Format this value using its Rust Display implementation.")
+                }
+                "core::fmt::Debug" => {
+                    ("debug".to_string(), "{:?}", "Format this value using its Rust Debug implementation.")
+                }
+                _ => continue,
+            };
+            let mut symbol = format!("{prefix}_{}_{name}", snake(&type_name));
+            if counts.contains_key(name.as_str()) || self.names.contains(&symbol) {
+                name.push_str("_rust");
+                symbol = format!("{prefix}_{}_{name}", snake(&type_name));
+            }
+            if counts.contains_key(name.as_str()) || self.names.contains(&symbol) {
+                continue;
+            }
+            let upstream = block
+                .items
+                .iter()
+                .filter_map(|&id| self.krate.item(id))
+                .find(|it| it.name.as_deref() == Some("fmt"))
+                .unwrap_or(impl_item);
+            let func = Func {
+                inputs: vec![("self".into(), Ty::Ref { mutable: false, inner: Box::new(Ty::Generic("Self".into())) })],
+                output: Some(Ty::Path { path: "::std::string::String".into(), id: None, args: Vec::new() }),
+                ..Func::default()
+            };
+            let definition = Item {
+                id: upstream.id,
+                name: Some(name.clone()),
+                public: true,
+                attrs: Default::default(),
+                docs: Some(docs.into()),
+                file: upstream.file.clone(),
+                line: upstream.line,
+                column: upstream.column,
+                kind: Kind::Function(func.clone()),
+            };
+            let path = format!("(|carrot_value: &{type_path}| ::std::format!(\"{format_spec}\", carrot_value))");
+            self.function_at(api, &definition, &func, &symbol, &name, Some(&self_ty), &path, by_id);
+            self.shared_receivers.insert(symbol);
+        }
     }
 
     /// Data-carrying enums remain boxed; expose variant construction, not a fictional C-compatible Rust union.
