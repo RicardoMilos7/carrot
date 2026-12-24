@@ -452,3 +452,33 @@ fn main() {
             .unwrap(),
     );
 }
+
+#[test]
+fn same_named_types_retain_their_own_rust_identity_and_methods() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub mod left { pub mod search { pub struct Search; impl Search { pub fn score() -> u8 { 1 } } } }
+        pub mod right { pub mod search { pub struct Search; impl Search { pub fn score() -> u8 { 2 } } } }
+        pub struct LeftSearchSearch;
+        pub fn forward(x: left::search::Search) -> right::search::Search {
+            let _ = x; right::search::Search
+        }
+    "#,
+    );
+    let output = generated(&json, &[]).unwrap();
+    assert!(output.module.contains("struct LeftSearchSearch: C"));
+    assert!(output.module.contains("struct LeftSearchSearch2: C"));
+    assert!(output.module.contains("struct RightSearchSearch: C"));
+    assert!(output.module.contains("fn fixture_forward(x: CPtr<LeftSearchSearch2>): CPtr<RightSearchSearch>"));
+    assert_ok(compile(
+        &temp.0,
+        &output,
+        r#"
+        assert_eq!(fixture_left_search_search2_score(), 1);
+        assert_eq!(fixture_right_search_search_score(), 2);
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}

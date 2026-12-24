@@ -7,6 +7,8 @@
 //! shim creates and frees. A function becomes a shim function when each parameter and its result has one of the
 //! shapes of RI4; any other signature is skipped with a note that names the reason. Nothing is guessed.
 
+mod names;
+
 use crate::rustdoc::{Func, GenericParam, Item, Kind, Krate, StructKind, Ty};
 use crate::specialize::{AsyncBinding, Instantiation, Substitution, Value, same_type};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -250,11 +252,13 @@ pub fn build(
         long_bytes,
         notes: Vec::new(),
         classes: HashMap::new(),
+        type_names: HashMap::new(),
         in_progress: HashSet::new(),
         names: HashSet::new(),
         concrete_handles: Vec::new(),
     };
     let found = builder.walk_public();
+    builder.type_names = names::type_names(&found, krate);
     builder.expose(found, instances, asynchronous, runtime)
 }
 
@@ -284,6 +288,8 @@ struct Builder<'a> {
     notes: Vec<String>,
     /// Memoized classes of the local structs and enums, by item id; `None` is a skipped type.
     classes: HashMap<u32, Option<usize>>,
+    /// Planned before classification so traversal of nested fields cannot select a collision winner.
+    type_names: HashMap<u32, String>,
     in_progress: HashSet<u32>,
     /// The names already taken in the Carrot module.
     names: HashSet<String>,
@@ -994,7 +1000,7 @@ impl<'a> Builder<'a> {
         defs: &mut Vec<TypeDef>,
         by_id: &mut HashMap<u32, usize>,
     ) -> Option<usize> {
-        let name = entry.name.clone();
+        let name = self.type_names.get(&entry.id)?.clone();
         let (kind_word, generic, borrowed) = match &item.kind {
             Kind::Struct { generic, borrowed, .. } => ("struct", *generic, *borrowed),
             Kind::Enum { generic, borrowed, .. } => ("enum", *generic, *borrowed),
