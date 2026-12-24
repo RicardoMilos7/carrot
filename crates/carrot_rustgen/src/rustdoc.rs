@@ -177,6 +177,8 @@ pub struct ImplDef {
     pub trait_id: Option<u32>,
     pub trait_name: Option<String>,
     pub positive_concrete: bool,
+    /// A rustdoc instance of the unconditionally reflexive `impl<T> From<T> for T`.
+    pub reflexive_from_blanket: bool,
     pub provided: Vec<String>,
     pub associated: bool,
     /// No where predicates or bounds on the type parameters (for inferred concrete methods).
@@ -399,6 +401,20 @@ fn parse_item(id: u32, json: &Json) -> Item {
                     && !synthetic
                     && body.get("is_negative").as_bool() != Some(true)
                     && body.at(&["trait", "args"]).is_null(),
+                reflexive_from_blanket: blanket
+                    && !synthetic
+                    && body.at(&["blanket_impl", "generic"]).as_str() == Some("T")
+                    && body.at(&["trait", "args", "angle_bracketed", "args"]).as_array().len() == 1
+                    && body.at(&["trait", "args", "angle_bracketed", "args"]).as_array()[0]
+                        .at(&["type", "generic"])
+                        .as_str()
+                        == Some("T")
+                    && body.at(&["generics", "params"]).as_array().len() == 1
+                    && body.at(&["generics", "params"]).as_array()[0]
+                        .at(&["kind", "type", "bounds"])
+                        .as_array()
+                        .is_empty()
+                    && body.at(&["generics", "where_predicates"]).as_array().is_empty(),
                 associated: !blanket && !synthetic,
                 provided: body
                     .get("provided_trait_methods")

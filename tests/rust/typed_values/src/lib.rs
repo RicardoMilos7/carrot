@@ -97,3 +97,11 @@ pub fn ticket_free() -> u32 {
 pub fn rv_bits() -> usize {
     19
 }
+
+/// Unicode scalars cross as validated integer code points, never a Rust char C ABI.
+pub fn echo_char(c: char) -> char { c }
+
+/// Exercise scalar encoding inside compound bridge values.
+pub fn character_pair(chars: Vec<char>) -> Option<(char, char)> {
+    Some((*chars.first()?, *chars.last()?))
+}

@@ -1,6 +1,11 @@
-use typed_values.{rv_bits, ticket_free, fallible_io, debug_error, opaque_error, Sample, SampleOwned, sample_cow, borrowed_pairs, sample_sum, text_sum, Ticket, TicketOwned, borrowed_slice, drops, flip, increment, nested, round_trip, text, total, words}
+use typed_values.{echo_char, character_pair, rv_bits, ticket_free, fallible_io, debug_error, opaque_error, Sample, SampleOwned, sample_cow, borrowed_pairs, sample_sum, text_sum, Ticket, TicketOwned, borrowed_slice, drops, flip, increment, nested, round_trip, text, total, words}
 
 fn main() {
+    assert(echo_char('🦀') == '🦀')
+    assert(echo_char('é') == 'é')
+    let chars = List<char>.from(['α', '🦀'])
+    let (a, b) = character_pair(chars).unwrap()
+    assert(a == 'α' && b == '🦀')
     assert(fallible_io(true).unwrap() == 42)
     assert(fallible_io(false).unwrap_err() == "retained I/O context".to_string())
     assert(debug_error().unwrap_err() == "12..".to_string())

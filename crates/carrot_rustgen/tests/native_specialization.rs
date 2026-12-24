@@ -792,3 +792,42 @@ fn generated_companions_prelude_and_explicit_aliases_cannot_shadow_one_another()
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
 }
+
+#[test]
+fn dynamically_sized_rust_types_never_become_thin_carrot_handles() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        #[repr(transparent)]
+        pub struct Unsized([u8]);
+        impl Unsized { pub fn len(&self)->usize { self.0.len() } }
+        pub fn view() -> &'static Unsized {
+            unsafe { &*(&[1u8,2][..] as *const [u8] as *const Unsized) }
+        }
+        pub struct SizedValue([u8;2]);
+        impl SizedValue { pub fn total(&self)->usize { self.0.iter().map(|x|*x as usize).sum() } }
+        pub fn value()->SizedValue { SizedValue([1,2]) }
+        pub struct Wrapper<T>([T]);
+        pub fn wrong()-> &'static Wrapper<u8> { unsafe { &*(&[1u8,2][..] as *const [u8] as *const Wrapper<u8>) } }
+        pub struct Holder<T>(T);
+        pub fn holder()->Holder<u8> { Holder(1) }
+        pub unsafe fn take_pointer(x:*const i32) -> *const i32 {x}
+    "#,
+    );
+    let output = generated(&json, &[]).unwrap();
+    assert!(output.module.contains("struct SizedValue: C"));
+    assert!(output.module.contains("struct HolderU8: C"));
+    assert!(!output.module.contains("struct Unsized: C"));
+    assert!(!output.module.contains("struct WrapperU8: C"));
+    assert!(!output.module.contains("fn fixture_view("));
+    assert_ok(compile(
+        &temp.0,
+        &output,
+        r#"
+        unsafe { let n=fixture_value(); assert_eq!(fixture_sized_value_total(n),3); fixture_sized_value_free(n);
+        let p=&3i32 as *const i32; assert_eq!(fixture_take_pointer(p),p); }
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}

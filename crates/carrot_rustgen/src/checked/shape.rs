@@ -104,6 +104,7 @@ impl Shape {
             Self::Unit => "()".into(),
             Self::Scalar(p) if p == "bool" => format!("{prefix}_rv_bits({v}) != 0"),
             Self::Scalar(p) if p == "f32" || p == "f64" => format!("{prefix}_rv_real({v}) as {p}"),
+            Self::Scalar(p) if p == "char" => format!("{prefix}_rv_bits({v}) as u32 as char"),
             Self::Scalar(p) => format!("{prefix}_rv_bits({v}) as {p}"),
             Self::Text | Self::ErrorText => {
                 format!("String.from_utf8_lossy(__slice_raw({prefix}_rv_data({v}), {prefix}_rv_len({v})))")
@@ -188,7 +189,7 @@ impl Builder<'_> {
         let nested = |t: &Ty| self.output_shape(t, api, by_id, false, depth + 1);
         let known = |id: &Option<u32>| by_id.get(&id.as_ref().copied()?).map(|i| &api.types[*i]);
         match ty {
-            Ty::Prim(p) if self.prim_layout(p).is_some() => Some(Shape::Scalar(p.clone())),
+            Ty::Prim(p) if p == "char" || self.prim_layout(p).is_some() => Some(Shape::Scalar(p.clone())),
             Ty::Tuple(es) if es.is_empty() => Some(Shape::Unit),
             Ty::Tuple(es) if es.len() >= 2 && es.len() <= 16 => {
                 Some(Shape::Tuple(es.iter().map(nested).collect::<Option<_>>()?))

@@ -45,6 +45,9 @@ impl Slot {
 struct FeatureRequest {
     names: BTreeSet<String>,
     defaults: bool,
+    /// Reached through an activated, non-weak-only dependency path. Cargo also
+    /// resolves dormant weak optional dependencies solely for its portable lock.
+    active: bool,
 }
 
 #[derive(Clone)]
@@ -74,6 +77,7 @@ struct State {
 pub(super) struct Selected {
     pub release: Rc<Release>,
     pub features: BTreeSet<String>,
+    pub active: bool,
     /// Stable `crate@exact-version` identities; duplicate target edges collapse.
     pub dependencies: Vec<String>,
 }
@@ -101,7 +105,7 @@ pub(super) fn resolve(
         parent: None,
         name: root.name,
         requirement: root.requirement,
-        features: FeatureRequest { names: root.features, defaults: root.default_features },
+        features: FeatureRequest { names: root.features, defaults: root.default_features, active: true },
     }]);
     let mut solver = Search { rust_version, locked, fetch, index: BTreeMap::new(), attempts: 0, work: 0 };
     let state = solver.search(State::default(), queue)?;
@@ -112,6 +116,7 @@ pub(super) fn resolve(
         .map(|node| Selected {
             release: node.release.clone(),
             features: node.enabled.clone(),
+            active: node.request.active,
             dependencies: node
                 .edges
                 .values()
@@ -248,6 +253,7 @@ fn this_edge(
     let node = state.nodes.get_mut(&slot).expect("resolved crate is present");
     node.request.names.extend(need.features.names.iter().cloned());
     node.request.defaults |= need.features.defaults;
+    node.request.active |= need.features.active;
     let (enabled, dependencies) = features(&node.release, &node.request)?;
     node.enabled = enabled;
     for (index, request) in dependencies {
@@ -322,14 +328,18 @@ impl Forward {
         Ok(())
     }
 
-    fn for_dep(&self, dependency: &Dependency) -> Option<FeatureRequest> {
-        if dependency.optional && !self.selected_optional.contains(&dependency.alias) {
+    fn for_dep(&self, dependency: &Dependency, parent_active: bool) -> Option<FeatureRequest> {
+        let activated = !dependency.optional || self.selected_optional.contains(&dependency.alias);
+        // Cargo's lock resolution includes a weak-forwarded optional dependency (foo?/bar)
+        // even though its host compilation neither activates nor executes that dependency.
+        // Vendor its checksummed closure, while leaving feature activation to the original Cargo manifest.
+        if !activated && !self.weak.contains_key(&dependency.alias) {
             return None;
         }
         let mut names = dependency.features.clone();
         names.extend(self.strong.get(&dependency.alias).into_iter().flatten().cloned());
         names.extend(self.weak.get(&dependency.alias).into_iter().flatten().cloned());
-        Some(FeatureRequest { names, defaults: dependency.default_features })
+        Some(FeatureRequest { names, defaults: dependency.default_features, active: parent_active && activated })
     }
 }
 
@@ -345,7 +355,7 @@ fn features(release: &Release, request: &FeatureRequest) -> Result<ActiveFeature
     }
     let mut active = Vec::new();
     for (index, dep) in release.deps.iter().enumerate() {
-        if let Some(request) = forward.for_dep(dep) {
+        if let Some(request) = forward.for_dep(dep, request.active) {
             if dep.external_registry {
                 return Err(format!(
                     "Rust crate `{}` uses another registry for `{}`; mixed-registry graphs are not supported",
@@ -431,8 +441,13 @@ mod tests {
         let mut maybe = release("maybe", "1.0.0");
         maybe.features.insert("remote".into(), Vec::new());
         let graph = BTreeMap::from([("root".into(), vec![root]), ("maybe".into(), vec![maybe])]);
-        assert_eq!(plan(graph.clone(), &["weak"]).unwrap().nodes.len(), 1);
+        assert_eq!(plan(graph.clone(), &[]).unwrap().nodes.len(), 1);
+        let weak = plan(graph.clone(), &["weak"]).unwrap();
+        assert_eq!(weak.nodes.len(), 2);
+        assert!(weak.nodes[0].features.contains("remote"));
+        assert!(!weak.nodes[0].active);
         let all = plan(graph, &["weak", "enable"]).unwrap();
         assert!(all.nodes[0].features.contains("remote"));
+        assert!(all.nodes[0].active);
     }
 }

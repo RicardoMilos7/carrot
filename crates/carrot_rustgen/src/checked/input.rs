@@ -40,6 +40,9 @@ impl Input {
             Self::Unit => "()".into(),
             Self::Scalar(p) if p == "bool" => format!("{v}.bits() != 0"),
             Self::Scalar(p) if p.starts_with('f') => format!("{v}.real() as {p}"),
+            Self::Scalar(p) if p == "char" => {
+                format!("::core::char::from_u32({v}.bits() as u32).expect(\"invalid Unicode scalar\")")
+            }
             Self::Scalar(p) => format!("{v}.bits() as {p}"),
             Self::Text(true) => format!("std::mem::take({v}.text())"),
             Self::Text(false) => format!("{v}.text().as_str()"),
@@ -125,7 +128,7 @@ impl Builder<'_> {
         }
         let nested = |t: &Ty| self.in_shape(t, api, ids, depth + 1);
         match ty {
-            Ty::Prim(s) if self.prim_layout(s).is_some() => Some(Input::Scalar(s.clone())),
+            Ty::Prim(s) if s == "char" || self.prim_layout(s).is_some() => Some(Input::Scalar(s.clone())),
             Ty::Tuple(es) if es.is_empty() => Some(Input::Unit),
             Ty::Tuple(es) if es.len() >= 2 && es.len() <= 16 => {
                 Some(Input::Tuple(es.iter().map(nested).collect::<Option<_>>()?))

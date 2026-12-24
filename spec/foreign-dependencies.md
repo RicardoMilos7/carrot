@@ -105,8 +105,9 @@ and `--manifest-path <path>`. A platform key (`windows`, `linux`, `macos`, `wasi
 build target triple prepares bindings for that target, and both forms may be given together. For registry crates,
 `--features` and `--no-default-features` are conveniences. An explicit add of an active Rust registry
 crate for the native host generates that selected alias's bindings using the verified Cargo graph and the pinned
-toolchain before publishing the edit. The command does not compile or run the Carrot application, generate native
-static libraries for unrelated aliases, or turn editor/fetch/removal operations into builds. A Rust documentation or
+toolchain before publishing the edit. The command does not compile or run the Carrot application, compile the
+generated native static shim, or execute the build scripts or macros of unrelated deferred aliases. Editor, fetch,
+and removal operations stay passive. A Rust documentation or
 binding generation failure preserves the previous manifest, both lockfiles and published editor index. A successful
 native add provides completion, signature help, hover and available upstream definitions immediately.
 `carrot remove <alias> --foreign <registry> [--target <platform|triple>]` removes the declaration (from `[foreign.<registry>]`

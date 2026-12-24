@@ -129,7 +129,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         |name| registry.releases(name),
     )?;
     let tokio = if opts.async_runtime == carrot_rustgen::AsyncRuntime::Tokio {
-        let runtimes = plan.nodes.iter().filter(|n| n.release.name == "tokio").collect::<Vec<_>>();
+        let runtimes = plan.nodes.iter().filter(|n| n.release.name == "tokio" && n.active).collect::<Vec<_>>();
         let [runtime] = runtimes.as_slice() else {
             return Err("caller-owned Tokio requires exactly one Tokio version in the pinned Rust crate graph".into());
         };

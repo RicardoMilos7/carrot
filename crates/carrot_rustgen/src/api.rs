@@ -600,6 +600,9 @@ impl<'a> Builder<'a> {
         if !matches!(item.kind, Kind::Struct { generic: false, .. } | Kind::Enum { generic: false, .. }) {
             return Err(format!("`{name}` is not a public concrete Rust struct or enum"));
         }
+        if !self.known_sized(item) {
+            return Err(format!("Rust type `{name}` has no proven Sized representation"));
+        }
         let path = self.rust_path(entry);
         Ok((Ty::Path { path: path.clone(), id: Some(entry.id), args: Vec::new() }, path))
     }
@@ -617,6 +620,9 @@ impl<'a> Builder<'a> {
             Kind::Struct { params, borrowed, .. } | Kind::Enum { params, borrowed, .. } => (params, *borrowed),
             _ => return Err(format!("`{}` is not a Rust struct or enum", spec.item)),
         };
+        if !self.known_sized(item) {
+            return Err("this Rust type has no proven Sized handle representation".into());
+        }
         if params.is_empty() || borrowed || params.iter().any(|param| matches!(param, GenericParam::Const(_))) {
             return Err(
                 "opaque Rust handles require a generic type with only type parameters (no consts or lifetimes)".into(),
@@ -1117,6 +1123,14 @@ impl<'a> Builder<'a> {
             Kind::OwnedCollectionAlias => ("type alias", false, false),
             _ => return None,
         };
+        if !self.known_sized(item) {
+            self.skipped(
+                item,
+                &format!("the {kind_word} `{name}`"),
+                "Rustdoc provides no Sized witness; a fat pointer has no thin C handle representation",
+            );
+            return None;
+        }
         if borrowed {
             self.skipped(
                 item,
@@ -1146,6 +1160,20 @@ impl<'a> Builder<'a> {
         defs.push(TypeDef { id: entry.id, name, rust_path, class, docs: item.docs.clone() });
         by_id.insert(entry.id, index);
         Some(index)
+    }
+
+    /// Rustdoc describes the reflexive standard-library From blanket instance only for Sized types;
+    /// that gives us a positive compiler-checked witness even when every field is hidden.
+    fn known_sized(&self, item: &Item) -> bool {
+        let Kind::Struct { impls, .. } = &item.kind else { return true };
+        impls.iter().filter_map(|id| self.krate.item(*id)).any(|item| {
+            let Kind::Impl(block) = &item.kind else { return false };
+            block.reflexive_from_blanket
+                && block
+                    .trait_id
+                    .and_then(|id| self.krate.external_traits.get(&id))
+                    .is_some_and(|p| p == "core::convert::From")
+        })
     }
 
     fn has_drop(&self, impls: &[u32]) -> bool {
@@ -1696,6 +1724,11 @@ impl<'a> Builder<'a> {
                 out.param(name, "u8", "u8");
                 out.args.push(format!("{name} != 0"));
             }
+            Ty::Prim(p) if p == "char" => {
+                // Rust's char is not a C ABI scalar. Transport a u32 and validate before constructing it.
+                out.param(name, "u32", "u32");
+                out.args.push(format!("::core::char::from_u32({name}).expect(\"invalid Unicode scalar\")"));
+            }
             Ty::Prim(p) if self.prim_layout(p).is_some() => {
                 out.param(name, p, p);
                 out.args.push(name.to_string());
@@ -1850,6 +1883,10 @@ impl<'a> Builder<'a> {
                 out.returns("u8", "u8");
                 out.body.push(format!("u8::from({call})"));
             }
+            Ty::Prim(p) if p == "char" => {
+                out.returns("u32", "u32");
+                out.body.push(format!("{call} as u32"));
+            }
             Ty::Prim(p) if self.prim_layout(p).is_some() => {
                 out.returns(p, p);
                 out.body.push(call.to_string());
@@ -1865,7 +1902,7 @@ impl<'a> Builder<'a> {
                     self.element(inner, api, by_id).or_else(|| self.pointee(inner)).ok_or_else(|| unsupported(ty))?;
                 let pointer = if *mutable { "*mut" } else { "*const" };
                 out.returns(&format!("{pointer} {rust}"), &format!("CPtr<{carrot}>"));
-                out.body.push(format!("{call} as {pointer} {rust}"));
+                out.body.push(format!("({call}) as {pointer} {rust}"));
             }
             Ty::Path { .. } if ty.tail() == Some("String") && self.is_external(ty) => {
                 *string_result = true;

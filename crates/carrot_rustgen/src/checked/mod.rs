@@ -309,6 +309,14 @@ impl Builder<'_> {
             Ty::Prim(p) if p == "bool" => {
                 Some(arg(n, "bool", "u8", "u8", format!("if {n} {{ 1 }} else {{ 0 }}"), format!("{n} != 0")))
             }
+            Ty::Prim(p) if p == "char" => Some(arg(
+                n,
+                "char",
+                "u32",
+                "u32",
+                format!("{n} as u32"),
+                format!("::core::char::from_u32({n}).expect(\"invalid Unicode scalar\")"),
+            )),
             Ty::Prim(p) if self.prim_layout(p).is_some() => Some(arg(n, p, p, p, n.into(), n.into())),
             Ty::Path { .. } if self.standard_shape(ty) == Some("String") => Some(text_arg(n, true)),
             Ty::Ref { mutable: false, inner } if matches!(&**inner,Ty::Prim(p) if p=="str") => Some(text_arg(n, false)),
@@ -578,6 +586,12 @@ impl Builder<'_> {
             Shape::Unit => {
                 (String::new(), String::new(), format!("{rcall};"), format!("{cfn}({})", ct_call.join(", ")))
             }
+            Shape::Scalar(p) if p == "char" => (
+                " -> u32".into(),
+                ": u32".into(),
+                format!("{rcall} as u32"),
+                format!("{cfn}({}) as char", ct_call.join(", ")),
+            ),
             Shape::Scalar(p) if p != "bool" => {
                 (format!(" -> {p}"), format!(": {p}"), rcall, format!("{cfn}({})", ct_call.join(", ")))
             }
