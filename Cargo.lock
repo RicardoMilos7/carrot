@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_bench"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_check",
  "carrot_codegen",
@@ -71,14 +71,14 @@ dependencies = [
 
 [[package]]
 name = "carrot_bindgen"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "carrot_check"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_tir",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_codegen"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_check",
  "carrot_ctlib",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_ctlib"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_sha256",
@@ -118,18 +118,18 @@ dependencies = [
 
 [[package]]
 name = "carrot_dap"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_json",
 ]
 
 [[package]]
 name = "carrot_diag"
-version = "0.12.0"
+version = "0.12.1"
 
 [[package]]
 name = "carrot_doc"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_syntax",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_driver"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_bindgen",
  "carrot_codegen",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_fmt"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_fuzz",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_fuzz"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_syntax",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_inspect"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_syntax",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_interp"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_tir",
@@ -201,11 +201,11 @@ dependencies = [
 
 [[package]]
 name = "carrot_json"
-version = "0.12.0"
+version = "0.12.1"
 
 [[package]]
 name = "carrot_lint"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_sema",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_lsp"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_fmt",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_pkg"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_json",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_query"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_check",
  "carrot_ctlib",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_refactor"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_query",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_repl"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "carrot_interp",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_rustgen"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_json",
  "carrot_sha256",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_sema"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_ctlib",
  "carrot_diag",
@@ -297,18 +297,18 @@ dependencies = [
 
 [[package]]
 name = "carrot_sha256"
-version = "0.12.0"
+version = "0.12.1"
 
 [[package]]
 name = "carrot_syntax"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
 ]
 
 [[package]]
 name = "carrot_tir"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_diag",
  "libc",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "carrot_toolchain"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "carrot_json",
  "carrot_sha256",
