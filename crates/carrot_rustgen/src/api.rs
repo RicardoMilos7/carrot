@@ -7,13 +7,13 @@
 //! shim creates and frees. A function becomes a shim function when each parameter and its result has one of the
 //! shapes of RI4; any other signature is skipped with a note that names the reason. Nothing is guessed.
 
-mod concrete;
-mod dispatch;
-mod names;
-#[path = "methods.rs"]
-mod methods;
 #[path = "checked/mod.rs"]
 mod checked;
+mod concrete;
+mod dispatch;
+#[path = "methods.rs"]
+mod methods;
+mod names;
 
 use crate::rustdoc::{Func, GenericParam, Item, Kind, Krate, StructKind, Ty};
 use crate::specialize::{AsyncBinding, Instantiation, Substitution, Value, same_type};
@@ -507,6 +507,7 @@ impl<'a> Builder<'a> {
             result.map_err(|message| format!("Rust instantiation `{}`: {message}", instance.alias))?;
         }
         for instance in inferred {
+            self.concrete_fields(&mut api, &prefix, &by_id, &instance);
             for name in instance.methods.as_ref().unwrap() {
                 let request = Instantiation { methods: Some(vec![name.clone()]), ..instance.clone() };
                 if let Err(why) = self.bind_concrete_methods(&mut api, &prefix, &by_id, &request) {

@@ -98,6 +98,19 @@ A free function is `<crate>_<module path>_<name>` (`geometry_length`, `geometry_
 value; `<crate>_string_free` is generated once when a function returns a `String`. The receiver parameter is named
 `this`. A Rust name that is a Carrot keyword gains a trailing underscore. The type and constant names keep the Rust names.
 
+Distinct types with colliding short names or method-name stems get module-qualified names computed
+from their shortest distinguishing public paths. A unique type keeps its short name; a conflicting
+generated name never displaces a unique one. A computed constant with a supported result is read
+through a zero-argument getter (`<crate>_get_<module>_<constant>` on the raw surface). Rust evaluates
+the constant; its initializer is not copied into Carrot.
+
+A borrowed, unconstrained `&dyn Trait` or `&mut dyn Trait` input produces one method or function
+per eligible concrete local implementor. The overload is named `<function>_with_<concrete type>`;
+for example `generate_wca_scramble_with_java_random`. Rust performs the vtable coercion inside
+the shim, and the argument remains borrowed. An explicit `'static` input borrow, compound object
+bounds and unproven blanket implementations are not exposed as shorter-lived borrows. Multiple
+dynamic inputs are expanded only up to 64 combinations.
+
 The module has a header comment (the crate's name and version and the rustdoc format version, never a path or a
 date), the notes, then the constants, types, layout assertions, and one `c` block, each group in a fixed
 order. All entry points (standalone bindgen, path crates and registry crates) carry upstream rustdoc as
@@ -301,6 +314,15 @@ listed public inherent methods. Type arguments are names of primitives,
 `String`, `()`, or public concrete types in that crate. Nested type expressions,
 trait inference, arbitrary const expressions, borrowed type handles, and
 const-generic type handles are not interpreted as Rust source.
+
+The generator also recognizes concrete types already present in public nongeneric signatures,
+including an inherited trait method after substituting its implementation's associated types.
+For example `PuzzleStateAndGenerator<CubeState>` becomes `PuzzleStateAndGeneratorCubeState`;
+no manifest option is needed. It projects matching unconditional inherent methods. For an inferred
+plain record without a Rust destructor, `into_<field>` consumes the owner to extract a public field;
+`from_fields` constructs it only if it is exhaustive and all fields are public and supported.
+Bound-dependent methods still need an explicit request; the generator does not assume that a
+particular type implements a trait. Explicit names take precedence over inferred ones.
 
 The async option binds public free `async fn` functions with owned, ABI-compatible
 arguments and results. The future must be `Send + 'static`, which Rust checks

@@ -635,3 +635,38 @@ fn dynamic_arguments_use_only_concrete_implementors_of_the_exact_trait() {
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
 }
+
+#[test]
+fn infer_from_associated_type_in_inherited_methods_and_move_out_record_fields() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub struct Batch<T> { pub element:T, pub description:String }
+        pub struct Token(pub i32);
+        pub trait Puzzle { type State; fn make(&self) -> Self::State;
+          fn batch(&self) -> Batch<Self::State> { Batch{element:self.make(),description:"two".into()} }
+        }
+        pub struct Source;
+        impl Puzzle for Source { type State=Token; fn make(&self)->Token{Token(42)} }
+        pub fn source()->Source { Source }
+        pub fn count(t: Token)->i32 { t.0 }
+    "#,
+    );
+    let output = generated(&json, &[]).unwrap();
+    assert!(output.module.contains("struct BatchToken: C"));
+    assert!(output.module.contains("fn fixture_source_batch(this: CPtr<Source>): CPtr<BatchToken>"));
+    assert_ok(compile(
+        &temp.0,
+        &output,
+        r#"
+       let s=fixture_source(); let b=fixture_source_batch(s);
+       assert_eq!(fixture_count(fixture_batch_token_into_element(b)),42);
+       let b=fixture_batch_token_from_fields(fixture_source_make(s),b"hello".as_ptr(),5);
+       let p=fixture_batch_token_into_description(b);
+       assert_eq!(unsafe{::std::ffi::CStr::from_ptr(p)}.to_bytes(),b"hello");
+       fixture_string_free(p); fixture_source_free(s);
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}

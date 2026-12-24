@@ -31,6 +31,47 @@ fn instantiate(ty: &mut Ty, assoc: &HashMap<String, Ty>) {
 }
 
 impl<'a> Builder<'a> {
+    /// The projected signatures used both to discover instantiated result/argument types and to emit the
+    /// methods. A concrete `type State = ...` in the impl also applies to the trait's inherited defaults.
+    pub(super) fn projected_trait_functions(
+        &self,
+        block: &ImplDef,
+        trait_id: u32,
+    ) -> Vec<(&'a Item, Func, Option<&'a Item>)> {
+        let Some(Kind::Trait { items }) = self.krate.item(trait_id).map(|i| &i.kind) else { return vec![] };
+        let methods: BTreeMap<_, _> = items
+            .iter()
+            .filter_map(|&id| self.krate.item(id))
+            .filter_map(|i| i.name.as_ref().map(|n| (n.as_str(), i)))
+            .collect();
+        let assoc: HashMap<_, _> = block
+            .items
+            .iter()
+            .filter_map(|&id| self.krate.item(id))
+            .filter_map(|v| {
+                let Kind::Associated(Some(ty)) = &v.kind else { return None };
+                Some((format!("<Self as #{trait_id}>::{}", v.name.as_ref()?), ty.clone()))
+            })
+            .collect();
+        block
+            .items
+            .iter()
+            .filter_map(|&id| self.krate.item(id))
+            .chain(block.provided.iter().filter_map(|n| methods.get(n.as_str()).copied()))
+            .filter_map(|item| {
+                let (Kind::Function(func), Some(name)) = (&item.kind, &item.name) else { return None };
+                let mut func = func.clone();
+                for (_, p) in &mut func.inputs {
+                    instantiate(p, &assoc);
+                }
+                if let Some(o) = &mut func.output {
+                    instantiate(o, &assoc);
+                }
+                Some((item, func, methods.get(name.as_str()).copied()))
+            })
+            .collect()
+    }
+
     fn omitted_trait(&mut self, ty: &str, imp: &ImplDef, reason: &str) {
         let tr = imp.trait_name.as_deref().unwrap_or("?");
         for &id in &imp.items {
@@ -91,40 +132,15 @@ impl<'a> Builder<'a> {
                 );
                 continue;
             };
-            let Some(Kind::Trait { items }) = self.krate.item(trait_id).map(|i| &i.kind) else { continue };
-            let methods: BTreeMap<_, _> = items
-                .iter()
-                .filter_map(|&id| self.krate.item(id))
-                .filter_map(|i| i.name.as_ref().map(|n| (n.as_str(), i)))
-                .collect();
-            let assoc = block
-                .items
-                .iter()
-                .filter_map(|&id| self.krate.item(id))
-                .filter_map(|v| {
-                    let Kind::Associated(Some(ty)) = &v.kind else { return None };
-                    Some((format!("<Self as #{trait_id}>::{}", v.name.as_ref()?), ty.clone()))
-                })
-                .collect::<HashMap<_, _>>();
             let owner = Some((tr_path.clone(), tr_path.split("::").skip(2).map(snake).collect::<Vec<_>>().join("_")));
-            let implemented = block.items.iter().filter_map(|&id| self.krate.item(id));
-            let provided = block.provided.iter().filter_map(|name| methods.get(name.as_str()).copied());
-            for item in implemented.chain(provided) {
-                let (Kind::Function(func), Some(name)) = (&item.kind, &item.name) else { continue };
-                let mut func = func.clone();
-                for (_, p) in &mut func.inputs {
-                    instantiate(p, &assoc);
-                }
-                if let Some(o) = &mut func.output {
-                    instantiate(o, &assoc);
-                }
-                selected.push(Method {
+            selected.extend(
+                self.projected_trait_functions(block, trait_id).into_iter().map(|(item, func, upstream)| Method {
                     item,
                     func,
-                    upstream: methods.get(name.as_str()).copied(),
+                    upstream,
                     owner: owner.clone(),
-                });
-            }
+                }),
+            );
         }
         // Give unique trait methods a short name and qualify every conflicting trait. Inherent methods keep their names.
         let mut counts = HashMap::new();

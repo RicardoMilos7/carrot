@@ -1,7 +1,7 @@
 //! Infer only the finite concrete local Rust types that actually occur in public, monomorphic signatures.
 //! Never invent substitutions or guess whether a type satisfies a trait bound.
-use super::{Api, Builder, Found, is_carrot_ident};
-use crate::rustdoc::{GenericParam, Kind, Ty};
+use super::{Api, Builder, Found, Func, is_carrot_ident, snake};
+use crate::rustdoc::{GenericParam, Kind, StructKind, Ty};
 use crate::specialize::{Argument, Instantiation, Substitution, same_type};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -18,10 +18,18 @@ impl Builder<'_> {
             let item = self.krate.item(entry.id).expect("a public item was indexed");
             let mut signatures = Vec::new();
             match &item.kind {
-                Kind::Function(f) => signatures.push(f),
+                Kind::Function(f) => signatures.push(f.clone()),
                 Kind::Struct { impls, generic: false, .. } | Kind::Enum { impls, generic: false, .. } => {
                     for id in impls {
                         let Some(Kind::Impl(block)) = self.krate.item(*id).map(|i| &i.kind) else { continue };
+                        if !block.inherent
+                            && block.positive_concrete
+                            && !block.generic
+                            && block.for_id == Some(entry.id)
+                            && let Some(tr) = block.trait_id.filter(|id| self.trait_paths.contains_key(id))
+                        {
+                            signatures.extend(self.projected_trait_functions(block, tr).into_iter().map(|(_, f, _)| f));
+                        }
                         if !block.inherent || block.generic || block.for_id != Some(entry.id) {
                             continue;
                         }
@@ -30,7 +38,7 @@ impl Builder<'_> {
                             if it.public
                                 && let Kind::Function(f) = &it.kind
                             {
-                                signatures.push(f);
+                                signatures.push(f.clone());
                             }
                         }
                     }
@@ -97,6 +105,69 @@ impl Builder<'_> {
             inferred.push(spec);
         }
         inferred
+    }
+
+    /// For inferred plain data records, expose field extraction rather than copying an unknown Rust value.
+    /// The checked receiver is moved; Rust still drops every other field exactly once. Never move a field
+    /// out of a type implementing Drop or try to construct a non-exhaustive/private layout.
+    pub(super) fn concrete_fields(
+        &mut self,
+        api: &mut Api,
+        prefix: &str,
+        ids: &HashMap<u32, usize>,
+        spec: &Instantiation,
+    ) {
+        let Some(h) = self.concrete_handles.iter().find(|h| h.key == spec.alias) else { return };
+        let Some(item) = self.krate.item(h.original) else { return };
+        let Kind::Struct { kind: StructKind::Plain { fields, stripped }, impls, params, .. } = &item.kind else {
+            return;
+        };
+        if self.has_drop(impls) {
+            return;
+        }
+        let pat = params
+            .iter()
+            .filter_map(|p| match p {
+                GenericParam::Type(n) => Some(Ty::Generic(n.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let Some(subst) = Substitution::match_impl(&pat, &h.args) else { return };
+        let def = &api.types[ids[&h.synthetic]];
+        let rust = def.rust_path.clone();
+        let alias = def.name.clone();
+        let ty = Ty::Path { path: rust.clone(), id: Some(h.synthetic), args: vec![] };
+        let mut inputs = Vec::new();
+        for id in fields {
+            let Some(f) = self.krate.item(*id) else { continue };
+            let (true, Some(name), Kind::Field(t)) = (f.public, &f.name, &f.kind) else { continue };
+            let field = subst.apply(t);
+            let take = format!("{prefix}_{}_into_{}", snake(&alias), snake(name));
+            let consume =
+                Func { inputs: vec![("self".into(), ty.clone())], output: Some(field.clone()), ..Default::default() };
+            self.function_at(
+                api,
+                f,
+                &consume,
+                &take,
+                &format!("{alias}::into_{name}"),
+                Some(&ty),
+                &format!("(|v: {rust}| v.r#{name})"),
+                ids,
+            );
+            inputs.push((name.clone(), field));
+        }
+        if *stripped || item.attrs.non_exhaustive || inputs.len() != fields.len() || fields.is_empty() {
+            return;
+        }
+        let args = (0..inputs.len()).map(|i| format!("p{i}")).collect::<Vec<_>>();
+        let pairs = inputs.iter().zip(&args).map(|((n, _), v)| format!("r#{n}: {v}")).collect::<Vec<_>>().join(", ");
+        // A struct expression in Rust's value namespace uses a turbofish for its generic arguments.
+        let construct = rust.replacen('<', "::<", 1);
+        let closure = format!("(|{}| {construct} {{ {pairs} }})", args.join(", "));
+        let symbol = format!("{prefix}_{}_from_fields", snake(&alias));
+        let func = Func { inputs, output: Some(ty.clone()), ..Default::default() };
+        self.function_at(api, item, &func, &symbol, &format!("{alias}::from_fields"), Some(&ty), &closure, ids);
     }
 
     fn find_instances(&self, ty: &Ty, entries: &HashMap<u32, &Found>, out: &mut Candidates) {
