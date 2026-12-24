@@ -3,7 +3,7 @@
 `use jsonrpc` to parse and encode JSON-RPC 2.0 requests, notifications and
 responses, or to run a client and server over a pipe or socket. The package
 uses the Content-Length framing shared by LSP and DAP, but is independent of
-the compiler's internal `burdin_json` crate.
+the compiler's internal `carrot_json` crate.
 
 - `Client.call` allocates a string correlation ID. Send `request.encode()`
   with `write_frame`; read a string with `read_frame` and decode it with

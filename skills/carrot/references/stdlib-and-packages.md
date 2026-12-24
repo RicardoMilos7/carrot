@@ -28,10 +28,16 @@ Reach `std` modules by name (no `carrot.toml` entry required):
 | `process` | `exit`, `run`, `Command`, `Stdio`, `Output` |
 | `mem` | `swap`, `replace` |
 | `iter` | `Iterator<T>`, `Iterable<T>`, `FromIterator<T>`, `collect` |
-| `task` | `spawn`, `scope`, `yield`, `JoinHandle`, `Scope` |
-| `thread` | `thread.spawn`, `Thread` |
+| `task` | `spawn`, `scope`, `yield`, `with_timeout`, `CancellationToken`, `JoinHandle`, `Scope` |
+| `thread` | `spawn`, `scope`, `pool(n)`, `available_parallelism`, `ThreadLocal`, `Thread` |
 | `channel` | `Channel<T>` (`send`, `recv`, `try_send`, `try_recv`, `close`), `select` |
 | `sync` | `Mutex<T>`, `RwLock<T>` |
+| `atomic` | `AtomicBool`, `AtomicI32`, `AtomicI64`, `AtomicUsize`, ... |
+| `concurrency` | `WorkerPool`, `TaskGroup`, `Semaphore`, `Barrier`, `Broadcast`, `Watch`, `OnceCell`, `TokenBucket`, `RetryPolicy` |
+| `net` | TCP and UDP sockets, addresses |
+| `path`, `glob` | path parts and joins; file patterns |
+| `encoding`, `bytes` | hexadecimal, base64, URL encoding; shared byte buffers |
+| `cstring`, `dylib` | `CString` for C calls; loading a library at run time |
 | `parallel` | `par_iter`, `par_iter_mut`, `par_into_iter`, `par_range` |
 | `alloc` | `Allocator`, `Global`, `Arena` |
 | `serialize` | `Serialize`, `Deserialize`, `DeError` |
@@ -99,31 +105,59 @@ fn main() {
 Load any bundled official package with `use <name>`—do **not** add it to
 `carrot.toml`:
 
-- `json` — JSON parsing and serialization (`json.to_string`, `json.to_string_pretty`, `json.from_str`)
-- `toml` — TOML 1.0.0 parsing and serialization
-- `csv`, `yaml`, `xml` — structured data formats
-- `http`, `tls` — HTTP/1.1 client (`http`) and TLS 1.2/1.3 over OpenSSL 3 (`tls`)
-- `regex` — linear-time Pike VM regular expressions
-- `crypto` — hashes, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, AES-GCM, X25519, Ed25519
-- `math` — numeric utilities, statistics, `Vector<N>`, matrices
-- `args` — command-line parsing: `derive Args`, flags, options, positionals,
-  subcommands, help, completions (see [Command-Line Programs](./cli-programs.md))
+The table in [SKILL.md](../SKILL.md) maps a need to a package; the
+[API](https://ricardomilos7.github.io/carrot/api/) has every signature. Pages here:
+
+- [Web applications with Turnip](./web-turnip.md)
+- [HTTP client and server, databases](./http-and-databases.md)
+- [User interfaces with Radish](./ui-radish.md)
+- [Command-line programs with `args`](./cli-programs.md)
+
+Notes on some of the others:
+
+- `json`: `to_string(&v)`, `to_string_pretty(&v)`, `from_str<T>(text)`; the type
+  derives `Serialize` and `Deserialize`. `toml`, `yaml`, `csv`, and the rest use
+  the same derives.
+- `tls`: SChannel on Windows (nothing to install); OpenSSL 3 on Linux and macOS.
+- `sqlite` links the system's SQLite library.
+- `regex`: linear time, so untrusted patterns cannot hang it.
+- `crypto`, `x509`: experimental, not a security claim.
 
 ## C FFI (`c`)
 
-- Declare C functions inside `c { ... }`. Allowed types: integers,
-  floats, and `CPtr<T>`.
-- Calls to `c` functions must be inside `unsafe { ... }`.
-- Gate OS-specific symbols with `if target.os == target.Os.Linux` (a compile-time condition) (only the
-  matching branch is codegen'd).
+- Declare one function with `c fn name(...): T`, or several in `c { ... }`.
+  Allowed types: integers, floats, `CPtr<T>`, function pointers, and structs and
+  unions declared `: C`.
+- Calls to `c` functions must be inside `unsafe { ... }`. Keep that block small,
+  inside a safe wrapper.
+- A `str` is not NUL-terminated. Make a `CString`, and keep it in a `let` while C
+  uses its pointer.
+- A `: C` struct cannot hold a view or an owning type (`E0120`).
+- Gate OS-specific symbols with `if target.os == target.Os.Linux` (a
+  compile-time condition).
 
 ```carrot
+use std.cstring.CString
+
+c fn strlen(text: CPtr<CChar>): usize
+
 c {
     fn abs(n: i32): i32
 }
 
+fn c_len(text: str): usize {
+    let owned = CString.from(text)
+    unsafe { strlen(owned.as_ptr()) }
+}
+
 fn main() {
-    let v = unsafe { abs(-42) }
-    println("{v}")
+    println("{c_len("carrot")} {unsafe { abs(-42) }}")
 }
 ```
+
+- Link a library in `carrot.toml`: `[link] libs = ["z"]`, or per platform in
+  `[target.unix.link]`.
+- `carrot bindgen header.h` writes the declarations from a C header.
+- A `c fn` **with a body** exports a Carrot function to C.
+- `carrot interop --lang python` (or `javascript`, `csharp`, `swift`, `kotlin`)
+  generates typed bindings for annotated functions.

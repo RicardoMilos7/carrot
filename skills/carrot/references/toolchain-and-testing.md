@@ -41,8 +41,14 @@ geo = { path = "../geo" }
 
 - Add dependencies with `carrot add <name> --path <path>` or
   `carrot add <name> --git <url>`.
-- **Never** add official packages (`json`, `toml`, `csv`, `yaml`, `xml`, `http`,
-  `tls`, `regex`, `crypto`, `math`) to `carrot.toml`; just write `use json`.
+- **Never** add official packages (`json`, `http`, `turnip`, `radish`, ...) to
+  `carrot.toml`, and do not `carrot add` them; just write `use json`.
+- `[target.windows.dependencies]` (or `linux`, `macos`, `unix`, `wasi`,
+  `browser`, `android`, `ios`) limits a dependency to a platform. `[patch]`
+  replaces one, and `[features]` makes one optional.
+- Registry packages of other languages: `carrot add <alias> --foreign npm`
+  (or `pypi`, `crates`, `maven`), then `carrot fetch`.
+- Commit `carrot.lock`; use `--locked` in CI.
 
 ## Essential CLI Commands
 
@@ -58,11 +64,43 @@ geo = { path = "../geo" }
 | `carrot fix .` | `fx` | Apply machine-applicable compiler + linter fixes |
 | `carrot doc .` | `d` | Generate HTML + JSON documentation site (`--serve [--port <n>]` to serve it on localhost) |
 | `carrot std` | — | Serve the standard library docs on `127.0.0.1` (a free port unless `--port`), offline; also `carrot doc --std --output-format json` for machine-readable API |
+| `carrot watch test .` | `w` | Rerun `check`, `build`, `test`, or `run` when sources change |
+| `carrot debug .` | `dbg` | Build with debug information and start the debugger |
+| `carrot profile .` | — | Sample CPU time and write a flame graph |
+| `carrot fuzz . <name>` | `fz` | Fuzz a `fuzz` item with libFuzzer |
+| `carrot repl` | `rp` | Interactive session |
+| `carrot tree`, `update`, `remove` | `tr`, `up`, `rm` | Inspect and change dependencies |
+| `carrot audit`, `carrot deny` | — | Vulnerabilities; license and source policy |
+| `carrot ssr`, `carrot refactor` | `s`, `rf` | Structural search and replace; extract, inline, move |
+| `carrot install --path <dir>` | `in` | Build and install a package's commands |
+| `carrot bindgen`, `carrot interop` | `bg`, — | Bindings from C or Rust; bindings for other languages |
 | `carrot expand .` | `xp` | Show source after comptime, derives, defaults, and operators |
 | `carrot explain <code>` | `ex` | Print reference entry for an error code (e.g. `E0100`) |
 | `carrot lsp` | — | Start the Language Server Protocol server on stdio |
 
 Use `carrot help <command>` for full flags.
+
+### Targets and Optimization
+
+- `--release` optimizes for speed; `-Os` and `-Oz` optimize for size. A custom
+  `[profile.<name>]` in `carrot.toml` is chosen with `--profile <name>`.
+- `--target <triple>` cross-compiles: Linux, macOS, and Windows on x86-64 and
+  arm64, WASI, `wasm32-browser`, `aarch64-linux-android`, `aarch64-apple-ios`,
+  and `aarch64-apple-ios-sim`. The linker and SDK of that platform are needed.
+
+### Lints
+
+Set levels in `[lint]`, and list the lints with `carrot lint --list`. For one
+place, put a comment on the line above. Prefer `expect`, which reports when the
+lint no longer fires:
+
+```carrot fragment
+// lint: expect(unused_mut, reason = "the next change writes to it")
+let mut total = 0
+```
+
+A package can have its own lints in `lints/<name>.ct`, written against
+`std.lint`.
 
 ## Testing and Leak Checking
 

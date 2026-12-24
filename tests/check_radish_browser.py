@@ -136,7 +136,7 @@ def check_site(engine, browser, dist, base, root, env, require_webgpu):
     require((dist / "radish" / "examples" / "index.html").is_file(), f"no built Radish gallery in {dist}")
     segments = base.strip("/").split("/")
     require(all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", part) for part in segments),
-            "Use the site's non-root base, e.g. --site-base /carrot/nightly/")
+            "Use the site's non-root base, e.g. --site-base /carrot/")
     base = "/" + "/".join(segments) + "/"
     folder = root / "website"
     mount = folder.joinpath(*segments)

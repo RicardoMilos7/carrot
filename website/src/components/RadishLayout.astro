@@ -1,8 +1,7 @@
 ---
-import '@fontsource-variable/dm-sans';
-import '@fontsource-variable/nunito';
-import '@fontsource-variable/fraunces';
-import '@fontsource-variable/fraunces/wght-italic.css';
+import '@fontsource/schibsted-grotesk/latin-400.css';
+import '@fontsource/schibsted-grotesk/latin-500.css';
+import '@fontsource/schibsted-grotesk/latin-700.css';
 import '@fontsource/fragment-mono/latin-400.css';
 import '../styles/theme.css';
 import '../styles/desktop-ui.css';
@@ -10,12 +9,13 @@ import '../styles/radish-docs.css';
 
 const { title, description, page = 'home', headings = [] } = Astro.props;
 const base = import.meta.env.BASE_URL;
-const pageTitle = page === 'home' ? 'Radish · Desktop UI for Carrot' : title + ' | Radish';
+const pageTitle = page === 'home' ? 'Radish · UI framework for Carrot' : title + ' | Radish';
 const canonical = new URL(Astro.url.pathname, Astro.site ?? Astro.url).href;
 const preview = new URL(base + 'social.png', Astro.site ?? Astro.url).href;
 const fromRadish = (path = '') => base + 'radish/' + path;
 const docs = page === 'docs';
 const nav = [
+    { id: 'home', label: 'Overview', href: fromRadish() },
     { id: 'examples', label: 'Examples', href: fromRadish('examples/') },
     { id: 'architecture', label: 'Architecture', href: fromRadish('architecture/') },
     { id: 'docs', label: 'Docs', href: fromRadish('docs/') },
@@ -24,7 +24,6 @@ const docsPath = (path: string) => Astro.url.pathname.replace(/\/$/, '') === fro
 const inDocs = (path: string) => Astro.url.pathname.includes(path);
 const docGroups = [
     {
-        id: 'start',
         label: 'Start',
         items: [
             { label: 'Get started', href: 'docs/', match: () => docsPath('docs/') },
@@ -33,7 +32,6 @@ const docGroups = [
         ],
     },
     {
-        id: 'build',
         label: 'Build',
         items: [
             { label: 'Build typed forms', href: 'docs/forms/', match: () => inDocs('/docs/forms') },
@@ -44,7 +42,6 @@ const docGroups = [
         ],
     },
     {
-        id: 'run',
         label: 'Run',
         items: [
             { label: 'Run on the desktop', href: 'docs/desktop/', match: () => inDocs('/docs/desktop') },
@@ -54,7 +51,6 @@ const docGroups = [
         ],
     },
     {
-        id: 'ship',
         label: 'Ship',
         items: [
             { label: 'Test and capture', href: 'docs/testing/', match: () => inDocs('/docs/testing') },
@@ -100,146 +96,101 @@ const tocHeadings = headings.filter((h: { depth: number; slug: string; text: str
         <meta name="twitter:image:alt" content="Carrot programming language" />
         <link rel="icon" href={fromRadish('mark.svg')} type="image/svg+xml" />
     </head>
-    <body class:list={['radish-site', `radish-page-${page}`]}>
+    <body data-desktop-ui data-style="day" class:list={['radish-site', `radish-page-${page}`]}>
         <a class="skip" href="#main">Skip to content</a>
-        <div class="desktop-ui" data-desktop-ui data-style="day">
-            <header class="radish-top">
-                <div class="radish-top-inner">
-                    <a class="radish-brand" href={fromRadish()} aria-label="Radish home">
-                        <img src={fromRadish('mark.svg')} width="34" height="34" alt="" />
-                        <span>Radish</span>
-                    </a>
-                    <nav aria-label="Radish">
-                        {nav.map((item) => (
-                            <a href={item.href} aria-current={page === item.id ? 'page' : undefined}>
-                                {item.label}
-                            </a>
+        <header class="radish-top">
+            <div class="bar">
+                <a class="brand" href={fromRadish()} aria-label="Radish home">
+                    <img src={fromRadish('mark.svg')} width="34" height="34" alt="" />
+                    <span>Radish</span>
+                </a>
+                <nav aria-label="Radish">
+                    {nav.map((item) => (
+                        <a href={item.href} aria-current={page === item.id ? 'page' : undefined}>{item.label}</a>
+                    ))}
+                </nav>
+                <a href={base} class="radish-carrot">
+                    <img src={base + 'logo.svg'} width="24" height="24" alt="" />
+                    <span>Carrot</span>
+                </a>
+                <a class="radish-github" href="https://github.com/RicardoMilos7/carrot/tree/main/packages/radish">GitHub ↗</a>
+                <button
+                    id="theme"
+                    class="radish-theme"
+                    type="button"
+                    data-radish-theme
+                    aria-label="Toggle dark mode"
+                    aria-pressed="false"
+                >
+                    <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <circle cx="12" cy="12" r="9" />
+                        <path fill="currentColor" d="M12 3a9 9 0 0 0 0 18Z" />
+                    </svg>
+                </button>
+            </div>
+        </header>
+        <main id="main" tabindex="-1">
+            {docs ? (
+                <div class="reader">
+                    <button hidden id="browse" aria-controls="radish-chapters" aria-expanded="false">Browse Radish docs</button>
+                    <nav class="chapters" id="radish-chapters" aria-label="Radish documentation">
+                        {docGroups.map((group) => (
+                            <div>
+                                <strong>{group.label}</strong>
+                                {group.items.map((item) => (
+                                    <a href={fromRadish(item.href)} aria-current={item.match() ? 'page' : undefined}>
+                                        {item.label}
+                                    </a>
+                                ))}
+                            </div>
                         ))}
                     </nav>
-                    <div class="radish-top-tools">
-                        <button
-                            id="theme"
-                            class="radish-theme"
-                            type="button"
-                            data-radish-theme
-                            aria-label="Toggle dark mode"
-                            aria-pressed="false"
-                        >
-                            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                                <circle cx="12" cy="12" r="9" />
-                                <path fill="currentColor" d="M12 3a9 9 0 0 0 0 18Z" />
-                            </svg>
-                        </button>
-                        <a class="pop-github" href="https://github.com/RicardoMilos7/carrot/tree/main/packages/radish">GitHub ↗</a>
-
-                    </div>
-                </div>
-            </header>
-            <main class="feature" id="main" tabindex="-1">
-                {docs ? (
-                    <div class="radish-docs">
-                        <aside class="radish-docs-side">
-                            <nav class="radish-docs-nav" aria-label="Radish documentation">
-                                <div class="radish-docs-nav-head">
-                                    <p class="radish-docs-nav-title">Handbook</p>
-                                    <span class="radish-docs-nav-count">{allDocs.length}</span>
-                                </div>
-                                <div class="radish-docs-nav-body">
-                                    {docGroups.map((group) => (
-                                        <div class="radish-docs-group" data-group={group.id}>
-                                            <span class="radish-docs-group-label">{group.label}</span>
-                                            {group.items.map((item) => (
-                                                <a href={fromRadish(item.href)} aria-current={item.match() ? 'page' : undefined}>
-                                                    {item.label}
-                                                </a>
-                                            ))}
-                                        </div>
-                                    ))}
-                                </div>
-                            </nav>
-                            <a class="radish-docs-back" href={fromRadish()}>← Radish overview</a>
-                        </aside>
-                        <article data-pagefind-body>
-                            <header class="radish-docs-header" data-group={currentDocGroup.id}>
-                                <p class="radish-docs-eyebrow">
-                                    <span class="radish-docs-eyebrow-dot" aria-hidden="true"></span>
-                                    <span>{currentDocGroup.label} · Radish docs</span>
-                                </p>
-                                <h1>{title}</h1>
-                                {description && <p class="radish-docs-lead">{description}</p>}
-                                {tocHeadings.length > 0 && (
-                                    <details class="radish-on-page">
-                                        <summary>On this page</summary>
-                                        <ul>{tocHeadings.map((h) => <li><a href={'#' + h.slug}>{h.text}</a></li>)}</ul>
-                                    </details>
-                                )}
-                            </header>
-                            <slot />
-                            {(prevDoc || nextDoc) && (
-                                <nav class="radish-docs-pager" aria-label="Guide pagination">
-                                    {prevDoc && (
-                                        <a class="radish-docs-pager-link is-prev" href={fromRadish(prevDoc.href)}>
-                                            <span class="radish-docs-pager-kicker">← Previous</span>
-                                            <span class="radish-docs-pager-title">{prevDoc.label}</span>
-                                        </a>
-                                    )}
-                                    {nextDoc && (
-                                        <a class="radish-docs-pager-link is-next" href={fromRadish(nextDoc.href)}>
-                                            <span class="radish-docs-pager-kicker">Next →</span>
-                                            <span class="radish-docs-pager-title">{nextDoc.label}</span>
-                                        </a>
-                                    )}
-                                </nav>
-                            )}
-                        </article>
+                    <article data-pagefind-body>
+                        <p class="doc-section-trail" data-pagefind-ignore>Radish docs / {currentDocGroup.label}</p>
+                        <h1>{title}</h1>
+                        {description && <p class="radish-lead">{description}</p>}
                         {tocHeadings.length > 0 && (
-                            <aside class="radish-docs-toc" aria-label="On this page">
-                                <div class="radish-docs-toc-card">
-                                    <p class="radish-docs-toc-title">On this page</p>
-                                    <ul>
-                                        {tocHeadings.map((h, index) => (
-                                            <li>
-                                                <a href={'#' + h.slug} data-toc-link={h.slug} class={index === 0 ? 'is-active' : undefined}>
-                                                    {h.text}
-                                                </a>
-                                            </li>
-                                        ))}
-                                    </ul>
-                                </div>
-                            </aside>
+                            <details class="contents" data-pagefind-ignore>
+                                <summary>On this page</summary>
+                                {tocHeadings.map((h) => <a href={'#' + h.slug}>{h.text}</a>)}
+                            </details>
                         )}
-                    </div>
-                ) : <slot />}
-            </main>
-            <footer class="radish-footer">
-                <div class="radish-footer-inner">
-                    <div class="radish-footer-brand">
-                        <img src={fromRadish('mark.svg')} width="30" height="30" alt="" />
-                        <div>
-                            <strong>Radish</strong>
-                            <p>Desktop, browser, and mobile UI for Carrot.</p>
-                        </div>
-                    </div>
-                    <nav class="radish-footer-nav" aria-label="Radish footer">
-                        <a href={fromRadish()} aria-current={page === 'home' ? 'page' : undefined}>Overview</a>
-                        <a href={fromRadish('examples/')}>Examples</a>
-                        <a href={fromRadish('architecture/')}>Architecture</a>
-                        <a href={fromRadish('docs/')}>Docs</a>
-                        <a href={base} class="radish-carrot">
-                            <span>Carrot</span>
-                            <img src={base + 'logo.svg'} width="22" height="22" alt="" aria-hidden="true" />
-                            <span class="radish-carrot-arrow" aria-hidden="true">↗</span>
-                        </a>
-                        <a href="https://github.com/RicardoMilos7/carrot">GitHub ↗</a>
-                    </nav>
+                        <slot />
+                        <nav class="pager" aria-label="Guide pagination" data-pagefind-ignore>
+                            {prevDoc && <a rel="prev" href={fromRadish(prevDoc.href)}>← {prevDoc.label}</a>}
+                            {nextDoc && <a rel="next" href={fromRadish(nextDoc.href)}>{nextDoc.label} →</a>}
+                        </nav>
+                    </article>
+                    {tocHeadings.length > 0 && (
+                        <nav class="outline" aria-label="On this page">
+                            <strong>On this page</strong>
+                            {tocHeadings.map((h) => <a href={'#' + h.slug} data-toc-link={h.slug}>{h.text}</a>)}
+                        </nav>
+                    )}
                 </div>
-                <p class="radish-footer-note">Built with Carrot. Captures rendered by Radish’s software renderer.</p>
-            </footer>
-        </div>
+            ) : <slot />}
+        </main>
+        <footer class="radish-footer">
+            <a href={fromRadish()}>Radish</a>
+            <a href={fromRadish('examples/')}>Examples</a>
+            <a href={fromRadish('architecture/')}>Architecture</a>
+            <a href={fromRadish('docs/')}>Docs</a>
+            <a href={base} class="radish-carrot">
+                <span>Carrot</span>
+                <img src={base + 'logo.svg'} width="22" height="22" alt="" aria-hidden="true" />
+                <span class="radish-carrot-arrow" aria-hidden="true">↗</span>
+            </a>
+            <a href="https://github.com/RicardoMilos7/carrot/tree/main/packages/radish">GitHub ↗</a>
+        </footer>
         <script src="../scripts/desktop-ui.ts"></script>
-        {docs && tocHeadings.length > 0 && (
+        {docs && (
             <script is:inline>
                 (() => {
+                    const browse = document.getElementById('browse');
+                    browse.hidden = false;
+                    browse.onclick = () => {
+                        browse.setAttribute('aria-expanded', String(browse.getAttribute('aria-expanded') !== 'true'));
+                    };
                     const links = [...document.querySelectorAll('[data-toc-link]')];
                     if (!links.length) return;
                     const targets = links

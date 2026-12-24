@@ -1,7 +1,7 @@
 # Installs a prebuilt Carrot compiler from a GitHub release on Windows (issues #452-#455).
 #
 # Install the latest stable release:
-#   irm https://raw.githubusercontent.com/RicardoMilos7/burdin/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.ps1 | iex
 #
 # Environment (or the matching parameters when the script is run from a file):
 #   CARROT_VERSION       version to install (default: the latest release of the channel)
@@ -33,7 +33,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Repo = 'RicardoMilos7/burdin'
+$Repo = 'RicardoMilos7/carrot'
 
 function Say([string]$Message) { Write-Host $Message }
 function Warn([string]$Message) { Write-Warning $Message }

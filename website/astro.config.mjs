@@ -47,8 +47,6 @@ const carrotGrammar = JSON.parse(
 );
 carrotGrammar.name = 'carrot';
 
-const docsChannel = process.env.CARROT_DOCS_CHANNEL === 'nightly' ? 'nightly' : 'stable';
-
 // https://astro.build/config
 export default defineConfig({
 	// The dev toolbar adds a script and a dozen modules to every page in development.
@@ -59,7 +57,6 @@ export default defineConfig({
 		define: {
 			__CARROT_RELEASE_VERSION__: JSON.stringify(release.version),
 			__CARROT_RELEASE_URL__: JSON.stringify(release.url),
-			__CARROT_DOCS_CHANNEL__: JSON.stringify(docsChannel),
 		},
 	},
 	markdown: {

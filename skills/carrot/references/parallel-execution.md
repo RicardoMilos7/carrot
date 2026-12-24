@@ -69,17 +69,38 @@ the work it spawns. This lets a program use OS threads for a read phase and
 tasks for a later CPU phase.
 
 - `thread.spawn` requires a `Send` `FnOnce(): T` closure and a `Send` result.
-  The closure must own its captures. A borrowed `&Filter` capture fails with
-  E0171. Move an owned batch of paths into the closure, clone small config,
-  or pass an owned `Shared<T>` handle for read-only rules.
+  The closure must own its captures; a borrowed `&Filter` capture fails with
+  `E0171`. Move an owned batch in, clone small config, or pass a `Shared<T>`
+  handle for read-only rules.
   [Sharing immutable config and rule sets](./memory-and-errors.md#sharing-immutable-config-and-rule-sets)
-- Spawn a bounded number of threads to process batches. Thread creation has
-  an OS cost. `Thread<T>.join()` blocks the caller, so join on the main
-  thread or another OS thread. Joining on a task worker holds that worker
-  until the thread finishes.
-- Choose a configurable or fixed thread count, or get it from the surrounding
-  environment. `std` has no public processor-count or scheduler worker-count
-  getter. [Processor-count API (#1424)](https://github.com/RicardoMilos7/carrot/issues/1424)
+- `thread.scope(|s| { s.spawn(|| ...) })` starts OS threads that **may borrow
+  locals** and joins them all before it returns.
+- `thread.pool(n)` keeps `n` OS threads for several phases. `pool.map(&items, f)`
+  returns results in input order and hands out batches dynamically, so uneven
+  work is balanced; `pool.for_each`, `pool.submit`, and `pool.scope` also exist.
+- `par_iter().on_threads(n)` runs a `std.parallel` pipeline on scoped OS threads,
+  for a blocking pipeline.
+- `thread.available_parallelism()` is the processor count; `task.workers()` is
+  the task scheduler's worker count.
+- `Thread<T>.join()` blocks the caller, so do not join on a task worker.
+  `try_join()` and `join_timeout(d)` return an `Option`.
+
+```carrot
+fn main() {
+    let texts = List.from([String.from("a b"), String.from("c"), String.from("d e f")])
+    let pool = thread.pool(thread.available_parallelism())
+    let words = pool.map(&texts, |t| t.split_whitespace().count())
+    println("{words:?}")
+
+    let mut left: usize = 0
+    let mut right: usize = 0
+    thread.scope(|s| {
+        s.spawn(|| { left = texts[0].len() })
+        s.spawn(|| { right = texts[2].len() })
+    })
+    println("{left + right}")
+}
+```
 
 In the `lines` code counter's counting phase, changing a `par_into_iter()`
 pipeline to 16 OS threads processing contiguous chunks took a 2,000-file tree
@@ -89,16 +110,50 @@ own results, which the main thread joined in source order.
 
 ## Dynamic Batches for Uneven File Sizes
 
-Contiguous chunks are straightforward to join in order, but one chunk with
-several large files can keep a worker busy after the others finish. For uneven
-work, put the input list and an `AtomicUsize` ticket initialized to zero in
-`Shared` handles. Give each OS thread a clone of both handles. Each thread
-loops on `ticket.get().fetch_add(batch_size)` to claim the next range, stops
-when its start is past the input, and clamps the end to the list length.
-Start with a small batch such as 16 paths and measure on the actual workload.
+With fixed contiguous chunks, one chunk of large files keeps a worker busy after
+the others finish. Prefer `pool.map` or `pool.for_each`, which claim batches from
+an atomic ticket. Write that loop by hand only when each worker needs its own
+state: share the input and an `AtomicUsize`, claim with
+`ticket.get().fetch_add(batch)`, keep the source index with each result, and
+merge once per batch.
 
-Accumulate results locally, then merge once per batch into a shared
-`Mutex<List<...>>` sink. Batches can complete in any order. Keep the source
-index with each result and sort by index after joining if the caller needs
-source order. This uses a bounded set of workers for one phase.
-[Persistent or scoped OS threads (#1425)](https://github.com/RicardoMilos7/carrot/issues/1425)
+## Channels, Locks, and Cancellation
+
+- `Channel<T>.unbounded()` or `.bounded(n)`; clone it for each sender. `recv()`
+  is `None` once the channel is closed and empty, and `send` gives the value back
+  in `Err` when it is closed. A channel carries owned values (`E0120` for a view).
+- `Shared.new(Mutex.new(v))` is shared mutable state. `lock` takes a closure
+  (`m.get().lock(|v| { *v += 1 })`); there is no guard to keep. Do not call
+  something that waits, or locks again, inside it.
+- A counter or a flag is a `Shared<AtomicI64>` or `Shared<AtomicBool>`.
+- `task.scope_with_token(&token, ...)` shares a `task.CancellationToken`.
+  `task.with_timeout(d, op)` gives `None` when time runs out, but an operation
+  that has started may still finish.
+- `std.concurrency` has `WorkerPool`, `TaskGroup`, `Semaphore`, `Broadcast`,
+  `Watch`, `OnceCell`, `TokenBucket`, and `RetryPolicy`: look there before you
+  write one.
+
+```carrot
+fn main() {
+    let results = Channel<usize>.unbounded()
+    let done = Shared.new(Mutex.new(0))
+    let mut handles = List<JoinHandle<()>>.new()
+    for part in 0..3 as usize {
+        let out = results.clone()
+        let finished = done.clone()
+        handles.push(task.spawn(|| {
+            let _ = out.send(part * 10)
+            finished.get().lock(|n| { *n += 1 })
+        }))
+    }
+    for handle in handles.into_iter() {
+        handle.join()
+    }
+    results.close()
+    let mut total: usize = 0
+    while let Option.Some(value) = results.recv() {
+        total += value
+    }
+    println("{total} from {done.get().lock(|n| *n)} tasks")
+}
+```

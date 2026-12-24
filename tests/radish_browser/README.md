@@ -34,13 +34,13 @@ must support WebGPU.
 
 The full website gallery can be verified separately after building the
 Astro site with a non-root `CARROT_SITE_BASE` (for example
-`CARROT_SITE_BASE=/carrot/nightly/`). This opens the generated HTML in a real
+`CARROT_SITE_BASE=/carrot/`). This opens the generated HTML in a real
 browser, starts every migrated live app in Canvas 2D, checks canvas pixels,
 and verifies controls in each app plus counter stop and restart:
 
 ```sh
 python3 tests/check_radish_browser.py --site-only \
-  --site-dir website/dist --site-base /carrot/nightly/
+  --site-dir website/dist --site-base /carrot/
 ```
 
 Add `--require-webgpu` to also start the counter and asset studio in Auto

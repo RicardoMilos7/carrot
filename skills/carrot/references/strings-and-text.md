@@ -29,9 +29,9 @@ guide: [strings and formatting](https://ricardomilos7.github.io/carrot/guide/str
 | Bytes | `s.as_bytes()` (a `[u8]` view), `s.into_bytes()` (a `List<u8>`), `String.from_utf8(list)` |
 | Join | `parts.join(", ")` on a `List<String>` |
 
-`split`, `lines`, and friends return lazy iterators of `str` views. Collect
-owned pieces with `.collect<List<String>>()` or a typed binding; a
-`List<str>` is not allowed (`E0120`):
+`split`, `lines`, and friends return lazy iterators of `str` views. Collect them
+as views (`List<str>`, no allocation per piece) while the text stays alive and
+unchanged, or as owned pieces (`List<String>`) to outlive it:
 
 ```carrot
 fn main() {
@@ -39,6 +39,8 @@ fn main() {
     for part in text.trim().split(",") {
         println("[{part}]")
     }
+    let views: List<str> = text.trim().split(",").collect()
+    println("{views.len()} views, the last is {views[3].trim_start()}")
     let parts: List<String> = "a=1;b=2".split(";").collect()
     for p in parts.iter() {
         match p.find_str("=") {
@@ -91,31 +93,27 @@ fn main() {
 
 ## Escapes, Braces, and Control Characters
 
-- Escapes in string literals: `\n \r \t \\ \" \0`. In char literals:
-  `\n \r \t \\ \' \0`. There is **no** `\x..` or `\u{..}` escape (`E0001`).
-- Every string literal may interpolate, so a literal brace is **always**
+- Escapes in string literals: `\n \r \t \\ \" \0`, `\x1b` (two hexadecimal
+  digits), and `\u{1F955}`. Char literals use `\'` instead of `\"`.
+- A raw string, `r"..."` or `r#"..."#`, has no escapes and **no interpolation**:
+  use it for JSON, regular expressions, and templates full of braces.
+- Every other string literal may interpolate, so a literal brace is **always**
   written doubled, even in a literal with no placeholder: `"{{"` is the
   one-character text `{`. A lone `{` is `E0001` ("write `{{` for a literal
   brace").
-- Build a control character from its code (`(27 as u32).to_char()`, an
-  `Option<char>`), or from bytes (`String.from_utf8(bytes)`):
+- From a number at run time: `(27 as u32).to_char()` (an `Option<char>`), or
+  from bytes with `String.from_utf8(bytes)`.
 
 ```carrot
-fn esc(): String {
-    let bytes: List<u8> = List.from([27])
-    String.from_utf8(bytes).unwrap()
-}
-
 fn bold(text: str): String {
-    let e = esc()
-    "{e}[1m{text}{e}[0m"
+    "\x1b[1m{text}\x1b[0m"
 }
 
 fn main() {
-    let mut s = String.new()
-    s.push((27 as u32).to_char().unwrap())
-    println("{bold("hi")} {s.len()}")
+    println("{bold("hi")} \u{1F955}")
     println("json: {{\"k\": 1}}, set: {{a, b}}")
+    println(r#"json: {"k": 1}, path: C:\new"#)
+    println("{(65 as u32).to_char().unwrap()}")
 }
 ```
 

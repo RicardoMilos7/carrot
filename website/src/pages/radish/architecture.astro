@@ -1,7 +1,6 @@
 ---
 import RadishLayout from '../../components/RadishLayout.astro';
 import Code from '../../components/Code.astro';
-import Sparkle from '../../components/radish/Sparkle.astro';
 import { counterSource } from '../../components/radish/architecture-example';
 import '../../styles/radish-architecture.css';
 
@@ -35,9 +34,8 @@ const backends = [
         <section class="arch-intro" aria-labelledby="arch-title">
             <div>
                 <h1 id="arch-title">Architecture</h1>
-                <h2 id="arch-flow-title">From click<br />to <em>pixels.</em></h2>
                 <p>Press <strong>+</strong> or <strong>−</strong> in the diagram. The button sends a message, the update changes the model, and Radish rebuilds the view.</p>
-                <div class="arch-links">
+                <div class="radish-actions">
                     <a href={radish('examples/#counter')}>Run the counter ↗</a>
                     <a href="#arch-code-title">See the code ↓</a>
                 </div>
@@ -66,19 +64,16 @@ const backends = [
                 </div>
                 {['right', 'down', 'left', 'up'].map(direction => (
                     <svg class={'wire ' + direction} viewBox="0 0 90 40" aria-hidden="true">
-                        <path d="M5 22 Q43 9 83 21 M65 5L84 21 62 32" />
+                        <path d="M5 20H84 M68 5L84 20 68 35" />
                     </svg>
                 ))}
-                <div class="loop-mascot" aria-hidden="true">
-                    <img src={radish('mascot.svg')} alt="" />
-                    <Sparkle /><Sparkle />
-                </div>
+                <img class="loop-mark" src={radish('mark.svg')} alt="" />
             </div>
         </section>
 
         <section class="arch-stack" aria-labelledby="arch-code-title">
             <div>
-                <h2 id="arch-code-title">What survives<br />a <em>redraw?</em></h2>
+                <h2 id="arch-code-title">What survives a redraw?</h2>
                 <ol>
                     {layers.map(layer => (
                         <li>
@@ -97,9 +92,9 @@ const backends = [
         </section>
 
         <section class="arch-output" aria-labelledby="arch-backends-title">
-            <h2 id="arch-backends-title">One view, <em>three modes.</em></h2>
+            <h2 id="arch-backends-title">Rendering modes</h2>
             <p>On desktop, choose a renderer when you start the window.</p>
-            <dl>
+            <dl class="radish-list">
                 {backends.map(([mode, tag, copy]) => (
                     <div>
                         <dt><code>RenderMode.<b>{mode}</b></code></dt>
@@ -108,7 +103,7 @@ const backends = [
                 ))}
             </dl>
             <p>In the browser, Radish tries WebGPU and falls back to Canvas 2D. Android and iOS use the same retained view, with OpenGL ES or Metal presenting the software-rasterized frame. Software adapters and emulators are useful checks, not hardware performance measurements.</p>
-            <div class="arch-links">
+            <div class="radish-actions">
                 <a href={radish('docs/desktop/')}>Desktop guide ↗</a>
                 <a href={radish('docs/browser/')}>Browser guide ↗</a>
                 <a href={radish('docs/mobile/')}>Android and iOS guide ↗</a>

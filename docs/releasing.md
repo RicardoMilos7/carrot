@@ -182,10 +182,8 @@ A release build is made reproducible rather than merely repeatable:
 - compiling `std` and the official packages twice gives the same files: nothing in them records a time, a path, or the
   installation (the packages' files have portable names, CL19), and the compiler they are for is named by its SHA-256;
 - `target/carrot_test_driver build_release --verify-reproducible` copies the tree to a second path, builds both copies into separate
-  target directories, and requires the two archives to have the same SHA-256. In CI, the release workflow's
-  `reproducible` job avoids rebuilding twice serially on one runner by building once from a separate checkout path and
-  target directory in parallel with `build`, and the `release` job requires its SHA-256 (`repro.sha256`) to match the
-  `build` job's Linux x86-64 archive.
+  target directories, and requires the two archives to have the same SHA-256. This is a local check: the release workflow
+  does not run it.
 
 The guarantee is **same pinned Rust, same LLVM, same system linker, same `Cargo.lock`, same target**. A different
 LLVM build or a different linker may still produce a different binary; the archive metadata is normalized on every
@@ -196,13 +194,13 @@ platform, but byte equality of Mach-O and PE binaries is not claimed across buil
 Unix (Linux and macOS):
 
 ```console
-$ curl -fsSL https://raw.githubusercontent.com/RicardoMilos7/burdin/main/install.sh | sh
+$ curl -fsSL https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.sh | sh
 ```
 
 Windows PowerShell:
 
 ```console
-> irm https://raw.githubusercontent.com/RicardoMilos7/burdin/main/install.ps1 | iex
+> irm https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.ps1 | iex
 ```
 
 Both installers:
@@ -242,11 +240,11 @@ Release notes are generated automatically by GitHub (`gh release create --genera
 2. Run the full local gate: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`,
    `cargo test --workspace`, `tests/driver` and `tests/driver --release`, `carrot_test_driver check_release`, and
    `target/carrot_test_driver build_release --verify-reproducible`.
-3. Run the release workflow by hand with `publish: false` and inspect the five archives, `SHA256SUMS`, and the
-   reproducibility job. Install the Linux archive with `install.sh` and run `carrot build/run/test` on a sample
+3. Run the release workflow by hand with `publish: false` and inspect the five archives and `SHA256SUMS`.
+   Install the Linux archive with `install.sh` and run `carrot build/run/test` on a sample
    package.
-4. Commit, tag `v<version>`, and push the tag. The workflow builds the five targets, verifies the checksums and
-   reproducibility, generates the release notes from merged PRs, and creates the GitHub release. Re-running the workflow on the same tag
+4. Commit, tag `v<version>`, and push the tag. The workflow builds the five targets, verifies the checksums,
+   generates the release notes from merged PRs, and creates the GitHub release. Re-running the workflow on the same tag
    uploads the assets again (`gh release upload --clobber`) instead of creating a second release.
 5. After publication, verify the installer one-liners on a clean machine and record the versions and checksums in
    the release notes.

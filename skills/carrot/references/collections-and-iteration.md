@@ -18,6 +18,10 @@ guide: [collections](https://ricardomilos7.github.io/carrot/guide/collections/) 
   and `set.contains(&x)` take a reference to the key type. For a
   `Map<String, V>`, write `map.get(&String.from("k"))` or keep the key in a
   local and pass `&key`.
+- **Elements and keys can be views.** `List<str>` and `Map<str, V>` allocate no
+  text and borrow the source while they are used; look up with `map.get(&"k")`.
+  Use `String` when the collection outlives the text.
+  [Storing references](./memory-and-errors.md#storing-references-in-structs-and-collections)
 - `get` returns `Option<&V>`; read it with `match`, `if let`, or
   `.map(|v: &V|: U { ... })`. A key needs `Eq` (and a struct key `Hash`).
 - A map has no order. To print in a stable order, collect and sort the keys.

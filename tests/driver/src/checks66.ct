@@ -452,7 +452,6 @@ fn check_release(_args: &List<String>): i32 {
             "windows-11-arm",
             "carrot_test_driver build_release",
             "CARROT_RELEASE_PACKAGE_JOBS",
-            "repro.sha256",
             "--generate-notes",
             "carrot_test_driver check_release",
             "CARROT_VERSION",

@@ -40,7 +40,7 @@ use x509.{
     verify_chain,
 }
 
-priv const MESSAGE: str = "burdin x509 fixture message\n"
+priv const MESSAGE: str = "carrot x509 fixture message\n"
 
 struct Tally {
     cases: i32,

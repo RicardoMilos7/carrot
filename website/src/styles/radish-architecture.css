@@ -1,132 +1,91 @@
-/* Match the ink, window borders and display type of the Radish home page. */
 .arch-page {
-    --ink: #281a30;
-    --lemon: #ffdc75;
-    --melon: #ff7180;
-    --mint: #95e0bb;
-    --lilac: #ceb8ff;
-    --border: 2px solid var(--ink);
-    width: min(89vw, 85rem);
+    width: min(74rem, 92%);
     margin-inline: auto;
 }
-.arch-page h2 {
-    font: 760 clamp(2.6rem, 4.3vw, 4.6rem)/1.04 'Fraunces Variable', serif;
-    letter-spacing: -.05em;
-    scroll-margin-top: 7rem;
+.arch-page p {
+    color: var(--sl-color-gray-2);
 }
-.arch-page em { color: #eb364e; font-weight: 700; }
-[data-theme='dark'] .arch-page em { color: var(--ui-accent); }
-.arch-page p { color: var(--ui-muted); line-height: 1.6; }
 .arch-page section {
-    padding-block: clamp(3rem, 5vw, 5.5rem);
-    border-bottom: 2px solid var(--ui-ink);
+    padding-block: clamp(2.5rem, 5vw, 5rem);
+}
+.arch-page section + section {
+    border-top: 1px solid var(--sl-color-hairline);
 }
 .arch-intro, .arch-stack {
     display: grid;
-    grid-template-columns: minmax(0, .87fr) minmax(0, 1.13fr);
-    gap: 6%;
+    grid-template-columns: minmax(0, 0.87fr) minmax(0, 1.13fr);
+    gap: 5%;
     align-items: center;
-}
-.arch-intro h1 {
-    display: flex;
-    align-items: center;
-    gap: .6rem;
-    font: 850 .92rem 'Nunito Variable', sans-serif;
-    text-transform: uppercase;
-    letter-spacing: .1em;
-}
-.arch-intro h1::before {
-    content: '';
-    width: .68rem;
-    height: .68rem;
-    background: var(--melon);
-    border: var(--border);
-    border-radius: 50%;
-}
-.arch-intro h2 {
-    font-size: clamp(3.5rem, 6.7vw, 7rem);
-    margin: .22em 0;
 }
 .arch-intro p, .arch-output > p {
-    max-width: 39ch;
-    font-size: clamp(1rem, 1.32vw, 1.22rem);
+    max-width: 62ch;
+    font-size: 1.1rem;
 }
-.arch-links {display:flex;flex-wrap:wrap;gap:1rem;margin-top:1.75rem;}
-.arch-links a {
-    padding: .8rem 1.32rem;
-    background: #fffdf6;
-    color: var(--ink);
-    border: var(--border);
-    border-radius: 2rem;
-    text-decoration: none;
-    box-shadow: 4px 4px var(--ink);
-    font: 850 1rem 'Nunito Variable', sans-serif;
-    transition: transform .18s;
-}
-.arch-links a:first-child {background:var(--melon);}
-.arch-links a:hover {transform:translateY(-3px);color:var(--ink);}
 
-/* Clockwise flow, with the view controls as the entry point. */
+/* Follow the message clockwise from the counter. */
 .loop {
-    position: relative;
-    isolation: isolate;
     container-type: inline-size;
     display: grid;
     grid-template-columns: 39% 22% 39%;
     grid-template-rows: 34% 32% 34%;
-    aspect-ratio: 1.55;
-    color: var(--ink);
-}
-.loop::before {
-    content: '';
-    position: absolute;
-    inset: -8%;
-    z-index: -1;
-    background: radial-gradient(var(--ui-line) 1px, transparent 1.25px) center / 14px 14px;
-    mask-image: radial-gradient(ellipse, black 44%, transparent 76%);
+    aspect-ratio: 1.65;
 }
 .loop .node {
-    border: 2.5px solid;
-    border-radius: 1.15rem;
-    box-shadow: 4px 5px;
+    border: 1px solid var(--ui-line);
+    border-radius: 0.6rem;
+    background: var(--ui-paper);
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 1.35cqw;
 }
-.loop .node strong {font: 950 4.6cqw/1 'Nunito Variable', sans-serif;letter-spacing:-.04em;}
-.loop .node code {font: 400 2.45cqw/1.3 'Fragment Mono',monospace;}
-.loop .view {grid-area:1/1;background:var(--lemon);}
-.loop .message {grid-area:1/3;background:#ffa8b2;}
-.loop .update {grid-area:3/3;background:var(--mint);}
-.loop .model {grid-area:3/1;background:var(--lilac);}
-.loop .count {display:flex;align-items:center;font:800 4cqw/1 'Nunito Variable',sans-serif;}
-.loop output {min-width:9cqw;text-align:center;}
+.loop .node strong {
+    font-size: clamp(1rem, 3.6cqw, 1.5rem);
+    line-height: 1.1;
+}
+.loop .node code {
+    font-size: 2.75cqw;
+}
+.loop .view { grid-area: 1/1; background: var(--sl-color-gray-7); }
+.loop .message { grid-area: 1/3; }
+.loop .update { grid-area: 3/3; }
+.loop .model { grid-area: 3/1; }
+.loop .count {
+    display: flex;
+    align-items: center;
+    font-weight: 700;
+    font-size: max(1rem, 3.25cqw);
+}
+.loop output {
+    min-width: 9cqw;
+    text-align: center;
+}
 .loop button {
     display: grid;
     place-items: center;
-    font: inherit;
-    width: max(2rem, 7cqw);
+    width: max(2rem, 6cqw);
     aspect-ratio: 1;
-    border: var(--border);
-    border-radius: 50%;
-    padding: 0;
-    background: #fffdf6;
-    color: var(--ink);
-    box-shadow: 2px 2px;
-    cursor: pointer;
+    border-radius: 0.4rem;
+    background: var(--ui-accent);
+    color: var(--ui-action-ink);
 }
-.loop button:last-child, .loop button:hover {background:var(--melon);color:var(--ink);}
-.loop button:active {transform:translate(2px,2px);box-shadow:none;}
-.loop button:focus-visible {outline-color:var(--ink);}
+.loop button:hover {
+    background: var(--ui-ink);
+    color: var(--ui-bg);
+}
+.loop-mark {
+    grid-area: 2/2;
+    place-self: center;
+    width: 52%;
+}
 .loop .wire {
     place-self: center;
-    color: var(--ui-ink);
-    width: 75%;
+    color: var(--ui-accent);
+    width: 65%;
     fill: none;
     stroke: currentColor;
-    stroke-width: 5;
+    stroke-width: 3;
     stroke-linejoin: round;
     stroke-linecap: round;
 }
@@ -134,77 +93,51 @@
 .loop .down {grid-area:2/3;width:40%;transform:rotate(90deg);}
 .loop .left {grid-area:3/2;transform:rotate(180deg);}
 .loop .up {grid-area:2/1;width:40%;transform:rotate(-90deg);}
-.loop-mascot {grid-area:2/2;position:relative;place-self:center;width:108%;transform:rotate(-8deg);}
-.loop-mascot img {display:block;width:100%;}
-.loop-mascot svg {position:absolute;width:18%;left:-9%;bottom:22%;}
-.loop-mascot svg:last-child {width:23%;left:89%;bottom:62%;--star:#ff94ae;}
 
-.arch-stack ol {margin:2rem 0 0;padding:0;list-style:none;counter-reset:layer;}
-.arch-stack li {position:relative;padding-left:3.3rem;counter-increment:layer;}
-.arch-stack li + li {margin-top:1.3rem;}
-.arch-stack li::before {
-    content: counter(layer);
-    display: grid;
-    place-items: center;
-    position: absolute;
-    left: 0;
-    width: 2.25rem;
-    aspect-ratio: 1;
-    color: var(--ink);
-    border: var(--border);
-    box-shadow: 2px 2px;
-    border-radius: 50%;
-    background: var(--lemon);
-    font: 900 1.15rem 'Nunito Variable', sans-serif;
+.arch-stack ol {
+    padding-left: 1.45rem;
+    margin: 2rem 0 0;
 }
-.arch-stack li:nth-child(2)::before {background:var(--lilac);}
-.arch-stack li:nth-child(3)::before {background:var(--mint);}
-.arch-stack li:nth-child(4)::before {background:var(--melon);}
-.arch-stack h3 {font:900 1.32rem 'Nunito Variable',sans-serif;letter-spacing:-.025em;margin-bottom:.3rem;}
+.arch-stack li {
+    padding-left: 0.5rem;
+}
+.arch-stack li::marker {
+    color: var(--ui-accent);
+    font-weight: 700;
+}
+.arch-stack li p {
+    margin: 0.5rem 0 1.35rem;
+}
 .arch-code figure {
-    border: var(--border);
-    border-radius: 1.1rem;
-    overflow: hidden;
-    box-shadow: 5px 5px var(--ink);
-    margin: 0 0 1.4rem;
+    margin: 0;
 }
-.arch-code figcaption {background:var(--lemon);color:var(--ink);border-bottom:var(--border);padding:.8rem 1.25rem;}
-.arch-code pre {font-size:clamp(.73rem,1vw,.94rem);}
-.arch-code p {font-size:.92rem;}
-.arch-code a {margin-left:.35em;color:var(--ui-accent);font-weight:750;white-space:nowrap;}
-.arch-page .arch-output {border-bottom:0;}
-.arch-output > p {max-width:72ch;margin-top:1rem;}
-.arch-output dl {margin-block:2rem;}
-.arch-output dl > div, .arch-output dd {display:grid;align-items:center;gap:1rem;}
-.arch-output dl > div {grid-template-columns: minmax(14rem, 25%) 1fr;border-top:1px solid var(--ui-line);padding:1.2rem 0;}
-.arch-output dl > div:last-child {border-bottom:1px solid var(--ui-line);}
-.arch-output dd {grid-template-columns: 12rem 1fr;margin:0;color:var(--ui-muted);}
-.arch-output code {font-size:1.05rem;}
-.arch-output strong {justify-self:start;background:var(--mint);color:var(--ink);padding:.3rem .8rem;border-radius:1rem;font:850 .88rem 'Nunito Variable',sans-serif;}
-.arch-output div:nth-child(2) strong {background:var(--lemon);}
-.arch-output div:nth-child(3) strong {background:var(--lilac);}
-
-@media(max-width: 62rem) {
-    .arch-page {width:94%;}
-    .arch-links a {padding:.72rem .95rem;font-size:.92rem;}
-    .arch-intro, .arch-stack {gap:4%;}
-    .arch-output dd {grid-template-columns:1fr;gap:.45rem;}
+.arch-code pre {
+    font-size: clamp(0.76rem, 1vw, 0.9rem);
 }
-@media(max-width: 52rem) {
-    .arch-page {width:min(90%,40rem);}
-    .arch-intro, .arch-stack {grid-template-columns:100%;gap:2.6rem;}
-    .arch-intro h2 {font-size:clamp(3.4rem,12vw,5.5rem);}
-    .arch-intro p {max-width:46ch;}
-    .arch-output dl > div {grid-template-columns:1fr;gap:.5rem;}
+.arch-code p {
+    font-size: 0.92rem;
 }
-@media(max-width: 32rem) {
-    .loop {aspect-ratio:1.18;grid-template-columns:42% 16% 42%;}
-    .loop .node {border-radius:.85rem;box-shadow:2px 3px;}
-    .loop .node strong {font-size:5.2cqw;}
-    .loop .node code {font-size:3.05cqw;text-align:center;}
-    .loop-mascot {width:135%;}
-    .loop .count {font-size:5.25cqw;}
-    .loop .down, .loop .up {width:43%;}
-    .arch-links {gap:.6rem;}
-    .arch-links a {padding:.7rem .75rem;font-size:.85rem;}
+.arch-output dd {
+    display: grid;
+    grid-template-columns: 12rem 1fr;
+    gap: 0.5rem;
+}
+@media (max-width: 58rem) {
+    .arch-page {
+        max-width: 40rem;
+    }
+    .arch-intro, .arch-stack, .arch-output dd {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 1rem;
+    }
+}
+@media (max-width: 32rem) {
+    .loop {
+        aspect-ratio: 1.18;
+        grid-template-columns: 42% 16% 42%;
+    }
+    .loop .node code {
+        font-size: max(0.75rem, 3.05cqw);
+        text-align: center;
+    }
 }

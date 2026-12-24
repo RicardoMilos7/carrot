@@ -12,6 +12,7 @@ function luminance(hex) {
 }
 
 const css = readFileSync(new URL('../src/styles/theme.css', import.meta.url), 'utf8');
+const radishCss = readFileSync(new URL('../src/styles/desktop-ui.css', import.meta.url), 'utf8');
 for (const theme of [ironLight, ironDark]) {
 	const block = css.split(`:root[data-theme='${theme.type}'] {`)[1].split('}')[0];
 	const colors = Object.fromEntries([...block.matchAll(/--([\w-]+): (#[\da-f]{6});/gi)].map(([, key, hex]) => [key, hex]));
@@ -43,4 +44,17 @@ for (const theme of [ironLight, ironDark]) {
 	);
 	for (const token of theme.tokenColors) check(token.settings.foreground, theme.colors['editor.background']);
 	console.log(`${theme.type} text contrast ≥ ${minimum.toFixed(2)}:1`);
+
+	// Radish uses the same syntax colors on its own code and page surfaces.
+	const radishBlock = radishCss.split(`html[data-theme='${theme.type}']:has(body.radish-site) {`)[1].split('}')[0];
+	const radish = Object.fromEntries([...radishBlock.matchAll(/--([\w-]+): (#[\da-f]{6});/gi)].map(([, key, hex]) => [key, hex]));
+	minimum = Infinity;
+	for (const text of ['white', 'gray-2', 'gray-3', 'text-accent']) {
+		for (const surface of ['sl-color-black', 'sl-color-gray-7', 'sl-color-gray-6', 'ui-paper']) {
+			check(radish['sl-color-' + text], radish[surface]);
+		}
+	}
+	check(radish['ui-action-ink'], radish['sl-color-text-accent']);
+	for (const token of theme.tokenColors) check(token.settings.foreground, radish['ui-paper']);
+	console.log(`Radish ${theme.type} text contrast ≥ ${minimum.toFixed(2)}:1`);
 }

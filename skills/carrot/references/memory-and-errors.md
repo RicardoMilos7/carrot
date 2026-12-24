@@ -104,123 +104,214 @@ fn length(own s: String): usize {
 
 - `&x` creates a read-only reference; `&mut x` creates a mutable reference.
   Dereference with `*r`.
-- Borrow liveness follows control flow to the holder’s **last use**.
-- `str` and `[T]` are borrowed views:
-  - Can be stored in ordinary struct fields, enum payloads and local collection elements, with the original owner still borrowed.
-  - May derive from multiple borrowed parameters; all possible sources remain borrowed.
-    Local or temporary storage still cannot be returned (`E0122`).
-  - Cannot outlive a temporary they were taken from (`E0123`): bind the owner
-    with `let` first (see [Strings and Text](./strings-and-text.md)).
-- References (`&T`, `&mut T`) follow the same rules as these views.
-  - Fix `E0122` by returning an owned `String` or `List<T>`.
+- `str` and `[T]` are borrowed views, written without `&`.
+- A borrow is live until its holder's **last use**, not to the end of the scope.
 - Through a reference, fields and methods auto-dereference, but a whole value
   needs `*`: `(*r).clone()` copies the referenced value, while `r.clone()` on a
   `&String` only copies the reference.
 
+## Storing References in Structs and Collections
+
+Since Carrot 0.12, `str`, `[T]`, `&T`, and `&mut T` can be fields of ordinary
+structs and enums, tuple parts, and elements of `List`, `Map`, `Option`, and
+`Heap`. There is **no lifetime annotation and no dummy type parameter**: the
+holder carries the borrow, and the compiler infers where it came from.
+
 ```carrot
-fn first_or_empty(s: str): str {
-    if s.len() > 0 { s[0..1] } else { "" }
+struct Token {
+    text: str,
+    line: usize,
 }
 
-fn combine(a: str, b: str): String {
-    "{a}-{b}"
+struct Writer {
+    out: &mut String,
+    depth: usize,
+}
+
+Writer {
+    fn line(&mut self, text: str) {
+        for _ in 0..self.depth {
+            self.out.push_str("  ")
+        }
+        self.out.push_str(text)
+        self.out.push_str("\n")
+    }
+}
+
+fn tokens(src: str): List<Token> {
+    let mut out = List<Token>.new()
+    for (i, line) in src.lines().enumerate() {
+        for word in line.split_whitespace() {
+            out.push(Token { text: word, line: i + 1 })
+        }
+    }
+    out
+}
+
+fn longer(a: str, b: str): str {
+    if a.len() >= b.len() { a } else { b }
 }
 
 fn main() {
-    let text = String.from("carrot")
-    println("{first_or_empty(text.as_str())}")
-    println(combine("a", "b"))
+    let source = String.from("let x\nlet yy")
+    let all = tokens(source)
+    let mut counts = Map<str, usize>.new()
+    for t in all.iter() {
+        *counts.get_or_insert(t.text, 0) += 1
+    }
+    println("{all[3].text} on line {all[3].line}, let x{*counts.get(&"let").unwrap()}")
+
+    let mut buffer = String.new()
+    let mut w = Writer { out: &mut buffer, depth: 1 }
+    w.line(longer("carrot", "pea"))
+    print(buffer)
 }
 ```
+
+The rules that follow from "the holder carries the borrow":
+
+1. **While a holder is still used, its source cannot be changed, moved, or
+   dropped** (`E0111`). This includes a view popped or copied out of the holder,
+   and a view stored through a method such as `holder.set(view)` or `list.push(view)`.
+2. **A holder of a local's storage cannot be returned** (`E0122`), and cannot
+   outlive an inner block that owns the source (`E0123`).
+3. **A function may return a view from any of several parameters.** The caller
+   keeps every possible source borrowed while the result is used. (The old
+   `E0121` is gone.)
+4. **Some places still need owned data** (`E0120`): `Shared<T>`, channels, a
+   `: C` struct or union, an `any` box, and allocators. Anything given to
+   `task.spawn` or `thread.spawn` must own its data too (`E0171`).
+5. **A callback cannot keep the view it is given** when the callee may change
+   the storage, as in `list.retain(|x| { saved.push(x.as_str()); ... })`
+   (`E0123`). Store `x.clone()`, or collect from `list.iter()` instead.
+
+```carrot fails E0111
+struct Label {
+    title: str,
+}
+
+fn main() {
+    let mut owner = String.from("one")
+    let label = Label { title: owner.as_str() }
+    owner = String.from("two")
+    println(label.title)
+}
+```
+
+```carrot fails E0122
+struct Label {
+    title: str,
+}
+
+fn make(): Label {
+    let owner = String.from("live")
+    Label { title: owner.as_str() }
+}
+
+fn main() {
+    println(make().title)
+}
+```
+
+To fix a conflict, in this order: use the holder for the last time before the
+change; narrow what it borrows (one field, not the whole struct); then own the
+data. Do not reach for `Shared` or a clone just to silence the checker.
+
+### Borrow or Own?
+
+| Store a view when | Store an owned value when |
+| --- | --- |
+| the holder is short-lived and works on input somebody else owns: lexers, parsers, cursors, writers, request contexts, indexes over a text | the holder outlives the input: application state, caches, configuration, results returned from the function that read the file |
+| you build many small pieces of one text | the holder crosses a task, a thread, a channel, or a `Shared` |
+
+A long-lived struct with view fields spreads the borrow to everything that
+touches it. When in doubt for state, own; for processing, borrow.
 
 ## Lexers, Parsers, and Other Cursors
 
-Store a view directly in a cursor tied to its source. Its owner is borrowed until the cursor's last use:
+Keep the source in the cursor. The pieces it returns borrow the **text**, not
+the cursor, so they can be collected while the cursor moves on:
 
 ```carrot
-struct Cursor {
-    src: str
-    pos: usize
-}
-
-fn start_cursor(src: str): Cursor {
-    Cursor { src: src, pos: 0 }
-}
-
-fn main() {
-    let source = String.from("abc")
-    let cursor = start_cursor(source)
-    println("{cursor.pos} {cursor.src}")
-}
-```
-
-If positions must survive independently of the borrowed input, record spans or `List` indices instead:
-
-```carrot
-struct Span: Copy, Clone {
-    start: usize
-    end: usize
-}
-
 struct Lexer {
-    pos: usize
+    src: str,
+    pos: usize,
 }
 
-fn Lexer.next_byte(&mut self, src: str): Option<Span> {
-    if self.pos == src.len() {
-        return Option.None
+Lexer {
+    fn new(src: str): Lexer {
+        Lexer { src, pos: 0 }
     }
-    self.pos = self.pos + 1
-    Option.Some(Span { start: self.pos - 1, end: self.pos })
+
+    fn next_word(&mut self): Option<str> {
+        let rest = self.src[self.pos..self.src.len()].trim_start()
+        if rest.is_empty() {
+            return Option.None
+        }
+        let start = self.src.len() - rest.len()
+        self.pos = match rest.find_str(" ") {
+            Option.Some(i) => start + i,
+            Option.None => self.src.len(),
+        }
+        Option.Some(self.src[start..self.pos])
+    }
 }
 
 fn main() {
-    let src = String.from("ab")
-    let mut lexer = Lexer { pos: 0 }
-    while let Option.Some(span) = lexer.next_byte(src) {
-        println(src[span.start..span.end])
+    let text = String.from("let  x = 1")
+    let mut lexer = Lexer.new(text)
+    let mut words = List<str>.new()
+    while let Option.Some(word) = lexer.next_word() {
+        words.push(word)
     }
+    println("{words:?}")
 }
 ```
 
-## Generic Structs with String Views
+If positions must survive the input (a syntax tree kept after the text is
+edited, or a diagnostic sent to another task), store spans or `List` indices:
+`struct Span: Copy, Clone { start: usize, end: usize }`. They borrow nothing.
+A graph or a tree with parent links also uses indices into a `List`: a struct
+cannot hold references into its own fields.
 
-Use the same pattern as `Cursor<str>` for specs built from literals. Declare
-the fields as `S` so `LangSpec<str>` can carry literal views without allocating
-a `String` per field. Convert only the fields you need to keep in an owned
-result.
+Generic holders work the same way: `LangSpec<str>` carries views and
+`LangSpec<String>` owns its text. Use the generic only when you need both forms.
+
+## Closures: Borrowing and Owning
+
+A closure that is only called locally, or passed to a generic `Fn`/`FnMut`
+parameter, **borrows** what it captures. If any use in the function needs to own
+it (storing it in a field, returning it, `task.spawn`, `thread.spawn`), the
+closure **moves** its captures where it is written. There is no `move` keyword.
+A `Copy` value that is only read is copied; one that is **written** moves.
 
 ```carrot
-struct LangSpec<S> {
-    name: S,
-    line_comment: S,
+struct Hook {
+    label: String,
+    run: Fn(i32): i32 + Send,
 }
 
-fn detect(extension: str): Option<LangSpec<str>> {
-    match extension {
-        "ct" => Option.Some(LangSpec { name: "Carrot", line_comment: "//" }),
-        "py" => Option.Some(LangSpec { name: "Python", line_comment: "#" }),
-        _ => Option.None,
-    }
-}
+fn main() {
+    let offset = 40
+    let hook = Hook { label: String.from("add"), run: |n: i32| n + offset }
+    println("{hook.label} {(hook.run)(2)} {offset}")
 
-struct ReportRow {
-    language: String,
-}
+    // Return the result instead of writing a captured variable.
+    let mut count = 1
+    count = task.spawn(|| count + 1).join()
 
-test "literal-backed spec and owned report row" {
-    let spec = detect("ct").unwrap()
-    assert_eq(spec.line_comment, "//")?
-    let row = ReportRow { language: spec.name.to_string() }
-    assert_eq(row.language.as_str(), "Carrot")?
-    assert(detect("txt").is_none())?
+    // A scoped task may borrow and change a local.
+    let mut total = 0
+    task.scope(|s| {
+        s.spawn(|| { total += count })
+    })
+    println("{count} {total}")
 }
 ```
 
-`LangSpec<str>` and `Option<LangSpec<str>>` are view-bearing. They can be
-locals, parameters, return values, fields or ordinary collection elements under the same holder rules.
-`detect` returns literal views. When returning views into caller-owned text,
-the compiler infers contributing parameters. A view-bearing spec can be stored in a field or enum payload but cannot go into `Shared` (E0120). Use `LangSpec<String>` when the whole spec must outlive the text it came from or cross an owned-only boundary.
+Call a closure in a field with parentheses: `(hook.run)(2)`. Add `+ Send` (and
+`+ Sync` for a shared `Fn`) to the field's type when it crosses threads; a plain
+`Fn()` loses that proof.
 
 ## Heap and Shared Ownership
 
@@ -298,13 +389,15 @@ test "workers share inherited rules and can extend them locally" {
 | `E0100` | Use of moved value | `.clone()` before the move, or have the callee take `&T` |
 | `E0101` | Move out of borrowed content (also a non-`Copy` enum used inside a closure) | Return `.clone()`, take the parameter by value (`x: T`), or derive `Copy` on a small enum |
 | `E0103` | Partial move out of a `Drop` type | Move the whole value or `.clone()` the field |
-| `E0104` | Value moved in a previous loop iteration | Borrow instead of moving, or `.clone()` inside the loop |
+| `E0104` | Value moved in a previous loop iteration (also by a closure built in the loop) | Borrow instead of moving, or `.clone()` inside the loop |
 | `E0110` | Exclusivity violation (a `&mut` arg aliases another arg) | Copy/clone one argument or split into separate steps |
-| `E0111` | Conflicting borrow while a reference is still live | Finish reading the reference before mutating/moving |
+| `E0111` | The source changes or moves while a reference, or a struct holding one, is still used | Finish using the holder first, or own the data |
 | `E0113` | Mutable use of an immutable binding | Change `let x` to `let mut x` |
-| `E0120` | View placed in storage requiring ownership, e.g. C-layout field / channel | Store owned `String`, `List<T>`, or `Heap<T>` |
-| `E0122` | Returned view points to a local or an owned parameter | Return an owned value, or borrow the parameter (`&T`) |
-| `E0123` | A view bound with `let` outlives the temporary it borrows from (`let t = make().trim()`) | Bind the owner first (`let s = make()`, then `s.trim()`), or own the result (`.to_string()`) |
+| `E0120` | A view in storage that must own its data: `Shared`, a channel, a `: C` struct, an `any` box | Store an owned `String`, `List<T>`, or `Heap<T>` (an ordinary struct, enum, or collection may hold the view) |
+| `E0122` | A returned view, or a struct holding one, points to a local or an owned parameter | Return an owned value, or borrow the parameter (`&T`) |
+| `E0123` | A view outlives its source: a temporary (`let t = make().trim()`), an inner block, or a callback's argument | Bind the owner first (`let s = make()`, then `s.trim()`), or own the result (`.to_string()`) |
+| `E0161` | An unsafe operation outside `unsafe` (a C call, a `static mut`) | Wrap the smallest expression in `unsafe { ... }` |
+| `E0171` | A closure that borrows is used where it must own its captures (`thread.spawn` with a borrowed capture) or returns a view | Capture owned data or a `Shared` clone; return an owned value |
 
 Run `carrot explain <CODE>` for the full specification of any diagnostic.
 
