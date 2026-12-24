@@ -1,4 +1,12 @@
 //@ run
+//> Count 0
+//> [  Add  ]
+//> 3 4
+//> 3 true 43
+//> Count
+//> false 43
+//> true
+
 use std.task.spawn
 use std.time.Duration
 
@@ -81,16 +89,15 @@ Counter : App {
 
 fn main() {
     let mut harness = Harness.new(Counter.new(), 12, 2)
-    println(harness.screen()) //> Count 0
-    //> [  Add  ]
+    println(harness.screen())
     harness.press("+ x +")
     harness.click_text("Add")
-    println("{harness.app.count} {harness.frames()}") //> 3 4
+    println("{harness.app.count} {harness.frames()}")
     harness.press("ctrl+l")
-    println("{harness.app.count} {harness.wait_message(Duration.from_secs(30))} {harness.app.count}") //> 3 true 43
+    println("{harness.app.count} {harness.wait_message(Duration.from_secs(30))} {harness.app.count}")
     harness.resize(5, 1)
-    println(harness.screen()) //> Count
+    println(harness.screen())
     harness.press("esc +")
-    println("{harness.is_running()} {harness.app.count}") //> false 43
-    println("{run_app(&mut harness.app).is_err()}") //> true
+    println("{harness.is_running()} {harness.app.count}")
+    println("{run_app(&mut harness.app).is_err()}")
 }
