@@ -290,7 +290,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                     info.package, plan.root.name
                 ));
             }
-            let mut output = carrot_rustgen::generate_registry_with_runtime(
+            let mut output = carrot_rustgen::generate_for_crate(
                 &json,
                 &carrot_rustgen::Options {
                     dependency_path: rust_interop::relative_path(&shim, &info.dir),
@@ -300,6 +300,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 &opts.instances,
                 &opts.asynchronous,
                 opts.async_runtime,
+                &cargo_vendor.join(format!("{}-{version}", plan.root.name)),
             )?;
             let old = output
                 .shim_manifest

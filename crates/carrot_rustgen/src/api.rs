@@ -330,7 +330,12 @@ impl<'a> Builder<'a> {
 
     fn location(&self, item: &Item) -> String {
         match &item.file {
-            Some(file) if item.line > 0 => format!(" at {file}:{}", item.line),
+            Some(file) if item.line > 0 => {
+                let relative =
+                    std::path::Path::new(file).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+                let display = if relative { file.as_str() } else { "<external source>" };
+                format!(" at {display}:{}", item.line)
+            }
             _ => String::new(),
         }
     }

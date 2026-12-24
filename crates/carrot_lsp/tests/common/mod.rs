@@ -81,12 +81,14 @@ pub fn default_caps() -> Json {
 
 // Shared by the standalone server tests and the driver integration test that builds a real path crate.
 fn server_command() -> Command {
-    if let Some(binary) = option_env!("CARGO_BIN_EXE_carrot-lsp") {
-        Command::new(binary)
-    } else {
-        let mut cmd = Command::new(option_env!("CARGO_BIN_EXE_carrot").expect("integration-test driver"));
-        cmd.arg("lsp");
-        cmd
+    match (option_env!("CARGO_BIN_EXE_carrot-lsp"), option_env!("CARGO_BIN_EXE_carrot")) {
+        (Some(binary), _) => Command::new(binary),
+        (None, Some(binary)) => {
+            let mut command = Command::new(binary);
+            command.arg("lsp");
+            command
+        }
+        (None, None) => panic!("missing standalone server and driver integration-test binaries"),
     }
 }
 
@@ -129,6 +131,11 @@ impl Client {
     /// debounce keeps the tests quick.
     pub fn with(folders: &[&Path], caps: Json, options: Json) -> Client {
         Client::start().initialize(folders, caps, options)
+    }
+
+    /// Starts a server using its package/workspace target-dir, independent of the test runner's environment.
+    pub fn with_project_target(folders: &[&Path]) -> Client {
+        Client::spawn(server_command().env_remove("CARROT_TARGET_DIR")).initialize(folders, default_caps(), Json::Null)
     }
 
     /// A server whose Carrot home, where the checkouts of git dependencies are, is `home`.

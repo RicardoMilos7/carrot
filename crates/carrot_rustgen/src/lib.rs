@@ -55,7 +55,7 @@ pub struct Output {
 
 /// Reads rustdoc's JSON and generates the module and the shim.
 pub fn generate(rustdoc_json: &str, options: &Options) -> Result<Output, String> {
-    generate_impl(rustdoc_json, options, &[], &[], AsyncRuntime::Caller)
+    generate_impl(rustdoc_json, options, &[], &[], AsyncRuntime::Caller, None)
 }
 
 /// Compatibility entry point: all Rust bindings carry the upstream documentation.
@@ -69,7 +69,7 @@ pub fn generate_instantiated(
     options: &Options,
     instances: &[Instantiation],
 ) -> Result<Output, String> {
-    generate_impl(rustdoc_json, options, instances, &[], AsyncRuntime::Caller)
+    generate_impl(rustdoc_json, options, instances, &[], AsyncRuntime::Caller, None)
 }
 
 /// Generate registry bindings with explicit concrete and polled async APIs.
@@ -90,7 +90,20 @@ pub fn generate_registry_with_runtime(
     asynchronous: &[AsyncBinding],
     runtime: AsyncRuntime,
 ) -> Result<Output, String> {
-    generate_impl(rustdoc_json, options, instances, asynchronous, runtime)
+    generate_impl(rustdoc_json, options, instances, asynchronous, runtime, None)
+}
+
+/// Generate from a crate whose actual source root is known. Rustdoc may emit absolute vendored paths;
+/// convert only spans inside this root to portable crate-relative paths before rendering or indexing.
+pub fn generate_for_crate(
+    rustdoc_json: &str,
+    options: &Options,
+    instances: &[Instantiation],
+    asynchronous: &[AsyncBinding],
+    runtime: AsyncRuntime,
+    source_root: &std::path::Path,
+) -> Result<Output, String> {
+    generate_impl(rustdoc_json, options, instances, asynchronous, runtime, Some(source_root))
 }
 
 fn generate_impl(
@@ -99,8 +112,12 @@ fn generate_impl(
     instances: &[Instantiation],
     asynchronous: &[AsyncBinding],
     runtime: AsyncRuntime,
+    source_root: Option<&std::path::Path>,
 ) -> Result<Output, String> {
-    let krate = rustdoc::Krate::parse(rustdoc_json)?;
+    let mut krate = rustdoc::Krate::parse(rustdoc_json)?;
+    if let Some(root) = source_root {
+        krate.make_spans_portable(root);
+    }
     let api = api::build(&krate, instances, asynchronous, runtime)?;
     let shim_package = format!("{}_carrot_shim", snake(&krate.name));
     Ok(Output {

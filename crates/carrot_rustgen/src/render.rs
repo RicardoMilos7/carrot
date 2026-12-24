@@ -31,9 +31,7 @@ pub fn carrot_module(api: &Api, format_version: u32) -> String {
                 let _ = writeln!(out, "type {} = {}", def.name, int.name());
                 for ((_, value), name) in variants.iter().zip(constants) {
                     if !name.is_empty() {
-                        if docs {
-                            rust_docs(&mut out, "", api.variant_docs.get(name).map(String::as_str));
-                        }
+                        rust_docs(&mut out, "", api.variant_docs.get(name).map(String::as_str));
                         let _ = writeln!(out, "const {name}: {} = {value}", int.name());
                     }
                 }

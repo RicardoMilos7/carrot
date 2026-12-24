@@ -216,6 +216,44 @@ pub enum Ty {
 }
 
 impl Krate {
+    /// Vendor paths are machine-specific; navigation and generated comments should name local crate files.
+    pub(crate) fn make_spans_portable(&mut self, root: &std::path::Path) {
+        use std::path::{Component, Path};
+
+        // Some cargo/rustdoc versions disagree about Windows verbatim disk paths. Do not remove
+        // arbitrary path prefixes, normalize parent components, or map expansions outside the crate.
+        fn plain(path: &Path) -> &Path {
+            #[cfg(windows)]
+            if let Some(s) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+                && !s.starts_with("UNC")
+            {
+                return Path::new(s);
+            }
+            path
+        }
+
+        for item in self.items.values_mut() {
+            let Some(file) = &item.file else { continue };
+            let path = plain(Path::new(file));
+            let relative = if path.is_absolute() {
+                let Ok(p) = path.strip_prefix(plain(root)) else { continue };
+                p
+            } else {
+                path
+            };
+            let parts = relative
+                .components()
+                .map(|component| match component {
+                    Component::Normal(part) => part.to_str(),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(parts) = parts.filter(|parts| !parts.is_empty()) {
+                item.file = Some(parts.join("/"));
+            }
+        }
+    }
+
     /// Parses rustdoc's JSON text. The error names what was wrong, for the command to print.
     pub fn parse(text: &str) -> Result<Krate, String> {
         let json = Json::parse(text).map_err(|e| format!("the rustdoc JSON is not valid JSON: {e}"))?;
@@ -655,6 +693,24 @@ mod tests {
         assert!(function.abi_c && !function.generic, "a lifetime parameter is not a generic");
         assert_eq!(function.inputs[1].1, Ty::Ptr { mutable: true, inner: Box::new(Ty::Prim("u8".into())) });
         assert_eq!(function.output, Some(Ty::Prim("i32".into())));
+    }
+
+    #[test]
+    fn source_root_normalizes_only_its_own_spans() {
+        let root = std::env::temp_dir().join("path with spaces").join("crate-1.0");
+        let mut parsed = Krate::parse(&krate(ROOT)).unwrap();
+        for (file, want) in [
+            (root.join("src/nested.rs"), "src/nested.rs".to_string()),
+            (
+                root.with_file_name("crate-1.0-other").join("src/nested.rs"),
+                root.with_file_name("crate-1.0-other").join("src/nested.rs").display().to_string(),
+            ),
+            (root.join("../sibling/src/lib.rs"), root.join("../sibling/src/lib.rs").display().to_string()),
+        ] {
+            parsed.items.get_mut(&0).unwrap().file = Some(file.display().to_string());
+            parsed.make_spans_portable(&root);
+            assert_eq!(parsed.item(0).unwrap().file.as_deref(), Some(want.as_str()));
+        }
     }
 
     #[test]

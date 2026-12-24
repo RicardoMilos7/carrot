@@ -19,9 +19,14 @@ const SOURCE: &str = "use facade\nfn sum_it(): i32 { unsafe { facade.facade_sum(
 const RUST: &str = "/// Add two numbers from a path crate.\npub fn sum(a: i32, b: i32) -> i32 { a + b }\n";
 const MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[rust]\ntoolchain = \"1.100.0\"\n[rust.crates]\nfacade = { path = \"facade\" }\n";
 
-fn run(root: &Path) {
-    let output = Command::new(env!("CARGO_BIN_EXE_carrot"))
-        .args(["run", "."])
+fn run(root: &Path, release: bool) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_carrot"));
+    command.arg("run");
+    if release {
+        command.arg("--release");
+    }
+    let output = command
+        .arg(".")
         .current_dir(root)
         .env("CARGO_NET_OFFLINE", "true")
         .env_remove("CARROT_TARGET_DIR")
@@ -64,7 +69,7 @@ fn trusted_path_crate_loads_in_live_editor_without_restarting_or_saving() {
         "use facade\nfn main() {\n    let n = unsafe { facade.facade_sum(2, 3) }\n    println(\"{n}\")\n}\n",
     )
     .unwrap();
-    let mut client = Client::with(&[root], Json::obj(), Json::Null);
+    let mut client = Client::with_project_target(&[root]);
     let doc_path = root.join("src/scratch.ct");
     let document = uri(&doc_path);
     client.notify(
@@ -87,7 +92,7 @@ fn trusted_path_crate_loads_in_live_editor_without_restarting_or_saving() {
     let pos = client.at(&document, SOURCE, "facade_sum(2", 0, 2);
     assert!(client.call("textDocument/definition", pos.clone()).is_null());
 
-    run(root);
+    run(root, false);
     // No watch notification: the request's bounded metadata probe discovers the first completed build.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while !hover(&mut client, &pos).contains("facade_sum") {
@@ -123,7 +128,7 @@ fn trusted_path_crate_loads_in_live_editor_without_restarting_or_saving() {
     fs::write(&rust, RUST.replace("a: i32, b: i32) -> i32", "a: i64, b: i64) -> i64")).unwrap();
     watch(&mut client, &rust);
     assert!(client.call("textDocument/definition", pos.clone()).is_null());
-    run(root);
+    run(root, false);
     watch(&mut client, &target.join("rust/facade/editor.json"));
     assert!(hover(&mut client, &pos).contains("i64"));
     fs::write(&manifest, MANIFEST.replace("1.100.0", "1.99.0")).unwrap();
@@ -133,11 +138,25 @@ fn trusted_path_crate_loads_in_live_editor_without_restarting_or_saving() {
     watch(&mut client, &manifest);
     watch(&mut client, &root.join("carrot.lock"));
     assert!(hover(&mut client, &pos).contains("i64"));
+    run(root, true);
+    let release = root.join("generated/carrot/release/rust-src/facade.ct");
+    assert!(release.is_file());
+    // Prefer a valid dev build but never let a corrupt/stale dev binding shadow a valid release build.
+    let locations = client.call("textDocument/definition", pos.clone());
+    assert!(locations.as_array().iter().any(|d| d.get("uri").as_str() == Some(uri(&binding).as_str())));
     // Replacing both copies of the module cannot satisfy the build receipt's recorded digest.
     let bad = "fn injected() {}\n";
     fs::write(&binding, bad).unwrap();
     fs::write(target.join("rust/facade/bindings.ct"), bad).unwrap();
     watch(&mut client, &binding);
+    let locations = client.call("textDocument/definition", pos.clone());
+    assert!(
+        locations.as_array().iter().any(|d| d.get("uri").as_str() == Some(uri(&release).as_str())),
+        "{locations:?}"
+    );
+    assert!(!locations.as_array().iter().any(|d| d.get("uri").as_str() == Some(uri(&binding).as_str())));
+    fs::write(&release, bad).unwrap();
+    watch(&mut client, &release);
     assert!(client.call("textDocument/definition", pos).is_null());
     assert!(!doc_path.exists());
     assert_eq!(client.shutdown(), 0);

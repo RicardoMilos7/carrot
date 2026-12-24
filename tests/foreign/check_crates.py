@@ -264,11 +264,9 @@ def rustdoc_parity(carrot, root, index, toolchain, env):
             snapshot = next(app.glob("target/carrot/foreign/v1/*/index.json"))
             module, = json.loads(snapshot.read_text(encoding="utf-8"))["modules"]
             binding = snapshot.parent / module["file"]
-        # Rustdoc may prefix locations in skip notes with the vendor directory when
-        # documenting a registry dependency. Declarations and documentation must be identical.
-        def declarations(text):
-            return [line for line in text.splitlines() if not line.startswith("// bindgen:")]
-        assert declarations(binding.read_text(encoding="utf-8")) == declarations(golden), source
+        # Includes skip notes: even spans from a vendored sparse-registry crate are
+        # relative to its verified source root, never the transient build directory.
+        assert binding.read_text(encoding="utf-8") == golden, source
         api = json.loads(run(carrot, app, "doc", ".", "--output-format", "json", env=env))
         geo, = [module for module in api["modules"] if module["segments"] == ["geo"]]
         assert geo["file"] == "rust-bindings/geo.ct", geo["file"]
