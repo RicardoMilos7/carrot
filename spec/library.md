@@ -119,7 +119,7 @@ do not: a library build with one of them is a usage error (exit status 2) that n
 
 **LB10. Workspaces.** `carrot build` of a workspace builds every selected member that has a program or is a library of any
 kind. A member that is neither is skipped with a note, and `-p <name>` of one is an error. With an option that names one
-file (`-o`, `--emit-ir`, `--emit-deps`), a `source` library that `-p` does not name is skipped with the note. A workspace build writes each member's artifact under its own `target/`.
+file (`-o`, `--emit-ir`, `--emit-deps`), a `source` library is skipped with the note unless `-p` names it or it is the only member selected. A workspace build writes each member's artifact under its own `target/`.
 
 **LB11. What a library does not change.** `[lib]` is not part of the dependency graph: `carrot.lock` does not record
 it, and `--locked` does not check it (PKG8). A library's artifact is not stored in the target cache (`spec/target.md`):
