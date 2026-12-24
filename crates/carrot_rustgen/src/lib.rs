@@ -16,6 +16,9 @@ pub use specialize::{AsyncBinding, Instantiation};
 
 pub use api::{Api, Class, snake};
 
+/// Content identity of the generator source and templates, independent of the binary location.
+pub const CACHE_FINGERPRINT: &str = env!("CARROT_RUSTGEN_FINGERPRINT");
+
 /// Explicit runtime context for generated async shims. Neither mode creates
 /// a runtime or schedules tasks behind the caller's back.
 #[derive(Clone, Copy, PartialEq, Eq)]

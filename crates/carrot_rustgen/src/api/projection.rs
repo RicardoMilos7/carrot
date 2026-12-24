@@ -25,6 +25,7 @@ impl Projection<'_> {
     }
 }
 impl<'a> Builder<'a> {
+    #[allow(clippy::too_many_arguments)] // Mirrors checked_function, including the original call and source identity.
     pub(super) fn project_borrowed_result(
         &mut self,
         api: &mut Api,

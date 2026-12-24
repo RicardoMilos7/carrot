@@ -157,9 +157,9 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         return Err("resolved Rust registry graph does not match the pinned lockfile graph".into());
     }
     let features = plan.nodes.iter().map(|n| (&n.release.name, &n.features)).collect::<Vec<_>>();
-    // A regenerated compiler may expose new methods and shapes even at the same
-    // language version. Never reuse an earlier generator's source/shim pair.
-    let compiler = crate::build::compiler_fingerprint();
+    // A changed generator may expose new methods and shapes at the same language
+    // version. Keep exact source/shim identities, without invalidating on binary copies.
+    let compiler = carrot_rustgen::CACHE_FINGERPRINT;
     let input_key = format!("{CACHE_ABI}\n{compiler}\n{toolchain}\n{}\n{artifacts:?}\n{features:?}", cx.target);
     let work = cx.cache.join(carrot_sha256::hex(input_key.as_bytes()));
     let generated = work.join("generated.ct");

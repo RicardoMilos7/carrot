@@ -279,6 +279,7 @@ name = "carrot_rustgen"
 version = "0.12.0"
 dependencies = [
  "carrot_json",
+ "carrot_sha256",
 ]
 
 [[package]]
