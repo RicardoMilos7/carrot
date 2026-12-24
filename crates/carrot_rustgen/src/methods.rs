@@ -38,12 +38,11 @@ impl<'a> Builder<'a> {
         block: &ImplDef,
         trait_id: u32,
     ) -> Vec<(&'a Item, Func, Option<&'a Item>)> {
-        let Some(Kind::Trait { items }) = self.krate.item(trait_id).map(|i| &i.kind) else { return vec![] };
-        let methods: BTreeMap<_, _> = items
-            .iter()
-            .filter_map(|&id| self.krate.item(id))
-            .filter_map(|i| i.name.as_ref().map(|n| (n.as_str(), i)))
-            .collect();
+        let methods: BTreeMap<_, _> = match self.krate.item(trait_id).map(|i| &i.kind) {
+            Some(Kind::Trait { items }) => items.iter().filter_map(|&id| self.krate.item(id))
+                .filter_map(|i| i.name.as_ref().map(|n| (n.as_str(), i))).collect(),
+            _ => BTreeMap::new(),
+        };
         let assoc: HashMap<_, _> = block
             .items
             .iter()
@@ -95,9 +94,26 @@ impl<'a> Builder<'a> {
         let type_path = ty.rust_path.clone();
         let self_ty = Ty::Path { path: type_name.clone(), id: Some(id), args: Vec::new() };
         let mut selected = Vec::new();
+        let mut blanket = std::collections::BTreeSet::new();
         for &impl_id in impls {
             let Some(Kind::Impl(block)) = self.krate.item(impl_id).map(|i| &i.kind) else { continue };
-            if block.for_id != Some(id) || !block.associated {
+            if !block.associated {
+                // Inherited blanket impls are often dozens of unrelated generic methods per type. List the
+                // actual names together rather than silently dropping them or issuing a warning for every one.
+                if let Some(tr) = &block.trait_name {
+                    let direct = block
+                        .items
+                        .iter()
+                        .filter_map(|&id| self.krate.item(id))
+                        .filter(|i| matches!(i.kind, Kind::Function(_)))
+                        .filter_map(|i| i.name.as_ref());
+                    for name in direct.chain(&block.provided) {
+                        blanket.insert(format!("{tr}::{name}"));
+                    }
+                }
+                continue;
+            }
+            if block.for_id != Some(id) {
                 continue;
             }
             if block.inherent {
@@ -122,25 +138,42 @@ impl<'a> Builder<'a> {
                 );
                 continue;
             }
-            let Some((&trait_id, tr_path)) =
-                block.trait_id.as_ref().and_then(|id| self.trait_paths.get(id).map(|p| (id, p)))
-            else {
-                self.omitted_trait(
-                    &type_name,
-                    block,
-                    "the trait has no directly accessible public path in the bound crate",
-                );
-                continue;
+            let Some(trait_id) = block.trait_id else { continue };
+            let known = self.krate.external_traits.get(&trait_id).and_then(|path| known_standard_trait(path));
+            let (tr_path, stable_methods) = match (self.trait_paths.get(&trait_id), known) {
+                (Some(path), _) => (path.clone(), None),
+                (None, Some((path, names))) => (path.to_owned(), Some(names)),
+                _ => {
+                    self.omitted_trait(
+                        &type_name,
+                        block,
+                        "the trait has no directly accessible public path in the bound crate",
+                    );
+                    continue;
+                }
             };
             let owner = Some((tr_path.clone(), tr_path.split("::").skip(2).map(snake).collect::<Vec<_>>().join("_")));
-            selected.extend(
-                self.projected_trait_functions(block, trait_id).into_iter().map(|(item, func, upstream)| Method {
-                    item,
-                    func,
-                    upstream,
-                    owner: owner.clone(),
-                }),
-            );
+            let projected = self.projected_trait_functions(block, trait_id);
+            for name in &block.provided {
+                if !projected.iter().any(|(item, _, _)| item.name.as_deref() == Some(name.as_str())) {
+                    self.notes.push(format!("the provided trait method `<{type_name} as {tr_path}>::{name}` was skipped: its signature is not present in the bound crate's rustdoc JSON"));
+                }
+            }
+            for (item, func, upstream) in projected {
+                let Some(name) = &item.name else { continue };
+                if stable_methods.is_some_and(|known| !known.contains(&name.as_str())) {
+                    self.skipped(item, &format!("the trait method `<{type_name} as {tr_path}>::{name}`"),
+                        "it is not a supported stable standard-library method");
+                    continue;
+                }
+                selected.push(Method { item, func, upstream, owner: owner.clone() });
+            }
+        }
+        if !blanket.is_empty() {
+            self.notes.push(format!(
+                "blanket or synthetic trait methods on `{type_name}` were skipped: {}",
+                blanket.into_iter().collect::<Vec<_>>().join(", ")
+            ));
         }
         // Give unique trait methods a short name and qualify every conflicting trait. Inherent methods keep their names.
         let mut counts = HashMap::new();
@@ -297,4 +330,17 @@ impl Builder<'_> {
         api.wrappers.extend(wrappers);
         api.origins.extend(origins);
     }
+}
+
+/// Only stable, public prelude paths and their stable methods. Rustdoc may place hidden and unstable
+/// methods in derived impls too; looking up by the external trait identity avoids treating a user
+/// trait named Clone as core::clone::Clone.
+fn known_standard_trait(identity: &str) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match identity {
+        "core::clone::Clone" => ("::core::clone::Clone", &["clone", "clone_from"]),
+        "core::default::Default" => ("::core::default::Default", &["default"]),
+        "core::cmp::PartialEq" => ("::core::cmp::PartialEq", &["eq", "ne"]),
+        "alloc::string::ToString" => ("::std::string::ToString", &["to_string"]),
+        _ => return None,
+    })
 }

@@ -60,6 +60,71 @@ pub(crate) fn plain_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Converts rustdoc's one-based Unicode-scalar spans to the shared editor index's one-based UTF-16 columns.
+/// Grouping by relative file avoids rereading or rescanning a large source for every generated method, and the
+/// supplied reader decides which *verified package files* may be opened. Unusable spans don't discard bindings.
+pub(crate) fn editor_origins(
+    root: &Path,
+    origins: &[(String, carrot_rustgen::rustdoc::SourceLocation)],
+    mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Vec<carrot_lsp::json::Json> {
+    use carrot_lsp::json::Json;
+    use std::collections::BTreeMap;
+    let root = plain_path(root);
+    let mut files = BTreeMap::<String, Vec<usize>>::new();
+    for (index, (_, span)) in origins.iter().enumerate() {
+        let path = plain_path(Path::new(&span.file));
+        let relative = if path.is_absolute() {
+            let Ok(path) = path.strip_prefix(&root) else { continue };
+            path
+        } else {
+            &path
+        };
+        let Some(pieces) = relative
+            .components()
+            .map(|part| match part {
+                std::path::Component::Normal(text) => text.to_str().filter(|s| !s.contains(['\\', ':'])),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        if relative.extension().is_some_and(|ext| ext == "rs") {
+            files.entry(pieces.join("/")).or_default().push(index);
+        }
+    }
+    let mut rows = Vec::new();
+    for (file, indices) in files {
+        let Some(bytes) = read(&file) else { continue };
+        let Ok(source) = std::str::from_utf8(&bytes) else { continue };
+        let digest = carrot_sha256::hex(&bytes);
+        let lines: Vec<_> = source.lines().collect();
+        for index in indices {
+            let (item, span) = &origins[index];
+            let Some(line) = span.line.checked_sub(1).and_then(|n| lines.get(n as usize)) else { continue };
+            let Some(column) = span.column.checked_sub(1) else { continue };
+            let mut chars = line.chars();
+            let Ok(utf16) = (0..column).try_fold(0usize, |n, _| chars.next().map(|c| n + c.len_utf16()).ok_or(()))
+            else {
+                continue;
+            };
+            rows.push((
+                index,
+                Json::obj()
+                    .with("item", item)
+                    .with("file", &file)
+                    .with("sha256", &digest)
+                    .with("line", span.line)
+                    .with("column", 1 + utf16),
+            ));
+        }
+    }
+    // Preserve the generator's preferred declaration order, independent of how files were grouped.
+    rows.sort_unstable_by_key(|r| r.0);
+    rows.into_iter().map(|r| r.1).collect()
+}
+
 fn tool(name: &str, toolchain: Option<&str>) -> Command {
     let mut command = Command::new(name);
     if let Some(version) = toolchain {

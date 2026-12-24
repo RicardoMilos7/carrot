@@ -386,6 +386,29 @@ impl<'a> Builder<'a> {
                 }
                 Kind::Use { target, name, glob } => {
                     let Some(target) = target.and_then(|id| self.krate.item(id).map(|item| (id, item))) else {
+                        // A public re-export supplies a valid UFCS path even if the original dependency is not
+                        // visible to the shim. Do not invent a direct dependency name from a rustdoc display string.
+                        if !*glob
+                            && let Some(id) = target
+                            && self.krate.external_traits.contains_key(id)
+                        {
+                            let candidate = format!(
+                                "::{}::{}",
+                                self.krate.name,
+                                path.iter().map(String::as_str).chain([name.as_str()]).collect::<Vec<_>>().join("::")
+                            );
+                            self.trait_paths
+                                .entry(*id)
+                                .and_modify(|previous| {
+                                    if (candidate.matches("::").count(), &candidate)
+                                        < (previous.matches("::").count(), previous)
+                                    {
+                                        previous.clone_from(&candidate);
+                                    }
+                                })
+                                .or_insert(candidate);
+                            continue;
+                        }
                         self.notes.push(
                             "an item re-exported from another crate was skipped: only the crate's own items are \
                              exposed"
@@ -406,7 +429,11 @@ impl<'a> Builder<'a> {
                 }
                 Kind::Trait { .. } => {
                     let name = item.name.clone().unwrap_or_default();
-                    self.skipped(item, &format!("the trait `{name}`"), "traits have no C form");
+                    self.remark(
+                        item,
+                        &format!("the trait `{name}`"),
+                        "has no standalone C value; its concrete implementations are handled separately",
+                    );
                     out.push(Found { id, name, path: path.clone() });
                 }
                 Kind::TypeAlias => {

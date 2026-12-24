@@ -198,50 +198,9 @@ fn editor_receipt(
     // Look up rustdoc spans only among inputs of this crate, never through untrusted absolute spans or traversal.
     let files: std::collections::BTreeMap<_, _> =
         sources.iter().map(|(relative, path)| (relative.as_str(), path)).collect();
-    let mut hashes = std::collections::HashMap::new();
-    let mut entries = Vec::new();
-    for (item, span) in &generated.origins {
-        let path = rust_interop::plain_path(Path::new(&span.file));
-        let relative = if path.is_absolute() {
-            let Ok(p) = path.strip_prefix(&info.dir) else { continue };
-            p
-        } else {
-            &path
-        };
-        let Some(parts) = relative
-            .components()
-            .map(|p| if let std::path::Component::Normal(s) = p { s.to_str() } else { None })
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        let relative = parts.join("/");
-        let Some(file) = files.get(relative.as_str()) else { continue };
-        let Some((hash, source)) = hashes
-            .entry(relative.clone())
-            .or_insert_with(|| {
-                let bytes = std::fs::read(file).ok()?;
-                Some((carrot_sha256::hex(&bytes), String::from_utf8(bytes).ok()?))
-            })
-            .as_ref()
-        else {
-            continue;
-        };
-        let Some(line) = span.line.checked_sub(1).and_then(|n| source.lines().nth(n as usize)) else { continue };
-        let Some(col) = span.column.checked_sub(1) else { continue };
-        let prefix: String = line.chars().take(col as usize).collect();
-        if prefix.chars().count() != col as usize {
-            continue;
-        }
-        entries.push(
-            Json::obj()
-                .with("item", item)
-                .with("file", relative)
-                .with("sha256", hash)
-                .with("line", span.line)
-                .with("column", 1 + prefix.encode_utf16().count()),
-        );
-    }
+    let entries = rust_interop::editor_origins(&info.dir, &generated.origins, |relative| {
+        std::fs::read(files.get(relative)?).ok()
+    });
     Json::obj()
         .with("schema", 1)
         .with("key_sha256", carrot_sha256::hex(key.as_bytes()))

@@ -22,6 +22,8 @@ pub struct Krate {
     pub triple: String,
     pub root: u32,
     pub items: HashMap<u32, Item>,
+    /// Trait paths from the external item index. Used only for verified public reexports or known core paths.
+    pub external_traits: HashMap<u32, String>,
 }
 
 pub struct Item {
@@ -280,7 +282,20 @@ impl Krate {
         let root_item = items.get(&root).ok_or("the rustdoc JSON's root item is missing from its index")?;
         let name = root_item.name.clone().ok_or("the rustdoc JSON's root module has no name")?;
         let version = json.get("crate_version").as_str().map(str::to_string);
-        Ok(Krate { name, version, format_version, triple, root, items })
+        let external_traits = json
+            .get("paths")
+            .as_object()
+            .iter()
+            .filter_map(|(id, entry)| {
+                if entry.get("crate_id").as_u32().unwrap_or(0) == 0 || entry.get("kind").as_str() != Some("trait") {
+                    return None;
+                }
+                let path =
+                    entry.get("path").as_array().iter().map(Json::as_str).collect::<Option<Vec<_>>>()?.join("::");
+                Some((id.parse::<u32>().ok()?, path))
+            })
+            .collect();
+        Ok(Krate { name, version, format_version, triple, root, items, external_traits })
     }
 
     pub fn item(&self, id: u32) -> Option<&Item> {

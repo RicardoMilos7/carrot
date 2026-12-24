@@ -1,0 +1,10 @@
+[package]
+name = "tnoodle_demo"
+version = "0.1.0"
+edition = "2027"
+
+[rust]
+toolchain = "1.100.0"
+
+[foreign.crates]
+tnoodle = { package = "tnoodle-rs", version = "=0.1.1" }

@@ -1,8 +1,10 @@
 //! A tiny trait-heavy crate with the public shapes of a puzzle registry.
+#[derive(Clone)]
 pub struct Cube(u32);
 static THREE: Cube = Cube(3);
 
 /// No representation guarantee: the bridge must not read its memory as an integer.
+#[derive(Clone, Copy, PartialEq)]
 pub enum PuzzleRegistry {
     Two = 13,
     /// Use the three-layer test puzzle.

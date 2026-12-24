@@ -56,7 +56,9 @@ every run and on every platform.
 | a struct with `#[repr(C)]`, only public fields, every field C-compatible, no `Drop` | a **value**: a `: C` struct, with layout checks (RI10) |
 | any other struct or enum | a **handle**: an opaque `: C` struct with no fields, used through `CPtr<T>` |
 | a fieldless enum with `#[repr(u8..u64)]`, `#[repr(i8..i64)]`, or `#[repr(C)]` | the integer type as an alias, and a constant for every variant (`KIND_POINT`) |
-| a free function or an inherent method of a bound type | a shim function (RI4) |
+| a public fieldless enum with default Rust representation | a checked `u32` wire tag per variant in declaration order, unrelated to Rust storage or discriminants |
+| a constructible unit, tuple or named variant of an opaque enum | a constructor function (RI4), returning an owned handle; fields use the ordinary parameter rules |
+| a free function, inherent method or concrete trait method of a bound type | a shim function (RI4); implemented and inherited trait methods use explicit Rust trait dispatch |
 | a `#[no_mangle] pub extern "C" fn` | declared directly; the shim needs no wrapper for it |
 | generics, traits, `impl Trait`, `async` functions, `Result`, `Option`, tuples, closures, references to a type with no C form, a type outside the crate | **skipped** with a note |
 
@@ -82,7 +84,8 @@ Each parameter and the result has one of these shapes, and a function with any o
 | `&self` / `&mut self`, `&T` / `&mut T` of a handle | `CPtr<T>`; the shim checks it is not null |
 | a handle returned by value | `CPtr<T>` to a new boxed value; the caller owns it |
 | `&T` returned from a method of a handle (primitive `T`) | `CPtr<T>` into the handle, valid until the handle is changed or freed |
-| a fieldless enum | its integer; an unknown value in a parameter panics (so aborts), and a result is `as` the integer |
+| a fieldless enum | its verified integer tag; by-value or shared-reference inputs are reconstructed by matching variants; unknown input aborts. A mutable enum reference takes a pointer to a tag and writes back the resulting tag before returning. |
+| a shared `&'static T` result for an exposed handle or value | a distinct immutable `CPtr<TStaticRef>`; the storage is Rust-owned, never freed by Carrot, and only shared receiver methods are generated for it |
 | `unsafe fn` | the same shape; the shim calls it in an `unsafe` block, and the Carrot declaration needs `unsafe` as every other |
 
 A null pointer where the shim requires a pointer is a panic. **Every panic in a shim function aborts the process**:
@@ -118,6 +121,26 @@ order. All entry points (standalone bindgen, path crates and registry crates) ca
 control characters are filtered and at most 48 lines are emitted per declaration.
 `carrot doc` includes the bound modules named in the manifest, not arbitrary build output.
 It imports nothing, so a package uses it as a generated module (RI7): `use geometry.{Vec2, Segment}`.
+
+**Concrete traits and constructors.** A method unique to its type retains the short name. If an inherent method or
+another trait has the same name, each conflicting trait gets a path-qualified name such as
+`puzzle_api_cube_puzzle_faces`. The shim calls `<Concrete as Trait>::method` and uses the implementation's span for
+go-to-definition. Provided methods use the trait declaration and its docs. An associated type such as `Self::State`
+is resolved using the concrete implementation. The generator needs a public trait path in the crate or a stable
+standard-library method it recognizes (including Clone, Default and PartialEq). An external trait publicly reexported
+by the crate is callable via that reexport when rustdoc contains the implementation signature. Generic/blanket
+methods without a concrete signature are named in notes; private or non-exhaustive constructors are not guessed.
+
+**Representations and ownership.** A Rust-layout fieldless enum can be passed by value even if Rust's discriminants
+or storage width differ from Carrot's tags. A `repr(C)` struct embedding such an enum does **not** acquire a guessed
+C layout. A fieldless type with a custom destructor remains an owned handle. Only a shared reference with a proven
+`'static` result creates a process-lifetime nominal tag. An explicitly static input or a borrow that may require
+static storage is not backed by a temporary. Static handles have no free operation, mutable methods or consuming
+methods. Cloning a static via a bound `Clone` method returns a new owned handle, not a way to take the static.
+
+For the raw ABI conformance example, run
+`carrot run tests/m22_build/rust_trait_registry` (also `--release`). The fixture exercises a no-repr registry,
+two traits with a colliding method, an inherited default, an owned mutable receiver, and payload constructors.
 
 ## RI6. The shim crate
 

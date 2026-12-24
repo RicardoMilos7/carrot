@@ -16,7 +16,7 @@ use carrot_query::semver::Version;
 use carrot_tir::target::Target;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::Path;
 
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
 // Match the shared editor protocol; 256 is the package-count limit, not a symbol-count limit.
@@ -382,32 +382,8 @@ fn write_origins(
     root: &Path,
     origins: &[(String, carrot_rustgen::rustdoc::SourceLocation)],
 ) -> Result<(), String> {
-    let plain_root = rust_interop::plain_path(root);
-    let source_file = |item: &str, span: &carrot_rustgen::rustdoc::SourceLocation| {
-        let path = rust_interop::plain_path(Path::new(&span.file));
-        let relative = if path.is_absolute() { path.strip_prefix(&plain_root).ok()? } else { &path };
-        let mut pieces = Vec::new();
-        for part in relative.components() {
-            let Component::Normal(part) = part else { return None };
-            let part = part.to_str()?;
-            if part.contains(['\\', ':']) {
-                return None;
-            }
-            pieces.push(part);
-        }
-        if pieces.is_empty() || !fs::symlink_metadata(root.join(relative)).is_ok_and(|m| m.is_file()) {
-            return None;
-        }
-        Some(
-            Json::obj()
-                .with("item", item)
-                .with("file", pieces.join("/"))
-                .with("line", span.line)
-                .with("column", span.column),
-        )
-    };
     let origins =
-        origins.iter().filter_map(|(name, span)| source_file(name, span)).take(MAX_ORIGINS + 1).collect::<Vec<_>>();
+        rust_interop::editor_origins(root, origins, |relative| read_bounded(&root.join(relative), MAX_SOURCE).ok());
     if origins.len() > MAX_ORIGINS {
         return Err("Rust binding source map exceeds 8192 declarations".into());
     }
@@ -469,6 +445,19 @@ mod tests {
         let origins = load_origins(&index, &scratch.path);
         assert_eq!(origins.len(), spans.len());
         assert_eq!(origins.last().unwrap().item, "Counter.method_639");
+    }
+
+    #[test]
+    fn registry_source_spans_after_astral_characters_use_editor_columns() {
+        let scratch = TempDir::new().unwrap();
+        fs::write(scratch.path.join("lib.rs"), "/*🍅*/ pub fn sum() {}\n").unwrap();
+        // Pinned rustdoc reports begin = [1, 7] for this function: Unicode scalars, not UTF-8 bytes or UTF-16.
+        let span = |column| carrot_rustgen::rustdoc::SourceLocation { file: "lib.rs".into(), line: 1, column };
+        let index = scratch.path.join("origins.json");
+        write_origins(&index, &scratch.path, &[("sum".into(), span(7)), ("invalid".into(), span(42))]).unwrap();
+        let origins = load_origins(&index, &scratch.path);
+        assert_eq!(origins.len(), 1);
+        assert_eq!((origins[0].line, origins[0].column), (1, 8));
     }
 
     #[test]

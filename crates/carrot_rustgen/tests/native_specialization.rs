@@ -577,6 +577,8 @@ fn variant_tags_static_ownership_trait_default_and_disambiguation() {
         &temp.0,
         &shim,
         r#"
+        assert_eq!(fixture_puzzle_registry_clone(1),1);
+        assert!(fixture_puzzle_registry_eq(0,0)!=0);
         let mut changing = 1u32;
         assert_eq!(fixture_puzzle_registry_switch(&mut changing),2);
         assert_eq!(changing,0);
@@ -585,6 +587,9 @@ fn variant_tags_static_ownership_trait_default_and_disambiguation() {
         assert_eq!(fixture_cube_static_puzzle_faces(shared),3);
         assert_eq!(fixture_cube_static_other_faces(shared),103);
         assert_eq!(fixture_cube_static_doubled(shared),6);
+        let clone = fixture_cube_static_clone(shared);
+        // Clone on the static borrow yields a separately owned handle, not the underlying static.
+        assert_eq!(fixture_cube_finish(clone),3);
         let cube=fixture_cube_new(40);
         fixture_cube_increment(cube,2);
         assert_eq!(fixture_cube_finish(cube),42);
