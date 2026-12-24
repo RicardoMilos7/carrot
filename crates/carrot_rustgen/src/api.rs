@@ -8,6 +8,7 @@
 //! shapes of RI4; any other signature is skipped with a note that names the reason. Nothing is guessed.
 
 mod concrete;
+mod dispatch;
 mod names;
 #[path = "methods.rs"]
 mod methods;
@@ -1506,7 +1507,10 @@ impl<'a> Builder<'a> {
         if !is_carrot_ident(symbol) {
             return skip(self, "its name is reserved or invalid".into());
         }
-        let checked = self.checked_function(api, item, func, symbol, self_ty, rust_path, by_id, false);
+        if self.expand_dyn(api, item, func, symbol, label, self_ty, rust_path, by_id) {
+            return;
+        }
+        let checked = self.checked_function(api, item, func, symbol, self_ty, rust_path, by_id, func.static_result);
         let skip = |this: &mut Self, why: String| {
             if !checked {
                 this.skipped(item, &format!("the function `{label}`"), &why);

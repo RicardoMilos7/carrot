@@ -144,7 +144,7 @@ pub fn shim_source(api: &Api) -> String {
         "//\n\
          // Every function is exported with the C ABI. A Rust panic in one of them aborts the process, because a panic\n\
          // must not unwind into a caller that is not Rust.\n\
-         #![allow(unused_unsafe, improper_ctypes_definitions, clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]\n\n",
+         #![allow(unused_parens, unused_unsafe, improper_ctypes_definitions, clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]\n\n",
     );
     if !api.async_handles.is_empty() {
         let adapter = match api.async_runtime {

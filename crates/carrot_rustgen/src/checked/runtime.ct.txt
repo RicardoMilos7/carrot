@@ -17,3 +17,8 @@ c {
     priv fn __PREFIX___rv_take(value: CPtr<CarrotRustValue>): CPtr<CVoid>
     priv fn __PREFIX___rv_static(value: CPtr<CarrotRustValue>): CPtr<CVoid>
 }
+
+priv unsafe fn carrot_rust_text_ptr(value: str): CPtr<u8> {
+    let bytes = value.as_bytes()
+    if bytes.len() == 0 { CPtr<u8>.null() } else { &bytes[0] as CPtr<u8> }
+}

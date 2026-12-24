@@ -257,7 +257,7 @@ impl Builder<'_> {
             .unwrap_or(Ty::Tuple(Vec::new()));
         let Some(shape) = self.output_shape(&t, api, ids, static_result, 0) else { return false };
         let receiver = func.inputs.first().is_some_and(|(n, _)| n == "self");
-        let (block, mname, mut static_copy) = if let Some(i) = owner {
+        let (block, mut mname, mut static_copy) = if let Some(i) = owner {
             let d = &api.types[i];
             let Some(m) = short.strip_prefix(&format!("{}_", snake(&d.name))) else { return false };
             let b = match d.class {
@@ -276,6 +276,13 @@ impl Builder<'_> {
         } else {
             (String::new(), short.to_string(), false)
         };
+        if !block.is_empty()
+            && !receiver
+            && ["name", "size", "align", "fields", "variants", "methods", "kind", "path", "params", "len"]
+                .contains(&mname.as_str())
+        {
+            mname.push_str("_rust");
+        }
         if !is_carrot_ident(&mname) || !api.checked.emitted.insert((block.clone(), mname.clone())) {
             return false;
         }
@@ -361,15 +368,18 @@ impl Builder<'_> {
             rparams.join(", ")
         ));
         if let Some(l) = item.location() {
-            api.origins.push((mname.clone(), l));
+            api.origins.push((if block.is_empty() { mname.clone() } else { format!("{block}.{mname}") }, l));
         }
         if block.is_empty() {
             api.checked.functions.push(f);
         } else {
             if static_copy && let Some(i) = owner {
                 let b = format!("{}Ref", api.types[i].name);
-                static_copy = api.checked.emitted.insert((b.clone(), mname));
+                static_copy = api.checked.emitted.insert((b.clone(), mname.clone()));
                 if static_copy {
+                    if let Some(l) = item.location() {
+                        api.origins.push((format!("{b}.{mname}"), l));
+                    }
                     api.checked.blocks.entry(b).or_default().push(f.clone());
                 }
             }
@@ -379,8 +389,8 @@ impl Builder<'_> {
     }
 }
 fn text_arg(n: &str, owned: bool) -> Arg {
-    let ct = if owned { "String" } else { "str" };
-    let ptr = format!("if {n}.len() == 0 {{ CPtr<u8>.null() }} else {{ &{n}.as_bytes()[0] as CPtr<u8> }}");
+    let ct = "str";
+    let ptr = format!("carrot_rust_text_ptr({n})");
     let mut a = arg(
         n,
         ct,

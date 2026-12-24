@@ -206,6 +206,11 @@ pub enum Ty {
     Slice(Box<Ty>),
     Array(Box<Ty>, String),
     Tuple(Vec<Ty>),
+    /// An unconstrained, single-trait Rust object, identified by rustdoc ID (not the last path segment).
+    Dyn {
+        id: u32,
+        name: String,
+    },
     /// Anything else (function pointers, trait objects, `impl Trait`, qualified paths), by the name of its JSON key.
     Other(String),
 }
@@ -403,6 +408,15 @@ fn parse_attrs(json: &Json) -> Attrs {
     attrs
 }
 
+/// A short-lived Carrot reference cannot satisfy an API that may store that reference forever.
+fn contains_static_borrow(node: &Json) -> bool {
+    if node.at(&["borrowed_ref", "lifetime"]).as_str() == Some("'static") {
+        return true;
+    }
+    node.as_object().iter().any(|(_, v)| contains_static_borrow(v))
+        || node.as_array().iter().any(contains_static_borrow)
+}
+
 fn parse_function(body: &Json) -> Func {
     let sig = body.get("sig");
     let inputs = sig
@@ -412,7 +426,16 @@ fn parse_function(body: &Json) -> Func {
         .map(|pair| {
             let pair = pair.as_array();
             let name = pair.first().and_then(Json::as_str).unwrap_or("_").to_string();
-            let ty = pair.get(1).map(parse_ty).unwrap_or(Ty::Other("missing".into()));
+            let ty = pair
+                .get(1)
+                .map(|ty| {
+                    if contains_static_borrow(ty) {
+                        Ty::Other("an argument requiring a static borrow".into())
+                    } else {
+                        parse_ty(ty)
+                    }
+                })
+                .unwrap_or(Ty::Other("missing".into()));
             (name, ty)
         })
         .collect();
@@ -503,6 +526,18 @@ fn parse_ty(json: &Json) -> Ty {
                 args,
             }
         }
+        "dyn_trait" => {
+            if let [tr] = body.get("traits").as_array()
+                && tr.get("generic_params").as_array().is_empty()
+                && tr.at(&["trait", "args"]).is_null()
+                && let Some(id) = tr.at(&["trait", "id"]).as_u32()
+                && let Some(name) = tr.at(&["trait", "path"]).as_str()
+            {
+                Ty::Dyn { id, name: name.into() }
+            } else {
+                Ty::Other("a constrained or compound trait object".into())
+            }
+        }
         "qualified_path"
             if body.at(&["self_type", "generic"]).as_str() == Some("Self") && body.get("args").is_null() =>
         {
@@ -562,6 +597,7 @@ impl Ty {
                 let items: Vec<String> = items.iter().map(Ty::describe).collect();
                 format!("({})", items.join(", "))
             }
+            Ty::Dyn { name, .. } => format!("dyn {name}"),
             Ty::Other(kind) => match kind.as_str() {
                 "function_pointer" => "a function pointer".to_string(),
                 "dyn_trait" => "a trait object".to_string(),

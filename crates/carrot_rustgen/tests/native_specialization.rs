@@ -594,3 +594,35 @@ fn variant_tags_static_ownership_trait_default_and_disambiguation() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("not a `PuzzleRegistry` value"));
 }
+
+#[test]
+fn dynamic_arguments_use_only_concrete_implementors_of_the_exact_trait() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub trait Counter { fn next(&mut self) -> i32; }
+        pub mod other { pub trait Counter {} }
+        pub struct Tick(i32);
+        pub struct Tock;
+        pub struct Wrong;
+        impl Counter for Tick { fn next(&mut self) -> i32 { self.0+=1; self.0 } }
+        impl Counter for Tock { fn next(&mut self) -> i32 { 99 } }
+        impl other::Counter for Wrong {}
+        pub fn tick() -> Tick { Tick(5) }
+        pub fn step(c: &mut dyn Counter) -> i32 { c.next() }
+        pub fn retain(_c: &'static mut dyn Counter) {}
+    "#,
+    );
+    let output = generated(&json, &[]).unwrap();
+    assert!(output.module.contains("fn fixture_step_with_tick(c: CPtr<Tick>): i32"));
+    assert!(output.module.contains("fn fixture_step_with_tock(c: CPtr<Tock>): i32"));
+    assert!(!output.module.contains("fn fixture_step_with_wrong"));
+    assert!(!output.module.contains("fn fixture_retain_with_tick"));
+    assert_ok(compile(
+        &temp.0,
+        &output,
+        "let r=fixture_tick(); assert_eq!(fixture_step_with_tick(r),6); assert_eq!(fixture_step_with_tick(r),7); fixture_tick_free(r);",
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}

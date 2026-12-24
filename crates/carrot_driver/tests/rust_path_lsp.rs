@@ -61,7 +61,7 @@ fn trusted_path_crate_loads_in_live_editor_without_restarting_or_saving() {
     fs::write(&rust, RUST).unwrap();
     fs::write(
         root.join("src/main.ct"),
-        "use facade\nfn main() { let n = unsafe { facade.facade_sum(2, 3) }; println(\"{n}\") }\n".replace("; ", "\n"),
+        "use facade\nfn main() {\n    let n = unsafe { facade.facade_sum(2, 3) }\n    println(\"{n}\")\n}\n",
     )
     .unwrap();
     let mut client = Client::with(&[root], Json::obj(), Json::Null);
@@ -94,6 +94,8 @@ fn trusted_path_crate_loads_in_live_editor_without_restarting_or_saving() {
         assert!(std::time::Instant::now() < deadline, "trusted path module never became available");
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    let doc_text = hover(&mut client, &pos);
+    assert!(doc_text.contains("Add two numbers from a path crate"), "{doc_text}");
     let binding = target.join("rust-src/facade.ct");
     let definitions = client.call("textDocument/definition", pos.clone());
     let defs = definitions.as_array();
@@ -106,6 +108,13 @@ fn trusted_path_crate_loads_in_live_editor_without_restarting_or_saving() {
     );
     let sig = client.call("textDocument/signatureHelp", client.at(&document, SOURCE, "facade_sum(2, ", 0, 14));
     assert_eq!(sig.get("activeParameter").as_u32(), Some(1), "{sig:?}");
+    assert!(
+        sig.get("signatures").as_array()[0]
+            .at(&["documentation", "value"])
+            .as_str()
+            .is_some_and(|s| s.contains("Add two numbers from a path crate")),
+        "{sig:?}"
+    );
     let mut params = pos.clone();
     params.set("context", Json::obj().with("includeDeclaration", true));
     let refs = client.call("textDocument/references", params);
