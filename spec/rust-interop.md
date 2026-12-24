@@ -148,6 +148,22 @@ C layout. A fieldless type with a custom destructor remains an owned handle. Onl
 static storage is not backed by a temporary. Static handles have no free operation, mutable methods or consuming
 methods. Cloning a static via a bound `Clone` method returns a new owned handle, not a way to take the static.
 
+**Checked value boundaries.** Rust `char` maps to a Carrot Unicode scalar, with the shim
+validating scalar values at the boundary. Fixed primitive numeric arrays can cross by exact-length
+borrow, including mutable input arrays; mutations of a mutable input are visible to the caller.
+By contrast, a returned `&T` or `&mut T` is exposed only when the supported values can be
+snapshotted, cloned, or safely represented by the special shared-static rule above. Ordinary
+borrowed returns create independent Carrot-owned snapshots, including copied mutable returns;
+modifying a snapshot is **not** mutation through a Rust reference.
+
+A lifetime-bearing public borrowed record without an owning representation can expose an
+explicit combined observer such as `lookup_then_get_then_text(haystack, index)`. This calls only
+the named Rust functions in one scope and publishes the supported owned scalar, copied text,
+or optional result. An absent intermediate Option skips downstream calls. It does not publish
+the borrowed record, invent a lifetime, call unrelated getters, or allow the caller to retain a
+Rust loan. The generation is bounded to supported public shared observers, not arbitrary
+chaining or mutable observer calls.
+
 For the combined checked and raw ABI example, run
 `carrot run tests/m22_build/rust_trait_registry` (also `--release`). The fixture exercises a no-repr registry,
 two traits with a colliding method, an inherited default, an owned mutable receiver, and payload constructors.
@@ -364,7 +380,8 @@ signature; the pinned Rust compiler checks the actual call, including trait
 bounds. A `type` request creates an opaque, owned handle for a concrete generic
 struct or enum, with its normal `_free` function and only the explicitly
 listed public inherent methods. Type arguments are names of primitives,
-`String`, `()`, or public concrete types in that crate. Nested type expressions,
+`String`, `()`, public concrete types in that crate, or supported bounded fixed-array types.
+Nested generic type expressions,
 trait inference, arbitrary const expressions, borrowed type handles, and
 const-generic type handles are not interpreted as Rust source.
 
@@ -390,8 +407,17 @@ For example `PuzzleStateAndGenerator<CubeState>` becomes `PuzzleStateAndGenerato
 no manifest option is needed. It projects matching unconditional inherent methods. For an inferred
 plain record without a Rust destructor, `into_<field>` consumes the owner to extract a public field;
 `from_fields` constructs it only if it is exhaustive and all fields are public and supported.
-Bound-dependent methods still need an explicit request; the generator does not assume that a
-particular type implements a trait. Explicit names take precedence over inferred ones.
+Exhaustive constructible payload variants also get checked constructors on their specialized owner (for
+example `Pick.variant_left(17)` for a selected concrete generic enum), taking the concrete field types.
+Explicit names take precedence over inferred ones.
+
+Only compiler-known input bounds with a single proved standard-library representation are specialized
+automatically: `AsRef<str>`, `AsRef<[u8]>`, and `RangeBounds<I>` on supported integral endpoint types.
+For a Rust interval argument, an ordinary Carrot `Range<I>` carries the two endpoint values; the
+inclusive alternative `name_inclusive(RangeInclusive<I>)` preserves the inclusive end. Explicit
+Rust `Range<I>` or `RangeInclusive<I>` parameters likewise carry scalar endpoints, not Rust
+layout. Combined or unknown trait bounds and generic-dependent returns are not inferred by this rule.
+Other bound-dependent methods still need an explicit request.
 
 The async option binds public free `async fn` functions with owned, ABI-compatible
 arguments and results. The future must be `Send + 'static`, which Rust checks

@@ -82,13 +82,19 @@ c {
     /// Release the Rust `Counter` handle. Do not reuse it afterward.
     fn geometry_counter_free(this: CPtr<Counter>)
     fn geometry_kind_clone(this: u8): u8
+    /// Format this value using its Rust Debug implementation.
+    fn geometry_kind_debug(this: u8): CPtr<CChar>
     fn geometry_rect_new(width: i32, height: i32): CPtr<Rect>
     fn geometry_rect_area(this: CPtr<Rect>): i64
     fn geometry_rect_grow(this: CPtr<Rect>, by: i32)
     /// Release the Rust `Rect` handle. Do not reuse it afterward.
     fn geometry_rect_free(this: CPtr<Rect>)
     fn geometry_vec2_clone(this: CPtr<Vec2>, result: CPtr<Vec2>)
+    /// Format this value using its Rust Debug implementation.
+    fn geometry_vec2_debug(this: CPtr<Vec2>): CPtr<CChar>
     fn geometry_segment_clone(this: CPtr<Segment>, result: CPtr<Segment>)
+    /// Format this value using its Rust Debug implementation.
+    fn geometry_segment_debug(this: CPtr<Segment>): CPtr<CChar>
     fn geometry_native_add(a: i32, b: i32): i32
     /// A `#[no_mangle]` function that takes a C string.
     ///
@@ -218,11 +224,14 @@ c {
     priv fn geometry_typed_counter_into_total(this: CPtr<Counter>): u32
     priv fn geometry_typed_counter_peek(this: CPtr<Counter>): CPtr<CarrotRustValue>
     priv fn geometry_typed_kind_clone(this: u64): CPtr<CarrotRustValue>
+    priv fn geometry_typed_kind_debug(this: u64): CPtr<CarrotRustValue>
     priv fn geometry_typed_rect_new(arg_0_width: i32, arg_1_height: i32): CPtr<CarrotRustValue>
     priv fn geometry_typed_rect_area(this: CPtr<Rect>): i64
     priv fn geometry_typed_rect_grow(this: CPtr<Rect>, arg_1_by: i32)
     priv fn geometry_typed_vec2_clone(this: CPtr<CarrotRustValue>): CPtr<CarrotRustValue>
+    priv fn geometry_typed_vec2_debug(this: CPtr<CarrotRustValue>): CPtr<CarrotRustValue>
     priv fn geometry_typed_segment_clone(this: CPtr<CarrotRustValue>): CPtr<CarrotRustValue>
+    priv fn geometry_typed_segment_debug(this: CPtr<CarrotRustValue>): CPtr<CarrotRustValue>
 }
 fn add(a: Vec2Value, b: Vec2Value): Vec2Value {
     unsafe {
@@ -444,6 +453,14 @@ let carrot_node_1 = carrot_return.root
 KindValue { bits: geometry_rv_bits(carrot_node_1) }
     }
 }
+/// Format this value using its Rust Debug implementation.
+fn debug(&self): String {
+    unsafe {
+let carrot_return = CarrotRustReturn { root: geometry_typed_kind_debug(self.bits) }
+let carrot_node_1 = carrot_return.root
+String.from_utf8_lossy(__slice_raw(geometry_rv_data(carrot_node_1), geometry_rv_len(carrot_node_1)))
+    }
+}
 }
 Rect {
 fn new(width: i32, height: i32): RectOwned {
@@ -494,6 +511,26 @@ let carrot_node_9 = geometry_rv_child(carrot_node_1, 3)
 SegmentValue { a: Vec2Value { x: geometry_rv_real(carrot_node_3) as f64, y: geometry_rv_real(carrot_node_4) as f64 }, b: Vec2Value { x: geometry_rv_real(carrot_node_6) as f64, y: geometry_rv_real(carrot_node_7) as f64 }, tag: geometry_rv_bits(carrot_node_8) as u8, weight: geometry_rv_real(carrot_node_9) as f32 }
     }
 }
+/// Format this value using its Rust Debug implementation.
+fn debug(&self): String {
+    unsafe {
+let carrot_this_param = CarrotRustReturn { root: { let carrot_record_0 = geometry_rv_make_seq(4)
+geometry_rv_push(carrot_record_0, { let carrot_record_1 = geometry_rv_make_seq(2)
+geometry_rv_push(carrot_record_1, geometry_rv_make_real(((((self).a)).x) as f64))
+geometry_rv_push(carrot_record_1, geometry_rv_make_real(((((self).a)).y) as f64))
+carrot_record_1 })
+geometry_rv_push(carrot_record_0, { let carrot_record_1 = geometry_rv_make_seq(2)
+geometry_rv_push(carrot_record_1, geometry_rv_make_real(((((self).b)).x) as f64))
+geometry_rv_push(carrot_record_1, geometry_rv_make_real(((((self).b)).y) as f64))
+carrot_record_1 })
+geometry_rv_push(carrot_record_0, geometry_rv_make_bits(((self).tag) as u64))
+geometry_rv_push(carrot_record_0, geometry_rv_make_real(((self).weight) as f64))
+carrot_record_0 } }
+let carrot_return = CarrotRustReturn { root: geometry_typed_segment_debug(carrot_this_param.root) }
+let carrot_node_1 = carrot_return.root
+String.from_utf8_lossy(__slice_raw(geometry_rv_data(carrot_node_1), geometry_rv_len(carrot_node_1)))
+    }
+}
 }
 Vec2Value {
 fn clone(&self): Vec2Value {
@@ -507,6 +544,18 @@ let carrot_node_1 = carrot_return.root
 let carrot_node_2 = geometry_rv_child(carrot_node_1, 0)
 let carrot_node_3 = geometry_rv_child(carrot_node_1, 1)
 Vec2Value { x: geometry_rv_real(carrot_node_2) as f64, y: geometry_rv_real(carrot_node_3) as f64 }
+    }
+}
+/// Format this value using its Rust Debug implementation.
+fn debug(&self): String {
+    unsafe {
+let carrot_this_param = CarrotRustReturn { root: { let carrot_record_0 = geometry_rv_make_seq(2)
+geometry_rv_push(carrot_record_0, geometry_rv_make_real(((self).x) as f64))
+geometry_rv_push(carrot_record_0, geometry_rv_make_real(((self).y) as f64))
+carrot_record_0 } }
+let carrot_return = CarrotRustReturn { root: geometry_typed_vec2_debug(carrot_this_param.root) }
+let carrot_node_1 = carrot_return.root
+String.from_utf8_lossy(__slice_raw(geometry_rv_data(carrot_node_1), geometry_rv_len(carrot_node_1)))
     }
 }
 }

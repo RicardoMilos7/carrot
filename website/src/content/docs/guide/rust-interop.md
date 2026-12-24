@@ -92,6 +92,7 @@ passes a seeded random generator by mutable reference.
 | A shared `&'static T` | A read-only view such as `ScramblerRef`, with shared methods only. |
 | A fieldless value enum | A checked value such as `PuzzleRegistryValue`; use its generated constructors or lookup methods. |
 | Supported `Option`, `Result`, `Vec`, tuples and fixed arrays | Carrot options, results, lists, tuples and arrays when all their elements have an implemented mapping. No Rust memory layout is assumed. |
+| Rust `char`, integer ranges and inclusive ranges | Ordinary Unicode scalar `char`, `Range<I>` and `RangeInclusive<I>` where the checked input representation is supported. |
 
 A crate doesn't need to expose any functions for you to import its data.
 An exhaustive public Rust `#[repr(C)]` record with supported fields also
@@ -102,10 +103,22 @@ raw C form only if the original memory address or native layout is important.
 **Borrowing versus copying.** A returned `Cow<str>` becomes an owned Carrot
 `String`, regardless of whether Rust borrowed or allocated that particular
 value. Supported borrowed aggregates also return snapshots, not pointers into
-the upstream allocation. If a method takes `&[String]` or a slice of a
+the upstream allocation. This includes supported `&mut T` **returns**:
+the Carrot result is a snapshot, not a write-through reference. In contrast,
+supported mutable numeric arrays passed as inputs are borrowed directly,
+so Rust's writes to them are visible in your Carrot array. If a method takes `&[String]` or a slice of a
 supported cloneable opaque type, pass a Carrot slice (for example
 `names.as_slice()`). The bridge makes temporary contiguous Rust values for
 the call; it does not consume your list or promise zero-copy conversion.
+
+**Ranges and borrowed observers.** A Rust API accepting solely the
+standard `RangeBounds<usize>` can receive a Carrot range such as `2..5`;
+its generated `_inclusive` alternative accepts `2..=5`. For a supported
+lifetime-bearing Rust result, inspect the generated `_then_` methods.
+For example, the regex-lite bindings can chain capture extraction with a
+text observer inside one Rust call, returning the copied text in a Carrot
+option if the capture exists. The names spell out exactly which observers
+run; no borrowed Rust result survives the call.
 
 **Handling errors.** An ordinary Rust `Result<T, E>` becomes a Carrot
 `Result` when `T` can be converted. A supported `E` remains typed. When the

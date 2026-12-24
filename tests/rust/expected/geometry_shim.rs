@@ -176,7 +176,7 @@ pub extern "C" fn geometry_counter_into_total(this: *mut ::geometry::Counter) ->
 #[unsafe(no_mangle)]
 pub extern "C" fn geometry_counter_peek(this: *const ::geometry::Counter) -> *const u32 {
     let this = unsafe { this.as_ref() }.expect("`this` must not be null");
-    ::geometry::Counter::peek(this) as *const u32
+    (::geometry::Counter::peek(this)) as *const u32
 }
 
 #[unsafe(no_mangle)]
@@ -188,6 +188,12 @@ pub extern "C" fn geometry_counter_free(this: *mut ::geometry::Counter) {
 pub extern "C" fn geometry_kind_clone(this: u8) -> u8 {
     let this = match this { 0 => ::geometry::Kind::Point, 5 => ::geometry::Kind::Line, 6 => ::geometry::Kind::Poly, _ => panic!("`this` is not a `Kind` value: {}", this), };
     <::geometry::Kind as ::core::clone::Clone>::clone(&this) as u8
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn geometry_kind_debug(this: u8) -> *mut ::core::ffi::c_char {
+    let this = match this { 0 => ::geometry::Kind::Point, 5 => ::geometry::Kind::Line, 6 => ::geometry::Kind::Poly, _ => panic!("`this` is not a `Kind` value: {}", this), };
+    ::std::ffi::CString::new((|carrot_value: &::geometry::Kind| ::std::format!("{:?}", carrot_value))(&this)).expect("a returned string must not contain NUL").into_raw()
 }
 
 #[unsafe(no_mangle)]
@@ -221,11 +227,23 @@ pub extern "C" fn geometry_vec2_clone(this: *const ::geometry::Vec2, result: *mu
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn geometry_vec2_debug(this: *const ::geometry::Vec2) -> *mut ::core::ffi::c_char {
+    let this = unsafe { this.as_ref() }.expect("`this` must not be null");
+    ::std::ffi::CString::new((|carrot_value: &::geometry::Vec2| ::std::format!("{:?}", carrot_value))(this)).expect("a returned string must not contain NUL").into_raw()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn geometry_segment_clone(this: *const ::geometry::Segment, result: *mut ::geometry::Segment) {
     let this = unsafe { this.as_ref() }.expect("`this` must not be null");
     let value = <::geometry::Segment as ::core::clone::Clone>::clone(this);
     assert!(!result.is_null(), "`result` must not be null");
     unsafe { result.write(value) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn geometry_segment_debug(this: *const ::geometry::Segment) -> *mut ::core::ffi::c_char {
+    let this = unsafe { this.as_ref() }.expect("`this` must not be null");
+    ::std::ffi::CString::new((|carrot_value: &::geometry::Segment| ::std::format!("{:?}", carrot_value))(this)).expect("a returned string must not contain NUL").into_raw()
 }
 
 /// Frees a string a shim function returned.
@@ -490,6 +508,12 @@ let carrot_value = <::geometry::Kind as ::core::clone::Clone>::clone(&carrot_thi
 (CarrotRustValue::Bits(match (carrot_value) { ::geometry::Kind::Point => (0i128) as u64, ::geometry::Kind::Line => (5i128) as u64, ::geometry::Kind::Poly => (6i128) as u64, #[allow(unreachable_patterns)] _ => panic!("unrecognized enum variant") })).boxed()
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_kind_debug(this: u64) -> *mut CarrotRustValue {
+let carrot_this_tag = match this { 0 => ::geometry::Kind::Point, 5 => ::geometry::Kind::Line, 6 => ::geometry::Kind::Poly, _ => unreachable!("invalid checked enum") };
+let carrot_value = (|carrot_value: &::geometry::Kind| ::std::format!("{:?}", carrot_value))(&carrot_this_tag);
+(CarrotRustValue::Text((carrot_value).to_string())).boxed()
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn geometry_typed_rect_new(arg_0_width: i32, arg_1_height: i32) -> *mut CarrotRustValue {
 let carrot_value = ::geometry::Rect::new(arg_0_width, arg_1_height);
 (CarrotRustValue::Owned(Box::new((carrot_value)))).boxed()
@@ -509,8 +533,20 @@ let carrot_value = <::geometry::Vec2 as ::core::clone::Clone>::clone(&carrot_thi
 (CarrotRustValue::Seq(vec![CarrotRustValue::Real(*(&((carrot_value)).r#x) as f64), CarrotRustValue::Real(*(&((carrot_value)).r#y) as f64)])).boxed()
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_vec2_debug(this: *mut CarrotRustValue) -> *mut CarrotRustValue {
+let carrot_this_record = { let mut i=(unsafe { &mut *this }).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } };
+let carrot_value = (|carrot_value: &::geometry::Vec2| ::std::format!("{:?}", carrot_value))(&carrot_this_record);
+(CarrotRustValue::Text((carrot_value).to_string())).boxed()
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn geometry_typed_segment_clone(this: *mut CarrotRustValue) -> *mut CarrotRustValue {
 let carrot_this_record = { let mut i=(unsafe { &mut *this }).sequence().iter_mut(); ::geometry::Segment { r#a: { let mut i=((i.next().expect("missing Rust record field"))).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } }, r#b: { let mut i=((i.next().expect("missing Rust record field"))).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } }, r#tag: (i.next().expect("missing Rust record field")).bits() as u8, r#weight: (i.next().expect("missing Rust record field")).real() as f32 } };
 let carrot_value = <::geometry::Segment as ::core::clone::Clone>::clone(&carrot_this_record);
 (CarrotRustValue::Seq(vec![CarrotRustValue::Seq(vec![CarrotRustValue::Real(*(&((&((carrot_value)).r#a)).r#x) as f64), CarrotRustValue::Real(*(&((&((carrot_value)).r#a)).r#y) as f64)]), CarrotRustValue::Seq(vec![CarrotRustValue::Real(*(&((&((carrot_value)).r#b)).r#x) as f64), CarrotRustValue::Real(*(&((&((carrot_value)).r#b)).r#y) as f64)]), CarrotRustValue::Bits(*(&((carrot_value)).r#tag) as u64), CarrotRustValue::Real(*(&((carrot_value)).r#weight) as f64)])).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn geometry_typed_segment_debug(this: *mut CarrotRustValue) -> *mut CarrotRustValue {
+let carrot_this_record = { let mut i=(unsafe { &mut *this }).sequence().iter_mut(); ::geometry::Segment { r#a: { let mut i=((i.next().expect("missing Rust record field"))).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } }, r#b: { let mut i=((i.next().expect("missing Rust record field"))).sequence().iter_mut(); ::geometry::Vec2 { r#x: (i.next().expect("missing Rust record field")).real() as f64, r#y: (i.next().expect("missing Rust record field")).real() as f64 } }, r#tag: (i.next().expect("missing Rust record field")).bits() as u8, r#weight: (i.next().expect("missing Rust record field")).real() as f32 } };
+let carrot_value = (|carrot_value: &::geometry::Segment| ::std::format!("{:?}", carrot_value))(&carrot_this_record);
+(CarrotRustValue::Text((carrot_value).to_string())).boxed()
 }
