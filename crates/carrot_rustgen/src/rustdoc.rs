@@ -114,6 +114,8 @@ pub enum Kind {
     Trait {
         items: Vec<u32>,
     },
+    /// A named, concrete alias to a sized standard collection, e.g. `type ColorScheme = BTreeMap<String, Color>`.
+    OwnedCollectionAlias,
     TypeAlias,
     Other(String),
 }
@@ -325,6 +327,7 @@ fn parse_item(id: u32, json: &Json) -> Item {
             })
         }
         "trait" => Kind::Trait { items: ids(body.get("items")) },
+        "type_alias" if owned_collection_alias(body) => Kind::OwnedCollectionAlias,
         "type_alias" => Kind::TypeAlias,
         other => Kind::Other(other.to_string()),
     };
@@ -423,6 +426,46 @@ fn parse_function(body: &Json) -> Func {
         is_unsafe: header.get("is_unsafe").as_bool().unwrap_or(false),
         abi_c: abi.as_str() == Some("C") || !abi.get("C").is_null(),
     }
+}
+
+/// Only project an owned Rust box for positively identified, sized collection aliases. Other aliases (including
+/// slices, trait objects and aliases with lifetime/type/const parameters) are not treated as owning pointers.
+fn owned_collection_alias(body: &Json) -> bool {
+    if !body.at(&["generics", "params"]).as_array().is_empty() {
+        return false;
+    }
+    let ty = body.get("type").get("resolved_path");
+    let Some(path) = ty.get("path").as_str() else { return false };
+    let path = path.trim_start_matches("::");
+    let std_collection = matches!(
+        path,
+        "std::collections::BTreeMap"
+            | "alloc::collections::BTreeMap"
+            | "std::collections::HashMap"
+            | "std::collections::BTreeSet"
+            | "alloc::collections::BTreeSet"
+            | "std::collections::HashSet"
+            | "std::collections::VecDeque"
+            | "alloc::collections::VecDeque"
+            | "std::vec::Vec"
+            | "alloc::vec::Vec"
+    );
+    fn owned_arg(arg: &Json) -> bool {
+        let t = arg.get("type");
+        if t.is_null() {
+            return false;
+        }
+        if t.get("primitive").as_str().is_some_and(|p| p != "str") {
+            return true;
+        }
+        let p = t.get("resolved_path");
+        !p.is_null()
+            && (p.get("args").is_null()
+                || (p.at(&["args", "angle_bracketed", "constraints"]).as_array().is_empty()
+                    && !p.at(&["args", "angle_bracketed"]).is_null()
+                    && p.at(&["args", "angle_bracketed", "args"]).as_array().iter().all(owned_arg)))
+    }
+    std_collection && ty.at(&["args", "angle_bracketed", "args"]).as_array().iter().all(owned_arg)
 }
 
 fn parse_ty(json: &Json) -> Ty {

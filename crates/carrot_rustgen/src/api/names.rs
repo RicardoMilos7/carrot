@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub(super) fn type_names(found: &[Found], krate: &Krate) -> HashMap<u32, String> {
     let mut groups = BTreeMap::<String, Vec<&Found>>::new();
     for entry in found {
-        if krate.item(entry.id).is_some_and(|it| matches!(it.kind, Kind::Struct { .. } | Kind::Enum { .. })) {
+        if krate
+            .item(entry.id)
+            .is_some_and(|it| matches!(it.kind, Kind::Struct { .. } | Kind::Enum { .. } | Kind::OwnedCollectionAlias))
+        {
             groups.entry(snake(&entry.name)).or_default().push(entry);
         }
     }

@@ -396,7 +396,11 @@ impl<'a> Builder<'a> {
                     let name = item.name.clone().unwrap_or_default();
                     self.skipped(item, &format!("the type alias `{name}`"), "use the type it names");
                 }
-                Kind::Struct { .. } | Kind::Enum { .. } | Kind::Function(_) | Kind::Constant { .. } => {
+                Kind::Struct { .. }
+                | Kind::Enum { .. }
+                | Kind::OwnedCollectionAlias
+                | Kind::Function(_)
+                | Kind::Constant { .. } => {
                     out.push(Found { id, name: item.name.clone().unwrap_or_default(), path: path.clone() });
                 }
                 _ => {}
@@ -444,7 +448,7 @@ impl<'a> Builder<'a> {
         let mut by_id: HashMap<u32, usize> = HashMap::new();
         for entry in &found {
             let item = self.krate.item(entry.id).expect("a found item is in the index");
-            if !matches!(item.kind, Kind::Struct { .. } | Kind::Enum { .. }) {
+            if !matches!(item.kind, Kind::Struct { .. } | Kind::Enum { .. } | Kind::OwnedCollectionAlias) {
                 continue;
             }
             self.classify(entry, item, &found, &mut type_defs, &mut by_id);
@@ -1012,6 +1016,7 @@ impl<'a> Builder<'a> {
         let (kind_word, generic, borrowed) = match &item.kind {
             Kind::Struct { generic, borrowed, .. } => ("struct", *generic, *borrowed),
             Kind::Enum { generic, borrowed, .. } => ("enum", *generic, *borrowed),
+            Kind::OwnedCollectionAlias => ("type alias", false, false),
             _ => return None,
         };
         if borrowed {
@@ -1036,6 +1041,7 @@ impl<'a> Builder<'a> {
         let class = match &item.kind {
             Kind::Struct { kind, impls, .. } => self.struct_class(item, kind, impls, found, defs, by_id),
             Kind::Enum { variants, stripped, impls, .. } => self.enum_class(item, variants, *stripped, impls),
+            Kind::OwnedCollectionAlias => Class::Handle,
             _ => unreachable!(),
         };
         let index = defs.len();

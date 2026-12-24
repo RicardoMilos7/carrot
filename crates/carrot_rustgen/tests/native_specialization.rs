@@ -503,3 +503,28 @@ fn computed_constant_getters_read_the_rust_value() {
     assert_ok(compile(&temp.0, &output, "assert_eq!(fixture_get_numbers_answer(), 41);"));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
 }
+
+#[test]
+fn monomorphic_collection_aliases_have_owning_handles_but_unsized_or_borrowed_aliases_do_not() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub type ColorScheme = std::collections::BTreeMap<String, u8>;
+        pub type View<'a> = std::collections::BTreeMap<String, &'a u8>;
+        pub type Bytes = [u8];
+        pub fn colors() -> ColorScheme { [("red".into(), 17)].into() }
+        pub fn red(colors: &ColorScheme) -> u8 { colors["red"] }
+    "#,
+    );
+    let output = generated(&json, &[]).unwrap();
+    assert!(output.module.contains("struct ColorScheme: C"));
+    assert!(!output.module.contains("struct View: C"));
+    assert!(!output.module.contains("struct Bytes: C"));
+    assert_ok(compile(
+        &temp.0,
+        &output,
+        "let c = fixture_colors(); assert_eq!(fixture_red(c), 17); fixture_color_scheme_free(c);",
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}
