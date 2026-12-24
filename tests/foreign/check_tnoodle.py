@@ -107,6 +107,9 @@ def verify(carrot, project, cache, locked_example):
     verify_editor(carrot, project, env)
     binary = "tnoodle_demo.exe" if os.name == "nt" else "tnoodle_demo"
     assert not list((project / "target/carrot").glob(f"*/bin/{binary}")), "add built the application"
+    for archive in ("libtnoodle_carrot_shim.a", "tnoodle_carrot_shim.lib"):
+        assert not list((project / "target/carrot").rglob(archive)), "add compiled a release/debug native shim"
+    run(carrot, project, env, "check", ".", "--locked", "--offline")
     manifest = (project / "carrot.toml").read_text(encoding="utf-8")
     assert "[foreign.crates]" in manifest and 'package = "tnoodle-rs"' in manifest, manifest
     groups = [g for g in json.loads(pinned)["groups"] if g["alias"] == "tnoodle"]

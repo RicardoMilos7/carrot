@@ -3,7 +3,7 @@ title: Use npm, PyPI, Rust, and Maven packages
 description: Declare a foreign package, import its generated types, and reproduce the build offline.
 ---
 
-Add an existing library to `carrot.toml`, run `carrot fetch`, and import it by the name you chose. You don't need a separate bindgen command for registry packages. Carrot generates a module for the part of the library it can map safely. Your editor uses that module for completion, hover, signatures, and navigating to available upstream declarations.
+Add an existing library to `carrot.toml`, run `carrot fetch`, and import it by the name you chose. You don't need a separate bindgen command for registry packages. Carrot generates a module for the part of the library it can map safely. Your editor uses that module for completion, hover, signatures, and navigating to available upstream declarations. For Rust, use `carrot add <alias> --foreign crates --version <req>` to generate bindings on the native host immediately; a manually edited or freshly checked-out Rust manifest needs a trusted native build after fetch.
 
 If you're calling a local library instead, start with [language interop](/guide/language-interop/). For a C header or library, see [C interop](/guide/c-bridge/).
 
@@ -37,7 +37,7 @@ Run it with `carrot run --locked --offline`. If the key and published package na
 | --- | --- |
 | `[foreign.npm]` | Node prepares declarations. Native code calls Node or Bun; browser builds use the JavaScript loader. See [JavaScript interop](https://github.com/RicardoMilos7/carrot/tree/main/packages/javascript). |
 | `[foreign.pypi]` | Pin a CPython version and choose the import module when it differs from the distribution. Carrot stages verified wheels privately; it doesn't install into system Python. Try [a real Python version object](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/packaging). |
-| `[foreign.crates]` | Pin `[rust] toolchain`. A native build compiles a Rust shim for selected features; there's no Rust shim for browser or WASI. See [the Rust walkthrough](/guide/rust-interop/). |
+| `[foreign.crates]` | Pin `[rust] toolchain`. Explicit `carrot add` generates native Rust bindings; a native build compiles the corresponding shim for selected features; there's no Rust shim for browser or WASI. See [the Rust walkthrough](/guide/rust-interop/). |
 | `[foreign.maven]` | Supply Maven coordinates and select classes on an installed JDK. Verified Kotlin 2.2.21 tooling can retain Kotlin parameter names and nullability. See [the Ktor project](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/ktor). |
 
 In the PyPI example, the distribution is named `packaging`; the public `Version` class lives in `packaging.version`:
@@ -64,10 +64,10 @@ If you distribute a Carrot library through Git or as an official package, prepar
 
 | What you see | First thing to check |
 | --- | --- |
-| An import is missing in the editor | Run `carrot fetch` for the project's selected target. The editor uses verified local data; it neither downloads dependencies nor starts a host runtime. Rust may need an initial trusted build to generate its shim and bindings first. |
+| An import is missing in the editor | Run `carrot fetch` for the project's selected target. The editor uses verified local data; it neither downloads dependencies nor starts a host runtime. Explicit native Rust add generates bindings immediately; for an existing manifest, a trusted native build may still be needed. |
 | A function or class is absent | Read the generator's skip note. Dynamic properties, some overloads, and callbacks or object graphs that don't fit a supported bridge won't acquire guessed types. Use the runtime package or write a small explicit adapter. |
 | `E0316` points into `carrot.toml` | Read the alias and cause in the diagnostic. Common causes are an unsupported target, stale or absent pins, an unavailable runtime, and an incompatible or damaged archive. Don't remove checksum checks to get past it. |
 | The code checks but doesn't run | Verify the actual runtime path and version. Static generation doesn't test the library's behavior or install a runtime. |
 | Linux works but another platform doesn't | Fetch and test for the actual target; don't copy a Linux native cache to Windows or macOS and call it a port. Use the [release checklist](https://github.com/RicardoMilos7/carrot/blob/main/docs/foreign-dependency-release-checks.md) to separate unit tests, real runtime runs, and platform CI. |
 
-Fetching verifies artifacts and reads declarations without running npm lifecycle scripts, Python build backends, or Maven plugins. Running the library gives it the permissions of its host. A trusted Rust build can run the pinned crate's build scripts or procedural macros. Checksums make the build reproducible; they don't make untrusted code safe.
+Fetching verifies artifacts and reads declarations without running npm lifecycle scripts, Python build backends, or Maven plugins. Running the library gives it the permissions of its host. An explicit native Rust add or trusted native build can run the pinned crate's build scripts or procedural macros. Checksums make the build reproducible; they don't make untrusted code safe.

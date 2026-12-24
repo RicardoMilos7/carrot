@@ -28,15 +28,21 @@ Then use **`carrot add`**, not `cargo add`:
 
 ```sh
 carrot add tnoodle --foreign crates --package tnoodle-rs --version "=0.1.1"
-carrot build . --locked --offline
 ```
 
 Here `tnoodle` is the name you import in Carrot; `tnoodle-rs` is the package
 published on crates.io. `--foreign crates` selects Cargo's registry instead
-of Carrot's package registry. `add` updates the manifest, resolves and pins
-the graph and caches verified archives. The first trusted **native build**
-generates the callable bindings. `add` alone does not run the crate's code.
-Commit the manifest and lockfiles, not `target/`. On another computer, first
+of Carrot's package registry. On the native host, `add` resolves and pins
+the graph, verifies the archives, and **generates typed Carrot bindings
+immediately**. As soon as it succeeds, import `tnoodle` in your editor:
+completion, signatures, hover documentation, and available Rust definitions
+work without a first application build.
+
+Only add Rust dependencies you trust. This explicit command can run Cargo
+build scripts and procedural macros to obtain rustdoc metadata; it does not
+run your Carrot application. The first `carrot build` or `carrot run` compiles
+and links the native shim. Commit the manifest and lockfiles, not `target/`.
+On another computer, first
 run `carrot fetch . --locked` to populate its cache before using `--offline`.
 
 For this command, the dependency in `carrot.toml` is equivalent to:
@@ -70,8 +76,8 @@ This prints `3x3x3: B2 F2 L U2 L2 …`. No `unsafe`, C pointers, or handwritten
 Rust facade are involved. `from_key` yields a Carrot `Option` of the Rust
 registry enum's checked value. `scrambler()` returns a read-only reference
 to a process-lifetime Rust object. `generate_seeded_scramble` accepts a
-Carrot `str` and returns a Carrot-owned `String`. After your first trusted
-build, type `three.` to complete its methods; hover shows the generated
+Carrot `str` and returns a Carrot-owned `String`. Right after the successful
+`carrot add`, type `three.` to complete its methods; hover shows the generated
 signature and upstream docs. Go to definition offers the generated Carrot
 binding and, when a verified source span is available, the Rust declaration.
 
@@ -159,11 +165,12 @@ Use features that the selected Rust crate actually exposes.
 | Step | What it does |
 | --- | --- |
 | `carrot fetch .` | Resolves the sparse index, verifies crate archives against their SHA-256 digests, and records the graph in `carrot.foreign.lock`. It doesn't execute Rust build scripts or procedural macros. |
-| First trusted `carrot build`, `run`, or `test` | Runs the pinned Rust tools, generates bindings from rustdoc JSON, and builds and links the shim. For registry crates, Cargo works offline from the verified archives. |
-| `carrot check` and the language server | The editor reads previously generated local or registry bindings without executing Cargo. On a fresh checkout, build once before expecting Rust signatures, completion, hover, or go to definition. |
+| `carrot add <alias> --foreign crates …` | Resolves, verifies, and documents the explicitly selected native Rust crate (and its Cargo dependencies), then publishes the binding and dependency edits together. Rust build scripts and proc macros may run. |
+| First trusted `carrot build`, `run`, or `test` | Builds and links the shim using the pinned Rust tools and generates missing or stale bindings. For registry crates, Cargo works offline from the verified archives. |
+| `carrot check` and the language server | Read previously generated local or registry bindings without executing Cargo. An explicitly added crate is ready immediately. For a fresh checkout or a manually edited manifest, run a trusted native build once if bindings are missing. |
 
-**Build only Rust code you trust.** The trusted build can execute upstream
-`build.rs` scripts and procedural macros. When a *Carrot dependency* declares
+**Add and build only Rust code you trust.** The explicit Rust add and
+trusted build can execute upstream `build.rs` scripts and procedural macros. When a *Carrot dependency* declares
 native Rust crates, the entry project's `[build] allow` must name that
 Carrot package before it can compile them. For example, to trust a Carrot
 package named `telemetry`:
@@ -236,8 +243,9 @@ carrot bindgen --rust rust/math --out math-bindings.ct --shim math-shim --rust-t
 
 This writes the Carrot declarations and the Rust shim project. Public Rust
 documentation is copied to `///` comments on the bindings, whether the
-crate came from a path or a registry. After a trusted native build, run
-`carrot doc .` to browse the binding under its import alias, or
+crate came from a path or a registry. After a successful registry add
+(or trusted native build for a path dependency), run `carrot doc .`
+to browse the binding under its import alias, or
 `carrot doc . --output-format json` to inspect its declarations and docs.
 For example, hover over a generated owning type to read its Rust struct's
 documentation. Go to definition on an enum's checked variant constructor
@@ -372,7 +380,7 @@ was on Linux x86-64.
 
 | What you see | What to check |
 | --- | --- |
-| Binding missing or stale in the editor | Run a trusted native build once. After a manifest change, refresh the lock and build again. The language server doesn't run Cargo. |
+| Binding missing or stale in the editor | Explicitly add/update the registry dependency again, or run a trusted native build for an existing manifest or path dependency. The language server doesn't run Cargo. |
 | `E0316` on a registry declaration | Read the cause after the alias: a missing target pin, missing offline cache, failed checksum, invalid feature, or failed shim build need different fixes. Fetch on the intended target with the manifest and lock you expect; never disable a checksum check. |
 | `E0264` on a local crate | Check the path, the exact `[rust] toolchain`, and the first Cargo or rustdoc error in the diagnostic. A toolchain channel such as `stable` isn't an exact pin. |
 | Rust compilation isn't trusted | Only if you trust the dependency's native code, add the **Carrot package name** to the entry manifest's `[build] allow`. |

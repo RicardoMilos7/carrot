@@ -129,8 +129,10 @@ signature help, and navigation from the same verified snapshot the compiler read
 declaration when a generated binding carries a verified source map. The server never resolves or installs foreign
 packages or runs generators. For a new dependency, `carrot add --foreign npm escape --package escape-string-regexp
 --version 5.0.0` updates the manifest and prepares its bindings together. For an existing manifest, refresh the local
-bindings with `carrot fetch` (using the same `--target`, if set). A `[rust.crates]` path dependency needs a trusted native
-`carrot build`, not a fetch. The editor uses `CARROT_TARGET_DIR`/configured target directories just like the CLI;
+bindings with `carrot fetch` (using the same `--target`, if set). An explicit native
+`carrot add <alias> --foreign crates --version <req>` generates and publishes its verified Rust bindings before
+returning; no first application build is needed for editor completion. A manually declared Rust registry dependency
+on a cold cache or a `[rust.crates]` path dependency needs a trusted native `carrot build`, not a fetch. The editor uses `CARROT_TARGET_DIR`/configured target directories just like the CLI;
 it prefers a valid debug build and falls back to release. It verifies the module against the generated
 declaration, build key, manifest, pinned Rust toolchain, host and crate inputs. Missing or stale output is
 reported on the declaration. New unsaved modules under `src/` can use these bindings before the first save.

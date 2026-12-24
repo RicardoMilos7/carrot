@@ -313,9 +313,14 @@ workflow, native Cargo build scripts and procedural macros may execute:
 only use crates you trust, and grant the entry package's `[build] allow`
 before a transitive Carrot dependency can compile its Rust crates. Fetching,
 checking, and language-server requests do not execute Cargo build scripts.
-On a cold cache, run one trusted build to generate the Rust bindings; the
-language server uses those cached signatures and public rustdoc comments
-thereafter. Install Cargo/Rust and curl before starting; the compiler does
+An explicit active `carrot add <alias> --foreign crates --version <req>` for the
+native host resolves, verifies and documents its selected crate before
+publishing the new manifest, locks and editor binding index. The editor uses
+those signatures and public rustdoc comments immediately; no application
+build or run is needed. The add may execute native Rust build scripts and
+proc macros needed for rustdoc, but it does not build the Carrot application.
+For existing declarations on a cold cache, run one trusted native build to
+generate missing bindings. Install Cargo/Rust and curl before starting; the compiler does
 not install tools.
 
 ```carrot

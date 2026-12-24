@@ -330,6 +330,9 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             if output.module.len() > MAX_SOURCE {
                 return Err("generated Rust bindings exceed the source size limit".into());
             }
+            // LSP consumes this source immediately, before any Carrot app is built.
+            // Reject malformed generated syntax before writing the cache commit marker.
+            validate_module(&generated, &output.module)?;
             rust_interop::write_shim(&shim, &output)?;
             write_origins(&origins_path, &cargo_vendor.join(&root_name), &output.origins)?;
             write_if_changed(&work.join("shim-package"), &output.shim_package)?;
@@ -361,6 +364,17 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     result.inputs.push(generated);
     result.source = source;
     Ok(result)
+}
+
+fn validate_module(path: &Path, text: &str) -> Result<(), String> {
+    let mut sources = carrot_diag::SourceMap::default();
+    let file = sources.add(path.display().to_string(), text.to_string());
+    let mut diagnostics = carrot_diag::Diagnostics::default();
+    carrot_syntax::parse(file, text, &mut diagnostics);
+    if diagnostics.has_errors() {
+        return Err(format!("invalid generated Rust binding syntax:\n{}", diagnostics.render(&sources)));
+    }
+    Ok(())
 }
 
 fn fits_windows_cargo(work: &Path, roots: &BTreeSet<String>) -> bool {
