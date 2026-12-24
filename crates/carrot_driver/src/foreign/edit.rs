@@ -199,8 +199,28 @@ pub(crate) fn run(argv: &[String], add: bool) -> ExitCode {
             sync_native: true,
             immutable: false,
         };
-        let edit = Edit { before: &before, after: proposed.as_bytes() };
-        prepare_or_edit(&project, &manifest, target.triple(), mode, Some(edit), resolve_provider)?;
+        let explicit_native_rust = add
+            && args.kind == Some(Kind::Crates)
+            && target == Target::host()
+            && manifest.foreign.iter().any(|d| d.alias == alias && d.active_on(target.triple()));
+        let edit = Edit {
+            before: &before,
+            after: proposed.as_bytes(),
+            trusted_rust_alias: explicit_native_rust.then_some(alias),
+        };
+        let outcome = prepare_or_edit(&project, &manifest, target.triple(), mode, Some(edit), resolve_provider)?;
+        if add && args.kind == Some(Kind::Crates) {
+            if explicit_native_rust {
+                println!("Prepared native Rust bindings for `{alias}`");
+            } else {
+                eprintln!("note: Rust bindings for `{alias}` will be generated on an applicable native host");
+            }
+        }
+        // Editing unrelated declarations must not execute a different crate's build scripts.
+        // Its note stays actionable until the user explicitly adds or builds it.
+        for (_, _, note) in outcome.notes.iter().take(1) {
+            eprintln!("note: {note}");
+        }
         Ok::<bool, String>(replaced)
     })();
     match result {

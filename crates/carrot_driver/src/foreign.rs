@@ -1,5 +1,5 @@
-//! Registry dependency preparation. Registry resolvers supply data and bindings, not build scripts.
-//! Only the native Rust build path is granted permission to compile pinned Cargo dependencies.
+//! Registry dependency preparation. Passive registry resolution supplies data and bindings, never build scripts.
+//! Only explicit native builds, or an explicit add of the selected Rust crate, grant Cargo execution.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,7 +32,11 @@ pub(super) struct Context<'a> {
     pub locked: bool,
     /// Pinned graph for this dependency and target. A nonempty graph may not silently change.
     pub previous: &'a [Artifact],
-    /// Permits native compilation for an explicitly trusted project, not during checking or fetching.
+    /// Exact Rust toolchain from the authoritative manifest (including an uncommitted edit).
+    pub rust_toolchain: Option<&'a str>,
+    /// Permits native Rust documentation/proc macro/build-script execution for this specific crate.
+    pub generate_rust: bool,
+    /// Permits native compilation of linkable adapters for an explicit build, not check/fetch/add.
     pub build: bool,
     pub release: bool,
 }
@@ -441,6 +445,8 @@ pub(super) fn prepare_project(
 struct Edit<'a> {
     before: &'a [u8],
     after: &'a [u8],
+    /// Grant generation only for the crate selected by an explicit native `carrot add --foreign crates`.
+    trusted_rust_alias: Option<&'a str>,
 }
 
 fn prepare_with(
@@ -586,6 +592,9 @@ fn stage_project(
             previous,
             offline: mode.offline,
             locked: mode.locked,
+            rust_toolchain: authoritative.rust.toolchain.as_deref(),
+            generate_rust: dep.kind == Kind::Crates
+                && (mode.build || edit.is_some_and(|e| e.trusted_rust_alias == Some(dep.alias.as_str()))),
             build: mode.build,
             release: mode.release,
         };
@@ -1242,7 +1251,7 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let proposed = format!("{}\n[foreign.npm]\nkit = \"1\"\n", std::str::from_utf8(&before).unwrap());
         let next = carrot_query::package::parse_manifest_text(&proposed, &path).unwrap();
-        let edit = || Some(Edit { before: &before, after: proposed.as_bytes() });
+        let edit = || Some(Edit { before: &before, after: proposed.as_bytes(), trusted_rust_alias: None });
         let result = prepare_or_edit(&p.path, &next, LINUX, MODE, edit(), |_, _| Err("integrity mismatch".into()));
         assert!(result.err().unwrap().contains("integrity mismatch"));
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -1252,7 +1261,7 @@ mod tests {
         assert!(p.path.join(LOCK).is_file());
 
         let removed = carrot_query::package::parse_manifest_text(std::str::from_utf8(&before).unwrap(), &path).unwrap();
-        let remove = Some(Edit { before: proposed.as_bytes(), after: &before });
+        let remove = Some(Edit { before: proposed.as_bytes(), after: &before, trusted_rust_alias: None });
         prepare_or_edit(&p.path, &removed, LINUX, MODE, remove, |_, _| unreachable!()).unwrap();
         assert_eq!(fs::read(path).unwrap(), before);
         assert!(read_lock(&fs::read(p.path.join(LOCK)).unwrap()).unwrap().is_empty());
@@ -1268,12 +1277,53 @@ mod tests {
             std::str::from_utf8(&before).unwrap()
         );
         let next = carrot_query::package::parse_manifest_text(&proposed, &path).unwrap();
-        let edit = Some(Edit { before: &before, after: proposed.as_bytes() });
+        let edit = Some(Edit { before: &before, after: proposed.as_bytes(), trusted_rust_alias: None });
         let result = prepare_or_edit(&p.path, &next, LINUX, Mode { sync_native: true, ..MODE }, edit, mock);
         assert!(result.err().unwrap().contains("no-such-package"));
         assert_eq!(fs::read(path).unwrap(), before);
         assert!(!p.path.join(LOCK).exists());
         assert!(!p.path.join("carrot.lock").exists());
+    }
+
+    #[test]
+    fn explicit_native_rust_add_grants_generation_only_for_the_selected_alias_and_is_transactional() {
+        let (p, manifest) = project("[rust]\ntoolchain = \"1.100.0\"\n[foreign.crates]\nother = \"1\"");
+        let target = carrot_tir::target::Target::host().triple();
+        prepare_with(&p.path, &manifest, target, MODE, |dep, cx| {
+            assert!(!cx.generate_rust);
+            assert_eq!(cx.rust_toolchain, Some("1.100.0"));
+            mock(dep, cx)
+        })
+        .unwrap();
+        let path = p.path.join("carrot.toml");
+        let before = fs::read(&path).unwrap();
+        let lock_before = fs::read(p.path.join(LOCK)).unwrap();
+        let index = p.path.join(CACHE).join(target).join("index.json");
+        let index_before = fs::read(&index).unwrap();
+        let after = format!("{}\nnew_crate = \"2\"\n", std::str::from_utf8(&before).unwrap());
+        let next = carrot_query::package::parse_manifest_text(&after, &path).unwrap();
+        let edit = || Some(Edit { before: &before, after: after.as_bytes(), trusted_rust_alias: Some("new_crate") });
+        let result = prepare_or_edit(&p.path, &next, target, MODE, edit(), |dep, cx| {
+            assert!(!cx.build);
+            assert_eq!(cx.generate_rust, dep.alias == "new_crate");
+            if cx.generate_rust {
+                return Err("rustdoc generation failed".into());
+            }
+            mock(dep, cx)
+        });
+        assert!(result.err().unwrap().contains("rustdoc generation failed"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(p.path.join(LOCK)).unwrap(), lock_before);
+        assert_eq!(fs::read(&index).unwrap(), index_before);
+
+        prepare_or_edit(&p.path, &next, target, MODE, edit(), |dep, cx| {
+            assert!(!cx.build);
+            assert_eq!(cx.generate_rust, dep.alias == "new_crate");
+            mock(dep, cx)
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), after);
+        assert_ne!(fs::read(p.path.join(LOCK)).unwrap(), lock_before);
     }
 
     #[test]

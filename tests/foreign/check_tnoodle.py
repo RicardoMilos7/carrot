@@ -3,7 +3,9 @@
 
 Requires the repository's pinned Rust/Cargo and a native linker. The default
 online add verifies the public crates.io archive graph. --locked-example fetches
-the checked-in native target pins instead of resolving again. Pass --offline-cache
+the checked-in native target pins and then adds the same exact dependency
+offline. Both modes require generated bindings and working LSP before the
+first application build. Pass --offline-cache
 with the crates-artifacts directory from an earlier fetch to prohibit network
 access; a missing or invalid archive must then fail, not produce a mock API.
 """
@@ -38,6 +40,25 @@ def run(carrot, project, env, *args):
     return result.stdout.strip()
 
 
+def verify_editor(carrot, project, env):
+    """The generated API is usable before check/build/run can refresh it."""
+    index = next((project / "target/carrot/foreign/v1").glob("*/index.json"))
+    [module] = json.loads(index.read_bytes())["modules"]
+    text = (index.parent / module["file"]).read_text(encoding="utf-8")
+    for ty in ("Fto3phaseSearch", "Min2phaseSearch", "Sq12phaseSearch", "ThreephaseSearch",
+               "Sq12phaseFullCube", "ThreephaseFullCube"):
+        assert f"struct {ty} " in text or f"struct {ty}:" in text, ty
+    verify_callable(carrot, project, env, alias="tnoodle", call="three.generate_seeded_scramble(",
+                    name="generate_seeded_scramble", types=("str", "String"), docs="determined by",
+                    upstream=("ScramblerRef.generate_seeded_scramble", "src/scrambles/registry.rs"))
+    verify_callable(carrot, project, env, alias="tnoodle", call="cube.solved_state(",
+                    name="solved_state", types=("CubeStateOwned",), docs="solved state",
+                    upstream=("CubePuzzleOwned.solved_state", "src/puzzle/cube.rs"))
+    verify_callable(carrot, project, env, alias="tnoodle", call="solved.puzzle_state_apply(",
+                    name="puzzle_state_apply", types=("str", "Result<CubeStateOwned, InvalidMoveErrorOwned>"),
+                    docs="Applies one move", upstream=("CubeStateOwned.puzzle_state_apply", "src/puzzle/cube.rs"))
+
+
 def verify(carrot, project, cache, locked_example):
     project = project.resolve()
     if any(project.iterdir()):
@@ -61,11 +82,31 @@ def verify(carrot, project, cache, locked_example):
         pinned = lock.read_bytes()
         run(carrot, project, env, "fetch", ".", "--locked", *offline)
         assert lock.read_bytes() == pinned, "locked fetch changed committed example pins"
+        # Ordinary fetch still resolves only archives/metadata; it must not
+        # silently execute native Rust build scripts or generate the Rust API.
+        index = next((project / "target/carrot/foreign/v1").glob("*/index.json"))
+        [module] = json.loads(index.read_bytes())["modules"]
+        binding = (index.parent / module["file"]).read_text(encoding="utf-8")
+        assert "PuzzleRegistryValue" not in binding, "fetch generated native Rust bindings"
+        assert not list(index.parent.glob("**/generated.ct")), "fetch ran native bindgen"
+        offline = ["--offline"]
     else:
         (project / "carrot.toml").write_text(MANIFEST, encoding="utf-8")
-        run(carrot, project, env, "add", "tnoodle", "--foreign", "crates", "--package", "tnoodle-rs",
-            "--version", "=0.1.1", *offline)
+    # Explicit add is the trust boundary for this crate. The existing pinned
+    # dependency in locked-example mode exercises replacement with the same
+    # version while the default mode starts from a genuinely empty manifest.
+    run(carrot, project, env, "add", "tnoodle", "--foreign", "crates", "--package", "tnoodle-rs",
+        "--version", "=0.1.1", *offline)
+    if locked_example:
+        assert lock.read_bytes() == pinned, "adding the same dependency changed the committed pins"
+    else:
         pinned = lock.read_bytes()
+    # Do not let a later fetch, check or build create the missing bindings and
+    # conceal an add regression. All typed names and editor requests must work
+    # immediately after add, without a Carrot program executable.
+    verify_editor(carrot, project, env)
+    binary = "tnoodle_demo.exe" if os.name == "nt" else "tnoodle_demo"
+    assert not list((project / "target/carrot").glob(f"*/bin/{binary}")), "add built the application"
     manifest = (project / "carrot.toml").read_text(encoding="utf-8")
     assert "[foreign.crates]" in manifest and 'package = "tnoodle-rs"' in manifest, manifest
     groups = [g for g in json.loads(pinned)["groups"] if g["alias"] == "tnoodle"]
@@ -81,24 +122,9 @@ def verify(carrot, project, cache, locked_example):
         "D2 F U R' B' L' F2 U' L' F' R2 F' U2 F L2 F2 U2 L2 U2 F'",
     ], result
     run(carrot, project, env, "check", ".", "--locked", "--offline")
-    index = next((project / "target/carrot/foreign/v1").glob("*/index.json"))
-    [module] = json.loads(index.read_bytes())["modules"]
-    text = (index.parent / module["file"]).read_text(encoding="utf-8")
-    for ty in ("Fto3phaseSearch", "Min2phaseSearch", "Sq12phaseSearch", "ThreephaseSearch",
-               "Sq12phaseFullCube", "ThreephaseFullCube"):
-        assert f"struct {ty} " in text or f"struct {ty}:" in text, ty
-    verify_callable(carrot, project, env, alias="tnoodle", call="three.generate_seeded_scramble(",
-                    name="generate_seeded_scramble", types=("str", "String"), docs="determined by",
-                    upstream=("ScramblerRef.generate_seeded_scramble", "src/scrambles/registry.rs"))
-    verify_callable(carrot, project, env, alias="tnoodle", call="cube.solved_state(",
-                    name="solved_state", types=("CubeStateOwned",), docs="solved state",
-                    upstream=("CubePuzzleOwned.solved_state", "src/puzzle/cube.rs"))
-    verify_callable(carrot, project, env, alias="tnoodle", call="solved.puzzle_state_apply(",
-                    name="puzzle_state_apply", types=("str", "Result<CubeStateOwned, InvalidMoveErrorOwned>"),
-                    docs="Applies one move", upstream=("CubeStateOwned.puzzle_state_apply", "src/puzzle/cube.rs"))
     assert lock.read_bytes() == pinned, "offline build or editor changed pinned dependencies"
-    prepared = "checked-in example pins" if locked_example else "crates.io add"
-    print(f"PASS tnoodle: {prepared}, locked offline native run, deterministic Rust parity and 3 typed LSP probes")
+    prepared = "checked-in example pins + offline add" if locked_example else "crates.io add"
+    print(f"PASS tnoodle: {prepared}, 3 typed LSP probes before build, locked offline native run and deterministic Rust parity")
 
 
 def main():

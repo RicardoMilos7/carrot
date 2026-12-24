@@ -25,7 +25,7 @@ const MAX_SOURCE: usize = 8 * 1024 * 1024;
 const WINDOWS_CARGO_WORK_LIMIT: usize = 160;
 const CACHE_ABI: &str = "rust-registry-v8";
 const DEFERRED: &str =
-    "// The Rust dependency is pinned. Run a trusted native carrot build to generate its ABI binding.\n";
+    "// The Rust dependency is pinned. Run a trusted native carrot add or build to generate its ABI binding.\n";
 
 struct Options<'a> {
     registry: &'a str,
@@ -95,13 +95,12 @@ impl<'a> Options<'a> {
 pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, String> {
     let opts = Options::new(dep)?;
     index::validate_name(&dep.package)?;
-    let manifest = carrot_query::package::parse_manifest(&cx.project.join("carrot.toml"))?;
-    let toolchain = manifest.rust.toolchain.ok_or("add an exact `[rust] toolchain` pin (for example 1.100.0)")?;
-    if !rust_interop::is_exact_version(&toolchain) {
+    let toolchain = cx.rust_toolchain.ok_or("add an exact `[rust] toolchain` pin (for example 1.100.0)")?;
+    if !rust_interop::is_exact_version(toolchain) {
         return Err(format!("Rust registry toolchain `{toolchain}` must be an exact major.minor.patch pin"));
     }
-    let rust_version = Version::parse(&toolchain)?;
-    if cx.build && cx.target != Target::host().triple() {
+    let rust_version = Version::parse(toolchain)?;
+    if cx.generate_rust && cx.target != Target::host().triple() {
         return Err(format!(
             "Rust registry shims must be built on a native `{}` host; cross-linking from `{}` is not supported",
             cx.target,
@@ -183,7 +182,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     // when Cargo itself received a verbatim --out-dir. Keep long-lived cache
     // files and editor origins under the project, but execute short native
     // builds on Windows from a fresh workspace populated by verified data.
-    let (short, cargo_work) = if cx.build && cfg!(windows) && !fits_windows_cargo(&work, &roots) {
+    let (short, cargo_work) = if cx.generate_rust && cfg!(windows) && !fits_windows_cargo(&work, &roots) {
         let short = TempDir::new().map_err(|e| format!("creating temporary Rust build workspace: {e}"))?;
         let absolute = short.path.canonicalize().map_err(|e| format!("opening temporary Rust build workspace: {e}"))?;
         let absolute = rust_interop::plain_path(&absolute);
@@ -197,7 +196,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         (None, work.clone())
     };
     let cargo_vendor = cargo_work.join("vendor");
-    if cx.build && has_vendor {
+    if cx.generate_rust && has_vendor {
         for entry in fs::read_dir(&vendor_dest).map_err(|e| format!("reading {}: {e}", vendor_dest.display()))? {
             let entry = entry.map_err(|e| format!("reading {}: {e}", vendor_dest.display()))?;
             if !entry.file_name().to_str().is_some_and(|name| roots.contains(name)) {
@@ -205,7 +204,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             }
         }
     }
-    let build_vendor = cx.build && !has_vendor;
+    let build_vendor = cx.generate_rust && !has_vendor;
     let stage = build_vendor.then(|| registry::Stage::new(&work)).transpose()?;
     let mut inputs = Vec::new();
     // Bound the entire compressed graph too. At most one bounded expanded
@@ -218,7 +217,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         if download_total > 256 * 1024 * 1024 {
             return Err("Rust registry graph exceeds 256 MiB of compressed archives".into());
         }
-        if cx.build {
+        if cx.generate_rust {
             let name = artifact.package.rsplit_once('@').expect("resolved crate identity").0;
             let root = format!("{name}-{}", artifact.version);
             let remaining = 512 * 1024 * 1024 - expand_total;
@@ -243,12 +242,12 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     };
     let mut result = Prepared { artifacts, origin: Some(origin), inputs, ..Prepared::default() };
     let cached = read_bounded(&generated, MAX_SOURCE).ok().and_then(|bytes| String::from_utf8(bytes).ok());
-    if !cx.build {
+    if !cx.generate_rust {
         if cached.is_some() {
             result.origins = load_origins(&origins_path, &root_dir);
         } else {
             result.diagnostic_note = Some(format!(
-                "Rust crate `{}` is pinned but its bindings have not been generated. Run a trusted native `carrot build` with Rust {toolchain}; `carrot check` never runs Cargo.",
+                "Rust crate `{}` is pinned but its bindings have not been generated. Explicitly add it with native `carrot add --foreign crates` or run a native `carrot build` with Rust {toolchain}; `carrot check` never runs Cargo.",
                 plan.root.name,
             ));
         }
@@ -256,7 +255,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         return Ok(result);
     }
 
-    rust_interop::verify_toolchain(Some(&toolchain))?;
+    rust_interop::verify_toolchain(Some(toolchain))?;
     let version = plan.root.version.to_string();
     let vendor = Vendor { dir: &cargo_vendor, target: cx.target };
     let shim = work.join("shim");
@@ -278,7 +277,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 &probe,
                 &plan.root.name,
                 &version,
-                &toolchain,
+                toolchain,
                 &vendor,
                 &cargo_shim.join("target"),
             )?;
@@ -294,7 +293,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 &carrot_rustgen::Options {
                     dependency_path: rust_interop::relative_path(&shim, &info.dir),
                     package: info.package,
-                    toolchain: toolchain.clone(),
+                    toolchain: toolchain.to_string(),
                 },
                 &opts.instances,
                 &opts.asynchronous,
@@ -338,6 +337,15 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         }
     };
     result.origins = load_origins(&origins_path, &root_dir);
+    if !cx.build {
+        // The explicit add has successfully generated a complete source/shim/source-map.
+        // Publish this content-addressed source; the transaction publishes the verified index
+        // with the proposed manifest and lock. Do not compile the static library until build/run.
+        write_if_changed(&generated, &source)?;
+        result.inputs.push(generated);
+        result.source = source;
+        return Ok(result);
+    }
     if short.is_some() {
         // Only generated build inputs are copied. The dependency sources above
         // were expanded directly from the locked, digest-verified archives.
@@ -346,7 +354,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             registry::write_atomic(&cargo_shim.join(file), &read_bounded(&shim.join(file), 4 * MAX_SOURCE)?)?;
         }
     }
-    let built = rust_interop::build_vendor_shim(&cargo_shim, &shim_package, cx.release, &toolchain, &vendor)?;
+    let built = rust_interop::build_vendor_shim(&cargo_shim, &shim_package, cx.release, toolchain, &vendor)?;
     result.link_libs = std::iter::once(built.archive.display().to_string()).chain(built.native_libs).collect();
     result.link_workspaces.extend(short);
     write_if_changed(&generated, &source)?;
