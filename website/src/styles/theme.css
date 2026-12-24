@@ -315,7 +315,6 @@ input {
 	border-radius: 1.35rem;
 	overflow: hidden;
 	border: 2px solid var(--sl-color-white);
-	box-shadow: 7px 8px 0 var(--sl-color-gray-6);
 }
 .window figcaption {
 	background: var(--carrot-window-title-bg);
@@ -517,14 +516,12 @@ input {
 	text-decoration: none;
 	transition:
 		border-color 0.15s ease,
-		transform 0.15s ease,
-		box-shadow 0.15s ease;
+		transform 0.15s ease;
 }
 .news-card:hover {
 	border-color: var(--carrot-oxide);
 	transform: translateY(-2px);
 	color: inherit;
-	box-shadow: 0 6px 0 var(--sl-color-gray-6);
 }
 .news-card.featured {
 	grid-column: 1 / -1;
