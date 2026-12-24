@@ -1,0 +1,120 @@
+//! The pointer shape follows what the pointer is over, and context menus reach rows and cells.
+priv use window.CursorIcon
+
+priv use data_table.{DataTable, TableColumn, TableEvent, TableRow}
+priv use data_tree.{TreeEntry, TreeEvent, TreeView}
+priv use events.{Input, Key, Modifiers}
+priv use render_canvas.canvas
+priv use render_list.DisplayList
+priv use retained.Tree
+priv use tree.{Element, Rect, button, column, text}
+
+priv fn over(tree: &mut Tree<i32>, key: str): CursorIcon {
+    let bounds = tree.nodes[tree.find_key(key).unwrap()].bounds
+    let _ = tree.dispatch(Input.Move(bounds.x + 2.0, bounds.y + 2.0))
+    tree.cursor()
+}
+
+priv fn scene(disabled: bool): Element<i32> {
+    column([
+        text<i32>("plain").key("plain").height(20.0),
+        column([
+            text<i32>("inherits").key("inherits").height(20.0),
+            text<i32>("own").key("own").height(20.0).cursor(CursorIcon.Text),
+        ]).cursor(CursorIcon.ResizeEW),
+        button("Save").on_press(1).key("save").height(20.0).cursor(CursorIcon.Pointer).disabled(disabled),
+    ])
+}
+
+test "the nearest declared cursor wins and everything else is the default" {
+    let mut tree = Tree<i32>.new(200.0, 100.0)
+    tree.rebuild(scene(false))
+    assert_eq(tree.cursor(), CursorIcon.Default)?
+    assert_eq(over(&mut tree, "plain"), CursorIcon.Default)?
+    assert_eq(over(&mut tree, "inherits"), CursorIcon.ResizeEW)?
+    assert_eq(over(&mut tree, "own"), CursorIcon.Text)?
+    assert_eq(over(&mut tree, "save"), CursorIcon.Pointer)?
+    // A rebuild under a pointer at rest is enough to change it.
+    tree.rebuild(scene(true))
+    assert_eq(tree.cursor(), CursorIcon.Default)?
+    assert_eq(over(&mut tree, "own"), CursorIcon.Text)?
+    let _ = tree.dispatch(Input.Leave)
+    assert_eq(tree.cursor(), CursorIcon.Default)?
+}
+
+test "a drag keeps the cursor it began with and mapping messages keeps it too" {
+    let mut tree = Tree<i32>.new(200.0, 100.0)
+    tree.rebuild(scene(false).map(|m: i32| m + 1))
+    let bounds = tree.nodes[tree.find_key("inherits").unwrap()].bounds
+    let _ = tree.dispatch(Input.Down(bounds.x + 2.0, bounds.y + 2.0))
+    assert_eq(over(&mut tree, "own"), CursorIcon.ResizeEW)?
+    let field = tree.nodes[tree.find_key("own").unwrap()].bounds
+    let _ = tree.dispatch(Input.Up(field.x + 2.0, field.y + 2.0))
+    assert_eq(over(&mut tree, "own"), CursorIcon.Text)?
+}
+
+test "tree rows ask for a context menu by mouse and keyboard" {
+    let mut files = TreeView.new(100.0, 20.0)
+    assert(files.push(TreeEntry.new("src", "Source", true)))?
+    assert(files.push(TreeEntry.new("readme", "Readme")))?
+    assert(files.push(TreeEntry.new("quiet", "No menu")))?
+    let mut tree = Tree<String>.new(200.0, 100.0)
+    let build = |files: &TreeView| files.view_with_menu(
+        200.0,
+        |event| format("{:?}", event),
+        |key: str, x, y| if key == "quiet" { Option.None } else { Option.Some("{key} {x} {y}") },
+    )
+    tree.rebuild(build(&files))
+    // Over the arrow, the label, and the free space at the end of the row.
+    assert_eq(tree.dispatch(Input.ContextMenu(4.0, 5.0)).unwrap().as_str(), "src 4 5")?
+    assert_eq(tree.dispatch(Input.ContextMenu(60.0, 25.0)).unwrap().as_str(), "readme 60 25")?
+    assert_eq(tree.dispatch(Input.ContextMenu(60.0, 45.0)).is_none(), true)?
+    let _ = files.update(TreeEvent.Select("readme".to_string()))
+    tree.rebuild(build(&files))
+    let menu = Input.KeyDown(Key.ContextMenu, Modifiers.none())
+    assert_eq(tree.dispatch(menu).unwrap().as_str(), "readme 0 40")?
+    let shift = Modifiers { shift: true, ctrl: false, alt: false, meta: false }
+    assert_eq(tree.dispatch(Input.KeyDown(Key.F10, shift)).unwrap().as_str(), "readme 0 40")?
+    assert(tree.dispatch(Input.KeyDown(Key.F10, Modifiers.none())).is_none())?
+    // The ordinary keys and clicks still work, and `view` has no menu.
+    assert_eq(
+        tree.dispatch(Input.KeyDown(Key.Up, Modifiers.none())).unwrap().as_str(),
+        format("{:?}", TreeEvent.Navigate(Key.Up)).as_str(),
+    )?
+    tree.rebuild(files.view(200.0, |event| format("{:?}", event)))
+    assert(tree.dispatch(Input.ContextMenu(60.0, 25.0)).is_none())?
+}
+
+test "interactive cells handle their own input and pass on the rest" {
+    let mut table = DataTable.new(List<TableColumn>.from([TableColumn.new("Size", 100.0)]), 60.0)
+    assert(table.push(TableRow.new("radish", ["12"])))?
+    let mut tree = Tree<String>.new(200.0, 100.0)
+    let build = |table: &DataTable| table.view_with_cell_renderer(
+        |event: TableEvent| format("{:?}", event),
+        |_row, _id, _column, _selected| {
+            canvas<String>(60.0, 16.0, |_frame: &mut DisplayList, _area: Rect| {})
+                .key("bar")
+                .cursor(CursorIcon.Crosshair)
+                .on_event(|input: Input| if let Input.ContextMenu(_, _) = input {
+                    Option.Some("menu".to_string())
+                } else {
+                    Option.None
+                })
+        },
+    )
+    tree.rebuild(build(&table))
+    let bar = tree.nodes[tree.find_key("bar").unwrap()].bounds
+    let (x, y) = (bar.x + 3.0, bar.y + 3.0)
+    assert(tree.dispatch(Input.ContextMenu(x, y)).is_none())?
+    let _ = tree.dispatch(Input.Move(x, y))
+    assert_eq(tree.cursor(), CursorIcon.Default)?
+    table.interactive_cells = true
+    tree.rebuild(build(&table))
+    assert_eq(tree.dispatch(Input.ContextMenu(x, y)).unwrap().as_str(), "menu")?
+    let _ = tree.dispatch(Input.Move(x, y))
+    assert_eq(tree.cursor(), CursorIcon.Crosshair)?
+    // The cell under it still selects.
+    let _ = tree.dispatch(Input.Down(x, y))
+    let selected = tree.dispatch(Input.Up(x, y)).unwrap()
+    assert(selected.contains("Select"))?
+}

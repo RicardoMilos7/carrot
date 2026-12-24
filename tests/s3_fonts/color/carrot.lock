@@ -38,6 +38,13 @@ checksum = "sha256:2cfbe6f8fe69a3af3d9c08a8230d94f52a9f2e3271e6042fa550f4141bc40
 dependencies = []
 
 [[package]]
+name = "filelock"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:43d3a2b3a9d103da04a1251b234d9043db1be05cf263bcf6ad6b09b59f99de28"
+dependencies = ["linux", "macos", "windows"]
+
+[[package]]
 name = "fonts"
 version = "0.1.0"
 source = "official"
@@ -60,7 +67,7 @@ dependencies = ["window_handles"]
 name = "graphics"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ccf6d32f867941530ca4cbe111bc224b28ae6d1ed01b7645a40c570e7f7c0217"
+checksum = "sha256:6ff8845da1e955c848f4374ab280a30c049e55295bf5af5082642dd47846fbf1"
 dependencies = ["images", "math", "xml"]
 
 [[package]]
@@ -88,7 +95,7 @@ dependencies = ["json", "subprocess", "tempfile"]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:e08c0f121c65516e9e91ce279e3d651affed08d1cdc117e8b0d8a94e019bca68"
+checksum = "sha256:df5c736f1fbbc80a9a90df276f99547a46bfca99d2aee393421651352abde388"
 dependencies = []
 
 [[package]]
@@ -123,8 +130,8 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0fe3f4878fcf957bc1c4c9a27e487c831ad430f12ae9d8edc9de8153ee65e2dc"
-dependencies = ["appdirs", "audio", "collections", "datetime", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window"]
+checksum = "sha256:b0fc835b2bbee340535dfd738789da4448053bf6c38e88cb4553d1889f0fe7ba"
+dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
 
 [[package]]
 name = "semver"
@@ -151,7 +158,7 @@ dependencies = ["linux", "macos", "windows"]
 name = "toml"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a269b19d96163cc3246df715e4c541f5d0af69d2a0be33d793da8096036fe203"
+checksum = "sha256:521999c065f45cd491afb6fb84c63b220ea3d1234b98c9e5a4b9b7955479db95"
 dependencies = []
 
 [[package]]
@@ -172,7 +179,7 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:08e1d14fe0d68a7d8b9af05f13de7e0a0494ef1e8b61d8eacd252ce5ba4b4f08"
+checksum = "sha256:54c42cc70bcf39bc214f03902b4405bc7af9f9d27402da46c5166cfb6c602e06"
 dependencies = ["window_handles"]
 
 [[package]]
@@ -186,7 +193,7 @@ dependencies = []
 name = "windows"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b6c69298185ff7940027d32f442333df25fe87be8e7f4e6b2e3dbbe46f393eee"
+checksum = "sha256:247ab354b9ea65123b21aa65df26a8caee9a49862e4e53283b66005a5006d94f"
 dependencies = []
 
 [[package]]

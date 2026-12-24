@@ -30,6 +30,12 @@ drag-and-drop events, and raw window/display handles for GPU surfaces.
   or a closed-window error after closure. Use WIN8 for live native handles on other systems.
 - **WIN7 (Clipboard):** `Clipboard` provides `get_text()`, `set_text()`, `get_files()`, `set_files()`, and `clear()`,
   dispatching to Win32 (`OpenClipboard`/`CF_UNICODETEXT`) on Windows and an in-memory `MemoryClipboard` in headless mode.
+- **WIN18 (Waiting for events):** `NativeEventLoop.wait_events(timeout_ms)` sleeps until the system has an event or
+  the timeout passes on every native backend (#2066): `MsgWaitForMultipleObjectsEx` on Win32, `poll` on the X11 or
+  Wayland connection, and `nextEventMatchingMask` on AppKit. It returns true when an event is ready to poll. A backend
+  may end a wait earlier with false when it must look at something the system does not signal: a connected gamepad every
+  16 ms, an open Win32 dialog every 50 ms, a possible new Win32 gamepad every 2 s, X11 desktop services every 50 ms and
+  otherwise 250 ms, and AppKit callbacks every 50 ms.
 
 ## Tests
 

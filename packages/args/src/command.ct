@@ -425,6 +425,7 @@ Command {
                 }
                 match c.version {
                     Option.Some(v) => cmd.version = Option.Some(v.to_string()),
+                    Option.None if c.package_version => cmd.version = package_version(),
                     Option.None => {}
                 }
                 match c.about {
@@ -606,6 +607,7 @@ Command {
                 }
                 match c.version {
                     Option.Some(v) => cmd.version = Option.Some(v.to_string()),
+                    Option.None if c.package_version => cmd.version = package_version(),
                     Option.None => {}
                 }
                 match c.about {
@@ -648,6 +650,7 @@ Command {
                 Option.Some(vc) => {
                     match vc.version {
                         Option.Some(ver) => sub.version = Option.Some(ver.to_string()),
+                        Option.None if vc.package_version => sub.version = package_version(),
                         Option.None => {}
                     }
                     match vc.about {
@@ -764,4 +767,13 @@ fn exit_with(e: &ArgsError): ! {
         eprintln("{}", e)
     }
     process.exit(e.exit_code())
+}
+
+// The version in the manifest of the program being built, when it has one (`#[Command(package_version: true)]`).
+priv fn package_version(): Option<String> {
+    if build.package_version.is_empty() {
+        Option.None
+    } else {
+        Option.Some(build.package_version.to_string())
+    }
 }

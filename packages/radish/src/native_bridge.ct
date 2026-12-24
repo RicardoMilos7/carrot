@@ -2653,6 +2653,36 @@ priv unsafe fn preference_flags(): i32 {
     }
 }
 
+/// Moves `path` to the macOS Trash: 1 when done, 0 when macOS refused, and -1 without its runtime.
+c fn carrot_ui_trash(path: CPtr<CChar>): i32 {
+    if os != Os.MacOs || unsafe { !load_objc() } {
+        return -1
+    }
+    unsafe { trash_macos(path) }
+}
+
+priv unsafe fn trash_macos(path: CPtr<CChar>): i32 {
+    let framework = CString.from("/System/Library/Frameworks/Foundation.framework/Foundation")
+    // Kept loaded: its classes stay registered with the runtime.
+    if open_library(framework.as_ptr()).is_null() {
+        return -1
+    }
+    let pool = objc_get_object(objc_get_class("NSAutoreleasePool"), "new")
+    let send = (*objc_api()).send
+    let make_url = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): CPtr<CVoid>
+    let url = make_url(objc_get_class("NSURL"), objc_sel("fileURLWithPath:"), objc_ns_string(path))
+    let manager = objc_get_object(objc_get_class("NSFileManager"), "defaultManager")
+    let trash = send as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): u8
+    let selector = objc_sel("trashItemAtURL:resultingItemURL:error:")
+    let done = !url.is_null() && trash(manager, selector, url, CPtr.null(), CPtr.null()) != 0
+    objc_send_void(pool, "drain")
+    if done {
+        1
+    } else {
+        0
+    }
+}
+
 priv unsafe fn notify_platform(h: CPtr<Host>, title: CPtr<CChar>, message: CPtr<CChar>): i32 {
     if os == Os.Windows {
         notify_windows(h, 0, title, message)
@@ -5623,6 +5653,7 @@ c fn carrot_ui_next(wait_ms: i32, out: CPtr<f64>): u32 {
                 *(out + 1) = (*h).mouse_x
                 *(out + 2) = (*h).mouse_y
                 *(out + 3) = vals[2] as f64
+                *(out + 4) = (vals[4] as u32) as f64
                 return if vals[3] != 0 { 0x401 } else { 0x402 }
             } else if kind == 12 {
                 *(out + 1) = (*h).mouse_x

@@ -1,16 +1,16 @@
 //@ run
-//@ skip-platform: windows
 //> question ["é/ñ.txt"]
 //> star ["é/ñ.txt", "é/ña.txt"]
 //> literal ["é/ña.txt"]
 //> six ["é/ña.txt"]
 
 // `walk_glob` matches the pattern against the path's bytes (issue #1021), but `?` and `*` step over whole UTF-8
-// characters, so `?` matches a two-byte `é` exactly once. Windows is skipped because its runtime lists directories
-// with the ANSI `FindFirstFileA`, which does not return these names as UTF-8.
+// characters, so `?` matches a two-byte `é` exactly once. The
+// paths are shown with `/`, as Windows joins them with `\`.
 
 fn show(list: List<String>): String {
-    format("{list:?}")
+    let shown = list.iter().map(|path| path.replace("\\", "/")).collect<List<String>>()
+    format("{shown:?}")
 }
 
 fn main() {

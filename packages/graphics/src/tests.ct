@@ -638,7 +638,7 @@ test "svg rounded rect patterns use clipPath masks css and opacity" {
 
     // Object-bounding-box pattern content scales to the tile.
     let obb = render_svg(
-        "<svg width=\"16\" height=\"16\"><defs><pattern id=\"p\" width=\"0.25\" height=\"0.25\" patternContentUnits=\"objectBoundingBox\"><rect width=\"1\" height=\"1\" fill=\"green\"/></pattern></defs><rect width=\"16\" height=\"16\" fill=\"url(#p)\"/></svg>",
+        "<svg width=\"16\" height=\"16\"><defs><pattern id=\"p\" patternUnits=\"userSpaceOnUse\" width=\"0.25\" height=\"0.25\" patternContentUnits=\"objectBoundingBox\"><rect width=\"1\" height=\"1\" fill=\"green\"/></pattern></defs><rect width=\"16\" height=\"16\" fill=\"url(#p)\"/></svg>",
     ).unwrap()
     assert(obb.get_pixel(8, 8).unwrap() == Rgba.rgb(0, 128, 0))?
 
@@ -851,4 +851,59 @@ test "svg standalone mode keeps vector geometry and rejects image references" {
     } else {
         assert(false)?
     }
+}
+
+test "SVG currentColor is the inherited color property" {
+    let theme = Rgba.rgb(10, 20, 30)
+    // A 4x1 document whose pixels each take one rectangle.
+    let pixels = |attrs: str, body: str, color: Rgba|: Result<List<Rgba>, GraphicsError> {
+        let image = render_svg(format("<svg width=\"4\" height=\"1\" {}>{}</svg>", attrs, body), color)?
+        let mut out = List<Rgba>.new()
+        for x in 0..4 {
+            out.push(image.get_pixel(x as u32, 0).unwrap())
+        }
+        Result.Ok(out)
+    }
+    let cell = |x: i32, attrs: str|: String { format("<rect x=\"{}\" width=\"1\" height=\"1\" {}/>", x, attrs) }
+    let red = Rgba.rgb(255, 0, 0)
+    let lime = Rgba.rgb(0, 255, 0)
+    let shapes = format(
+        "{}<g color=\"red\">{}{}</g>{}",
+        cell(0, "fill=\"currentColor\""),
+        cell(1, "fill=\"currentcolor\""),
+        cell(2, "style=\"color:lime;fill:currentColor\""),
+        // The keyword is inherited, so it means the color of the element that paints.
+        "<g fill=\"currentColor\"><rect x=\"3\" width=\"1\" height=\"1\" color=\"red\"/></g>",
+    )
+    assert_eq(pixels("", shapes.as_str(), theme)?, [theme, red, lime, red].to_list())?
+    // The document's own color wins over the argument, `currentColor` as a color inherits, a bad one is ignored.
+    let shapes = format(
+        "{}{}{}",
+        cell(0, "fill=\"currentColor\""),
+        cell(1, "color=\"currentColor\" fill=\"currentColor\""),
+        cell(2, "color=\"nonsense\" fill=\"currentColor\" fill-opacity=\"0\""),
+    )
+    let clear = Rgba.transparent()
+    assert_eq(pixels("color=\"lime\"", shapes.as_str(), theme)?, [lime, lime, clear, clear].to_list())?
+    // Stylesheets, gradient stops, and patterns see it too.
+    let body = format(
+        "<style>.a {{ color: red }}</style><linearGradient id=\"g\"><stop stop-color=\"currentColor\"/></linearGradient>
+<linearGradient id=\"h\" color=\"red\"><stop stop-color=\"currentColor\" color=\"lime\"/></linearGradient>
+<pattern id=\"p\" patternUnits=\"userSpaceOnUse\" width=\"1\" height=\"1\"><rect width=\"1\" height=\"1\" fill=\"currentColor\"/></pattern>{}{}{}{}",
+        cell(0, "class=\"a\" fill=\"currentColor\""),
+        cell(1, "fill=\"url(#g)\""),
+        cell(2, "fill=\"url(#h)\""),
+        cell(3, "fill=\"url(#p)\""),
+    )
+    assert_eq(pixels("", body.as_str(), theme)?, [red, theme, lime, theme].to_list())?
+}
+
+test "an icon with a currentColor stroke is drawn, black unless asked otherwise" {
+    let icon = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M12 5v14\"/></svg>"
+    let black = render_svg_with_size(icon, 24, 24)?
+    assert_eq(black.get_pixel(12, 12).unwrap(), Rgba.rgb(0, 0, 0))?
+    assert_eq(black.get_pixel(2, 12).unwrap(), Rgba.transparent())?
+    let theme = Rgba.rgb(200, 100, 50)
+    assert_eq(render_svg_with_size(icon, 24, 24, color: theme)?.get_pixel(12, 12).unwrap(), theme)?
+    assert_eq(render_svg_standalone_with_size(icon, 24, 24, color: theme)?.get_pixel(12, 12).unwrap(), theme)?
 }

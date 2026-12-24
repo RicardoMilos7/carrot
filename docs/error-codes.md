@@ -1579,8 +1579,9 @@ the array first (`let fields = Point.fields`) to get an ordinary run-time loop.
 The value of a `const` is copied into the program, so its type must be one the compiler can write down as a literal:
 a scalar, `str`, `String`, or a tuple, array, struct, enum, `Option`, `Result`, or range of those. A `List`, `Map`,
 `Heap`, `any` value, closure, reference, slice, C type, or iterator can be created and used inside a `const` initializer,
-but not be the value of a `const`.
-`spec/const-eval.md` CE3.
+but not be the value of a `const`. The rule is the same for a `static`, except that an immutable one may hold `std`'s
+scalar atomics (`static COUNT: AtomicUsize = AtomicUsize.new(0)`).
+`spec/const-eval.md` CE3 and `spec/globals.md` GL2.
 
 <!-- error-example: E0221 -->
 ```carrot

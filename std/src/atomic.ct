@@ -9,7 +9,8 @@
 // strongest and simplest memory order; the weaker ones are not offered.
 //
 // The types are `Send` and `Sync` (the compiler cannot see why: the cell is behind a raw pointer). A task shares one
-// by borrowing it in a scope (`task.scope`) or by putting it in a `Shared` (`Shared.new(AtomicUsize.new(0))`).
+// by borrowing it in a scope (`task.scope`), by putting it in a `Shared` (`Shared.new(AtomicUsize.new(0))`), or by
+// holding it in a `static` (`static COUNT: AtomicUsize = AtomicUsize.new(0)`; spec/globals.md, GL2).
 
 use marker.{Send, Sync}
 use mem.drop

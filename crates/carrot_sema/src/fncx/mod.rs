@@ -700,6 +700,12 @@ impl<'a> FnCx<'a> {
     }
 
     fn declare(&mut self, name: &str, ty: Ty, mutable: bool, kind: LocalKind, span: Span) -> LocalId {
+        let innermost = self.scopes.len() - 1;
+        self.declare_in(innermost, name, ty, mutable, kind, span)
+    }
+
+    /// Declares a local in the open scope `scope`, where 0 is the whole body.
+    fn declare_in(&mut self, scope: usize, name: &str, ty: Ty, mutable: bool, kind: LocalKind, span: Span) -> LocalId {
         let id = LocalId(self.locals.len());
         self.locals.push(tir::Local {
             name: name.to_string(),
@@ -710,7 +716,7 @@ impl<'a> FnCx<'a> {
             kind,
             span,
         });
-        self.scopes.last_mut().expect("a scope is open").insert(name.to_string(), id);
+        self.scopes[scope].insert(name.to_string(), id);
         id
     }
 

@@ -69,6 +69,8 @@ the `const` type: "a `const` of type X cannot be evaluated at compile time ...")
 static string literal, so a constant `str` is static wherever it is used (`spec/memory-rules.md` RT2); a `String`
 value becomes a fresh `String.from(literal)` each time the materialized expression runs.
 
+The value of an immutable `static` may also hold `std`'s scalar atomics (`spec/globals.md`, GL2). A `const` may not.
+
 ## CE4. Compile-time conditions: conditional compilation with a plain `if`
 
 An `if` (and each condition of an `else if` chain) whose condition is a **compile-time condition** keeps only the
@@ -115,11 +117,15 @@ compiling, and a run-time read of one is the materialized constant (CE10):
 | Module | Comes from | Constants |
 | --- | --- | --- |
 | `target` | `--target <triple>`, else the host (`spec/cross-compilation.md`, XC1-XC2) | `os`, `arch`, `family`, `vendor`, `env`, `triple`, `pointer_width`, `endian`, `exe_suffix`, `dll_prefix`, `dll_suffix`, `staticlib_prefix`, `staticlib_suffix`, `path_separator`, `path_list_separator` |
-| `build` | the profile (`--release`, `--profile`, and the command's default; `spec/profiles.md`) | `profile`, `profile_name`, `debug` |
+| `build` | the profile (`--release`, `--profile`, and the command's default; `spec/profiles.md`) | `profile`, `profile_name`, `debug`, and the `static` `package_version` (below) |
 | `features` | `--features`, `--no-default-features`, `--all-features`, and `[features]` (`spec/packages.md`, PKG29-PKG32) | one `bool` per feature and optional dependency |
 
 Rules:
 
+- `build.package_version` is a `static`, not a constant: it is the `[package] version` of the program being built, and
+  `std`, the official packages, and other checked libraries are compiled once for many programs, so the value cannot be
+  part of their code. It cannot be read while compiling or select a compile-time branch (issue #2048,
+  `m20_const/build_package_version`).
 - The names are lowercase, like the `features` constants, and the types and values are listed in `spec/stdlib.md`
   ("The compilation target", "The build").
 - The facts are reached through their module: `target.os`, `build.debug`, or a `use target.os`. Unlike the other

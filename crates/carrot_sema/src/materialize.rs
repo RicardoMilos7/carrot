@@ -60,6 +60,22 @@ impl Globals {
 }
 
 impl Globals {
+    /// Whether an immutable `static` may have the type `ty` because of the atomics in it (`spec/globals.md`, GL2): an
+    /// atomic scalar, or a tuple, array, or struct without a `Drop` implementation of such types and plain,
+    /// materializable ones.
+    pub(crate) fn holds_static_atomics(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Tuple(ts) => ts.iter().all(|t| self.holds_static_atomics(t)),
+            Ty::Array(t, _) => self.holds_static_atomics(t),
+            Ty::Struct(a) if self.structs[a.id].is_atomic_scalar() => true,
+            // A type cannot hold itself without a `Heap` or a `List`, which are not allowed here.
+            Ty::Struct(a) if self.structs[a.id].drop_method.is_none() && !self.plain(ty) => {
+                self.structs[a.id].fields.iter().all(|f| self.holds_static_atomics(&f.ty))
+            }
+            _ => self.plain(ty) && self.materializable(ty),
+        }
+    }
+
     /// Whether a value of `ty` is plain data (`spec/globals.md`, GL2): it owns no memory and has no destructor, so a
     /// static of this type is never dropped. A `String`, a collection, a handle, and a closure are not plain.
     pub(crate) fn plain(&self, ty: &Ty) -> bool {

@@ -267,13 +267,20 @@ declaration, deserializes the value with the matching field's type, and remember
 `has_next_field()` is false it checks that every field was seen. A hand-written impl may do the same or may require
 declaration order; nothing in the interface forces either.
 
+A field written `Option<T>` may be left out: a derived reader gives it `Option.None` (issue #2054). A format that writes
+`Option.None` by omitting the field, as TOML does, therefore reads back what it wrote, and a format that writes a null
+still reads the null. The rule looks at the type as it is written, so it does not see through a type alias. A
+`#[default]` on the field or the struct wins over it, and a field with `#[deserialize_with]` or `#[with]` is still
+required, because only its reader knows what an absent value means. The fields of a struct variant that is read by name
+follow the same rule; a positional payload always has every value.
+
 The three failures have fixed messages and are produced by helpers in `std.serialize`:
 
 | Situation | Message | Helper | Path |
 | --- | --- | --- | --- |
 | a name that is not a field | `unknown field '<name>'` | `unknown_field(name)` | extended with that field |
 | a field that appears twice | `duplicate field '<name>'` | `duplicate_field(name)` | extended with that field |
-| a field that never appeared | `missing field '<name>'` | `missing_field(name)` | not extended |
+| a field that never appeared and is not an `Option<T>` | `missing field '<name>'` | `missing_field(name)` | not extended |
 
 The path of an unknown or duplicate field includes the field name, because the name was read. A missing field's path
 is the struct's own path: the caller that reads the struct extends the error with the field or index that holds the
@@ -436,7 +443,8 @@ The generated impls are:
 - A struct reader holds every field as an `Option<T>` (there is no default value to hold an unread field of any type),
   loops on `has_next_field()`/`field_name()`, reports `duplicate_field(name)` for a repeated name and
   `unknown_field(name)` for an unknown one, calls `end_struct()`, reports `missing_field(name)` for each remaining
-  `Option.None` in declaration order, and builds the value. A field value's error is wrapped with `.field(name)`.
+  `Option.None` in declaration order (a field of type `Option<T>` takes `Option.None` instead, SER6), and builds the
+  value. A field value's error is wrapped with `.field(name)`.
 - An enum reader calls `begin_enum(name)` and `variant_name()`, then one branch per variant:
   `begin_variant_payload(arity)`, `variant_payload_field(i)` and value `i`, `end_variant_payload(arity)`, and the
   constructor. A payload value's error is wrapped with `.index(i).variant(name)`; an unknown name is
@@ -864,6 +872,7 @@ the byte/depth/node limits, and parser line/column errors. The doc examples in t
 | `derive_enum` | SER8, SER12: derived unit, tuple, and struct variants round-trip |
 | `derive_generic` | SER12, SER14: a generic derived type, nested derived user types, and every container shape |
 | `derive_errors` | SER6, SER8, SER12: the derived unknown/missing/duplicate field messages and an unknown variant |
+| `derive_option_missing` | SER6: an absent `Option<T>` field is `None`, a `#[default]` wins, and a field with its own reader is still required |
 | `builtin_impls` | SER3, SER7, SER14: a manual impl delegates to `String` (the newtype of issue #853), the built-in types satisfy the bounds of `to_text`/`from_text`, and `List<i32>.deserialize(mut d)` reads a list |
 | `builtin_methods` | SER2, SER14: `value.serialize(mut s)` and `T.deserialize(mut d)` on the scalars, `Map<String, V>`, a tuple, and `List<u8>` |
 | `builtin_map_key` | SER7, SER14 (compile-fail, E0141): a `Map` with non-`String` keys does not implement `Serialize` |

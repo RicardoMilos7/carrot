@@ -402,6 +402,17 @@ Desktop {
         self.control(WindowControl.Raise)
     }
 
+    // What Effect.raise_window asks for. Raising alone leaves a minimized
+    // window on the taskbar.
+    priv fn bring_forward(&self) {
+        if let Result.Ok(now) = self.geometry() {
+            if now.minimized {
+                let _ = self.restore_normal()
+            }
+        }
+        let _ = self.raise_window()
+    }
+
     /// Request the always-on-top role on hosts that expose it.
     fn set_always_on_top(&self, enabled: bool): Result<(), WindowError> {
         self.control(WindowControl.AlwaysOnTop(enabled))

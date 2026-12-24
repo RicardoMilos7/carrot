@@ -1,4 +1,4 @@
-import {browserFunctions, encodeBrowserText} from "../../javascript/browser/interop.mjs";
+import {browserFunctions, decodeBrowserText, encodeBrowserText} from "../../javascript/browser/interop.mjs";
 import {createAnnouncements} from "./announcements.mjs";
 import {createAccessibility} from "./accessibility.mjs";
 import {createInput} from "./input.mjs";
@@ -81,6 +81,7 @@ export async function mountRadish({
         tabIndex: canvas.getAttribute("tabindex"), label: canvas.getAttribute("aria-label"),
         backend: canvas.getAttribute("data-radish-renderer"), width: canvas.width, height: canvas.height,
         widthStyle: canvas.style.width, heightStyle: canvas.style.height, touchAction: canvas.style.touchAction,
+        cursor: canvas.style.cursor,
     };
     let webgpu = renderer !== "canvas2d" && Boolean(gpu === undefined ? win.navigator?.gpu : gpu);
     // Browsers allow a single context type per canvas. Keep two independent
@@ -147,6 +148,12 @@ export async function mountRadish({
             if (value === null) to.removeAttribute(name);
             else to.setAttribute(name, value);
         }
+    }
+
+    function receiveCursor(bytes) {
+        // CSS ignores an unknown value. An empty one restores the page's cursor.
+        active.style.cursor = decodeBrowserText(bytes) || original.cursor;
+        return empty;
     }
 
     function activate(next) {
@@ -241,6 +248,7 @@ export async function mountRadish({
                 if (intrinsic.get(axis) === canvas.style[axis]) canvas.style[axis] = original[field];
             }
             canvas.style.touchAction = original.touchAction;
+            canvas.style.cursor = original.cursor;
             canvas.width = original.width;
             canvas.height = original.height;
             gpuCanvas?.remove();
@@ -258,6 +266,7 @@ export async function mountRadish({
             "radish.read_event_text": () => encodeBrowserText(eventText),
             "radish.present_accessibility": access.receive,
             "radish.announce": announcements.receive,
+            "radish.cursor": receiveCursor,
         }, functions);
         const loader = typeof module === "string" || module instanceof URL
             ? await import(new URL(module, document.baseURI)) : module;

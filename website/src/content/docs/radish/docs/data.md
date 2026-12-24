@@ -271,6 +271,39 @@ expansion. Deliver success or failure as a typed message with the branch ID.
 - Asking for the same branch twice should not start two tasks.
 - Keep loading and error state in the model, keyed by branch ID.
 
+### Open a context menu on a row
+
+`view_with_menu` reports a right click, the Menu key or Shift+F10 on a row, with
+the row's key and the position to open at:
+
+```carrot
+use radish.{Input, Tree, TreeEntry, TreeEvent, TreeView}
+
+enum Msg : Clone {
+    Folders(TreeEvent),
+    Menu(String, f64, f64),
+}
+
+fn main() {
+    let mut folders = TreeView.new(100.0)
+    assert(folders.push(TreeEntry.new("docs", "Documents")))
+    let mut tree = Tree<Msg>.new(200.0, 100.0)
+    tree.rebuild(folders.view_with_menu(
+        200.0,
+        |event| Msg.Folders(event),
+        |key, x, y| Option.Some(Msg.Menu(key.to_string(), x, y)),
+    ))
+    if let Option.Some(Msg.Menu(key, _, _)) = tree.dispatch(Input.ContextMenu(40.0, 10.0)) {
+        assert_eq(key.as_str(), "docs")
+    } else {
+        panic("expected a menu")
+    }
+}
+```
+
+Keep the key and position in the model and show `context_menu` there. The click
+does not select the row; send `TreeEvent.Select` yourself if the menu needs it.
+
 ## Find a record by name
 
 Wrap a `TreeView` in `TreeFind` to add a named search field. It checks
@@ -572,7 +605,10 @@ fn main() {
 ```
 
 Use `view_with_range_and_cells` for custom cell contents, or pass a horizontal
-viewport width if needed.
+viewport width if needed. A custom cell only decorates by default. Set
+`table.interactive_cells = true` to let a button, a link or a drawing inside it
+receive clicks, focus and its own pointer shape; input it leaves alone still
+selects the cell.
 `view_with_range_and_row_checks` keeps the leading checks independent;
 the range never selects the check column. The range views resolve the corners
 once, mount the same viewport as the stock table, and leave clipped or

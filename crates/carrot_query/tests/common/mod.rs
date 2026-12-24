@@ -35,6 +35,7 @@ pub fn standalone(files: &[(&str, &str)]) -> Db {
     let workspace = Workspace {
         packages: vec![PackageFiles {
             name: "app".to_string(),
+            version: None,
             dir: None,
             modules,
             deps: Vec::new(),

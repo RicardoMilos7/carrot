@@ -63,7 +63,11 @@ explicit software setting is useful for reliable tests and compatibility.
 Radish events as their native counterparts. Observe pointer cancellation,
 IME composition and browser input focus separately. A composed character
 must not be inserted again by a keyboard event. Intercept a browser shortcut
-or scroll gesture only when the app actually owns it.
+or scroll gesture only when the app actually owns it. A mouse press that
+`Down`, `ShiftDown` and `ContextMenu` cannot describe arrives as `PointerDown`
+with its button and modifiers, and the page's own menu stays closed over the
+canvas. `Element.cursor` sets the canvas's CSS `cursor`, and disposing the mount
+restores the page's value.
 
 **RW5.** Canvas pixels do not expose semantics to a screen reader. Supply
 a DOM accessibility representation for supported Radish roles and actions;

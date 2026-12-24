@@ -1,0 +1,12 @@
+//@ compile-fail
+
+// Making an atomic at compile time is allowed for a static's value, but reading or writing one is not pure
+// (spec/const-eval.md, CE6; spec/globals.md, GL2).
+
+use std.atomic.AtomicI32
+
+const READ: i32 = AtomicI32.new(1).load() //~ E0224
+
+fn main() {
+    println("{READ}")
+}

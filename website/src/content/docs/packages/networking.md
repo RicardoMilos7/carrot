@@ -209,7 +209,7 @@ fn main(): Result<()> {
 
 - [`tls`](/api/tls/index.html) — protect native connections using the platform TLS stack. Check the package API and
   target documentation for the required system libraries.
-- [`crypto`](/api/crypto/index.html) — use established cryptographic operations such as hashing, message
+- [`crypto`](/api/crypto/index.html) — use established cryptographic operations such as hashing (SHA-2, SHA-3, BLAKE2b, BLAKE3), message
   authentication, and password storage (`crypto.password`: Argon2id, scrypt, bcrypt) through packaged APIs rather than
   implementing them in application code. The package is an experiment and has had no security audit.
 - [`x509`](/api/x509/index.html) — read certificates and keys, and validate certificate paths for integrations that

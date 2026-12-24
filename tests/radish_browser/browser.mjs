@@ -155,8 +155,12 @@ async function exercise({app, root, snapshots}, expected) {
     const initial = await until("initial semantic button", () => named(root, "Increment", "button"));
     const token = initial.dataset.radishAccessId;
 
+    assert(app.canvas.style.cursor === "", "A mount changed the page's cursor before any pointer input");
     pointer(app.canvas, initial);
     await model(root, "Count: 1");
+    await until("the button's declared cursor", () => app.canvas.style.cursor === "pointer");
+    pointer(app.canvas, named(root, "Count: 1"));
+    await until("the page's cursor outside the button", () => app.canvas.style.cursor === "");
     assert(named(root, "Increment", "button")?.dataset.radishAccessId === token,
         "Semantic ID changed for a stable keyed control");
 

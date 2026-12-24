@@ -371,7 +371,7 @@ TreeFind {
         // A virtual row can remount during a wheel gesture. Attach focus
         // intent to the stable viewport, never the row's mount lifecycle.
         let rows = self.tree
-            .view_with_selection_focus(width, tree_event, false)
+            .view_with_selection_focus(width, tree_event, false, Option.None)
             .layout_request(
                 RevealSetting { version: self.focus_version, on_resize: false, selection_focus: true },
             )

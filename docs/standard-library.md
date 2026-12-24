@@ -34,10 +34,10 @@ test it. A folder under `tests/` named `m` or `s` followed by a number is a mile
 | `bytes` | `Bytes` and `BytesMut`, byte buffers | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
 | `channel` | `Channel<T>`, `select` helpers | [channels](../spec/channels.md) | [s2_channels](../tests/s2_channels/) |
 | `cmp` | `Ordering`, `Reverse`, `min`, `max`, and `clamp` | [derives](../spec/derives.md) | [m24_stdlib](../tests/m24_stdlib/) |
-| `cstring` | `CStr` and `CString`, C strings | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
+| `cstring` | `CStr` and `CString`, C strings, and `WideCString` for the UTF-16 functions of Windows | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
 | `deque` | `Deque<T>`, a double-ended queue | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
-| `encoding` | Base64, hex, URL percent-encoding, and UTF-8 | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
-| `env` | Environment variables, arguments, and the current directory | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
+| `encoding` | Base64, hex, URL percent-encoding, UTF-8, and UTF-16 | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
+| `env` | Environment variables, arguments, the current directory, and the program's path | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
 | `float` | `f32` and `f64` methods and parsing | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
 | `fmt` | `Display`, `Debug`, `Formatter`, and format specifiers | [format](../spec/format.md) | [m14_format](../tests/m14_format/) |
 | `fs` | Files, directories, metadata, and `OpenOptions` | [io](../spec/io.md) | [s2_io](../tests/s2_io/), [m24_stdlib](../tests/m24_stdlib/) |
@@ -50,7 +50,7 @@ test it. A folder under `tests/` named `m` or `s` followed by a number is a mile
 | `list` | `List<T>`, `ListIntoIter`, `IterMut`, and the list's convenience methods | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
 | `map` | `Map<K, V>`, its iterators, entries, views, and construction | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
 | `marker` | The `Send` and `Sync` markers | [shared](../spec/shared.md) | [s2_shared](../tests/s2_shared/) |
-| `mem` | `swap`, `replace`, `take`, `drop`, and `ManuallyDrop` | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
+| `mem` | `swap`, `replace`, `take`, `drop`, `size_of`, `align_of`, and `ManuallyDrop` | [stdlib](../spec/stdlib.md) | [m24_stdlib](../tests/m24_stdlib/) |
 | `net` | `SocketAddr`, TCP and UDP sockets | [io](../spec/io.md) | [s2_io](../tests/s2_io/) |
 | `ops` | The operator interfaces and `Index` | [operators](../spec/operators.md) | [m19_operators](../tests/m19_operators/) |
 | `option` | `Option<T>` and `Result<T, E>` | [stdlib](../spec/stdlib.md), [errors](../spec/errors.md) | [m24_stdlib](../tests/m24_stdlib/) |

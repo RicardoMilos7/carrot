@@ -66,6 +66,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Builtin::BuildProfile => {
                 return Ok(Some(self.str_literal(carrot_tir::profile::name().as_bytes()).into()));
             }
+            Builtin::PackageVersion => {
+                return Ok(Some(self.str_literal(carrot_tir::package::version().as_bytes()).into()));
+            }
             Builtin::DebugAssertions => {
                 let on = self.debug_assertions;
                 return Ok(Some(self.cx.bool_type().const_int(u64::from(on), false).into()));

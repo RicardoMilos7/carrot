@@ -290,7 +290,9 @@ key returns `InvalidHandle`. You don't need these APIs for ordinary annotated ap
   does not bypass focus-stealing prevention. Wayland has no global window
   position or always-on-top role here. A modal child or its blocked parent cannot
   be minimized or enter fullscreen; raise the child instead of the blocked parent.
-- **Pointer and frame:** `set_cursor` keeps the chosen shape local to its window;
+- **Pointer and frame:** declare a shape on the element with `.cursor(icon)`, and
+  the runners show it while the pointer is there, in windows and in the browser.
+  `set_cursor` sets one for the whole window and keeps it local to that window;
   a shape the platform lacks is reported as an error. `set_decorations`
   requests the OS border and title bar; apps can still use their own content.
 - **Preferences:** `WindowState` is unchanged. For opt-in fullscreen persistence,
@@ -298,6 +300,26 @@ key returns `InvalidHandle`. You don't need these APIs for ordinary annotated ap
   `Desktop.restore_placement`. This reads both existing v1 records and new v2
   records. It uses safe on-screen placement when a saved monitor has gone away,
   never restores minimized state, and never saves anything automatically.
+
+### Give an element a pointer shape
+
+```carrot
+use radish.{CursorIcon, Input, Tree, column, text}
+
+fn main() {
+    let mut tree = Tree<i32>.new(240.0, 80.0)
+    tree.rebuild(column([
+        text<i32>("Open the guide").key("guide").on_press(1).cursor(CursorIcon.Pointer),
+        text<i32>("Version 2"),
+    ]))
+    let link = tree.nodes[tree.find_key("guide").unwrap()].bounds
+    let _ = tree.dispatch(Input.Move(link.x + 2.0, link.y + 2.0))
+    assert_eq(tree.cursor(), CursorIcon.Pointer)
+}
+```
+
+The nearest element that declares a shape wins, and a drag keeps the shape it
+began with. Where nothing declares one, the shape is the default arrow.
 
 ### App icon and custom frame
 
@@ -1821,6 +1843,140 @@ mapper. A previously requested close or quit takes priority.
 Values are inert strings. Radish neither reads nor classifies process
 arguments, interprets a URL or path, opens anything, nor installs OS
 associations. Validate meaning in the app before acting on a value.
+
+## Open files and links with other programs
+
+Use the system shell for what belongs to another program. These calls work on
+Windows, macOS and Linux, and return a `ShellError` you can show.
+
+| Call | What the user sees |
+| --- | --- |
+| `open_path(path)` | The file or folder opens in its usual program. |
+| `open_url(url)` | The browser, or the program registered for the scheme, opens the address. |
+| `reveal_path(path)` | The file manager opens with the item selected. |
+| `move_to_trash(path)` | The item goes to the Recycle Bin or the Trash. |
+
+They can take a moment, so run them as an effect:
+
+```carrot
+use radish.{App, Effect, Element, ShellError, button, column, move_to_trash, open_path, text}
+
+enum Msg : Clone {
+    Open,
+    Delete,
+    Done(Result<(), ShellError>),
+}
+
+struct Report {
+    path: String,
+    problem: String,
+}
+
+Report : App<Msg> {
+    fn view(&self): Element<Msg> {
+        column([
+            button("Open").on_press(Msg.Open),
+            button("Delete").on_press(Msg.Delete),
+            text<Msg>(self.problem.as_str()),
+        ])
+    }
+
+    fn update_effect(&mut self, message: Msg): Effect<Msg> {
+        let path = self.path.clone()
+        match message {
+            Msg.Open => Effect<Msg>.perform(|| Msg.Done(open_path(path.as_str()))),
+            Msg.Delete => Effect<Msg>.perform(|| Msg.Done(move_to_trash(path.as_str()))),
+            Msg.Done(result) => {
+                self.problem = match result {
+                    Result.Ok(_) => String.new(),
+                    Result.Err(reason) => "Could not do that: {reason}",
+                }
+                Effect<Msg>.none()
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut report = Report { path: "no-such-report.pdf".to_string(), problem: String.new() }
+    let _ = report.update_effect(Msg.Done(open_path("no-such-report.pdf")))
+    assert(!report.problem.is_empty())
+}
+```
+
+- Opening a program or a script **runs it**. Don't open a path that came from
+  someone else without asking.
+- `open_url` refuses `file:`, `data:` and script addresses. Any other scheme can
+  start the program that registered it, so check the scheme of an address you
+  took from a document.
+- `move_to_trash` doesn't ask first. On Windows, an item the Recycle Bin can't
+  hold brings up the system's own warning; answering no gives `Cancelled`.
+- Linux needs `xdg-open`, and selecting the item needs a file manager that
+  supports it. Otherwise its folder opens.
+
+## Keep one copy running
+
+`single_instance` lets the first copy of your app claim its identifier. A later
+copy passes its arguments to the first one and leaves:
+
+```carrot no-run
+use radish.{App, Effect, Element, ForwardedLaunch, InstanceRole, PrimaryInstance, RunOptions, run_with}
+use radish.{single_instance, text}
+
+enum Msg : Clone {
+    Launched(ForwardedLaunch),
+}
+
+struct Notes {
+    opened: List<String>,
+}
+
+Notes : App<Msg> {
+    fn view(&self): Element<Msg> {
+        text<Msg>("{self.opened.len()} files")
+    }
+
+    fn update_effect(&mut self, message: Msg): Effect<Msg> {
+        match message {
+            Msg.Launched(launch) => {
+                for name in launch.arguments.iter() {
+                    self.opened.push(Path.new(launch.directory.as_str()).join(name.as_str()).as_str().to_string())
+                }
+                Effect<Msg>.raise_window()
+            }
+        }
+    }
+}
+
+use std.env
+use std.path.Path
+
+fn listen(instance: PrimaryInstance): Effect<Msg> {
+    Effect<Msg>.stream("instance", instance.launches(|launch| Msg.Launched(launch)))
+}
+
+fn main(): Result<()> {
+    let mut arguments = env.args()
+    let _ = arguments.remove(0)
+    let instance = match single_instance("com.example.notes", arguments.as_slice())? {
+        InstanceRole.Forwarded => return Result.Ok(()),
+        InstanceRole.Primary(instance) => instance,
+    }
+    let options = RunOptions<Notes, Msg>.new("Notes").initial_effect(listen(instance))
+    let _ = run_with(Notes { opened: arguments }, options)?
+    Result.Ok(())
+}
+```
+
+- `launch.directory` is where the second copy was started; resolve its relative
+  paths from there.
+- `Effect.raise_window()` restores the window and brings it forward. Windows and
+  some Linux desktops may only flash it in the taskbar.
+- The claim is per user and ends with the process, even after a crash.
+- If the running copy doesn't answer within `timeout_ms`, you get
+  `InstanceError.NotResponding`. Decide whether to start anyway.
+- Passed arguments are only text from another process. Check them as you would a
+  command line.
 
 ## Experimental native window runner
 

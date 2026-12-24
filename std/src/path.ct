@@ -6,10 +6,11 @@
 // tested on any system. Every operation is lexical: only `exists` looks at the file system, and nothing here resolves
 // symbolic links or makes a path absolute.
 
-use cstring.CString
+use cstring.{CString, WideCString}
 use fmt.{Debug, Display, Formatter}
 use io.write_file
 use target.{Os, os}
+use unicode.eq_ignore_ascii_case
 
 // Every operation below reads the path's bytes by offset. The separators, the drive colon, and the dots it looks for
 // are ASCII, and no byte of a multi-byte UTF-8 character is ASCII, so a byte offset found next to one of them is always
@@ -35,10 +36,11 @@ struct Path : Clone, Eq {
     is_windows: bool,
 }
 
-// `access` is the POSIX name; the Windows C runtime spells it `_access`. Only the one for the target is called.
+// `access` is the POSIX name; the Windows C runtime spells its UTF-16 form `_waccess`. Only the one for the target is
+// called.
 c {
     priv fn access(path: CPtr<CChar>, mode: i32): i32
-    priv fn _access(path: CPtr<CChar>, mode: i32): i32
+    priv fn _waccess(path: CPtr<u16>, mode: i32): i32
 }
 
 priv fn is_sep(b: u8, windows: bool): bool {
@@ -282,6 +284,47 @@ Path {
         out
     }
 
+    /// Whether the path is `base` or lies under it, name by name: `/usr/lib` starts with `/usr`, and `/usrlib` does
+    /// not. `base` is read by this path's rules. Separators and `.` pieces do not matter, `..` is a name like any
+    /// other (use `normalize` first), and an absolute path never starts with a relative `base`. Names are compared
+    /// exactly, also under Windows rules, where only the drive letter ignores case. Every path starts with an empty
+    /// `base`.
+    ///
+    /// ```
+    /// assert(Path.unix("/usr/lib/x").starts_with("/usr/lib/"))
+    /// assert(!Path.unix("/usr/library").starts_with("/usr/lib"))
+    /// assert(Path.windows("C:\\data\\a.txt").starts_with("c:/data"))
+    /// ```
+    fn starts_with(&self, base: str): bool {
+        let w = self.is_windows
+        let text = self.text.as_str()
+        let mut base_at = prefix_len(base, w)
+        let mut at: usize = 0
+        if base_at > 0 {
+            at = prefix_len(text, w)
+            if !text[0..at].eq_ignore_ascii_case(base[0..base_at]) {
+                return false
+            }
+        }
+        let bare = base_at == base.len()
+        if bare {
+            return true
+        }
+        if at != prefix_len(text, w)
+            || is_rooted(text, at, w) != is_rooted(base, base_at, w)
+            || is_unc(text, w) != is_unc(base, w) {
+            return false
+        }
+        while let Option.Some((from, to)) = next_span(base, base_at, w) {
+            match next_span(text, at, w) {
+                Option.Some((start, end)) if text[start..end] == base[from..to] => { at = end }
+                _ => return false,
+            }
+            base_at = to
+        }
+        true
+    }
+
     /// The path with `other` added. An absolute `other` (or, on Windows, one with a drive) replaces the path; on
     /// Windows a rooted `other` such as `\x` keeps the drive. Nothing is added for an empty `other`, and no
     /// separator is added after an empty path, one that ends with a separator, or a bare drive.
@@ -496,11 +539,12 @@ Path {
     /// assert(!Path.unix("carrot-doc-no-such-file").exists())
     /// ```
     fn exists(&self): bool {
-        let text = CString.from(self.text.as_str())
         if os == Os.Windows {
-            let status = unsafe { _access(text.as_ptr(), 0) }
+            let text = WideCString.from(self.text.as_str())
+            let status = unsafe { _waccess(text.as_ptr(), 0) }
             status == 0
         } else {
+            let text = CString.from(self.text.as_str())
             let status = unsafe { access(text.as_ptr(), 0) }
             status == 0
         }
@@ -763,4 +807,30 @@ test "path windows" {
             "true",
             "ok",
         ]))?
+}
+
+test "starts_with compares whole names" {
+    let unix = |path: str, base: str|: bool { Path.unix(path).starts_with(base) }
+    assert(unix("/usr/lib", "/usr"))?
+    assert(unix("/usr/lib", "/usr/lib"))?
+    assert(unix("/usr//./lib/x", "/usr/lib/"))?
+    assert(unix("/usr", "/"))?
+    assert(unix("a/b", "./a"))?
+    assert(unix("a/b", ""))?
+    assert(!unix("/usrlib", "/usr"))?
+    assert(!unix("/usr", "/usr/lib"))?
+    assert(!unix("/a", "a"))?
+    assert(!unix("a", "/"))?
+    assert(!unix("/a/../b", "/b"))?
+    assert(!unix("/A", "/a"))?
+
+    let windows = |path: str, base: str|: bool { Path.windows(path).starts_with(base) }
+    assert(windows("C:\\a\\b", "c:/a"))?
+    assert(windows("C:\\a", "C:"))?
+    assert(windows("\\\\server\\share\\x", "\\\\server\\share"))?
+    assert(!windows("\\\\server\\share", "\\server"))?
+    assert(!windows("C:\\a", "\\a"))?
+    assert(!windows("C:a", "C:\\"))?
+    assert(!windows("D:\\a", "C:\\a"))?
+    assert(!windows("C:\\ab", "C:\\a"))?
 }

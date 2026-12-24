@@ -119,6 +119,7 @@ fn shape(path: &Path, mode: EntryMode, settings: &str, workspace: &package::Work
             "{:?}",
             (
                 &p.name,
+                &p.version,
                 &p.dir,
                 &p.deps,
                 &p.build_allow,

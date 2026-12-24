@@ -6,7 +6,7 @@ priv use json
 
 priv use app.App
 priv use driver.{Driver, DriverOptions, prepare_driver}
-priv use events.{Input, Key, Modifiers}
+priv use events.{Input, Key, Modifiers, PointerButton}
 priv use host_lifecycle.HostLifecycleEvent
 priv use layout_spacing.Insets
 priv use platform_access.{AccessAction, AccessNode, Role, access_action, available}
@@ -107,6 +107,10 @@ priv fn mobile_key(name: str): Key {
         "F22" => Key.F22,
         "F23" => Key.F23,
         "F24" => Key.F24,
+        "Shift" => Key.Shift,
+        "Control" => Key.Control,
+        "Alt" => Key.Alt,
+        "Meta" => Key.Meta,
         _ => {
             let mut chars = name.chars()
             let first = chars.next() orelse return Key.Other
@@ -566,7 +570,7 @@ where
             // That path synthesizes Drag and drives built-in sliders, whereas
             // dispatching Drag directly would route to the focused control.
             1 | 12 => Input.Move(x, y),
-            2 => if mobile_modifiers(a).shift { Input.ShiftDown(x, y) } else { Input.Down(x, y) }
+            2 => Input.press(PointerButton.Primary, x, y, mobile_modifiers(a)),
             3 => Input.Up(x, y),
             5 => Input.KeyDown(mobile_key(text.as_str()), mobile_modifiers(a)),
             6 => Input.KeyUp(mobile_key(text.as_str()), mobile_modifiers(a)),

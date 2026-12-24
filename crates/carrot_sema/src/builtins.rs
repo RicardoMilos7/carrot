@@ -89,6 +89,7 @@ pub(crate) fn builtin(name: &str) -> Option<Builtin> {
         "__xgetbv" => Builtin::Xgetbv,
         "__debug_assertions" => Builtin::DebugAssertions,
         "__build_profile" => Builtin::BuildProfile,
+        "__package_version" => Builtin::PackageVersion,
         "__alloc" => Builtin::RawAlloc,
         "__realloc" => Builtin::RawRealloc,
         "__dealloc" => Builtin::RawDealloc,
@@ -242,7 +243,11 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
     let os_code = || Ty::Int(IntTy::I32);
     let ret = match b {
         Builtin::Panic | Builtin::Unreachable | Builtin::ProcessExit => Ty::Never,
-        Builtin::TargetOs | Builtin::TargetArch | Builtin::TargetTriple | Builtin::BuildProfile => Ty::Str,
+        Builtin::TargetOs
+        | Builtin::TargetArch
+        | Builtin::TargetTriple
+        | Builtin::BuildProfile
+        | Builtin::PackageVersion => Ty::Str,
         Builtin::DebugAssertions => Ty::Bool,
         Builtin::AsciiPrefix | Builtin::JsonStringPrefix => Ty::Int(IntTy::Usize),
         Builtin::Sha256Blocks | Builtin::Crc32Blocks | Builtin::Crc32cBlocks => {
@@ -351,6 +356,7 @@ pub(crate) fn builtin_sig(b: Builtin, globals: &Globals) -> Signature {
         | Builtin::TargetTriple
         | Builtin::DebugAssertions
         | Builtin::BuildProfile
+        | Builtin::PackageVersion
         | Builtin::Entropy
         | Builtin::CurrentDir
         | Builtin::StdoutFlush

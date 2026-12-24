@@ -323,6 +323,8 @@ pub(crate) struct Sema<'t> {
     /// The functions of this round that are checked only when something uses them: the methods its impl blocks give
     /// the instances an earlier round made ([`Sema::add_impls_to_library_instances`]).
     pub(crate) on_demand_fns: tir::FxHashSet<usize>,
+    /// For each package, whether this round's code can name something of it ([`Sema::can_use_package`]).
+    pub(crate) usable_packages: Option<Vec<bool>>,
     /// Parallel to `frozen`: the library (its place in the chain) whose round checked the body, or [`NOT_FROZEN`].
     pub(crate) frozen_in: Vec<u32>,
     /// Parallel to the first `frozen.len()` functions: the body an earlier round checked, which later rounds reuse
@@ -530,6 +532,7 @@ impl<'t> Sema<'t> {
     /// already have been added.
     pub(crate) fn add_packages(&mut self, packages: &'t [crate::Package<'t>], range: std::ops::Range<usize>) {
         debug_assert_eq!(self.globals.packages.len(), range.start);
+        self.usable_packages = None;
         let globals = &mut self.globals;
         for package_id in range.clone() {
             let package = &packages[package_id];
@@ -647,6 +650,7 @@ impl<'t> Sema<'t> {
             bundled_consts: 0,
             library_program: None,
             on_demand_fns: Default::default(),
+            usable_packages: None,
             frozen_in: Vec::new(),
             frozen: Default::default(),
             frozen_closures: Vec::new(),

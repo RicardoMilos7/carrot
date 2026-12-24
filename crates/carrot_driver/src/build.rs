@@ -750,6 +750,7 @@ mod tests {
         write(&out_src.join("bindings.ct"), "const X: i32 = 1\n");
         let package_with = |modules: Vec<&str>| PackageFiles {
             name: "app".to_string(),
+            version: None,
             dir: Some(dir.path().to_path_buf()),
             modules: modules
                 .into_iter()
@@ -789,6 +790,7 @@ mod tests {
     fn package(name: &str, dir: Option<PathBuf>) -> PackageFiles {
         PackageFiles {
             name: name.to_string(),
+            version: None,
             dir,
             modules: Vec::new(),
             deps: Vec::new(),

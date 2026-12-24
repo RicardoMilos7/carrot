@@ -24,7 +24,7 @@ priv use window.{
 }
 
 priv use desktop_keys.shortcut_wire
-priv use events.{Input, Key, Modifiers}
+priv use events.{Input, Key, Modifiers, PointerButton}
 priv use pen.{PenContact, PenPhase, PenTool}
 priv use platform_access.AccessAction
 
@@ -283,6 +283,10 @@ priv fn key(code: KeyCode): Key {
         KeyCode.KeypadComma => Key.KeypadComma,
         KeyCode.KeypadEqual => Key.KeypadEqual,
         KeyCode.KeypadClear => Key.KeypadClear,
+        KeyCode.ShiftLeft | KeyCode.ShiftRight => Key.Shift,
+        KeyCode.ControlLeft | KeyCode.ControlRight => Key.Control,
+        KeyCode.AltLeft | KeyCode.AltRight => Key.Alt,
+        KeyCode.SuperLeft | KeyCode.SuperRight => Key.Meta,
         KeyCode.Minus => Key.Letter('-'),
         KeyCode.Equal => Key.Letter('='),
         KeyCode.BracketLeft => Key.Letter('['),
@@ -363,22 +367,26 @@ WindowInput {
             }
             WindowEvent.CursorLeft => Option.Some(DesktopAction.Input(Input.Move(-1.0, -1.0))),
             WindowEvent.MouseInput { button, state, modifiers } => {
-                if button == MouseButton.Right && state == KeyState.Pressed {
-                    return Option.Some(DesktopAction.Input(Input.ContextMenu(self.x, self.y)))
+                let pressed = match button {
+                    MouseButton.Left => PointerButton.Primary,
+                    MouseButton.Right => PointerButton.Secondary,
+                    MouseButton.Middle => PointerButton.Middle,
+                    MouseButton.Back => PointerButton.Back,
+                    MouseButton.Forward => PointerButton.Forward,
+                    MouseButton.Other(number) => PointerButton.Other(number),
                 }
-                if button != MouseButton.Left {
-                    return Option.None
+                let mods = Modifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    meta: modifiers.super_key,
                 }
-                if state == KeyState.Pressed {
-                    let input = if modifiers.shift {
-                        Input.ShiftDown(self.x, self.y)
-                    } else {
-                        Input.Down(self.x, self.y)
-                    }
-                    Option.Some(DesktopAction.Input(input))
+                let input = if state == KeyState.Pressed {
+                    Input.press(pressed, self.x, self.y, mods)
                 } else {
-                    Option.Some(DesktopAction.Input(Input.Up(self.x, self.y)))
+                    Input.lift(pressed, self.x, self.y, mods)
                 }
+                Option.Some(DesktopAction.Input(input))
             }
             WindowEvent.MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
@@ -706,6 +714,12 @@ priv fn selection<F: Fn(usize): Option<String>>(count: usize, copy_path: F): Fil
     }
 }
 
+// Bits 0 to 3 are Shift, Control, Alt and Meta; the rest are lock states.
+priv fn wire_modifiers(value: f64): Modifiers {
+    let bits = value as u32
+    Modifiers { shift: (bits & 1) != 0, ctrl: (bits & 2) != 0, alt: (bits & 4) != 0, meta: (bits & 8) != 0 }
+}
+
 priv fn decode(tag: u32, data: [f64; 8]): Option<DesktopAction> {
     let factor = if data[5] > 0.0 { data[5] } else { 1.0 }
     let x = data[1] / factor
@@ -770,13 +784,7 @@ priv fn decode(tag: u32, data: [f64; 8]): Option<DesktopAction> {
                 _ => BackendKind.Headless,
             }
             let code = key(decode_native_key(backend, data[2] as u32, data[3] as u32))
-            let bits = data[4] as u32
-            let mods = Modifiers {
-                shift: (bits & 1) != 0,
-                ctrl: (bits & 2) != 0,
-                alt: (bits & 4) != 0,
-                meta: (bits & 8) != 0,
-            }
+            let mods = wire_modifiers(data[4])
             if tag == 0x20007 && data[5] != 0.0 && (mods.ctrl || mods.alt || mods.meta) {
                 if let Key.Letter(_) = code {
                     return Option.None
@@ -788,14 +796,11 @@ priv fn decode(tag: u32, data: [f64; 8]): Option<DesktopAction> {
         0x303 => DesktopAction.Input(Input.Text(event_text())),
         0x400 => DesktopAction.Input(Input.Move(x, y)),
         0x401 | 0x402 => {
-            if data[3] == 3.0 && tag == 0x401 {
-                return Option.Some(DesktopAction.Input(Input.ContextMenu(x, y)))
-            }
-            if data[3] != 1.0 {
-                return Option.None
-            }
-            let input = if tag == 0x401 { Input.Down(x, y) } else { Input.Up(x, y) }
-            DesktopAction.Input(input)
+            let button = PointerButton.from_host(data[3] as i32)
+            let mods = wire_modifiers(data[4])
+            DesktopAction.Input(
+                if tag == 0x401 { Input.press(button, x, y, mods) } else { Input.lift(button, x, y, mods) },
+            )
         }
         0x403 => DesktopAction.Input(Input.Scroll(x, y, data[3] * 32.0, -data[4] * 32.0)),
         0x1000 => {
@@ -958,7 +963,14 @@ test "native input keeps fractional coordinates and scroll sign at high DPI" {
     } else {
         assert(false)?
     }
-    assert(decode(0x402, [3.0, 30.0, 100.0, 3.0, 0.0, 1.0, 0.0, 0.0]).is_none())?
+    let released = decode(0x402, [3.0, 30.0, 100.0, 3.0, 0.0, 1.0, 0.0, 0.0])
+    if let Option.Some(DesktopAction.Input(Input.PointerUp(button, rx, ry, mods))) = released {
+        assert_eq(button, PointerButton.Secondary)?
+        assert_eq((rx, ry), (30.0, 100.0))?
+        assert_eq(mods, Modifiers.none())?
+    } else {
+        assert(false)?
+    }
     // A held command letter does not repeat: 65 is Win32's A, 2 is Control.
     assert(decode(0x20007, [5.0, 1.0, 65.0, 30.0, 2.0, 1.0, 0.0, 0.0]).is_none())?
 }

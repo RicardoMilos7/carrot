@@ -35,6 +35,10 @@ fn main() {
 }
 ```
 
+Between frames, call `wait_events` instead of polling in a loop. It sleeps until
+the system has an event or your timeout passes, so an idle window uses almost no
+CPU. The wait is shorter while a gamepad is connected.
+
 `NativeEventLoop.create_window` uses `WindowConfig` logical sizes and exposes
 real `RawWindowHandle` / `RawDisplayHandle` values. Handles borrow the live owner;
 drop GPU surfaces before closing the window. The owner is main-thread-only and

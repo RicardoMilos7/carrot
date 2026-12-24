@@ -192,6 +192,7 @@ const WINDOWS: &[(i32, &str)] = &[
     (267, "NotADirectory"),        // ERROR_DIRECTORY
     (995, "Interrupted"),          // ERROR_OPERATION_ABORTED
     (997, "WouldBlock"),           // ERROR_IO_PENDING
+    (1113, "InvalidData"),         // ERROR_NO_UNICODE_TRANSLATION
     (1460, "TimedOut"),            // ERROR_TIMEOUT
     (10013, "PermissionDenied"),   // WSAEACCES
     (10048, "AddrInUse"),          // WSAEADDRINUSE

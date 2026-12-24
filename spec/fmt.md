@@ -137,6 +137,9 @@ stays broken, one element per line, even if it would fit on one line. This is th
 wants to read vertically; removing the trailing comma (or putting the closing bracket on the opening line) lets the
 formatter join it again. A list that breaks because it is too long gets the trailing comma (FM2).
 
+The `..base` of a struct literal is not an element: the grammar ends the literal there, so a wrapped literal has no comma
+after it (issue #2059). Tests: `fmt/struct_update`.
+
 ## FM9: `use` declarations
 
 A run of `use` declarations (adjacent, with no other item between them, blank lines allowed) of the same kind

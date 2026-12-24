@@ -58,6 +58,15 @@ export async function verify(){
  if(polite.children.length || document.querySelector('[aria-live="assertive"]')?.textContent) throw Error("announcement inserted markup or used wrong priority");
  const rect=canvas.getBoundingClientRect();
  canvas.dispatchEvent(new PointerEvent("pointerdown",{clientX:rect.left+3,clientY:rect.top+4,button:0,pointerId:1,bubbles:true}));
+ const mouse=(type,button,keys={})=>canvas.dispatchEvent(new MouseEvent(type,{clientX:rect.left+5,clientY:rect.top+6,button,cancelable:true,bubbles:true,...keys}));
+ const packets=run=>{const at=events.length;run();return JSON.stringify(events.slice(at).map(x=>x.slice(0,5)));};
+ const expectPackets=(run,wanted)=>{const got=packets(run);if(got!==JSON.stringify(wanted))throw Error("mouse packets "+got);};
+ // 26 and 27 are a press and a release, then x, y, the modifier bits and the button from 1.
+ expectPackets(()=>{mouse("mousedown",1);mouse("mouseup",1);},[[26,5,6,0,2],[27,5,6,0,2]]);
+ expectPackets(()=>mouse("mousedown",3,{ctrlKey:true}),[[26,5,6,2,4]]);
+ // A plain right press is the contextmenu event, and a modified one is not sent twice.
+ expectPackets(()=>{mouse("mousedown",2);mouse("contextmenu",2);},[[14,5,6,0,0]]);
+ expectPackets(()=>{mouse("mousedown",2,{ctrlKey:true});mouse("contextmenu",2,{ctrlKey:true});},[[26,5,6,2,3]]);
  const proxy=document.querySelector("[data-radish-ime]");
  if(document.activeElement!==proxy)throw Error("IME not focused");
  proxy.dispatchEvent(new InputEvent("beforeinput",{inputType:"insertText",data:"🥕",cancelable:true,bubbles:true}));

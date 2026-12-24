@@ -18,11 +18,12 @@ priv use gpu.{
     Texture,
 }
 priv use json
+priv use window.CursorIcon
 
 priv use announcements.{AnnouncementBackend, AnnouncementPriority}
 priv use app.{App, Program}
 priv use driver.Driver
-priv use events.{Input, Key, Modifiers}
+priv use events.{Input, Key, Modifiers, PointerButton}
 priv use javascript.{request_browser_bytes, request_browser_text}
 priv use platform_access.{AccessAction, AccessNode, Role, access_action}
 priv use render.Renderer
@@ -111,6 +112,34 @@ priv fn request_event_text(): Option<String> {
     }
 }
 
+// The CSS `cursor` value. The empty string restores the page's own cursor.
+priv fn css_cursor(icon: CursorIcon): str {
+    match icon {
+        CursorIcon.Default => "",
+        CursorIcon.Pointer => "pointer",
+        CursorIcon.Text => "text",
+        CursorIcon.Crosshair => "crosshair",
+        CursorIcon.Move => "move",
+        CursorIcon.NotAllowed => "not-allowed",
+        CursorIcon.Wait => "wait",
+        CursorIcon.Progress => "progress",
+        CursorIcon.Grab => "grab",
+        CursorIcon.Grabbing => "grabbing",
+        CursorIcon.ResizeN => "n-resize",
+        CursorIcon.ResizeS => "s-resize",
+        CursorIcon.ResizeE => "e-resize",
+        CursorIcon.ResizeW => "w-resize",
+        CursorIcon.ResizeNE => "ne-resize",
+        CursorIcon.ResizeNW => "nw-resize",
+        CursorIcon.ResizeSE => "se-resize",
+        CursorIcon.ResizeSW => "sw-resize",
+        CursorIcon.ResizeNS => "ns-resize",
+        CursorIcon.ResizeEW => "ew-resize",
+        CursorIcon.ZoomIn => "zoom-in",
+        CursorIcon.ZoomOut => "zoom-out",
+    }
+}
+
 priv fn browser_key(name: str): Key {
     match name {
         "Tab" => Key.Tab,
@@ -158,6 +187,10 @@ priv fn browser_key(name: str): Key {
         "F22" => Key.F22,
         "F23" => Key.F23,
         "F24" => Key.F24,
+        "Shift" => Key.Shift,
+        "Control" => Key.Control,
+        "Alt" => Key.Alt,
+        "Meta" => Key.Meta,
         _ => {
             let mut chars = name.chars()
             let first = chars.next() orelse return Key.Other
@@ -181,7 +214,7 @@ priv fn browser_input(kind: i32, x: f64, y: f64, a: i32, b: i32): Option<Input> 
     Option.Some(
         match kind {
             1 => Input.Move(x, y),
-            2 => if browser_modifiers(a).shift { Input.ShiftDown(x, y) } else { Input.Down(x, y) }
+            2 => Input.press(PointerButton.Primary, x, y, browser_modifiers(a)),
             3 => Input.Up(x, y),
             4 => Input.Scroll(x, y, a as f64 / 1000.0, b as f64 / 1000.0),
             5 => Input.KeyDown(
@@ -200,6 +233,8 @@ priv fn browser_input(kind: i32, x: f64, y: f64, a: i32, b: i32): Option<Input> 
             12 => Input.Drag(x, y),
             13 => Input.DoubleClick(x, y),
             14 => Input.ContextMenu(x, y),
+            26 => Input.press(PointerButton.from_host(b), x, y, browser_modifiers(a)),
+            27 => Input.lift(PointerButton.from_host(b), x, y, browser_modifiers(a)),
             _ => return Option.None,
         },
     )
@@ -340,6 +375,7 @@ priv struct BrowserRunner<A: App<M>, M: Clone> {
     dirty: bool,
     page_visible: bool,
     first_frame: bool,
+    cursor: CursorIcon,
     closed: bool,
     pixels: List<u8>,
 }
@@ -558,6 +594,13 @@ where
         }
         let mut announcements = BrowserAnnouncements {}
         let _ = self.driver.program.deliver_announcements(&mut announcements)
+        let icon = self.driver.program.tree.cursor()
+        if self.cursor != icon {
+            self.cursor = icon
+            if let Result.Ok(mut reply) = request_browser_text("radish.cursor", css_cursor(icon)) {
+                let _ = reply.poll_bytes()
+            }
+        }
         // A static screen is still affected by a lost device. Check at
         // low frequency instead of copying a host packet on every idle RAF.
         self.gpu_health_ms += ms
@@ -657,6 +700,7 @@ fn mount_browser<A: App<M>, M: Clone>(model: A, width: f64, height: f64, scale: 
         dirty: true,
         page_visible: true,
         first_frame: true,
+        cursor: CursorIcon.Default,
         closed: false,
         pixels: List<u8>.new(),
     }

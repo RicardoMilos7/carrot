@@ -16,6 +16,7 @@ export function createInput(document, send, access, label) {
     editor.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;padding:0;border:0;font-size:16px;opacity:0;pointer-events:none;resize:none";
     editor.hidden = true;
     let canvas, surfaceController, pointer;
+    let menuSent = false;
     let editing = false;
     let composing = false;
     let compositionCommit = null;
@@ -109,6 +110,9 @@ export function createInput(document, send, access, label) {
     });
     on(win, "blur", () => send(9));
 
+    // The native numbering: 1 primary, 2 middle, 3 secondary, 4 back, 5 forward.
+    const hostButton = event => event.button + 1;
+
     function geometry(event) {
         const rect = canvas.getBoundingClientRect();
         return [event.clientX - rect.left, event.clientY - rect.top];
@@ -126,7 +130,11 @@ export function createInput(document, send, access, label) {
         for (const [type, kind] of [["pointerenter", 10], ["pointerleave", 11], ["dblclick", 13], ["contextmenu", 14]]) {
             canvasOn(type, e => {
                 if (kind === 13 && e.shiftKey) return;
-                if (kind === 14) e.preventDefault();
+                if (kind === 14) {
+                    e.preventDefault();
+                    // The press already carried its modifiers.
+                    if (menuSent) { menuSent = false; return; }
+                }
                 send(kind, ...geometry(e));
             });
         }
@@ -134,6 +142,19 @@ export function createInput(document, send, access, label) {
             if (pointer !== undefined && pointer !== e.pointerId) return;
             send(pointer === e.pointerId && pointer !== undefined ? 12 : 1, ...geometry(e));
         });
+        // Keep the browser's middle-button scrolling out of an app's gesture.
+        // Mouse events, because a second button of one mouse has no pointerdown.
+        canvasOn("mousedown", e => {
+            menuSent = false;
+            if (!e.button) return;
+            if (e.button === 1) e.preventDefault();
+            const bits = modBits(e);
+            // An unmodified secondary press is the contextmenu event.
+            if (e.button === 2 && !bits) return;
+            menuSent = e.button === 2;
+            send(26, ...geometry(e), bits, hostButton(e));
+        });
+        canvasOn("mouseup", e => { if (e.button) send(27, ...geometry(e), modBits(e), hostButton(e)); });
         canvasOn("pointerdown", e => {
             if ((e.button ?? 0) !== 0 || (pointer !== undefined && pointer !== e.pointerId)) return;
             pointer = e.pointerId;

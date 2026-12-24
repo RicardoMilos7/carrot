@@ -2,9 +2,9 @@
 priv use std.sync.Shared
 
 priv use data_list.VirtualList
-priv use events.{Input, Key}
+priv use events.{EventHandler, Input, Key, Modifiers}
 priv use render_style.Style
-priv use tree.{Element, Kind, Semantic, text}
+priv use tree.{Element, Kind, Rect, Semantic, text}
 
 /// A globally unique key, a readable label and whether the node can request children.
 struct TreeEntry {
@@ -41,6 +41,36 @@ priv struct Item {
     loaded: bool,
     pending: bool,
     position: Option<usize>,
+}
+
+// Where a row's context menu opens: at the click, or below the row for the
+// Menu key and Shift+F10.
+priv fn menu_position(input: &Input, bounds: Rect): Option<(f64, f64)> {
+    match *input {
+        Input.ContextMenu(x, y) => Option.Some((x, y)),
+        Input.KeyDown(key, mods) => {
+            let shift = Modifiers { shift: true, ctrl: false, alt: false, meta: false }
+            if (key == Key.ContextMenu && mods == Modifiers.none()) || (key == Key.F10 && mods == shift) {
+                Option.Some((bounds.x, bounds.y + bounds.height))
+            } else {
+                Option.None
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn open_menu<M>(
+    menu: &Option<Shared<Fn(str, f64, f64): Option<M>>>,
+    key: str,
+    input: &Input,
+    bounds: Rect,
+): Option<M> {
+    if let Option.Some(open) = *menu {
+        let (x, y) = menu_position(input, bounds) orelse return Option.None
+        return open.get()(key, x, y)
+    }
+    Option.None
 }
 
 /// Virtual tree with on-demand children and persistent selection by key. No data fetch happens during rendering.
@@ -316,6 +346,7 @@ TreeView {
         width: f64,
         route: &Shared<Fn(TreeEvent): M>,
         focus_selection: bool,
+        menu: &Option<Shared<Fn(str, f64, f64): Option<M>>>,
     ): Element<M> {
         let source = self.visible[position]
         let item = &self.items[source]
@@ -346,49 +377,96 @@ TreeView {
         let events = (*route).clone()
         let record = key.to_string()
         let previous = self.selected
-        Element<M>.group(Kind.Row, parts).key(key).on_event(|input: Input|: Option<M> {
-                let send = events.get()
-                match input {
-                    Input.DoubleClick(_, _) => Option.Some(send(TreeEvent.Toggle(record.clone()))),
-                    Input.KeyDown(key, _) => match key {
-                        Key.Up
-                            | Key.Down
-                            | Key.Left
-                            | Key.Right
-                            | Key.PageUp
-                            | Key.PageDown
-                            | Key.Home
-                            | Key.End
-                            | Key.Enter
-                            | Key.Space => {
-                            let action = if selected {
-                                TreeEvent.Navigate(key)
-                            } else {
-                                TreeEvent.NavigateFrom(record.clone(), previous, key)
-                            }
-                            Option.Some(send(action))
+        let opens = (*menu).clone()
+        let handler: Fn(Input, Rect): Option<M> = |input: Input, bounds: Rect|: Option<M> {
+            let send = events.get()
+            let opened = open_menu(&opens, record.as_str(), &input, bounds)
+            if opened.is_some() {
+                return opened
+            }
+            match input {
+                Input.DoubleClick(_, _) => Option.Some(send(TreeEvent.Toggle(record.clone()))),
+                Input.KeyDown(key, _) => match key {
+                    Key.Up
+                        | Key.Down
+                        | Key.Left
+                        | Key.Right
+                        | Key.PageUp
+                        | Key.PageDown
+                        | Key.Home
+                        | Key.End
+                        | Key.Enter
+                        | Key.Space => {
+                        let action = if selected {
+                            TreeEvent.Navigate(key)
+                        } else {
+                            TreeEvent.NavigateFrom(record.clone(), previous, key)
                         }
-                        _ => Option.None,
+                        Option.Some(send(action))
                     }
                     _ => Option.None,
                 }
-            })
+                _ => Option.None,
+            }
+        }
+        let mut out = Element<M>.group(Kind.Row, parts).key(key)
+        out.event_handler = Option.Some(EventHandler.Bounds(handler))
+        out
     }
 
     /// Build just the displayed rows; the application supplies the enclosing message constructor.
     fn view<M>(&self, width: f64, wrap: Fn(TreeEvent): M): Element<M> {
-        self.view_with_selection_focus(width, wrap, true)
+        self.view_with_selection_focus(width, wrap, true, Option.None)
+    }
+
+    /// Like `view`, and report a request for a row's context menu: a right
+    /// click, the Menu key, or Shift+F10. `menu` gets the row's key and the
+    /// window position to open at, ready for `context_menu`. Return None to
+    /// ignore the row. The selection does not change by itself; update it with
+    /// `TreeEvent.Select` if the menu acts on the selected row.
+    ///
+    /// ```
+    /// # use radish.{Input, Tree, TreeEntry, TreeEvent, TreeView}
+    /// enum Msg: Clone { Folders(TreeEvent), Menu(String, f64, f64) }
+    /// let mut folders = TreeView.new(100.0)
+    /// assert(folders.push(TreeEntry.new("docs", "Documents")))
+    /// let mut tree = Tree<Msg>.new(200.0, 100.0)
+    /// tree.rebuild(folders.view_with_menu(200.0, |e| Msg.Folders(e), |key, x, y| {
+    ///     Option.Some(Msg.Menu(key.to_string(), x, y))
+    /// }))
+    /// match tree.dispatch(Input.ContextMenu(40.0, 10.0)).unwrap() {
+    ///     Msg.Menu(key, x, y) => { assert(key.as_str() == "docs" && x == 40.0 && y == 10.0) }
+    ///     Msg.Folders(_) => panic("not a menu"),
+    /// }
+    /// ```
+    fn view_with_menu<M>(
+        &self,
+        width: f64,
+        wrap: Fn(TreeEvent): M,
+        menu: Fn(str, f64, f64): Option<M>,
+    ): Element<M> {
+        self.view_with_selection_focus(width, wrap, true, Option.Some(Shared.new(menu)))
     }
 
     // TreeFind manages focus on explicit actions at its retained viewport
     // instead of granting autofocus to a selected row on every mount.
-    priv fn view_with_selection_focus<M>(&self, width: f64, wrap: Fn(TreeEvent): M, focus_selection: bool): Element<M> {
+    priv fn view_with_selection_focus<M>(
+        &self,
+        width: f64,
+        wrap: Fn(TreeEvent): M,
+        focus_selection: bool,
+        menu: Option<Shared<Fn(str, f64, f64): Option<M>>>,
+    ): Element<M> {
         let route = Shared.new(wrap)
         let wheel = route.clone()
-        let mut view = self.viewport.view(width, |i: usize| self.build_row(i, width, &route, focus_selection), |dy| {
-            let send = wheel.get()
-            send(TreeEvent.Scroll(dy))
-        })
+        let mut view = self.viewport.view(
+            width,
+            |i: usize| self.build_row(i, width, &route, focus_selection, &menu),
+            |dy| {
+                let send = wheel.get()
+                send(TreeEvent.Scroll(dy))
+            },
+        )
         view.kind = Kind.TreeView
         view
     }

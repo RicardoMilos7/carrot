@@ -5,7 +5,7 @@ priv use std.mem
 priv use std.time.Instant
 
 priv use gpu.{AdapterInfo, Backend, Device, FrameStatus, Surface, Texture}
-priv use window.WindowError
+priv use window.{CursorIcon, WindowError}
 
 priv use app.{App, Program}
 priv use assets.Assets
@@ -186,6 +186,7 @@ struct Presenter {
     priv next_attempt_ms: u64,
     priv pacing: SurfacePacing,
     priv delay_ms: u64,
+    priv cursor: CursorIcon,
     gpu_attempts: usize,
     fallback_reason: Option<String>,
 }
@@ -208,6 +209,7 @@ Presenter {
             next_attempt_ms: 0,
             pacing: SurfacePacing.new(),
             delay_ms: 1000,
+            cursor: CursorIcon.Default,
             gpu_attempts: 0,
             fallback_reason: Option.None,
         }
@@ -216,6 +218,15 @@ Presenter {
     /// The native host stays alive until after the GPU surface has dropped.
     fn desktop(&self): &Desktop {
         &self.host
+    }
+
+    // Only a change reaches the window: an app without declared shapes keeps
+    // the one it set itself. A host that refuses a shape is not asked again.
+    priv fn show_cursor(&mut self, icon: CursorIcon) {
+        if self.cursor != icon {
+            self.cursor = icon
+            let _ = self.host.set_cursor(icon)
+        }
     }
 
     /// Query the current device, without opening another one. None before
@@ -799,6 +810,10 @@ where
             self.program.tree.set_desktop_scale(metrics.scale)
             self.program.tree.resize(metrics.logical_width(), metrics.logical_height())
             changed = true
+        }
+        self.output.show_cursor(self.program.tree.cursor())
+        if self.program.take_raise_request() {
+            self.output.host.bring_forward()
         }
         let m = self.metrics
         if changed {

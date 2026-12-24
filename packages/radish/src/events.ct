@@ -87,12 +87,35 @@ enum Key : Copy, Clone, Eq, Debug {
     KeypadComma,
     KeypadEqual,
     KeypadClear,
+    /// Either Shift key. `Modifiers` in the same event says what is held.
+    Shift,
+    /// Either Control key.
+    Control,
+    /// Either Alt key, Option on macOS.
+    Alt,
+    /// Either Windows, Command or Super key.
+    Meta,
 }
 
 Key {
     /// A locale-independent desktop caption such as F5, Esc or Num 1.
     fn label(&self): String {
         desktop_key_label(*self)
+    }
+
+    /// Whether this is Shift, Control, Alt or Meta. These keys report their own
+    /// presses, but cannot be a shortcut and do not interrupt a chord.
+    ///
+    /// ```
+    /// use radish.Key
+    /// assert(Key.Control.is_modifier())
+    /// assert(!Key.Enter.is_modifier())
+    /// ```
+    fn is_modifier(&self): bool {
+        match *self {
+            Key.Shift | Key.Control | Key.Alt | Key.Meta => true,
+            _ => false,
+        }
     }
 }
 
@@ -119,6 +142,36 @@ Modifiers {
     /// An unmodified input event.
     fn none(): Modifiers {
         Modifiers { shift: false, ctrl: false, alt: false, meta: false }
+    }
+}
+
+/// A mouse button. `Primary` is the left one unless the user swapped them.
+///
+/// ```
+/// use radish.PointerButton
+/// assert(PointerButton.Middle != PointerButton.Primary)
+/// ```
+enum PointerButton : Copy, Clone, Eq, Debug {
+    Primary,
+    Secondary,
+    Middle,
+    Back,
+    Forward,
+    /// Any further button, by the number its host gives it.
+    Other(u16),
+}
+
+PointerButton {
+    // The numbering of the native bridge and the browser host.
+    fn from_host(number: i32): PointerButton {
+        match number {
+            1 => PointerButton.Primary,
+            2 => PointerButton.Middle,
+            3 => PointerButton.Secondary,
+            4 => PointerButton.Back,
+            5 => PointerButton.Forward,
+            other => PointerButton.Other(other as u16),
+        }
     }
 }
 
@@ -166,11 +219,63 @@ enum Input : Clone, Debug {
     /// A pen contact. An element that returns a message for its start keeps the
     /// whole stroke. Otherwise the same contact arrives as Down, Move and Up.
     Pen(PenContact),
+    /// A mouse press that `Down`, `ShiftDown` and `ContextMenu` do not
+    /// describe: the middle, back, forward or another button, or any button
+    /// with Control, Alt or Meta held. An unhandled primary press continues as
+    /// ShiftDown or Down, so a widget still works while Control is held, and an
+    /// unhandled secondary press continues as ContextMenu.
+    PointerDown(PointerButton, f64, f64, Modifiers),
+    /// The release of a button other than the primary one, which sends `Up`. It
+    /// goes to the element that handled the press, or to the one under the
+    /// pointer when none did.
+    PointerUp(PointerButton, f64, f64, Modifiers),
 }
 
 priv use tree.{Element, Rect}
 
 Input {
+    /// The input a host sends for a mouse press: `Down`, `ShiftDown` or
+    /// `ContextMenu` when they say it all, and `PointerDown` otherwise.
+    ///
+    /// ```
+    /// use radish.{Input, Modifiers, PointerButton}
+    /// let mut control = Modifiers.none()
+    /// if let Input.Down(x, _) = Input.press(PointerButton.Primary, 4.0, 5.0, control) {
+    ///     assert_eq(x, 4.0)
+    /// } else { panic("an unmodified press is Down") }
+    /// control.ctrl = true
+    /// if let Input.PointerDown(button, _, _, mods) = Input.press(PointerButton.Primary, 4.0, 5.0, control) {
+    ///     assert(button == PointerButton.Primary && mods.ctrl)
+    /// } else { panic("Control is kept") }
+    /// ```
+    fn press(button: PointerButton, x: f64, y: f64, mods: Modifiers): Input {
+        if !mods.ctrl && !mods.alt && !mods.meta {
+            if button == PointerButton.Primary {
+                return if mods.shift { Input.ShiftDown(x, y) } else { Input.Down(x, y) }
+            }
+            if button == PointerButton.Secondary && !mods.shift {
+                return Input.ContextMenu(x, y)
+            }
+        }
+        Input.PointerDown(button, x, y, mods)
+    }
+
+    /// The input a host sends for a mouse release: `Up` for the primary button.
+    ///
+    /// ```
+    /// use radish.{Input, Modifiers, PointerButton}
+    /// if let Input.PointerUp(button, _, _, _) = Input.lift(PointerButton.Middle, 1.0, 2.0, Modifiers.none()) {
+    ///     assert_eq(button, PointerButton.Middle)
+    /// } else { panic("the middle button has its own release") }
+    /// ```
+    fn lift(button: PointerButton, x: f64, y: f64, mods: Modifiers): Input {
+        if button == PointerButton.Primary {
+            Input.Up(x, y)
+        } else {
+            Input.PointerUp(button, x, y, mods)
+        }
+    }
+
     /// Convert window pointer positions to an element's local logical space.
     /// Scroll deltas and non-pointer signals are unchanged; capture may yield
     /// positions outside the local rectangle. Bounds already include layout,
@@ -193,6 +298,8 @@ Input {
             Input.Drag(x, y) => Input.Drag(x - bounds.x, y - bounds.y),
             Input.DoubleClick(x, y) => Input.DoubleClick(x - bounds.x, y - bounds.y),
             Input.ContextMenu(x, y) => Input.ContextMenu(x - bounds.x, y - bounds.y),
+            Input.PointerDown(button, x, y, mods) => Input.PointerDown(button, x - bounds.x, y - bounds.y, mods),
+            Input.PointerUp(button, x, y, mods) => Input.PointerUp(button, x - bounds.x, y - bounds.y, mods),
             Input.Pen(contact) => {
                 let mut moved = contact
                 moved.x -= bounds.x
@@ -332,6 +439,9 @@ struct Pointer : Copy, Clone, Debug {
     priv custom: bool,
     bar_hover: Option<(usize, Axis)>,
     bar_grab: Option<(usize, Axis, f64)>,
+    // The button other than the primary one whose press an element handled,
+    // and that element.
+    priv held: Option<(PointerButton, usize)>,
 }
 
 Pointer {
@@ -352,6 +462,7 @@ Pointer {
             custom: false,
             bar_hover: Option.None,
             bar_grab: Option.None,
+            held: Option.None,
         }
     }
 
@@ -1017,7 +1128,12 @@ Tree<M> {
             self.dirty = true
             // Resolve the pointer against what was actually visible before
             // requesting focus: focus alone reveals an editor's old caret.
-            if let Input.ShiftDown(_, _) = *event {
+            let shifted = match *event {
+                Input.ShiftDown(_, _) => true,
+                Input.PointerDown(_, _, _, mods) => mods.shift,
+                _ => false,
+            }
+            if shifted {
                 self.pointer.shift_selection = self.nodes[i].focused && !self.nodes[i].editing.is_empty()
             }
             let press = if self.pointer.shift_selection { Input.ShiftDown(x, y) } else { Input.Down(x, y) }
@@ -1035,6 +1151,20 @@ Tree<M> {
                 }
                 current = self.nodes[current].parent
             }
+            // The most specific form first, then the ones a widget that does
+            // not care about modifiers understands.
+            if let Input.PointerDown(_, _, _, _) = *event {
+                let message = self.route(i, event)
+                if message.is_some() {
+                    return message
+                }
+            }
+            if shifted {
+                let message = self.route(i, &Input.ShiftDown(x, y))
+                if message.is_some() {
+                    return message
+                }
+            }
             let message = self.route(i, &Input.Down(x, y))
             if message.is_some() {
                 return message
@@ -1046,6 +1176,36 @@ Tree<M> {
             self.blur_focus()
         }
         Option.None
+    }
+
+    // Buttons other than the primary one never capture the pointer, move the
+    // focus or activate a control.
+    priv fn handle_button_down(&mut self, button: PointerButton, x: f64, y: f64, event: &Input): Option<M> {
+        self.pointer.held = Option.None
+        let hit = self.hit_test(x, y) orelse return Option.None
+        let message = self.route(hit, event)
+        if message.is_some() {
+            self.pointer.held = Option.Some((button, self.nodes[hit].id))
+        }
+        message
+    }
+
+    priv fn handle_button_up(&mut self, button: PointerButton, x: f64, y: f64, event: &Input): Option<M> {
+        let held = self.pointer.held
+        if let Option.Some((pressed, id)) = held {
+            if pressed == button {
+                self.pointer.held = Option.None
+                // A removed or covered owner gives up the release.
+                let index = self.index_of(id) orelse return Option.None
+                let modal = self.modal()
+                if index < modal || index >= self.nodes[modal].end || !self.enabled_at(index) {
+                    return Option.None
+                }
+                return self.route(index, event)
+            }
+        }
+        let hit = self.hit_test(x, y) orelse return Option.None
+        self.route(hit, event)
     }
 
     priv fn wheel_boundary(&self, index: usize): bool {
@@ -1484,7 +1644,7 @@ Tree<M> where M: Clone {
     fn dispatch(&mut self, input: Input): Option<M> {
         match input.clone() {
             Input.Move(x, y) => self.handle_move(x, y, &input),
-            Input.Down(x, y) | Input.ShiftDown(x, y) => {
+            Input.Down(x, y) | Input.ShiftDown(x, y) | Input.PointerDown(PointerButton.Primary, x, y, _) => {
                 if !self.nodes.is_empty() {
                     let modal = self.modal()
                     if self.nodes[modal].modal_surface() && !self.nodes[modal].clip.contains(x, y) {
@@ -1507,6 +1667,15 @@ Tree<M> where M: Clone {
                 }
                 Option.None
             }
+            Input.PointerDown(button, x, y, _) => {
+                let message = self.handle_button_down(button, x, y, &input)
+                if message.is_none() && button == PointerButton.Secondary {
+                    return self.dispatch(Input.ContextMenu(x, y))
+                }
+                message
+            }
+            Input.PointerUp(PointerButton.Primary, x, y, _) => self.dispatch(Input.Up(x, y)),
+            Input.PointerUp(button, x, y, _) => self.handle_button_up(button, x, y, &input),
             Input.KeyDown(key, mods) => self.handle_key(key, mods, &input),
             Input.SetNumber(_) => Option.None,
             Input.Pen(contact) => self.handle_pen(contact),
@@ -1521,6 +1690,7 @@ Tree<M> where M: Clone {
                 let modal = self.modal()
                 let message: Option<M> = if self.nodes.is_empty() { Option.None } else { self.retire_transient(modal) }
                 self.release()
+                self.pointer.held = Option.None
                 self.set_bar_hover(Option.None)
                 self.hover(Option.None)
                 self.blur_focus()

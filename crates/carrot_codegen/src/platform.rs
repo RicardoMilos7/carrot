@@ -461,7 +461,7 @@ pub(crate) fn abort<'ctx>(cx: &'ctx Context, module: &Module<'ctx>, windows: boo
 /// The system constants of one platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SysLayout {
-    /// The offset of `d_name` in a `struct dirent`. Windows has no `dirent`; its listing reads `WIN32_FIND_DATAA`.
+    /// The offset of `d_name` in a `struct dirent`. Windows has no `dirent`; its listing reads `WIN32_FIND_DATAW`.
     pub dirent_name_offset: u64,
     /// The offset of `d_type` in a `struct dirent`, the entry's kind as the listing reports it (issue #1127).
     pub dirent_type_offset: u64,
@@ -500,7 +500,7 @@ impl SysLayout {
     /// The layout of the platform named by the triple's parts.
     pub(crate) fn new(windows: bool, darwin: bool, aarch64: bool) -> SysLayout {
         if windows {
-            // `_stat64` and `WIN32_FIND_DATAA` are the same on x86-64 and arm64.
+            // `_stat64` and `WIN32_FIND_DATAW` are the same on x86-64 and arm64.
             SysLayout {
                 dirent_name_offset: 0,
                 dirent_type_offset: 0,

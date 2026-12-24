@@ -128,19 +128,36 @@ impl<'t> Sema<'t> {
             of.iter().map(|&i| self.tpl.impls[i].clone()).collect()
         };
         // Only its own package can have made an instance with a package-private argument. An impl block of another one
-        // is code the program has there when it calls it, as on any instance of a library.
+        // is code the program has there when it calls it, as on any instance of a library. So is a block of a package
+        // the checked one does not depend on: nothing here can call it, and its archive would hold code that needs the
+        // native libraries of a package the program may not use (issue #2057).
         let owner = self
             .globals
             .private_adt_key(&ty)
             .map(|(is_enum, id)| if is_enum { self.globals.enum_pkg[id] } else { self.globals.struct_pkg[id] });
         for imp in &impls {
             let before = self.fn_items.len();
-            let on_demand = owner.is_some_and(|owner| owner != self.globals.package_of(imp.module));
+            let package = self.globals.package_of(imp.module);
+            let on_demand = owner.is_some_and(|owner| owner != package) || !self.can_use_package(package);
             self.apply_impl(imp, args.clone(), &ty, on_demand, diags);
             if on_demand {
                 self.on_demand_fns.extend((before..self.fn_items.len()).filter(|&i| !self.fn_items[i].symbolic));
             }
         }
+    }
+
+    /// Whether the code this round checks can name something of `package`: the library of a library round, the library
+    /// being built, or else a root package, is it or depends on it.
+    fn can_use_package(&mut self, package: usize) -> bool {
+        let usable = self.usable_packages.get_or_insert_with(|| {
+            // A library round checks the package it added last.
+            let checked = if self.library { Some(self.globals.packages.len() - 1) } else { self.built_library };
+            let own = |(i, p): (usize, &crate::globals::PackageInfo)| {
+                p.name == "std" || checked.map_or(p.is_root, |checked| checked == i)
+            };
+            self.globals.packages_reached_from(self.globals.packages.iter().enumerate().map(own).collect())
+        });
+        usable[package]
     }
 
     /// Gives the instance `ty` of a generic type with the arguments `args` the methods of one impl block, when the

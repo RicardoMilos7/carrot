@@ -190,6 +190,26 @@ fn the_arguments_of_an_impl_meet_the_bounds_and_the_arity() {
     assert_eq!(with("Pair<T, T> {}"), ["E0007"]);
 }
 
+/// A bound that names another parameter (`A: App<M>`) waits until that parameter is known: a call that has inferred
+/// `A` alone must not judge `Program<Model, M>` (issue #2063).
+#[test]
+fn a_bound_with_an_open_parameter_is_not_decided_yet() {
+    let app = "interface App<M> { fn view(&self): M }\n\
+               struct Model {}\n\
+               Model: App<i32> { fn view(&self): i32 { 1 } }\n\
+               struct Program<A: App<M>, M> { model: A, seen: M }\n\
+               struct Options<A, M> { width: i32, on: FnBox<A, M> }\n\
+               struct FnBox<A, M> { a: A, m: M }\n\
+               Options<A, M> where A: App<M> {\n\
+                 fn start(self, model: A): Program<A, M> { let seen = model.view()\n Program<A, M> { model, seen } }\n\
+               }\n\
+               fn run<A: App<M>, M>(model: A, options: Options<A, M>): Program<A, M> { options.start(model) }\n";
+    let go = "fn go(o: Options<Model, i32>): i32 { let p = run(Model {}, o)\n p.seen }";
+    assert_eq!(with(&format!("{app}{go}")), Vec::<String>::new());
+    // Once it is known, the bound is checked as before.
+    assert_eq!(with(&format!("{app}fn wrong(p: Program<Model, bool>) {{}}")), ["E0141"]);
+}
+
 #[test]
 fn two_impls_of_one_interface_cannot_share_an_instance() {
     let overlap = "Pair<i32, B>: Describe { fn describe(self): i32 { 1 } }\n\

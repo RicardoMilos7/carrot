@@ -178,8 +178,8 @@ Every public item and public method, in source order. Names are shown as `carrot
 | `stroke.Stroke.dash_offset` | `fn dash_offset(self, offset: f64): Stroke` | Sets the distance into the dash pattern where drawing starts. |
 | `stroke.Stroke.is_dashed` | `fn is_dashed(&self): bool` | Whether the stroke has a non-empty dash pattern. |
 | `svg.parse_path_data` | `fn parse_path_data(data: str): Result<Path, GraphicsError>` | Parses SVG path data (`d` attribute syntax): `M/m`, `L/l`, `H/h`, `V/v`, `C/c`, `S/s`, `Q/q`, `T/t`, `A/a`, `Z/z`. |
-| `svg.render_svg` | `fn render_svg(text: str): Result<Image, GraphicsError>` | Parses and renders an SVG document to an RGBA image, using its `width`/`height` or `viewBox` size. |
-| `svg.render_svg_with_size` | `fn render_svg_with_size(text: str, width: u32, height: u32): Result<Image, GraphicsError>` | Parses and renders an SVG document into an image of exactly `width` by `height` pixels. |
+| `svg.render_svg` | `fn render_svg(text: str, color: Rgba = Rgba.rgb(0, 0, 0)): Result<Image, GraphicsError>` | Parses and renders an SVG document to an RGBA image, using its `width`/`height` or `viewBox` size. `color` is the starting value of `currentColor`. |
+| `svg.render_svg_with_size` | `fn render_svg_with_size(text: str, width: u32, height: u32, color: Rgba = Rgba.rgb(0, 0, 0)): Result<Image, GraphicsError>` | Parses and renders an SVG document into an image of exactly `width` by `height` pixels. |
 
 ## Verification
 

@@ -1,0 +1,671 @@
+// BLAKE3 (the BLAKE3 paper, section 2) in pure Carrot: hashing, keyed hashing, and key derivation, with any output
+// length. The input is cut into chunks of 1024 bytes, each hashed as a chain of 64-byte blocks, and the chunks'
+// chaining values are joined in a binary tree. The stack holds one value for each complete subtree on the left.
+
+use errors.CryptoError
+
+priv const CHUNK_LEN: usize = 1024
+priv const BLOCK_LEN: usize = 64
+
+priv const CHUNK_START: u32 = 1
+priv const CHUNK_END: u32 = 2
+priv const PARENT: u32 = 4
+priv const ROOT: u32 = 8
+priv const KEYED_HASH: u32 = 16
+priv const DERIVE_KEY_CONTEXT: u32 = 32
+priv const DERIVE_KEY_MATERIAL: u32 = 64
+
+priv static BLAKE3_IV: [u32; 8] = [
+    0x6a09e667,
+    0xbb67ae85,
+    0x3c6ef372,
+    0xa54ff53a,
+    0x510e527f,
+    0x9b05688c,
+    0x1f83d9ab,
+    0x5be0cd19,
+]
+
+priv fn g(a: u32, b: u32, c: u32, d: u32, x: u32, y: u32): (u32, u32, u32, u32) {
+    let a1 = a.wrapping_add(b).wrapping_add(x)
+    let d1 = (d ^ a1).rotate_right(16)
+    let c1 = c.wrapping_add(d1)
+    let b1 = (b ^ c1).rotate_right(12)
+    let a2 = a1.wrapping_add(b1).wrapping_add(y)
+    let d2 = (d1 ^ a2).rotate_right(8)
+    let c2 = c1.wrapping_add(d2)
+    let b2 = (b1 ^ c2).rotate_right(7)
+    (a2, b2, c2, d2)
+}
+
+// One input to the compression function. The last one of the tree is kept uncompressed until its role is known: a
+// chaining value for its parent, or the root, which gives the output.
+priv struct Node : Copy, Clone {
+    cv: [u32; 8],
+    block: [u32; 16],
+    counter: u64,
+    len: u32,
+    flags: u32,
+}
+
+Node {
+    // The whole 16-word state: the first eight words are the chaining value.
+    fn compress(&self): [u32; 16] {
+        // The message words by name, and the rounds written out: no index is computed or checked in between.
+        let m0 = self.block[0]
+        let m1 = self.block[1]
+        let m2 = self.block[2]
+        let m3 = self.block[3]
+        let m4 = self.block[4]
+        let m5 = self.block[5]
+        let m6 = self.block[6]
+        let m7 = self.block[7]
+        let m8 = self.block[8]
+        let m9 = self.block[9]
+        let m10 = self.block[10]
+        let m11 = self.block[11]
+        let m12 = self.block[12]
+        let m13 = self.block[13]
+        let m14 = self.block[14]
+        let m15 = self.block[15]
+        let v0 = self.cv[0]
+        let v1 = self.cv[1]
+        let v2 = self.cv[2]
+        let v3 = self.cv[3]
+        let v4 = self.cv[4]
+        let v5 = self.cv[5]
+        let v6 = self.cv[6]
+        let v7 = self.cv[7]
+        let v8: u32 = 0x6a09e667
+        let v9: u32 = 0xbb67ae85
+        let v10: u32 = 0x3c6ef372
+        let v11: u32 = 0xa54ff53a
+        let v12 = (self.counter & 0xffffffff) as u32
+        let v13 = (self.counter >> 32) as u32
+        let v14 = self.len
+        let v15 = self.flags
+        // Round 1.
+        let (v0, v4, v8, v12) = g(v0, v4, v8, v12, m0, m1)
+        let (v1, v5, v9, v13) = g(v1, v5, v9, v13, m2, m3)
+        let (v2, v6, v10, v14) = g(v2, v6, v10, v14, m4, m5)
+        let (v3, v7, v11, v15) = g(v3, v7, v11, v15, m6, m7)
+        let (v0, v5, v10, v15) = g(v0, v5, v10, v15, m8, m9)
+        let (v1, v6, v11, v12) = g(v1, v6, v11, v12, m10, m11)
+        let (v2, v7, v8, v13) = g(v2, v7, v8, v13, m12, m13)
+        let (v3, v4, v9, v14) = g(v3, v4, v9, v14, m14, m15)
+        // Round 2.
+        let (v0, v4, v8, v12) = g(v0, v4, v8, v12, m2, m6)
+        let (v1, v5, v9, v13) = g(v1, v5, v9, v13, m3, m10)
+        let (v2, v6, v10, v14) = g(v2, v6, v10, v14, m7, m0)
+        let (v3, v7, v11, v15) = g(v3, v7, v11, v15, m4, m13)
+        let (v0, v5, v10, v15) = g(v0, v5, v10, v15, m1, m11)
+        let (v1, v6, v11, v12) = g(v1, v6, v11, v12, m12, m5)
+        let (v2, v7, v8, v13) = g(v2, v7, v8, v13, m9, m14)
+        let (v3, v4, v9, v14) = g(v3, v4, v9, v14, m15, m8)
+        // Round 3.
+        let (v0, v4, v8, v12) = g(v0, v4, v8, v12, m3, m4)
+        let (v1, v5, v9, v13) = g(v1, v5, v9, v13, m10, m12)
+        let (v2, v6, v10, v14) = g(v2, v6, v10, v14, m13, m2)
+        let (v3, v7, v11, v15) = g(v3, v7, v11, v15, m7, m14)
+        let (v0, v5, v10, v15) = g(v0, v5, v10, v15, m6, m5)
+        let (v1, v6, v11, v12) = g(v1, v6, v11, v12, m9, m0)
+        let (v2, v7, v8, v13) = g(v2, v7, v8, v13, m11, m15)
+        let (v3, v4, v9, v14) = g(v3, v4, v9, v14, m8, m1)
+        // Round 4.
+        let (v0, v4, v8, v12) = g(v0, v4, v8, v12, m10, m7)
+        let (v1, v5, v9, v13) = g(v1, v5, v9, v13, m12, m9)
+        let (v2, v6, v10, v14) = g(v2, v6, v10, v14, m14, m3)
+        let (v3, v7, v11, v15) = g(v3, v7, v11, v15, m13, m15)
+        let (v0, v5, v10, v15) = g(v0, v5, v10, v15, m4, m0)
+        let (v1, v6, v11, v12) = g(v1, v6, v11, v12, m11, m2)
+        let (v2, v7, v8, v13) = g(v2, v7, v8, v13, m5, m8)
+        let (v3, v4, v9, v14) = g(v3, v4, v9, v14, m1, m6)
+        // Round 5.
+        let (v0, v4, v8, v12) = g(v0, v4, v8, v12, m12, m13)
+        let (v1, v5, v9, v13) = g(v1, v5, v9, v13, m9, m11)
+        let (v2, v6, v10, v14) = g(v2, v6, v10, v14, m15, m10)
+        let (v3, v7, v11, v15) = g(v3, v7, v11, v15, m14, m8)
+        let (v0, v5, v10, v15) = g(v0, v5, v10, v15, m7, m2)
+        let (v1, v6, v11, v12) = g(v1, v6, v11, v12, m5, m3)
+        let (v2, v7, v8, v13) = g(v2, v7, v8, v13, m0, m1)
+        let (v3, v4, v9, v14) = g(v3, v4, v9, v14, m6, m4)
+        // Round 6.
+        let (v0, v4, v8, v12) = g(v0, v4, v8, v12, m9, m14)
+        let (v1, v5, v9, v13) = g(v1, v5, v9, v13, m11, m5)
+        let (v2, v6, v10, v14) = g(v2, v6, v10, v14, m8, m12)
+        let (v3, v7, v11, v15) = g(v3, v7, v11, v15, m15, m1)
+        let (v0, v5, v10, v15) = g(v0, v5, v10, v15, m13, m3)
+        let (v1, v6, v11, v12) = g(v1, v6, v11, v12, m0, m10)
+        let (v2, v7, v8, v13) = g(v2, v7, v8, v13, m2, m6)
+        let (v3, v4, v9, v14) = g(v3, v4, v9, v14, m4, m7)
+        // Round 7.
+        let (v0, v4, v8, v12) = g(v0, v4, v8, v12, m11, m15)
+        let (v1, v5, v9, v13) = g(v1, v5, v9, v13, m5, m0)
+        let (v2, v6, v10, v14) = g(v2, v6, v10, v14, m1, m9)
+        let (v3, v7, v11, v15) = g(v3, v7, v11, v15, m8, m6)
+        let (v0, v5, v10, v15) = g(v0, v5, v10, v15, m14, m10)
+        let (v1, v6, v11, v12) = g(v1, v6, v11, v12, m2, m12)
+        let (v2, v7, v8, v13) = g(v2, v7, v8, v13, m3, m4)
+        let (v3, v4, v9, v14) = g(v3, v4, v9, v14, m7, m13)
+        [
+            v0 ^ v8,
+            v1 ^ v9,
+            v2 ^ v10,
+            v3 ^ v11,
+            v4 ^ v12,
+            v5 ^ v13,
+            v6 ^ v14,
+            v7 ^ v15,
+            v8 ^ self.cv[0],
+            v9 ^ self.cv[1],
+            v10 ^ self.cv[2],
+            v11 ^ self.cv[3],
+            v12 ^ self.cv[4],
+            v13 ^ self.cv[5],
+            v14 ^ self.cv[6],
+            v15 ^ self.cv[7],
+        ]
+    }
+
+    fn chaining_value(&self): [u32; 8] {
+        let s = self.compress()
+        [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]
+    }
+}
+
+// The 16 little-endian words of the 64 bytes of `data` that start at `at`.
+priv fn block_words(data: [u8], at: usize): [u32; 16] {
+    let bytes = data[at..at + BLOCK_LEN]
+    let mut words: [u32; 16] = [0; 16]
+    for i in 0..16 as usize {
+        let low = (bytes[i * 4] as u32) | ((bytes[i * 4 + 1] as u32) << 8)
+        let high = (bytes[i * 4 + 2] as u32) | ((bytes[i * 4 + 3] as u32) << 8)
+        words[i] = low | (high << 16)
+    }
+    words
+}
+
+/// An incremental BLAKE3 hasher. `finish` reads the digest without ending the hash, so more input may follow it.
+///
+/// ```
+/// # use crypto.{Blake3, blake3}
+/// let mut hasher = Blake3.new()
+/// hasher.update("a".as_bytes())
+/// hasher.update("bc".as_bytes())
+/// assert_eq(hasher.finish(), blake3("abc".as_bytes()))
+/// ```
+struct Blake3 {
+    priv key: [u32; 8],
+    priv flags: u32,
+    // The chunk being read: its chaining value, the block not compressed yet, and how much it has taken.
+    priv cv: [u32; 8],
+    priv block: [u8; 64],
+    priv block_len: usize,
+    priv chunk_len: usize,
+    priv chunks: u64,
+    // The chaining values of the complete subtrees on the left, one for each bit set in `chunks`.
+    priv stack: List<[u32; 8]>,
+}
+
+Blake3 {
+    /// A hasher with no key.
+    ///
+    /// ```
+    /// # use crypto.Blake3
+    /// assert(Blake3.new().finish().to_hex().starts_with("af1349b9f5f9a1a6"))
+    /// ```
+    fn new(): Blake3 {
+        Blake3.start(BLAKE3_IV, 0)
+    }
+
+    /// A hasher keyed with `key`, which must be 32 bytes. A keyed BLAKE3 is a MAC.
+    ///
+    /// ```
+    /// # use crypto.Blake3
+    /// let key: [u8; 32] = [7; 32]
+    /// let mut mac = Blake3.keyed(key[0..32]).unwrap()
+    /// mac.update("message".as_bytes())
+    /// assert_eq(mac.finish().len(), 32)
+    /// assert(Blake3.keyed("short".as_bytes()).is_err())
+    /// ```
+    fn keyed(key: [u8]): Result<Blake3, CryptoError> {
+        if key.len() != 32 {
+            return Result.Err(CryptoError.InvalidKeyLength { expected: 32, got: key.len() })
+        }
+        let mut padded: [u8; 64] = [0; 64]
+        for i in 0..32 as usize {
+            padded[i] = key[i]
+        }
+        let w = block_words(padded[0..64], 0)
+        Result.Ok(Blake3.start([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]], KEYED_HASH))
+    }
+
+    /// A hasher that derives a key from the key material given to `update`. `context` names the one purpose of the
+    /// key; it should be a constant of the program, such as `"example.com 2026-12-24 session tokens v1"`.
+    ///
+    /// ```
+    /// # use crypto.{Blake3, blake3_derive_key}
+    /// let mut kdf = Blake3.derive_key("example.com session v1")
+    /// kdf.update("secret".as_bytes())
+    /// assert_eq(kdf.finish_xof(16), blake3_derive_key("example.com session v1", "secret".as_bytes(), 16))
+    /// ```
+    fn derive_key(context: str): Blake3 {
+        let mut hasher = Blake3.start(BLAKE3_IV, DERIVE_KEY_CONTEXT)
+        hasher.update(context.as_bytes())
+        let s = hasher.root().compress()
+        Blake3.start([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]], DERIVE_KEY_MATERIAL)
+    }
+
+    priv fn start(key: [u32; 8], flags: u32): Blake3 {
+        Blake3 {
+            key,
+            flags,
+            cv: key,
+            block: [0; 64],
+            block_len: 0,
+            chunk_len: 0,
+            chunks: 0,
+            stack: List<[u32; 8]>.new(),
+        }
+    }
+
+    /// Hashes more input.
+    ///
+    /// ```
+    /// # use crypto.{Blake3, blake3}
+    /// let mut hasher = Blake3.new()
+    /// for part in ["one ", "two"] {
+    ///     hasher.update(part.as_bytes())
+    /// }
+    /// assert_eq(hasher.finish(), blake3("one two".as_bytes()))
+    /// ```
+    fn update(&mut self, data: [u8]) {
+        let mut pos: usize = 0
+        while pos < data.len() {
+            // A full block or chunk waits for more input, because the last one is compressed with other flags.
+            if self.block_len == BLOCK_LEN {
+                if self.chunk_len == CHUNK_LEN {
+                    self.end_chunk()
+                } else {
+                    let words = block_words(self.block[0..64], 0)
+                    self.push_block(words)
+                    self.block_len = 0
+                }
+            }
+            // Whole blocks inside a chunk are read where they are.
+            while self.block_len == 0 && self.chunk_len + BLOCK_LEN < CHUNK_LEN && data.len() - pos > BLOCK_LEN {
+                self.push_block(block_words(data, pos))
+                self.chunk_len = self.chunk_len + BLOCK_LEN
+                pos = pos + BLOCK_LEN
+            }
+            let take = (BLOCK_LEN - self.block_len).min(data.len() - pos)
+            for i in 0..take {
+                self.block[self.block_len + i] = data[pos + i]
+            }
+            self.block_len = self.block_len + take
+            self.chunk_len = self.chunk_len + take
+            pos = pos + take
+        }
+    }
+
+    // Compresses a block that is not the last of its chunk. The first one of a chunk is the one that starts at the key.
+    priv fn push_block(&mut self, block: [u32; 16]) {
+        let node = Node {
+            cv: self.cv,
+            block,
+            counter: self.chunks,
+            len: BLOCK_LEN as u32,
+            flags: self.flags | self.start_flag(),
+        }
+        self.cv = node.chaining_value()
+    }
+
+    // `CHUNK_START` while the waiting block is the chunk's first.
+    priv fn start_flag(&self): u32 {
+        if self.chunk_len <= BLOCK_LEN && self.chunk_len == self.block_len {
+            CHUNK_START
+        } else {
+            0
+        }
+    }
+
+    // The last block of the current chunk.
+    priv fn chunk_node(&self): Node {
+        let mut padded = self.block
+        for i in self.block_len..BLOCK_LEN {
+            padded[i] = 0
+        }
+        Node {
+            cv: self.cv,
+            block: block_words(padded[0..64], 0),
+            counter: self.chunks,
+            len: self.block_len as u32,
+            flags: self.flags | self.start_flag() | CHUNK_END,
+        }
+    }
+
+    priv fn parent_node(&self, left: [u32; 8], right: [u32; 8]): Node {
+        let mut block: [u32; 16] = [0; 16]
+        for i in 0..8 as usize {
+            block[i] = left[i]
+            block[i + 8] = right[i]
+        }
+        Node { cv: self.key, block, counter: 0, len: BLOCK_LEN as u32, flags: self.flags | PARENT }
+    }
+
+    // Joins the finished chunk with every subtree it completes: one for each zero bit at the end of the new count.
+    priv fn end_chunk(&mut self) {
+        let mut cv = self.chunk_node().chaining_value()
+        self.chunks = self.chunks + 1
+        let mut count = self.chunks
+        while count & 1 == 0 {
+            let left = self.stack.pop().unwrap()
+            cv = self.parent_node(left, cv).chaining_value()
+            count = count >> 1
+        }
+        self.stack.push(cv)
+        self.cv = self.key
+        self.block_len = 0
+        self.chunk_len = 0
+    }
+
+    priv fn root(&self): Node {
+        let mut node = self.chunk_node()
+        let mut i = self.stack.len()
+        while i > 0 {
+            i = i - 1
+            node = self.parent_node(self.stack[i], node.chaining_value())
+        }
+        node.flags = node.flags | ROOT
+        node
+    }
+
+    /// The 32-byte digest of the input so far.
+    ///
+    /// ```
+    /// # use crypto.Blake3
+    /// assert_eq(Blake3.new().finish().len(), 32)
+    /// ```
+    fn finish(&self): List<u8> {
+        self.finish_xof(32)
+    }
+
+    /// The first `out_len` bytes of the output, which has no fixed length: a longer one starts with a shorter one.
+    ///
+    /// ```
+    /// # use crypto.Blake3
+    /// let hasher = Blake3.new()
+    /// let long = hasher.finish_xof(100)
+    /// assert_eq(long.len(), 100)
+    /// assert_eq(long.to_hex()[0..64], hasher.finish().to_hex().as_str())
+    /// ```
+    fn finish_xof(&self, out_len: usize): List<u8> {
+        let mut node = self.root()
+        node.counter = 0
+        let mut out = List<u8>.with_capacity(out_len)
+        while out.len() < out_len {
+            for word in node.compress() {
+                for shift in [0, 8, 16, 24] {
+                    if out.len() < out_len {
+                        out.push(((word >> shift) & 0xff) as u8)
+                    }
+                }
+            }
+            node.counter = node.counter + 1
+        }
+        out
+    }
+}
+
+/// The 32-byte BLAKE3 digest of `data`.
+///
+/// ```
+/// # use crypto.{blake3}
+/// assert_eq(
+///     blake3("abc".as_bytes()).to_hex().as_str(),
+///     "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+/// )
+/// ```
+fn blake3(data: [u8]): List<u8> {
+    blake3_xof(data, 32)
+}
+
+/// The first `out_len` bytes of the BLAKE3 output for `data`.
+///
+/// ```
+/// # use crypto.blake3_xof
+/// assert_eq(blake3_xof("abc".as_bytes(), 64).len(), 64)
+/// ```
+fn blake3_xof(data: [u8], out_len: usize): List<u8> {
+    let mut hasher = Blake3.new()
+    hasher.update(data)
+    hasher.finish_xof(out_len)
+}
+
+/// The 32-byte BLAKE3 MAC of `data` under a 32-byte `key`. Compare two of them with `constant_time_eq`.
+///
+/// ```
+/// # use crypto.blake3_keyed
+/// let key: [u8; 32] = [1; 32]
+/// assert_eq(blake3_keyed(key[0..32], "message".as_bytes()).unwrap().len(), 32)
+/// ```
+fn blake3_keyed(key: [u8], data: [u8]): Result<List<u8>, CryptoError> {
+    let mut hasher = Blake3.keyed(key)?
+    hasher.update(data)
+    Result.Ok(hasher.finish())
+}
+
+/// A key of `out_len` bytes for the purpose `context` names, derived from `material`. The material must already be a
+/// strong secret: this is not a password hash.
+///
+/// ```
+/// # use crypto.blake3_derive_key
+/// let a = blake3_derive_key("example.com cookies v1", "secret".as_bytes(), 32)
+/// let b = blake3_derive_key("example.com tokens v1", "secret".as_bytes(), 32)
+/// assert_ne(a, b)
+/// ```
+fn blake3_derive_key(context: str, material: [u8], out_len: usize): List<u8> {
+    let mut hasher = Blake3.derive_key(context)
+    hasher.update(material)
+    hasher.finish_xof(out_len)
+}
+
+// Digest, MAC, and derived key of the official test vectors' inputs (the byte at `i` is `i % 251`), made with the
+// reference implementation (the `blake3` package of PyPI). The lengths are around block, chunk, and subtree edges.
+priv fn input(len: usize): List<u8> {
+    let mut out = List<u8>.with_capacity(len)
+    for i in 0..len {
+        out.push((i % 251) as u8)
+    }
+    out
+}
+
+priv const VECTOR_KEY: str = "whats the Elvish word for friend"
+priv const VECTOR_CONTEXT: str = "BLAKE3 2019-12-27 16:29:52 test vectors context"
+
+test "the reference implementation's hashes, MACs, and derived keys" {
+    let cases: [(usize, str, str, str); 23] = [
+        (
+            0,
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26",
+            "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d",
+        ),
+        (
+            1,
+            "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+            "6d7878dfff2f485635d39013278ae14f1454b8c0a3a2d34bc1ab38228a80c95b",
+            "b3e2e340a117a499c6cf2398a19ee0d29cca2bb7404c73063382693bf66cb06c",
+        ),
+        (
+            63,
+            "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b",
+            "bb1eb5d4afa793c1ebdd9fb08def6c36d10096986ae0cfe148cd101170ce37ae",
+            "b6451e30b953c206e34644c6803724e9d2725e0893039cfc49584f991f451af3",
+        ),
+        (
+            64,
+            "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98",
+            "ba8ced36f327700d213f120b1a207a3b8c04330528586f414d09f2f7d9ccb7e6",
+            "a5c4a7053fa86b64746d4bb688d06ad1f02a18fce9afd3e818fefaa7126bf73e",
+        ),
+        (
+            65,
+            "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee",
+            "c0a4edefa2d2accb9277c371ac12fcdbb52988a86edc54f0716e1591b4326e72",
+            "51fd05c3c1cfbc8ed67d139ad76f5cf8236cd2acd26627a30c104dfd9d3ff8a8",
+        ),
+        (
+            127,
+            "d81293fda863f008c09e92fc382a81f5a0b4a1251cba1634016a0f86a6bd640d",
+            "c64200ae7dfaf35577ac5a9521c47863fb71514a3bcad18819218b818de85818",
+            "c91c090ceee3a3ac81902da31838012625bbcd73fcb92e7d7e56f78deba4f0c3",
+        ),
+        (
+            128,
+            "f17e570564b26578c33bb7f44643f539624b05df1a76c81f30acd548c44b45ef",
+            "b04fe15577457267ff3b6f3c947d93be581e7e3a4b018679125eaf86f6a628ec",
+            "81720f34452f58a0120a58b6b4608384b5c51d11f39ce97161a0c0e442ca0225",
+        ),
+        (
+            129,
+            "683aaae9f3c5ba37eaaf072aed0f9e30bac0865137bae68b1fde4ca2aebdcb12",
+            "d4a64dae6cdccbac1e5287f54f17c5f985105457c1a2ec1878ebd4b57e20d38f",
+            "938d2d4435be30eafdbb2b7031f7857c98b04881227391dc40db3c7b21f41fc1",
+        ),
+        (
+            1023,
+            "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11",
+            "c951ecdf03288d0fcc96ee3413563d8a6d3589547f2c2fb36d9786470f1b9d6e",
+            "74a16c1c3d44368a86e1ca6df64be6a2f64cce8f09220787450722d85725dea5",
+        ),
+        (
+            1024,
+            "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+            "75c46f6f3d9eb4f55ecaaee480db732e6c2105546f1e675003687c31719c7ba4",
+            "7356cd7720d5b66b6d0697eb3177d9f8d73a4a5c5e968896eb6a689684302706",
+        ),
+        (
+            1025,
+            "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+            "357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69",
+            "effaa245f065fbf82ac186839a249707c3bddf6d3fdda22d1b95a3c970379bcb",
+        ),
+        (
+            2048,
+            "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+            "879cf1fa2ea0e79126cb1063617a05b6ad9d0b696d0d757cf053439f60a99dd1",
+            "7b2945cb4fef70885cc5d78a87bf6f6207dd901ff239201351ffac04e1088a23",
+        ),
+        (
+            2049,
+            "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+            "9f29700902f7c86e514ddc4df1e3049f258b2472b6dd5267f61bf13983b78dd5",
+            "2ea477c5515cc3dd606512ee72bb3e0e758cfae7232826f35fb98ca1bcbdf273",
+        ),
+        (
+            3072,
+            "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2",
+            "044a0e7b172a312dc02a4c9a818c036ffa2776368d7f528268d2e6b5df191770",
+            "050df97f8c2ead654d9bb3ab8c9178edcd902a32f8495949feadcc1e0480c46b",
+        ),
+        (
+            3073,
+            "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3",
+            "68dede9bef00ba89e43f31a6825f4cf433389fedae75c04ee9f0cf16a427c95a",
+            "72613c9ec9ff7e40f8f5c173784c532ad852e827dba2bf85b2ab4b76f7079081",
+        ),
+        (
+            4096,
+            "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969",
+            "befc660aea2f1718884cd8deb9902811d332f4fc4a38cf7c7300d597a081bfc0",
+            "1e0d7f3db8c414c97c6307cbda6cd27ac3b030949da8e23be1a1a924ad2f25b9",
+        ),
+        (
+            5120,
+            "9cadc15fed8b5d854562b26a9536d9707cadeda9b143978f319ab34230535833",
+            "2c493e48e9b9bf31e0553a22b23503c0a3388f035cece68eb438d22fa1943e20",
+            "7a7acac8a02adcf3038d74cdd1d34527de8a0fcc0ee3399d1262397ce5817f60",
+        ),
+        (
+            6144,
+            "3e2e5b74e048f3add6d21faab3f83aa44d3b2278afb83b80b3c35164ebeca205",
+            "3d6b6d21281d0ade5b2b016ae4034c5dec10ca7e475f90f76eac7138e9bc8f1d",
+            "2a95beae63ddce523762355cf4b9c1d8f131465780a391286a5d01abb5683a15",
+        ),
+        (
+            8192,
+            "aae792484c8efe4f19e2ca7d371d8c467ffb10748d8a5a1ae579948f718a2a63",
+            "dc9637c8845a770b4cbf76b8daec0eebf7dc2eac11498517f08d44c8fc00d58a",
+            "ad01d7ae4ad059b0d33baa3c01319dcf8088094d0359e5fd45d6aeaa8b2d0c3d",
+        ),
+        (
+            8193,
+            "bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b",
+            "954a2a75420c8d6547e3ba5b98d963e6fa6491addc8c023189cc519821b4a1f5",
+            "af1e0346e389b17c23200270a64aa4e1ead98c61695d917de7d5b00491c9b0f1",
+        ),
+        (
+            16384,
+            "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4",
+            "9e9fc4eb7cf081ea7c47d1807790ed211bfec56aa25bb7037784c13c4b707b0d",
+            "160e18b5878cd0df1c3af85eb25a0db5344d43a6fbd7a8ef4ed98d0714c3f7e1",
+        ),
+        (
+            31744,
+            "62b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47",
+            "efa53b389ab67c593dba624d898d0f7353ab99e4ac9d42302ee64cbf9939a419",
+            "39772aef80e0ebe60596361e45b061e8f417429d529171b6764468c22928e28e",
+        ),
+        (
+            102400,
+            "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085",
+            "1c35d1a5811083fd7119f5d5d1ba027b4d01c0c6c49fb6ff2cf75393ea5db4a7",
+            "4652cff7a3f385a6103b5c260fc1593e13c778dbe608efb092fe7ee69df6e9c6",
+        ),
+    ]
+    for (len, hash, mac, derived) in cases {
+        let data = input(len)
+        assert_eq(blake3(data.as_slice()).to_hex().as_str(), hash)?
+        assert_eq(blake3_keyed(VECTOR_KEY.as_bytes(), data.as_slice()).unwrap().to_hex().as_str(), mac)?
+        assert_eq(blake3_derive_key(VECTOR_CONTEXT, data.as_slice(), 32).to_hex().as_str(), derived)?
+    }
+}
+
+test "a longer output continues the digest" {
+    let long = blake3_xof(input(1025).as_slice(), 131)
+    assert_eq(
+        long.to_hex().as_str(),
+        "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444f4c4a22b4b399155358a994e52bf255de60035742ec71bd08ac275a1b51cc6bfe332b0ef84b409108cda080e6269ed4b3e2c3f7d722aa4cdc98d16deb554e5627be8f955c98e1d5f9565a9194cad0c4285f93700062d9595adb992ae68ff12800ab67a",
+    )?
+    assert_eq(blake3_xof(input(1025).as_slice(), 0).len(), 0)?
+}
+
+test "an incremental BLAKE3 equals the one-shot digest wherever the input is cut" {
+    let data = input(5000)
+    let whole = blake3(data.as_slice())
+    let cuts: [usize; 12] = [0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 4096, 4999, 5000]
+    for cut in cuts {
+        let mut h = Blake3.new()
+        h.update(data[0..cut])
+        let _ = h.finish()
+        h.update(data[cut..5000])
+        assert_eq(h.finish(), whole)?
+    }
+    let steps: [usize; 5] = [1, 7, 64, 100, 1000]
+    for step in steps {
+        let mut h = Blake3.new()
+        let mut at: usize = 0
+        while at < 5000 {
+            let end = (at + step).min(5000)
+            h.update(data[at..end])
+            at = end
+        }
+        assert_eq(h.finish(), whole)?
+    }
+}
+
+test "a BLAKE3 key is 32 bytes" {
+    assert(blake3_keyed(input(31).as_slice(), "".as_bytes()).is_err())?
+    assert(blake3_keyed(input(33).as_slice(), "".as_bytes()).is_err())?
+}

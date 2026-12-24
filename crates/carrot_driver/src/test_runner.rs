@@ -1985,6 +1985,7 @@ mod tests {
     fn package(name: &str, dir: Option<&str>) -> PackageFiles {
         PackageFiles {
             name: name.to_string(),
+            version: None,
             dir: dir.map(PathBuf::from),
             modules: Vec::new(),
             deps: Vec::new(),

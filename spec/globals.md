@@ -31,6 +31,15 @@ whose fields are plain, `Option`, `Result`, and ranges of plain types. A `String
 an `Arena`, a closure, an `any`, or any type with a `Drop` implementation is E0303, because the program would have
 to drop it at exit, and GL5 says statics are never dropped.
 
+An **immutable** `static` may also hold the scalar atomics of `std` (issue #2056): `AtomicBool`, `AtomicI32`, `AtomicU32`,
+`AtomicI64`, `AtomicU64`, `AtomicIsize`, and `AtomicUsize`, alone or in a tuple, an array, or a struct with no `Drop`
+implementation, next to plain fields. The value each starts with is computed at compile time, as any static's is, and the
+cell that holds it is made before `main` runs and lasts as long as the process. A leak check does not report it. Making an
+atomic is the only operation on one that compile-time code may do; a `load` or a `store` there is E0224. These stay E0221:
+an atomic in a `const`, which is copied into each use; in a `static mut`, where an assignment could replace the cell while
+another task uses it; and in an enum, `Option` included. So do `AtomicPtr<T>`, `Mutex<T>`, and `RwLock<T>`, which own
+other values.
+
 ## GL3. An immutable `static`
 
 `static NAME` is read-only.
@@ -44,10 +53,9 @@ to drop it at exit, and GL5 says statics are never dropped.
   pointer, a reference, a closure, or a handle to shared state is not plain or not materializable, so GL2 or CE3
   rejects it first.
 
-A static cannot yet hold interior mutability. The atomics and `Mutex<T>` are not materializable (CE3), so
-`static COUNT: AtomicI64 = AtomicI64.new(0)` is E0221. Sharing a counter between tasks through a static waits for a
-design that lets those types be initialized at compile time; until then a counter is passed to the tasks as a
-`Shared<T>` or an atomic value they receive.
+A static that holds atomics (GL2) is how tasks share a counter or a flag without being given one: `static COUNT: AtomicI64
+= AtomicI64.new(0)`, then `COUNT.fetch_add(1)` from anywhere, with no `unsafe`. The atomics are `Sync` (SH7), and their
+operations take a shared view.
 
 ## GL4. A mutable `static mut`
 
@@ -63,8 +71,8 @@ read or write outside one is E0161, as calling an unsafe function is.
 
 ## GL5. Nothing is dropped
 
-A static is never dropped. The program exits without running destructors for statics, and GL2 guarantees that there
-is none to run.
+A static is never dropped, one that holds atomics included. The program exits without running destructors for statics, and GL2 guarantees that there
+is no other one to run.
 
 ## GL6. Tasks and threads
 
@@ -96,6 +104,9 @@ E0161 (GL4), E0220 and E0224 (GL1, GL7), E0221 (GL2), and E0251 (GL7).
 - `m20_const/static_values`: immutable statics of scalars, `str`, tuples, arrays, structs, and enums, read from
   functions and initialized from constants and a block initializer (GL1, GL3).
 - `m20_const/static_mut`: a `static mut` counter written in `unsafe` blocks and read back (GL4).
+- `m20_const/static_atomic`: atomics in a static, alone and in a struct, tuple, and array, shared by tasks (GL2, GL3);
+  `static_atomic_invalid`: the places an atomic may not be (GL2); `static_atomic_impure`: E0224 for reading one at compile
+  time (GL2); `static_atomic_move`: E0101 (GL3); `s2_tasks/unit/src/static_atomic`: the leak check of a test passes (GL5).
 - `m20_const/static_view`: `&NAME` of an immutable static returned from a function (GL3).
 - `s2_tasks/unit/src/static_in_task`: two tasks read a static (GL3, GL6).
 - `m20_const/static_in_block`: E0302 (GL1).

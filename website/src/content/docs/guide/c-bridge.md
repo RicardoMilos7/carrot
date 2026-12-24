@@ -39,6 +39,10 @@ not characters, and stops at the first NUL. The raw pointer does not express
 C's `const` constraint; the caller must still honor it. Use a bodyless
 `c fn` for one declaration or `c { ... }` for a group.
 
+The Windows functions whose names end in `W` take UTF-16: pass
+`WideCString.from(text).as_ptr()`, a `CPtr<u16>`, and read a result back with
+`std.encoding.from_utf16`.
+
 ## Link your own C library
 
 This example makes the distinction between declaring a function and providing

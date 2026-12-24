@@ -55,6 +55,21 @@ const profile_name: str = current_profile_name()
 // lint: allow(non_screaming_case)
 const debug: bool = debug_assertions()
 
+/// The version of the program being built: `[package] version` in the `carrot.toml` of the package the build starts
+/// from, also when a dependency reads it. It is empty for a program with no manifest or no version. It is a `static`,
+/// not a constant, so a library compiled once reports the version of each program that links it.
+///
+/// ```
+/// let line = if build.package_version.is_empty() {
+///     String.from("no version")
+/// } else {
+///     format("version {}", build.package_version)
+/// }
+/// assert(line.len() > 0)
+/// ```
+// lint: allow(non_screaming_case)
+static package_version: str = __package_version()
+
 // The profile's `debug-assertions` setting, from the compiler.
 priv fn debug_assertions(): bool {
     __debug_assertions()

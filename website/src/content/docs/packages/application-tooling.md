@@ -34,6 +34,9 @@ fn main() {
 Save it as `greet.ct`, then run `carrot run greet.ct -- -n 2 Ada`. The `--` separates Carrot's options
 from your program's. Try `carrot run greet.ct -- --help` to see the generated help.
 
+`version: "1.0.0"` in `#[Command]` adds `--version`. In a package, `package_version: true` takes that text from
+`[package] version` in `carrot.toml`, so the version is written once. Any code can read it as `build.package_version`.
+
 ## CLI and configuration
 
 - [`args`](/api/args/index.html) — define options, flags, positionals, and subcommands; produce help, completions,

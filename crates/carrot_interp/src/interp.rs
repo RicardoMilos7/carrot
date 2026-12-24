@@ -1185,6 +1185,13 @@ impl<'p, 'c> Interp<'p, 'c> {
             };
         }
         let func = &self.p.functions[f.0];
+        if recv.is_none() && atomic_method(&func.name) == Some("new") {
+            // An atomic is the value its cell starts with. A `static` stores it (`spec/globals.md`, GL2); no other
+            // operation on it is pure.
+            self.ran.insert(f.0);
+            let start = self.eval(&args[0], Mode::Move)?;
+            return Ok(Value::Tuple(vec![start]));
+        }
         let mut slots: Vec<Slot> = func.locals.iter().map(|_| Slot::Val(Value::Moved)).collect();
         let param_offset = if let Some(recv) = recv {
             let first = func.params.first().expect("a method has a receiver");
@@ -1549,7 +1556,9 @@ impl<'p, 'c> Interp<'p, 'c> {
 
     /// Runs a `Drop` implementation on `v` and returns what is left of it for the field drops.
     fn call_drop(&mut self, f: FuncId, v: Value, span: Span) -> R<Value> {
-        if matches!(self.shared_model(f), Some(SharedOp::Drop)) {
+        if matches!(self.shared_model(f), Some(SharedOp::Drop))
+            || atomic_method(&self.p.functions[f.0].name) == Some("drop")
+        {
             return Ok(Value::Moved);
         }
         self.ran.insert(f.0);
@@ -1613,6 +1622,12 @@ fn step_mut(v: &mut Value, step: Step, span: Span) -> R<&mut Value> {
 
 fn out_of_bounds(i: usize, len: usize, span: Span) -> Unwind {
     crate::prims::bounds(i as i128, len, span)
+}
+
+/// The method that `name` is of one of `std.atomic`'s scalar types.
+pub(crate) fn atomic_method(name: &str) -> Option<&str> {
+    let (ty, method) = name.strip_prefix("std.atomic.")?.split_once('.')?;
+    carrot_tir::is_atomic_scalar_name(ty).then_some(method)
 }
 
 pub(crate) fn impure(what: &str, span: Span) -> Unwind {

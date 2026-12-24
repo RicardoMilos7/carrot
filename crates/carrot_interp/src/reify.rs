@@ -3,7 +3,7 @@
 
 use crate::value::Value;
 use carrot_diag::Span;
-use carrot_tir::{Builtin, Expr, ExprKind as K, Program, Ty};
+use carrot_tir::{Builtin, Expr, ExprKind as K, FuncId, Program, Ty};
 
 /// The expression that rebuilds `v`, a value of type `ty`. `Err` names what could not be materialized; the
 /// checker rejects such types, so it only happens on an internal inconsistency.
@@ -42,6 +42,15 @@ pub(crate) fn reify(p: &Program, v: &Value, ty: &Ty, span: Span) -> Result<Expr,
                 hi: Box::new(reify(p, &ends[1], &t, span)?),
                 inclusive,
             })
+        }
+        // An atomic gets its cell from its constructor, which runs before `main` (`spec/globals.md`, GL2).
+        (Ty::Struct(a), Value::Tuple(start)) if p.structs[a.id].is_atomic_scalar() => {
+            let name = format!("{}.new", p.structs[a.id].name);
+            let Some((id, new)) = p.functions.made().find(|(_, f)| f.name == name) else {
+                return Err(format!("`{name}` is not in the program"));
+            };
+            let start = reify(p, &start[0], &new.locals[new.params[0].0].ty, span)?;
+            mk(K::Call(FuncId(id), vec![start], Vec::new()))
         }
         (Ty::Struct(a), Value::Tuple(fs)) => {
             let defs = &p.structs[a.id].fields;
