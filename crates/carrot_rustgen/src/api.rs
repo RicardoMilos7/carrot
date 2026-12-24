@@ -271,11 +271,13 @@ pub fn build(
     };
     let found = builder.walk_public();
     builder.type_names = names::type_names(&found, krate);
-    builder.trait_paths = found
-        .iter()
-        .filter(|x| matches!(builder.krate.item(x.id).map(|i| &i.kind), Some(Kind::Trait { .. })))
-        .map(|x| (x.id, builder.rust_path(x)))
-        .collect();
+    // walk_public already records public aliases for traits that live in external crates.
+    // Extend this table with local definitions, rather than losing the only path to those aliases.
+    for entry in &found {
+        if matches!(builder.krate.item(entry.id).map(|i| &i.kind), Some(Kind::Trait { .. })) {
+            builder.trait_paths.insert(entry.id, builder.rust_path(entry));
+        }
+    }
     builder.expose(found, instances, asynchronous, runtime)
 }
 

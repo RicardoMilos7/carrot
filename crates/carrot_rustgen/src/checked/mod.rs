@@ -367,6 +367,7 @@ impl Builder<'_> {
         let mut ct_call = Vec::new();
         let mut rparams = Vec::new();
         let mut rcall = Vec::new();
+        let mut public_names = Vec::new();
         for (i, (a, n)) in args.into_iter().enumerate() {
             let mut decl = a.decl;
             let mut pre = a.ct_prelude;
@@ -385,7 +386,16 @@ impl Builder<'_> {
                 }
             } else {
                 // Preserve upstream public parameter names, while the ABI keeps deliberately unique locals.
-                let _ = n;
+                let mut friendly = param_name(&func.inputs[i].0, i, &public_names);
+                if friendly.starts_with("carrot_") || friendly.starts_with("arg_") {
+                    friendly = unique_name(&format!("value_{friendly}"), &public_names);
+                }
+                decl = decl.replacen(&format!("{n}:"), &format!("{friendly}:"), 1);
+                pre = rename_ident(&pre, &n, &friendly);
+                for expr in &mut pass {
+                    *expr = rename_ident(expr, &n, &friendly);
+                }
+                public_names.push(friendly);
             }
             ct_args.push(decl);
             ct_prelude.push_str(&pre);
@@ -458,6 +468,22 @@ impl Builder<'_> {
         }
         true
     }
+}
+/// Replace a generated parameter token, not a local that contains its name.
+fn rename_ident(text: &str, from: &str, to: &str) -> String {
+    let mut renamed = String::new();
+    let mut word = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            renamed.push_str(if word == from { to } else { &word });
+            renamed.push(c);
+            word.clear();
+        }
+    }
+    renamed.push_str(if word == from { to } else { &word });
+    renamed
 }
 fn text_arg(n: &str, owned: bool) -> Arg {
     let ct = "str";
