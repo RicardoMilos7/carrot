@@ -249,6 +249,13 @@ def data_only(carrot, root, index, toolchain, env):
     assert run(carrot, app, "run", ".", "--offline", env=env).splitlines()[-1] == "42"
 
 
+def assert_no_native_shim(project, crate):
+    # Cargo rustdoc may compile dependency rlibs, proc macros, and native
+    # build-script libraries. It must not compile the generated static shim.
+    for pattern in (f"lib{crate}_carrot_shim.a", f"{crate}_carrot_shim.lib"):
+        assert not list((project / "target").rglob(pattern)), pattern
+
+
 def rustdoc_parity(carrot, root, index, toolchain, env):
     """Same crate, three production entry points; no live registry or hand-edited binding."""
     fixture = Path(__file__).resolve().parents[1] / "rust"
@@ -282,6 +289,7 @@ def rustdoc_parity(carrot, root, index, toolchain, env):
             run(carrot, app, "add", "geo", "--foreign", "crates", "--package", "geometry",
                 "--version", "=0.1.0", "--foreign-option", f"registry={json.dumps(index.as_uri())}",
                 "--offline", env=env)
+            assert_no_native_shim(app, "geometry")
             snapshot = next(app.glob("target/carrot/foreign/v1/*/index.json"))
             module, = json.loads(snapshot.read_text(encoding="utf-8"))["modules"]
             binding = snapshot.parent / module["file"]
@@ -319,6 +327,7 @@ def rustdoc_parity(carrot, root, index, toolchain, env):
         for name in ("geometry_native_len", "geometry_fill"):
             assert "\n\n# Safety\n" in items[name]["docs"], (source, items[name])
         if source == "registry":
+            assert_no_native_shim(app, "geometry")
             receipt = snapshot.read_bytes()
             # The first native build reuses the already published declarations.
             assert run(carrot, app, "run", ".", "--offline", "--locked", env=env).splitlines()[-1] == "42"
@@ -355,9 +364,16 @@ def add_transaction(carrot, root, index, toolchain, env):
     run(carrot, app, "add", "arithmetic", "--package", "example-math", "--version", "=1.0.0",
         "--features", "fast", "--no-default-features", *add, env=env)
     assert marker.read_text(encoding="utf-8") == "compiled", "explicit Rust add didn't run rustdoc"
+    marker.unlink()
+    assert_no_native_shim(app, "example_math")
     (app / "src/main.ct").write_text(
         "use arithmetic.answer\nfn main() { println(\"{}\", answer()) }\n", encoding="utf-8")
     run(carrot, app, "check", ".", "--locked", "--offline", env=env)
+    verify_callable(carrot, app, env, alias="arithmetic", call="arithmetic.answer(", name="answer",
+                    types=("i32",), docs="The example answer", upstream=("answer", "src/lib.rs"),
+                    source_text="use arithmetic\nfn main() { let n = arithmetic.answer() }\n")
+    assert not marker.exists(), "check or LSP executed a Rust build script"
+    assert_no_native_shim(app, "example_math")
 
     files = {
         "Cargo.toml": '[package]\nname="broken-docs"\nversion="1.0.0"\nedition="2024"\n',

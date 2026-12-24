@@ -78,30 +78,56 @@ impl FileStamp {
 
 /// A cheap fallback for clients that do not send file watching events, or filter out `target/`.
 /// Only explicit editor requests probe file metadata. Reload still verifies the normal index and digests.
+type ProbeInputs = Vec<(PathBuf, Option<FileStamp>)>;
+
 struct ForeignProbe {
     checked: Instant,
     next: usize,
-    inputs: Vec<(PathBuf, Option<FileStamp>)>,
+    /// Recheck the entry manifest, lock and index first. A terminal add to a large graph must not wait for
+    /// thousands of unrelated path-crate source probes, and a concurrent publication cannot be missed.
+    entry: ProbeInputs,
+    inputs: ProbeInputs,
 }
 
 impl ForeignProbe {
-    fn new(root: &Path, foreign: &package::foreign_cache::Metadata) -> ForeignProbe {
+    /// Capture these three stamps *before loading* any graph. An add command publishes the manifest, lock
+    /// and index separately; taking every timestamp after an incomplete read could permanently miss the
+    /// publication when the client filters out target/ watcher events.
+    fn entry_inputs(root: &Path) -> ProbeInputs {
+        use package::foreign_cache::{self, LOCK};
+        if !root.is_dir() {
+            return Vec::new();
+        }
+        let target = carrot_tir::target::current().triple();
+        [root.join("carrot.toml"), root.join(LOCK), foreign_cache::index_path(root, target)]
+            .into_iter()
+            .map(|path| {
+                let stamp = FileStamp::read(&path);
+                (path, stamp)
+            })
+            .collect()
+    }
+
+    fn new(entry: ProbeInputs, packages: &[PackageInfo], foreign: &package::foreign_cache::Metadata) -> ForeignProbe {
         use package::foreign_cache::{self, LOCK};
         let target = carrot_tir::target::current().triple();
         let mut paths = Vec::new();
-        if root.is_dir() {
-            // A previously dependency-free app can add its first foreign declaration from outside the editor.
-            paths.push(root.join("carrot.toml"));
+        // A path dependency which previously had no foreign imports can gain its first one while its
+        // parent graph is open. Do not depend on existing foreign aliases to track its manifest.
+        for package in packages {
+            if let Some(dir) = &package.dir
+                && !package.embedded
+            {
+                paths.push(dir.join("carrot.toml"));
+            }
         }
         for project in foreign.aliases.keys() {
-            if project != root {
-                paths.push(project.join("carrot.toml"));
-            }
             paths.push(project.join(LOCK));
             paths.push(foreign_cache::index_path(project, target));
         }
         paths.extend(foreign.rust_inputs.iter().cloned());
         paths.extend(foreign.modules.keys().map(PathBuf::from));
+        paths.retain(|p| !entry.iter().any(|(path, _)| path == p));
         paths.sort();
         paths.dedup();
         let inputs = paths
@@ -111,14 +137,17 @@ impl ForeignProbe {
                 (path, stamp)
             })
             .collect();
-        ForeignProbe { checked: Instant::now(), next: 0, inputs }
+        ForeignProbe { checked: Instant::now(), next: 0, entry, inputs }
     }
 
     fn changed(&mut self) -> bool {
-        if self.inputs.is_empty() || self.checked.elapsed() < FOREIGN_PROBE_INTERVAL {
+        if self.checked.elapsed() < FOREIGN_PROBE_INTERVAL {
             return false;
         }
         self.checked = Instant::now();
+        if self.entry.iter().any(|(path, stamp)| FileStamp::read(path) != *stamp) {
+            return true;
+        }
         for _ in 0..self.inputs.len().min(FOREIGN_PROBE_BATCH) {
             let (path, stamp) = &self.inputs[self.next];
             self.next = (self.next + 1) % self.inputs.len();
@@ -206,6 +235,7 @@ impl Package {
         let request = if root.is_dir() { features } else { &default_features };
         // Read before the graph is: a lockfile replaced in between then differs from these pins, and its change
         // notification loads the package again.
+        let entry_inputs = ForeignProbe::entry_inputs(root);
         let lock = read_lock(root)?;
         let mut workspace = package::load_for_tests_with_texts_and_features(root, texts, request)?;
         package::rust_cache::attach(&mut workspace);
@@ -232,7 +262,7 @@ impl Package {
         {
             eprintln!("daemon: seeded language server from a resident checkpoint");
         }
-        let mut package = Package::new(root, name, db, lint, shared_indexes, workspace.foreign);
+        let mut package = Package::new(root, name, db, lint, shared_indexes, workspace.foreign, entry_inputs);
         package.pins = pins(lock.as_ref(), &package.packages);
         Ok(package)
     }
@@ -244,10 +274,11 @@ impl Package {
         lint: Vec<(String, String, usize)>,
         shared_indexes: SharedIndexes,
         foreign: package::foreign_cache::Metadata,
+        entry_inputs: ProbeInputs,
     ) -> Package {
         let modules = db.modules();
         let packages = db.packages();
-        let foreign_probe = ForeignProbe::new(root, &foreign);
+        let foreign_probe = ForeignProbe::new(entry_inputs, &packages, &foreign);
         Package {
             root: root.to_path_buf(),
             name,
@@ -671,6 +702,27 @@ fn std_path_in(path: &Path, dirs: &[Option<PathBuf>]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_publication_during_graph_load_cannot_hide_behind_fresh_probe_stamps() {
+        let root = std::env::temp_dir().join(format!("carrot-lsp-probe-load-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let stamps = ForeignProbe::entry_inputs(&root);
+        // Model graph construction interleaved with a successful terminal add. The files are published
+        // after their old snapshot was read but before the Package builds its polling state.
+        let index = package::foreign_cache::index_path(&root, carrot_tir::target::current().triple());
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        for path in [root.join("carrot.toml"), root.join(package::foreign_cache::LOCK), index] {
+            std::fs::write(path, "published").unwrap();
+        }
+        let mut probe = ForeignProbe::new(stamps, &[], &package::foreign_cache::Metadata::default());
+        probe.checked -= FOREIGN_PROBE_INTERVAL;
+        assert!(probe.changed());
+        let mut current = ForeignProbe::new(ForeignProbe::entry_inputs(&root), &[], &Default::default());
+        current.checked -= FOREIGN_PROBE_INTERVAL;
+        assert!(!current.changed(), "an unchanged snapshot must not reload the graph");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn folder_discovery_skips_a_virtual_root() {
