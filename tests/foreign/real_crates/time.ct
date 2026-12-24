@@ -1,0 +1,10 @@
+use time.{Date, MonthValue, WeekdayValue}
+
+fn main() {
+    let leap2 = Date.from_calendar_date(2024, MonthValue.February(), 29).unwrap()
+    assert(leap2.clone().weekday() == WeekdayValue.Thursday())
+    assert(Date.from_calendar_date(2023, MonthValue.February(), 29).is_err())
+    let (year, month, day) = leap2.next_day().unwrap().to_calendar_date()
+    assert(year == 2024 && month == MonthValue.March() && day == 1)
+    println("time: {year}-{day}")
+}

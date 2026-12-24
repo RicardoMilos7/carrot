@@ -12,19 +12,20 @@ use crate::{
     rust_interop::{self, Vendor},
 };
 use carrot_lsp::json::Json;
+use carrot_query::package::foreign_cache::MAX_ORIGINS;
 use carrot_query::semver::Version;
 use carrot_tir::target::Target;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::Path;
 
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
 // Leave space below the 260 UTF-16-unit Win32 path limit for vendor crate
 // names, Rust/Cargo output names and their trailing NUL.
 const WINDOWS_CARGO_WORK_LIMIT: usize = 160;
-const CACHE_ABI: &str = "rust-registry-v6";
+const CACHE_ABI: &str = "rust-registry-v9";
 const DEFERRED: &str =
-    "// The Rust dependency is pinned. Run a trusted native carrot build to generate its ABI binding.\n";
+    "// The Rust dependency is pinned. Run a trusted native carrot add or build to generate its ABI binding.\n";
 
 struct Options<'a> {
     registry: &'a str,
@@ -94,13 +95,12 @@ impl<'a> Options<'a> {
 pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, String> {
     let opts = Options::new(dep)?;
     index::validate_name(&dep.package)?;
-    let manifest = carrot_query::package::parse_manifest(&cx.project.join("carrot.toml"))?;
-    let toolchain = manifest.rust.toolchain.ok_or("add an exact `[rust] toolchain` pin (for example 1.100.0)")?;
-    if !rust_interop::is_exact_version(&toolchain) {
+    let toolchain = cx.rust_toolchain.ok_or("add an exact `[rust] toolchain` pin (for example 1.100.0)")?;
+    if !rust_interop::is_exact_version(toolchain) {
         return Err(format!("Rust registry toolchain `{toolchain}` must be an exact major.minor.patch pin"));
     }
-    let rust_version = Version::parse(&toolchain)?;
-    if cx.build && cx.target != Target::host().triple() {
+    let rust_version = Version::parse(toolchain)?;
+    if cx.generate_rust && cx.target != Target::host().triple() {
         return Err(format!(
             "Rust registry shims must be built on a native `{}` host; cross-linking from `{}` is not supported",
             cx.target,
@@ -129,7 +129,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         |name| registry.releases(name),
     )?;
     let tokio = if opts.async_runtime == carrot_rustgen::AsyncRuntime::Tokio {
-        let runtimes = plan.nodes.iter().filter(|n| n.release.name == "tokio").collect::<Vec<_>>();
+        let runtimes = plan.nodes.iter().filter(|n| n.release.name == "tokio" && n.active).collect::<Vec<_>>();
         let [runtime] = runtimes.as_slice() else {
             return Err("caller-owned Tokio requires exactly one Tokio version in the pinned Rust crate graph".into());
         };
@@ -157,7 +157,10 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         return Err("resolved Rust registry graph does not match the pinned lockfile graph".into());
     }
     let features = plan.nodes.iter().map(|n| (&n.release.name, &n.features)).collect::<Vec<_>>();
-    let input_key = format!("{CACHE_ABI}\n{toolchain}\n{}\n{artifacts:?}\n{features:?}", cx.target);
+    // A changed generator may expose new methods and shapes at the same language
+    // version. Keep exact source/shim identities, without invalidating on binary copies.
+    let compiler = carrot_rustgen::CACHE_FINGERPRINT;
+    let input_key = format!("{CACHE_ABI}\n{compiler}\n{toolchain}\n{}\n{artifacts:?}\n{features:?}", cx.target);
     let work = cx.cache.join(carrot_sha256::hex(input_key.as_bytes()));
     let generated = work.join("generated.ct");
     let vendor_dest = work.join("vendor");
@@ -182,7 +185,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     // when Cargo itself received a verbatim --out-dir. Keep long-lived cache
     // files and editor origins under the project, but execute short native
     // builds on Windows from a fresh workspace populated by verified data.
-    let (short, cargo_work) = if cx.build && cfg!(windows) && !fits_windows_cargo(&work, &roots) {
+    let (short, cargo_work) = if cx.generate_rust && cfg!(windows) && !fits_windows_cargo(&work, &roots) {
         let short = TempDir::new().map_err(|e| format!("creating temporary Rust build workspace: {e}"))?;
         let absolute = short.path.canonicalize().map_err(|e| format!("opening temporary Rust build workspace: {e}"))?;
         let absolute = rust_interop::plain_path(&absolute);
@@ -196,7 +199,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         (None, work.clone())
     };
     let cargo_vendor = cargo_work.join("vendor");
-    if cx.build && has_vendor {
+    if cx.generate_rust && has_vendor {
         for entry in fs::read_dir(&vendor_dest).map_err(|e| format!("reading {}: {e}", vendor_dest.display()))? {
             let entry = entry.map_err(|e| format!("reading {}: {e}", vendor_dest.display()))?;
             if !entry.file_name().to_str().is_some_and(|name| roots.contains(name)) {
@@ -204,7 +207,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             }
         }
     }
-    let build_vendor = cx.build && !has_vendor;
+    let build_vendor = cx.generate_rust && !has_vendor;
     let stage = build_vendor.then(|| registry::Stage::new(&work)).transpose()?;
     let mut inputs = Vec::new();
     // Bound the entire compressed graph too. At most one bounded expanded
@@ -217,7 +220,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         if download_total > 256 * 1024 * 1024 {
             return Err("Rust registry graph exceeds 256 MiB of compressed archives".into());
         }
-        if cx.build {
+        if cx.generate_rust {
             let name = artifact.package.rsplit_once('@').expect("resolved crate identity").0;
             let root = format!("{name}-{}", artifact.version);
             let remaining = 512 * 1024 * 1024 - expand_total;
@@ -242,12 +245,12 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
     };
     let mut result = Prepared { artifacts, origin: Some(origin), inputs, ..Prepared::default() };
     let cached = read_bounded(&generated, MAX_SOURCE).ok().and_then(|bytes| String::from_utf8(bytes).ok());
-    if !cx.build {
+    if !cx.generate_rust {
         if cached.is_some() {
             result.origins = load_origins(&origins_path, &root_dir);
         } else {
             result.diagnostic_note = Some(format!(
-                "Rust crate `{}` is pinned but its bindings have not been generated. Run a trusted native `carrot build` with Rust {toolchain}; `carrot check` never runs Cargo.",
+                "Rust crate `{}` is pinned but its bindings have not been generated. Explicitly add it with native `carrot add --foreign crates` or run a native `carrot build` with Rust {toolchain}; `carrot check` never runs Cargo.",
                 plan.root.name,
             ));
         }
@@ -255,7 +258,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         return Ok(result);
     }
 
-    rust_interop::verify_toolchain(Some(&toolchain))?;
+    rust_interop::verify_toolchain(Some(toolchain))?;
     let version = plan.root.version.to_string();
     let vendor = Vendor { dir: &cargo_vendor, target: cx.target };
     let shim = work.join("shim");
@@ -277,7 +280,7 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                 &probe,
                 &plan.root.name,
                 &version,
-                &toolchain,
+                toolchain,
                 &vendor,
                 &cargo_shim.join("target"),
             )?;
@@ -288,16 +291,17 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
                     info.package, plan.root.name
                 ));
             }
-            let mut output = carrot_rustgen::generate_registry_with_runtime(
+            let mut output = carrot_rustgen::generate_for_crate(
                 &json,
                 &carrot_rustgen::Options {
                     dependency_path: rust_interop::relative_path(&shim, &info.dir),
                     package: info.package,
-                    toolchain: toolchain.clone(),
+                    toolchain: toolchain.to_string(),
                 },
                 &opts.instances,
                 &opts.asynchronous,
                 opts.async_runtime,
+                &cargo_vendor.join(format!("{}-{version}", plan.root.name)),
             )?;
             let old = output
                 .shim_manifest
@@ -329,6 +333,9 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             if output.module.len() > MAX_SOURCE {
                 return Err("generated Rust bindings exceed the source size limit".into());
             }
+            // LSP consumes this source immediately, before any Carrot app is built.
+            // Reject malformed generated syntax before writing the cache commit marker.
+            validate_module(&generated, &output.module)?;
             rust_interop::write_shim(&shim, &output)?;
             write_origins(&origins_path, &cargo_vendor.join(&root_name), &output.origins)?;
             write_if_changed(&work.join("shim-package"), &output.shim_package)?;
@@ -336,6 +343,15 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         }
     };
     result.origins = load_origins(&origins_path, &root_dir);
+    if !cx.build {
+        // The explicit add has successfully generated a complete source/shim/source-map.
+        // Publish this content-addressed source; the transaction publishes the verified index
+        // with the proposed manifest and lock. Do not compile the static library until build/run.
+        write_if_changed(&generated, &source)?;
+        result.inputs.push(generated);
+        result.source = source;
+        return Ok(result);
+    }
     if short.is_some() {
         // Only generated build inputs are copied. The dependency sources above
         // were expanded directly from the locked, digest-verified archives.
@@ -344,13 +360,24 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
             registry::write_atomic(&cargo_shim.join(file), &read_bounded(&shim.join(file), 4 * MAX_SOURCE)?)?;
         }
     }
-    let built = rust_interop::build_vendor_shim(&cargo_shim, &shim_package, cx.release, &toolchain, &vendor)?;
+    let built = rust_interop::build_vendor_shim(&cargo_shim, &shim_package, cx.release, toolchain, &vendor)?;
     result.link_libs = std::iter::once(built.archive.display().to_string()).chain(built.native_libs).collect();
     result.link_workspaces.extend(short);
     write_if_changed(&generated, &source)?;
     result.inputs.push(generated);
     result.source = source;
     Ok(result)
+}
+
+fn validate_module(path: &Path, text: &str) -> Result<(), String> {
+    let mut sources = carrot_diag::SourceMap::default();
+    let file = sources.add(path.display().to_string(), text.to_string());
+    let mut diagnostics = carrot_diag::Diagnostics::default();
+    carrot_syntax::parse(file, text, &mut diagnostics);
+    if diagnostics.has_errors() {
+        return Err(format!("invalid generated Rust binding syntax:\n{}", diagnostics.render(&sources)));
+    }
+    Ok(())
 }
 
 fn fits_windows_cargo(work: &Path, roots: &BTreeSet<String>) -> bool {
@@ -379,40 +406,18 @@ fn write_origins(
     root: &Path,
     origins: &[(String, carrot_rustgen::rustdoc::SourceLocation)],
 ) -> Result<(), String> {
-    let plain_root = rust_interop::plain_path(root);
-    let source_file = |item: &str, span: &carrot_rustgen::rustdoc::SourceLocation| {
-        let path = rust_interop::plain_path(Path::new(&span.file));
-        let relative = if path.is_absolute() { path.strip_prefix(&plain_root).ok()? } else { &path };
-        let mut pieces = Vec::new();
-        for part in relative.components() {
-            let Component::Normal(part) = part else { return None };
-            let part = part.to_str()?;
-            if part.contains(['\\', ':']) {
-                return None;
-            }
-            pieces.push(part);
-        }
-        if pieces.is_empty() || !fs::symlink_metadata(root.join(relative)).is_ok_and(|m| m.is_file()) {
-            return None;
-        }
-        Some(
-            Json::obj()
-                .with("item", item)
-                .with("file", pieces.join("/"))
-                .with("line", span.line)
-                .with("column", span.column),
-        )
-    };
-    let origins = origins.iter().filter_map(|(name, span)| source_file(name, span)).take(256).collect();
+    let origins =
+        rust_interop::editor_origins(root, origins, |relative| read_bounded(&root.join(relative), MAX_SOURCE).ok());
+    let origins = rust_interop::bounded_origins("Rust source map", origins, 4 * 1024 * 1024);
     write_if_changed(output, &Json::Arr(origins).to_text())
 }
 
 fn load_origins(path: &Path, root: &Path) -> Vec<Origin> {
-    let Ok(data) = read_string(path, 512 * 1024) else { return Vec::new() };
+    let Ok(data) = read_string(path, 4 * 1024 * 1024) else { return Vec::new() };
     let Ok(data) = Json::parse(&data) else { return Vec::new() };
     data.as_array()
         .iter()
-        .take(256)
+        .take(MAX_ORIGINS)
         .filter_map(|row| {
             let item = row.get("item").as_str()?.to_string();
             let relative = Path::new(row.get("file").as_str()?);
@@ -442,6 +447,59 @@ mod tests {
         assert!(!fits_windows_cargo(Path::new(&"🌱".repeat(80)), &normal));
         let near_limit = BTreeSet::from([format!("{}-1.0.0", "very-large-crate-name".repeat(6))]);
         assert!(!fits_windows_cargo(Path::new(&"p".repeat(140)), &near_limit));
+    }
+
+    #[test]
+    fn large_rust_crates_keep_source_locations_after_the_first_256_items() {
+        let scratch = TempDir::new().unwrap();
+        fs::create_dir(scratch.path.join("src")).unwrap();
+        fs::write(scratch.path.join("src/lib.rs"), "pub fn example() {}\n").unwrap();
+        let index = scratch.path.join("origins.json");
+        let spans = (0..640)
+            .map(|i| {
+                (
+                    format!("Counter.method_{i}"),
+                    carrot_rustgen::rustdoc::SourceLocation { file: "src/lib.rs".into(), line: 1, column: 8 },
+                )
+            })
+            .collect::<Vec<_>>();
+        write_origins(&index, &scratch.path, &spans).unwrap();
+        let origins = load_origins(&index, &scratch.path);
+        assert_eq!(origins.len(), spans.len());
+        assert_eq!(origins.last().unwrap().item, "Counter.method_639");
+    }
+
+    #[test]
+    fn excessive_optional_navigation_does_not_make_a_valid_rust_crate_unbuildable() {
+        let scratch = TempDir::new().unwrap();
+        fs::write(scratch.path.join("lib.rs"), "pub fn example() {}\n").unwrap();
+        let spans = (0..MAX_ORIGINS + 1)
+            .map(|i| {
+                (
+                    format!("Counter.method_{i}"),
+                    carrot_rustgen::rustdoc::SourceLocation { file: "lib.rs".into(), line: 1, column: 8 },
+                )
+            })
+            .collect::<Vec<_>>();
+        let index = scratch.path.join("origins.json");
+        write_origins(&index, &scratch.path, &spans).unwrap();
+        assert_eq!(load_origins(&index, &scratch.path).len(), MAX_ORIGINS);
+        let sample = Json::obj().with("item", "SomeType.some_method");
+        // Even a single oversized entry cannot violate the byte limit.
+        assert!(rust_interop::bounded_origins("test map", vec![sample], 4).is_empty());
+    }
+
+    #[test]
+    fn registry_source_spans_after_astral_characters_use_editor_columns() {
+        let scratch = TempDir::new().unwrap();
+        fs::write(scratch.path.join("lib.rs"), "/*🍅*/ pub fn sum() {}\n").unwrap();
+        // Pinned rustdoc reports begin = [1, 7] for this function: Unicode scalars, not UTF-8 bytes or UTF-16.
+        let span = |column| carrot_rustgen::rustdoc::SourceLocation { file: "lib.rs".into(), line: 1, column };
+        let index = scratch.path.join("origins.json");
+        write_origins(&index, &scratch.path, &[("sum".into(), span(7)), ("invalid".into(), span(42))]).unwrap();
+        let origins = load_origins(&index, &scratch.path);
+        assert_eq!(origins.len(), 1);
+        assert_eq!((origins[0].line, origins[0].column), (1, 8));
     }
 
     #[test]

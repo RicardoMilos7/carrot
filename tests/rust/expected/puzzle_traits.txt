@@ -1,0 +1,12 @@
+const PUZZLE_REGISTRY_TWO: u32 = 0
+const PUZZLE_REGISTRY_THREE: u32 = 1
+struct CubeStaticRef: C { }
+fn fixture_puzzle_registry_scrambler(this: u32): CPtr<CubeStaticRef>
+fn fixture_cube_puzzle_faces(this: CPtr<Cube>): u32
+fn fixture_cube_other_faces(this: CPtr<Cube>): u32
+fn fixture_cube_doubled(this: CPtr<Cube>): u32
+fn fixture_cube_into_state(this: CPtr<Cube>): u32
+fn fixture_cube_increment(this: CPtr<Cube>, n: u32)
+fn fixture_cube_finish(this: CPtr<Cube>): u32
+fn fixture_piece_cube(arg0: CPtr<Cube>): CPtr<Piece>
+fn fixture_piece_pair(a: i32, b: i32): CPtr<Piece>

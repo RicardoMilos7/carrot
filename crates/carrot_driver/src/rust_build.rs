@@ -13,8 +13,9 @@ use crate::rust_interop::{self, CrateInfo};
 use carrot_diag::Code;
 use std::path::{Path, PathBuf};
 
+use carrot_lsp::json::Json;
 /// The format version of a stored key; a change invalidates every stored key.
-const KEY_VERSION: &str = "carrot-rust 1";
+use carrot_query::package::rust_cache::{KEY_VERSION, RECEIPT};
 
 /// What the step adds to the build.
 #[derive(Default)]
@@ -72,9 +73,18 @@ pub(crate) fn run_package(package: &mut PackageFiles, profile: &str, fingerprint
         found.push((name.clone(), info));
     }
     rust_interop::verify_toolchain(Some(&toolchain)).map_err(fail)?;
+    let manifest =
+        std::fs::read(dir.join("carrot.toml")).map_err(|e| fail(format!("cannot read package manifest: {e}")))?;
+    let fingerprint = format!(
+        "{fingerprint} manifest={} target={}",
+        carrot_sha256::hex(&manifest),
+        carrot_tir::target::Target::host().triple()
+    );
+    let fingerprint = fingerprint.as_str();
     for (name, info) in &found {
         let work = out.join("rust").join(name);
-        let built = bind_crate(name, info, &work, &toolchain, profile, fingerprint)?;
+        let requests = package.rust.instantiate.get(name).map(Vec::as_slice).unwrap_or_default();
+        let built = bind_crate(name, info, &work, &toolchain, profile, fingerprint, requests)?;
         std::fs::write(rust_src.join(format!("{name}.ct")), &built.module)
             .map_err(|e| Failure::new(Code::BUILD_OUTPUT, format!("cannot write the module for `{name}`: {e}")))?;
         for input in built.inputs {
@@ -107,6 +117,7 @@ fn bind_crate(
     toolchain: &str,
     profile: &str,
     fingerprint: &str,
+    requests: &[String],
 ) -> Result<Bound, Failure> {
     let shim_dir = work.join("shim");
     let module_path = work.join("bindings.ct");
@@ -115,12 +126,20 @@ fn bind_crate(
         .map_err(|e| fail(format!("cannot read the sources of the Rust crate `{name}`: {e}")))?;
     let mut key = format!("{KEY_VERSION}\n{fingerprint}\ntoolchain {toolchain}\nprofile {profile}\nname {name}\n");
     key.push_str(&format!("package {}\ndir {}\n", info.package, info.dir.display()));
+    let instances = requests
+        .iter()
+        .map(|request| carrot_rustgen::Instantiation::parse(request))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(fail)?;
+    for request in requests {
+        key.push_str(&format!("instantiate {}:{request}\n", request.len()));
+    }
     for (relative, path) in &sources {
         let bytes = std::fs::read(path).map_err(|e| fail(format!("cannot read {}: {e}", path.display())))?;
         key.push_str(&format!("file {:016x} {relative}\n", hash_bytes(&bytes)));
     }
     let fresh = std::fs::read_to_string(&key_path).is_ok_and(|stored| stored == key)
-        && module_path.is_file()
+        && valid_editor_receipt(&work.join(RECEIPT), &key, &module_path)
         && shim_dir.join("src").join("lib.rs").is_file();
     let module = if fresh {
         std::fs::read_to_string(&module_path)
@@ -129,7 +148,7 @@ fn bind_crate(
         let _ = std::fs::remove_file(&key_path);
         let json = rust_interop::rustdoc_json(info, Some(toolchain))
             .map_err(|message| fail(format!("cannot read the API of the Rust crate `{name}`: {message}")))?;
-        let generated = rust_interop::generate(info, toolchain, &json, &shim_dir)
+        let generated = rust_interop::generate_instantiated(info, toolchain, &json, &shim_dir, &instances)
             .map_err(|message| fail(format!("cannot bind the Rust crate `{name}`: {message}")))?;
         for note in &generated.notes {
             eprintln!("warning: {note}");
@@ -138,6 +157,9 @@ fn bind_crate(
         rust_interop::write_shim(&shim_dir, &generated).map_err(fail)?;
         std::fs::write(&module_path, &generated.module)
             .map_err(|e| fail(format!("cannot write {}: {e}", module_path.display())))?;
+        let receipt = editor_receipt(info, &sources, &generated, &key);
+        std::fs::write(work.join(RECEIPT), receipt.to_text())
+            .map_err(|e| fail(format!("cannot write the editor receipt for `{name}`: {e}")))?;
         generated.module
     };
     let shim_package = shim_package_name(&shim_dir)
@@ -150,6 +172,41 @@ fn bind_crate(
     }
     let inputs = sources.iter().map(|(_, path)| path.display().to_string()).collect();
     Ok(Bound { module, inputs, archive: built.archive.display().to_string(), native_libs: built.native_libs })
+}
+
+/// The trusted generator binds the text to the pinned build key. A missing or damaged receipt is regenerated
+/// on the next build rather than leaving the editor stuck on an obsolete cache format.
+fn valid_editor_receipt(path: &Path, key: &str, module: &Path) -> bool {
+    let parse = || {
+        let receipt = Json::parse_strict(&std::fs::read_to_string(path).ok()?).ok()?;
+        let source = std::fs::read(module).ok()?;
+        Some(
+            receipt.get("schema").as_u32() == Some(1)
+                && receipt.get("key_sha256").as_str() == Some(&carrot_sha256::hex(key.as_bytes()))
+                && receipt.get("module_sha256").as_str() == Some(&carrot_sha256::hex(&source)),
+        )
+    };
+    parse() == Some(true)
+}
+
+fn editor_receipt(
+    info: &CrateInfo,
+    sources: &[(String, PathBuf)],
+    generated: &carrot_rustgen::Output,
+    key: &str,
+) -> Json {
+    // Look up rustdoc spans only among inputs of this crate, never through untrusted absolute spans or traversal.
+    let files: std::collections::BTreeMap<_, _> =
+        sources.iter().map(|(relative, path)| (relative.as_str(), path)).collect();
+    let entries = rust_interop::editor_origins(&info.dir, &generated.origins, |relative| {
+        std::fs::read(files.get(relative)?).ok()
+    });
+    Json::obj()
+        .with("schema", 1)
+        .with("key_sha256", carrot_sha256::hex(key.as_bytes()))
+        .with("module_sha256", carrot_sha256::hex(generated.module.as_bytes()))
+        // Leave room for schema and fixed-size digests in the editor's 4 MiB receipt budget.
+        .with("origins", Json::Arr(rust_interop::bounded_origins(&info.package, entries, 4 * 1024 * 1024 - 1024)))
 }
 
 /// The `[package] name` of the generated shim crate, which names its static library.

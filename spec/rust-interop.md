@@ -7,11 +7,11 @@ library and the program links it. Everything that crosses the boundary is the C 
 beyond the C interop it already has (`c`, `: C`, `CPtr<T>`), and the Rust side runs its own code with its
 own allocator, destructors, and panics.
 
-The generated module is declarations only, like the one `carrot bindgen` writes for a C header (`spec/bindgen.md`):
-`unsafe` at every call, no wrappers, no ownership tracking. A safe wrapper is the programmer's work on top of it.
-
-The first version binds what has an exact C form and **names what it skips**. It never guesses: a signature it cannot
-represent is left out with a note that says why, and the rest of the crate is still bound.
+The module provides two surfaces over the same native crate. The **raw** declarations describe the
+C ABI and are unsafe to call directly. The **checked** functions and methods expose supported Rust
+values through Carrot types and manage owned allocations. For example, a Rust method on a shared
+static scrambler is called as `three.generate_seeded_scramble("carrot")` and returns a Carrot `String`.
+A shape that cannot be represented safely is not silently mapped to a pointer or a guessed layout.
 
 ## RI1. The command and the build step
 
@@ -56,9 +56,13 @@ every run and on every platform.
 | a struct with `#[repr(C)]`, only public fields, every field C-compatible, no `Drop` | a **value**: a `: C` struct, with layout checks (RI10) |
 | any other struct or enum | a **handle**: an opaque `: C` struct with no fields, used through `CPtr<T>` |
 | a fieldless enum with `#[repr(u8..u64)]`, `#[repr(i8..i64)]`, or `#[repr(C)]` | the integer type as an alias, and a constant for every variant (`KIND_POINT`) |
-| a free function or an inherent method of a bound type | a shim function (RI4) |
+| a public fieldless enum with default Rust representation | a checked `u32` wire tag per variant in declaration order, unrelated to Rust storage or discriminants |
+| a constructible unit, tuple or named variant of an opaque enum | a constructor function (RI4), returning an owned handle; fields use the ordinary parameter rules |
+| a free function, inherent method or concrete trait method of a bound type | a shim function (RI4); implemented and inherited trait methods use explicit Rust trait dispatch |
 | a `#[no_mangle] pub extern "C" fn` | declared directly; the shim needs no wrapper for it |
-| generics, traits, `impl Trait`, `async` functions, `Result`, `Option`, tuples, closures, references to a type with no C form, a type outside the crate | **skipped** with a note |
+| supported nested `Option`, `Result`, tuples, fixed arrays and vectors | checked Carrot values assembled through typed shim operations; their Rust layouts are not assumed to be C layouts |
+| available concrete generic signatures; explicitly requested generics and async free functions | finite generated bindings under the rules in RI12 |
+| unsupported shapes, for example unconstrained generic methods or arbitrary closures | **skipped** with a note |
 
 Every skipped item gets one line at the top of the Carrot module (`// bindgen: the function `first` at src/lib.rs:195
 was skipped: it is generic, and C has no generics`) and one `warning:` line on standard error when the build step
@@ -67,7 +71,8 @@ crate prints the same ones. A skip is never an error: the other items are still 
 
 ## RI4. Signature shapes
 
-Each parameter and the result has one of these shapes, and a function with any other shape is skipped (RI3).
+The following table describes the **raw ABI**, not the user-facing checked methods. The checked layer may
+bind a richer signature even when no raw declaration with a single corresponding signature is available.
 
 | Rust | C-ABI form |
 |---|---|
@@ -82,25 +87,101 @@ Each parameter and the result has one of these shapes, and a function with any o
 | `&self` / `&mut self`, `&T` / `&mut T` of a handle | `CPtr<T>`; the shim checks it is not null |
 | a handle returned by value | `CPtr<T>` to a new boxed value; the caller owns it |
 | `&T` returned from a method of a handle (primitive `T`) | `CPtr<T>` into the handle, valid until the handle is changed or freed |
-| a fieldless enum | its integer; an unknown value in a parameter panics (so aborts), and a result is `as` the integer |
+| a fieldless enum | its verified integer tag; by-value or shared-reference inputs are reconstructed by matching variants; unknown input aborts. A mutable enum reference takes a pointer to a tag and writes back the resulting tag before returning. |
+| a shared `&'static T` result for an exposed handle or value | a distinct immutable `CPtr<TStaticRef>`; the storage is Rust-owned, never freed by Carrot, and only shared receiver methods are generated for it |
 | `unsafe fn` | the same shape; the shim calls it in an `unsafe` block, and the Carrot declaration needs `unsafe` as every other |
 
-A null pointer where the shim requires a pointer is a panic. **Every panic in a shim function aborts the process**:
-the functions are `extern "C"`, and Rust aborts when a panic reaches that boundary, because unwinding into Carrot is
-undefined. A Rust function that can fail returns `Result`, which is skipped, so a fallible API needs a thin
-non-`Result` function in the crate (or its own `#[no_mangle]` function) to be bound; a first-class mapping of errors is
-a later decision.
+A null pointer where the raw shim requires one is a panic. Rust cannot unwind across an ordinary
+`extern "C"` boundary: an uncaught panic there aborts. A supported synchronous Rust `Result<T, E>`
+does not need to be rewritten as a panic or a sentinel. It becomes a Carrot `Result` retaining the
+success and error payloads; the checked shim extracts the selected branch. A supported `Option<T>`
+likewise preserves its presence or absence. Not every possible payload has a mapping.
 
 ## RI5. Names and the Carrot module
 
-A free function is `<crate>_<module path>_<name>` (`geometry_length`, `geometry_util_clamp`); a method is
+On the **raw** surface, a free function is `<crate>_<module path>_<name>` (`geometry_length`, `geometry_util_clamp`); a method is
 `<crate>_<type in snake case>_<method>` (`geometry_counter_inc`); a handle has `<crate>_<type>_free`, which drops the
 value; `<crate>_string_free` is generated once when a function returns a `String`. The receiver parameter is named
 `this`. A Rust name that is a Carrot keyword gains a trailing underscore. The type and constant names keep the Rust names.
 
+Distinct types with colliding short names or method-name stems get module-qualified names computed
+from their shortest distinguishing public paths. A unique type keeps its short name; a conflicting
+generated name never displaces a unique one. A computed constant with a supported result is read
+through a zero-argument getter (`<crate>_get_<module>_<constant>` on the raw surface). Rust evaluates
+the constant; its initializer is not copied into Carrot.
+
+A borrowed, unconstrained `&dyn Trait` or `&mut dyn Trait` input produces one method or function
+per eligible concrete local implementor. The overload is named `<function>_with_<concrete type>`;
+for example `generate_wca_scramble_with_java_random`. Rust performs the vtable coercion inside
+the shim, and the argument remains borrowed. An explicit `'static` input borrow, compound object
+bounds and unproven blanket implementations are not exposed as shorter-lived borrows. Multiple
+dynamic inputs are expanded only up to 64 combinations.
+
 The module has a header comment (the crate's name and version and the rustdoc format version, never a path or a
 date), the notes, then the constants, types, layout assertions, and one `c` block, each group in a fixed
-order. It imports nothing, so a package uses it as a generated module (RI7): `use geometry.{Vec2, Segment}`.
+order, followed by checked functions and implementations where available. The checked layer
+uses ordinary method syntax. An owning handle such as `CubePuzzleOwned` drops Rust storage once;
+a `ScramblerRef` can expose the shared methods of a Rust static but never takes ownership. A
+fieldless enum such as `PuzzleRegistryValue` has nominal checked constructors and methods.
+All entry points (standalone bindgen, path crates and registry crates) carry upstream rustdoc as
+`///` comments on corresponding declarations. Paragraph breaks and Markdown headings are preserved;
+control characters are filtered and at most 48 lines are emitted per declaration. Checked owning and reference
+types inherit the underlying Rust type's documentation and source location; a checked enum variant factory
+inherits the individual Rust variant's. Skip notes name crate-relative source files rather than machine-specific
+vendor directories, without mapping out-of-crate spans to a guessed source file.
+`carrot doc` includes the bound modules named in the manifest, not arbitrary build output.
+It imports nothing, so a package uses it as a generated module (RI7): `use geometry.{Vec2, Segment}`.
+
+**Concrete traits and constructors.** A method unique to its type retains the short name. If an inherent method or
+another trait has the same name, each conflicting trait gets a path-qualified name such as
+`puzzle_api_cube_puzzle_faces`. The shim calls `<Concrete as Trait>::method` and uses the implementation's span for
+go-to-definition. Provided methods use the trait declaration and its docs. An associated type such as `Self::State`
+is resolved using the concrete implementation. The generator needs a public trait path in the crate or a stable
+standard-library method it recognizes (including Clone, Default and PartialEq). An external trait publicly reexported
+by the crate is callable via that reexport when rustdoc contains the implementation signature. Generic/blanket
+methods without a concrete signature are named in notes; private or non-exhaustive constructors are not guessed.
+
+**Representations and ownership.** A Rust-layout fieldless enum can be passed by value even if Rust's discriminants
+or storage width differ from Carrot's tags. A `repr(C)` struct embedding such an enum does **not** acquire a guessed
+C layout. A fieldless type with a custom destructor remains an owned handle. Only a shared reference with a proven
+`'static` result creates a process-lifetime nominal tag. An explicitly static input or a borrow that may require
+static storage is not backed by a temporary. Static handles have no free operation, mutable methods or consuming
+methods. Cloning a static via a bound `Clone` method returns a new owned handle, not a way to take the static.
+
+**Checked value boundaries.** Rust `char` maps to a Carrot Unicode scalar, with the shim
+validating scalar values at the boundary. Fixed primitive numeric arrays can cross by exact-length
+borrow, including mutable input arrays; mutations of a mutable input are visible to the caller.
+By contrast, a returned `&T` or `&mut T` is exposed only when the supported values can be
+snapshotted, cloned, or safely represented by the special shared-static rule above. Ordinary
+borrowed returns create independent Carrot-owned snapshots, including copied mutable returns;
+modifying a snapshot is **not** mutation through a Rust reference.
+
+A lifetime-bearing public borrowed record without an owning representation can expose an
+explicit combined observer such as `lookup_then_get_then_text(haystack, index)`. This calls only
+the named Rust functions in one scope and publishes the supported owned scalar, copied text,
+or optional result. An absent intermediate Option skips downstream calls. It does not publish
+the borrowed record, invent a lifetime, call unrelated getters, or allow the caller to retain a
+Rust loan. The generation is bounded to supported public shared observers, not arbitrary
+chaining or mutable observer calls.
+
+For the combined checked and raw ABI example, run
+`carrot run tests/m22_build/rust_trait_registry` (also `--release`). The fixture exercises a no-repr registry,
+two traits with a colliding method, an inherited default, an owned mutable receiver, and payload constructors.
+A normal Carrot caller can borrow a generated enum without passing a pointer:
+
+```carrot
+use puzzle_api.{PuzzleRegistryValue}
+
+fn main() {
+    let mut tag = PuzzleRegistryValue.Three()
+    println("{}", tag.number()) // 3: calls Rust with &self
+    tag.switch()                // Rust's &mut self changes this value to Two
+    println("{}", tag.number()) // 2
+}
+```
+
+The shim matches the tag to its Rust variant for each call. For a mutable borrow it writes the resulting variant's
+tag back before returning, without depending on the enum's layout or on its explicit Rust discriminants.
 
 ## RI6. The shim crate
 
@@ -201,13 +282,13 @@ Tests:
 - Unit tests in `carrot_rustgen` (rustdoc parsing, classification, naming), `carrot_driver` (the option parser,
   version checks, source discovery, native-library parsing), and `carrot_query` (the manifest tables).
 
-## Not in this version
+## Deliberate limits
 
-Generic functions and types, traits and `dyn Trait`, `Result` and `Option` mapping, tuples, callbacks and closures,
-async functions, borrowed return values other than a primitive from a method, Rust crates that depend on other
-crates through `[rust.crates]` rather than their own `Cargo.toml`, and a second Rust version in one program are
-skipped or refused today. The macOS and Windows paths of the build step (the system libraries, `crt-static`) follow the
-Linux design and have not been run.
+Carrot does not expose arbitrary Rust layouts, invent lifetimes for escaping borrows, coerce unknown
+types into trait objects, or export unbounded generic signatures. Rust callbacks/closures and
+unsupported external types may still need a small Rust facade. A crate's own Rust dependencies
+belong in its Cargo manifest; a second Rust compiler version in the same Carrot program is not
+supported. The native host build is distinct from merely resolving registry pins for another host.
 
 ## RI11. Published crates
 
@@ -248,9 +329,14 @@ workflow, native Cargo build scripts and procedural macros may execute:
 only use crates you trust, and grant the entry package's `[build] allow`
 before a transitive Carrot dependency can compile its Rust crates. Fetching,
 checking, and language-server requests do not execute Cargo build scripts.
-On a cold cache, run one trusted build to generate the Rust bindings; the
-language server uses those cached signatures and public rustdoc comments
-thereafter. Install Cargo/Rust and curl before starting; the compiler does
+An explicit active `carrot add <alias> --foreign crates --version <req>` for the
+native host resolves, verifies and documents its selected crate before
+publishing the new manifest, locks and editor binding index. The editor uses
+those signatures and public rustdoc comments immediately; no application
+build or run is needed. The add may execute native Rust build scripts and
+proc macros needed for rustdoc, but it does not build the Carrot application.
+For existing declarations on a cold cache, run one trusted native build to
+generate missing bindings. Install Cargo/Rust and curl before starting; the compiler does
 not install tools.
 
 ```carrot
@@ -280,15 +366,58 @@ A published crate can opt into a finite set of additional Rust bindings:
 example = { version = "=1.2.3", instantiate = ["sum_i32 = math::sum::<i32>", "type IntBox = Boxed::<i32> { new, get }"], async = ["lookup = query::lookup", "next_count = next::<u32>"] }
 ```
 
+Local crates accept the same `instantiate` list, for example:
+
+```toml
+[rust.crates]
+example = { path = "../example", instantiate = ["type IntBox = Boxed::<i32> { new, get }"] }
+```
+
+Changing these requests invalidates the path binding and its shim on the next trusted build.
 With `instantiate`, a free function's type and integer const arguments appear
 in Rust declaration order. The generator substitutes types into the ABI
 signature; the pinned Rust compiler checks the actual call, including trait
 bounds. A `type` request creates an opaque, owned handle for a concrete generic
 struct or enum, with its normal `_free` function and only the explicitly
 listed public inherent methods. Type arguments are names of primitives,
-`String`, `()`, or public concrete types in that crate. Nested type expressions,
+`String`, `()`, public concrete types in that crate, or supported bounded fixed-array types.
+Nested generic type expressions,
 trait inference, arbitrary const expressions, borrowed type handles, and
 const-generic type handles are not interpreted as Rust source.
+
+A request can also select a public inherent method's own generic parameters:
+`"msg_text = Error::msg::<String>"` chooses the associated function on the
+concrete Rust `Error` type, and `"context_text = Error::context::<String>"`
+chooses its owning receiver method. When the type itself is generic,
+declare the concrete owner first (for example
+`"type IntBox = Generic::<i32> { new }"`), then select
+`"replace_i16 = IntBox::replace::<i16>"`. The chosen method alias becomes a
+checked Carrot constructor or method on that owner where its argument and
+result types can be represented. Generated Rust UFCS paths carry explicit
+type/const arguments; Rustc enforces the actual trait and associated-type
+bounds, including bounds such as an owned type parameter's `'static`
+requirement. This is not permission to promote a caller's borrow to
+`'static`; explicit process-lifetime input borrows and uncertain named
+static lifetime obligations are refused. Private methods or ambiguous
+concrete implementations are not exposed.
+
+The generator also recognizes concrete types already present in public nongeneric signatures,
+including an inherited trait method after substituting its implementation's associated types.
+For example `PuzzleStateAndGenerator<CubeState>` becomes `PuzzleStateAndGeneratorCubeState`;
+no manifest option is needed. It projects matching unconditional inherent methods. For an inferred
+plain record without a Rust destructor, `into_<field>` consumes the owner to extract a public field;
+`from_fields` constructs it only if it is exhaustive and all fields are public and supported.
+Exhaustive constructible payload variants also get checked constructors on their specialized owner (for
+example `Pick.variant_left(17)` for a selected concrete generic enum), taking the concrete field types.
+Explicit names take precedence over inferred ones.
+
+Only compiler-known input bounds with a single proved standard-library representation are specialized
+automatically: `AsRef<str>`, `AsRef<[u8]>`, and `RangeBounds<I>` on supported integral endpoint types.
+For a Rust interval argument, an ordinary Carrot `Range<I>` carries the two endpoint values; the
+inclusive alternative `name_inclusive(RangeInclusive<I>)` preserves the inclusive end. Explicit
+Rust `Range<I>` or `RangeInclusive<I>` parameters likewise carry scalar endpoints, not Rust
+layout. Combined or unknown trait bounds and generic-dependent returns are not inferred by this rule.
+Other bound-dependent methods still need an explicit request.
 
 The async option binds public free `async fn` functions with owned, ABI-compatible
 arguments and results. The future must be `Send + 'static`, which Rust checks
@@ -314,8 +443,7 @@ Serialize operations on each handle and do not access it after `_free`. The
 bridge does not create a runtime, spawn a thread, or wait on a reactor. The
 default `async-runtime = "caller"` works with futures that can be manually
 polled without an executor-specific context. Rust panics built with
-`panic = "abort"` cannot be caught. All generated FFI calls remain `unsafe`
-in Carrot.
+`panic = "abort"` cannot be caught. Calls to this raw future ABI remain `unsafe` in Carrot.
 
 Set `async-runtime = "tokio"` to capture a compatible, active Tokio runtime
 at `_start` and re-enter its context around each poll and destructor. The
@@ -327,3 +455,16 @@ inside a typed facade. It returns null without one. Keep the owner running
 and drive its timers and I/O until all handles are released; a captured
 Tokio handle does not keep its runtime alive and these bindings never wait
 for it.
+
+### Checked record values
+
+An exhaustive `#[repr(C)]` record with public, supported fields also gets a
+Carrot `NameValue` record. Its fields are ordinary Carrot scalars, `bool`,
+typed enum values, fixed arrays, or other checked records. For example,
+`let mut f = FrameValue.first(); f.shift(5)` both calls the Rust method and
+writes its mutations back. An ordinary borrowed record result is a snapshot,
+not a pointer into Rust. Record arguments are reconstructed in Rust by field
+name; slices, raw pointers, private fields, explicit Drop, and non-exhaustive
+construction are not treated as Rust values one may freely manufacture.
+The compatibility `: C` form remains available when native address identity or
+layout is the point of the call; checked snapshots do not preserve addresses.

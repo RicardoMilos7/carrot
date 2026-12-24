@@ -233,6 +233,167 @@ fn main() {
     assert not (no_runtime / "carrot.foreign.lock").exists()
 
 
+def data_only(carrot, root, index, toolchain, env):
+    """A crate with no exported functions must still be a usable, linked Carrot dependency."""
+    files = {
+        "Cargo.toml": '[package]\nname="just-data"\nversion="1.0.0"\nedition="2024"\n',
+        "src/lib.rs": "#[repr(C)] pub struct Point { pub x: i32 }\npub enum Mode { Idle, Ready }\n",
+    }
+    package(index, root / "download", "just-data", "1.0.0", files)
+    app = project(root / "data-only", index, toolchain, "just-data", features="[]")
+    (app / "src/main.ct").write_text(
+        "use arithmetic.{PointValue, ModeValue}\n"
+        "fn main() {\n    let p = PointValue { x: 42 }\n"
+        "    assert(ModeValue.Ready() != ModeValue.Idle())\n    println(\"{}\", p.x)\n}\n",
+        encoding="utf-8")
+    assert run(carrot, app, "run", ".", "--offline", env=env).splitlines()[-1] == "42"
+
+
+def assert_no_native_shim(project, crate):
+    # Cargo rustdoc may compile dependency rlibs, proc macros, and native
+    # build-script libraries. It must not compile the generated static shim.
+    for pattern in (f"lib{crate}_carrot_shim.a", f"{crate}_carrot_shim.lib"):
+        assert not list((project / "target").rglob(pattern)), pattern
+
+
+def rustdoc_parity(carrot, root, index, toolchain, env):
+    """Same crate, three production entry points; no live registry or hand-edited binding."""
+    fixture = Path(__file__).resolve().parents[1] / "rust"
+    crate = root / "geometry"
+    shutil.copytree(fixture / "geometry", crate, ignore=shutil.ignore_patterns("target"))
+    files = {path.relative_to(crate).as_posix(): path.read_text(encoding="utf-8")
+             for path in [crate / "Cargo.toml", *sorted((crate / "src").rglob("*.rs"))]}
+    package(index, root / "download", "geometry", "0.1.0", files)
+    standalone = root / "geometry.ct"
+    run(carrot, root, "bindgen", "--rust", str(crate / "Cargo.toml"), "--out", str(standalone),
+        "--shim", str(root / "geometry-shim"), "--rust-toolchain", toolchain, env=env)
+    golden = (fixture / "expected/geometry.ct").read_text(encoding="utf-8")
+    assert standalone.read_text(encoding="utf-8") == golden, "standalone bindgen differs from the golden"
+
+    for source in ("path", "registry"):
+        app = root / ("docs-" + source)
+        (app / "src").mkdir(parents=True)
+        (app / "src/main.ct").write_text(
+            'use geo.geometry_native_add\nfn main() { println("{}", unsafe { geometry_native_add(20, 22) }) }\n',
+            encoding="utf-8")
+        dependency = '[rust.crates]\ngeo = {path = "../geometry"}\n' if source == "path" else ""
+        (app / "carrot.toml").write_text('[package]\nname = "docs"\nversion = "0.1.0"\nedition = "2027"\n'
+                                       f'[rust]\ntoolchain = "{toolchain}"\n' + dependency, encoding="utf-8")
+        if source == "path":
+            assert run(carrot, app, "run", ".", "--offline", env=env).splitlines()[-1] == "42"
+            binding = app / "target/carrot/debug/rust-src/geo.ct"
+        else:
+            # Adding a crate is an explicit trusted operation. A new Rust import
+            # should type-check, provide LSP and publish documentation immediately;
+            # none of these probes is allowed to perform an application build.
+            run(carrot, app, "add", "geo", "--foreign", "crates", "--package", "geometry",
+                "--version", "=0.1.0", "--foreign-option", f"registry={json.dumps(index.as_uri())}",
+                "--offline", env=env)
+            assert_no_native_shim(app, "geometry")
+            snapshot = next(app.glob("target/carrot/foreign/v1/*/index.json"))
+            module, = json.loads(snapshot.read_text(encoding="utf-8"))["modules"]
+            binding = snapshot.parent / module["file"]
+            origins = {o["item"]: o for o in module["origins"]}
+            for name, raw in [("CanvasOwned", "Canvas"), ("CanvasRef", "Canvas"),
+                              ("KindValue", "Kind"), ("KindValue.Line", "KIND_LINE"),
+                              ("Vec2Value", "Vec2"), ("Vec2Value.x", "Vec2.x")]:
+                assert all(origins[name][k] == origins[raw][k] for k in ("file", "line", "column")), name
+            verify_callable(carrot, app, env, alias="geo", call="KindValue.Line(", name="Line",
+                            types=("KindValue",), docs="An open line", upstream=("KindValue.Line", "src/lib.rs"),
+                            source_text="use geo.KindValue\nfn main() { let line = KindValue.Line() }\n")
+            (app / "src/main.ct").write_text(
+                "use geo.{Canvas, KindValue, Vec2Value}\n"
+                "fn main() {\n    let canvas = Canvas.new(\"map\")\n"
+                "    let point = Vec2Value { x: 20.0, y: 22.0 }\n"
+                "    assert(canvas.len() == 0 && KindValue.Line() != KindValue.Point())\n"
+                "    println(\"{}\", (point.x + point.y) as i32)\n}\n", encoding="utf-8")
+            run(carrot, app, "check", ".", "--locked", "--offline", env=env)
+            assert_no_native_shim(app, "geometry")
+        # Includes skip notes: even spans from a vendored sparse-registry crate are
+        # relative to its verified source root, never the transient build directory.
+        assert binding.read_text(encoding="utf-8") == golden, source
+        # Unlike passive check and LSP, the explicit documentation command may
+        # run native build tooling as part of its established semantic docs path.
+        api = json.loads(run(carrot, app, "doc", ".", "--output-format", "json", env=env))
+        geo, = [module for module in api["modules"] if module["segments"] == ["geo"]]
+        assert geo["file"] == "rust-bindings/geo.ct", geo["file"]
+        items = {item["name"]: item for item in geo["items"]}
+        assert "laid out as C" in items["Vec2"]["docs"], items["Vec2"]
+        for name in ("Canvas", "CanvasOwned", "CanvasRef"):
+            assert "A handle with a `Vec`" in items[name]["docs"], (source, name)
+        for name in ("Vec2", "Vec2Value"):
+            assert "laid out as C" in items[name]["docs"]
+            member, = [f for f in items[name]["fields"] if f["name"] == "x"]
+            assert "Horizontal Cartesian coordinate" in member["docs"], member
+        assert "geometric primitive" in items["KindValue"]["docs"]
+        assert "open line" in items["KIND_LINE"]["docs"]
+        for name in ("geometry_native_len", "geometry_fill"):
+            assert "\n\n# Safety\n" in items[name]["docs"], (source, items[name])
+        if source == "registry":
+            receipt = snapshot.read_bytes()
+            # The first native build reuses the already published declarations.
+            assert run(carrot, app, "run", ".", "--offline", "--locked", env=env).splitlines()[-1] == "42"
+            assert snapshot.read_bytes() == receipt
+    print("PASS Rust path / explicit add / standalone declarations, pre-build LSP, rustdoc and docs")
+
+
+def add_transaction(carrot, root, index, toolchain, env):
+    """Generate only the explicitly added alias, and retain prior publication on rustdoc failure."""
+    app = project(root / "add-transaction", index, toolchain)
+    manifest = app / "carrot.toml"
+    before = manifest.read_text(encoding="utf-8")
+    (app / "src/main.ct").write_text("fn this is not yet a complete Carrot program", encoding="utf-8")
+    assert not (app / "carrot.foreign.lock").exists()
+    marker = root / "unrelated-script-ran"
+    env = dict(env, CARROT_CRATE_TEST_MARKER=str(marker))
+    run(carrot, app, "fetch", ".", "--offline", env=env)
+    assert not marker.exists()
+    snapshot = next(app.glob("target/carrot/foreign/v1/*/index.json"))
+    before_module, = json.loads(snapshot.read_bytes())["modules"]
+    assert before_module["alias"] == "arithmetic" and before_module.get("note")
+    add = ("--foreign", "crates", "--foreign-option", f"registry={json.dumps(index.as_uri())}", "--offline")
+    run(carrot, app, "add", "geo", "--package", "geometry", "--version", "=0.1.0", *add, env=env)
+    assert before.rstrip() in manifest.read_text(encoding="utf-8")
+    assert not marker.exists(), "adding geometry executed an unrelated pending alias's build script"
+    modules = {m["alias"]: m for m in json.loads(snapshot.read_bytes())["modules"]}
+    assert modules["arithmetic"] == before_module, "adding geometry changed the unrelated deferred alias"
+    assert "note" not in modules["geo"]
+    assert "struct CanvasOwned" in (snapshot.parent / modules["geo"]["file"]).read_text(encoding="utf-8")
+    # Removing a declaration remains passive. Generate the selected original
+    # dependency now, proving add is trusted without running our broken app.
+    run(carrot, app, "remove", "geo", "--foreign", "crates", "--offline", env=env)
+    assert not marker.exists(), "remove executed a Rust build script"
+    run(carrot, app, "add", "arithmetic", "--package", "example-math", "--version", "=1.0.0",
+        "--features", "fast", "--no-default-features", *add, env=env)
+    assert marker.read_text(encoding="utf-8") == "compiled", "explicit Rust add didn't run rustdoc"
+    marker.unlink()
+    assert_no_native_shim(app, "example_math")
+    (app / "src/main.ct").write_text(
+        "use arithmetic.answer\nfn main() { println(\"{}\", answer()) }\n", encoding="utf-8")
+    run(carrot, app, "check", ".", "--locked", "--offline", env=env)
+    verify_callable(carrot, app, env, alias="arithmetic", call="arithmetic.answer(", name="answer",
+                    types=("i32",), docs="The example answer", upstream=("answer", "src/lib.rs"),
+                    source_text="use arithmetic\nfn main() { let n = arithmetic.answer() }\n")
+    assert not marker.exists(), "check or LSP executed a Rust build script"
+    assert_no_native_shim(app, "example_math")
+
+    files = {
+        "Cargo.toml": '[package]\nname="broken-docs"\nversion="1.0.0"\nedition="2024"\n',
+        "src/lib.rs": 'compile_error!("intentional Rust doc generation failure");\n',
+    }
+    package(index, root / "download", "broken-docs", "1.0.0", files)
+    # A failed add/replace cannot silently overwrite a previously working
+    # manifest, its pins, or the index used by the open editor.
+    paths = (manifest, app / "carrot.foreign.lock", app / "carrot.lock", snapshot)
+    receipts = {p: p.read_bytes() if p.exists() else None for p in paths}
+    run(carrot, app, "add", "arithmetic", "--package", "broken-docs", "--version", "=1.0.0",
+        *add, env=env, ok=False, diagnostic="intentional Rust doc generation failure")
+    assert all((p.read_bytes() if p.exists() else None) == previous for p, previous in receipts.items())
+    run(carrot, app, "check", ".", "--locked", "--offline", env=env)
+    assert run(carrot, app, "run", ".", "--locked", "--offline", env=env).splitlines()[-1] == "42"
+    print("PASS Explicit add targeted generation, passive remove, and transactional Rustdoc failure")
+
+
 def smoke(carrot, root, toolchain):
     index, archive = metadata(root)
     source = project(root / "app", index, toolchain)
@@ -272,7 +433,10 @@ def smoke(carrot, root, toolchain):
     assert subprocess.check_output([target], cwd=source, text=True, timeout=10).strip() == "42"
     assert snapshot.read_bytes() == snapshot_bytes, "a warm native build changed binding source links"
 
+    rustdoc_parity(carrot, root, index, toolchain, env)
+    add_transaction(carrot, root, index, toolchain, env)
     specialization(carrot, root, index, toolchain, env)
+    data_only(carrot, root, index, toolchain, env)
 
     # A transitive Carrot crate can never make the entry application's build
     # run its Rust build scripts without an explicit allow entry.

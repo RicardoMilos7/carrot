@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "target": "aarch64-apple-darwin",
+      "kind": "crates",
+      "alias": "fastrand",
+      "config_sha256": "1a467f8c5a2e2e80b5222d8460a965c42442defa42e402cd01b59145031d9bc9",
+      "artifacts": [
+        {
+          "package": "fastrand@2.3.0",
+          "version": "2.3.0",
+          "source": "https://static.crates.io/crates/fastrand/fastrand-2.3.0.crate",
+          "sha256": "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "fastrand",
+      "config_sha256": "1a467f8c5a2e2e80b5222d8460a965c42442defa42e402cd01b59145031d9bc9",
+      "artifacts": [
+        {
+          "package": "fastrand@2.3.0",
+          "version": "2.3.0",
+          "source": "https://static.crates.io/crates/fastrand/fastrand-2.3.0.crate",
+          "sha256": "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "fastrand",
+      "config_sha256": "1a467f8c5a2e2e80b5222d8460a965c42442defa42e402cd01b59145031d9bc9",
+      "artifacts": [
+        {
+          "package": "fastrand@2.3.0",
+          "version": "2.3.0",
+          "source": "https://static.crates.io/crates/fastrand/fastrand-2.3.0.crate",
+          "sha256": "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "fastrand",
+      "config_sha256": "1a467f8c5a2e2e80b5222d8460a965c42442defa42e402cd01b59145031d9bc9",
+      "artifacts": [
+        {
+          "package": "fastrand@2.3.0",
+          "version": "2.3.0",
+          "source": "https://static.crates.io/crates/fastrand/fastrand-2.3.0.crate",
+          "sha256": "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "fastrand",
+      "config_sha256": "1a467f8c5a2e2e80b5222d8460a965c42442defa42e402cd01b59145031d9bc9",
+      "artifacts": [
+        {
+          "package": "fastrand@2.3.0",
+          "version": "2.3.0",
+          "source": "https://static.crates.io/crates/fastrand/fastrand-2.3.0.crate",
+          "sha256": "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be",
+          "dependencies": []
+        }
+      ]
+    }
+  ]
+}

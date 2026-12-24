@@ -1,0 +1,170 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "target": "aarch64-apple-darwin",
+      "kind": "crates",
+      "alias": "chrono",
+      "config_sha256": "de61bf1750e46f8376d60cabb476e5e5a115deb9042ec017c04644a5944fcc66",
+      "artifacts": [
+        {
+          "package": "autocfg@1.5.2",
+          "version": "1.5.2",
+          "source": "https://static.crates.io/crates/autocfg/autocfg-1.5.2.crate",
+          "sha256": "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c",
+          "dependencies": []
+        },
+        {
+          "package": "chrono@0.4.42",
+          "version": "0.4.42",
+          "source": "https://static.crates.io/crates/chrono/chrono-0.4.42.crate",
+          "sha256": "145052bdd345b87320e369255277e3fb5152762ad123a901ef5c262dd38fe8d2",
+          "dependencies": [
+            "num-traits@0.2.19"
+          ]
+        },
+        {
+          "package": "num-traits@0.2.19",
+          "version": "0.2.19",
+          "source": "https://static.crates.io/crates/num-traits/num-traits-0.2.19.crate",
+          "sha256": "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841",
+          "dependencies": [
+            "autocfg@1.5.2"
+          ]
+        }
+      ]
+    },
+    {
+      "target": "aarch64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "chrono",
+      "config_sha256": "de61bf1750e46f8376d60cabb476e5e5a115deb9042ec017c04644a5944fcc66",
+      "artifacts": [
+        {
+          "package": "autocfg@1.5.2",
+          "version": "1.5.2",
+          "source": "https://static.crates.io/crates/autocfg/autocfg-1.5.2.crate",
+          "sha256": "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c",
+          "dependencies": []
+        },
+        {
+          "package": "chrono@0.4.42",
+          "version": "0.4.42",
+          "source": "https://static.crates.io/crates/chrono/chrono-0.4.42.crate",
+          "sha256": "145052bdd345b87320e369255277e3fb5152762ad123a901ef5c262dd38fe8d2",
+          "dependencies": [
+            "num-traits@0.2.19"
+          ]
+        },
+        {
+          "package": "num-traits@0.2.19",
+          "version": "0.2.19",
+          "source": "https://static.crates.io/crates/num-traits/num-traits-0.2.19.crate",
+          "sha256": "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841",
+          "dependencies": [
+            "autocfg@1.5.2"
+          ]
+        }
+      ]
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "chrono",
+      "config_sha256": "de61bf1750e46f8376d60cabb476e5e5a115deb9042ec017c04644a5944fcc66",
+      "artifacts": [
+        {
+          "package": "autocfg@1.5.2",
+          "version": "1.5.2",
+          "source": "https://static.crates.io/crates/autocfg/autocfg-1.5.2.crate",
+          "sha256": "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c",
+          "dependencies": []
+        },
+        {
+          "package": "chrono@0.4.42",
+          "version": "0.4.42",
+          "source": "https://static.crates.io/crates/chrono/chrono-0.4.42.crate",
+          "sha256": "145052bdd345b87320e369255277e3fb5152762ad123a901ef5c262dd38fe8d2",
+          "dependencies": [
+            "num-traits@0.2.19"
+          ]
+        },
+        {
+          "package": "num-traits@0.2.19",
+          "version": "0.2.19",
+          "source": "https://static.crates.io/crates/num-traits/num-traits-0.2.19.crate",
+          "sha256": "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841",
+          "dependencies": [
+            "autocfg@1.5.2"
+          ]
+        }
+      ]
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "chrono",
+      "config_sha256": "de61bf1750e46f8376d60cabb476e5e5a115deb9042ec017c04644a5944fcc66",
+      "artifacts": [
+        {
+          "package": "autocfg@1.5.2",
+          "version": "1.5.2",
+          "source": "https://static.crates.io/crates/autocfg/autocfg-1.5.2.crate",
+          "sha256": "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c",
+          "dependencies": []
+        },
+        {
+          "package": "chrono@0.4.42",
+          "version": "0.4.42",
+          "source": "https://static.crates.io/crates/chrono/chrono-0.4.42.crate",
+          "sha256": "145052bdd345b87320e369255277e3fb5152762ad123a901ef5c262dd38fe8d2",
+          "dependencies": [
+            "num-traits@0.2.19"
+          ]
+        },
+        {
+          "package": "num-traits@0.2.19",
+          "version": "0.2.19",
+          "source": "https://static.crates.io/crates/num-traits/num-traits-0.2.19.crate",
+          "sha256": "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841",
+          "dependencies": [
+            "autocfg@1.5.2"
+          ]
+        }
+      ]
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "chrono",
+      "config_sha256": "de61bf1750e46f8376d60cabb476e5e5a115deb9042ec017c04644a5944fcc66",
+      "artifacts": [
+        {
+          "package": "autocfg@1.5.2",
+          "version": "1.5.2",
+          "source": "https://static.crates.io/crates/autocfg/autocfg-1.5.2.crate",
+          "sha256": "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c",
+          "dependencies": []
+        },
+        {
+          "package": "chrono@0.4.42",
+          "version": "0.4.42",
+          "source": "https://static.crates.io/crates/chrono/chrono-0.4.42.crate",
+          "sha256": "145052bdd345b87320e369255277e3fb5152762ad123a901ef5c262dd38fe8d2",
+          "dependencies": [
+            "num-traits@0.2.19"
+          ]
+        },
+        {
+          "package": "num-traits@0.2.19",
+          "version": "0.2.19",
+          "source": "https://static.crates.io/crates/num-traits/num-traits-0.2.19.crate",
+          "sha256": "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841",
+          "dependencies": [
+            "autocfg@1.5.2"
+          ]
+        }
+      ]
+    }
+  ]
+}

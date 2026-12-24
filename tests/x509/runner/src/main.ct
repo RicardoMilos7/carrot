@@ -494,6 +494,18 @@ fn run_cert(t: &mut Tally, dir: str, p: &List<String>) {
             return
         }
     }
+    // An optional issuer fixture checks the exact signature (including self-signatures).
+    // Trust-anchor path validation deliberately does not require the anchor's signature.
+    if p.len() > 17 {
+        let issuer = load_cert(dir, p[17].as_str())
+        match c.verify_signed_by(&issuer) {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                t.check(name, false, format("issuer signature: {}", e).as_str())
+                return
+            }
+        }
+    }
     // PEM and DER round trips give the same certificate
     let again = Certificate.from_pem(c.to_pem().as_str()).unwrap()
     let from_der = Certificate.from_der(c.to_der().as_slice()).unwrap()

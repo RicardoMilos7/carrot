@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "target": "aarch64-apple-darwin",
+      "kind": "crates",
+      "alias": "semver",
+      "config_sha256": "26f0f28ef3441e7621a472e861bae29bf40d1bd41b93c5a3b81d4a04ef55e343",
+      "artifacts": [
+        {
+          "package": "semver@1.0.27",
+          "version": "1.0.27",
+          "source": "https://static.crates.io/crates/semver/semver-1.0.27.crate",
+          "sha256": "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "semver",
+      "config_sha256": "26f0f28ef3441e7621a472e861bae29bf40d1bd41b93c5a3b81d4a04ef55e343",
+      "artifacts": [
+        {
+          "package": "semver@1.0.27",
+          "version": "1.0.27",
+          "source": "https://static.crates.io/crates/semver/semver-1.0.27.crate",
+          "sha256": "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "semver",
+      "config_sha256": "26f0f28ef3441e7621a472e861bae29bf40d1bd41b93c5a3b81d4a04ef55e343",
+      "artifacts": [
+        {
+          "package": "semver@1.0.27",
+          "version": "1.0.27",
+          "source": "https://static.crates.io/crates/semver/semver-1.0.27.crate",
+          "sha256": "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "semver",
+      "config_sha256": "26f0f28ef3441e7621a472e861bae29bf40d1bd41b93c5a3b81d4a04ef55e343",
+      "artifacts": [
+        {
+          "package": "semver@1.0.27",
+          "version": "1.0.27",
+          "source": "https://static.crates.io/crates/semver/semver-1.0.27.crate",
+          "sha256": "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "semver",
+      "config_sha256": "26f0f28ef3441e7621a472e861bae29bf40d1bd41b93c5a3b81d4a04ef55e343",
+      "artifacts": [
+        {
+          "package": "semver@1.0.27",
+          "version": "1.0.27",
+          "source": "https://static.crates.io/crates/semver/semver-1.0.27.crate",
+          "sha256": "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2",
+          "dependencies": []
+        }
+      ]
+    }
+  ]
+}

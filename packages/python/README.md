@@ -115,6 +115,15 @@ call `close()` explicitly when Python cleanup needs to run. The default method
 deadline is ten seconds, adjustable with `set_timeout`. A timeout terminates the
 worker and the instance cannot be reused or replayed.
 
+For generated registry functions and live sessions, set
+`CARROT_PYTHON_TIMEOUT_MS` to a positive integer in the range 1 through 600000
+(milliseconds) to configure the default. This includes cold interpreter
+startup, constructor execution, default method waiting, and explicit session
+cleanup. An invalid value fails with `PythonError.InvalidTimeout` rather than
+disabling the deadline. The default stays 10000 milliseconds when the setting
+is absent. Explicit `set_timeout` and `call_with_timeout` values still apply
+to the individual operations they configure.
+
 Live objects are distinct from typed record values. Only directly declared,
 annotated synchronous methods and properties are projected; inheritance-only
 methods, object-returning methods, class/static methods, callbacks and async

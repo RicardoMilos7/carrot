@@ -240,6 +240,25 @@ pub fn env_bool(name: &str) -> Option<bool> {
     }
 }
 
+/// Files that can change the target directory for an already-open editor. Include candidates which do not yet
+/// exist: adding a member config overlays the workspace config. Looking at metadata never reads credentials.
+pub(crate) fn target_dir_config_paths(dir: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+    if std::env::var_os("CARROT_TARGET_DIR").is_some_and(|v| !v.is_empty()) {
+        return Vec::new();
+    }
+    if let Some(path) = std::env::var_os("CARROT_CONFIG").filter(|v| !v.is_empty()) {
+        return vec![PathBuf::from(path)];
+    }
+    let mut files = vec![dir.join(".carrot/config.toml")];
+    if workspace_root != dir {
+        files.push(workspace_root.join(".carrot/config.toml"));
+    }
+    if let Some(home) = carrot_home_dir() {
+        files.push(home.join("config.toml"));
+    }
+    files
+}
+
 /// Finds `<dir>/.carrot/config.toml`, checking `dir` first and then the workspace root if in a workspace.
 fn find_project_config(dir: &Path) -> Option<PathBuf> {
     let direct = dir.join(".carrot").join("config.toml");

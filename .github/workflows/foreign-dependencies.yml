@@ -18,6 +18,7 @@ on:
       - 'tests/check_pypi_foreign.py'
       - 'tests/check_jvm_deps.py'
       - 'tests/foreign/**'
+      - 'examples/rust-tnoodle/**'
 permissions:
   contents: read
 jobs:
@@ -90,6 +91,8 @@ jobs:
           python3 tests/foreign/check_immutable.py --carrot target/ci/carrot
           python3 tests/check_pypi_foreign.py --carrot target/ci/carrot
           python3 tests/foreign/check_crates.py --carrot "$(pwd)/target/ci/carrot"
+          python3 tests/foreign/check_tnoodle.py --locked-example --carrot "$(pwd)/target/ci/carrot"
+          python3 tests/foreign/check_public_crates.py --carrot "$(pwd)/target/ci/carrot"
           python3 tests/check_jvm_deps.py --carrot target/ci/carrot --jdk "$JAVA_HOME" --kotlinc "$CARROT_KOTLINC"
 
   native-registries:
@@ -210,5 +213,7 @@ jobs:
           suite workspace python tests/foreign/check_immutable.py --carrot "$carrot"
           suite pypi python tests/check_pypi_foreign.py --carrot "$carrot"
           suite crates python tests/foreign/check_crates.py --carrot "$carrot"
+          suite tnoodle python tests/foreign/check_tnoodle.py --locked-example --carrot "$carrot"
+          suite public-crates python tests/foreign/check_public_crates.py --carrot "$carrot"
           suite maven python tests/check_jvm_deps.py --carrot "$carrot" --jdk "$JAVA_HOME" --kotlinc "$CARROT_KOTLINC"
           exit "$failed"

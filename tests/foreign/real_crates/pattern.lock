@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "target": "aarch64-apple-darwin",
+      "kind": "crates",
+      "alias": "pattern",
+      "config_sha256": "ac9517ed26b2516839ca5013825f081d94ebb7f6b8b76e76bd8ba24d94d6f81c",
+      "artifacts": [
+        {
+          "package": "regex-lite@0.1.9",
+          "version": "0.1.9",
+          "source": "https://static.crates.io/crates/regex-lite/regex-lite-0.1.9.crate",
+          "sha256": "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "pattern",
+      "config_sha256": "ac9517ed26b2516839ca5013825f081d94ebb7f6b8b76e76bd8ba24d94d6f81c",
+      "artifacts": [
+        {
+          "package": "regex-lite@0.1.9",
+          "version": "0.1.9",
+          "source": "https://static.crates.io/crates/regex-lite/regex-lite-0.1.9.crate",
+          "sha256": "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "pattern",
+      "config_sha256": "ac9517ed26b2516839ca5013825f081d94ebb7f6b8b76e76bd8ba24d94d6f81c",
+      "artifacts": [
+        {
+          "package": "regex-lite@0.1.9",
+          "version": "0.1.9",
+          "source": "https://static.crates.io/crates/regex-lite/regex-lite-0.1.9.crate",
+          "sha256": "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "pattern",
+      "config_sha256": "ac9517ed26b2516839ca5013825f081d94ebb7f6b8b76e76bd8ba24d94d6f81c",
+      "artifacts": [
+        {
+          "package": "regex-lite@0.1.9",
+          "version": "0.1.9",
+          "source": "https://static.crates.io/crates/regex-lite/regex-lite-0.1.9.crate",
+          "sha256": "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "pattern",
+      "config_sha256": "ac9517ed26b2516839ca5013825f081d94ebb7f6b8b76e76bd8ba24d94d6f81c",
+      "artifacts": [
+        {
+          "package": "regex-lite@0.1.9",
+          "version": "0.1.9",
+          "source": "https://static.crates.io/crates/regex-lite/regex-lite-0.1.9.crate",
+          "sha256": "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973",
+          "dependencies": []
+        }
+      ]
+    }
+  ]
+}

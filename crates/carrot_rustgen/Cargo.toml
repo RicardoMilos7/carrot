@@ -6,3 +6,6 @@ publish.workspace = true
 
 [dependencies]
 carrot_json.workspace = true
+
+[build-dependencies]
+carrot_sha256.workspace = true

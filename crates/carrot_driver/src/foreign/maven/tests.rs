@@ -56,6 +56,8 @@ impl Fixture {
             offline: true,
             locked: !previous.is_empty(),
             previous,
+            rust_toolchain: None,
+            generate_rust: false,
             build: false,
             release: false,
         }

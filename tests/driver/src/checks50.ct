@@ -236,6 +236,7 @@ fn check_rust_interop(_args: &List<String>): i32 {
     let rust_dir = format("{}/tests/rust", root)
     let crate_dir = format("{}/geometry", rust_dir)
     let expected_dir = format("{}/expected", rust_dir)
+    let expected_notes = notes_of50(read_text(format("{}/geometry.ct", expected_dir).as_str()).as_str())
     let package_dir = format("{}/tests/m22_build/rust_shim", root)
     let rust_envs = List<String>.from([format("RUSTUP_TOOLCHAIN={}", toolchain), "CARGO_TERM_COLOR=never".to_string()])
     let no_envs = List<String>.new()
@@ -304,7 +305,7 @@ fn check_rust_interop(_args: &List<String>): i32 {
             let warnings = warnings_of50(&result)
             let notes = notes_of50(actual_module.as_str())
             checker.check(same_lines50(&warnings, &notes), "the warnings on stderr are not the notes in the module")
-            checker.check(notes.len() == 6, format("expected six notes, saw {}", notes.len()).as_str())
+            checker.check(same_lines50(&notes, &expected_notes), "the generated notes differ from the binding golden")
         } else {
             checker.problems.push("bindgen --rust wrote no module".to_string())
         }
@@ -688,8 +689,8 @@ fn check_rust_interop(_args: &List<String>): i32 {
         )
         let first_warnings = warnings_of50(&first)
         checker.check(
-            first_warnings.len() == 6,
-            format("the first build should warn about the six skipped items, saw {}", first_warnings.len()).as_str(),
+            same_lines50(&first_warnings, &expected_notes),
+            "the first build should warn about exactly the golden binding notes",
         )
         checker.check(
             is_file(format("{}/target/carrot/debug/rust/geometry/rust.key", app).as_str()),
@@ -758,11 +759,8 @@ fn check_rust_interop(_args: &List<String>): i32 {
         )
         let third_warnings = warnings_of50(&third)
         checker.check(
-            third_warnings.len() == 6,
-            format(
-                "the build after a source change should generate again (six notes, saw {})",
-                third_warnings.len(),
-            ).as_str(),
+            same_lines50(&third_warnings, &expected_notes),
+            "the build after a source change should generate again with the golden binding notes",
         )
     }
     // `--emit-deps` lists the crate's sources.

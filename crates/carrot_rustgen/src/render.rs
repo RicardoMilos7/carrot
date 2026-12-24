@@ -8,7 +8,7 @@ use crate::api::{Api, Class, carrot_name, carrot_string};
 use std::fmt::Write as _;
 
 /// The Carrot module: constants, types with their layout checks, and one `c` block.
-pub fn carrot_module(api: &Api, format_version: u32, docs: bool) -> String {
+pub fn carrot_module(api: &Api, format_version: u32) -> String {
     let mut out = String::new();
     let version = api.crate_version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
     let _ = writeln!(
@@ -21,20 +21,17 @@ pub fn carrot_module(api: &Api, format_version: u32, docs: bool) -> String {
     }
     out.push('\n');
     for constant in &api.consts {
-        if docs {
-            rust_docs(&mut out, "", constant.docs.as_deref());
-        }
+        rust_docs(&mut out, "", constant.docs.as_deref());
         let _ = writeln!(out, "const {}: {} = {}", constant.name, constant.carrot_ty, constant.value);
     }
     for def in &api.types {
-        if docs {
-            rust_docs(&mut out, "", def.docs.as_deref());
-        }
+        rust_docs(&mut out, "", def.docs.as_deref());
         match &def.class {
-            Class::Enum { int, variants, constants } => {
+            Class::Enum { int, variants, constants, .. } => {
                 let _ = writeln!(out, "type {} = {}", def.name, int.name());
                 for ((_, value), name) in variants.iter().zip(constants) {
                     if !name.is_empty() {
+                        rust_docs(&mut out, "", api.variant_docs.get(name).map(String::as_str));
                         let _ = writeln!(out, "const {name}: {} = {value}", int.name());
                     }
                 }
@@ -42,6 +39,7 @@ pub fn carrot_module(api: &Api, format_version: u32, docs: bool) -> String {
             Class::Value { fields, size, align } => {
                 let _ = writeln!(out, "struct {}: C {{", def.name);
                 for field in fields {
+                    rust_docs(&mut out, "    ", field.docs.as_deref());
                     let _ = writeln!(out, "    {}: {}", carrot_name(&field.rust_name), field.carrot_ty);
                 }
                 out.push_str("}\n");
@@ -67,6 +65,13 @@ pub fn carrot_module(api: &Api, format_version: u32, docs: bool) -> String {
             }
         }
     }
+    for handle in api.static_handles.values() {
+        let _ = writeln!(
+            out,
+            "/// Non-owning, immutable reference into process-lifetime Rust storage.
+struct {handle}: C {{ }}"
+        );
+    }
     for handle in &api.async_handles {
         let _ = writeln!(out, "struct {handle}: C {{ }}");
     }
@@ -74,16 +79,12 @@ pub fn carrot_module(api: &Api, format_version: u32, docs: bool) -> String {
     if has_functions {
         out.push_str("c {\n");
         for wrapper in &api.wrappers {
-            if docs {
-                rust_docs(&mut out, "    ", wrapper.docs.as_deref());
-            }
+            rust_docs(&mut out, "    ", wrapper.docs.as_deref());
             let params = join_params(&wrapper.carrot_params);
             let _ = writeln!(out, "    fn {}({params}){}", wrapper.symbol, ret(&wrapper.carrot_ret));
         }
         for direct in &api.direct {
-            if docs {
-                rust_docs(&mut out, "    ", direct.docs.as_deref());
-            }
+            rust_docs(&mut out, "    ", direct.docs.as_deref());
             let _ = writeln!(out, "    fn {}({}){}", direct.symbol, join_params(&direct.params), ret(&direct.ret));
         }
         if let Some(name) = &api.string_free {
@@ -91,16 +92,21 @@ pub fn carrot_module(api: &Api, format_version: u32, docs: bool) -> String {
         }
         out.push_str("}\n");
     }
+    out.push_str(&api.checked.carrot(api));
     out
 }
 
 /// Rust docs are upstream text, never generated code. Prefix every line,
 /// filter control characters, and cap the number of lines per declaration.
-fn rust_docs(out: &mut String, indent: &str, docs: Option<&str>) {
+pub(crate) fn rust_docs(out: &mut String, indent: &str, docs: Option<&str>) {
     let Some(docs) = docs.filter(|text| !text.trim().is_empty()) else { return };
     for line in docs.lines().take(48) {
         let line = line.chars().filter(|c| !c.is_control() || *c == '\t').collect::<String>();
-        let _ = writeln!(out, "{indent}/// {line}");
+        if line.is_empty() {
+            let _ = writeln!(out, "{indent}///");
+        } else {
+            let _ = writeln!(out, "{indent}/// {line}");
+        }
     }
 }
 
@@ -140,7 +146,7 @@ pub fn shim_source(api: &Api) -> String {
         "//\n\
          // Every function is exported with the C ABI. A Rust panic in one of them aborts the process, because a panic\n\
          // must not unwind into a caller that is not Rust.\n\
-         #![allow(unused_unsafe, improper_ctypes_definitions, clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]\n\n",
+         #![allow(unused_parens, unused_unsafe, improper_ctypes_definitions, clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]\n\n",
     );
     if !api.async_handles.is_empty() {
         let adapter = match api.async_runtime {
@@ -176,6 +182,7 @@ pub fn shim_source(api: &Api) -> String {
                     );
                 }
             }
+            Class::Enum { repr_layout: false, .. } => {}
             Class::Enum { int, .. } => {
                 let _ = writeln!(
                     checks,
@@ -220,6 +227,7 @@ pub fn shim_source(api: &Api) -> String {
     while out.ends_with("\n\n") {
         out.pop();
     }
+    out.push_str(&api.checked.shim(api));
     out
 }
 

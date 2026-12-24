@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "target": "aarch64-apple-darwin",
+      "kind": "crates",
+      "alias": "hex",
+      "config_sha256": "5a68ec462e4a6be08619fd2320790a05e2699eb765a073fff3f310983353b9c7",
+      "artifacts": [
+        {
+          "package": "hex@0.4.3",
+          "version": "0.4.3",
+          "source": "https://static.crates.io/crates/hex/hex-0.4.3.crate",
+          "sha256": "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "hex",
+      "config_sha256": "5a68ec462e4a6be08619fd2320790a05e2699eb765a073fff3f310983353b9c7",
+      "artifacts": [
+        {
+          "package": "hex@0.4.3",
+          "version": "0.4.3",
+          "source": "https://static.crates.io/crates/hex/hex-0.4.3.crate",
+          "sha256": "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "hex",
+      "config_sha256": "5a68ec462e4a6be08619fd2320790a05e2699eb765a073fff3f310983353b9c7",
+      "artifacts": [
+        {
+          "package": "hex@0.4.3",
+          "version": "0.4.3",
+          "source": "https://static.crates.io/crates/hex/hex-0.4.3.crate",
+          "sha256": "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "hex",
+      "config_sha256": "5a68ec462e4a6be08619fd2320790a05e2699eb765a073fff3f310983353b9c7",
+      "artifacts": [
+        {
+          "package": "hex@0.4.3",
+          "version": "0.4.3",
+          "source": "https://static.crates.io/crates/hex/hex-0.4.3.crate",
+          "sha256": "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "hex",
+      "config_sha256": "5a68ec462e4a6be08619fd2320790a05e2699eb765a073fff3f310983353b9c7",
+      "artifacts": [
+        {
+          "package": "hex@0.4.3",
+          "version": "0.4.3",
+          "source": "https://static.crates.io/crates/hex/hex-0.4.3.crate",
+          "sha256": "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70",
+          "dependencies": []
+        }
+      ]
+    }
+  ]
+}

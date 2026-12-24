@@ -1,0 +1,10 @@
+use chrono.{NaiveDate, Days}
+
+fn main() {
+    let leap = NaiveDate.from_ymd_opt(2024, 2, 29).unwrap()
+    assert(leap.weekday().number_from_monday() == 4)
+    assert(NaiveDate.from_ymd_opt(2023, 2, 29).is_none())
+    let tomorrow = leap.checked_add_days(Days.new(1)).unwrap()
+    assert(tomorrow.month() == 3 && tomorrow.day() == 1)
+    println("chrono: {}-{}-{}", tomorrow.year(), tomorrow.month(),tomorrow.day())
+}

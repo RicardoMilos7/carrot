@@ -14,7 +14,13 @@ feature has a Carrot equivalent.
   not count a queued, canceled, or skipped job as passing.
 - Start from an empty project directory. Verify that a single
   `carrot fetch` prepares the declared dependencies, writes both lockfiles,
-  and makes editor completion, hover, and definition navigation available.
+  and makes editor completion, hover, and definition navigation available for
+  metadata-only bridges. For Rust, verify a cold fetch only pins the archives;
+  explicitly add a native crate with `carrot add --foreign crates` and check its
+  generated source, upstream documentation, completion, signature, and navigation
+  before the first application build. The add may run the selected Cargo graph's
+  build scripts and proc macros for rustdoc; it must not compile the generated
+  native static shim, run an unrelated deferred crate, or publish a failed edit.
   Confirm the editor doesn't need the registry or run dependency code.
 - Remove access to the registry after fetching. Verify that locked,
   offline builds reproduce the bindings without changing either lockfile,
