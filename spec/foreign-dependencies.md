@@ -147,6 +147,10 @@ target. See [Rust interop](rust-interop.md) for what the C ABI can represent.
 
 At runtime, a foreign library runs with the selected host's permissions. Registry integrity, process boundaries,
 and typed marshalling are not a sandbox. Keep runtime-facing code and dependencies trusted.
+Generated CPython wheel functions and live sessions use a 10-second default deadline; the process environment
+may set `CARROT_PYTHON_TIMEOUT_MS` to an integer from 1 through 600000 milliseconds. Invalid values fail
+before launching a worker. Explicit call or live-method timeout values take precedence. A timed-out worker
+is terminated and reaped, and a timed-out live session cannot be reused or replayed.
 
 ## FD6. Failures
 

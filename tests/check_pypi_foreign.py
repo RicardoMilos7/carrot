@@ -24,11 +24,19 @@ version = "0.1.0"
 edition = "2027"
 """
 
-MAIN = """use python.PythonError
+MAIN = """use python.{Module, PythonError}
+use std.env
 use std.time.Duration
 use fixture
 
 fn main(): Result<()> {
+    if env.get("CARROT_PYPI_TEST_TIMEOUT").is_some() {
+        let failure = fixture.slow_once().unwrap_err().downcast<PythonError>().unwrap()
+        assert_eq(failure, PythonError.TimedOut)
+        println("configured one-shot timeout passed")
+        return Result.Ok(())
+    }
+    assert_eq(Module.distribution_timeout()?.as_millis(), 45000)
     let count = fixture.exact(9007199254740993)?
     assert_eq(count, 9007199254740994)
     assert_eq(fixture.exact(value: -5, bump: 0)?, -5)
@@ -170,8 +178,13 @@ def verify(carrot, root):
     mirror.mkdir()
     marker = root / "executed.txt"
     pth_marker = root / "pth_ran"
+    # This fixture repeatedly launches fresh interpreters and imports a deep,
+    # newly staged Windows wheel tree. A cold hosted runner can spend over 10s
+    # on the very first worker startup. Keep a bounded, explicit integration
+    # budget; separately prove the actual one-shot and live-session deadlines.
     env = dict(os.environ, CARROT_PYTHON=sys.executable, CARROT_PACKAGES=str(REPO / "packages"),
-               CARROT_JOBS=os.environ.get("CARROT_JOBS", "1"))
+               CARROT_JOBS=os.environ.get("CARROT_JOBS", "1"), CARROT_PYTHON_TIMEOUT_MS="45000")
+    env.pop("CARROT_PYPI_TEST_TIMEOUT", None)
     make_wheel(mirror, "carrot-helper", "1.1", {"carrot_helper.py": 'PREFIX = "dependency:"\n'})
     make_wheel(mirror, "carrot-helper", "2.0", {"carrot_helper.py": 'raise RuntimeError("unselected wheel")\n'})
     same = f"""from __future__ import annotations
@@ -236,6 +249,11 @@ def frozen_numbers(value: frozenset[int]) -> frozenset[int]:
 
 def nothing() -> None:
     return None
+
+def slow_once() -> int:
+    import time
+    time.sleep(2)
+    return 17
 
 @dataclass(frozen=True)
 class Point:
@@ -362,6 +380,10 @@ class UnexpectedContext:
     assert marker.read_text(encoding="utf-8") == "runtime only" and not pth_marker.exists()
     lifecycle = marker.with_suffix(".lifecycle").read_text(encoding="utf-8")
     assert lifecycle.splitlines() == ["close:700", "close:120", "exit:3", "rejected-context-exit"], lifecycle
+    # The same generated one-shot function uses a deliberately short runtime
+    # override. Its worker sleeps long enough to make the deadline deterministic.
+    short = dict(env, CARROT_PYTHON_TIMEOUT_MS="50", CARROT_PYPI_TEST_TIMEOUT="1")
+    assert "configured one-shot timeout passed" in run(carrot, project, "run", short, "--offline", "--locked")
     assert {o["item"] for o in origins} >= {"Counter", "Counter.open", "Counter.enter", "Counter.increment",
                                              "Counter.get_value", "Counter.set_value", "Counter.close"}
 

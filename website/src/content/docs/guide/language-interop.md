@@ -179,7 +179,11 @@ Python; this is separate from direct calls into typed wheel functions from
 Carrot. For an owned Python object, see the
 [packaging.Version example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/packaging)
 from PyPI. It constructs a live instance, reads typed properties, and
-closes its session.
+closes its session. Generated Python registry calls default to a 10-second
+deadline. Set `CARROT_PYTHON_TIMEOUT_MS` (1 through 600000 milliseconds)
+when the runtime needs a different budget, including cold interpreter
+startup. A live instance can still override the timeout for its methods
+using `set_timeout`.
 
 [The Axum example](https://github.com/RicardoMilos7/carrot/tree/main/examples/foreign-social/axum)
 imports `num_cpus` directly from crates.io and links a small Rust facade for
