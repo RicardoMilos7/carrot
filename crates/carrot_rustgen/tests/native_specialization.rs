@@ -151,9 +151,11 @@ fn explicit_inherent_method_generics_preserve_owner_types_bounds_and_checked_onl
             /// Create a label from the selected type.
             pub fn new<T: Into<String>>(value: T) -> Self { Self { text: value.into() } }
             /// Append a value formatted by Rust.
-            pub fn append<T: ToString>(&mut self, value: T) { self.text.push_str(&value.to_string()) }
+            pub fn append<T: ToString + 'static>(&mut self, value: T) { self.text.push_str(&value.to_string()) }
             pub fn length<const N: usize>(&self) -> usize { self.text.len() + N }
             pub fn one<T>(value: T) -> Vec<T> { vec![value] }
+            pub fn static_borrow<'a, T: 'static>(&'a self, _: T) where 'a: 'static {}
+            pub fn explicit_static<T>(&'static self, _: T) {}
             fn secret<T>(value: T) -> T { value }
         }
         pub struct Generic<T> { value: T }
@@ -201,6 +203,10 @@ fn explicit_inherent_method_generics_preserve_owner_types_bounds_and_checked_onl
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
     assert!(generated(&json, &["secret = Label::secret::<i32>"]).err().unwrap().contains("no single public"));
+    for requested in ["bad = Label::static_borrow::<i32>", "bad = Label::explicit_static::<i32>"] {
+        let error = generated(&json, &[requested]).err().unwrap();
+        assert!(error.contains("requiring static storage"), "{error}");
+    }
     assert!(generated(&json, &["wrong = Label::length::<i32>"]).err().unwrap().contains("const argument"));
     assert!(
         generated(&json, &["one = Label::one::<i32>", "one = Label::one::<i64>"]).err().unwrap().contains("conflicts")
@@ -1100,6 +1106,127 @@ fn standard_formatting_impls_project_checked_strings_not_opaque_formatters() {
             assert_eq!(std::slice::from_raw_parts(fixture_rv_data(x), fixture_rv_len(x)), b"Label(42)");
             fixture_rv_free(d); fixture_rv_free(x); fixture_label_free(item);
         }
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}
+
+#[test]
+fn explicit_borrowed_result_chains_copy_only_selected_observers() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub struct Loan<'a>(&'a str);
+        impl<'a> Loan<'a>{
+            pub fn text(&self)->&str{self.0}
+            pub fn start(&self)->usize{2}
+            pub fn forbidden(&mut self)->usize {panic!("must not run")}
+            pub fn not_selected(&self)->usize { panic!("must not run implicitly") }
+        }
+        pub struct Group<'a>(&'a str);
+        impl<'a> Group<'a>{
+            pub fn get(&self, n:usize)->Option<Loan<'_>>{ (n==1).then_some(Loan(self.0)) }
+        }
+        pub fn lookup(haystack:&str)->Option<Group<'_>>{ (!haystack.is_empty()).then_some(Group(haystack)) }
+    "#,
+    );
+    let output = generated(&json, &[]).unwrap();
+    assert!(output.module.contains("fn lookup_then_get_then_text(haystack: str, then0_n: usize): Option<String>"));
+    assert!(output.module.contains("fn lookup_then_get_then_start"));
+    assert!(!output.module.contains("fn lookup_then_get_then_forbidden"));
+    assert!(!output.module.contains("struct LoanOwned"));
+    assert_ok(compile(
+        &temp.0,
+        &output,
+        r#"
+        unsafe {
+          let mut haystack=String::from("é\0🦀");
+          let root=fixture_typed_lookup_then_get_then_text(haystack.as_ptr(),haystack.len(),1);
+          haystack.clear(); drop(haystack);
+          assert_eq!(fixture_rv_tag(root),1);
+          let child=fixture_rv_child(root,0);
+          assert_eq!(std::slice::from_raw_parts(fixture_rv_data(child),fixture_rv_len(child)), "é\0🦀".as_bytes());
+          fixture_rv_free(root);
+          let root=fixture_typed_lookup_then_get_then_text(b"abc".as_ptr(),3,0);
+          assert_eq!(fixture_rv_tag(root),0);fixture_rv_free(root);
+        }
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}
+
+#[test]
+fn canonical_string_identity_selects_concrete_non_generic_impl_methods() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub struct String;
+        pub struct Shelf<T>(T);
+        impl Shelf<std::string::String>{
+            pub fn new(s:std::string::String)->Self {Shelf(s)}
+            pub fn get(&self)->&str {&self.0}
+        }
+        impl Shelf<String> { pub fn other(&self)->u32 {7} }
+        pub fn first()->Shelf<std::string::String>{Shelf("sun".into())}
+    "#,
+    );
+    let out = generated(&json, &[]).unwrap();
+    assert!(out.module.contains("struct ShelfString: C"));
+    assert!(out.module.contains("fn first(): ShelfStringOwned"));
+    assert!(out.module.contains("fn new(s: str): ShelfStringOwned"));
+    assert!(out.module.contains("fn get(&self): String"));
+    assert!(!out.module.contains("fn fixture_shelf_string_other("));
+    assert_ok(compile(
+        &temp.0,
+        &out,
+        r#"
+        unsafe { let s=fixture_shelf_string_new(b"sun".as_ptr(),3);
+        let r=fixture_typed_shelf_string_get(s);
+        assert_eq!(std::slice::from_raw_parts(fixture_rv_data(r),fixture_rv_len(r)),b"sun");
+        fixture_rv_free(r); fixture_shelf_string_free(s); }
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}
+
+#[test]
+fn specialized_enum_constructors_preserve_payload_types_and_same_named_receiver_methods() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub enum Choice<L,R> { Left(L), Right { value: R }, Empty }
+        impl<L,R> Choice<L,R> {
+            pub fn left(self) -> Option<L> {
+                if let Self::Left(v)=self { Some(v) } else { None }
+            }
+        }
+        pub fn make_choice() -> Choice<u8,i32> { Choice::Empty }
+        pub fn unwrap_right(c: Choice<u8,i32>) -> i32 {
+            if let Choice::Right { value }=c { value } else { -1 }
+        }
+    "#,
+    );
+    let output = generated(&json, &["type Pick = Choice::<u8, i32> { left }"]).unwrap();
+    assert!(output.module.contains("fn variant_left(arg0: u8): PickOwned"));
+    assert!(output.module.contains("fn variant_right(value: i32): PickOwned"));
+    assert!(output.module.contains("fn variant_empty(): PickOwned"));
+    assert!(output.module.contains("fn left(self): Option<u8>"));
+    assert_ok(compile(
+        &temp.0,
+        &output,
+        r#"
+        let choice=fixture_pick_variant_left(17);
+        unsafe {
+            let item=fixture_typed_pick_left(choice);
+            assert_eq!(fixture_rv_tag(item),1);
+            assert_eq!(fixture_rv_bits(fixture_rv_child(item,0)),17);
+            fixture_rv_free(item);
+        }
+        assert_eq!(fixture_unwrap_right(fixture_pick_variant_right(42)),42);
+        assert_eq!(fixture_unwrap_right(fixture_pick_variant_empty()),-1);
     "#,
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());

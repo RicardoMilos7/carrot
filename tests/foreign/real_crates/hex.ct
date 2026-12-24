@@ -1,0 +1,15 @@
+use hex
+
+fn main() {
+    let bytes: [u8; 8] = [67, 97, 114, 114, 111, 116, 0, 255]
+    let encoded = hex.encode(bytes[0..bytes.len()])
+    assert_eq(hex.encode_upper(bytes[0..bytes.len()]), "436172726F7400FF".to_string())
+    let decoded = hex.decode(encoded.as_bytes()).unwrap()
+    assert_eq(decoded.len(), bytes.len())
+    for i in 0..bytes.len() {
+        assert_eq(decoded[i], bytes[i])
+    }
+    assert(hex.decode("not hex".as_bytes()).is_err())
+    assert_eq(hex.encode("".as_bytes()), "".to_string())
+    println("hex: {encoded}")
+}

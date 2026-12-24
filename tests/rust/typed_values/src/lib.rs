@@ -105,3 +105,14 @@ pub fn echo_char(c: char) -> char { c }
 pub fn character_pair(chars: Vec<char>) -> Option<(char, char)> {
     Some((*chars.first()?, *chars.last()?))
 }
+
+/// Borrow a fixed-size POD array without cloning or erasing its length.
+pub fn fixed_total(input: &[i32; 3]) -> i32 {
+    input.iter().sum()
+}
+pub fn fixed_mutate(input: &mut [i32; 3]) {
+    input[1] += 5;
+}
+pub fn fixed_empty(input: &[i32; 0]) -> usize {
+    input.len()
+}

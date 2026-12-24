@@ -320,6 +320,33 @@ impl Builder<'_> {
             Ty::Prim(p) if self.prim_layout(p).is_some() => Some(arg(n, p, p, p, n.into(), n.into())),
             Ty::Path { .. } if self.standard_shape(ty) == Some("String") => Some(text_arg(n, true)),
             Ty::Ref { mutable: false, inner } if matches!(&**inner,Ty::Prim(p) if p=="str") => Some(text_arg(n, false)),
+            Ty::Ref { mutable, inner } if matches!(&**inner, Ty::Array(..)) => {
+                let Ty::Array(element, length) = &**inner else { unreachable!() };
+                let len = length.parse::<usize>().ok()?;
+                let ct = slice_element(element)?;
+                let rust = rust_pod(element)?;
+                let borrow = if *mutable { "mut " } else { "" };
+                let ptr = if len == 0 {
+                    "CPtr<CVoid>.null()".into()
+                } else {
+                    format!("&{borrow}{n}[0] as CPtr<{ct}> as CPtr<CVoid>")
+                };
+                let rs = if len == 0 {
+                    format!("&{borrow}[]")
+                } else {
+                    format!("unsafe {{ &{borrow}*{n}.cast::<[{rust}; {len}]>() }}")
+                };
+                // Fixed arrays have their length in the Rust and Carrot types. Only
+                // primitive POD arrays share a layout; no enum/reference reconstruction.
+                Some(arg(
+                    n,
+                    &format!("&{borrow}[{ct}; {len}]"),
+                    if *mutable { "*mut ()" } else { "*const ()" },
+                    "CPtr<CVoid>",
+                    ptr,
+                    rs,
+                ))
+            }
             Ty::Ref { mutable, inner } if matches!(&**inner, Ty::Slice(_)) => {
                 let Ty::Slice(el) = &**inner else { unreachable!() };
                 if slice_element(el).is_none() {

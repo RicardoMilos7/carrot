@@ -283,10 +283,29 @@ impl<'a> Builder<'a> {
         if !matches!(def.class, Class::Handle) {
             return;
         }
-        let Some(Kind::Enum { variants, .. }) = self.krate.item(def.id).map(|i| &i.kind) else { return };
+        // Instantiated generic enums have a synthetic type ID; their variant definitions still
+        // live under the original enum's ID. Use the same proved substitutions as its methods.
+        let concrete = self.concrete_handles.iter().find(|h| h.synthetic == def.id);
+        let source_id = concrete.map_or(def.id, |h| h.original);
+        let Some(Kind::Enum { variants, params, .. }) = self.krate.item(source_id).map(|i| &i.kind) else { return };
+        let subst = if let Some(h) = concrete {
+            let patterns = params
+                .iter()
+                .filter_map(|p| match p {
+                    GenericParam::Type(n) => Some(Ty::Generic(n.clone())),
+                    GenericParam::Const(_) => None,
+                })
+                .collect::<Vec<_>>();
+            let Some(mut subst) = Substitution::match_impl(&patterns, &h.args) else { return };
+            subst.resolve_associated(self.krate);
+            Some(subst)
+        } else {
+            None
+        };
         let type_name = def.name.clone();
-        let rust_path = def.rust_path.clone();
-        let ty = Ty::Path { path: type_name.clone(), id: Some(def.id), args: vec![] };
+        let rust_path = if concrete.is_some() { def.rust_path.replacen("<", "::<", 1) } else { def.rust_path.clone() };
+        let generic = concrete.is_some();
+        let ty = Ty::Path { path: def.rust_path.clone(), id: Some(def.id), args: vec![] };
         for id in variants {
             let Some(item) = self.krate.item(*id) else { continue };
             let (Kind::Variant { plain, named, fields, .. }, Some(name)) = (&item.kind, &item.name) else { continue };
@@ -302,7 +321,10 @@ impl<'a> Builder<'a> {
                 .map(|(i, &id)| {
                     let field = self.krate.item(id)?;
                     let Kind::Field(ty) = &field.kind else { return None };
-                    Some((if *named { field.name.clone()? } else { format!("arg{i}") }, ty.clone()))
+                    Some((
+                        if *named { field.name.clone()? } else { format!("arg{i}") },
+                        subst.as_ref().map_or_else(|| ty.clone(), |s| s.apply(ty)),
+                    ))
                 })
                 .collect::<Option<Vec<_>>>();
             let Some(inputs) = inputs else {
@@ -336,7 +358,14 @@ impl<'a> Builder<'a> {
                 is_unsafe: false,
                 abi_c: false,
             };
-            let symbol = format!("{prefix}_{}_{}", snake(&type_name), snake(name));
+            // Generic sum types commonly have consuming methods with the same spelling as
+            // their variants (e.g. Either::left). Preserve both APIs without a raw collision.
+            let symbol = format!(
+                "{prefix}_{}_{kind}{}",
+                snake(&type_name),
+                snake(name),
+                kind = if generic { "variant_" } else { "" },
+            );
             self.function_at(api, item, &func, &symbol, &label, Some(&ty), &path, by_id);
         }
     }

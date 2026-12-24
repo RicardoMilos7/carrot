@@ -1,4 +1,4 @@
-use typed_values.{echo_char, character_pair, rv_bits, ticket_free, fallible_io, debug_error, opaque_error, Sample, SampleOwned, sample_cow, borrowed_pairs, sample_sum, text_sum, Ticket, TicketOwned, borrowed_slice, drops, flip, increment, nested, round_trip, text, total, words}
+use typed_values.{echo_char, character_pair, fixed_total, fixed_mutate, fixed_empty, rv_bits, ticket_free, fallible_io, debug_error, opaque_error, Sample, SampleOwned, sample_cow, borrowed_pairs, sample_sum, text_sum, Ticket, TicketOwned, borrowed_slice, drops, flip, increment, nested, round_trip, text, total, words}
 
 fn main() {
     assert(echo_char('🦀') == '🦀')
@@ -12,6 +12,11 @@ fn main() {
     assert(opaque_error().unwrap_err().len() > 0)
     assert(rv_bits() == 19)
     assert(ticket_free() == 77)
+    let mut fixed = [1, 2, 3]
+    assert(fixed_total(&fixed) == 6)
+    fixed_mutate(&mut fixed)
+    assert(fixed_total(&fixed) == 11)
+    assert(fixed_empty(&[]) == 0)
     assert(drops() == 0)
     {
         let mut ticket = Ticket.new(17)

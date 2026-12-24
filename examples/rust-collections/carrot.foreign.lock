@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "smallvec",
+      "config_sha256": "eb30b051189a7fc45c3f2f92cd46cc654dd6f064e8bdc5cd9dc621a2a0e31e0d",
+      "artifacts": [
+        {
+          "package": "smallvec@1.15.1",
+          "version": "1.15.1",
+          "source": "https://static.crates.io/crates/smallvec/smallvec-1.15.1.crate",
+          "sha256": "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "slab",
+      "config_sha256": "17b674aca885a2f227d5a0ee78a0ab7ad8c0cbdbbc9ff51130366ad3f30e8b8d",
+      "artifacts": [
+        {
+          "package": "slab@0.4.12",
+          "version": "0.4.12",
+          "source": "https://static.crates.io/crates/slab/slab-0.4.12.crate",
+          "sha256": "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5",
+          "dependencies": []
+        }
+      ]
+    }
+  ]
+}

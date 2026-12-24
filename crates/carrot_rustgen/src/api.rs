@@ -14,6 +14,7 @@ mod dispatch;
 #[path = "methods.rs"]
 mod methods;
 mod names;
+mod projection;
 
 use crate::rustdoc::{Func, GenericParam, Item, Kind, Krate, StructKind, Ty};
 use crate::specialize::{AsyncBinding, Instantiation, Substitution, Value, fixed_array, same_type};
@@ -597,7 +598,9 @@ impl<'a> Builder<'a> {
         }
         if matches!(name, "String" | "std::string::String" | "alloc::string::String") {
             let path = "::std::string::String".to_string();
-            return Ok((Ty::Path { path: path.clone(), id: None, args: Vec::new() }, path));
+            let id =
+                self.krate.standard_types.iter().filter(|(_, name)| name.as_str() == "String").map(|(id, _)| *id).min();
+            return Ok((Ty::Path { path: path.clone(), id, args: Vec::new() }, path));
         }
         let entry = Self::find(found, name).ok_or_else(|| format!("unknown Rust type `{name}`"))?;
         let item = self.krate.item(entry.id).expect("a found type is indexed");
@@ -1741,6 +1744,9 @@ impl<'a> Builder<'a> {
             return;
         }
         let checked = self.checked_function(api, item, func, symbol, self_ty, rust_path, by_id, func.static_result);
+        if !checked {
+            self.project_borrowed_result(api, item, func, symbol, self_ty, rust_path, by_id);
+        }
         let skip = |this: &mut Self, why: String| {
             if !checked {
                 this.skipped(item, &format!("the function `{label}`"), &why);

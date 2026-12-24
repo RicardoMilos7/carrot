@@ -1,0 +1,56 @@
+use slab.{Slots}
+use smallvec.{ByteVec}
+
+fn check_inline() {
+    // The Rust inline array and associated element type are both resolved by the generator.
+    let mut bytes = ByteVec.new()
+    assert(bytes.capacity() == 8)
+    assert(!bytes.spilled())
+    let mut n: u8 = 0
+    while n < 8 {
+        bytes.push(n)
+        n = n + 1
+    }
+    assert(!bytes.spilled())
+    bytes.push(8)
+    assert(bytes.spilled())
+    assert(bytes.len() == 9)
+    assert(bytes.pop().unwrap() == 8)
+    assert(bytes.remove(0) == 0)
+    // Rust's shared slice is copied, so the returned Carrot list survives mutation and drop.
+    let snapshot = bytes.as_slice()
+    bytes.truncate(2)
+    assert(bytes.len() == 2)
+    bytes.clear()
+    assert(bytes.pop().is_none())
+    assert(snapshot.len() == 7)
+    assert(snapshot[0] == 1 && snapshot[6] == 7)
+    let seed = List<u8>.from([3, 5, 7])
+    let other = ByteVec.from_slice(seed.as_slice())
+    assert(other.len() == 3)
+    assert(other.as_slice()[2] == 7)
+    println("smallvec: PASS")
+}
+
+fn check_slots() {
+    let mut slots = Slots.new()
+    assert(slots.len() == 0)
+    let first = slots.insert(42)
+    let second = slots.insert(-7)
+    assert(slots.contains(first))
+    assert(slots.get(second).unwrap() == -7)
+    assert(slots.remove(first) == 42)
+    assert(!slots.contains(first))
+    assert(slots.get(first).is_none())
+    let next = slots.insert(19)
+    assert(next == first)
+    assert(slots.get(next).unwrap() == 19)
+    slots.clear()
+    assert(slots.len() == 0)
+    println("slab: PASS")
+}
+
+fn main() {
+    check_inline()
+    check_slots()
+}

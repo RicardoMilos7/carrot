@@ -526,6 +526,22 @@ fn mentions_static(value: &Json) -> bool {
         _ => false,
     }
 }
+/// A generic bound `T: 'static` constrains the contents of the type T, not the
+/// duration of an ordinary `&self`/call-scoped borrow. A lifetime obligation
+/// involving both 'static and another lifetime can require storage to outlive
+/// the call. Keep those cases conservatively blocked until a full lifetime
+/// substitution proof is available.
+fn static_lifetime_obligation(generics: &Json) -> bool {
+    fn named_lifetime(value: &Json) -> bool {
+        match value {
+            Json::Str(s) => s.starts_with("'") && s != "'static",
+            Json::Arr(items) => items.iter().any(named_lifetime),
+            Json::Obj(fields) => fields.iter().any(|(_, v)| named_lifetime(v)),
+            _ => false,
+        }
+    }
+    mentions_static(generics) && named_lifetime(generics)
+}
 fn has_borrow(value: &Json) -> bool {
     if !value.get("borrowed_ref").is_null() {
         return true;
@@ -602,7 +618,10 @@ fn parse_function(body: &Json) -> Func {
             let pair = pair.as_array();
             let name = pair.first().and_then(Json::as_str).unwrap_or("_").to_string();
             let ty = match pair.get(1) {
-                Some(raw) if has_borrow(raw) && (mentions_static(raw) || mentions_static(body.get("generics"))) => {
+                Some(raw)
+                    if has_borrow(raw)
+                        && (mentions_static(raw) || static_lifetime_obligation(body.get("generics"))) =>
+                {
                     Ty::Other("a reference requiring static storage".into())
                 }
                 Some(raw) if !raw.get("impl_trait").is_null() => {

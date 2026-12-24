@@ -1,0 +1,15 @@
+use base64
+
+fn main() {
+    let engine = base64.get_prelude_base64_standard()
+    let bytes: [u8; 8] = [67, 97, 114, 114, 111, 116, 0, 255]
+    let encoded = engine.encode(bytes[0..bytes.len()])
+    let decoded = engine.decode(encoded.as_bytes()).unwrap()
+    assert_eq(decoded.len(), bytes.len())
+    for i in 0..bytes.len() {
+        assert_eq(decoded[i], bytes[i])
+    }
+    assert(engine.decode("???".as_bytes()).is_err())
+    assert_eq(engine.encode("".as_bytes()), "".to_string())
+    println("base64: {encoded}")
+}
