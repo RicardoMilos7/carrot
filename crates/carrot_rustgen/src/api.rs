@@ -522,6 +522,7 @@ impl<'a> Builder<'a> {
                 .map_err(|why| format!("Rust instantiation `{}`: {why}", instance.alias))?;
         }
         let inferred = self.infer_concrete_handles(&found, &mut api, &mut by_id);
+        self.checked_namespace(&mut api, &found, instances, asynchronous);
         self.checked_traits(&mut api);
         self.spell_fields(&mut api, &by_id);
         self.enum_constants(&mut api);

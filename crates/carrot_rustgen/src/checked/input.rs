@@ -158,7 +158,7 @@ impl Builder<'_> {
     /// Construct a temporary slice of independent Rust values for the call, but only
     /// when a real standard Clone implementation authorizes copying each opaque value.
     pub(super) fn borrowed_sequence_arg(&self, n: &str, el: &Ty, api: &Api, ids: &HashMap<u32, usize>) -> Option<Arg> {
-        let p = snake(&api.crate_name);
+        let p = api.checked.prefix.clone();
         let shape = self.in_shape(el, api, ids, 0)?;
         let ct = shape.ct();
         let elt = match &shape {
@@ -187,7 +187,7 @@ impl Builder<'_> {
     }
     pub(super) fn composite_arg(&self, ty: &Ty, api: &Api, ids: &HashMap<u32, usize>, n: &str) -> Option<Arg> {
         let shape = self.in_shape(ty, api, ids, 0)?;
-        let p = snake(&api.crate_name);
+        let p = api.checked.prefix.clone();
         let mut a = arg(
             n,
             &shape.ct(),

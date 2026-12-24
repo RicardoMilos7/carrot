@@ -92,3 +92,8 @@ pub fn opaque_error() -> Result<(), impl Sized> {
 pub fn ticket_free() -> u32 {
     77
 }
+
+/// Ordinary upstream ABI name deliberately coincides with a checked-layer helper.
+pub fn rv_bits() -> usize {
+    19
+}

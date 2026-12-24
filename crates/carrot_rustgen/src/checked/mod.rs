@@ -15,6 +15,7 @@ pub(crate) struct Checked {
     pub cloneable: BTreeSet<String>,
     /// Only destinations registered while emitting an actual Box destructor may release a safe owner.
     pub drops: BTreeMap<u32, String>,
+    pub prefix: String,
     pub declarations: Vec<String>,
     records: BTreeMap<u32, record::Record>,
     pub rust: Vec<String>,
@@ -75,7 +76,7 @@ impl Checked {
         if self.rust.is_empty() && api.types.is_empty() {
             return String::new();
         }
-        let p = snake(&api.crate_name);
+        let p = self.prefix.clone();
         let mut s = String::from(
             "\n// Checked Rust bindings: the owning and borrowed types deliberately have different names.\n",
         );
@@ -167,8 +168,7 @@ impl Checked {
         s
     }
     pub(crate) fn shim(&self, api: &Api) -> String {
-        let prefix = snake(&api.crate_name);
-        let p = &prefix;
+        let p = &self.prefix;
         if self.rust.is_empty() {
             return String::new();
         }
@@ -221,6 +221,48 @@ impl Builder<'_> {
             _ => None,
         }
     }
+    /// The normal helper names are stable, but an upstream free function may itself be
+    /// called rv_bits or typed_init. Keep those two real exports distinct before writing
+    /// either language, including explicit extern symbol names and concrete specializations.
+    pub(super) fn checked_namespace(
+        &self,
+        api: &mut Api,
+        found: &[Found],
+        instances: &[Instantiation],
+        asynchronous: &[AsyncBinding],
+    ) {
+        let p = snake(&api.crate_name);
+        let mut names = Vec::new();
+        for f in found {
+            let path = f.path.iter().chain(std::iter::once(&f.name)).cloned().collect::<Vec<_>>().join("_");
+            names.push(path.clone());
+            names.push(format!("{p}_{path}"));
+            if let Some(it) = self.krate.item(f.id)
+                && let Some(n) = &it.attrs.export_name
+            {
+                names.push(n.clone());
+            }
+        }
+        for a in instances.iter().map(|x| &x.alias).chain(asynchronous.iter().map(|x| &x.alias)) {
+            names.push(a.clone());
+            names.push(format!("{p}_{a}"));
+        }
+        let collides = |n: &str| {
+            names.iter().any(|name| name.starts_with(&format!("{n}_rv_")) || name.starts_with(&format!("{n}_typed_")))
+        };
+        let ambiguous_type = api.types.iter().any(|d| {
+            let name = snake(&d.name);
+            ["rv", "typed"].iter().any(|s| name == *s || name.starts_with(&format!("{s}_")))
+        });
+        api.checked.prefix = if !ambiguous_type && !collides(&p) {
+            p
+        } else {
+            // Different first byte from the ordinary <crate>_ namespace: a method added
+            // after this pass can never occupy a private helper in this namespace.
+            let initial = if p.starts_with('z') { "q" } else { "z" };
+            (0u32..).map(|i| format!("{initial}_rust_{p}_{i}")).find(|n| !collides(n)).unwrap()
+        };
+    }
     pub(super) fn checked_traits(&self, api: &mut Api) {
         for d in &api.types {
             if !matches!(d.class, Class::Handle) {
@@ -269,7 +311,7 @@ impl Builder<'_> {
             }
             Ty::Prim(p) if self.prim_layout(p).is_some() => Some(arg(n, p, p, p, n.into(), n.into())),
             Ty::Path { .. } if self.standard_shape(ty) == Some("String") => Some(text_arg(n, true)),
-            Ty::Ref { inner, .. } if matches!(&**inner,Ty::Prim(p) if p=="str") => Some(text_arg(n, false)),
+            Ty::Ref { mutable: false, inner } if matches!(&**inner,Ty::Prim(p) if p=="str") => Some(text_arg(n, false)),
             Ty::Ref { mutable, inner } if matches!(&**inner, Ty::Slice(_)) => {
                 let Ty::Slice(el) = &**inner else { unreachable!() };
                 if slice_element(el).is_none() {
@@ -306,7 +348,7 @@ impl Builder<'_> {
                 let Ty::Path { id, .. } = &**inner else { return None };
                 let d = def(*id)?;
                 if let Some(r) = api.checked.records.get(&d.id) {
-                    return Some(r.borrowed_arg(n, &snake(&api.crate_name), *mutable));
+                    return Some(r.borrowed_arg(n, &api.checked.prefix, *mutable));
                 }
                 if let Class::Enum { variants, .. } = &d.class {
                     // Rust enum layout is never the wire layout. Borrow a validated, call-scoped Rust
@@ -418,8 +460,9 @@ impl Builder<'_> {
         if func.is_unsafe || func.variadic || func.is_async || func.generic {
             return false;
         }
-        let prefix = snake(&api.crate_name);
-        let Some(short) = symbol.strip_prefix(&format!("{prefix}_")) else { return false };
+        let crate_prefix = snake(&api.crate_name);
+        let prefix = api.checked.prefix.clone();
+        let Some(short) = symbol.strip_prefix(&format!("{crate_prefix}_")) else { return false };
         let owner = self_ty.and_then(|t| match self.recognized_handle(t) {
             Ty::Path { id: Some(i), .. } => ids.get(&i).copied(),
             _ => None,

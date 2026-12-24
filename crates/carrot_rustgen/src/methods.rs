@@ -39,8 +39,11 @@ impl<'a> Builder<'a> {
         trait_id: u32,
     ) -> Vec<(&'a Item, Func, Option<&'a Item>)> {
         let methods: BTreeMap<_, _> = match self.krate.item(trait_id).map(|i| &i.kind) {
-            Some(Kind::Trait { items }) => items.iter().filter_map(|&id| self.krate.item(id))
-                .filter_map(|i| i.name.as_ref().map(|n| (n.as_str(), i))).collect(),
+            Some(Kind::Trait { items }) => items
+                .iter()
+                .filter_map(|&id| self.krate.item(id))
+                .filter_map(|i| i.name.as_ref().map(|n| (n.as_str(), i)))
+                .collect(),
             _ => BTreeMap::new(),
         };
         let assoc: HashMap<_, _> = block
@@ -162,8 +165,11 @@ impl<'a> Builder<'a> {
             for (item, func, upstream) in projected {
                 let Some(name) = &item.name else { continue };
                 if stable_methods.is_some_and(|known| !known.contains(&name.as_str())) {
-                    self.skipped(item, &format!("the trait method `<{type_name} as {tr_path}>::{name}`"),
-                        "it is not a supported stable standard-library method");
+                    self.skipped(
+                        item,
+                        &format!("the trait method `<{type_name} as {tr_path}>::{name}`"),
+                        "it is not a supported stable standard-library method",
+                    );
                     continue;
                 }
                 selected.push(Method { item, func, upstream, owner: owner.clone() });
