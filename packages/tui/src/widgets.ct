@@ -62,25 +62,54 @@ BorderSet {
     }
 }
 BorderType {
-    fn symbols(self): BorderSet {
+    // Top, bottom, left, right, then the corners from the top left to the bottom right.
+    priv fn views(self): [str; 8] {
         match self {
-            BorderType.Plain => BorderSet.new("─", "│", "┌", "┐", "└", "┘"),
-            BorderType.Rounded => BorderSet.new("─", "│", "╭", "╮", "╰", "╯"),
-            BorderType.Double => BorderSet.new("═", "║", "╔", "╗", "╚", "╝"),
-            BorderType.Thick => BorderSet.new("━", "┃", "┏", "┓", "┗", "┛"),
-            BorderType.Dashed => BorderSet.new("╌", "╎", "┌", "┐", "└", "┘"),
-            BorderType.QuadrantInside => {
-                let mut set = BorderSet.new("▄", "▐", "▗", "▖", "▝", "▘")
-                set.bottom = String.from("▀")
-                set.right = String.from("▌")
-                set
-            }
-            BorderType.QuadrantOutside => {
-                let mut set = BorderSet.new("▀", "▌", "▛", "▜", "▙", "▟")
-                set.bottom = String.from("▄")
-                set.right = String.from("▐")
-                set
-            }
+            BorderType.Plain => ["─", "─", "│", "│", "┌", "┐", "└", "┘"],
+            BorderType.Rounded => ["─", "─", "│", "│", "╭", "╮", "╰", "╯"],
+            BorderType.Double => ["═", "═", "║", "║", "╔", "╗", "╚", "╝"],
+            BorderType.Thick => ["━", "━", "┃", "┃", "┏", "┓", "┗", "┛"],
+            BorderType.Dashed => ["╌", "╌", "╎", "╎", "┌", "┐", "└", "┘"],
+            BorderType.QuadrantInside => ["▄", "▀", "▐", "▌", "▗", "▖", "▝", "▘"],
+            BorderType.QuadrantOutside => ["▀", "▄", "▌", "▐", "▛", "▜", "▙", "▟"],
+        }
+    }
+
+    fn symbols(self): BorderSet {
+        let [top, bottom, left, right, top_left, top_right, bottom_left, bottom_right] = self.views()
+        BorderSet {
+            top: top.to_string(),
+            bottom: bottom.to_string(),
+            left: left.to_string(),
+            right: right.to_string(),
+            top_left: top_left.to_string(),
+            top_right: top_right.to_string(),
+            bottom_left: bottom_left.to_string(),
+            bottom_right: bottom_right.to_string(),
+        }
+    }
+}
+
+// A preset borrows static glyphs. Only a custom set owns strings.
+priv enum BorderGlyphs : Clone {
+    Preset(BorderType),
+    Custom(BorderSet),
+}
+
+BorderGlyphs {
+    priv fn views(&self): [str; 8] {
+        match *self {
+            BorderGlyphs.Preset(kind) => kind.views(),
+            BorderGlyphs.Custom(set) => [
+                set.top.as_str(),
+                set.bottom.as_str(),
+                set.left.as_str(),
+                set.right.as_str(),
+                set.top_left.as_str(),
+                set.top_right.as_str(),
+                set.bottom_left.as_str(),
+                set.bottom_right.as_str(),
+            ],
         }
     }
 }
@@ -167,7 +196,7 @@ Padding {
 /// A styled region with optional borders and a rich title.
 struct Block : Clone {
     priv sides: Borders,
-    priv glyphs: BorderSet,
+    priv glyphs: BorderGlyphs,
     priv merge: bool,
     priv shade: Option<Shadow>,
     priv position: TitlePosition,
@@ -184,7 +213,7 @@ Block {
     fn new(): Block {
         Block {
             sides: Borders.none(),
-            glyphs: BorderType.Plain.symbols(),
+            glyphs: BorderGlyphs.Preset(BorderType.Plain),
             merge: false,
             shade: Option.None,
             position: TitlePosition.Top,
@@ -207,10 +236,10 @@ Block {
     }
 
     fn border_type(self, kind: BorderType): Block {
-        self.border_set(kind.symbols())
+        Block { glyphs: BorderGlyphs.Preset(kind), ..self }
     }
     fn border_set(self, glyphs: BorderSet): Block {
-        Block { glyphs, ..self }
+        Block { glyphs: BorderGlyphs.Custom(glyphs), ..self }
     }
     fn merge_borders(self, merge: bool): Block {
         Block { merge, ..self }
@@ -299,26 +328,29 @@ Block {
         buf.set_style(area, self.appearance)
         let style = self.appearance.patch(self.border_appearance)
 
+        let [top_side, bottom_side, left_side, right_side, top_left, top_right, bottom_left, bottom_right] = self
+            .glyphs
+            .views()
         let right = area.right() - 1
         let bottom = area.bottom() - 1
         let vertical_start = area.y + self.sides.top as usize
         let vertical_end = area.bottom() - self.sides.bottom as usize
         for y in vertical_start..vertical_end {
             if self.sides.left {
-                border_cell(buf, area.x, y, self.glyphs.left, style, self.merge)
+                border_cell(buf, area.x, y, left_side, style, self.merge)
             }
             if self.sides.right && (!self.sides.left || right > area.x) {
-                border_cell(buf, right, y, self.glyphs.right, style, self.merge)
+                border_cell(buf, right, y, right_side, style, self.merge)
             }
         }
         if self.sides.top {
             for x in area.x..area.right() {
                 let glyph = if x == area.x && self.sides.left {
-                    self.glyphs.top_left.as_str()
+                    top_left
                 } else if x == right && self.sides.right {
-                    self.glyphs.top_right.as_str()
+                    top_right
                 } else {
-                    self.glyphs.top.as_str()
+                    top_side
                 }
                 border_cell(buf, x, area.y, glyph, style, self.merge)
             }
@@ -326,11 +358,11 @@ Block {
         if self.sides.bottom && (!self.sides.top || bottom > area.y) {
             for x in area.x..area.right() {
                 let glyph = if x == area.x && self.sides.left {
-                    self.glyphs.bottom_left.as_str()
+                    bottom_left
                 } else if x == right && self.sides.right {
-                    self.glyphs.bottom_right.as_str()
+                    bottom_right
                 } else {
-                    self.glyphs.bottom.as_str()
+                    bottom_side
                 }
                 border_cell(buf, x, bottom, glyph, style, self.merge)
             }
@@ -484,7 +516,7 @@ Paragraph {
         }
         let mut rows = self.content.height()
         if let Option.Some(options) = self.wrapping {
-            rows = self.content.wrapped(inner.width, options.trim).height()
+            rows = self.content.wrapped_height(inner.width, options.trim)
         }
         rows.saturating_add(usize.MAX - inner.height)
     }
@@ -501,8 +533,8 @@ Paragraph : WidgetRef {
         let inner = draw_block(&self.panel, area, buf)
         buf.set_style(inner, self.appearance)
         if let Option.Some(options) = self.wrapping {
-            let wrapped = self.content.wrapped(inner.width, options.trim)
-            wrapped.draw(inner, buf, self.offset, self.appearance, self.columns)
+            let wrapped = self.content.wrapped_rows(inner.width, options.trim, self.offset, inner.height)
+            wrapped.draw(inner, buf, 0, self.appearance, self.columns)
         } else {
             self.content.draw(inner, buf, self.offset, self.appearance, self.columns)
         }
@@ -622,39 +654,49 @@ Tabs : WidgetRef {
 }
 
 // Walk backwards by complete items. An oversized selection starts at the viewport edge.
-
-priv fn visible_offset(selected: Option<usize>, offset: usize, heights: [usize], height: usize, padding: usize): usize {
-    if height == 0 || heights.is_empty() {
-        return offset.min(heights.len())
+// Only the items near the viewport and at the end are measured. Heights are at least one row.
+priv fn visible_offset<H: Fn(usize): usize>(
+    selected: Option<usize>,
+    offset: usize,
+    count: usize,
+    measure: H,
+    height: usize,
+    padding: usize,
+): usize {
+    if height == 0 || count == 0 {
+        return offset.min(count)
     }
-    let mut start = offset.min(heights.len() - 1)
+    let mut start = offset.min(count - 1)
     if let Option.Some(index) = selected {
-        let room = height.saturating_sub(heights[index])
+        let room = height.saturating_sub(measure(index))
         let context = padding.min(room / 2)
         start = start.min(index)
         let mut used: usize = 0
         let mut first = index
-        while first > 0 && heights[first - 1] <= room - used {
-            if used >= context && (first <= start || heights[first - 1] > (room - used).saturating_sub(context)) {
+        while first > 0 {
+            let rows = measure(first - 1)
+            if rows > room - used
+                || (used >= context && (first <= start || rows > (room - used).saturating_sub(context))) {
                 break
             }
             first -= 1
-            used += heights[first]
+            used += rows
         }
         start = first
     }
     // Backfill when resizing or removing items leaves unused space at the end.
     let mut remaining = height
-    let mut tail = heights.len()
-    while tail > start && heights[tail - 1] <= remaining {
-        tail -= 1
-        remaining -= heights[tail]
-    }
-    if tail == start {
-        while start > 0 && heights[start - 1] <= remaining {
-            start -= 1
-            remaining -= heights[start]
+    let mut tail = count
+    while tail > 0 {
+        let rows = measure(tail - 1)
+        if rows > remaining {
+            break
         }
+        tail -= 1
+        remaining -= rows
+    }
+    if tail < start {
+        start = tail
     }
     start
 }
@@ -858,24 +900,35 @@ ListView : StatefulWidgetRef<ListState> {
         state.selected = bounded_selection(state.selected, self.items.len())
         let marker_width = self.marker_spacing.marker_width(self.marker, state.selected, inner.width)
         let columns = inner.width - marker_width
-        let mut wrapped = List<Text>.new()
-        let mut heights = List<usize>.new()
-        for item in self.items.iter() {
-            if let Option.Some(options) = self.wrapping {
-                let text = item.wrapped(columns, options.trim)
-                heights.push(text.height().max(1))
-                wrapped.push(text)
-            } else {
-                heights.push(item.height().max(1))
+        let measure = |index: usize|: usize {
+            match self.wrapping {
+                Option.Some(options) => self.items[index].wrapped_height(columns, options.trim).max(1),
+                Option.None => self.items[index].height().max(1),
             }
         }
-        state.offset = visible_offset(state.selected, state.offset, heights.as_slice(), inner.height, self.padding)
+        state.offset = visible_offset(
+            state.selected,
+            state.offset,
+            self.items.len(),
+            measure,
+            inner.height,
+            self.padding,
+        )
         let mut used: usize = 0
         for index in state.offset..self.items.len() {
             if used == inner.height {
                 break
             }
-            let rows = heights[index].min(inner.height - used)
+            let available = inner.height - used
+            let mut wrapped: Option<Text> = Option.None
+            let rows = if let Option.Some(options) = self.wrapping {
+                let text = self.items[index].wrapped_rows(columns, options.trim, 0, available)
+                let rows = text.height().max(1)
+                wrapped = Option.Some(text)
+                rows
+            } else {
+                self.items[index].height().max(1).min(available)
+            }
             let y = match self.order {
                 ListDirection.TopToBottom => inner.y + used,
                 ListDirection.BottomToTop => inner.bottom() - used - rows,
@@ -894,10 +947,10 @@ ListView : StatefulWidgetRef<ListState> {
                 }
             }
             let content = Rect.new(inner.x + marker_width, y, columns, rows)
-            if wrapped.is_empty() {
-                self.items[index].draw(content, buf, 0, style)
+            if let Option.Some(text) = wrapped {
+                text.draw(content, buf, 0, style)
             } else {
-                wrapped[index].draw(content, buf, 0, style)
+                self.items[index].draw(content, buf, 0, style)
             }
             used += rows
         }
@@ -1263,16 +1316,20 @@ Table : StatefulWidgetRef<TableState> {
             }
         }
         let height = bottom - y
-        let mut heights = List<usize>.new()
-        for row in self.rows.iter() {
-            heights.push(row.extent())
-        }
-        state.offset = visible_offset(state.selected, state.offset, heights.as_slice(), height, self.padding)
+        let measure = |index: usize|: usize { self.rows[index].extent() }
+        state.offset = visible_offset(
+            state.selected,
+            state.offset,
+            self.rows.len(),
+            measure,
+            height,
+            self.padding,
+        )
         for index in state.offset..self.rows.len() {
             if y == bottom {
                 break
             }
-            let rows = heights[index].min(bottom - y)
+            let rows = self.rows[index].extent().min(bottom - y)
             self.draw_row(
                 &self.rows[index],
                 columns.as_slice(),
