@@ -97,7 +97,7 @@ struct {handle}: C {{ }}"
 
 /// Rust docs are upstream text, never generated code. Prefix every line,
 /// filter control characters, and cap the number of lines per declaration.
-fn rust_docs(out: &mut String, indent: &str, docs: Option<&str>) {
+pub(crate) fn rust_docs(out: &mut String, indent: &str, docs: Option<&str>) {
     let Some(docs) = docs.filter(|text| !text.trim().is_empty()) else { return };
     for line in docs.lines().take(48) {
         let line = line.chars().filter(|c| !c.is_control() || *c == '\t').collect::<String>();

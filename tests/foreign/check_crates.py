@@ -264,6 +264,10 @@ def rustdoc_parity(carrot, root, index, toolchain, env):
             snapshot = next(app.glob("target/carrot/foreign/v1/*/index.json"))
             module, = json.loads(snapshot.read_text(encoding="utf-8"))["modules"]
             binding = snapshot.parent / module["file"]
+            origins = {o["item"]: o for o in module["origins"]}
+            for name, raw in [("CanvasOwned", "Canvas"), ("CanvasRef", "Canvas"),
+                              ("KindValue", "Kind"), ("KindValue.Line", "KIND_LINE")]:
+                assert all(origins[name][k] == origins[raw][k] for k in ("file", "line", "column")), name
         # Includes skip notes: even spans from a vendored sparse-registry crate are
         # relative to its verified source root, never the transient build directory.
         assert binding.read_text(encoding="utf-8") == golden, source
@@ -272,6 +276,10 @@ def rustdoc_parity(carrot, root, index, toolchain, env):
         assert geo["file"] == "rust-bindings/geo.ct", geo["file"]
         items = {item["name"]: item for item in geo["items"]}
         assert "laid out as C" in items["Vec2"]["docs"], items["Vec2"]
+        for name in ("Canvas", "CanvasOwned", "CanvasRef"):
+            assert "A handle with a `Vec`" in items[name]["docs"], (source, name)
+        assert "geometric primitive" in items["KindValue"]["docs"]
+        assert "open line" in items["KIND_LINE"]["docs"]
         for name in ("geometry_native_len", "geometry_fill"):
             assert "\n\n# Safety\n" in items[name]["docs"], (source, items[name])
     print("PASS Rust path / registry / standalone declarations, rustdoc paragraphs and published docs")

@@ -2,6 +2,7 @@
 //! construct their own native values: the generated code never reinterprets a
 //! Rust Vec, String, tuple, or Result as its Carrot counterpart.
 use super::*;
+use crate::render::rust_docs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 mod input;
@@ -16,6 +17,48 @@ pub(crate) struct Checked {
     pub blocks: BTreeMap<String, Vec<String>>,
     pub emitted: BTreeSet<(String, String)>,
 }
+/// Feed checked type names and variant factories back into the same source maps as raw functions.
+/// Specializations have synthetic rustdoc IDs, so inherit their registered type origin, not a guessed file.
+pub(super) fn document_types(api: &mut Api, krate: &Krate) {
+    if api.checked.rust.is_empty() {
+        return;
+    }
+    let source = api.origins.iter().map(|(n, loc)| (n.as_str(), loc)).collect::<HashMap<_, _>>();
+    let mut aliases = Vec::new();
+    let prefix = snake(&api.crate_name);
+    let wrappers = api.wrappers.iter().map(|w| w.symbol.as_str()).collect::<HashSet<_>>();
+    for def in &api.types {
+        let n = &def.name;
+        let mut alias = |name| {
+            if let Some(&loc) = source.get(n.as_str()) {
+                aliases.push((name, loc.clone()));
+            }
+        };
+        match &def.class {
+            Class::Handle if wrappers.contains(format!("{prefix}_{}_free", snake(n)).as_str()) => {
+                alias(format!("{n}Owned"));
+                alias(format!("{n}Ref"));
+            }
+            Class::Enum { variants, .. } => {
+                alias(format!("{n}Value"));
+                let Some(Item { kind: Kind::Enum { variants: ids, .. }, .. }) = krate.item(def.id) else { continue };
+                for (id, (name, _)) in ids.iter().zip(variants) {
+                    let Some(item) = krate.item(*id).filter(|i| i.name.as_ref() == Some(name)) else { continue };
+                    let key = format!("{n}Value.{}", carrot_name(name));
+                    if let Some(text) = &item.docs {
+                        api.variant_docs.insert(key.clone(), text.clone());
+                    }
+                    if let Some(loc) = item.location() {
+                        aliases.push((key, loc));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    api.origins.extend(aliases);
+}
+
 impl Checked {
     pub(crate) fn carrot(&self, api: &Api) -> String {
         if self.rust.is_empty() {
@@ -34,13 +77,21 @@ impl Checked {
                     if !api.wrappers.iter().any(|w| w.symbol == free) {
                         continue;
                     }
+                    rust_docs(&mut s, "", d.docs.as_deref());
                     writeln!(s,"struct {n}Owned {{\n    priv ptr: CPtr<{n}>,\n}}\n{n}Owned : Drop {{\n    fn drop(&mut self) {{ unsafe {{ {free}(self.ptr) }} }}\n}}").unwrap();
+                    rust_docs(&mut s, "", d.docs.as_deref());
                     writeln!(s, "struct {n}Ref {{\n    priv ptr: CPtr<{n}>,\n}}").unwrap();
                 }
                 Class::Enum { variants, .. } => {
                     let n = &d.name;
+                    rust_docs(&mut s, "", d.docs.as_deref());
                     writeln!(s, "struct {n}Value : Copy, Clone, Eq {{\n    priv bits: u64,\n}}\n{n}Value {{").unwrap();
                     for (name, value) in variants {
+                        rust_docs(
+                            &mut s,
+                            "    ",
+                            api.variant_docs.get(&format!("{n}Value.{}", carrot_name(name))).map(String::as_str),
+                        );
                         // Use the canonical unsigned representation even for a signed discriminant.
                         writeln!(
                             s,
@@ -377,10 +428,7 @@ impl Builder<'_> {
             }
         };
         let mut docs = String::new();
-        for line in item.docs.as_deref().unwrap_or("").lines().take(48) {
-            writeln!(docs, "/// {}", line.chars().filter(|c| !c.is_control() || *c == '\t').collect::<String>())
-                .unwrap();
-        }
+        rust_docs(&mut docs, "", item.docs.as_deref());
         let f = format!(
             "{docs}fn {mname}({}): {rt} {{\n    unsafe {{\n{ct_prelude}{ctbody}\n    }}\n}}",
             ct_args.join(", ")

@@ -561,6 +561,7 @@ impl<'a> Builder<'a> {
             }
             self.names.insert(symbol);
         }
+        checked::document_types(&mut api, self.krate);
         api.notes = std::mem::take(&mut self.notes);
         Ok(api)
     }

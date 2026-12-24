@@ -1,0 +1,55 @@
+//! Boundary fixtures for the checked Rust binding layer: counted drops, embedded NUL, nested aggregates.
+use std::sync::atomic::{AtomicUsize, Ordering};
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+/// An owning handle whose destruction is observable from Carrot.
+pub struct Ticket(u32);
+impl Ticket {
+    pub fn new(id: u32) -> Self {
+        Self(id)
+    }
+    pub fn id(&self) -> u32 {
+        self.0
+    }
+    pub fn bump(&mut self) {
+        self.0 += 1;
+    }
+    pub fn consume(self) -> u32 {
+        self.0
+    }
+}
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+pub fn drops() -> usize {
+    DROPS.load(Ordering::SeqCst)
+}
+pub fn nested(t: Vec<Option<Ticket>>) -> Result<Vec<Option<Ticket>>, String> {
+    Ok(t)
+}
+pub fn words(input: Vec<String>) -> (Option<String>, Vec<String>) {
+    (input.first().cloned(), input)
+}
+pub fn round_trip(input: Result<(i32, String), u8>) -> Result<(i32, String), u8> {
+    input
+}
+pub fn flip(a: [u32; 3]) -> [u32; 3] {
+    [a[2], a[1], a[0]]
+}
+pub fn text() -> &'static str {
+    "A\0🥕β"
+}
+pub fn borrowed_slice() -> &'static [i16] {
+    &[-7, 0, 3]
+}
+pub fn increment(values: &mut [i32]) -> usize {
+    for v in values.iter_mut() {
+        *v += 1;
+    }
+    values.len()
+}
+pub fn total(values: &[i32]) -> i32 {
+    values.iter().sum()
+}

@@ -31,10 +31,12 @@ pub struct Segment {
     pub weight: f32,
 }
 
+/// The kind of geometric primitive.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug)]
 pub enum Kind {
     Point = 0,
+    /// An open line, distinct from a polygon.
     Line = 5,
     Poly = 6,
 }

@@ -40,6 +40,7 @@ pub struct Item {
 }
 
 /// A declaration span in the Rust source used by the documentation build.
+#[derive(Clone)]
 pub struct SourceLocation {
     pub file: String,
     pub line: u32,

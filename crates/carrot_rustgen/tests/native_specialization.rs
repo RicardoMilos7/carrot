@@ -564,7 +564,21 @@ fn variant_tags_static_ownership_trait_default_and_disambiguation() {
     for expected in include_str!("../../../tests/rust/expected/puzzle_traits.txt").lines() {
         assert!(shim.module.lines().any(|s| s.trim() == expected), "missing {expected}\n{}", shim.module);
     }
-    assert!(shim.origins.iter().any(|(n, loc)| n == "fixture_cube_puzzle_faces" && loc.line > 32));
+    let actual_impl_line = include_str!("../../../tests/rust/puzzle_api/src/lib.rs")
+        .lines()
+        .position(|line| line.trim() == "fn faces(&self) -> u32 {")
+        .unwrap()
+        + 1;
+    assert!(
+        shim.origins.iter().any(|(n, loc)| n == "fixture_cube_puzzle_faces" && loc.line as usize == actual_impl_line)
+    );
+    for name in ["retain_forever", "retain_nested"] {
+        assert!(
+            shim.notes.iter().any(|line| line.contains(name) && line.contains("static storage")),
+            "{:?}",
+            shim.notes
+        );
+    }
     assert!(shim.module.contains("/// Use the three-layer test puzzle."));
     assert!(shim.origins.iter().any(|(n, _)| n == "PUZZLE_REGISTRY_THREE"));
     assert!(!shim.module.contains("fn fixture_retain_forever"));
@@ -587,6 +601,7 @@ fn variant_tags_static_ownership_trait_default_and_disambiguation() {
         assert_eq!(fixture_cube_static_puzzle_faces(shared),3);
         assert_eq!(fixture_cube_static_other_faces(shared),103);
         assert_eq!(fixture_cube_static_doubled(shared),6);
+        assert_eq!(fixture_cube_finish(fixture_cube_neg(fixture_cube_new(1))),u32::MAX);
         let clone = fixture_cube_static_clone(shared);
         // Clone on the static borrow yields a separately owned handle, not the underlying static.
         assert_eq!(fixture_cube_finish(clone),3);

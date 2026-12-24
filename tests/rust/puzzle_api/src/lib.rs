@@ -87,3 +87,12 @@ pub fn retain_forever(input: &'static PuzzleRegistry) -> &'static PuzzleRegistry
 pub fn retain_nested(input: Option<&'static str>) -> Option<&'static str> {
     input
 }
+
+/// Re-export a standard trait outside the bridge's built-in stable prelude list.
+pub use std::ops::Neg as Opposite;
+impl Opposite for Cube {
+    type Output = Cube;
+    fn neg(self) -> Cube {
+        Cube(self.0.wrapping_neg())
+    }
+}
