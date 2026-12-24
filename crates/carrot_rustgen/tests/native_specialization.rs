@@ -697,3 +697,30 @@ fn infer_from_associated_type_in_inherited_methods_and_move_out_record_fields() 
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
 }
+
+#[test]
+fn checked_records_are_field_directed_and_do_not_admit_pointer_or_private_construction() {
+    let temp = Temp::new();
+    let json = fixture(&temp.0, include_str!("../../../tests/rust/checked_records/lib.rs"));
+    let out = generated(&json, &[]).unwrap();
+    assert!(out.module.contains("struct FrameValue : Copy, Clone"));
+    assert!(out.module.contains("mode: ModeValue,"));
+    assert!(!out.module.contains("struct IncompleteValue"));
+    assert!(!out.module.contains("struct PointerValue"));
+    assert_ok(compile(
+        &temp.0,
+        &out,
+        r#"
+        unsafe {
+            let frame=fixture_typed_frame_first();
+            assert_eq!(fixture_typed_frame_shift(frame,5),8);
+            assert_eq!(fixture_typed_frame_read(frame),-3);
+            let mode=fixture_rv_child(frame,2); assert_eq!(fixture_rv_bits(mode),7);
+            let p=fixture_typed_peek(frame);
+            assert_eq!(fixture_rv_bits(fixture_rv_child(p,0)),8);
+            fixture_rv_free(p); fixture_rv_free(frame);
+        }
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}

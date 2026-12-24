@@ -53,3 +53,18 @@ pub fn increment(values: &mut [i32]) -> usize {
 pub fn total(values: &[i32]) -> i32 {
     values.iter().sum()
 }
+
+/// Cloned into a contiguous Rust slice when Carrot lends a slice of opaque owners.
+#[derive(Clone)]
+pub struct Sample(u32);
+impl Sample {
+    pub fn new(v: u32) -> Self {
+        Self(v)
+    }
+}
+pub fn sample_sum(input: &[Sample]) -> u32 {
+    input.iter().map(|x| x.0).sum()
+}
+pub fn text_sum(input: &[String]) -> usize {
+    input.iter().map(|x| x.len()).sum()
+}

@@ -6,12 +6,15 @@ use crate::render::rust_docs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 mod input;
+mod record;
 mod shape;
 use shape::{Decode, Shape};
 
 #[derive(Default)]
 pub(crate) struct Checked {
+    pub cloneable: BTreeSet<String>,
     pub declarations: Vec<String>,
+    records: BTreeMap<u32, record::Record>,
     pub rust: Vec<String>,
     pub functions: Vec<String>,
     pub blocks: BTreeMap<String, Vec<String>>,
@@ -106,11 +109,25 @@ impl Checked {
                 _ => {}
             }
         }
+        for d in &api.types {
+            if let Some(record) = self.records.get(&d.id) {
+                s.push_str(&record.decl());
+            }
+        }
         s.push_str("c {\n");
         for d in &api.types {
             if matches!(d.class, Class::Handle) {
                 writeln!(s, "    priv fn {p}_rv_own_{}(ptr: CPtr<{}>): CPtr<CarrotRustValue>", snake(&d.name), d.name)
                     .unwrap();
+                if self.cloneable.contains(&d.name) {
+                    writeln!(
+                        s,
+                        "    priv fn {p}_rv_clone_{}(ptr: CPtr<{}>): CPtr<CarrotRustValue>",
+                        snake(&d.name),
+                        d.name
+                    )
+                    .unwrap();
+                }
             }
         }
         for decl in &self.declarations {
@@ -146,6 +163,9 @@ impl Checked {
         for d in &api.types {
             if matches!(d.class, Class::Handle) {
                 writeln!(s,"#[unsafe(no_mangle)]\nunsafe extern \"C\" fn {p}_rv_own_{}(ptr:*mut {}) -> *mut CarrotRustValue {{assert!(!ptr.is_null()); CarrotRustValue::Owned(unsafe {{ Box::from_raw(ptr) }}).boxed() }}",snake(&d.name),d.rust_path).unwrap();
+                if self.cloneable.contains(&d.name) {
+                    writeln!(s,"#[unsafe(no_mangle)]\nunsafe extern \"C\" fn {p}_rv_clone_{}(ptr:*const {}) -> *mut CarrotRustValue {{assert!(!ptr.is_null()); CarrotRustValue::Owned(Box::new(unsafe {{ (&*ptr).clone() }})).boxed() }}",snake(&d.name),d.rust_path).unwrap();
+                }
             }
         }
         s.push_str(&self.rust.join("\n"));
@@ -157,6 +177,9 @@ struct Arg {
     decl: String,
     abi: Vec<(String, String, String)>, // name, Rust, Carrot
     ct_prelude: String,
+    rs_prelude: String,
+    rs_writeback: String,
+    ct_writeback: String,
     ct_call: Vec<String>,
     rs_call: String,
 }
@@ -165,17 +188,41 @@ fn arg(n: &str, ct: &str, r: &str, abi: &str, from: String, to: String) -> Arg {
         decl: format!("{n}: {ct}"),
         abi: vec![(n.to_string(), r.to_string(), abi.to_string())],
         ct_prelude: String::new(),
+        rs_prelude: String::new(),
+        rs_writeback: String::new(),
+        ct_writeback: String::new(),
         ct_call: vec![from],
         rs_call: to,
     }
 }
 impl Builder<'_> {
+    /// A similarly named item from a foreign dependency may have completely different ownership.
+    pub(super) fn standard_shape(&self, ty: &Ty) -> Option<&str> {
+        let Ty::Path { id, path, .. } = ty else { return None };
+        if let Some(id) = id {
+            return self.krate.standard_types.get(id).map(String::as_str);
+        }
+        match path.as_str() {
+            "String" | "::std::string::String" => Some("String"),
+            _ => None,
+        }
+    }
+    pub(super) fn checked_traits(&self, api: &mut Api) {
+        for d in &api.types {
+            if !matches!(d.class, Class::Handle) {
+                continue;
+            }
+            if let Some(Kind::Struct { impls, .. } | Kind::Enum { impls, .. }) = self.krate.item(d.id).map(|i| &i.kind)
+                && impls.iter().any(|id| matches!(self.krate.item(*id).map(|i| &i.kind), Some(Kind::Impl(b))
+                    if b.positive_concrete && !b.generic && b.for_id == Some(d.id) && b.trait_id.and_then(|id| self.krate.external_traits.get(&id)).is_some_and(|p| p == "core::clone::Clone")))
+            { api.checked.cloneable.insert(d.name.clone()); }
+        }
+    }
     fn checked_arg(&self, ty: &Ty, api: &Api, ids: &HashMap<u32, usize>, name: &str) -> Option<Arg> {
         let n = name;
         let def = |id: Option<u32>| ids.get(&id?).map(|i| &api.types[*i]);
         if let Ty::Path { args, .. } = ty
-            && self.is_external(ty)
-            && ty.tail() == Some("Option")
+            && self.standard_shape(ty) == Some("Option")
             && args.len() == 1
         {
             let inner = &args[0];
@@ -207,10 +254,16 @@ impl Builder<'_> {
                 Some(arg(n, "bool", "u8", "u8", format!("if {n} {{ 1 }} else {{ 0 }}"), format!("{n} != 0")))
             }
             Ty::Prim(p) if self.prim_layout(p).is_some() => Some(arg(n, p, p, p, n.into(), n.into())),
-            Ty::Path { .. } if ty.tail() == Some("String") && self.is_external(ty) => Some(text_arg(n, true)),
+            Ty::Path { .. } if self.standard_shape(ty) == Some("String") => Some(text_arg(n, true)),
             Ty::Ref { inner, .. } if matches!(&**inner,Ty::Prim(p) if p=="str") => Some(text_arg(n, false)),
             Ty::Ref { mutable, inner } if matches!(&**inner, Ty::Slice(_)) => {
                 let Ty::Slice(el) = &**inner else { unreachable!() };
+                if slice_element(el).is_none() {
+                    if *mutable {
+                        return None;
+                    }
+                    return self.borrowed_sequence_arg(n, el, api, ids);
+                }
                 let et = slice_element(el)?;
                 let r = rust_pod(el)?;
                 let rty = if *mutable { format!("&mut List<{et}>") } else { format!("[{et}]") };
@@ -238,6 +291,9 @@ impl Builder<'_> {
             Ty::Ref { mutable, inner } => {
                 let Ty::Path { id, .. } = &**inner else { return None };
                 let d = def(*id)?;
+                if let Some(r) = api.checked.records.get(&d.id) {
+                    return Some(r.borrowed_arg(n, &snake(&api.crate_name), *mutable));
+                }
                 if !matches!(d.class, Class::Handle) {
                     return None;
                 }
@@ -336,6 +392,9 @@ impl Builder<'_> {
             let Some(m) = short.strip_prefix(&format!("{}_", snake(&d.name))) else { return false };
             let b = match d.class {
                 Class::Enum { .. } => format!("{}Value", d.name),
+                Class::Value { .. } if api.checked.records.contains_key(&d.id) => {
+                    api.checked.records[&d.id].name.clone()
+                }
                 Class::Handle if receiver => format!("{}Owned", d.name),
                 Class::Handle => d.name.clone(),
                 _ => return false,
@@ -368,7 +427,11 @@ impl Builder<'_> {
         let mut rparams = Vec::new();
         let mut rcall = Vec::new();
         let mut public_names = Vec::new();
+        let (mut rs_pre, mut rs_post, mut ct_post) = (String::new(), String::new(), String::new());
         for (i, (a, n)) in args.into_iter().enumerate() {
+            rs_pre.push_str(&a.rs_prelude);
+            rs_post.push_str(&a.rs_writeback);
+            let mut writeback = a.ct_writeback;
             let mut decl = a.decl;
             let mut pre = a.ct_prelude;
             let mut pass = a.ct_call;
@@ -392,11 +455,13 @@ impl Builder<'_> {
                 }
                 decl = decl.replacen(&format!("{n}:"), &format!("{friendly}:"), 1);
                 pre = rename_ident(&pre, &n, &friendly);
+                writeback = rename_ident(&writeback, &n, &friendly);
                 for expr in &mut pass {
                     *expr = rename_ident(expr, &n, &friendly);
                 }
                 public_names.push(friendly);
             }
+            ct_post.push_str(&writeback);
             ct_args.push(decl);
             ct_prelude.push_str(&pre);
             ct_call.extend(pass);
@@ -436,6 +501,16 @@ impl Builder<'_> {
                     body,
                 )
             }
+        };
+        let rbody = if rs_post.is_empty() {
+            format!("{rs_pre}{rbody}")
+        } else {
+            format!("{rs_pre}let carrot_call_result={{ {rbody} }};\n{rs_post}carrot_call_result")
+        };
+        let ctbody = if ct_post.is_empty() {
+            ctbody
+        } else {
+            format!("let carrot_call_result = {{ {ctbody} }}\n{ct_post}carrot_call_result")
         };
         let mut docs = String::new();
         rust_docs(&mut docs, "", item.docs.as_deref());

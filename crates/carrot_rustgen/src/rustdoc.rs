@@ -24,6 +24,8 @@ pub struct Krate {
     pub items: HashMap<u32, Item>,
     /// Trait paths from the external item index. Used only for verified public reexports or known core paths.
     pub external_traits: HashMap<u32, String>,
+    /// Only actual standard-library declarations qualify for the special checked value conversions.
+    pub standard_types: HashMap<u32, String>,
 }
 
 pub struct Item {
@@ -296,7 +298,28 @@ impl Krate {
                 Some((id.parse::<u32>().ok()?, path))
             })
             .collect();
-        Ok(Krate { name, version, format_version, triple, root, items, external_traits })
+        let standard_types = json
+            .get("paths")
+            .as_object()
+            .iter()
+            .filter_map(|(id, entry)| {
+                if entry.get("crate_id").as_u32().unwrap_or(0) == 0 {
+                    return None;
+                }
+                let path =
+                    entry.get("path").as_array().iter().map(Json::as_str).collect::<Option<Vec<_>>>()?.join("::");
+                let name = match path.as_str() {
+                    "alloc::string::String" => "String",
+                    "alloc::vec::Vec" => "Vec",
+                    "core::option::Option" => "Option",
+                    "core::result::Result" => "Result",
+                    "alloc::borrow::Cow" => "Cow",
+                    _ => return None,
+                };
+                Some((id.parse::<u32>().ok()?, name.to_string()))
+            })
+            .collect();
+        Ok(Krate { name, version, format_version, triple, root, items, external_traits, standard_types })
     }
 
     pub fn item(&self, id: u32) -> Option<&Item> {

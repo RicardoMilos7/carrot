@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 #[derive(Clone, Debug)]
 pub(super) enum Shape {
+    Record(super::record::Record),
     Unit,
     Scalar(String),
     Text,
@@ -22,6 +23,7 @@ pub(super) enum Shape {
 impl Shape {
     pub fn ty(&self) -> String {
         match self {
+            Self::Record(r) => r.name.clone(),
             Self::Unit => "()".into(),
             Self::Scalar(p) => p.clone(),
             Self::Text => "String".into(),
@@ -44,6 +46,7 @@ impl Shape {
         let scalar = if borrowed { format!("*{v}") } else { v.clone() };
         let r = "CarrotRustValue";
         match self {
+            Self::Record(r) => r.encode(&v),
             Self::Unit => format!("{{ let () = {scalar}; {r}::Unit }}"),
             Self::Scalar(p) if p == "f32" || p == "f64" => format!("{r}::Real({scalar} as f64)"),
             Self::Scalar(_) => format!("{r}::Bits({scalar} as u64)"),
@@ -91,6 +94,7 @@ impl Shape {
         let v = cx.local("node", value);
         let child = |i: &str| format!("{prefix}_rv_child({v}, {i})");
         match self {
+            Self::Record(r) => r.decode(cx, &v, prefix),
             Self::Borrow(e) => e.decode(cx, &v, prefix),
             Self::Unit => "()".into(),
             Self::Scalar(p) if p == "bool" => format!("{prefix}_rv_bits({v}) != 0"),
@@ -187,6 +191,9 @@ impl Builder<'_> {
                 Ty::Slice(e) if safe_borrowed_leaf(e, api, by_id) => {
                     Some(Shape::Borrow(Box::new(Shape::Seq(Box::new(nested(e)?)))))
                 }
+                Ty::Path { id: Some(id), .. } if api.checked.records.contains_key(id) => {
+                    Some(Shape::Borrow(Box::new(nested(inner)?)))
+                }
                 Ty::Path { id, .. } if static_ref && matches!(known(id)?.class, Class::Handle) => {
                     Some(Shape::Static(known(id)?.name.clone()))
                 }
@@ -197,21 +204,23 @@ impl Builder<'_> {
                 let n = n.parse::<usize>().ok()?;
                 (n > 0 && n <= 128).then_some(Shape::Array(Box::new(nested(e)?), n))
             }
-            Ty::Path { args, .. } if self.is_external(ty) => match (ty.tail()?, args.as_slice()) {
-                ("String", []) => Some(Shape::Text),
-                ("Vec", [e]) => Some(Shape::Seq(Box::new(nested(e)?))),
-                ("Option", [e]) => Some(Shape::Option(Box::new(nested(e)?))),
-                ("Result", [t, e]) => Some(Shape::Result(Box::new(nested(t)?), Box::new(nested(e)?))),
-                _ => None,
-            },
+            Ty::Path { args, .. } if self.standard_shape(ty).is_some() => {
+                match (self.standard_shape(ty)?, args.as_slice()) {
+                    ("String", []) => Some(Shape::Text),
+                    ("Vec", [e]) => Some(Shape::Seq(Box::new(nested(e)?))),
+                    ("Option", [e]) => Some(Shape::Option(Box::new(nested(e)?))),
+                    ("Result", [t, e]) => Some(Shape::Result(Box::new(nested(t)?), Box::new(nested(e)?))),
+                    _ => None,
+                }
+            }
             Ty::Path { id, .. } => {
                 let d = known(id)?;
                 match &d.class {
+                    Class::Value { .. } => Some(Shape::Record(api.checked.records.get(&d.id)?.clone())),
                     Class::Handle => Some(Shape::Handle(d.name.clone())),
                     Class::Enum { variants, .. } => {
                         Some(Shape::Enum(d.name.clone(), d.rust_path.clone(), variants.clone()))
                     }
-                    _ => None,
                 }
             }
             _ => None,

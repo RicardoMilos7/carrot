@@ -27,3 +27,18 @@ carrot add tnoodle --foreign crates --package tnoodle-rs --version "=0.1.1"
 
 The example lock has pins for Linux and Windows on x86-64/ARM64 and macOS
 on ARM64. Pins are not a claim that the executable was run on all five.
+
+## Verify the editor and native binding together
+
+From the repository root, run the same locked native program and stdio LSP
+probes as the public foreign-dependencies CI jobs:
+
+```sh
+python3 tests/foreign/check_tnoodle.py --carrot target/ci/carrot --locked-example
+```
+
+This fetches the published crates for the current host and runs the rest
+offline. To prohibit downloads even at fetch time, pass `--offline-cache`
+with the `target/carrot/foreign/v1/crates-artifacts` directory from an
+earlier fetch. Omit `--locked-example` to test adding the registry
+dependency to a new manifest instead of using the example's pins.

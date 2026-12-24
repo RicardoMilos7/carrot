@@ -393,3 +393,16 @@ inside a typed facade. It returns null without one. Keep the owner running
 and drive its timers and I/O until all handles are released; a captured
 Tokio handle does not keep its runtime alive and these bindings never wait
 for it.
+
+### Checked record values
+
+An exhaustive `#[repr(C)]` record with public, supported fields also gets a
+Carrot `NameValue` record. Its fields are ordinary Carrot scalars, `bool`,
+typed enum values, fixed arrays, or other checked records. For example,
+`let mut f = FrameValue.first(); f.shift(5)` both calls the Rust method and
+writes its mutations back. An ordinary borrowed record result is a snapshot,
+not a pointer into Rust. Record arguments are reconstructed in Rust by field
+name; slices, raw pointers, private fields, explicit Drop, and non-exhaustive
+construction are not treated as Rust values one may freely manufacture.
+The compatibility `: C` form remains available when native address identity or
+layout is the point of the call; checked snapshots do not preserve addresses.

@@ -1,4 +1,4 @@
-use typed_values.{Ticket, TicketOwned, borrowed_slice, drops, flip, increment, nested, round_trip, text, total, words}
+use typed_values.{Sample, SampleOwned, sample_sum, text_sum, Ticket, TicketOwned, borrowed_slice, drops, flip, increment, nested, round_trip, text, total, words}
 
 fn main() {
     assert(drops() == 0)
@@ -24,6 +24,13 @@ fn main() {
     let mut strings = List<String>.new()
     strings.push(unicode.clone())
     strings.push("second".to_string())
+    assert(text_sum(strings.as_slice()) == 14)
+    assert(text_sum(strings.as_slice()) == 14)
+    let mut samples = List<SampleOwned>.new()
+    samples.push(Sample.new(8))
+    samples.push(Sample.new(6))
+    assert(sample_sum(samples.as_slice()) == 14)
+    assert(sample_sum(samples.as_slice()) == 14)
     let (first, rest) = words(strings)
     assert(first.unwrap() == unicode)
     assert(rest[0] == unicode)

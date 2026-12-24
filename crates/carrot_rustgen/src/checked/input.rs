@@ -3,7 +3,8 @@
 //! its call returns, and a nested handle transfers through a type-checked Box.
 use super::*;
 
-enum Input {
+pub(super) enum Input {
+    Record(record::Record),
     Unit,
     Scalar(String),
     Text(bool),
@@ -18,6 +19,7 @@ enum Input {
 impl Input {
     fn ct(&self) -> String {
         match self {
+            Self::Record(r) => r.name.clone(),
             Self::Unit => "()".into(),
             Self::Scalar(s) => s.clone(),
             Self::Text(true) => "String".into(),
@@ -31,9 +33,10 @@ impl Input {
             Self::Res(t, e) => format!("Result<{}, {}>", t.ct(), e.ct()),
         }
     }
-    fn unpack(&self, v: &str) -> String {
+    pub(super) fn unpack(&self, v: &str) -> String {
         let v = format!("({v})");
         match self {
+            Self::Record(r) => r.unpack(&v),
             Self::Unit => "()".into(),
             Self::Scalar(p) if p == "bool" => format!("{v}.bits() != 0"),
             Self::Scalar(p) if p.starts_with('f') => format!("{v}.real() as {p}"),
@@ -65,11 +68,12 @@ impl Input {
             }
         }
     }
-    fn pack(&self, value: &str, p: &str, depth: usize) -> String {
+    pub(super) fn pack(&self, value: &str, p: &str, depth: usize) -> String {
         let v = format!("({value})");
         let s = format!("carrot_sequence_{depth}");
         let x = format!("carrot_item_{depth}");
         match self {
+            Self::Record(r) => r.pack(&v, p, depth),
             Self::Unit => format!("{p}_rv_make_bits(0)"),
             Self::Scalar(k) if k == "bool" => format!("{p}_rv_make_bits(if {v} {{ 1 }} else {{ 0 }})"),
             Self::Scalar(k) if k.starts_with('f') => format!("{p}_rv_make_real({v} as f64)"),
@@ -128,25 +132,58 @@ impl Builder<'_> {
             }
             Ty::Ref { mutable: false, inner } if matches!(&**inner,Ty::Prim(s) if s=="str") => Some(Input::Text(false)),
             Ty::Array(t, n) => Some(Input::Array(Box::new(nested(t)?), n.parse().ok()?)),
-            Ty::Path { args, .. } if self.is_external(ty) => match (ty.tail()?, args.as_slice()) {
-                ("String", []) => Some(Input::Text(true)),
-                ("Vec", [t]) => Some(Input::List(Box::new(nested(t)?))),
-                ("Option", [t]) => Some(Input::Opt(Box::new(nested(t)?))),
-                ("Result", [t, e]) => Some(Input::Res(Box::new(nested(t)?), Box::new(nested(e)?))),
-                _ => None,
-            },
+            Ty::Path { args, .. } if self.standard_shape(ty).is_some() => {
+                match (self.standard_shape(ty)?, args.as_slice()) {
+                    ("String", []) => Some(Input::Text(true)),
+                    ("Vec", [t]) => Some(Input::List(Box::new(nested(t)?))),
+                    ("Option", [t]) => Some(Input::Opt(Box::new(nested(t)?))),
+                    ("Result", [t, e]) => Some(Input::Res(Box::new(nested(t)?), Box::new(nested(e)?))),
+                    _ => None,
+                }
+            }
             Ty::Path { id: Some(id), .. } => {
                 let d = &api.types[*ids.get(id)?];
                 match &d.class {
+                    Class::Value { .. } => Some(Input::Record(api.checked.records.get(&d.id)?.clone())),
                     Class::Handle => Some(Input::Handle(d.name.clone(), d.rust_path.clone())),
                     Class::Enum { variants, .. } => {
                         Some(Input::Enum(d.name.clone(), d.rust_path.clone(), variants.clone()))
                     }
-                    _ => None,
                 }
             }
             _ => None,
         }
+    }
+    /// The caller's handles are separate Rust allocations, never a fake contiguous [T].
+    /// Construct a temporary slice of independent Rust values for the call, but only
+    /// when a real standard Clone implementation authorizes copying each opaque value.
+    pub(super) fn borrowed_sequence_arg(&self, n: &str, el: &Ty, api: &Api, ids: &HashMap<u32, usize>) -> Option<Arg> {
+        let p = snake(&api.crate_name);
+        let shape = self.in_shape(el, api, ids, 0)?;
+        let ct = shape.ct();
+        let elt = match &shape {
+            Input::Text(true) => {
+                format!("{p}_rv_make_text(carrot_rust_text_ptr({n}[carrot_i].as_str()), {n}[carrot_i].len())")
+            }
+            Input::Handle(name, _) if api.checked.cloneable.contains(name) => {
+                format!("{p}_rv_clone_{}({n}[carrot_i].ptr)", snake(name))
+            }
+            Input::Enum(..) | Input::Scalar(_) => shape.pack(&format!("{n}[carrot_i]"), &p, 0),
+            _ => return None,
+        };
+        let build = Input::List(Box::new(shape)).unpack(&format!("unsafe {{ &mut *{n} }}"));
+        let mut a = arg(
+            n,
+            &format!("[{ct}]"),
+            "*mut CarrotRustValue",
+            "CPtr<CarrotRustValue>",
+            format!("carrot_{n}_param.root"),
+            format!("&{build}"),
+        );
+        a.ct_prelude = format!(
+            "let carrot_{n}_param = CarrotRustReturn {{ root: {p}_rv_make_seq({n}.len()) }}\n{{ let mut carrot_i: usize = 0\nwhile carrot_i < {n}.len() {{ {p}_rv_push(carrot_{n}_param.root, {elt})\ncarrot_i = carrot_i+1 }} }}\n"
+        );
+        Some(a)
     }
     pub(super) fn composite_arg(&self, ty: &Ty, api: &Api, ids: &HashMap<u32, usize>, n: &str) -> Option<Arg> {
         let shape = self.in_shape(ty, api, ids, 0)?;
@@ -159,7 +196,10 @@ impl Builder<'_> {
             format!("carrot_{n}_param.root"),
             shape.unpack(&format!("unsafe {{ &mut *{n} }}")),
         );
-        a.ct_prelude = format!("let carrot_{n}_param = CarrotRustReturn {{ root: {} }}\n", shape.pack(n, &p, 0));
+        a.ct_prelude = format!(
+            "let carrot_{n}_param = CarrotRustReturn {{ root: {} }}\n",
+            shape.pack(if n == "this" { "self" } else { n }, &p, 0)
+        );
         Some(a)
     }
 }
