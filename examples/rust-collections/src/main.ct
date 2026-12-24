@@ -1,3 +1,4 @@
+use either.{Packet}
 use slab.{Slots}
 use smallvec.{ByteVec}
 
@@ -50,7 +51,23 @@ fn check_slots() {
     println("slab: PASS")
 }
 
+
+fn check_either() {
+    // Constructor namespace is independent of the consuming accessor.
+    let number = Packet.variant_left(17)
+    assert(number.is_left())
+    assert(!number.is_right())
+    assert(number.left().unwrap() == 17)
+    let text = Packet.variant_right("carrot".to_string())
+    assert(text.is_right())
+    assert(text.right().unwrap() == "carrot".to_string())
+    assert(Packet.variant_left(0).right().is_none())
+    assert(Packet.variant_right("".to_string()).left().is_none())
+    println("either: PASS")
+}
+
 fn main() {
     check_inline()
     check_slots()
+    check_either()
 }

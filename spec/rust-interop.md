@@ -368,6 +368,22 @@ listed public inherent methods. Type arguments are names of primitives,
 trait inference, arbitrary const expressions, borrowed type handles, and
 const-generic type handles are not interpreted as Rust source.
 
+A request can also select a public inherent method's own generic parameters:
+`"msg_text = Error::msg::<String>"` chooses the associated function on the
+concrete Rust `Error` type, and `"context_text = Error::context::<String>"`
+chooses its owning receiver method. When the type itself is generic,
+declare the concrete owner first (for example
+`"type IntBox = Generic::<i32> { new }"`), then select
+`"replace_i16 = IntBox::replace::<i16>"`. The chosen method alias becomes a
+checked Carrot constructor or method on that owner where its argument and
+result types can be represented. Generated Rust UFCS paths carry explicit
+type/const arguments; Rustc enforces the actual trait and associated-type
+bounds, including bounds such as an owned type parameter's `'static`
+requirement. This is not permission to promote a caller's borrow to
+`'static`; explicit process-lifetime input borrows and uncertain named
+static lifetime obligations are refused. Private methods or ambiguous
+concrete implementations are not exposed.
+
 The generator also recognizes concrete types already present in public nongeneric signatures,
 including an inherited trait method after substituting its implementation's associated types.
 For example `PuzzleStateAndGenerator<CubeState>` becomes `PuzzleStateAndGeneratorCubeState`;

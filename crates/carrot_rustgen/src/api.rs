@@ -748,7 +748,7 @@ impl<'a> Builder<'a> {
                 }
                 let Ty::Path { args: pattern, .. } = &block.target else { continue };
                 let Some(mut subst) = Substitution::match_impl(pattern, &args) else { continue };
-            subst.resolve_associated(self.krate);
+                subst.resolve_associated(self.krate);
                 if let Some(method) = block.items.iter().filter_map(|id| self.krate.item(*id)).find(|item| {
                     item.public && item.name.as_deref() == Some(requested) && matches!(item.kind, Kind::Function(_))
                 }) {

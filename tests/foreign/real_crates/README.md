@@ -13,10 +13,16 @@ Unicode scalar arguments.
 | url | 2.5.4 | `url: example.com /a` |
 | fastrand | 2.3.0 | `fastrand: false c65f085215a65b7e` |
 | unicode-ident | 1.0.24 | `unicode-ident: PASS` |
+| serde_json | 1.0.145 | `serde_json typed native PASS` |
+| uuid | 1.18.1 | `uuid typed native PASS` |
+| semver | 1.0.27 | `semver typed native PASS` |
 
 The first four outputs were independently generated using the same public
 versions with Rust 1.100.0. Each Carrot program also checks error cases and
-additional invariants. The lockfiles pin the graph on Linux and Windows
+additional invariants. serde_json exercises type aliases, typed generic serde entry points,
+nested Unicode, object maps and transferred values; UUID tests variant tags, fixed-array fields,
+formatting and weak-feature portable pinning without enabling Wasm Rust code on native targets;
+semver checks version requirements and errors, plus Display formatting. The lockfiles pin the graph on Linux and Windows
 (x86-64/ARM64) and Apple Silicon macOS. Target pins are not proof that the
 program has run on every target.
 

@@ -23,7 +23,7 @@ const MAX_SOURCE: usize = 8 * 1024 * 1024;
 // Leave space below the 260 UTF-16-unit Win32 path limit for vendor crate
 // names, Rust/Cargo output names and their trailing NUL.
 const WINDOWS_CARGO_WORK_LIMIT: usize = 160;
-const CACHE_ABI: &str = "rust-registry-v8";
+const CACHE_ABI: &str = "rust-registry-v9";
 const DEFERRED: &str =
     "// The Rust dependency is pinned. Run a trusted native carrot add or build to generate its ABI binding.\n";
 
@@ -157,7 +157,10 @@ pub(super) fn prepare(dep: &Dependency, cx: &Context<'_>) -> Result<Prepared, St
         return Err("resolved Rust registry graph does not match the pinned lockfile graph".into());
     }
     let features = plan.nodes.iter().map(|n| (&n.release.name, &n.features)).collect::<Vec<_>>();
-    let input_key = format!("{CACHE_ABI}\n{toolchain}\n{}\n{artifacts:?}\n{features:?}", cx.target);
+    // A regenerated compiler may expose new methods and shapes even at the same
+    // language version. Never reuse an earlier generator's source/shim pair.
+    let compiler = crate::build::compiler_fingerprint();
+    let input_key = format!("{CACHE_ABI}\n{compiler}\n{toolchain}\n{}\n{artifacts:?}\n{features:?}", cx.target);
     let work = cx.cache.join(carrot_sha256::hex(input_key.as_bytes()));
     let generated = work.join("generated.ct");
     let vendor_dest = work.join("vendor");

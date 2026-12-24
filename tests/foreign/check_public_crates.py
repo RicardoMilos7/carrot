@@ -33,6 +33,7 @@ class Case:
     types: tuple[str, ...]
     docs: str
     upstream: tuple[str, str]
+    options: tuple[str, ...] = ()
 
 
 # Exact outputs from directly compiled Rust APIs, with binary/non-ASCII and
@@ -58,6 +59,19 @@ CASES = {
         "unicode-ident", "1.0.24", "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75",
         "unicode-ident: PASS", "unicode_ident.is_xid_start(", "is_xid_start", ("char", "bool"),
         "Unicode property", ("is_xid_start", "src/lib.rs")),
+    "serde_json": Case(
+        "serde_json", "1.0.145", "402a6f66d8c709116cf22f558eab210f5a50187f702eb4d7e5ef38d9a7f1c79c",
+        "serde_json typed native PASS", "map.insert(", "insert", ("str", "ValueOwned", "Option<ValueOwned>"),
+        "Inserts a key-value pair", ("MapStringValueOwned.insert", "src/map.rs"),
+        ('instantiate=["parse_json = from_str::<Value>", "render_json = to_string::<Value>"]',)),
+    "uuid": Case(
+        "uuid", "1.18.1", "2f87b8aa10b915a06587d0dec516c282ff295b475d94abf425d62b57710070a2",
+        "uuid typed native PASS", "v.as_fields(", "as_fields", ("u32", "u16", "[u8; 8]"),
+        "Returns the four field values", ("UuidOwned.as_fields", "src/lib.rs")),
+    "semver": Case(
+        "semver", "1.0.27", "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2",
+        "semver typed native PASS", "req.matches(", "matches", ("VersionOwned", "bool"),
+        "satisfies the version requirement", ("VersionReqOwned.matches", "src/lib.rs")),
 }
 
 
@@ -85,7 +99,8 @@ def verify(carrot, project, alias, cache, fresh):
     lock_path = project / "carrot.foreign.lock"
     manifest = f'[package]\nname="probe_{alias}"\nversion="0.1.0"\nedition="2027"\n[rust]\ntoolchain="1.100.0"\n'
     if not fresh:
-        manifest += f'\n[foreign.crates]\n{alias} = {{ package = "{case.package}", version = "={case.version}" }}\n'
+        extra = "".join(f", {option}" for option in case.options)
+        manifest += f'\n[foreign.crates]\n{alias} = {{ package = "{case.package}", version = "={case.version}"{extra} }}\n'
         shutil.copyfile(FIXTURES / f"{alias}.lock", lock_path)
     (project / "carrot.toml").write_text(manifest, encoding="utf-8")
     pinned = None if fresh else lock_path.read_bytes()
@@ -96,8 +111,9 @@ def verify(carrot, project, alias, cache, fresh):
     # Called explicitly by the test because these known crates have been selected
     # for native Rust execution. Editor-open and ordinary checks never grant trust.
     offline = ["--offline"] if cache or not fresh else []
+    add_options = [arg for option in case.options for arg in ("--foreign-option", option)]
     command(carrot, project, env, "add", alias, "--foreign", "crates",
-            "--package", case.package, "--version", "=" + case.version, *offline)
+            "--package", case.package, "--version", "=" + case.version, *add_options, *offline)
     if fresh:
         pinned = lock_path.read_bytes()
     assert lock_path.read_bytes() == pinned, "add changed the selected graph"
@@ -105,6 +121,11 @@ def verify(carrot, project, alias, cache, fresh):
     for group in groups:
         [package] = [a for a in group["artifacts"] if a["package"] == f"{case.package}@{case.version}"]
         assert package["sha256"] == case.sha256, package
+        if alias == "uuid":
+            # Cargo's portable lock resolves weak optional forwards even though
+            # this native UUID configuration never activates a Wasm binding.
+            assert any(a["package"].startswith("wasm-bindgen@") for a in group["artifacts"]), group
+            assert any(a["package"].startswith("js-sys@") for a in group["artifacts"]), group
     verify_callable(carrot, project, env, alias=alias, call=case.call, name=case.name,
                     types=case.types, docs=case.docs, upstream=case.upstream)
     for pattern in ("*carrot_shim.a", "*carrot_shim.lib"):
@@ -113,6 +134,9 @@ def verify(carrot, project, alias, cache, fresh):
     print(f"PASS {case.package}@{case.version}: add, immediate typed editor and check", flush=True)
     assert command(carrot, project, env, "run", ".", "--release", "--locked", "--offline") == case.output
     assert lock_path.read_bytes() == pinned, "runtime rewrote the locked dependency graph"
+    if alias == "uuid":
+        assert not list((project / "target/carrot").rglob("libwasm_bindgen*.rlib"))
+        assert not list((project / "target/carrot").rglob("libjs_sys*.rlib"))
     print(f"PASS {case.package}@{case.version}: native Rust parity ({case.output})", flush=True)
 
 

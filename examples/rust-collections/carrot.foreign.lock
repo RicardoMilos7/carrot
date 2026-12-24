@@ -4,14 +4,14 @@
     {
       "target": "x86_64-unknown-linux-gnu",
       "kind": "crates",
-      "alias": "smallvec",
-      "config_sha256": "eb30b051189a7fc45c3f2f92cd46cc654dd6f064e8bdc5cd9dc621a2a0e31e0d",
+      "alias": "either",
+      "config_sha256": "6fb1057a339e8f3b1cf815c762a42306dd828f969521991d12a9dd19ce3875d6",
       "artifacts": [
         {
-          "package": "smallvec@1.15.1",
-          "version": "1.15.1",
-          "source": "https://static.crates.io/crates/smallvec/smallvec-1.15.1.crate",
-          "sha256": "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03",
+          "package": "either@1.18.0",
+          "version": "1.18.0",
+          "source": "https://static.crates.io/crates/either/either-1.18.0.crate",
+          "sha256": "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34",
           "dependencies": []
         }
       ]
@@ -27,6 +27,21 @@
           "version": "0.4.12",
           "source": "https://static.crates.io/crates/slab/slab-0.4.12.crate",
           "sha256": "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "smallvec",
+      "config_sha256": "eb30b051189a7fc45c3f2f92cd46cc654dd6f064e8bdc5cd9dc621a2a0e31e0d",
+      "artifacts": [
+        {
+          "package": "smallvec@1.15.1",
+          "version": "1.15.1",
+          "source": "https://static.crates.io/crates/smallvec/smallvec-1.15.1.crate",
+          "sha256": "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03",
           "dependencies": []
         }
       ]

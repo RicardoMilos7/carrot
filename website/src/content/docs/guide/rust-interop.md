@@ -269,7 +269,46 @@ Rust generics don't have a single C ABI signature. In a registry manifest,
   `Router<()>` handle and two methods. This was verified against Axum 0.8.6:
   create the router, check that it has no routes, then free it.
 
-For the second example, with `[rust] toolchain` set as above:
+You can select a generic method as well as a generic free function. For
+example, these are real bindings for the published `anyhow` 1.0.104 crate:
+
+```toml
+[foreign.crates]
+anyhow = { version = "=1.0.104", instantiate = ["msg_text = Error::msg::<String>", "context_text = Error::context::<String>", "take_text = Error::downcast::<String>"] }
+```
+
+With a pinned Rust toolchain, add the same options directly from the terminal:
+
+```sh
+carrot add anyhow --foreign crates --version "=1.0.104" --foreign-option 'instantiate=["msg_text = Error::msg::<String>", "context_text = Error::context::<String>", "take_text = Error::downcast::<String>"]'
+```
+
+The aliases become typed methods on the Rust owner:
+
+```carrot fragment
+use anyhow.Error
+
+fn main() {
+    let source = Error.msg_text("network issue")
+    let combined = source.context_text("failed")
+    println("{}", combined.take_text().unwrap())
+}
+```
+
+The program prints `failed`. `context_text` consumes the prior Rust error
+and returns a new owner; `take_text` consumes that owner and returns
+`Result<String, ErrorOwned>`. Rust checks the selected type's actual
+bounds during native shim compilation. For an instantiated generic owner,
+the explicit method path uses the Carrot alias of that concrete type.
+
+When a Rust type implements the standard `Display` or `Debug` trait, Carrot
+generates `display()` or `debug()` to return an owned string (where supported
+by the checked bridge). The standard `FromStr` trait can supply a typed
+`from_str(text)` with a `Result`; this lets you parse log levels with the
+published `log` crate's `LevelValue.from_str("warn")`. Parsing errors remain
+owned, typed Rust errors when they have a representable Carrot type.
+
+For the earlier router example, with `[rust] toolchain` set as above:
 
 ```toml
 [foreign.crates]
