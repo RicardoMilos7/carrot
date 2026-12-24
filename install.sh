@@ -2,7 +2,7 @@
 # Installs a prebuilt Carrot compiler from a GitHub release (issues #452-#455).
 #
 # Install the latest stable release:
-#   curl -fsSL https://raw.githubusercontent.com/RicardoMilos7/burdin/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.sh | sh
 #
 # Environment:
 #   CARROT_VERSION       version to install (default: the latest release of the channel)
@@ -27,7 +27,7 @@
 
 set -eu
 
-REPO="RicardoMilos7/burdin"
+REPO="RicardoMilos7/carrot"
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }

@@ -1,9 +1,9 @@
 struct Point {
-    x: i32
-    y: i32
+    x: i32,
+    y: i32,
 }
 
-Point: Display {
+Point : Display {
     fn fmt(&self, f: &mut Formatter) {
         f.write_str("(")
         self.x.fmt(f)
@@ -14,39 +14,35 @@ Point: Display {
 }
 
 struct Name {
-    text: String
+    text: String,
 }
 
 // A type that honors the placeholder's width, fill, alignment, and precision through `pad`.
-Name: Display {
+Name : Display {
     fn fmt(&self, f: &mut Formatter) {
         f.pad(self.text)
     }
 }
 
 enum Level {
-    Low
-    High
+    Low,
+    High,
 }
 
-Level: Display {
+Level : Display {
     fn fmt(&self, f: &mut Formatter) {
         match *self {
-            Level.Low => {
-                f.pad("low")
-            }
-            Level.High => {
-                f.pad("high")
-            }
+            Level.Low => { f.pad("low") }
+            Level.High => { f.pad("high") }
         }
     }
 }
 
 struct Wrapper<T> {
-    inner: T
+    inner: T,
 }
 
-Wrapper<T>: Display where T: Display {
+Wrapper<T> : Display where T: Display {
     fn fmt(&self, f: &mut Formatter) {
         f.write_str("[")
         self.inner.fmt(f)
@@ -66,8 +62,11 @@ test "a user Display in interpolation" {
     let p = Point { x: 1, y: -2 }
     assert_eq("p = {p}".as_str(), "p = (1, -2)")?
     assert_eq("p again: {p} and {p}".as_str(), "p again: (1, -2) and (1, -2)")?
-    let n = Name { text: String.from("burdin") }
-    assert_eq("[{n}] [{n:10}] [{n:>10}] [{n:^10}] [{n:*<9}] [{n:.3}]".as_str(), "[burdin] [burdin    ] [    burdin] [  burdin  ] [burdin***] [bur]")?
+    let n = Name { text: String.from("carrot") }
+    assert_eq(
+        "[{n}] [{n:10}] [{n:>10}] [{n:^10}] [{n:*<9}] [{n:.3}]".as_str(),
+        "[carrot] [carrot    ] [    carrot] [  carrot  ] [carrot***] [car]",
+    )?
     assert_eq("[{Level.Low}] [{Level.High:>6}] [{Level.Low:^7}]".as_str(), "[low] [  high] [  low  ]")?
     let w = Wrapper { inner: Wrapper { inner: 7 } }
     assert_eq("{w}".as_str(), "[[7]]")?

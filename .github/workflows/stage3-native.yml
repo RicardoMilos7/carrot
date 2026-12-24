@@ -158,8 +158,8 @@ jobs:
         timeout-minutes: 12
         run: |
           set -euo pipefail
-          unset CARROT_TEST_USB BURDIN_TEST_USB CARROT_TEST_USB_EMULATOR
-          unset CARROT_TEST_BLUETOOTH BURDIN_TEST_BLUETOOTH CARROT_TEST_BLUETOOTH_VHCI
+          unset CARROT_TEST_USB CARROT_TEST_USB_EMULATOR
+          unset CARROT_TEST_BLUETOOTH CARROT_TEST_BLUETOOTH_VHCI
           unset CARROT_TEST_BLUETOOTH_VHCI_BUS CARROT_TEST_BLUETOOTH_VHCI_DAEMON_PID
           python tests/check_usb.py --carrot "$STAGE3_CARROT"
           python tests/check_bluetooth.py --carrot "$STAGE3_CARROT"

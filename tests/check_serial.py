@@ -18,7 +18,7 @@ def main():
     parser.add_argument("--carrot", type=Path, default=ROOT / "target" / "ci" / f"carrot{SUFFIX}")
     args = parser.parse_args()
     carrot = str(args.carrot.resolve())
-    port = os.environ.get("CARROT_TEST_SERIAL") or os.environ.get("BURDIN_TEST_SERIAL")
+    port = os.environ.get("CARROT_TEST_SERIAL")
     receiver = os.environ.get("CARROT_TEST_SERIAL_RX")
     if receiver and not port:
         parser.error("CARROT_TEST_SERIAL_RX requires CARROT_TEST_SERIAL")
