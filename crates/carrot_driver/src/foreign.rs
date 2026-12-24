@@ -383,7 +383,7 @@ fn local_file(path: &Path, target_cache: &Path, alias: &str) -> Result<(String, 
 }
 
 fn encode_origins(origins: Vec<Origin>, target_cache: &Path, alias: &str) -> Result<Vec<Json>, String> {
-    if origins.len() > 8192 {
+    if origins.len() > carrot_query::package::foreign_cache::MAX_ORIGINS {
         return Err("too many upstream binding locations".into());
     }
     let mut results = Vec::new();
@@ -627,16 +627,13 @@ fn stage_project(
         }
         if !prepared.origins.is_empty() {
             let origins = encode_origins(prepared.origins, &target_cache, &dep.alias).map_err(prefix)?;
-            let origins = Json::Arr(origins);
+            let origins = Json::Arr(crate::rust_interop::bounded_origins(&dep.alias, origins, SOURCE_LIMIT));
             let text = origins.to_text();
             if text.len() <= 64 * 1024 {
                 module.set("origins", origins);
             } else {
                 // A large crate can have thousands of method locations. Keep the workspace index compact;
                 // definition metadata has its own verified, immutable, bounded file in the alias directory.
-                if text.len() > SOURCE_LIMIT {
-                    return Err(prefix("upstream binding source map exceeds 4 MiB".into()));
-                }
                 let hash = digest(text.as_bytes());
                 let name = format!("origins-{hash}.json");
                 atomic_write(&artifacts_cache.join(&name), text.as_bytes())?;

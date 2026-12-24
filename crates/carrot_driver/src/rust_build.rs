@@ -205,7 +205,8 @@ fn editor_receipt(
         .with("schema", 1)
         .with("key_sha256", carrot_sha256::hex(key.as_bytes()))
         .with("module_sha256", carrot_sha256::hex(generated.module.as_bytes()))
-        .with("origins", Json::Arr(entries))
+        // Leave room for schema and fixed-size digests in the editor's 4 MiB receipt budget.
+        .with("origins", Json::Arr(rust_interop::bounded_origins(&info.package, entries, 4 * 1024 * 1024 - 1024)))
 }
 
 /// The `[package] name` of the generated shim crate, which names its static library.

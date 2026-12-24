@@ -268,6 +268,9 @@ def rustdoc_parity(carrot, root, index, toolchain, env):
             for name, raw in [("CanvasOwned", "Canvas"), ("CanvasRef", "Canvas"),
                               ("KindValue", "Kind"), ("KindValue.Line", "KIND_LINE")]:
                 assert all(origins[name][k] == origins[raw][k] for k in ("file", "line", "column")), name
+            verify_callable(carrot, app, env, alias="geo", call="KindValue.Line(", name="Line",
+                            types=("KindValue",), docs="An open line", upstream=("KindValue.Line", "src/lib.rs"),
+                            source_text="use geo.KindValue\nfn main() { let line = KindValue.Line() }\n")
         # Includes skip notes: even spans from a vendored sparse-registry crate are
         # relative to its verified source root, never the transient build directory.
         assert binding.read_text(encoding="utf-8") == golden, source

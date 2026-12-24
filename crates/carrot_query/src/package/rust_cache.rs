@@ -2,7 +2,7 @@
 //! registration: opening a document never invokes Cargo; building never mistakes a cached module for source.
 
 use super::foreign_cache::{
-    Binding, Issue, Origin, bounded_read, checked_file, matches_digest, relative, valid_digest,
+    Binding, Issue, MAX_ORIGINS, Origin, bounded_read, checked_file, matches_digest, relative, valid_digest,
 };
 use super::{ModuleFile, Workspace, source_path_text};
 use crate::workspace::{lock_dir, package_out_dir};
@@ -110,7 +110,7 @@ fn read_binding(
     let Identity { alias, root, pin, profile, fingerprint } = *id;
     let work = Path::new("rust").join(alias);
     let public = Path::new("rust-src").join(format!("{alias}.ct"));
-    let receipt = bounded_read(out, &work.join(RECEIPT), INDEX_LIMIT).ok()?;
+    let receipt = bounded_read(out, &work.join(RECEIPT), FILE_LIMIT).ok()?;
     let receipt = Json::parse_strict(std::str::from_utf8(&receipt).ok()?).ok()?;
     let key = bounded_read(out, &work.join("rust.key"), INDEX_LIMIT).ok()?;
     let crate_root = root.canonicalize().ok()?;
@@ -158,7 +158,7 @@ fn read_binding(
         return None;
     }
     let mut origins = BTreeMap::new();
-    for entry in receipt.get("origins").as_array() {
+    for entry in receipt.get("origins").as_array().iter().take(MAX_ORIGINS) {
         let item = entry.get("item").as_str();
         let file = entry.get("file").as_str().and_then(relative);
         let hash = entry.get("sha256").as_str().filter(|s| valid_digest(s));

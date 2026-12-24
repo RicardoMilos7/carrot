@@ -141,6 +141,8 @@ Clients that miss watch events (for example by excluding `target/`) catch up on 
 file-metadata probes; the server still checks the snapshot and file digests before attachment. Generated sources are
 read-only: completion edits, formatting, rename, and refactoring cannot change verified files. Hover and navigation
 remain available, including upstream definitions of generated handle types and methods when mapped.
+A binding can index up to 8,192 upstream links within a 4 MiB source-map budget. A crate that exceeds the budget
+still builds; a warning reports the retained links, and other items still navigate to their generated declaration.
 Tests: `lints_are_published_unless_turned_off`, `configuration_is_pulled_when_the_client_only_says_it_changed`,
 `inlay_hints_for_types_and_parameter_names_can_be_turned_off`, `the_ownership_lens_shows_moves_and_drops_and_a_hover_lists_them`,
 `lenses_run_and_debug_tests_and_main_with_exact_command_lines`,

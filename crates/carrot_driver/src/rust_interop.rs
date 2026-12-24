@@ -125,6 +125,32 @@ pub(crate) fn editor_origins(
     rows.into_iter().map(|r| r.1).collect()
 }
 
+/// Keep optional upstream navigation within the offline editor's budgets, without rejecting a usable compiled
+/// binding. The ordinary generated declaration remains navigable if its extra upstream link does not fit.
+pub(crate) fn bounded_origins(
+    label: &str,
+    mut rows: Vec<carrot_lsp::json::Json>,
+    byte_limit: usize,
+) -> Vec<carrot_lsp::json::Json> {
+    let mut size = 2usize; // JSON array delimiters
+    let count = rows
+        .iter()
+        .take(carrot_query::package::foreign_cache::MAX_ORIGINS)
+        .take_while(|row| {
+            size = size.saturating_add(1 + row.to_text().len()); // comma + encoded row
+            size <= byte_limit
+        })
+        .count();
+    if count < rows.len() {
+        eprintln!(
+            "warning: {label}: indexing {count} of {} upstream source locations; remaining declarations are available in the generated Carrot module",
+            rows.len()
+        );
+        rows.truncate(count);
+    }
+    rows
+}
+
 fn tool(name: &str, toolchain: Option<&str>) -> Command {
     let mut command = Command::new(name);
     if let Some(version) = toolchain {

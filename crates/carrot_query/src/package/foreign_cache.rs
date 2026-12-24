@@ -16,6 +16,8 @@ const INDEX_LIMIT: usize = 2 * 1024 * 1024;
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const SOURCE_BUDGET: usize = 32 * 1024 * 1024;
 const MODULE_LIMIT: usize = 256;
+/// Maximum optional verified upstream definition links per generated module, independent of the package count.
+pub const MAX_ORIGINS: usize = 8192;
 const MANIFEST_LIMIT: usize = INDEX_LIMIT;
 const LOCK_LIMIT: usize = FILE_LIMIT;
 
@@ -259,7 +261,7 @@ fn read_binding(
     } else {
         external.as_ref().map(Json::as_array).unwrap_or_default()
     };
-    for info in rows.iter().take(8192) {
+    for info in rows.iter().take(MAX_ORIGINS) {
         if let Some((item, origin)) = origin(base, cache, alias, info) {
             origins.entry(item).or_insert(origin);
         }

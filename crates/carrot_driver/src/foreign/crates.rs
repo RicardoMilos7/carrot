@@ -12,6 +12,7 @@ use crate::{
     rust_interop::{self, Vendor},
 };
 use carrot_lsp::json::Json;
+use carrot_query::package::foreign_cache::MAX_ORIGINS;
 use carrot_query::semver::Version;
 use carrot_tir::target::Target;
 use std::collections::BTreeSet;
@@ -19,8 +20,6 @@ use std::fs;
 use std::path::Path;
 
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
-// Match the shared editor protocol; 256 is the package-count limit, not a symbol-count limit.
-const MAX_ORIGINS: usize = 8192;
 // Leave space below the 260 UTF-16-unit Win32 path limit for vendor crate
 // names, Rust/Cargo output names and their trailing NUL.
 const WINDOWS_CARGO_WORK_LIMIT: usize = 160;
@@ -384,9 +383,7 @@ fn write_origins(
 ) -> Result<(), String> {
     let origins =
         rust_interop::editor_origins(root, origins, |relative| read_bounded(&root.join(relative), MAX_SOURCE).ok());
-    if origins.len() > MAX_ORIGINS {
-        return Err("Rust binding source map exceeds 8192 declarations".into());
-    }
+    let origins = rust_interop::bounded_origins("Rust source map", origins, 4 * 1024 * 1024);
     write_if_changed(output, &Json::Arr(origins).to_text())
 }
 
@@ -445,6 +442,26 @@ mod tests {
         let origins = load_origins(&index, &scratch.path);
         assert_eq!(origins.len(), spans.len());
         assert_eq!(origins.last().unwrap().item, "Counter.method_639");
+    }
+
+    #[test]
+    fn excessive_optional_navigation_does_not_make_a_valid_rust_crate_unbuildable() {
+        let scratch = TempDir::new().unwrap();
+        fs::write(scratch.path.join("lib.rs"), "pub fn example() {}\n").unwrap();
+        let spans = (0..MAX_ORIGINS + 1)
+            .map(|i| {
+                (
+                    format!("Counter.method_{i}"),
+                    carrot_rustgen::rustdoc::SourceLocation { file: "lib.rs".into(), line: 1, column: 8 },
+                )
+            })
+            .collect::<Vec<_>>();
+        let index = scratch.path.join("origins.json");
+        write_origins(&index, &scratch.path, &spans).unwrap();
+        assert_eq!(load_origins(&index, &scratch.path).len(), MAX_ORIGINS);
+        let sample = Json::obj().with("item", "SomeType.some_method");
+        // Even a single oversized entry cannot violate the byte limit.
+        assert!(rust_interop::bounded_origins("test map", vec![sample], 4).is_empty());
     }
 
     #[test]
