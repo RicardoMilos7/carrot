@@ -174,6 +174,8 @@ pub struct ImplDef {
     pub positive_concrete: bool,
     pub provided: Vec<String>,
     pub associated: bool,
+    /// No where predicates or bounds on the type parameters (for inferred concrete methods).
+    pub unconditional: bool,
     pub generic: bool,
     /// `impl Drop for Type`.
     pub drop_trait: bool,
@@ -322,6 +324,10 @@ fn parse_item(id: u32, json: &Json) -> Item {
                     .iter()
                     .filter_map(|s| s.as_str().map(str::to_owned))
                     .collect(),
+                unconditional: body.at(&["generics", "where_predicates"]).as_array().is_empty()
+                    && body.at(&["generics", "params"]).as_array().iter().all(|p| {
+                        !p.at(&["kind", "type"]).is_null() && p.at(&["kind", "type", "bounds"]).as_array().is_empty()
+                    }),
                 generic: has_generics(body.get("generics")),
                 drop_trait: body.at(&["trait", "path"]).as_str().is_some_and(|p| p.rsplit("::").next() == Some("Drop")),
                 for_id,

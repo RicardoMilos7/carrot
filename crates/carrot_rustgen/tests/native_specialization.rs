@@ -528,3 +528,69 @@ fn monomorphic_collection_aliases_have_owning_handles_but_unsized_or_borrowed_al
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
 }
+
+#[test]
+fn infer_concrete_handles_from_signatures_without_guessing_conditional_methods() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub struct Value(pub i32);
+        pub struct Boxed<T>(T);
+        impl<T> Boxed<T> { pub fn consume(self) -> T { self.0 } }
+        impl<T: Copy> Boxed<T> { pub fn duplicate(&self) -> T { self.0 } }
+        pub fn seed() -> Boxed<Value> { Boxed(Value(42)) }
+        pub fn number(value: Value) -> i32 { value.0 }
+    "#,
+    );
+    let output = generated(&json, &[]).unwrap();
+    assert!(output.module.contains("struct BoxedValue: C"));
+    assert!(output.module.contains("fn fixture_seed(): CPtr<BoxedValue>"));
+    assert!(!output.module.contains("fn fixture_boxed_value_duplicate"));
+    assert_ok(compile(
+        &temp.0,
+        &output,
+        "let b = fixture_seed(); assert_eq!(fixture_number(fixture_boxed_value_consume(b)), 42);",
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}
+
+#[test]
+fn variant_tags_static_ownership_trait_default_and_disambiguation() {
+    let temp = Temp::new();
+    let json = fixture(&temp.0, include_str!("../../../tests/rust/puzzle_api/src/lib.rs"));
+    let shim = generated(&json, &[]).unwrap();
+    // The projected enum tags have nothing to do with the Rust discriminants (13, 27).
+    for expected in include_str!("../../../tests/rust/expected/puzzle_traits.txt").lines() {
+        assert!(shim.module.lines().any(|s| s.trim() == expected), "missing {expected}\n{}", shim.module);
+    }
+    assert!(shim.origins.iter().any(|(n, loc)| n == "fixture_cube_puzzle_faces" && loc.line > 32));
+    assert!(!shim.module.contains("fn fixture_cube_static_finish"));
+    assert!(!shim.module.contains("fn fixture_cube_static_increment"));
+    assert!(!shim.module.contains("fn fixture_cube_static_free"));
+    assert!(!shim.shim_source.contains("size_of::<::fixture::PuzzleRegistry>"));
+    assert_ok(compile(
+        &temp.0,
+        &shim,
+        r#"
+        let shared = fixture_puzzle_registry_scrambler(1);
+        assert!(std::ptr::eq(shared,fixture_puzzle_registry_scrambler(1)));
+        assert_eq!(fixture_cube_static_puzzle_faces(shared),3);
+        assert_eq!(fixture_cube_static_other_faces(shared),103);
+        assert_eq!(fixture_cube_static_doubled(shared),6);
+        let cube=fixture_cube_new(40);
+        fixture_cube_increment(cube,2);
+        assert_eq!(fixture_cube_finish(cube),42);
+        assert_eq!(fixture_piece_value(fixture_piece_empty()),0);
+        assert_eq!(fixture_piece_value(fixture_piece_cube(fixture_cube_new(12))),12);
+        assert_eq!(fixture_piece_value(fixture_piece_pair(16,26)),42);
+        if std::env::args().nth(1).is_some(){fixture_puzzle_registry_scrambler(27);}
+    "#,
+    ));
+    let binary = temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX));
+    assert_ok(Command::new(&binary).output().unwrap());
+    // An unknown foreign tag must fail closed instead of constructing an invalid Rust enum.
+    let bad = Command::new(&binary).arg("bad-tag").current_dir(&temp.0).output().unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("not a `PuzzleRegistry` value"));
+}

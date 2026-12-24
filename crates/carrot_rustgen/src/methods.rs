@@ -143,12 +143,22 @@ impl<'a> Builder<'a> {
                 }
                 None => (format!("{type_path}::{name}"), format!("{type_name}::{name}")),
             };
-            let before = api.wrappers.len();
-            self.function_at(api, method.item, &method.func, &symbol, &label, Some(&self_ty), &path, by_id);
-            if let Some(wrapper) = api.wrappers.get_mut(before) {
-                if wrapper.docs.is_none() {
-                    wrapper.docs = method.upstream.and_then(|m| m.docs.clone());
-                }
+            // Keep the implementation span for navigation; a missing impl comment inherits its trait contract.
+            let definition = Item {
+                id: method.item.id,
+                name: method.item.name.clone(),
+                public: method.item.public,
+                attrs: method.item.attrs.clone(),
+                docs: method.item.docs.clone().or_else(|| method.upstream.and_then(|m| m.docs.clone())),
+                file: method.item.file.clone(),
+                line: method.item.line,
+                column: method.item.column,
+                kind: Kind::Function(method.func.clone()),
+            };
+            self.function_at(api, &definition, &method.func, &symbol, &label, Some(&self_ty), &path, by_id);
+            if matches!(method.func.inputs.first(),Some((name,Ty::Ref{mutable:false,inner})) if name=="self" && matches!(inner.as_ref(),Ty::Generic(g) if g=="Self"))
+            {
+                self.shared_receivers.insert(symbol);
             }
         }
     }
@@ -235,6 +245,9 @@ impl Builder<'_> {
             let static_ptr = format!("CPtr<{stat}>");
             for w in &api.wrappers {
                 let Some(method) = w.symbol.strip_prefix(&stem) else { continue };
+                if !self.shared_receivers.contains(&w.symbol) {
+                    continue;
+                }
                 if !matches!(w.carrot_params.first(), Some((n,ty)) if n=="this" && ty==&original)
                     || !matches!(w.shim_params.first(), Some((_,ty)) if ty.starts_with("*const "))
                 {

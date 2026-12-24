@@ -7,6 +7,7 @@
 //! shim creates and frees. A function becomes a shim function when each parameter and its result has one of the
 //! shapes of RI4; any other signature is skipped with a note that names the reason. Nothing is guessed.
 
+mod concrete;
 mod names;
 #[path = "methods.rs"]
 mod methods;
@@ -264,6 +265,7 @@ pub fn build(
         names: HashSet::new(),
         concrete_handles: Vec::new(),
         trait_paths: HashMap::new(),
+        shared_receivers: HashSet::new(),
     };
     let found = builder.walk_public();
     builder.type_names = names::type_names(&found, krate);
@@ -308,6 +310,7 @@ struct Builder<'a> {
     names: HashSet<String>,
     concrete_handles: Vec<ConcreteHandle>,
     trait_paths: HashMap<u32, String>,
+    shared_receivers: HashSet<String>,
 }
 
 impl<'a> Builder<'a> {
@@ -474,6 +477,7 @@ impl<'a> Builder<'a> {
             self.add_concrete_handle(&mut api, &found, &mut by_id, instance)
                 .map_err(|why| format!("Rust instantiation `{}`: {why}", instance.alias))?;
         }
+        let inferred = self.infer_concrete_handles(&found, &mut api, &mut by_id);
         self.spell_fields(&mut api, &by_id);
         self.enum_constants(&mut api);
 
@@ -500,6 +504,14 @@ impl<'a> Builder<'a> {
                 self.specialize_function(&mut api, &prefix, &found, &by_id, instance)
             };
             result.map_err(|message| format!("Rust instantiation `{}`: {message}", instance.alias))?;
+        }
+        for instance in inferred {
+            for name in instance.methods.as_ref().unwrap() {
+                let request = Instantiation { methods: Some(vec![name.clone()]), ..instance.clone() };
+                if let Err(why) = self.bind_concrete_methods(&mut api, &prefix, &by_id, &request) {
+                    self.notes.push(format!("Rust method `{}::{name}` was skipped: {why}", instance.alias));
+                }
+            }
         }
         for request in asynchronous {
             self.bind_async_function(&mut api, &prefix, &found, &by_id, request)
@@ -612,9 +624,16 @@ impl<'a> Builder<'a> {
                 }) {
                     Ty::Path { path: path.clone(), id: Some(entry.synthetic), args: Vec::new() }
                 } else {
-                    ty.clone()
+                    Ty::Path {
+                        path: path.clone(),
+                        id: Some(*id),
+                        args: args.iter().map(|t| self.recognized_handle(t)).collect(),
+                    }
                 }
             }
+            Ty::Tuple(items) => Ty::Tuple(items.iter().map(|t| self.recognized_handle(t)).collect()),
+            Ty::Array(inner, len) => Ty::Array(Box::new(self.recognized_handle(inner)), len.clone()),
+            Ty::Slice(inner) => Ty::Slice(Box::new(self.recognized_handle(inner))),
             Ty::Ref { mutable, inner } => Ty::Ref { mutable: *mutable, inner: Box::new(self.recognized_handle(inner)) },
             Ty::Ptr { mutable, inner } => Ty::Ptr { mutable: *mutable, inner: Box::new(self.recognized_handle(inner)) },
             _ => ty.clone(),
