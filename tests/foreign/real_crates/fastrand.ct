@@ -1,6 +1,13 @@
 use fastrand.Rng
 
 fn main() {
+    // Rust's impl RangeBounds<u32> is projected to a native Carrot range.
+    let mut bounded = Rng.with_seed(11)
+    assert_eq(bounded.u32((1 as u32)..(10 as u32)), 7)
+    assert_eq(bounded.u32_inclusive((7 as u32)..=(7 as u32)), 7)
+    assert_eq(bounded.u32_inclusive(u32.MAX..=u32.MAX), u32.MAX)
+    assert_eq(bounded.i32_inclusive(-8..=2), 0)
+
     let mut random = Rng.with_seed(42)
     assert_eq(random.get_seed(), 42)
     let first = random.bool()

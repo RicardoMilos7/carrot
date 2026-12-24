@@ -604,8 +604,11 @@ impl<'a> Builder<'a> {
         }
         let entry = Self::find(found, name).ok_or_else(|| format!("unknown Rust type `{name}`"))?;
         let item = self.krate.item(entry.id).expect("a found type is indexed");
-        if !matches!(item.kind, Kind::Struct { generic: false, .. } | Kind::Enum { generic: false, .. }) {
-            return Err(format!("`{name}` is not a public concrete Rust struct or enum"));
+        if !matches!(
+            item.kind,
+            Kind::Struct { generic: false, borrowed: false, .. } | Kind::Enum { generic: false, borrowed: false, .. }
+        ) {
+            return Err(format!("`{name}` is not a public lifetime-free concrete Rust struct or enum"));
         }
         if !self.known_sized(item) {
             return Err(format!("Rust type `{name}` has no proven Sized representation"));
@@ -644,6 +647,21 @@ impl<'a> Builder<'a> {
                 Value::Const(_) => None,
             })
             .collect::<Vec<_>>();
+        // A compiler-produced Sized blanket on the generic declaration may apply only to
+        // selected substitutions (e.g. Tail<T: ?Sized>(T) is sized only if T is).
+        // Function-only specializations still accept str; opaque owners require sized args.
+        fn sized_argument(t: &Ty) -> bool {
+            match t {
+                Ty::Prim(n) => n != "str",
+                Ty::Array(inner, _) => sized_argument(inner),
+                Ty::Tuple(items) => items.iter().all(sized_argument),
+                Ty::Path { args, .. } => args.iter().all(sized_argument),
+                _ => false,
+            }
+        }
+        if !args.iter().all(sized_argument) {
+            return Err("opaque Rust handle type arguments must be sized".into());
+        }
         let key = spec.alias.clone();
         if self.concrete_handles.iter().any(|h| {
             h.original == entry.id

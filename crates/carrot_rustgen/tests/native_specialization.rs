@@ -1280,3 +1280,25 @@ fn infer_integer_range_bounds_with_exclusive_and_inclusive_endpoints() {
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
 }
+
+#[test]
+fn a_generic_sized_witness_does_not_authorize_an_explicit_unsized_owner() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub struct Tail<T:?Sized>(T);
+        impl<T:?Sized> Tail<T>{pub fn size(&self)->usize{std::mem::size_of_val(&self.0)}}
+        pub struct Loan<'a>(pub &'a str);
+        pub struct Holder<T>(T);
+        impl<T> Holder<T>{pub fn size(&self)->usize{std::mem::size_of_val(&self.0)}}
+        pub fn size<T:?Sized>(v:&T)->usize {std::mem::size_of_val(v)}
+    "#,
+    );
+    assert!(matches!(generated(&json,&["type Bad = Tail::<str> { size }"]),Err(e) if e.contains("must be sized")));
+    assert!(matches!(generated(&json,&["type Bad = Holder::<Loan> { size }"]),Err(e) if e.contains("lifetime-free")));
+    let out = generated(&json, &["str_size = size::<str>", "type Good = Tail::<u32> { size }"]).unwrap();
+    assert!(out.module.contains("fn str_size(v: str): usize"));
+    assert_ok(compile(&temp.0, &out, "assert_eq!(unsafe { fixture_typed_str_size(b\"text\".as_ptr(),4) },4);"));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}
