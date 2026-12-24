@@ -22,7 +22,7 @@ const MAX_SOURCE: usize = 8 * 1024 * 1024;
 // Leave space below the 260 UTF-16-unit Win32 path limit for vendor crate
 // names, Rust/Cargo output names and their trailing NUL.
 const WINDOWS_CARGO_WORK_LIMIT: usize = 160;
-const CACHE_ABI: &str = "rust-registry-v6";
+const CACHE_ABI: &str = "rust-registry-v7";
 const DEFERRED: &str =
     "// The Rust dependency is pinned. Run a trusted native carrot build to generate its ABI binding.\n";
 

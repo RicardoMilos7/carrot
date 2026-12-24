@@ -1,0 +1,19 @@
+// Opaque to Carrot. Only the root owns this tree; its child pointers stay inside generated code.
+priv struct CarrotRustValue: C {}
+priv struct CarrotRustReturn {
+    priv root: CPtr<CarrotRustValue>,
+}
+CarrotRustReturn : Drop {
+    fn drop(&mut self) { unsafe { __PREFIX___rv_free(self.root) } }
+}
+c {
+    priv fn __PREFIX___rv_free(value: CPtr<CarrotRustValue>)
+    priv fn __PREFIX___rv_bits(value: CPtr<CarrotRustValue>): u64
+    priv fn __PREFIX___rv_real(value: CPtr<CarrotRustValue>): f64
+    priv fn __PREFIX___rv_data(value: CPtr<CarrotRustValue>): CPtr<u8>
+    priv fn __PREFIX___rv_len(value: CPtr<CarrotRustValue>): usize
+    priv fn __PREFIX___rv_tag(value: CPtr<CarrotRustValue>): u8
+    priv fn __PREFIX___rv_child(value: CPtr<CarrotRustValue>, index: usize): CPtr<CarrotRustValue>
+    priv fn __PREFIX___rv_take(value: CPtr<CarrotRustValue>): CPtr<CVoid>
+    priv fn __PREFIX___rv_static(value: CPtr<CarrotRustValue>): CPtr<CVoid>
+}

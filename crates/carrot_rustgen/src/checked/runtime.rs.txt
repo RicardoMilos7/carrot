@@ -1,0 +1,63 @@
+// Recursive return values never cross the ABI in their Rust layout. A private, owning tree
+// lives in this shim until the generated Carrot caller has copied or taken every value.
+enum CarrotRustValue {
+    Unit,
+    Bits(u64),
+    Real(f64),
+    Text(String),
+    Seq(Vec<CarrotRustValue>),
+    Arm(bool, Box<CarrotRustValue>),
+    Owned(Box<dyn ::std::any::Any>),
+    Static(*const ()),
+}
+impl CarrotRustValue {
+    fn boxed(self) -> *mut Self { Box::into_raw(Box::new(self)) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_free(v: *mut CarrotRustValue) {
+    if !v.is_null() { drop(unsafe { Box::from_raw(v) }); }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_bits(v: *const CarrotRustValue) -> u64 {
+    match unsafe { &*v } { CarrotRustValue::Bits(n) => *n, _ => unreachable!("invalid Rust scalar") }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_real(v: *const CarrotRustValue) -> f64 {
+    match unsafe { &*v } { CarrotRustValue::Real(n) => *n, _ => unreachable!("invalid Rust float") }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_data(v: *const CarrotRustValue) -> *const u8 {
+    match unsafe { &*v } { CarrotRustValue::Text(s) => s.as_ptr(), _ => unreachable!("invalid Rust string") }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_len(v: *const CarrotRustValue) -> usize {
+    match unsafe { &*v } {
+        CarrotRustValue::Text(s) => s.len(), CarrotRustValue::Seq(s) => s.len(),
+        _ => unreachable!("invalid Rust collection"),
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_tag(v: *const CarrotRustValue) -> u8 {
+    match unsafe { &*v } { CarrotRustValue::Arm(tag, _) => u8::from(*tag), _ => unreachable!("invalid Rust tag") }
+}
+// A child is borrowed from the root. The Carrot caller never frees a child or uses it after its root.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_child(v: *mut CarrotRustValue, i: usize) -> *mut CarrotRustValue {
+    match unsafe { &mut *v } {
+        CarrotRustValue::Seq(s) => &mut s[i], CarrotRustValue::Arm(_, child) if i == 0 => &mut **child,
+        _ => unreachable!("invalid Rust aggregate"),
+    }
+}
+// The generated caller knows the precise Rust type from the rustdoc signature. Removing its Box
+// from the tree transfers ownership exactly once; dropping an unread tree still destroys every Box.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_take(v: *mut CarrotRustValue) -> *mut () {
+    match ::core::mem::replace(unsafe { &mut *v }, CarrotRustValue::Unit) {
+        CarrotRustValue::Owned(b) => Box::into_raw(b) as *mut (),
+        _ => unreachable!("invalid Rust owned value"),
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_static(v: *const CarrotRustValue) -> *const () {
+    match unsafe { &*v } { CarrotRustValue::Static(p) => *p, _ => unreachable!("invalid Rust static borrow") }
+}

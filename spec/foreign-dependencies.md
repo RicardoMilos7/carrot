@@ -85,6 +85,8 @@ carrot fetch --target wasm32-browser
 carrot fetch --locked --offline
 carrot add express --foreign npm --version '^5.0.0'
 carrot add fastapi --foreign pypi --version 0.116.1 --foreign-option 'python="3.12.16"'
+# After pinning [rust] toolchain in carrot.toml:
+carrot add tnoodle --foreign crates --package tnoodle-rs --version "=0.1.1"
 carrot remove express --foreign npm
 ```
 

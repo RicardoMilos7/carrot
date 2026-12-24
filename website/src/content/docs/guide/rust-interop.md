@@ -14,6 +14,42 @@ and your platform's native linker. An online crates.io fetch also needs
 Rust **1.100.0**, which writes the rustdoc JSON format this version of Carrot
 reads.
 
+## Add a crates.io dependency from the terminal
+
+From the directory containing `carrot.toml`, first pin the Rust compiler that
+will build the native bindings. Add this table once:
+
+```toml
+[rust]
+toolchain = "1.100.0"
+```
+
+Then use **`carrot add`**, not `cargo add`:
+
+```sh
+carrot add tnoodle --foreign crates --package tnoodle-rs --version "=0.1.1"
+carrot build . --locked --offline
+```
+
+Here `tnoodle` is the name you import in Carrot; `tnoodle-rs` is the package
+published on crates.io. `--foreign crates` selects Cargo's registry instead
+of Carrot's package registry. `add` updates the manifest, resolves and pins
+the graph and caches verified archives. The first trusted **native build**
+generates the callable bindings. `add` alone does not run the crate's code.
+Commit the manifest and lockfiles, not `target/`. On another computer, first
+run `carrot fetch . --locked` to populate its cache before using `--offline`.
+
+For this command, the dependency in `carrot.toml` is equivalent to:
+
+```toml
+[foreign.crates]
+tnoodle = { package = "tnoodle-rs", version = "=0.1.1" }
+```
+
+Omit `--package` when the Carrot alias and Cargo package name are identical.
+Use `--no-default-features` or `--features <list>` when selecting a crate's
+features. To remove the dependency use `carrot remove tnoodle --foreign crates`.
+
 ## Import your first crates.io package
 
 Create a project with these two files. The key `cpu_count` is the module name
