@@ -482,3 +482,24 @@ fn same_named_types_retain_their_own_rust_identity_and_methods() {
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
 }
+
+#[test]
+fn computed_constant_getters_read_the_rust_value() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        const fn calculate(n: i32) -> i32 { n * 2 + 1 }
+        pub mod numbers {
+            /// Value calculated by the Rust compiler.
+            pub const ANSWER: i32 = super::calculate(20);
+        }
+    "#,
+    );
+    let output = generated(&json, &[]).unwrap();
+    assert!(output.module.contains("fn fixture_get_numbers_answer(): i32"));
+    assert!(output.origins.iter().any(|(symbol, _)| symbol == "fixture_get_numbers_answer"));
+    assert!(!output.shim_source.contains("calculate(20)"));
+    assert_ok(compile(&temp.0, &output, "assert_eq!(fixture_get_numbers_answer(), 41);"));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}

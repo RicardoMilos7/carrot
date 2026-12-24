@@ -55,13 +55,12 @@ pub struct Output {
 
 /// Reads rustdoc's JSON and generates the module and the shim.
 pub fn generate(rustdoc_json: &str, options: &Options) -> Result<Output, String> {
-    generate_impl(rustdoc_json, options, false, &[], &[], AsyncRuntime::Caller)
+    generate_impl(rustdoc_json, options, &[], &[], AsyncRuntime::Caller)
 }
 
-/// The registry binding consumed by the editor includes upstream symbol
-/// documentation. The path-based command retains its previous output format.
+/// Compatibility entry point: all Rust bindings carry the upstream documentation.
 pub fn generate_documented(rustdoc_json: &str, options: &Options) -> Result<Output, String> {
-    generate_impl(rustdoc_json, options, true, &[], &[], AsyncRuntime::Caller)
+    generate(rustdoc_json, options)
 }
 
 /// Generate registry bindings with explicitly selected Rust monomorphizations.
@@ -70,7 +69,7 @@ pub fn generate_instantiated(
     options: &Options,
     instances: &[Instantiation],
 ) -> Result<Output, String> {
-    generate_impl(rustdoc_json, options, true, instances, &[], AsyncRuntime::Caller)
+    generate_impl(rustdoc_json, options, instances, &[], AsyncRuntime::Caller)
 }
 
 /// Generate registry bindings with explicit concrete and polled async APIs.
@@ -91,13 +90,12 @@ pub fn generate_registry_with_runtime(
     asynchronous: &[AsyncBinding],
     runtime: AsyncRuntime,
 ) -> Result<Output, String> {
-    generate_impl(rustdoc_json, options, true, instances, asynchronous, runtime)
+    generate_impl(rustdoc_json, options, instances, asynchronous, runtime)
 }
 
 fn generate_impl(
     rustdoc_json: &str,
     options: &Options,
-    docs: bool,
     instances: &[Instantiation],
     asynchronous: &[AsyncBinding],
     runtime: AsyncRuntime,
@@ -106,7 +104,7 @@ fn generate_impl(
     let api = api::build(&krate, instances, asynchronous, runtime)?;
     let shim_package = format!("{}_carrot_shim", snake(&krate.name));
     Ok(Output {
-        module: render::carrot_module(&api, krate.format_version, docs),
+        module: render::carrot_module(&api, krate.format_version),
         shim_source: render::shim_source(&api),
         shim_manifest: render::shim_manifest(&shim_package, &krate.name, &options.package, &options.dependency_path),
         shim_toolchain: render::shim_toolchain(&options.toolchain),

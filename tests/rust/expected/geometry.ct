@@ -11,19 +11,24 @@ const MAX_SHAPES: u32 = 64
 const NAME: str = "geometry"
 const OFFSET: i64 = -7
 const SCALE: f64 = 2.5
+/// A handle with a `Vec` and a `String` inside.
 struct Canvas: C { }
+/// An opaque handle: its fields are private and it is not `repr(C)`.
 struct Counter: C { }
 type Kind = u8
 const KIND_POINT: u8 = 0
 const KIND_LINE: u8 = 5
 const KIND_POLY: u8 = 6
+/// A rectangle, public through the re-export in the crate root.
 struct Rect: C { }
+/// A point. It is laid out as C lays out the same struct, so Carrot reads it directly.
 struct Vec2: C {
     x: f64
     y: f64
 }
 priv const VEC2_SIZE_CHECK: () = if Vec2.size() == 16 { } else { panic("`Vec2` must have size 16, as in the Rust crate") }
 priv const VEC2_ALIGN_CHECK: () = if Vec2.align() == 8 { } else { panic("`Vec2` must have alignment 8, as in the Rust crate") }
+/// A struct with padding and a nested struct.
 struct Segment: C {
     a: Vec2
     b: Vec2
@@ -36,6 +41,10 @@ c {
     fn geometry_add(a: CPtr<Vec2>, b: CPtr<Vec2>, result: CPtr<Vec2>)
     fn geometry_describe(kind: u8): u32
     fn geometry_double_all(values: CPtr<i32>, values_len: usize)
+    /// A Rust function with a raw pointer, wrapped like any other.
+    ///
+    /// # Safety
+    /// `buffer` must be valid for `len` writes.
     fn geometry_fill(buffer: CPtr<u8>, len: usize, value: u8)
     fn geometry_greeting(name: CPtr<u8>, name_len: usize): CPtr<CChar>
     fn geometry_is_even(n: i64): u8
@@ -52,6 +61,7 @@ c {
     fn geometry_canvas_first(this: CPtr<Canvas>, result: CPtr<Segment>)
     fn geometry_canvas_name(this: CPtr<Canvas>): CPtr<CChar>
     fn geometry_canvas_total_weight(this: CPtr<Canvas>): f32
+    /// Release the Rust `Canvas` handle. Do not reuse it afterward.
     fn geometry_canvas_free(this: CPtr<Canvas>)
     fn geometry_counter_new(start: u32): CPtr<Counter>
     fn geometry_counter_inc(this: CPtr<Counter>): u32
@@ -59,12 +69,18 @@ c {
     fn geometry_counter_add_all(this: CPtr<Counter>, values: CPtr<u32>, values_len: usize)
     fn geometry_counter_into_total(this: CPtr<Counter>): u32
     fn geometry_counter_peek(this: CPtr<Counter>): CPtr<u32>
+    /// Release the Rust `Counter` handle. Do not reuse it afterward.
     fn geometry_counter_free(this: CPtr<Counter>)
     fn geometry_rect_new(width: i32, height: i32): CPtr<Rect>
     fn geometry_rect_area(this: CPtr<Rect>): i64
     fn geometry_rect_grow(this: CPtr<Rect>, by: i32)
+    /// Release the Rust `Rect` handle. Do not reuse it afterward.
     fn geometry_rect_free(this: CPtr<Rect>)
     fn geometry_native_add(a: i32, b: i32): i32
+    /// A `#[no_mangle]` function that takes a C string.
+    ///
+    /// # Safety
+    /// `text` must point to a NUL-terminated string.
     fn geometry_native_len(text: CPtr<CChar>): usize
     fn geometry_string_free(text: CPtr<CChar>)
 }

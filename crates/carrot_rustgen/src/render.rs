@@ -8,7 +8,7 @@ use crate::api::{Api, Class, carrot_name, carrot_string};
 use std::fmt::Write as _;
 
 /// The Carrot module: constants, types with their layout checks, and one `c` block.
-pub fn carrot_module(api: &Api, format_version: u32, docs: bool) -> String {
+pub fn carrot_module(api: &Api, format_version: u32) -> String {
     let mut out = String::new();
     let version = api.crate_version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
     let _ = writeln!(
@@ -21,17 +21,13 @@ pub fn carrot_module(api: &Api, format_version: u32, docs: bool) -> String {
     }
     out.push('\n');
     for constant in &api.consts {
-        if docs {
-            rust_docs(&mut out, "", constant.docs.as_deref());
-        }
+        rust_docs(&mut out, "", constant.docs.as_deref());
         let _ = writeln!(out, "const {}: {} = {}", constant.name, constant.carrot_ty, constant.value);
     }
     for def in &api.types {
-        if docs {
-            rust_docs(&mut out, "", def.docs.as_deref());
-        }
+        rust_docs(&mut out, "", def.docs.as_deref());
         match &def.class {
-            Class::Enum { int, variants, constants } => {
+            Class::Enum { int, variants, constants, .. } => {
                 let _ = writeln!(out, "type {} = {}", def.name, int.name());
                 for ((_, value), name) in variants.iter().zip(constants) {
                     if !name.is_empty() {
@@ -74,16 +70,12 @@ pub fn carrot_module(api: &Api, format_version: u32, docs: bool) -> String {
     if has_functions {
         out.push_str("c {\n");
         for wrapper in &api.wrappers {
-            if docs {
-                rust_docs(&mut out, "    ", wrapper.docs.as_deref());
-            }
+            rust_docs(&mut out, "    ", wrapper.docs.as_deref());
             let params = join_params(&wrapper.carrot_params);
             let _ = writeln!(out, "    fn {}({params}){}", wrapper.symbol, ret(&wrapper.carrot_ret));
         }
         for direct in &api.direct {
-            if docs {
-                rust_docs(&mut out, "    ", direct.docs.as_deref());
-            }
+            rust_docs(&mut out, "    ", direct.docs.as_deref());
             let _ = writeln!(out, "    fn {}({}){}", direct.symbol, join_params(&direct.params), ret(&direct.ret));
         }
         if let Some(name) = &api.string_free {
@@ -100,7 +92,11 @@ fn rust_docs(out: &mut String, indent: &str, docs: Option<&str>) {
     let Some(docs) = docs.filter(|text| !text.trim().is_empty()) else { return };
     for line in docs.lines().take(48) {
         let line = line.chars().filter(|c| !c.is_control() || *c == '\t').collect::<String>();
-        let _ = writeln!(out, "{indent}/// {line}");
+        if line.is_empty() {
+            let _ = writeln!(out, "{indent}///");
+        } else {
+            let _ = writeln!(out, "{indent}/// {line}");
+        }
     }
 }
 
@@ -176,6 +172,7 @@ pub fn shim_source(api: &Api) -> String {
                     );
                 }
             }
+            Class::Enum { repr_layout: false, .. } => {}
             Class::Enum { int, .. } => {
                 let _ = writeln!(
                     checks,

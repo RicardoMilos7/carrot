@@ -170,7 +170,7 @@ pub enum Class {
     Handle,
     /// A fieldless enum with an integer representation: `(variant name, discriminant)` for each variant, and the
     /// name of the Carrot constant that stands for it (empty when another item had the name).
-    Enum { int: Int, variants: Vec<(String, i128)>, constants: Vec<String> },
+    Enum { int: Int, variants: Vec<(String, i128)>, constants: Vec<String>, repr_layout: bool },
 }
 
 pub struct TypeDef {
@@ -256,9 +256,15 @@ pub fn build(
         in_progress: HashSet::new(),
         names: HashSet::new(),
         concrete_handles: Vec::new(),
+        trait_paths: HashMap::new(),
     };
     let found = builder.walk_public();
     builder.type_names = names::type_names(&found, krate);
+    builder.trait_paths = found
+        .iter()
+        .filter(|x| matches!(builder.krate.item(x.id).map(|i| &i.kind), Some(Kind::Trait { .. })))
+        .map(|x| (x.id, builder.rust_path(x)))
+        .collect();
     builder.expose(found, instances, asynchronous, runtime)
 }
 
@@ -294,6 +300,7 @@ struct Builder<'a> {
     /// The names already taken in the Carrot module.
     names: HashSet<String>,
     concrete_handles: Vec<ConcreteHandle>,
+    trait_paths: HashMap<u32, String>,
 }
 
 impl<'a> Builder<'a> {
@@ -380,9 +387,10 @@ impl<'a> Builder<'a> {
                         (_, false) => out.push(Found { id: target.0, name: name.clone(), path: path.clone() }),
                     }
                 }
-                Kind::Trait => {
+                Kind::Trait { .. } => {
                     let name = item.name.clone().unwrap_or_default();
                     self.skipped(item, &format!("the trait `{name}`"), "traits have no C form");
+                    out.push(Found { id, name, path: path.clone() });
                 }
                 Kind::TypeAlias => {
                     let name = item.name.clone().unwrap_or_default();
@@ -459,7 +467,7 @@ impl<'a> Builder<'a> {
         for entry in &found {
             let item = self.krate.item(entry.id).expect("a found item is in the index");
             match &item.kind {
-                Kind::Constant { .. } => self.constant(&mut api, entry, item),
+                Kind::Constant { .. } => self.constant(&mut api, entry, item, &by_id),
                 Kind::Function(func) => self.free_function(&mut api, &prefix, entry, item, func, &by_id),
                 _ => {}
             }
@@ -1108,21 +1116,35 @@ impl<'a> Builder<'a> {
         let int = match (&item.attrs.repr_int, item.attrs.repr_c) {
             (Some(int), _) => Int::parse(int),
             (None, true) => Some(Int::I32),
-            (None, false) => None,
+            (None, false) => Some(Int::U32),
         };
         let Some(int) = int.filter(|_| !stripped && !item.attrs.repr_other) else {
             return Class::Handle;
         };
         let (low, high) = int.range(self.pointer_bytes);
         let mut list = Vec::new();
-        for &id in variants {
+        let repr_layout = item.attrs.repr_c || item.attrs.repr_int.is_some();
+        if self.has_drop(_impls) {
+            return Class::Handle;
+        }
+        // A non-repr tag describes the ABI, never Rust storage or discriminants.
+        let mut next = Some(0i128);
+        for (ordinal, &id) in variants.iter().enumerate() {
             let Some(variant) = self.krate.item(id) else { return Class::Handle };
-            let Kind::Variant { plain, discriminant } = &variant.kind else { return Class::Handle };
+            let Kind::Variant { plain, discriminant, .. } = &variant.kind else { return Class::Handle };
             if !plain {
                 self.remark(item, &format!("the enum `{name}`"), "has variants with fields, so it is an opaque handle");
                 return Class::Handle;
             }
-            let value = discriminant.as_deref().and_then(|d| d.parse::<i128>().ok());
+            let value = if !repr_layout {
+                Some(ordinal as i128)
+            } else {
+                match discriminant {
+                    Some(d) => d.parse::<i128>().ok(),
+                    None => next,
+                }
+            };
+            next = value.and_then(|n| n.checked_add(1));
             let (Some(value), Some(variant_name)) = (value.filter(|v| (low..=high).contains(v)), variant.name.clone())
             else {
                 return Class::Handle;
@@ -1132,7 +1154,7 @@ impl<'a> Builder<'a> {
         if list.is_empty() {
             return Class::Handle;
         }
-        Class::Enum { int, variants: list, constants: Vec::new() }
+        Class::Enum { int, variants: list, constants: Vec::new(), repr_layout }
     }
 
     /// The size and alignment of a type held in a `repr(C)` struct, or `None` when C cannot hold it.
@@ -1167,6 +1189,7 @@ impl<'a> Builder<'a> {
                 let index = self.classify(entry, item, found, defs, by_id)?;
                 match &defs[index].class {
                     Class::Value { size, align, .. } => Some((*size, *align)),
+                    Class::Enum { repr_layout: false, .. } => None,
                     Class::Enum { int, .. } => {
                         let bytes = int.bytes(self.pointer_bytes);
                         Some((bytes, bytes))
@@ -1219,7 +1242,7 @@ impl<'a> Builder<'a> {
 
     // ---- constants ------------------------------------------------------------------------------------------
 
-    fn constant(&mut self, api: &mut Api, entry: &Found, item: &Item) {
+    fn constant(&mut self, api: &mut Api, entry: &Found, item: &Item, by_id: &HashMap<u32, usize>) {
         let Kind::Constant { ty, expr, literal } = &item.kind else { return };
         let name = if entry.path.is_empty() {
             entry.name.clone()
@@ -1232,11 +1255,13 @@ impl<'a> Builder<'a> {
         if !is_carrot_ident(&name) {
             return skip(self, "its name is reserved or invalid".into());
         }
-        if !*literal {
-            return skip(self, "its value is not a literal".into());
-        }
-        let Some((carrot_ty, value)) = self.const_value(ty, expr) else {
-            return skip(self, format!("its type `{}` or value `{expr}` has no Carrot form", ty.describe()));
+        let Some((carrot_ty, value)) = literal.then(|| self.const_value(ty, expr)).flatten() else {
+            // Never copy an initializer expression into generated code: ask Rust for the evaluated constant
+            // by its accessible public path, and pass the result through ordinary result/ownership lowering.
+            let symbol = format!("{}_get_{}", snake(&self.krate.name), snake(&name));
+            let source = format!("(|| {})", self.rust_path(entry));
+            let getter = Func { output: Some(ty.clone()), ..Default::default() };
+            return self.function_at(api, item, &getter, &symbol, &name, None, &source, by_id);
         };
         if !self.names.insert(name.clone()) {
             return skip(self, "another item has the name".into());
@@ -1727,6 +1752,15 @@ impl<'a> Builder<'a> {
                         out.body.push(format!("let value = {call};"));
                         out.body.push(format!("assert!(!{name}.is_null(), \"`{name}` must not be null\");"));
                         out.body.push(format!("unsafe {{ {name}.write(value) }};"));
+                    }
+                    Class::Enum { int, variants, repr_layout: false, .. } => {
+                        out.returns(int.name(), int.name());
+                        let arms = variants
+                            .iter()
+                            .map(|(v, n)| format!("{}::{v} => {n},", def.rust_path))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        out.body.push(format!("#[allow(unreachable_patterns)] match {call} {{ {arms} _ => panic!(\"unrecognized Rust enum variant\"), }}"));
                     }
                     Class::Enum { int, .. } => {
                         out.returns(int.name(), int.name());

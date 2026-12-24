@@ -93,6 +93,9 @@ pub enum Kind {
     },
     Variant {
         plain: bool,
+        /// Public constructor fields, in source order. None for a stripped field.
+        fields: Option<Vec<u32>>,
+        named: bool,
         discriminant: Option<String>,
     },
     Field(Ty),
@@ -108,17 +111,21 @@ pub enum Kind {
         glob: bool,
     },
     Impl(ImplDef),
-    Trait,
+    Trait {
+        items: Vec<u32>,
+    },
     TypeAlias,
     Other(String),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Func {
     /// `(name, type)`; the receiver of a method is the first entry, named `self`.
     pub inputs: Vec<(String, Ty)>,
     pub output: Option<Ty>,
     pub variadic: bool,
+    /// A shared result proved to live for the entire process (not an elided receiver borrow).
+    pub static_result: bool,
     /// A type or const parameter (or an `impl Trait` argument): the function has no single C signature.
     pub generic: bool,
     pub params: Vec<GenericParam>,
@@ -158,6 +165,11 @@ pub fn generic_params(generics: &Json) -> Vec<GenericParam> {
 pub struct ImplDef {
     /// An `impl Type { ... }` block: no trait, not synthetic, not a blanket impl.
     pub inherent: bool,
+    pub trait_id: Option<u32>,
+    pub trait_name: Option<String>,
+    pub positive_concrete: bool,
+    pub provided: Vec<String>,
+    pub associated: bool,
     pub generic: bool,
     /// `impl Drop for Type`.
     pub drop_trait: bool,
@@ -260,6 +272,17 @@ fn parse_item(id: u32, json: &Json) -> Item {
             borrowed: has_lifetimes(body.get("generics")),
         },
         "variant" => Kind::Variant {
+            named: !body.at(&["kind", "struct"]).is_null(),
+            fields: {
+                let kind = body.get("kind");
+                let named = kind.get("struct");
+                if named.get("has_stripped_fields").as_bool() == Some(true) {
+                    None
+                } else {
+                    let fields = if named.is_null() { kind.get("tuple") } else { named.get("fields") };
+                    fields.as_array().iter().map(Json::as_u32).collect()
+                }
+            },
             plain: body.get("kind").as_str() == Some("plain"),
             discriminant: body.at(&["discriminant", "value"]).as_str().map(str::to_string),
         },
@@ -281,6 +304,19 @@ fn parse_item(id: u32, json: &Json) -> Item {
             let for_id = body.at(&["for", "resolved_path", "id"]).as_u32();
             Kind::Impl(ImplDef {
                 inherent: body.get("trait").is_null() && !blanket && !synthetic,
+                trait_id: body.at(&["trait", "id"]).as_u32(),
+                trait_name: body.at(&["trait", "path"]).as_str().map(str::to_owned),
+                positive_concrete: !blanket
+                    && !synthetic
+                    && body.get("is_negative").as_bool() != Some(true)
+                    && body.at(&["trait", "args"]).is_null(),
+                associated: !blanket && !synthetic,
+                provided: body
+                    .get("provided_trait_methods")
+                    .as_array()
+                    .iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect(),
                 generic: has_generics(body.get("generics")),
                 drop_trait: body.at(&["trait", "path"]).as_str().is_some_and(|p| p.rsplit("::").next() == Some("Drop")),
                 for_id,
@@ -288,7 +324,7 @@ fn parse_item(id: u32, json: &Json) -> Item {
                 items: ids(body.get("items")),
             })
         }
-        "trait" => Kind::Trait,
+        "trait" => Kind::Trait { items: ids(body.get("items")) },
         "type_alias" => Kind::TypeAlias,
         other => Kind::Other(other.to_string()),
     };
@@ -378,6 +414,8 @@ fn parse_function(body: &Json) -> Func {
     Func {
         inputs,
         output,
+        static_result: sig.at(&["output", "borrowed_ref", "lifetime"]).as_str() == Some("'static")
+            && sig.at(&["output", "borrowed_ref", "is_mutable"]).as_bool() == Some(false),
         variadic: sig.get("is_c_variadic").as_bool().unwrap_or(false),
         generic: has_generics(body.get("generics")),
         params: generic_params(body.get("generics")),
