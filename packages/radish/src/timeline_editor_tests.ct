@@ -15,7 +15,7 @@ priv use timeline_editor.{
 }
 priv use tree.Element
 
-struct Cut {
+priv struct Cut {
     timeline: TimelineEditor,
     edits: List<TimelineEdit>,
 }

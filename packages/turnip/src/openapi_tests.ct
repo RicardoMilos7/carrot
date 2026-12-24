@@ -17,30 +17,30 @@ use response.Json
 use validate.Validate
 use validate_annotations.{email, items, length, not_blank, one_of, pattern, range, url}
 
-enum Color : Serialize, Deserialize {
+priv enum Color : Serialize, Deserialize {
     Red,
     #[rename("very-blue")] Blue,
 }
 
-enum Shape : Serialize {
+priv enum Shape : Serialize {
     Dot,
     Circle(f64),
     Rect { w: u32 },
 }
 
 #[tag("kind")]
-enum Event : Serialize {
+priv enum Event : Serialize {
     Created { id: u64 },
     Gone,
 }
 
-struct Node : Serialize {
+priv struct Node : Serialize {
     name: String,
     children: List<Node>,
 }
 
 #[rename_all("camelCase")]
-struct NewUser : Deserialize, Validate {
+priv struct NewUser : Deserialize, Validate {
     #[length(min: 1, max: 20)] user_name: String,
     #[email] email: String,
     #[url] home: Option<String>,
@@ -54,7 +54,7 @@ struct NewUser : Deserialize, Validate {
     nick: Option<String>,
 }
 
-struct UserOut : Serialize {
+priv struct UserOut : Serialize {
     id: u64,
     seen: DateTime,
     nick: Option<String>,
@@ -66,13 +66,13 @@ struct UserOut : Serialize {
     tree: Node,
 }
 
-struct Listing : Deserialize {
+priv struct Listing : Deserialize {
     page: u32,
     q: Option<String>,
 }
 
 #[routes("/users")]
-struct Users : Controller {}
+priv struct Users : Controller {}
 
 Users {
     // `id` is the name of the path parameter, so it cannot start with `_`.

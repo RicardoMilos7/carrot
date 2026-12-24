@@ -8,21 +8,21 @@ use app.App
 use extract.{Form, Query}
 use response.Json
 
-struct Page : Deserialize {
+priv struct Page : Deserialize {
     page: u32,
     #[alias("q")] search: Option<String>,
 }
 
 #[deny_unknown_fields]
-struct Exact : Deserialize {
+priv struct Exact : Deserialize {
     page: u32,
 }
 
-struct Inner : Deserialize {
+priv struct Inner : Deserialize {
     name: String,
 }
 
-struct Body : Deserialize {
+priv struct Body : Deserialize {
     items: List<Inner>,
 }
 

@@ -471,6 +471,182 @@ fn an_edit_in_a_private_body_of_a_dependency_compiles_that_package_and_links() {
     assert!(log.contains(RELINKED), "{log}");
 }
 
+/// A library with a private type that only its tests use, and one that a generic function needs.
+const HIDING: &str = r#"
+interface Named {
+    fn title(&self): String
+}
+
+fn describe<T: Named>(x: &T): String {
+    "<{x.title()}>"
+}
+
+priv struct ForTests {
+    id: i64,
+}
+
+ForTests {
+    fn new(): ForTests {
+        ForTests { id: 1 }
+    }
+}
+
+ForTests: Named {
+    fn title(&self): String {
+        describe_id(self.id)
+    }
+}
+
+priv fn describe_id(n: i64): String {
+    "id {n}"
+}
+
+priv struct Doubler {
+    by: i64,
+}
+
+Doubler {
+    fn apply(&self, n: i64): i64 {
+        self.by * n
+    }
+}
+
+fn doubled<T: Named>(x: &T, n: i64): i64 {
+    if x.title().len() == 0 { 0 } else { Doubler { by: 2 }.apply(n) }
+}
+
+test "a type of the tests" {
+    assert_eq(describe(&ForTests.new()).as_str(), "<id 1>")?
+}
+"#;
+
+const HIDING_APP: &str = r#"
+use kit.{Named, describe, doubled}
+
+struct Cat {}
+
+Cat: Named {
+    fn title(&self): String {
+        "cat".to_string()
+    }
+}
+
+fn main() {
+    println("{describe(&Cat {})} {doubled(&Cat {}, 21)}")
+}
+"#;
+
+/// An archive holds what another package can use (CL14): not the methods of a private type only the tests use, nor the
+/// instances for it. A program compiles the ones a generic function takes it to.
+#[test]
+fn an_archive_leaves_out_what_only_the_tests_of_its_library_use() {
+    let dir = TempDir::new("hiding");
+    dir.write("kit/carrot.toml", "[package]\nname = \"kit\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    dir.write("kit/src/kit.ct", HIDING);
+    dir.write(
+        "app/carrot.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nkit = { path = \"../kit\" }\n",
+    );
+    dir.write("app/src/main.ct", HIDING_APP);
+    for profile in ["dev", "release"] {
+        for inline in [false, true] {
+            let exe = dir.0.join(if cfg!(windows) { "app.exe" } else { "app.out" });
+            let exe_text = exe.to_str().expect("a UTF-8 path");
+            let out = dir.carrot(&["build", "-v", "app", "--profile", profile, "-o", exe_text], inline);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert_eq!(made(&text(&out.stderr)).contains(&"kit"), !inline, "{}", text(&out.stderr));
+            assert_eq!(run(&exe), "<cat> 42\n");
+        }
+    }
+    let archives: Vec<PathBuf> = dir.archives().into_iter().filter(|p| file_name(p).starts_with("kit-")).collect();
+    assert_eq!(archives.len(), 2, "one for each profile: {archives:?}");
+    for path in archives {
+        let archive = fs::read(&path).expect("read the archive");
+        assert!(!archive.windows(8).any(|w| w == b"ForTests"), "{} has the tests' code", path.display());
+    }
+    // The tests of the library still have it.
+    let out = dir.carrot(&["test", "kit"], false);
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+}
+
+/// A library with instances of its generic functions for three types, two of them with the same layout, and enough
+/// functions for an archive of several units. `Leaf` calls differ between those two.
+fn instances() -> String {
+    let mut source = String::from(
+        "struct Meters: Copy { value: i64 }\nstruct Grams: Copy { value: i64 }\nstruct Small: Copy { value: i32 }\n\n\
+         interface Unit { fn unit(&self): i64 }\nMeters: Unit { fn unit(&self): i64 { 1 } }\n\
+         Grams: Unit { fn unit(&self): i64 { 2 } }\n\n",
+    );
+    for i in 0..160 {
+        // No two of them are the same function.
+        let limit = 1000 + i;
+        let steps: String = (0..6)
+            .map(|s| {
+                format!(
+                    "        if k % {} == {s} {{ y = x }}\n        if k % {} == 1 {{ x = y }}\n",
+                    s + 7,
+                    s + 3 + i % 5
+                )
+            })
+            .collect();
+        source += &format!(
+            "fn mix{i}<T: Copy>(a: T, b: T, n: i64): T {{\n    let mut x = a\n    let mut y = b\n    let mut k: i64 = 0\n    \
+             while k < n {{\n        let t = x\n        x = y\n        y = t\n{steps}        k += 1\n    }}\n    \
+             if n > {limit} {{ mix{i}(y, x, n - {limit}) }} else {{ x }}\n}}\n\n\
+             fn meters{i}(a: i64, b: i64): i64 {{ mix{i}(Meters {{ value: a }}, Meters {{ value: b }}, {i}).value }}\n\
+             fn grams{i}(a: i64, b: i64): i64 {{ mix{i}(Grams {{ value: a }}, Grams {{ value: b }}, {i}).value }}\n\
+             fn small{i}(a: i32, b: i32): i32 {{ mix{i}(Small {{ value: a }}, Small {{ value: b }}, {i}).value }}\n\n"
+        );
+    }
+    let steps: String = (0..12).map(|s| format!("    if n > {s} {{ sum = sum * 3 + x.unit() }}\n")).collect();
+    source += &format!("fn weigh<T: Unit>(x: &T, n: i64): i64 {{\n    let mut sum: i64 = 0\n{steps}    sum\n}}\n\n");
+    source += "fn weigh_meters(n: i64): i64 { weigh(&Meters { value: 0 }, n) }\n\
+               fn weigh_grams(n: i64): i64 { weigh(&Grams { value: 0 }, n) }\n";
+    source
+}
+
+/// An optimized archive has one copy of the instances that come out the same (CL14), and the program cannot tell.
+#[test]
+fn an_optimized_archive_compiles_identical_instances_once() {
+    let dir = TempDir::new("instances");
+    dir.write("kit/carrot.toml", "[package]\nname = \"kit\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    dir.write("kit/src/kit.ct", &instances());
+    dir.write(
+        "app/carrot.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nkit = { path = \"../kit\" }\n",
+    );
+    // A direct call of each instance, one a program makes itself, and one through a function value.
+    let mut app = String::from("use kit\n\nfn main() {\n    let mut sum: i64 = 0\n");
+    for i in 0..160 {
+        app += &format!(
+            "    sum = (sum * 7 + kit.meters{i}(3, 5) + kit.grams{i}(11, 13) + (kit.small{i}(17, 19) as i64)) % 1000003\n"
+        );
+    }
+    app += "    println(\"{sum}\")\n    println(\"{kit.weigh_meters(20)} {kit.weigh_grams(20)}\")\n    \
+            println(\"{kit.mix7(kit.Grams { value: 1 }, kit.Grams { value: 2 }, 2500).value}\")\n}\n";
+    dir.write("app/src/main.ct", &app);
+    let mut printed = Vec::new();
+    for (profile, inline) in [("dev", false), ("release", false), ("release", true)] {
+        let exe = dir.0.join(if cfg!(windows) { "app.exe" } else { "app.out" });
+        let exe_text = exe.to_str().expect("a UTF-8 path");
+        let out = dir.carrot(&["build", "-v", "app", "--profile", profile, "-o", exe_text], inline);
+        let log = text(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        if !inline {
+            let line = log.lines().find(|l| l.contains("direct archive `kit`")).unwrap_or_else(|| panic!("{log}"));
+            // `mix` for `Grams` is the one for `Meters`; `weigh` is not, because the two call different functions.
+            assert_eq!(line.contains("160 function(s) the same as another"), profile == "release", "{line}");
+        }
+        printed.push(run(&exe));
+    }
+    assert!(printed.iter().all(|p| *p == printed[0]), "{printed:?}");
+    assert!(printed[0].contains("265720 531440"), "{printed:?}");
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().expect("a file name").to_string_lossy().to_string()
+}
+
 #[test]
 fn a_change_dependents_can_see_compiles_them_again() {
     let dir = workspace("interface");

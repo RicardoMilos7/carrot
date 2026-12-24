@@ -591,11 +591,8 @@ impl Libraries<'_> {
                 let before = &layers[..layer_index];
                 let saved = match res {
                     Ok(emitted) => {
-                        if verbose && emitted.direct_archive_units > 0 {
-                            eprintln!(
-                                "  direct archive `{}`: {} unit(s)",
-                                layers[layer_index].package, emitted.direct_archive_units
-                            );
+                        if verbose {
+                            report_direct_archive(&layers[layer_index].package, emitted);
                         }
                         store_archive(self.checked, self.parsed, before, stem, program, emitted)
                             .map(|s| (s, started.elapsed()))
@@ -713,11 +710,8 @@ impl Libraries<'_> {
                 let before = &layers[..layer_index];
                 let saved = match res {
                     Ok(emitted) => {
-                        if verbose && emitted.direct_archive_units > 0 {
-                            eprintln!(
-                                "  direct archive `{}`: {} unit(s)",
-                                layers[layer_index].package, emitted.direct_archive_units
-                            );
+                        if verbose {
+                            report_direct_archive(&layers[layer_index].package, emitted);
                         }
                         store_archive(self.checked, self.parsed, before, stem, program, emitted)
                             .map(|s| (s, started.elapsed()))
@@ -771,6 +765,17 @@ impl Libraries<'_> {
         let started = std::time::Instant::now();
         let emitted = carrot_codegen::emit_object_timed(program, sources, stem, object, opts)?;
         Ok((archives, emitted, started.elapsed()))
+    }
+}
+
+/// Says how the archive of `package` was compiled, when its members were lowered apart.
+fn report_direct_archive(package: &str, emitted: &carrot_codegen::Emitted) {
+    if emitted.direct_archive_units > 0 {
+        let shared = match emitted.shared_functions {
+            0 => String::new(),
+            n => format!(", {n} function(s) the same as another"),
+        };
+        eprintln!("  direct archive `{package}`: {} unit(s){shared}", emitted.direct_archive_units);
     }
 }
 

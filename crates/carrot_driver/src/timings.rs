@@ -485,6 +485,8 @@ where
                     CodegenWorkKind::PrepareModule => ("prepare_module", None),
                     CodegenWorkKind::SplitUnit { index, total } => ("split_unit", Some((index + 1, total))),
                     CodegenWorkKind::PartitionUnit { index, total } => ("partition_unit", Some((index + 1, total))),
+                    CodegenWorkKind::LowerUnit { index, total } => ("lower_unit", Some((index + 1, total))),
+                    CodegenWorkKind::CompileUnit { index, total } => ("compile_unit", Some((index + 1, total))),
                 };
                 WorkerSpan {
                     job: job.to_string(),

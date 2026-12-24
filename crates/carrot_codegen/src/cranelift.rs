@@ -668,6 +668,11 @@ enum Output<'a> {
 fn object_flags(output: Output<'_>, windows: bool) -> Result<settings::Flags, String> {
     let mut flags = settings::builder();
     flags.set("opt_level", "none").map_err(|e| e.to_string())?;
+    // A development build wants its code soon. The default allocator takes longer to find better registers, and the
+    // verifier takes longer than either: like LLVM's (`crate::verify_ir`), it runs where the compiler is tested.
+    flags.set("regalloc_algorithm", "single_pass").map_err(|e| e.to_string())?;
+    let verify = if crate::verify_ir() { "true" } else { "false" };
+    flags.set("enable_verifier", verify).map_err(|e| e.to_string())?;
     // Objects use PIC to work with the system linker's PIE default. The Cranelift JIT resolves its own
     // relocations and requires non-PIC code (`JITBuilder::new` uses the same setting).
     let is_pic = match output {

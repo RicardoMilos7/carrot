@@ -30,7 +30,7 @@ use session.{Session, SessionLayer}
 use session_memory.MemorySessionStore
 
 #[routes("/a"), authenticated]
-struct Guarded : Controller {}
+priv struct Guarded : Controller {}
 
 Guarded {
     #[get("/me")]
@@ -122,7 +122,7 @@ test "a session token replayed after logout is refused" {
     client.get("/a/me").cookie("__Host-session", stolen.as_str()).send().expect_status(401)
 }
 
-struct Claims : Serialize {
+priv struct Claims : Serialize {
     sub: String,
     exp: i64,
     nbf: i64,
@@ -398,7 +398,7 @@ test "only paths of this application are safe redirects" {
     assert(safe_redirect("/a/b?c=//d"))?
 }
 
-struct IdClaims : Serialize {
+priv struct IdClaims : Serialize {
     iss: String,
     sub: String,
     aud: String,

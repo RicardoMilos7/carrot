@@ -6,7 +6,7 @@ use testing.TestClient
 use app.App
 use view.{View, Views}
 
-struct Nothing : Serialize {}
+priv struct Nothing : Serialize {}
 
 test "`old.x` and `errors.x` are empty on a fresh form" {
     let page = "<input value=\"{{{{ old.title }}}}\">{{% if errors.title %}}bad{{% endif %}}|{{{{ errors.title }}}}|{{{{ old.title | default(\"new\") }}}}"

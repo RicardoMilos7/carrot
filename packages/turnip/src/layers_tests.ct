@@ -13,7 +13,7 @@ use request.Request
 use response.{Response}
 use router.Router
 
-struct Outer {}
+priv struct Outer {}
 
 Outer : Layer {
     fn handle(&self, req: &mut Request, next: &Next): Response {
@@ -23,7 +23,7 @@ Outer : Layer {
     }
 }
 
-struct Inner {}
+priv struct Inner {}
 
 Inner : Layer {
     fn handle(&self, req: &mut Request, next: &Next): Response {
@@ -33,7 +33,7 @@ Inner : Layer {
     }
 }
 
-struct Deny : Service {}
+priv struct Deny : Service {}
 
 Deny : Layer {
     fn handle(&self, req: &mut Request, next: &Next): Response {
@@ -42,7 +42,7 @@ Deny : Layer {
 }
 
 #[routes("/things"), layer(Deny)]
-struct Locked : Controller {}
+priv struct Locked : Controller {}
 
 Locked {
     #[get("/")]
@@ -52,7 +52,7 @@ Locked {
 }
 
 #[routes("/open")]
-struct Open : Controller {}
+priv struct Open : Controller {}
 
 Open {
     #[get("/:id")]
@@ -104,7 +104,7 @@ test "a controller's routes carry their metadata" {
     }
 }
 
-struct Marked : Service {}
+priv struct Marked : Service {}
 
 Marked : Layer {
     fn handle(&self, req: &mut Request, next: &Next): Response {
@@ -115,7 +115,7 @@ Marked : Layer {
 }
 
 #[routes("/ordered"), layer(Marked)]
-struct Ordered : Controller {}
+priv struct Ordered : Controller {}
 
 Ordered {
     #[get("/me"), authenticated]

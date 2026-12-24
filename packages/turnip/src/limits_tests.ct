@@ -7,7 +7,7 @@ use extract.{Form, Query}
 use forms.{form_pairs, from_pairs}
 use request.Request
 
-struct Login : Deserialize {
+priv struct Login : Deserialize {
     name: String,
 }
 

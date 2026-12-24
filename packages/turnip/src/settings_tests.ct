@@ -9,12 +9,12 @@ use appconfig.{Profile, Settings}
 use container.Service
 use extract.State
 
-struct Sender : Service {
+priv struct Sender : Service {
     #[value("mail.from")] from: String,
 }
 
 #[settings("digest")]
-struct Digest : Deserialize, Settings {
+priv struct Digest : Deserialize, Settings {
     to: String,
     every: u32,
 }

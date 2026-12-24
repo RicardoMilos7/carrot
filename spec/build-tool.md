@@ -285,7 +285,8 @@ per-unit compile and link times and generic monomorphization counts (issue #472)
   enqueued until a worker picked it up, and `worker_ms` is the wall interval from pickup to operation return.
   The initial queue can wait during remaining batch planning and pool startup. A `prepare_module` operation can
   write a one-unit object itself or enqueue follow-on `split_unit` tasks; a `partition_unit` directly lowers and
-  compiles an independent unit. Worker elapsed time is not CPU time and excludes result collection, job
+  compiles an independent unit. An optimized archive does the two apart, as a `lower_unit` and a `compile_unit`
+  (`spec/ctlib.md`, CL14). Worker elapsed time is not CPU time and excludes result collection, job
   finalization, archive and manifest writing, and link. The existing per-phase times can include queue delay
   and overlap other workers. `success` describes the worker operation, not the subsequent archive write or link.
   Chrome Trace uses `codegen_worker` events on separate batch/worker lanes, with actual start/duration and

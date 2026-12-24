@@ -190,7 +190,7 @@ test "cross-site and token-less writes of a session are 403" {
 }
 
 #[routes("/h")]
-struct Hooks : Controller {}
+priv struct Hooks : Controller {}
 
 Hooks {
     #[get("/form")]
@@ -386,7 +386,7 @@ test "the redis rate store runs the script and reads its four numbers" {
 }
 
 #[routes("/u")]
-struct Uploads : Controller {}
+priv struct Uploads : Controller {}
 
 Uploads {
     #[post("/add")]
@@ -420,11 +420,11 @@ test "the CSRF field of a multipart body is checked before the handler runs" {
         .expect_text("1 a")
 }
 
-struct Ran : Clone {
+priv struct Ran : Clone {
     flag: Shared<AtomicBool>,
 }
 
-struct DownStore {}
+priv struct DownStore {}
 
 DownStore : SessionStore {
     fn load(&self, _token: str): Result<Option<SessionRecord>, String> {

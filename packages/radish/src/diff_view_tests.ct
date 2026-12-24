@@ -6,7 +6,7 @@ priv use driver.Driver
 priv use events.{Key, Modifiers}
 priv use tree.Element
 
-struct Review {
+priv struct Review {
     diff: DiffView,
 }
 
