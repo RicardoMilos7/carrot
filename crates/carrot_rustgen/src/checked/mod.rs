@@ -23,9 +23,6 @@ pub(crate) struct Checked {
 /// Feed checked type names and variant factories back into the same source maps as raw functions.
 /// Specializations have synthetic rustdoc IDs, so inherit their registered type origin, not a guessed file.
 pub(super) fn document_types(api: &mut Api, krate: &Krate) {
-    if api.checked.rust.is_empty() {
-        return;
-    }
     let source = api.origins.iter().map(|(n, loc)| (n.as_str(), loc)).collect::<HashMap<_, _>>();
     let mut aliases = Vec::new();
     let prefix = snake(&api.crate_name);
@@ -41,6 +38,17 @@ pub(super) fn document_types(api: &mut Api, krate: &Krate) {
             Class::Handle if wrappers.contains(format!("{prefix}_{}_free", snake(n)).as_str()) => {
                 alias(format!("{n}Owned"));
                 alias(format!("{n}Ref"));
+            }
+            Class::Value { fields, .. } => {
+                for f in fields {
+                    if let Some(loc) = &f.location {
+                        let name = carrot_name(&f.rust_name);
+                        aliases.push((format!("{n}.{name}"), loc.clone()));
+                        if let Some(record) = api.checked.records.get(&def.id) {
+                            aliases.push((format!("{}.{name}", record.name), loc.clone()));
+                        }
+                    }
+                }
             }
             Class::Enum { variants, .. } => {
                 alias(format!("{n}Value"));
@@ -64,14 +72,16 @@ pub(super) fn document_types(api: &mut Api, krate: &Krate) {
 
 impl Checked {
     pub(crate) fn carrot(&self, api: &Api) -> String {
-        if self.rust.is_empty() {
+        if self.rust.is_empty() && api.types.is_empty() {
             return String::new();
         }
         let p = snake(&api.crate_name);
         let mut s = String::from(
             "\n// Checked Rust bindings: the owning and borrowed types deliberately have different names.\n",
         );
-        s.push_str(&include_str!("runtime.ct.txt").replace("__PREFIX__", &p));
+        if !self.rust.is_empty() {
+            s.push_str(&include_str!("runtime.ct.txt").replace("__PREFIX__", &p));
+        }
         for d in &api.types {
             match &d.class {
                 Class::Handle => {
@@ -110,9 +120,16 @@ impl Checked {
             }
         }
         for d in &api.types {
-            if let Some(record) = self.records.get(&d.id) {
-                s.push_str(&record.decl());
+            if let Class::Value { fields, .. } = &d.class
+                && let Some(record) = self.records.get(&d.id)
+            {
+                rust_docs(&mut s, "", d.docs.as_deref());
+                s.push_str(&record.decl(fields));
             }
+        }
+        // A data-only crate has real typed declarations but no value bridge to link.
+        if self.rust.is_empty() {
+            return s;
         }
         s.push_str("c {\n");
         for d in &api.types {
@@ -230,7 +247,7 @@ impl Builder<'_> {
             // presence flag. None never invents or dereferences a Rust pointer.
             let tmp = format!("carrot_{n}_some");
             let mut a = self.checked_arg(inner, api, ids, &tmp)?;
-            if !a.ct_prelude.is_empty() {
+            if !a.ct_prelude.is_empty() || !a.rs_prelude.is_empty() {
                 return None;
             }
             let innerty = a.decl.strip_prefix(&format!("{tmp}: "))?.to_string();
@@ -293,6 +310,46 @@ impl Builder<'_> {
                 let d = def(*id)?;
                 if let Some(r) = api.checked.records.get(&d.id) {
                     return Some(r.borrowed_arg(n, &snake(&api.crate_name), *mutable));
+                }
+                if let Class::Enum { variants, .. } = &d.class {
+                    // Rust enum layout is never the wire layout. Borrow a validated, call-scoped Rust
+                    // value, then write the new tag back through the exclusive Carrot borrow.
+                    let nt = &d.name;
+                    let rt = &d.rust_path;
+                    let arms = variants
+                        .iter()
+                        .map(|(v, k)| format!("{} => {rt}::{v},", *k as u64))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let local = format!("carrot_{n}_tag");
+                    let mut a = arg(
+                        n,
+                        &format!("&{}{nt}Value", if *mutable { "mut " } else { "" }),
+                        if *mutable { "*mut u64" } else { "u64" },
+                        if *mutable { "CPtr<u64>" } else { "u64" },
+                        if *mutable { format!("&mut {n}.bits as CPtr<u64>") } else { format!("{n}.bits") },
+                        format!("&{}{local}", if *mutable { "mut " } else { "" }),
+                    );
+                    let tag = if *mutable {
+                        format!("unsafe {{ *{n}.as_ref().expect(\"null checked enum pointer\") }}")
+                    } else {
+                        n.to_owned()
+                    };
+                    a.rs_prelude = format!(
+                        "let {}{local} = match {tag} {{ {arms} _ => unreachable!(\"invalid checked enum\") }};\n",
+                        if *mutable { "mut " } else { "" }
+                    );
+                    if *mutable {
+                        let enc = variants
+                            .iter()
+                            .map(|(v, k)| format!("{rt}::{v} => {}u64,", *k as u64))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        a.rs_writeback = format!(
+                            "unsafe {{ *{n} = match {local} {{ {enc} #[allow(unreachable_patterns)] _ => panic!(\"unrecognized enum variant\") }}; }}\n"
+                        );
+                    }
+                    return Some(a);
                 }
                 if !matches!(d.class, Class::Handle) {
                     return None;

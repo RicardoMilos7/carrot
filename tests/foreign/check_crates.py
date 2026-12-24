@@ -266,7 +266,8 @@ def rustdoc_parity(carrot, root, index, toolchain, env):
             binding = snapshot.parent / module["file"]
             origins = {o["item"]: o for o in module["origins"]}
             for name, raw in [("CanvasOwned", "Canvas"), ("CanvasRef", "Canvas"),
-                              ("KindValue", "Kind"), ("KindValue.Line", "KIND_LINE")]:
+                              ("KindValue", "Kind"), ("KindValue.Line", "KIND_LINE"),
+                              ("Vec2Value", "Vec2"), ("Vec2Value.x", "Vec2.x")]:
                 assert all(origins[name][k] == origins[raw][k] for k in ("file", "line", "column")), name
             verify_callable(carrot, app, env, alias="geo", call="KindValue.Line(", name="Line",
                             types=("KindValue",), docs="An open line", upstream=("KindValue.Line", "src/lib.rs"),
@@ -281,6 +282,10 @@ def rustdoc_parity(carrot, root, index, toolchain, env):
         assert "laid out as C" in items["Vec2"]["docs"], items["Vec2"]
         for name in ("Canvas", "CanvasOwned", "CanvasRef"):
             assert "A handle with a `Vec`" in items[name]["docs"], (source, name)
+        for name in ("Vec2", "Vec2Value"):
+            assert "laid out as C" in items[name]["docs"]
+            member, = [f for f in items[name]["fields"] if f["name"] == "x"]
+            assert "Horizontal Cartesian coordinate" in member["docs"], member
         assert "geometric primitive" in items["KindValue"]["docs"]
         assert "open line" in items["KIND_LINE"]["docs"]
         for name in ("geometry_native_len", "geometry_fill"):

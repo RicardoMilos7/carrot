@@ -593,6 +593,10 @@ fn variant_tags_static_ownership_trait_default_and_disambiguation() {
         r#"
         assert_eq!(fixture_puzzle_registry_clone(1),1);
         assert!(fixture_puzzle_registry_eq(0,0)!=0);
+        let mut checked = 1u64;
+        assert_eq!(unsafe { fixture_typed_puzzle_registry_number(checked) },3);
+        assert_eq!(unsafe { fixture_typed_puzzle_registry_switch(&mut checked) },2);
+        assert_eq!(checked,0);
         let mut changing = 1u32;
         assert_eq!(fixture_puzzle_registry_switch(&mut changing),2);
         assert_eq!(changing,0);
@@ -723,4 +727,25 @@ fn checked_records_are_field_directed_and_do_not_admit_pointer_or_private_constr
     "#,
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}
+
+#[test]
+fn data_only_crates_publish_checked_types_without_adding_ffi_helpers() {
+    let dir = Temp::new();
+    let json = fixture(
+        &dir.0,
+        "/// Model point.\n#[repr(C)] pub struct Point {
+    /// Coordinate.
+    pub x: i32,
+}
+/// Mode.
+pub enum Mode { Off, On }",
+    );
+    let out = generated(&json, &[]).unwrap();
+    assert!(out.module.contains("/// Model point.\nstruct PointValue :"));
+    assert!(out.module.contains("/// Coordinate.\n    x: i32,"));
+    assert!(out.module.contains("/// Mode.\nstruct ModeValue"));
+    assert!(out.module.contains("fn On(): ModeValue"));
+    assert!(out.origins.iter().any(|(s, _)| s == "PointValue.x"));
+    assert!(!out.module.contains("_rv_free") && !out.shim_source.contains("_rv_free"));
 }

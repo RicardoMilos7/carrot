@@ -39,6 +39,7 @@ pub fn carrot_module(api: &Api, format_version: u32) -> String {
             Class::Value { fields, size, align } => {
                 let _ = writeln!(out, "struct {}: C {{", def.name);
                 for field in fields {
+                    rust_docs(&mut out, "    ", field.docs.as_deref());
                     let _ = writeln!(out, "    {}: {}", carrot_name(&field.rust_name), field.carrot_ty);
                 }
                 out.push_str("}\n");

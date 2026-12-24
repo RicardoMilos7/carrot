@@ -160,6 +160,8 @@ impl Int {
 
 /// A field of a value struct.
 pub struct Field {
+    pub docs: Option<String>,
+    pub location: Option<crate::rustdoc::SourceLocation>,
     /// The name in Rust, for `offset_of!`.
     pub rust_name: String,
     pub ty: Ty,
@@ -1197,7 +1199,14 @@ impl<'a> Builder<'a> {
                 return Class::Handle;
             };
             offset = offset.next_multiple_of(align);
-            laid.push(Field { rust_name: field_name, ty: ty.clone(), offset, carrot_ty: String::new() });
+            laid.push(Field {
+                docs: field.docs.clone(),
+                location: field.location(),
+                rust_name: field_name,
+                ty: ty.clone(),
+                offset,
+                carrot_ty: String::new(),
+            });
             offset += size;
             max_align = max_align.max(align);
         }

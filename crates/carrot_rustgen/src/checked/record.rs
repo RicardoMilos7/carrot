@@ -36,14 +36,15 @@ impl Leaf {
 }
 
 impl Record {
-    pub fn decl(&self) -> String {
-        let fields = self
-            .fields
-            .iter()
-            .map(|(f, t)| format!("    {}: {},", carrot_name(f), t.shape().ty()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!("struct {} : Copy, Clone {{\n{fields}\n}}\n", self.name)
+    pub fn decl(&self, native: &[Field]) -> String {
+        let mut out = format!("struct {} : Copy, Clone {{\n", self.name);
+        // register_checked_records preserves the original struct's public field order.
+        for ((f, t), field) in self.fields.iter().zip(native) {
+            rust_docs(&mut out, "    ", field.docs.as_deref());
+            writeln!(out, "    {}: {},", carrot_name(f), t.shape().ty()).unwrap();
+        }
+        out.push_str("}\n");
+        out
     }
     pub fn encode(&self, v: &str) -> String {
         let fields = self
