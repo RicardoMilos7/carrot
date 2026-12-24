@@ -266,6 +266,10 @@ Counter : App {
             Event.Message(step) => {
                 self.count += step
                 self.waiting = false
+                // The test checks for leaks, so the task must end before it does.
+                if let Option.Some(worker) = self.worker.take() {
+                    worker.join()
+                }
                 Flow.Draw
             }
             _ => Flow.Wait,
