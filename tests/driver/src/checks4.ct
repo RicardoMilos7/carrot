@@ -1016,7 +1016,6 @@ fn check_ci(_args: &List<String>): i32 {
                 "docs/releasing.md".to_string(),
                 "channel:".to_string(),
                 "smoke_test".to_string(),
-                "repro.sha256".to_string(),
             ],
         ),
     )

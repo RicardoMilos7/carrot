@@ -1437,7 +1437,8 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
             }
         }
         set_one_shot(true);
-        if package::is_source_library(&args.target) {
+        // `--tests` asks for the library's test program, not its `.ctlib`.
+        if !args.tests && package::is_source_library(&args.target) {
             return exit_code(source_library::build(&args.target, Path::new("."), args.output.as_deref(), options));
         }
         return match compile_bin_with_policy(
@@ -1488,9 +1489,10 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
     for member in members {
         // A member builds when it has a binary target (`src/main.ct`, `src/bin/*.ct`, `[[bin]]`) or is a library
         // (`spec/library.md`, LB10). An option that names one file is for the program: a source library then builds
-        // only when `-p` names it.
+        // only when `-p` names it or it is the only package selected.
         let bins = package_bin_targets(&member.dir).unwrap_or_default();
-        let source_library = (!one_file || named.contains(&member.name)) && package::is_source_library(&member.dir);
+        let selected = !one_file || members.len() == 1 || named.contains(&member.name);
+        let source_library = selected && package::is_source_library(&member.dir);
         if !bins.is_empty() || library::dir_is_library(&member.dir) || source_library {
             entries.push((member, bins));
         } else if named.contains(&member.name) {
@@ -1520,7 +1522,7 @@ fn build_inner(args: &Args, options: &CompileOptions) -> ExitCode {
             eprintln!("error: cannot create {}: {e}", package::source_path_text(&out_dir));
             return ExitCode::from(1);
         }
-        if bins.is_empty() && package::is_source_library(&member.dir) {
+        if bins.is_empty() && !args.tests && package::is_source_library(&member.dir) {
             if let Err(code) = source_library::build(&member.dir, &out_dir, args.output.as_deref(), options) {
                 return code;
             }

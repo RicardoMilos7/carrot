@@ -55,9 +55,9 @@ the official packages are such packages, and so is `std`, which has no root modu
    cache is off, or a package before it in the chain does not check as a library).
 
 When no archive of its code could be kept, a note says so and the build succeeds: each program compiles what it uses of
-the package. `carrot run` fails with "has no entry point"; `carrot check` checks it, its tests included (`spec/check.md`, CK5), and
-`carrot test` runs them. A package with neither a
-program nor a root module still fails to build with "has no entry point".
+the package. `carrot build --tests` writes the program of its tests instead, as for any package. `carrot run` fails with
+"has no entry point"; `carrot check` checks it, its tests included (`spec/check.md`, CK5), and `carrot test` runs them.
+A package with neither a program nor a root module still fails to build with "has no entry point".
 
 **LB3. Static and shared libraries.** A standalone Carrot source can also be archived with
 `carrot build --lib bridge.ct -o libbridge.a`. It keeps the script's original source-relative embeds and path

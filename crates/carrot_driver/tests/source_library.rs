@@ -132,6 +132,24 @@ fn a_build_checks_the_library_once_and_leaves_its_tests_to_check_and_test() {
     assert!(log(&out).contains("error[E0003]"), "{}", log(&out));
 }
 
+/// `--tests` builds the library's test program, as for any package, whether the package is named by its directory or
+/// selected in a workspace. The program runs the test whose index it is given.
+#[test]
+fn a_build_of_the_tests_of_a_library_writes_the_test_program() {
+    let dir = TempDir::new("tests");
+    dir.write("carrot.toml", "[workspace]\nmembers = [\"kit\"]\n");
+    dir.package("kit", "kit", KIT);
+    let exe = dir.0.join("kit_tests.exe");
+    let output = exe.to_str().expect("UTF-8");
+    for select in [&["kit"][..], &["-p", "kit"][..]] {
+        let out = dir.carrot(&[&["build", "--tests", "-o", output][..], select].concat());
+        assert!(out.status.success(), "{select:?}: {}", log(&out));
+        let ran = Command::new(&exe).arg("0").output().expect("run the test program");
+        assert!(ran.status.success(), "{select:?}: {}", log(&ran));
+        std::fs::remove_file(&exe).expect("remove the test program");
+    }
+}
+
 #[test]
 fn a_library_builds_without_the_cache_and_with_a_warning() {
     let dir = TempDir::new("no-cache");

@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(create(&dir, Kind::Lib).unwrap(), "greet");
         assert_eq!(std::fs::read_to_string(dir.join("src/lib.ct")).unwrap(), LIB);
         assert!(!dir.join("src/main.ct").exists());
-        assert_eq!(std::fs::read_to_string(dir.join(".gitignore")).unwrap(), "/target/\n");
+        assert_eq!(std::fs::read_to_string(dir.join(".gitignore")).unwrap(), "/target/\n/greet.ctlib\n");
         assert!(dir.join("carrot.toml").is_file());
     }
 
