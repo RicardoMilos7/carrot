@@ -134,7 +134,9 @@ bindings with `carrot fetch` (using the same `--target`, if set). A `[rust.crate
 it prefers a valid debug build and falls back to release. It verifies the module against the generated
 declaration, build key, manifest, pinned Rust toolchain, host and crate inputs. Missing or stale output is
 reported on the declaration. New unsaved modules under `src/` can use these bindings before the first save.
-The editor never starts Cargo or writes the generated module. Manifest, lockfile, and binding-index changes refresh the open packages.
+The editor never starts Cargo or writes the generated module. Changes to the manifest, lockfile, binding index,
+or config that selects a target directory refresh open packages. Workspace members keep their own generated
+bindings even when multiple members use the same Rust dependency alias.
 Clients that miss watch events (for example by excluding `target/`) catch up on later editor requests using bounded
 file-metadata probes; the server still checks the snapshot and file digests before attachment. Generated sources are
 read-only: completion edits, formatting, rename, and refactoring cannot change verified files. Hover and navigation
@@ -144,7 +146,9 @@ Tests: `lints_are_published_unless_turned_off`, `configuration_is_pulled_when_th
 `lenses_run_and_debug_tests_and_main_with_exact_command_lines`,
 `formatting_matches_carrot_fmt_and_refuses_a_file_that_does_not_parse`,
 `feature_settings_in_initialization_options_control_features_and_optional_deps`,
-`feature_settings_can_be_changed_at_runtime`.
+`feature_settings_can_be_changed_at_runtime`,
+`trusted_path_crate_loads_in_live_editor_without_restarting_or_saving`,
+`path_bindings_follow_workspace_profile_config_and_target_without_crossing_members`.
 
 **LS6. Cancellation and progress.** `$/cancelRequest` for a request that has not started makes it answer `-32800`
 (`RequestCancelled`) without doing the work; for one that is running, it stops the analysis it waits on (through the

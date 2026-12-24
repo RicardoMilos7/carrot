@@ -135,7 +135,11 @@ impl Client {
 
     /// Starts a server using its package/workspace target-dir, independent of the test runner's environment.
     pub fn with_project_target(folders: &[&Path]) -> Client {
-        Client::spawn(server_command().env_remove("CARROT_TARGET_DIR")).initialize(folders, default_caps(), Json::Null)
+        Client::spawn(server_command().env_remove("CARROT_TARGET_DIR").env_remove("CARROT_CONFIG")).initialize(
+            folders,
+            default_caps(),
+            Json::Null,
+        )
     }
 
     /// A server whose Carrot home, where the checkouts of git dependencies are, is `home`.

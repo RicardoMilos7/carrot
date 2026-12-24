@@ -36,7 +36,9 @@ pub fn attach(workspace: &mut Workspace) {
         let fingerprint =
             manifest.as_ref().map(|bytes| format!(" manifest={} target={host}", carrot_sha256::hex(bytes)));
         let target = carrot_tir::target::current().triple();
-        meta.rust_inputs.insert(lock_dir(dir).unwrap_or_else(|_| dir.clone()).join("carrot.lock"));
+        let workspace_root = lock_dir(dir).unwrap_or_else(|_| dir.clone());
+        meta.rust_inputs.insert(workspace_root.join("carrot.lock"));
+        meta.rust_inputs.extend(crate::config::target_dir_config_paths(dir, &workspace_root));
         for (alias, declared) in &package.rust.crates {
             meta.aliases.entry(dir.clone()).or_default().insert(alias.clone());
             let work = Path::new("rust").join(alias);

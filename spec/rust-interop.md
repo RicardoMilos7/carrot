@@ -7,11 +7,11 @@ library and the program links it. Everything that crosses the boundary is the C 
 beyond the C interop it already has (`c`, `: C`, `CPtr<T>`), and the Rust side runs its own code with its
 own allocator, destructors, and panics.
 
-The generated module is declarations only, like the one `carrot bindgen` writes for a C header (`spec/bindgen.md`):
-`unsafe` at every call, no wrappers, no ownership tracking. A safe wrapper is the programmer's work on top of it.
-
-The first version binds what has an exact C form and **names what it skips**. It never guesses: a signature it cannot
-represent is left out with a note that says why, and the rest of the crate is still bound.
+The module provides two surfaces over the same native crate. The **raw** declarations describe the
+C ABI and are unsafe to call directly. The **checked** functions and methods expose supported Rust
+values through Carrot types and manage owned allocations. For example, a Rust method on a shared
+static scrambler is called as `three.generate_seeded_scramble("carrot")` and returns a Carrot `String`.
+A shape that cannot be represented safely is not silently mapped to a pointer or a guessed layout.
 
 ## RI1. The command and the build step
 
@@ -60,7 +60,9 @@ every run and on every platform.
 | a constructible unit, tuple or named variant of an opaque enum | a constructor function (RI4), returning an owned handle; fields use the ordinary parameter rules |
 | a free function, inherent method or concrete trait method of a bound type | a shim function (RI4); implemented and inherited trait methods use explicit Rust trait dispatch |
 | a `#[no_mangle] pub extern "C" fn` | declared directly; the shim needs no wrapper for it |
-| generics, traits, `impl Trait`, `async` functions, `Result`, `Option`, tuples, closures, references to a type with no C form, a type outside the crate | **skipped** with a note |
+| supported nested `Option`, `Result`, tuples, fixed arrays and vectors | checked Carrot values assembled through typed shim operations; their Rust layouts are not assumed to be C layouts |
+| available concrete generic signatures; explicitly requested generics and async free functions | finite generated bindings under the rules in RI12 |
+| unsupported shapes, for example unconstrained generic methods or arbitrary closures | **skipped** with a note |
 
 Every skipped item gets one line at the top of the Carrot module (`// bindgen: the function `first` at src/lib.rs:195
 was skipped: it is generic, and C has no generics`) and one `warning:` line on standard error when the build step
@@ -69,7 +71,8 @@ crate prints the same ones. A skip is never an error: the other items are still 
 
 ## RI4. Signature shapes
 
-Each parameter and the result has one of these shapes, and a function with any other shape is skipped (RI3).
+The following table describes the **raw ABI**, not the user-facing checked methods. The checked layer may
+bind a richer signature even when no raw declaration with a single corresponding signature is available.
 
 | Rust | C-ABI form |
 |---|---|
@@ -88,15 +91,15 @@ Each parameter and the result has one of these shapes, and a function with any o
 | a shared `&'static T` result for an exposed handle or value | a distinct immutable `CPtr<TStaticRef>`; the storage is Rust-owned, never freed by Carrot, and only shared receiver methods are generated for it |
 | `unsafe fn` | the same shape; the shim calls it in an `unsafe` block, and the Carrot declaration needs `unsafe` as every other |
 
-A null pointer where the shim requires a pointer is a panic. **Every panic in a shim function aborts the process**:
-the functions are `extern "C"`, and Rust aborts when a panic reaches that boundary, because unwinding into Carrot is
-undefined. A Rust function that can fail returns `Result`, which is skipped, so a fallible API needs a thin
-non-`Result` function in the crate (or its own `#[no_mangle]` function) to be bound; a first-class mapping of errors is
-a later decision.
+A null pointer where the raw shim requires one is a panic. Rust cannot unwind across an ordinary
+`extern "C"` boundary: an uncaught panic there aborts. A supported synchronous Rust `Result<T, E>`
+does not need to be rewritten as a panic or a sentinel. It becomes a Carrot `Result` retaining the
+success and error payloads; the checked shim extracts the selected branch. A supported `Option<T>`
+likewise preserves its presence or absence. Not every possible payload has a mapping.
 
 ## RI5. Names and the Carrot module
 
-A free function is `<crate>_<module path>_<name>` (`geometry_length`, `geometry_util_clamp`); a method is
+On the **raw** surface, a free function is `<crate>_<module path>_<name>` (`geometry_length`, `geometry_util_clamp`); a method is
 `<crate>_<type in snake case>_<method>` (`geometry_counter_inc`); a handle has `<crate>_<type>_free`, which drops the
 value; `<crate>_string_free` is generated once when a function returns a `String`. The receiver parameter is named
 `this`. A Rust name that is a Carrot keyword gains a trailing underscore. The type and constant names keep the Rust names.
@@ -116,9 +119,16 @@ dynamic inputs are expanded only up to 64 combinations.
 
 The module has a header comment (the crate's name and version and the rustdoc format version, never a path or a
 date), the notes, then the constants, types, layout assertions, and one `c` block, each group in a fixed
-order. All entry points (standalone bindgen, path crates and registry crates) carry upstream rustdoc as
+order, followed by checked functions and implementations where available. The checked layer
+uses ordinary method syntax. An owning handle such as `CubePuzzleOwned` drops Rust storage once;
+a `ScramblerRef` can expose the shared methods of a Rust static but never takes ownership. A
+fieldless enum such as `PuzzleRegistryValue` has nominal checked constructors and methods.
+All entry points (standalone bindgen, path crates and registry crates) carry upstream rustdoc as
 `///` comments on corresponding declarations. Paragraph breaks and Markdown headings are preserved;
-control characters are filtered and at most 48 lines are emitted per declaration.
+control characters are filtered and at most 48 lines are emitted per declaration. Checked owning and reference
+types inherit the underlying Rust type's documentation and source location; a checked enum variant factory
+inherits the individual Rust variant's. Skip notes name crate-relative source files rather than machine-specific
+vendor directories, without mapping out-of-crate spans to a guessed source file.
 `carrot doc` includes the bound modules named in the manifest, not arbitrary build output.
 It imports nothing, so a package uses it as a generated module (RI7): `use geometry.{Vec2, Segment}`.
 
@@ -241,13 +251,13 @@ Tests:
 - Unit tests in `carrot_rustgen` (rustdoc parsing, classification, naming), `carrot_driver` (the option parser,
   version checks, source discovery, native-library parsing), and `carrot_query` (the manifest tables).
 
-## Not in this version
+## Deliberate limits
 
-Generic functions and types, traits and `dyn Trait`, `Result` and `Option` mapping, tuples, callbacks and closures,
-async functions, borrowed return values other than a primitive from a method, Rust crates that depend on other
-crates through `[rust.crates]` rather than their own `Cargo.toml`, and a second Rust version in one program are
-skipped or refused today. The macOS and Windows paths of the build step (the system libraries, `crt-static`) follow the
-Linux design and have not been run.
+Carrot does not expose arbitrary Rust layouts, invent lifetimes for escaping borrows, coerce unknown
+types into trait objects, or export unbounded generic signatures. Rust callbacks/closures and
+unsupported external types may still need a small Rust facade. A crate's own Rust dependencies
+belong in its Cargo manifest; a second Rust compiler version in the same Carrot program is not
+supported. The native host build is distinct from merely resolving registry pins for another host.
 
 ## RI11. Published crates
 
@@ -371,8 +381,7 @@ Serialize operations on each handle and do not access it after `_free`. The
 bridge does not create a runtime, spawn a thread, or wait on a reactor. The
 default `async-runtime = "caller"` works with futures that can be manually
 polled without an executor-specific context. Rust panics built with
-`panic = "abort"` cannot be caught. All generated FFI calls remain `unsafe`
-in Carrot.
+`panic = "abort"` cannot be caught. Calls to this raw future ABI remain `unsafe` in Carrot.
 
 Set `async-runtime = "tokio"` to capture a compatible, active Tokio runtime
 at `_start` and re-enter its context around each poll and destructor. The

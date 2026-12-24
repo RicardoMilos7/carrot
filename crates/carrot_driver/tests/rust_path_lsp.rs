@@ -30,6 +30,7 @@ fn run(root: &Path, release: bool) {
         .current_dir(root)
         .env("CARGO_NET_OFFLINE", "true")
         .env_remove("CARROT_TARGET_DIR")
+        .env_remove("CARROT_CONFIG")
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

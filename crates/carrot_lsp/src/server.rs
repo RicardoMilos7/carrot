@@ -784,6 +784,7 @@ impl Server {
                 Json::obj().with("globPattern", "**/carrot.foreign.lock"),
                 Json::obj().with("globPattern", "**/rust/*/{editor.json,rust.key,bindings.ct}"),
                 Json::obj().with("globPattern", "**/rust-src/*.ct"),
+                Json::obj().with("globPattern", "**/.carrot/config.toml"),
                 Json::obj().with("globPattern", "**/target/carrot/foreign/v1/*/index.json"),
             ]);
             let registration = Json::obj()
