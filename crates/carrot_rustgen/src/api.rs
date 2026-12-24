@@ -1434,11 +1434,17 @@ impl<'a> Builder<'a> {
 
     fn handle_free(&mut self, api: &mut Api, prefix: &str, index: usize) {
         let def = &api.types[index];
-        let symbol = format!("{prefix}_{}_free", snake(&def.name));
-        if !self.names.insert(symbol.clone()) {
-            self.notes.push(format!("`{symbol}` clashes with another name, so `{}` cannot be freed", def.name));
-            return;
+        let base = format!("{prefix}_{}_free", snake(&def.name));
+        let mut symbol = base.clone();
+        let mut i = 1u32;
+        while !self.names.insert(symbol.clone()) {
+            symbol = format!("{base}_{i}");
+            i += 1;
         }
+        if symbol != base {
+            self.notes.push(format!("release Rust `{}` with `{symbol}`; another item is named `{base}`", def.name));
+        }
+        api.checked.drops.insert(def.id, symbol.clone());
         let ty = def.rust_path.clone();
         api.wrappers.push(Wrapper {
             docs: Some(format!("Release the Rust `{}` handle. Do not reuse it afterward.", def.name)),

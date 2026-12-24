@@ -87,6 +87,27 @@ passes a seeded random generator by mutable reference.
 | A fieldless value enum | A checked value such as `PuzzleRegistryValue`; use its generated constructors or lookup methods. |
 | Supported `Option`, `Result`, `Vec`, tuples and fixed arrays | Carrot options, results, lists, tuples and arrays when all their elements have an implemented mapping. No Rust memory layout is assumed. |
 
+A crate doesn't need to expose any functions for you to import its data.
+An exhaustive public Rust `#[repr(C)]` record with supported fields also
+gets an ordinary checked Carrot record, such as `PointValue { x: 42 }`.
+Read or write its fields directly. The checked record is a value; use the
+raw C form only if the original memory address or native layout is important.
+
+**Borrowing versus copying.** A returned `Cow<str>` becomes an owned Carrot
+`String`, regardless of whether Rust borrowed or allocated that particular
+value. Supported borrowed aggregates also return snapshots, not pointers into
+the upstream allocation. If a method takes `&[String]` or a slice of a
+supported cloneable opaque type, pass a Carrot slice (for example
+`names.as_slice()`). The bridge makes temporary contiguous Rust values for
+the call; it does not consume your list or promise zero-copy conversion.
+
+**Handling errors.** An ordinary Rust `Result<T, E>` becomes a Carrot
+`Result` when `T` can be converted. A supported `E` remains typed. When the
+error has no usable Carrot type, the returned error is a `String`: Rust's
+`Display` message, its `Debug` output, or its type name if neither is
+implemented. Use the typed error when your application needs to distinguish
+cases; the fallback text is for diagnostics, not a stable error code.
+
 ## Import your first crates.io package
 
 Create a project with these two files. The key `cpu_count` is the module name

@@ -87,3 +87,8 @@ pub fn opaque_error() -> Result<(), impl Sized> {
     struct Hidden;
     Err(Hidden)
 }
+
+/// Ordinary upstream API, intentionally named like the default private owner's destructor.
+pub fn ticket_free() -> u32 {
+    77
+}

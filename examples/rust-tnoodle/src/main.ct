@@ -3,8 +3,10 @@ use tnoodle.{
     JavaRandom,
     PuzzleRegistryValue,
     SkewbPuzzle,
+    analysis_convert_to_cube_states,
     analysis_statistics_expected_corners_final_position,
     analysis_statistics_minimum_sample_size,
+    analysis_test_scrambles,
 }
 
 fn main() {
@@ -35,6 +37,22 @@ fn main() {
     let mut random = JavaRandom.new(1)
     let wca = skewb.generate_wca_scramble_with_java_random(&mut random)
     assert_eq(wca, "U' B L R' B' R B R' L U' B'".to_string())
+    // Puzzle::generate_random_moves returns a generic record containing the
+    // concrete cube state. Reading its generator consumes the owner once.
+    let mut cube_random = JavaRandom.new(1)
+    let pair = cube.puzzle_generate_random_moves_with_java_random(&mut cube_random)
+    assert(!pair.into_generator().is_empty())
+
+    // Rust borrows the strings and then a slice of the resulting opaque states.
+    // Reusing both lists verifies neither owner was transferred to a native call.
+    let mut moves = List<String>.new()
+    moves.push("R U".to_string())
+    let states = analysis_convert_to_cube_states(moves.as_slice()).unwrap()
+    assert_eq(states.len(), 1)
+    assert(analysis_test_scrambles(states.as_slice()).is_err())
+    assert(analysis_test_scrambles(states.as_slice()).is_err())
+    assert_eq(moves[0].as_str(), "R U")
+
     let positions = analysis_statistics_expected_corners_final_position(80)
     assert_eq(positions.len(), 8)
     for count in positions {

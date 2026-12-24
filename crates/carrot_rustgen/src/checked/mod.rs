@@ -13,6 +13,8 @@ use shape::{Decode, Shape};
 #[derive(Default)]
 pub(crate) struct Checked {
     pub cloneable: BTreeSet<String>,
+    /// Only destinations registered while emitting an actual Box destructor may release a safe owner.
+    pub drops: BTreeMap<u32, String>,
     pub declarations: Vec<String>,
     records: BTreeMap<u32, record::Record>,
     pub rust: Vec<String>,
@@ -25,8 +27,6 @@ pub(crate) struct Checked {
 pub(super) fn document_types(api: &mut Api, krate: &Krate) {
     let source = api.origins.iter().map(|(n, loc)| (n.as_str(), loc)).collect::<HashMap<_, _>>();
     let mut aliases = Vec::new();
-    let prefix = snake(&api.crate_name);
-    let wrappers = api.wrappers.iter().map(|w| w.symbol.as_str()).collect::<HashSet<_>>();
     for def in &api.types {
         let n = &def.name;
         let mut alias = |name| {
@@ -35,7 +35,7 @@ pub(super) fn document_types(api: &mut Api, krate: &Krate) {
             }
         };
         match &def.class {
-            Class::Handle if wrappers.contains(format!("{prefix}_{}_free", snake(n)).as_str()) => {
+            Class::Handle if api.checked.drops.contains_key(&def.id) => {
                 alias(format!("{n}Owned"));
                 alias(format!("{n}Ref"));
             }
@@ -86,10 +86,7 @@ impl Checked {
             match &d.class {
                 Class::Handle => {
                     let n = &d.name;
-                    let free = format!("{p}_{}_free", snake(n));
-                    if !api.wrappers.iter().any(|w| w.symbol == free) {
-                        continue;
-                    }
+                    let Some(free) = self.drops.get(&d.id) else { continue };
                     rust_docs(&mut s, "", d.docs.as_deref());
                     writeln!(s,"struct {n}Owned {{\n    priv ptr: CPtr<{n}>,\n}}\n{n}Owned : Drop {{\n    fn drop(&mut self) {{ unsafe {{ {free}(self.ptr) }} }}\n}}").unwrap();
                     rust_docs(&mut s, "", d.docs.as_deref());
