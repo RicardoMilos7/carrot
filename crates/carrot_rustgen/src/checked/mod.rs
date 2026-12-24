@@ -4,6 +4,7 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+mod input;
 mod shape;
 use shape::{Decode, Shape};
 
@@ -55,6 +56,12 @@ impl Checked {
             }
         }
         s.push_str("c {\n");
+        for d in &api.types {
+            if matches!(d.class, Class::Handle) {
+                writeln!(s, "    priv fn {p}_rv_own_{}(ptr: CPtr<{}>): CPtr<CarrotRustValue>", snake(&d.name), d.name)
+                    .unwrap();
+            }
+        }
         for decl in &self.declarations {
             writeln!(s, "    {decl}").unwrap();
         }
@@ -63,6 +70,12 @@ impl Checked {
             writeln!(s, "{f}").unwrap();
         }
         for (ty, methods) in &self.blocks {
+            if ty.strip_suffix("Ref").is_some_and(|n| {
+                api.types.iter().any(|d| d.name == n && matches!(d.class, Class::Handle))
+                    && !api.static_handles.contains_key(n)
+            }) {
+                continue;
+            }
             writeln!(s, "{ty} {{").unwrap();
             for m in methods {
                 writeln!(s, "{m}").unwrap();
@@ -71,12 +84,19 @@ impl Checked {
         }
         s
     }
-    pub(crate) fn shim(&self, p: &str) -> String {
+    pub(crate) fn shim(&self, api: &Api) -> String {
+        let prefix = snake(&api.crate_name);
+        let p = &prefix;
         if self.rust.is_empty() {
             return String::new();
         }
         let mut s = include_str!("runtime.rs.txt").replace("__PREFIX__", p);
         s.push('\n');
+        for d in &api.types {
+            if matches!(d.class, Class::Handle) {
+                writeln!(s,"#[unsafe(no_mangle)]\nunsafe extern \"C\" fn {p}_rv_own_{}(ptr:*mut {}) -> *mut CarrotRustValue {{assert!(!ptr.is_null()); CarrotRustValue::Owned(unsafe {{ Box::from_raw(ptr) }}).boxed() }}",snake(&d.name),d.rust_path).unwrap();
+            }
+        }
         s.push_str(&self.rust.join("\n"));
         s
     }
@@ -247,7 +267,10 @@ impl Builder<'_> {
         for (i, (name, t)) in func.inputs.iter().enumerate() {
             let name = if name == "self" { "this".into() } else { format!("arg_{i}_{}", param_name(name, i, &[])) };
             let t = self.recognized_handle(&substitute_self(t, self_ty));
-            let Some(a) = self.checked_arg(&t, api, ids, &name) else { return false };
+            let Some(a) = self.checked_arg(&t, api, ids, &name).or_else(|| self.composite_arg(&t, api, ids, &name))
+            else {
+                return false;
+            };
             args.push((a, name));
         }
         let t = func

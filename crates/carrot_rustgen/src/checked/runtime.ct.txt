@@ -22,3 +22,11 @@ priv unsafe fn carrot_rust_text_ptr(value: str): CPtr<u8> {
     let bytes = value.as_bytes()
     if bytes.len() == 0 { CPtr<u8>.null() } else { &bytes[0] as CPtr<u8> }
 }
+c {
+    priv fn __PREFIX___rv_make_bits(bits: u64): CPtr<CarrotRustValue>
+    priv fn __PREFIX___rv_make_real(real: f64): CPtr<CarrotRustValue>
+    priv fn __PREFIX___rv_make_text(data: CPtr<u8>, len: usize): CPtr<CarrotRustValue>
+    priv fn __PREFIX___rv_make_seq(n: usize): CPtr<CarrotRustValue>
+    priv fn __PREFIX___rv_push(parent: CPtr<CarrotRustValue>, owned_child: CPtr<CarrotRustValue>)
+    priv fn __PREFIX___rv_arm(tag: u8, owned_child: CPtr<CarrotRustValue>): CPtr<CarrotRustValue>
+}

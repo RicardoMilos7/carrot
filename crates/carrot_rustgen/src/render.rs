@@ -225,7 +225,7 @@ pub fn shim_source(api: &Api) -> String {
     while out.ends_with("\n\n") {
         out.pop();
     }
-    out.push_str(&api.checked.shim(&crate::api::snake(&api.crate_name)));
+    out.push_str(&api.checked.shim(api));
     out
 }
 

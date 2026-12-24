@@ -61,3 +61,41 @@ unsafe extern "C" fn __PREFIX___rv_take(v: *mut CarrotRustValue) -> *mut () {
 unsafe extern "C" fn __PREFIX___rv_static(v: *const CarrotRustValue) -> *const () {
     match unsafe { &*v } { CarrotRustValue::Static(p) => *p, _ => unreachable!("invalid Rust static borrow") }
 }
+
+// Input trees obey the same ownership rule: every push adopts precisely one boxed
+// child and the generated wrapper retains the root until its function returns.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_make_bits(bits: u64) -> *mut CarrotRustValue { CarrotRustValue::Bits(bits).boxed() }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_make_real(real: f64) -> *mut CarrotRustValue { CarrotRustValue::Real(real).boxed() }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_make_text(p: *const u8, len: usize) -> *mut CarrotRustValue {
+    let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(p, len) } };
+    CarrotRustValue::Text(std::str::from_utf8(bytes).expect("invalid UTF-8").into()).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_make_seq(n: usize) -> *mut CarrotRustValue {
+    CarrotRustValue::Seq(Vec::with_capacity(n)).boxed()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_push(parent: *mut CarrotRustValue, owned_child: *mut CarrotRustValue) {
+    match unsafe { &mut *parent } {
+        CarrotRustValue::Seq(s) => s.push(*unsafe { Box::from_raw(owned_child) }),
+        _ => unreachable!("invalid Rust sequence"),
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __PREFIX___rv_arm(tag: u8, owned_child: *mut CarrotRustValue) -> *mut CarrotRustValue {
+    let child = if owned_child.is_null() { Box::new(CarrotRustValue::Unit) } else { unsafe { Box::from_raw(owned_child) } };
+    CarrotRustValue::Arm(tag != 0, child).boxed()
+}
+impl CarrotRustValue {
+    fn bits(&self) -> u64 { match self { Self::Bits(n) => *n, _ => unreachable!("invalid numeric parameter") } }
+    fn real(&self) -> f64 { match self { Self::Real(n) => *n, _ => unreachable!("invalid float parameter") } }
+    fn text(&mut self) -> &mut String { match self { Self::Text(s) => s, _ => unreachable!("invalid text parameter") } }
+    fn sequence(&mut self) -> &mut [Self] { match self { Self::Seq(s) => s.as_mut_slice(), _ => unreachable!("invalid sequence parameter") } }
+    fn arm(&mut self) -> (bool, &mut Self) { match self { Self::Arm(t, v) => (*t, v), _ => unreachable!("invalid tagged parameter") } }
+    fn consume<T: 'static>(&mut self) -> T {
+        match std::mem::replace(self, Self::Unit) { Self::Owned(b) => *b.downcast().expect("invalid owned Rust parameter"), _ => unreachable!("invalid owned Rust parameter") }
+    }
+}

@@ -88,7 +88,7 @@ impl Shape {
     }
 
     pub fn decode(&self, cx: &mut Decode, value: &str, prefix: &str) -> String {
-        let v = cx.local("node", &format!("{value}"));
+        let v = cx.local("node", value);
         let child = |i: &str| format!("{prefix}_rv_child({v}, {i})");
         match self {
             Self::Borrow(e) => e.decode(cx, &v, prefix),
