@@ -280,6 +280,14 @@ A published crate can opt into a finite set of additional Rust bindings:
 example = { version = "=1.2.3", instantiate = ["sum_i32 = math::sum::<i32>", "type IntBox = Boxed::<i32> { new, get }"], async = ["lookup = query::lookup", "next_count = next::<u32>"] }
 ```
 
+Local crates accept the same `instantiate` list, for example:
+
+```toml
+[rust.crates]
+example = { path = "../example", instantiate = ["type IntBox = Boxed::<i32> { new, get }"] }
+```
+
+Changing these requests invalidates the path binding and its shim on the next trusted build.
 With `instantiate`, a free function's type and integer const arguments appear
 in Rust declaration order. The generator substitutes types into the ABI
 signature; the pinned Rust compiler checks the actual call, including trait

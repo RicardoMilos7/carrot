@@ -226,10 +226,20 @@ pub(crate) fn generate(
     json: &str,
     shim_dir: &Path,
 ) -> Result<carrot_rustgen::Output, String> {
+    generate_instantiated(info, toolchain, json, shim_dir, &[])
+}
+
+pub(crate) fn generate_instantiated(
+    info: &CrateInfo,
+    toolchain: &str,
+    json: &str,
+    shim_dir: &Path,
+    instances: &[carrot_rustgen::Instantiation],
+) -> Result<carrot_rustgen::Output, String> {
     let dependency_path = relative_path(shim_dir, &info.dir);
     let options =
         carrot_rustgen::Options { dependency_path, package: info.package.clone(), toolchain: toolchain.to_string() };
-    carrot_rustgen::generate(json, &options)
+    carrot_rustgen::generate_instantiated(json, &options, instances)
 }
 
 /// Writes the shim crate's files into `shim_dir`, replacing the three generated ones and leaving its `target/`.

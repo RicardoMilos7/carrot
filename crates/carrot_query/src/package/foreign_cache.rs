@@ -30,6 +30,8 @@ pub struct Snapshot {
 pub struct Metadata {
     pub modules: BTreeMap<String, BTreeMap<String, Origin>>,
     pub aliases: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Exact path-binding inputs, including not-yet-produced artifacts and custom target directories.
+    pub rust_inputs: BTreeSet<PathBuf>,
     /// A source-locked package checkout may cache generated artifacts but may not change its foreign lock.
     pub immutable: BTreeSet<PathBuf>,
     pub issues: Vec<Issue>,
@@ -61,6 +63,11 @@ pub struct Origin {
 }
 
 impl Origin {
+    /// An upstream location in the manifest-declared crate. Keep the path lexical and bounded at lookup.
+    pub(super) fn path_crate(base: &Path, file: PathBuf, sha256: &str, line: u32, column: u32) -> Self {
+        Self { base: base.to_path_buf(), file, sha256: sha256.to_owned(), line, column }
+    }
+
     /// Returns the staged path and byte position, verified against the source map's UTF-16 line/column and digest.
     pub fn location(&self) -> Option<(PathBuf, String, u32)> {
         let data = checked_file(&self.base, &self.file, &self.sha256, FILE_LIMIT).ok()?;
@@ -241,15 +248,15 @@ fn origin(base: &Path, cache: &Path, alias: &str, info: &Json) -> Option<(String
     Some((item.to_string(), Origin { base: base.to_path_buf(), file, sha256: sha256.to_string(), line, column }))
 }
 
-fn matches_digest(value: &Json, data: &[u8]) -> bool {
+pub(super) fn matches_digest(value: &Json, data: &[u8]) -> bool {
     value.as_str().is_some_and(|expected| valid_digest(expected) && expected == carrot_sha256::hex(data))
 }
 
-fn valid_digest(digest: &str) -> bool {
+pub(super) fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn checked_file(base: &Path, file: &Path, sha256: &str, limit: usize) -> Result<Vec<u8>, ()> {
+pub(super) fn checked_file(base: &Path, file: &Path, sha256: &str, limit: usize) -> Result<Vec<u8>, ()> {
     if !valid_digest(sha256) {
         return Err(());
     }
@@ -267,7 +274,7 @@ fn in_module(alias: &str, value: &Json) -> Option<PathBuf> {
 }
 
 /// Reject paths that mean different things on Windows/Unix, rather than normalizing traversal.
-fn relative(path: &str) -> Option<PathBuf> {
+pub(super) fn relative(path: &str) -> Option<PathBuf> {
     let mut result = PathBuf::new();
     for name in path.split('/') {
         if name.is_empty()
@@ -282,7 +289,7 @@ fn relative(path: &str) -> Option<PathBuf> {
     Some(result)
 }
 
-fn bounded_read(base: &Path, file: &Path, limit: usize) -> Result<Vec<u8>, ()> {
+pub(super) fn bounded_read(base: &Path, file: &Path, limit: usize) -> Result<Vec<u8>, ()> {
     // All callers supply a normalized relative path. Refuse symlinks, special files, and paths outside this cache.
     let mut resolved = base.to_path_buf();
     for part in file.components() {

@@ -100,7 +100,10 @@ impl ForeignProbe {
             paths.push(project.join(LOCK));
             paths.push(foreign_cache::index_path(project, target));
         }
+        paths.extend(foreign.rust_inputs.iter().cloned());
         paths.extend(foreign.modules.keys().map(PathBuf::from));
+        paths.sort();
+        paths.dedup();
         let inputs = paths
             .into_iter()
             .map(|path| {
@@ -204,7 +207,8 @@ impl Package {
         // Read before the graph is: a lockfile replaced in between then differs from these pins, and its change
         // notification loads the package again.
         let lock = read_lock(root)?;
-        let workspace = package::load_for_tests_with_texts_and_features(root, texts, request)?;
+        let mut workspace = package::load_for_tests_with_texts_and_features(root, texts, request)?;
+        package::rust_cache::attach(&mut workspace);
         let mut overrides: HashMap<PathBuf, String> = HashMap::new();
         for p in &workspace.packages {
             for m in &p.modules {

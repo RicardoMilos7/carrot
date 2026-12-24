@@ -782,6 +782,8 @@ impl Server {
                 Json::obj().with("globPattern", "**/carrot.toml"),
                 Json::obj().with("globPattern", "**/carrot.lock"),
                 Json::obj().with("globPattern", "**/carrot.foreign.lock"),
+                Json::obj().with("globPattern", "**/rust/*/{editor.json,rust.key,bindings.ct}"),
+                Json::obj().with("globPattern", "**/rust-src/*.ct"),
                 Json::obj().with("globPattern", "**/target/carrot/foreign/v1/*/index.json"),
             ]);
             let registration = Json::obj()
@@ -941,6 +943,11 @@ impl Server {
             return self.packages.iter().position(|p| p.has_file(path));
         }
         let file = Path::new(path);
+        // A verified generated source can be outside the package (custom target directory).
+        if let Some(i) = self.packages.iter().position(|p| p.foreign.modules.contains_key(path)) {
+            self.touch_package(i);
+            return Some(i);
+        }
         let root = project::root_of(file);
         if let Some(i) = self.packages.iter().position(|p| p.root == root) {
             if self.packages[i].has_file(path) {
@@ -1120,6 +1127,17 @@ impl Server {
             let kind = change.get("type").as_u32().unwrap_or(2);
             let key = project::path_key(&path);
             let name = path.file_name().and_then(|n| n.to_str());
+            // Only exact inputs of declared path dependencies can trigger this fast path, never arbitrary Rust files.
+            let mut rust_artifact = false;
+            for p in &self.packages {
+                if p.foreign.rust_inputs.iter().any(|file| carrot_query::package::source_path_text(file) == key) {
+                    reload.insert(p.root.clone());
+                    rust_artifact = true;
+                }
+            }
+            if rust_artifact && name != Some(lockfile::FILE_NAME) {
+                continue;
+            }
             let artifact = foreign_cache::project_for_artifact(&path);
             let is_manifest = name == Some("carrot.toml") && artifact.is_none();
             let project_lock = name == Some(foreign_cache::LOCK) && artifact.is_none();
