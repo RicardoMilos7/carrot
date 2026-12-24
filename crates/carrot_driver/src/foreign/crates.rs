@@ -19,6 +19,8 @@ use std::fs;
 use std::path::{Component, Path};
 
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
+// Match the shared editor protocol; 256 is the package-count limit, not a symbol-count limit.
+const MAX_ORIGINS: usize = 8192;
 // Leave space below the 260 UTF-16-unit Win32 path limit for vendor crate
 // names, Rust/Cargo output names and their trailing NUL.
 const WINDOWS_CARGO_WORK_LIMIT: usize = 160;
@@ -403,16 +405,20 @@ fn write_origins(
                 .with("column", span.column),
         )
     };
-    let origins = origins.iter().filter_map(|(name, span)| source_file(name, span)).take(256).collect();
+    let origins =
+        origins.iter().filter_map(|(name, span)| source_file(name, span)).take(MAX_ORIGINS + 1).collect::<Vec<_>>();
+    if origins.len() > MAX_ORIGINS {
+        return Err("Rust binding source map exceeds 8192 declarations".into());
+    }
     write_if_changed(output, &Json::Arr(origins).to_text())
 }
 
 fn load_origins(path: &Path, root: &Path) -> Vec<Origin> {
-    let Ok(data) = read_string(path, 512 * 1024) else { return Vec::new() };
+    let Ok(data) = read_string(path, 4 * 1024 * 1024) else { return Vec::new() };
     let Ok(data) = Json::parse(&data) else { return Vec::new() };
     data.as_array()
         .iter()
-        .take(256)
+        .take(MAX_ORIGINS)
         .filter_map(|row| {
             let item = row.get("item").as_str()?.to_string();
             let relative = Path::new(row.get("file").as_str()?);
@@ -442,6 +448,26 @@ mod tests {
         assert!(!fits_windows_cargo(Path::new(&"🌱".repeat(80)), &normal));
         let near_limit = BTreeSet::from([format!("{}-1.0.0", "very-large-crate-name".repeat(6))]);
         assert!(!fits_windows_cargo(Path::new(&"p".repeat(140)), &near_limit));
+    }
+
+    #[test]
+    fn large_rust_crates_keep_source_locations_after_the_first_256_items() {
+        let scratch = TempDir::new().unwrap();
+        fs::create_dir(scratch.path.join("src")).unwrap();
+        fs::write(scratch.path.join("src/lib.rs"), "pub fn example() {}\n").unwrap();
+        let index = scratch.path.join("origins.json");
+        let spans = (0..640)
+            .map(|i| {
+                (
+                    format!("Counter.method_{i}"),
+                    carrot_rustgen::rustdoc::SourceLocation { file: "src/lib.rs".into(), line: 1, column: 8 },
+                )
+            })
+            .collect::<Vec<_>>();
+        write_origins(&index, &scratch.path, &spans).unwrap();
+        let origins = load_origins(&index, &scratch.path);
+        assert_eq!(origins.len(), spans.len());
+        assert_eq!(origins.last().unwrap().item, "Counter.method_639");
     }
 
     #[test]

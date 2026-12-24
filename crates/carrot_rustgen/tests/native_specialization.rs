@@ -611,6 +611,10 @@ fn dynamic_arguments_use_only_concrete_implementors_of_the_exact_trait() {
         impl other::Counter for Wrong {}
         pub fn tick() -> Tick { Tick(5) }
         pub fn step(c: &mut dyn Counter) -> i32 { c.next() }
+        pub struct Runner;
+        static RUNNER: Runner = Runner;
+        pub fn runner() -> &'static Runner { &RUNNER }
+        impl Runner { pub fn step(&self, c: &mut dyn Counter) -> i32 { c.next() } }
         pub fn retain(_c: &'static mut dyn Counter) {}
     "#,
     );
@@ -619,6 +623,11 @@ fn dynamic_arguments_use_only_concrete_implementors_of_the_exact_trait() {
     assert!(output.module.contains("fn fixture_step_with_tock(c: CPtr<Tock>): i32"));
     assert!(!output.module.contains("fn fixture_step_with_wrong"));
     assert!(!output.module.contains("fn fixture_retain_with_tick"));
+    assert!(
+        output
+            .module
+            .contains("fn fixture_runner_static_step_with_tick(this: CPtr<RunnerStaticRef>, c: CPtr<Tick>): i32")
+    );
     assert_ok(compile(
         &temp.0,
         &output,

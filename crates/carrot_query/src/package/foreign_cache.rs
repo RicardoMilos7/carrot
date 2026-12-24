@@ -198,12 +198,14 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
         }
     }
     let mut budget = SOURCE_BUDGET;
+    let mut origin_budget = SOURCE_BUDGET;
     for alias in requested.keys().copied() {
         let Some(entry) = entries.get(alias) else {
             snapshot.issues.push(report(alias, "no verified binding module"));
             continue;
         };
-        let Some(binding) = read_binding(dir, &cache_dir, alias, entry, budget.min(FILE_LIMIT)) else {
+        let Some(binding) = read_binding(dir, &cache_dir, alias, entry, budget.min(FILE_LIMIT), &mut origin_budget)
+        else {
             snapshot.issues.push(report(alias, "no verified binding module"));
             continue;
         };
@@ -225,7 +227,14 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
     snapshot
 }
 
-fn read_binding(base: &Path, cache: &Path, alias: &str, entry: &Json, max_len: usize) -> Option<Binding> {
+fn read_binding(
+    base: &Path,
+    cache: &Path,
+    alias: &str,
+    entry: &Json,
+    max_len: usize,
+    origin_budget: &mut usize,
+) -> Option<Binding> {
     let file = cache.join(in_module(alias, entry.get("file"))?);
     if file.extension()?.to_str()? != "ct" {
         return None;
@@ -234,7 +243,23 @@ fn read_binding(base: &Path, cache: &Path, alias: &str, entry: &Json, max_len: u
     let data = checked_file(base, &file, entry.get("sha256").as_str()?, max_len).ok()?;
     let source = String::from_utf8(data).ok()?;
     let mut origins = BTreeMap::new();
-    for info in entry.get("origins").as_array() {
+    let external = (|| {
+        let pointer = entry.get("origin_map");
+        let path = cache.join(in_module(alias, pointer.get("file"))?);
+        if path.extension()?.to_str()? != "json" {
+            return None;
+        }
+        let bytes =
+            checked_file(base, &path, pointer.get("sha256").as_str()?, (*origin_budget).min(FILE_LIMIT)).ok()?;
+        *origin_budget -= bytes.len();
+        Json::parse_strict(std::str::from_utf8(&bytes).ok()?).ok()
+    })();
+    let rows = if entry.get("origin_map").is_null() {
+        entry.get("origins").as_array()
+    } else {
+        external.as_ref().map(Json::as_array).unwrap_or_default()
+    };
+    for info in rows.iter().take(8192) {
         if let Some((item, origin)) = origin(base, cache, alias, info) {
             origins.entry(item).or_insert(origin);
         }

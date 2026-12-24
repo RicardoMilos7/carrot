@@ -63,6 +63,12 @@ impl Builder<'_> {
         }
         for (variant, export) in variants {
             self.function_at(api, item, &variant, &export, label, self_ty, rust_path, ids);
+            // Static receiver projection must see this concrete export, not just its unspecialized base name.
+            if self_ty.is_some()
+                && matches!(variant.inputs.first(),Some((name,Ty::Ref{mutable:false,inner})) if name=="self" && matches!(inner.as_ref(),Ty::Generic(g) if g=="Self"))
+            {
+                self.shared_receivers.insert(export);
+            }
         }
         true
     }

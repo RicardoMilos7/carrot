@@ -627,7 +627,24 @@ fn stage_project(
         }
         if !prepared.origins.is_empty() {
             let origins = encode_origins(prepared.origins, &target_cache, &dep.alias).map_err(prefix)?;
-            module.set("origins", Json::Arr(origins));
+            let origins = Json::Arr(origins);
+            let text = origins.to_text();
+            if text.len() <= 64 * 1024 {
+                module.set("origins", origins);
+            } else {
+                // A large crate can have thousands of method locations. Keep the workspace index compact;
+                // definition metadata has its own verified, immutable, bounded file in the alias directory.
+                if text.len() > SOURCE_LIMIT {
+                    return Err(prefix("upstream binding source map exceeds 4 MiB".into()));
+                }
+                let hash = digest(text.as_bytes());
+                let name = format!("origins-{hash}.json");
+                atomic_write(&artifacts_cache.join(&name), text.as_bytes())?;
+                module.set(
+                    "origin_map",
+                    Json::obj().with("file", format!("{}/{config}/{name}", dep.alias)).with("sha256", hash),
+                );
+            }
         }
         if let Some(browser) = prepared.browser {
             let (relative, bytes) = local_file(&browser, &target_cache, &dep.alias).map_err(prefix)?;
@@ -1329,6 +1346,38 @@ mod tests {
         assert_eq!(fs::read(index).unwrap(), before_index);
         assert_eq!(fs::read(lock).unwrap(), before_lock);
         assert_eq!(fs::read(ordinary_path).unwrap(), b"another command changed the native lock");
+    }
+
+    #[test]
+    fn large_member_maps_are_content_addressed_and_optional_for_module_loading() {
+        let (p, manifest) = project("[foreign.npm]\nthing = \"1\"");
+        prepare_with(&p.path, &manifest, LINUX, MODE, |dep, cx| {
+            let mut got = mock(dep, cx)?;
+            let path = cx.cache.join("source.d.ts");
+            fs::write(&path, "export class Counter {}\n").unwrap();
+            for n in 0..640 {
+                got.origins.push(Origin {
+                    item: format!("Counter.method_{n}"),
+                    path: path.clone(),
+                    line: 1,
+                    column: 14,
+                });
+            }
+            Ok(got)
+        })
+        .unwrap();
+        let index = foreign_cache::index_path(&p.path, LINUX);
+        let doc = Json::parse_strict(&fs::read_to_string(&index).unwrap()).unwrap();
+        let entry = &doc.get("modules").as_array()[0];
+        let map = entry.at(&["origin_map", "file"]).as_str().expect("large map is external");
+        let snapshot = foreign_cache::load(&p.path, &manifest, LINUX);
+        assert_eq!(snapshot.bindings[0].origins.len(), 640);
+        assert!(snapshot.bindings[0].origins["Counter.method_639"].location().is_some());
+        // A modified map is ignored; the independent module checksum still verifies.
+        fs::write(index.parent().unwrap().join(map), "[]").unwrap();
+        let snapshot = foreign_cache::load(&p.path, &manifest, LINUX);
+        assert_eq!(snapshot.bindings.len(), 1);
+        assert!(snapshot.bindings[0].origins.is_empty());
     }
 
     #[test]
