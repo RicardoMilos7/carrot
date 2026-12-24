@@ -72,6 +72,23 @@ CASES = {
         "semver", "1.0.27", "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2",
         "semver typed native PASS", "req.matches(", "matches", ("VersionOwned", "bool"),
         "satisfies the version requirement", ("VersionReqOwned.matches", "src/lib.rs")),
+    "pattern": Case(
+        "regex-lite", "0.1.9", "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973",
+        "regex-lite: 7", "re.find_then_as_str(", "find_then_as_str", ("str", "Option<String>"),
+        "in a single loan scope", ("RegexOwned.find_then_as_str", "src/string.rs")),
+    "bytes": Case(
+        "bytes", "1.12.2", "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c",
+        "bytes: 0:255", "buffer.put_u32(", "put_u32", ("u32",),
+        "big-endian byte order", ("BytesMutOwned.put_u32", "src/buf/buf_mut.rs")),
+    "chrono": Case(
+        "chrono", "0.4.42", "145052bdd345b87320e369255277e3fb5152762ad123a901ef5c262dd38fe8d2",
+        "chrono: 2024-3-1", "NaiveDate.from_ymd_opt(", "from_ymd_opt", ("i32", "Option<NaiveDateOwned>"),
+        "The specified calendar day does not exist", ("NaiveDate.from_ymd_opt", "src/naive/date/mod.rs"),
+        options=('default-features=false', 'features=["std"]')),
+    "time": Case(
+        "time", "0.3.44", "91e7d9e3bb61134e77bde20dd4825b97c010155709965fedf0f49bb138e52a9d",
+        "time: 2024-1", "Date.from_calendar_date(", "from_calendar_date", ("MonthValue", "Result<DateOwned, ComponentRangeOwned>"),
+        "Attempt to create a", ("Date.from_calendar_date", "src/date.rs")),
 }
 
 

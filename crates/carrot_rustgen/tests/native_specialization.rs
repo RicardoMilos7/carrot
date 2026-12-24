@@ -1231,3 +1231,52 @@ fn specialized_enum_constructors_preserve_payload_types_and_same_named_receiver_
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
 }
+
+#[test]
+fn infer_integer_range_bounds_with_exclusive_and_inclusive_endpoints() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        use std::ops::{Bound, Range, RangeBounds};
+        /// Count an integer interval without copying the Rust range layout.
+        pub fn count(value: impl RangeBounds<u32>) -> u32 {
+            let start = match value.start_bound() { Bound::Included(n) => *n, _ => 0 };
+            match value.end_bound() { Bound::Included(n) => *n - start + 1,
+                Bound::Excluded(n) => *n - start, Bound::Unbounded => 0 }
+        }
+        pub fn explicit_range(value: Range<u32>) -> u32 { value.end - value.start }
+        pub struct Counter;
+        impl Counter {
+            pub fn new() -> Self { Self }
+            pub fn interval<R: RangeBounds<u32>>(&self, range: R) -> u32 { count(range) }
+        }
+        pub fn ambiguous<R: RangeBounds<u32> + Copy>(_: R) {}
+        "#,
+    );
+    let shim = generated(&json, &[]).unwrap();
+    for sig in [
+        "fn count(value: Range<u32>): u32",
+        "fn count_inclusive(value: RangeInclusive<u32>): u32",
+        "fn explicit_range(value: Range<u32>): u32",
+        "fn interval(&self, range: Range<u32>): u32",
+        "fn interval_inclusive(&self, range: RangeInclusive<u32>): u32",
+    ] {
+        assert!(shim.module.contains(sig), "{sig}: {}", shim.module);
+    }
+    assert!(!shim.module.contains("fixture_ambiguous("));
+    assert_ok(compile(
+        &temp.0,
+        &shim,
+        r#"
+        assert_eq!(fixture_count(3, 5), 2);
+        assert_eq!(fixture_count_inclusive(3, 5), 3);
+        assert_eq!(fixture_explicit_range(3, 5), 2);
+        let object = fixture_counter_new();
+        assert_eq!(fixture_counter_interval(object, 4, 8), 4);
+        assert_eq!(fixture_counter_interval_inclusive(object, 4, 8), 5);
+        fixture_counter_free(object);
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}

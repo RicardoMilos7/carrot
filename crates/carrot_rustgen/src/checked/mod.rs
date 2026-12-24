@@ -218,6 +218,8 @@ impl Builder<'_> {
         }
         match path.as_str() {
             "String" | "::std::string::String" => Some("String"),
+            "::core::ops::Range" => Some("Range"),
+            "::core::ops::RangeInclusive" => Some("RangeInclusive"),
             _ => None,
         }
     }
@@ -303,6 +305,20 @@ impl Builder<'_> {
             a.abi.insert(0, (format!("{n}_present"), "u8".into(), "u8".into()));
             a.rs_call = format!("if {n}_present != 0 {{ Some({}) }} else {{ None }}", a.rs_call);
             a.decl = format!("{n}: Option<{innerty}>");
+            return Some(a);
+        }
+        if let Some((scalar, inclusive)) = self.range_input(ty) {
+            let ty = if inclusive { "RangeInclusive" } else { "Range" };
+            let mut a = arg(
+                n,
+                &format!("{ty}<{scalar}>"),
+                scalar,
+                scalar,
+                format!("{n}.start"),
+                format!("{n}..{}{n}_end", if inclusive { "=" } else { "" }),
+            );
+            a.abi.push((format!("{n}_end"), scalar.into(), scalar.into()));
+            a.ct_call.push(format!("{n}.end"));
             return Some(a);
         }
         match ty {

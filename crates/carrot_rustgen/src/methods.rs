@@ -353,7 +353,7 @@ impl<'a> Builder<'a> {
                 variadic: false,
                 generic: false,
                 params: vec![],
-                as_ref_inputs: vec![],
+                known_input_bounds: vec![],
                 is_async: false,
                 is_unsafe: false,
                 abi_c: false,

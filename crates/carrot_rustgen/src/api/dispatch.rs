@@ -7,25 +7,44 @@ use std::collections::HashMap;
 const MAX_ALTERNATIVES: usize = 64;
 
 impl Builder<'_> {
-    /// A generic AsRef<[u8]> or AsRef<str> input can use the standard library's
-    /// known borrowed slice/string implementor. Every such parameter must occur
-    /// directly in the argument list, never embedded in an opaque generic type
-    /// or the returned shape. Let Rust infer the monomorphization from the call.
-    pub(super) fn as_ref_specialization(&self, func: &Func) -> Option<Func> {
-        use crate::rustdoc::GenericParam;
+    /// Each known, sole input bound chooses an implementor guaranteed by Rust's
+    /// standard library. The inclusive alternative, if requested, is a separate
+    /// checked method. Never guess a third-party trait, combined bounds or an
+    /// output which still depends on the generic argument.
+    pub(super) fn known_input_specialization(&self, func: &Func, inclusive: bool) -> Option<Func> {
+        use crate::rustdoc::{GenericParam, is_range_integer};
 
-        if func.as_ref_inputs.is_empty() || func.as_ref_inputs.len() != func.params.len() {
+        if func.known_input_bounds.is_empty() || func.known_input_bounds.len() != func.params.len() {
             return None;
         }
         let mut concrete = func.clone();
         let mut substitutions = HashMap::new();
-        for (name, id, ty) in &func.as_ref_inputs {
-            if self.krate.external_traits.get(id).map(String::as_str) != Some("core::convert::AsRef")
-                || !func.params.iter().any(|p| matches!(p, GenericParam::Type(n) if n == name))
-            {
+        let mut has_range = false;
+        for (name, id, ty) in &func.known_input_bounds {
+            if !func.params.iter().any(|p| matches!(p, GenericParam::Type(n) if n == name)) {
                 return None;
             }
-            substitutions.insert(name.as_str(), Ty::Ref { mutable: false, inner: Box::new(ty.clone()) });
+            let replacement = match (self.krate.external_traits.get(id).map(String::as_str), ty) {
+                (Some("core::convert::AsRef"), Ty::Prim(s)) if s == "str" => {
+                    Ty::Ref { mutable: false, inner: Box::new(ty.clone()) }
+                }
+                (Some("core::convert::AsRef"), Ty::Slice(e)) if matches!(&**e, Ty::Prim(s) if s == "u8") => {
+                    Ty::Ref { mutable: false, inner: Box::new(ty.clone()) }
+                }
+                (Some("core::ops::range::RangeBounds"), Ty::Prim(s)) if is_range_integer(s) => {
+                    has_range = true;
+                    Ty::Path {
+                        path: if inclusive { "::core::ops::RangeInclusive" } else { "::core::ops::Range" }.into(),
+                        id: None,
+                        args: vec![ty.clone()],
+                    }
+                }
+                _ => return None,
+            };
+            substitutions.insert(name.as_str(), replacement);
+        }
+        if inclusive && !has_range {
+            return None;
         }
         fn mentions(ty: &Ty, params: &HashMap<&str, Ty>) -> bool {
             match ty {
@@ -53,8 +72,22 @@ impl Builder<'_> {
             return None;
         }
         concrete.generic = false;
-        concrete.as_ref_inputs.clear();
+        concrete.known_input_bounds.clear();
         Some(concrete)
+    }
+
+    /// Integer ranges are transported as endpoint scalars, never Rust storage.
+    pub(super) fn range_input<'b>(&self, ty: &'b Ty) -> Option<(&'b str, bool)> {
+        let Ty::Path { args, .. } = ty else { return None };
+        let [Ty::Prim(s)] = args.as_slice() else { return None };
+        if !crate::rustdoc::is_range_integer(s) {
+            return None;
+        }
+        match self.standard_shape(ty)? {
+            "Range" => Some((s, false)),
+            "RangeInclusive" => Some((s, true)),
+            _ => None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

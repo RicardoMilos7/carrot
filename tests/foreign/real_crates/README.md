@@ -16,8 +16,12 @@ Unicode scalar arguments.
 | serde_json | 1.0.145 | `serde_json typed native PASS` |
 | uuid | 1.18.1 | `uuid typed native PASS` |
 | semver | 1.0.27 | `semver typed native PASS` |
+| regex-lite | 0.1.9 | `regex-lite: 7` |
+| bytes | 1.12.2 | `bytes: 0:255` |
+| chrono (std) | 0.4.42 | `chrono: 2024-3-1` |
+| time | 0.3.44 | `time: 2024-1` |
 
-The first four outputs were independently generated using the same public
+The first four and last four outputs were independently generated using the same public
 versions with Rust 1.100.0. Each Carrot program also checks error cases and
 additional invariants. serde_json exercises type aliases, typed generic serde entry points,
 nested Unicode, object maps and transferred values; UUID tests variant tags, fixed-array fields,
@@ -47,3 +51,13 @@ The ordinary fetch is still metadata/archive-only. Explicit add is the trust
 boundary for these crates: Cargo rustdoc may execute build scripts and
 procedural macros during generation. The app itself executes only after the
 explicit native run.
+
+
+The regex test exercises explicit borrowed observer chains such as
+`re.find_then_as_str(haystack)` and
+`captures.captures_then_get_then_as_str(haystack, index)`. These call only the named
+upstream operations within one Rust lifetime scope, flatten absent Option values,
+and return owned strings without transferring a Match or Captures reference.
+The bytes test exercises Buf/BufMut trait methods, endianness and insufficient
+data errors. Chrono and time cover leap-year validity, weekday calculations,
+and date arithmetic.

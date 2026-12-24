@@ -1723,10 +1723,24 @@ impl<'a> Builder<'a> {
             this.skipped(item, &format!("the function `{label}`"), &why);
         };
         if func.generic {
-            if let Some(concrete) = self.as_ref_specialization(func) {
-                // Inference is from the concrete borrowed arguments in this Rust call,
-                // not an arbitrary source fragment or a guessed trait implementation.
+            if let Some(concrete) = self.known_input_specialization(func, false) {
                 self.function_at(api, item, &concrete, symbol, label, self_ty, rust_path, by_id);
+                // Do not steal a genuine public function or method's spelling.
+                let inclusive = item.name.as_ref().map(|n| format!("{n}_inclusive"));
+                if !self.krate.items.values().any(|i| i.name.is_some() && i.name == inclusive)
+                    && let Some(variant) = self.known_input_specialization(func, true)
+                {
+                    self.function_at(
+                        api,
+                        item,
+                        &variant,
+                        &format!("{symbol}_inclusive"),
+                        label,
+                        self_ty,
+                        rust_path,
+                        by_id,
+                    );
+                }
                 return;
             }
             return skip(self, "it is generic, and C has no generics".into());
@@ -1844,6 +1858,14 @@ impl<'a> Builder<'a> {
             by_id.get(id).map(|&i| &api.types[i])
         };
         let unsupported = |ty: &Ty| format!("has type `{}`, which has no C form", ty.describe());
+        if let Some((scalar, inclusive)) = self.range_input(ty) {
+            let end = unique_name(&format!("{name}_end"), &out.names);
+            out.names.push(end.clone());
+            out.param(name, scalar, scalar);
+            out.param(&end, scalar, scalar);
+            out.args.push(format!("{name}..{}{end}", if inclusive { "=" } else { "" }));
+            return Ok(());
+        }
         match ty {
             Ty::Prim(p) if p == "bool" => {
                 out.param(name, "u8", "u8");

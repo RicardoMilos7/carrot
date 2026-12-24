@@ -144,8 +144,8 @@ pub struct Func {
     pub generic: bool,
     pub params: Vec<GenericParam>,
     /// Candidates for a finite input specialization. The builder verifies the actual
-    /// standard-library trait ID before choosing a borrowed string or byte slice.
-    pub as_ref_inputs: Vec<(String, u32, Ty)>,
+    /// standard-library trait ID before choosing a concrete borrowed input or integer range.
+    pub known_input_bounds: Vec<(String, u32, Ty)>,
     pub is_async: bool,
     pub is_unsafe: bool,
     /// `extern "C"`.
@@ -324,6 +324,8 @@ impl Krate {
                     "core::option::Option" => "Option",
                     "core::result::Result" => "Result",
                     "alloc::borrow::Cow" => "Cow",
+                    "core::ops::range::Range" => "Range",
+                    "core::ops::range::RangeInclusive" => "RangeInclusive",
                     _ => return None,
                 };
                 Some((id.parse::<u32>().ok()?, name.to_string()))
@@ -552,9 +554,13 @@ fn has_borrow(value: &Json) -> bool {
         _ => false,
     }
 }
-/// Recognize a single unmodified trait bound with one concrete str/[u8] type argument.
+pub(crate) fn is_range_integer(s: &str) -> bool {
+    matches!(s, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize")
+}
+
+/// Recognize a single unmodified trait bound with one candidate primitive type argument.
 /// Identity is checked using rustdoc's external path table, not a local trait's spelling.
-fn as_ref_bound(bounds: &[Json]) -> Option<(u32, Ty)> {
+fn known_input_bound(bounds: &[Json]) -> Option<(u32, Ty)> {
     let [bound] = bounds else { return None };
     let bound = bound.get("trait_bound");
     if bound.get("modifier").as_str() != Some("none") || !bound.get("generic_params").as_array().is_empty() {
@@ -569,7 +575,7 @@ fn as_ref_bound(bounds: &[Json]) -> Option<(u32, Ty)> {
     let [arg] = args.get("args").as_array() else { return None };
     let ty = parse_ty(arg.get("type"));
     match &ty {
-        Ty::Prim(s) if s == "str" => Some((id, ty)),
+        Ty::Prim(s) if s == "str" || is_range_integer(s) => Some((id, ty)),
         Ty::Slice(e) if matches!(&**e, Ty::Prim(s) if s == "u8") => Some((id, ty)),
         _ => None,
     }
@@ -577,7 +583,7 @@ fn as_ref_bound(bounds: &[Json]) -> Option<(u32, Ty)> {
 
 /// Select only generic signatures with fully known input bounds. An additional
 /// lifetime, associated constraint, HRTB, or unresolved bound prevents inference.
-fn as_ref_inputs(generics: &Json) -> Vec<(String, u32, Ty)> {
+fn known_input_bounds(generics: &Json) -> Vec<(String, u32, Ty)> {
     let mut candidates = Vec::new();
     let where_clause = generics.get("where_predicates").as_array();
     let mut used = vec![false; where_clause.len()];
@@ -598,7 +604,7 @@ fn as_ref_inputs(generics: &Json) -> Vec<(String, u32, Ty)> {
                 bounds.extend_from_slice(predicate.get("bounds").as_array());
             }
         }
-        let Some((id, ty)) = as_ref_bound(&bounds) else { return vec![] };
+        let Some((id, ty)) = known_input_bound(&bounds) else { return vec![] };
         candidates.push((name.into(), id, ty));
     }
     if used.iter().any(|u| !u) {
@@ -609,7 +615,7 @@ fn as_ref_inputs(generics: &Json) -> Vec<(String, u32, Ty)> {
 
 fn parse_function(body: &Json) -> Func {
     let sig = body.get("sig");
-    let as_ref_inputs = as_ref_inputs(body.get("generics"));
+    let known_input_bounds = known_input_bounds(body.get("generics"));
     let inputs = sig
         .get("inputs")
         .as_array()
@@ -627,8 +633,8 @@ fn parse_function(body: &Json) -> Func {
                 Some(raw) if !raw.get("impl_trait").is_null() => {
                     // Rustdoc describes an anonymous input with the same bound as
                     // its synthetic generic parameter; refuse ambiguous matches.
-                    let bound = as_ref_bound(raw.get("impl_trait").as_array());
-                    let candidates: Vec<_> = as_ref_inputs
+                    let bound = known_input_bound(raw.get("impl_trait").as_array());
+                    let candidates: Vec<_> = known_input_bounds
                         .iter()
                         .filter(|(name, id, ty)| {
                             name.starts_with("impl ") && bound.as_ref() == Some(&(*id, ty.clone()))
@@ -663,7 +669,7 @@ fn parse_function(body: &Json) -> Func {
         variadic: sig.get("is_c_variadic").as_bool().unwrap_or(false),
         generic: has_generics(body.get("generics")),
         params: generic_params(body.get("generics")),
-        as_ref_inputs,
+        known_input_bounds,
         is_async: header.get("is_async").as_bool().unwrap_or(false),
         is_unsafe: header.get("is_unsafe").as_bool().unwrap_or(false),
         abi_c: abi.as_str() == Some("C") || !abi.get("C").is_null(),
