@@ -1,0 +1,1700 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "target": "aarch64-apple-darwin",
+      "kind": "crates",
+      "alias": "url",
+      "config_sha256": "3da583fa5dfd380b627ded4f24ec3b0dee0e60162cab5860dd100a8d179a0d60",
+      "artifacts": [
+        {
+          "package": "displaydoc@0.2.7",
+          "version": "0.2.7",
+          "source": "https://static.crates.io/crates/displaydoc/displaydoc-0.2.7.crate",
+          "sha256": "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "form_urlencoded@1.2.3",
+          "version": "1.2.3",
+          "source": "https://static.crates.io/crates/form_urlencoded/form_urlencoded-1.2.3.crate",
+          "sha256": "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e",
+          "dependencies": [
+            "percent-encoding@2.3.2"
+          ]
+        },
+        {
+          "package": "icu_collections@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_collections/icu_collections-2.4.0.crate",
+          "sha256": "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "potential_utf@0.1.6",
+            "utf8_iter@1.1.0",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_locale_core@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_locale_core/icu_locale_core-2.4.0.crate",
+          "sha256": "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "litemap@0.8.3",
+            "tinystr@0.8.5",
+            "writeable@0.6.4",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_normalizer@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_normalizer/icu_normalizer-2.4.0.crate",
+          "sha256": "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599",
+          "dependencies": [
+            "icu_collections@2.4.0",
+            "icu_normalizer_data@2.4.0",
+            "icu_properties@2.4.0",
+            "icu_provider@2.4.0",
+            "smallvec@1.16.7",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_normalizer_data@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_normalizer_data/icu_normalizer_data-2.4.0.crate",
+          "sha256": "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc",
+          "dependencies": []
+        },
+        {
+          "package": "icu_properties@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_properties/icu_properties-2.4.0.crate",
+          "sha256": "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "icu_collections@2.4.0",
+            "icu_locale_core@2.4.0",
+            "icu_properties_data@2.4.0",
+            "icu_provider@2.4.0",
+            "zerotrie@0.2.5",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_properties_data@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_properties_data/icu_properties_data-2.4.0.crate",
+          "sha256": "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf",
+          "dependencies": []
+        },
+        {
+          "package": "icu_provider@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_provider/icu_provider-2.4.0.crate",
+          "sha256": "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "icu_locale_core@2.4.0",
+            "writeable@0.6.4",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerotrie@0.2.5",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "idna@1.1.0",
+          "version": "1.1.0",
+          "source": "https://static.crates.io/crates/idna/idna-1.1.0.crate",
+          "sha256": "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de",
+          "dependencies": [
+            "idna_adapter@1.2.2",
+            "smallvec@1.16.7",
+            "utf8_iter@1.1.0"
+          ]
+        },
+        {
+          "package": "idna_adapter@1.2.2",
+          "version": "1.2.2",
+          "source": "https://static.crates.io/crates/idna_adapter/idna_adapter-1.2.2.crate",
+          "sha256": "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714",
+          "dependencies": [
+            "icu_normalizer@2.4.0",
+            "icu_properties@2.4.0"
+          ]
+        },
+        {
+          "package": "litemap@0.8.3",
+          "version": "0.8.3",
+          "source": "https://static.crates.io/crates/litemap/litemap-0.8.3.crate",
+          "sha256": "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae",
+          "dependencies": []
+        },
+        {
+          "package": "percent-encoding@2.3.2",
+          "version": "2.3.2",
+          "source": "https://static.crates.io/crates/percent-encoding/percent-encoding-2.3.2.crate",
+          "sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+          "dependencies": []
+        },
+        {
+          "package": "potential_utf@0.1.6",
+          "version": "0.1.6",
+          "source": "https://static.crates.io/crates/potential_utf/potential_utf-0.1.6.crate",
+          "sha256": "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661",
+          "dependencies": [
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "proc-macro2@1.0.107",
+          "version": "1.0.107",
+          "source": "https://static.crates.io/crates/proc-macro2/proc-macro2-1.0.107.crate",
+          "sha256": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+          "dependencies": [
+            "unicode-ident@1.0.27"
+          ]
+        },
+        {
+          "package": "quote@1.0.47",
+          "version": "1.0.47",
+          "source": "https://static.crates.io/crates/quote/quote-1.0.47.crate",
+          "sha256": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+          "dependencies": [
+            "proc-macro2@1.0.107"
+          ]
+        },
+        {
+          "package": "smallvec@1.16.7",
+          "version": "1.16.7",
+          "source": "https://static.crates.io/crates/smallvec/smallvec-1.16.7.crate",
+          "sha256": "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b",
+          "dependencies": []
+        },
+        {
+          "package": "stable_deref_trait@1.2.1",
+          "version": "1.2.1",
+          "source": "https://static.crates.io/crates/stable_deref_trait/stable_deref_trait-1.2.1.crate",
+          "sha256": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
+          "dependencies": []
+        },
+        {
+          "package": "syn@3.0.10",
+          "version": "3.0.10",
+          "source": "https://static.crates.io/crates/syn/syn-3.0.10.crate",
+          "sha256": "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "unicode-ident@1.0.27"
+          ]
+        },
+        {
+          "package": "synstructure@0.14.0",
+          "version": "0.14.0",
+          "source": "https://static.crates.io/crates/synstructure/synstructure-0.14.0.crate",
+          "sha256": "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "tinystr@0.8.5",
+          "version": "0.8.5",
+          "source": "https://static.crates.io/crates/tinystr/tinystr-0.8.5.crate",
+          "sha256": "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "unicode-ident@1.0.27",
+          "version": "1.0.27",
+          "source": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.27.crate",
+          "sha256": "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563",
+          "dependencies": []
+        },
+        {
+          "package": "url@2.5.4",
+          "version": "2.5.4",
+          "source": "https://static.crates.io/crates/url/url-2.5.4.crate",
+          "sha256": "32f8b686cadd1473f4bd0117a5d28d36b1ade384ea9b5069a1c40aefed7fda60",
+          "dependencies": [
+            "form_urlencoded@1.2.3",
+            "idna@1.1.0",
+            "percent-encoding@2.3.2"
+          ]
+        },
+        {
+          "package": "utf8_iter@1.1.0",
+          "version": "1.1.0",
+          "source": "https://static.crates.io/crates/utf8_iter/utf8_iter-1.1.0.crate",
+          "sha256": "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0",
+          "dependencies": [
+            "utf_types@1.0.0"
+          ]
+        },
+        {
+          "package": "utf_types@1.0.0",
+          "version": "1.0.0",
+          "source": "https://static.crates.io/crates/utf_types/utf_types-1.0.0.crate",
+          "sha256": "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6",
+          "dependencies": []
+        },
+        {
+          "package": "writeable@0.6.4",
+          "version": "0.6.4",
+          "source": "https://static.crates.io/crates/writeable/writeable-0.6.4.crate",
+          "sha256": "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc",
+          "dependencies": []
+        },
+        {
+          "package": "yoke-derive@0.8.4",
+          "version": "0.8.4",
+          "source": "https://static.crates.io/crates/yoke-derive/yoke-derive-0.8.4.crate",
+          "sha256": "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10",
+            "synstructure@0.14.0"
+          ]
+        },
+        {
+          "package": "yoke@0.8.4",
+          "version": "0.8.4",
+          "source": "https://static.crates.io/crates/yoke/yoke-0.8.4.crate",
+          "sha256": "417ef3fcf6c300b7dbd25c85531a746931c02ad536f3cf4786ed1e88223340b3",
+          "dependencies": [
+            "stable_deref_trait@1.2.1",
+            "yoke-derive@0.8.4",
+            "zerofrom@0.1.8"
+          ]
+        },
+        {
+          "package": "zerofrom-derive@0.1.8",
+          "version": "0.1.8",
+          "source": "https://static.crates.io/crates/zerofrom-derive/zerofrom-derive-0.1.8.crate",
+          "sha256": "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10",
+            "synstructure@0.14.0"
+          ]
+        },
+        {
+          "package": "zerofrom@0.1.8",
+          "version": "0.1.8",
+          "source": "https://static.crates.io/crates/zerofrom/zerofrom-0.1.8.crate",
+          "sha256": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272",
+          "dependencies": [
+            "zerofrom-derive@0.1.8"
+          ]
+        },
+        {
+          "package": "zerotrie@0.2.5",
+          "version": "0.2.5",
+          "source": "https://static.crates.io/crates/zerotrie/zerotrie-0.2.5.crate",
+          "sha256": "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8"
+          ]
+        },
+        {
+          "package": "zerovec-derive@0.11.7",
+          "version": "0.11.7",
+          "source": "https://static.crates.io/crates/zerovec-derive/zerovec-derive-0.11.7.crate",
+          "sha256": "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "zerovec@0.11.9",
+          "version": "0.11.9",
+          "source": "https://static.crates.io/crates/zerovec/zerovec-0.11.9.crate",
+          "sha256": "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40",
+          "dependencies": [
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerovec-derive@0.11.7"
+          ]
+        }
+      ]
+    },
+    {
+      "target": "aarch64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "url",
+      "config_sha256": "3da583fa5dfd380b627ded4f24ec3b0dee0e60162cab5860dd100a8d179a0d60",
+      "artifacts": [
+        {
+          "package": "displaydoc@0.2.7",
+          "version": "0.2.7",
+          "source": "https://static.crates.io/crates/displaydoc/displaydoc-0.2.7.crate",
+          "sha256": "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "form_urlencoded@1.2.3",
+          "version": "1.2.3",
+          "source": "https://static.crates.io/crates/form_urlencoded/form_urlencoded-1.2.3.crate",
+          "sha256": "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e",
+          "dependencies": [
+            "percent-encoding@2.3.2"
+          ]
+        },
+        {
+          "package": "icu_collections@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_collections/icu_collections-2.4.0.crate",
+          "sha256": "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "potential_utf@0.1.6",
+            "utf8_iter@1.1.0",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_locale_core@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_locale_core/icu_locale_core-2.4.0.crate",
+          "sha256": "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "litemap@0.8.3",
+            "tinystr@0.8.5",
+            "writeable@0.6.4",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_normalizer@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_normalizer/icu_normalizer-2.4.0.crate",
+          "sha256": "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599",
+          "dependencies": [
+            "icu_collections@2.4.0",
+            "icu_normalizer_data@2.4.0",
+            "icu_properties@2.4.0",
+            "icu_provider@2.4.0",
+            "smallvec@1.16.7",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_normalizer_data@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_normalizer_data/icu_normalizer_data-2.4.0.crate",
+          "sha256": "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc",
+          "dependencies": []
+        },
+        {
+          "package": "icu_properties@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_properties/icu_properties-2.4.0.crate",
+          "sha256": "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "icu_collections@2.4.0",
+            "icu_locale_core@2.4.0",
+            "icu_properties_data@2.4.0",
+            "icu_provider@2.4.0",
+            "zerotrie@0.2.5",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_properties_data@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_properties_data/icu_properties_data-2.4.0.crate",
+          "sha256": "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf",
+          "dependencies": []
+        },
+        {
+          "package": "icu_provider@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_provider/icu_provider-2.4.0.crate",
+          "sha256": "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "icu_locale_core@2.4.0",
+            "writeable@0.6.4",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerotrie@0.2.5",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "idna@1.1.0",
+          "version": "1.1.0",
+          "source": "https://static.crates.io/crates/idna/idna-1.1.0.crate",
+          "sha256": "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de",
+          "dependencies": [
+            "idna_adapter@1.2.2",
+            "smallvec@1.16.7",
+            "utf8_iter@1.1.0"
+          ]
+        },
+        {
+          "package": "idna_adapter@1.2.2",
+          "version": "1.2.2",
+          "source": "https://static.crates.io/crates/idna_adapter/idna_adapter-1.2.2.crate",
+          "sha256": "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714",
+          "dependencies": [
+            "icu_normalizer@2.4.0",
+            "icu_properties@2.4.0"
+          ]
+        },
+        {
+          "package": "litemap@0.8.3",
+          "version": "0.8.3",
+          "source": "https://static.crates.io/crates/litemap/litemap-0.8.3.crate",
+          "sha256": "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae",
+          "dependencies": []
+        },
+        {
+          "package": "percent-encoding@2.3.2",
+          "version": "2.3.2",
+          "source": "https://static.crates.io/crates/percent-encoding/percent-encoding-2.3.2.crate",
+          "sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+          "dependencies": []
+        },
+        {
+          "package": "potential_utf@0.1.6",
+          "version": "0.1.6",
+          "source": "https://static.crates.io/crates/potential_utf/potential_utf-0.1.6.crate",
+          "sha256": "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661",
+          "dependencies": [
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "proc-macro2@1.0.107",
+          "version": "1.0.107",
+          "source": "https://static.crates.io/crates/proc-macro2/proc-macro2-1.0.107.crate",
+          "sha256": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+          "dependencies": [
+            "unicode-ident@1.0.27"
+          ]
+        },
+        {
+          "package": "quote@1.0.47",
+          "version": "1.0.47",
+          "source": "https://static.crates.io/crates/quote/quote-1.0.47.crate",
+          "sha256": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+          "dependencies": [
+            "proc-macro2@1.0.107"
+          ]
+        },
+        {
+          "package": "smallvec@1.16.7",
+          "version": "1.16.7",
+          "source": "https://static.crates.io/crates/smallvec/smallvec-1.16.7.crate",
+          "sha256": "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b",
+          "dependencies": []
+        },
+        {
+          "package": "stable_deref_trait@1.2.1",
+          "version": "1.2.1",
+          "source": "https://static.crates.io/crates/stable_deref_trait/stable_deref_trait-1.2.1.crate",
+          "sha256": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
+          "dependencies": []
+        },
+        {
+          "package": "syn@3.0.10",
+          "version": "3.0.10",
+          "source": "https://static.crates.io/crates/syn/syn-3.0.10.crate",
+          "sha256": "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "unicode-ident@1.0.27"
+          ]
+        },
+        {
+          "package": "synstructure@0.14.0",
+          "version": "0.14.0",
+          "source": "https://static.crates.io/crates/synstructure/synstructure-0.14.0.crate",
+          "sha256": "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "tinystr@0.8.5",
+          "version": "0.8.5",
+          "source": "https://static.crates.io/crates/tinystr/tinystr-0.8.5.crate",
+          "sha256": "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "unicode-ident@1.0.27",
+          "version": "1.0.27",
+          "source": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.27.crate",
+          "sha256": "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563",
+          "dependencies": []
+        },
+        {
+          "package": "url@2.5.4",
+          "version": "2.5.4",
+          "source": "https://static.crates.io/crates/url/url-2.5.4.crate",
+          "sha256": "32f8b686cadd1473f4bd0117a5d28d36b1ade384ea9b5069a1c40aefed7fda60",
+          "dependencies": [
+            "form_urlencoded@1.2.3",
+            "idna@1.1.0",
+            "percent-encoding@2.3.2"
+          ]
+        },
+        {
+          "package": "utf8_iter@1.1.0",
+          "version": "1.1.0",
+          "source": "https://static.crates.io/crates/utf8_iter/utf8_iter-1.1.0.crate",
+          "sha256": "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0",
+          "dependencies": [
+            "utf_types@1.0.0"
+          ]
+        },
+        {
+          "package": "utf_types@1.0.0",
+          "version": "1.0.0",
+          "source": "https://static.crates.io/crates/utf_types/utf_types-1.0.0.crate",
+          "sha256": "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6",
+          "dependencies": []
+        },
+        {
+          "package": "writeable@0.6.4",
+          "version": "0.6.4",
+          "source": "https://static.crates.io/crates/writeable/writeable-0.6.4.crate",
+          "sha256": "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc",
+          "dependencies": []
+        },
+        {
+          "package": "yoke-derive@0.8.4",
+          "version": "0.8.4",
+          "source": "https://static.crates.io/crates/yoke-derive/yoke-derive-0.8.4.crate",
+          "sha256": "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10",
+            "synstructure@0.14.0"
+          ]
+        },
+        {
+          "package": "yoke@0.8.4",
+          "version": "0.8.4",
+          "source": "https://static.crates.io/crates/yoke/yoke-0.8.4.crate",
+          "sha256": "417ef3fcf6c300b7dbd25c85531a746931c02ad536f3cf4786ed1e88223340b3",
+          "dependencies": [
+            "stable_deref_trait@1.2.1",
+            "yoke-derive@0.8.4",
+            "zerofrom@0.1.8"
+          ]
+        },
+        {
+          "package": "zerofrom-derive@0.1.8",
+          "version": "0.1.8",
+          "source": "https://static.crates.io/crates/zerofrom-derive/zerofrom-derive-0.1.8.crate",
+          "sha256": "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10",
+            "synstructure@0.14.0"
+          ]
+        },
+        {
+          "package": "zerofrom@0.1.8",
+          "version": "0.1.8",
+          "source": "https://static.crates.io/crates/zerofrom/zerofrom-0.1.8.crate",
+          "sha256": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272",
+          "dependencies": [
+            "zerofrom-derive@0.1.8"
+          ]
+        },
+        {
+          "package": "zerotrie@0.2.5",
+          "version": "0.2.5",
+          "source": "https://static.crates.io/crates/zerotrie/zerotrie-0.2.5.crate",
+          "sha256": "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8"
+          ]
+        },
+        {
+          "package": "zerovec-derive@0.11.7",
+          "version": "0.11.7",
+          "source": "https://static.crates.io/crates/zerovec-derive/zerovec-derive-0.11.7.crate",
+          "sha256": "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "zerovec@0.11.9",
+          "version": "0.11.9",
+          "source": "https://static.crates.io/crates/zerovec/zerovec-0.11.9.crate",
+          "sha256": "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40",
+          "dependencies": [
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerovec-derive@0.11.7"
+          ]
+        }
+      ]
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "url",
+      "config_sha256": "3da583fa5dfd380b627ded4f24ec3b0dee0e60162cab5860dd100a8d179a0d60",
+      "artifacts": [
+        {
+          "package": "displaydoc@0.2.7",
+          "version": "0.2.7",
+          "source": "https://static.crates.io/crates/displaydoc/displaydoc-0.2.7.crate",
+          "sha256": "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "form_urlencoded@1.2.3",
+          "version": "1.2.3",
+          "source": "https://static.crates.io/crates/form_urlencoded/form_urlencoded-1.2.3.crate",
+          "sha256": "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e",
+          "dependencies": [
+            "percent-encoding@2.3.2"
+          ]
+        },
+        {
+          "package": "icu_collections@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_collections/icu_collections-2.4.0.crate",
+          "sha256": "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "potential_utf@0.1.6",
+            "utf8_iter@1.1.0",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_locale_core@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_locale_core/icu_locale_core-2.4.0.crate",
+          "sha256": "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "litemap@0.8.3",
+            "tinystr@0.8.5",
+            "writeable@0.6.4",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_normalizer@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_normalizer/icu_normalizer-2.4.0.crate",
+          "sha256": "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599",
+          "dependencies": [
+            "icu_collections@2.4.0",
+            "icu_normalizer_data@2.4.0",
+            "icu_properties@2.4.0",
+            "icu_provider@2.4.0",
+            "smallvec@1.16.7",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_normalizer_data@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_normalizer_data/icu_normalizer_data-2.4.0.crate",
+          "sha256": "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc",
+          "dependencies": []
+        },
+        {
+          "package": "icu_properties@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_properties/icu_properties-2.4.0.crate",
+          "sha256": "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "icu_collections@2.4.0",
+            "icu_locale_core@2.4.0",
+            "icu_properties_data@2.4.0",
+            "icu_provider@2.4.0",
+            "zerotrie@0.2.5",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_properties_data@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_properties_data/icu_properties_data-2.4.0.crate",
+          "sha256": "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf",
+          "dependencies": []
+        },
+        {
+          "package": "icu_provider@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_provider/icu_provider-2.4.0.crate",
+          "sha256": "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "icu_locale_core@2.4.0",
+            "writeable@0.6.4",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerotrie@0.2.5",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "idna@1.1.0",
+          "version": "1.1.0",
+          "source": "https://static.crates.io/crates/idna/idna-1.1.0.crate",
+          "sha256": "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de",
+          "dependencies": [
+            "idna_adapter@1.2.2",
+            "smallvec@1.16.7",
+            "utf8_iter@1.1.0"
+          ]
+        },
+        {
+          "package": "idna_adapter@1.2.2",
+          "version": "1.2.2",
+          "source": "https://static.crates.io/crates/idna_adapter/idna_adapter-1.2.2.crate",
+          "sha256": "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714",
+          "dependencies": [
+            "icu_normalizer@2.4.0",
+            "icu_properties@2.4.0"
+          ]
+        },
+        {
+          "package": "litemap@0.8.3",
+          "version": "0.8.3",
+          "source": "https://static.crates.io/crates/litemap/litemap-0.8.3.crate",
+          "sha256": "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae",
+          "dependencies": []
+        },
+        {
+          "package": "percent-encoding@2.3.2",
+          "version": "2.3.2",
+          "source": "https://static.crates.io/crates/percent-encoding/percent-encoding-2.3.2.crate",
+          "sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+          "dependencies": []
+        },
+        {
+          "package": "potential_utf@0.1.6",
+          "version": "0.1.6",
+          "source": "https://static.crates.io/crates/potential_utf/potential_utf-0.1.6.crate",
+          "sha256": "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661",
+          "dependencies": [
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "proc-macro2@1.0.107",
+          "version": "1.0.107",
+          "source": "https://static.crates.io/crates/proc-macro2/proc-macro2-1.0.107.crate",
+          "sha256": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+          "dependencies": [
+            "unicode-ident@1.0.27"
+          ]
+        },
+        {
+          "package": "quote@1.0.47",
+          "version": "1.0.47",
+          "source": "https://static.crates.io/crates/quote/quote-1.0.47.crate",
+          "sha256": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+          "dependencies": [
+            "proc-macro2@1.0.107"
+          ]
+        },
+        {
+          "package": "smallvec@1.16.7",
+          "version": "1.16.7",
+          "source": "https://static.crates.io/crates/smallvec/smallvec-1.16.7.crate",
+          "sha256": "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b",
+          "dependencies": []
+        },
+        {
+          "package": "stable_deref_trait@1.2.1",
+          "version": "1.2.1",
+          "source": "https://static.crates.io/crates/stable_deref_trait/stable_deref_trait-1.2.1.crate",
+          "sha256": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
+          "dependencies": []
+        },
+        {
+          "package": "syn@3.0.10",
+          "version": "3.0.10",
+          "source": "https://static.crates.io/crates/syn/syn-3.0.10.crate",
+          "sha256": "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "unicode-ident@1.0.27"
+          ]
+        },
+        {
+          "package": "synstructure@0.14.0",
+          "version": "0.14.0",
+          "source": "https://static.crates.io/crates/synstructure/synstructure-0.14.0.crate",
+          "sha256": "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "tinystr@0.8.5",
+          "version": "0.8.5",
+          "source": "https://static.crates.io/crates/tinystr/tinystr-0.8.5.crate",
+          "sha256": "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "unicode-ident@1.0.27",
+          "version": "1.0.27",
+          "source": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.27.crate",
+          "sha256": "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563",
+          "dependencies": []
+        },
+        {
+          "package": "url@2.5.4",
+          "version": "2.5.4",
+          "source": "https://static.crates.io/crates/url/url-2.5.4.crate",
+          "sha256": "32f8b686cadd1473f4bd0117a5d28d36b1ade384ea9b5069a1c40aefed7fda60",
+          "dependencies": [
+            "form_urlencoded@1.2.3",
+            "idna@1.1.0",
+            "percent-encoding@2.3.2"
+          ]
+        },
+        {
+          "package": "utf8_iter@1.1.0",
+          "version": "1.1.0",
+          "source": "https://static.crates.io/crates/utf8_iter/utf8_iter-1.1.0.crate",
+          "sha256": "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0",
+          "dependencies": [
+            "utf_types@1.0.0"
+          ]
+        },
+        {
+          "package": "utf_types@1.0.0",
+          "version": "1.0.0",
+          "source": "https://static.crates.io/crates/utf_types/utf_types-1.0.0.crate",
+          "sha256": "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6",
+          "dependencies": []
+        },
+        {
+          "package": "writeable@0.6.4",
+          "version": "0.6.4",
+          "source": "https://static.crates.io/crates/writeable/writeable-0.6.4.crate",
+          "sha256": "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc",
+          "dependencies": []
+        },
+        {
+          "package": "yoke-derive@0.8.4",
+          "version": "0.8.4",
+          "source": "https://static.crates.io/crates/yoke-derive/yoke-derive-0.8.4.crate",
+          "sha256": "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10",
+            "synstructure@0.14.0"
+          ]
+        },
+        {
+          "package": "yoke@0.8.4",
+          "version": "0.8.4",
+          "source": "https://static.crates.io/crates/yoke/yoke-0.8.4.crate",
+          "sha256": "417ef3fcf6c300b7dbd25c85531a746931c02ad536f3cf4786ed1e88223340b3",
+          "dependencies": [
+            "stable_deref_trait@1.2.1",
+            "yoke-derive@0.8.4",
+            "zerofrom@0.1.8"
+          ]
+        },
+        {
+          "package": "zerofrom-derive@0.1.8",
+          "version": "0.1.8",
+          "source": "https://static.crates.io/crates/zerofrom-derive/zerofrom-derive-0.1.8.crate",
+          "sha256": "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10",
+            "synstructure@0.14.0"
+          ]
+        },
+        {
+          "package": "zerofrom@0.1.8",
+          "version": "0.1.8",
+          "source": "https://static.crates.io/crates/zerofrom/zerofrom-0.1.8.crate",
+          "sha256": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272",
+          "dependencies": [
+            "zerofrom-derive@0.1.8"
+          ]
+        },
+        {
+          "package": "zerotrie@0.2.5",
+          "version": "0.2.5",
+          "source": "https://static.crates.io/crates/zerotrie/zerotrie-0.2.5.crate",
+          "sha256": "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8"
+          ]
+        },
+        {
+          "package": "zerovec-derive@0.11.7",
+          "version": "0.11.7",
+          "source": "https://static.crates.io/crates/zerovec-derive/zerovec-derive-0.11.7.crate",
+          "sha256": "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "zerovec@0.11.9",
+          "version": "0.11.9",
+          "source": "https://static.crates.io/crates/zerovec/zerovec-0.11.9.crate",
+          "sha256": "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40",
+          "dependencies": [
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerovec-derive@0.11.7"
+          ]
+        }
+      ]
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "url",
+      "config_sha256": "3da583fa5dfd380b627ded4f24ec3b0dee0e60162cab5860dd100a8d179a0d60",
+      "artifacts": [
+        {
+          "package": "displaydoc@0.2.7",
+          "version": "0.2.7",
+          "source": "https://static.crates.io/crates/displaydoc/displaydoc-0.2.7.crate",
+          "sha256": "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "form_urlencoded@1.2.3",
+          "version": "1.2.3",
+          "source": "https://static.crates.io/crates/form_urlencoded/form_urlencoded-1.2.3.crate",
+          "sha256": "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e",
+          "dependencies": [
+            "percent-encoding@2.3.2"
+          ]
+        },
+        {
+          "package": "icu_collections@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_collections/icu_collections-2.4.0.crate",
+          "sha256": "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "potential_utf@0.1.6",
+            "utf8_iter@1.1.0",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_locale_core@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_locale_core/icu_locale_core-2.4.0.crate",
+          "sha256": "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "litemap@0.8.3",
+            "tinystr@0.8.5",
+            "writeable@0.6.4",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_normalizer@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_normalizer/icu_normalizer-2.4.0.crate",
+          "sha256": "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599",
+          "dependencies": [
+            "icu_collections@2.4.0",
+            "icu_normalizer_data@2.4.0",
+            "icu_properties@2.4.0",
+            "icu_provider@2.4.0",
+            "smallvec@1.16.7",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_normalizer_data@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_normalizer_data/icu_normalizer_data-2.4.0.crate",
+          "sha256": "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc",
+          "dependencies": []
+        },
+        {
+          "package": "icu_properties@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_properties/icu_properties-2.4.0.crate",
+          "sha256": "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "icu_collections@2.4.0",
+            "icu_locale_core@2.4.0",
+            "icu_properties_data@2.4.0",
+            "icu_provider@2.4.0",
+            "zerotrie@0.2.5",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_properties_data@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_properties_data/icu_properties_data-2.4.0.crate",
+          "sha256": "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf",
+          "dependencies": []
+        },
+        {
+          "package": "icu_provider@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_provider/icu_provider-2.4.0.crate",
+          "sha256": "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "icu_locale_core@2.4.0",
+            "writeable@0.6.4",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerotrie@0.2.5",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "idna@1.1.0",
+          "version": "1.1.0",
+          "source": "https://static.crates.io/crates/idna/idna-1.1.0.crate",
+          "sha256": "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de",
+          "dependencies": [
+            "idna_adapter@1.2.2",
+            "smallvec@1.16.7",
+            "utf8_iter@1.1.0"
+          ]
+        },
+        {
+          "package": "idna_adapter@1.2.2",
+          "version": "1.2.2",
+          "source": "https://static.crates.io/crates/idna_adapter/idna_adapter-1.2.2.crate",
+          "sha256": "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714",
+          "dependencies": [
+            "icu_normalizer@2.4.0",
+            "icu_properties@2.4.0"
+          ]
+        },
+        {
+          "package": "litemap@0.8.3",
+          "version": "0.8.3",
+          "source": "https://static.crates.io/crates/litemap/litemap-0.8.3.crate",
+          "sha256": "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae",
+          "dependencies": []
+        },
+        {
+          "package": "percent-encoding@2.3.2",
+          "version": "2.3.2",
+          "source": "https://static.crates.io/crates/percent-encoding/percent-encoding-2.3.2.crate",
+          "sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+          "dependencies": []
+        },
+        {
+          "package": "potential_utf@0.1.6",
+          "version": "0.1.6",
+          "source": "https://static.crates.io/crates/potential_utf/potential_utf-0.1.6.crate",
+          "sha256": "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661",
+          "dependencies": [
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "proc-macro2@1.0.107",
+          "version": "1.0.107",
+          "source": "https://static.crates.io/crates/proc-macro2/proc-macro2-1.0.107.crate",
+          "sha256": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+          "dependencies": [
+            "unicode-ident@1.0.27"
+          ]
+        },
+        {
+          "package": "quote@1.0.47",
+          "version": "1.0.47",
+          "source": "https://static.crates.io/crates/quote/quote-1.0.47.crate",
+          "sha256": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+          "dependencies": [
+            "proc-macro2@1.0.107"
+          ]
+        },
+        {
+          "package": "smallvec@1.16.7",
+          "version": "1.16.7",
+          "source": "https://static.crates.io/crates/smallvec/smallvec-1.16.7.crate",
+          "sha256": "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b",
+          "dependencies": []
+        },
+        {
+          "package": "stable_deref_trait@1.2.1",
+          "version": "1.2.1",
+          "source": "https://static.crates.io/crates/stable_deref_trait/stable_deref_trait-1.2.1.crate",
+          "sha256": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
+          "dependencies": []
+        },
+        {
+          "package": "syn@3.0.10",
+          "version": "3.0.10",
+          "source": "https://static.crates.io/crates/syn/syn-3.0.10.crate",
+          "sha256": "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "unicode-ident@1.0.27"
+          ]
+        },
+        {
+          "package": "synstructure@0.14.0",
+          "version": "0.14.0",
+          "source": "https://static.crates.io/crates/synstructure/synstructure-0.14.0.crate",
+          "sha256": "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "tinystr@0.8.5",
+          "version": "0.8.5",
+          "source": "https://static.crates.io/crates/tinystr/tinystr-0.8.5.crate",
+          "sha256": "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "unicode-ident@1.0.27",
+          "version": "1.0.27",
+          "source": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.27.crate",
+          "sha256": "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563",
+          "dependencies": []
+        },
+        {
+          "package": "url@2.5.4",
+          "version": "2.5.4",
+          "source": "https://static.crates.io/crates/url/url-2.5.4.crate",
+          "sha256": "32f8b686cadd1473f4bd0117a5d28d36b1ade384ea9b5069a1c40aefed7fda60",
+          "dependencies": [
+            "form_urlencoded@1.2.3",
+            "idna@1.1.0",
+            "percent-encoding@2.3.2"
+          ]
+        },
+        {
+          "package": "utf8_iter@1.1.0",
+          "version": "1.1.0",
+          "source": "https://static.crates.io/crates/utf8_iter/utf8_iter-1.1.0.crate",
+          "sha256": "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0",
+          "dependencies": [
+            "utf_types@1.0.0"
+          ]
+        },
+        {
+          "package": "utf_types@1.0.0",
+          "version": "1.0.0",
+          "source": "https://static.crates.io/crates/utf_types/utf_types-1.0.0.crate",
+          "sha256": "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6",
+          "dependencies": []
+        },
+        {
+          "package": "writeable@0.6.4",
+          "version": "0.6.4",
+          "source": "https://static.crates.io/crates/writeable/writeable-0.6.4.crate",
+          "sha256": "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc",
+          "dependencies": []
+        },
+        {
+          "package": "yoke-derive@0.8.4",
+          "version": "0.8.4",
+          "source": "https://static.crates.io/crates/yoke-derive/yoke-derive-0.8.4.crate",
+          "sha256": "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10",
+            "synstructure@0.14.0"
+          ]
+        },
+        {
+          "package": "yoke@0.8.4",
+          "version": "0.8.4",
+          "source": "https://static.crates.io/crates/yoke/yoke-0.8.4.crate",
+          "sha256": "417ef3fcf6c300b7dbd25c85531a746931c02ad536f3cf4786ed1e88223340b3",
+          "dependencies": [
+            "stable_deref_trait@1.2.1",
+            "yoke-derive@0.8.4",
+            "zerofrom@0.1.8"
+          ]
+        },
+        {
+          "package": "zerofrom-derive@0.1.8",
+          "version": "0.1.8",
+          "source": "https://static.crates.io/crates/zerofrom-derive/zerofrom-derive-0.1.8.crate",
+          "sha256": "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10",
+            "synstructure@0.14.0"
+          ]
+        },
+        {
+          "package": "zerofrom@0.1.8",
+          "version": "0.1.8",
+          "source": "https://static.crates.io/crates/zerofrom/zerofrom-0.1.8.crate",
+          "sha256": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272",
+          "dependencies": [
+            "zerofrom-derive@0.1.8"
+          ]
+        },
+        {
+          "package": "zerotrie@0.2.5",
+          "version": "0.2.5",
+          "source": "https://static.crates.io/crates/zerotrie/zerotrie-0.2.5.crate",
+          "sha256": "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8"
+          ]
+        },
+        {
+          "package": "zerovec-derive@0.11.7",
+          "version": "0.11.7",
+          "source": "https://static.crates.io/crates/zerovec-derive/zerovec-derive-0.11.7.crate",
+          "sha256": "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "zerovec@0.11.9",
+          "version": "0.11.9",
+          "source": "https://static.crates.io/crates/zerovec/zerovec-0.11.9.crate",
+          "sha256": "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40",
+          "dependencies": [
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerovec-derive@0.11.7"
+          ]
+        }
+      ]
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "url",
+      "config_sha256": "3da583fa5dfd380b627ded4f24ec3b0dee0e60162cab5860dd100a8d179a0d60",
+      "artifacts": [
+        {
+          "package": "displaydoc@0.2.7",
+          "version": "0.2.7",
+          "source": "https://static.crates.io/crates/displaydoc/displaydoc-0.2.7.crate",
+          "sha256": "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "form_urlencoded@1.2.3",
+          "version": "1.2.3",
+          "source": "https://static.crates.io/crates/form_urlencoded/form_urlencoded-1.2.3.crate",
+          "sha256": "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e",
+          "dependencies": [
+            "percent-encoding@2.3.2"
+          ]
+        },
+        {
+          "package": "icu_collections@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_collections/icu_collections-2.4.0.crate",
+          "sha256": "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "potential_utf@0.1.6",
+            "utf8_iter@1.1.0",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_locale_core@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_locale_core/icu_locale_core-2.4.0.crate",
+          "sha256": "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "litemap@0.8.3",
+            "tinystr@0.8.5",
+            "writeable@0.6.4",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_normalizer@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_normalizer/icu_normalizer-2.4.0.crate",
+          "sha256": "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599",
+          "dependencies": [
+            "icu_collections@2.4.0",
+            "icu_normalizer_data@2.4.0",
+            "icu_properties@2.4.0",
+            "icu_provider@2.4.0",
+            "smallvec@1.16.7",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_normalizer_data@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_normalizer_data/icu_normalizer_data-2.4.0.crate",
+          "sha256": "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc",
+          "dependencies": []
+        },
+        {
+          "package": "icu_properties@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_properties/icu_properties-2.4.0.crate",
+          "sha256": "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "icu_collections@2.4.0",
+            "icu_locale_core@2.4.0",
+            "icu_properties_data@2.4.0",
+            "icu_provider@2.4.0",
+            "zerotrie@0.2.5",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "icu_properties_data@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_properties_data/icu_properties_data-2.4.0.crate",
+          "sha256": "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf",
+          "dependencies": []
+        },
+        {
+          "package": "icu_provider@2.4.0",
+          "version": "2.4.0",
+          "source": "https://static.crates.io/crates/icu_provider/icu_provider-2.4.0.crate",
+          "sha256": "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "icu_locale_core@2.4.0",
+            "writeable@0.6.4",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerotrie@0.2.5",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "idna@1.1.0",
+          "version": "1.1.0",
+          "source": "https://static.crates.io/crates/idna/idna-1.1.0.crate",
+          "sha256": "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de",
+          "dependencies": [
+            "idna_adapter@1.2.2",
+            "smallvec@1.16.7",
+            "utf8_iter@1.1.0"
+          ]
+        },
+        {
+          "package": "idna_adapter@1.2.2",
+          "version": "1.2.2",
+          "source": "https://static.crates.io/crates/idna_adapter/idna_adapter-1.2.2.crate",
+          "sha256": "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714",
+          "dependencies": [
+            "icu_normalizer@2.4.0",
+            "icu_properties@2.4.0"
+          ]
+        },
+        {
+          "package": "litemap@0.8.3",
+          "version": "0.8.3",
+          "source": "https://static.crates.io/crates/litemap/litemap-0.8.3.crate",
+          "sha256": "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae",
+          "dependencies": []
+        },
+        {
+          "package": "percent-encoding@2.3.2",
+          "version": "2.3.2",
+          "source": "https://static.crates.io/crates/percent-encoding/percent-encoding-2.3.2.crate",
+          "sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+          "dependencies": []
+        },
+        {
+          "package": "potential_utf@0.1.6",
+          "version": "0.1.6",
+          "source": "https://static.crates.io/crates/potential_utf/potential_utf-0.1.6.crate",
+          "sha256": "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661",
+          "dependencies": [
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "proc-macro2@1.0.107",
+          "version": "1.0.107",
+          "source": "https://static.crates.io/crates/proc-macro2/proc-macro2-1.0.107.crate",
+          "sha256": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+          "dependencies": [
+            "unicode-ident@1.0.27"
+          ]
+        },
+        {
+          "package": "quote@1.0.47",
+          "version": "1.0.47",
+          "source": "https://static.crates.io/crates/quote/quote-1.0.47.crate",
+          "sha256": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+          "dependencies": [
+            "proc-macro2@1.0.107"
+          ]
+        },
+        {
+          "package": "smallvec@1.16.7",
+          "version": "1.16.7",
+          "source": "https://static.crates.io/crates/smallvec/smallvec-1.16.7.crate",
+          "sha256": "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b",
+          "dependencies": []
+        },
+        {
+          "package": "stable_deref_trait@1.2.1",
+          "version": "1.2.1",
+          "source": "https://static.crates.io/crates/stable_deref_trait/stable_deref_trait-1.2.1.crate",
+          "sha256": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
+          "dependencies": []
+        },
+        {
+          "package": "syn@3.0.10",
+          "version": "3.0.10",
+          "source": "https://static.crates.io/crates/syn/syn-3.0.10.crate",
+          "sha256": "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "unicode-ident@1.0.27"
+          ]
+        },
+        {
+          "package": "synstructure@0.14.0",
+          "version": "0.14.0",
+          "source": "https://static.crates.io/crates/synstructure/synstructure-0.14.0.crate",
+          "sha256": "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "tinystr@0.8.5",
+          "version": "0.8.5",
+          "source": "https://static.crates.io/crates/tinystr/tinystr-0.8.5.crate",
+          "sha256": "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "zerovec@0.11.9"
+          ]
+        },
+        {
+          "package": "unicode-ident@1.0.27",
+          "version": "1.0.27",
+          "source": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.27.crate",
+          "sha256": "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563",
+          "dependencies": []
+        },
+        {
+          "package": "url@2.5.4",
+          "version": "2.5.4",
+          "source": "https://static.crates.io/crates/url/url-2.5.4.crate",
+          "sha256": "32f8b686cadd1473f4bd0117a5d28d36b1ade384ea9b5069a1c40aefed7fda60",
+          "dependencies": [
+            "form_urlencoded@1.2.3",
+            "idna@1.1.0",
+            "percent-encoding@2.3.2"
+          ]
+        },
+        {
+          "package": "utf8_iter@1.1.0",
+          "version": "1.1.0",
+          "source": "https://static.crates.io/crates/utf8_iter/utf8_iter-1.1.0.crate",
+          "sha256": "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0",
+          "dependencies": [
+            "utf_types@1.0.0"
+          ]
+        },
+        {
+          "package": "utf_types@1.0.0",
+          "version": "1.0.0",
+          "source": "https://static.crates.io/crates/utf_types/utf_types-1.0.0.crate",
+          "sha256": "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6",
+          "dependencies": []
+        },
+        {
+          "package": "writeable@0.6.4",
+          "version": "0.6.4",
+          "source": "https://static.crates.io/crates/writeable/writeable-0.6.4.crate",
+          "sha256": "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc",
+          "dependencies": []
+        },
+        {
+          "package": "yoke-derive@0.8.4",
+          "version": "0.8.4",
+          "source": "https://static.crates.io/crates/yoke-derive/yoke-derive-0.8.4.crate",
+          "sha256": "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10",
+            "synstructure@0.14.0"
+          ]
+        },
+        {
+          "package": "yoke@0.8.4",
+          "version": "0.8.4",
+          "source": "https://static.crates.io/crates/yoke/yoke-0.8.4.crate",
+          "sha256": "417ef3fcf6c300b7dbd25c85531a746931c02ad536f3cf4786ed1e88223340b3",
+          "dependencies": [
+            "stable_deref_trait@1.2.1",
+            "yoke-derive@0.8.4",
+            "zerofrom@0.1.8"
+          ]
+        },
+        {
+          "package": "zerofrom-derive@0.1.8",
+          "version": "0.1.8",
+          "source": "https://static.crates.io/crates/zerofrom-derive/zerofrom-derive-0.1.8.crate",
+          "sha256": "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10",
+            "synstructure@0.14.0"
+          ]
+        },
+        {
+          "package": "zerofrom@0.1.8",
+          "version": "0.1.8",
+          "source": "https://static.crates.io/crates/zerofrom/zerofrom-0.1.8.crate",
+          "sha256": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272",
+          "dependencies": [
+            "zerofrom-derive@0.1.8"
+          ]
+        },
+        {
+          "package": "zerotrie@0.2.5",
+          "version": "0.2.5",
+          "source": "https://static.crates.io/crates/zerotrie/zerotrie-0.2.5.crate",
+          "sha256": "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f",
+          "dependencies": [
+            "displaydoc@0.2.7",
+            "yoke@0.8.4",
+            "zerofrom@0.1.8"
+          ]
+        },
+        {
+          "package": "zerovec-derive@0.11.7",
+          "version": "0.11.7",
+          "source": "https://static.crates.io/crates/zerovec-derive/zerovec-derive-0.11.7.crate",
+          "sha256": "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a",
+          "dependencies": [
+            "proc-macro2@1.0.107",
+            "quote@1.0.47",
+            "syn@3.0.10"
+          ]
+        },
+        {
+          "package": "zerovec@0.11.9",
+          "version": "0.11.9",
+          "source": "https://static.crates.io/crates/zerovec/zerovec-0.11.9.crate",
+          "sha256": "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40",
+          "dependencies": [
+            "yoke@0.8.4",
+            "zerofrom@0.1.8",
+            "zerovec-derive@0.11.7"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+use url.Url
+
+fn main() {
+    let mut address = Url.parse("https://example.com/a?q=hello+world#foo").unwrap()
+    assert_eq(address.port_or_known_default().unwrap(), 443)
+    assert_eq(address.query().unwrap(), "q=hello+world".to_string())
+    assert_eq(address.fragment().unwrap(), "foo".to_string())
+    assert(Url.parse("no absolute URL").is_err())
+    let joined = address.join("../path").unwrap()
+    assert_eq(joined.as_str(), "https://example.com/path".to_string())
+    println("url: {} {}", address.host_str().unwrap(), address.path())
+    address.set_query(Option.Some("a=b"))
+    address.set_fragment(Option.None)
+    assert_eq(address.as_str(), "https://example.com/a?a=b".to_string())
+    let international = Url.parse("https://bücher.example/").unwrap()
+    assert_eq(international.host_str().unwrap(), "xn--bcher-kva.example".to_string())
+}

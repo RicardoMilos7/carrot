@@ -276,7 +276,10 @@ selected member.
 
 **DC22. Loading and status.** `carrot doc` loads the target the way `carrot build` does, including build scripts and
 compile-time evaluation, with `test` blocks treated as tests (so a library package needs no `main`). Assertion
-handling follows `carrot lint` (LN1): ordinary functions keep their build assertions. A package that
+handling follows `carrot lint` (LN1): ordinary functions keep their build assertions. Rust binding modules
+declared through `[rust.crates]` or `[foreign.crates]` are documented as part of the package, including
+upstream documentation; their logical source paths are `rust-bindings/<alias>.ct`. Other generated build
+artifacts are not published by this rule. A package that
 does not compile is reported with its errors and documented not at all: the exit status is 1 and no file is written.
 A usage error (no target, an unknown option, a second target, an unknown `--output-format`, `-o` with `--coverage`, a
 missing option value) prints the usage text and exits with status 2. Warnings alone leave the status at 0 unless

@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "target": "aarch64-apple-darwin",
+      "kind": "crates",
+      "alias": "unicode_ident",
+      "config_sha256": "7398d6f3aaabe26126fbd84769c0a9c3e87abbc0e504961779e13c792ab7e23f",
+      "artifacts": [
+        {
+          "package": "unicode-ident@1.0.24",
+          "version": "1.0.24",
+          "source": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.24.crate",
+          "sha256": "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "unicode_ident",
+      "config_sha256": "7398d6f3aaabe26126fbd84769c0a9c3e87abbc0e504961779e13c792ab7e23f",
+      "artifacts": [
+        {
+          "package": "unicode-ident@1.0.24",
+          "version": "1.0.24",
+          "source": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.24.crate",
+          "sha256": "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "unicode_ident",
+      "config_sha256": "7398d6f3aaabe26126fbd84769c0a9c3e87abbc0e504961779e13c792ab7e23f",
+      "artifacts": [
+        {
+          "package": "unicode-ident@1.0.24",
+          "version": "1.0.24",
+          "source": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.24.crate",
+          "sha256": "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "unicode_ident",
+      "config_sha256": "7398d6f3aaabe26126fbd84769c0a9c3e87abbc0e504961779e13c792ab7e23f",
+      "artifacts": [
+        {
+          "package": "unicode-ident@1.0.24",
+          "version": "1.0.24",
+          "source": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.24.crate",
+          "sha256": "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "unicode_ident",
+      "config_sha256": "7398d6f3aaabe26126fbd84769c0a9c3e87abbc0e504961779e13c792ab7e23f",
+      "artifacts": [
+        {
+          "package": "unicode-ident@1.0.24",
+          "version": "1.0.24",
+          "source": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.24.crate",
+          "sha256": "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75",
+          "dependencies": []
+        }
+      ]
+    }
+  ]
+}

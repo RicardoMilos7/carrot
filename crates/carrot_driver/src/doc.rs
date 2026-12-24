@@ -493,12 +493,19 @@ fn packages_of(front: &FrontEnd) -> Vec<carrot_doc::PackageInput<'_>> {
         for (m, module) in package.modules.iter().enumerate() {
             let skip =
                 module.text.is_some() && is_entry || generated.as_ref().is_some_and(|g| module.file.starts_with(g));
-            if skip {
+            // Bindings named by the manifest are public, documented APIs. Do not admit unrelated build
+            // artifacts (or the synthetic features module) merely because they have a .ct extension.
+            let is_rust_binding = front.loaded.foreign.rust_binding_files.contains(&module.file)
+                || matches!(module.path.as_slice(), [name] if package.rust.crates.iter().any(|(alias, _)| alias == name));
+            if skip && !is_rust_binding {
                 continue;
             }
             let (file, ast) = &front.parsed[first + m];
             let file_name = module.file.file_name().map(PathBuf::from).unwrap_or_else(|| module.file.clone());
             let relative = match &package.dir {
+                // Both path and registry bindings get a stable display path, independent of the cache key
+                // and CARROT_TARGET_DIR. Generated source is already included in the docs.
+                _ if is_rust_binding => Path::new("rust-bindings").join(format!("{}.ct", module.path.join("."))),
                 Some(dir) => module.file.strip_prefix(dir).unwrap_or(&module.file).to_path_buf(),
                 // The compiler's own copy of the standard library: its files sit in `std/src/`.
                 None if module.text.is_some() => Path::new("src").join(file_name),

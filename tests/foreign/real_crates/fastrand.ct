@@ -1,0 +1,33 @@
+use fastrand.Rng
+
+fn main() {
+    // Rust's impl RangeBounds<u32> is projected to a native Carrot range.
+    let mut bounded = Rng.with_seed(11)
+    assert_eq(bounded.u32((1 as u32)..(10 as u32)), 7)
+    assert_eq(bounded.u32_inclusive((7 as u32)..=(7 as u32)), 7)
+    assert_eq(bounded.u32_inclusive(u32.MAX..=u32.MAX), u32.MAX)
+    assert_eq(bounded.i32_inclusive(-8..=2), 0)
+
+    let mut random = Rng.with_seed(42)
+    assert_eq(random.get_seed(), 42)
+    let first = random.bool()
+    assert(!first)
+    let mut twin = random.clone()
+    let mut bytes = List<u8>.new()
+    let mut other = List<u8>.new()
+    for _ in 0..8 {
+        bytes.push(0)
+        other.push(0)
+    }
+    random.fill(&mut bytes)
+    twin.fill(&mut other)
+    for i in 0..bytes.len() {
+        assert_eq(bytes[i], other[i])
+    }
+    assert_eq(random.get_seed(), twin.get_seed())
+    let mut text = String.new()
+    for byte in bytes {
+        text.push_str(format("{:02x}", byte).as_str())
+    }
+    println("fastrand: {first} {text}")
+}

@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "target": "aarch64-apple-darwin",
+      "kind": "crates",
+      "alias": "bytes",
+      "config_sha256": "6d02d0ae2810c17154fa2f92c70413397eaeaebb81fc40eb927cf2c45d519190",
+      "artifacts": [
+        {
+          "package": "bytes@1.12.2",
+          "version": "1.12.2",
+          "source": "https://static.crates.io/crates/bytes/bytes-1.12.2.crate",
+          "sha256": "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "bytes",
+      "config_sha256": "6d02d0ae2810c17154fa2f92c70413397eaeaebb81fc40eb927cf2c45d519190",
+      "artifacts": [
+        {
+          "package": "bytes@1.12.2",
+          "version": "1.12.2",
+          "source": "https://static.crates.io/crates/bytes/bytes-1.12.2.crate",
+          "sha256": "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "bytes",
+      "config_sha256": "6d02d0ae2810c17154fa2f92c70413397eaeaebb81fc40eb927cf2c45d519190",
+      "artifacts": [
+        {
+          "package": "bytes@1.12.2",
+          "version": "1.12.2",
+          "source": "https://static.crates.io/crates/bytes/bytes-1.12.2.crate",
+          "sha256": "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "kind": "crates",
+      "alias": "bytes",
+      "config_sha256": "6d02d0ae2810c17154fa2f92c70413397eaeaebb81fc40eb927cf2c45d519190",
+      "artifacts": [
+        {
+          "package": "bytes@1.12.2",
+          "version": "1.12.2",
+          "source": "https://static.crates.io/crates/bytes/bytes-1.12.2.crate",
+          "sha256": "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c",
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "crates",
+      "alias": "bytes",
+      "config_sha256": "6d02d0ae2810c17154fa2f92c70413397eaeaebb81fc40eb927cf2c45d519190",
+      "artifacts": [
+        {
+          "package": "bytes@1.12.2",
+          "version": "1.12.2",
+          "source": "https://static.crates.io/crates/bytes/bytes-1.12.2.crate",
+          "sha256": "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c",
+          "dependencies": []
+        }
+      ]
+    }
+  ]
+}

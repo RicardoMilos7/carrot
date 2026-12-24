@@ -2,7 +2,7 @@
 //! data: arbitrary Rust expressions and source fragments are not accepted.
 
 use crate::api::is_carrot_ident;
-use crate::rustdoc::{GenericParam, Ty};
+use crate::rustdoc::{GenericParam, Kind, Krate, Ty};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
@@ -67,10 +67,25 @@ fn argument(text: &str) -> Result<Argument, String> {
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return text.parse::<u64>().map(Argument::Const).map_err(|_| "oversized Rust const argument".into());
     }
-    if text == "()" || text.split("::").all(rust_ident) {
+    if text == "()" || text.split("::").all(rust_ident) || fixed_array(text).is_some() {
         return Ok(Argument::Type(text.into()));
     }
-    Err(format!("invalid Rust argument `{text}`: use a named type, `()`, or a decimal integer"))
+    Err(format!(
+        "invalid Rust argument `{text}`: use a named type, `()`, a fixed array `[Type; N]`, or a decimal integer"
+    ))
+}
+
+/// Parse only a bounded literal array type. Deliberately excludes const expressions, references,
+/// nested type expressions and arbitrary Rust source.
+pub(crate) fn fixed_array(text: &str) -> Option<(&str, u64)> {
+    let (inner, len) = text.strip_prefix('[')?.strip_suffix(']')?.split_once(';')?;
+    let inner = inner.trim();
+    let len = len.trim();
+    if !inner.split("::").all(rust_ident) || len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let len = len.parse::<u64>().ok()?;
+    (len <= 1_048_576).then_some((inner, len))
 }
 
 pub(crate) enum Value {
@@ -90,6 +105,7 @@ impl Value {
 pub(crate) struct Substitution {
     pub actual: Vec<Value>,
     names: BTreeMap<String, usize>,
+    projections: BTreeMap<String, Ty>,
 }
 
 impl Substitution {
@@ -118,7 +134,7 @@ impl Substitution {
             names.insert(name.clone(), actual.len());
             actual.push(value);
         }
-        Ok(Self { actual, names })
+        Ok(Self { actual, names, projections: BTreeMap::new() })
     }
 
     pub fn match_impl(pattern: &[Ty], actual: &[Ty]) -> Option<Self> {
@@ -128,29 +144,74 @@ impl Substitution {
         let mut names = BTreeMap::new();
         let mut values: Vec<Value> = Vec::new();
         for (pattern, actual) in pattern.iter().zip(actual) {
-            match pattern {
-                Ty::Generic(name) => {
-                    if let Some(index) = names.get(name) {
-                        if !matches!(&values[*index], Value::Type(previous, _) if same_type(previous, actual)) {
-                            return None;
-                        }
-                    } else {
-                        names.insert(name.clone(), values.len());
-                        values.push(Value::Type(actual.clone(), String::new()));
-                    }
-                }
-                ty if same_type(ty, actual) => {}
-                _ => return None,
+            if !Self::match_type(pattern, actual, &mut names, &mut values) {
+                return None;
             }
         }
-        Some(Self { actual: values, names })
+        Some(Self { actual: values, names, projections: BTreeMap::new() })
+    }
+
+    fn match_type(pattern: &Ty, actual: &Ty, names: &mut BTreeMap<String, usize>, values: &mut Vec<Value>) -> bool {
+        match (pattern, actual) {
+            (Ty::Generic(name), actual) => {
+                if let Some(index) = names.get(name) {
+                    matches!(&values[*index], Value::Type(previous, _) if same_type(previous, actual))
+                } else {
+                    names.insert(name.clone(), values.len());
+                    values.push(Value::Type(actual.clone(), String::new()));
+                    true
+                }
+            }
+            (Ty::Array(p, plen), Ty::Array(a, alen)) if plen == alen => Self::match_type(p, a, names, values),
+            (Ty::Path { id: Some(pi), args: p, .. }, Ty::Path { id: Some(ai), args: a, .. })
+                if pi == ai && p.len() == a.len() =>
+            {
+                p.iter().zip(a).all(|(p, a)| Self::match_type(p, a, names, values))
+            }
+            (pattern, actual) => same_type(pattern, actual),
+        }
+    }
+
+    /// Resolve associated types on explicitly supplied generic arguments from a single applicable
+    /// unconditional trait impl. A projection is tied to the exact trait identity, never a method/trait
+    /// name. Conditional, synthetic, negative, blanket and ambiguous implementations remain unknown.
+    /// The generated Rust call is still checked by rustc (including the selected impl's bounds).
+    pub fn resolve_associated(&mut self, krate: &Krate) {
+        let mut projections = BTreeMap::new();
+        for (name, index) in &self.names {
+            let Value::Type(actual, _) = &self.actual[*index] else { continue };
+            for item in krate.items.values() {
+                let Kind::Impl(block) = &item.kind else { continue };
+                let Some(trait_id) = block.trait_id else { continue };
+                if !block.positive_concrete || !block.unconditional {
+                    continue;
+                }
+                let Some(matched) = Self::match_impl(std::slice::from_ref(&block.target), std::slice::from_ref(actual))
+                else {
+                    continue;
+                };
+                for projected in block.items.iter().filter_map(|id| krate.item(*id)) {
+                    let Kind::Associated(Some(result)) = &projected.kind else { continue };
+                    let Some(associated) = &projected.name else { continue };
+                    let key = format!("<{name} as #{trait_id}>::{associated}");
+                    let result = matched.apply(result);
+                    // Refuse ambiguous candidates, even if they happen to have matching spelling.
+                    projections.entry(key).and_modify(|previous| *previous = None).or_insert(Some(result));
+                }
+            }
+        }
+        for (key, ty) in projections {
+            if let Some(ty) = ty {
+                self.projections.insert(key, ty);
+            }
+        }
     }
 
     pub fn apply(&self, ty: &Ty) -> Ty {
         match ty {
             Ty::Generic(name) => match self.names.get(name).and_then(|i| self.actual.get(*i)) {
                 Some(Value::Type(ty, _)) => ty.clone(),
-                _ => ty.clone(),
+                _ => self.projections.get(name).cloned().unwrap_or_else(|| ty.clone()),
             },
             Ty::Path { path, id, args } => {
                 Ty::Path { path: path.clone(), id: *id, args: args.iter().map(|arg| self.apply(arg)).collect() }
@@ -222,12 +283,17 @@ mod tests {
         assert_eq!(request.alias, "fill_i32");
         assert_eq!(request.item, "tools::fill");
         assert_eq!(request.args.len(), 2);
+        assert!(Instantiation::parse("type Bytes = Buffer::<[u8; 8]> { new, push }").is_ok());
         for bad in [
             "f = foo",
             "x = foo::<{ side_effect() }>",
             "x = foo::<line!()>",
             "x = foo::<i32>; mod ex",
             "x = foo::<Vec<i32>>",
+            "x = foo::<[u8; 1 + 1]>",
+            "x = foo::<[u8; { evil() }]>",
+            "x = foo::<[u8; 1000000000]>",
+            "x = foo::<[&u8; 8]>",
             "unsafe = foo::<i32>",
             "f = crate::bad-arg::<i32>",
             "f = foo::<>",

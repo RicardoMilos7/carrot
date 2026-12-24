@@ -1,0 +1,12 @@
+[package]
+name = "rust_collections_example"
+version = "0.1.0"
+edition = "2027"
+
+[rust]
+toolchain = "1.100.0"
+
+[foreign.crates]
+smallvec = { version = "=1.15.1", instantiate = ["type ByteVec = SmallVec::<[u8; 8]> { new, push, pop, len, capacity, spilled, reserve, truncate, clear, remove, from_slice, as_slice }"] }
+slab = { version = "=0.4.12", instantiate = ["type Slots = Slab::<i32> { new, insert, remove, contains, get, len, clear, capacity }"] }
+either = { version = "=1.18.0", instantiate = ["type Packet = Either::<u8, String> { is_left, is_right, left, right }"] }

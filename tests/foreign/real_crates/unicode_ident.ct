@@ -1,0 +1,9 @@
+use unicode_ident
+fn main() {
+    assert(unicode_ident.is_xid_start('A'))
+    assert(unicode_ident.is_xid_start('λ'))
+    assert(!unicode_ident.is_xid_start('9'))
+    assert(unicode_ident.is_xid_continue('9'))
+    assert(!unicode_ident.is_xid_continue('🦀'))
+    println("unicode-ident: PASS")
+}

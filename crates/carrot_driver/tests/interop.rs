@@ -206,3 +206,48 @@ fn annotation_compiles_and_runs_against_unmodified_carrot_functions() {
     assert_eq!(run("scale", r#"{"base":1.5,"factor":-1}"#).status.code(), Some(3));
     assert!(!response.exists());
 }
+
+#[test]
+fn rust_path_instantiation_changes_rebuild_and_execute_the_shim() {
+    // No registry access: the downstream package and the generic Rust crate both live under this temp root.
+    let dir = Temp::new();
+    fs::create_dir(dir.0.join("src")).unwrap();
+    fs::create_dir_all(dir.0.join("kit/src")).unwrap();
+    fs::write(
+        dir.0.join("kit/Cargo.toml"),
+        "[package]\nname=\"kit\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(dir.0.join("kit/src/lib.rs"), "pub fn scaled<const N: i32>(x: i32) -> i32 { x * N }\n").unwrap();
+    fs::write(
+        dir.0.join("src/main.ct"),
+        "use kit.{kit_scale}\nfn main() { let n = unsafe { kit_scale(6) }; println(\"{n}\") }\n",
+    )
+    .unwrap();
+    for (n, expected) in [(2, "12"), (5, "30")] {
+        fs::write(dir.0.join("carrot.toml"), format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[rust]\ntoolchain = \"1.100.0\"\n[rust.crates]\nkit = {{ path = \"kit\", instantiate = [\"scale = scaled::<{n}>\"] }}\n"
+        )).unwrap();
+        let out = dir.carrot(&["run", "."]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    }
+}
+
+#[test]
+fn rust_record_methods_roundtrip_nested_values_and_mutations() {
+    let dir = Temp::new();
+    fs::create_dir(dir.0.join("src")).unwrap();
+    fs::create_dir_all(dir.0.join("records/src")).unwrap();
+    fs::write(
+        dir.0.join("records/Cargo.toml"),
+        "[workspace]\n[package]\nname=\"records\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    )
+    .unwrap();
+    fs::write(dir.0.join("records/src/lib.rs"), include_str!("../../../tests/rust/checked_records/lib.rs")).unwrap();
+    fs::write(dir.0.join("src/main.ct"), include_str!("../../../tests/rust/checked_records/main.ct")).unwrap();
+    fs::write(dir.0.join("carrot.toml"), "[package]\nname=\"records_app\"\nversion=\"1.0.0\"\n[rust]\ntoolchain=\"1.100.0\"\n[rust.crates]\nrecords={path=\"records\"}\n").unwrap();
+    let out = dir.carrot(&["run", "."]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "CHECKED_RECORDS_OK");
+}

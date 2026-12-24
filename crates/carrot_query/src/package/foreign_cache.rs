@@ -16,6 +16,8 @@ const INDEX_LIMIT: usize = 2 * 1024 * 1024;
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const SOURCE_BUDGET: usize = 32 * 1024 * 1024;
 const MODULE_LIMIT: usize = 256;
+/// Maximum optional verified upstream definition links per generated module, independent of the package count.
+pub const MAX_ORIGINS: usize = 8192;
 const MANIFEST_LIMIT: usize = INDEX_LIMIT;
 const LOCK_LIMIT: usize = FILE_LIMIT;
 
@@ -28,8 +30,13 @@ pub struct Snapshot {
 /// Editor-facing cache metadata. Source text stays in the corresponding ModuleFile.
 #[derive(Default)]
 pub struct Metadata {
+    /// Verified registry Rust bindings, distinguished from incidental files under the build directory.
+    /// The documentation command can publish these imported modules without scanning the cache.
+    pub rust_binding_files: BTreeSet<PathBuf>,
     pub modules: BTreeMap<String, BTreeMap<String, Origin>>,
     pub aliases: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Exact path-binding inputs, including not-yet-produced artifacts and custom target directories.
+    pub rust_inputs: BTreeSet<PathBuf>,
     /// A source-locked package checkout may cache generated artifacts but may not change its foreign lock.
     pub immutable: BTreeSet<PathBuf>,
     pub issues: Vec<Issue>,
@@ -61,6 +68,11 @@ pub struct Origin {
 }
 
 impl Origin {
+    /// An upstream location in the manifest-declared crate. Keep the path lexical and bounded at lookup.
+    pub(super) fn path_crate(base: &Path, file: PathBuf, sha256: &str, line: u32, column: u32) -> Self {
+        Self { base: base.to_path_buf(), file, sha256: sha256.to_owned(), line, column }
+    }
+
     /// Returns the staged path and byte position, verified against the source map's UTF-16 line/column and digest.
     pub fn location(&self) -> Option<(PathBuf, String, u32)> {
         let data = checked_file(&self.base, &self.file, &self.sha256, FILE_LIMIT).ok()?;
@@ -188,12 +200,14 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
         }
     }
     let mut budget = SOURCE_BUDGET;
+    let mut origin_budget = SOURCE_BUDGET;
     for alias in requested.keys().copied() {
         let Some(entry) = entries.get(alias) else {
             snapshot.issues.push(report(alias, "no verified binding module"));
             continue;
         };
-        let Some(binding) = read_binding(dir, &cache_dir, alias, entry, budget.min(FILE_LIMIT)) else {
+        let Some(binding) = read_binding(dir, &cache_dir, alias, entry, budget.min(FILE_LIMIT), &mut origin_budget)
+        else {
             snapshot.issues.push(report(alias, "no verified binding module"));
             continue;
         };
@@ -215,7 +229,14 @@ pub fn load(dir: &Path, manifest: &Manifest, target: &str) -> Snapshot {
     snapshot
 }
 
-fn read_binding(base: &Path, cache: &Path, alias: &str, entry: &Json, max_len: usize) -> Option<Binding> {
+fn read_binding(
+    base: &Path,
+    cache: &Path,
+    alias: &str,
+    entry: &Json,
+    max_len: usize,
+    origin_budget: &mut usize,
+) -> Option<Binding> {
     let file = cache.join(in_module(alias, entry.get("file"))?);
     if file.extension()?.to_str()? != "ct" {
         return None;
@@ -224,7 +245,23 @@ fn read_binding(base: &Path, cache: &Path, alias: &str, entry: &Json, max_len: u
     let data = checked_file(base, &file, entry.get("sha256").as_str()?, max_len).ok()?;
     let source = String::from_utf8(data).ok()?;
     let mut origins = BTreeMap::new();
-    for info in entry.get("origins").as_array() {
+    let external = (|| {
+        let pointer = entry.get("origin_map");
+        let path = cache.join(in_module(alias, pointer.get("file"))?);
+        if path.extension()?.to_str()? != "json" {
+            return None;
+        }
+        let bytes =
+            checked_file(base, &path, pointer.get("sha256").as_str()?, (*origin_budget).min(FILE_LIMIT)).ok()?;
+        *origin_budget -= bytes.len();
+        Json::parse_strict(std::str::from_utf8(&bytes).ok()?).ok()
+    })();
+    let rows = if entry.get("origin_map").is_null() {
+        entry.get("origins").as_array()
+    } else {
+        external.as_ref().map(Json::as_array).unwrap_or_default()
+    };
+    for info in rows.iter().take(MAX_ORIGINS) {
         if let Some((item, origin)) = origin(base, cache, alias, info) {
             origins.entry(item).or_insert(origin);
         }
@@ -241,15 +278,15 @@ fn origin(base: &Path, cache: &Path, alias: &str, info: &Json) -> Option<(String
     Some((item.to_string(), Origin { base: base.to_path_buf(), file, sha256: sha256.to_string(), line, column }))
 }
 
-fn matches_digest(value: &Json, data: &[u8]) -> bool {
+pub(super) fn matches_digest(value: &Json, data: &[u8]) -> bool {
     value.as_str().is_some_and(|expected| valid_digest(expected) && expected == carrot_sha256::hex(data))
 }
 
-fn valid_digest(digest: &str) -> bool {
+pub(super) fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn checked_file(base: &Path, file: &Path, sha256: &str, limit: usize) -> Result<Vec<u8>, ()> {
+pub(super) fn checked_file(base: &Path, file: &Path, sha256: &str, limit: usize) -> Result<Vec<u8>, ()> {
     if !valid_digest(sha256) {
         return Err(());
     }
@@ -267,7 +304,7 @@ fn in_module(alias: &str, value: &Json) -> Option<PathBuf> {
 }
 
 /// Reject paths that mean different things on Windows/Unix, rather than normalizing traversal.
-fn relative(path: &str) -> Option<PathBuf> {
+pub(super) fn relative(path: &str) -> Option<PathBuf> {
     let mut result = PathBuf::new();
     for name in path.split('/') {
         if name.is_empty()
@@ -282,7 +319,7 @@ fn relative(path: &str) -> Option<PathBuf> {
     Some(result)
 }
 
-fn bounded_read(base: &Path, file: &Path, limit: usize) -> Result<Vec<u8>, ()> {
+pub(super) fn bounded_read(base: &Path, file: &Path, limit: usize) -> Result<Vec<u8>, ()> {
     // All callers supply a normalized relative path. Refuse symlinks, special files, and paths outside this cache.
     let mut resolved = base.to_path_buf();
     for part in file.components() {

@@ -1,0 +1,19 @@
+use pattern.{Regex, escape}
+
+fn main() {
+    let re = Regex.new("[A-Z]+[0-9]+").unwrap()
+    assert(re.is_match("hello CARROT123 world"))
+    assert(!re.is_match("carrot"))
+    assert(Regex.new("(").is_err())
+    assert(escape("a+b") == "a\\+b".to_string())
+    let end = re.shortest_match("abc AB123").unwrap()
+    assert(re.find_then_as_str("abc AB123").unwrap() == "AB123".to_string())
+    assert(re.find_then_start("abc AB123").unwrap() == 4)
+    assert(re.find_then_end("abc AB123").unwrap() == 9)
+    assert(re.find_then_as_str("no match").is_none())
+    let captures = Regex.new("([a-z]+)-([0-9]+)").unwrap()
+    assert(captures.captures_then_get_then_as_str("item-123", 1).unwrap() == "item".to_string())
+    assert(captures.captures_then_get_then_as_str("item-123", 2).unwrap() == "123".to_string())
+    assert(captures.captures_then_get_then_as_str("item-123", 3).is_none())
+    println("regex-lite: {end}")
+}

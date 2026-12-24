@@ -1,0 +1,23 @@
+use serde_json.{MapStringValue, parse_json, render_json, Value, ValueOwned}
+fn main() {
+    let v = parse_json(r#"{"answer":42,"data":[true,"🥕"]}"#).unwrap()
+    assert(v.pointer("/answer").unwrap().as_i64().unwrap() == 42)
+    assert(v.pointer("/data/0").unwrap().as_bool().unwrap())
+    assert(v.pointer("/data/1").unwrap().as_str().unwrap() == "🥕".to_string())
+    assert(parse_json(r#"{"#).unwrap_err().display().len() > 0)
+    let mut list = List<ValueOwned>.new()
+    list.push(Value.string("carrot"))
+    list.push(Value.bool(true))
+    let vals = Value.array(list)
+    assert(vals.as_array().unwrap().len() == 2)
+    assert(render_json(&vals).unwrap() == r#"["carrot",true]"#.to_string())
+    let mut map = MapStringValue.new()
+    assert(map.insert("name", Value.string("first")).is_none())
+    assert(map.len() == 1)
+    let old = map.insert("name", Value.string("carrot")).unwrap()
+    assert(old.as_str().unwrap() == "first".to_string())
+    let object = Value.object(map)
+    assert(object.pointer("/name").unwrap().as_str().unwrap() == "carrot".to_string())
+    assert(render_json(&object).unwrap() == r#"{"name":"carrot"}"#.to_string())
+    println("serde_json typed native PASS")
+}

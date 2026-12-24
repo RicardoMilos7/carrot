@@ -1328,7 +1328,9 @@ fn add() -> Command {
         .after_help(
             "The dependency and the whole graph are resolved and carrot.lock is written; a git dependency is pinned to \
              the commit its branch, tag, or rev names now. An official package (one bundled with the compiler) is not \
-             declared: `use <name>` loads it. There is no `--build` table: a package's `build.ct` uses its normal \
+             declared: `use <name>` loads it. With --foreign crates on the native host, the explicitly added crate's \
+             typed bindings are prepared before the edit is published, so editor completion works immediately. Cargo \
+             build scripts and procedural macros may execute; the Carrot application is not built or run. There is no `--build` table: a package's `build.ct` uses its normal \
              `[dependencies]`, so `--build` is refused with that explanation (PKG55). `carrot remove <name>` undoes \
              an add. On failure neither file changes. The behavior is spec/packages.md.",
         )

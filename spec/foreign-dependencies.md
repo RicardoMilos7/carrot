@@ -85,6 +85,8 @@ carrot fetch --target wasm32-browser
 carrot fetch --locked --offline
 carrot add express --foreign npm --version '^5.0.0'
 carrot add fastapi --foreign pypi --version 0.116.1 --foreign-option 'python="3.12.16"'
+# After pinning [rust] toolchain in carrot.toml:
+carrot add tnoodle --foreign crates --package tnoodle-rs --version "=0.1.1"
 carrot remove express --foreign npm
 ```
 
@@ -101,7 +103,13 @@ The foreign edit form is `carrot add <alias> --foreign <registry> --version <req
 and `--manifest-path <path>`. A platform key (`windows`, `linux`, `macos`, `wasi`, `browser`, `android`, `ios`, or `unix`) declares into
 `[target.<platform>.foreign.<registry>]` (inactive platforms are validated without fetching on non-matching hosts); a
 build target triple prepares bindings for that target, and both forms may be given together. For registry crates,
-`--features` and `--no-default-features` are conveniences.
+`--features` and `--no-default-features` are conveniences. An explicit add of an active Rust registry
+crate for the native host generates that selected alias's bindings using the verified Cargo graph and the pinned
+toolchain before publishing the edit. The command does not compile or run the Carrot application, compile the
+generated native static shim, or execute the build scripts or macros of unrelated deferred aliases. Editor, fetch,
+and removal operations stay passive. A Rust documentation or
+binding generation failure preserves the previous manifest, both lockfiles and published editor index. A successful
+native add provides completion, signature help, hover and available upstream definitions immediately.
 `carrot remove <alias> --foreign <registry> [--target <platform|triple>]` removes the declaration (from `[foreign.<registry>]`
 or `[target.<platform>.foreign.<registry>]`) and its pins. Edits preserve surrounding
 comments and line endings, validate the proposed manifest in memory, and write neither manifest nor lock when
@@ -118,8 +126,9 @@ The CLI publishes a target-specific binding index after preparation. The editor 
 optional declaration coordinates from that index and does not spawn tools or wait for registries. A stale, missing, or
 corrupt index keeps the workspace available, reports the affected declaration and preparation command, and provides
 syntax services and completions for unaffected sources. Prepare new dependencies with `carrot fetch` (or build)
-and review `carrot.foreign.lock`. A cold Rust registry fetch resolves and verifies archives but cannot generate
-rustdoc bindings without compiling them; use a trusted build to populate complete Rust editor bindings.
+and review `carrot.foreign.lock`. A cold Rust registry fetch resolves and verifies archives without executing Cargo.
+An explicit native Rust add generates the selected bindings as part of the edit, while a trusted native build
+prepares missing bindings for dependencies already declared in the manifest.
 
 ## FD5. Trust and runtime
 
@@ -129,14 +138,19 @@ library code, initialize JVM library classes, or invoke Cargo for registry resol
 accepted in the initial PyPI bridge, not source distributions. Local runtime and toolchain dependencies remain
 explicit; the compiler does not install or upgrade them.
 
-A native Rust configured build uses Cargo/rustdoc for the C-ABI shim. Cargo can execute dependency build scripts and
-proc macros. The entry project's explicit configuration authorizes its own compilation. To compile registry Rust
-crates of a Carrot dependency, the entry project's `[build] allow` must name that dependency (E0260). Fetching,
-checking, or editing the project never grants that permission. The native shim links only for the supported host
+An explicit native Rust registry add uses Cargo/rustdoc to prepare the selected crate's binding; a native Rust
+configured build compiles the C-ABI shim. Cargo can execute dependency build scripts and proc macros during both
+operations. The native add is trusted only for its selected crate and its Cargo dependency graph, not unrelated
+Rust declarations. The entry project's explicit configuration authorizes its own compilation. To compile registry Rust
+crates of a Carrot dependency, the entry project's `[build] allow` must name that dependency (E0260). Fetching, checking, or adding/removing a manifest dependency never grants that permission to another Carrot package. The native shim links only for the supported host
 target. See [Rust interop](rust-interop.md) for what the C ABI can represent.
 
 At runtime, a foreign library runs with the selected host's permissions. Registry integrity, process boundaries,
 and typed marshalling are not a sandbox. Keep runtime-facing code and dependencies trusted.
+Generated CPython wheel functions and live sessions use a 10-second default deadline; the process environment
+may set `CARROT_PYTHON_TIMEOUT_MS` to an integer from 1 through 600000 milliseconds. Invalid values fail
+before launching a worker. Explicit call or live-method timeout values take precedence. A timed-out worker
+is terminated and reaped, and a timed-out live session cannot be reused or replayed.
 
 ## FD6. Failures
 

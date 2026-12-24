@@ -1,0 +1,33 @@
+//@ run
+//> 3
+//> 6
+//> 103
+//> 42
+//> 12
+//> 42
+//> 0
+//> 3
+//> 2
+//> 2
+use puzzle_api.{PuzzleRegistryValue, PUZZLE_REGISTRY_THREE, puzzle_api_cube_finish, puzzle_api_cube_increment, puzzle_api_cube_new, puzzle_api_cube_static_doubled, puzzle_api_cube_static_other_faces, puzzle_api_piece_cube, puzzle_api_piece_empty, puzzle_api_piece_pair, puzzle_api_piece_value, puzzle_api_puzzle_registry_number, puzzle_api_puzzle_registry_scrambler}
+
+fn main() {
+    unsafe {
+        // The enum wire value is a checked tag, not a pointer or a Rust discriminant.
+        println("{}", puzzle_api_puzzle_registry_number(PUZZLE_REGISTRY_THREE))
+        let shared = puzzle_api_puzzle_registry_scrambler(PUZZLE_REGISTRY_THREE)
+        println("{}", puzzle_api_cube_static_doubled(shared))
+        println("{}", puzzle_api_cube_static_other_faces(shared))
+        let cube = puzzle_api_cube_new(40)
+        puzzle_api_cube_increment(cube, 2)
+        println("{}", puzzle_api_cube_finish(cube))
+        println("{}", puzzle_api_piece_value(puzzle_api_piece_cube(puzzle_api_cube_new(12))))
+        println("{}", puzzle_api_piece_value(puzzle_api_piece_pair(16, 26)))
+        println("{}", puzzle_api_piece_value(puzzle_api_piece_empty()))
+    }
+    // Checked enum methods borrow the Rust variant by value and write back mutations to this tag.
+    let mut tag = PuzzleRegistryValue.Three()
+    println("{}", tag.number())
+    println("{}", tag.switch())
+    println("{}", tag.number())
+}

@@ -27,6 +27,9 @@ not_revoked|leaf|inter|root|inter_revokes;root_empty|1893456000|-|-|ok:3
 crl_expired|leaf|inter|root|inter_expired;root_empty|1893456000|-|-|CrlInvalid
 only_expired_copy|leaf|inter_expired_copy|root|-|1893456000|-|-|Expired
 self_signed_trusted|root_ed25519|-|root_ed25519|-|1893456000|-|-|ok:1
+p521_self_signed_trusted|p521_cert|-|p521_cert|-|1893456000|-|-|ok:1
+p521_self_signed_untrusted|p521_cert|-|root|-|1893456000|-|-|UnknownIssuer
+p521_self_signed_not_yet_valid|p521_cert|-|p521_cert|-|1735689600|-|-|NotYetValid
 v1_root_trusted|v1|-|v1|-|1893456000|-|-|ok:1
 policy_ok|pol_leaf|pol_inter|pol_root|-|1893456000|-|-|ok:3|1.2.3.4;explicit
 policy_fail|pol_leaf|pol_inter|pol_root|-|1893456000|-|-|Policy|1.2.3.9;explicit

@@ -22,6 +22,7 @@ error enum PythonError : Eq, Debug {
     InvalidUtf8 "the Python callable returned non-UTF-8 bytes",
     InvalidImportRoot "use an absolute, existing directory for Python imports",
     TimedOut "the Python call exceeded its timeout",
+    InvalidTimeout "CARROT_PYTHON_TIMEOUT_MS must be an integer from 1 through 600000",
     InvalidArguments "pass a record for Python keyword arguments or a list for positional arguments",
     ArgumentEncoding "the Carrot arguments could not be encoded as JSON",
     ResultEncoding "the Python result could not be encoded as JSON",
@@ -78,9 +79,26 @@ Module {
         Result.Ok(module)
     }
 
+    /// The bounded default for generated wheel calls and live sessions.
+    /// CARROT_PYTHON_TIMEOUT_MS can allow a slow cold interpreter startup.
+    /// Explicit method or function deadlines still take precedence.
+    ///
+    /// ```
+    /// use python.Module
+    /// let deadline = Module.distribution_timeout().unwrap()
+    /// assert(deadline.as_millis() >= 1 && deadline.as_millis() <= 600000)
+    /// ```
+    fn distribution_timeout(): Result<Duration, PythonError> {
+        match env.get("CARROT_PYTHON_TIMEOUT_MS") {
+            Option.Some(value) => parse_distribution_timeout(value.as_str()),
+            Option.None => Result.Ok(Duration.from_secs(10)),
+        }
+    }
+
     /// Starts one owned CPython process for a generated object adapter.
     /// No state is shared with another session or with a one-shot function.
     fn start_session(&self): Result<Session> {
+        let timeout = Module.distribution_timeout()?
         let expected = match self.expected_python.clone() {
             Option.Some(expected) => expected,
             Option.None => return Result.Err(PythonError.Configuration),
@@ -114,8 +132,8 @@ Module {
             Option.None => return Result.Err(PythonError.Protocol),
         }
         let mut process = SessionProcess { child, sender, receiver, dir }
-        process.notified(Duration.from_secs(10))?
-        Result.Ok(Session { process: Option.Some(process) })
+        process.notified(timeout)?
+        Result.Ok(Session { process: Option.Some(process), default_timeout: timeout })
     }
 
     /// Binds a typed Python callable without starting CPython. Each call uses a fresh process.
@@ -158,6 +176,7 @@ Module {
 /// call close explicitly to run the generated cleanup operation.
 struct Session {
     priv process: Option<SessionProcess>,
+    priv default_timeout: Duration,
 }
 
 priv struct SessionProcess {
@@ -218,7 +237,8 @@ Session {
         if self.process.is_none() {
             return Result.Ok(())
         }
-        let outcome = self.invoke<EmptySessionArgs, bool>("close", EmptySessionArgs {}, Duration.from_secs(10))
+        let timeout = self.default_timeout
+        let outcome = self.invoke<EmptySessionArgs, bool>("close", EmptySessionArgs {}, timeout)
         self.invalidate()
         outcome?
         Result.Ok(())
@@ -442,6 +462,24 @@ TypedFunction<I, O> {
             Result.Ok(value) => Result.Ok(value),
             Result.Err(_) => Result.Err(PythonError.ResultType),
         }
+    }
+}
+
+priv fn parse_distribution_timeout(value: str): Result<Duration, PythonError> {
+    match u64.parse(value) {
+        Result.Ok(milliseconds) if milliseconds >= 1 && milliseconds <= 600000 => Result.Ok(
+            Duration.from_millis(milliseconds),
+        ),
+        _ => Result.Err(PythonError.InvalidTimeout),
+    }
+}
+
+test "generated Python deadlines are positive bounded milliseconds" {
+    assert_eq(parse_distribution_timeout("1").unwrap(), Duration.from_millis(1))?
+    assert_eq(parse_distribution_timeout("45000").unwrap(), Duration.from_secs(45))?
+    assert_eq(parse_distribution_timeout("600000").unwrap(), Duration.from_secs(600))?
+    for value in ["", "0", "-1", "600001", "18446744073709551616", "ten"] {
+        assert_eq(parse_distribution_timeout(value).unwrap_err(), PythonError.InvalidTimeout)?
     }
 }
 

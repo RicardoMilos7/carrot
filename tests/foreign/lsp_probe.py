@@ -4,6 +4,7 @@ The caller prepares a project with an explicit fetch/build, then disconnects its
 test registry before this probe. No toolchain or application is run by the
 probe except the Carrot language server itself.
 """
+import hashlib
 import io
 import json
 import os
@@ -112,7 +113,13 @@ def verify_callable(carrot, project, env, *, alias, call, name, types, docs,
     assert any(_same_uri(loc["uri"], binding) for loc in locations if loc), locations
     if upstream is not None:
         key, suffix = upstream
-        [origin] = [origin for origin in module["origins"] if origin["item"] == key]
+        origins = module.get("origins", [])
+        if "origin_map" in module:
+            pointer = module["origin_map"]
+            data = (index.parent / pointer["file"]).read_bytes()
+            assert hashlib.sha256(data).hexdigest() == pointer["sha256"], pointer
+            origins = json.loads(data)
+        [origin] = [origin for origin in origins if origin["item"] == key]
         assert origin["file"].endswith(suffix), origin
         [loc] = [loc for loc in locations if loc and _same_uri(loc["uri"], index.parent / origin["file"])]
         assert loc["range"]["start"] == {"line": origin["line"] - 1, "character": origin["column"] - 1}, loc

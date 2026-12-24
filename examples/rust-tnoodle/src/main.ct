@@ -1,0 +1,64 @@
+use tnoodle.{
+    CubePuzzle,
+    JavaRandom,
+    PuzzleRegistryValue,
+    SkewbPuzzle,
+    analysis_convert_to_cube_states,
+    analysis_statistics_expected_corners_final_position,
+    analysis_statistics_minimum_sample_size,
+    analysis_test_scrambles,
+}
+
+fn main() {
+    // The Rust Copy enum crosses as a value; the scrambler is shared static storage.
+    let three = PuzzleRegistryValue.from_key("333").unwrap().scrambler()
+    assert(PuzzleRegistryValue.from_key("not-a-puzzle").is_none())
+    assert_eq(three.short_name(), "333".to_string())
+    assert_eq(three.long_name(), "3x3x3".to_string())
+
+    // Owned strings and the individual strings of a Rust Vec need no manual frees.
+    let scramble = three.generate_seeded_scramble("carrot")
+    let batch = three.generate_seeded_scrambles("carrot", 2)
+    assert_eq(batch.len(), 2)
+    assert_eq(batch[0].as_str(), scramble.as_str())
+    assert_eq(three.generate_scrambles(1).len(), 1)
+    assert(!three.generate_scramble().is_empty())
+    assert(three.draw_scramble(Option.Some(scramble.as_str()), Option.None).is_ok())
+    assert(three.draw_scramble(Option.Some("invalid!"), Option.None).is_err())
+
+    // Regular method syntax also works for Rust trait implementations.
+    let cube = CubePuzzle.three_by_three()
+    let solved = cube.solved_state()
+    assert(solved.is_solved())
+    let moved = solved.puzzle_state_apply("R").unwrap()
+    assert(!moved.is_solved())
+    // Rust accepts &mut dyn RandomSource; the typed overload knows JavaRandom implements it.
+    let skewb = SkewbPuzzle.new().with_search_seed(9)
+    let mut random = JavaRandom.new(1)
+    let wca = skewb.generate_wca_scramble_with_java_random(&mut random)
+    assert_eq(wca, "U' B L R' B' R B R' L U' B'".to_string())
+    // Puzzle::generate_random_moves returns a generic record containing the
+    // concrete cube state. Reading its generator consumes the owner once.
+    let mut cube_random = JavaRandom.new(1)
+    let pair = cube.puzzle_generate_random_moves_with_java_random(&mut cube_random)
+    assert(!pair.into_generator().is_empty())
+
+    // Rust borrows the strings and then a slice of the resulting opaque states.
+    // Reusing both lists verifies neither owner was transferred to a native call.
+    let mut moves = List<String>.new()
+    moves.push("R U".to_string())
+    let states = analysis_convert_to_cube_states(moves.as_slice()).unwrap()
+    assert_eq(states.len(), 1)
+    assert(analysis_test_scrambles(states.as_slice()).is_err())
+    assert(analysis_test_scrambles(states.as_slice()).is_err())
+    assert_eq(moves[0].as_str(), "R U")
+
+    let positions = analysis_statistics_expected_corners_final_position(80)
+    assert_eq(positions.len(), 8)
+    for count in positions {
+        assert_eq(count, 10)
+    }
+    assert_eq(analysis_statistics_minimum_sample_size(), 6144)
+    println("{scramble}")
+    println("{}", batch[1])
+}

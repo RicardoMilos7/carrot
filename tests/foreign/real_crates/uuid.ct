@@ -1,0 +1,23 @@
+use uuid.{Uuid, NonNilUuid, VersionValue}
+fn main() {
+    let v = Uuid.parse_str("00112233-4455-4677-8899-aabbccddeeff").unwrap()
+    assert(v.get_version_num() == 4)
+    assert(v.get_version().unwrap() == VersionValue.Random())
+    let b = v.as_bytes()
+    assert(b[0] == 0)
+    assert(b[1] == 0x11)
+    assert(b[15] == 0xff)
+    let w = Uuid.from_bytes(b)
+    assert(v.eq(&w))
+    let (a, c, d, e) = v.as_fields()
+    assert(a == 0x00112233)
+    assert(c == 0x4455)
+    assert(d == 0x4677)
+    assert(e[0] == 0x88)
+    assert(NonNilUuid.new(Uuid.nil()).is_none())
+    assert(v.display() == "00112233-4455-4677-8899-aabbccddeeff".to_string())
+    let from_fields = Uuid.from_fields(a, c, d, &e)
+    assert(v.eq(&from_fields))
+    assert(Uuid.parse_str("bad").unwrap_err().display().len() > 0)
+    println("uuid typed native PASS")
+}

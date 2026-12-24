@@ -357,7 +357,7 @@ pub(super) fn emit(all: &BTreeMap<String, Class>, carrot: &mut String, python: &
             }
             let _ = writeln!(
                 definitions,
-                "    fn {factory}({}): Result<{class}> {{\n        let mut session = distribution()?.start_session()?\n        session.invoke<{constructor_type}, bool>(\"{key}\", {}, Duration.from_secs(10))?\n        Result.Ok({class} {{ session, timeout: Duration.from_secs(10) }})\n    }}",
+                "    fn {factory}({}): Result<{class}> {{\n        let timeout = Module.distribution_timeout()?\n        let mut session = distribution()?.start_session()?\n        session.invoke<{constructor_type}, bool>(\"{key}\", {}, timeout)?\n        Result.Ok({class} {{ session, timeout }})\n    }}",
                 ctor.rust, ctor.initializer
             );
             registrations.push(key);

@@ -79,9 +79,22 @@ pub fn default_caps() -> Json {
     .unwrap()
 }
 
+// Shared by the standalone server tests and the driver integration test that builds a real path crate.
+fn server_command() -> Command {
+    match (option_env!("CARGO_BIN_EXE_carrot-lsp"), option_env!("CARGO_BIN_EXE_carrot")) {
+        (Some(binary), _) => Command::new(binary),
+        (None, Some(binary)) => {
+            let mut command = Command::new(binary);
+            command.arg("lsp");
+            command
+        }
+        (None, None) => panic!("missing standalone server and driver integration-test binaries"),
+    }
+}
+
 impl Client {
     pub fn start() -> Client {
-        Client::spawn(&mut Command::new(env!("CARGO_BIN_EXE_carrot-lsp")))
+        Client::spawn(&mut server_command())
     }
 
     fn spawn(command: &mut Command) -> Client {
@@ -120,9 +133,18 @@ impl Client {
         Client::start().initialize(folders, caps, options)
     }
 
+    /// Starts a server using its package/workspace target-dir, independent of the test runner's environment.
+    pub fn with_project_target(folders: &[&Path]) -> Client {
+        Client::spawn(server_command().env_remove("CARROT_TARGET_DIR").env_remove("CARROT_CONFIG")).initialize(
+            folders,
+            default_caps(),
+            Json::Null,
+        )
+    }
+
     /// A server whose Carrot home, where the checkouts of git dependencies are, is `home`.
     pub fn with_home(folders: &[&Path], home: &Path) -> Client {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_carrot-lsp"));
+        let mut command = server_command();
         Client::spawn(command.env("CARROT_HOME", home)).initialize(folders, default_caps(), Json::Null)
     }
 

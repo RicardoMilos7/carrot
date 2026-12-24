@@ -25,6 +25,7 @@ use std::path::{Component, Path, PathBuf};
 mod browser_sources;
 pub mod foreign;
 pub mod foreign_cache;
+pub mod rust_cache;
 
 /// One source file of a package.
 pub struct ModuleFile {
@@ -75,6 +76,10 @@ pub struct RustConfig {
     pub toolchain: Option<String>,
     /// `[rust.crates]`: `(module name, path relative to the manifest)` in file order.
     pub crates: Vec<(String, String)>,
+    /// Manifest locations for editor diagnostics, keyed by local binding alias.
+    pub declaration_lines: BTreeMap<String, usize>,
+    /// Per-alias explicit Rust monomorphizations, in declaration order (RI12).
+    pub instantiate: BTreeMap<String, Vec<String>>,
 }
 
 pub struct Workspace {
@@ -666,6 +671,7 @@ pub fn dependency_names(dir: &Path) -> Vec<String> {
             // An official package a source imports is a dependency for `carrot fmt`'s import grouping and for a
             // tool's completion (PKG15).
             names.extend(implicit_official_deps(dir, &manifest));
+            names.extend(manifest.rust.crates.into_iter().map(|(alias, _)| alias));
             names.extend(manifest.foreign.into_iter().map(|dependency| dependency.alias));
             names.sort();
             names.dedup();
@@ -805,6 +811,7 @@ fn implicit_official_deps_with(
         .chain(&manifest.dev_deps)
         .map(|dep| dep.name.clone())
         .chain(manifest.foreign.iter().map(|dep| dep.alias.clone()))
+        .chain(manifest.rust.crates.iter().map(|(alias, _)| alias.clone()))
         .collect();
     let mut used = BTreeSet::new();
     let target = carrot_tir::target::current();
@@ -826,6 +833,7 @@ fn implicit_official_deps_with(
     }
     let mut files = Vec::new();
     collect_source_files(&src, &mut files);
+    files.extend(unsaved_modules(&src, texts).into_iter().map(|(path, _)| path));
     let local = |file: &Path, root: &Path| {
         file.strip_prefix(root)
             .ok()
@@ -1362,7 +1370,7 @@ impl Loader {
             let is_script = script_modules.is_some();
             let mut modules = match script_modules {
                 Some(files) => files,
-                None => discover_modules(&node.dir)?,
+                None => discover_modules(&node.dir, &self.texts)?,
             };
             if !is_script && manifest.name == "std" {
                 // `std/src/builtins.ct` holds bodyless declarations of compiler-provided built-ins for tools
@@ -1420,6 +1428,13 @@ impl Loader {
                             message,
                         });
                         continue;
+                    }
+                    if manifest.foreign.iter().any(|dep| {
+                        dep.kind == foreign::Kind::Crates
+                            && dep.alias == binding.alias
+                            && dep.active_on(carrot_tir::target::current().triple())
+                    }) {
+                        foreign.rust_binding_files.insert(binding.path.clone());
                     }
                     foreign.modules.insert(source_path_text(&binding.path), binding.origins);
                     modules.push(ModuleFile {
@@ -2741,12 +2756,11 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
                 if value == "true" {
                     return Err(format!("{}: a Rust crate must be a `path`", where_()));
                 }
-                let path = match parse_dependency(value).map_err(|e| format!("{}: {e}", where_()))? {
-                    DepSource::Path(path) => path,
-                    DepSource::Git { .. } | DepSource::Official => {
-                        return Err(format!("{}: a Rust crate must be a `path`", where_()));
-                    }
-                };
+                rust.declaration_lines.insert(key.to_string(), index + 1);
+                let (path, instances) = parse_rust_crate(value).map_err(|e| format!("{}: {e}", where_()))?;
+                if !instances.is_empty() {
+                    rust.instantiate.insert(key.to_string(), instances);
+                }
                 rust.crates.push((key.to_string(), path));
             }
             "build" => match key {
@@ -3314,6 +3328,43 @@ fn parse_dependency_spec(value: &str) -> Result<DependencySpec, String> {
     Ok(DependencySpec { source, version, optional, default_features, features })
 }
 
+/// Extract RI12 options while passing the ordinary path through the same dependency validation as before.
+fn parse_rust_crate(value: &str) -> Result<(String, Vec<String>), String> {
+    let mut instances = None;
+    let remaining;
+    let path_spec = if let Some(inner) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+        let mut path_keys = Vec::new();
+        for part in split_table(inner) {
+            if let Some((key, raw)) = part.split_once('=')
+                && key.trim() == "instantiate"
+            {
+                if instances.is_some() {
+                    return Err("duplicate Rust crate `instantiate`".into());
+                }
+                let raw = raw.trim();
+                if !raw.starts_with('[') || !raw.ends_with(']') {
+                    return Err("Rust crate `instantiate` must be an array of quoted requests".into());
+                }
+                let requests = parse_string_array(raw)?;
+                if requests.len() > 128 || requests.iter().any(|r| r.len() > 1024 || r.chars().any(char::is_control)) {
+                    return Err("invalid or oversized Rust instantiation list".into());
+                }
+                instances = Some(requests);
+            } else {
+                path_keys.push(part);
+            }
+        }
+        remaining = format!("{{{}}}", path_keys.join(","));
+        &remaining
+    } else {
+        value
+    };
+    match parse_dependency(path_spec)? {
+        DepSource::Path(path) => Ok((path, instances.unwrap_or_default())),
+        _ => Err("a Rust crate must be a `path`".into()),
+    }
+}
+
 /// The source of a dependency that takes only a path, as a script's inline manifest and `[rust.crates]` do (PKG2): the
 /// keys of PKG25 belong to package dependencies, so they are errors here.
 fn parse_dependency(value: &str) -> Result<DepSource, String> {
@@ -3422,12 +3473,17 @@ pub fn strip_comment(line: &str) -> &str {
 
 /// Every `.ct` file under `src/`, as modules. Directories and file stems must be identifiers, so every module has
 /// a name that source code can write.
-fn discover_modules(dir: &Path) -> Result<Vec<ModuleFile>, String> {
+fn discover_modules(dir: &Path, texts: &HashMap<String, String>) -> Result<Vec<ModuleFile>, String> {
     let src = dir.join("src");
     if !src.is_dir() {
         return Err(format!("package {} has no `src` directory", source_path_text(dir)));
     }
     let mut modules = discover_modules_under(&src)?;
+    // A brand new editor document is a module even before the first save. Nothing is written to disk.
+    for (file, path) in unsaved_modules(&src, texts) {
+        modules.push(ModuleFile { path, file, text: None });
+    }
+    modules.sort_by(|a, b| a.path.cmp(&b.path));
     if Host::current().os == "browser" {
         browser_sources::Overlay::load(dir)?.apply(&mut modules);
     }
@@ -3435,6 +3491,33 @@ fn discover_modules(dir: &Path) -> Result<Vec<ModuleFile>, String> {
         return Err(format!("package {} has no `.ct` files under `src`", source_path_text(dir)));
     }
     Ok(modules)
+}
+
+/// New open files obey the same path rules as source discovery. The LSP supplies canonical, plain path keys.
+fn unsaved_modules(src: &Path, texts: &HashMap<String, String>) -> Vec<(PathBuf, Vec<String>)> {
+    let src = source_path_text(src);
+    let mut found = Vec::new();
+    for file in texts.keys().map(Path::new) {
+        let Ok(relative) = file.strip_prefix(&src) else { continue };
+        if relative.extension().is_none_or(|ext| ext != "ct") || file.exists() {
+            continue;
+        }
+        let name = relative.with_extension("");
+        let parts: Option<Vec<_>> = name
+            .components()
+            .map(|part| match part {
+                Component::Normal(name) => name.to_str().filter(|s| is_ident(s)).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        if let Some(parts) = parts
+            && !parts.is_empty()
+            && parts.first().is_none_or(|s| s != "bin" || parts.len() == 1)
+        {
+            found.push((file.to_path_buf(), parts));
+        }
+    }
+    found
 }
 
 /// Every `.ct` file under one source root, as modules. Used for a package's `src/` and for the generated modules
@@ -4358,6 +4441,22 @@ helper = []
         assert!(script_manifest(script).unwrap_err().contains("must be a `path`"));
         let rust = "[package]\nname = \"app\"\n[rust.crates]\ngeo = { git = \"x\" }\n";
         assert!(manifest(rust).unwrap_err().contains("must be a `path`"));
+    }
+
+    #[test]
+    fn path_rust_crates_keep_explicit_concrete_requests_with_their_own_alias() {
+        let input = r#"[package]
+name = "app"
+[rust.crates]
+kit = { instantiate = ["type IntKit = Kit::<i32> { new, get }", "one = f::<1>"], path = "kit" }
+other = { path = "other" }"#;
+        let config = manifest(input).unwrap().rust;
+        assert_eq!(config.instantiate["kit"], ["type IntKit = Kit::<i32> { new, get }", "one = f::<1>"]);
+        assert!(!config.instantiate.contains_key("other"));
+        assert!(manifest(&input.replace("path = \"kit\"", "instantiate = []")).is_err());
+        assert!(
+            manifest(&input.replace("[\"type IntKit = Kit::<i32> { new, get }\", \"one = f::<1>\"]", "42")).is_err()
+        );
     }
 
     #[test]
