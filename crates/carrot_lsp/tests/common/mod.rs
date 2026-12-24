@@ -79,9 +79,20 @@ pub fn default_caps() -> Json {
     .unwrap()
 }
 
+// Shared by the standalone server tests and the driver integration test that builds a real path crate.
+fn server_command() -> Command {
+    if let Some(binary) = option_env!("CARGO_BIN_EXE_carrot-lsp") {
+        Command::new(binary)
+    } else {
+        let mut cmd = Command::new(option_env!("CARGO_BIN_EXE_carrot").expect("integration-test driver"));
+        cmd.arg("lsp");
+        cmd
+    }
+}
+
 impl Client {
     pub fn start() -> Client {
-        Client::spawn(&mut Command::new(env!("CARGO_BIN_EXE_carrot-lsp")))
+        Client::spawn(&mut server_command())
     }
 
     fn spawn(command: &mut Command) -> Client {
@@ -122,7 +133,7 @@ impl Client {
 
     /// A server whose Carrot home, where the checkouts of git dependencies are, is `home`.
     pub fn with_home(folders: &[&Path], home: &Path) -> Client {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_carrot-lsp"));
+        let mut command = server_command();
         Client::spawn(command.env("CARROT_HOME", home)).initialize(folders, default_caps(), Json::Null)
     }
 

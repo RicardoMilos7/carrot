@@ -129,8 +129,12 @@ signature help, and navigation from the same verified snapshot the compiler read
 declaration when a generated binding carries a verified source map. The server never resolves or installs foreign
 packages or runs generators. For a new dependency, `carrot add --foreign npm escape --package escape-string-regexp
 --version 5.0.0` updates the manifest and prepares its bindings together. For an existing manifest, refresh the local
-bindings with `carrot fetch` (using the same `--target`, if set). Native Rust bindings can require a trusted
-`carrot build` rather than a fetch. Manifest, lockfile, and binding-index changes refresh the open packages.
+bindings with `carrot fetch` (using the same `--target`, if set). A `[rust.crates]` path dependency needs a trusted native
+`carrot build`, not a fetch. The editor uses `CARROT_TARGET_DIR`/configured target directories just like the CLI;
+it prefers a valid debug build and falls back to release. It verifies the module against the generated
+declaration, build key, manifest, pinned Rust toolchain, host and crate inputs. Missing or stale output is
+reported on the declaration. New unsaved modules under `src/` can use these bindings before the first save.
+The editor never starts Cargo or writes the generated module. Manifest, lockfile, and binding-index changes refresh the open packages.
 Clients that miss watch events (for example by excluding `target/`) catch up on later editor requests using bounded
 file-metadata probes; the server still checks the snapshot and file digests before attachment. Generated sources are
 read-only: completion edits, formatting, rename, and refactoring cannot change verified files. Hover and navigation

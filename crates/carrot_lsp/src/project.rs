@@ -292,7 +292,11 @@ impl Package {
         let generated = self.packages[entry].dir.as_ref().map(|d| package::source_path_text(&d.join("target")));
         self.modules
             .iter()
-            .filter(|m| m.package == entry && !generated.as_ref().is_some_and(|g| m.path.starts_with(g.as_str())))
+            .filter(|m| {
+                m.package == entry
+                    && !self.foreign.modules.contains_key(&m.path)
+                    && !generated.as_ref().is_some_and(|g| m.path.starts_with(g.as_str()))
+            })
             .map(|m| m.path.clone())
             .collect()
     }

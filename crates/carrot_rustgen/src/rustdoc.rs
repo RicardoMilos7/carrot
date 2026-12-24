@@ -55,6 +55,7 @@ impl Item {
 #[derive(Default, Clone)]
 pub struct Attrs {
     pub repr_c: bool,
+    pub non_exhaustive: bool,
     /// `repr(u8)`, `repr(i32)`, ...
     pub repr_int: Option<String>,
     /// `repr(packed)`, `repr(align(N))`, or `repr(transparent)`: a layout this tool does not reproduce.
@@ -99,6 +100,7 @@ pub enum Kind {
         discriminant: Option<String>,
     },
     Field(Ty),
+    Associated(Option<Ty>),
     Function(Func),
     Constant {
         ty: Ty,
@@ -289,6 +291,7 @@ fn parse_item(id: u32, json: &Json) -> Item {
             discriminant: body.at(&["discriminant", "value"]).as_str().map(str::to_string),
         },
         "struct_field" => Kind::Field(parse_ty(body)),
+        "assoc_type" => Kind::Associated((!body.get("type").is_null()).then(|| parse_ty(body.get("type")))),
         "function" => Kind::Function(parse_function(body)),
         "constant" => Kind::Constant {
             ty: parse_ty(body.get("type")),
@@ -365,6 +368,9 @@ fn parse_struct_kind(kind: &Json) -> StructKind {
 fn parse_attrs(json: &Json) -> Attrs {
     let mut attrs = Attrs::default();
     for attr in json.as_array() {
+        if attr.as_str() == Some("non_exhaustive") || attr.get("other").as_str() == Some("#[non_exhaustive]") {
+            attrs.non_exhaustive = true;
+        }
         if attr.as_str() == Some("no_mangle") {
             attrs.no_mangle = true;
             continue;
@@ -490,6 +496,16 @@ fn parse_ty(json: &Json) -> Ty {
                 id: body.get("id").as_u32(),
                 args,
             }
+        }
+        "qualified_path"
+            if body.at(&["self_type", "generic"]).as_str() == Some("Self") && body.get("args").is_null() =>
+        {
+            // A trait-associated type, resolved in the context of a particular impl, not by unqualified name.
+            Ty::Generic(format!(
+                "<Self as #{}>::{}",
+                body.at(&["trait", "id"]).as_u32().unwrap_or(u32::MAX),
+                body.get("name").as_str().unwrap_or("")
+            ))
         }
         "borrowed_ref" => Ty::Ref {
             mutable: body.get("is_mutable").as_bool().unwrap_or(false),

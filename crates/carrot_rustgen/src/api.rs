@@ -8,6 +8,10 @@
 //! shapes of RI4; any other signature is skipped with a note that names the reason. Nothing is guessed.
 
 mod names;
+#[path = "methods.rs"]
+mod methods;
+#[path = "checked/mod.rs"]
+mod checked;
 
 use crate::rustdoc::{Func, GenericParam, Item, Kind, Krate, StructKind, Ty};
 use crate::specialize::{AsyncBinding, Instantiation, Substitution, Value, same_type};
@@ -213,6 +217,7 @@ pub struct DirectFn {
 }
 
 pub struct Api {
+    pub(crate) checked: checked::Checked,
     pub crate_name: String,
     pub crate_version: Option<String>,
     pub consts: Vec<ConstDef>,
@@ -222,6 +227,8 @@ pub struct Api {
     /// Whether a wrapper returns a `String` as a C string, so the shim also exports `<crate>_string_free`.
     pub string_free: Option<String>,
     pub async_handles: Vec<String>,
+    /// Original type name -> unique nominal tag for a non-owning process-lifetime shared reference.
+    pub static_handles: BTreeMap<String, String>,
     pub async_runtime: crate::AsyncRuntime,
     pub notes: Vec<String>,
     pub origins: Vec<(String, crate::rustdoc::SourceLocation)>,
@@ -429,6 +436,7 @@ impl<'a> Builder<'a> {
         runtime: crate::AsyncRuntime,
     ) -> Result<Api, String> {
         let mut api = Api {
+            checked: checked::Checked::default(),
             crate_name: self.krate.name.clone(),
             crate_version: self.krate.version.clone(),
             consts: Vec::new(),
@@ -437,6 +445,7 @@ impl<'a> Builder<'a> {
             direct: Vec::new(),
             string_free: None,
             async_handles: Vec::new(),
+            static_handles: BTreeMap::new(),
             async_runtime: runtime,
             notes: Vec::new(),
             origins: Vec::new(),
@@ -479,6 +488,7 @@ impl<'a> Builder<'a> {
         // Methods of the exposed types, and a free function for each handle.
         for index in 0..api.types.len() {
             self.methods(&mut api, &prefix, index, &by_id);
+            self.variant_constructors(&mut api, &prefix, index, &by_id);
             if matches!(api.types[index].class, Class::Handle) {
                 self.handle_free(&mut api, &prefix, index);
             }
@@ -495,6 +505,7 @@ impl<'a> Builder<'a> {
             self.bind_async_function(&mut api, &prefix, &found, &by_id, request)
                 .map_err(|why| format!("Rust async binding `{}`: {why}", request.alias))?;
         }
+        self.static_methods(&mut api, &prefix);
         if api.string_free.is_some() {
             let symbol = format!("{prefix}_string_free");
             if self.names.contains(&symbol) {
@@ -1344,37 +1355,6 @@ impl<'a> Builder<'a> {
         });
     }
 
-    /// The inherent methods of an exposed type.
-    fn methods(&mut self, api: &mut Api, prefix: &str, index: usize, by_id: &HashMap<u32, usize>) {
-        let id = api.types[index].id;
-        let Some(item) = self.krate.item(id) else { return };
-        let impls = match &item.kind {
-            Kind::Struct { impls, .. } | Kind::Enum { impls, .. } => impls.clone(),
-            _ => return,
-        };
-        let type_name = api.types[index].name.clone();
-        for impl_id in impls {
-            let Some(Kind::Impl(block)) = self.krate.item(impl_id).map(|i| &i.kind) else { continue };
-            if !block.inherent || block.for_id != Some(id) {
-                continue;
-            }
-            if block.generic {
-                continue;
-            }
-            for &method_id in &block.items {
-                let Some(method) = self.krate.item(method_id) else { continue };
-                let (Kind::Function(func), true, Some(method_name)) = (&method.kind, method.public, &method.name)
-                else {
-                    continue;
-                };
-                let symbol = format!("{prefix}_{}_{method_name}", snake(&type_name));
-                let label = format!("{type_name}::{method_name}");
-                let self_ty = Ty::Path { path: type_name.clone(), id: Some(id), args: Vec::new() };
-                self.function(api, method, func, &symbol, &label, Some(&self_ty), by_id);
-            }
-        }
-    }
-
     fn free_function(
         &mut self,
         api: &mut Api,
@@ -1480,24 +1460,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// A method or associated function: the shim's name is `symbol`, and the call is `<Type>::name(..)`.
-    #[allow(clippy::too_many_arguments)]
-    fn function(
-        &mut self,
-        api: &mut Api,
-        item: &Item,
-        func: &Func,
-        symbol: &str,
-        label: &str,
-        self_ty: Option<&Ty>,
-        by_id: &HashMap<u32, usize>,
-    ) {
-        let Some(Ty::Path { id: Some(type_id), .. }) = self_ty else { return };
-        let Some(&index) = by_id.get(type_id) else { return };
-        let rust_path = format!("{}::{}", api.types[index].rust_path, item.name.clone().unwrap_or_default());
-        self.function_at(api, item, func, symbol, label, self_ty, &rust_path, by_id);
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn function_at(
         &mut self,
@@ -1525,6 +1487,12 @@ impl<'a> Builder<'a> {
         if !is_carrot_ident(symbol) {
             return skip(self, "its name is reserved or invalid".into());
         }
+        let checked = self.checked_function(api, item, func, symbol, self_ty, rust_path, by_id, false);
+        let skip = |this: &mut Self, why: String| {
+            if !checked {
+                this.skipped(item, &format!("the function `{label}`"), &why);
+            }
+        };
         let mut lowering = Lowering::default();
         for (i, (name, ty)) in func.inputs.iter().enumerate() {
             let ty = self.recognized_handle(&substitute_self(ty, self_ty));
@@ -1537,6 +1505,11 @@ impl<'a> Builder<'a> {
             if let Err(why) = self.lower_param(&mut lowering, api, by_id, &name, &ty) {
                 return skip(self, format!("its parameter `{name}` {why}"));
             }
+        }
+        // A raw result must never borrow one of the temporary enums reconstructed from ABI tags.
+        if !func.static_result && matches!(func.output,Some(Ty::Ref{..} | Ty::Ptr{..})) &&
+            func.inputs.iter().any(|(_,ty)| matches!(substitute_self(ty,self_ty),Ty::Ref{inner,..} if matches!(*inner,Ty::Path{id:Some(id),..} if by_id.get(&id).is_some_and(|&i| matches!(api.types[i].class,Class::Enum{..}))))) {
+            return skip(self,"a borrowed result could refer to a temporary enum tag".into());
         }
         let output = func.output.as_ref().map(|ty| self.recognized_handle(&substitute_self(ty, self_ty)));
         let call = format!("{rust_path}({})", lowering.args.join(", "));
@@ -1551,6 +1524,28 @@ impl<'a> Builder<'a> {
         if string_result {
             api.string_free.get_or_insert_with(|| format!("{}_string_free", snake(&self.krate.name)));
         }
+        let mut docs = item.docs.clone();
+        if func.static_result
+            && let Some(Ty::Ref { mutable: false, inner }) = &output
+            && let Ty::Path { id: Some(id), .. } = inner.as_ref()
+            && let Some(&i) = by_id.get(id)
+            && matches!(api.types[i].class, Class::Handle)
+        {
+            let base = api.types[i].name.clone();
+            let stat = api.static_handles.entry(base.clone()).or_insert_with(|| {
+                let mut name = format!("{base}StaticRef");
+                while !self.names.insert(name.clone()) {
+                    name.push('_');
+                }
+                name
+            });
+            lowering.carrot_ret = Some(format!("CPtr<{stat}>"));
+            let doc = docs.get_or_insert_with(String::new);
+            if !doc.is_empty() {
+                doc.push_str("\n\n");
+            }
+            doc.push_str("Returns a shared handle to Rust-owned static storage. It remains valid for the life of the process; never free or mutate it.");
+        }
         let Lowering { shim, carrot, prelude, shim_ret, carrot_ret, body, .. } = lowering;
         let mut statements = prelude;
         statements.extend(body);
@@ -1558,7 +1553,7 @@ impl<'a> Builder<'a> {
             api.origins.push((symbol.to_string(), location));
         }
         api.wrappers.push(Wrapper {
-            docs: item.docs.clone(),
+            docs,
             symbol: symbol.to_string(),
             shim_params: shim,
             shim_ret,
@@ -1604,6 +1599,13 @@ impl<'a> Builder<'a> {
                 out.param(&format!("{name}_len"), "usize", "usize");
                 out.prelude.push(format!("let {name} = unsafe {{ ::core::slice::{call}({name}, {name}_len) }};"));
                 out.args.push(name.to_string());
+            }
+            Ty::Ref { mutable: false, inner }
+                if class_of(inner).is_some_and(|d| matches!(d.class, Class::Enum { .. })) =>
+            {
+                // A pointer into Rust enum storage cannot cross; reconstruct a validated local for the call.
+                self.lower_param(out, api, by_id, name, inner)?;
+                *out.args.last_mut().expect("a lowered enum argument") = format!("&{name}");
             }
             Ty::Ref { mutable, inner } => {
                 let (rust, carrot) = self.element(inner, api, by_id).ok_or_else(|| unsupported(ty))?;
@@ -1847,6 +1849,10 @@ fn substitute_self(ty: &Ty, self_ty: Option<&Ty>) -> Ty {
         Ty::Ptr { mutable, inner } => Ty::Ptr { mutable: *mutable, inner: Box::new(substitute_self(inner, self_ty)) },
         Ty::Slice(inner) => Ty::Slice(Box::new(substitute_self(inner, self_ty))),
         Ty::Array(inner, len) => Ty::Array(Box::new(substitute_self(inner, self_ty)), len.clone()),
+        Ty::Path { path, id, args } => {
+            Ty::Path { path: path.clone(), id: *id, args: args.iter().map(|t| substitute_self(t, self_ty)).collect() }
+        }
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(|t| substitute_self(t, self_ty)).collect()),
         other => other.clone(),
     }
 }

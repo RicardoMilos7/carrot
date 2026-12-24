@@ -63,6 +63,13 @@ pub fn carrot_module(api: &Api, format_version: u32) -> String {
             }
         }
     }
+    for handle in api.static_handles.values() {
+        let _ = writeln!(
+            out,
+            "/// Non-owning, immutable reference into process-lifetime Rust storage.
+struct {handle}: C {{ }}"
+        );
+    }
     for handle in &api.async_handles {
         let _ = writeln!(out, "struct {handle}: C {{ }}");
     }
@@ -83,6 +90,7 @@ pub fn carrot_module(api: &Api, format_version: u32) -> String {
         }
         out.push_str("}\n");
     }
+    out.push_str(&api.checked.carrot(api));
     out
 }
 
@@ -217,6 +225,7 @@ pub fn shim_source(api: &Api) -> String {
     while out.ends_with("\n\n") {
         out.pop();
     }
+    out.push_str(&api.checked.shim(&crate::api::snake(&api.crate_name)));
     out
 }
 

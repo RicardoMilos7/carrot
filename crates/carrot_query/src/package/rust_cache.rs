@@ -8,14 +8,15 @@ use super::{ModuleFile, Workspace, source_path_text};
 use crate::workspace::{lock_dir, package_out_dir};
 use carrot_json::json::Json;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 pub const RECEIPT: &str = "editor.json";
 pub const KEY_VERSION: &str = "carrot-rust 2";
 const INDEX_LIMIT: usize = 2 * 1024 * 1024;
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 32 * 1024 * 1024;
+const MAX_INPUTS: usize = 8192;
 
 /// On a native host attach only successful builds of crates declared by this graph. The CLI and the language
 /// server resolve target directories identically, including a workspace member's package-specific output.
@@ -23,6 +24,7 @@ pub fn attach(workspace: &mut Workspace) {
     let meta = &mut workspace.foreign;
     let host = carrot_tir::target::Target::host().triple();
     let mut remaining = TOTAL_LIMIT;
+    let mut input_budget = TOTAL_LIMIT;
     for package in &mut workspace.packages {
         let Some(dir) = &package.dir else { continue };
         if package.rust.crates.is_empty() {
@@ -59,10 +61,11 @@ pub fn attach(workspace: &mut Workspace) {
             }
             let root = dir.join(declared);
             let root = if root.is_file() { root.parent().map(Path::to_path_buf).unwrap_or(root) } else { root };
-            let (out, profile) = if debug.join(&work).is_dir() { (&debug, "debug") } else { (&release, "release") };
             let bound = package.rust.toolchain.as_deref().zip(fingerprint.as_deref()).and_then(|(pin, fingerprint)| {
-                let identity = Identity { alias, root: &root, pin, profile, fingerprint };
-                read_binding(out, &identity, remaining.min(FILE_LIMIT))
+                [(&debug, "debug"), (&release, "release")].into_iter().find_map(|(out, profile)| {
+                    let identity = Identity { alias, root: &root, pin, profile, fingerprint };
+                    read_binding(out, &identity, remaining.min(FILE_LIMIT), &mut input_budget, &mut meta.rust_inputs)
+                })
             });
             let Some(binding) = bound else {
                 meta.issues.push(issue(format!(
@@ -95,7 +98,13 @@ struct Identity<'a> {
     fingerprint: &'a str,
 }
 
-fn read_binding(out: &Path, id: &Identity<'_>, limit: usize) -> Option<Binding> {
+fn read_binding(
+    out: &Path,
+    id: &Identity<'_>,
+    limit: usize,
+    input_budget: &mut usize,
+    inputs: &mut BTreeSet<PathBuf>,
+) -> Option<Binding> {
     let Identity { alias, root, pin, profile, fingerprint } = *id;
     let work = Path::new("rust").join(alias);
     let public = Path::new("rust-src").join(format!("{alias}.ct"));
@@ -117,6 +126,29 @@ fn read_binding(out: &Path, id: &Identity<'_>, limit: usize) -> Option<Binding> 
         || Path::new(header.next()?.strip_prefix("dir ")?).canonicalize().ok()? != crate_root
     {
         return None;
+    }
+    // A cached binding is a view of one build's source. If an input changed before the next trusted build,
+    // don't serve old declarations. Probe metadata between requests, and verify bounded content only on reload.
+    // Unknown key records (e.g. concrete instantiations) are covered by the receipt and manifest fingerprint.
+    for (count, record) in header.filter_map(|line| line.strip_prefix("file ")).enumerate() {
+        let (hash, name) = record.split_once(' ')?;
+        let name = relative(name)?;
+        if count >= MAX_INPUTS
+            || hash.len() != 16
+            || !(name.extension().is_some_and(|e| e == "rs")
+                || name.file_name().is_some_and(|n| n == "Cargo.toml" || n == "Cargo.lock"))
+        {
+            return None;
+        }
+        inputs.insert(crate_root.join(&name));
+        let content = bounded_read(&crate_root, &name, (*input_budget).min(FILE_LIMIT)).ok()?;
+        *input_budget -= content.len();
+        let fingerprint = content
+            .iter()
+            .fold(0xcbf29ce484222325u64, |state, byte| (state ^ u64::from(*byte)).wrapping_mul(0x100000001b3));
+        if u64::from_str_radix(hash, 16).ok()? != fingerprint {
+            return None;
+        }
     }
     let digest = receipt.get("module_sha256").as_str()?;
     let data = checked_file(out, &public, digest, limit).ok()?;
