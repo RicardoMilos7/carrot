@@ -278,6 +278,7 @@ impl<'a> Builder<'a> {
                 variadic: false,
                 generic: false,
                 params: vec![],
+                as_ref_inputs: vec![],
                 is_async: false,
                 is_unsafe: false,
                 abi_c: false,
@@ -347,6 +348,7 @@ fn known_standard_trait(identity: &str) -> Option<(&'static str, &'static [&'sta
         "core::default::Default" => ("::core::default::Default", &["default"]),
         "core::cmp::PartialEq" => ("::core::cmp::PartialEq", &["eq", "ne"]),
         "alloc::string::ToString" => ("::std::string::ToString", &["to_string"]),
+        "core::str::traits::FromStr" => ("::core::str::FromStr", &["from_str"]),
         _ => return None,
     })
 }

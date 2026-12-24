@@ -123,7 +123,12 @@ pub enum Kind {
     },
     /// A named, concrete alias to a sized standard collection, e.g. `type ColorScheme = BTreeMap<String, Color>`.
     OwnedCollectionAlias,
-    TypeAlias,
+    /// Transparent, lifetime-free alias; its target is resolved with the supplied type arguments.
+    TypeAlias {
+        target: Ty,
+        params: Vec<GenericParam>,
+        owned: bool,
+    },
     Other(String),
 }
 
@@ -138,6 +143,9 @@ pub struct Func {
     /// A type or const parameter (or an `impl Trait` argument): the function has no single C signature.
     pub generic: bool,
     pub params: Vec<GenericParam>,
+    /// Candidates for a finite input specialization. The builder verifies the actual
+    /// standard-library trait ID before choosing a borrowed string or byte slice.
+    pub as_ref_inputs: Vec<(String, u32, Ty)>,
     pub is_async: bool,
     pub is_unsafe: bool,
     /// `extern "C"`.
@@ -435,7 +443,14 @@ fn parse_item(id: u32, json: &Json) -> Item {
         }
         "trait" => Kind::Trait { items: ids(body.get("items")) },
         "type_alias" if owned_collection_alias(body) => Kind::OwnedCollectionAlias,
-        "type_alias" => Kind::TypeAlias,
+        "type_alias" => {
+            let target = parse_ty(body.get("type"));
+            let params = generic_params(body.get("generics"));
+            let owned = !has_lifetimes(body.get("generics"))
+                && !params.iter().any(|p| matches!(p, GenericParam::Const(_)))
+                && !type_contains_reference(&target);
+            Kind::TypeAlias { target, params, owned }
+        }
         other => Kind::Other(other.to_string()),
     };
     Item { id, name, public, attrs, docs, file, line, column, kind }
@@ -521,8 +536,64 @@ fn has_borrow(value: &Json) -> bool {
         _ => false,
     }
 }
+/// Recognize a single unmodified trait bound with one concrete str/[u8] type argument.
+/// Identity is checked using rustdoc's external path table, not a local trait's spelling.
+fn as_ref_bound(bounds: &[Json]) -> Option<(u32, Ty)> {
+    let [bound] = bounds else { return None };
+    let bound = bound.get("trait_bound");
+    if bound.get("modifier").as_str() != Some("none") || !bound.get("generic_params").as_array().is_empty() {
+        return None;
+    }
+    let tr = bound.get("trait");
+    let id = tr.get("id").as_u32()?;
+    let args = tr.at(&["args", "angle_bracketed"]);
+    if !args.get("constraints").as_array().is_empty() {
+        return None;
+    }
+    let [arg] = args.get("args").as_array() else { return None };
+    let ty = parse_ty(arg.get("type"));
+    match &ty {
+        Ty::Prim(s) if s == "str" => Some((id, ty)),
+        Ty::Slice(e) if matches!(&**e, Ty::Prim(s) if s == "u8") => Some((id, ty)),
+        _ => None,
+    }
+}
+
+/// Select only generic signatures with fully known input bounds. An additional
+/// lifetime, associated constraint, HRTB, or unresolved bound prevents inference.
+fn as_ref_inputs(generics: &Json) -> Vec<(String, u32, Ty)> {
+    let mut candidates = Vec::new();
+    let where_clause = generics.get("where_predicates").as_array();
+    let mut used = vec![false; where_clause.len()];
+    for param in generics.get("params").as_array() {
+        let kind = param.at(&["kind", "type"]);
+        let Some(name) = param.get("name").as_str().filter(|_| !kind.is_null()) else { return vec![] };
+        if !kind.get("default").is_null() {
+            return vec![];
+        }
+        let mut bounds = kind.get("bounds").as_array().to_vec();
+        for (i, p) in where_clause.iter().enumerate() {
+            let predicate = p.get("bound_predicate");
+            if predicate.at(&["type", "generic"]).as_str() == Some(name) {
+                if !predicate.get("generic_params").as_array().is_empty() {
+                    return vec![];
+                }
+                used[i] = true;
+                bounds.extend_from_slice(predicate.get("bounds").as_array());
+            }
+        }
+        let Some((id, ty)) = as_ref_bound(&bounds) else { return vec![] };
+        candidates.push((name.into(), id, ty));
+    }
+    if used.iter().any(|u| !u) {
+        return vec![];
+    }
+    candidates
+}
+
 fn parse_function(body: &Json) -> Func {
     let sig = body.get("sig");
+    let as_ref_inputs = as_ref_inputs(body.get("generics"));
     let inputs = sig
         .get("inputs")
         .as_array()
@@ -533,6 +604,21 @@ fn parse_function(body: &Json) -> Func {
             let ty = match pair.get(1) {
                 Some(raw) if has_borrow(raw) && (mentions_static(raw) || mentions_static(body.get("generics"))) => {
                     Ty::Other("a reference requiring static storage".into())
+                }
+                Some(raw) if !raw.get("impl_trait").is_null() => {
+                    // Rustdoc describes an anonymous input with the same bound as
+                    // its synthetic generic parameter; refuse ambiguous matches.
+                    let bound = as_ref_bound(raw.get("impl_trait").as_array());
+                    let candidates: Vec<_> = as_ref_inputs
+                        .iter()
+                        .filter(|(name, id, ty)| {
+                            name.starts_with("impl ") && bound.as_ref() == Some(&(*id, ty.clone()))
+                        })
+                        .collect();
+                    match candidates.as_slice() {
+                        [(name, _, _)] => Ty::Generic(name.clone()),
+                        _ => parse_ty(raw),
+                    }
                 }
                 Some(raw) => parse_ty(raw),
                 None => Ty::Other("missing".into()),
@@ -558,6 +644,7 @@ fn parse_function(body: &Json) -> Func {
         variadic: sig.get("is_c_variadic").as_bool().unwrap_or(false),
         generic: has_generics(body.get("generics")),
         params: generic_params(body.get("generics")),
+        as_ref_inputs,
         is_async: header.get("is_async").as_bool().unwrap_or(false),
         is_unsafe: header.get("is_unsafe").as_bool().unwrap_or(false),
         abi_c: abi.as_str() == Some("C") || !abi.get("C").is_null(),
@@ -604,6 +691,17 @@ fn owned_collection_alias(body: &Json) -> bool {
     std_collection && ty.at(&["args", "angle_bracketed", "args"]).as_array().iter().all(owned_arg)
 }
 
+/// rustdoc cannot prove the alias's borrowed provenance; do not desugar
+/// lifetime-erased references into a checked argument or owning result.
+fn type_contains_reference(ty: &Ty) -> bool {
+    match ty {
+        Ty::Ref { .. } | Ty::Ptr { .. } => true,
+        Ty::Array(t, _) | Ty::Slice(t) => type_contains_reference(t),
+        Ty::Path { args, .. } | Ty::Tuple(args) => args.iter().any(type_contains_reference),
+        _ => false,
+    }
+}
+
 fn parse_ty(json: &Json) -> Ty {
     let Some((key, body)) = json.as_object().first() else {
         return Ty::Other("missing".to_string());
@@ -640,11 +738,14 @@ fn parse_ty(json: &Json) -> Ty {
             }
         }
         "qualified_path"
-            if body.at(&["self_type", "generic"]).as_str() == Some("Self") && body.get("args").is_null() =>
+            if body.at(&["self_type", "generic"]).as_str().is_some()
+                && body.get("args").is_null()
+                && body.at(&["trait", "args"]).is_null() =>
         {
             // A trait-associated type, resolved in the context of a particular impl, not by unqualified name.
             Ty::Generic(format!(
-                "<Self as #{}>::{}",
+                "<{} as #{}>::{}",
+                body.at(&["self_type", "generic"]).as_str().unwrap_or(""),
                 body.at(&["trait", "id"]).as_u32().unwrap_or(u32::MAX),
                 body.get("name").as_str().unwrap_or("")
             ))

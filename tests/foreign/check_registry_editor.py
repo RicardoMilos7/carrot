@@ -39,9 +39,9 @@ CRC32FAST = '''use crc.{Hasher, hash}
 fn main() {
     let mut hasher = Hasher.new()
     let bytes: [u8; 3] = [1, 2, 3]
-    hasher.update(bytes)
+    hasher.update(bytes[0..3])
     assert_eq(hasher.total_len(), 3)
-    assert_eq(hasher.finalize(), hash(bytes))
+    assert_eq(hasher.finalize(), hash(bytes[0..3]))
 }
 '''
 

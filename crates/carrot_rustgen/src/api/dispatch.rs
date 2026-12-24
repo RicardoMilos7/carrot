@@ -7,6 +7,56 @@ use std::collections::HashMap;
 const MAX_ALTERNATIVES: usize = 64;
 
 impl Builder<'_> {
+    /// A generic AsRef<[u8]> or AsRef<str> input can use the standard library's
+    /// known borrowed slice/string implementor. Every such parameter must occur
+    /// directly in the argument list, never embedded in an opaque generic type
+    /// or the returned shape. Let Rust infer the monomorphization from the call.
+    pub(super) fn as_ref_specialization(&self, func: &Func) -> Option<Func> {
+        use crate::rustdoc::GenericParam;
+
+        if func.as_ref_inputs.is_empty() || func.as_ref_inputs.len() != func.params.len() {
+            return None;
+        }
+        let mut concrete = func.clone();
+        let mut substitutions = HashMap::new();
+        for (name, id, ty) in &func.as_ref_inputs {
+            if self.krate.external_traits.get(id).map(String::as_str) != Some("core::convert::AsRef")
+                || !func.params.iter().any(|p| matches!(p, GenericParam::Type(n) if n == name))
+            {
+                return None;
+            }
+            substitutions.insert(name.as_str(), Ty::Ref { mutable: false, inner: Box::new(ty.clone()) });
+        }
+        fn mentions(ty: &Ty, params: &HashMap<&str, Ty>) -> bool {
+            match ty {
+                Ty::Generic(name) => params.contains_key(name.as_str()),
+                Ty::Path { args, .. } | Ty::Tuple(args) => args.iter().any(|a| mentions(a, params)),
+                Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Slice(inner) | Ty::Array(inner, _) => {
+                    mentions(inner, params)
+                }
+                _ => false,
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (_, ty) in &mut concrete.inputs {
+            if let Ty::Generic(name) = ty
+                && let Some(replacement) = substitutions.get(name.as_str())
+            {
+                seen.insert(name.clone());
+                *ty = replacement.clone();
+            } else if mentions(ty, &substitutions) {
+                return None;
+            }
+        }
+        if seen.len() != substitutions.len() || concrete.output.as_ref().is_some_and(|ty| mentions(ty, &substitutions))
+        {
+            return None;
+        }
+        concrete.generic = false;
+        concrete.as_ref_inputs.clear();
+        Some(concrete)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn expand_dyn(
         &mut self,

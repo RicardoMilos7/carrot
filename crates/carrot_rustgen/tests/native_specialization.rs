@@ -141,6 +141,75 @@ fn rustc_checks_real_type_and_const_monomorphizations() {
 }
 
 #[test]
+fn explicit_inherent_method_generics_preserve_owner_types_bounds_and_checked_only_outputs() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub struct Label { text: String }
+        impl Label {
+            /// Create a label from the selected type.
+            pub fn new<T: Into<String>>(value: T) -> Self { Self { text: value.into() } }
+            /// Append a value formatted by Rust.
+            pub fn append<T: ToString>(&mut self, value: T) { self.text.push_str(&value.to_string()) }
+            pub fn length<const N: usize>(&self) -> usize { self.text.len() + N }
+            pub fn one<T>(value: T) -> Vec<T> { vec![value] }
+            fn secret<T>(value: T) -> T { value }
+        }
+        pub struct Generic<T> { value: T }
+        impl<T> Generic<T> {
+            pub fn new(value: T) -> Self { Self { value } }
+            pub fn replace<U: Into<T>>(&mut self, value: U) { self.value = value.into() }
+            pub fn read(self) -> T { self.value }
+        }
+    "#,
+    );
+    let out = generated(
+        &json,
+        &[
+            "text_new = Label::new::<String>",
+            "number_append = Label::append::<i32>",
+            "length_plus = Label::length::<3>",
+            "one_int = Label::one::<i32>",
+            "type IntBox = Generic::<i32> {new, read}",
+            "replace_i16 = IntBox::replace::<i16>",
+        ],
+    )
+    .unwrap();
+    assert!(out.module.contains("fn text_new(value: str): LabelOwned"));
+    assert!(out.module.contains("fn number_append(&mut self, value: i32)"));
+    assert!(out.module.contains("fn one_int(value: i32): List<i32>"));
+    assert!(out.origins.iter().any(|(s, _)| s == "Label.text_new"));
+    assert!(out.origins.iter().any(|(s, _)| s == "LabelOwned.number_append"));
+    assert_ok(compile(
+        &temp.0,
+        &out,
+        r#"
+        let text = b"good";
+        let h = fixture_label_text_new(text.as_ptr(), text.len());
+        fixture_label_number_append(h, 123);
+        assert_eq!(fixture_label_length_plus(h), 10);
+        fixture_label_free(h);
+        let b = fixture_int_box_new(1);
+        fixture_int_box_replace_i16(b, 42);
+        assert_eq!(fixture_int_box_read(b), 42);
+        let seq = unsafe { fixture_typed_label_one_int(42) };
+        let item = unsafe { fixture_rv_child(seq, 0) };
+        assert_eq!(unsafe { fixture_rv_bits(item) }, 42);
+        unsafe { fixture_rv_free(seq) };
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+    assert!(generated(&json, &["secret = Label::secret::<i32>"]).err().unwrap().contains("no single public"));
+    assert!(generated(&json, &["wrong = Label::length::<i32>"]).err().unwrap().contains("const argument"));
+    assert!(
+        generated(&json, &["one = Label::one::<i32>", "one = Label::one::<i64>"]).err().unwrap().contains("conflicts")
+    );
+    let bad = generated(&json, &["wrong = Label::new::<i32>"]).unwrap();
+    assert!(!compile(&temp.0, &bad, "").status.success(), "Rust must check its own Into<String> bound");
+}
+
+#[test]
 fn selects_a_generic_handle_and_only_its_requested_methods() {
     let temp = Temp::new();
     let json = fixture(
@@ -827,6 +896,176 @@ fn dynamically_sized_rust_types_never_become_thin_carrot_handles() {
         r#"
         unsafe { let n=fixture_value(); assert_eq!(fixture_sized_value_total(n),3); fixture_sized_value_free(n);
         let p=&3i32 as *const i32; assert_eq!(fixture_take_pointer(p),p); }
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}
+
+#[test]
+fn infer_borrowed_standard_as_ref_inputs_without_guessing_other_bounds() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        /// Accept UTF-8 bytes, including embedded NULs.
+        pub fn bytes<T: AsRef<[u8]>>(data: T) -> usize { data.as_ref().len() }
+        pub fn text<T>(value: T) -> usize where T: AsRef<str> { value.as_ref().len() }
+        pub fn anonymous(value: impl AsRef<str>) -> usize { value.as_ref().len() }
+        pub struct Counter;
+        impl Counter {
+            pub fn new() -> Self { Self }
+            pub fn count<T: AsRef<[u8]>>(&self, value: T) -> usize { value.as_ref().len() }
+        }
+        pub fn returned<T: AsRef<[u8]>>(value: T) -> T { value }
+        pub fn static_only<T: AsRef<[u8]> + 'static>(_: T) {}
+        pub fn extra<T: AsRef<[u8]> + Copy>(_: T) {}
+        pub mod local {
+            pub trait AsRef<T: ?Sized> {}
+            pub fn counterfeit<T: AsRef<str>>(_: T) {}
+        }
+        "#,
+    );
+    let shim = generated(&json, &[]).unwrap();
+    for signature in [
+        "fn bytes(data: [u8]): usize",
+        "fn text(value: str): usize",
+        "fn anonymous(value: str): usize",
+        "fn count(&self, value: [u8]): usize",
+    ] {
+        assert!(shim.module.contains(signature), "{signature}: {}", shim.module);
+    }
+    for unavailable in ["fixture_returned(", "fixture_static_only(", "fixture_extra(", "fixture_local_counterfeit("] {
+        assert!(!shim.module.contains(unavailable), "{unavailable}: {}", shim.module);
+    }
+    assert!(shim.origins.iter().any(|(name, _)| name == "bytes"));
+    assert_ok(compile(
+        &temp.0,
+        &shim,
+        r#"
+        let bytes = b"a\0\xff";
+        assert_eq!(fixture_bytes(bytes.as_ptr(), bytes.len()), 3);
+        assert_eq!(fixture_text("🥕".as_ptr(), "🥕".len()), 4);
+        assert_eq!(fixture_anonymous("carrot".as_ptr(), 6), 6);
+        let counter = fixture_counter_new();
+        assert_eq!(fixture_counter_count(counter, bytes.as_ptr(), bytes.len()), 3);
+        fixture_counter_free(counter);
+        "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}
+
+#[test]
+fn explicit_array_instantiation_resolves_only_the_matching_trait_projection() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub trait InlineArray { type Item; }
+        impl<T> InlineArray for [T; 8] { type Item = T; }
+        pub trait OtherArray { type Item; }
+        impl<T> OtherArray for [T; 8] { type Item = u64; }
+        pub struct Buffer<A: InlineArray>(Vec<A::Item>);
+        impl<A: InlineArray> Buffer<A> {
+            pub fn new() -> Self { Self(Vec::new()) }
+            pub fn push(&mut self, value: A::Item) { self.0.push(value); }
+            pub fn pop(&mut self) -> Option<A::Item> { self.0.pop() }
+            pub fn len(&self) -> usize { self.0.len() }
+        }
+        impl<A: InlineArray + OtherArray> Buffer<A> {
+            pub fn witness(&self, n: <A as OtherArray>::Item) -> <A as OtherArray>::Item { n }
+        }
+        pub fn top<T: InlineArray>(v: T::Item) -> Option<T::Item> { Some(v) }
+    "#,
+    );
+    let output = generated(
+        &json,
+        &["type ByteBuffer = Buffer::<[u8; 8]> { new, push, pop, len, witness }", "top_byte = top::<[u8; 8]>"],
+    )
+    .unwrap();
+    // Pop/top are checked-only Option results. Do not lose the specialization just because the
+    // raw ABI cannot represent it, or confuse two distinct traits' associated items.
+    assert!(output.module.contains("fn push(&mut self, value: u8)"));
+    assert!(output.module.contains("fn pop(&mut self): Option<u8>"));
+    assert!(output.module.contains("fn witness(&self, n: u64): u64"));
+    assert!(output.module.contains("fn top_byte(v: u8): Option<u8>"));
+    assert_ok(compile(
+        &temp.0,
+        &output,
+        r#"
+        let buffer = fixture_byte_buffer_new();
+        fixture_byte_buffer_push(buffer, 17);
+        assert_eq!(fixture_byte_buffer_len(buffer),1);
+        assert_eq!(fixture_byte_buffer_witness(buffer,u64::MAX),u64::MAX);
+        unsafe {
+            let item = fixture_typed_byte_buffer_pop(buffer);
+            assert_eq!(fixture_rv_tag(item),1);
+            let value = fixture_rv_child(item,0);
+            assert_eq!(fixture_rv_bits(value),17);
+            fixture_rv_free(item);
+        }
+        fixture_byte_buffer_free(buffer);
+    "#,
+    ));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+    // No proven implementation of InlineArray exists for this array length.
+    assert!(generated(&json, &["type Bad = Buffer::<[u8; 7]> { push }"]).is_err());
+}
+
+#[test]
+fn structural_type_aliases_project_owned_values_without_erasing_static_argument_lifetimes() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub struct Error;
+        pub type Reply<T> = Result<T, Error>;
+        pub type Response = Reply<Option<i32>>;
+        pub type Retain = &'static str;
+        pub fn reply(v: i32) -> Response { Ok(Some(v)) }
+        pub fn consume_alias(v: Reply<i32>) -> i32 { v.unwrap_or(0) }
+        pub fn requires_static(v: Retain) -> usize { v.len() }
+        "#,
+    );
+    let out = generated(&json, &[]).unwrap();
+    assert!(out.module.contains("fn reply(v: i32): Result<Option<i32>, ErrorOwned>"));
+    assert!(out.module.contains("fn consume_alias(v: Result<i32, ErrorOwned>): i32"));
+    assert!(!out.module.contains("fn requires_static("));
+    assert_ok(compile(&temp.0, &out, "let p=unsafe { fixture_typed_reply(55) }; unsafe { fixture_rv_free(p) };"));
+    assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());
+}
+
+#[test]
+fn standard_from_str_returns_a_checked_result_with_its_actual_error_type() {
+    let temp = Temp::new();
+    let json = fixture(
+        &temp.0,
+        r#"
+        pub enum Level { Low, High }
+        pub struct ParseLevel;
+        impl std::str::FromStr for Level {
+            type Err = ParseLevel;
+            fn from_str(s: &str) -> Result<Self,Self::Err> {
+                match s { "low" => Ok(Level::Low), "high" => Ok(Level::High), _ => Err(ParseLevel) }
+            }
+        }
+    "#,
+    );
+    let output = generated(&json, &[]).unwrap();
+    assert!(output.module.contains("fn from_str(s: str): Result<LevelValue, ParseLevelOwned>"), "{}", output.module);
+    assert_ok(compile(
+        &temp.0,
+        &output,
+        r#"
+        unsafe {
+            let item = fixture_typed_level_from_str(b"high".as_ptr(),4);
+            assert_eq!(fixture_rv_tag(item),1);
+            let value = fixture_rv_child(item,0);
+            assert_eq!(fixture_rv_bits(value),1);
+            fixture_rv_free(item);
+            let item = fixture_typed_level_from_str(b"bogus".as_ptr(),5);
+            assert_eq!(fixture_rv_tag(item),0);
+            fixture_rv_free(item);
+        }
     "#,
     ));
     assert_ok(Command::new(temp.0.join(format!("generated{}", std::env::consts::EXE_SUFFIX))).output().unwrap());

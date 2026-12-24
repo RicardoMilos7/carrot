@@ -16,7 +16,7 @@ mod methods;
 mod names;
 
 use crate::rustdoc::{Func, GenericParam, Item, Kind, Krate, StructKind, Ty};
-use crate::specialize::{AsyncBinding, Instantiation, Substitution, Value, same_type};
+use crate::specialize::{AsyncBinding, Instantiation, Substitution, Value, fixed_array, same_type};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The words Carrot reserves. A Rust field or parameter that would need one gains a trailing underscore.
@@ -442,7 +442,7 @@ impl<'a> Builder<'a> {
                     );
                     out.push(Found { id, name, path: path.clone() });
                 }
-                Kind::TypeAlias => {
+                Kind::TypeAlias { .. } => {
                     let name = item.name.clone().unwrap_or_default();
                     self.skipped(item, &format!("the type alias `{name}`"), "use the type it names");
                 }
@@ -585,6 +585,10 @@ impl<'a> Builder<'a> {
     }
 
     fn concrete_type(&self, found: &[Found], name: &str) -> Result<(Ty, String), String> {
+        if let Some((inner, count)) = fixed_array(name) {
+            let (ty, rust) = self.concrete_type(found, inner)?;
+            return Ok((Ty::Array(Box::new(ty), count.to_string()), format!("[{rust}; {count}]")));
+        }
         if name == "()" {
             return Ok((Ty::Tuple(Vec::new()), "()".into()));
         }
@@ -673,8 +677,29 @@ impl<'a> Builder<'a> {
     }
 
     fn recognized_handle(&self, ty: &Ty) -> Ty {
+        self.recognized_type(ty, 0)
+    }
+
+    fn recognized_type(&self, ty: &Ty, depth: usize) -> Ty {
+        // A chain of Rust aliases (including re-exports) must stay finite and bounded.
+        if depth > 24 {
+            return Ty::Other("Rust type expansion exceeds the binding limit".into());
+        }
+        let nested = |t: &Ty| self.recognized_type(t, depth + 1);
         match ty {
             Ty::Path { path, id: Some(id), args } => {
+                if let Some(Kind::TypeAlias { target, params, owned: true }) = self.krate.item(*id).map(|i| &i.kind) {
+                    let types = params
+                        .iter()
+                        .filter_map(|p| match p {
+                            GenericParam::Type(name) => Some(Ty::Generic(name.clone())),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(subst) = Substitution::match_impl(&types, args) {
+                        return nested(&subst.apply(target));
+                    }
+                }
                 if let Some(entry) = self.concrete_handles.iter().find(|h| {
                     h.original == *id
                         && h.args.len() == args.len()
@@ -682,18 +707,14 @@ impl<'a> Builder<'a> {
                 }) {
                     Ty::Path { path: path.clone(), id: Some(entry.synthetic), args: Vec::new() }
                 } else {
-                    Ty::Path {
-                        path: path.clone(),
-                        id: Some(*id),
-                        args: args.iter().map(|t| self.recognized_handle(t)).collect(),
-                    }
+                    Ty::Path { path: path.clone(), id: Some(*id), args: args.iter().map(nested).collect() }
                 }
             }
-            Ty::Tuple(items) => Ty::Tuple(items.iter().map(|t| self.recognized_handle(t)).collect()),
-            Ty::Array(inner, len) => Ty::Array(Box::new(self.recognized_handle(inner)), len.clone()),
-            Ty::Slice(inner) => Ty::Slice(Box::new(self.recognized_handle(inner))),
-            Ty::Ref { mutable, inner } => Ty::Ref { mutable: *mutable, inner: Box::new(self.recognized_handle(inner)) },
-            Ty::Ptr { mutable, inner } => Ty::Ptr { mutable: *mutable, inner: Box::new(self.recognized_handle(inner)) },
+            Ty::Tuple(items) => Ty::Tuple(items.iter().map(nested).collect()),
+            Ty::Array(inner, len) => Ty::Array(Box::new(nested(inner)), len.clone()),
+            Ty::Slice(inner) => Ty::Slice(Box::new(nested(inner))),
+            Ty::Ref { mutable, inner } => Ty::Ref { mutable: *mutable, inner: Box::new(nested(inner)) },
+            Ty::Ptr { mutable, inner } => Ty::Ptr { mutable: *mutable, inner: Box::new(nested(inner)) },
             _ => ty.clone(),
         }
     }
@@ -723,27 +744,29 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let Ty::Path { args: pattern, .. } = &block.target else { continue };
-                let Some(subst) = Substitution::match_impl(pattern, &args) else { continue };
+                let Some(mut subst) = Substitution::match_impl(pattern, &args) else { continue };
+            subst.resolve_associated(self.krate);
                 if let Some(method) = block.items.iter().filter_map(|id| self.krate.item(*id)).find(|item| {
                     item.public && item.name.as_deref() == Some(requested) && matches!(item.kind, Kind::Function(_))
                 }) {
                     candidates.push((method, subst));
                 }
             }
-            let [(method, subst)] = candidates.as_slice() else {
+            let [(method, subst)] = candidates.as_mut_slice() else {
                 return Err(format!("no single public inherent method `{requested}` matches this Rust type"));
             };
             let Kind::Function(original) = &method.kind else { unreachable!() };
+            subst.resolve_associated(self.krate);
             let mut func = original.clone();
             for (_, ty) in &mut func.inputs {
                 *ty = subst.apply(ty);
             }
             func.output = func.output.as_ref().map(|ty| subst.apply(ty));
-            let before = api.wrappers.len();
+            let before = api.wrappers.len() + api.checked.rust.len();
             let symbol = format!("{prefix}_{}_{}", snake(&spec.alias), requested);
             let path = format!("<{rust_type}>::{requested}");
             self.function_at(api, method, &func, &symbol, requested, Some(&self_ty), &path, by_id);
-            if api.wrappers.len() == before {
+            if api.wrappers.len() + api.checked.rust.len() == before {
                 return Err(self.notes.pop().unwrap_or_else(|| format!("cannot lower Rust method `{requested}`")));
             }
         }
@@ -975,6 +998,108 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Select a nongeneric public owner, or a previously declared concrete generic owner. Rustdoc
+    /// provides the method's own generic parameters; the resulting UFCS call uses rustc to check bounds.
+    fn specialize_method(
+        &mut self,
+        api: &mut Api,
+        prefix: &str,
+        found: &[Found],
+        by_id: &HashMap<u32, usize>,
+        spec: &Instantiation,
+    ) -> Result<(), String> {
+        let (owner, requested) =
+            spec.item.rsplit_once("::").ok_or_else(|| format!("no public Rust function `{}`", spec.item))?;
+        let (original, exposed, args) = if let Some(handle) = self.concrete_handles.iter().find(|h| h.key == owner) {
+            (handle.original, handle.synthetic, handle.args.clone())
+        } else {
+            let item = Self::find(found, owner).ok_or_else(|| format!("no public Rust type `{owner}`"))?;
+            (item.id, item.id, Vec::new())
+        };
+        let def = by_id
+            .get(&exposed)
+            .and_then(|i| api.types.get(*i))
+            .ok_or_else(|| format!("Rust method owner `{owner}` needs an exposed concrete type"))?;
+        let ty = Ty::Path { path: def.rust_path.clone(), id: Some(exposed), args: Vec::new() };
+        let symbol = format!("{prefix}_{}_{}", snake(&def.name), spec.alias);
+        let path = def.rust_path.clone();
+        let Some(Kind::Struct { impls, .. } | Kind::Enum { impls, .. }) = self.krate.item(original).map(|i| &i.kind)
+        else {
+            return Err(format!("Rust method owner `{owner}` is not a struct or enum"));
+        };
+        let mut candidates = Vec::new();
+        for id in impls {
+            let Some(Kind::Impl(block)) = self.krate.item(*id).map(|i| &i.kind) else { continue };
+            if !block.inherent || !block.associated || block.for_id != Some(original) {
+                continue;
+            }
+            let Ty::Path { args: pattern, .. } = &block.target else { continue };
+            let Some(mut subst) = Substitution::match_impl(pattern, &args) else { continue };
+            subst.resolve_associated(self.krate);
+            for item in block.items.iter().filter_map(|id| self.krate.item(*id)) {
+                if item.public
+                    && item.name.as_deref() == Some(requested)
+                    && let Kind::Function(method) = &item.kind
+                {
+                    let mut func = method.clone();
+                    for (_, arg) in &mut func.inputs {
+                        *arg = subst.apply(arg);
+                    }
+                    func.output = func.output.as_ref().map(|arg| subst.apply(arg));
+                    candidates.push((item, func));
+                }
+            }
+        }
+        let [(item, func)] = candidates.as_slice() else {
+            return Err(format!("no single public inherent method `{requested}` matches Rust owner `{owner}`"));
+        };
+        let mut func = func.clone();
+        let arguments = self.specialize_signature(&mut func, found, spec)?;
+        let call = format!("<{path}>::{requested}::<{arguments}>");
+        self.emit_specialization(api, item, &func, &symbol, &spec.alias, Some(&ty), &call, by_id)
+    }
+
+    /// The method and free-function paths use the same type/const substitution and Rustc checks.
+    fn specialize_signature(&self, func: &mut Func, found: &[Found], spec: &Instantiation) -> Result<String, String> {
+        if !func.generic {
+            return Err(format!("`{}` has no type or const parameters", spec.item));
+        }
+        let mut subst = Substitution::new(&func.params, &spec.args, |name| self.concrete_type(found, name))?;
+        subst.resolve_associated(self.krate);
+        func.generic = false;
+        for (_, ty) in &mut func.inputs {
+            *ty = subst.apply(ty);
+        }
+        func.output = func.output.as_ref().map(|ty| subst.apply(ty));
+        Ok(subst.actual.iter().map(Value::rust).collect::<Vec<_>>().join(", "))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_specialization(
+        &mut self,
+        api: &mut Api,
+        item: &Item,
+        func: &Func,
+        symbol: &str,
+        label: &str,
+        self_ty: Option<&Ty>,
+        call: &str,
+        by_id: &HashMap<u32, usize>,
+    ) -> Result<(), String> {
+        if self.names.contains(symbol) {
+            return Err(format!("the Rust binding name `{symbol}` conflicts with an existing declaration"));
+        }
+        let before = api.wrappers.len() + api.checked.rust.len();
+        self.function_at(api, item, func, symbol, label, self_ty, call, by_id);
+        if api.wrappers.len() + api.checked.rust.len() == before {
+            return Err(self.notes.pop().unwrap_or_else(|| "cannot lower its Rust signature to C".into()));
+        }
+        // A checked-only specialization still owns its requested name; a later specialization
+        // must not silently reuse the same alias for an unrelated raw function.
+        self.names.insert(symbol.to_string());
+        Ok(())
+    }
+
     fn specialize_function(
         &mut self,
         api: &mut Api,
@@ -983,30 +1108,18 @@ impl<'a> Builder<'a> {
         by_id: &HashMap<u32, usize>,
         spec: &Instantiation,
     ) -> Result<(), String> {
-        let entry = Self::find(found, &spec.item).ok_or_else(|| format!("no public Rust function `{}`", spec.item))?;
+        let Some(entry) = Self::find(found, &spec.item) else {
+            return self.specialize_method(api, prefix, found, by_id, spec);
+        };
         let item = self.krate.item(entry.id).expect("a found function is indexed");
         let Kind::Function(original) = &item.kind else {
             return Err(format!("`{}` is not a Rust function", spec.item));
         };
-        if !original.generic {
-            return Err(format!("`{}` has no type or const parameters", spec.item));
-        }
-        let subst = Substitution::new(&original.params, &spec.args, |name| self.concrete_type(found, name))?;
         let mut func = original.clone();
-        func.generic = false;
-        for (_, ty) in &mut func.inputs {
-            *ty = subst.apply(ty);
-        }
-        func.output = func.output.as_ref().map(|ty| subst.apply(ty));
-        let args = subst.actual.iter().map(Value::rust).collect::<Vec<_>>().join(", ");
+        let args = self.specialize_signature(&mut func, found, spec)?;
         let call = format!("{}::<{args}>", self.rust_path(entry));
         let symbol = format!("{prefix}_{}", spec.alias);
-        let before = api.wrappers.len();
-        self.function_at(api, item, &func, &symbol, &spec.alias, None, &call, by_id);
-        if api.wrappers.len() == before {
-            return Err(self.notes.pop().unwrap_or_else(|| "cannot lower its Rust signature to C".into()));
-        }
-        Ok(())
+        self.emit_specialization(api, item, &func, &symbol, &spec.alias, None, &call, by_id)
     }
 
     /// Fills in the Carrot type of every field of every value struct.
@@ -1607,6 +1720,12 @@ impl<'a> Builder<'a> {
             this.skipped(item, &format!("the function `{label}`"), &why);
         };
         if func.generic {
+            if let Some(concrete) = self.as_ref_specialization(func) {
+                // Inference is from the concrete borrowed arguments in this Rust call,
+                // not an arbitrary source fragment or a guessed trait implementation.
+                self.function_at(api, item, &concrete, symbol, label, self_ty, rust_path, by_id);
+                return;
+            }
             return skip(self, "it is generic, and C has no generics".into());
         }
         if func.is_async {
