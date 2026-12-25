@@ -206,7 +206,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         };
         let Some(elem_ty) = self.llvm_ty(&elem) else { return Ok(None) };
         let tmp = self.alloca(elem_ty, "swap.tmp")?;
-        let size = self.elem_size(&elem);
+        let size = self.layout_size(&elem, false);
         let bytes = self.usize_ty.const_int(size, false);
         self.builder.build_memcpy(tmp, 1, pa, 1, bytes).map_err(llvm_err)?;
         self.builder.build_memcpy(pa, 1, pb, 1, bytes).map_err(llvm_err)?;
@@ -271,7 +271,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let Some(elem_ty) = self.llvm_ty(&elem) else { return Ok(None) };
         if !clone || matches!(elem, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char) {
             // The elements are `Copy`, so moving their bytes leaves the source valid; a primitive's clone is its bytes.
-            let size = self.elem_size(&elem);
+            let size = self.layout_size(&elem, false);
             let bytes = self.builder.build_int_mul(len, self.usize_ty.const_int(size, false), "").map_err(llvm_err)?;
             self.builder.build_memcpy(dst, 1, src, 1, bytes).map_err(llvm_err)?;
             return Ok(None);
@@ -320,7 +320,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             return Ok(None);
         }
         let elem_ty = self.llvm_ty(&elem).expect("checked above");
-        let size = self.elem_size(&elem);
+        let size = self.layout_size(&elem, false);
         let bytes = self.usize_ty.const_int(size, false);
         let temp = self.alloca(elem_ty, "sort.tmp")?;
         let outer = self.alloca(self.usize_ty.into(), "sort.i")?;

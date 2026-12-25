@@ -107,7 +107,7 @@ target/carrot_test_driver check_bench             check `carrot bench`: measurem
 target/carrot_test_driver check_lsp               check `carrot lsp`: the driver's server, a test run through a lens, and the editor files
 target/carrot_test_driver check_repl              check `carrot repl`: the golden sessions, :ir, and :compile
 target/carrot_test_driver check_scripts           check single-file scripts: the shebang, the inline manifest, and the cache
-target/carrot_test_driver check_tui                check terminal widgets, ANSI diffs, events, examples, and raw-mode restoration
+target/carrot_test_driver check_beet               check Beet terminal UI widgets, components, ANSI diffs, events, examples, and raw-mode restoration
 target/carrot_test_driver check_watch             check `carrot watch`: reruns on edits, ignored files, `run` restarts, changed-modules-first `test`
 target/carrot_test_driver check_cli               check the command surface: every command's help, the golden command list, unknown commands
 target/carrot_test_driver check_verbosity          check `-q`/`--quiet` and `-v`/`--verbose` on build, run, and check: the golden quiet errors, the phases and codegen units

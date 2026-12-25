@@ -1,0 +1,771 @@
+//! Images with cropping, aspect-ratio fitting, terminal graphics protocol selection, and Unicode fallbacks.
+
+use std.encoding.base64_encode
+
+priv use buffer.{Buffer, DiffOption}
+priv use layout.Rect
+priv use style.{Color, Style}
+priv use theme.ColorLevel
+priv use widget.{StatefulWidget, StatefulWidgetRef}
+
+/// Pixels in memory. Decode a file with the `images` package, or draw them yourself.
+struct Picture : Clone {
+    priv width: usize,
+    priv height: usize,
+    // Red, green, blue and alpha for each pixel, row by row.
+    priv pixels: List<u8>,
+}
+
+Picture {
+    /// Four bytes per pixel: red, green, blue and alpha. `None` when the length does not match the size.
+    fn from_rgba(width: usize, height: usize, pixels: List<u8>): Option<Picture> {
+        let bytes = width.checked_mul(height)?.checked_mul(4)?
+        if pixels.len() != bytes || bytes == 0 {
+            return Option.None
+        }
+        Option.Some(Picture { width, height, pixels })
+    }
+
+    /// Compute each pixel. An empty picture becomes one transparent pixel.
+    fn from_fn<F: Fn(usize, usize): (u8, u8, u8)>(width: usize, height: usize, color: F): Picture {
+        if width == 0 || height == 0 {
+            return Picture { width: 1, height: 1, pixels: List<u8>.from([0, 0, 0, 0]) }
+        }
+        let mut pixels = List<u8>.with_capacity(width * height * 4)
+        for y in 0..height {
+            for x in 0..width {
+                let (red, green, blue) = color(x, y)
+                pixels.push(red)
+                pixels.push(green)
+                pixels.push(blue)
+                pixels.push(255)
+            }
+        }
+        Picture { width, height, pixels }
+    }
+
+    /// The size in pixels.
+    fn size(&self): (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// Raw RGBA bytes, row by row.
+    fn as_rgba(&self): [u8] {
+        self.pixels.as_slice()
+    }
+
+    /// Extract a sub-rectangle in pixel coordinates, clamped to the picture bounds.
+    fn crop(&self, region: Rect): Option<Picture> {
+        let bounds = Rect.new(0, 0, self.width, self.height).intersection(region)
+        if bounds.is_empty() {
+            return Option.None
+        }
+        let mut out = List<u8>.with_capacity(bounds.width * bounds.height * 4)
+        let bytes = self.pixels.as_slice()
+        for y in bounds.y..bounds.bottom() {
+            let row = (y * self.width + bounds.x) * 4
+            for i in 0..(bounds.width * 4) {
+                out.push(bytes[row + i])
+            }
+        }
+        Option.Some(Picture { width: bounds.width, height: bounds.height, pixels: out })
+    }
+
+    // The average color of a region, or `None` where it is mostly transparent.
+    priv fn average(&self, left: usize, top: usize, right: usize, bottom: usize): Option<(u8, u8, u8)> {
+        let mut sums: [u64; 4] = [0, 0, 0, 0]
+        let bytes = self.pixels.as_slice()
+        for y in top..bottom {
+            for x in left..right {
+                let at = (y * self.width + x) * 4
+                let alpha = bytes[at + 3] as u64
+                sums[0] += bytes[at] as u64 * alpha
+                sums[1] += bytes[at + 1] as u64 * alpha
+                sums[2] += bytes[at + 2] as u64 * alpha
+                sums[3] += alpha
+            }
+        }
+        let alpha = sums[3]
+        if alpha * 2 < 255 * ((right - left) * (bottom - top)) as u64 {
+            return Option.None
+        }
+        Option.Some(((sums[0] / alpha) as u8, (sums[1] / alpha) as u8, (sums[2] / alpha) as u8))
+    }
+}
+
+/// How a picture fills its area.
+enum PictureFit : Copy, Clone, Eq, Debug {
+    /// Show the whole picture, centered, and keep its shape.
+    Contain,
+    /// Fill the area, keep the shape and cut what is outside.
+    Cover,
+    /// Fill the area and ignore the shape.
+    Stretch,
+}
+
+/// Terminal graphics protocol or Unicode fallback used to present a picture.
+enum ImageProtocol : Copy, Clone, Eq, Debug {
+    /// Pick the best protocol supported by the terminal capabilities.
+    Auto,
+    /// Kitty graphics protocol (APC `G` sequences, 32-bit RGBA chunks).
+    Kitty,
+    /// DEC Sixel graphics protocol (DCS `q` palette + band encoding).
+    Sixel,
+    /// iTerm2 / WezTerm inline image protocol (OSC 1337).
+    ITerm2,
+    /// Two vertical pixels per cell with Unicode half blocks (`▀`, `▄`).
+    HalfBlock,
+    /// 2x4 monochrome/tinted dots per cell with Unicode Braille (`U+2800`..`U+28FF`).
+    Braille,
+    /// Shaded block characters with no color codes.
+    Monochrome,
+}
+
+/// Terminal graphics protocol capabilities, either detected from the environment or simulated in tests.
+struct ImageCapabilities : Copy, Clone, Eq, Debug {
+    kitty: bool,
+    sixel: bool,
+    iterm2: bool,
+    color_level: ColorLevel,
+}
+
+ImageCapabilities {
+    /// Detect terminal graphics support from standard environment variables.
+    fn detect(): ImageCapabilities {
+        ImageCapabilities.from_environment(
+            env.get("TERM") orelse String.new(),
+            env.get("TERM_PROGRAM") orelse String.new(),
+            env.get("KITTY_WINDOW_ID") orelse String.new(),
+            ColorLevel.detect(),
+        )
+    }
+
+    /// Construct capabilities deterministically from environment values (useful in tests).
+    fn from_environment(
+        term: str,
+        term_program: str,
+        kitty_window_id: str,
+        color_level: ColorLevel,
+    ): ImageCapabilities {
+        let kitty =
+            !kitty_window_id.is_empty()
+            || term.contains("kitty")
+            || term_program == "ghostty"
+            || term_program == "WezTerm"
+        let iterm2 = term_program == "iTerm.app" || term_program == "WezTerm" || term_program == "mintty"
+        let sixel =
+            term.contains("sixel") || term_program == "mlterm" || term_program == "foot" || term_program == "WezTerm"
+        ImageCapabilities { kitty, sixel, iterm2, color_level }
+    }
+
+    /// Plain text/cell terminal with no native image protocol.
+    fn fallback(color_level: ColorLevel = ColorLevel.TrueColor): ImageCapabilities {
+        ImageCapabilities { kitty: false, sixel: false, iterm2: false, color_level }
+    }
+
+    /// Resolve `requested` against these capabilities, falling back gracefully when unsupported.
+    fn select(self, requested: ImageProtocol): ImageProtocol {
+        match requested {
+            ImageProtocol.Auto => if self.kitty {
+                ImageProtocol.Kitty
+            } else if self.iterm2 {
+                ImageProtocol.ITerm2
+            } else if self.sixel {
+                ImageProtocol.Sixel
+            } else if self.color_level == ColorLevel.Monochrome {
+                ImageProtocol.Monochrome
+            } else {
+                ImageProtocol.HalfBlock
+            }
+            ImageProtocol.Kitty => if self.kitty { ImageProtocol.Kitty } else { self.select(ImageProtocol.Auto) }
+            ImageProtocol.ITerm2 => if self.iterm2 { ImageProtocol.ITerm2 } else { self.select(ImageProtocol.Auto) }
+            ImageProtocol.Sixel => if self.sixel { ImageProtocol.Sixel } else { self.select(ImageProtocol.Auto) }
+            other => other,
+        }
+    }
+}
+
+/// An encoded graphics protocol placement ready to write to the terminal after the cell diff.
+struct ImagePlacement : Clone, Eq, Debug {
+    id: u32,
+    area: Rect,
+    protocol: ImageProtocol,
+    sequence: String,
+}
+
+/// The scaled pixels and active protocol placement of the last draw.
+///
+/// Keep one per picture on the screen, `clear` it when the picture changes, and `hide` it when an overlay covers the
+/// picture or the widget disappears so stale graphics are removed cleanly.
+struct PictureState {
+    priv size: (usize, usize),
+    priv fit: Option<PictureFit>,
+    priv crop: Option<Rect>,
+    priv protocol: ImageProtocol,
+    priv image_id: u32,
+    priv active_placement: Option<ImagePlacement>,
+    priv cleanup: String,
+    // One entry per sample point, row by row.
+    priv scaled: List<Option<(u8, u8, u8)>>,
+}
+
+PictureState {
+    fn new(image_id: u32 = 1): PictureState {
+        PictureState {
+            size: (0, 0),
+            fit: Option.None,
+            crop: Option.None,
+            protocol: ImageProtocol.HalfBlock,
+            image_id: image_id.max(1),
+            active_placement: Option.None,
+            cleanup: String.new(),
+            scaled: List<Option<(u8, u8, u8)>>.new(),
+        }
+    }
+
+    /// Invalidate cached scaled pixels and protocol placement (call when the image data changes).
+    fn clear(&mut self) {
+        self.fit = Option.None
+        if let Option.Some(prev) = self.active_placement.take() {
+            self.cleanup.push_str(clear_protocol_sequence(prev.id, prev.protocol).as_str())
+        }
+    }
+
+    /// Mark the picture hidden (for example when covered by a modal or removed) and return any cleanup escape sequence.
+    fn hide(&mut self): String {
+        if let Option.Some(prev) = self.active_placement.take() {
+            self.cleanup.push_str(clear_protocol_sequence(prev.id, prev.protocol).as_str())
+        }
+        self.take_cleanup()
+    }
+
+    /// The active native graphics placement from the last render, if a graphics protocol was selected.
+    fn placement(&self): Option<&ImagePlacement> {
+        match self.active_placement {
+            Option.Some(p) => Option.Some(&p),
+            Option.None => Option.None,
+        }
+    }
+
+    /// Take and clear any pending graphics cleanup sequences accumulated from moves, resizes, or hides.
+    fn take_cleanup(&mut self): String {
+        let out = self.cleanup.clone()
+        self.cleanup.clear()
+        out
+    }
+
+    priv fn scale(&mut self, picture: &Picture, columns: usize, rows: usize, fit: PictureFit, crop: Option<Rect>) {
+        if self.fit == Option.Some(fit) && self.size == (columns, rows) && self.crop == crop {
+            return
+        }
+        self.fit = Option.Some(fit)
+        self.size = (columns, rows)
+        self.crop = crop
+        self.scaled.clear()
+        let (full_w, full_h) = picture.size()
+        let region = match crop {
+            Option.Some(r) => Rect.new(0, 0, full_w, full_h).intersection(r),
+            Option.None => Rect.new(0, 0, full_w, full_h),
+        }
+        if region.is_empty() {
+            for _ in 0..(columns * rows) {
+                self.scaled.push(Option.None)
+            }
+            return
+        }
+        let wide = region.width
+        let high = region.height
+        let mut source = (wide, high)
+        let mut target = (columns, rows)
+        let narrow = wide * rows < columns * high
+        match fit {
+            PictureFit.Stretch => {}
+            PictureFit.Contain => if narrow {
+                target.0 = (wide * rows / high).max(1)
+            } else {
+                target.1 = (high * columns / wide).max(1)
+            }
+            PictureFit.Cover => if narrow {
+                source.1 = (wide * rows / columns).max(1)
+            } else {
+                source.0 = (high * columns / rows).max(1)
+            }
+        }
+        let skip = (region.x + (wide - source.0) / 2, region.y + (high - source.1) / 2)
+        let edge = ((columns - target.0) / 2, (rows - target.1) / 2)
+        for y in 0..rows {
+            for x in 0..columns {
+                if x < edge.0 || x >= edge.0 + target.0 || y < edge.1 || y >= edge.1 + target.1 {
+                    self.scaled.push(Option.None)
+                    continue
+                }
+                let left = skip.0 + (x - edge.0) * source.0 / target.0
+                let right = skip.0 + (x - edge.0 + 1) * source.0 / target.0
+                let top = skip.1 + (y - edge.1) * source.1 / target.1
+                let bottom = skip.1 + (y - edge.1 + 1) * source.1 / target.1
+                self.scaled.push(picture.average(left, top, right.max(left + 1), bottom.max(top + 1)))
+            }
+        }
+    }
+}
+
+/// Draws a picture into its area using half blocks, Braille, monochrome shades, or a terminal graphics protocol.
+/// Transparent parts keep what is below.
+struct PictureView {
+    priv picture: &Picture,
+    priv fit: PictureFit,
+    priv level: ColorLevel,
+    priv crop_region: Option<Rect>,
+    priv protocol: ImageProtocol,
+    priv caps: Option<ImageCapabilities>,
+}
+
+PictureView {
+    fn new(picture: &Picture): PictureView {
+        PictureView {
+            picture,
+            fit: PictureFit.Contain,
+            level: ColorLevel.TrueColor,
+            crop_region: Option.None,
+            protocol: ImageProtocol.HalfBlock,
+            caps: Option.None,
+        }
+    }
+    fn fit(self, fit: PictureFit): PictureView {
+        PictureView { fit, ..self }
+    }
+
+    /// Crop to a source-pixel rectangle before fitting into the destination area.
+    fn crop(self, region: Rect): PictureView {
+        PictureView { crop_region: Option.Some(region), ..self }
+    }
+
+    /// Use the colors that the terminal can show. `ColorLevel.Monochrome` draws with characters.
+    fn color_level(self, level: ColorLevel): PictureView {
+        PictureView { level, ..self }
+    }
+
+    /// Choose a rendering protocol (`Auto`, `Kitty`, `Sixel`, `ITerm2`, `HalfBlock`, `Braille`, or `Monochrome`).
+    fn protocol(self, protocol: ImageProtocol): PictureView {
+        PictureView { protocol, ..self }
+    }
+
+    /// Supply explicit terminal capabilities (useful in tests or when caching detected capabilities).
+    fn capabilities(self, capabilities: ImageCapabilities): PictureView {
+        PictureView { caps: Option.Some(capabilities), level: capabilities.color_level, ..self }
+    }
+}
+
+// From dark to light, for a light text on a dark background.
+const SHADES: [str; 6] = [" ", "░", "▒", "▓", "█", "█"]
+
+priv fn lightness(color: Option<(u8, u8, u8)>): usize {
+    let (red, green, blue) = color orelse return 0
+    (red as usize * 299 + green as usize * 587 + blue as usize * 114) / 1000
+}
+
+priv const ESC: char = (27 as u32).to_char().unwrap()
+
+/// Build the escape sequence that deletes or clears a previously placed native image.
+priv fn clear_protocol_sequence(id: u32, protocol: ImageProtocol): String {
+    match protocol {
+        ImageProtocol.Kitty => format("{ESC}_Ga=d,d=i,i={id},q=2{ESC}\\"),
+        _ => String.new(),
+    }
+}
+
+/// Encode RGBA pixels into a Kitty graphics protocol APC sequence placed at `area`.
+priv fn encode_kitty(picture: &Picture, area: Rect, id: u32): String {
+    let (w, h) = picture.size()
+    let encoded = base64_encode(picture.as_rgba())
+    let mut out = String.with_capacity(encoded.len() + 64)
+    out.push_str(format("{ESC}[{};{}H", area.y + 1, area.x + 1).as_str())
+    let chunk_size: usize = 4096
+    let mut offset: usize = 0
+    let mut first = true
+    while offset < encoded.len() || first {
+        let end = (offset + chunk_size).min(encoded.len())
+        let more: usize = if end < encoded.len() { 1 } else { 0 }
+        if first {
+            out.push_str(
+                format("{ESC}_Ga=T,f=32,s={w},v={h},c={},r={},i={id},q=2,m={more};", area.width, area.height).as_str(),
+            )
+            first = false
+        } else {
+            out.push_str(format("{ESC}_Gm={more};").as_str())
+        }
+        out.push_str(encoded[offset..end])
+        out.push(ESC)
+        out.push('\\')
+        offset = end
+        if offset >= encoded.len() {
+            break
+        }
+    }
+    out
+}
+
+/// Encode pixels into a compact PAM/PPM-in-OSC-1337 iTerm2 inline image placement sequence.
+priv fn encode_iterm2(picture: &Picture, area: Rect): String {
+    let (w, h) = picture.size()
+    let header = format("P6\n{w} {h}\n255\n")
+    let mut ppm = List<u8>.with_capacity(header.len() + w * h * 3)
+    for b in header.as_bytes() {
+        ppm.push(b)
+    }
+    let rgba = picture.as_rgba()
+    let mut i: usize = 0
+    while i + 3 < rgba.len() {
+        ppm.push(rgba[i])
+        ppm.push(rgba[i + 1])
+        ppm.push(rgba[i + 2])
+        i += 4
+    }
+    let b64 = base64_encode(ppm.as_slice())
+    let bell = (7 as u32).to_char().unwrap()
+    format(
+        "{ESC}[{};{}H{ESC}]1337;File=inline=1;width={};height={};preserveAspectRatio=1:{b64}{bell}",
+        area.y + 1,
+        area.x + 1,
+        area.width,
+        area.height,
+    )
+}
+
+/// Encode pixels into a compact 6-row-band DEC Sixel DCS sequence.
+priv fn encode_sixel(picture: &Picture, area: Rect): String {
+    let (w, h) = picture.size()
+    let rgba = picture.as_rgba()
+    let mut out = String.with_capacity(w * h + 64)
+    out.push_str(format("{ESC}[{};{}H{ESC}Pq\"1;1;{w};{h}", area.y + 1, area.x + 1).as_str())
+    // Define an 8-color RGB cube palette (registers 0..7) for deterministic compact output.
+    for idx in 0..8 {
+        let r = if (idx & 4) != 0 { 100 } else { 0 }
+        let g = if (idx & 2) != 0 { 100 } else { 0 }
+        let b = if (idx & 1) != 0 { 100 } else { 0 }
+        out.push_str(format("#{idx};2;{r};{g};{b}").as_str())
+    }
+    let mut band: usize = 0
+    while band < h {
+        let mut first_color = true
+        for color in 0..8 {
+            let mut has_any = false
+            let mut row_bytes = String.with_capacity(w)
+            for x in 0..w {
+                let mut bits: u32 = 0
+                for bit in 0..(6 as usize) {
+                    let y = band + bit
+                    if y < h {
+                        let at = (y * w + x) * 4
+                        if rgba[at + 3] >= 128 {
+                            let r_bit = if rgba[at] >= 128 { 4 } else { 0 }
+                            let g_bit = if rgba[at + 1] >= 128 { 2 } else { 0 }
+                            let b_bit = if rgba[at + 2] >= 128 { 1 } else { 0 }
+                            let c = r_bit | g_bit | b_bit
+                            if c == color {
+                                bits |= 1 << (bit as u32)
+                                has_any = true
+                            }
+                        }
+                    }
+                }
+                row_bytes.push((63 + bits).to_char().unwrap())
+            }
+            if has_any {
+                if !first_color {
+                    out.push('$')
+                }
+                out.push_str(format("#{color}").as_str())
+                out.push_str(row_bytes.as_str())
+                first_color = false
+            }
+        }
+        band += 6
+        if band < h {
+            out.push('-')
+        }
+    }
+    out.push(ESC)
+    out.push('\\')
+    out
+}
+
+PictureView : StatefulWidgetRef<PictureState> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut PictureState) {
+        let visible = area.intersection(buf.area)
+        if area.is_empty() || visible.is_empty() {
+            if let Option.Some(prev) = state.active_placement.take() {
+                state.cleanup.push_str(clear_protocol_sequence(prev.id, prev.protocol).as_str())
+            }
+            return
+        }
+        let resolved = match self.caps {
+            Option.Some(caps) => caps.select(self.protocol),
+            Option.None => if self.protocol == ImageProtocol.Auto {
+                ImageCapabilities.fallback(self.level).select(ImageProtocol.Auto)
+            } else {
+                self.protocol
+            }
+        }
+        let is_native =
+            resolved == ImageProtocol.Kitty || resolved == ImageProtocol.Sixel || resolved == ImageProtocol.ITerm2
+        if is_native {
+            let needs_update = match state.active_placement {
+                Option.Some(prev) =>
+                    prev.area != visible || prev.protocol != resolved || state.crop != self.crop_region,
+                Option.None => true,
+            }
+            if needs_update {
+                if let Option.Some(prev) = state.active_placement.take() {
+                    state.cleanup.push_str(clear_protocol_sequence(prev.id, prev.protocol).as_str())
+                }
+                let source = match self.crop_region {
+                    Option.Some(r) => self.picture.crop(r) orelse (*self.picture).clone(),
+                    Option.None => (*self.picture).clone(),
+                }
+                let sequence = match resolved {
+                    ImageProtocol.Kitty => encode_kitty(&source, visible, state.image_id),
+                    ImageProtocol.ITerm2 => encode_iterm2(&source, visible),
+                    _ => encode_sixel(&source, visible),
+                }
+                state.crop = self.crop_region
+                state.protocol = resolved
+                state.active_placement = Option.Some(ImagePlacement {
+                    id: state.image_id,
+                    area: visible,
+                    protocol: resolved,
+                    sequence,
+                })
+            }
+            // Mark cells covered by the native graphic as Skip so ordinary cell diffs do not overwrite it.
+            for y in visible.y..visible.bottom() {
+                for x in visible.x..visible.right() {
+                    buf.set_diff_option(x, y, DiffOption.Skip)
+                }
+            }
+            return
+        }
+        // Switching away from a native graphics protocol cleans up the old placement.
+        if let Option.Some(prev) = state.active_placement.take() {
+            state.cleanup.push_str(clear_protocol_sequence(prev.id, prev.protocol).as_str())
+        }
+        state.protocol = resolved
+        if resolved == ImageProtocol.Braille {
+            let sub_cols = area.width.saturating_mul(2)
+            let sub_rows = area.height.saturating_mul(4)
+            state.scale(self.picture, sub_cols, sub_rows, self.fit, self.crop_region)
+            // Braille bit positions for (dx, dy) in 2x4 cell.
+            let bit_for: [u32; 8] = [0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80]
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    let mut mask: u32 = 0
+                    let mut r_sum: usize = 0
+                    let mut g_sum: usize = 0
+                    let mut b_sum: usize = 0
+                    let mut lit: usize = 0
+                    let mut has_pixel = false
+                    for dy in 0..(4 as usize) {
+                        for dx in 0..(2 as usize) {
+                            let sample = state.scaled[(y * 4 + dy) * sub_cols + (x * 2 + dx)]
+                            if let Option.Some((r, g, b)) = sample {
+                                has_pixel = true
+                                if lightness(sample) >= 64 {
+                                    mask |= bit_for[dy * 2 + dx]
+                                    r_sum += r as usize
+                                    g_sum += g as usize
+                                    b_sum += b as usize
+                                    lit += 1
+                                }
+                            }
+                        }
+                    }
+                    if !has_pixel {
+                        continue
+                    }
+                    let ch = (0x2800 + mask).to_char().unwrap()
+                    let style = if self.level == ColorLevel.Monochrome || lit == 0 {
+                        Style.new()
+                    } else {
+                        Style
+                            .new()
+                            .fg(
+                                Color
+                                    .Rgb((r_sum / lit) as u8, (g_sum / lit) as u8, (b_sum / lit) as u8)
+                                    .limit(self.level),
+                            )
+                    }
+                    buf.set_char(area.x + x, area.y + y, ch, style)
+                }
+            }
+            return
+        }
+        state.scale(self.picture, area.width, area.height.saturating_mul(2), self.fit, self.crop_region)
+        let monochrome = resolved == ImageProtocol.Monochrome || self.level == ColorLevel.Monochrome
+        for y in 0..area.height {
+            for x in 0..area.width {
+                let upper = state.scaled[y * 2 * area.width + x]
+                let lower = state.scaled[(y * 2 + 1) * area.width + x]
+                if upper.is_none() && lower.is_none() {
+                    continue
+                }
+                if monochrome {
+                    let shade = (lightness(upper) + lightness(lower)) / 2
+                    buf.set_string(area.x + x, area.y + y, SHADES[shade * 5 / 255], Style.new())
+                    continue
+                }
+                let ink = |color: (u8, u8, u8)|: Color { Color.Rgb(color.0, color.1, color.2).limit(self.level) }
+                let (glyph, style) = match (upper, lower) {
+                    (Option.Some(top), Option.Some(bottom)) => ("▀", Style.new().fg(ink(top)).bg(ink(bottom))),
+                    (Option.Some(top), Option.None) => ("▀", Style.new().fg(ink(top))),
+                    (Option.None, Option.Some(bottom)) => ("▄", Style.new().fg(ink(bottom))),
+                    (Option.None, Option.None) => (" ", Style.new()),
+                }
+                buf.set_string(area.x + x, area.y + y, glyph, style)
+            }
+        }
+    }
+}
+
+PictureView : StatefulWidget<PictureState> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut PictureState) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+priv fn halves(): Picture {
+    Picture.from_fn(4, 4, |_x: usize, y: usize|: (u8, u8, u8) {
+        if y < 2 {
+            (255, 0, 0)
+        } else {
+            (0, 0, 255)
+        }
+    })
+}
+
+test "a picture keeps its shape, covers, stretches, and crops" {
+    let picture = halves()
+    let area = Rect.new(0, 0, 6, 2)
+    let mut buf = Buffer.empty(area)
+    let mut state = PictureState.new()
+    PictureView.new(&picture).render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), " ▀▀▀▀ \n ▀▀▀▀ ")?
+    let red = Style.new().fg(Color.Rgb(255, 0, 0)).bg(Color.Rgb(255, 0, 0))
+    assert_eq(buf.cell(1, 0).unwrap().style, red)?
+    PictureView.new(&picture).fit(PictureFit.Stretch).render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "▀▀▀▀▀▀\n▀▀▀▀▀▀")?
+    // Cropping to the bottom half yields pure blue.
+    let cropped = picture.crop(Rect.new(0, 2, 4, 2)).unwrap()
+    assert_eq(cropped.size(), (4, 2))?
+    let row = Rect.new(0, 0, 4, 1)
+    let mut buf = Buffer.empty(row)
+    PictureView
+        .new(&picture)
+        .crop(Rect.new(0, 2, 4, 2))
+        .fit(PictureFit.Stretch)
+        .render_stateful(row, &mut buf, &mut state)
+    let blue = Style.new().fg(Color.Rgb(0, 0, 255)).bg(Color.Rgb(0, 0, 255))
+    assert_eq(buf.cell(0, 0).unwrap().style, blue)?
+    // One row that covers shows only the middle of the picture.
+    let mut buf = Buffer.empty(row)
+    PictureView.new(&picture).fit(PictureFit.Cover).render_stateful(row, &mut buf, &mut state)
+    let both = Style.new().fg(Color.Rgb(255, 0, 0)).bg(Color.Rgb(0, 0, 255))
+    assert_eq(buf.cell(0, 0).unwrap().style, both)?
+}
+
+test "transparent pixels keep the background, braille renders subpixels, and few colors fall back to shades" {
+    let mut pixels = List<u8>.new()
+    for alpha in [0, 255] {
+        for value in [255, 255, 255, alpha] {
+            pixels.push(value as u8)
+        }
+    }
+    let picture = Picture.from_rgba(1, 2, pixels).unwrap()
+    let area = Rect.new(0, 0, 1, 1)
+    let mut buf = Buffer.empty(area)
+    let mut state = PictureState.new()
+    PictureView.new(&picture).render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "▄")?
+    PictureView.new(&picture).color_level(ColorLevel.Monochrome).render_stateful(area, &mut buf, &mut state)
+    assert_eq(buf.plain().as_str(), "▒")?
+    // Braille subpixel rendering on a bright 2x4 picture fills all 8 dots (`⣿`).
+    let bright = Picture.from_fn(2, 4, |_x: usize, _y: usize|: (u8, u8, u8) { (255, 255, 255) })
+    let mut bbuf = Buffer.empty(area)
+    PictureView.new(&bright).protocol(ImageProtocol.Braille).render_stateful(area, &mut bbuf, &mut state)
+    assert_eq(bbuf.plain().as_str(), "⣿")?
+    assert(Picture.from_rgba(2, 2, List<u8>.from([0, 0, 0, 0])).is_none())?
+    assert(Picture.from_rgba(0, 0, List<u8>.new()).is_none())?
+    let empty = Picture.from_fn(0, 3, |_x: usize, _y: usize|: (u8, u8, u8) { (0, 0, 0) })
+    state.clear()
+    PictureView.new(&empty).render_stateful(Rect.new(0, 0, 3, 3), &mut buf, &mut state)
+    PictureView.new(&empty).render_stateful(Rect.new(9, 9, 3, 3), &mut buf, &mut state)
+}
+
+test "terminal graphics protocols select by capability, coordinate DiffOption.Skip, and emit cleanup" {
+    let picture = halves()
+    let kitty_caps = ImageCapabilities.from_environment("xterm-kitty", "", "1", ColorLevel.TrueColor)
+    assert_eq(kitty_caps.select(ImageProtocol.Auto), ImageProtocol.Kitty)?
+    let iterm_caps = ImageCapabilities.from_environment("xterm-256color", "iTerm.app", "", ColorLevel.TrueColor)
+    assert_eq(iterm_caps.select(ImageProtocol.Auto), ImageProtocol.ITerm2)?
+    let sixel_caps = ImageCapabilities.from_environment("xterm-256color", "foot", "", ColorLevel.TrueColor)
+    assert_eq(sixel_caps.select(ImageProtocol.Auto), ImageProtocol.Sixel)?
+    let mono_caps = ImageCapabilities.fallback(ColorLevel.Monochrome)
+    assert_eq(mono_caps.select(ImageProtocol.Auto), ImageProtocol.Monochrome)?
+
+    let area = Rect.new(0, 0, 4, 2)
+    let mut buf = Buffer.empty(area)
+    let mut state = PictureState.new(7)
+    PictureView
+        .new(&picture)
+        .protocol(ImageProtocol.Auto)
+        .capabilities(kitty_caps)
+        .render_stateful(
+            area,
+            &mut buf,
+            &mut state,
+        )
+    let placed = state.placement().unwrap()
+    assert_eq(placed.id, 7)?
+    assert_eq(placed.protocol, ImageProtocol.Kitty)?
+    assert(placed.sequence.contains("_Ga=T,f=32,s=4,v=4,c=4,r=2,i=7"))?
+    // Diff skips every cell owned by the native graphic.
+    assert_eq(Buffer.empty(area).diff(&buf).as_str(), "")?
+
+    // Moving or resizing emits a delete sequence for the previous placement.
+    let moved = Rect.new(1, 0, 3, 2)
+    PictureView
+        .new(&picture)
+        .protocol(ImageProtocol.Auto)
+        .capabilities(kitty_caps)
+        .render_stateful(
+            moved,
+            &mut buf,
+            &mut state,
+        )
+    assert(state.take_cleanup().contains("_Ga=d,d=i,i=7"))?
+    assert(state.hide().contains("_Ga=d,d=i,i=7"))?
+    assert(state.placement().is_none())?
+
+    // Sixel and iTerm2 produce valid DCS / OSC 1337 sequences too.
+    let mut sstate = PictureState.new(2)
+    PictureView
+        .new(&picture)
+        .protocol(ImageProtocol.Sixel)
+        .capabilities(sixel_caps)
+        .render_stateful(
+            area,
+            &mut buf,
+            &mut sstate,
+        )
+    assert(sstate.placement().unwrap().sequence.contains("Pq\"1;1;4;4"))?
+    let mut istate = PictureState.new(3)
+    PictureView
+        .new(&picture)
+        .protocol(ImageProtocol.ITerm2)
+        .capabilities(iterm_caps)
+        .render_stateful(
+            area,
+            &mut buf,
+            &mut istate,
+        )
+    assert(istate.placement().unwrap().sequence.contains("]1337;File=inline=1"))?
+}

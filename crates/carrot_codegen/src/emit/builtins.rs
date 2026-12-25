@@ -1276,6 +1276,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     len.into(),
                     i32_ty.const_int(newline, false).into(),
                 ];
+                if matches!(b, Builtin::StdoutWriteBytes | Builtin::StderrWriteBytes) {
+                    let status = self
+                        .builder
+                        .build_call(self.rt.stream_write, &args[..3], "stream.write")
+                        .map_err(llvm_err)?
+                        .try_as_basic_value()
+                        .basic()
+                        .expect("checked write returns status");
+                    return Ok(Some(status));
+                }
                 self.builder.build_call(self.rt.print, &args, "").map_err(llvm_err)?;
                 return Ok(None);
             }
@@ -1321,8 +1331,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 return Ok(Some(code));
             }
             Builtin::StdoutFlush => {
-                self.builder.build_call(self.rt.flush, &[], "").map_err(llvm_err)?;
-                return Ok(None);
+                let status = self
+                    .builder
+                    .build_call(self.rt.flush, &[], "stdout.flush")
+                    .map_err(llvm_err)?
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("checked flush returns status");
+                return Ok(Some(status));
             }
             Builtin::IsTerminal => {
                 let fd = self.expr_mode(&args[0], Mode::Use)?;

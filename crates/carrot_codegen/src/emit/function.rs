@@ -263,6 +263,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         self.function = Some(value);
         self.locals = &f.locals;
+        self.body = Some(&f.body);
+        self.local_closures = None;
+        self.closure_index = None;
         self.ret = &f.ret;
         self.return_cleanup.clear();
         self.return_slot = None;

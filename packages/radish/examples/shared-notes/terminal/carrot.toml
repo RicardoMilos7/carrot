@@ -5,4 +5,4 @@ edition = "2027"
 
 [dependencies]
 notes_model = { path = "../model" }
-tui = { path = "../../../../tui" }
+beet = { path = "../../../../beet" }

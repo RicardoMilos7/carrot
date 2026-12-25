@@ -3,7 +3,7 @@ title: Build a terminal application
 description: Compose a screen with tui, update it from events, and test the rendered output.
 ---
 
-The official `tui` package lets you draw a terminal screen from application
+The official `beet` package lets you draw a terminal screen from application
 state. It uses a Ratatui-style draw loop. You describe the complete screen
 on each draw, and the renderer sends only changed cells to the terminal.
 
@@ -13,7 +13,7 @@ This example runs in a terminal, a pipe, or a test. It reserves one row for
 the footer and gives the rest to a titled paragraph.
 
 ```carrot
-use tui.{Block, Constraint, Frame, Layout, Line, Paragraph, Terminal}
+use beet.{Block, Constraint, Frame, Layout, Line, Paragraph, Terminal}
 
 fn main() {
     let mut term = Terminal.new(24, 4)
@@ -47,7 +47,7 @@ Press Escape or q to exit. The session owns raw mode and restores the
 console when it goes out of scope.
 
 ```carrot
-use tui.{Event, Events, Frame, Input, KeyCode, Line, Session, Terminal}
+use beet.{Event, Events, Frame, Input, KeyCode, Line, Session, Terminal}
 
 fn main(): Result<()> {
     let events = Events<i32>.start(Session.open()?, Option.None)
@@ -78,9 +78,9 @@ fn main(): Result<()> {
 The event stream also carries changes in viewport size. Each call to
 `draw_on` reads the new dimensions before running the drawing closure.
 See [terminal input and events](/packages/tui-terminal/) for ticks, worker
-messages and mouse input. The [counter example](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/counter.ct)
+messages and mouse input. The [counter example](https://github.com/RicardoMilos7/carrot/blob/main/packages/beet/examples/counter.ct)
 redraws on keyboard input, timer ticks and messages from a worker. Try the
-[interactive explorer](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/explorer.ct)
+[interactive explorer](https://github.com/RicardoMilos7/carrot/blob/main/packages/beet/examples/explorer.ct)
 to navigate a reusable list with arrow keys or a mouse wheel.
 
 ## Choose a viewport
@@ -94,7 +94,7 @@ to confine drawing to a specific rectangle.
 ## Verify a screen without a terminal
 
 ```carrot
-use tui.{Block, Frame, Paragraph, Terminal, TestBackend}
+use beet.{Block, Frame, Paragraph, Terminal, TestBackend}
 
 fn ui(frame: &mut Frame) {
     let area = frame.area()
@@ -119,7 +119,7 @@ function. An error leaves the last completed frame intact.
 
 Continue with [buffers and styles](/packages/terminal-buffers/),
 [text and widgets](/packages/tui-widgets/) or [charts and calendars](/packages/tui-charts/).
-The [examples directory](https://github.com/RicardoMilos7/carrot/tree/main/packages/tui/examples)
+The [examples directory](https://github.com/RicardoMilos7/carrot/tree/main/packages/beet/examples)
 has runnable programs for each topic.
 
 ## Explore the library

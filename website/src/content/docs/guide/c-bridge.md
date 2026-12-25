@@ -41,7 +41,10 @@ C's `const` constraint; the caller must still honor it. Use a bodyless
 
 The Windows functions whose names end in `W` take UTF-16: pass
 `WideCString.from(text).as_ptr()`, a `CPtr<u16>`, and read a result back with
-`std.encoding.from_utf16`.
+`std.encoding.from_utf16`, or `from_utf16_lossy` when it may hold an unpaired
+surrogate. For a path use `WideCString.from_path(path)`, which also works
+beyond 260 characters. After a call fails, `std.io.last_os_error()` is an
+`IoError` with the system's own message and code.
 
 ## Link your own C library
 
@@ -216,7 +219,7 @@ cc -std=c11 -Iinclude client.c ./libcarrot_demo.a -lm -o client
 
 A successful run exits with status zero. On MSVC the archive is
 `carrot_demo.lib`; link it from a Developer Command Prompt with
-`cl /nologo /Iinclude client.c carrot_demo.lib kernel32.lib ws2_32.lib /Fe:client.exe`
+`cl /nologo /Iinclude client.c carrot_demo.lib kernel32.lib ws2_32.lib shell32.lib /Fe:client.exe`
 and run `client.exe`. The C driver's normal runtime defaults still apply.
 If your library calls other native libraries, the static archive doesn't
 record them: also pass them on the client's link command.

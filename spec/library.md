@@ -101,7 +101,7 @@ blocks, benches, and fuzz targets are not part of a library artifact (they are n
 
 **LB7. Linking.** A static library is an archive: `ar rcs` on Unix and `lib /OUT:` on MSVC, of the program's objects.
 An archive records no system libraries, so a C program that links it names the runtime's libraries itself: `-lm` on
-Unix, and on Windows the libraries the program's own link names (`kernel32.lib`, `ws2_32.lib`, and the C runtime). A
+Unix, and on Windows the libraries the program's own link names (`kernel32.lib`, `ws2_32.lib`, `shell32.lib`, and the C runtime). A
 shared library is linked the way a program is linked (`cc -shared` on Unix and macOS, `cl /LD` with MSVC), with the
 package's `[link]` libraries (PKG34) recorded as its dependencies, so a loader finds them. The Windows exports are
 marked `dllexport`. `--link-lib` names libraries for a library's link as for a program's.

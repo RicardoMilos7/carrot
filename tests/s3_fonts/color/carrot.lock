@@ -67,7 +67,7 @@ dependencies = ["window_handles"]
 name = "graphics"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:6ff8845da1e955c848f4374ab280a30c049e55295bf5af5082642dd47846fbf1"
+checksum = "sha256:a482bdfb49eda05bf7ce5468b072acfbfe44126ee8c5445575b8314d42223045"
 dependencies = ["images", "math", "xml"]
 
 [[package]]
@@ -130,7 +130,7 @@ dependencies = []
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:97d9424dc7e54bce8b3a1a244aa416175fd656b8d09c69685e22232edcb46dbd"
+checksum = "sha256:c612ff95927bf0c0afd8435d4297fe6be21c7698262252cd56d65ca1fccbf7bc"
 dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
 
 [[package]]

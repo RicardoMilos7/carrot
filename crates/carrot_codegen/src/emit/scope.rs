@@ -22,7 +22,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     if *mode == tir::BindMode::View && is_lvalue(init) {
                         self.slots[local.0] = self.place_ptr(init)?;
                     } else {
-                        let v = self.expr_mode(init, Mode::Move)?;
+                        let v = match &init.kind {
+                            tir::ExprKind::Closure { closure, captures } if self.stays_local(*local, *closure) => {
+                                self.closure_value(*closure, captures, true)?
+                            }
+                            _ => self.expr_mode(init, Mode::Move)?,
+                        };
                         if let (Some(slot), Some(v)) = (self.slots[local.0], v) {
                             self.builder.build_store(slot, v).map_err(llvm_err)?;
                         }
@@ -350,7 +355,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     if cg.llvm_ty(inner).is_some() {
                         cg.drop_at_flags(flags, &child, inner, p)?;
                     }
-                    let size = cg.usize_ty.const_int(cg.elem_size(inner), false);
+                    let size = cg.usize_ty.const_int(cg.layout_size(inner, false).max(1), false);
                     let align = cg.value_align(inner);
                     cg.dealloc_in(alloc, alloc_addr, p, size, align)?;
                     cg.drop_stored_allocator(alloc, alloc_addr)
@@ -452,8 +457,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     None => None,
                 };
                 self.drop_unmoved_elements(data, len, &elem, moved, "list")?;
-                let size = self.usize_ty.const_int(self.elem_size(&elem), false);
-                let bytes = self.builder.build_int_mul(cap, size, "").map_err(llvm_err)?;
+                let bytes = self.list_buffer_bytes(&elem, cap)?;
                 let align = self.value_align(&elem);
                 self.dealloc_in(&alloc, alloc_addr, data, bytes, align)?;
                 self.drop_stored_allocator(&alloc, alloc_addr)
@@ -541,7 +545,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .collect();
                 let is_null = self.builder.build_is_null(p, "").map_err(llvm_err)?;
                 let alive = self.builder.build_not(is_null, "").map_err(llvm_err)?;
-                let size = self.elem_size(&inner);
+                let size = self.layout_size(&inner, false).max(1);
                 let align = self.value_align(&inner);
                 let alloc2 = alloc.clone();
                 self.if_then(alive, "heap.drop", move |cg| {

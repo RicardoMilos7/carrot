@@ -598,8 +598,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             self.builder.build_unconditional_branch(header).map_err(llvm_err)?;
             self.builder.position_at_end(exit);
         }
-        let size = self.usize_ty.const_int(self.elem_size(elem), false);
-        let bytes = self.builder.build_int_mul(cap, size, "").map_err(llvm_err)?;
+        let bytes = self.list_buffer_bytes(elem, cap)?;
         let align = self.value_align(elem);
         self.dealloc_in(alloc, alloc_addr, base, bytes, align)?;
         self.drop_stored_allocator(alloc, alloc_addr)
@@ -742,18 +741,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let len = self.builder.build_load(usize_ty, src_len_field, "").map_err(llvm_err)?.into_int_value();
         let cap = self.builder.build_load(usize_ty, src_cap_field, "").map_err(llvm_err)?.into_int_value();
         let elem_ty = self.llvm_ty(elem);
-        let stride = elem_ty.map(|t| self.target_data.get_abi_size(&t)).unwrap_or(0);
-        let bytes = self.builder.build_int_mul(cap, usize_ty.const_int(stride.max(1), false), "").map_err(llvm_err)?;
-        let at_least_one = self
-            .builder
-            .build_select(
-                self.builder.build_int_compare(IntPredicate::EQ, bytes, usize_ty.const_zero(), "").map_err(llvm_err)?,
-                usize_ty.const_int(1, false),
-                bytes,
-                "",
-            )
-            .map_err(llvm_err)?
-            .into_int_value();
+        let stride = self.layout_size(elem, false);
         let align = self.value_align(elem);
         // A list with no capacity has no buffer (`std/src/list.ct`: `cap == 0` means a null `ptr`, and `drop` frees only
         // when `cap > 0`), so its clone allocates nothing either. Allocating a byte here leaked it: `drop` never freed
@@ -765,7 +753,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let done = self.new_block("seq.clone.done");
         self.builder.build_conditional_branch(empty, done, allocate).map_err(llvm_err)?;
         self.builder.position_at_end(allocate);
-        let new_base = self.alloc_in(alloc, dst_alloc_addr, at_least_one, align, None)?;
+        let bytes = self.list_buffer_bytes(elem, cap)?;
+        let new_base = self.alloc_in(alloc, dst_alloc_addr, bytes, align, None)?;
         // The optimizer can inline or vectorize the element loop. An explicit memcpy regressed small
         // optimized clones, so use it only in unoptimized builds.
         if !self.optimized

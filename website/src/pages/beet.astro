@@ -1,0 +1,172 @@
+---
+import BeetLayout from '../components/BeetLayout.astro';
+import Code from '../components/Code.astro';
+// The program is run by `check:examples`, and its output compared with the `.out` file, so this page cannot drift.
+import source from '../../examples/beet-dashboard.ct?raw';
+import output from '../../examples/beet-dashboard.out?raw';
+
+const base = import.meta.env.BASE_URL;
+const docs = (slug = '') => base + 'beet/docs/' + (slug ? slug + '/' : '');
+const title = 'Beet';
+const description = 'Beet is the immediate-mode terminal UI library and application framework of the Carrot language.';
+
+const code = source.replace(/\r\n/g, '\n').split('// -- page: start\n')[1].split('// -- page: end')[0];
+const [screenPart, metricsPart = ''] = output.replace(/\r\n/g, '\n').split('\n---METRICS---\n');
+const metricMap = Object.fromEntries(
+	metricsPart
+		.trim()
+		.split('\n')
+		.filter(Boolean)
+		.map((line) => line.split('=')),
+);
+
+const repoExamples = 'https://github.com/RicardoMilos7/carrot/tree/main/packages/beet/examples/';
+const examples = [
+	['showcase', 'Browsable component gallery with tabs, tree, code, Markdown, Braille images, motion, and command palette.'],
+	['counter', 'Immediate-mode event loop with background messages, timer ticks, keyboard input, and live resize.'],
+	['components', 'Menu bar, tree, controls, searchable dropdown, toast notifications, and animation.'],
+	['signup', 'Multi-field form with cross-field validation and an asynchronous lookup task.'],
+	['documents', 'File explorer beside rendered Markdown and syntax-highlighted source with a draggable split pane.'],
+	['million_rows', 'Filter and scroll a virtualized table of 1,000,000 rows in constant time per frame.'],
+	['plots', 'Multi-series line charts and a high-resolution Braille canvas.'],
+];
+
+const parts = [
+	['buffers', 'Buffers and diffs', 'Zero-allocation inline cells, Unicode grapheme width, and minimal ANSI diff runs with DEC mode 2026 sync.'],
+	['layout', 'Layout', 'Deterministic integer constraint solver with Min, Length, Percentage, Ratio, Max, Fill, flex, overlap, and FIFO caching.'],
+	['styling', 'Styles and themes', 'Packed 16/256/RGB colors, modifiers, ColorLevel auto-detection, and built-in Beet, Dark, Light, Nord, Solarized, Catppuccin, and Monochrome themes.'],
+	['widgets', 'Core widgets', 'Blocks, paragraphs, lists, tables, tabs, scrollbars, shadows, status bars, badges, and key-value inspectors.'],
+	['input', 'Interaction', 'Focus scopes and restoration, shortcut key maps, pointer hit maps with drag capture, and fuzzy command palettes.'],
+	['editing', 'Editing and forms', 'Grapheme-aware single-line and multiline text editors with undo/redo, masking, forms, and async validation tickets.'],
+	['overlays', 'Menus and dialogs', 'Menu bars, nested context menus, searchable dropdowns, autocomplete, modal dialogs, and toasts.'],
+	['data', 'Large data', 'Virtualized lists and tables, expandable lazy trees with Unicode/ASCII guides, and a multi-select file browser.'],
+	['documents', 'Documents and code', 'CommonMark/GFM Markdown layout and a fast syntax highlighter covering 14 languages plus custom token sources.'],
+	['images', 'Images and protocols', 'Source cropping, aspect-ratio fitting, Kitty/iTerm2/Sixel graphics protocols with cleanup, plus Braille and half-block fallbacks.'],
+	['motion', 'Motion', 'Deterministic animations, easing curves, springs, color transitions, spinners, throbbers, and reduced-motion support.'],
+	['charts', 'Charts and maps', 'Line/scatter plots, bar charts, gauges, sparklines, Braille/half-block canvas, world maps, and calendars.'],
+	['application', 'Application loop', 'Optional App runtime with event coalescing, TaskScope cancellation, Timers, and clean terminal restoration.'],
+	['testing', 'Headless testing', 'In-memory Harness and TestBackend with scripted input, simulated clocks, row diffs, and focus/bounds diagnostics.'],
+];
+---
+<BeetLayout {title} {description}>
+	<div data-pagefind-body>
+		<section class="bt-crown" aria-labelledby="bt-title">
+			<div class="bt-wrap">
+				<p class="bt-kicker">Beet · the terminal UI framework of Carrot</p>
+				<h1 id="bt-title">Immediate-mode speed with a full terminal toolkit.</h1>
+				<p class="bt-summary">
+					Describe the whole screen from your state, and Beet diffs only the cells that changed. Start with a
+					three-line immediate-mode draw call, or opt into the application loop, tasks, themes, and headless
+					testing—all from one official package.
+				</p>
+				<p class="bt-actions">
+					<a href={docs()}>Get started</a>
+					<a href={docs('migration')}>Coming from Ratatui</a>
+				</p>
+			</div>
+		</section>
+
+		<div class="bt-wrap">
+			<div class="bt-exhibit">
+				<section class="bt-sheet" aria-labelledby="ex-code">
+					<h2 id="ex-code">What you write</h2>
+					<Code code={code} lang="carrot" />
+				</section>
+				<div>
+					<section class="bt-sheet" aria-labelledby="ex-screen">
+						<h2 id="ex-screen">Rendered screen (after pressing ↓)</h2>
+						<pre class="bt-output" tabindex="0"><code>{screenPart.trimEnd()}</code></pre>
+					</section>
+					<section class="bt-sheet" aria-labelledby="ex-harness">
+						<h2 id="ex-harness">Verified in Harness without a TTY</h2>
+						<table class="bt-metrics">
+							<tbody>
+								<tr><td>Frames drawn</td><td>{metricMap.frames}</td></tr>
+								<tr><td>Selected index</td><td>{metricMap.selected} (worker-pool)</td></tr>
+								<tr><td>Row diff captured</td><td>{metricMap.diff_rows}</td></tr>
+								<tr><td>Backend</td><td>In-memory double buffer</td></tr>
+							</tbody>
+						</table>
+					</section>
+				</div>
+			</div>
+			<p class="bt-caption">
+				This is the actual output of the Carrot program above, replayed through <a href={docs('testing')}>Harness</a>
+				during every site build.
+			</p>
+
+			<section class="bt-section" aria-labelledby="bt-included">
+				<h2 id="bt-included">What is included</h2>
+				<p>One official package, <code>use beet</code>. No external C UI library and no garbage collector.</p>
+				<dl class="bt-guide">
+					{parts.map(([slug, name, text]) => (
+						<div><dt><a href={docs(slug)}>{name}</a></dt><dd>{text}</dd></div>
+					))}
+				</dl>
+			</section>
+
+			<section class="bt-section" aria-labelledby="bt-modes">
+				<h2 id="bt-modes">Immediate mode or full application loop</h2>
+				<p>
+					The immediate-mode core has zero dependency on the application runtime. Mix raw widgets freely inside
+					any <code>App.view</code>.
+				</p>
+				<table class="bt-table">
+					<thead>
+						<tr>
+							<th scope="col">Immediate-mode core</th>
+							<th scope="col">Opt-in App framework</th>
+						</tr>
+					</thead>
+					<tbody>
+						<tr>
+							<td>Own your loop with <code>Session</code>, <code>Events</code>, and <code>Terminal</code></td>
+							<td>Implement <code>App</code> and call <code>run_app</code> or <code>run_app_with</code></td>
+						</tr>
+						<tr>
+							<td>Draw directly with <code>Frame</code>, <code>Buffer</code>, <code>Layout</code>, and <code>Widget</code></td>
+							<td>Coalesce bursts of up to 64 events into one synchronized redraw</td>
+						</tr>
+						<tr>
+							<td>Use inline viewports and <code>insert_before</code> for streaming logs</td>
+							<td>Manage background work and stale results with <code>TaskScope</code> and <code>CancelToken</code></td>
+						</tr>
+						<tr>
+							<td>Inspect raw cells and ANSI bytes with <code>TestBackend</code></td>
+							<td>Replay multi-screen user journeys with simulated time in <code>Harness</code></td>
+						</tr>
+					</tbody>
+				</table>
+			</section>
+
+			<section class="bt-section" aria-labelledby="bt-speed">
+				<h2 id="bt-speed">Built to stay fast at 200×60</h2>
+				<p>
+					Cells store up to four UTF-8 bytes inline with no heap allocation per cell. Clean buffers skip resets and
+					diffs, layouts avoid heap scratch buffers for up to 16 tracks, and large lists, tables, code views, and
+					Markdown documents measure only visible rows.
+				</p>
+				<dl class="bt-numbers">
+					<div><dt>Blank 200×60 frame</dt><dd>~1 µs</dd></div>
+					<div><dt>10,000-row list frame</dt><dd>&lt; 200 µs</dd></div>
+					<div><dt>10,000-line highlight</dt><dd>~7 ms</dd></div>
+					<div><dt>Built-in languages</dt><dd>14</dd></div>
+				</dl>
+				<p>See <a href={docs('performance')}>Performance and benchmarks</a> to run the suite on your machine.</p>
+			</section>
+
+			<section class="bt-section bt-last" aria-labelledby="bt-examples">
+				<h2 id="bt-examples">Runnable examples</h2>
+				<p>Run any example from the repository root with <code>carrot run packages/beet/examples/&lt;name&gt;.ct</code>.</p>
+				<dl class="bt-guide">
+					{examples.map(([name, text]) => (
+						<div>
+							<dt><a href={repoExamples + name + '.ct'}>{name}.ct</a></dt>
+							<dd>{text}</dd>
+						</div>
+					))}
+				</dl>
+			</section>
+		</div>
+	</div>
+</BeetLayout>

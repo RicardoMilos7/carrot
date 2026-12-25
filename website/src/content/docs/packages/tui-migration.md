@@ -3,7 +3,7 @@ title: Port a Ratatui application
 description: Move a list, its selection state, and the terminal draw loop to Carrot.
 ---
 
-Start with one screen and a fixed terminal size. The standalone `tui` package
+Start with one screen and a fixed terminal size. The standalone `beet` package
 provides the widgets and native terminal support. You can compare the first
 frame with your existing UI before opening a live session.
 
@@ -14,7 +14,7 @@ each `Line` represents an item. Keep `ListState` alive between draws so that
 the selection and scroll offset survive rebuilding the widget.
 
 ```carrot
-use tui.{Buffer, Line, ListState, ListView, Rect, StatefulWidget}
+use beet.{Buffer, Line, ListState, ListView, Rect, StatefulWidget}
 
 fn main() {
     let area = Rect.new(0, 0, 12, 2)
@@ -47,7 +47,7 @@ See [terminal sessions](../tui-terminal/) for input and resize handling and
 
 ## Try the branding gallery
 
-Run `carrot run packages/tui/examples/gallery.ct` from the repository root.
+Run `carrot run packages/beet/examples/gallery.ct` from the repository root.
 It prints the original Carrot wordmark and robot as plain text. Use
 `CarrotLogo.new()` for a 10 × 3 area or `CarrotMascot.new()` for 7 × 4.
 Choose `compact()` explicitly for a one-row header, using three or five

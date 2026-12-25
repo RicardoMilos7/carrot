@@ -122,7 +122,10 @@ may finish, but its replies no longer update that window. See
 
 Input coordinates use logical pixels. A positive wheel delta scrolls the viewport
 right/down. Pointer capture belongs to the initial target until release, blur or
-unmount. A click requires release over the same target without exceeding the
+unmount. A window cursor leave clears hover and sends the previous hover target
+`Input.Leave` without moving or releasing the captured pointer. Only real motion
+has coordinates, which may be negative during a drag.
+A click requires release over the same target without exceeding the
 drag threshold. Double-click and drag events use the same clock in native and
 headless loops. The frontmost clipped widget wins; a disabled control does not
 let a click fall through to a sibling behind it. `pointer_children_only()`

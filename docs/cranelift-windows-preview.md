@@ -6,8 +6,10 @@ This does not change automatic selection, release builds, packages, JIT, cross-c
 runtime is described below.
 
 The object uses the Windows x64 calling convention and the ordinary native MSVC link path and
-static CRT libraries. The adapter declares `_write(int, const void *, unsigned int) -> int`, clips
-chunks to 1 GiB, and sign-extends returned progress before updating a 64-bit pointer/count. The CRT
+static CRT libraries. Standard output/error probe their actual handle with `GetConsoleMode`. A console
+gets UTF-16 literal text through `WriteConsoleW` without changing the user’s code page; a redirected
+file or pipe gets the original bytes through `WriteFile`, including NUL and LF. The adapter emits
+both literal encodings at compile time, bounds each request, and advances by the actual count. The CRT
 entry takes `argc, argv`, switches descriptors 0 through 2 into binary mode, and suppresses duplicate
 CRT abort reporting before an explicit abort. Large stack frames use inline page probes rather than
 an unprovided `__cranelift_probestack` function. This preview still lacks native unwind/backtrace
@@ -27,7 +29,8 @@ cargo test --locked --profile ci -p carrot_codegen --features cranelift --lib wi
 ```
 
 The native test checks the actual PE64 AMD64 image and raw stdout/stderr (UTF-8, NUL, and LF bytes)
-against LLVM, plus explicit rejection of JIT, and rejection of an unsupported owned
+against LLVM, plus Unicode stdout and stderr in private console buffers under code page 437,
+explicit rejection of JIT, and rejection of an unsupported owned
 value without replacing an existing output. The object-only test is not a native Windows execution
 or SDK/linker proof. No native test result or performance gain is claimed by this document.
 

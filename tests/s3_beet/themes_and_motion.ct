@@ -1,0 +1,71 @@
+//@ run
+//> themes ok
+//> motion ok
+//> reduced ok
+
+use std.time.Duration
+
+use beet.{
+    Animation,
+    Buffer,
+    Color,
+    ColorLevel,
+    ColorTransition,
+    Easing,
+    MotionPreference,
+    Rect,
+    Spinner,
+    Spring,
+    Theme,
+    Throbber,
+}
+
+fn main() {
+    // Multiple themes and color-level reductions keep focus and selection distinct.
+    let area = Rect.new(0, 0, 12, 3)
+    for theme in [
+        Theme.beet(),
+        Theme.dark(),
+        Theme.light(),
+        Theme.nord(),
+        Theme.solarized_dark(),
+        Theme.catppuccin(),
+        Theme.high_contrast(),
+    ] {
+        let mut buf = Buffer.empty(area)
+        theme.panel("Box", focused: true).render(area, &mut buf)
+        assert(buf.plain().contains("Box"))
+        let mono = theme.limit(ColorLevel.Monochrome)
+        assert_eq(mono.selection, Theme.monochrome().selection)
+    }
+    println("themes ok")
+
+    let mut slide = Animation.new(0.0, 20.0, Duration.from_millis(100)).easing(Easing.Linear)
+    assert(slide.advance(Duration.from_millis(50)))
+    assert(slide.value() == 10.0)
+    assert(slide.advance(Duration.from_millis(50)))
+    assert(!slide.advance(Duration.from_millis(16)))
+
+    let mut fade = ColorTransition
+        .new(Color.Rgb(0, 0, 0), Color.Rgb(200, 100, 50), Duration.from_millis(100))
+        .easing(Easing.Linear)
+    assert(fade.advance(Duration.from_millis(50)))
+    assert_eq(fade.color(), Color.Rgb(100, 50, 25))
+
+    let mut spring = Spring.new(0.0, 10.0)
+    for _ in 0..40 {
+        let _ = spring.advance(Duration.from_millis(50))
+    }
+    assert(!spring.is_active())
+    assert(spring.value() == 10.0)
+    println("motion ok")
+
+    let reduced = Animation.new(0.0, 100.0, Duration.from_secs(1)).with_preference(MotionPreference.Reduced)
+    assert(!reduced.is_active())
+    assert(reduced.value() == 100.0)
+    assert_eq(Spinner.new(Duration.from_secs(2)).reduced_motion(true).symbol(), "•")
+    let mut tbuf = Buffer.empty(Rect.new(0, 0, 8, 1))
+    Throbber.new(Duration.from_millis(0)).reduced_motion(true).render(Rect.new(0, 0, 8, 1), &mut tbuf)
+    assert_eq(tbuf.plain().as_str(), "───━━───")
+    println("reduced ok")
+}

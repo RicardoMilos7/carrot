@@ -681,6 +681,11 @@ keeps its place and names the call beside it)
 E0002 and putting one in a derived comparison is E0130. A closure may be stored in a `List`, `Map`, `Heap`,
 `Option`, or `Result` only when it owns its captures (CL3).
 
+**The record's place.** A closure's captures are a heap record that its value owns. A closure that a `let` binds and the
+function then only calls, itself or from another closure that borrows it, keeps the record in the function's frame, unless it owns a value with a
+destructor or is `FnOnce` (issue #2078). No rule of this section depends on it; the optimizer can then inline the body like a
+function's. Tests: `carrot_test_driver check_codegen_opt`.
+
 **CL11 Function values.** A non-generic function name, a built-in function name (`println`, `panic`, the runtime
 helpers), or a tuple variant constructor may be used where a closure type is expected. It
 becomes a captureless closure of kind `Fn` whose body forwards its arguments to the function, so CL6's rule applies:

@@ -205,6 +205,107 @@ fn switch_asm(darwin: bool, aarch64: bool, weak: bool) -> String {
 mod tests {
     use super::*;
 
+    /// XNU stops processing a changelist at the first unreported error. Model its behavior
+    /// so all CI hosts exercise the exact Darwin deletion IR, including missing filters and EINTR.
+    #[test]
+    fn kqueue_timeout_removes_writable_filter_even_when_read_filter_is_missing() {
+        use inkwell::OptimizationLevel;
+        use inkwell::targets::{InitializationConfig, Target};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        // Bit 0 is EVFILT_READ, bit 1 EVFILT_WRITE. The mock intentionally does not
+        // process later changes after reporting the first ENOENT.
+        #[derive(Default)]
+        struct Filters {
+            installed: u8,
+            interrupt_once: u8,
+            attempts: [u8; 2],
+        }
+        static FILTERS: Mutex<Filters> = Mutex::new(Filters { installed: 0, interrupt_once: 0, attempts: [0; 2] });
+        static ERRNO: AtomicI32 = AtomicI32::new(0);
+
+        extern "C" fn errno() -> *mut i32 {
+            ERRNO.as_ptr()
+        }
+
+        extern "C" fn unexpected_delete_error() -> ! {
+            std::process::abort()
+        }
+
+        extern "C" fn kevent(
+            _queue: i32,
+            changes: *const u8,
+            count: i32,
+            _events: *mut u8,
+            _capacity: i32,
+            _timeout: *const u8,
+        ) -> i32 {
+            let mut filters = FILTERS.lock().unwrap();
+            for index in 0..count {
+                // SAFETY: the tested IR provides count complete 32-byte Darwin kevent records.
+                let event = unsafe { changes.add(index as usize * 32) };
+                let filter = unsafe { event.add(8).cast::<i16>().read_unaligned() };
+                let slot = if filter == -1 { 0 } else { 1 };
+                let bit = 1u8 << slot;
+                filters.attempts[slot] += 1;
+                if filters.interrupt_once & bit != 0 {
+                    filters.interrupt_once &= !bit;
+                    ERRNO.store(4, Ordering::Relaxed); // EINTR
+                    return -1;
+                }
+                if filters.installed & bit == 0 {
+                    ERRNO.store(2, Ordering::Relaxed); // ENOENT
+                    return -1;
+                }
+                filters.installed &= !bit;
+            }
+            0
+        }
+
+        Target::initialize_native(&InitializationConfig::default()).unwrap();
+        let cx = Context::create();
+        let text = KQUEUE_IR.replace("\r\n", "\n");
+        // Isolate the actual deletion routines from platform imports (kqueue, pthreads, etc.).
+        let (_, watch) = text.split_once("define i32 @carrot_rt_io_watch(").unwrap();
+        let (_, after_watch) = watch.split_once("\n}\n").unwrap();
+        let (unwatch, _) = after_watch.split_once("define ptr @carrot_rt_io_poll(").unwrap();
+        let ir = format!(
+            "%Reactor = type {{ i32 }}\ndeclare i32 @kevent(i32, ptr, i32, ptr, i32, ptr)\n\
+             declare ptr @__error()\ndeclare void @abort()\n\
+             declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n{unwatch}"
+        );
+        // The modeled calls must not resolve against the host libc's real Darwin entry points.
+        // Rename only the external symbols, leaving the runtime's actual argument and branch IR intact.
+        let ir = ir
+            .replace("@kevent(", "@model_kevent(")
+            .replace("@__error(", "@model_errno(")
+            .replace("@abort(", "@model_abort(");
+        let bytes = MemoryBuffer::create_from_memory_range_copy(ir.as_bytes(), "kqueue-unwatch");
+        let module = cx.create_module_from_ir(bytes).unwrap();
+        module.verify().unwrap();
+        let engine = module.create_jit_execution_engine(OptimizationLevel::Default).unwrap();
+        engine.add_global_mapping(&module.get_function("model_kevent").unwrap(), kevent as *const () as usize);
+        engine.add_global_mapping(&module.get_function("model_errno").unwrap(), errno as *const () as usize);
+        engine.add_global_mapping(
+            &module.get_function("model_abort").unwrap(),
+            unexpected_delete_error as *const () as usize,
+        );
+        type Unwatch = unsafe extern "C" fn(*mut i32, i64);
+        // SAFETY: the isolated module has this exact entry ABI and accesses only the first Reactor field.
+        let unwatch = unsafe { engine.get_function::<Unwatch>("carrot_rt_io_unwatch") }.unwrap();
+        for installed in 0..=3 {
+            for interrupted in 0..=3 {
+                *FILTERS.lock().unwrap() = Filters { installed, interrupt_once: interrupted, ..Filters::default() };
+                let mut queue = 7;
+                unsafe { unwatch.call(&mut queue, 42) };
+                let filters = FILTERS.lock().unwrap();
+                assert_eq!(filters.installed, 0, "timeout must remove all registrations (initial {installed})");
+                assert_eq!(filters.attempts, [1 + (interrupted & 1), 1 + ((interrupted >> 1) & 1)]);
+            }
+        }
+    }
+
     /// The Windows stack-overflow filter runs on what is left of the overflowing stack. A task runs on a fiber on a
     /// worker thread, neither of which is the main thread that reserves a guarantee in `runtime.rs`, so each must
     /// reserve its own or `panic: stack overflow` is sometimes never written

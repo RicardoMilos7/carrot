@@ -461,6 +461,9 @@ placing one-shot initialization and functions that only panic in a separate O1 u
 Multi-unit O2/O3 executable builds are eligible; other builds stay uniform.
 Use `carrot build --profile <name> -v` to see the level used by each unit.
 
+A large release program is split into codegen units that compile in parallel. `codegen-units = 1` in a
+`[profile.<name>]` table keeps it whole, which gives the optimizer the most to work with and takes longer to build.
+
 At O0, an uninstrumented build can also combine a statically in-bounds loop comparing two
 fixed byte arrays into a bulk comparison. The first two bytes still reject mismatches early,
 and extra effects or a dynamic bound keep the original loop. This does not change the result

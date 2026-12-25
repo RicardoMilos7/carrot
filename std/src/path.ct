@@ -4,11 +4,13 @@
 // separate, and a drive such as `C:` is a prefix). There is one module for both: `Path.new` picks the rules of the system
 // the program is compiled for, and `Path.unix` and `Path.windows` pick them explicitly, so either set can be used and
 // tested on any system. Every operation is lexical: only `exists` looks at the file system, and nothing here resolves
-// symbolic links or makes a path absolute.
+// symbolic links. The free function `absolute` asks for the working directory, and for nothing else.
 
-use cstring.{CString, WideCString}
+use cstring.{CString, WideCString, full_path_name}
+use encoding.from_utf16
+use env.current_dir
 use fmt.{Debug, Display, Formatter}
-use io.write_file
+use io.{IoError, IoErrorKind, write_file}
 use target.{Os, os}
 use unicode.eq_ignore_ascii_case
 
@@ -540,7 +542,7 @@ Path {
     /// ```
     fn exists(&self): bool {
         if os == Os.Windows {
-            let text = WideCString.from(self.text.as_str())
+            let text = WideCString.from_path(self.text.as_str())
             let status = unsafe { _waccess(text.as_ptr(), 0) }
             status == 0
         } else {
@@ -548,6 +550,91 @@ Path {
             let status = unsafe { access(text.as_ptr(), 0) }
             status == 0
         }
+    }
+}
+
+/// The absolute form of `path`, without looking at the file system: the path need not exist, and no symbolic link is
+/// followed (`fs.canonicalize` does both). A relative path starts at the working directory.
+///
+/// On Windows it is what `GetFullPathNameW` gives: `/` becomes `\`, and `.` and `..` are gone. A path that starts with
+/// `\\?\` stays as it is. On the other systems repeated separators and `.` are removed and `..` stays, because the
+/// name before it may be a link. An empty path is an error.
+///
+/// ```
+/// let full = absolute("a/./b.txt").unwrap()
+/// assert(full.is_absolute())
+/// assert(full.starts_with(env.current_dir().unwrap().as_str()))
+/// assert_eq(full.file_name(), Option.Some("b.txt".to_string()))
+/// assert(absolute("").is_err())
+/// ```
+fn absolute(path: str): Result<Path, IoError> {
+    let failure = |kind: IoErrorKind|: IoError { IoError.Read { path: path.to_string(), kind, os_code: Option.None } }
+    if path.len() == 0 || path.find('\0').is_some() {
+        return Result.Err(failure(IoErrorKind.InvalidInput))
+    }
+    if os == Os.Windows {
+        if path.starts_with("\\\\?\\") {
+            return Result.Ok(Path.new(path))
+        }
+        let full = match full_path_name(&WideCString.from(path)) {
+            Option.Some(full) => full,
+            Option.None => return Result.Err(failure(IoErrorKind.InvalidInput)),
+        }
+        return match from_utf16(full.as_slice()) {
+            Option.Some(text) => Result.Ok(Path { text, is_windows: true }),
+            Option.None => Result.Err(failure(IoErrorKind.InvalidData)),
+        }
+    }
+    if is_absolute_text(path, false) {
+        return Result.Ok(Path { text: absolute_unix("/", path), is_windows: false })
+    }
+    match current_dir() {
+        Result.Ok(dir) => Result.Ok(Path { text: absolute_unix(dir.as_str(), path), is_windows: false }),
+        Result.Err(_) => Result.Err(failure(IoErrorKind.NotFound)),
+    }
+}
+
+/// `path` below the absolute `base`, by Unix rules: one separator between names, no `.`, and every `..` kept. A
+/// separator at the end stays, because it makes the path name a directory.
+priv fn absolute_unix(base: str, path: str): String {
+    let mut out = String.with_capacity(base.len() + path.len() + 1)
+    for text in [base, path] {
+        let mut at: usize = 0
+        while let Option.Some((from, to)) = next_span(text, at, false) {
+            out.push('/')
+            out.push_str(text[from..to])
+            at = to
+        }
+    }
+    if out.len() == 0 || (path.len() > 0 && path.as_bytes()[path.len() - 1] == '/' as u8) {
+        out.push('/')
+    }
+    out
+}
+
+test "an absolute Unix path keeps its parent names and its last separator" {
+    assert_eq(absolute_unix("/home/me", "a/./b//c").as_str(), "/home/me/a/b/c")?
+    assert_eq(absolute_unix("/home/me", "../x/").as_str(), "/home/me/../x/")?
+    assert_eq(absolute_unix("/", ".").as_str(), "/")?
+    assert_eq(absolute_unix("/", "/usr//lib/.").as_str(), "/usr/lib")?
+    assert_eq(absolute_unix("/", "/").as_str(), "/")?
+}
+
+test "absolute does not look at the file system" {
+    let here = current_dir().unwrap()
+    let missing = absolute("no-such-dir/./no-such-file").unwrap()
+    assert_eq(missing, Path.new(here.as_str()).join("no-such-dir").join("no-such-file"))?
+    assert(!missing.exists())?
+    assert_eq(absolute("").unwrap_err().kind(), IoErrorKind.InvalidInput)?
+    assert_eq(absolute("a\0b").unwrap_err().kind(), IoErrorKind.InvalidInput)?
+    if os == Os.Windows {
+        assert_eq(absolute("C:/a/./b/../c").unwrap().as_str(), "C:\\a\\c")?
+        assert_eq(absolute("\\\\?\\C:\\a\\..").unwrap().as_str(), "\\\\?\\C:\\a\\..")?
+        let mut long = String.from("C:\\")
+        while long.len() < 400 {
+            long.push_str("0123456789\\")
+        }
+        assert_eq(absolute(long.as_str()).unwrap().as_str(), long.as_str())?
     }
 }
 

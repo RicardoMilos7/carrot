@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,10 +75,10 @@ fn main() {
     let copy = source
     source[5] = 9
     if copy[5] != 6 { panic("array copy aliased") }
-    print("first\0♠")
+    print("éΩfirst\0♠")
     println("")
     println("second line")
-    eprint("err\0")
+    eprint("ßñerr\0")
     eprintln("♠")
 }
 "#,
@@ -94,10 +95,21 @@ fn main() {
         assert!(!log.contains("codegen backend: ") && !log.contains("JIT"), "{backend}: {log}");
         let exe = tmp.0.join(backend).with_extension("exe");
         assert_pe_x64(&exe);
-        let run = Command::new(exe).output().unwrap();
+        let run = Command::new(&exe).output().unwrap();
         assert_eq!(run.status.code(), Some(0), "{backend}: {}", String::from_utf8_lossy(&run.stderr));
-        assert_eq!(run.stdout, "first\0♠\nsecond line\n".as_bytes());
-        assert_eq!(run.stderr, "err\0♠\n".as_bytes());
+        assert_eq!(run.stdout, "éΩfirst\0♠\nsecond line\n".as_bytes());
+        assert_eq!(run.stderr, "ßñerr\0♠\n".as_bytes());
+        // The helper creates separate real console screen buffers under CP437 and reads
+        // their UTF-16 cells back. Run in its own console, never changing the user's.
+        let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/check_standard_streams.py");
+        let probe = Command::new("python")
+            .arg(helper)
+            .arg("--console-child")
+            .arg(&exe)
+            .creation_flags(0x10) // CREATE_NEW_CONSOLE
+            .output()
+            .expect("run the private Windows console test");
+        assert!(probe.status.success(), "{backend}: {}", String::from_utf8_lossy(&probe.stderr));
         results.push((run.stdout, run.stderr));
     }
     assert_eq!(results[0], results[1]);

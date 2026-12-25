@@ -10,6 +10,7 @@ declare void @free(ptr)
 declare void @abort()
 declare i32 @kqueue()
 declare i32 @kevent(i32, ptr, i32, ptr, i32, ptr)
+declare ptr @__error()
 declare i32 @pthread_create(ptr, ptr, ptr, ptr)
 declare i32 @pthread_detach(i64)
 declare i64 @sysconf(i32)
@@ -113,24 +114,48 @@ entry:
   ret i32 %ret
 }
 
+; Delete filters separately. With no eventlist, kevent stops applying the changelist at the first error.
+; In a writable-only wait the read filter does not exist: batching read then write previously returned ENOENT
+; before deleting the write filter. A later writable event then used the expired wait's dangling stack pointer.
+; Retry interrupted changes, and never permit the wait record to die while a live registration might refer to it.
+define internal void @carrot_rt_io_delete_filter(i32 %kq, i64 %fd, i16 %filter) {
+entry:
+  %change = alloca [32 x i8], align 8
+  call void @llvm.memset.p0.i64(ptr %change, i8 0, i64 32, i1 false)
+  store i64 %fd, ptr %change
+  %filter_at = getelementptr i8, ptr %change, i64 8
+  store i16 %filter, ptr %filter_at
+  %flags_at = getelementptr i8, ptr %change, i64 10
+  store i16 2, ptr %flags_at
+  br label %delete
+delete:
+  %r = call i32 @kevent(i32 %kq, ptr %change, i32 1, ptr null, i32 0, ptr null)
+  %ok = icmp eq i32 %r, 0
+  br i1 %ok, label %done, label %failed
+failed:
+  %errno = call ptr @__error()
+  %code = load i32, ptr %errno
+  ; ENOENT: the filter did not exist or EV_ONESHOT already removed it.
+  ; EBADF: closing the descriptor removes its knotes; a closed queue cannot deliver events.
+  ; EINTR: the kernel may not have applied the change yet.
+  switch i32 %code, label %fatal [
+    i32 2, label %done
+    i32 9, label %done
+    i32 4, label %delete
+  ]
+fatal:
+  call void @abort()
+  unreachable
+done:
+  ret void
+}
+
 define void @carrot_rt_io_unwatch(ptr %io, i64 %fd) {
 entry:
   %kq_at = getelementptr %Reactor, ptr %io, i32 0, i32 0
   %kq = load i32, ptr %kq_at
-  %changes = alloca [64 x i8], align 8
-  call void @llvm.memset.p0.i64(ptr %changes, i8 0, i64 64, i1 false)
-  store i64 %fd, ptr %changes
-  %f1 = getelementptr i8, ptr %changes, i64 8
-  store i16 -1, ptr %f1
-  %g1 = getelementptr i8, ptr %changes, i64 10
-  store i16 2, ptr %g1
-  %second = getelementptr i8, ptr %changes, i64 32
-  store i64 %fd, ptr %second
-  %f2 = getelementptr i8, ptr %second, i64 8
-  store i16 -2, ptr %f2
-  %g2 = getelementptr i8, ptr %second, i64 10
-  store i16 2, ptr %g2
-  %r = call i32 @kevent(i32 %kq, ptr %changes, i32 2, ptr null, i32 0, ptr null)
+  call void @carrot_rt_io_delete_filter(i32 %kq, i64 %fd, i16 -1)
+  call void @carrot_rt_io_delete_filter(i32 %kq, i64 %fd, i16 -2)
   ret void
 }
 

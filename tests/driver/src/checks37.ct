@@ -671,7 +671,9 @@ fn check_cross(_args: &List<String>): i32 {
                     format("{}: a Windows link names -lm", triple).as_str(),
                 )
                 checker.check(
-                    args.contains(&"-lkernel32".to_string()) && args.contains(&"-lws2_32".to_string()),
+                    args.contains(&"-lkernel32".to_string())
+                        && args.contains(&"-lws2_32".to_string())
+                        && args.contains(&"-lshell32".to_string()),
                     format("{}: a Windows link lacks the system libraries", triple).as_str(),
                 )
                 checker.check(

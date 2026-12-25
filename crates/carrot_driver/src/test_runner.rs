@@ -1991,6 +1991,7 @@ mod tests {
             deps: Vec::new(),
             build_allow: Vec::new(),
             link_libs: Vec::new(),
+            executable: Default::default(),
             lib: Vec::new(),
             lint: Vec::new(),
             rust: Default::default(),

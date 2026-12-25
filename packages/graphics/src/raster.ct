@@ -72,10 +72,11 @@ priv fn to_u8(value: f64): u8 {
     }
 }
 
+/// `src` over `dst` with `mode` where the shape covers `coverage` of the pixel: that share of the pixel is the blended
+/// color, and the rest keeps `dst`.
 priv fn blend_scaled(mode: BlendMode, src: Rgba, coverage: f64, dst: Rgba): Rgba {
     let cov = coverage.clamp(0.0, 1.0)
-    let (sr, sg, sb, sa_raw) = premult_component(src)
-    let sa = sa_raw * cov
+    let (sr, sg, sb, sa) = premult_component(src)
     let (dr, dg, db, da) = premult_component(dst)
     let mut fa = 0.0
     let mut fb = 0.0
@@ -108,13 +109,15 @@ priv fn blend_scaled(mode: BlendMode, src: Rgba, coverage: f64, dst: Rgba): Rgba
             fb = 1.0 - sa
         }
     }
+    fa = fa * cov
+    fb = fb * cov + (1.0 - cov)
     let out_a = (sa * fa + da * fb).clamp(0.0, 1.0)
     if out_a <= 1e-12 {
         return Rgba.transparent()
     }
-    let out_r = (sr * fa + dr * fb).clamp(0.0, out_a * 1.0)
-    let out_g = (sg * fa + dg * fb).clamp(0.0, out_a * 1.0)
-    let out_b = (sb * fa + db * fb).clamp(0.0, out_a * 1.0)
+    let out_r = (sr * fa + dr * fb).clamp(0.0, out_a)
+    let out_g = (sg * fa + dg * fb).clamp(0.0, out_a)
+    let out_b = (sb * fa + db * fb).clamp(0.0, out_a)
     Rgba.new(
         to_u8(out_r / out_a),
         to_u8(out_g / out_a),

@@ -1,0 +1,521 @@
+//! Time-based animations, color transitions, springs, spinners, and reduced-motion helpers.
+//! Nothing here reads a clock: the caller passes elapsed time, so tests are exact.
+
+use std.time.Duration
+priv use text.Line
+
+priv use buffer.Buffer
+priv use layout.{Alignment, Rect}
+priv use style.{Color, Style}
+priv use widget.{Widget, WidgetRef}
+
+/// Whether animations should play smoothly or settle immediately to their target state.
+enum MotionPreference : Copy, Clone, Eq, Debug {
+    Full,
+    Reduced,
+}
+
+MotionPreference {
+    /// Respect `REDUCED_MOTION` or `NO_MOTION` environment variables.
+    fn detect(): MotionPreference {
+        MotionPreference.from_environment(
+            env.get("REDUCED_MOTION") orelse String.new(),
+            env.get("NO_MOTION") orelse String.new(),
+        )
+    }
+
+    fn from_environment(reduced_motion: str, no_motion: str): MotionPreference {
+        let on = |v: str|: bool { !v.is_empty() && v != "0" && v != "false" }
+        if on(reduced_motion) || on(no_motion) {
+            MotionPreference.Reduced
+        } else {
+            MotionPreference.Full
+        }
+    }
+}
+
+/// How progress over time maps to progress of the value.
+enum Easing : Copy, Clone, Eq, Debug {
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    /// Overshoot a little and settle.
+    Back,
+    Bounce,
+}
+
+Easing {
+    /// Map a time fraction from 0 to 1. Values outside are clamped, and both ends are exact.
+    fn apply(self, fraction: f64): f64 {
+        if !(fraction > 0.0) {
+            return 0.0
+        }
+        if fraction >= 1.0 {
+            return 1.0
+        }
+        let t = fraction
+        let back = 1.0 - t
+        match self {
+            Easing.Linear => t,
+            Easing.EaseIn => t * t * t,
+            Easing.EaseOut => 1.0 - back * back * back,
+            Easing.EaseInOut => if t < 0.5 { 4.0 * t * t * t } else { 1.0 - 4.0 * back * back * back }
+            Easing.Back => 1.0 - 2.70158 * back * back * back + 1.70158 * back * back,
+            Easing.Bounce => {
+                let scale = 7.5625
+                if t < 1.0 / 2.75 {
+                    scale * t * t
+                } else if t < 2.0 / 2.75 {
+                    let u = t - 1.5 / 2.75
+                    scale * u * u + 0.75
+                } else if t < 2.5 / 2.75 {
+                    let u = t - 2.25 / 2.75
+                    scale * u * u + 0.9375
+                } else {
+                    let u = t - 2.625 / 2.75
+                    scale * u * u + 0.984375
+                }
+            }
+        }
+    }
+}
+
+/// A number moving from one value to another.
+///
+/// Call `advance` with the time since the last frame and draw while it returns true.
+struct Animation : Copy, Clone, Debug {
+    priv from: f64,
+    priv to: f64,
+    priv elapsed: Duration,
+    priv length: Duration,
+    priv curve: Easing,
+}
+
+Animation {
+    fn new(from: f64, to: f64, length: Duration): Animation {
+        Animation { from, to, elapsed: Duration.from_millis(0), length, curve: Easing.EaseOut }
+    }
+
+    /// A value at rest.
+    fn still(value: f64): Animation {
+        Animation.new(value, value, Duration.from_millis(0))
+    }
+
+    fn easing(self, curve: Easing): Animation {
+        Animation { curve, ..self }
+    }
+
+    /// Snap immediately to the target when `preference == MotionPreference.Reduced`.
+    fn with_preference(self, preference: MotionPreference): Animation {
+        if preference == MotionPreference.Reduced {
+            let mut done = self
+            done.finish()
+            done
+        } else {
+            self
+        }
+    }
+
+    fn value(self): f64 {
+        if !self.is_active() {
+            return self.to
+        }
+        let fraction = self.elapsed.as_secs_f64() / self.length.as_secs_f64()
+        self.from + (self.to - self.from) * self.curve.apply(fraction)
+    }
+
+    fn target(self): f64 {
+        self.to
+    }
+
+    /// Whether another frame would show a different value.
+    fn is_active(self): bool {
+        self.elapsed < self.length
+    }
+
+    /// Add elapsed time. Returns whether the animation was running, so the final value is drawn once.
+    /// A long gap between frames ends at the target and never beyond it.
+    fn advance(&mut self, delta: Duration): bool {
+        let running = self.is_active()
+        if running {
+            let left = self.length - self.elapsed
+            self.elapsed = if delta >= left { self.length } else { self.elapsed + delta }
+        }
+        running
+    }
+
+    /// Head for another value from wherever the animation is now.
+    fn retarget(&mut self, to: f64) {
+        if to != self.to {
+            self.from = self.value()
+            self.to = to
+            self.elapsed = Duration.from_millis(0)
+        }
+    }
+
+    /// Jump to the end. Use it for reduced motion or cancellation.
+    fn finish(&mut self) {
+        self.elapsed = self.length
+    }
+}
+
+/// Smoothly interpolates between two `Color` values over time.
+struct ColorTransition : Copy, Clone, Debug {
+    priv from: Color,
+    priv to: Color,
+    priv progress: Animation,
+}
+
+ColorTransition {
+    fn new(from: Color, to: Color, length: Duration): ColorTransition {
+        ColorTransition { from, to, progress: Animation.new(0.0, 1.0, length) }
+    }
+
+    fn easing(self, curve: Easing): ColorTransition {
+        ColorTransition { progress: self.progress.easing(curve), ..self }
+    }
+
+    fn with_preference(self, preference: MotionPreference): ColorTransition {
+        ColorTransition { progress: self.progress.with_preference(preference), ..self }
+    }
+
+    fn color(self): Color {
+        self.from.blend(self.to, self.progress.value())
+    }
+
+    fn is_active(self): bool {
+        self.progress.is_active()
+    }
+
+    fn advance(&mut self, delta: Duration): bool {
+        self.progress.advance(delta)
+    }
+
+    fn retarget(&mut self, to: Color) {
+        if to != self.to {
+            self.from = self.color()
+            self.to = to
+            self.progress = Animation.new(0.0, 1.0, self.progress.length).easing(self.progress.curve)
+        }
+    }
+
+    fn finish(&mut self) {
+        self.progress.finish()
+    }
+}
+
+/// A spring-damper animation that naturally settles toward a target without fixed duration.
+struct Spring : Copy, Clone, Debug {
+    priv current: f64,
+    priv velocity: f64,
+    priv goal: f64,
+    priv stiffness: f64,
+    priv damping: f64,
+}
+
+Spring {
+    fn new(initial: f64, target: f64): Spring {
+        Spring { current: initial, velocity: 0.0, goal: target, stiffness: 180.0, damping: 24.0 }
+    }
+
+    fn stiffness(self, stiffness: f64): Spring {
+        Spring { stiffness: stiffness.max(1.0), ..self }
+    }
+
+    fn damping(self, damping: f64): Spring {
+        Spring { damping: damping.max(1.0), ..self }
+    }
+
+    fn value(self): f64 {
+        self.current
+    }
+
+    fn target(self): f64 {
+        self.goal
+    }
+
+    fn is_active(self): bool {
+        (self.goal - self.current).abs() > 0.001 || self.velocity.abs() > 0.001
+    }
+
+    /// Advance using sub-stepped semi-implicit Euler integration so large frame gaps stay stable.
+    fn advance(&mut self, delta: Duration): bool {
+        let active = self.is_active()
+        if !active {
+            return false
+        }
+        let total = delta.as_secs_f64().min(0.5)
+        let max_step = 1.0 / 120.0
+        let mut left = total
+        while left > 0.0 {
+            let dt = left.min(max_step)
+            let force = (self.goal - self.current) * self.stiffness
+            let damp = self.velocity * self.damping
+            self.velocity += (force - damp) * dt
+            self.current += self.velocity * dt
+            left -= dt
+        }
+        if !self.is_active() {
+            self.current = self.goal
+            self.velocity = 0.0
+        }
+        true
+    }
+
+    fn retarget(&mut self, target: f64) {
+        self.goal = target
+    }
+
+    fn finish(&mut self) {
+        self.current = self.goal
+        self.velocity = 0.0
+    }
+}
+
+/// Glyph sequences for a spinner.
+enum SpinnerKind : Copy, Clone, Eq, Debug {
+    Dots,
+    Line,
+    Circle,
+    Bar,
+    Arrow,
+}
+
+SpinnerKind {
+    priv fn frames(self): [str; 8] {
+        match self {
+            SpinnerKind.Dots => ["⠋", "⠙", "⠸", "⢰", "⣠", "⣄", "⡆", "⠇"],
+            SpinnerKind.Line => ["|", "/", "-", "\\", "|", "/", "-", "\\"],
+            SpinnerKind.Circle => ["◐", "◐", "◓", "◓", "◑", "◑", "◒", "◒"],
+            SpinnerKind.Bar => ["▁", "▃", "▄", "▅", "▆", "▅", "▄", "▃"],
+            SpinnerKind.Arrow => ["←", "↖", "↑", "↗", "→", "↘", "↓", "↙"],
+        }
+    }
+}
+
+/// An activity indicator with an optional label. The elapsed time picks the glyph.
+struct Spinner {
+    priv kind: SpinnerKind,
+    priv elapsed: Duration,
+    priv step: Duration,
+    priv label: Line,
+    priv appearance: Style,
+    priv reduced: bool,
+}
+
+Spinner {
+    fn new(elapsed: Duration): Spinner {
+        Spinner {
+            kind: SpinnerKind.Dots,
+            elapsed,
+            step: Duration.from_millis(80),
+            label: Line.raw(""),
+            appearance: Style.new(),
+            reduced: false,
+        }
+    }
+
+    fn kind(self, kind: SpinnerKind): Spinner {
+        Spinner { kind, ..self }
+    }
+
+    fn label(self, text: str): Spinner {
+        Spinner { label: Line.raw(text), ..self }
+    }
+
+    /// How long each glyph stays. A zero interval stops the spinner on its first glyph.
+    fn interval(self, step: Duration): Spinner {
+        Spinner { step, ..self }
+    }
+
+    /// Style the glyph.
+    fn style(self, appearance: Style): Spinner {
+        Spinner { appearance, ..self }
+    }
+
+    /// Freeze the spinner on a calm static symbol when reduced motion is preferred.
+    fn reduced_motion(self, reduced: bool): Spinner {
+        Spinner { reduced, ..self }
+    }
+
+    fn symbol(&self): str {
+        if self.reduced {
+            return "•"
+        }
+        let frames = self.kind.frames()
+        if self.step.is_zero() {
+            return frames[0]
+        }
+        frames[(self.elapsed.as_millis() / self.step.as_millis().max(1)) as usize % frames.len()]
+    }
+}
+
+Spinner : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area)
+        if area.is_empty() {
+            return
+        }
+        buf.set_stringn(area.x, area.y, self.symbol(), 1, self.appearance)
+        if area.width > 2 {
+            let label = Rect.new(area.x + 2, area.y, area.width - 2, 1)
+            self.label.draw(label, buf, Style.new(), Alignment.Left)
+        }
+    }
+}
+
+Spinner : Widget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_ref(area, buf)
+    }
+}
+
+/// An indeterminate sliding progress bar driven by elapsed time.
+struct Throbber {
+    priv elapsed: Duration,
+    priv period: Duration,
+    priv track_style: Style,
+    priv bar_style: Style,
+    priv reduced: bool,
+}
+
+Throbber {
+    fn new(elapsed: Duration): Throbber {
+        Throbber {
+            elapsed,
+            period: Duration.from_millis(1200),
+            track_style: Style.new().dark_gray(),
+            bar_style: Style.new().light_cyan(),
+            reduced: false,
+        }
+    }
+
+    fn period(self, period: Duration): Throbber {
+        Throbber { period, ..self }
+    }
+
+    fn track_style(self, style: Style): Throbber {
+        Throbber { track_style: style, ..self }
+    }
+
+    fn bar_style(self, style: Style): Throbber {
+        Throbber { bar_style: style, ..self }
+    }
+
+    fn reduced_motion(self, reduced: bool): Throbber {
+        Throbber { reduced, ..self }
+    }
+}
+
+Throbber : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area)
+        if area.is_empty() {
+            return
+        }
+        let w = area.width
+        let bar_len = (w / 4).max(1)
+        let pos: usize = if self.reduced || self.period.is_zero() || w <= bar_len {
+            w.saturating_sub(bar_len) / 2
+        } else {
+            let span = w - bar_len
+            let period_ms = self.period.as_millis().max(1)
+            let phase = (self.elapsed.as_millis() % period_ms) as f64 / period_ms as f64
+            let ping_pong = if phase < 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 }
+            (ping_pong * span as f64 + 0.5) as usize
+        }
+        for x in 0..w {
+            let inside = x >= pos && x < pos + bar_len
+            let glyph = if inside { "━" } else { "─" }
+            let style = if inside { self.bar_style } else { self.track_style }
+            buf.set_stringn(area.x + x, area.y, glyph, 1, style)
+        }
+    }
+}
+
+Throbber : Widget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_ref(area, buf)
+    }
+}
+
+test "every easing starts at zero and ends at one" {
+    for easing in [
+        Easing.Linear,
+        Easing.EaseIn,
+        Easing.EaseOut,
+        Easing.EaseInOut,
+        Easing.Back,
+        Easing.Bounce,
+    ] {
+        assert(easing.apply(-1.0) == 0.0)?
+        assert(easing.apply(0.0) == 0.0)?
+        assert(easing.apply(1.0) == 1.0)?
+        assert(easing.apply(9.0) == 1.0)?
+        assert((easing.apply(0.999999) - 1.0).abs() < 0.001)?
+        assert(easing.apply(0.000001).abs() < 0.001)?
+    }
+    assert(Easing.EaseInOut.apply(0.5) == 0.5)?
+}
+
+test "an animation reports its frames, clamps a dropped frame and then rests" {
+    let mut slide = Animation.new(10.0, 20.0, Duration.from_millis(100)).easing(Easing.Linear)
+    assert(slide.value() == 10.0)?
+    assert(slide.advance(Duration.from_millis(50)))?
+    assert(slide.value() == 15.0)?
+    slide.retarget(5.0)
+    assert(slide.value() == 15.0)?
+    assert(slide.advance(Duration.from_secs(9)))?
+    assert(slide.value() == 5.0)?
+    assert(!slide.advance(Duration.from_millis(16)))?
+    slide.retarget(8.0)
+    slide.finish()
+    assert(slide.value() == 8.0)?
+    assert(!Animation.still(3.0).is_active())?
+    let reduced = Animation.new(0.0, 100.0, Duration.from_secs(1)).with_preference(MotionPreference.Reduced)
+    assert(!reduced.is_active())?
+    assert(reduced.value() == 100.0)?
+}
+
+test "color transitions and springs settle smoothly and respect reduced motion" {
+    let mut fade = ColorTransition
+        .new(Color.Rgb(0, 0, 0), Color.Rgb(100, 200, 50), Duration.from_millis(100))
+        .easing(Easing.Linear)
+    assert(fade.advance(Duration.from_millis(50)))?
+    assert_eq(fade.color(), Color.Rgb(50, 100, 25))?
+    assert(fade.advance(Duration.from_millis(50)))?
+    assert_eq(fade.color(), Color.Rgb(100, 200, 50))?
+    assert(!fade.advance(Duration.from_millis(16)))?
+
+    let mut spring = Spring.new(0.0, 10.0)
+    assert(spring.is_active())?
+    for _ in 0..40 {
+        let _ = spring.advance(Duration.from_millis(50))
+    }
+    assert(!spring.is_active())?
+    assert(spring.value() == 10.0)?
+
+    assert_eq(MotionPreference.from_environment("1", ""), MotionPreference.Reduced)?
+    assert_eq(MotionPreference.from_environment("0", ""), MotionPreference.Full)?
+}
+
+test "a spinner and throbber follow the clock and support reduced motion" {
+    let area = Rect.new(0, 0, 6, 1)
+    let mut buf = Buffer.empty(area)
+    Spinner
+        .new(Duration.from_millis(250))
+        .kind(SpinnerKind.Line)
+        .interval(Duration.from_millis(100))
+        .label("loading")
+        .render(area, &mut buf)
+    assert_eq(buf.plain().as_str(), "- load")?
+    assert_eq(Spinner.new(Duration.from_secs(5)).interval(Duration.from_millis(0)).symbol(), "⠋")?
+    assert_eq(Spinner.new(Duration.from_secs(5)).reduced_motion(true).symbol(), "•")?
+
+    let mut tbuf = Buffer.empty(Rect.new(0, 0, 8, 1))
+    Throbber.new(Duration.from_millis(0)).render(Rect.new(0, 0, 8, 1), &mut tbuf)
+    assert_eq(tbuf.plain().as_str(), "━━──────")?
+    Throbber.new(Duration.from_millis(0)).reduced_motion(true).render(Rect.new(0, 0, 8, 1), &mut tbuf)
+    assert_eq(tbuf.plain().as_str(), "───━━───")?
+}

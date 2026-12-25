@@ -707,3 +707,28 @@ fn registry_owner_logout_info_and_uninstall_commands() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Only a native caller can supply ill-formed UTF-16. The generated program must keep valid UTF-8,
+/// every argument boundary, and the original Unicode executable name even on an ANSI-code-page host.
+#[cfg(windows)]
+#[test]
+fn windows_command_line_keeps_wide_arguments_and_replaces_isolated_surrogates() {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    let root = temp_dir("wide-argv");
+    let exe = root.join("é日本🥕.exe");
+    write_file(&root.join("args.ct"), "fn main() { for arg in env.args() { println(arg) } }\n");
+    let build = carrot(&["build", "args.ct", "-o", "é日本🥕.exe"], &root, &root.join("home"));
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let out = Command::new(&exe)
+        .arg(OsString::from_wide(&[0x0041, 0xD800, 0x0042, 0xDC00, 0x0043]))
+        .args(["", "é日本 🥕", r#"a \"b\"\\"#])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let mut lines = stdout.lines();
+    assert!(lines.next().unwrap().ends_with("é日本🥕.exe"), "{stdout}");
+    assert_eq!(lines.collect::<Vec<_>>(), ["A�B�C", "", "é日本 🥕", r#"a \"b\"\\"#]);
+    std::fs::remove_dir_all(root).unwrap();
+}

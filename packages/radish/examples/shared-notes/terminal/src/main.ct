@@ -1,5 +1,5 @@
+use beet.{Block, Event, Events, Frame, Input, KeyCode, Paragraph, Session, Terminal, TerminalError}
 use notes_model.{Message, Notes}
-use tui.{Block, Event, Events, Frame, Input, KeyCode, Paragraph, Session, Terminal, TerminalError}
 
 fn main(): Result<()> {
     run()?

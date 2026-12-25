@@ -100,7 +100,7 @@ The command line is:
 - `-fuse-ld=lld`, or `-fuse-ld=<name>` when `CARROT_LD` names another linker, because the host's own linker cannot link
   another architecture;
 - then the same objects, `-o`, `-g`, `-rdynamic` (Linux), `-shared`, `-flto`, `-s`, and libraries as a native link, with
-  `-lm` omitted on Windows targets, where `-lkernel32 -lws2_32` take its place.
+  `-lm` omitted on Windows targets, where `-lkernel32 -lws2_32 -lshell32` take its place.
 
 An MSVC-style driver (`clang-cl`) is the one form for Windows targets that has the Windows SDK: it gets
 `--target=<triple>`, `/winsysroot <dir>` for the SDK, and the MSVC-style arguments of a native Windows link; it picks its

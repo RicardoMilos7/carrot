@@ -220,6 +220,34 @@ test "pointer capture, drag threshold, double click, enter leave, z order and cl
     assert_eq(scene.focus_id, 0)?
 }
 
+test "cursor leave during a captured drag clears hover once without moving or releasing" {
+    let mut scene = Tree<i32>.new(200.0, 80.0)
+    scene.rebuild(button("drag").on_press(9).on_event(|event| match event {
+                Input.Leave => Option.Some(1),
+                Input.Move(_, _) => Option.Some(2),
+                Input.Drag(x, y) => if x == -1.0 && y == -1.0 { Option.Some(3) } else { Option.Some(4) }
+                Input.Up(_, _) => Option.Some(5),
+                _ => Option.None,
+            }))
+    let _ = scene.dispatch(Input.Down(3.0, 3.0))
+    let owner = scene.capture_id
+    assert(owner != 0)?
+    assert_eq(scene.dispatch(Input.Move(24.0, 3.0)), Option.Some(4))?
+    assert_eq(scene.hover_id, owner)?
+    assert_eq(scene.dispatch(Input.Leave), Option.None)?
+    assert_eq(scene.dispatch(Input.Leave), Option.None)?
+    assert_eq(scene.queued.len(), 1)?
+    assert_eq(scene.queued[0], 1)?
+    assert_eq(scene.hover_id, 0)?
+    assert_eq(scene.capture_id, owner)?
+    // The next actual position still reaches the owner, even outside the window.
+    assert_eq(scene.dispatch(Input.Move(-1.0, -1.0)), Option.Some(3))?
+    assert_eq(scene.dispatch(Input.Move(32.0, 5.0)), Option.Some(4))?
+    assert_eq(scene.hover_id, owner)?
+    assert_eq(scene.dispatch(Input.Up(32.0, 5.0)), Option.Some(5))?
+    assert_eq(scene.capture_id, 0)?
+}
+
 test "pointer children only survives message mapping without changing capture or bubbling" {
     let mut scene = Tree<i32>.new(240.0, 120.0)
     let work = button("Work").on_press(1).key("work").on_event(|event| match event {

@@ -2,8 +2,9 @@
 //! allocation and conversions, `Heap` allocation, and the panic path. It calls libc directly: `write`, `malloc`,
 //! `realloc`, `free`, and `abort`, and on Windows the CRT's `_write`, `_setmode`, and `_set_abort_behavior`.
 //!
-//! **Output.** Standard output is block buffered in an 8 KiB buffer (`carrot_rt_out_write`), and flushed through the
-//! last newline of a write when fd 1 is a terminal (line buffering, `isatty`). Standard error stays unbuffered. The
+//! **Output.** Standard output is block buffered in a 64 KiB buffer (`carrot_rt_out_write`), and flushed through the
+//! last newline of a write when fd 1 is a terminal (line buffering, `isatty`). A write at least as large as the buffer
+//! goes to the system directly, after what is buffered. Standard error stays unbuffered. The
 //! buffer is flushed by `carrot_rt_flush`, which is registered with `atexit`, called by `process.exit` through it,
 //! and called by the panic path, the stack-overflow handler, and `carrot_rt_die` before the process ends. The
 //! `stdout`/`stderr` handles of `std/io.ct` call `carrot_rt_print` too, so they share these rules.
@@ -29,6 +30,8 @@
 //!
 //! The functions are internal to the module and keep the names they had as C functions (`carrot_rt_*`).
 
+mod windows_args;
+
 use crate::emit::{GenResult, llvm_err};
 use crate::platform::{self, SysLayout};
 use inkwell::attributes::{Attribute, AttributeLoc};
@@ -41,8 +44,9 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, Int
 use inkwell::{AddressSpace, AtomicOrdering, IntPredicate};
 
 /// The standard-output buffer size. A terminal is line buffered, so the size only matters for pipes and files,
-/// where larger writes are what make printing a lot of output cheap.
-const OUT_BUF: u32 = 8192;
+/// where larger writes are what make printing a lot of output cheap: a small write to a Windows pipe waits for the
+/// reader (issue #2087).
+const OUT_BUF: u32 = 64 * 1024;
 /// The standard-input buffer size. Reads take whole blocks, so a program that reads line by line does not call
 /// the operating system once per line.
 const IN_BUF: u32 = 4096;
@@ -131,6 +135,11 @@ const FILE_SHARE_ALL: u64 = 7;
 const OPEN_EXISTING: u64 = 3;
 /// `FILE_FLAG_BACKUP_SEMANTICS`, which lets `CreateFileW` open a directory.
 const FILE_FLAG_BACKUP_SEMANTICS: u64 = 0x0200_0000;
+/// A path with this many UTF-16 units needs the `\\?\` form: `MAX_PATH` is 260 with the NUL, and `CreateDirectoryW`
+/// keeps 12 of them for a file name.
+const LONG_PATH_UNITS: u64 = 248;
+/// The units of `\\?\UNC\`, the longest prefix a long path gets.
+const LONG_PREFIX_UNITS: u64 = 8;
 /// The UTF-16 buffer `GetFinalPathNameByHandleW` fills: the longest path Windows has, in code units.
 const FINAL_PATH_UNITS: u64 = 32768;
 /// The `S_IFMT` mask and the file, directory, and link kinds it selects (`_S_IFMT` and the `_S_IF*` values on
@@ -202,7 +211,9 @@ fn open_create_mode(windows: bool) -> u64 {
 pub(crate) struct Runtime<'ctx> {
     /// `(fd: i32, ptr, len: usize, newline: i32)`
     pub print: FunctionValue<'ctx>,
-    /// `()`: writes the standard-output buffer to fd 1 and empties it.
+    /// Checked byte output: the accepted prefix, or a negative OS error.
+    pub stream_write: FunctionValue<'ctx>,
+    /// Checked stdout flush: zero, or a positive OS error.
     pub flush: FunctionValue<'ctx>,
     /// `(fd: i32) -> i1`: whether the descriptor is a terminal.
     pub is_terminal: FunctionValue<'ctx>,
@@ -1740,7 +1751,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         }
         Ok(Runtime {
             print: self.print(&h0)?,
-            flush: self.module.get_function("carrot_rt_flush_locked").expect("the locked flush exists"),
+            stream_write: self.module.get_function("carrot_rt_stream_write").expect("checked stream write exists"),
+            flush: self.module.get_function("carrot_rt_flush_checked").expect("checked flush exists"),
             is_terminal: self.is_terminal()?,
             in_read_line: self.in_read_line(string_push_str, in_fill)?,
             in_read_to_string: self.in_read_to_string(string_push_str, in_fill)?,
@@ -1805,7 +1817,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             rename: self.rename()?,
             metadata: self.metadata()?,
             canonicalize: self.canonicalize(&h)?,
-            args: self.args(argc, argv, alloc_string)?,
+            args: if self.windows { self.windows_args(&h)? } else { self.args(argc, argv, alloc_string)? },
             clock,
             entropy: self.entropy(clock)?,
             sleep: self.sleep()?,
@@ -1882,18 +1894,63 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     }
 
     fn base_helpers(&mut self, walk_stack: bool) -> GenResult<BaseHelpers<'ctx>> {
-        let write_all = self.write_all()?;
+        let progress = self.write_all()?;
+        // Diagnostics and best-effort prints discard the progress counter. Checked writes
+        // use it so retrying after a short OS write can neither duplicate nor drop bytes.
+        let basic_ty = self.i32().fn_type(&[self.i32().into(), self.ptr_ty.into(), self.usize_ty.into()], false);
+        let write_all = self.function("carrot_rt_write_all", basic_ty);
+        let count = self.b.build_alloca(self.usize_ty, "accepted").map_err(llvm_err)?;
+        let result = self
+            .call(
+                progress,
+                &[
+                    Self::int_param(write_all, 0).into(),
+                    Self::ptr_param(write_all, 1).into(),
+                    Self::int_param(write_all, 2).into(),
+                    count.into(),
+                ],
+            )?
+            .expect("write status");
+        self.b.build_return(Some(&result)).map_err(llvm_err)?;
         let globals = self.output_globals();
-        let flush = self.flush(write_all, globals)?;
-        // The flush the program itself calls (`stdout.flush()` and the exit hook) takes the output lock; the
-        // panic and signal paths call the plain one, because the thread that panicked may hold the lock.
-        let locked = self.function("carrot_rt_flush_locked", self.cx.void_type().fn_type(&[], false));
+        let flush_prefix = self.flush(progress, globals)?;
+        let flush = self.function("carrot_rt_flush", self.i32().fn_type(&[], false));
+        let code = self.call(flush_prefix, &[self.cx.bool_type().const_zero().into()])?.expect("flush status");
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
+        // A panic may interrupt a writer holding the lock, so it calls the unlocked flush.
+        let checked = self.function("carrot_rt_flush_checked", self.i32().fn_type(&[], false));
         self.lock_global("carrot_rt_out_lock")?;
-        self.call(flush, &[])?;
+        let code = self.call(flush, &[])?.expect("flush status");
         self.unlock_global("carrot_rt_out_lock")?;
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
+        // atexit requires an actual void(void) callback, not a cast of the checked API.
+        self.function("carrot_rt_flush_locked", self.cx.void_type().fn_type(&[], false));
+        self.call(checked, &[])?;
         self.b.build_return(None).map_err(llvm_err)?;
-        let _ = locked;
-        let _out_write = self.out_write(flush, globals)?;
+        let out_write = self.out_write(progress, flush_prefix, globals)?;
+        let write_ty = self.i64().fn_type(&[self.i32().into(), self.ptr_ty.into(), self.usize_ty.into()], false);
+        let write = self.function("carrot_rt_stream_write", write_ty);
+        let fd = Self::int_param(write, 0);
+        let args = [Self::ptr_param(write, 1).into(), Self::int_param(write, 2).into()];
+        let is_out =
+            self.b.build_int_compare(IntPredicate::EQ, fd, self.i32().const_int(1, false), "").map_err(llvm_err)?;
+        let out = self.block(write, "stdout");
+        let err = self.block(write, "stderr");
+        self.b.build_conditional_branch(is_out, out, err).map_err(llvm_err)?;
+        self.b.position_at_end(out);
+        self.lock_global("carrot_rt_out_lock")?;
+        let status = self.call(out_write, &args)?.expect("write status");
+        self.unlock_global("carrot_rt_out_lock")?;
+        self.b.build_return(Some(&status)).map_err(llvm_err)?;
+        self.b.position_at_end(err);
+        let accepted = self.b.build_alloca(self.usize_ty, "accepted").map_err(llvm_err)?;
+        let code = self
+            .call(progress, &[fd.into(), args[0], args[1], accepted.into()])?
+            .expect("write status")
+            .into_int_value();
+        let count = self.b.build_load(self.usize_ty, accepted, "count").map_err(llvm_err)?.into_int_value();
+        let result = self.stream_result(count, code)?;
+        self.b.build_return(Some(&result)).map_err(llvm_err)?;
         let die = self.die(flush)?;
         let panic_begin = self.panic_begin()?;
         if !self.single_threaded_wasm() {
@@ -2116,13 +2173,30 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
     // ----- output ----------------------------------------------------------------------
 
+    /// Signed count returned by the private byte writer. Like POSIX Write, a nonzero
+    /// accepted prefix takes precedence over a later error. No progress + failure is
+    /// encoded as the negative OS code, not as a spurious successful zero-byte write.
+    fn stream_result(&self, count: IntValue<'ctx>, code: IntValue<'ctx>) -> GenResult<IntValue<'ctx>> {
+        let n = self.b.build_int_z_extend_or_bit_cast(count, self.i64(), "accepted").map_err(llvm_err)?;
+        let failed = self.b.build_int_z_extend(code, self.i64(), "error.code").map_err(llvm_err)?;
+        let error = self.b.build_int_neg(failed, "negative.error").map_err(llvm_err)?;
+        let progress = self.b.build_int_compare(IntPredicate::NE, n, self.i64().const_zero(), "").map_err(llvm_err)?;
+        Ok(self.b.build_select(progress, n, error, "result").map_err(llvm_err)?.into_int_value())
+    }
+
     /// `write_all(fd: i32, ptr, len: usize)`: writes all bytes, in chunks of at most 1 GiB; stops on an error.
     fn write_all(&mut self) -> GenResult<FunctionValue<'ctx>> {
         let (i32_ty, usize_ty, ptr_ty) = (self.i32(), self.usize_ty, self.ptr_ty);
+        if !self.single_threaded_wasm() {
+            return platform::native_stream_writer(self.cx, self.module, self.windows, self.darwin, self.android);
+        }
         let write = platform::write(self.cx, self.module, usize_ty, self.windows)?;
-        let void = self.cx.void_type();
-        let f =
-            self.function("carrot_rt_write_all", void.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false));
+        let f = self.function(
+            "carrot_rt_write_progress",
+            i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into(), ptr_ty.into()], false),
+        );
+        let accepted = Self::ptr_param(f, 3);
+        self.b.build_store(accepted, usize_ty.const_zero()).map_err(llvm_err)?;
         let (fd, ptr0, len0) = (Self::int_param(f, 0), Self::ptr_param(f, 1), Self::int_param(f, 2));
         let entry = self.b.get_insert_block().expect("positioned");
         let lp = self.block(f, "loop");
@@ -2149,17 +2223,23 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             .into_int_value();
         let failed =
             self.b.build_int_compare(IntPredicate::SLE, written, usize_ty.const_zero(), "").map_err(llvm_err)?;
-        self.b.build_conditional_branch(failed, done, next).map_err(llvm_err)?;
+        let error = self.block(f, "error");
+        self.b.build_conditional_branch(failed, error, next).map_err(llvm_err)?;
 
         self.b.position_at_end(next);
         let ptr2 = self.offset(ptr_v, written)?;
         let len2 = self.b.build_int_sub(len_v, written, "").map_err(llvm_err)?;
+        let used = self.b.build_int_sub(len0, len2, "accepted").map_err(llvm_err)?;
+        self.b.build_store(accepted, used).map_err(llvm_err)?;
         self.b.build_unconditional_branch(lp).map_err(llvm_err)?;
         ptr.add_incoming(&[(&ptr0, entry), (&ptr2, next)]);
         len.add_incoming(&[(&len0, entry), (&len2, next)]);
 
+        self.b.position_at_end(error);
+        let code = if self.browser { i32_ty.const_int(5, false) } else { self.last_error(true)? };
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
         self.b.position_at_end(done);
-        self.b.build_return(None).map_err(llvm_err)?;
+        self.b.build_return(Some(&i32_ty.const_zero())).map_err(llvm_err)?;
         Ok(f)
     }
 
@@ -2172,36 +2252,54 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     ) -> GenResult<FunctionValue<'ctx>> {
         let (buf, len_global, _line) = globals;
         let (i32_ty, usize_ty) = (self.i32(), self.usize_ty);
-        let void = self.cx.void_type();
-        let f = self.function("carrot_rt_flush", void.fn_type(&[], false));
-        let empty = self.block(f, "flush.empty");
-        let write = self.block(f, "flush.write");
+        // A capacity-triggered flush can cut the UTF-8 bytes of one Unicode scalar.
+        // On Windows retain its trailing bytes until the next chunk supplies the rest.
+        // A user flush is final and must not hide an invalid/incomplete console write.
+        let f = self.function("carrot_rt_flush_prefix", i32_ty.fn_type(&[self.cx.bool_type().into()], false));
         let len = self.b.build_load(usize_ty, len_global, "len").map_err(llvm_err)?.into_int_value();
-        let none = self.b.build_int_compare(IntPredicate::EQ, len, usize_ty.const_zero(), "").map_err(llvm_err)?;
-        self.b.build_conditional_branch(none, empty, write).map_err(llvm_err)?;
-        self.b.position_at_end(write);
-        self.call(write_all, &[i32_ty.const_int(1, false).into(), buf.into(), len.into()])?;
-        self.b.build_store(len_global, usize_ty.const_zero()).map_err(llvm_err)?;
-        self.b.build_unconditional_branch(empty).map_err(llvm_err)?;
-        self.b.position_at_end(empty);
-        self.b.build_return(None).map_err(llvm_err)?;
+        let to_write = if self.windows {
+            let prefix = self.module.get_function("carrot_rt_utf8_prefix").expect("Windows output backend");
+            let cut = self.call(prefix, &[buf.into(), len.into()])?.expect("UTF-8 prefix length");
+            self.b.build_select(Self::int_param(f, 0), cut, len.into(), "prefix").map_err(llvm_err)?.into_int_value()
+        } else {
+            len
+        };
+        let accepted = self.b.build_alloca(usize_ty, "accepted").map_err(llvm_err)?;
+        let code = self
+            .call(write_all, &[i32_ty.const_int(1, false).into(), buf.into(), to_write.into(), accepted.into()])?
+            .expect("write status")
+            .into_int_value();
+        let consumed = self.b.build_load(usize_ty, accepted, "consumed").map_err(llvm_err)?.into_int_value();
+        let keep = self.b.build_int_sub(len, consumed, "keep").map_err(llvm_err)?;
+        let src = self.offset(buf, consumed)?;
+        self.b.build_memmove(buf, 1, src, 1, keep).map_err(llvm_err)?;
+        self.b.build_store(len_global, keep).map_err(llvm_err)?;
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
         Ok(f)
     }
 
-    /// `out_write(ptr, len: usize)`: appends to the standard-output buffer, flushing it when it is full.
+    /// `out_write(ptr, len: usize)`: appends to the standard-output buffer, flushing it when it is full. Data at least
+    /// as large as the buffer is written from where it is, once the buffered bytes before it are out.
     fn out_write(
         &mut self,
+        write_all: FunctionValue<'ctx>,
         flush: FunctionValue<'ctx>,
         globals: (PointerValue<'ctx>, PointerValue<'ctx>, PointerValue<'ctx>),
     ) -> GenResult<FunctionValue<'ctx>> {
         let (buf, len_global, _line) = globals;
         let (usize_ty, ptr_ty) = (self.usize_ty, self.ptr_ty);
-        let void = self.cx.void_type();
-        let ty = void.fn_type(&[ptr_ty.into(), usize_ty.into()], false);
+        let ty = self.i64().fn_type(&[ptr_ty.into(), usize_ty.into()], false);
         let f = self.function("carrot_rt_out_write", ty);
         let entry = self.b.get_insert_block().expect("positioned");
+        let consumed_slot = self.b.build_alloca(usize_ty, "consumed").map_err(llvm_err)?;
+        let capacity = usize_ty.const_int(u64::from(OUT_BUF), false);
         let lp = self.block(f, "loop");
         let check = self.block(f, "check");
+        let small = self.block(f, "small");
+        let large = self.block(f, "large");
+        let drain = self.block(f, "drain");
+        let drained = self.block(f, "drained");
+        let direct = self.block(f, "direct");
         let copy = self.block(f, "copy");
         let full = self.block(f, "full");
         let done = self.block(f, "done");
@@ -2217,17 +2315,72 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
         self.b.position_at_end(check);
         let old = self.b.build_load(usize_ty, len_global, "old_len").map_err(llvm_err)?.into_int_value();
-        let space = self.b.build_int_sub(usize_ty.const_int(u64::from(OUT_BUF), false), old, "").map_err(llvm_err)?;
-        let is_full = self.b.build_int_compare(IntPredicate::EQ, space, usize_ty.const_zero(), "").map_err(llvm_err)?;
+        let is_large = self.b.build_int_compare(IntPredicate::UGE, len_v, capacity, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(is_large, large, small).map_err(llvm_err)?;
+
+        self.b.position_at_end(small);
+        let is_full = self.b.build_int_compare(IntPredicate::EQ, old, capacity, "").map_err(llvm_err)?;
         self.b.build_conditional_branch(is_full, full, copy).map_err(llvm_err)?;
 
+        // The code of a failed physical write, and how much of `len` was not accepted.
+        let failed = self.block(f, "failed");
+        self.b.position_at_end(failed);
+        let code_phi = self.b.build_phi(self.i32(), "code").map_err(llvm_err)?;
+        let left_phi = self.b.build_phi(usize_ty, "left").map_err(llvm_err)?;
+        let left = left_phi.as_basic_value().into_int_value();
+        let accepted = self.b.build_int_sub(Self::int_param(f, 1), left, "accepted").map_err(llvm_err)?;
+        let result = self.stream_result(accepted, code_phi.as_basic_value().into_int_value())?;
+        self.b.build_return(Some(&result)).map_err(llvm_err)?;
+
         self.b.position_at_end(full);
-        self.call(flush, &[])?;
-        self.b.build_unconditional_branch(lp).map_err(llvm_err)?;
+        let keep_partial = self.cx.bool_type().const_all_ones();
+        let code = self.call(flush, &[keep_partial.into()])?.expect("flush status").into_int_value();
+        let ok = self.b.build_int_compare(IntPredicate::EQ, code, self.i32().const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(ok, lp, failed).map_err(llvm_err)?;
+        code_phi.add_incoming(&[(&code, full)]);
+        left_phi.add_incoming(&[(&len_v, full)]);
+
+        self.b.position_at_end(large);
+        let is_empty = self.b.build_int_compare(IntPredicate::EQ, old, usize_ty.const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(is_empty, direct, drain).map_err(llvm_err)?;
+
+        self.b.position_at_end(drain);
+        let code = self.call(flush, &[keep_partial.into()])?.expect("flush status").into_int_value();
+        let ok = self.b.build_int_compare(IntPredicate::EQ, code, self.i32().const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(ok, drained, failed).map_err(llvm_err)?;
+        code_phi.add_incoming(&[(&code, drain)]);
+        left_phi.add_incoming(&[(&len_v, drain)]);
+
+        // On Windows the flush keeps the first bytes of a cut UTF-8 scalar. The data completes it in the buffer.
+        self.b.position_at_end(drained);
+        let kept = self.b.build_load(usize_ty, len_global, "kept").map_err(llvm_err)?.into_int_value();
+        let is_empty = self.b.build_int_compare(IntPredicate::EQ, kept, usize_ty.const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(is_empty, direct, copy).map_err(llvm_err)?;
+
+        // For the same reason a scalar cut at the end of the data is left for the buffer.
+        self.b.position_at_end(direct);
+        let whole = if self.windows {
+            let prefix = self.module.get_function("carrot_rt_utf8_prefix").expect("Windows output backend");
+            self.call(prefix, &[ptr_v.into(), len_v.into()])?.expect("UTF-8 prefix length").into_int_value()
+        } else {
+            len_v
+        };
+        let stdout = self.i32().const_int(1, false);
+        let code = self
+            .call(write_all, &[stdout.into(), ptr_v.into(), whole.into(), consumed_slot.into()])?
+            .expect("write status")
+            .into_int_value();
+        let consumed = self.b.build_load(usize_ty, consumed_slot, "consumed").map_err(llvm_err)?.into_int_value();
+        let direct_ptr = self.offset(ptr_v, consumed)?;
+        let direct_len = self.b.build_int_sub(len_v, consumed, "").map_err(llvm_err)?;
+        let ok = self.b.build_int_compare(IntPredicate::EQ, code, self.i32().const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(ok, lp, failed).map_err(llvm_err)?;
+        code_phi.add_incoming(&[(&code, direct)]);
+        left_phi.add_incoming(&[(&direct_len, direct)]);
 
         self.b.position_at_end(copy);
         let old = self.b.build_load(usize_ty, len_global, "old_len").map_err(llvm_err)?.into_int_value();
-        let space = self.b.build_int_sub(usize_ty.const_int(u64::from(OUT_BUF), false), old, "").map_err(llvm_err)?;
+        let space = self.b.build_int_sub(capacity, old, "").map_err(llvm_err)?;
         let take_less = self.b.build_int_compare(IntPredicate::ULT, space, len_v, "").map_err(llvm_err)?;
         let space_bv: BasicValueEnum<'ctx> = space.into();
         let len_bv: BasicValueEnum<'ctx> = len_v.into();
@@ -2239,11 +2392,13 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let next_ptr = self.offset(ptr_v, take)?;
         let next_len = self.b.build_int_sub(len_v, take, "").map_err(llvm_err)?;
         self.b.build_unconditional_branch(lp).map_err(llvm_err)?;
-        ptr.add_incoming(&[(&Self::ptr_param(f, 0), entry), (&next_ptr, copy), (&ptr_v, full)]);
-        len.add_incoming(&[(&Self::int_param(f, 1), entry), (&next_len, copy), (&len_v, full)]);
+        ptr.add_incoming(&[(&Self::ptr_param(f, 0), entry), (&next_ptr, copy), (&ptr_v, full), (&direct_ptr, direct)]);
+        len.add_incoming(&[(&Self::int_param(f, 1), entry), (&next_len, copy), (&len_v, full), (&direct_len, direct)]);
 
         self.b.position_at_end(done);
-        self.b.build_return(None).map_err(llvm_err)?;
+        let count =
+            self.b.build_int_z_extend_or_bit_cast(Self::int_param(f, 1), self.i64(), "count").map_err(llvm_err)?;
+        self.b.build_return(Some(&count)).map_err(llvm_err)?;
         Ok(f)
     }
 
@@ -6069,11 +6224,14 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let find = libc(self.module, "FindFirstFileW", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         let handle_slot = self.b.build_alloca(usize_ty, "find.handle").map_err(llvm_err)?;
         let code_slot = self.b.build_alloca(i32_ty, "find.code").map_err(llvm_err)?;
-        let units = self.b.build_alloca(usize_ty, "find.units").map_err(llvm_err)?;
         self.b.build_store(handle_slot, usize_ty.const_all_ones()).map_err(llvm_err)?;
         let pattern = self.find_pattern(path)?;
         let len = self.call(strlen, &[pattern.into()])?.expect("strlen returns a size").into_int_value();
-        let wide = self.utf8_to_wide_status(pattern, len, units, Some(code_slot))?;
+        let convert = self.module.get_function("carrot_rt_wide_fs_path").expect("Windows path converter exists");
+        let wide = self
+            .call(convert, &[pattern.into(), len.into(), code_slot.into()])?
+            .expect("path conversion returns a pointer")
+            .into_pointer_value();
         self.call_rt_free(pattern)?;
         let search = self.block(f, "find.search");
         let done = self.block(f, "find.done");
@@ -6753,17 +6911,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         );
         let close_handle = libc(self.module, "CloseHandle", i32_ty.fn_type(&[i64_ty.into()], false));
 
-        let units = self.b.build_alloca(usize_ty, "canon.units").map_err(llvm_err)?;
         let bytes = self.b.build_alloca(usize_ty, "canon.bytes").map_err(llvm_err)?;
-        let wide = self.utf8_to_wide(path, plen, units)?;
-        let bad_name = self.b.build_is_null(wide, "").map_err(llvm_err)?;
-        let open = self.block(f, "canon.open");
-        let invalid_name = self.block(f, "canon.badname");
-        self.b.build_conditional_branch(bad_name, invalid_name, open).map_err(llvm_err)?;
-        self.b.position_at_end(invalid_name);
-        self.b.build_return(Some(&i32_ty.const_int(u64::from(ERROR_INVALID_NAME), false))).map_err(llvm_err)?;
-
-        self.b.position_at_end(open);
+        let wide = self.fs_path(path, plen, malloc, None, None)?;
         let handle = self
             .call(
                 create_file,
@@ -6928,8 +7077,189 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(convert);
         let units = self.b.build_alloca(usize_ty, "path.units").map_err(llvm_err)?;
         let wide = self.utf8_to_wide_status(path, len, units, Some(error))?;
+        let converted = self.block(f, "path.converted");
+        let failed = self.block(f, "path.unconverted");
+        let null = self.b.build_is_null(wide, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(null, failed, converted).map_err(llvm_err)?;
+        self.b.position_at_end(failed);
+        self.b.build_return(Some(&ptr_ty.const_null())).map_err(llvm_err)?;
+        self.b.position_at_end(converted);
+        let count = self.b.build_load(usize_ty, units, "path.count").map_err(llvm_err)?.into_int_value();
+        self.windows_long_path(f, wide, count, error)
+    }
+
+    /// The end of `windows_fs_path`: returns `wide` as it is, or, when the absolute path has `LONG_PATH_UNITS` or
+    /// more, the same path in its `\\?\` form (`\\?\UNC\` for a share), which has no `MAX_PATH` limit (issue #2074).
+    ///
+    /// A path that starts with `\\?\` or `\??\` already has that form. Another short one is changed only when it is
+    /// relative and the current directory makes it long, so `GetFullPathNameW` is asked about relative paths too.
+    /// That function also does what the prefix turns off: `/`, `.`, `..`, and trailing dots and spaces.
+    fn windows_long_path(
+        &mut self,
+        f: FunctionValue<'ctx>,
+        wide: PointerValue<'ctx>,
+        units: IntValue<'ctx>,
+        error: PointerValue<'ctx>,
+    ) -> GenResult<()> {
+        let (ptr_ty, usize_ty, i32_ty) = (self.ptr_ty, self.usize_ty, self.i32());
+        let malloc = libc(self.module, "malloc", ptr_ty.fn_type(&[usize_ty.into()], false));
+        let free = libc(self.module, "free", self.cx.void_type().fn_type(&[ptr_ty.into()], false));
+        let full_path = libc(
+            self.module,
+            "GetFullPathNameW",
+            i32_ty.fn_type(&[ptr_ty.into(), i32_ty.into(), ptr_ty.into(), ptr_ty.into()], false),
+        );
+        let (keep, inspect, measure, build) = (
+            self.block(f, "long.keep"),
+            self.block(f, "long.inspect"),
+            self.block(f, "long.measure"),
+            self.block(f, "long.build"),
+        );
+        let prefixed = self.block(f, "long.prefixed");
+        let short = self.block(f, "long.short");
+        let limit = usize_ty.const_int(LONG_PATH_UNITS, false);
+
+        // Four units are read below; a shorter path cannot be absolute with a name in it, and only a current
+        // directory near the limit could make it long.
+        let four = usize_ty.const_int(4, false);
+        let tiny = self.b.build_int_compare(IntPredicate::ULT, units, four, "").map_err(llvm_err)?;
+        let empty = self.b.build_int_compare(IntPredicate::EQ, units, usize_ty.const_zero(), "").map_err(llvm_err)?;
+        let start = self.block(f, "long.start");
+        self.b.build_conditional_branch(empty, keep, start).map_err(llvm_err)?;
+        self.b.position_at_end(keep);
         self.b.build_return(Some(&wide)).map_err(llvm_err)?;
+        self.b.position_at_end(start);
+        self.b.build_conditional_branch(tiny, measure, inspect).map_err(llvm_err)?;
+
+        self.b.position_at_end(inspect);
+        let verbatim = self.starts_with_units(wide, "\\\\?\\")?;
+        let native = self.starts_with_units(wide, "\\??\\")?;
+        let ready = self.b.build_or(verbatim, native, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(ready, keep, prefixed).map_err(llvm_err)?;
+
+        self.b.position_at_end(prefixed);
+        let long = self.b.build_int_compare(IntPredicate::UGE, units, limit, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(long, measure, short).map_err(llvm_err)?;
+        self.b.position_at_end(short);
+        let first = self.is_separator_at(wide, 0)?;
+        let second = self.is_separator_at(wide, 1)?;
+        let third = self.is_separator_at(wide, 2)?;
+        let colon = self.unit_is(wide, 1, ':')?;
+        let share = self.b.build_and(first, second, "").map_err(llvm_err)?;
+        let drive = self.b.build_and(colon, third, "").map_err(llvm_err)?;
+        let absolute = self.b.build_or(share, drive, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(absolute, keep, measure).map_err(llvm_err)?;
+
+        // The size with the NUL. Zero is a failure, which the file function then reports for the path as written.
+        self.b.position_at_end(measure);
+        let null = ptr_ty.const_null();
+        let needed = self
+            .call(full_path, &[wide.into(), i32_ty.const_zero().into(), null.into(), null.into()])?
+            .expect("GetFullPathNameW returns a count")
+            .into_int_value();
+        let needed = self.b.build_int_z_extend(needed, usize_ty, "long.needed").map_err(llvm_err)?;
+        let fits = self.b.build_int_compare(IntPredicate::ULE, needed, limit, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(fits, keep, build).map_err(llvm_err)?;
+
+        // The full path is written after room for the longest prefix, and the prefix is then put right before it.
+        self.b.position_at_end(build);
+        let room = usize_ty.const_int(LONG_PREFIX_UNITS, false);
+        let total = self.b.build_int_add(needed, room, "").map_err(llvm_err)?;
+        let bytes = self.b.build_int_mul(total, usize_ty.const_int(2, false), "").map_err(llvm_err)?;
+        let buffer = self.call(malloc, &[bytes.into()])?.expect("malloc returns a pointer").into_pointer_value();
+        let (fill, no_memory) = (self.block(f, "long.fill"), self.block(f, "long.oom"));
+        let missing = self.b.build_is_null(buffer, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(missing, no_memory, fill).map_err(llvm_err)?;
+        self.b.position_at_end(no_memory);
+        self.call(free, &[wide.into()])?;
+        self.b.build_store(error, i32_ty.const_int(u64::from(ERROR_NOT_ENOUGH_MEMORY), false)).map_err(llvm_err)?;
+        self.b.build_return(Some(&null)).map_err(llvm_err)?;
+        self.b.position_at_end(fill);
+        let full = self.offset(buffer, usize_ty.const_int(LONG_PREFIX_UNITS * 2, false))?;
+        let capacity = self.b.build_int_truncate(needed, i32_ty, "").map_err(llvm_err)?;
+        let written = self
+            .call(full_path, &[wide.into(), capacity.into(), full.into(), null.into()])?
+            .expect("GetFullPathNameW returns a count")
+            .into_int_value();
+        let written = self.b.build_int_z_extend(written, usize_ty, "long.written").map_err(llvm_err)?;
+        // Another thread may change the current directory between the two calls; then the path stays as written.
+        let none = self.b.build_int_compare(IntPredicate::EQ, written, usize_ty.const_zero(), "").map_err(llvm_err)?;
+        let grew = self.b.build_int_compare(IntPredicate::UGE, written, needed, "").map_err(llvm_err)?;
+        let unusable = self.b.build_or(none, grew, "").map_err(llvm_err)?;
+        let (choose, abandon) = (self.block(f, "long.choose"), self.block(f, "long.abandon"));
+        self.b.build_conditional_branch(unusable, abandon, choose).map_err(llvm_err)?;
+        self.b.position_at_end(abandon);
+        self.call(free, &[buffer.into()])?;
+        self.b.build_return(Some(&wide)).map_err(llvm_err)?;
+
+        // `C:\x` gets `\\?\`; `\\.\x` becomes `\\?\x`; `\\server\share` becomes `\\?\UNC\server\share`. Each new
+        // prefix ends where the kept part starts, and the result is moved to the start of the buffer.
+        self.b.position_at_end(choose);
+        let share = {
+            let first = self.unit_is(full, 0, '\\')?;
+            let second = self.unit_is(full, 1, '\\')?;
+            self.b.build_and(first, second, "").map_err(llvm_err)?
+        };
+        let device = {
+            let dot = self.unit_is(full, 2, '.')?;
+            let end = self.unit_is(full, 3, '\\')?;
+            let device = self.b.build_and(dot, end, "").map_err(llvm_err)?;
+            self.b.build_and(share, device, "").map_err(llvm_err)?
+        };
+        let pick = |b: &Builder<'ctx>, device_value: u64, share_value: u64, drive_value: u64| -> GenResult<_> {
+            let constant = |n| usize_ty.const_int(n, false);
+            let other = b.build_select(share, constant(share_value), constant(drive_value), "").map_err(llvm_err)?;
+            let value = b.build_select(device, constant(device_value), other.into_int_value(), "").map_err(llvm_err)?;
+            Ok(value.into_int_value())
+        };
+        let skipped = pick(&self.b, 4, 2, 0)?;
+        let prefix_units = pick(&self.b, 4, 8, 4)?;
+        let unc = self.wide_literal("\\\\?\\UNC\\");
+        let plain = self.wide_literal("\\\\?\\");
+        let is_unc = {
+            let not_device = self.b.build_not(device, "").map_err(llvm_err)?;
+            self.b.build_and(share, not_device, "").map_err(llvm_err)?
+        };
+        let prefix = self.b.build_select(is_unc, unc, plain, "long.prefix").map_err(llvm_err)?.into_pointer_value();
+        let two = usize_ty.const_int(2, false);
+        let prefix_bytes = self.b.build_int_mul(prefix_units, two, "").map_err(llvm_err)?;
+        let kept = self.b.build_int_sub(written, skipped, "").map_err(llvm_err)?;
+        let kept = self.b.build_int_add(kept, usize_ty.const_int(1, false), "").map_err(llvm_err)?;
+        let kept_bytes = self.b.build_int_mul(kept, two, "").map_err(llvm_err)?;
+        let from = self.offset(full, self.b.build_int_mul(skipped, two, "").map_err(llvm_err)?)?;
+        let to = self.offset(buffer, prefix_bytes)?;
+        self.b.build_memmove(to, 1, from, 1, kept_bytes).map_err(|e| format!("LLVM builder error: {e}"))?;
+        self.b.build_memcpy(buffer, 1, prefix, 1, prefix_bytes).map_err(|e| format!("LLVM builder error: {e}"))?;
+        self.call(free, &[wide.into()])?;
+        self.b.build_return(Some(&buffer)).map_err(llvm_err)?;
         Ok(())
+    }
+
+    /// Whether the UTF-16 unit at `index` of `text` is `unit`.
+    fn unit_is(&mut self, text: PointerValue<'ctx>, index: u64, unit: char) -> GenResult<IntValue<'ctx>> {
+        let i16_ty = self.cx.i16_type();
+        let at = self.offset(text, self.usize_ty.const_int(index * 2, false))?;
+        let value = self.b.build_load(i16_ty, at, "").map_err(llvm_err)?.into_int_value();
+        self.b
+            .build_int_compare(IntPredicate::EQ, value, i16_ty.const_int(u64::from(u32::from(unit)), false), "")
+            .map_err(llvm_err)
+    }
+
+    /// Whether the UTF-16 unit at `index` of `text` separates names in a Windows path.
+    fn is_separator_at(&mut self, text: PointerValue<'ctx>, index: u64) -> GenResult<IntValue<'ctx>> {
+        let backslash = self.unit_is(text, index, '\\')?;
+        let slash = self.unit_is(text, index, '/')?;
+        self.b.build_or(backslash, slash, "").map_err(llvm_err)
+    }
+
+    /// Whether `text`, which has at least as many UTF-16 units as `prefix`, starts with it.
+    fn starts_with_units(&mut self, text: PointerValue<'ctx>, prefix: &str) -> GenResult<IntValue<'ctx>> {
+        let mut all = self.cx.bool_type().const_all_ones();
+        for (index, unit) in prefix.chars().enumerate() {
+            let same = self.unit_is(text, index as u64, unit)?;
+            all = self.b.build_and(all, same, "").map_err(llvm_err)?;
+        }
+        Ok(all)
     }
 
     /// The path bytes copied into a `malloc`ed buffer with a terminating NUL.

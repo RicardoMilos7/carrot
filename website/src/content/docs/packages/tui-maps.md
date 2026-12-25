@@ -15,7 +15,7 @@ as the coastline. A new layer lets the port replace the underlying dots in
 its cell. Labels appear above every layer.
 
 ```carrot
-use tui.{Block, Buffer, Canvas, Color, MapResolution, Rect, Shape, Style, Widget}
+use beet.{Block, Buffer, Canvas, Color, MapResolution, Rect, Shape, Style, Widget}
 
 struct Port {
     longitude: f64,
@@ -58,7 +58,7 @@ Adjacent dates fill gaps in the first and last weeks without adding rows.
 ```carrot
 use std.time.Weekday
 
-use tui.{Block, Buffer, Calendar, CalendarEvents, Color, Rect, Style, Widget}
+use beet.{Block, Buffer, Calendar, CalendarEvents, Color, Rect, Style, Widget}
 
 fn main() {
     let mut events = CalendarEvents.new()

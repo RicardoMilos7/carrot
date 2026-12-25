@@ -31,6 +31,24 @@ explicit arenas and custom allocators keep their contracts. See the
   [strings and formatting](/guide/strings-and-formatting/).
 - **Streams.** `stdout()`, `stderr()`, and `stdin()` return handles that implement the reader and writer interfaces.
 - **Readers and writers.** `Read`, `Write`, and `BufRead`, with `BufReader`, `BufWriter`, and `copy`.
+  `BufWriter.with_capacity` chooses the buffer size. `BufWriter.with_buffer` uses a `List<u8>` you supply as the
+  buffer, and `into_parts` returns it so that another writer can use it:
+
+  ```carrot
+  use std.rw.{BufWriter, Cursor, Write}
+
+  fn main(): Result<()> {
+      let mut buffer = List<u8>.with_capacity(65536)
+      for name in ["first", "second"] {
+          let mut out = BufWriter.with_buffer(buffer, Cursor.empty())
+          out.write_line(name)?
+          let (written, returned) = out.into_parts()?
+          println("{} bytes", written.get_ref().len())
+          buffer = returned
+      }
+      Result.Ok(())
+  }
+  ```
 
 ## Values
 
@@ -150,11 +168,13 @@ See [closures and iterators](/guide/closures-and-iterators/).
   (`walk`, `walk_glob`, and `walk_with`, which runs your visitor — returning `WalkAction.Continue`, `.Skip` to
   prune a directory, or `.Stop` — inside the single offload, with no per-entry path allocation), metadata,
   hard links (`hard_link`), and file handles that read and write text and bytes and can set the modification time
-  (`File.set_modified`). `Path.starts_with` compares whole names. Paths and listed names are UTF-8 on every system;
+  (`File.set_modified`). `Path.starts_with` compares whole names, and
+  `path.absolute` makes a path absolute without needing it to exist. Windows paths longer than 260 characters work. Paths and listed names are UTF-8 on every system;
   a Windows name with an unpaired surrogate is reported as `InvalidData`.
 - **Environment and processes.** `env.get`, `env.set`, the working directory, and the running program's path
   (`env.current_exe`), `process.exit`, and child processes: `Child.try_wait` checks without waiting, `Child.kill`
   ends one, and `Command.creation_flags(process.CREATE_NO_WINDOW)` keeps a console window from opening on Windows.
+  Captured output that is not UTF-8 has U+FFFD in its text, and `Output.stdout_bytes()` has the bytes.
 
 ### Glob patterns and recursive walks
 
@@ -269,7 +289,7 @@ to a C function is `unsafe`. See [coming from C and C++](/coming-from/c-and-cpp/
 
 ## Terminal helpers
 
-For command-line programs that do not need the full [tui](/packages/tui/) library, the `console` official package provides
+For command-line programs that do not need the full [tui](/packages/beet/) library, the `console` official package provides
 ANSI styles (`Style`, `Color`), `NO_COLOR`/`CLICOLOR_FORCE` color selection, terminal width and tty checks, Unicode
 width and truncation (`width`, `truncate`), progress bars and spinners that redraw from a task (`ProgressBar`,
 `Spinner`, `MultiProgress`), interactive prompts (`confirm`, `input`, `input_with_default`, `password`, `select`,
@@ -300,7 +320,7 @@ standard input; `password` turns terminal echo off and restores it before return
 ## Official packages
 
 Some libraries ship with the compiler. A `use` line loads one, with no entry in `carrot.toml`: `use json`. The official
-packages are `json`, `bincode`, `toml`, `csv`, `yaml`, `xml`, `ini`, `dotenv`, `charset`, `config`, `datetime`, `log`, `metrics`, `msgpack`, `cbor`, `protobuf`, `http`, `proxy`, `tls`, `websocket`, `url`, `mime`, `checksum`, `console`, `jwt`, `oauth`, `semver`, `diff`, `dns`, `regex`, `parser`, `crypto`, `x509`, `args`, `math`, `bignum`, `rand`, `uuid`, `watch`, `collections`, `compress`, `archive`, `tempfile`, `appdirs`, `mmap`, `filelock`, `kv`, `html`, `markdown`, `template`, `images`, `graphics`, `audio`, `tui`, `window`, `subprocess`, platform bindings (`linux`, `macos`, `windows`), and the database packages `db`, `sqlite`, `postgres`, `mysql`, `mssql`, `redis`, and `mongodb`. Their specifications are in the repository:
+packages are `json`, `bincode`, `toml`, `csv`, `yaml`, `xml`, `ini`, `dotenv`, `charset`, `config`, `datetime`, `log`, `metrics`, `msgpack`, `cbor`, `protobuf`, `http`, `proxy`, `tls`, `websocket`, `url`, `mime`, `checksum`, `console`, `jwt`, `oauth`, `semver`, `diff`, `dns`, `regex`, `parser`, `crypto`, `x509`, `args`, `math`, `bignum`, `rand`, `uuid`, `watch`, `collections`, `compress`, `archive`, `tempfile`, `appdirs`, `mmap`, `filelock`, `kv`, `html`, `markdown`, `template`, `images`, `graphics`, `audio`, `beet`, `window`, `subprocess`, platform bindings (`linux`, `macos`, `windows`), and the database packages `db`, `sqlite`, `postgres`, `mysql`, `mssql`, `redis`, and `mongodb`. Their specifications are in the repository:
 [packages](https://github.com/RicardoMilos7/carrot/blob/main/spec/packages.md),
 [http](https://github.com/RicardoMilos7/carrot/blob/main/spec/http-client.md),
 [crypto](https://github.com/RicardoMilos7/carrot/blob/main/spec/crypto.md),
@@ -347,7 +367,7 @@ Use [audio](/packages/audio/) to mix signed PCM16, read and write WAVE bytes, an
 
 For exact fractions and arbitrary-precision integer and decimal calculations, see the [bignum guide](/packages/bignum/).
 
-Use [tui](/packages/tui/) for interactive terminal applications. The [package specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/tui.md) describes the layout, rendering and event rules.
+Use [tui](/packages/beet/) for interactive terminal applications. The [package specification](https://github.com/RicardoMilos7/carrot/blob/main/spec/beet.md) describes the layout, rendering and event rules.
 
 ### CSV from files and pipes
 

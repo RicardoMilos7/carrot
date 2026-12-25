@@ -1,0 +1,579 @@
+//! Expandable trees with stable node ids, lazy branches and filtering.
+
+priv use text.Line
+
+priv use buffer.Buffer
+priv use events.{Input, KeyCode, MouseButton, MouseKind}
+priv use interaction.Outcome
+priv use layout.{Alignment, Rect}
+priv use theme.Theme
+priv use virtual.{row_motion, shifted}
+priv use widget.{StatefulWidget, StatefulWidgetRef}
+priv use widgets.{Block, draw_block, visible_offset}
+
+/// A labeled node. The id stays the same while the data around it changes, and is unique in the whole tree.
+struct TreeNode<I: Clone + Eq + Hash> : Clone {
+    id: I,
+    label: Line,
+    children: List<TreeNode<I>>,
+    /// The children are not loaded yet. The node can be expanded, and `TreeState.unloaded` then reports it.
+    lazy: bool,
+}
+
+TreeNode<I> {
+    fn leaf(id: I, label: Line): TreeNode<I> {
+        TreeNode { id, label, children: List<TreeNode<I>>.new(), lazy: false }
+    }
+    fn branch(id: I, label: Line, children: List<TreeNode<I>>): TreeNode<I> {
+        TreeNode { id, label, children, lazy: false }
+    }
+
+    /// A branch whose children arrive later.
+    fn unloaded(id: I, label: Line): TreeNode<I> {
+        TreeNode { id, label, children: List<TreeNode<I>>.new(), lazy: true }
+    }
+
+    fn is_branch(&self): bool {
+        self.lazy || !self.children.is_empty()
+    }
+
+    /// Search this node and everything below it.
+    fn find(&mut self, id: &I): Option<&mut TreeNode<I>> {
+        if self.id == *id {
+            return Option.Some(&mut *self)
+        }
+        for i in 0..self.children.len() {
+            if contains(&self.children[i], id) {
+                return self.children[i].find(id)
+            }
+        }
+        Option.None
+    }
+
+    /// Supply the children of a lazy node.
+    fn load(&mut self, children: List<TreeNode<I>>) {
+        self.children = children
+        self.lazy = false
+    }
+}
+
+priv fn contains<I: Clone + Eq + Hash>(node: &TreeNode<I>, id: &I): bool {
+    if node.id == *id {
+        return true
+    }
+    for child in node.children.iter() {
+        if contains(&child, id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Keep the nodes that match and the branches leading to them. A matching branch keeps all of its children.
+fn filter_tree<I: Clone + Eq + Hash, F: Fn(&TreeNode<I>): bool>(
+    nodes: [TreeNode<I>],
+    matches: &F,
+): List<TreeNode<I>> {
+    let mut kept = List<TreeNode<I>>.new()
+    for node in nodes {
+        if (*matches)(&node) {
+            kept.push(node.clone())
+        } else {
+            let children = filter_tree(node.children.as_slice(), matches)
+            if !children.is_empty() {
+                kept.push(TreeNode.branch(node.id.clone(), node.label.clone(), children))
+            }
+        }
+    }
+    kept
+}
+
+// A visible node. Bit d of `guides` says that the ancestor at depth d has a following sibling.
+priv struct TreeRow<I: Clone + Eq + Hash> {
+    node: &TreeNode<I>,
+    depth: usize,
+    guides: u64,
+    parent: Option<usize>,
+    last: bool,
+}
+
+TreeRow<I> {
+    // The connectors in column d belong to nodes at depth d + 1.
+    fn line_below(&self, column: usize): bool {
+        column + 1 < 64 && self.guides >> (column as u64 + 1) & 1 == 1
+    }
+}
+
+/// Which nodes are open, the selected node and the scroll position.
+struct TreeState<I: Clone + Eq + Hash> {
+    selected: Option<I>,
+    offset: usize,
+    priv expanded: Set<I>,
+    // The selected row of the last draw, used when the selected node disappears.
+    priv row: usize,
+}
+
+TreeState<I> {
+    fn new(): TreeState<I> {
+        TreeState { selected: Option<I>.None, offset: 0, expanded: Set<I>.new(), row: 0 }
+    }
+
+    fn is_expanded(&self, id: &I): bool {
+        self.expanded.contains(id)
+    }
+
+    fn expand(&mut self, id: I) {
+        let _ = self.expanded.insert(id)
+    }
+
+    /// Close a branch. Its open descendants are remembered. Selection moves up to the branch on the next draw.
+    fn collapse(&mut self, id: &I) {
+        let _ = self.expanded.remove(id)
+    }
+
+    fn toggle(&mut self, id: &I) {
+        if self.expanded.contains(id) {
+            self.collapse(id)
+        } else {
+            self.expand((*id).clone())
+        }
+    }
+
+    /// Open every branch that has children.
+    fn expand_all(&mut self, nodes: [TreeNode<I>]) {
+        for node in nodes {
+            if !node.children.is_empty() {
+                self.expand(node.id.clone())
+                self.expand_all(node.children.as_slice())
+            }
+        }
+    }
+
+    fn collapse_all(&mut self) {
+        self.expanded.clear()
+    }
+
+    /// The open branches that still need their children, in screen order.
+    fn unloaded(&self, nodes: [TreeNode<I>]): List<I> {
+        let mut ids = List<I>.new()
+        for row in self.rows(nodes).iter() {
+            if row.node.lazy && self.is_expanded(&row.node.id) {
+                ids.push(row.node.id.clone())
+            }
+        }
+        ids
+    }
+
+    /// Select a node and open the branches above it. Returns false when it is not in the tree.
+    fn reveal(&mut self, nodes: [TreeNode<I>], id: &I): bool {
+        for node in nodes {
+            if contains(&node, id) {
+                if node.id == *id {
+                    self.selected = Option.Some((*id).clone())
+                } else {
+                    self.expand(node.id.clone())
+                    let _ = self.reveal(node.children.as_slice(), id)
+                }
+                return true
+            }
+        }
+        false
+    }
+
+    /// Number of currently visible (expanded) rows in the tree.
+    fn visible_count(&self, nodes: [TreeNode<I>]): usize {
+        self.count_rows(nodes)
+    }
+
+    priv fn count_rows(&self, nodes: [TreeNode<I>]): usize {
+        let mut total: usize = 0
+        for node in nodes {
+            total += 1
+            if !node.children.is_empty() && self.is_expanded(&node.id) {
+                total += self.count_rows(node.children.as_slice())
+            }
+        }
+        total
+    }
+
+    priv fn rows(&self, nodes: [TreeNode<I>]): List<TreeRow<I>> {
+        let mut rows = List<TreeRow<I>>.new()
+        self.push_rows(nodes, 0, 0, Option.None, &mut rows)
+        rows
+    }
+
+    priv fn push_rows(
+        &self,
+        nodes: [TreeNode<I>],
+        depth: usize,
+        guides: u64,
+        parent: Option<usize>,
+        rows: &mut List<TreeRow<I>>,
+    ) {
+        for i in 0..nodes.len() {
+            let node = &nodes[i]
+            let last = i + 1 == nodes.len()
+            let index = rows.len()
+            rows.push(TreeRow { node, depth, guides, parent, last })
+            if !node.children.is_empty() && self.is_expanded(&node.id) {
+                // Deeper guides than the mask holds are left blank.
+                let line: u64 = if last || depth > 63 { 0 } else { 1 << depth as u64 }
+                self.push_rows(node.children.as_slice(), depth + 1, guides | line, Option.Some(index), &mut *rows)
+            }
+        }
+    }
+
+    /// Navigate the visible rows. `area` is the inside of the tree without its border.
+    ///
+    /// Right opens a branch or enters it, Left closes it or goes to the parent, and Space or a click on the marker
+    /// toggles it. These return `Changed`. Enter, or a click on the selected label, returns `Submitted`.
+    fn handle(&mut self, nodes: [TreeNode<I>], input: &Input, area: Rect): Outcome {
+        let rows = self.rows(nodes)
+        if rows.is_empty() {
+            return Outcome.Ignored
+        }
+        let current = index_of(&rows, &self.selected)
+        if let Option.Some(mouse) = input.mouse() {
+            if !area.contains(mouse.position()) {
+                return Outcome.Ignored
+            }
+            match mouse.kind {
+                MouseKind.Press(MouseButton.Left) => {
+                    let index = self.offset + (mouse.y - area.y)
+                    if index >= rows.len() {
+                        return Outcome.Ignored
+                    }
+                    let row = &rows[index]
+                    let id = row.node.id.clone()
+                    let marker = area.x + row.depth * 2
+                    let on_marker = mouse.x >= marker && mouse.x < marker + 2 && row.node.is_branch()
+                    self.selected = Option.Some(id.clone())
+                    if on_marker {
+                        self.toggle(&id)
+                        return Outcome.Changed
+                    }
+                    return if current == Option.Some(index) { Outcome.Submitted } else { Outcome.Handled }
+                }
+                MouseKind.ScrollDown | MouseKind.ScrollUp => {
+                    let up = mouse.kind == MouseKind.ScrollUp
+                    let next = shifted(current, 3, up, rows.len())
+                    self.selected = Option.Some(rows[next].node.id.clone())
+                    return Outcome.Handled
+                }
+                _ => return Outcome.Ignored,
+            }
+        }
+        if let Option.Some((amount, up)) = row_motion(input, area.height.saturating_sub(1)) {
+            let next = shifted(current, amount, up, rows.len())
+            self.selected = Option.Some(rows[next].node.id.clone())
+            return Outcome.Handled
+        }
+        let key = input.key() orelse return Outcome.Ignored
+        let index = current orelse return Outcome.Ignored
+        let row = &rows[index]
+        let id = row.node.id.clone()
+        let open = self.is_expanded(&id) && row.node.is_branch()
+        match key.code {
+            KeyCode.Enter => Outcome.Submitted,
+            KeyCode.Char(' ') => {
+                if !row.node.is_branch() {
+                    return Outcome.Ignored
+                }
+                self.toggle(&id)
+                Outcome.Changed
+            }
+            KeyCode.Right => {
+                if row.node.is_branch() && !open {
+                    self.expand(id)
+                    return Outcome.Changed
+                }
+                if open && !row.node.children.is_empty() {
+                    self.selected = Option.Some(row.node.children[0].id.clone())
+                }
+                Outcome.Handled
+            }
+            KeyCode.Left => {
+                if open {
+                    self.collapse(&id)
+                    return Outcome.Changed
+                }
+                if let Option.Some(parent) = row.parent {
+                    self.selected = Option.Some(rows[parent].node.id.clone())
+                }
+                Outcome.Handled
+            }
+            _ => Outcome.Ignored,
+        }
+    }
+}
+
+priv fn index_of<I: Clone + Eq + Hash>(rows: &List<TreeRow<I>>, id: &Option<I>): Option<usize> {
+    if let Option.Some(wanted) = *id {
+        for i in 0..rows.len() {
+            if rows[i].node.id == wanted {
+                return Option.Some(i)
+            }
+        }
+    }
+    Option.None
+}
+
+// The deepest visible node above a hidden one, so closing a branch selects the branch.
+priv fn visible_ancestor<I: Clone + Eq + Hash>(rows: &List<TreeRow<I>>, id: &I): Option<usize> {
+    let mut found: Option<usize> = Option.None
+    for i in 0..rows.len() {
+        let nested = match found {
+            Option.Some(outer) => rows[i].parent == Option.Some(outer),
+            Option.None => rows[i].depth == 0,
+        }
+        if nested && contains(rows[i].node, id) {
+            found = Option.Some(i)
+        }
+    }
+    found
+}
+
+/// Visual style of the branch connector lines drawn to the left of tree items.
+enum TreeGuides : Copy, Clone, Eq, Debug {
+    Unicode,
+    Ascii,
+    None,
+}
+
+/// Draws the open part of a tree. Only visible rows are painted.
+struct Tree<I: Clone + Eq + Hash> {
+    priv nodes: [TreeNode<I>],
+    priv theme: Theme,
+    priv focused: bool,
+    priv guides: TreeGuides,
+    priv open_marker: str,
+    priv closed_marker: str,
+    priv panel: Option<Block>,
+}
+
+Tree<I> {
+    /// Borrow the root nodes for one draw.
+    fn new(nodes: [TreeNode<I>]): Tree<I> {
+        Tree {
+            nodes,
+            theme: Theme.dark(),
+            focused: true,
+            guides: TreeGuides.Unicode,
+            open_marker: "▾ ",
+            closed_marker: "▸ ",
+            panel: Option.None,
+        }
+    }
+    fn theme(self, theme: Theme): Tree<I> {
+        Tree { theme, ..self }
+    }
+    fn focused(self, focused: bool): Tree<I> {
+        Tree { focused, ..self }
+    }
+
+    /// Draw lines from a branch to its children. Without them, only the indentation remains.
+    fn guides(self, guides: bool): Tree<I> {
+        Tree { guides: if guides { TreeGuides.Unicode } else { TreeGuides.None }, ..self }
+    }
+
+    /// Choose Unicode, ASCII, or hidden branch guides.
+    fn guide_style(self, guides: TreeGuides): Tree<I> {
+        Tree { guides, ..self }
+    }
+
+    /// Customize the open and closed disclosure markers shown before branches.
+    fn branch_markers(self, open: str, closed: str): Tree<I> {
+        Tree { open_marker: open, closed_marker: closed, ..self }
+    }
+
+    fn block(self, panel: Block): Tree<I> {
+        Tree { panel: Option.Some(panel), ..self }
+    }
+}
+
+Tree<I> : StatefulWidgetRef<TreeState<I>> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut TreeState<I>) {
+        let inner = draw_block(&self.panel, area, buf)
+        buf.set_style(inner, self.theme.base)
+        let rows = state.rows(self.nodes)
+        let mut selected = index_of(&rows, &state.selected)
+        let mut replacement: Option<I> = Option.None
+        if selected.is_none() && !rows.is_empty() {
+            if let Option.Some(id) = state.selected {
+                let index = visible_ancestor(&rows, &id) orelse state.row.min(rows.len() - 1)
+                selected = Option.Some(index)
+                replacement = Option.Some(rows[index].node.id.clone())
+            }
+        }
+        if rows.is_empty() {
+            state.selected = Option.None
+        } else if replacement.is_some() {
+            state.selected = replacement
+        }
+        state.row = selected orelse 0
+        let measure = |_index: usize|: usize { 1 }
+        state.offset = visible_offset(selected, state.offset, rows.len(), measure, inner.height, 0)
+        let muted = self.theme.base.patch(self.theme.border)
+        for y in inner.y..inner.bottom() {
+            let index = state.offset + (y - inner.y)
+            if index >= rows.len() {
+                break
+            }
+            let row = &rows[index]
+            let mut style = self.theme.base
+            if selected == Option.Some(index) {
+                style = style.patch(self.theme.selection_for(self.focused))
+                buf.set_style(Rect.new(inner.x, y, inner.width, 1), style)
+            }
+            for depth in 0..row.depth.min(inner.width / 2 + 1) {
+                let guide = match self.guides {
+                    TreeGuides.None => "  ",
+                    TreeGuides.Unicode => if depth + 1 == row.depth {
+                        if row.last {
+                            "└─"
+                        } else {
+                            "├─"
+                        }
+                    } else if row.line_below(depth) {
+                        "│ "
+                    } else {
+                        "  "
+                    }
+                    TreeGuides.Ascii => if depth + 1 == row.depth {
+                        if row.last {
+                            "`-"
+                        } else {
+                            "|-"
+                        }
+                    } else if row.line_below(depth) {
+                        "| "
+                    } else {
+                        "  "
+                    }
+                }
+                let x = inner.x + depth * 2
+                buf.set_stringn(x, y, guide, inner.right().saturating_sub(x), muted)
+            }
+            let mut x = inner.x + row.depth * 2
+            if x >= inner.right() {
+                continue
+            }
+            let marker = if !row.node.is_branch() {
+                "  "
+            } else if state.is_expanded(&row.node.id) {
+                self.open_marker
+            } else {
+                self.closed_marker
+            }
+            x += buf.put(x, y, marker, inner.right() - x, style)
+            row.node.label.draw(Rect.new(x, y, inner.right() - x, 1), buf, style, Alignment.Left)
+        }
+    }
+}
+
+Tree<I> : StatefulWidget<TreeState<I>> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut TreeState<I>) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+priv use events.{Modifiers, Mouse}
+priv use interaction.key_script
+
+priv fn sample(): List<TreeNode<String>> {
+    let leaf = |name: str|: TreeNode<String> { TreeNode.leaf(name.to_string(), Line.raw(name)) }
+    let branch = |name: str, children: List<TreeNode<String>>|: TreeNode<String> {
+        TreeNode.branch(name.to_string(), Line.raw(name), children)
+    }
+    List.from([
+        branch("src", List.from([branch("ui", List.from([leaf("a.ct"), leaf("b.ct")])), leaf("main.ct")])),
+        TreeNode.unloaded(String.from("deps"), Line.raw("deps")),
+        leaf("README"),
+    ])
+}
+
+priv fn screen(nodes: &List<TreeNode<String>>, state: &mut TreeState<String>, columns: usize, rows: usize): String {
+    let area = Rect.new(0, 0, columns, rows)
+    let mut buf = Buffer.empty(area)
+    Tree.new(nodes.as_slice()).render_stateful(area, &mut buf, state)
+    buf.plain()
+}
+
+priv fn play(nodes: &List<TreeNode<String>>, state: &mut TreeState<String>, script: str): Outcome {
+    let mut last = Outcome.Ignored
+    for input in key_script(script).unwrap().iter() {
+        last = state.handle(nodes.as_slice(), &input, Rect.new(0, 0, 14, 7))
+    }
+    last
+}
+
+test "a tree draws guides and opens, enters and leaves branches" {
+    let nodes = sample()
+    let mut state = TreeState<String>.new()
+    assert_eq(play(&nodes, &mut state, "down right"), Outcome.Changed)?
+    assert_eq(play(&nodes, &mut state, "right right"), Outcome.Changed)?
+    assert_eq(
+        screen(&nodes, &mut state, 12, 7).as_str(),
+        "▾ src       \n├─▾ ui      \n│ ├─  a.ct  \n│ └─  b.ct  \n└─  main.ct \n▸ deps      \n  README    ",
+    )?
+    assert_eq(play(&nodes, &mut state, "right down left"), Outcome.Handled)?
+    assert_eq(state.selected, Option.Some(String.from("ui")))?
+    assert_eq(play(&nodes, &mut state, "enter"), Outcome.Submitted)?
+    assert_eq(play(&nodes, &mut state, "end space"), Outcome.Ignored)?
+}
+
+test "closing a branch selects it and removing a node selects its neighbor" {
+    let mut nodes = sample()
+    let mut state = TreeState<String>.new()
+    assert(state.reveal(nodes.as_slice(), &String.from("b.ct")))?
+    let _ = screen(&nodes, &mut state, 12, 3)
+    assert_eq(state.offset, 1)?
+    state.collapse(&String.from("src"))
+    let _ = screen(&nodes, &mut state, 12, 3)
+    assert_eq(state.selected, Option.Some(String.from("src")))?
+    let _ = play(&nodes, &mut state, "end")
+    let _ = screen(&nodes, &mut state, 12, 3)
+    let _ = nodes.pop()
+    let _ = screen(&nodes, &mut state, 12, 3)
+    assert_eq(state.selected, Option.Some(String.from("deps")))?
+    nodes.clear()
+    assert_eq(screen(&nodes, &mut state, 2, 1).as_str(), "  ")?
+    assert(state.selected.is_none())?
+    assert(!state.reveal(nodes.as_slice(), &String.from("src")))?
+}
+
+test "a lazy branch asks for its children once and keeps its state" {
+    let mut nodes = sample()
+    let mut state = TreeState<String>.new()
+    assert(state.unloaded(nodes.as_slice()).is_empty())?
+    state.expand(String.from("deps"))
+    assert_eq(state.unloaded(nodes.as_slice()), List.from([String.from("deps")]))?
+    let node = nodes[1].find(&String.from("deps")).unwrap()
+    node.load(List.from([TreeNode.leaf(String.from("json"), Line.raw("json"))]))
+    assert(state.unloaded(nodes.as_slice()).is_empty())?
+    assert_eq(screen(&nodes, &mut state, 10, 4).as_str(), "▸ src     \n▾ deps    \n└─  json  \n  README  ")?
+}
+
+test "a filter keeps the path to each match" {
+    let nodes = sample()
+    let hit = |node: &TreeNode<String>|: bool { node.id.as_str().starts_with("b") }
+    let kept = filter_tree(nodes.as_slice(), &hit)
+    let mut state = TreeState<String>.new()
+    state.expand_all(kept.as_slice())
+    assert_eq(screen(&kept, &mut state, 11, 3).as_str(), "▾ src      \n└─▾ ui     \n  └─  b.ct ")?
+}
+
+test "a click on the marker toggles and a click on the label selects" {
+    let nodes = sample()
+    let mut state = TreeState<String>.new()
+    let area = Rect.new(2, 1, 12, 4)
+    let click = |x: usize, y: usize|: Input {
+        Input.Mouse(Mouse { kind: MouseKind.Press(MouseButton.Left), x, y, modifiers: Modifiers.none() })
+    }
+    assert_eq(state.handle(nodes.as_slice(), &click(3, 1), area), Outcome.Changed)?
+    assert(state.is_expanded(&String.from("src")))?
+    assert_eq(state.handle(nodes.as_slice(), &click(8, 3), area), Outcome.Handled)?
+    assert_eq(state.selected, Option.Some(String.from("main.ct")))?
+    assert_eq(state.handle(nodes.as_slice(), &click(8, 3), area), Outcome.Submitted)?
+    assert_eq(state.handle(nodes.as_slice(), &click(1, 1), area), Outcome.Ignored)?
+}

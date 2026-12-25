@@ -1,0 +1,135 @@
+fn block(byte: u8, len: usize): List<u8> {
+    let mut out: List<u8> = .with_capacity(len)
+    out.resize(len, byte)
+    out
+}
+
+fn main() {
+    let a = env.args()
+    if a[1] == "blocks" {
+        // Each line is one physical write, however large: small writes collect in the 64 KiB buffer, and data at
+        // least that large goes out directly, after what is buffered (issue #2087).
+        print("head")
+        stdout().write_all(block(97, 65536).as_slice()).unwrap()
+        stdout().write_all(block(98, 100000).as_slice()).unwrap()
+        for _ in 0..3 {
+            stdout().write_all(block(99, 20000).as_slice()).unwrap()
+        }
+        print("tail")
+        stdout().flush().unwrap()
+        return
+    }
+    if a[1] == "order" {
+        // Around the buffer size, with the buffer empty and not, and with bytes that look like cut UTF-8.
+        for len in [65535 as usize, 65536, 65537, 131072, 200000] {
+            for byte in [120 as u8, 195, 255, 169] {
+                stdout().write_all(block(byte, len).as_slice()).unwrap()
+                print("|")
+                stdout().write_all(block(byte, len).as_slice()).unwrap()
+            }
+        }
+        return
+    }
+    if a[1] == "partial" {
+        // Linux: a direct write into a nonblocking pipe with 4 KiB free reports the accepted prefix.
+        let mut data = block(97, 4096)
+        data.append(block(98, 61440))
+        let count = stdout().write(data.as_slice()).unwrap()
+        assert(count == 4096)
+        eprintln("drain")
+        stdin().read_line().unwrap()
+        stdout().write_all(data.as_slice()[count..data.len()]).unwrap()
+        stdout().flush().unwrap()
+        return
+    }
+    if a[1] == "console-large" {
+        // A character cut where the buffer fills.
+        stdout().write_all(block(13, 65535).as_slice()).unwrap()
+        print("éΩ\r")
+        stdout().flush().unwrap()
+        // A character cut at the end of a direct write, completed by data that is itself large.
+        let mut first = block(13, 65535)
+        first.push(195)
+        stdout().write_all(first.as_slice()).unwrap()
+        let mut second = block(13, 65536)
+        second[0] = 169
+        stdout().write_all(second.as_slice()).unwrap()
+        print("ñΩ")
+        stdout().flush().unwrap()
+        eprint("ßñ")
+        return
+    }
+    if a[1] == "retry" || a[1] == "short" {
+        // Linux: a real nonblocking pipe with precisely 4 KiB free.
+        let mut text = String.new()
+        for _ in 0..4096 {
+            text.push_str("a")
+        }
+        for _ in 0..4096 {
+            text.push_str("b")
+        }
+        if a[1] == "retry" {
+            stdout().write_all(text.as_bytes()).unwrap()
+            assert(stdout().flush().unwrap_err().kind() == IoErrorKind.WouldBlock)
+            eprintln("drain")
+            stdin().read_line().unwrap()
+            stdout().flush().unwrap()
+        } else {
+            let count = stderr().write(text.as_bytes()).unwrap()
+            assert(count == 4096)
+            println("drain")
+            stdout().flush().unwrap()
+            stdin().read_line().unwrap()
+            stderr().write_all(text.as_bytes()[count..text.len()]).unwrap()
+        }
+        return
+    }
+    if a[1] == "console" {
+        let mut line = String.new()
+        for _ in 0..8191 {
+            line.push_str("\r")
+        }
+        line.push_str("éΩ")
+        print(line)
+        stdout().flush().unwrap()
+        let mut msg = String.new()
+        for _ in 0..1023 {
+            msg.push_str("\r")
+        }
+        msg.push_str("ßñ")
+        stderr().write(msg.as_bytes()).unwrap()
+        return
+    }
+    if a[1] == "raw" {
+        print("é日本🦀")
+        let bytes: List<u8> = [0 as u8, 255 as u8, 10 as u8].into_iter().collect<List<u8>>()
+        stdout().write_all(bytes.as_slice()).unwrap()
+        stdout().flush().unwrap()
+        eprint("Ω")
+        stderr().write_all(bytes.as_slice()).unwrap()
+        return
+    }
+    if a[1] == "flush" {
+        stdout().write("buffer".as_bytes()).unwrap()
+        let r = stdout().flush()
+        if r.unwrap_err().kind() != IoErrorKind.BrokenPipe {
+            process.exit(41)
+        }
+        print("ignore this error")
+    } else if a[1] == "full" {
+        let mut line = String.new()
+        for _ in 0..100000 {
+            line.push_str("x")
+        }
+        let r = stdout().write_all(line.as_bytes())
+        if r.unwrap_err().kind() != IoErrorKind.BrokenPipe {
+            process.exit(43)
+        }
+    } else {
+        let r = stderr().write("pipe".as_bytes())
+        if r.unwrap_err().kind() != IoErrorKind.BrokenPipe {
+            process.exit(42)
+        }
+        eprintln("ignore this error")
+    }
+}

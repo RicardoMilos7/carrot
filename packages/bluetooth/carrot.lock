@@ -11,14 +11,21 @@ dependencies = ["uuid"]
 name = "crypto"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b7c1413d967e92462379f252ae2cbcc82d673d297c2f9bb2cb9ca498368f0b1a"
-dependencies = []
+checksum = "sha256:db59eaaa2e25edcbc8768552944ea3997362f5fa12ed2ec06d63e692672fe7ef"
+dependencies = ["simd"]
 
 [[package]]
 name = "rand"
 version = "0.1.0"
 source = "official"
 checksum = "sha256:c59b9b7d0ed325d676700bf67a5b196ee78921f9c48154052db62e9f8a99257c"
+dependencies = []
+
+[[package]]
+name = "simd"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:b655e12a437864c57fa59d898205899e3fa734519bcd52c2cbf63bf854e22c66"
 dependencies = []
 
 [[package]]

@@ -1,0 +1,308 @@
+// Browsable Beet component gallery: themes, controls, tree, code, Markdown, pictures, motion, and command palette.
+use std.time.Duration
+
+use beet.{
+    App,
+    Badge,
+    BeetLogo,
+    Code,
+    CodeView,
+    Color,
+    ColorTransition,
+    CommandEntry,
+    CommandPalette,
+    CommandPaletteState,
+    Constraint,
+    Event,
+    Flow,
+    Frame,
+    Harness,
+    ImageProtocol,
+    Input,
+    KeyCode,
+    KeyValueList,
+    Layout,
+    Line,
+    MarkdownState,
+    MarkdownView,
+    Picture,
+    PictureFit,
+    PictureState,
+    PictureView,
+    Rect,
+    ScrollState,
+    Spinner,
+    StatusBar,
+    Tabs,
+    Theme,
+    Throbber,
+    Tree,
+    TreeGuides,
+    TreeNode,
+    TreeState,
+    run_app,
+}
+
+enum PaletteAction : Copy, Clone, Eq, Debug {
+    ThemeBeet,
+    ThemeDark,
+    ThemeLight,
+    ThemeNord,
+    ThemeHighContrast,
+    NextTab,
+    Quit,
+}
+
+struct Showcase {
+    tab: usize,
+    theme_name: String,
+    theme: Theme,
+    elapsed: Duration,
+    fade: ColorTransition,
+    nodes: List<TreeNode<String>>,
+    tree: TreeState<String>,
+    code: Code,
+    code_scroll: ScrollState,
+    doc: MarkdownState,
+    pic: Picture,
+    pic_state: PictureState,
+    palette: CommandPaletteState<PaletteAction>,
+}
+
+Showcase {
+    fn new(): Showcase {
+        let nodes = List<TreeNode<String>>.from([
+            TreeNode.branch(
+                String.from("beet"),
+                Line.raw("packages/beet"),
+                List<TreeNode<String>>.from([
+                    TreeNode.leaf(String.from("buffer"), Line.raw("src/buffer.ct")),
+                    TreeNode.leaf(String.from("layout"), Line.raw("src/layout.ct")),
+                    TreeNode.leaf(String.from("picture"), Line.raw("src/picture.ct")),
+                    TreeNode.leaf(String.from("app"), Line.raw("src/app.ct")),
+                ]),
+            ),
+            TreeNode.leaf(String.from("readme"), Line.raw("README.md")),
+        ])
+        let mut tree = TreeState<String>.new()
+        tree.expand(String.from("beet"))
+        tree.selected = Option.Some(String.from("buffer"))
+        let code = Code.new(
+            r#"use beet.{App, Flow, Frame, Theme, run_app}
+
+fn main() {
+    // Fast, immediate-mode terminal UI
+    let theme = Theme.beet()
+}
+"#,
+            "ct",
+        )
+        let doc = MarkdownState.new(
+            "# Beet Showcase\n\n- **Zero-alloc cells** with fast ANSI diffs\n- Kitty, Sixel, iTerm2, Braille & half-block images\n- Deterministic `Harness` replay & diagnostics\n",
+        )
+        let pic = Picture.from_fn(8, 8, |x: usize, y: usize|: (u8, u8, u8) {
+            if y < 2 {
+                (98, 204, 140)
+            } else {
+                ((180 + x * 8) as u8, 48, 108)
+            }
+        })
+        let commands = List<CommandEntry<PaletteAction>>.from([
+            CommandEntry.new("Use Beet theme", PaletteAction.ThemeBeet, category: "Theme"),
+            CommandEntry.new("Use Dark theme", PaletteAction.ThemeDark, category: "Theme"),
+            CommandEntry.new("Use Light theme", PaletteAction.ThemeLight, category: "Theme"),
+            CommandEntry.new("Use Nord theme", PaletteAction.ThemeNord, category: "Theme"),
+            CommandEntry.new("Use High Contrast", PaletteAction.ThemeHighContrast, category: "Theme"),
+            CommandEntry.new("Next tab", PaletteAction.NextTab, category: "View", shortcut: "Tab"),
+            CommandEntry.new("Quit gallery", PaletteAction.Quit, category: "App", shortcut: "q"),
+        ])
+        Showcase {
+            tab: 0,
+            theme_name: String.from("Beet"),
+            theme: Theme.beet(),
+            elapsed: Duration.from_millis(240),
+            fade: ColorTransition.new(Color.Rgb(220, 68, 118), Color.Rgb(98, 204, 140), Duration.from_secs(2)),
+            nodes,
+            tree,
+            code,
+            code_scroll: ScrollState.new(),
+            doc,
+            pic,
+            pic_state: PictureState.new(),
+            palette: CommandPaletteState.new(commands),
+        }
+    }
+
+    fn apply_action(&mut self, action: PaletteAction): Flow {
+        match action {
+            PaletteAction.ThemeBeet => {
+                self.theme = Theme.beet()
+                self.theme_name = String.from("Beet")
+            }
+            PaletteAction.ThemeDark => {
+                self.theme = Theme.dark()
+                self.theme_name = String.from("Dark")
+            }
+            PaletteAction.ThemeLight => {
+                self.theme = Theme.light()
+                self.theme_name = String.from("Light")
+            }
+            PaletteAction.ThemeNord => {
+                self.theme = Theme.nord()
+                self.theme_name = String.from("Nord")
+            }
+            PaletteAction.ThemeHighContrast => {
+                self.theme = Theme.high_contrast()
+                self.theme_name = String.from("High Contrast")
+            }
+            PaletteAction.NextTab => { self.tab = (self.tab + 1) % 3 }
+            PaletteAction.Quit => return Flow.Quit,
+        }
+        self.doc.set_theme(self.theme)
+        Flow.Draw
+    }
+}
+
+Showcase : App {
+    type Message = ()
+
+    fn update(&mut self, event: Event<()>): Flow {
+        match event {
+            Event.Tick => {
+                self.elapsed = self.elapsed + Duration.from_millis(80)
+                let _ = self.fade.advance(Duration.from_millis(80))
+                Flow.Draw
+            }
+            Event.Input(input) => {
+                if self.palette.is_open() {
+                    let (outcome, chosen) = self.palette.handle(&input)
+                    if let Option.Some(action) = chosen {
+                        return self.apply_action(action)
+                    }
+                    return if outcome.is_used() { Flow.Draw } else { Flow.Wait }
+                }
+                if let Option.Some(key) = input.key() {
+                    if key.code == KeyCode.Char('q') || key.code == KeyCode.Escape {
+                        return Flow.Quit
+                    }
+                    if key.code == KeyCode.Char('p') && key.modifiers.control {
+                        self.palette.open()
+                        return Flow.Draw
+                    }
+                    if key.code == KeyCode.Tab {
+                        self.tab = (self.tab + 1) % 3
+                        return Flow.Draw
+                    }
+                    if key.code == KeyCode.Char('t') {
+                        let next_theme = if self.theme_name.as_str() == "Beet" {
+                            PaletteAction.ThemeNord
+                        } else {
+                            PaletteAction.ThemeBeet
+                        }
+                        return self.apply_action(next_theme)
+                    }
+                }
+                if self.tab == 0 {
+                    let area = Rect.new(1, 4, 30, 10)
+                    if self.tree.handle(self.nodes.as_slice(), &input, area).is_used() {
+                        return Flow.Draw
+                    }
+                }
+                Flow.Wait
+            }
+            _ => Flow.Wait,
+        }
+    }
+
+    fn view(&mut self, frame: &mut Frame) {
+        let full = frame.area()
+        let rows = Layout.vertical([Constraint.Length(3), Constraint.Fill(1), Constraint.Length(1)]).split(full)
+        let tabs = Tabs
+            .new(List<Line>.from([Line.raw("Overview"), Line.raw("Documents"), Line.raw("Images & Motion")]))
+            .select(self.tab)
+            .style(self.theme.base)
+            .highlight_style(self.theme.accent)
+            .block(self.theme.panel("Beet Gallery", focused: true))
+        frame.render_widget(tabs, rows[0])
+
+        let cols = Layout.horizontal([Constraint.Percentage(45), Constraint.Fill(1)]).split(rows[1])
+        if self.tab == 0 {
+            frame.render_stateful_widget(
+                Tree
+                    .new(self.nodes.as_slice())
+                    .theme(self.theme)
+                    .guide_style(TreeGuides.Unicode)
+                    .block(self.theme.panel("Workspace", focused: true)),
+                cols[0],
+                &mut self.tree,
+            )
+            let right = Layout.vertical([Constraint.Length(4), Constraint.Fill(1)]).split(cols[1])
+            frame.render_widget(BeetLogo.new(), right[0])
+            let stats = List<(String, String)>.from([
+                (String.from("Theme"), self.theme_name.clone()),
+                (String.from("Nodes"), format("{}", self.tree.visible_count(self.nodes.as_slice()))),
+                (String.from("Keys"), String.from("Tab / Ctrl+P / t / q")),
+            ])
+            frame.render_widget(
+                KeyValueList.new(stats).theme(self.theme).block(self.theme.panel("Inspector")),
+                right[1],
+            )
+        } else if self.tab == 1 {
+            frame.render_stateful_widget(
+                MarkdownView.new().block(self.theme.panel("Guide", focused: true)),
+                cols[0],
+                &mut self.doc,
+            )
+            frame.render_stateful_widget(
+                CodeView.new(&self.code).line_numbers().theme(self.theme).block(self.theme.panel("Source")),
+                cols[1],
+                &mut self.code_scroll,
+            )
+        } else {
+            let pic_block = self.theme.panel("Braille & Half-Block Picture", focused: true)
+            let pic_inner = pic_block.inner(cols[0])
+            frame.render_widget(pic_block, cols[0])
+            frame.render_stateful_widget(
+                PictureView.new(&self.pic).fit(PictureFit.Contain).protocol(ImageProtocol.Braille),
+                pic_inner,
+                &mut self.pic_state,
+            )
+            let motion_block = self.theme.panel("Motion & Badges")
+            let inner = motion_block.inner(cols[1])
+            frame.render_widget(motion_block, cols[1])
+            if inner.height >= 3 {
+                frame.render_widget(
+                    Spinner.new(self.elapsed).label("Rendering 60 FPS").style(self.theme.accent),
+                    Rect.new(inner.x, inner.y, inner.width, 1),
+                )
+                frame.render_widget(
+                    Throbber.new(self.elapsed).bar_style(self.theme.base.fg(self.fade.color())),
+                    Rect.new(inner.x, inner.y + 1, inner.width, 1),
+                )
+                frame.render_widget(Badge.success("READY", &self.theme), Rect.new(inner.x, inner.y + 2, 10, 1))
+            }
+        }
+
+        frame.render_widget(
+            StatusBar
+                .new()
+                .style(self.theme.inactive_selection)
+                .left(Line.raw(format(" BEET  Theme: {self.theme_name}")))
+                .right(Line.raw("Ctrl+P Commands  Tab View  q Quit ")),
+            rows[2],
+        )
+        frame.render_stateful_widget(
+            CommandPalette<PaletteAction>.new().theme(self.theme),
+            full,
+            &mut self.palette,
+        )
+    }
+}
+
+fn main() {
+    let mut app = Showcase.new()
+    if run_app(&mut app, Option.Some(Duration.from_millis(80))).is_err() {
+        let harness = Harness.new(Showcase.new(), 76, 16)
+        println(harness.screen())
+    }
+}

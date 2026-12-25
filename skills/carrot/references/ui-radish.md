@@ -2,7 +2,7 @@
 
 Radish builds desktop, browser, and native Android and iOS interfaces from one
 Carrot program. The import is `use radish`; it never goes in `carrot.toml`. For
-a **terminal** interface use the `tui` package, or `console` for colors, progress
+a **terminal** interface use the `beet` package, or `console` for colors, progress
 bars, prompts, and tables.
 
 Docs: [Radish handbook](https://ricardomilos7.github.io/carrot/radish/docs/)

@@ -40,7 +40,7 @@ use checks44.check_bindgen
 use checks45.{check_lockfiles, check_packages}
 use checks46.check_features
 use checks47.check_watch
-use checks48.check_tui
+use checks48.check_beet
 use checks49.check_watch_pkg
 use checks5.check_tests
 use checks50.check_rust_interop
@@ -434,8 +434,8 @@ fn dispatch(name: str, args: &List<String>): i32 {
     if name == "check_watch" {
         return check_watch(args)
     }
-    if name == "check_tui" {
-        return check_tui(args)
+    if name == "check_beet" || name == "check_tui" {
+        return check_beet(args)
     }
     if name == "check_watch_pkg" {
         return check_watch_pkg(args)

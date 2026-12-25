@@ -1,8 +1,11 @@
 use anyerror.Error
+use encoding.from_utf16_lossy
 use fmt.{Debug, Display, Formatter}
 use fs.{create_dir, read_dir, remove_dir, remove_dir_all}
 use reactor.offload
 use rw.{BufRead, Read, Write}
+use target.{Os, os}
+use text.trim
 
 /// The portable kind of an I/O failure (`spec/errors.md`, ERR11): what went wrong, without the platform's own
 /// error code. An operating system code the compiler does not classify is `Other`; the code is still available
@@ -88,6 +91,7 @@ error enum IoError : Clone, Eq, Debug {
     Write { path: String, kind: IoErrorKind, os_code: Option<i32> } "cannot write {path}: {kind}",
     Run { command: String, kind: IoErrorKind, os_code: Option<i32> } "cannot run {command}: {kind}",
     Net { op: String, addr: String, kind: IoErrorKind, os_code: Option<i32> } "cannot {op} {addr}: {kind}",
+    Os { message: String, kind: IoErrorKind, os_code: Option<i32> } "{message}",
     UnexpectedEof "unexpected end of input",
     WriteZero "the writer accepted no bytes",
     InvalidData "the bytes are not valid text",
@@ -110,6 +114,7 @@ IoError {
             IoError.Write { path: _, kind, os_code: _ } => kind,
             IoError.Run { command: _, kind, os_code: _ } => kind,
             IoError.Net { op: _, addr: _, kind, os_code: _ } => kind,
+            IoError.Os { message: _, kind, os_code: _ } => kind,
             IoError.UnexpectedEof => IoErrorKind.UnexpectedEof,
             IoError.InvalidData => IoErrorKind.InvalidData,
             IoError.WriteZero => IoErrorKind.Other,
@@ -133,6 +138,7 @@ IoError {
             IoError.Write { path: _, kind: _, os_code } => os_code,
             IoError.Run { command: _, kind: _, os_code } => os_code,
             IoError.Net { op: _, addr: _, kind: _, os_code } => os_code,
+            IoError.Os { message: _, kind: _, os_code } => os_code,
             IoError.UnexpectedEof
                 | IoError.WriteZero
                 | IoError.InvalidData
@@ -140,6 +146,128 @@ IoError {
                 | IoError.InvalidInput => Option.None,
         }
     }
+}
+
+c {
+    /// Windows: the calling thread's last error code.
+    priv fn GetLastError(): u32
+    /// Windows: writes the text of a system message to `buffer`. Returns the units written, or 0.
+    priv fn FormatMessageW(
+        flags: u32,
+        source: CPtr<()>,
+        id: u32,
+        language: u32,
+        buffer: CPtr<u16>,
+        size: u32,
+        args: CPtr<()>,
+    ): u32
+    /// Unix: writes the text of an `errno` value to `buffer`. Returns 0, or an error number. The C libraries of Linux
+    /// give this POSIX form the first name, because `strerror_r` is another function in glibc.
+    priv fn __xpg_strerror_r(code: i32, buffer: CPtr<u8>, size: usize): i32
+    priv fn strerror_r(code: i32, buffer: CPtr<u8>, size: usize): i32
+    /// The calling thread's `errno`, under the name each C library gives it.
+    priv fn __errno_location(): CPtr<i32>
+    priv fn __errno(): CPtr<i32>
+    priv fn __error(): CPtr<i32>
+}
+
+/// The operating system's own text for an error code (`IoError.os_code`): `FormatMessageW` on Windows, in the user's
+/// language, and `strerror_r` on Unix. A code the system does not know, and every code in a browser, gives
+/// `unknown error <code>`.
+///
+/// ```
+/// let failure = fs.read("no-such-file").unwrap_err()
+/// let code = failure.os_code().unwrap()
+/// assert(io.os_message(code).len() > 0)
+/// ```
+fn os_message(code: i32): String {
+    let text = if os == Os.Windows {
+        windows_message(code)
+    } else if os == Os.Browser {
+        String.new()
+    } else {
+        unix_message(code)
+    }
+    if text.len() == 0 {
+        return format("unknown error {code}")
+    }
+    text
+}
+
+priv fn windows_message(code: i32): String {
+    let mut units: [u16; 2048] = [0; 2048]
+    // FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS: a `%1` in a message has no argument here.
+    let count = unsafe {
+        FormatMessageW(0x1200, CPtr.null(), code as u32, 0, (&mut units[0]) as CPtr<u16>, 2048, CPtr.null())
+    }
+    from_utf16_lossy(units[0..count as usize]).trim().to_string()
+}
+
+priv fn unix_message(code: i32): String {
+    let mut bytes: [u8; 1024] = [0; 1024]
+    let buffer = unsafe { (&mut bytes[0]) as CPtr<u8> }
+    let status = if os == Os.Linux {
+        unsafe { __xpg_strerror_r(code, buffer, 1024) }
+    } else {
+        unsafe { strerror_r(code, buffer, 1024) }
+    }
+    if status != 0 {
+        return String.new()
+    }
+    let mut end: usize = 0
+    while end < 1024 && bytes[end] != 0 {
+        end = end + 1
+    }
+    String.from_utf8_lossy(bytes[0..end])
+}
+
+/// The error the last C call of this thread left: `GetLastError` on Windows and `errno` elsewhere. Call it right after
+/// the C function reports a failure, before anything else can replace the code. It prints the system's text and the
+/// code, such as `No such file or directory (os error 2)`.
+///
+/// ```
+/// c {
+///     fn remove(path: CPtr<CChar>): i32
+/// }
+/// let path = CString.from("no-such-file")
+/// if unsafe { remove(path.as_ptr()) } != 0 {
+///     let failure = io.last_os_error()
+///     assert_eq(failure.kind(), IoErrorKind.NotFound)
+/// }
+/// ```
+fn last_os_error(): IoError {
+    let code = if os == Os.Windows {
+        unsafe { GetLastError() as i32 }
+    } else if os == Os.Browser {
+        0
+    } else if os == Os.MacOs || os == Os.Ios {
+        unsafe { *__error() }
+    } else if os == Os.Android {
+        unsafe { *__errno() }
+    } else {
+        unsafe { *__errno_location() }
+    }
+    os_error(code)
+}
+
+priv fn os_error(code: i32): IoError {
+    IoError.Os {
+        message: format("{os_message(code)} (os error {code})"),
+        kind: __io_kind(code),
+        os_code: Option.Some(code),
+    }
+}
+
+test "an error code has the system's text" {
+    let text = os_message(2)
+    assert(text.len() > 0 && text.trim() == text)?
+    assert(!text.starts_with("unknown error"))?
+    let failure = os_error(2)
+    assert_eq(failure.kind(), IoErrorKind.NotFound)?
+    assert_eq(failure.os_code(), Option.Some(2))?
+    assert_eq(format("{failure}"), format("{text} (os error 2)"))?
+    // No system has this code. Some C libraries spell the unknown code themselves.
+    assert(os_message(987654321).len() > 0)?
 }
 
 // Files. The bytes come from the compiler's file primitives; the signatures and the error type are Carrot.
@@ -251,19 +379,30 @@ Stdout {
     }
 }
 
+// A checked handle reports the failure of its own physical writes, unlike the best-effort print APIs.
+priv fn output_error(path: str, code: i32): IoError {
+    IoError.Write { path: path.to_string(), kind: __io_kind(code), os_code: Option.Some(code) }
+}
+
 Stdout : Write {
-    /// Appends `data` to the standard-output buffer, which `print` and `println` share, so the bytes stay in the
-    /// order the program wrote them. They reach the operating system when the buffer fills (or, on a terminal,
-    /// after a line), at `flush`, or at a flush point of `print`. All of `data` is taken, and a write error is
-    /// ignored, as `print` ignores one.
+    /// Appends bytes to the 64 KiB buffer shared with `print` and `println`. Data at least that large is written
+    /// directly, after what is buffered. A full buffer or a direct write can fail during the call;
+    /// otherwise `flush` reports a deferred error such as a closed pipe. A Windows console accepts UTF-8;
+    /// redirected files and pipes receive the exact bytes on every platform.
     fn write(&mut self, data: [u8]): Result<usize, IoError> {
-        __stdout_write_bytes(data)
-        Result.Ok(data.len())
+        let count = __stdout_write_bytes(data)
+        if count < 0 {
+            return Result.Err(output_error("<stdout>", (-count) as i32))
+        }
+        Result.Ok(count as usize)
     }
 
-    /// Writes everything the buffer holds now, including what `print` and `println` wrote.
+    /// Writes all buffered bytes now, including what `print` and `println` wrote, and reports any OS error.
     fn flush(&mut self): Result<(), IoError> {
-        __stdout_flush()
+        let code = __stdout_flush()
+        if code != 0 {
+            return Result.Err(output_error("<stdout>", code))
+        }
         Result.Ok(())
     }
 }
@@ -281,10 +420,13 @@ Stderr {
 
 Stderr : Write {
     /// Writes `data` unbuffered: the bytes reach the operating system during the call and appear before a later
-    /// panic message. All of `data` is taken, and a write error is ignored.
+    /// panic message. Returns the OS error on failure. As for stdout, a Windows console takes UTF-8.
     fn write(&mut self, data: [u8]): Result<usize, IoError> {
-        __stderr_write_bytes(data)
-        Result.Ok(data.len())
+        let count = __stderr_write_bytes(data)
+        if count < 0 {
+            return Result.Err(output_error("<stderr>", (-count) as i32))
+        }
+        Result.Ok(count as usize)
     }
 
     /// Does nothing, because standard error is not buffered.

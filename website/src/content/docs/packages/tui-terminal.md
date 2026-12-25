@@ -17,7 +17,7 @@ restores the console before printing the diagnostic. This example deliberately
 panics so you can check that the message appears on the main screen.
 
 ```carrot
-use tui.Session
+use beet.Session
 
 fn main(): Result<()> {
     let session = Session.open()?
@@ -58,9 +58,9 @@ and bracketed paste. Windows console hosts can supply clipboard text as
 individual key records. A paste event requires the input protocol to supply
 paste boundaries.
 
-Run the [events example](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/events.ct)
+Run the [events example](https://github.com/RicardoMilos7/carrot/blob/main/packages/beet/examples/events.ct)
 from the repository in a terminal.
 
 ```sh
-carrot run packages/tui/examples/events.ct
+carrot run packages/beet/examples/events.ct
 ```

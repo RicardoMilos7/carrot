@@ -1,0 +1,91 @@
+//@ run
+//> timers ok
+//> replay ok
+//> diagnostics ok
+
+use std.time.Duration
+
+use beet.{App, CancelToken, Event, EventSender, Flow, Focus, Frame, Harness, HitMap, Rect, Style, TaskScope, Timers}
+
+struct Demo {
+    ticks: usize,
+    value: i32,
+    scope: TaskScope<i32>,
+}
+
+Demo {
+    fn new(): Demo {
+        Demo { ticks: 0, value: 0, scope: TaskScope<i32>.unbound() }
+    }
+}
+
+Demo : App {
+    type Message = i32
+
+    fn start(&mut self, sender: EventSender<i32>) {
+        self.scope.bind(sender)
+    }
+
+    fn update(&mut self, event: Event<i32>): Flow {
+        match event {
+            Event.Tick => {
+                self.ticks += 1
+                Flow.Draw
+            }
+            Event.Message(n) => {
+                self.value += n
+                Flow.Draw
+            }
+            _ => Flow.Wait,
+        }
+    }
+
+    fn view(&mut self, frame: &mut Frame) {
+        frame.buffer.set_string(0, 0, format("t={} v={}", self.ticks, self.value), Style.new())
+    }
+
+    fn shutdown(&mut self) {
+        self.scope.shutdown()
+    }
+}
+
+fn main() {
+    let mut timers = Timers<i32>.new()
+    let id = timers.every(Duration.from_millis(40), 1)
+    let _ = timers.after(Duration.from_millis(60), 2)
+    let fired = timers.advance(Duration.from_millis(100))
+    assert_eq(fired.len(), 3)
+    assert_eq(fired[0], 1)
+    assert_eq(fired[1], 2)
+    assert_eq(fired[2], 1)
+    assert(timers.cancel(id))
+    println("timers ok")
+
+    let mut a = Harness.new(Demo.new(), 16, 2).with_tick_interval(Duration.from_millis(50))
+    let mut b = Harness.new(Demo.new(), 16, 2).with_tick_interval(Duration.from_millis(50))
+    for h in [&mut a, &mut b] {
+        let _ = h.app.scope.spawn_latest("calc", |tok: CancelToken|: Option<i32> {
+            if tok.is_cancelled() {
+                Option.None
+            } else {
+                Option.Some(9)
+            }
+        })
+        assert(h.wait_message(Duration.from_secs(5)))
+        h.app.scope.join_all()
+        h.advance(Duration.from_millis(120))
+    }
+    assert_eq(a.screen(), b.screen())
+    assert_eq(a.screen().as_str(), "t=2 v=9")
+    println("replay ok")
+
+    a.assert_screen("t=2 v=9").unwrap()
+    assert(a.assert_screen("t=0 v=0").is_err())
+    let focus = Focus.new(List<i32>.from([10, 20]))
+    let mut hits = HitMap<i32>.new()
+    hits.add(Rect.new(0, 0, 16, 1), 10)
+    let report = a.diagnostic_with(&focus, &hits)
+    assert(report.contains("scope_depth=1"))
+    assert(report.contains("hit regions (1)"))
+    println("diagnostics ok")
+}

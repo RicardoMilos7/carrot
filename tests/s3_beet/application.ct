@@ -1,0 +1,103 @@
+//@ run
+//> Count 0
+//> [  Add  ]
+//> 3 4
+//> 3 true 43
+//> Count
+//> false 43
+//> true
+
+use std.task.spawn
+use std.time.Duration
+
+use beet.{App, Button, Event, EventSender, Flow, Frame, Harness, HitMap, KeyMap, Rect, Style, Theme, run_app}
+
+enum Action : Copy, Eq {
+    Add,
+    Load,
+    Quit,
+}
+
+struct Counter {
+    count: i32,
+    keys: KeyMap<Action>,
+    buttons: HitMap<Action>,
+    sender: Option<EventSender<i32>>,
+}
+
+Counter {
+    fn new(): Counter {
+        let keys = KeyMap<Action>
+            .new()
+            .bind("+", Action.Add, "add")
+            .bind("ctrl+l", Action.Load, "load")
+            .bind("esc", Action.Quit, "quit")
+        Counter { count: 0, keys, buttons: HitMap<Action>.new(), sender: Option.None }
+    }
+}
+
+Counter : App {
+    type Message = i32
+
+    fn start(&mut self, sender: EventSender<i32>) {
+        self.sender = Option.Some(sender)
+    }
+
+    fn update(&mut self, event: Event<i32>): Flow {
+        let mut action = Option<Action>.None
+        match event {
+            Event.Message(value) => {
+                self.count += value
+                return Flow.Draw
+            }
+            Event.Input(input) => {
+                action = self.keys.action(&input)
+                if let Option.Some(mouse) = input.mouse() {
+                    if mouse.is_press() {
+                        action = self.buttons.route(mouse)
+                    }
+                }
+            }
+            _ => {}
+        }
+        match action {
+            Option.Some(Action.Quit) => Flow.Quit,
+            Option.Some(Action.Add) => {
+                self.count += 1
+                Flow.Draw
+            }
+            Option.Some(Action.Load) => {
+                if let Option.Some(sender) = self.sender.clone() {
+                    let _ = spawn(|| {
+                        let _ = sender.send(40)
+                    })
+                }
+                Flow.Wait
+            }
+            Option.None => Flow.Wait,
+        }
+    }
+
+    fn view(&mut self, frame: &mut Frame) {
+        frame.buffer.set_string(0, 0, format("Count {self.count}"), Style.new())
+        let place = Rect.new(0, 1, 9, 1)
+        self.buttons.clear()
+        self.buttons.add(place, Action.Add)
+        frame.render_widget(Button.new("Add").theme(Theme.monochrome()), place)
+    }
+}
+
+fn main() {
+    let mut harness = Harness.new(Counter.new(), 12, 2)
+    println(harness.screen())
+    harness.press("+ x +")
+    harness.click_text("Add")
+    println("{harness.app.count} {harness.frames()}")
+    harness.press("ctrl+l")
+    println("{harness.app.count} {harness.wait_message(Duration.from_secs(30))} {harness.app.count}")
+    harness.resize(5, 1)
+    println(harness.screen())
+    harness.press("esc +")
+    println("{harness.is_running()} {harness.app.count}")
+    println("{run_app(&mut harness.app).is_err()}")
+}
