@@ -358,6 +358,15 @@ WindowInput {
 
     /// Convert one window event. Text and IME commits are not synthesized
     /// from character keys: the OS owns composition and keyboard layouts.
+    /// A window leave has no coordinates; it clears hover without moving a captured drag.
+    ///
+    /// ```
+    /// use radish.{DesktopAction, Input, WindowInput}
+    /// use window.WindowEvent
+    /// let mut input = WindowInput.new()
+    /// if let Option.Some(DesktopAction.Input(Input.Leave)) = input.translate(&WindowEvent.CursorLeft) {
+    /// } else { panic("expected a leave without pointer motion") }
+    /// ```
     fn translate(&mut self, event: &WindowEvent): Option<DesktopAction> {
         match *event {
             WindowEvent.CursorMoved { position } => {
@@ -365,7 +374,7 @@ WindowInput {
                 self.y = (position.y as f64) / self.scale
                 Option.Some(DesktopAction.Input(Input.Move(self.x, self.y)))
             }
-            WindowEvent.CursorLeft => Option.Some(DesktopAction.Input(Input.Move(-1.0, -1.0))),
+            WindowEvent.CursorLeft => Option.Some(DesktopAction.Input(Input.Leave)),
             WindowEvent.MouseInput { button, state, modifiers } => {
                 let pressed = match button {
                     MouseButton.Left => PointerButton.Primary,
@@ -772,7 +781,7 @@ priv fn decode(tag: u32, data: [f64; 8]): Option<DesktopAction> {
         // Metal view changes, minimizing, maximizing and restoring all
         // invalidate the drawable size, even without a window resize.
         0x206 | 0x207 | 0x208 | 0x209 | 0x20a | 0x20b | 0x214 => DesktopAction.Resize,
-        0x20d => DesktopAction.Input(Input.Move(-1.0, -1.0)),
+        0x20d => DesktopAction.Input(Input.Leave),
         0x20e | 0x20f => DesktopAction.Focused(tag == 0x20e),
         0x210 => DesktopAction.Close,
         0x20007 | 0x20008 => {
@@ -1002,6 +1011,26 @@ test "native input keeps fractional coordinates and scroll sign at high DPI" {
     }
     // A held command letter does not repeat: 65 is Win32's A, 2 is Control.
     assert(decode(0x20007, [5.0, 1.0, 65.0, 30.0, 2.0, 1.0, 0.0, 0.0]).is_none())?
+}
+
+test "desktop cursor leave carries no coordinates in either input path" {
+    let mut adapter = WindowInput.new(2.0)
+    let moved = WindowEvent.CursorMoved { position: PhysicalPosition.new(-2, -2) }
+    // A real move to (-1, -1) must not be mistaken for leaving the window.
+    for action in [
+        adapter.translate(&moved),
+        decode(0x400, [0.0, -2.0, -2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+    ] {
+        let Option.Some(DesktopAction.Input(Input.Move(x, y))) = action else {
+            panic("expected a move")
+        }
+        assert_eq((x, y), (-1.0, -1.0))?
+    }
+    for action in [adapter.translate(&WindowEvent.CursorLeft), decode(0x20d, [0.0; 8])] {
+        let Option.Some(DesktopAction.Input(Input.Leave)) = action else {
+            panic("expected a leave without a move")
+        }
+    }
 }
 
 test "window input tracks pointer position and composition per window" {
