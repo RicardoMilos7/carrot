@@ -82,7 +82,7 @@ fn video_is_there(path: str): bool {
 ```
 
 `ReaderOptions` sets a size, filters, the stream, and where to decode. To show a video in a
-[Radish](../radish/README.md) app, hand each picture to its `VideoSurface` with `(picture.seconds * 1000.0) as u64`,
+[Radish](https://github.com/RicardoMilos7/carrot/blob/main/packages/radish/README.md) app, hand each picture to its `VideoSurface` with `(picture.seconds * 1000.0) as u64`,
 in a size of at most 4 MiB.
 
 ### Write pictures and sound
@@ -182,7 +182,7 @@ On a 16-thread desktop with a Radeon RX 7800 XT and FFmpeg 9.1:
 
 ## Examples
 
-- [`examples/convert`](examples/convert) converts a file and shows the progress.
-- [`examples/contact_sheet`](examples/contact_sheet) makes one image of a video's moments.
+- [`examples/convert`](https://github.com/RicardoMilos7/carrot/tree/main/packages/video/examples/convert) converts a file and shows the progress.
+- [`examples/contact_sheet`](https://github.com/RicardoMilos7/carrot/tree/main/packages/video/examples/contact_sheet) makes one image of a video's moments.
 
-The rules are in [`spec/video.md`](../../spec/video.md).
+The rules are in [`spec/video.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/video.md).

@@ -154,8 +154,8 @@ fn main() {
 
 By default (`Accelerator.Auto`) the package finds the GPU by itself, uses it for work that gains from it, and falls back
 to the CPU. `images.set_accelerator(Accelerator.Cpu)` or `Gpu` decides for the process, `CARROT_ACCELERATOR=cpu` or `gpu`
-from outside it, and `Pipeline.on(...)` for one pipeline. The GPU needs the wgpu library of the [`gpu`](../gpu/README.md)
-package at run time; nothing links to it. The rules are in [`spec/images.md`](../../spec/images.md).
+from outside it, and `Pipeline.on(...)` for one pipeline. The GPU needs the wgpu library of the [`gpu`](https://github.com/RicardoMilos7/carrot/blob/main/packages/gpu/README.md)
+package at run time; nothing links to it. The rules are in [`spec/images.md`](https://github.com/RicardoMilos7/carrot/blob/main/spec/images.md).
 
 On a 16-thread desktop with a Radeon RX 7800 XT, for a 3840x2160 image, in milliseconds:
 

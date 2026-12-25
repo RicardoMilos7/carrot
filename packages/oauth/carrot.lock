@@ -20,7 +20,7 @@ dependencies = ["simd"]
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:98460cd14c5a76b83f1e3f5d3b312887c174f639ae52283eb3961604e251ddf7"
+checksum = "sha256:0e905ed7715de19f2a8e28ada25fd65ea037b9a8ee6cd8f750a0149b8a307ec4"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
