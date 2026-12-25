@@ -628,11 +628,15 @@ impl<'p> Interp<'p, '_> {
             return Err(impure(what, span));
         }
         if self.out == Output::Swallow {
-            return Ok(Value::Int(0));
+            return Ok(Value::Int(self.peek(e, |v| v.elems().len() as i128)?));
         }
         let bytes =
             self.peek(e, |v| v.elems().iter().map(|x| u8::try_from(x.int()).unwrap_or(0)).collect::<Vec<u8>>())?;
-        Ok(stream_status(write_stream(&bytes, false, err)))
+        let result = if err { std::io::stderr().write(&bytes) } else { std::io::stdout().write(&bytes) };
+        Ok(match result {
+            Ok(n) => Value::Int(n as i128),
+            Err(error) => Value::Int(-stream_status(Err(error)).int()),
+        })
     }
 
     pub(crate) fn builtin(&mut self, b: Builtin, args: &'p [Expr], ty: &Ty, span: Span) -> R<Value> {

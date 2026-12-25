@@ -50,6 +50,33 @@ def windows_console(exe):
         assert cp() == 437, "a writer changed the console-wide output code page"
 
 
+def check_short_write(exe, mode):
+    """Linux pipes guarantee PIPE_BUF=4096. Coordinate the retry, don't race a drain."""
+    import fcntl
+    import select
+
+    r, w = os.pipe()
+    with os.fdopen(r, "rb", buffering=0) as reader, os.fdopen(w, "wb", buffering=0) as writer:
+        os.set_blocking(w, False)
+        os.set_blocking(r, False)
+        capacity = fcntl.fcntl(w, fcntl.F_GETPIPE_SZ)
+        filler = b"." * (capacity - 4096)
+        assert writer.write(filler) == len(filler)
+        streams = ({"stdout": writer, "stderr": subprocess.PIPE} if mode == "retry"
+                   else {"stderr": writer, "stdout": subprocess.PIPE})
+        with subprocess.Popen([exe, mode], stdin=subprocess.PIPE, **streams) as proc:
+            try:
+                control = proc.stderr if mode == "retry" else proc.stdout
+                assert select.select([control], [], [], 30)[0] and control.readline() == b"drain\n"
+                assert reader.read(capacity) == filler + b"a" * 4096
+                proc.stdin.write(b"drained\n")
+                proc.stdin.flush()
+                assert proc.wait(timeout=30) == 0
+                assert reader.read(4096) == b"b" * 4096
+            finally:
+                proc.kill()
+
+
 def exercise(exe):
     # NUL/FF prove there was no lossy text decoding; LF proves no CRT CRLF translation.
     suffix = b"\x00\xff\n"
@@ -70,9 +97,12 @@ def exercise(exe):
         os.close(r)
         with os.fdopen(w, "wb", buffering=0) as writer:
             subprocess.run([exe, mode], **{stream: writer}, restore_signals=True, timeout=30, check=True)
+    if sys.platform.startswith("linux"):
+        check_short_write(exe, "retry")
+        check_short_write(exe, "short")
     if os.name == "nt":
         subprocess.run([sys.executable, __file__, "--console-child", exe], creationflags=subprocess.CREATE_NEW_CONSOLE,
-                       capture_output=True, check=True, timeout=45)
+                       stdout=sys.stdout, stderr=sys.stderr, check=True, timeout=45)
 
 
 def main():

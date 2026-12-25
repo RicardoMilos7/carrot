@@ -209,8 +209,9 @@ fn open_create_mode(windows: bool) -> u64 {
 pub(crate) struct Runtime<'ctx> {
     /// `(fd: i32, ptr, len: usize, newline: i32)`
     pub print: FunctionValue<'ctx>,
-    /// `()`: writes the standard-output buffer to fd 1 and empties it.
+    /// Checked byte output: the accepted prefix, or a negative OS error.
     pub stream_write: FunctionValue<'ctx>,
+    /// Checked stdout flush: zero, or a positive OS error.
     pub flush: FunctionValue<'ctx>,
     /// `(fd: i32) -> i1`: whether the descriptor is a terminal.
     pub is_terminal: FunctionValue<'ctx>,
@@ -1891,9 +1892,26 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     }
 
     fn base_helpers(&mut self, walk_stack: bool) -> GenResult<BaseHelpers<'ctx>> {
-        let write_all = self.write_all()?;
+        let progress = self.write_all()?;
+        // Diagnostics and best-effort prints discard the progress counter. Checked writes
+        // use it so retrying after a short OS write can neither duplicate nor drop bytes.
+        let basic_ty = self.i32().fn_type(&[self.i32().into(), self.ptr_ty.into(), self.usize_ty.into()], false);
+        let write_all = self.function("carrot_rt_write_all", basic_ty);
+        let count = self.b.build_alloca(self.usize_ty, "accepted").map_err(llvm_err)?;
+        let result = self
+            .call(
+                progress,
+                &[
+                    Self::int_param(write_all, 0).into(),
+                    Self::ptr_param(write_all, 1).into(),
+                    Self::int_param(write_all, 2).into(),
+                    count.into(),
+                ],
+            )?
+            .expect("write status");
+        self.b.build_return(Some(&result)).map_err(llvm_err)?;
         let globals = self.output_globals();
-        let flush_prefix = self.flush(write_all, globals)?;
+        let flush_prefix = self.flush(progress, globals)?;
         let flush = self.function("carrot_rt_flush", self.i32().fn_type(&[], false));
         let code = self.call(flush_prefix, &[self.cx.bool_type().const_zero().into()])?.expect("flush status");
         self.b.build_return(Some(&code)).map_err(llvm_err)?;
@@ -1908,7 +1926,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.call(checked, &[])?;
         self.b.build_return(None).map_err(llvm_err)?;
         let out_write = self.out_write(flush_prefix, globals)?;
-        let write_ty = self.i32().fn_type(&[self.i32().into(), self.ptr_ty.into(), self.usize_ty.into()], false);
+        let write_ty = self.i64().fn_type(&[self.i32().into(), self.ptr_ty.into(), self.usize_ty.into()], false);
         let write = self.function("carrot_rt_stream_write", write_ty);
         let fd = Self::int_param(write, 0);
         let args = [Self::ptr_param(write, 1).into(), Self::int_param(write, 2).into()];
@@ -1923,8 +1941,14 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.unlock_global("carrot_rt_out_lock")?;
         self.b.build_return(Some(&status)).map_err(llvm_err)?;
         self.b.position_at_end(err);
-        let status = self.call(write_all, &[fd.into(), args[0], args[1]])?.expect("write status");
-        self.b.build_return(Some(&status)).map_err(llvm_err)?;
+        let accepted = self.b.build_alloca(self.usize_ty, "accepted").map_err(llvm_err)?;
+        let code = self
+            .call(progress, &[fd.into(), args[0], args[1], accepted.into()])?
+            .expect("write status")
+            .into_int_value();
+        let count = self.b.build_load(self.usize_ty, accepted, "count").map_err(llvm_err)?.into_int_value();
+        let result = self.stream_result(count, code)?;
+        self.b.build_return(Some(&result)).map_err(llvm_err)?;
         let die = self.die(flush)?;
         let panic_begin = self.panic_begin()?;
         if !self.single_threaded_wasm() {
@@ -2147,6 +2171,17 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
     // ----- output ----------------------------------------------------------------------
 
+    /// Signed count returned by the private byte writer. Like POSIX Write, a nonzero
+    /// accepted prefix takes precedence over a later error. No progress + failure is
+    /// encoded as the negative OS code, not as a spurious successful zero-byte write.
+    fn stream_result(&self, count: IntValue<'ctx>, code: IntValue<'ctx>) -> GenResult<IntValue<'ctx>> {
+        let n = self.b.build_int_z_extend_or_bit_cast(count, self.i64(), "accepted").map_err(llvm_err)?;
+        let failed = self.b.build_int_z_extend(code, self.i64(), "error.code").map_err(llvm_err)?;
+        let error = self.b.build_int_neg(failed, "negative.error").map_err(llvm_err)?;
+        let progress = self.b.build_int_compare(IntPredicate::NE, n, self.i64().const_zero(), "").map_err(llvm_err)?;
+        Ok(self.b.build_select(progress, n, error, "result").map_err(llvm_err)?.into_int_value())
+    }
+
     /// `write_all(fd: i32, ptr, len: usize)`: writes all bytes, in chunks of at most 1 GiB; stops on an error.
     fn write_all(&mut self) -> GenResult<FunctionValue<'ctx>> {
         let (i32_ty, usize_ty, ptr_ty) = (self.i32(), self.usize_ty, self.ptr_ty);
@@ -2154,8 +2189,12 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             return platform::native_stream_writer(self.cx, self.module, self.windows, self.darwin, self.android);
         }
         let write = platform::write(self.cx, self.module, usize_ty, self.windows)?;
-        let f = self
-            .function("carrot_rt_write_all", i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false));
+        let f = self.function(
+            "carrot_rt_write_progress",
+            i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into(), ptr_ty.into()], false),
+        );
+        let accepted = Self::ptr_param(f, 3);
+        self.b.build_store(accepted, usize_ty.const_zero()).map_err(llvm_err)?;
         let (fd, ptr0, len0) = (Self::int_param(f, 0), Self::ptr_param(f, 1), Self::int_param(f, 2));
         let entry = self.b.get_insert_block().expect("positioned");
         let lp = self.block(f, "loop");
@@ -2188,6 +2227,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(next);
         let ptr2 = self.offset(ptr_v, written)?;
         let len2 = self.b.build_int_sub(len_v, written, "").map_err(llvm_err)?;
+        let used = self.b.build_int_sub(len0, len2, "accepted").map_err(llvm_err)?;
+        self.b.build_store(accepted, used).map_err(llvm_err)?;
         self.b.build_unconditional_branch(lp).map_err(llvm_err)?;
         ptr.add_incoming(&[(&ptr0, entry), (&ptr2, next)]);
         len.add_incoming(&[(&len0, entry), (&len2, next)]);
@@ -2221,20 +2262,16 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         } else {
             len
         };
+        let accepted = self.b.build_alloca(usize_ty, "accepted").map_err(llvm_err)?;
         let code = self
-            .call(write_all, &[i32_ty.const_int(1, false).into(), buf.into(), to_write.into()])?
+            .call(write_all, &[i32_ty.const_int(1, false).into(), buf.into(), to_write.into(), accepted.into()])?
             .expect("write status")
             .into_int_value();
-        if self.windows {
-            let tail = self.b.build_int_sub(len, to_write, "tail").map_err(llvm_err)?;
-            let ok = self.b.build_int_compare(IntPredicate::EQ, code, i32_ty.const_zero(), "").map_err(llvm_err)?;
-            let keep = self.b.build_select(ok, tail, usize_ty.const_zero(), "keep").map_err(llvm_err)?.into_int_value();
-            let src = self.offset(buf, to_write)?;
-            self.b.build_memmove(buf, 1, src, 1, keep).map_err(llvm_err)?;
-            self.b.build_store(len_global, keep).map_err(llvm_err)?;
-        } else {
-            self.b.build_store(len_global, usize_ty.const_zero()).map_err(llvm_err)?;
-        }
+        let consumed = self.b.build_load(usize_ty, accepted, "consumed").map_err(llvm_err)?.into_int_value();
+        let keep = self.b.build_int_sub(len, consumed, "keep").map_err(llvm_err)?;
+        let src = self.offset(buf, consumed)?;
+        self.b.build_memmove(buf, 1, src, 1, keep).map_err(llvm_err)?;
+        self.b.build_store(len_global, keep).map_err(llvm_err)?;
         self.b.build_return(Some(&code)).map_err(llvm_err)?;
         Ok(f)
     }
@@ -2247,7 +2284,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     ) -> GenResult<FunctionValue<'ctx>> {
         let (buf, len_global, _line) = globals;
         let (usize_ty, ptr_ty) = (self.usize_ty, self.ptr_ty);
-        let ty = self.i32().fn_type(&[ptr_ty.into(), usize_ty.into()], false);
+        let ty = self.i64().fn_type(&[ptr_ty.into(), usize_ty.into()], false);
         let f = self.function("carrot_rt_out_write", ty);
         let entry = self.b.get_insert_block().expect("positioned");
         let lp = self.block(f, "loop");
@@ -2278,7 +2315,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let failed = self.block(f, "failed");
         self.b.build_conditional_branch(ok, lp, failed).map_err(llvm_err)?;
         self.b.position_at_end(failed);
-        self.b.build_return(Some(&code)).map_err(llvm_err)?;
+        let accepted = self.b.build_int_sub(Self::int_param(f, 1), len_v, "accepted").map_err(llvm_err)?;
+        let result = self.stream_result(accepted, code)?;
+        self.b.build_return(Some(&result)).map_err(llvm_err)?;
 
         self.b.position_at_end(copy);
         let old = self.b.build_load(usize_ty, len_global, "old_len").map_err(llvm_err)?.into_int_value();
@@ -2298,7 +2337,9 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         len.add_incoming(&[(&Self::int_param(f, 1), entry), (&next_len, copy), (&len_v, full)]);
 
         self.b.position_at_end(done);
-        self.b.build_return(Some(&self.i32().const_zero())).map_err(llvm_err)?;
+        let count =
+            self.b.build_int_z_extend_or_bit_cast(Self::int_param(f, 1), self.i64(), "count").map_err(llvm_err)?;
+        self.b.build_return(Some(&count)).map_err(llvm_err)?;
         Ok(f)
     }
 

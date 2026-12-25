@@ -170,7 +170,9 @@ Stdin  { fn is_terminal(self): bool }
   later panic message is written. `Stderr.flush` does nothing and returns `Result.Ok(())`.
 - Checked writes report `IoError.Write` with `<stdout>` or `<stderr>`, a portable kind (for example
   `BrokenPipe`), and the native error code. A buffered stdout write can first report the error at
-  `flush`. The convenience functions `print`/`println`/`eprint`/`eprintln` remain best effort.
+  `flush`. A partial physical write leaves only the unwritten suffix in the stdout buffer for the next
+  flush; a handle that accepts a prefix returns the count, so retrying does not duplicate it.
+  The convenience functions `print`/`println`/`eprint`/`eprintln` remain best effort.
 - Windows console output is decoded from UTF-8 and written as UTF-16 using `WriteConsoleW`;
   no code page is changed. Invalid UTF-8 is an error for a console. Redirected streams are
   binary: bytes (including invalid UTF-8, NUL and LF) are not converted.

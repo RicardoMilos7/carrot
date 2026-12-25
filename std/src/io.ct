@@ -389,11 +389,11 @@ Stdout : Write {
     /// otherwise `flush` reports a deferred error such as a closed pipe. A Windows console accepts UTF-8;
     /// redirected files and pipes receive the exact bytes on every platform.
     fn write(&mut self, data: [u8]): Result<usize, IoError> {
-        let code = __stdout_write_bytes(data)
-        if code != 0 {
-            return Result.Err(output_error("<stdout>", code))
+        let count = __stdout_write_bytes(data)
+        if count < 0 {
+            return Result.Err(output_error("<stdout>", (-count) as i32))
         }
-        Result.Ok(data.len())
+        Result.Ok(count as usize)
     }
 
     /// Writes all buffered bytes now, including what `print` and `println` wrote, and reports any OS error.
@@ -421,11 +421,11 @@ Stderr : Write {
     /// Writes `data` unbuffered: the bytes reach the operating system during the call and appear before a later
     /// panic message. Returns the OS error on failure. As for stdout, a Windows console takes UTF-8.
     fn write(&mut self, data: [u8]): Result<usize, IoError> {
-        let code = __stderr_write_bytes(data)
-        if code != 0 {
-            return Result.Err(output_error("<stderr>", code))
+        let count = __stderr_write_bytes(data)
+        if count < 0 {
+            return Result.Err(output_error("<stderr>", (-count) as i32))
         }
-        Result.Ok(data.len())
+        Result.Ok(count as usize)
     }
 
     /// Does nothing, because standard error is not buffered.

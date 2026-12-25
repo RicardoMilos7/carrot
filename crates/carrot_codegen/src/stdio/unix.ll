@@ -6,8 +6,9 @@ declare i32 @sigwait(ptr, ptr)
 declare ptr @ERRNO@()
 declare i64 @write(i32, ptr, i64)
 
-define i32 @carrot_rt_write_all(i32 %fd, ptr %data, i64 %length) {
+define i32 @carrot_rt_write_progress(i32 %fd, ptr %data, i64 %length, ptr %accepted) {
 entry:
+  store i64 0, ptr %accepted
   %set = alloca [128 x i8], align 16
   %old = alloca [128 x i8], align 16
   %pending = alloca [128 x i8], align 16
@@ -42,6 +43,7 @@ loop:
   br i1 %positive, label %progress, label %failure
 progress:
   %next = add i64 %pos, %written
+  store i64 %next, ptr %accepted
   %all = icmp eq i64 %next, %length
   br i1 %all, label %restore, label %loop
 failure:

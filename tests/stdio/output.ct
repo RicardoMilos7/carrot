@@ -1,5 +1,30 @@
 fn main() {
     let a = env.args()
+    if a[1] == "retry" || a[1] == "short" {
+        // Linux: a real nonblocking pipe with precisely 4 KiB free.
+        let mut text = String.new()
+        for _ in 0..4096 {
+            text.push_str("a")
+        }
+        for _ in 0..4096 {
+            text.push_str("b")
+        }
+        if a[1] == "retry" {
+            stdout().write_all(text.as_bytes()).unwrap()
+            assert(stdout().flush().unwrap_err().kind() == IoErrorKind.WouldBlock)
+            eprintln("drain")
+            stdin().read_line().unwrap()
+            stdout().flush().unwrap()
+        } else {
+            let count = stderr().write(text.as_bytes()).unwrap()
+            assert(count == 4096)
+            println("drain")
+            stdout().flush().unwrap()
+            stdin().read_line().unwrap()
+            stderr().write_all(text.as_bytes()[count..text.len()]).unwrap()
+        }
+        return
+    }
     if a[1] == "console" {
         let mut line = String.new()
         for _ in 0..8191 {

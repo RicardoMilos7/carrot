@@ -45,8 +45,9 @@ all:
   ret i64 %n
 }
 
-define i32 @carrot_rt_write_all(i32 %fd, ptr %data, i64 %length) {
+define i32 @carrot_rt_write_progress(i32 %fd, ptr %data, i64 %length, ptr %accepted) {
 entry:
+  store i64 0, ptr %accepted
   %count = alloca i32, align 4
   %wide = alloca [1024 x i16], align 2
   %empty = icmp eq i64 %length, 0
@@ -74,6 +75,7 @@ file.check:
 file.advance:
   %bytes64 = zext i32 %bytes to i64
   %next = add i64 %pos, %bytes64
+  store i64 %next, ptr %accepted
   %finished = icmp eq i64 %next, %length
   br i1 %finished, label %done, label %file
 convert:
@@ -95,7 +97,7 @@ decode:
   %invalid = icmp eq i32 %units, 0
   br i1 %invalid, label %os.error, label %console.write
 console.write:
-  %sent = phi i32 [ 0, %decode ], [ %advanced, %console.check ]
+  %sent = phi i32 [ 0, %decode ], [ %advanced, %short.done ]
   %chars = getelementptr i16, ptr %wide, i32 %sent
   %wanted = sub i32 %units, %sent
   %wrote = call i32 @WriteConsoleW(i64 %h, ptr %chars, i32 %wanted, ptr %count, ptr null)
@@ -108,9 +110,34 @@ console.progress:
 console.check:
   %advanced = add i32 %sent, %actual
   %complete = icmp eq i32 %advanced, %units
-  br i1 %complete, label %console.advance, label %console.write
+  br i1 %complete, label %console.advance, label %short.scan
+short.scan:
+  ; Only on a short console write: map the accepted UTF-16 prefix back to
+  ; the already validated UTF-8 input. Never replay a partly written scalar.
+  %byte = phi i64 [ 0, %console.check ], [ %next.byte, %short.step ]
+  %unit = phi i32 [ 0, %console.check ], [ %next.unit, %short.step ]
+  %p8 = getelementptr i8, ptr %source, i64 %byte
+  %lead = load i8, ptr %p8
+  %two = icmp uge i8 %lead, -64
+  %three = icmp uge i8 %lead, -32
+  %four = icmp uge i8 %lead, -16
+  %n2 = select i1 %two, i64 2, i64 1
+  %n3 = select i1 %three, i64 3, i64 %n2
+  %size = select i1 %four, i64 4, i64 %n3
+  %n16 = select i1 %four, i32 2, i32 1
+  %next.byte = add i64 %byte, %size
+  %next.unit = add i32 %unit, %n16
+  %mapped = icmp uge i32 %next.unit, %advanced
+  br i1 %mapped, label %short.done, label %short.step
+short.step:
+  br label %short.scan
+short.done:
+  %partial = add i64 %offset, %next.byte
+  store i64 %partial, ptr %accepted
+  br label %console.write
 console.advance:
   %consumed = add i64 %offset, %chunk64
+  store i64 %consumed, ptr %accepted
   %end = icmp eq i64 %consumed, %length
   br i1 %end, label %done, label %convert
 os.error:

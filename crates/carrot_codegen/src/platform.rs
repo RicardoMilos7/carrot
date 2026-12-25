@@ -168,7 +168,7 @@ pub(crate) fn native_stream_writer<'ctx>(
     if let Some(prefix) = module.get_function("carrot_rt_utf8_prefix") {
         prefix.set_linkage(Linkage::Internal);
     }
-    let writer = module.get_function("carrot_rt_write_all").ok_or("missing native stdio writer")?;
+    let writer = module.get_function("carrot_rt_write_progress").ok_or("missing native stdio writer")?;
     writer.set_linkage(Linkage::Internal);
     Ok(writer)
 }
