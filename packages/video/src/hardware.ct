@@ -1,0 +1,121 @@
+//! Graphics cards that decode and encode.
+priv use std.target.{Os, os}
+
+priv use errors.VideoError
+priv use memory.{at, c_text, check, text}
+priv use raw
+
+/// Whether a graphics card may do the work.
+///
+/// ```
+/// use video.Hardware
+/// let choice = Hardware.Named(String.from("cuda"))
+/// assert(choice != Hardware.Auto)
+/// ```
+enum Hardware : Clone, Eq, Debug, Default {
+    /// A graphics card if there is one that can and it is likely to be faster, and otherwise the processor.
+    default Auto,
+    /// Only the processor.
+    Cpu,
+    /// A graphics card, or an error if none can.
+    Gpu,
+    /// One of `registry.hardware`: `cuda`, `d3d11va`, `d3d12va`, `vaapi`, `videotoolbox`, `qsv`, `vulkan`.
+    Named(String),
+}
+
+// The kinds of device to try, the best first.
+priv fn preferred(): [str; 6] {
+    if os == Os.Windows {
+        ["d3d11va", "cuda", "d3d12va", "dxva2", "qsv", "vulkan"]
+    } else if os == Os.MacOs {
+        ["videotoolbox", "", "", "", "", ""]
+    } else {
+        ["cuda", "vaapi", "vulkan", "qsv", "vdpau", ""]
+    }
+}
+
+// An open device, which the codecs that use it share.
+priv struct Device {
+    raw: CPtr<raw.AVBufferRef>,
+    name: String,
+}
+
+unsafe Device : Send {}
+
+Device : Drop {
+    fn drop(&mut self) {
+        unsafe { raw.av_buffer_unref(at(&mut self.raw)) }
+    }
+}
+
+Device {
+    fn open(kind: i32): Result<Device, VideoError> {
+        unsafe {
+            let mut device = Device { raw: CPtr.null(), name: text(raw.av_hwdevice_get_type_name(kind)) }
+            let code = raw.av_hwdevice_ctx_create(at(&mut device.raw), kind, CPtr.null(), CPtr.null(), 0)
+            let _ = check(code, "open the {device.name} device")?
+            Result.Ok(device)
+        }
+    }
+}
+
+// The device and its pixel format for a decoder, if one of the wanted kinds can decode the codec.
+priv fn for_decoder(codec: CPtr<raw.AVCodec>, wanted: &Hardware): Result<Option<(Device, i32)>, VideoError> {
+    let kinds = match *wanted {
+        Hardware.Cpu => return Result.Ok(Option.None),
+        Hardware.Named(name) => {
+            let c_name = c_text(name, "hardware")?
+            let kind = unsafe { raw.av_hwdevice_find_type_by_name(c_name.as_ptr()) }
+            if kind == raw.AV_HWDEVICE_TYPE_NONE {
+                return errors.unsupported("the hardware {name}")
+            }
+            [kind].to_list()
+        }
+        _ => {
+            let mut kinds = List<i32>.new()
+            for name in preferred() {
+                if name.is_empty() {
+                    break
+                }
+                let c_name = c_text(name, "hardware")?
+                kinds.push(unsafe { raw.av_hwdevice_find_type_by_name(c_name.as_ptr()) })
+            }
+            kinds
+        }
+    }
+    let mut failure = Option<VideoError>.None
+    for kind in kinds {
+        unsafe {
+            let mut i: i32 = 0
+            loop {
+                let config = raw.avcodec_get_hw_config(codec, i)
+                if config.is_null() {
+                    break
+                }
+                i += 1
+                if (*config).device_type == kind
+                    && (*config).methods & raw.AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX != 0 {
+                    match Device.open(kind) {
+                        Result.Ok(device) => return Result.Ok(Option.Some((device, (*config).pix_fmt))),
+                        Result.Err(e) => {
+                            if failure.is_none() {
+                                failure = Option.Some(e)
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if *wanted == Hardware.Auto {
+        return Result.Ok(Option.None)
+    }
+    match failure {
+        Option.Some(e) => Result.Err(e),
+        Option.None => {
+            let name = unsafe { text((*codec).name) }
+            errors.unsupported("decoding {name} on this hardware")
+        }
+    }
+}

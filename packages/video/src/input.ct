@@ -1,0 +1,1038 @@
+//! Files and streams to read.
+priv use std.rw.{Read, Seek}
+priv use std.time.Duration
+
+priv use errors.{END, VideoError}
+priv use library
+priv use memory.{allocated, at, c_text, check, text}
+priv use options.{Dictionary, Options}
+priv use packet.Packet
+priv use raw
+priv use streams
+priv use streams.{Bridge, Cancel, Interrupt, Memory, Storage}
+priv use values.{
+    AudioSpec,
+    ChannelLayout,
+    ColorInfo,
+    MICROSECONDS,
+    MediaKind,
+    PixelFormat,
+    Rational,
+    SampleFormat,
+    VideoSpec,
+    rational,
+}
+
+/// What a decoder must know about a stream: the codec, and the form of what it makes.
+///
+/// ```
+/// use video.{Input, is_available}
+/// if let Result.Ok(input) = Input.open("movie.mkv") {
+///     for stream in input.streams() {
+///         println("{stream.codec()}: {stream.parameters().bit_rate()} bits per second")
+///     }
+/// }
+/// ```
+struct Parameters {
+    priv raw: CPtr<raw.AVCodecParameters>,
+}
+
+unsafe Parameters : Send {}
+unsafe Parameters : Sync {}
+
+Parameters : Drop {
+    fn drop(&mut self) {
+        unsafe { raw.avcodec_parameters_free(at(&mut self.raw)) }
+    }
+}
+
+Parameters : Clone {
+    fn clone(&self): Parameters {
+        match Parameters.copy(unsafe { self.raw }) {
+            Result.Ok(copy) => copy,
+            Result.Err(e) => panic("{e}"),
+        }
+    }
+}
+
+Parameters {
+    priv fn empty(): Result<Parameters, VideoError> {
+        unsafe {
+            Result.Ok(Parameters { raw: allocated(raw.avcodec_parameters_alloc(), "allocate stream parameters")? })
+        }
+    }
+
+    priv fn copy(from: CPtr<raw.AVCodecParameters>): Result<Parameters, VideoError> {
+        let copy = Parameters.empty()?
+        let _ = check(unsafe { raw.avcodec_parameters_copy(copy.raw, from) }, "copy stream parameters")?
+        Result.Ok(copy)
+    }
+
+    /// What the stream carries.
+    ///
+    /// ```
+    /// use video.{Input, MediaKind}
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     assert_eq(input.streams()[0].parameters().kind(), MediaKind.Video)
+    /// }
+    /// ```
+    fn kind(&self): MediaKind {
+        MediaKind.from_raw(unsafe { (*self.raw).codec_type })
+    }
+
+    /// FFmpeg's name of the codec: `h264`, `hevc`, `av1`, `aac`, `subrip`.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println(input.streams()[0].parameters().codec())
+    /// }
+    /// ```
+    fn codec(&self): String {
+        unsafe { text(raw.avcodec_get_name((*self.raw).codec_id)) }
+    }
+
+    /// The name of the codec's profile, such as `High` or `Main 10`; empty if there is none.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println(input.streams()[0].parameters().profile())
+    /// }
+    /// ```
+    fn profile(&self): String {
+        unsafe { text(raw.avcodec_profile_name((*self.raw).codec_id, (*self.raw).profile)) }
+    }
+
+    /// Bits in a second, or 0 if it is not known.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.streams()[0].parameters().bit_rate()}")
+    /// }
+    /// ```
+    fn bit_rate(&self): u64 {
+        unsafe { (*self.raw).bit_rate.max(0) as u64 }
+    }
+
+    /// The bytes that the codec needs before the first packet, such as the parameter sets of H.264.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.streams()[0].parameters().extra_data().len()} bytes")
+    /// }
+    /// ```
+    fn extra_data(&self): [u8] {
+        unsafe {
+            if (*self.raw).extradata.is_null() {
+                return "".as_bytes()
+            }
+            __slice_raw((*self.raw).extradata, (*self.raw).extradata_size as usize)
+        }
+    }
+
+    /// The form of the pictures, or none if this is not video. The rate is what the codec says; see
+    /// `Stream.frame_rate`.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     if let Option.Some(spec) = input.streams()[0].parameters().video() {
+    ///         println("{spec.width}x{spec.height} {spec.format}")
+    ///     }
+    /// }
+    /// ```
+    fn video(&self): Option<VideoSpec> {
+        if self.kind() != MediaKind.Video {
+            return Option.None
+        }
+        unsafe {
+            let of = self.raw
+            Option.Some(
+                VideoSpec {
+                    width: (*of).width as u32,
+                    height: (*of).height as u32,
+                    format: PixelFormat { id: (*of).format },
+                    frame_rate: rational((*of).framerate),
+                    time_base: rational((*of).framerate).inverse(),
+                    pixel_aspect: rational((*of).sample_aspect_ratio),
+                    color: ColorInfo.from_raw(
+                        (*of).color_range,
+                        (*of).color_space,
+                        (*of).color_primaries,
+                        (*of).color_trc,
+                    ),
+                },
+            )
+        }
+    }
+
+    /// The form of the audio, or none if this is not audio.
+    ///
+    /// ```
+    /// use video.{Input, MediaKind}
+    /// if let Result.Ok(input) = Input.open("song.mp3") {
+    ///     if let Option.Some(audio) = input.best(MediaKind.Audio) {
+    ///         println("{audio.parameters().audio():?}")
+    ///     }
+    /// }
+    /// ```
+    fn audio(&self): Option<AudioSpec> {
+        if self.kind() != MediaKind.Audio {
+            return Option.None
+        }
+        unsafe {
+            Option.Some(
+                AudioSpec {
+                    rate: (*self.raw).sample_rate as u32,
+                    layout: ChannelLayout.from_raw(at(&mut (*self.raw).ch_layout)),
+                    format: SampleFormat.from_raw((*self.raw).format) orelse SampleFormat.F32,
+                },
+            )
+        }
+    }
+
+    /// FFmpeg's structure, for the functions of `raw`.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     unsafe { println("{(*input.streams()[0].parameters().raw_parameters()).level}") }
+    /// }
+    /// ```
+    unsafe fn raw_parameters(&self): CPtr<raw.AVCodecParameters> {
+        self.raw
+    }
+}
+
+Parameters : Debug {
+    fn debug(&self, f: &mut Formatter) {
+        f.write_str("Parameters({self.kind()} {self.codec()})")
+    }
+}
+
+/// One stream of a file, as it was when the file was opened.
+///
+/// ```
+/// use video.Input
+/// if let Result.Ok(input) = Input.open("movie.mkv") {
+///     for stream in input.streams() {
+///         println("{stream.index()}: {stream.kind()} {stream.codec()} {stream.language() orelse "?"}")
+///     }
+/// }
+/// ```
+struct Stream : Clone, Debug {
+    priv index: usize,
+    priv id: i32,
+    priv parameters: Parameters,
+    priv time_base: Rational,
+    priv frame_rate: Rational,
+    priv start: Option<f64>,
+    priv duration: Option<f64>,
+    priv frames: u64,
+    priv disposition: i32,
+    priv metadata: Options,
+    priv rotation: f64,
+}
+
+Stream {
+    /// The number of the stream, which its packets have.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     assert_eq(input.streams()[0].index(), 0)
+    /// }
+    /// ```
+    fn index(&self): usize {
+        self.index
+    }
+
+    /// The number that the file gives the stream, such as the PID of MPEG-TS.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.ts") {
+    ///     println("{input.streams()[0].id()}")
+    /// }
+    /// ```
+    fn id(&self): i32 {
+        self.id
+    }
+
+    /// What the stream carries.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.streams()[0].kind()}")
+    /// }
+    /// ```
+    fn kind(&self): MediaKind {
+        self.parameters.kind()
+    }
+
+    /// FFmpeg's name of the codec.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println(input.streams()[0].codec())
+    /// }
+    /// ```
+    fn codec(&self): String {
+        self.parameters.codec()
+    }
+
+    /// What a decoder must know.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.streams()[0].parameters():?}")
+    /// }
+    /// ```
+    fn parameters(&self): &Parameters {
+        &self.parameters
+    }
+
+    /// The unit of the times of the stream's packets.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.streams()[0].time_base()}")
+    /// }
+    /// ```
+    fn time_base(&self): Rational {
+        self.time_base
+    }
+
+    /// Frames in a second, or 0/1 if it is not known.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.streams()[0].frame_rate().value():.2} fps")
+    /// }
+    /// ```
+    fn frame_rate(&self): Rational {
+        self.frame_rate
+    }
+
+    /// The time of the first frame, in seconds.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.streams()[0].start():?}")
+    /// }
+    /// ```
+    fn start(&self): Option<f64> {
+        self.start
+    }
+
+    /// The length in seconds, if the file says it for the stream; see also `Input.duration`.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.streams()[0].duration():?}")
+    /// }
+    /// ```
+    fn duration(&self): Option<f64> {
+        self.duration
+    }
+
+    /// How many frames there are, or 0 if the file does not say it.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.streams()[0].frames()}")
+    /// }
+    /// ```
+    fn frames(&self): u64 {
+        self.frames
+    }
+
+    /// The degrees, counterclockwise, that players turn the pictures by: phones record this way. The frames of a
+    /// decoder are not turned.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("phone.mp4") {
+    ///     println("{input.streams()[0].rotation()}")
+    /// }
+    /// ```
+    fn rotation(&self): f64 {
+        self.rotation
+    }
+
+    /// The tags of the stream.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.streams()[0].metadata():?}")
+    /// }
+    /// ```
+    fn metadata(&self): &Options {
+        &self.metadata
+    }
+
+    /// The language tag, such as `eng`.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println(input.streams()[0].language() orelse "not known")
+    /// }
+    /// ```
+    fn language(&self): Option<str> {
+        self.metadata.get("language")
+    }
+
+    /// The roles of the stream, by FFmpeg's names: `default`, `forced`, `hearing_impaired`, `attached_pic` for the
+    /// picture of an album.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     let default = input.streams()[0].roles().iter().any(|name| *name == "default")
+    ///     println("{default}")
+    /// }
+    /// ```
+    fn roles(&self): List<String> {
+        let mut roles = List<String>.new()
+        for bit in 0..31 {
+            if self.disposition & (1 << bit) != 0 {
+                let name = unsafe { text(raw.av_disposition_to_string(1 << bit)) }
+                if !name.is_empty() {
+                    roles.push(name)
+                }
+            }
+        }
+        roles
+    }
+
+    /// True for a still picture that goes with the file, such as the cover of an album.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("song.mp3") {
+    ///     println("{input.streams()[0].is_cover()}")
+    /// }
+    /// ```
+    fn is_cover(&self): bool {
+        self.disposition & raw.AV_DISPOSITION_ATTACHED_PIC != 0
+    }
+
+    priv unsafe fn read(from: CPtr<raw.AVStream>, file: CPtr<raw.AVFormatContext>): Result<Stream, VideoError> {
+        let parameters = Parameters.copy((*from).codecpar)?
+        let time_base = rational((*from).time_base)
+        let time = |value: i64|: Option<f64> {
+            if value == raw.AV_NOPTS_VALUE {
+                Option.None
+            } else {
+                Option.Some(time_base.seconds(value))
+            }
+        }
+        let side = raw.av_packet_side_data_get(
+            (*parameters.raw).coded_side_data,
+            (*parameters.raw).nb_coded_side_data,
+            raw.AV_PKT_DATA_DISPLAYMATRIX,
+        )
+        let mut rotation = 0.0
+        if !side.is_null() && (*side).size >= 36 {
+            let angle = raw.av_display_rotation_get((*side).data as CPtr<i32>)
+            if !angle.is_nan() {
+                rotation = angle
+            }
+        }
+        Result.Ok(
+            Stream {
+                index: (*from).index as usize,
+                id: (*from).id,
+                time_base,
+                frame_rate: if parameters.kind() == MediaKind.Video {
+                    rational(raw.av_guess_frame_rate(file, from, CPtr.null()))
+                } else {
+                    Rational.new(0, 1)
+                },
+                parameters,
+                start: time((*from).start_time),
+                duration: time((*from).duration),
+                frames: (*from).nb_frames.max(0) as u64,
+                disposition: (*from).disposition,
+                metadata: Options.read((*from).metadata),
+                rotation,
+            },
+        )
+    }
+}
+
+/// A named part of a file.
+///
+/// ```
+/// use video.Chapter
+/// let intro = Chapter.new("Intro", 0.0, 12.5)
+/// assert_eq(intro.title(), Option.Some("Intro"))
+/// ```
+struct Chapter : Clone, Debug {
+    /// The first moment, in seconds.
+    start: f64,
+    /// The moment after the last, in seconds.
+    end: f64,
+    metadata: Options,
+}
+
+Chapter {
+    /// A chapter with a title.
+    ///
+    /// ```
+    /// use video.Chapter
+    /// assert_eq(Chapter.new("End", 60.0, 90.0).end, 90.0)
+    /// ```
+    fn new(title: str, start: f64, end: f64): Chapter {
+        Chapter { start, end, metadata: Options.new().with("title", title) }
+    }
+
+    /// The title, if there is one.
+    ///
+    /// ```
+    /// use video.Chapter
+    /// assert_eq(Chapter.new("End", 60.0, 90.0).title(), Option.Some("End"))
+    /// ```
+    fn title(&self): Option<str> {
+        self.metadata.get("title")
+    }
+}
+
+/// One of the channels of a broadcast, which has some of the streams of a file.
+///
+/// ```
+/// use video.Input
+/// if let Result.Ok(input) = Input.open("broadcast.ts") {
+///     for program in input.programs() {
+///         println("{program.metadata.get("service_name") orelse "?"}: {program.streams:?}")
+///     }
+/// }
+/// ```
+struct Program : Clone, Debug {
+    id: i32,
+    /// The numbers of its streams.
+    streams: List<usize>,
+    metadata: Options,
+}
+
+/// How to open an input.
+///
+/// ```
+/// use video.{InputOptions, Options}
+/// // A camera, at the size and the rate that are asked for.
+/// let camera = InputOptions {
+///     format: Option.Some(String.from("v4l2")),
+///     options: Options.new().with("video_size", "1280x720").with("framerate", 30),
+///     ..InputOptions.default()
+/// }
+/// assert_eq(camera.options.len(), 2)
+/// ```
+struct InputOptions : Clone, Default {
+    /// The name of the format, for inputs that FFmpeg cannot recognize: raw audio, and devices.
+    format: Option<String>,
+    /// Options of the format and of the protocol, such as `rtsp_transport` or `user_agent`.
+    options: Options,
+    /// The longest time that opening, one read, or one seek may take.
+    timeout: Option<Duration>,
+    /// Stops the reading from another task.
+    cancel: Option<Cancel>,
+}
+
+/// Where to go when seeking to a time.
+///
+/// ```
+/// use video.SeekTo
+/// assert(SeekTo.Before != SeekTo.Exact)
+/// ```
+enum SeekTo : Copy, Clone, Eq, Debug {
+    /// The last frame at or before the time that decoding can start at. Decode and drop frames to reach the time.
+    Before,
+    /// The first such frame at or after the time.
+    After,
+    /// The packet at the time, even if it cannot be decoded without earlier ones.
+    Exact,
+}
+
+/// A file, a network stream, or a device that is read packet by packet.
+///
+/// ```
+/// use video.{Decoder, Input, MediaKind}
+/// fn count_frames(path: str): Result<usize> {
+///     let mut input = Input.open(path)?
+///     let stream = input.best(MediaKind.Video).unwrap()
+///     let mut decoder = Decoder.new(&stream)?
+///     let mut frames: usize = 0
+///     while let Option.Some(packet) = input.read()? {
+///         if packet.stream() == stream.index() {
+///             frames += decoder.decode(&packet)?.len()
+///         }
+///     }
+///     Result.Ok(frames + decoder.finish()?.len())
+/// }
+/// assert(count_frames("missing.mp4").is_err())
+/// ```
+struct Input {
+    priv raw: CPtr<raw.AVFormatContext>,
+    priv bridge: Option<Bridge>,
+    priv interrupt: Heap<Interrupt>,
+    priv streams: List<Stream>,
+}
+
+// FFmpeg may be used from any thread, one at a time.
+unsafe Input : Send {}
+
+Input : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.raw.is_null() {
+                raw.avformat_close_input(at(&mut self.raw))
+            }
+        }
+    }
+}
+
+Input {
+    /// Opens a file or a URL that FFmpeg supports: `http`, `https`, `rtsp`, `rtmp`, `srt`, and more
+    /// (`registry.protocols`).
+    ///
+    /// ```
+    /// use video.Input
+    /// assert(Input.open("no such file.mp4").is_err())
+    /// ```
+    fn open(url: str): Result<Input, VideoError> {
+        Input.open_with(url, InputOptions.default())
+    }
+
+    /// Opens a file, a URL, or a device with options.
+    ///
+    /// ```carrot no_run
+    /// use std.time.Duration
+    /// use video.{Input, InputOptions}
+    /// let quick = InputOptions { timeout: Option.Some(Duration.from_secs(5)), ..InputOptions.default() }
+    /// match Input.open_with("rtsp://192.0.2.1/camera", InputOptions { format: Option.Some(String.from("no format")), ..quick }) {
+    ///     Result.Ok(_) => assert(false),
+    ///     Result.Err(e) => println("{e}"),
+    /// }
+    /// ```
+    fn open_with(url: str, options: InputOptions): Result<Input, VideoError> {
+        Input.begin(url, Option.None, options)
+    }
+
+    /// Opens a file that is in memory.
+    ///
+    /// ```
+    /// use video.{Input, InputOptions}
+    /// assert(Input.from_bytes("not a video".as_bytes().to_list(), InputOptions.default()).is_err())
+    /// ```
+    fn from_bytes(data: List<u8>, options: InputOptions): Result<Input, VideoError> {
+        library.load()?
+        let bridge = Bridge.new(Storage.InMemory(Memory { data, position: 0 }), false)?
+        Input.begin("", Option.Some(bridge), options)
+    }
+
+    /// Opens a file through Carrot code that reads it, such as `std.fs.File` or a part of an archive.
+    ///
+    /// ```
+    /// use std.rw.Cursor
+    /// use video.{Input, InputOptions}
+    /// assert(Input.from_reader(Cursor.from_text("not a video"), InputOptions.default()).is_err())
+    /// ```
+    fn from_reader<R: Read + Seek + Send>(reader: R, options: InputOptions): Result<Input, VideoError> {
+        library.load()?
+        let bridge = Bridge.new(Storage.Custom(streams.Reader { inner: reader }), false)?
+        Input.begin("", Option.Some(bridge), options)
+    }
+
+    priv fn begin(url: str, bridge: Option<Bridge>, options: InputOptions): Result<Input, VideoError> {
+        library.load()?
+        let c_url = c_text(url, "address")?
+        let what = if url.is_empty() { String.from("the input") } else { url.to_string() }
+        unsafe {
+            let mut format: CPtr<raw.AVInputFormat> = CPtr.null()
+            if let Option.Some(name) = options.format {
+                let c_name = c_text(name, "format")?
+                format = raw.av_find_input_format(c_name.as_ptr())
+                if format.is_null() {
+                    return errors.unsupported("the input format {name}")
+                }
+            }
+            let mut dictionary = Dictionary.from(&options.options)?
+            let mut input = Input {
+                raw: allocated(raw.avformat_alloc_context(), "allocate an input")?,
+                bridge: Option.None,
+                interrupt: Interrupt.new(options.cancel.clone(), options.timeout),
+                streams: .new(),
+            }
+            (*input.raw).interrupt_callback = (*input.interrupt).callback()
+            if let Option.Some(bridge) = bridge {
+                (*input.raw).pb = bridge.context
+                input.bridge = Option.Some(bridge)
+            }
+            (*input.interrupt).begin()
+            // This frees the context if it fails.
+            let code = raw.avformat_open_input(at(&mut input.raw), c_url.as_ptr(), format, dictionary.place())
+            input.checked(code, "open {what}")?
+            dictionary.all_used("the input")?
+            let code = raw.avformat_find_stream_info(input.raw, CPtr.null())
+            input.checked(code, "read the streams of {what}")?
+            input.refresh()?
+            Result.Ok(input)
+        }
+    }
+
+    priv fn checked(&mut self, code: i32, action: str): Result<i32, VideoError> {
+        match check(code, action) {
+            Result.Ok(code) => Result.Ok(code),
+            Result.Err(e) => {
+                match self.bridge {
+                    Option.Some(mut bridge) => Result.Err(bridge.explain(e)),
+                    Option.None => Result.Err(e),
+                }
+            }
+        }
+    }
+
+    priv unsafe fn refresh(&mut self): Result<(), VideoError> {
+        let count = (*self.raw).nb_streams as usize
+        for i in self.streams.len()..count {
+            let stream = Stream.read(*((*self.raw).streams + i), self.raw)?
+            self.streams.push(stream)
+        }
+        Result.Ok(())
+    }
+
+    /// The streams of the file. Some formats add one later, while they are read.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.streams().len()} streams")
+    /// }
+    /// ```
+    fn streams(&self): [Stream] {
+        self.streams.as_slice()
+    }
+
+    /// The stream of a kind that a player would choose: the one marked as the default, or the best. The cover of an
+    /// album is not chosen as video unless there is nothing else.
+    ///
+    /// ```
+    /// use video.{Input, MediaKind}
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     let sound = input.best(MediaKind.Audio)
+    ///     println("{sound.is_some()}")
+    /// }
+    /// ```
+    fn best(&self, kind: MediaKind): Option<Stream> {
+        let index = unsafe { raw.av_find_best_stream(self.raw, kind.to_raw(), -1, -1, CPtr.null(), 0) }
+        if index >= 0 && (index as usize) < self.streams.len() {
+            Option.Some(self.streams[index as usize].clone())
+        } else {
+            Option.None
+        }
+    }
+
+    /// FFmpeg's names of the format, separated by commas: `matroska,webm`.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println(input.format())
+    /// }
+    /// ```
+    fn format(&self): String {
+        unsafe { text((*(*self.raw).iformat).name) }
+    }
+
+    /// The length in seconds, or none for a live stream.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.duration():?} seconds")
+    /// }
+    /// ```
+    fn duration(&self): Option<f64> {
+        let duration = unsafe { (*self.raw).duration }
+        if duration == raw.AV_NOPTS_VALUE {
+            Option.None
+        } else {
+            Option.Some(MICROSECONDS.seconds(duration))
+        }
+    }
+
+    /// The time of the first frame of all, in seconds; 0 for most files.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.ts") {
+    ///     println("starts at {input.start()}")
+    /// }
+    /// ```
+    fn start(&self): f64 {
+        let start = unsafe { (*self.raw).start_time }
+        if start == raw.AV_NOPTS_VALUE {
+            0.0
+        } else {
+            MICROSECONDS.seconds(start)
+        }
+    }
+
+    /// Bits in a second of all the streams together, or 0 if it is not known.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     println("{input.bit_rate() / 1000} kbit/s")
+    /// }
+    /// ```
+    fn bit_rate(&self): u64 {
+        unsafe { (*self.raw).bit_rate.max(0) as u64 }
+    }
+
+    /// The tags of the file: `title`, `artist`, `encoder`.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("song.mp3") {
+    ///     println(input.metadata().get("artist") orelse "?")
+    /// }
+    /// ```
+    fn metadata(&self): Options {
+        unsafe { Options.read((*self.raw).metadata) }
+    }
+
+    /// The chapters of the file.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     for chapter in input.chapters().iter() {
+    ///         println("{chapter.start}: {chapter.title() orelse "?"}")
+    ///     }
+    /// }
+    /// ```
+    fn chapters(&self): List<Chapter> {
+        let mut chapters = List<Chapter>.new()
+        unsafe {
+            for i in 0..(*self.raw).nb_chapters as usize {
+                let chapter = *((*self.raw).chapters + i)
+                let base = rational((*chapter).time_base)
+                chapters.push(
+                    Chapter {
+                        start: base.seconds((*chapter).start),
+                        end: base.seconds((*chapter).end),
+                        metadata: Options.read((*chapter).metadata),
+                    },
+                )
+            }
+        }
+        chapters
+    }
+
+    /// The programs of a broadcast.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("broadcast.ts") {
+    ///     println("{input.programs().len()}")
+    /// }
+    /// ```
+    fn programs(&self): List<Program> {
+        let mut programs = List<Program>.new()
+        unsafe {
+            for i in 0..(*self.raw).nb_programs as usize {
+                let program = *((*self.raw).programs + i)
+                let mut numbers = List<usize>.new()
+                for k in 0..(*program).nb_stream_indexes as usize {
+                    numbers.push(*((*program).stream_index + k) as usize)
+                }
+                programs.push(
+                    Program { id: (*program).id, streams: numbers, metadata: Options.read((*program).metadata) },
+                )
+            }
+        }
+        programs
+    }
+
+    /// The compressed picture of a cover stream, usually a JPEG or PNG file.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("song.mp3") {
+    ///     for stream in input.streams() {
+    ///         if let Option.Some(cover) = input.cover(stream.index()) {
+    ///             println("{cover.data().len()} bytes of {stream.codec()}")
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    fn cover(&self, stream: usize): Option<Packet> {
+        if stream >= self.streams.len() || !self.streams[stream].is_cover() {
+            return Option.None
+        }
+        unsafe {
+            let from = *((*self.raw).streams + stream)
+            let copy = raw.av_packet_clone(at(&mut (*from).attached_pic))
+            if copy.is_null() {
+                Option.None
+            } else {
+                Option.Some(Packet { raw: copy })
+            }
+        }
+    }
+
+    /// Makes `read` leave out the packets of a stream, or give them again. Leaving out those that nobody uses is
+    /// faster, and for some protocols they are not even loaded.
+    ///
+    /// ```
+    /// use video.{Input, MediaKind}
+    /// if let Result.Ok(mut input) = Input.open("movie.mkv") {
+    ///     let numbers: List<usize> = input.streams().iter().map(|s| s.index()).collect()
+    ///     for number in numbers {
+    ///         let wanted = input.streams()[number].kind() == MediaKind.Audio
+    ///         input.set_enabled(number, wanted)
+    ///     }
+    /// }
+    /// ```
+    fn set_enabled(&mut self, stream: usize, enabled: bool) {
+        if stream < self.streams.len() {
+            unsafe {
+                let of = *((*self.raw).streams + stream)
+                (*of).discard = if enabled { raw.AVDISCARD_DEFAULT } else { raw.AVDISCARD_ALL }
+            }
+        }
+    }
+
+    /// The next packet, or none at the end.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(mut input) = Input.open("movie.mkv") {
+    ///     let mut bytes: usize = 0
+    ///     while let Result.Ok(Option.Some(packet)) = input.read() {
+    ///         bytes += packet.data().len()
+    ///     }
+    ///     println("{bytes}")
+    /// }
+    /// ```
+    fn read(&mut self): Result<Option<Packet>, VideoError> {
+        let packet = Packet.empty()?
+        unsafe {
+            loop {
+                (*self.interrupt).begin()
+                let code = raw.av_read_frame(self.raw, packet.raw)
+                if code == END {
+                    return Result.Ok(Option.None)
+                }
+                // A device that has nothing yet.
+                if code == memory.again() {
+                    raw.av_usleep(1000)
+                    continue
+                }
+                self.checked(code, "read a packet")?
+                break
+            }
+            self.refresh()?
+            (*packet.raw).time_base = (*(*((*self.raw).streams + (*packet.raw).stream_index))).time_base
+        }
+        Result.Ok(Option.Some(packet))
+    }
+
+    /// Goes to a time in seconds, counted from the start of the file's clock (`start`). Call `Decoder.reset`
+    /// afterwards.
+    ///
+    /// ```
+    /// use video.{Input, SeekTo}
+    /// if let Result.Ok(mut input) = Input.open("movie.mkv") {
+    ///     input.seek(60.0, SeekTo.Before).unwrap()
+    /// }
+    /// ```
+    fn seek(&mut self, seconds: f64, to: SeekTo): Result<(), VideoError> {
+        self.seek_to(-1, MICROSECONDS.ticks(seconds), to)
+    }
+
+    /// Goes to a time of one stream, in units of its `time_base`.
+    ///
+    /// ```
+    /// use video.{Input, SeekTo}
+    /// if let Result.Ok(mut input) = Input.open("movie.mkv") {
+    ///     input.seek_stream(0, 0, SeekTo.Before).unwrap()
+    /// }
+    /// ```
+    fn seek_stream(&mut self, stream: usize, time: i64, to: SeekTo): Result<(), VideoError> {
+        if stream >= self.streams.len() {
+            return errors.invalid("there is no stream {stream}")
+        }
+        self.seek_to(stream as i32, time, to)
+    }
+
+    priv fn seek_to(&mut self, stream: i32, time: i64, to: SeekTo): Result<(), VideoError> {
+        (*self.interrupt).begin()
+        let code = unsafe {
+            match to {
+                SeekTo.Before => raw.avformat_seek_file(self.raw, stream, i64.MIN, time, time, 0),
+                SeekTo.After => raw.avformat_seek_file(self.raw, stream, time, time, i64.MAX, 0),
+                SeekTo.Exact => raw.av_seek_frame(self.raw, stream, time, raw.AVSEEK_FLAG_ANY),
+            }
+        }
+        self.checked(code, "seek")?
+        Result.Ok(())
+    }
+
+    /// Stops a live network stream for a while, if its protocol can.
+    ///
+    /// ```,no_run
+    /// use video.Input
+    /// if let Result.Ok(mut camera) = Input.open("rtsp://192.0.2.1/camera") {
+    ///     camera.pause().unwrap()
+    ///     camera.play().unwrap()
+    /// }
+    /// ```
+    fn pause(&mut self): Result<(), VideoError> {
+        (*self.interrupt).begin()
+        let code = unsafe { raw.av_read_pause(self.raw) }
+        self.checked(code, "pause")?
+        Result.Ok(())
+    }
+
+    /// Starts a paused stream again.
+    ///
+    /// ```,no_run
+    /// use video.Input
+    /// if let Result.Ok(mut camera) = Input.open("rtsp://192.0.2.1/camera") {
+    ///     camera.play().unwrap()
+    /// }
+    /// ```
+    fn play(&mut self): Result<(), VideoError> {
+        (*self.interrupt).begin()
+        let code = unsafe { raw.av_read_play(self.raw) }
+        self.checked(code, "play")?
+        Result.Ok(())
+    }
+
+    /// FFmpeg's structure, for the functions of `raw`. The input keeps owning it.
+    ///
+    /// ```
+    /// use video.Input
+    /// if let Result.Ok(input) = Input.open("movie.mkv") {
+    ///     unsafe { println("{(*input.raw_context()).probe_score}") }
+    /// }
+    /// ```
+    unsafe fn raw_context(&self): CPtr<raw.AVFormatContext> {
+        self.raw
+    }
+}

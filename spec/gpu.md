@@ -14,6 +14,11 @@ request low power, require software, and inspect `Adapter.info()`, `features()`
 and `limits()` before requesting a device. Unavailable requirements are errors,
 not silent downgrades. The device reports the features and limits actually
 enabled. Zero for the requested maximum buffer size selects provider defaults.
+Any other value also raises the storage binding limit to that size, as far as the
+adapter allows, so that a shader can bind the whole buffer. On Windows an
+instance whose backends include GL is kept by the provider until the process
+ends: ending the hidden window thread of that backend races with the end of the
+process.
 
 **GPU2.** An owning value is not Copy. The last owner of a native resource
 releases it exactly once. A queue, encoder, pass, mapped buffer, image, view,

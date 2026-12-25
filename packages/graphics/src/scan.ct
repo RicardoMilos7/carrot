@@ -1,0 +1,245 @@
+//! Scan conversion: from the outline of a shape to the horizontal spans it covers on each row.
+
+priv use geometry.{Point, Transform}
+
+priv struct Edge : Copy, Clone {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+priv struct Crossing : Copy, Clone {
+    x: f64,
+    dir: i32,
+}
+
+/// Pixel bounds, the end excluded.
+priv struct Bounds : Copy, Clone {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+/// The edges of a shape in device space, and which of them each row of its bounds may cross.
+priv struct Shape {
+    bounds: Bounds,
+    even_odd: bool,
+    edges: List<Edge>,
+    /// `items[starts[i]..starts[i + 1]]` are the edges of row `bounds.y0 + i`, in the order of `edges`.
+    starts: List<u32>,
+    items: List<u32>,
+}
+
+/// Four sub-scanlines for each row of pixels.
+priv const SUBS: usize = 4
+priv const SUB_WEIGHT: f64 = 0.25
+
+/// What one worker reuses from row to row.
+priv struct Scratch {
+    crossings: List<Crossing>,
+    spans: List<(f64, f64)>,
+}
+
+Scratch {
+    priv fn new(): Scratch {
+        Scratch { crossings: List<Crossing>.new(), spans: List<(f64, f64)>.new() }
+    }
+}
+
+priv fn signed_area(points: &List<Point>): f64 {
+    if points.len() < 3 {
+        return 0.0
+    }
+    let mut area = 0.0
+    let n = points.len()
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        area = area + a.x * b.y - b.x * a.y
+    }
+    area * 0.5
+}
+
+/// Clamps `[low, high)`, rounded outward, to `[from, to)`. `None` when nothing is left.
+priv fn covered(low: f64, high: f64, from: usize, to: usize): Option<(usize, usize)> {
+    let low = low.floor()
+    let high = high.ceil()
+    let first = if low < from as f64 { from } else if low > to as f64 { to } else { low as usize }
+    let end = if high < from as f64 { from } else if high > to as f64 { to } else { high as usize }
+    if first >= end {
+        Option.None
+    } else {
+        Option.Some((first, end))
+    }
+}
+
+/// The part of the contours, mapped by `transform`, that can touch a pixel inside `limits`. With `normalize` every
+/// contour turns the same way.
+priv fn outline(
+    contours: &List<List<Point>>,
+    transform: &Transform,
+    even_odd: bool,
+    normalize: bool,
+    limits: Bounds,
+): Option<Shape> {
+    let mut edges = List<Edge>.new()
+    let mut min_x = f64.INFINITY
+    let mut min_y = f64.INFINITY
+    let mut max_x = f64.NEG_INFINITY
+    let mut max_y = f64.NEG_INFINITY
+    let mut points = List<Point>.new()
+    for contour in contours.iter() {
+        points.clear()
+        for p in contour.iter() {
+            let q = transform.apply(&p)
+            if q.x < min_x {
+                min_x = q.x
+            }
+            if q.y < min_y {
+                min_y = q.y
+            }
+            if q.x > max_x {
+                max_x = q.x
+            }
+            if q.y > max_y {
+                max_y = q.y
+            }
+            points.push(q)
+        }
+        if points.len() < 3 {
+            continue
+        }
+        if normalize && signed_area(&points) < 0.0 {
+            points.reverse()
+        }
+        for i in 0..points.len() {
+            let a = points[i]
+            let b = points[(i + 1) % points.len()]
+            if a.y != b.y {
+                edges.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y })
+            }
+        }
+    }
+    if edges.is_empty() {
+        return Option.None
+    }
+    let Option.Some((y0, y1)) = covered(min_y, max_y, limits.y0, limits.y1) else {
+        return Option.None
+    }
+    let Option.Some((x0, x1)) = covered(min_x, max_x, limits.x0, limits.x1) else {
+        return Option.None
+    }
+    // Count the edges of each row, then place them.
+    let rows = y1 - y0
+    let mut starts = List<u32>.new()
+    starts.resize(rows + 1, 0)
+    for edge in edges.iter() {
+        if let Option.Some((first, end)) = covered(edge.y0.min(edge.y1), edge.y0.max(edge.y1), y0, y1) {
+            for y in first..end {
+                starts[y - y0 + 1] = starts[y - y0 + 1] + 1
+            }
+        }
+    }
+    for i in 0..rows {
+        starts[i + 1] = starts[i + 1] + starts[i]
+    }
+    let mut next = starts.clone()
+    let mut items = List<u32>.new()
+    items.resize(starts[rows] as usize, 0)
+    for i in 0..edges.len() {
+        let edge = edges[i]
+        if let Option.Some((first, end)) = covered(edge.y0.min(edge.y1), edge.y0.max(edge.y1), y0, y1) {
+            for y in first..end {
+                let at = next[y - y0]
+                items[at as usize] = i as u32
+                next[y - y0] = at + 1
+            }
+        }
+    }
+    Option.Some(Shape { bounds: Bounds { x0, y0, x1, y1 }, even_odd, edges, starts, items })
+}
+
+Shape {
+    /// The spans of row `y`, each standing for a quarter of the row's height, into `scratch.spans`.
+    priv fn row_spans(&self, y: usize, scratch: &mut Scratch) {
+        scratch.spans.clear()
+        let row = y - self.bounds.y0
+        for sub in 0..SUBS {
+            let sy = (y as f64) + ((sub as f64) + 0.5) * SUB_WEIGHT
+            scratch.crossings.clear()
+            for i in self.starts[row] as usize..self.starts[row + 1] as usize {
+                let e = self.edges[self.items[i] as usize]
+                let up = e.y0 <= sy && sy < e.y1
+                let down = e.y1 <= sy && sy < e.y0
+                if up || down {
+                    let t = (sy - e.y0) / (e.y1 - e.y0)
+                    let x = e.x0 + (e.x1 - e.x0) * t
+                    scratch.crossings.push(Crossing { x, dir: if up { 1 } else { -1 } })
+                }
+            }
+            sort_crossings(&mut scratch.crossings)
+            let mut inside = false
+            let mut winding: i32 = 0
+            let mut start_x = 0.0
+            for c in scratch.crossings.iter() {
+                if inside && c.x > start_x {
+                    scratch.spans.push((start_x, c.x))
+                }
+                // Even-odd counts every edge as one, whichever way it goes.
+                winding = if self.even_odd { 1 - winding } else { winding + c.dir }
+                inside = winding != 0
+                if inside {
+                    start_x = c.x
+                }
+            }
+        }
+    }
+
+    /// The coverage of row `y`, one value for each pixel of the bounds, into `cover`.
+    priv fn row_coverage(&self, y: usize, scratch: &mut Scratch, cover: &mut List<f64>) {
+        cover.clear()
+        cover.resize(self.bounds.x1 - self.bounds.x0, 0.0)
+        self.row_spans(y, scratch)
+        for (x0, x1) in scratch.spans.iter() {
+            add_interval(cover, self.bounds.x0, x0, x1)
+        }
+    }
+}
+
+priv fn sort_crossings(items: &mut List<Crossing>) {
+    if items.len() > 24 {
+        items.sort_by(|a: &Crossing, b: &Crossing|: Ordering { a.x.total_cmp(b.x) })
+        return
+    }
+    for i in 1..items.len() {
+        let item = items[i]
+        let mut at = i
+        while at > 0 && items[at - 1].x.total_cmp(item.x) == Ordering.Greater {
+            items[at] = items[at - 1]
+            at = at - 1
+        }
+        items[at] = item
+    }
+}
+
+priv fn add_interval(cover: &mut List<f64>, left: usize, x0: f64, x1: f64) {
+    let start = left as f64
+    let end = (left + cover.len()) as f64
+    let a = if x0 < start { start } else { x0 }
+    let b = if x1 > end { end } else { x1 }
+    if b <= a {
+        return
+    }
+    let first = a.floor() as usize
+    let last = b.ceil() as usize
+    for px in first..last {
+        let l = if a > (px as f64) { a } else { px as f64 }
+        let right_edge = (px as f64) + 1.0
+        let r = if b < right_edge { b } else { right_edge }
+        if r > l {
+            cover[px - left] = cover[px - left] + (r - l) * SUB_WEIGHT
+        }
+    }
+}

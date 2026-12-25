@@ -1,0 +1,296 @@
+//! Finds the FFmpeg libraries of the machine when a program first needs them, so programs build and start without
+//! them.
+priv use std.atomic.{AtomicU32, AtomicUsize}
+priv use std.cstring.{CStr, CString}
+priv use std.dylib.Library
+priv use std.env
+priv use std.fs
+priv use std.target.{Arch, Os, arch, os}
+priv use std.thread
+
+priv use errors.{VideoError}
+priv use raw
+priv use raw.FUNCTIONS
+
+c {
+    priv fn dlopen(name: CPtr<CChar>, flags: i32): CPtr<CVoid>
+    priv fn dlsym(handle: CPtr<CVoid>, name: CPtr<CChar>): CPtr<CVoid>
+    priv fn GetModuleHandleA(name: CPtr<CChar>): CPtr<CVoid>
+    priv fn GetProcAddress(handle: CPtr<CVoid>, name: CPtr<CChar>): CPtr<CVoid>
+}
+
+// The order of the `library` argument of `proc`.
+priv const NAMES: [str; 7] = ["avutil", "swresample", "swscale", "avcodec", "avformat", "avfilter", "avdevice"]
+priv const DEVICE: usize = 6
+
+// The major versions of the libraries in each release that this package knows, newest first.
+priv const RELEASES: [(u32, [u32; 7]); 2] = [(9, [61, 7, 10, 63, 63, 12, 63]), (8, [60, 6, 9, 62, 62, 11, 62])]
+
+priv const EMPTY: u32 = 0
+priv const LOADING: u32 = 1
+
+// `EMPTY`, `LOADING`, or the major version of FFmpeg that is loaded.
+priv static STATE: AtomicU32 = AtomicU32.new(EMPTY)
+priv static HANDLES: [AtomicUsize; 7] = [
+    AtomicUsize.new(0),
+    AtomicUsize.new(0),
+    AtomicUsize.new(0),
+    AtomicUsize.new(0),
+    AtomicUsize.new(0),
+    AtomicUsize.new(0),
+    AtomicUsize.new(0),
+]
+// Tasks that resolve the same function at once store the same address.
+priv static mut PROCS: [usize; FUNCTIONS] = [0; FUNCTIONS]
+
+/// The version of FFmpeg that is loaded, and how it was built.
+///
+/// ```
+/// use video
+/// match video.version() {
+///     Result.Ok(found) => assert(found.major >= 8),
+///     Result.Err(e) => println("no FFmpeg here: {e}"),
+/// }
+/// ```
+struct Version : Clone, Debug {
+    /// The release: 8 or 9.
+    major: u32,
+    /// The version text of the build, such as `n9.1` or `8.0.1-essentials`.
+    text: String,
+    /// The license of the build: `LGPL version 2.1 or later`, or a GPL one when it has GPL parts such as x264.
+    license: String,
+    /// The `configure` options of the build.
+    configuration: String,
+}
+
+/// Loads FFmpeg if it is not loaded yet, and says which version it is. The rest of the package does this by itself;
+/// call it to tell a user early that FFmpeg is missing.
+///
+/// The libraries are looked for in the directory that the environment variable `CARROT_FFMPEG_DIR` names and nowhere
+/// else if it is set; otherwise beside the program, where the system keeps its libraries, and, on Windows, in the
+/// directories of `PATH`. FFmpeg 9 and 8 are supported, and 9 is taken if both are there.
+///
+/// ```
+/// use video
+/// let ready = video.version().is_ok()
+/// println("FFmpeg: {ready}")
+/// ```
+fn version(): Result<Version, VideoError> {
+    load()?
+    unsafe {
+        Result.Ok(
+            Version {
+                major: STATE.load(),
+                text: CStr.to_string(raw.av_version_info()),
+                license: CStr.to_string(raw.avcodec_license()),
+                configuration: CStr.to_string(raw.avcodec_configuration()),
+            },
+        )
+    }
+}
+
+/// True if FFmpeg can be loaded.
+///
+/// ```
+/// use video
+/// assert_eq(video.is_available(), video.version().is_ok())
+/// ```
+fn is_available(): bool {
+    load().is_ok()
+}
+
+priv fn load(): Result<(), VideoError> {
+    if STATE.load() > LOADING {
+        return Result.Ok(())
+    }
+    if arch != Arch.Wasm32 {
+        loop {
+            match STATE.compare_exchange(EMPTY, LOADING) {
+                Result.Ok(_) => break,
+                Result.Err(1) => thread.yield_now(),
+                Result.Err(_) => return Result.Ok(()),
+            }
+        }
+        match find() {
+            Result.Ok(major) => {
+                STATE.store(major)
+                unsafe {
+                    raw.av_log_set_level(raw.AV_LOG_FATAL)
+                    if HANDLES[DEVICE].load() != 0 {
+                        raw.avdevice_register_all()
+                    }
+                }
+                Result.Ok(())
+            }
+            Result.Err(e) => {
+                STATE.store(EMPTY)
+                Result.Err(e)
+            }
+        }
+    } else {
+        Result.Err(VideoError.Missing(String.from("WebAssembly programs cannot load it")))
+    }
+}
+
+priv fn file_name(library: str, major: u32): String {
+    if os == Os.Windows {
+        "{library}-{major}.dll"
+    } else if os == Os.MacOs {
+        "lib{library}.{major}.dylib"
+    } else {
+        "lib{library}.so.{major}"
+    }
+}
+
+priv fn find(): Result<u32, VideoError> {
+    let separator = if os == Os.Windows { "\\" } else { "/" }
+    let mut places = List<String>.new()
+    let chosen = env.get("CARROT_FFMPEG_DIR")
+    match chosen.clone() {
+        Option.Some(directory) => {
+            places.push(directory.clone())
+            // An unpacked Windows build has its libraries in `bin`, and others in `lib`.
+            places.push("{directory}{separator}bin")
+            places.push("{directory}{separator}lib")
+        }
+        Option.None => {
+            if let Result.Ok(program) = env.current_exe() {
+                let text = "{program}"
+                if let Option.Some(end) = text.rfind_str(separator) {
+                    places.push(text[0..end].to_string())
+                }
+            }
+            // The empty place stands for the search of the system's loader.
+            if os != Os.Windows {
+                places.push(String.new())
+            }
+            if os == Os.MacOs {
+                places.push(String.from("/opt/homebrew/lib"))
+                places.push(String.from("/usr/local/lib"))
+            }
+            if os == Os.Windows {
+                if let Option.Some(path) = env.get("PATH") {
+                    for directory in path.split(";") {
+                        let directory = directory.trim()
+                        // A relative entry would run a library of the current directory.
+                        if directory.len() > 2 && directory.as_bytes()[1] == 58 {
+                            places.push(directory.to_string())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut failure = Option<String>.None
+    for (major, versions) in RELEASES {
+        for place in places.iter() {
+            match open_all(place, separator, &versions) {
+                Result.Ok(true) => return Result.Ok(major),
+                Result.Ok(false) => {}
+                Result.Err(e) => {
+                    if failure.is_none() {
+                        failure = Option.Some(e)
+                    }
+                }
+            }
+        }
+    }
+    let wanted = file_name("avcodec", RELEASES[0].1[3])
+    let older = file_name("avcodec", RELEASES[1].1[3])
+    let place = match chosen {
+        Option.Some(directory) => "in CARROT_FFMPEG_DIR ({directory})",
+        Option.None => String.from("beside the program or in the system's library directories"),
+    }
+    Result.Err(
+        VideoError.Missing(
+            match failure {
+                Option.Some(e) => e,
+                Option.None => {
+                    "neither {wanted} (FFmpeg 9) nor {older} (FFmpeg 8) is {place}; install FFmpeg's shared libraries or set CARROT_FFMPEG_DIR to their directory"
+                }
+            },
+        ),
+    )
+}
+
+// Opens the libraries of one release from one place. False if they are not there; an error if they are but do not
+// load. Only `avdevice` may be missing.
+priv fn open_all(place: str, separator: str, versions: &[u32; 7]): Result<bool, String> {
+    let mut handles: [usize; 7] = [0; 7]
+    for (i, library) in NAMES.iter().enumerate() {
+        let file = file_name(library, versions[i])
+        let path = if place.is_empty() { file.clone() } else { "{place}{separator}{file}" }
+        if !place.is_empty() && !fs.exists(path) {
+            if i == DEVICE {
+                continue
+            }
+            return Result.Ok(false)
+        }
+        let handle = unsafe {
+            let name = CString.from(if os == Os.Windows { file.as_str() } else { path.as_str() })
+            if os == Os.Windows {
+                match Library.open(path) {
+                    Result.Ok(mut opened) => {
+                        opened.keep_loaded()
+                        GetModuleHandleA(name.as_ptr()) as usize
+                    }
+                    Result.Err(e) => return Result.Err("{e}"),
+                }
+            } else {
+                dlopen(name.as_ptr(), if os == Os.MacOs { 6 } else { 2 }) as usize
+            }
+        }
+        if handle == 0 && i != DEVICE {
+            if place.is_empty() {
+                return Result.Ok(false)
+            }
+            return Result.Err("{path} does not load")
+        }
+        handles[i] = handle
+    }
+    for i in 0..7 {
+        HANDLES[i as usize].store(handles[i as usize])
+    }
+    Result.Ok(true)
+}
+
+priv unsafe fn address(library: usize, name: str): CPtr<CVoid> {
+    let handle = HANDLES[library].load() as CPtr<CVoid>
+    if handle.is_null() {
+        return CPtr.null()
+    }
+    let name = CString.from(name)
+    if arch != Arch.Wasm32 {
+        if os == Os.Windows {
+            GetProcAddress(handle, name.as_ptr())
+        } else {
+            dlsym(handle, name.as_ptr())
+        }
+    } else {
+        CPtr.null()
+    }
+}
+
+// True if the loaded version has a function, for those that only one of the releases has.
+priv fn has(library: usize, name: str): bool {
+    unsafe { !address(library, name).is_null() }
+}
+
+// The address of a function of `raw`.
+priv unsafe fn proc(index: usize, library: usize, name: str): CPtr<CVoid> {
+    let known = PROCS[index]
+    if known != 0 {
+        return known as CPtr<CVoid>
+    }
+    if STATE.load() == EMPTY {
+        if let Result.Err(e) = load() {
+            panic("{e}")
+        }
+    }
+    let found = address(library, name)
+    if found.is_null() {
+        panic("this FFmpeg has no {name}")
+    }
+    PROCS[index] = found as usize
+    found
+}

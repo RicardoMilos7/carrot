@@ -38,6 +38,13 @@ checksum = "sha256:db59eaaa2e25edcbc8768552944ea3997362f5fa12ed2ec06d63e692672fe
 dependencies = ["simd"]
 
 [[package]]
+name = "gpu"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:14873e5bd6b499d8dd4f0a6e94c6661f24019720ec45bdeb50ff9be7041fee3c"
+dependencies = ["window_handles"]
+
+[[package]]
 name = "http"
 version = "0.1.0"
 source = "official"
@@ -48,8 +55,8 @@ dependencies = ["proxy", "quic", "tls"]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0b0d5cd61bcf3060008c4ded3a8a73895e347b14161286cec277e223c227c3d3"
-dependencies = ["compress"]
+checksum = "sha256:fc6a7a0d00eceb607c5d1af49219cb4151512626a326f67f2b59d01094f8b613"
+dependencies = ["compress", "gpu"]
 
 [[package]]
 name = "json"
@@ -158,6 +165,13 @@ version = "0.1.0"
 source = "official"
 checksum = "sha256:06095b70f560cdf92d1ea7d35b6dd160f5b2a8607bf6f76248de8e1736c2cde9"
 dependencies = ["linux", "macos", "windows"]
+
+[[package]]
+name = "window_handles"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:6988e7aceb3080682d521e80664106c841415fe69918bfa9c66bbded94441f07"
+dependencies = []
 
 [[package]]
 name = "windows"

@@ -55,15 +55,15 @@ dependencies = ["collections", "unicode"]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0a14838b3fd6c38028dcf6214c98edaaccd1272f40198958dd7fa6279a364737"
+checksum = "sha256:14873e5bd6b499d8dd4f0a6e94c6661f24019720ec45bdeb50ff9be7041fee3c"
 dependencies = ["window_handles"]
 
 [[package]]
 name = "graphics"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a482bdfb49eda05bf7ce5468b072acfbfe44126ee8c5445575b8314d42223045"
-dependencies = ["images", "math", "xml"]
+checksum = "sha256:d6657f84435f893dbd6f6fda3d76ef0ab9bb271c70c01cdc28f8d3b1b66db73e"
+dependencies = ["gpu", "images", "math", "xml"]
 
 [[package]]
 name = "html"
@@ -76,8 +76,8 @@ dependencies = []
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:0b0d5cd61bcf3060008c4ded3a8a73895e347b14161286cec277e223c227c3d3"
-dependencies = ["compress"]
+checksum = "sha256:fc6a7a0d00eceb607c5d1af49219cb4151512626a326f67f2b59d01094f8b613"
+dependencies = ["compress", "gpu"]
 
 [[package]]
 name = "javascript"

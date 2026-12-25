@@ -118,9 +118,59 @@ text, vector drawing, tagged accessibility, embedded font, PDF/A or color
 management guarantee. For its image XObjects, page tree and byte-offset
 cross-reference table, see the [Adobe PDF reference](https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/pdfreference1.7old.pdf).
 
+## Effects and the GPU
+
+`Pipeline` chains operations and runs them together, on every core or on the GPU:
+
+```carrot
+use images
+use images.{Blend, Filter, Image, Pipeline, Rgba}
+
+fn main() {
+    let photo = Image.filled(640, 480, Rgba.rgb(90, 120, 200)).unwrap()
+    let logo = Image.filled(64, 64, Rgba.white()).unwrap()
+    let card = Pipeline.new()
+        .cover(320, 320)
+        .blur(1.5)
+        .sharpen(0.8)
+        .saturation(1.2)
+        .vignette()
+        .blend(&logo, 240, 240, Blend.Screen, opacity: 0.7)
+        .run(&photo)
+        .unwrap()
+    println("{card.width()}x{card.height()}")
+}
+```
+
+- **Size and shape:** `resize`, `fit`, `cover`, `crop`, `pad`, `flip_horizontal`, `flip_vertical`, `rotate90`,
+  `rotate180`, `rotate270`, `rotate` (any angle), `perspective`, `swirl`, `bulge`, `wave`
+- **Blur and detail:** `blur`, `box_blur`, `motion_blur`, `bilateral`, `median`, `sharpen`, `unsharp_mask`, `convolve`,
+  `emboss`, `edges`, `dilate`, `erode`, `open`, `close`, `pixelate`, `noise`
+- **Color:** `brightness`, `contrast`, `exposure`, `gamma`, `levels`, `curve`, `channel_curve`, `lookup`, `saturation`,
+  `vibrance`, `hue_rotate`, `temperature`, `tint`, `grayscale`, `sepia`, `invert`, `posterize`, `solarize`, `threshold`,
+  `color_matrix`, `vignette`, `opacity`, `convert`
+- **Compositing:** `blend` with 15 modes, `mask`, `chroma_key`, `drop_shadow`
+- **Analysis:** `Histogram` (`mean`, `percentile`, `split`), `auto_contrast`, `equalize`
+
+By default (`Accelerator.Auto`) the package finds the GPU by itself, uses it for work that gains from it, and falls back
+to the CPU. `images.set_accelerator(Accelerator.Cpu)` or `Gpu` decides for the process, `CARROT_ACCELERATOR=cpu` or `gpu`
+from outside it, and `Pipeline.on(...)` for one pipeline. The GPU needs the wgpu library of the [`gpu`](../gpu/README.md)
+package at run time; nothing links to it. The rules are in [`spec/images.md`](../../spec/images.md).
+
+On a 16-thread desktop with a Radeon RX 7800 XT, for a 3840x2160 image, in milliseconds:
+
+| Operation | CPU | GPU |
+| --- | --- | --- |
+| `resize` to 1000x700, Lanczos3 (484 before `Pipeline`, on one core) | 9 | 6 |
+| `blur(30.0)` | 185 | 43 |
+| `bilateral(3.0, 30.0)` | 392 | 22 |
+| `median(3)` | 83 | 28 |
+| `invert()` | 5 | 9 |
+
 ## Processing operations
 
-- `resize(img, width, height, filter)` with `Filter.Nearest`, `Filter.Bilinear`, `Filter.Bicubic`, and `Filter.Lanczos3`
+- `resize(img, width, height, filter)` with `Filter.Nearest`, `Filter.Bilinear`, `Filter.Bicubic`, `Filter.Lanczos3`, `Filter.Box`, and
+  `Filter.Mitchell`
 - `crop(img, x, y, width, height)`
 - `flip_horizontal`, `flip_vertical`, `rotate90`, `rotate180`, `rotate270`
 - `fill_rect`, `overlay`, `Image.get_pixel`, `Image.set_pixel`, `Image.blend_pixel`

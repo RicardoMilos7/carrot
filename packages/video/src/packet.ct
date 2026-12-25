@@ -1,0 +1,323 @@
+//! Compressed data.
+priv use errors.VideoError
+priv use library
+priv use memory.{allocated, at, check}
+priv use raw
+priv use values.{Rational, rational}
+
+/// A piece of the compressed data of one stream: a video frame, or some audio. The memory is shared by the clones.
+///
+/// ```
+/// use video.{Packet, is_available}
+/// if is_available() {
+///     let packet = Packet.new("data".as_bytes()).unwrap()
+///     assert_eq(packet.data().len(), 4)
+/// }
+/// ```
+struct Packet {
+    priv raw: CPtr<raw.AVPacket>,
+}
+
+unsafe Packet : Send {}
+unsafe Packet : Sync {}
+
+Packet : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.raw.is_null() {
+                raw.av_packet_free(at(&mut self.raw))
+            }
+        }
+    }
+}
+
+Packet : Clone {
+    fn clone(&self): Packet {
+        unsafe {
+            let copy = raw.av_packet_clone(self.raw)
+            if copy.is_null() {
+                panic("out of memory for a packet")
+            }
+            Packet { raw: copy }
+        }
+    }
+}
+
+Packet : Debug {
+    fn debug(&self, f: &mut Formatter) {
+        f.write_str("Packet(stream {self.stream()}, {self.data().len()} bytes, pts {self.pts():?})")
+    }
+}
+
+Packet {
+    priv fn empty(): Result<Packet, VideoError> {
+        library.load()?
+        unsafe { Result.Ok(Packet { raw: allocated(raw.av_packet_alloc(), "allocate a packet")? }) }
+    }
+
+    /// A packet with a copy of some bytes.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     assert_eq(Packet.new("ab".as_bytes()).unwrap().data().len(), 2)
+    /// }
+    /// ```
+    fn new(data: [u8]): Result<Packet, VideoError> {
+        if data.len() > 2000000000 {
+            return errors.invalid("a packet of {data.len()} bytes")
+        }
+        let packet = Packet.empty()?
+        unsafe {
+            let _ = check(raw.av_new_packet(packet.raw, data.len() as i32), "allocate a packet")?
+            if !data.is_empty() {
+                let _ = memcpy((*packet.raw).data, &data[0] as CPtr<u8>, data.len())
+            }
+        }
+        Result.Ok(packet)
+    }
+
+    /// The compressed bytes.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     assert(Packet.new("".as_bytes()).unwrap().data().is_empty())
+    /// }
+    /// ```
+    fn data(&self): [u8] {
+        unsafe {
+            if (*self.raw).data.is_null() {
+                return "".as_bytes()
+            }
+            __slice_raw((*self.raw).data, (*self.raw).size as usize)
+        }
+    }
+
+    /// The number of the stream that the packet belongs to.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     let mut packet = Packet.new("x".as_bytes()).unwrap()
+    ///     packet.set_stream(2)
+    ///     assert_eq(packet.stream(), 2)
+    /// }
+    /// ```
+    fn stream(&self): usize {
+        unsafe { (*self.raw).stream_index as usize }
+    }
+
+    /// Moves the packet to another stream.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     Packet.new("x".as_bytes()).unwrap().set_stream(1)
+    /// }
+    /// ```
+    fn set_stream(&mut self, stream: usize) {
+        unsafe { (*self.raw).stream_index = stream as i32 }
+    }
+
+    /// The time to show what the packet holds, in units of `time_base`.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     assert_eq(Packet.new("x".as_bytes()).unwrap().pts(), Option.None)
+    /// }
+    /// ```
+    fn pts(&self): Option<i64> {
+        time(unsafe { (*self.raw).pts })
+    }
+
+    /// The time to decode the packet, which is before `pts` for video whose frames are stored out of order.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     assert_eq(Packet.new("x".as_bytes()).unwrap().dts(), Option.None)
+    /// }
+    /// ```
+    fn dts(&self): Option<i64> {
+        time(unsafe { (*self.raw).dts })
+    }
+
+    /// Sets the times to show and to decode the packet.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     let mut packet = Packet.new("x".as_bytes()).unwrap()
+    ///     packet.set_times(Option.Some(5), Option.Some(3))
+    ///     assert_eq(packet.dts(), Option.Some(3))
+    /// }
+    /// ```
+    fn set_times(&mut self, pts: Option<i64>, dts: Option<i64>) {
+        unsafe {
+            (*self.raw).pts = pts orelse raw.AV_NOPTS_VALUE
+            (*self.raw).dts = dts orelse raw.AV_NOPTS_VALUE
+        }
+    }
+
+    /// How long it lasts, in units of `time_base`, or 0 if it is not known.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     assert_eq(Packet.new("x".as_bytes()).unwrap().duration(), 0)
+    /// }
+    /// ```
+    fn duration(&self): i64 {
+        unsafe { (*self.raw).duration }
+    }
+
+    /// Sets how long it lasts.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     let mut packet = Packet.new("x".as_bytes()).unwrap()
+    ///     packet.set_duration(40)
+    ///     assert_eq(packet.duration(), 40)
+    /// }
+    /// ```
+    fn set_duration(&mut self, duration: i64) {
+        unsafe { (*self.raw).duration = duration }
+    }
+
+    /// The unit of the times.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     assert_eq(Packet.new("x".as_bytes()).unwrap().time_base().value(), 0.0)
+    /// }
+    /// ```
+    fn time_base(&self): Rational {
+        unsafe { rational((*self.raw).time_base) }
+    }
+
+    /// Sets the unit of the times, which stay as they are.
+    ///
+    /// ```
+    /// use video.{Packet, Rational, is_available}
+    /// if is_available() {
+    ///     Packet.new("x".as_bytes()).unwrap().set_time_base(Rational.new(1, 1000))
+    /// }
+    /// ```
+    fn set_time_base(&mut self, base: Rational) {
+        unsafe { (*self.raw).time_base = base.to_raw() }
+    }
+
+    /// Changes the times to another unit.
+    ///
+    /// ```
+    /// use video.{Packet, Rational, is_available}
+    /// if is_available() {
+    ///     let mut packet = Packet.new("x".as_bytes()).unwrap()
+    ///     packet.set_time_base(Rational.new(1, 25))
+    ///     packet.set_times(Option.Some(50), Option.Some(50))
+    ///     packet.rescale(Rational.new(1, 1000))
+    ///     assert_eq(packet.pts(), Option.Some(2000))
+    /// }
+    /// ```
+    fn rescale(&mut self, to: Rational) {
+        unsafe {
+            let from = (*self.raw).time_base
+            if from.num != 0 && to.num != 0 {
+                raw.av_packet_rescale_ts(self.raw, from, to.to_raw())
+            }
+            (*self.raw).time_base = to.to_raw()
+        }
+    }
+
+    /// The time to show the packet, in seconds.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     assert_eq(Packet.new("x".as_bytes()).unwrap().seconds(), Option.None)
+    /// }
+    /// ```
+    fn seconds(&self): Option<f64> {
+        let base = self.time_base()
+        if base.num == 0 {
+            Option.None
+        } else {
+            self.pts().map(|pts| base.seconds(pts))
+        }
+    }
+
+    /// True if decoding can start here.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     let mut packet = Packet.new("x".as_bytes()).unwrap()
+    ///     packet.set_key(true)
+    ///     assert(packet.is_key())
+    /// }
+    /// ```
+    fn is_key(&self): bool {
+        unsafe { (*self.raw).flags & raw.AV_PKT_FLAG_KEY != 0 }
+    }
+
+    /// Says whether decoding can start here.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     Packet.new("x".as_bytes()).unwrap().set_key(false)
+    /// }
+    /// ```
+    fn set_key(&mut self, key: bool) {
+        unsafe {
+            let flags = (*self.raw).flags
+            (*self.raw).flags = if key { flags | raw.AV_PKT_FLAG_KEY } else { flags & !raw.AV_PKT_FLAG_KEY }
+        }
+    }
+
+    /// Where the packet was in the file, in bytes.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     assert_eq(Packet.new("x".as_bytes()).unwrap().position(), Option.None)
+    /// }
+    /// ```
+    fn position(&self): Option<u64> {
+        let position = unsafe { (*self.raw).pos }
+        if position < 0 {
+            Option.None
+        } else {
+            Option.Some(position as u64)
+        }
+    }
+
+    /// FFmpeg's structure, for the functions of `raw`. The packet keeps owning it.
+    ///
+    /// ```
+    /// use video.{Packet, is_available}
+    /// if is_available() {
+    ///     let packet = Packet.new("x".as_bytes()).unwrap()
+    ///     unsafe { assert_eq((*packet.raw_packet()).size, 1) }
+    /// }
+    /// ```
+    unsafe fn raw_packet(&self): CPtr<raw.AVPacket> {
+        self.raw
+    }
+}
+
+priv fn time(value: i64): Option<i64> {
+    if value == raw.AV_NOPTS_VALUE {
+        Option.None
+    } else {
+        Option.Some(value)
+    }
+}
+
+c {
+    priv fn memcpy(to: CPtr<u8>, from: CPtr<u8>, size: usize): CPtr<u8>
+}

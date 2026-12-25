@@ -1,0 +1,66 @@
+//! Conversions between color types and moves of whole pixels, for any color type.
+
+priv use color.rgb_to_luma_bt709
+priv use image.Image
+priv use par.{address, par_rows, slice_address, unwritten}
+
+/// The pixels of `data`, `from` channels each, with `to` channels: 1 gray, 2 gray and alpha, 3 RGB, 4 RGBA.
+priv fn converted(data: [u8], from: usize, to: usize): List<u8> {
+    let pixels = data.len() / from
+    let input = slice_address(data)
+    let out = unsafe { unwritten<u8>(pixels * to) }
+    let output = address(&out)
+    let luma = from > 2 && to < 3
+    // Bands of 4096 pixels stand in for rows.
+    let bands = (pixels + 4095) / 4096
+    par_rows(bands, 4096 * (if luma { 6 } else { 2 }), |lo, hi| {
+        let end = if hi * 4096 < pixels { hi * 4096 } else { pixels }
+        for i in lo * 4096..end {
+            unsafe {
+                let p = (input as CPtr<u8>) + i * from
+                let q = (output as CPtr<u8>) + i * to
+                if to < 3 {
+                    *q = if luma { rgb_to_luma_bt709(*p, *(p + 1), *(p + 2)) } else { *p }
+                } else {
+                    *q = *p
+                    *(q + 1) = if from > 2 { *(p + 1) } else { *p }
+                    *(q + 2) = if from > 2 { *(p + 2) } else { *p }
+                }
+                if to % 2 == 0 {
+                    *(q + to - 1) = if from % 2 == 0 { *(p + from - 1) } else { 255 }
+                }
+            }
+        }
+    })
+    out
+}
+
+/// A `w` by `h` image whose pixel `(x, y)` is the pixel `start + x * right + y * down` of `img`, counted in pixels.
+priv fn moved(img: &Image, w: usize, h: usize, start: usize, right: isize, down: isize): Image {
+    let size = img.color_type.bytes_per_pixel()
+    let input = address(&img.data)
+    let out = unsafe { unwritten<u8>(w * h * size) }
+    let output = address(&out)
+    par_rows(h, w * (if right == 1 { 1 } else { 6 }), |lo, hi| {
+        for y in lo..hi {
+            unsafe {
+                let first = start as isize + y as isize * down
+                let q = (output as CPtr<u8>) + y * w * size
+                if right == 1 {
+                    let p = (input as CPtr<u8>) + first as usize * size
+                    for i in 0..w * size {
+                        *(q + i) = *(p + i)
+                    }
+                } else {
+                    for x in 0..w {
+                        let p = (input as CPtr<u8>) + (first + x as isize * right) as usize * size
+                        for c in 0..size {
+                            *(q + x * size + c) = *(p + c)
+                        }
+                    }
+                }
+            }
+        }
+    })
+    Image { width: w as u32, height: h as u32, color_type: img.color_type, data: out }
+}

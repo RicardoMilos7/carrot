@@ -1,0 +1,450 @@
+//! Runs a pipeline's steps as compute shaders on the shared device. Pixels stay on the GPU between steps.
+
+priv use gpu.{Buffer, BufferUsage, GpuError, MapMode}
+
+priv use accelerator.{Engine, close, engine, lock, unlock}
+priv use kernels.{Pixels, Weights}
+priv use steps.{Step, output_size}
+
+priv const PRELUDE: str = embed("shaders/prelude.wgsl")
+priv const CONVERT: str = embed("shaders/convert.wgsl")
+priv const SEPARABLE: str = embed("shaders/separable.wgsl")
+priv const REMAP: str = embed("shaders/remap.wgsl")
+priv const COLOR: str = embed("shaders/color.wgsl")
+priv const NEIGHBORHOOD: str = embed("shaders/neighborhood.wgsl")
+priv const WARP: str = embed("shaders/warp.wgsl")
+priv const BLEND: str = embed("shaders/blend.wgsl")
+
+priv const UNPACK: usize = 0
+priv const REPACK: usize = 1
+priv const HORIZONTAL: usize = 2
+priv const VERTICAL: usize = 3
+priv const MOVE: usize = 4
+priv const MATRIX: usize = 5
+priv const TABLE: usize = 6
+priv const POINT: usize = 7
+priv const CONVOLVE: usize = 8
+priv const SOBEL: usize = 9
+priv const MEDIAN: usize = 10
+priv const EXTREME: usize = 11
+priv const BILATERAL: usize = 12
+priv const UNSHARP: usize = 13
+priv const SHADOWED: usize = 16
+priv const WARPED: usize = 14
+priv const BLENDED: usize = 15
+
+// Buffer slots. The two pixel buffers trade places after each step.
+priv const MIDDLE: usize = 2
+priv const AUX: usize = 3
+priv const READBACK: usize = 4
+priv const SOFT: usize = 5
+
+/// A submission reads at most this many samples, so that no single one keeps the GPU from the desktop for long.
+priv const SAMPLES_PER_SUBMIT: usize = 1000000000
+/// Buffers larger than this are freed after a run instead of being kept for the next one.
+priv const KEEP_BYTES: u64 = 268435456
+
+priv struct Params : Copy, Clone {
+    w: usize,
+    h: usize,
+    ow: usize,
+    oh: usize,
+    a: u32,
+    b: u32,
+    c: u32,
+    f: [f32; 24],
+}
+
+priv fn params(w: usize, h: usize, ow: usize, oh: usize, a: u32 = 0, b: u32 = 0, c: u32 = 0): Params {
+    Params { w, h, ow, oh, a, b, c, f: [0.0; 24] }
+}
+
+priv fn too_large(): GpuError {
+    GpuError { operation: String.from("size"), message: String.from("the image is larger than a GPU buffer can be") }
+}
+
+/// Whether the error only says that this image does not fit, so the device itself is fine.
+priv fn is_size_problem(problem: &GpuError): bool {
+    problem.operation == "size"
+}
+
+priv fn reserve(at: &mut Engine, slot: usize, bytes: usize): Result<(), GpuError> {
+    let wanted = ((bytes + 15) / 16 * 16).max(1024) as u64
+    if wanted > at.limit {
+        return Result.Err(too_large())
+    }
+    if !at.buffers[slot].is_some_and(|kept: &Buffer| kept.size() >= wanted) {
+        // Free the old one first: both may not fit.
+        at.buffers[slot] = Option.None
+        let usage = if slot == READBACK { BufferUsage.readback() } else { BufferUsage.storage() }
+        at.buffers[slot] = Option.Some(at.device.buffer(wanted, usage)?)
+    }
+    Result.Ok(())
+}
+
+Engine {
+    priv fn buffer(&self, slot: usize): Result<&Buffer, GpuError> {
+        filled(&self.buffers[slot])
+    }
+}
+
+priv fn filled<T>(slot: &Option<T>): Result<&T, GpuError> {
+    match *slot {
+        Option.Some(found) => Result.Ok(&found),
+        Option.None => Result.Err(GpuError { operation: String.from("slot"), message: String.from("empty") }),
+    }
+}
+
+priv fn upload(at: &mut Engine, slot: usize, bytes: [u8]): Result<(), GpuError> {
+    reserve(at, slot, bytes.len())?
+    let to = at.buffer(slot)?
+    let whole = bytes.len() / 4 * 4
+    if whole > 0 {
+        at.queue.write_buffer(to, 0, bytes[0..whole])?
+    }
+    if whole < bytes.len() {
+        let mut tail: [u8; 4] = [0; 4]
+        for i in whole..bytes.len() {
+            tail[i - whole] = bytes[i]
+        }
+        at.queue.write_buffer(to, whole as u64, tail[0..4])?
+    }
+    Result.Ok(())
+}
+
+priv fn compile(at: &mut Engine, kernel: usize): Result<(), GpuError> {
+    if at.pipelines[kernel].is_some() {
+        return Result.Ok(())
+    }
+    let (body, entry) = match kernel {
+        0 => (CONVERT, "unpack"),
+        1 => (CONVERT, "repack"),
+        2 => (SEPARABLE, "horizontal"),
+        3 => (SEPARABLE, "vertical"),
+        4 => (REMAP, "main"),
+        5 => (COLOR, "matrix"),
+        6 => (COLOR, "table"),
+        7 => (COLOR, "point"),
+        8 => (NEIGHBORHOOD, "convolve"),
+        9 => (NEIGHBORHOOD, "sobel"),
+        10 => (NEIGHBORHOOD, "median"),
+        11 => (NEIGHBORHOOD, "extreme"),
+        12 => (NEIGHBORHOOD, "bilateral"),
+        13 => (NEIGHBORHOOD, "unsharp"),
+        14 => (WARP, "main"),
+        16 => (NEIGHBORHOOD, "shadow"),
+        _ => (BLEND, "main"),
+    }
+    let source = "{PRELUDE}{body}"
+    let shader = at.device.shader(source.as_str())?
+    at.pipelines[kernel] = Option.Some(
+        at.device.compute_pipeline_with_layout(&shader, &at.layout, entry)?,
+    )
+    Result.Ok(())
+}
+
+/// Runs `kernel` over every output pixel, in strips when `samples` per pixel make one submission too long.
+priv fn dispatch(
+    at: &mut Engine,
+    kernel: usize,
+    params: &Params,
+    from: usize,
+    to: usize,
+    aux: usize = 3,
+    samples: usize = 1,
+): Result<(), GpuError> {
+    compile(at, kernel)?
+    if aux == AUX {
+        reserve(at, AUX, 0)?
+    }
+    let pipeline = filled(&at.pipelines[kernel])?
+    let mut bindings = pipeline.bind_group_layout(0)?.bindings()?
+    bindings.buffer(0, &at.params)?
+    bindings.buffer(1, at.buffer(from)?)?
+    bindings.buffer(2, at.buffer(to)?)?
+    bindings.buffer(3, at.buffer(aux)?)?
+    let group = bindings.finish()?
+    let mut strip = (SAMPLES_PER_SUBMIT / (params.ow * samples.max(1)).max(1) / 8 * 8).max(8)
+    if strip > params.oh {
+        strip = params.oh
+    }
+    let mut words: [u32; 32] = [0; 32]
+    words[0] = params.w as u32
+    words[1] = params.h as u32
+    words[2] = params.ow as u32
+    words[3] = params.oh as u32
+    words[5] = params.a
+    words[6] = params.b
+    words[7] = params.c
+    for i in 0..24 as usize {
+        words[8 + i] = params.f[i].to_bits()
+    }
+    let mut y: usize = 0
+    while y < params.oh {
+        let rows = if params.oh - y < strip { params.oh - y } else { strip }
+        words[4] = y as u32
+        at.queue.write_u32(&at.params, 0, words[0..32])?
+        let mut pass = at.device.command_encoder()?.begin_compute()?
+        pass.set_pipeline(pipeline)?
+        pass.set_bind_group(0, &group)?
+        pass.dispatch(((params.ow + 7) / 8) as u32, ((rows + 7) / 8) as u32)?
+        at.queue.submit(pass.end()?.finish()?)?
+        y = y + rows
+    }
+    Result.Ok(())
+}
+
+priv fn upload_weights(at: &mut Engine, weights: &Weights): Result<(), GpuError> {
+    let firsts = weights.first.len()
+    reserve(at, AUX, (firsts + weights.values.len()) * 4)?
+    let to = at.buffer(AUX)?
+    at.queue.write_u32(to, 0, weights.first.as_slice())?
+    at.queue.write_f32(to, firsts as u64 * 4, weights.values.as_slice())
+}
+
+priv fn separable(
+    at: &mut Engine,
+    size: (usize, usize),
+    out: (usize, usize),
+    x: &Weights,
+    y: &Weights,
+    premultiply: bool,
+    from: usize,
+    to: usize,
+): Result<(), GpuError> {
+    let (w, h) = size
+    let (ow, oh) = out
+    let weigh: u32 = if premultiply { 1 } else { 0 }
+    reserve(at, MIDDLE, ow * h * 16)?
+    upload_weights(at, x)?
+    dispatch(at, HORIZONTAL, &params(w, h, ow, h, x.taps as u32, weigh), from, MIDDLE, samples: x.taps)?
+    upload_weights(at, y)?
+    dispatch(at, VERTICAL, &params(ow, h, ow, oh, y.taps as u32, weigh), MIDDLE, to, samples: y.taps)
+}
+
+/// Runs a step from pixel buffer `from` into `to`, and says which of the two holds the result.
+priv fn run_step(at: &mut Engine, step: &Step, w: usize, h: usize, from: usize, to: usize): Result<
+    usize,
+    GpuError,
+> {
+    let (ow, oh) = output_size(step, w, h)
+    reserve(at, to, ow * oh * 4)?
+    let mut p = params(w, h, ow, oh)
+    match *step {
+        Step.Separable { x, y, premultiply, .. } => { separable(at, (w, h), (ow, oh), &x, &y, premultiply, from, to)? }
+        Step.Nearest { .. } => {
+            p.a = 1
+            dispatch(at, MOVE, &p, from, to)?
+        }
+        Step.Relocate { m, .. } => {
+            for i in 0..3 as usize {
+                p.f[i] = m[i] as f32
+                p.f[4 + i] = m[3 + i] as f32
+            }
+            dispatch(at, MOVE, &p, from, to)?
+        }
+        Step.Matrix(m) => {
+            for row in 0..4 as usize {
+                for i in 0..4 as usize {
+                    p.f[row * 4 + i] = m[row * 5 + i]
+                }
+                p.f[16 + row] = m[row * 5 + 4]
+            }
+            dispatch(at, MATRIX, &p, from, to)?
+        }
+        Step.Table(table) => {
+            let mut words: [u32; 256] = [0; 256]
+            for i in 0..256 as usize {
+                let mut word: u32 = 0
+                for c in 0..4 as usize {
+                    word = word | ((table[c * 256 + i] as u32) << (c as u32 * 8))
+                }
+                words[i] = word
+            }
+            reserve(at, AUX, 1024)?
+            at.queue.write_u32(at.buffer(AUX)?, 0, words[0..256])?
+            dispatch(at, TABLE, &p, from, to)?
+        }
+        Step.Vibrance(amount) => {
+            p.f[0] = amount
+            dispatch(at, POINT, &p, from, to)?
+        }
+        Step.Vignette { amount, start } => {
+            p.a = 1
+            p.f[0] = amount
+            p.f[1] = start
+            dispatch(at, POINT, &p, from, to)?
+        }
+        Step.Noise { amount, seed, monochrome } => {
+            p.a = 2
+            p.b = amount
+            p.c = seed
+            p.f[0] = if monochrome { 1.0 } else { 0.0 }
+            dispatch(at, POINT, &p, from, to)?
+        }
+        Step.ChromaKey { key, tolerance, softness } => {
+            p.a = 3
+            for i in 0..3 as usize {
+                p.f[i] = key[i]
+            }
+            p.f[4] = tolerance
+            p.f[5] = softness
+            dispatch(at, POINT, &p, from, to)?
+        }
+        Step.Convolve { radius, weights, bias } => {
+            p.a = radius as u32
+            p.f[0] = bias
+            reserve(at, AUX, weights.len() * 4)?
+            at.queue.write_f32(at.buffer(AUX)?, 0, weights.as_slice())?
+            dispatch(at, CONVOLVE, &p, from, to, samples: weights.len())?
+        }
+        Step.Sobel(scale) => {
+            p.f[0] = scale
+            dispatch(at, SOBEL, &p, from, to, samples: 9)?
+        }
+        Step.Median(radius) => {
+            p.a = radius as u32
+            let side = radius * 2 + 1
+            dispatch(at, MEDIAN, &p, from, to, samples: side * side * 8)?
+        }
+        Step.Extreme { radius, maximum } => {
+            p.a = radius as u32
+            p.c = if maximum { 1 } else { 0 }
+            dispatch(at, EXTREME, &p, from, to, samples: radius * 2 + 1)?
+            p.b = 1
+            // `from` is free now, and has the same size.
+            dispatch(at, EXTREME, &p, to, from, samples: radius * 2 + 1)?
+            return Result.Ok(from)
+        }
+        Step.Bilateral { radius, space, color } => {
+            p.a = radius as u32
+            p.f[0] = space
+            p.f[1] = color
+            let side = radius * 2 + 1
+            dispatch(at, BILATERAL, &p, from, to, samples: side * side * 2)?
+        }
+        Step.Unsharp { x, y, amount, threshold } => {
+            reserve(at, SOFT, w * h * 4)?
+            separable(at, (w, h), (w, h), &x, &y, true, from, SOFT)?
+            p.f[0] = amount
+            p.f[1] = threshold
+            dispatch(at, UNSHARP, &p, from, to, aux: SOFT)?
+        }
+        Step.Shadow { x, y, dx, dy, color } => {
+            reserve(at, SOFT, w * h * 4)?
+            separable(at, (w, h), (w, h), &x, &y, true, from, SOFT)?
+            for i in 0..4 as usize {
+                p.f[i] = color[i]
+            }
+            p.f[4] = dx as f32
+            p.f[5] = dy as f32
+            dispatch(at, SHADOWED, &p, from, to, aux: SOFT)?
+        }
+        Step.Warp { warp, .. } => {
+            p.a = warp.kind
+            p.b = warp.filter
+            p.c = warp.background
+            for i in 0..12 as usize {
+                p.f[i] = warp.f[i]
+            }
+            dispatch(at, WARPED, &p, from, to, samples: 16)?
+        }
+        Step.Blend { top, x, y, mode, opacity } => {
+            p.a = mode
+            p.b = top.w as u32
+            p.c = top.h as u32
+            p.f[0] = x as f32
+            p.f[1] = y as f32
+            p.f[2] = opacity
+            upload(at, AUX, top.data.as_slice())?
+            dispatch(at, BLENDED, &p, from, to)?
+        }
+    }
+    Result.Ok(to)
+}
+
+priv fn run_all(
+    at: &mut Engine,
+    input: [u8],
+    channels: usize,
+    width: usize,
+    height: usize,
+    steps: &List<Step>,
+    out_channels: usize,
+): Result<Pixels, GpuError> {
+    let (mut w, mut h) = (width, height)
+    let mut current: usize = 0
+    upload(at, 0, input)?
+    if channels != 4 {
+        reserve(at, 1, w * h * 4)?
+        dispatch(at, UNPACK, &params(w, h, w, h, channels as u32), 0, 1)?
+        current = 1
+    }
+    for step in steps.iter() {
+        let (ow, oh) = output_size(&step, w, h)
+        current = run_step(at, &step, w, h, current, 1 - current)?
+        w = ow
+        h = oh
+    }
+    let bytes = w * h * out_channels
+    let padded = (bytes + 3) / 4 * 4
+    if out_channels != 4 {
+        let words = padded / 4
+        reserve(at, 1 - current, padded)?
+        let row = words.min(8192)
+        let grid = params(w, h, row, (words + row - 1) / row, out_channels as u32, words as u32)
+        dispatch(at, REPACK, &grid, current, 1 - current)?
+        current = 1 - current
+    }
+    reserve(at, READBACK, padded)?
+    let mut encoder = at.device.command_encoder()?
+    encoder.copy_buffer(at.buffer(current)?, 0, at.buffer(READBACK)?, 0, padded as u64)?
+    at.queue.submit(encoder.finish()?)?
+    let Option.Some(mut staging) = at.buffers[READBACK].take() else {
+        return Result.Err(too_large())
+    }
+    staging.map_async(MapMode.Read)?
+    let mut data = List<u8>.with_capacity(bytes)
+    data.extend_from_slice(staging.mapped_range()[0..bytes])
+    staging.unmap()?
+    at.buffers[READBACK] = Option.Some(staging)
+    Result.Ok(Pixels { w: w, h: h, data: data })
+}
+
+/// Runs every step on the GPU: `channels` bytes per pixel in, `out_channels` out.
+priv fn run(
+    input: [u8],
+    channels: usize,
+    w: usize,
+    h: usize,
+    steps: &List<Step>,
+    out_channels: usize,
+): Result<Pixels, GpuError> {
+    lock()
+    let result = match engine() {
+        Result.Ok(opened) => {
+            let at = unsafe { &mut *opened }
+            let done = run_all(at, input, channels, w, h, steps, out_channels)
+            for slot in 0..6 as usize {
+                if at.buffers[slot].is_some_and(|kept: &Buffer| kept.size() > KEEP_BYTES) {
+                    at.buffers[slot] = Option.None
+                }
+            }
+            done
+        }
+        Result.Err(problem) => Result.Err(problem),
+    }
+    match result {
+        Result.Ok(_) => {}
+        Result.Err(problem) => {
+            // A lost or failing device is not reused.
+            if !is_size_problem(&problem) {
+                close()
+            }
+            unlock()
+            return Result.Err(problem)
+        }
+    }
+    unlock()
+    result
+}

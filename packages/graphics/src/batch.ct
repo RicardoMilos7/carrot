@@ -1,0 +1,315 @@
+//! Running a canvas's pending draws on the GPU.
+
+priv use gpu.{BufferUsage, ComputePipeline, Device, GpuError, MapMode, Queue}
+priv use images.Rgba
+
+priv use draw.Draw
+priv use geometry.Transform
+priv use paint.{GradientStop, Paint, PatternFilter, Spread, focal_point}
+priv use par.{address, par_rows, slice_address}
+priv use raster.BlendMode
+priv use scan.Scratch
+
+priv const SHADER: str = embed("shaders/canvas.wgsl")
+priv const TILE: usize = 32
+/// How much work (a pixel of a draw's bounds is one unit) one submission may hold: long ones freeze the display.
+priv const PIXELS_PER_SUBMIT: usize = 1000000000
+
+priv fn word(value: f64): u32 {
+    (value as f32).to_bits()
+}
+
+priv fn packed(color: Rgba): u32 {
+    color.r as u32 | ((color.g as u32) << 8) | ((color.b as u32) << 16) | ((color.a as u32) << 24)
+}
+
+priv fn mode_number(mode: BlendMode): u32 {
+    match mode {
+        BlendMode.Clear => 0,
+        BlendMode.Copy => 1,
+        BlendMode.Destination => 2,
+        BlendMode.SourceOver => 3,
+        BlendMode.DestinationOver => 4,
+        BlendMode.SourceIn => 5,
+        BlendMode.DestinationIn => 6,
+        BlendMode.SourceOut => 7,
+        BlendMode.DestinationOut => 8,
+        BlendMode.SourceAtop => 9,
+        BlendMode.DestinationAtop => 10,
+        BlendMode.Xor => 11,
+    }
+}
+
+priv fn spread_number(spread: Spread): u32 {
+    match spread {
+        Spread.Pad => 0,
+        Spread.Repeat => 1,
+        Spread.Reflect => 2,
+    }
+}
+
+priv fn put_stops(out: &mut List<u32>, stops: &List<GradientStop>, op: usize, spread: Spread) {
+    out[op + 7] = out.len() as u32
+    out[op + 8] = stops.len() as u32
+    out[op + 9] = spread_number(spread)
+    for stop in stops.iter() {
+        out.push(word(stop.offset))
+        out.push(packed(stop.color))
+    }
+}
+
+/// Appends `count` words, `f(from, i)` for each `i`, on every core when there are many.
+priv fn put_words<F: Fn(usize, usize): u32 + Send + Sync>(out: &mut List<u32>, count: usize, from: usize, f: F) {
+    let start = out.len()
+    out.resize(start + count, 0)
+    let to = address(&*out) + start * 4
+    let run = &f
+    par_rows((count + 4095) / 4096, 4096, |lo, hi| {
+        for i in lo * 4096..(hi * 4096).min(count) {
+            unsafe { *((to as CPtr<u32>) + i) = run(from, i) }
+        }
+    })
+}
+
+/// Appends a draw to the data the shader reads, and returns where. Its 26 words are the bounds (0..4), where the rows'
+/// spans are indexed (4), the mode (5), the paint's kind (6), its color or where its stops or pixels are (7), the count
+/// of stops (8), the spread (9), the clip's place and bounds (10..15), the filter (15), the affine map from a pixel
+/// relative to the bounds to the paint (16..22), and a focus or an image's size (22..26).
+priv fn encode(draw: &Draw, clips: &mut Map<u64, u32>, out: &mut List<u32>): usize {
+    let op = out.len()
+    let b = draw.shape.bounds
+    out.resize(op + 26, 0)
+    out[op] = b.x0 as u32
+    out[op + 1] = b.y0 as u32
+    out[op + 2] = b.x1 as u32
+    out[op + 3] = b.y1 as u32
+    out[op + 5] = mode_number(draw.mode)
+    // Each row's spans, after an index with one more entry than there are rows.
+    let rows = out.len()
+    out[op + 4] = rows as u32
+    out.resize(rows + b.y1 - b.y0 + 1, 0)
+    let mut scratch = Scratch.new()
+    for y in b.y0..b.y1 {
+        out[rows + y - b.y0] = out.len() as u32
+        draw.shape.row_spans(y, &mut scratch)
+        for (x0, x1) in scratch.spans.iter() {
+            if x1 > b.x0 as f64 && x0 < b.x1 as f64 {
+                out.push(word(x0))
+                out.push(word(x1))
+            }
+        }
+    }
+    out[rows + b.y1 - b.y0] = out.len() as u32
+    if let Option.Some(shared) = draw.clip {
+        let clip = shared.get()
+        let place = match clips.get(&clip.id) {
+            Option.Some(place) => *place,
+            Option.None => {
+                let place = out.len() as u32
+                put_words(out, clip.cover.len(), address(&clip.cover), |from, i| {
+                    unsafe { word(*((from as CPtr<f64>) + i)) }
+                })
+                clips.insert(clip.id, place)
+                place
+            }
+        }
+        out[op + 10] = place
+        out[op + 11] = clip.bounds.x0 as u32
+        out[op + 12] = clip.bounds.y0 as u32
+        out[op + 13] = (clip.bounds.x1 - clip.bounds.x0) as u32
+        out[op + 14] = (clip.bounds.y1 - clip.bounds.y0) as u32
+    }
+    let map = match draw.paint {
+        Paint.Solid(color) => {
+            out[op + 7] = packed(color)
+            Transform.identity()
+        }
+        Paint.Linear(g) => {
+            out[op + 6] = 1
+            put_stops(out, &g.stops, op, g.spread_mode)
+            let (dx, dy) = (g.x1 - g.x0, g.y1 - g.y0)
+            let len2 = dx * dx + dy * dy
+            if len2 <= 1e-18 {
+                Transform { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0 }
+            } else {
+                let start = -(g.x0 * dx + g.y0 * dy) / len2
+                Transform { a: dx / len2, b: 0.0, c: dy / len2, d: 0.0, e: start, f: 0.0 }.mul(&draw.inverse)
+            }
+        }
+        Paint.Radial(g) => {
+            put_stops(out, &g.stops, op, g.spread_mode)
+            if g.radius <= 0.0 {
+                // Everything is past the edge.
+                out[op + 6] = 1
+                Transform { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 }
+            } else {
+                let (fx, fy) = focal_point(&g)
+                out[op + 6] = if fx == g.cx && fy == g.cy { 2 } else { 3 }
+                out[op + 22] = word((fx - g.cx) / g.radius)
+                out[op + 23] = word((fy - g.cy) / g.radius)
+                let k = 1.0 / g.radius
+                Transform { a: k, b: 0.0, c: 0.0, d: k, e: -g.cx * k, f: -g.cy * k }.mul(&draw.inverse)
+            }
+        }
+        Paint.Pattern(p) => {
+            out[op + 6] = 4
+            match p.matrix.inverse() {
+                Option.Some(inverse) if p.width() > 0 && p.height() > 0 => {
+                    out[op + 7] = out.len() as u32
+                    out[op + 9] = spread_number(p.spread_mode)
+                    out[op + 15] = if p.filter_mode == PatternFilter.Nearest { 0 } else { 1 }
+                    out[op + 24] = p.width()
+                    out[op + 25] = p.height()
+                    let wide = p.image.to_rgba8()
+                    let bytes = wide.as_bytes()
+                    put_words(out, bytes.len() / 4, slice_address(bytes), |from, i| {
+                        unsafe { packed(*((from as CPtr<Rgba>) + i)) }
+                    })
+                    inverse.mul(&draw.inverse)
+                }
+                _ => {
+                    // Nothing to sample: a transparent color.
+                    out[op + 6] = 0
+                    Transform.identity()
+                }
+            }
+        }
+    }
+    let (left, top) = (b.x0 as f64 + 0.5, b.y0 as f64 + 0.5)
+    out[op + 16] = word(map.a)
+    out[op + 17] = word(map.c)
+    out[op + 18] = word(map.a * left + map.c * top + map.e)
+    out[op + 19] = word(map.b)
+    out[op + 20] = word(map.d)
+    out[op + 21] = word(map.b * left + map.d * top + map.f)
+    op
+}
+
+/// The rows any draw touches.
+priv fn touched(draws: &List<Draw>): (usize, usize) {
+    let mut first = usize.MAX
+    let mut end: usize = 0
+    for draw in draws.iter() {
+        first = first.min(draw.shape.bounds.y0)
+        end = end.max(draw.shape.bounds.y1)
+    }
+    (first, end)
+}
+
+/// Runs the draws on the GPU over RGBA8 `pixels`, `width` to a row. On an error the pixels are as they were.
+priv fn run(draws: &List<Draw>, pixels: &mut List<u8>, width: usize): Result<(), String> {
+    if draws.is_empty() {
+        return Result.Ok(())
+    }
+    let (top, end) = touched(draws)
+    let rows = end - top
+    // Word 0 is never a place, so that 0 can mean "none".
+    let mut data = List<u32>.from([0])
+    let mut clips = Map<u64, u32>.new()
+    let mut places = List<usize>.with_capacity(draws.len())
+    for draw in draws.iter() {
+        places.push(encode(&draw, &mut clips, &mut data))
+    }
+    // Which draws touch each tile, in order: count, then place.
+    let across = (width + TILE - 1) / TILE
+    let tiles = across * ((rows + TILE - 1) / TILE)
+    let tiles_at = data.len()
+    data.resize(tiles_at + tiles + 1, 0)
+    let mut counts = List<u32>.new()
+    counts.resize(tiles, 0)
+    let mut work: usize = 0
+    for draw in draws.iter() {
+        let b = draw.shape.bounds
+        work = work + (b.x1 - b.x0) * (b.y1 - b.y0)
+        for ty in (b.y0 - top) / TILE..(b.y1 - top - 1) / TILE + 1 {
+            for tx in b.x0 / TILE..(b.x1 - 1) / TILE + 1 {
+                counts[ty * across + tx] = counts[ty * across + tx] + 1
+            }
+        }
+    }
+    let mut next = data.len()
+    for i in 0..tiles {
+        data[tiles_at + i] = next as u32
+        next = next + counts[i] as usize
+        counts[i] = data[tiles_at + i]
+    }
+    data[tiles_at + tiles] = next as u32
+    data.resize(next, 0)
+    for i in 0..draws.len() {
+        let b = draws[i].shape.bounds
+        for ty in (b.y0 - top) / TILE..(b.y1 - top - 1) / TILE + 1 {
+            for tx in b.x0 / TILE..(b.x1 - 1) / TILE + 1 {
+                let tile = ty * across + tx
+                data[counts[tile] as usize] = places[i] as u32
+                counts[tile] = counts[tile] + 1
+            }
+        }
+    }
+    let params = [width as u32, rows as u32, top as u32, 0, tiles_at as u32, across as u32, 0, 0]
+    let submits = work / PIXELS_PER_SUBMIT + 1
+    let slice = pixels.as_slice()[top * width * 4..end * width * 4]
+    let done = images.with_gpu_pipeline(SHADER, "main", |device, queue, pipeline| {
+        submit(device, queue, pipeline, slice, data.as_slice(), params, submits)
+    })
+    match done {
+        Result.Ok(Result.Ok(drawn)) => {
+            if drawn.len() == pixels.len() {
+                *pixels = drawn
+            } else {
+                let start = top * width * 4
+                for i in 0..drawn.len() {
+                    pixels[start + i] = drawn[i]
+                }
+            }
+            Result.Ok(())
+        }
+        Result.Ok(Result.Err(problem)) => Result.Err("{problem}"),
+        Result.Err(problem) => Result.Err("{problem}"),
+    }
+}
+
+priv fn submit(
+    device: &Device,
+    queue: &Queue,
+    pipeline: &ComputePipeline,
+    pixels: [u8],
+    data: [u32],
+    params: [u32; 8],
+    submits: usize,
+): Result<List<u8>, GpuError> {
+    let size = pixels.len() as u64
+    let mut params = params
+    let (width, rows) = (params[0], params[1] as usize)
+    let uniform = device.buffer(32, BufferUsage.uniform())?
+    let canvas = device.buffer(size, BufferUsage.storage())?
+    let words = device.buffer(data.len() as u64 * 4, BufferUsage.storage())?
+    let mut staging = device.buffer(size, BufferUsage.readback())?
+    queue.write_buffer(&canvas, 0, pixels)?
+    queue.write_u32(&words, 0, data)?
+    let mut bindings = pipeline.bind_group_layout(0)?.bindings()?
+    bindings.buffer(0, &uniform)?
+    bindings.buffer(1, &canvas)?
+    bindings.buffer(2, &words)?
+    let group = bindings.finish()?
+    let strip = ((rows / submits + 8) / 8 * 8).max(8)
+    let mut first: usize = 0
+    while first < rows {
+        let count = strip.min(rows - first)
+        params[3] = first as u32
+        queue.write_u32(&uniform, 0, params[0..8])?
+        let mut pass = device.command_encoder()?.begin_compute()?
+        pass.set_pipeline(pipeline)?
+        pass.set_bind_group(0, &group)?
+        pass.dispatch((width + 7) / 8, ((count + 7) / 8) as u32)?
+        queue.submit(pass.end()?.finish()?)?
+        first = first + count
+    }
+    let mut encoder = device.command_encoder()?
+    encoder.copy_buffer(&canvas, 0, &staging, 0, size)?
+    queue.submit(encoder.finish()?)?
+    staging.map_async(MapMode.Read)?
+    let mut out = List<u8>.with_capacity(pixels.len())
+    out.extend_from_slice(staging.mapped_range()[0..pixels.len()])
+    staging.unmap()?
+    Result.Ok(out)
+}

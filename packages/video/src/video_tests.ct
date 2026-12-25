@@ -1,0 +1,707 @@
+priv use std.fs
+
+priv use images.{ColorType, Image, Rgba}
+
+priv use encoder.{AudioSettings, VideoSettings}
+priv use filter.{FilterGraph, FilterInput, PacketFilter}
+priv use frame.Frame
+priv use hardware.Hardware
+priv use input.{Chapter, Input, InputOptions}
+priv use library.{is_available, version}
+priv use options.Options
+priv use output.{Output, OutputOptions}
+priv use reader.{ReaderOptions, VideoReader, probe, read_audio, thumbnail}
+priv use registry
+priv use scaler.{Resampler, ScaleQuality, Scaler}
+priv use streams.Cancel
+priv use subtitle.{Subtitle, SubtitleDecoder, SubtitleEncoder}
+priv use values.{AudioSpec, ChannelLayout, MediaKind, PixelFormat, Rational, SampleFormat, VideoSpec}
+priv use writer.{
+    Progress,
+    Track,
+    TranscodeOptions,
+    VideoWriter,
+    WriterOptions,
+    extract_audio,
+    remux,
+    transcode,
+    transcode_streams,
+}
+
+// Gray pictures whose brightness is ten times their number, and a tone of 440 Hz.
+priv fn clip(format: str, video: str, audio: str, frames: i32): List<u8> {
+    let output = Output.to_memory(format, OutputOptions.default()).unwrap()
+    let mut film = VideoWriter
+        .new(
+            output,
+            WriterOptions {
+                video_codec: Option.Some(video.to_string()),
+                audio_codec: Option.Some(audio.to_string()),
+                sound: if audio.is_empty() { Option.None } else { Option.Some(AudioSettings.new(48000, 2).unwrap()) },
+                ..WriterOptions.new(64, 48, Rational.new(25, 1))
+            },
+        )
+        .unwrap()
+    for i in 0..frames {
+        if !audio.is_empty() {
+            film.write_samples(tone(i as usize * 1920, 1920, 2).as_slice()).unwrap()
+        }
+        film.write_image(&gray(64, 48, i)).unwrap()
+    }
+    film.finish().unwrap()
+}
+
+priv fn gray(width: u32, height: u32, number: i32): Image {
+    let level = (number % 25 * 10) as u8
+    Image.filled(width, height, Rgba.rgb(level, level, level)).unwrap()
+}
+
+priv fn tone(from: usize, count: usize, channels: usize): List<f32> {
+    let mut samples = List<f32>.new()
+    for i in from..from + count {
+        for _ in 0..channels {
+            samples.push(((i as f64 * 440.0 * 6.283185307179586 / 48000.0).sin() * 0.5) as f32)
+        }
+    }
+    samples
+}
+
+priv fn open(data: List<u8>): Input {
+    Input.from_bytes(data, InputOptions.default()).unwrap()
+}
+
+priv fn reader(data: List<u8>): VideoReader {
+    VideoReader.new(open(data), ReaderOptions.default()).unwrap()
+}
+
+// How far the middle of a picture is from the gray of a number.
+priv fn distance(image: &Image, number: i32): i32 {
+    let pixel = image.get_pixel(image.width() / 2, image.height() / 2).unwrap()
+    (pixel.g as i32 - number % 25 * 10).abs()
+}
+
+priv fn near(a: f64, b: f64, margin: f64): bool {
+    (a - b).abs() <= margin
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "FFmpeg says which one it is" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let found = version()?
+    assert(found.major == 8 || found.major == 9)?
+    assert(!found.text.is_empty())?
+    assert(found.license.contains("GPL"))?
+}
+
+test "codec errors have a message" {
+    match Input.open("no such file.mp4") {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(e) => assert(!e.to_string().is_empty())?,
+    }
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "lossless pictures come back as they were" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let mut read = reader(clip("matroska", "ffv1", "", 25))
+    assert_eq((read.width(), read.height()), (64, 48))?
+    assert_eq(read.frame_rate(), 25.0)?
+    let mut count = 0
+    while let Option.Some(picture) = read.read()? {
+        assert(distance(&picture.image, count) <= 2)?
+        assert(near(picture.seconds, count as f64 / 25.0, 0.0011))?
+        assert_eq(picture.image.color_type(), ColorType.Rgba8)?
+        count += 1
+    }
+    assert_eq(count, 25)?
+    assert(read.read()?.is_none())?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a reader is an iterator" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    assert_eq(reader(clip("avi", "mpeg4", "", 12)).map(|p| p.unwrap().image.width()).collect<List<u32>>().len(), 12)?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "every packet format of the usual containers can be written to memory and read" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    for (format, video, audio) in [
+        ("matroska", "mpeg4", "aac"),
+        ("mp4", "mpeg4", "aac"),
+        ("mov", "mjpeg", "pcm_s16le"),
+        ("avi", "mpeg4", "pcm_s16le"),
+        ("mpegts", "mpeg2video", "aac"),
+        ("nut", "ffv1", "flac"),
+    ] {
+        let mut input = open(clip(format, video, audio, 30))
+        assert_eq(input.streams().len(), 2)?
+        assert_eq(input.best(MediaKind.Video).unwrap().codec().as_str(), video)?
+        assert_eq(input.best(MediaKind.Audio).unwrap().codec().as_str(), audio)?
+        assert(near(input.duration().unwrap(), 1.2, 0.1))?
+        let mut packets = [0, 0]
+        while let Option.Some(packet) = input.read()? {
+            // FLAC ends with a packet that only has the new header.
+            assert(!packet.data().is_empty() || audio == "flac")?
+            packets[packet.stream()] += 1
+        }
+        assert_eq(packets[0], 30)?
+        assert(packets[1] > 0)?
+        let mut read = reader(clip(format, video, audio, 30))
+        let mut pictures = 0
+        while let Option.Some(picture) = read.read()? {
+            assert(distance(&picture.image, pictures) <= 6)?
+            pictures += 1
+        }
+        assert_eq(pictures, 30)?
+    }
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "seeking gives the picture of the time" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let mut read = reader(clip("matroska", "mpeg4", "", 100))
+    for number in [70, 3, 99, 0, 24, 25] {
+        read.seek(number as f64 / 25.0 + 0.01)?
+        let picture = read.read()?.unwrap()
+        assert(distance(&picture.image, number) <= 6)?
+        assert(near(picture.seconds, number as f64 / 25.0, 0.0011))?
+        let next = read.read()?
+        assert_eq(next.is_some(), number < 99)?
+    }
+    read.seek(1000.0)?
+    assert(read.read()?.is_none())?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a reader scales, crops, and turns" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let data = clip("matroska", "ffv1", "", 3)
+    let small = ReaderOptions { width: Option.Some(32), ..ReaderOptions.default() }
+    let picture = VideoReader.new(open(data.clone()), small)?.read()?.unwrap()
+    assert_eq((picture.image.width(), picture.image.height()), (32, 24))?
+    let turned = ReaderOptions {
+        filters: Option.Some(String.from("crop=20:10,transpose=clock")),
+        ..ReaderOptions.default()
+    }
+    let picture = VideoReader.new(open(data.clone()), turned)?.read()?.unwrap()
+    assert_eq((picture.image.width(), picture.image.height()), (10, 20))?
+    let none = ReaderOptions { width: Option.Some(0), ..ReaderOptions.default() }
+    assert(VideoReader.new(open(data.clone()), none).is_err())?
+    let wrong = ReaderOptions { stream: Option.Some(4), ..ReaderOptions.default() }
+    assert(VideoReader.new(open(data.clone()), wrong).is_err())?
+    let bad = ReaderOptions { filters: Option.Some(String.from("no_such_filter")), ..ReaderOptions.default() }
+    assert(VideoReader.new(open(data), bad)?.read().is_err())?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "sound comes back" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    fs.write("tone.mka", clip("matroska", "mpeg4", "flac", 50).as_slice())?
+    let samples = read_audio("tone.mka", 48000, 2)?
+    assert_eq(samples.len(), 50 * 1920 * 2)?
+    let wanted = tone(0, 50 * 1920, 2)
+    for i in 0..samples.len() {
+        assert((samples[i] - wanted[i]).abs() < 0.0002)?
+    }
+    let low = read_audio("tone.mka", 16000, 1)?
+    assert((low.len() as i64 - 32000).abs() <= 2)?
+    // A tone of 440 Hz crosses zero upwards 440 times in a second.
+    let mut crossings = 0
+    for i in 1 as usize..16000 {
+        if low[i - 1] < 0.0 && low[i] >= 0.0 {
+            crossings += 1
+        }
+    }
+    assert((crossings - 440).abs() <= 1)?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "frames keep what is written to them" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let mut frame = Frame.video(33, 5, PixelFormat.gray8())?
+    assert_eq((frame.width(), frame.height(), frame.samples()), (33, 5, 0))?
+    let line: List<u8> = (0..33).map(|i| i as u8).collect()
+    frame.write_row(0, 4, line.as_slice())?
+    assert_eq(frame.row(0, 4).unwrap()[0..33].to_list(), line)?
+    assert(frame.row(0, 5).is_none())?
+    assert(frame.row(1, 0).is_none())?
+    assert(frame.write_row(0, 5, line.as_slice()).is_err())?
+    let copy = frame.clone()
+    let zero: List<u8> = List.from([0; 33])
+    frame.write_row(0, 4, zero.as_slice())?
+    assert_eq(copy.row(0, 4).unwrap()[32], 32)?
+    assert_eq(frame.row(0, 4).unwrap()[32], 0)?
+    frame.set_time_base(Rational.new(1, 50))
+    frame.set_pts(75)
+    assert_eq(frame.seconds(), Option.Some(1.5))?
+    assert(Frame.video(0, 5, PixelFormat.gray8()).is_err())?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "images become frames and images again" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let mut data = List<u8>.new()
+    for i in 0..37 * 11 * 4 {
+        data.push((i * 7 % 256) as u8)
+    }
+    let image = Image.from_raw(37, 11, ColorType.Rgba8, data.clone())?
+    let frame = Frame.from_image(&image)?
+    assert_eq(frame.pixel_format().name().as_str(), "rgba")?
+    assert_eq(frame.to_image()?.as_bytes().to_list(), data)?
+    let mut scaler = Scaler.new(74, 22, PixelFormat.rgb24(), ScaleQuality.Nearest)?
+    let large = scaler.scale(&frame)?.to_image()?
+    assert_eq((large.width(), large.height(), large.color_type()), (74, 22, ColorType.Rgb8))?
+    let (a, b) = (image.get_pixel(5, 3).unwrap(), large.get_pixel(10, 6).unwrap())
+    assert_eq((a.r, a.g, a.b), (b.r, b.g, b.b))?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "sound is resampled and remixed" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let frame = Frame.from_f32(tone(0, 4800, 2).as_slice(), 48000, &ChannelLayout.stereo())?
+    assert_eq((frame.samples(), frame.channels(), frame.sample_rate()), (4800, 2, 48000))?
+    let mut resampler = Resampler.new(&AudioSpec.new(8000, 1, SampleFormat.S16)?)?
+    let mut count: usize = 0
+    if let Option.Some(sound) = resampler.convert(&frame)? {
+        assert_eq(sound.audio_spec().unwrap().format, SampleFormat.S16)?
+        count += sound.samples()
+    }
+    if let Option.Some(sound) = resampler.finish()? {
+        count += sound.samples()
+    }
+    assert((count as i64 - 800).abs() <= 2)?
+    assert(Frame.from_f32(tone(0, 5, 1).as_slice(), 48000, &ChannelLayout.stereo()).is_err())?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a graph without inputs makes pictures" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let mut graph = FilterGraph.new(.new(), "testsrc2=size=80x60:rate=10:duration=1")?
+    let mut count: i64 = 0
+    while let Option.Some(frame) = graph.pull()? {
+        assert_eq((frame.width(), frame.height()), (80, 60))?
+        assert(near(frame.seconds().unwrap(), count as f64 / 10.0, 0.0001))?
+        count += 1
+    }
+    assert_eq(count, 10)?
+    assert(FilterGraph.new(.new(), "testsrc2=nonsense=1").is_err())?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a graph mixes several inputs" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let spec = VideoSpec.new(64, 48, PixelFormat.rgba(), Rational.new(25, 1))
+    let mut graph = FilterGraph.new(
+        List.from([FilterInput.Video(spec.clone()), FilterInput.Video(spec)]),
+        "[in0][in1]hstack[out0]",
+    )?
+    for i in 0..3 {
+        for input in 0 as usize..2 {
+            let mut frame = Frame.from_image(&gray(64, 48, i + 10 * input as i32))?
+            frame.set_time_base(Rational.new(1, 25))
+            frame.set_pts(i as i64)
+            graph.push(input, &frame)?
+        }
+    }
+    graph.end(0)?
+    graph.end(1)?
+    let mut count = 0
+    while let Option.Some(frame) = graph.pull()? {
+        let image = frame.to_image()?
+        assert_eq(image.width(), 128)?
+        assert(image.get_pixel(10, 10).unwrap().r as i32 == count * 10)?
+        assert(image.get_pixel(100, 10).unwrap().r as i32 == count * 10 + 100)?
+        count += 1
+    }
+    assert_eq(count, 3)?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a graph converts frames of another form" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let form = FilterInput.Video(VideoSpec.new(64, 48, PixelFormat.gray8(), Rational.new(25, 1)))
+    let mut graph = FilterGraph.new(List.from([form]), "null")?
+    // The decoder of a graphics card gives `nv12` for a stream that is `yuv420p`.
+    let frame = graph.filter(&Frame.video(32, 24, PixelFormat.nv12())?)?
+    assert_eq((frame[0].width(), frame[0].height()), (64, 48))?
+    assert_eq(frame[0].pixel_format(), PixelFormat.gray8())?
+
+    let form = FilterInput.Audio(AudioSpec.new(48000, 1, SampleFormat.F32)?)
+    let mut graph = FilterGraph.new(List.from([form]), "anull")?
+    let mut samples: usize = 0
+    for _ in 0..10 {
+        let sound = Frame.from_f32(tone(0, 800, 2).as_slice(), 8000, &ChannelLayout.stereo())?
+        for out in graph.filter(&sound)? {
+            assert_eq((out.sample_rate(), out.channels()), (48000, 1))?
+            samples += out.samples()
+        }
+    }
+    for out in graph.finish()? {
+        samples += out.samples()
+    }
+    assert((samples as i64 - 48000).abs() <= 2)?
+    let picture = Frame.video(8, 8, PixelFormat.gray8())?
+    assert(graph.push(0, &picture).is_err())?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a packet filter changes the packets" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let input = open(clip("mp4", "mpeg4", "aac", 10))
+    let stream = input.best(MediaKind.Video).unwrap()
+    let mut filter = PacketFilter.new("dump_extra=freq=all", &stream)?
+    let mut input = input
+    let mut packets: usize = 0
+    while let Option.Some(packet) = input.read()? {
+        if packet.stream() == stream.index() {
+            let before = packet.data().len()
+            for out in filter.filter(&packet)? {
+                assert(out.data().len() >= before)?
+                packets += 1
+            }
+        }
+    }
+    packets += filter.finish()?.len()
+    assert_eq(packets, 10)?
+    assert(PacketFilter.new("no_such_filter", &stream).is_err())?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "chapters, tags, and roles are kept" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let mut output = Output.to_memory("matroska", OutputOptions.default())?
+    let mut encoder = output.add_video("ffv1", &VideoSettings.new(32, 32, Rational.new(10, 1)))?
+    output.set_metadata(&Options.new().with("title", "Größe 🎬"))?
+    output.set_stream_metadata(0, &Options.new().with("language", "ger"))?
+    output.set_roles(0, List.from(["default", "forced"]))?
+    output.set_chapters(List.from([Chapter.new("One", 0.0, 0.5), Chapter.new("Two", 0.5, 1.0)]))?
+    for _ in 0..10 {
+        output.write_all(encoder.encode(&Frame.video(32, 32, PixelFormat.yuv420p())?)?)?
+    }
+    output.write_all(encoder.finish()?)?
+    let input = open(output.finish()?)
+    assert_eq(input.metadata().get("title"), Option.Some("Größe 🎬"))?
+    assert_eq(input.streams()[0].language(), Option.Some("ger"))?
+    assert(input.streams()[0].roles().contains(&String.from("forced")))?
+    let chapters = input.chapters()
+    assert_eq(chapters.len(), 2)?
+    assert_eq(chapters[1].title(), Option.Some("Two"))?
+    assert_eq((chapters[1].start, chapters[1].end), (0.5, 1.0))?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "subtitles go through a file" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let mut output = Output.to_memory("matroska", OutputOptions.default())?
+    let mut encoder = SubtitleEncoder.new("subrip")?
+    let stream = output.add_stream(encoder.parameters(), encoder.time_base())?
+    encoder.set_stream(stream)
+    for (text, start) in [("Hello", 1.0), ("Two\nlines", 2.5)] {
+        output.write(&encoder.encode(&Subtitle.text(text, start, start + 1.0))?)?
+    }
+    let mut input = open(output.finish()?)
+    let stream = input.best(MediaKind.Subtitle).unwrap()
+    let mut decoder = SubtitleDecoder.new(&stream)?
+    let mut found = List<Subtitle>.new()
+    while let Option.Some(packet) = input.read()? {
+        if let Option.Some(subtitle) = decoder.decode(&packet)? {
+            found.push(subtitle)
+        }
+    }
+    assert_eq(found.len(), 2)?
+    assert_eq(found[0].plain().as_str(), "Hello")?
+    assert_eq(found[1].plain().as_str(), "Two\nlines")?
+    assert_eq((found[1].start, found[1].end), (2.5, Option.Some(3.5)))?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a file is converted" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    fs.write("in.mkv", clip("matroska", "ffv1", "flac", 50).as_slice())?
+    let mut last = -1.0
+    let output = Output.to_memory("mp4", OutputOptions.default())?
+    let options = TranscodeOptions {
+        video: Track.Encode(String.from("mpeg4")),
+        max_height: Option.Some(24),
+        hardware: Hardware.Cpu,
+        ..TranscodeOptions.default()
+    }
+    let data = transcode_streams(Input.open("in.mkv")?, output, options, |progress: Progress| {
+        last = progress.fraction().unwrap()
+    })?
+    assert_eq(last, 1.0)?
+    let input = open(data.clone())
+    let video = input.best(MediaKind.Video).unwrap()
+    let spec = video.parameters().video().unwrap()
+    assert_eq((spec.width, spec.height), (32, 24))?
+    assert_eq(input.best(MediaKind.Audio).unwrap().codec().as_str(), "aac")?
+    assert(near(input.duration().unwrap(), 2.0, 0.06))?
+    assert_eq(reader(data).count(), 50)?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a part is converted at another rate" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    fs.write("in.mkv", clip("matroska", "mpeg4", "flac", 100).as_slice())?
+    let options = TranscodeOptions {
+        video: Track.Encode(String.from("ffv1")),
+        start: 1.0,
+        duration: Option.Some(2.0),
+        frame_rate: Option.Some(Rational.new(5, 1)),
+        ..TranscodeOptions.default()
+    }
+    transcode("in.mkv", "out.mkv", options)?
+    let mut read = VideoReader.open("out.mkv")?
+    let first = read.read()?.unwrap()
+    assert_eq(first.seconds, 0.0)?
+    // Each picture of the slower video stands for those half of its time before and after it.
+    assert(distance(&first.image, 25) <= 25)?
+    assert_eq(read.count() + 1, 10)?
+    let sound = read_audio("out.mkv", 48000, 1)?
+    assert((sound.len() as i64 - 96000).abs() < 3000)?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "packets are copied to another format" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    fs.write("in.mkv", clip("matroska", "mpeg4", "aac", 50).as_slice())?
+    remux("in.mkv", "out.mp4")?
+    let input = Input.open("out.mp4")?
+    assert(input.format().contains("mp4"))?
+    assert_eq(input.streams().len(), 2)?
+    assert_eq(VideoReader.open("out.mp4")?.count(), 50)?
+    extract_audio("in.mkv", "out.wav")?
+    let info = probe("out.wav")?
+    assert_eq(info.streams.len(), 1)?
+    assert_eq(info.streams[0].codec().as_str(), "pcm_s16le")?
+    assert(near(info.duration.unwrap(), 2.0, 0.06))?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a video becomes a GIF" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    fs.write("in.mkv", clip("matroska", "ffv1", "", 25).as_slice())?
+    transcode("in.mkv", "out.gif", TranscodeOptions.default())?
+    let input = Input.open("out.gif")?
+    assert_eq(input.format().as_str(), "gif")?
+    let count = VideoReader.open("out.gif")?.count()
+    assert(count >= 14 && count <= 16)?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a thumbnail fits its box" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    fs.write("in.mkv", clip("matroska", "ffv1", "", 50).as_slice())?
+    let image = thumbnail("in.mkv", 0.41, 20, 100)?
+    assert_eq((image.width(), image.height()), (20, 15))?
+    assert(distance(&image, 10) <= 3)?
+    let image = thumbnail("in.mkv", 99.0, 1000, 1000)?
+    assert_eq((image.width(), image.height()), (64, 48))?
+    assert(distance(&image, 49) <= 3)?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "readers and writers of the program are used" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let file = fs.File.create("film.mkv")?
+    let mut output = Output.to_writer(file, "matroska", OutputOptions.default())?
+    let mut encoder = output.add_video("ffv1", &VideoSettings.new(32, 32, Rational.new(10, 1)))?
+    for _ in 0..5 {
+        output.write_all(encoder.encode(&Frame.video(32, 32, PixelFormat.yuv420p())?)?)?
+    }
+    output.write_all(encoder.finish()?)?
+    assert(output.finish()?.is_empty())?
+    let input = Input.from_reader(fs.File.open("film.mkv")?, InputOptions.default())?
+    assert(near(input.duration().unwrap(), 0.5, 0.01))?
+    assert_eq(VideoReader.new(input, ReaderOptions.default())?.count(), 5)?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a damaged file is an error or fewer pictures and not a crash" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let mut data = clip("matroska", "mpeg4", "aac", 30)
+    let mut n: usize = 600
+    while n < data.len() {
+        data[n] = data[n] ^ 85
+        n += 97
+    }
+    if let Result.Ok(input) = Input.from_bytes(data, InputOptions.default()) {
+        if let Result.Ok(read) = VideoReader.new(input, ReaderOptions.default()) {
+            let mut count = 0
+            for _ in read {
+                count += 1
+            }
+            assert(count <= 60)?
+        }
+    }
+    assert(Input.from_bytes(List.from([1, 2, 3]), InputOptions.default()).is_err())?
+    assert(Input.from_bytes(.new(), InputOptions.default()).is_err())?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a cancelled input stops" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let cancel = Cancel.new()
+    let options = InputOptions { cancel: Option.Some(cancel.clone()), ..InputOptions.default() }
+    cancel.cancel()
+    match Input.open_with("http://127.0.0.1:9/never", options) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(e) => assert(e.is_interrupted() || !e.to_string().is_empty())?,
+    }
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "wrong settings are errors" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let mut output = Output.to_memory("matroska", OutputOptions.default())?
+    let settings = VideoSettings.new(64, 48, Rational.new(25, 1))
+    assert(output.add_video("no_such_codec", &settings).is_err())?
+    let unknown = VideoSettings { options: Options.new().with("no_such_option", 1), ..settings }
+    match output.add_video("mpeg4", &unknown) {
+        Result.Ok(_) => assert(false)?,
+        Result.Err(e) => assert(e.to_string().contains("no_such_option"))?,
+    }
+    assert(output.add_video("mpeg4", &VideoSettings.new(0, 48, Rational.new(25, 1))).is_err())?
+    assert(output.finish().is_err())?
+    assert(Output.to_memory("no_such_format", OutputOptions.default()).is_err())?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "the lists of what FFmpeg has are not empty" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    assert(registry.encoders()?.iter().any(|c| c.name == "mpeg4"))?
+    assert(registry.decoders()?.iter().any(|c| c.name == "h264"))?
+    assert(registry.filters()?.iter().any(|f| f.name == "scale"))?
+    assert(registry.input_formats()?.iter().any(|f| f.name.contains("matroska")))?
+    assert(registry.output_formats()?.iter().any(|f| f.name == "mp4"))?
+    assert(registry.packet_filters()?.contains(&String.from("h264_mp4toannexb")))?
+    assert(registry.protocols(false)?.contains(&String.from("file")))?
+    assert(registry.pixel_formats()?.len() > 100)?
+    let scale = registry.filter_options("scale")?
+    assert(scale.iter().any(|o| o.name == "flags"))?
+    assert(registry.encoder_options("mpeg4")?.len() > 0)?
+    assert(registry.output_options("mp4")?.iter().any(|o| o.name == "movflags"))?
+    assert(registry.input_options("mov")?.len() > 0)?
+    assert(registry.decoder_options("h264")?.len() > 0)?
+    let _ = registry.devices()?
+    let _ = registry.hardware(true)?
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "the graphics card decodes and encodes if there is one" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    let mut settings = VideoSettings.new(320, 240, Rational.new(25, 1))
+    settings.quality = Option.Some(20)
+    let mut output = Output.to_memory("mp4", OutputOptions.default())?
+    let mut encoder = match output.add_video_on("h264", &settings, Hardware.Gpu) {
+        Result.Ok(encoder) => encoder,
+        Result.Err(_) => {
+            skip("no graphics card that encodes H.264")
+            return Result.Ok(())
+        }
+    }
+    for i in 0..25 {
+        output.write_all(encoder.encode(&Frame.from_image(&gray(320, 240, i))?)?)?
+    }
+    output.write_all(encoder.finish()?)?
+    let data = output.finish()?
+    for hardware in [Hardware.Gpu, Hardware.Cpu] {
+        let options = ReaderOptions { hardware: hardware.clone(), ..ReaderOptions.default() }
+        let mut read = match VideoReader.new(open(data.clone()), options) {
+            Result.Ok(read) => read,
+            Result.Err(e) => {
+                assert(hardware == Hardware.Gpu)?
+                println("not decoded: {e}")
+                continue
+            }
+        }
+        let mut count = 0
+        while let Option.Some(picture) = read.read()? {
+            assert(distance(&picture.image, count) <= 6)?
+            count += 1
+        }
+        assert_eq(count, 25)?
+    }
+}

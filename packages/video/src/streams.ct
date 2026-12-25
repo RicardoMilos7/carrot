@@ -1,0 +1,366 @@
+//! Input and output through Carrot code, and time limits.
+priv use std.atomic.{AtomicBool, AtomicI64}
+priv use std.mem
+priv use std.rw.{Read, Seek, SeekFrom, Write}
+priv use std.target.{Arch, arch}
+priv use std.time.Duration
+
+priv use errors.{END, VideoError}
+priv use memory.{allocated, at}
+priv use raw
+
+priv const BUFFER: usize = 65536
+priv const FAILED: i32 = -5
+
+/// Stops the work of an `Input` or an `Output` from another task: what waits there fails with an error for which
+/// `is_interrupted` is true. Clones stop the same work.
+///
+/// ```
+/// use video.Cancel
+/// let stop = Cancel.new()
+/// let other = stop.clone()
+/// other.cancel()
+/// assert(stop.is_cancelled())
+/// ```
+struct Cancel : Clone {
+    priv flag: Shared<AtomicBool>,
+}
+
+Cancel {
+    /// A handle that has not been used.
+    ///
+    /// ```
+    /// use video.Cancel
+    /// assert(!Cancel.new().is_cancelled())
+    /// ```
+    fn new(): Cancel {
+        Cancel { flag: Shared.new(AtomicBool.new(false)) }
+    }
+
+    /// Stops the work, for good.
+    ///
+    /// ```
+    /// use video.Cancel
+    /// Cancel.new().cancel()
+    /// ```
+    fn cancel(&self) {
+        self.flag.get().store(true)
+    }
+
+    /// True once `cancel` was called.
+    ///
+    /// ```
+    /// use video.Cancel
+    /// assert(!Cancel.new().is_cancelled())
+    /// ```
+    fn is_cancelled(&self): bool {
+        self.flag.get().load()
+    }
+}
+
+// What the callback that FFmpeg asks while it waits looks at.
+priv struct Interrupt {
+    cancel: Cancel,
+    // Microseconds for one operation; 0 for no limit.
+    limit: i64,
+    deadline: AtomicI64,
+}
+
+Interrupt {
+    fn new(cancel: Option<Cancel>, limit: Option<Duration>): Heap<Interrupt> {
+        let micros = match limit {
+            Option.Some(limit) => limit.as_micros() as i64,
+            Option.None => 0,
+        }
+        Heap.new(
+            Interrupt {
+                cancel: match cancel {
+                    Option.Some(cancel) => cancel,
+                    Option.None => Cancel.new(),
+                },
+                limit: micros,
+                deadline: AtomicI64.new(0),
+            },
+        )
+    }
+
+    // Starts the time of an operation.
+    fn begin(&self) {
+        if self.limit > 0 {
+            self.deadline.store(unsafe { raw.av_gettime_relative() } + self.limit)
+        }
+    }
+
+    unsafe fn callback(&self): raw.AVIOInterruptCB {
+        // WebAssembly has no C callbacks, and `library.load` has failed there before.
+        if arch != Arch.Wasm32 {
+            raw.AVIOInterruptCB { callback: interrupted, opaque: self as CPtr<Interrupt> as CPtr<CVoid> }
+        } else {
+            panic("no FFmpeg")
+        }
+    }
+}
+
+priv c fn interrupted(opaque: CPtr<CVoid>): i32 {
+    unsafe {
+        let interrupt = opaque as CPtr<Interrupt>
+        if (*interrupt).cancel.is_cancelled() {
+            return 1
+        }
+        if (*interrupt).limit > 0 && raw.av_gettime_relative() > (*interrupt).deadline.load() {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+// Bytes that FFmpeg reads or writes through a callback.
+priv interface Channel {
+    fn read(&mut self, out: &mut List<u8>, max: usize): Result<usize, String>
+    fn write(&mut self, data: [u8]): Result<(), String>
+    // The new position, or the size for `raw.AVSEEK_SIZE`.
+    fn seek(&mut self, offset: i64, whence: i32): Result<i64, String>
+}
+
+priv struct Reader<R> {
+    inner: R,
+}
+
+Reader<R> : Channel where R: Read + Seek {
+    fn read(&mut self, out: &mut List<u8>, max: usize): Result<usize, String> {
+        self.inner.read(out, max).map_err(|e| "{e}")
+    }
+
+    fn write(&mut self, data: [u8]): Result<(), String> {
+        Result.Err("{data.len()} bytes were written to an input")
+    }
+
+    fn seek(&mut self, offset: i64, whence: i32): Result<i64, String> {
+        seek_in(&mut self.inner, offset, whence)
+    }
+}
+
+priv struct Writer<W> {
+    inner: W,
+}
+
+Writer<W> : Channel where W: Write + Seek {
+    fn read(&mut self, _out: &mut List<u8>, _max: usize): Result<usize, String> {
+        Result.Err(String.from("an output cannot be read"))
+    }
+
+    fn write(&mut self, data: [u8]): Result<(), String> {
+        self.inner.write_all(data).map_err(|e| "{e}")
+    }
+
+    fn seek(&mut self, offset: i64, whence: i32): Result<i64, String> {
+        seek_in(&mut self.inner, offset, whence)
+    }
+}
+
+priv fn seek_in<S: Seek>(inner: &mut S, offset: i64, whence: i32): Result<i64, String> {
+    if whence == raw.AVSEEK_SIZE {
+        let here = inner.seek(SeekFrom.Current(0)).map_err(|e| "{e}")?
+        let size = inner.seek(SeekFrom.End(0)).map_err(|e| "{e}")?
+        let _ = inner.seek(SeekFrom.Start(here)).map_err(|e| "{e}")?
+        return Result.Ok(size as i64)
+    }
+    let to = match whence {
+        0 => SeekFrom.Start(offset as u64),
+        1 => SeekFrom.Current(offset),
+        _ => SeekFrom.End(offset),
+    }
+    inner.seek(to).map(|position| position as i64).map_err(|e| "{e}")
+}
+
+// A file in memory.
+priv struct Memory {
+    data: List<u8>,
+    position: usize,
+}
+
+Memory : Channel {
+    fn read(&mut self, out: &mut List<u8>, max: usize): Result<usize, String> {
+        if self.position >= self.data.len() {
+            return Result.Ok(0)
+        }
+        let end = self.data.len().min(self.position + max)
+        out.extend_from_slice(self.data[self.position..end])
+        let count = end - self.position
+        self.position = end
+        Result.Ok(count)
+    }
+
+    fn write(&mut self, data: [u8]): Result<(), String> {
+        // A position past the end leaves zeros before it.
+        while self.data.len() < self.position {
+            self.data.push(0)
+        }
+        let over = data.len().min(self.data.len() - self.position)
+        for i in 0..over {
+            self.data[self.position + i] = data[i]
+        }
+        self.data.extend_from_slice(data[over..data.len()])
+        self.position += data.len()
+        Result.Ok(())
+    }
+
+    fn seek(&mut self, offset: i64, whence: i32): Result<i64, String> {
+        if whence == raw.AVSEEK_SIZE {
+            return Result.Ok(self.data.len() as i64)
+        }
+        let base: i64 = match whence {
+            0 => 0,
+            1 => self.position as i64,
+            _ => self.data.len() as i64,
+        }
+        if base + offset < 0 {
+            return Result.Err(String.from("a position before the start"))
+        }
+        self.position = (base + offset) as usize
+        Result.Ok(base + offset)
+    }
+}
+
+priv enum Storage {
+    InMemory(Memory),
+    Custom(any Channel),
+}
+
+priv struct State {
+    storage: Storage,
+    buffer: List<u8>,
+    failure: Option<String>,
+}
+
+State {
+    fn read(&mut self, max: usize): Result<usize, String> {
+        self.buffer.clear()
+        match self.storage {
+            Storage.InMemory(mut memory) => memory.read(&mut self.buffer, max),
+            Storage.Custom(mut channel) => channel.read(&mut self.buffer, max),
+        }
+    }
+
+    fn write(&mut self, data: [u8]): Result<(), String> {
+        match self.storage {
+            Storage.InMemory(mut memory) => memory.write(data),
+            Storage.Custom(mut channel) => channel.write(data),
+        }
+    }
+
+    fn seek(&mut self, offset: i64, whence: i32): Result<i64, String> {
+        match self.storage {
+            Storage.InMemory(mut memory) => memory.seek(offset, whence),
+            Storage.Custom(mut channel) => channel.seek(offset, whence),
+        }
+    }
+
+    fn fail(&mut self, message: String): i32 {
+        if self.failure.is_none() {
+            self.failure = Option.Some(message)
+        }
+        FAILED
+    }
+}
+
+priv c fn read_callback(opaque: CPtr<CVoid>, out: CPtr<u8>, size: i32): i32 {
+    unsafe {
+        let pointer = opaque as CPtr<State>
+        let state = &mut *pointer
+        match state.read(size as usize) {
+            Result.Ok(0) => END,
+            Result.Ok(count) => {
+                let _ = memcpy(out, &state.buffer[0] as CPtr<u8>, count)
+                count as i32
+            }
+            Result.Err(message) => state.fail(message),
+        }
+    }
+}
+
+priv c fn write_callback(opaque: CPtr<CVoid>, data: CPtr<u8>, size: i32): i32 {
+    unsafe {
+        let pointer = opaque as CPtr<State>
+        let state = &mut *pointer
+        match state.write(__slice_raw(data, size as usize)) {
+            Result.Ok(_) => size,
+            Result.Err(message) => state.fail(message),
+        }
+    }
+}
+
+priv c fn seek_callback(opaque: CPtr<CVoid>, offset: i64, whence: i32): i64 {
+    unsafe {
+        let pointer = opaque as CPtr<State>
+        let state = &mut *pointer
+        match state.seek(offset, whence & !raw.AVSEEK_FORCE) {
+            Result.Ok(position) => position,
+            // A stream that cannot say its size is still a stream.
+            Result.Err(message) => if whence & raw.AVSEEK_SIZE != 0 { -1 } else { state.fail(message) as i64 }
+        }
+    }
+}
+
+// An `AVIOContext` over a `Storage`.
+priv struct Bridge {
+    context: CPtr<raw.AVIOContext>,
+    state: Heap<State>,
+}
+
+Bridge {
+    fn new(storage: Storage, write: bool): Result<Bridge, VideoError> {
+        if arch != Arch.Wasm32 {
+            unsafe {
+                let mut state = Heap.new(State { storage, buffer: .new(), failure: Option.None })
+                let buffer = allocated(raw.av_malloc(BUFFER), "allocate a buffer")? as CPtr<u8>
+                let context = raw.avio_alloc_context(
+                    buffer,
+                    BUFFER as i32,
+                    if write { 1 } else { 0 },
+                    (&mut *state) as CPtr<State> as CPtr<CVoid>,
+                    read_callback,
+                    write_callback,
+                    seek_callback,
+                )
+                if context.is_null() {
+                    raw.av_free(buffer as CPtr<CVoid>)
+                }
+                Result.Ok(Bridge { context: allocated(context, "allocate a stream")?, state })
+            }
+        } else {
+            errors.unsupported("FFmpeg in WebAssembly")
+        }
+    }
+
+    // What the Carrot side said, which is clearer than the code that FFmpeg gives.
+    fn explain(&mut self, cause: VideoError): VideoError {
+        match (*self.state).failure.take() {
+            Option.Some(message) => VideoError.Io(message),
+            Option.None => cause,
+        }
+    }
+
+    fn take_memory(&mut self): List<u8> {
+        match (*self.state).storage {
+            Storage.InMemory(mut memory) => mem.replace(&mut memory.data, List<u8>.new()),
+            Storage.Custom(_) => .new(),
+        }
+    }
+}
+
+Bridge : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.context.is_null() {
+                raw.av_freep(at(&mut (*self.context).buffer) as CPtr<CVoid>)
+                raw.avio_context_free(at(&mut self.context))
+            }
+        }
+    }
+}
+
+c {
+    priv fn memcpy(to: CPtr<u8>, from: CPtr<u8>, size: usize): CPtr<u8>
+}

@@ -1412,6 +1412,11 @@ priv unsafe fn cgp_instance(backend: i32, debug: i32): CPtr<CVoid> {
             let raw = (*p).CreateInstance(desc) as CPtr<CVoid>
             free(desc as CPtr<u8>)
             free(extra as CPtr<u8>)
+            // Ending the hidden window thread of the WGL backend races with the end of the process, which can then stop
+            // with 0xC0000409 (GPU1). An instance with that backend (4, or 0 for all) therefore stays.
+            if os == Os.Windows && (backend == 0 || backend == 4) && !raw.is_null() {
+                (*p).InstanceAddRef(raw as wb.WGPUInstance)
+            }
             let instance = wrap(CPtr<Context>.null(), KIND_INSTANCE, raw)
             if !instance.is_null() {
                 (*instance).flags = backend as u32
@@ -1693,6 +1698,13 @@ priv unsafe fn open_device(job: CPtr<Job>) {
     (*desc).requiredFeatureCount = required_count
     if (*job).max_buffer != 0 {
         limits.maxBufferSize = (*job).max_buffer
+        // A larger buffer is only useful to a shader that can bind all of it (GPU1).
+        let bindable = (*job).max_buffer - (*job).max_buffer % 4
+        let supported = native_cgp_limit(adapter as CPtr<CVoid>, 3)
+        let binding = if bindable < supported { bindable } else { supported }
+        if binding > 134217728 {
+            limits.maxStorageBufferBindingSize = binding
+        }
         (*desc).requiredLimits = (&mut limits) as CPtr<wb.WGPULimits>
     }
     (*desc).deviceLostCallbackInfo.mode = wb.WGPUCallbackMode_AllowSpontaneous

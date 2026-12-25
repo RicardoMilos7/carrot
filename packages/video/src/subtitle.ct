@@ -1,0 +1,456 @@
+//! Subtitles.
+priv use images.{ColorType, Image}
+
+priv use errors.VideoError
+priv use input.{Parameters, Stream}
+priv use library
+priv use memory.{allocated, at, c_text, check, text}
+priv use packet.Packet
+priv use raw
+priv use values.{MICROSECONDS, MediaKind, Rational}
+
+/// What one subtitle shows.
+///
+/// ```
+/// use video.SubtitlePart
+/// let line = SubtitlePart.Text(String.from("Hello"))
+/// match line {
+///     SubtitlePart.Text(text) => assert(text == "Hello"),
+///     SubtitlePart.Picture { .. } => {}
+/// }
+/// ```
+enum SubtitlePart : Clone, Debug {
+    /// Plain text, with line breaks and without styles.
+    Text(String),
+    /// A picture at a place of the video, as DVDs and Blu-rays have.
+    Picture { x: u32, y: u32, image: Image },
+}
+
+/// Text or pictures that are shown for some time.
+///
+/// ```
+/// use video.Subtitle
+/// let hello = Subtitle.text("Hello", 1.0, 3.5)
+/// assert(hello.plain() == "Hello")
+/// ```
+struct Subtitle : Clone, Debug {
+    /// When it appears, in seconds.
+    start: f64,
+    /// When it goes away, or none if the next one replaces it.
+    end: Option<f64>,
+    parts: List<SubtitlePart>,
+    /// The lines in the notation of ASS, with their styles; empty for pictures.
+    styled: List<String>,
+}
+
+Subtitle {
+    /// A line of plain text.
+    ///
+    /// ```
+    /// use video.Subtitle
+    /// assert_eq(Subtitle.text("Bye", 5.0, 6.0).end, Option.Some(6.0))
+    /// ```
+    fn text(text: str, start: f64, end: f64): Subtitle {
+        Subtitle {
+            start,
+            end: Option.Some(end),
+            parts: List.from([SubtitlePart.Text(text.to_string())]),
+            styled: .new(),
+        }
+    }
+
+    /// All the text, with a line break between the parts.
+    ///
+    /// ```
+    /// use video.Subtitle
+    /// assert(Subtitle.text("One\nTwo", 0.0, 1.0).plain() == "One\nTwo")
+    /// ```
+    fn plain(&self): String {
+        let mut lines = List<String>.new()
+        for part in self.parts.iter() {
+            if let SubtitlePart.Text(text) = part {
+                lines.push(text.clone())
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+// The text of a line of ASS: what follows the eight fields, without the codes in braces.
+priv fn plain_text(line: str): String {
+    let mut rest = line
+    for _ in 0..8 {
+        match rest.find(',') {
+            Option.Some(comma) => { rest = rest[comma + 1..rest.len()] }
+            Option.None => break,
+        }
+    }
+    let mut out = String.new()
+    let mut inside = false
+    let mut escape = false
+    for c in rest.chars() {
+        if inside {
+            inside = c != '}'
+        } else if escape {
+            escape = false
+            match c {
+                'N' | 'n' => out.push('\n'),
+                'h' => out.push(' '),
+                _ => {
+                    out.push('\\')
+                    out.push(c)
+                }
+            }
+        } else if c == '{' {
+            inside = true
+        } else if c == '\\' {
+            escape = true
+        } else if c != '\r' {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// Makes subtitles of the packets of a stream: SubRip, WebVTT, ASS, `mov_text`, DVB, DVD, and Blu-ray.
+///
+/// ```
+/// use video.{Input, MediaKind, SubtitleDecoder}
+/// if let Result.Ok(mut input) = Input.open("movie.mkv") {
+///     let stream = input.best(MediaKind.Subtitle).unwrap()
+///     let mut decoder = SubtitleDecoder.new(&stream).unwrap()
+///     while let Option.Some(packet) = input.read().unwrap() {
+///         if packet.stream() == stream.index() {
+///             if let Option.Some(subtitle) = decoder.decode(&packet).unwrap() {
+///                 println("{subtitle.start}: {subtitle.plain()}")
+///             }
+///         }
+///     }
+/// }
+/// ```
+struct SubtitleDecoder {
+    priv raw: CPtr<raw.AVCodecContext>,
+}
+
+unsafe SubtitleDecoder : Send {}
+
+SubtitleDecoder : Drop {
+    fn drop(&mut self) {
+        unsafe { raw.avcodec_free_context(at(&mut self.raw)) }
+    }
+}
+
+SubtitleDecoder {
+    /// A decoder for a stream of subtitles.
+    ///
+    /// ```
+    /// use video.{Input, SubtitleDecoder}
+    /// if let Result.Ok(input) = Input.open("movie.srt") {
+    ///     assert(SubtitleDecoder.new(&input.streams()[0]).is_ok())
+    /// }
+    /// ```
+    fn new(stream: &Stream): Result<SubtitleDecoder, VideoError> {
+        let name = stream.codec()
+        if stream.kind() != MediaKind.Subtitle {
+            return errors.invalid("the stream {stream.index()} has {stream.kind()}, not subtitles")
+        }
+        unsafe {
+            let parameters = stream.parameters().raw
+            let codec = raw.avcodec_find_decoder((*parameters).codec_id)
+            if codec.is_null() {
+                return errors.unsupported("decoding {name}")
+            }
+            let decoder = SubtitleDecoder { raw: allocated(raw.avcodec_alloc_context3(codec), "allocate a decoder")? }
+            let _ = check(raw.avcodec_parameters_to_context(decoder.raw, parameters), "set up the {name} decoder")?
+            (*decoder.raw).pkt_timebase = stream.time_base().to_raw()
+            let _ = check(raw.avcodec_open2(decoder.raw, codec, CPtr.null()), "open the {name} decoder")?
+            Result.Ok(decoder)
+        }
+    }
+
+    /// The subtitle of a packet, or none if the packet only takes the last one away or needs others.
+    ///
+    /// ```
+    /// use video.{Input, SubtitleDecoder}
+    /// if let Result.Ok(mut input) = Input.open("movie.srt") {
+    ///     let mut decoder = SubtitleDecoder.new(&input.streams()[0]).unwrap()
+    ///     if let Option.Some(packet) = input.read().unwrap() {
+    ///         println("{decoder.decode(&packet).unwrap():?}")
+    ///     }
+    /// }
+    /// ```
+    fn decode(&mut self, packet: &Packet): Result<Option<Subtitle>, VideoError> {
+        unsafe {
+            let mut found = no_subtitle()
+            let mut complete: i32 = 0
+            let code = raw.avcodec_decode_subtitle2(self.raw, at(&mut found), at(&mut complete), packet.raw)
+            let _ = check(code, "decode a subtitle")?
+            if complete == 0 {
+                return Result.Ok(Option.None)
+            }
+            let result = read(at(&mut found), packet)
+            raw.avsubtitle_free(at(&mut found))
+            let subtitle = result?
+            Result.Ok(if subtitle.parts.is_empty() { Option.None } else { Option.Some(subtitle) })
+        }
+    }
+
+    /// Forgets what was decoded, after the input went to another place.
+    ///
+    /// ```
+    /// use video.{Input, SubtitleDecoder}
+    /// if let Result.Ok(input) = Input.open("movie.srt") {
+    ///     SubtitleDecoder.new(&input.streams()[0]).unwrap().reset()
+    /// }
+    /// ```
+    fn reset(&mut self) {
+        unsafe { raw.avcodec_flush_buffers(self.raw) }
+    }
+}
+
+priv fn no_subtitle(): raw.AVSubtitle {
+    raw.AVSubtitle {
+        format: 0,
+        start_display_time: 0,
+        end_display_time: 0,
+        num_rects: 0,
+        rects: unsafe { CPtr.null() },
+        pts: raw.AV_NOPTS_VALUE,
+    }
+}
+
+priv unsafe fn read(from: CPtr<raw.AVSubtitle>, packet: &Packet): Result<Subtitle, VideoError> {
+    let base = if (*from).pts != raw.AV_NOPTS_VALUE {
+        MICROSECONDS.seconds((*from).pts)
+    } else {
+        packet.seconds() orelse 0.0
+    }
+    let end = (*from).end_display_time
+    let mut subtitle = Subtitle {
+        start: base + (*from).start_display_time as f64 / 1000.0,
+        end: if end != 0 && end != u32.MAX {
+            Option.Some(base + end as f64 / 1000.0)
+        } else if packet.duration() > 0 {
+            Option.Some(base + packet.time_base().seconds(packet.duration()))
+        } else {
+            Option.None
+        },
+        parts: .new(),
+        styled: .new(),
+    }
+    for i in 0..(*from).num_rects as usize {
+        let part = *((*from).rects + i)
+        if !(*part).ass.is_null() {
+            let line = text((*part).ass)
+            subtitle.parts.push(SubtitlePart.Text(plain_text(line)))
+            subtitle.styled.push(line)
+        } else if !(*part).text.is_null() {
+            subtitle.parts.push(SubtitlePart.Text(text((*part).text)))
+        } else if (*part).w > 0 && (*part).h > 0 && !(*part).data[0].is_null() && !(*part).data[1].is_null() {
+            subtitle.parts.push(
+                SubtitlePart.Picture { x: (*part).x.max(0) as u32, y: (*part).y.max(0) as u32, image: picture(part)? },
+            )
+        }
+    }
+    Result.Ok(subtitle)
+}
+
+// The pixels are numbers of a palette of 0xAARRGGBB colors.
+priv unsafe fn picture(part: CPtr<raw.AVSubtitleRect>): Result<Image, VideoError> {
+    let (width, height) = ((*part).w as usize, (*part).h as usize)
+    let palette = (*part).data[1] as CPtr<u32>
+    let mut pixels = List<u8>.with_capacity(width * height * 4)
+    for y in 0..height {
+        let row = (*part).data[0] + y as isize * (*part).linesize[0] as isize
+        for x in 0..width {
+            let index = *(row + x) as i32
+            let color = if index < (*part).nb_colors { *(palette + index as usize) } else { 0 }
+            pixels.push((color >> 16) as u8)
+            pixels.push((color >> 8) as u8)
+            pixels.push(color as u8)
+            pixels.push((color >> 24) as u8)
+        }
+    }
+    Image.from_raw(width as u32, height as u32, ColorType.Rgba8, pixels).map_err(|e| VideoError.Invalid("{e}"))
+}
+
+priv const ASS_HEADER: str = r"[Script Info]
+ScriptType: v4.00+
+PlayResX: 384
+PlayResY: 288
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,16,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"
+
+/// Makes packets of subtitles of text: `subrip`, `webvtt`, `ass`, and `mov_text` for MP4.
+///
+/// ```
+/// use video.{Output, OutputOptions, Subtitle, SubtitleEncoder, is_available}
+/// if is_available() {
+///     let mut encoder = SubtitleEncoder.new("subrip").unwrap()
+///     let mut output = Output.to_memory("srt", OutputOptions.default()).unwrap()
+///     let stream = output.add_stream(encoder.parameters(), encoder.time_base()).unwrap()
+///     encoder.set_stream(stream)
+///     output.write(&encoder.encode(&Subtitle.text("Hello", 1.0, 2.0)).unwrap()).unwrap()
+///     let file = String.from_utf8(output.finish().unwrap()).unwrap()
+///     assert(file.contains("00:00:01,000 --> 00:00:02,000"))
+/// }
+/// ```
+struct SubtitleEncoder {
+    priv raw: CPtr<raw.AVCodecContext>,
+    priv parameters: Parameters,
+    priv stream: usize,
+    priv count: usize,
+}
+
+unsafe SubtitleEncoder : Send {}
+
+SubtitleEncoder : Drop {
+    fn drop(&mut self) {
+        unsafe { raw.avcodec_free_context(at(&mut self.raw)) }
+    }
+}
+
+SubtitleEncoder {
+    /// An encoder by the name of a codec.
+    ///
+    /// ```
+    /// use video.SubtitleEncoder
+    /// assert(SubtitleEncoder.new("no such codec").is_err())
+    /// ```
+    fn new(codec: str): Result<SubtitleEncoder, VideoError> {
+        library.load()?
+        let c_name = c_text(codec, "codec")?
+        unsafe {
+            let encoder = raw.avcodec_find_encoder_by_name(c_name.as_ptr())
+            if encoder.is_null() || (*encoder).type_ != raw.AVMEDIA_TYPE_SUBTITLE {
+                return errors.unsupported("encoding subtitles as {codec}")
+            }
+            let made = SubtitleEncoder {
+                raw: allocated(raw.avcodec_alloc_context3(encoder), "allocate an encoder")?,
+                parameters: Parameters.empty()?,
+                stream: 0,
+                count: 0,
+            }
+            let context = made.raw
+            (*context).time_base = MICROSECONDS.to_raw()
+            let header = allocated(raw.av_mallocz(ASS_HEADER.len() + 1), "set up the {codec} encoder")? as CPtr<u8>
+            for (i, byte) in ASS_HEADER.as_bytes().iter().enumerate() {
+                *(header + i) = byte
+            }
+            // The context frees the header.
+            (*context).subtitle_header = header
+            (*context).subtitle_header_size = ASS_HEADER.len() as i32
+            let _ = check(raw.avcodec_open2(context, encoder, CPtr.null()), "open the {codec} encoder")?
+            let _ = check(
+                raw.avcodec_parameters_from_context(made.parameters.raw, context),
+                "describe the {codec} stream",
+            )?
+            Result.Ok(made)
+        }
+    }
+
+    /// The packet of a subtitle, which must have text and an end.
+    ///
+    /// ```
+    /// use video.{Subtitle, SubtitleEncoder, is_available}
+    /// if is_available() {
+    ///     let mut encoder = SubtitleEncoder.new("webvtt").unwrap()
+    ///     assert_eq(encoder.encode(&Subtitle.text("Hi", 0.0, 1.0)).unwrap().data().len(), 2)
+    /// }
+    /// ```
+    fn encode(&mut self, subtitle: &Subtitle): Result<Packet, VideoError> {
+        let end = match subtitle.end {
+            Option.Some(end) if end >= subtitle.start => end,
+            _ => return errors.invalid("a subtitle needs an end after its start"),
+        }
+        let plain = subtitle.plain()
+        if plain.is_empty() && subtitle.styled.is_empty() {
+            return errors.invalid("a subtitle without text cannot be encoded")
+        }
+        let lines = if subtitle.styled.is_empty() {
+            let body = plain.replace("\r", "").replace("\n", "\\N").replace("{{", "(").replace("}}", ")")
+            List.from(["{self.count},0,Default,,0,0,0,,{body}"])
+        } else {
+            subtitle.styled.clone()
+        }
+        self.count += 1
+        unsafe {
+            let mut value = no_subtitle()
+            value.format = 1
+            value.pts = MICROSECONDS.ticks(subtitle.start)
+            value.end_display_time = ((end - subtitle.start) * 1000.0).round() as u32
+            let list = allocated(raw.av_mallocz(lines.len() * 8), "encode a subtitle")?
+            value.rects = list as CPtr<CPtr<raw.AVSubtitleRect>>
+            for (i, line) in lines.iter().enumerate() {
+                let part = raw.av_mallocz(raw.AVSubtitleRect.size()) as CPtr<raw.AVSubtitleRect>
+                if part.is_null() {
+                    break
+                }
+                *(value.rects + i) = part
+                value.num_rects += 1
+                (*part).type_ = raw.SUBTITLE_ASS
+                if let Result.Ok(c_line) = c_text(line.as_str(), "subtitle") {
+                    (*part).ass = raw.av_strdup(c_line.as_ptr())
+                }
+            }
+            let mut buffer = List<u8>.with_capacity(65536)
+            for _ in 0..65536 {
+                buffer.push(0)
+            }
+            let size = raw.avcodec_encode_subtitle(self.raw, (&mut buffer[0]) as CPtr<u8>, 65536, at(&mut value))
+            raw.avsubtitle_free(at(&mut value))
+            let size = check(size, "encode a subtitle")? as usize
+            let mut packet = Packet.new(buffer[0..size])?
+            packet.set_time_base(MICROSECONDS)
+            let start = MICROSECONDS.ticks(subtitle.start)
+            packet.set_times(Option.Some(start), Option.Some(start))
+            packet.set_duration(MICROSECONDS.ticks(end) - start)
+            packet.set_stream(self.stream)
+            packet.set_key(true)
+            Result.Ok(packet)
+        }
+    }
+
+    /// Says which stream of an output the packets are for.
+    ///
+    /// ```
+    /// use video.{SubtitleEncoder, is_available}
+    /// if is_available() {
+    ///     SubtitleEncoder.new("webvtt").unwrap().set_stream(2)
+    /// }
+    /// ```
+    fn set_stream(&mut self, stream: usize) {
+        self.stream = stream
+    }
+
+    /// What an output must know of the packets.
+    ///
+    /// ```
+    /// use video.{SubtitleEncoder, is_available}
+    /// if is_available() {
+    ///     assert(SubtitleEncoder.new("webvtt").unwrap().parameters().codec() == "webvtt")
+    /// }
+    /// ```
+    fn parameters(&self): &Parameters {
+        &self.parameters
+    }
+
+    /// The unit of the times of the packets.
+    ///
+    /// ```
+    /// use video.{SubtitleEncoder, is_available}
+    /// if is_available() {
+    ///     assert_eq(SubtitleEncoder.new("webvtt").unwrap().time_base().den, 1000000)
+    /// }
+    /// ```
+    fn time_base(&self): Rational {
+        MICROSECONDS
+    }
+}

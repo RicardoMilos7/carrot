@@ -1,4 +1,4 @@
-use images.{ColorType, Image, Rgba}
+use images.{Accelerator, ColorType, Image, Rgba}
 
 //! Two-dimensional vector graphics and anti-aliased rasterization.
 

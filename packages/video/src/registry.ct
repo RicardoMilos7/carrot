@@ -1,0 +1,595 @@
+//! What this FFmpeg has: codecs, formats, filters, protocols, hardware, devices, and the options of each.
+priv use errors.VideoError
+priv use library
+priv use memory.{at, c_text, text}
+priv use raw
+priv use values.{MediaKind, PixelFormat}
+
+/// An encoder or a decoder.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     for codec in registry.encoders().unwrap() {
+///         if codec.codec == "h264" {
+///             println("{codec.name}: {codec.description}")
+///         }
+///     }
+/// }
+/// ```
+struct CodecInfo : Clone, Debug {
+    /// The name to open it with, such as `libx264`.
+    name: String,
+    /// The name of the codec that it reads or writes, such as `h264`.
+    codec: String,
+    description: String,
+    kind: MediaKind,
+    /// True if it needs hardware of its own.
+    hardware: bool,
+    /// True if FFmpeg says that it is not finished.
+    experimental: bool,
+}
+
+/// A format of files, or a kind of device.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     let formats = registry.output_formats().unwrap()
+///     assert(formats.iter().any(|format| format.name == "mp4"))
+/// }
+/// ```
+struct FormatInfo : Clone, Debug {
+    /// The names of the format, separated by commas.
+    name: String,
+    description: String,
+    /// The ends of the names of its files, without dots.
+    extensions: List<String>,
+}
+
+/// A filter of pictures or sound.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     assert(registry.filters().unwrap().iter().any(|filter| filter.name == "scale"))
+/// }
+/// ```
+struct FilterInfo : Clone, Debug {
+    name: String,
+    description: String,
+}
+
+/// An option of an encoder, a format, or a filter.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     for option in registry.filter_options("scale").unwrap() {
+///         println("{option.name}: {option.help}")
+///     }
+/// }
+/// ```
+struct OptionInfo : Clone, Debug {
+    name: String,
+    help: String,
+    /// The smallest and the largest value of a number.
+    range: (f64, f64),
+    /// The names that stand for values, such as those of the presets.
+    names: List<String>,
+}
+
+/// A camera, a microphone, or a screen.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     for (kind, devices) in registry.devices().unwrap() {
+///         for device in devices {
+///             println("{kind}: {device.description}")
+///         }
+///     }
+/// }
+/// ```
+struct DeviceInfo : Clone, Debug {
+    /// The name to open it with, together with the format (`InputOptions.format`). DirectShow wants `video=` or
+    /// `audio=` before it.
+    name: String,
+    description: String,
+    kinds: List<MediaKind>,
+}
+
+priv fn codecs(encoders: bool): Result<List<CodecInfo>, VideoError> {
+    library.load()?
+    let mut found = List<CodecInfo>.new()
+    unsafe {
+        let mut state: CPtr<CVoid> = CPtr.null()
+        loop {
+            let codec = raw.av_codec_iterate(at(&mut state))
+            if codec.is_null() {
+                return Result.Ok(found)
+            }
+            if (raw.av_codec_is_encoder(codec) != 0) == encoders {
+                found.push(
+                    CodecInfo {
+                        name: text((*codec).name),
+                        codec: text(raw.avcodec_get_name((*codec).id)),
+                        description: text((*codec).long_name),
+                        kind: MediaKind.from_raw((*codec).type_),
+                        hardware: (*codec).capabilities & raw.AV_CODEC_CAP_HARDWARE != 0,
+                        experimental: (*codec).capabilities & raw.AV_CODEC_CAP_EXPERIMENTAL != 0,
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// The encoders.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     assert(registry.encoders().unwrap().iter().any(|codec| codec.name == "aac"))
+/// }
+/// ```
+fn encoders(): Result<List<CodecInfo>, VideoError> {
+    codecs(true)
+}
+
+/// The decoders.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     assert(registry.decoders().unwrap().len() > 100)
+/// }
+/// ```
+fn decoders(): Result<List<CodecInfo>, VideoError> {
+    codecs(false)
+}
+
+priv fn split(names: String): List<String> {
+    names.split(",").filter(|name| !name.is_empty()).map(|name| name.to_string()).collect()
+}
+
+/// The formats that can be read.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     assert(registry.input_formats().unwrap().iter().any(|format| format.name.contains("matroska")))
+/// }
+/// ```
+fn input_formats(): Result<List<FormatInfo>, VideoError> {
+    library.load()?
+    let mut found = List<FormatInfo>.new()
+    unsafe {
+        let mut state: CPtr<CVoid> = CPtr.null()
+        loop {
+            let format = raw.av_demuxer_iterate(at(&mut state))
+            if format.is_null() {
+                return Result.Ok(found)
+            }
+            found.push(
+                FormatInfo {
+                    name: text((*format).name),
+                    description: text((*format).long_name),
+                    extensions: split(text((*format).extensions)),
+                },
+            )
+        }
+    }
+}
+
+/// The formats that can be written.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     let gif = registry.output_formats().unwrap().iter().any(|format| format.name == "gif")
+///     assert(gif)
+/// }
+/// ```
+fn output_formats(): Result<List<FormatInfo>, VideoError> {
+    library.load()?
+    let mut found = List<FormatInfo>.new()
+    unsafe {
+        let mut state: CPtr<CVoid> = CPtr.null()
+        loop {
+            let format = raw.av_muxer_iterate(at(&mut state))
+            if format.is_null() {
+                return Result.Ok(found)
+            }
+            found.push(
+                FormatInfo {
+                    name: text((*format).name),
+                    description: text((*format).long_name),
+                    extensions: split(text((*format).extensions)),
+                },
+            )
+        }
+    }
+}
+
+/// The filters of pictures and sound for `FilterGraph`.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     assert(registry.filters().unwrap().len() > 100)
+/// }
+/// ```
+fn filters(): Result<List<FilterInfo>, VideoError> {
+    library.load()?
+    let mut found = List<FilterInfo>.new()
+    unsafe {
+        let mut state: CPtr<CVoid> = CPtr.null()
+        loop {
+            let filter = raw.av_filter_iterate(at(&mut state))
+            if filter.is_null() {
+                return Result.Ok(found)
+            }
+            found.push(FilterInfo { name: text((*filter).name), description: text((*filter).description) })
+        }
+    }
+}
+
+/// The names of the filters for `PacketFilter`.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     assert(registry.packet_filters().unwrap().iter().any(|name| *name == "h264_mp4toannexb"))
+/// }
+/// ```
+fn packet_filters(): Result<List<String>, VideoError> {
+    library.load()?
+    let mut found = List<String>.new()
+    unsafe {
+        let mut state: CPtr<CVoid> = CPtr.null()
+        loop {
+            let filter = raw.av_bsf_iterate(at(&mut state))
+            if filter.is_null() {
+                return Result.Ok(found)
+            }
+            found.push(text((*filter).name))
+        }
+    }
+}
+
+/// The names of the protocols that can be read, or written.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     assert(registry.protocols(false).unwrap().iter().any(|name| *name == "file"))
+/// }
+/// ```
+fn protocols(output: bool): Result<List<String>, VideoError> {
+    library.load()?
+    let mut found = List<String>.new()
+    unsafe {
+        let mut state: CPtr<CVoid> = CPtr.null()
+        loop {
+            let name = raw.avio_enum_protocols(at(&mut state), if output { 1 } else { 0 })
+            if name.is_null() {
+                return Result.Ok(found)
+            }
+            found.push(text(name))
+        }
+    }
+}
+
+/// The formats of pixels.
+///
+/// ```
+/// use video.{PixelFormat, is_available}
+/// use video.registry
+/// if is_available() {
+///     assert(registry.pixel_formats().unwrap().iter().any(|format| format == PixelFormat.yuv420p()))
+/// }
+/// ```
+fn pixel_formats(): Result<List<PixelFormat>, VideoError> {
+    library.load()?
+    let mut found = List<PixelFormat>.new()
+    unsafe {
+        let mut description: CPtr<raw.AVPixFmtDescriptor> = CPtr.null()
+        loop {
+            description = raw.av_pix_fmt_desc_next(description)
+            if description.is_null() {
+                return Result.Ok(found)
+            }
+            found.push(PixelFormat { id: raw.av_pix_fmt_desc_get_id(description) })
+        }
+    }
+}
+
+/// The kinds of hardware that this FFmpeg knows. With `present`, only those that this computer has, which opens each.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     println("{registry.hardware(false).unwrap():?}")
+/// }
+/// ```
+fn hardware(present: bool): Result<List<String>, VideoError> {
+    library.load()?
+    let mut found = List<String>.new()
+    unsafe {
+        let mut kind = raw.AV_HWDEVICE_TYPE_NONE
+        loop {
+            kind = raw.av_hwdevice_iterate_types(kind)
+            if kind == raw.AV_HWDEVICE_TYPE_NONE {
+                return Result.Ok(found)
+            }
+            if !present || (hardware.Device.open(kind)).is_ok() {
+                found.push(text(raw.av_hwdevice_get_type_name(kind)))
+            }
+        }
+    }
+}
+
+// The options that an object of FFmpeg has: one whose first field points to its class.
+priv unsafe fn read_options(object: CPtr<CVoid>): List<OptionInfo> {
+    let mut found = List<OptionInfo>.new()
+    let mut units = List<String>.new()
+    let mut option: CPtr<raw.AVOption> = CPtr.null()
+    if object.is_null() || (*(object as CPtr<CPtr<CVoid>>)).is_null() {
+        return found
+    }
+    loop {
+        option = raw.av_opt_next(object, option)
+        if option.is_null() {
+            return found
+        }
+        let unit = text((*option).unit)
+        if (*option).type_ == raw.AV_OPT_TYPE_CONST {
+            for (i, other) in units.iter().enumerate() {
+                if *other == unit {
+                    found[i].names.push(text((*option).name))
+                }
+            }
+        } else {
+            units.push(unit)
+            found.push(
+                OptionInfo {
+                    name: text((*option).name),
+                    help: text((*option).help),
+                    range: ((*option).min, (*option).max),
+                    names: .new(),
+                },
+            )
+        }
+    }
+}
+
+/// The options that only an encoder has. All of them also have those of `raw.AVCodecContext`, such as `g`.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     let options = registry.encoder_options("aac").unwrap()
+///     assert(options.iter().any(|option| option.name == "aac_coder"))
+/// }
+/// ```
+fn encoder_options(name: str): Result<List<OptionInfo>, VideoError> {
+    library.load()?
+    let c_name = c_text(name, "encoder")?
+    unsafe { codec_options(raw.avcodec_find_encoder_by_name(c_name.as_ptr()), name) }
+}
+
+/// The options that only a decoder has.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     assert(registry.decoder_options("no such decoder").is_err())
+/// }
+/// ```
+fn decoder_options(name: str): Result<List<OptionInfo>, VideoError> {
+    library.load()?
+    let c_name = c_text(name, "decoder")?
+    unsafe { codec_options(raw.avcodec_find_decoder_by_name(c_name.as_ptr()), name) }
+}
+
+priv unsafe fn codec_options(codec: CPtr<raw.AVCodec>, name: str): Result<List<OptionInfo>, VideoError> {
+    if codec.is_null() {
+        return errors.unsupported("the codec {name}")
+    }
+    let mut context = raw.avcodec_alloc_context3(codec)
+    if context.is_null() {
+        return errors.unsupported("the options of {name}")
+    }
+    let found = read_options((*context).priv_data)
+    raw.avcodec_free_context(at(&mut context))
+    Result.Ok(found)
+}
+
+/// The options that only an output format has.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     let options = registry.output_options("mp4").unwrap()
+///     assert(options.iter().any(|option| option.name == "movflags"))
+/// }
+/// ```
+fn output_options(format: str): Result<List<OptionInfo>, VideoError> {
+    library.load()?
+    let c_name = c_text(format, "format")?
+    unsafe {
+        let found = raw.av_guess_format(c_name.as_ptr(), CPtr.null(), CPtr.null())
+        if found.is_null() {
+            return errors.unsupported("the output format {format}")
+        }
+        let mut class = (*found).priv_class
+        Result.Ok(read_options(at(&mut class) as CPtr<CVoid>))
+    }
+}
+
+/// The options that only an input format or a device has.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     assert(!registry.input_options("rtsp").unwrap().is_empty())
+/// }
+/// ```
+fn input_options(format: str): Result<List<OptionInfo>, VideoError> {
+    library.load()?
+    let c_name = c_text(format, "format")?
+    unsafe {
+        let found = raw.av_find_input_format(c_name.as_ptr())
+        if found.is_null() {
+            return errors.unsupported("the input format {format}")
+        }
+        let mut class = (*found).priv_class
+        Result.Ok(read_options(at(&mut class) as CPtr<CVoid>))
+    }
+}
+
+/// The options of a filter.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     let options = registry.filter_options("scale").unwrap()
+///     assert(options.iter().any(|option| option.name == "w"))
+/// }
+/// ```
+fn filter_options(filter: str): Result<List<OptionInfo>, VideoError> {
+    library.load()?
+    let c_name = c_text(filter, "filter")?
+    unsafe {
+        let found = raw.avfilter_get_by_name(c_name.as_ptr())
+        if found.is_null() {
+            return errors.unsupported("the filter {filter}")
+        }
+        let mut class = (*found).priv_class
+        Result.Ok(read_options(at(&mut class) as CPtr<CVoid>))
+    }
+}
+
+/// The cameras, microphones, and screens, by the format that opens them. Some formats, such as `gdigrab`, cannot list
+/// theirs, and are left out.
+///
+/// ```
+/// use video.is_available
+/// use video.registry
+/// if is_available() {
+///     println("{registry.devices().unwrap().len()} kinds of device")
+/// }
+/// ```
+fn devices(): Result<List<(String, List<DeviceInfo>)>, VideoError> {
+    library.load()?
+    let mut found = List<(String, List<DeviceInfo>)>.new()
+    if !library.has(library.DEVICE, "avdevice_version") {
+        return Result.Ok(found)
+    }
+    unsafe {
+        for video in [true, false] {
+            let mut format: CPtr<raw.AVInputFormat> = CPtr.null()
+            loop {
+                format = if video {
+                    raw.av_input_video_device_next(format)
+                } else {
+                    raw.av_input_audio_device_next(format)
+                }
+                if format.is_null() {
+                    break
+                }
+                let name = text((*format).name)
+                if found.iter().any(|entry| entry.0 == name) {
+                    continue
+                }
+                let mut list: CPtr<raw.AVDeviceInfoList> = CPtr.null()
+                if raw.avdevice_list_input_sources(format, CPtr.null(), CPtr.null(), at(&mut list)) < 0
+                    || list.is_null() {
+                    continue
+                }
+                let mut devices = List<DeviceInfo>.new()
+                for i in 0..(*list).nb_devices as usize {
+                    let device = *((*list).devices + i)
+                    let mut kinds = List<MediaKind>.new()
+                    for k in 0..(*device).nb_media_types as usize {
+                        kinds.push(MediaKind.from_raw(*((*device).media_types + k)))
+                    }
+                    devices.push(
+                        DeviceInfo {
+                            name: text((*device).device_name),
+                            description: text((*device).device_description),
+                            kinds,
+                        },
+                    )
+                }
+                raw.avdevice_free_list_devices(at(&mut list))
+                found.push((name, devices))
+            }
+        }
+    }
+    Result.Ok(found)
+}
+
+/// How much FFmpeg writes to the standard error output by itself. Errors also come as `VideoError`.
+///
+/// ```
+/// use video.{LogLevel, is_available, set_log_level}
+/// if is_available() {
+///     set_log_level(LogLevel.Warning).unwrap()
+/// }
+/// ```
+enum LogLevel : Copy, Clone, Eq, Debug {
+    Quiet,
+    /// Only what makes it impossible to go on: what this package starts with.
+    Fatal,
+    Error,
+    Warning,
+    Info,
+    Verbose,
+    Debug,
+}
+
+/// Sets how much FFmpeg writes to the standard error output.
+///
+/// ```
+/// use video.{LogLevel, is_available, set_log_level}
+/// if is_available() {
+///     set_log_level(LogLevel.Quiet).unwrap()
+/// }
+/// ```
+fn set_log_level(level: LogLevel): Result<(), VideoError> {
+    library.load()?
+    unsafe {
+        raw.av_log_set_level(
+            match level {
+                LogLevel.Quiet => raw.AV_LOG_QUIET,
+                LogLevel.Fatal => raw.AV_LOG_FATAL,
+                LogLevel.Error => raw.AV_LOG_ERROR,
+                LogLevel.Warning => raw.AV_LOG_WARNING,
+                LogLevel.Info => raw.AV_LOG_INFO,
+                LogLevel.Verbose => raw.AV_LOG_VERBOSE,
+                LogLevel.Debug => raw.AV_LOG_DEBUG,
+            },
+        )
+    }
+    Result.Ok(())
+}
