@@ -102,8 +102,9 @@ fn malformed_and_out_of_range_origin_maps_are_rejected_with_e0262() {
         .expect("run carrot check malformed");
     assert!(!out.status.success(), "malformed origin map must fail check");
     let stderr = String::from_utf8_lossy(&out.stderr);
+    let normalized = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(stderr.contains("E0262"), "expected E0262 for malformed map:\n{stderr}");
-    assert!(stderr.contains("malformed JSON"), "expected malformed JSON reason:\n{stderr}");
+    assert!(normalized.contains("malformed JSON"), "expected malformed JSON reason:\n{stderr}");
 
     // Case 2: Out-of-range mapping
     std::fs::write(
@@ -117,8 +118,9 @@ fn malformed_and_out_of_range_origin_maps_are_rejected_with_e0262() {
         .expect("run carrot check out-of-range");
     assert!(!out.status.success(), "out-of-range origin map must fail check");
     let stderr = String::from_utf8_lossy(&out.stderr);
+    let normalized = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(stderr.contains("E0262"), "expected E0262 for out-of-range map:\n{stderr}");
-    assert!(stderr.contains("line 99 is out of range"), "expected out-of-range message:\n{stderr}");
+    assert!(normalized.contains("line 99 is out of range"), "expected out-of-range message:\n{stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -144,12 +146,13 @@ fn main() { println("{expand(1, 20)}") }
         .expect("run carrot check expanding");
     assert!(!out.status.success(), "expanding generic must fail");
     let stderr = String::from_utf8_lossy(&out.stderr);
+    let normalized = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(stderr.contains("E0181"), "expected E0181:\n{stderr}");
     assert!(
-        stderr.contains("monomorphization budget exceeded") || stderr.contains("recursion limit reached"),
+        normalized.contains("monomorphization budget exceeded") || normalized.contains("recursion limit reached"),
         "expected budget diagnostic:\n{stderr}"
     );
-    assert!(stderr.contains("instantiation chain"), "expected causal instantiation chain:\n{stderr}");
+    assert!(normalized.contains("instantiation chain"), "expected causal instantiation chain:\n{stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
