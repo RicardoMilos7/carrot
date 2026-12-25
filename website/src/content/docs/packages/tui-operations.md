@@ -12,7 +12,7 @@ emulator that ignores the request cannot stall the application.
 
 ```carrot
 use std.time.Duration
-use tui.{Events, Operation, Session, native_operation, pixel_size}
+use beet.{Events, Operation, Session, native_operation, pixel_size}
 
 fn main(): Result<()> {
     let mut events = Events<String>.start(Session.open()?, Option.None)

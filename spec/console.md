@@ -1,7 +1,7 @@
 # Console helpers (`console`)
 
 The `console` official package (stage 3, issue #562; `packages/console`) provides small terminal helpers for
-command-line programs without the full `tui` package. It is written in Carrot using the standard streams, the
+command-line programs without the full `beet` package. It is written in Carrot using the standard streams, the
 operating system's terminal size and termios/console mode calls, and `std.task` for background redraws. The public
 surface is documented in `docs/packages/console.md`; the user guide is `packages/console/README.md`.
 
@@ -29,7 +29,7 @@ input and write to standard output.
 
 `width(text)` counts terminal columns. ASCII printable characters take one column. Unicode 17.0 East Asian wide and
 fullwidth ranges take two columns; combining marks, zero-width characters, control characters, and unattached
-zero-width scalars take none. Emoji rules match `tui`'s buffer: an emoji joiner (`U+200D`) joins two pictographic
+zero-width scalars take none. Emoji rules match `beet`'s buffer: an emoji joiner (`U+200D`) joins two pictographic
 base characters into one two-column cluster, two regional indicators form one two-column flag, and variation selector
 `U+FE0F` or keycap `U+20E3` makes a pictographic base two columns. Skin-tone modifiers attach to a pictographic base
 without adding columns. Ranges are sorted and disjoint and are searched by binary search.

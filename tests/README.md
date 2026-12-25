@@ -96,7 +96,7 @@ tests/
                        mutual TLS, truncation, timeouts; its test certificates are committed under `src/certs` and made
                        by `carrot_test_driver regen_tls`); needs OpenSSL's development files installed (`libssl-dev`,
                        `brew install openssl@3`)
-  s3_tui/              stage 3: replay terminal input, render a selected row, and compare consecutive frames (spec/tui.md)
+  s3_beet/             stage 3: replay terminal input, render a selected row, and compare consecutive frames (spec/beet.md)
   s3_radish/           stage 3: Radish integration packages and the standalone appdirs consumer (spec/appdirs.md, spec/ui.md)
   s3_kv/               stage 3: the `kv` package (spec/kv.md): `basic.ct` opens a database, writes raw keys and a
                        typed table, commits, and checks ordered keys, an inclusive range, a prefix scan, and decoding;

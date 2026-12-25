@@ -139,7 +139,7 @@ fn a_bare_official_item_is_imported_by_a_quick_fix() {
     let widget = edited.lines().position(|l| l.contains("Widget.new()")).unwrap() as u32;
     let widget_fixes =
         actions(&mut client, &uri, carrot_lsp::text::range_json(widget, 18, widget, 18), Some("quickfix"));
-    assert!(widget_fixes.iter().any(|a| a.get("title").as_str() == Some("import `tui.Widget`")), "{widget_fixes:?}");
+    assert!(widget_fixes.iter().any(|a| a.get("title").as_str() == Some("import `beet.Widget`")), "{widget_fixes:?}");
     let other = edited.lines().position(|l| l.contains("NoSuchOfficialItem.new()")).unwrap() as u32;
     let none = actions(&mut client, &uri, carrot_lsp::text::range_json(other, 16, other, 16), Some("quickfix"));
     assert!(none.iter().all(|a| !a.get("title").as_str().unwrap().starts_with("import")), "{none:?}");

@@ -1,0 +1,459 @@
+/*
+ * Beet's own look: the garnet root, the warm alabaster surface, the terminal emerald leaf. Scoped to `body.beet-site`
+ * so Astro's shared CSS bundle keeps Carrot, Radish, Turnip, and Beet palettes isolated. `scripts/check-beet.mjs`
+ * verifies WCAG AA text contrast in both themes, including code syntax tokens on `--bt-code`.
+ */
+html[data-theme='light']:has(body.beet-site) {
+	--sl-color-black: #fcf9fa;
+	--sl-color-gray-7: #f4eaee;
+	--sl-color-gray-6: #ebdce2;
+	--sl-color-gray-5: #d2bcc5;
+	--sl-color-gray-3: #634954;
+	--sl-color-gray-2: #4b343e;
+	--sl-color-gray-1: #321f28;
+	--sl-color-white: #22131a;
+	--sl-color-text-accent: #8c143f;
+	--sl-color-hairline: #e2d1d8;
+	--sl-color-hairline-light: #d2bcc5;
+	--sl-color-bg-nav: #fcf9fa;
+	--carrot-oxide: #8c143f;
+	--bt-leaf: #1e623c;
+	--bt-crown: #6e1033;
+	--bt-crown-ink: #fdf6f8;
+	--bt-crown-soft: #f6cedc;
+	--bt-code: #ffffff;
+}
+html[data-theme='dark']:has(body.beet-site) {
+	--sl-color-black: #181014;
+	--sl-color-gray-7: #24181e;
+	--sl-color-gray-6: #312129;
+	--sl-color-gray-5: #523945;
+	--sl-color-gray-3: #c7aeb8;
+	--sl-color-gray-2: #e0cdd5;
+	--sl-color-gray-1: #f0e3e8;
+	--sl-color-white: #fcf5f8;
+	--sl-color-text-accent: #ff94ba;
+	--sl-color-hairline: #3e2a34;
+	--sl-color-hairline-light: #523945;
+	--sl-color-bg-nav: #181014;
+	--carrot-oxide: #ff94ba;
+	--bt-leaf: #7ee0a6;
+	--bt-crown: #3e0b20;
+	--bt-crown-ink: #fdeef4;
+	--bt-crown-soft: #f2bdd0;
+	--bt-code: #20161b;
+}
+
+.beet-site {
+	overflow-x: clip;
+}
+.beet-site > main {
+	min-width: 0;
+}
+.bt-bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5rem 1.25rem;
+	width: min(76rem, 92%);
+	min-height: 4.25rem;
+	margin: auto;
+	padding-block: 0.6rem;
+}
+.bt-brand {
+	display: flex;
+	align-items: center;
+	gap: 0.45rem;
+	font-size: 1.45rem;
+	font-weight: 700;
+	letter-spacing: -0.04em;
+	text-decoration: none;
+}
+.bt-bar nav {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.25rem 1.1rem;
+	margin-right: auto;
+}
+.bt-bar nav a {
+	padding-block: 0.3rem;
+	text-decoration: none;
+}
+.bt-bar [aria-current] {
+	text-decoration: underline;
+	text-decoration-thickness: 2px;
+	text-underline-offset: 0.45rem;
+}
+.beet-site #search {
+	display: flex;
+	align-items: center;
+	margin-left: 0;
+}
+.beet-site #theme {
+	display: grid;
+	place-items: center;
+	width: 2.2rem;
+	height: 2.2rem;
+}
+.beet-site footer {
+	flex-wrap: wrap;
+	width: min(76rem, 92%);
+}
+
+/* Code: one surface per theme, with a leaf-green edge. */
+.beet-site .astro-code {
+	border: 1px solid var(--sl-color-hairline);
+	border-left: 3px solid var(--bt-leaf);
+	border-radius: 0.4rem;
+	background-color: var(--bt-code) !important;
+}
+html[data-theme='dark'] .beet-site .astro-code,
+html[data-theme='dark'] .beet-site .astro-code span {
+	background-color: var(--bt-code) !important;
+}
+
+/* ---------- Landing ---------- */
+.bt-crown {
+	background: var(--bt-crown);
+	color: var(--bt-crown-ink);
+	padding: clamp(2.5rem, 6vw, 4.5rem) 0 clamp(6rem, 11vw, 9rem);
+}
+.bt-wrap {
+	width: min(76rem, 92%);
+	margin-inline: auto;
+}
+.bt-crown h1 {
+	font-size: clamp(2.4rem, 6vw, 4.6rem);
+	max-width: 16ch;
+	letter-spacing: -0.045em;
+}
+.bt-kicker {
+	margin: 0 0 1rem;
+	color: var(--bt-crown-soft);
+	font: 0.85rem/1.4 var(--sl-font-mono);
+}
+.bt-crown .bt-summary {
+	max-width: 56ch;
+	font-size: clamp(1.05rem, 1.7vw, 1.25rem);
+}
+.bt-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.75rem;
+}
+.bt-actions a {
+	padding: 0.7rem 1.2rem;
+	border: 2px solid var(--bt-crown-ink);
+	border-radius: 0.4rem;
+	font-weight: 700;
+	text-decoration: none;
+}
+.bt-actions a:first-child {
+	background: var(--bt-crown-ink);
+	color: #550c27;
+}
+.bt-actions a:hover {
+	background: var(--bt-crown-soft);
+	color: #3e081c;
+}
+.bt-crown :focus-visible {
+	outline-color: var(--bt-crown-ink);
+}
+
+/* The exhibit straddles the line between the crown and the root. */
+.bt-exhibit {
+	display: grid;
+	grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+	gap: 1rem;
+	align-items: start;
+	margin-top: clamp(-7.5rem, -9vw, -5rem);
+}
+.bt-exhibit > div {
+	display: grid;
+	gap: 1rem;
+	min-width: 0;
+}
+.bt-sheet {
+	min-width: 0;
+	margin: 0;
+	border: 1px solid var(--sl-color-gray-5);
+	border-radius: 0.6rem;
+	background: var(--bt-code);
+	box-shadow: 0 14px 30px -20px #2e091899;
+	overflow: hidden;
+}
+.bt-sheet h2 {
+	margin: 0;
+	padding: 0.55rem 1rem;
+	border-bottom: 1px solid var(--sl-color-hairline);
+	background: var(--sl-color-gray-7);
+	font: 0.85rem/1.5 var(--sl-font-mono);
+	letter-spacing: 0;
+}
+.bt-sheet figure,
+.bt-sheet .astro-code {
+	margin: 0;
+}
+.bt-sheet .astro-code {
+	border: 0;
+	border-radius: 0;
+	font-size: 0.8rem;
+}
+.bt-sheet pre {
+	margin: 0;
+}
+.bt-output {
+	padding: 0.9rem 1rem;
+	overflow-x: auto;
+	font-size: 0.8rem;
+	line-height: 1.35;
+}
+.bt-metrics {
+	width: 100%;
+	border-collapse: collapse;
+	font: 0.85rem/1.5 var(--sl-font-mono);
+}
+.bt-metrics td {
+	border-bottom: 1px solid var(--sl-color-hairline);
+	padding: 0.45rem 1rem;
+}
+.bt-metrics td:first-child {
+	color: var(--bt-leaf);
+	font-weight: 700;
+}
+.bt-metrics tr:last-child td {
+	border-bottom: 0;
+}
+.bt-caption {
+	margin: 0.8rem 0 0;
+	font-size: 0.9rem;
+	color: var(--sl-color-gray-3);
+}
+
+.bt-section {
+	margin-top: clamp(4rem, 8vw, 6.5rem);
+}
+.bt-section > h2 {
+	margin-bottom: 0.6rem;
+}
+.bt-section > p {
+	max-width: 62ch;
+	color: var(--sl-color-gray-2);
+}
+.bt-guide {
+	margin: 1.8rem 0 0;
+	border-top: 2px solid var(--sl-color-white);
+}
+.bt-guide > div {
+	display: grid;
+	grid-template-columns: minmax(10rem, 14rem) minmax(0, 1fr);
+	gap: 0.25rem 1.5rem;
+	padding: 0.85rem 0;
+	border-bottom: 1px solid var(--sl-color-hairline);
+}
+.bt-guide dt {
+	font-weight: 700;
+}
+.bt-guide dt a {
+	color: var(--sl-color-text-accent);
+}
+.bt-guide dd {
+	margin: 0;
+	color: var(--sl-color-gray-2);
+}
+.bt-table {
+	width: 100%;
+	margin-top: 1.5rem;
+	border-collapse: collapse;
+}
+.bt-table th,
+.bt-table td {
+	padding: 0.7rem 0.9rem;
+	border-bottom: 1px solid var(--sl-color-hairline);
+	text-align: left;
+	vertical-align: top;
+}
+.bt-table thead th {
+	background: var(--sl-color-gray-7);
+}
+.bt-numbers {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	margin: 1.8rem 0 1rem;
+	border-block: 1px solid var(--sl-color-gray-5);
+}
+.bt-numbers div {
+	display: flex;
+	flex-direction: column-reverse;
+	justify-content: flex-end;
+	padding: 1rem 1rem 1rem 0;
+}
+.bt-numbers dt {
+	font-size: 0.9rem;
+	color: var(--sl-color-gray-3);
+}
+.bt-numbers dd {
+	margin: 0;
+	font-size: clamp(1.6rem, 3.5vw, 2.4rem);
+	font-weight: 700;
+	letter-spacing: -0.04em;
+	color: var(--bt-leaf);
+}
+.bt-last {
+	margin-bottom: 5rem;
+}
+
+/* ---------- Docs ---------- */
+.bt-docs {
+	display: grid;
+	grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr) minmax(11rem, 14rem);
+	gap: clamp(1.5rem, 3vw, 3rem);
+	align-items: start;
+	width: min(96%, 90rem);
+	margin: 2rem auto 5rem;
+}
+.bt-side,
+.bt-outline {
+	position: sticky;
+	top: 5.5rem;
+	max-height: calc(100dvh - 6.5rem);
+	overflow: auto;
+	padding: 0.3rem;
+	font-size: 0.9rem;
+}
+.bt-group p {
+	margin: 1rem 0 0.25rem;
+	color: var(--bt-leaf);
+	font-weight: 700;
+}
+.bt-group:first-child p {
+	margin-top: 0;
+}
+.bt-side a,
+.bt-outline a,
+.bt-contents a {
+	display: block;
+	padding: 0.3rem 0.7rem;
+	border-left: 2px solid var(--sl-color-hairline);
+	line-height: 1.45;
+	text-decoration: none;
+}
+.bt-side a:hover,
+.bt-side [aria-current] {
+	border-left-color: var(--carrot-oxide);
+	background: var(--sl-color-gray-7);
+}
+.bt-outline strong {
+	display: block;
+	margin-bottom: 0.4rem;
+}
+.bt-docs article {
+	max-width: 74ch;
+	width: 100%;
+}
+.bt-docs article h1 {
+	font-size: clamp(2rem, 4vw, 2.8rem);
+	overflow-wrap: break-word;
+}
+.bt-crumb {
+	margin: 0 0 0.5rem;
+	font: 0.85rem var(--sl-font-mono);
+	color: var(--sl-color-gray-3);
+}
+.bt-lead {
+	font-size: 1.1rem;
+	color: var(--sl-color-gray-2);
+	border-bottom: 3px solid var(--carrot-oxide);
+	padding-bottom: 1.2rem;
+}
+.bt-contents {
+	display: none;
+}
+.bt-docs article table,
+.bt-docs article table code {
+	overflow-wrap: normal;
+	word-break: normal;
+}
+.bt-pager {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	gap: 1rem;
+	margin-top: 3rem;
+	padding-top: 1.2rem;
+	border-top: 1px solid var(--sl-color-hairline);
+}
+.bt-next {
+	margin-left: auto;
+}
+.beet-site #browse {
+	display: none;
+}
+
+@media (max-width: 72rem) {
+	.bt-docs {
+		grid-template-columns: minmax(12rem, 14rem) minmax(0, 1fr);
+	}
+	.bt-outline {
+		display: none;
+	}
+	.bt-contents {
+		display: block;
+		margin: 1rem 0 1.5rem;
+	}
+}
+@media (max-width: 58rem) {
+	.bt-docs {
+		display: block;
+		width: min(92%, 48rem);
+		margin-top: 1rem;
+	}
+	.bt-side {
+		position: static;
+		max-height: none;
+		margin-bottom: 1.5rem;
+	}
+	.beet-site #browse:not([hidden]) {
+		display: block;
+		padding: 0.5rem 0;
+		font-weight: 700;
+	}
+	.beet-site #browse:not([hidden])[aria-expanded='false'] + #bt-chapters {
+		display: none;
+	}
+	.bt-exhibit {
+		grid-template-columns: minmax(0, 1fr);
+	}
+	.bt-numbers {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+	.beet-site header {
+		position: static;
+	}
+}
+@media (max-width: 35rem) {
+	.bt-bar nav {
+		order: 4;
+		width: 100%;
+	}
+	.beet-site #search {
+		margin-left: auto;
+	}
+	.bt-guide > div {
+		grid-template-columns: minmax(0, 1fr);
+	}
+	.bt-table th,
+	.bt-table td {
+		padding: 0.55rem 0.4rem;
+		font-size: 0.85rem;
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	.beet-site *,
+	.beet-site *::before,
+	.beet-site *::after {
+		transition: none !important;
+		animation: none !important;
+		scroll-behavior: auto !important;
+	}
+}

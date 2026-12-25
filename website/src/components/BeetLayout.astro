@@ -1,0 +1,141 @@
+---
+import '@fontsource/schibsted-grotesk/latin-400.css';
+import '@fontsource/schibsted-grotesk/latin-500.css';
+import '@fontsource/schibsted-grotesk/latin-700.css';
+import '@fontsource/fragment-mono/latin-400.css';
+import '../styles/theme.css';
+import '../styles/beet.css';
+import { beetDocs } from '../data/beet';
+
+const { title, description, page = 'home', headings = [], id = '' } = Astro.props;
+const base = import.meta.env.BASE_URL;
+const at = (path = '') => base + 'beet/' + path;
+const docHref = (slug: string) => at('docs/' + (slug ? slug + '/' : ''));
+const pageTitle = page === 'home' ? 'Beet · Terminal UI framework for Carrot' : title + ' | Beet';
+const canonical = new URL(Astro.url.pathname, Astro.site ?? Astro.url).href;
+const preview = new URL(base + 'social.png', Astro.site ?? Astro.url).href;
+const flat = beetDocs.flatMap((group) => group.pages.map(([slug, label]) => ({ slug, label, group: group.label })));
+const current = flat.findIndex((item) => id === ('beet/docs' + (item.slug ? '/' + item.slug : '')));
+const prev = current > 0 ? flat[current - 1] : null;
+const next = current >= 0 && current < flat.length - 1 ? flat[current + 1] : null;
+const outline = headings.filter((h: { depth: number }) => h.depth === 2);
+---
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<meta name="color-scheme" content="light dark" />
+	<script is:inline>
+		const root = document.documentElement;
+		root.dataset.theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+		try {
+			root.dataset.theme = localStorage.getItem('carrot-theme') || root.dataset.theme;
+		} catch {}
+	</script>
+	<title>{pageTitle}</title>
+	<meta name="description" content={description} />
+	<link rel="canonical" href={canonical} />
+	<meta property="og:site_name" content="Beet" />
+	<meta property="og:type" content="website" />
+	<meta property="og:title" content={pageTitle} />
+	<meta property="og:description" content={description} />
+	<meta property="og:url" content={canonical} />
+	<meta property="og:image" content={preview} />
+	<meta property="og:image:alt" content="Carrot programming language" />
+	<meta name="twitter:card" content="summary_large_image" />
+	<link rel="icon" href={at('mark.svg')} type="image/svg+xml" />
+</head>
+<body class={'beet-site beet-' + page}>
+	<a class="skip" href="#main">Skip to content</a>
+	<header>
+		<div class="bt-bar">
+			<a class="bt-brand" href={at()}>
+				<img src={at('mark.svg')} width="34" height="34" alt="" />
+				Beet
+			</a>
+			<nav aria-label="Beet">
+				<a href={at()} aria-current={page === 'home' ? 'page' : undefined}>Overview</a>
+				<a href={docHref('')} aria-current={page === 'docs' ? 'location' : undefined}>Docs</a>
+				<a href={base + 'packages/beet/'}>Package</a>
+				<a href={base}>Carrot</a>
+			</nav>
+			<button id="search" aria-label="Search documentation" aria-haspopup="dialog">
+				<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+					<circle cx="10" cy="10" r="7" />
+					<path d="m15 15 6 6" />
+				</svg>
+				<span>Search</span>
+			</button>
+			<button id="theme" aria-label="Toggle dark mode">
+				<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+					<circle cx="12" cy="12" r="9" />
+					<path fill="currentColor" d="M12 3a9 9 0 0 0 0 18Z" />
+				</svg>
+			</button>
+		</div>
+	</header>
+	<dialog aria-label="Search documentation" data-index={base + 'pagefind/pagefind.js'}>
+		<form method="dialog">
+			<input autofocus type="search" aria-label="Search docs" placeholder="Search Carrot and Beet docs" />
+			<button>Close</button>
+		</form>
+		{import.meta.env.DEV && (
+			<div id="dev-index" hidden>
+				{flat.map((item) => <a href={docHref(item.slug)}>{item.label}</a>)}
+			</div>
+		)}
+		<p role="status"></p>
+		<div id="results"></div>
+	</dialog>
+	<main id="main" tabindex="-1">
+		{page === 'docs' ? (
+			<div class="bt-docs">
+				<div class="bt-side">
+					<button hidden id="browse" aria-controls="bt-chapters" aria-expanded="false">Browse Beet docs</button>
+					<nav id="bt-chapters" aria-label="Beet documentation">
+						{beetDocs.map((group) => (
+							<div class="bt-group">
+								<p>{group.label}</p>
+								{group.pages.map(([slug, label]) => (
+									<a href={docHref(slug)} aria-current={id === ('beet/docs' + (slug ? '/' + slug : '')) ? 'page' : undefined}>{label}</a>
+								))}
+							</div>
+						))}
+					</nav>
+				</div>
+				<article data-pagefind-body>
+					<p class="bt-crumb" data-pagefind-ignore>Beet docs{current >= 0 && ' / ' + flat[current].group}</p>
+					<h1>{title}</h1>
+					{description && <p class="bt-lead">{description}</p>}
+					{outline.length > 0 && (
+						<details class="bt-contents" data-pagefind-ignore>
+							<summary>On this page</summary>
+							{outline.map((h) => <a href={'#' + h.slug}>{h.text}</a>)}
+						</details>
+					)}
+					<slot />
+					<nav class="bt-pager" aria-label="Adjacent pages" data-pagefind-ignore>
+						{prev && <a class="bt-prev" href={docHref(prev.slug)}>← {prev.label}</a>}
+						{next && <a class="bt-next" href={docHref(next.slug)}>{next.label} →</a>}
+					</nav>
+				</article>
+				{outline.length > 0 && (
+					<nav class="bt-outline" aria-label="On this page">
+						<strong>On this page</strong>
+						{outline.map((h) => <a href={'#' + h.slug}>{h.text}</a>)}
+					</nav>
+				)}
+			</div>
+		) : <slot />}
+	</main>
+	<footer>
+		<a href={at()}>Beet</a>
+		<a href={docHref('')}>Docs</a>
+		<a href={docHref('migration')}>Ratatui migration</a>
+		<a href={base}>Carrot</a>
+		<a href="https://github.com/RicardoMilos7/carrot/tree/main/packages/beet">GitHub ↗</a>
+	</footer>
+	<script src="../scripts/site.ts"></script>
+</body>
+</html>

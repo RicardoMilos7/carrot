@@ -14,7 +14,7 @@ a completed and remaining track on one row. Both have a default percentage
 label and accept a custom label.
 
 ```carrot
-use tui.{Buffer, Gauge, Rect, Widget}
+use beet.{Buffer, Gauge, Rect, Widget}
 
 fn main() {
     let area = Rect.new(0, 0, 24, 2)
@@ -60,7 +60,7 @@ width and the legend to use up to half its height. Both limits default to
 Here the same chart hides the name at 16 columns and shows it at 32.
 
 ```carrot
-use tui.{Block, Buffer, Chart, Dataset, Rect, WidgetRef}
+use beet.{Block, Buffer, Chart, Dataset, Rect, WidgetRef}
 
 fn main() {
     let points = [(0.5, 0.5)]
@@ -105,7 +105,7 @@ in degrees. Call `layer()` before drawing the marker so it replaces the
 coastline dots in its cell. Labels appear above the plotted layers.
 
 ```carrot
-use tui.{Buffer, Canvas, Color, Rect, Style, WidgetRef}
+use beet.{Buffer, Canvas, Color, Rect, Style, WidgetRef}
 
 fn main() {
     let area = Rect.new(0, 0, 80, 20)

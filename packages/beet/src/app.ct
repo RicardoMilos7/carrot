@@ -1,0 +1,959 @@
+//! An optional application loop, task/timer helpers, and a headless harness with developer diagnostics.
+
+use std.assert.AssertError
+use std.atomic.AtomicBool
+use std.channel.{Channel, TryRecv}
+use std.task.{JoinHandle, spawn}
+use std.time.Duration
+priv use buffer.{Buffer, width}
+priv use events.{Event, EventSender, Events, Input, Modifiers, Mouse, MouseButton, MouseKind}
+priv use frame.{Frame, Terminal, Viewport}
+priv use interaction.{Focus, HitMap, key_script}
+priv use layout.{Position, Rect}
+priv use terminal.{Session, TerminalError, TerminalSize}
+priv use theme.ColorLevel
+
+/// What the loop does after an update.
+enum Flow : Copy, Clone, Eq, Debug {
+    /// Something visible changed. Several changes in a row are drawn once.
+    Draw,
+    /// Nothing visible changed.
+    Wait,
+    /// Leave the application and restore the terminal.
+    Quit,
+}
+
+/// A cooperative cancellation flag shared between the application and its background tasks.
+struct CancelToken : Clone {
+    priv flag: Shared<AtomicBool>,
+}
+
+CancelToken {
+    fn new(): CancelToken {
+        CancelToken { flag: Shared.new(AtomicBool.new(false)) }
+    }
+
+    /// Signal cancellation. Safe to call more than once.
+    fn cancel(&self) {
+        self.flag.get().store(true)
+    }
+
+    /// Whether cancellation was requested.
+    fn is_cancelled(&self): bool {
+        self.flag.get().load()
+    }
+}
+
+priv struct TaskEntry {
+    id: u64,
+    key: Option<String>,
+    token: CancelToken,
+    handle: JoinHandle<()>,
+}
+
+/// Owns background tasks tied to an application or component lifetime.
+///
+/// Dropping a scope cancels all active tokens. Call `join_all` on shutdown or at the end of a headless test so no
+/// worker task outlives the application.
+struct TaskScope<M: Send> {
+    priv sender: Option<EventSender<M>>,
+    priv next_id: u64,
+    priv tasks: List<TaskEntry>,
+}
+
+TaskScope<M> {
+    /// An unbound scope. Call `bind(sender)` inside `App.start` before spawning tasks.
+    fn unbound(): TaskScope<M> {
+        TaskScope { sender: Option<EventSender<M>>.None, next_id: 1, tasks: List<TaskEntry>.new() }
+    }
+
+    fn new(sender: EventSender<M>): TaskScope<M> {
+        TaskScope { sender: Option.Some(sender), next_id: 1, tasks: List<TaskEntry>.new() }
+    }
+
+    /// Attach or replace the event sender (typically called from `App.start`).
+    fn bind(&mut self, sender: EventSender<M>) {
+        self.sender = Option.Some(sender)
+    }
+
+    /// Start a background task. If it returns `Some(message)` before cancellation, the message is sent to the loop.
+    fn spawn<F: FnOnce(CancelToken): Option<M> + Send>(&mut self, work: F): u64 {
+        self.launch(Option.None, work)
+    }
+
+    /// Start a keyed task, cancelling any earlier task with the same key so stale results are discarded.
+    fn spawn_latest<F: FnOnce(CancelToken): Option<M> + Send>(&mut self, key: str, work: F): u64 {
+        self.cancel_key(key)
+        self.launch(Option.Some(key.to_string()), work)
+    }
+
+    priv fn launch<F: FnOnce(CancelToken): Option<M> + Send>(&mut self, key: Option<String>, work: F): u64 {
+        let sender = match self.sender.clone() {
+            Option.Some(s) => s,
+            Option.None => return 0,
+        }
+        let id = self.next_id
+        self.next_id += 1
+        let token = CancelToken.new()
+        let worker_token = token.clone()
+        let handle = spawn(|| {
+            if let Option.Some(message) = work(worker_token.clone()) {
+                if !worker_token.is_cancelled() {
+                    let _ = sender.send(message)
+                }
+            }
+        })
+        self.tasks.push(TaskEntry { id, key, token, handle })
+        id
+    }
+
+    /// Cancel one task by id.
+    fn cancel(&mut self, id: u64) {
+        for entry in self.tasks.iter() {
+            if entry.id == id {
+                entry.token.cancel()
+            }
+        }
+    }
+
+    /// Cancel every task launched under `key`.
+    fn cancel_key(&mut self, key: str) {
+        for entry in self.tasks.iter() {
+            if let Option.Some(k) = entry.key {
+                if k.as_str() == key {
+                    entry.token.cancel()
+                }
+            }
+        }
+    }
+
+    /// Signal cancellation to every task in this scope.
+    fn cancel_all(&mut self) {
+        for entry in self.tasks.iter() {
+            entry.token.cancel()
+        }
+    }
+
+    /// Number of tracked tasks currently stored in this scope.
+    fn len(&self): usize {
+        self.tasks.len()
+    }
+
+    /// Number of tracked tasks whose token has not been cancelled.
+    fn active_count(&self): usize {
+        let mut count: usize = 0
+        for entry in self.tasks.iter() {
+            if !entry.token.is_cancelled() {
+                count += 1
+            }
+        }
+        count
+    }
+
+    /// Wait for every tracked task to finish without cancelling them.
+    fn join_all(&mut self) {
+        while let Option.Some(entry) = self.tasks.pop() {
+            entry.handle.join()
+        }
+    }
+
+    /// Cancel every tracked task and wait for them to finish.
+    fn shutdown(&mut self) {
+        self.cancel_all()
+        self.join_all()
+    }
+}
+
+TaskScope<M> : Drop {
+    fn drop(&mut self) {
+        self.cancel_all()
+    }
+}
+
+priv struct TimerEntry<M: Clone> {
+    id: u64,
+    remaining: Duration,
+    interval: Option<Duration>,
+    message: M,
+}
+
+/// Deterministic one-shot and recurring timers driven by caller-supplied elapsed time.
+///
+/// Works identically with real clocks and with `Harness.advance`.
+struct Timers<M: Clone> {
+    priv next_id: u64,
+    priv entries: List<TimerEntry<M>>,
+}
+
+Timers<M> {
+    fn new(): Timers<M> {
+        Timers { next_id: 1, entries: List<TimerEntry<M>>.new() }
+    }
+
+    /// Schedule a one-shot message after `delay`.
+    fn after(&mut self, delay: Duration, message: M): u64 {
+        let id = self.next_id
+        self.next_id += 1
+        self.entries.push(TimerEntry { id, remaining: delay, interval: Option.None, message })
+        id
+    }
+
+    /// Schedule a recurring message every `interval`. A zero interval becomes a one-shot immediate timer.
+    fn every(&mut self, interval: Duration, message: M): u64 {
+        let id = self.next_id
+        self.next_id += 1
+        let repeat = if interval.is_zero() { Option<Duration>.None } else { Option.Some(interval) }
+        self.entries.push(TimerEntry { id, remaining: interval, interval: repeat, message })
+        id
+    }
+
+    /// Cancel one timer by id. Returns true when a timer was removed.
+    fn cancel(&mut self, id: u64): bool {
+        for i in 0..self.entries.len() {
+            if self.entries[i].id == id {
+                let _ = self.entries.remove(i)
+                return true
+            }
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear()
+    }
+
+    fn is_empty(&self): bool {
+        self.entries.is_empty()
+    }
+
+    fn len(&self): usize {
+        self.entries.len()
+    }
+
+    /// Time until the next scheduled timer fires, if any.
+    fn next_deadline(&self): Option<Duration> {
+        let mut soonest: Option<Duration> = Option.None
+        for entry in self.entries.iter() {
+            soonest = match soonest {
+                Option.Some(best) => Option.Some(if entry.remaining < best { entry.remaining } else { best }),
+                Option.None => Option.Some(entry.remaining),
+            }
+        }
+        soonest
+    }
+
+    /// Advance all timers by `delta` and return every fired message in chronological order.
+    fn advance(&mut self, delta: Duration): List<M> {
+        let mut fired = List<M>.new()
+        let mut budget = delta
+        // Fire timers in chronological order so interleaved recurring timers keep exact ordering.
+        loop {
+            let mut next_index: Option<usize> = Option.None
+            let mut next_wait = budget
+            for i in 0..self.entries.len() {
+                let rem = self.entries[i].remaining
+                if rem <= budget {
+                    let earlier = match next_index {
+                        Option.None => true,
+                        Option.Some(_) => rem < next_wait,
+                    }
+                    if earlier {
+                        next_wait = rem
+                        next_index = Option.Some(i)
+                    }
+                }
+            }
+            let index = match next_index {
+                Option.Some(i) => i,
+                Option.None => {
+                    for entry in mut self.entries {
+                        entry.remaining = entry.remaining - budget
+                    }
+                    break
+                }
+            }
+            for i in 0..self.entries.len() {
+                if i != index {
+                    self.entries[i].remaining = self.entries[i].remaining - next_wait
+                }
+            }
+            budget = budget - next_wait
+            let message = self.entries[index].message.clone()
+            fired.push(message)
+            match self.entries[index].interval {
+                Option.Some(step) => { self.entries[index].remaining = step }
+                Option.None => {
+                    let _ = self.entries.remove(index)
+                }
+            }
+        }
+        fired
+    }
+}
+
+/// Configuration for `run_app_with`.
+struct AppConfig : Copy, Clone, Eq, Debug {
+    tick: Option<Duration>,
+    viewport: Viewport,
+    color_level: Option<ColorLevel>,
+    synchronized_output: bool,
+}
+
+AppConfig {
+    /// Fullscreen alternate screen, auto-detected color level, synchronized output enabled, no periodic tick.
+    fn default(): AppConfig {
+        AppConfig {
+            tick: Option.None,
+            viewport: Viewport.Fullscreen,
+            color_level: Option.None,
+            synchronized_output: true,
+        }
+    }
+
+    fn tick(self, interval: Option<Duration>): AppConfig {
+        AppConfig { tick: interval, ..self }
+    }
+
+    fn viewport(self, viewport: Viewport): AppConfig {
+        AppConfig { viewport, ..self }
+    }
+
+    fn color_level(self, level: Option<ColorLevel>): AppConfig {
+        AppConfig { color_level: level, ..self }
+    }
+
+    fn synchronized_output(self, enabled: bool): AppConfig {
+        AppConfig { synchronized_output: enabled, ..self }
+    }
+}
+
+/// An application: state that changes with events, and a view of that state.
+interface App {
+    /// What tasks of the application send back to it.
+    type Message: Send
+
+    /// Runs once before the first draw. Keep the sender to start tasks that report their results.
+    fn start(&mut self, _sender: EventSender<Self.Message>) {}
+
+    fn update(&mut self, event: Event<Self.Message>): Flow
+    fn view(&mut self, frame: &mut Frame)
+
+    /// Runs once when the loop leaves cleanly or after an input error.
+    fn shutdown(&mut self) {}
+}
+
+// Draw at least once per this many events, so a fast producer cannot freeze the screen.
+const BATCH: usize = 64
+
+/// Run an application on the terminal until an update returns `Flow.Quit`.
+///
+/// Waiting events are applied together and drawn once. A resize always draws. Colors that the terminal cannot show are
+/// replaced with the nearest ones it can. The terminal is restored on return, also after an error.
+fn run_app<A: App>(app: &mut A, tick: Option<Duration> = Option.None): Result<(), TerminalError> {
+    run_app_with(&mut *app, AppConfig.default().tick(tick))
+}
+
+/// Run an application with explicit viewport, tick, color level, and synchronized-output settings.
+fn run_app_with<A: App>(app: &mut A, config: AppConfig): Result<(), TerminalError> {
+    let session = match config.viewport {
+        Viewport.Inline(_) => Session.open_inline()?,
+        _ => Session.open()?,
+    }
+    let events = Events<A.Message>.start(session, config.tick)
+    let level = config.color_level orelse ColorLevel.detect()
+    app.start(events.sender())
+    let mut term = Terminal.with_viewport(0, 0, config.viewport).with_synchronized_output(config.synchronized_output)
+    let mut flow = Flow.Draw
+    loop {
+        if flow == Flow.Draw {
+            if let Result.Err(reason) = term.draw_on(events.session(), |frame: &mut Frame| {
+                app.view(&mut *frame)
+                frame.buffer.limit_colors(level)
+            }) {
+                app.shutdown()
+                return Result.Err(reason)
+            }
+            flow = Flow.Wait
+        }
+        let mut next = events.next()
+        for _ in 0..BATCH {
+            let event = next orelse break
+            if let Event.InputError(reason) = event {
+                app.shutdown()
+                return Result.Err(reason)
+            }
+            match step(&mut *app, event) {
+                Flow.Quit => {
+                    app.shutdown()
+                    return Result.Ok(())
+                }
+                Flow.Draw => { flow = Flow.Draw }
+                Flow.Wait => {}
+            }
+            next = events.try_next()
+        }
+    }
+}
+
+priv fn step<A: App>(app: &mut A, event: Event<A.Message>): Flow {
+    let resized = match event {
+        Event.Resize(_) => true,
+        _ => false,
+    }
+    let flow = app.update(event)
+    if resized && flow == Flow.Wait {
+        Flow.Draw
+    } else {
+        flow
+    }
+}
+
+priv fn harness_mismatch(message: String): Result<(), AssertError> {
+    Result.Err(AssertError.FailedMsg {
+        condition: String.from("harness assertion"),
+        message,
+        location: String.from("Harness"),
+    })
+}
+
+/// Runs an application in memory with scripted input, simulated time, ticks, messages, and developer diagnostics.
+///
+/// Every call draws when the application asks for it, so `screen` always shows what a user would see. Messages the
+/// application sends through its `EventSender` wait until `wait_message` applies them, so a test decides when the result
+/// of a task arrives.
+struct Harness<A: App> {
+    /// The application, for assertions about its state.
+    app: A,
+    priv term: Terminal,
+    priv previous: Buffer,
+    priv queue: Channel<Event<A.Message>>,
+    priv running: bool,
+    priv elapsed: Duration,
+    priv tick_interval: Option<Duration>,
+    priv tick_accumulator: Duration,
+    priv log: List<String>,
+}
+
+Harness<A> {
+    /// Start the application and draw it once.
+    fn new(app: A, width: usize, height: usize): Harness<A> {
+        Harness.with_viewport(app, width, height, Viewport.Fullscreen)
+    }
+
+    /// Start the application with a custom viewport (`Fullscreen`, `Inline`, or `Fixed`).
+    fn with_viewport(app: A, width: usize, height: usize, viewport: Viewport): Harness<A> {
+        let queue = Channel<Event<A.Message>>.unbounded()
+        let term = Terminal.with_viewport(width, height, viewport)
+        let previous = Buffer.empty(term.area())
+        let mut harness = Harness {
+            app,
+            term,
+            previous,
+            queue,
+            running: true,
+            elapsed: Duration.from_millis(0),
+            tick_interval: Option.None,
+            tick_accumulator: Duration.from_millis(0),
+            log: List<String>.new(),
+        }
+        harness.app.start(EventSender { queue: harness.queue.clone() })
+        harness.draw()
+        harness
+    }
+
+    /// Configure a simulated tick period so `advance(delta)` automatically delivers `Event.Tick`.
+    fn with_tick_interval(self, interval: Duration): Harness<A> {
+        let mut harness = self
+        harness.tick_interval = if interval.is_zero() { Option<Duration>.None } else { Option.Some(interval) }
+        harness
+    }
+
+    priv fn draw(&mut self) {
+        self.previous = (*self.term.current_buffer()).clone()
+        let app = &mut self.app
+        let _ = self.term.draw(|frame: &mut Frame| { app.view(&mut *frame) })
+    }
+
+    priv fn record(&mut self, entry: String) {
+        if self.log.len() >= 128 {
+            let _ = self.log.remove(0)
+        }
+        self.log.push(entry)
+    }
+
+    /// Apply one event. Nothing happens after the application quits.
+    fn send(&mut self, event: Event<A.Message>) {
+        if !self.running {
+            return
+        }
+        let label = match event {
+            Event.Input(_) => String.from("input"),
+            Event.Resize(size) => format("resize({}x{})", size.width, size.height),
+            Event.Tick => String.from("tick"),
+            Event.Message(_) => String.from("message"),
+            Event.InputError(_) => String.from("error"),
+        }
+        self.record(label)
+        match step(&mut self.app, event) {
+            Flow.Quit => {
+                self.running = false
+                self.app.shutdown()
+            }
+            Flow.Draw => self.draw(),
+            Flow.Wait => {}
+        }
+    }
+
+    /// Press keys written as in `key_script`, such as `"ctrl+a \"text\" enter"`. Panics on a script it cannot read.
+    fn press(&mut self, script: str) {
+        let inputs = key_script(script) orelse panic("unknown key in the script: {script}")
+        self.record(format("press({script:?})"))
+        for input in inputs.into_iter() {
+            self.send(Event.Input(input))
+        }
+    }
+
+    fn paste(&mut self, text: str) {
+        self.record(format("paste({} bytes)", text.len()))
+        self.send(Event.Input(Input.Paste(text.to_string())))
+    }
+
+    /// Press and release the left button.
+    fn click(&mut self, x: usize, y: usize) {
+        self.record(format("click({x}, {y})"))
+        for kind in [MouseKind.Press(MouseButton.Left), MouseKind.Release(MouseButton.Left)] {
+            self.send(Event.Input(Input.Mouse(Mouse { kind, x, y, modifiers: Modifiers.none() })))
+        }
+    }
+
+    /// Press, drag to a destination, and release the left button.
+    fn drag(&mut self, from_x: usize, from_y: usize, to_x: usize, to_y: usize) {
+        self.record(format("drag({from_x},{from_y} -> {to_x},{to_y})"))
+        self.send(
+            Event.Input(Input.Mouse(Mouse {
+                    kind: MouseKind.Press(MouseButton.Left),
+                    x: from_x,
+                    y: from_y,
+                    modifiers: Modifiers.none(),
+                })),
+        )
+        self.send(
+            Event.Input(Input.Mouse(Mouse {
+                    kind: MouseKind.Drag(MouseButton.Left),
+                    x: to_x,
+                    y: to_y,
+                    modifiers: Modifiers.none(),
+                })),
+        )
+        self.send(
+            Event.Input(Input.Mouse(Mouse {
+                    kind: MouseKind.Release(MouseButton.Left),
+                    x: to_x,
+                    y: to_y,
+                    modifiers: Modifiers.none(),
+                })),
+        )
+    }
+
+    /// Move the mouse without holding a button.
+    fn move_mouse(&mut self, x: usize, y: usize) {
+        self.send(
+            Event.Input(Input.Mouse(Mouse { kind: MouseKind.Move, x, y, modifiers: Modifiers.none() })),
+        )
+    }
+
+    /// Scroll the mouse wheel at `(x, y)`.
+    fn scroll(&mut self, x: usize, y: usize, down: bool) {
+        let kind = if down { MouseKind.ScrollDown } else { MouseKind.ScrollUp }
+        self.send(Event.Input(Input.Mouse(Mouse { kind, x, y, modifiers: Modifiers.none() })))
+    }
+
+    /// Click the first place that shows a text. Panics with the screen when there is none.
+    fn click_text(&mut self, text: str) {
+        let at = self.find(text) orelse panic("no {text:?} on the screen:\n{self.screen()}")
+        self.click(at.x, at.y)
+    }
+
+    fn message(&mut self, message: A.Message) {
+        self.send(Event.Message(message))
+    }
+
+    /// Wait for the next message sent through the application's `EventSender`, and apply it. Returns false after the
+    /// timeout.
+    fn wait_message(&mut self, timeout: Duration): bool {
+        if let TryRecv.Value(event) = self.queue.recv_timeout(timeout) {
+            self.send(event)
+            return true
+        }
+        false
+    }
+
+    /// Apply every message currently queued without blocking. Returns the count applied.
+    fn drain_messages(&mut self): usize {
+        let mut count: usize = 0
+        loop {
+            match self.queue.try_recv() {
+                TryRecv.Value(event) => {
+                    self.send(event)
+                    count += 1
+                }
+                _ => break,
+            }
+        }
+        count
+    }
+
+    fn tick(&mut self, count: usize = 1) {
+        for _ in 0..count {
+            self.send(Event.Tick)
+        }
+    }
+
+    /// Advance simulated time by `delta`. If a tick interval is configured, delivers one `Event.Tick` per interval.
+    fn advance(&mut self, delta: Duration) {
+        self.elapsed = self.elapsed + delta
+        if let Option.Some(step) = self.tick_interval {
+            self.tick_accumulator = self.tick_accumulator + delta
+            while self.tick_accumulator >= step && self.running {
+                self.tick_accumulator = self.tick_accumulator - step
+                self.send(Event.Tick)
+            }
+        }
+    }
+
+    /// Total simulated elapsed time advanced on this harness.
+    fn now(&self): Duration {
+        self.elapsed
+    }
+
+    fn resize(&mut self, width: usize, height: usize) {
+        self.term.resize(width, height)
+        self.send(Event.Resize(TerminalSize { width, height }))
+    }
+
+    /// Whether the application has not quit.
+    fn is_running(&self): bool {
+        self.running
+    }
+
+    /// How many frames were drawn.
+    fn frames(&self): usize {
+        self.term.frame_count()
+    }
+
+    /// The last frame, for assertions about styles.
+    fn buffer(&self): &Buffer {
+        self.term.current_buffer()
+    }
+
+    /// The frame drawn right before the current one.
+    fn previous_buffer(&self): &Buffer {
+        &self.previous
+    }
+
+    /// Recent harness events, for debugging test failures.
+    fn event_log(&self): [String] {
+        self.log.as_slice()
+    }
+
+    /// The last frame as text. Blanks at the ends of rows and empty rows at the bottom are left out.
+    fn screen(&self): String {
+        let plain = self.buffer().plain()
+        let mut out = String.new()
+        for line in plain.as_str().split("\n") {
+            out.push_str(line.trim_end())
+            out.push('\n')
+        }
+        out.as_str().trim_end().to_string()
+    }
+
+    /// The position of the first glyph of a text on one row.
+    fn find(&self, text: str): Option<Position> {
+        let plain = self.buffer().plain()
+        for (y, line) in plain.as_str().split("\n").enumerate() {
+            if let Option.Some(at) = line.find_str(text) {
+                return Option.Some(Position.new(width(line[0..at]), y))
+            }
+        }
+        Option.None
+    }
+
+    /// Human-readable row diff between the previous frame and the current frame.
+    fn frame_diff(&self): String {
+        let before = self.previous.plain()
+        let after = self.buffer().plain()
+        let mut old_lines = List<str>.new()
+        for l in before.as_str().split("\n") {
+            old_lines.push(l)
+        }
+        let mut new_lines = List<str>.new()
+        for l in after.as_str().split("\n") {
+            new_lines.push(l)
+        }
+        let rows = old_lines.len().max(new_lines.len())
+        let mut out = String.new()
+        for y in 0..rows {
+            let o = if y < old_lines.len() { old_lines[y].trim_end() } else { "" }
+            let n = if y < new_lines.len() { new_lines[y].trim_end() } else { "" }
+            if o != n {
+                out.push_str(format("row {y}:\n  - {o:?}\n  + {n:?}\n"))
+            }
+        }
+        if out.is_empty() {
+            String.from("(no visible row differences)")
+        } else {
+            out
+        }
+    }
+
+    /// Assert that `screen()` matches `expected`, with row-level diff and event trace on mismatch.
+    fn assert_screen(&self, expected: str): Result<(), AssertError> {
+        let actual = self.screen()
+        if actual.as_str() == expected {
+            return Result.Ok(())
+        }
+        let mut exp_lines = List<str>.new()
+        for l in expected.split("\n") {
+            exp_lines.push(l)
+        }
+        let mut act_lines = List<str>.new()
+        for l in actual.as_str().split("\n") {
+            act_lines.push(l)
+        }
+        let mut first_diff = String.new()
+        let rows = exp_lines.len().max(act_lines.len())
+        for y in 0..rows {
+            let e = if y < exp_lines.len() { exp_lines[y] } else { "<missing>" }
+            let a = if y < act_lines.len() { act_lines[y] } else { "<missing>" }
+            if e != a {
+                first_diff = format("first mismatch at row {y}:\n  expected: {e:?}\n  actual:   {a:?}")
+                break
+            }
+        }
+        harness_mismatch(format("{first_diff}\n\n{}", self.diagnostic_report()))
+    }
+
+    /// Assert that `text` appears somewhere on the current screen.
+    fn assert_contains(&self, text: str): Result<(), AssertError> {
+        if self.find(text).is_some() {
+            return Result.Ok(())
+        }
+        harness_mismatch(format("expected screen to contain {text:?}\n\n{}", self.diagnostic_report()))
+    }
+
+    /// Assert that `text` does not appear on the current screen.
+    fn assert_not_contains(&self, text: str): Result<(), AssertError> {
+        if let Option.Some(at) = self.find(text) {
+            return harness_mismatch(
+                format(
+                    "expected screen not to contain {text:?}, found at ({}, {})\n\n{}",
+                    at.x,
+                    at.y,
+                    self.diagnostic_report(),
+                ),
+            )
+        }
+        Result.Ok(())
+    }
+
+    /// Produce a developer diagnostic report with viewport, frame count, clock, recent events, frame diff, and screen.
+    fn diagnostic_report(&self): String {
+        let area = self.buffer().area
+        let mut out = format(
+            "--- Beet Harness Diagnostics ---\nviewport: {}x{}  frames: {}  elapsed: {}ms  running: {}\n",
+            area.width,
+            area.height,
+            self.frames(),
+            self.elapsed.as_millis(),
+            self.running,
+        )
+        out.push_str("recent events: ")
+        let start = self.log.len().saturating_sub(12)
+        for i in start..self.log.len() {
+            if i > start {
+                out.push_str(", ")
+            }
+            out.push_str(self.log[i].as_str())
+        }
+        out.push('\n')
+        out.push_str("screen:\n")
+        out.push_str(self.screen().as_str())
+        out.push('\n')
+        out
+    }
+
+    /// Produce a diagnostic report that also includes focus state and hit-tested widget bounds.
+    fn diagnostic_with<T: Copy + Eq + Debug>(&self, focus: &Focus<T>, hits: &HitMap<T>): String {
+        let mut out = self.diagnostic_report()
+        let mut order = String.from("[")
+        for (i, id) in focus.order().iter().enumerate() {
+            if i > 0 {
+                order.push_str(", ")
+            }
+            order.push_str(format("{id:?}").as_str())
+        }
+        order.push(']')
+        out.push_str(
+            format("focus: current={:?}  scope_depth={}  order={}\n", focus.current(), focus.depth(), order),
+        )
+        out.push_str(format("pointer capture: {:?}\nhit regions ({}):\n", hits.captured(), hits.regions().len()))
+        for (rect, id) in hits.regions() {
+            out.push_str(format("  {id:?} -> ({}, {} {}x{})\n", rect.x, rect.y, rect.width, rect.height))
+        }
+        out
+    }
+}
+
+Harness<A> : Drop {
+    fn drop(&mut self) {
+        if self.running {
+            self.running = false
+            self.app.shutdown()
+        }
+        // Tasks that are still running learn that nobody listens.
+        self.queue.close()
+        while self.queue.recv().is_some() {}
+    }
+}
+
+priv use controls.{Button, is_activation}
+priv use events.KeyCode
+priv use style.Style
+
+// A counter whose slow increment runs in a task.
+priv struct Counter {
+    count: i32,
+    waiting: bool,
+    stopped: bool,
+    scope: TaskScope<i32>,
+}
+
+priv fn counter(): Counter {
+    Counter { count: 0, waiting: false, stopped: false, scope: TaskScope<i32>.unbound() }
+}
+
+Counter : App {
+    type Message = i32
+
+    fn start(&mut self, sender: EventSender<i32>) {
+        let _ = sender.send(5)
+        self.scope.bind(sender)
+    }
+
+    fn update(&mut self, event: Event<i32>): Flow {
+        match event {
+            Event.Input(input) => {
+                if is_activation(&input, Rect.new(0, 1, 7, 1)) {
+                    self.waiting = true
+                    let _ = self.scope.spawn_latest("inc", |token: CancelToken|: Option<i32> {
+                        if token.is_cancelled() {
+                            return Option.None
+                        }
+                        Option.Some(10)
+                    })
+                    return Flow.Draw
+                }
+                if let Option.Some(key) = input.key() {
+                    if key.code == KeyCode.Escape {
+                        return Flow.Quit
+                    }
+                }
+                Flow.Wait
+            }
+            Event.Message(step) => {
+                self.count += step
+                self.waiting = false
+                self.scope.join_all()
+                Flow.Draw
+            }
+            _ => Flow.Wait,
+        }
+    }
+
+    fn view(&mut self, frame: &mut Frame) {
+        let note = if self.waiting { " …" } else { "" }
+        frame.buffer.set_string(0, 0, format("Count {self.count}{note}"), Style.new())
+        Button.new("Add").render(Rect.new(0, 1, 7, 1), &mut frame.buffer)
+    }
+
+    fn shutdown(&mut self) {
+        self.stopped = true
+        self.scope.shutdown()
+    }
+}
+
+test "an application runs without a terminal" {
+    let mut harness = Harness.new(counter(), 12, 3)
+    assert_eq(harness.screen().as_str(), "Count 0\n[ Add ]")?
+    // The message sent while starting.
+    assert(harness.wait_message(Duration.from_secs(20)))?
+    assert_eq(harness.screen().as_str(), "Count 5\n[ Add ]")?
+    assert_eq(harness.frames(), 2)?
+    harness.press("x")
+    harness.tick(3)
+    assert_eq(harness.frames(), 2)?
+    harness.click_text("Add")
+    assert_eq(harness.find("…"), Option.Some(Position.new(8, 0)))?
+    assert(harness.wait_message(Duration.from_secs(20)))?
+    assert_eq(harness.app.count, 15)?
+    assert_eq(harness.find("Count 15"), Option.Some(Position.new(0, 0)))?
+    assert(harness.find("missing").is_none())?
+    let before = harness.frames()
+    harness.resize(5, 1)
+    assert_eq(harness.screen().as_str(), "Count")?
+    assert_eq(harness.frames(), before + 1)?
+    harness.message(1)
+    harness.press("esc")
+    assert(!harness.is_running())?
+    assert(harness.app.stopped)?
+    harness.message(1)
+    assert_eq(harness.app.count, 16)?
+    assert(!harness.wait_message(Duration.from_millis(1)))?
+}
+
+test "timers fire in deterministic order and cancel cleanly" {
+    let mut timers = Timers<str>.new()
+    let a = timers.every(Duration.from_millis(50), "pulse")
+    let _b = timers.after(Duration.from_millis(75), "once")
+    assert_eq(timers.next_deadline(), Option.Some(Duration.from_millis(50)))?
+    let fired = timers.advance(Duration.from_millis(120))
+    assert_eq(fired.len(), 3)?
+    assert_eq(fired[0], "pulse")?
+    assert_eq(fired[1], "once")?
+    assert_eq(fired[2], "pulse")?
+    assert(timers.cancel(a))?
+    assert(timers.is_empty())?
+}
+
+test "harness simulated clock, frame diffs, and diagnostic reports catch mismatches" {
+    let mut first = Harness.new(counter(), 14, 3).with_tick_interval(Duration.from_millis(50))
+    let mut second = Harness.new(counter(), 14, 3).with_tick_interval(Duration.from_millis(50))
+    for h in [&mut first, &mut second] {
+        assert(h.wait_message(Duration.from_secs(5)))?
+        h.advance(Duration.from_millis(125))
+        h.message(7)
+    }
+    assert_eq(first.screen(), second.screen())?
+    assert_eq(first.app.count, second.app.count)?
+    assert_eq(first.now(), Duration.from_millis(125))?
+    assert(first.frame_diff().contains("Count 12"))?
+    first.assert_screen("Count 12\n[ Add ]")?
+    first.assert_contains("Count 12")?
+    first.assert_not_contains("Error")?
+    let bad = first.assert_screen("Count 99\n[ Add ]")
+    assert(bad.is_err())?
+    let focus = Focus.new(List<i32>.from([1, 2]))
+    let mut hits = HitMap<i32>.new()
+    hits.add(Rect.new(0, 1, 7, 1), 1)
+    let report = first.diagnostic_with(&focus, &hits)
+    assert(report.contains("scope_depth=1"))?
+    assert(report.contains("hit regions (1)"))?
+    assert(report.contains("elapsed: 125ms"))?
+}
+
+test "an application needs a terminal to run" {
+    let mut app = counter()
+    if Session.open().is_err() {
+        assert(run_app(&mut app).is_err())?
+    }
+}

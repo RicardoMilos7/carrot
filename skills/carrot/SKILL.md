@@ -289,7 +289,7 @@ needs to do as well as by the API name you expect.
 | compression and archives | `compress`, `archive` |
 | **a web application or JSON API** | [`turnip`](./references/web-turnip.md) |
 | **a desktop, browser, or mobile interface** | [`radish`](./references/ui-radish.md) |
-| a terminal interface; colors, prompts, progress bars | `tui`; `console` |
+| **a terminal interface**; colors, prompts, progress bars | `beet`; `console` |
 | HTTP (1.1 / 2 / 3), QUIC, TLS, WebSocket, URLs, MIME | `http`, `quic`, `tls`, `websocket`, `url`, `mime` |
 | RPC, messaging, mail, sign-in tokens, DNS | `grpc`, `jsonrpc`, `mqtt`, `email`, `jwt`, `oauth`, `dns` |
 | a fake HTTP server in tests; other test helpers | `httpmock`, `test_support` |

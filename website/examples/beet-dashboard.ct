@@ -1,0 +1,92 @@
+// -- page: start
+use beet.{
+    App,
+    Badge,
+    Constraint,
+    Event,
+    Flow,
+    Frame,
+    Harness,
+    KeyCode,
+    KeyValueList,
+    Layout,
+    Line,
+    ListState,
+    ListView,
+    Rect,
+    StatusBar,
+    Theme,
+}
+
+struct DeployView {
+    services: List<Line>,
+    selected: ListState,
+    theme: Theme,
+}
+
+DeployView : App {
+    type Message = ()
+
+    fn update(&mut self, event: Event<()>): Flow {
+        match event {
+            Event.Input(input) => {
+                if let Option.Some(key) = input.key() {
+                    if key.code == KeyCode.Down {
+                        self.selected.select_next()
+                        return Flow.Draw
+                    }
+                    if key.code == KeyCode.Char('q') {
+                        return Flow.Quit
+                    }
+                }
+                Flow.Wait
+            }
+            _ => Flow.Wait,
+        }
+    }
+
+    fn view(&mut self, frame: &mut Frame) {
+        let rows = Layout.vertical([Constraint.Fill(1), Constraint.Length(1)]).split(frame.area())
+        let cols = Layout.horizontal([Constraint.Percentage(55), Constraint.Fill(1)]).split(rows[0])
+
+        let list = ListView
+            .new(self.services.clone())
+            .highlight_symbol("▸ ")
+            .highlight_style(self.theme.selection)
+            .block(self.theme.panel("Services", focused: true))
+        frame.render_stateful_widget(list, cols[0], &mut self.selected)
+
+        let info = KeyValueList.new(List.from([
+                    (String.from("Region"), String.from("eu-west-1")),
+                    (String.from("Latency"), String.from("4.2 ms")),
+                    (String.from("Memory"), String.from("18 MiB")),
+                ])).theme(self.theme).block(self.theme.panel("Status"))
+        frame.render_widget(info, cols[1])
+        frame.render_widget(Badge.success("HEALTHY", &self.theme), Rect.new(cols[1].x + 2, cols[1].y + 5, 10, 1))
+
+        let bar = StatusBar
+            .new()
+            .style(self.theme.inactive_selection)
+            .left(Line.raw(" BEET  deploy"))
+            .right(Line.raw("↓ Next  q Quit "))
+        frame.render_widget(bar, rows[1])
+    }
+}
+// -- page: end
+
+fn main() {
+    let mut selected = ListState.new()
+    selected.select(Option.Some(0))
+    let app = DeployView {
+        services: List.from([Line.raw("api-gateway"), Line.raw("worker-pool"), Line.raw("search-index")]),
+        selected,
+        theme: Theme.beet(),
+    }
+    let mut harness = Harness.new(app, 52, 9)
+    harness.press("down")
+    println(harness.screen())
+    println("---METRICS---")
+    println("frames={}", harness.frames())
+    println("selected={}", harness.app.selected.selected orelse 0)
+    println("diff_rows={}", harness.frame_diff().contains("worker-pool"))
+}
