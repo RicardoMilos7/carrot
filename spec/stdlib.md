@@ -255,9 +255,11 @@ struct BufReader<R: Read> {                          // Read, BufRead, and Seek 
 struct BufWriter<W: Write> {                         // Write, and Seek when W is Seek
     fn new(own inner: W): BufWriter<W>               // a 4096-byte buffer
     fn with_capacity(capacity: usize, own inner: W): BufWriter<W>
+    fn with_buffer(own buffer: List<u8>, own inner: W): BufWriter<W>
     fn get_ref(self): &W
     fn buffered(self): usize
     fn into_inner(own self): Result<W, IoError>
+    fn into_parts(own self): Result<(W, List<u8>), IoError>
 }
 ```
 
@@ -297,7 +299,9 @@ struct BufWriter<W: Write> {                         // Write, and Seek when W i
   take in the buffer. **Dropping a `BufWriter` flushes the buffer and ignores a failure**; call `flush` or
   `into_inner` to see one. `into_inner` flushes, returns the writer, and leaves nothing for the drop to write twice.
   A seek flushes first. Its buffer is allocated once, at the capacity, on the first buffered write, and is reused
-  across flushes. `write_text` and `write_line` write the text's bytes without copying them.
+  across flushes. `with_buffer` uses the caller's list as the buffer instead: the list's capacity is the writer's, its
+  contents are discarded, and a list with no capacity panics. `into_parts` is `into_inner` that also returns the
+  buffer, empty, so it can serve another writer (issue #2089). `write_text` and `write_line` write the text's bytes without copying them.
 - **`copy`** moves the bytes through one buffer of 64 KiB, allocated once per call, and does not flush `to`
   (`fs.copy_file` uses the same constant, `COPY_CHUNK`; issue #1021).
 - **`BytesMut`** implements `Write`: writing appends to the buffer. The standard-stream handles implement the

@@ -31,6 +31,24 @@ explicit arenas and custom allocators keep their contracts. See the
   [strings and formatting](/guide/strings-and-formatting/).
 - **Streams.** `stdout()`, `stderr()`, and `stdin()` return handles that implement the reader and writer interfaces.
 - **Readers and writers.** `Read`, `Write`, and `BufRead`, with `BufReader`, `BufWriter`, and `copy`.
+  `BufWriter.with_capacity` chooses the buffer size. `BufWriter.with_buffer` uses a `List<u8>` you supply as the
+  buffer, and `into_parts` returns it so that another writer can use it:
+
+  ```carrot
+  use std.rw.{BufWriter, Cursor, Write}
+
+  fn main(): Result<()> {
+      let mut buffer = List<u8>.with_capacity(65536)
+      for name in ["first", "second"] {
+          let mut out = BufWriter.with_buffer(buffer, Cursor.empty())
+          out.write_line(name)?
+          let (written, returned) = out.into_parts()?
+          println("{} bytes", written.get_ref().len())
+          buffer = returned
+      }
+      Result.Ok(())
+  }
+  ```
 
 ## Values
 
