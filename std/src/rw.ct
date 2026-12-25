@@ -737,6 +737,22 @@ BufWriter<W> where W: Write {
         BufWriter { inner: list, buf: List<u8>.new(), cap: capacity }
     }
 
+    /// A buffered writer that uses the memory of `buffer`, so it allocates no buffer of its own. It holds as many
+    /// bytes as `buffer` has capacity for, and discards what `buffer` contains. A capacity of 0 panics. `into_parts`
+    /// gives the buffer back.
+    ///
+    /// ```
+    /// let mut w = BufWriter.with_buffer(List<u8>.with_capacity(64), Cursor.empty())
+    /// w.write_all("abc".as_bytes()).unwrap()
+    /// assert_eq(w.buffered(), 3)
+    /// ```
+    fn with_buffer(buffer: List<u8>, inner: W): BufWriter<W> {
+        let mut writer = BufWriter.with_capacity(buffer.capacity(), inner)
+        writer.buf = buffer
+        writer.buf.clear()
+        writer
+    }
+
     /// The writer this one wraps. What is still buffered has not reached it.
     ///
     /// ```
@@ -774,6 +790,22 @@ BufWriter<W> where W: Write {
             Option.Some(w) => Result.Ok(w),
             Option.None => panic("BufWriter has no writer"),
         }
+    }
+
+    /// Flushes, then returns the wrapped writer and the empty buffer, which `with_buffer` can use again.
+    ///
+    /// ```
+    /// let mut w = BufWriter.with_capacity(64, Cursor.empty())
+    /// w.write_all("ab".as_bytes()).unwrap()
+    /// let (inner, buffer) = w.into_parts().unwrap()
+    /// assert_eq(inner.get_ref().len(), 2)
+    /// assert_eq(buffer.len(), 0)
+    /// ```
+    fn into_parts(self): Result<(W, List<u8>), IoError> {
+        let mut me = self
+        me.flush()?
+        let buffer = mem.replace(&mut me.buf, List<u8>.new())
+        Result.Ok((me.into_inner()?, buffer))
     }
 
     /// Writes the buffered bytes to the wrapped writer. On a failure the bytes it did not take stay buffered.
