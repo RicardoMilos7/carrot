@@ -118,12 +118,13 @@ WideCString {
     /// ```
     fn from_path(path: str): WideCString {
         let plain = WideCString.from(path)
-        if os != Os.Windows {
-            return plain
-        }
-        match full_path_name(&plain) {
-            Option.Some(full) if full.len() >= LONG_PATH_UNITS => WideCString { units: verbatim(full.as_slice()) },
-            _ => plain,
+        if os == Os.Windows {
+            match full_path_name(&plain) {
+                Option.Some(full) if full.len() >= LONG_PATH_UNITS => WideCString { units: verbatim(full.as_slice()) },
+                _ => plain,
+            }
+        } else {
+            plain
         }
     }
 
@@ -157,24 +158,30 @@ c {
     priv fn GetFullPathNameW(path: CPtr<u16>, size: u32, buffer: CPtr<u16>, file_part: usize): u32
 }
 
-/// The absolute form of `path` by Windows' rules, without the NUL, or `None` when the system gives none.
+/// The absolute form of `path` by Windows' rules, without the NUL, or `None` on other systems or when Windows fails.
 priv fn full_path_name(path: &WideCString): Option<List<u16>> {
-    let mut size: u32 = 260
-    loop {
-        let mut units = List<u16>.with_capacity(size as usize)
-        for _ in 0..size {
-            units.push(0)
+    // Gate the native call in the helper itself: std can emit its definition
+    // even when a caller's Windows-only branch is removed.
+    if os == Os.Windows {
+        let mut size: u32 = 260
+        loop {
+            let mut units = List<u16>.with_capacity(size as usize)
+            for _ in 0..size {
+                units.push(0)
+            }
+            let count = unsafe { GetFullPathNameW(path.as_ptr(), size, (&mut units[0]) as CPtr<u16>, 0) }
+            if count == 0 {
+                return Option.None
+            }
+            // A count below the size is what was written; any other is the size to try next.
+            if count < size {
+                units.truncate(count as usize)
+                return Option.Some(units)
+            }
+            size = count + 1
         }
-        let count = unsafe { GetFullPathNameW(path.as_ptr(), size, (&mut units[0]) as CPtr<u16>, 0) }
-        if count == 0 {
-            return Option.None
-        }
-        // A count below the size is what was written; any other is the size to try next.
-        if count < size {
-            units.truncate(count as usize)
-            return Option.Some(units)
-        }
-        size = count + 1
+    } else {
+        Option.None
     }
 }
 
@@ -233,5 +240,14 @@ test "a path is converted as it is unless Windows would reject its length" {
         assert(text.find_str("/").is_none())?
     } else {
         assert_eq(text, long)?
+    }
+}
+
+test "wide path conversion never calls a Windows routine on another system" {
+    if os != Os.Windows {
+        let path = "relative/🥕"
+        let plain = WideCString.from(path)
+        assert(full_path_name(&plain).is_none())?
+        assert_eq(WideCString.from_path(path).units, plain.units)?
     }
 }

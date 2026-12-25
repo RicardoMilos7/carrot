@@ -944,7 +944,8 @@ fn check_archive(_args: &List<String>): i32 {
     }
 
     let lock = read_text(format("{}/carrot.lock", app).as_str())
-    for name in ["archive", "charset", "compress", "crypto"] {
+    // Blake3 in crypto imports simd, so an archive build must pin it transitively too.
+    for name in ["archive", "charset", "compress", "crypto", "simd"] {
         checker.check(
             lock.contains(
                 format("checksum = \"{}\"", tree_checksum(format("{}/{}", official, name).as_str())).as_str(),
@@ -953,8 +954,8 @@ fn check_archive(_args: &List<String>): i32 {
         )
     }
     checker.check(
-        count_occurrences30(lock.as_str(), "source = \"official\"") == 4,
-        "carrot.lock does not record archive, charset, compress, and crypto as official",
+        count_occurrences30(lock.as_str(), "source = \"official\"") == 5,
+        "carrot.lock does not record archive, charset, compress, crypto, and simd as official",
     )
     let locked = run_in(
         &app,
