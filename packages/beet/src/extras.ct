@@ -1,0 +1,489 @@
+//! High-level Ratatui-style utility widgets: CommandPalette, StatusBar, Badge, and KeyValueList.
+
+priv use text.Line
+
+priv use buffer.{Buffer, width}
+priv use edit.{TextInput, TextState}
+priv use events.{Input, KeyCode, MouseButton, MouseKind}
+priv use interaction.Outcome
+priv use layout.{Alignment, Rect}
+priv use select.fuzzy_score
+priv use style.Style
+priv use theme.Theme
+priv use widget.{StatefulWidget, StatefulWidgetRef, Widget, WidgetRef}
+priv use widgets.{Block, draw_block, visible_offset}
+
+/// One action shown inside a `CommandPalette`.
+struct CommandEntry<A: Copy> : Clone {
+    label: String,
+    category: String,
+    shortcut: String,
+    action: A,
+}
+
+CommandEntry<A> {
+    fn new(label: str, action: A, category: str = "", shortcut: str = ""): CommandEntry<A> {
+        CommandEntry {
+            label: label.to_string(),
+            category: category.to_string(),
+            shortcut: shortcut.to_string(),
+            action,
+        }
+    }
+}
+
+/// Interactive state for a fuzzy-searchable modal `CommandPalette`.
+struct CommandPaletteState<A: Copy + Eq> {
+    priv open: bool,
+    priv input: TextState,
+    priv entries: List<CommandEntry<A>>,
+    priv matches: List<usize>,
+    priv selected: usize,
+    priv offset: usize,
+    priv recent: List<A>,
+    priv list_area: Rect,
+}
+
+CommandPaletteState<A> {
+    fn new(entries: List<CommandEntry<A>>): CommandPaletteState<A> {
+        let mut state = CommandPaletteState {
+            open: false,
+            input: TextState.line(),
+            entries,
+            matches: List<usize>.new(),
+            selected: 0,
+            offset: 0,
+            recent: List<A>.new(),
+            list_area: Rect.new(0, 0, 0, 0),
+        }
+        state.refilter()
+        state
+    }
+
+    fn is_open(&self): bool {
+        self.open
+    }
+
+    /// Open the palette and reset the search query.
+    fn open(&mut self) {
+        self.open = true
+        self.input.set_text("")
+        self.selected = 0
+        self.offset = 0
+        self.refilter()
+    }
+
+    fn close(&mut self) {
+        self.open = false
+    }
+
+    fn query(&self): String {
+        self.input.text()
+    }
+
+    /// The currently highlighted action, if any command matches.
+    fn highlighted(&self): Option<A> {
+        let index = *self.matches.get(self.selected)?
+        Option.Some(self.entries[index].action)
+    }
+
+    priv fn refilter(&mut self) {
+        let q = self.input.text()
+        let mut scored = List<(i64, usize)>.new()
+        for i in 0..self.entries.len() {
+            let entry = &self.entries[i]
+            let hay = if entry.category.is_empty() {
+                entry.label.clone()
+            } else {
+                format("{} {}", entry.category, entry.label)
+            }
+            if q.is_empty() {
+                let mut rank: i64 = 0
+                for (r_idx, act) in self.recent.iter().enumerate() {
+                    if act == entry.action {
+                        rank = 1000 - r_idx as i64
+                        break
+                    }
+                }
+                scored.push((rank, i))
+            } else if let Option.Some(score) = fuzzy_score(q.as_str(), hay.as_str()) {
+                scored.push((score as i64, i))
+            }
+        }
+        scored.sort_by(|a: &(i64, usize), b: &(i64, usize)|: Ordering {
+            let cmp = b.0.cmp(&a.0)
+            if cmp == Ordering.Equal {
+                a.1.cmp(&b.1)
+            } else {
+                cmp
+            }
+        })
+        self.matches.clear()
+        for (_, idx) in scored.iter() {
+            self.matches.push(idx)
+        }
+        if self.selected >= self.matches.len() {
+            self.selected = 0
+        }
+        self.offset = 0
+    }
+
+    priv fn record_recent(&mut self, action: A) {
+        let mut i: usize = 0
+        while i < self.recent.len() {
+            if self.recent[i] == action {
+                let _ = self.recent.remove(i)
+            } else {
+                i += 1
+            }
+        }
+        self.recent.insert(0, action)
+        if self.recent.len() > 8 {
+            let _ = self.recent.pop()
+        }
+    }
+
+    /// Handle keyboard and mouse input while open. Returns `(Outcome, Option<A>)` when a command is chosen.
+    fn handle(&mut self, input: &Input): (Outcome, Option<A>) {
+        if !self.open {
+            return (Outcome.Ignored, Option.None)
+        }
+        if let Option.Some(mouse) = input.mouse() {
+            if self.list_area.contains(mouse.position()) {
+                if let MouseKind.Press(MouseButton.Left) = mouse.kind {
+                    let row = self.offset + (mouse.y - self.list_area.y)
+                    if row < self.matches.len() {
+                        self.selected = row
+                        let act = self.entries[self.matches[row]].action
+                        self.record_recent(act)
+                        self.open = false
+                        return (Outcome.Submitted, Option.Some(act))
+                    }
+                }
+            }
+            return (Outcome.Handled, Option.None)
+        }
+        let key = input.key() orelse return (Outcome.Ignored, Option.None)
+        match key.code {
+            KeyCode.Escape => {
+                self.open = false
+                (Outcome.Cancelled, Option.None)
+            }
+            KeyCode.Enter => {
+                if let Option.Some(act) = self.highlighted() {
+                    self.record_recent(act)
+                    self.open = false
+                    return (Outcome.Submitted, Option.Some(act))
+                }
+                (Outcome.Handled, Option.None)
+            }
+            KeyCode.Down => {
+                if !self.matches.is_empty() {
+                    self.selected = (self.selected + 1) % self.matches.len()
+                }
+                (Outcome.Handled, Option.None)
+            }
+            KeyCode.Up => {
+                if !self.matches.is_empty() {
+                    self.selected = if self.selected == 0 { self.matches.len() - 1 } else { self.selected - 1 }
+                }
+                (Outcome.Handled, Option.None)
+            }
+            _ => {
+                let outcome = self.input.handle(input)
+                if outcome == Outcome.Changed {
+                    self.refilter()
+                }
+                (if outcome.is_used() { outcome } else { Outcome.Handled }, Option.None)
+            }
+        }
+    }
+}
+
+/// Renders an open `CommandPaletteState` centered inside `area`.
+struct CommandPalette<A: Copy + Eq> {
+    priv title: str,
+    priv placeholder: str,
+    priv theme: Theme,
+    priv _phantom: Option<A>,
+}
+
+CommandPalette<A> {
+    fn new(): CommandPalette<A> {
+        CommandPalette {
+            title: "Commands",
+            placeholder: "Type a command…",
+            theme: Theme.dark(),
+            _phantom: Option<A>.None,
+        }
+    }
+    fn title(self, title: str): CommandPalette<A> {
+        CommandPalette { title, ..self }
+    }
+    fn placeholder(self, placeholder: str): CommandPalette<A> {
+        CommandPalette { placeholder, ..self }
+    }
+    fn theme(self, theme: Theme): CommandPalette<A> {
+        CommandPalette { theme, ..self }
+    }
+}
+
+CommandPalette<A> : StatefulWidgetRef<CommandPaletteState<A>> {
+    fn render_stateful_ref(&self, area: Rect, buf: &mut Buffer, state: &mut CommandPaletteState<A>) {
+        if !state.open || area.width < 12 || area.height < 5 {
+            return
+        }
+        let modal = area.centered(area.width.min(60), area.height.min(14))
+        buf.clear(modal)
+        let block = self.theme.panel(self.title, focused: true)
+        let inner = draw_block(&Option.Some(block), modal, buf)
+        if inner.height < 2 {
+            return
+        }
+        let input_rect = Rect.new(inner.x, inner.y, inner.width, 1)
+        TextInput
+            .new()
+            .placeholder(self.placeholder)
+            .theme(self.theme)
+            .focused(true)
+            .render_stateful(
+                input_rect,
+                buf,
+                &mut state.input,
+            )
+        let list_rect = Rect.new(inner.x, inner.y + 1, inner.width, inner.height - 1)
+        state.list_area = list_rect
+        if state.matches.is_empty() {
+            buf.set_stringn(list_rect.x, list_rect.y, "No matching commands", list_rect.width, self.theme.muted)
+            return
+        }
+        let one = |_i: usize|: usize { 1 }
+        state.offset = visible_offset(
+            Option.Some(state.selected),
+            state.offset,
+            state.matches.len(),
+            one,
+            list_rect.height,
+            0,
+        )
+        for row in 0..list_rect.height.min(state.matches.len() - state.offset) {
+            let match_idx = state.offset + row
+            let entry = &state.entries[state.matches[match_idx]]
+            let y = list_rect.y + row
+            let is_sel = match_idx == state.selected
+            let row_style = if is_sel { self.theme.selection } else { self.theme.base }
+            buf.set_style(Rect.new(list_rect.x, y, list_rect.width, 1), row_style)
+            let label = if entry.category.is_empty() {
+                entry.label.clone()
+            } else {
+                format("{}: {}", entry.category, entry.label)
+            }
+            let used = buf.put(list_rect.x + 1, y, label.as_str(), list_rect.width.saturating_sub(2), row_style)
+            if !entry.shortcut.is_empty() {
+                let sw = width(entry.shortcut.as_str())
+                if used + sw + 2 < list_rect.width {
+                    let hint_style = if is_sel { row_style } else { row_style.patch(self.theme.muted) }
+                    buf.set_stringn(list_rect.right() - sw - 1, y, entry.shortcut.as_str(), sw, hint_style)
+                }
+            }
+        }
+    }
+}
+
+CommandPalette<A> : StatefulWidget<CommandPaletteState<A>> {
+    fn render_stateful(self, area: Rect, buf: &mut Buffer, state: &mut CommandPaletteState<A>) {
+        self.render_stateful_ref(area, buf, state)
+    }
+}
+
+/// A compact status bar with left, center, and right styled segments.
+struct StatusBar {
+    priv left: Line,
+    priv center: Line,
+    priv right: Line,
+    priv base: Style,
+}
+
+StatusBar {
+    fn new(): StatusBar {
+        StatusBar { left: Line.raw(""), center: Line.raw(""), right: Line.raw(""), base: Style.new() }
+    }
+    fn left(self, line: Line): StatusBar {
+        StatusBar { left: line, ..self }
+    }
+    fn center(self, line: Line): StatusBar {
+        StatusBar { center: line, ..self }
+    }
+    fn right(self, line: Line): StatusBar {
+        StatusBar { right: line, ..self }
+    }
+    fn style(self, base: Style): StatusBar {
+        StatusBar { base, ..self }
+    }
+}
+
+StatusBar : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let row = area.intersection(buf.area)
+        if row.is_empty() {
+            return
+        }
+        let bar = Rect.new(row.x, row.y, row.width, 1)
+        buf.set_style(bar, self.base)
+        for x in bar.x..bar.right() {
+            buf.set_char(x, bar.y, ' ', self.base)
+        }
+        self.left.draw(bar, buf, self.base, Alignment.Left)
+        self.center.draw(bar, buf, self.base, Alignment.Center)
+        self.right.draw(bar, buf, self.base, Alignment.Right)
+    }
+}
+
+StatusBar : Widget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_ref(area, buf)
+    }
+}
+
+/// A compact pill / status chip such as ` OK ` or ` WARN `.
+struct Badge {
+    priv text: String,
+    priv style: Style,
+}
+
+Badge {
+    fn new(text: str, style: Style): Badge {
+        Badge { text: text.to_string(), style }
+    }
+    fn success(text: str, theme: &Theme): Badge {
+        Badge.new(text, theme.success.reversed())
+    }
+    fn warning(text: str, theme: &Theme): Badge {
+        Badge.new(text, theme.warning.reversed())
+    }
+    fn danger(text: str, theme: &Theme): Badge {
+        Badge.new(text, theme.danger.reversed())
+    }
+}
+
+Badge : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let clipped = area.intersection(buf.area)
+        if clipped.is_empty() {
+            return
+        }
+        buf.set_stringn(clipped.x, clipped.y, format(" {} ", self.text).as_str(), clipped.width, self.style)
+    }
+}
+
+Badge : Widget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_ref(area, buf)
+    }
+}
+
+/// An aligned key-value inspector panel.
+struct KeyValueList {
+    priv pairs: List<(String, String)>,
+    priv key_style: Style,
+    priv value_style: Style,
+    priv panel: Option<Block>,
+}
+
+KeyValueList {
+    fn new(pairs: List<(String, String)>): KeyValueList {
+        KeyValueList {
+            pairs,
+            key_style: Style.new().dark_gray(),
+            value_style: Style.new(),
+            panel: Option.None,
+        }
+    }
+    fn theme(self, theme: Theme): KeyValueList {
+        KeyValueList { key_style: theme.muted, value_style: theme.base, ..self }
+    }
+    fn key_style(self, style: Style): KeyValueList {
+        KeyValueList { key_style: style, ..self }
+    }
+    fn value_style(self, style: Style): KeyValueList {
+        KeyValueList { value_style: style, ..self }
+    }
+    fn block(self, panel: Block): KeyValueList {
+        KeyValueList { panel: Option.Some(panel), ..self }
+    }
+}
+
+KeyValueList : WidgetRef {
+    fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let inner = draw_block(&self.panel, area, buf)
+        if inner.is_empty() {
+            return
+        }
+        let mut key_w: usize = 0
+        for (k, _) in self.pairs.iter() {
+            key_w = key_w.max(width(k.as_str()))
+        }
+        let col_w = key_w.min(inner.width / 2)
+        for row in 0..inner.height.min(self.pairs.len()) {
+            let pair = &self.pairs[row]
+            let y = inner.y + row
+            buf.set_stringn(inner.x, y, pair.0.as_str(), col_w, self.key_style)
+            let val_x = inner.x + col_w + 2
+            if val_x < inner.right() {
+                buf.set_stringn(val_x, y, pair.1.as_str(), inner.right() - val_x, self.value_style)
+            }
+        }
+    }
+}
+
+KeyValueList : Widget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_ref(area, buf)
+    }
+}
+
+test "status bar, badges, and key-value lists render cleanly" {
+    let area = Rect.new(0, 0, 24, 1)
+    let mut buf = Buffer.empty(area)
+    StatusBar.new().left(Line.raw("BEET")).center(Line.raw("main.ct")).right(Line.raw("UTF-8")).render(area, &mut buf)
+    let row = buf.plain()
+    assert(row.starts_with("BEET"))?
+    assert(row.contains("main.ct"))?
+    assert(row.ends_with("UTF-8"))?
+
+    let mut bbuf = Buffer.empty(Rect.new(0, 0, 6, 1))
+    Badge.success("OK", &Theme.beet()).render(Rect.new(0, 0, 6, 1), &mut bbuf)
+    assert_eq(bbuf.plain().as_str(), " OK   ")?
+
+    let mut kvbuf = Buffer.empty(Rect.new(0, 0, 18, 2))
+    let pairs = List<(String, String)>.from([
+        (String.from("Theme"), String.from("Beet")),
+        (String.from("FPS"), String.from("60")),
+    ])
+    KeyValueList.new(pairs).render(Rect.new(0, 0, 18, 2), &mut kvbuf)
+    assert_eq(kvbuf.plain().as_str(), "Theme  Beet       \nFPS    60         ")?
+}
+
+test "command palette fuzzy filters, remembers recents, and submits actions" {
+    let entries = List<CommandEntry<i32>>.from([
+        CommandEntry.new("Open file", 1, category: "File", shortcut: "Ctrl+O"),
+        CommandEntry.new("Switch theme", 2, category: "View", shortcut: "Ctrl+T"),
+        CommandEntry.new("Quit app", 3, category: "App", shortcut: "Ctrl+Q"),
+    ])
+    let mut state = CommandPaletteState.new(entries)
+    state.open()
+    let area = Rect.new(0, 0, 40, 10)
+    let mut buf = Buffer.empty(area)
+    CommandPalette<i32>.new().theme(Theme.beet()).render_stateful_ref(area, &mut buf, &mut state)
+    assert(buf.plain().contains("Open file"))?
+    let _ = state.handle(&Input.Key(events.Key.new(KeyCode.Char('t'))))
+    let _ = state.handle(&Input.Key(events.Key.new(KeyCode.Char('h'))))
+    assert_eq(state.highlighted(), Option.Some(2))?
+    let (outcome, action) = state.handle(&Input.Key(events.Key.new(KeyCode.Enter)))
+    assert_eq(outcome, Outcome.Submitted)?
+    assert_eq(action, Option.Some(2))?
+    assert(!state.is_open())?
+    // Reopening puts the recently executed command first.
+    state.open()
+    assert_eq(state.highlighted(), Option.Some(2))?
+}

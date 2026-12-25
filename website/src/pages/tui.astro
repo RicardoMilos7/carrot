@@ -3,14 +3,15 @@ import Layout from '../components/Layout.astro';
 import { getCollection } from 'astro:content';
 import { tuiGroups } from '../data/order';
 const docs = await getCollection('docs');
-const title = 'Terminal interfaces';
-const description = 'Build a terminal application in Carrot with the tui package.';
+const title = 'Terminal interfaces (Beet)';
+const description = 'Build a terminal application in Carrot with the beet package.';
 ---
 
 <Layout id="tui" frontmatter={{ title, description }}>
 	<p>
-		Use the <code>tui</code> package to draw a screen, handle input, and test the result in memory. Start with a
-		complete application or pick a task below.
+		Use the <code>beet</code> package to draw a screen, handle input, and test the result in memory. Explore the
+		dedicated <a href={import.meta.env.BASE_URL + 'beet/'}>Beet site</a> and
+		<a href={import.meta.env.BASE_URL + 'beet/docs/'}>Beet documentation</a>, or pick a guide below.
 	</p>
 	{Object.entries(tuiGroups).map(([label, slugs]) => (
 		<section>

@@ -1,9 +1,9 @@
 ---
 title: Terminal buffers
-description: Draw styled text and update changed terminal cells with the tui package.
+description: Draw styled text and update changed terminal cells with the beet package.
 ---
 
-Use the `tui` package's `Buffer` when you need to draw into terminal cells,
+Use the `beet` package's `Buffer` when you need to draw into terminal cells,
 test a widget's output, or control how a frame reaches the terminal.
 Create a buffer with `Buffer.empty(Rect.new(x, y, width, height))`.
 Coordinates are zero-based, and each drawing call uses the screen coordinates
@@ -11,7 +11,7 @@ of the cell where it starts.
 
 `set_string` clips a line to the buffer. Use `set_stringn` to impose a second
 limit in terminal columns. For example, `界` occupies two columns, while
-`e` with a combining acute accent occupies one. Use `tui.width` to measure
+`e` with a combining acute accent occupies one. Use `beet.width` to measure
 the same columns that the buffer uses. To assert what a widget drew, compare
 `buffer.plain()` against the expected rows including spaces.
 
@@ -21,7 +21,7 @@ the attributes they set. Apply a style to an existing region with
 `buffer.set_style(area, style)`.
 
 ```carrot
-use tui.{Buffer, Color, Rect, Style}
+use beet.{Buffer, Color, Rect, Style}
 
 fn main() {
     let area = Rect.new(0, 0, 6, 1)
@@ -43,11 +43,11 @@ viewport first when it extends beyond the new rectangle.
 Run the example in a terminal from a Carrot checkout.
 
 ```sh
-carrot run packages/tui/examples/diff.ct
+carrot run packages/beet/examples/diff.ct
 ```
 
-See the [diff example](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/examples/diff.ct)
-and the [buffer and style reference](https://github.com/RicardoMilos7/carrot/blob/main/packages/tui/BUFFER.md).
+See the [diff example](https://github.com/RicardoMilos7/carrot/blob/main/packages/beet/examples/diff.ct)
+and the [buffer and style reference](https://github.com/RicardoMilos7/carrot/blob/main/packages/beet/BUFFER.md).
 
 ## Combine surfaces
 
@@ -82,7 +82,7 @@ and `assert_scrollback_lines` compare plain rows including trailing spaces.
 Use `assert_cursor_position(Option.None)` to check a hidden cursor.
 
 ```carrot
-use tui.{DiffOption, Position, Rect, Style, Terminal, TestBackend}
+use beet.{DiffOption, Position, Rect, Style, Terminal, TestBackend}
 
 fn main(): Result<()> {
     let mut screen = TestBackend.with_lines(["A...", "idle"], 1)

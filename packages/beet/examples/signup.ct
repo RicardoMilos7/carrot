@@ -1,0 +1,156 @@
+// A form with checks, a slow lookup in a task and a dialog. Without a terminal it prints one frame.
+use std.task.spawn
+use std.time.{Duration, sleep}
+
+use beet.{
+    App,
+    Dialog,
+    DialogState,
+    Event,
+    EventSender,
+    Flow,
+    Form,
+    FormView,
+    Frame,
+    Harness,
+    Input,
+    Outcome,
+    TerminalError,
+    Theme,
+    run_app,
+}
+
+enum Field : Copy, Eq {
+    User,
+    Password,
+    Repeat,
+    Plan,
+    News,
+}
+
+// The answer of the lookup: its ticket and whether the name is taken.
+struct Lookup {
+    ticket: usize,
+    taken: bool,
+}
+
+struct Signup {
+    form: Form<Field>,
+    sender: Option<EventSender<Lookup>>,
+    checked: String,
+    done: bool,
+    dialog: DialogState,
+}
+
+Signup {
+    fn new(): Signup {
+        let form = Form<Field>
+            .new()
+            .text_field(Field.User, "User name")
+            .secret_field(Field.Password, "Password")
+            .secret_field(Field.Repeat, "Repeat it")
+            .choice_field(Field.Plan, "Plan", List.from(["Free", "Team", "Company"]))
+            .toggle_field(Field.News, "Send me news", true)
+            .required(Field.User, "Choose a name")
+            .rule(Field.Password, |form: &Form<Field>, id: Field|: Option<String> {
+                if form.text(id).len() < 8 {
+                    Option.Some(String.from("Use 8 characters or more"))
+                } else {
+                    Option.None
+                }
+            })
+            .rule(Field.Repeat, |form: &Form<Field>, id: Field|: Option<String> {
+                if form.text(id) != form.text(Field.Password) {
+                    Option.Some(String.from("The passwords differ"))
+                } else {
+                    Option.None
+                }
+            })
+        Signup { form, sender: Option.None, checked: String.new(), done: false, dialog: DialogState.new() }
+    }
+
+    // Look the name up when it changed. The form drops answers about older names.
+    fn look_up(&mut self) {
+        let name = self.form.text(Field.User)
+        if name == self.checked || name.is_empty() {
+            return
+        }
+        self.checked = name.clone()
+        let ticket = self.form.begin_check(Field.User) orelse return
+        if let Option.Some(sender) = self.sender.clone() {
+            let _ = spawn(|| {
+                sleep(Duration.from_millis(400))
+                let _ = sender.send(Lookup { ticket, taken: name == "admin" })
+            })
+        }
+    }
+
+    fn input(&mut self, input: Input): Flow {
+        if self.done {
+            let outcome = self.dialog.handle(&input)
+            let closed = outcome == Outcome.Submitted || outcome == Outcome.Cancelled
+            return if closed { Flow.Quit } else { Flow.Draw }
+        }
+        match self.form.handle(&input) {
+            Outcome.Ignored => return Flow.Wait,
+            Outcome.Cancelled => return Flow.Quit,
+            Outcome.Submitted => { self.done = true }
+            _ => {}
+        }
+        if self.form.focused() != Option.Some(Field.User) {
+            self.look_up()
+        }
+        Flow.Draw
+    }
+}
+
+Signup : App {
+    type Message = Lookup
+
+    fn start(&mut self, sender: EventSender<Lookup>) {
+        self.sender = Option.Some(sender)
+    }
+
+    fn update(&mut self, event: Event<Lookup>): Flow {
+        match event {
+            Event.Input(input) => self.input(input),
+            Event.Message(answer) => {
+                let problem = if answer.taken { Option.Some(String.from("This name is taken")) } else { Option.None }
+                if self.form.finish_check(Field.User, answer.ticket, problem) {
+                    Flow.Draw
+                } else {
+                    Flow.Wait
+                }
+            }
+            _ => Flow.Wait,
+        }
+    }
+
+    fn view(&mut self, frame: &mut Frame) {
+        let theme = Theme.dark()
+        let area = frame.area().centered(56, 14)
+        let panel = theme.panel(" Create an account ", focused: true)
+        let inner = panel.inner(area).inner(1, 0)
+        frame.render_widget(panel, area)
+        frame.render_stateful_widget(FormView<Field>.new("Create").theme(theme), inner, &mut self.form)
+        if self.done {
+            let name = self.form.text(Field.User)
+            let all = frame.area()
+            let message = Dialog.message("Welcome", "The account {name} is ready.").theme(theme)
+            frame.render_stateful_widget(message, all, &mut self.dialog)
+        }
+    }
+}
+
+fn main(): Result<()> {
+    let mut app = Signup.new()
+    match run_app(&mut app) {
+        Result.Err(TerminalError.NotTerminal) => {
+            let mut harness = Harness.new(Signup.new(), 60, 16)
+            harness.press("\"ada\" tab \"secret\" tab")
+            println(harness.screen())
+        }
+        result => result?,
+    }
+    Result.Ok(())
+}

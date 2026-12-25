@@ -9,7 +9,7 @@ c {
     fn ioctl(fd: i32, request: usize, ...): i32
 }
 
-struct RawWinSize48: C {
+struct RawWinSize48 : C {
     rows: u16,
     cols: u16,
     pixel_x: u16,
@@ -24,7 +24,7 @@ fn set_pixel_size48(fd: i32, rows: u16, cols: u16, px: u16, py: u16) {
     }
 }
 
-// Driver checks, batch (issue #1446): tui (examples, terminal sessions, operations, panic cleanup).
+// Driver checks, batch (issue #1446): beet (examples, terminal sessions, operations, panic cleanup).
 
 use harness.{
     Checker,
@@ -559,15 +559,15 @@ fn pad30_48(line: str): String {
     out
 }
 
-/// `check_tui`: the tui examples, terminal sessions and fixtures, operations, and panic cleanup (#270, #1373).
-fn check_tui(args: &List<String>): i32 {
+/// `check_beet`: the beet examples, terminal sessions and fixtures, operations, and panic cleanup (#270, #1372, #1373).
+fn check_beet(args: &List<String>): i32 {
     let root = repo_root()
     let carrot = carrot_or_exit48(root.as_str())
     let mut checker = Checker.new()
     let posix = platform_name().as_str() != "windows"
     let console_flag = args.iter().any(|a: &String| a.as_str() == "--console")
     let no_envs = List<String>.new()
-    let package_dir = format("{}/packages/tui", root)
+    let package_dir = format("{}/packages/beet", root)
 
     for flags in [List<String>.new(), List<String>.from(["--release".to_string()])].iter() {
         let mut test_args = List<String>.from(["test".to_string(), package_dir.clone()])
@@ -577,7 +577,7 @@ fn check_tui(args: &List<String>): i32 {
         let tested = run_command(carrot.as_str(), &test_args, root.as_str(), &no_envs, "", 180)
         checker.check(
             tested.code == Option.Some(0),
-            format("`carrot test` of the tui package failed with {}", code48(tested.code)).as_str(),
+            format("`carrot test` of the beet package failed with {}", code48(tested.code)).as_str(),
         )
         echo48(out48(&tested).as_str())
     }
@@ -600,7 +600,7 @@ fn check_tui(args: &List<String>): i32 {
                 }
             }
         }
-        Result.Err(e) => { checker.problems.push(format("could not list the tui examples: {}", e)) }
+        Result.Err(e) => { checker.problems.push(format("could not list the beet examples: {}", e)) }
     }
     example_names.sort()
     for example_name in example_names.iter() {
@@ -646,7 +646,7 @@ fn check_tui(args: &List<String>): i32 {
         let ran = run_command(binary.as_str(), &List<String>.new(), "", &no_envs, "", 15)
         checker.check(ran.code == Option.Some(0), format("{}: exited {}", stem, code48(ran.code)).as_str())
         if stem.as_str() == "dashboard" {
-            let expected_text = read_text(format("{}/tests/tui/dashboard.txt", root).as_str())
+            let expected_text = read_text(format("{}/tests/beet/dashboard.txt", root).as_str())
             let mut expected_lines = text_lines(expected_text.as_str())
             if !expected_lines.is_empty() && expected_lines[expected_lines.len() - 1].len() == 0 {
                 let _ = expected_lines.pop()
@@ -679,17 +679,17 @@ fn check_tui(args: &List<String>): i32 {
     }
     let lock_text = read_text(format("{}/carrot.lock", work_path).as_str())
     checker.check(
-        lock_text.contains("name = \"tui\"") && lock_text.contains("source = \"official\""),
-        format("the lockfile does not pin tui as official:\n{}", lock_text).as_str(),
+        lock_text.contains("name = \"beet\"") && lock_text.contains("source = \"official\""),
+        format("the lockfile does not pin beet as official:\n{}", lock_text).as_str(),
     )
 
-    // Native TUI operations (POSIX only, like the Python check).
+    // Native Beet operations (POSIX only, like the Python check).
     if posix {
         let ops_binary = format("{}/operations", work_path)
         for flags in [List<String>.new(), List<String>.from(["--release".to_string()])].iter() {
             let mut build_args = List<String>.from([
                 "build".to_string(),
-                format("{}/tests/tui/operations.ct", root),
+                format("{}/tests/beet/operations.ct", root),
                 "-o".to_string(),
                 ops_binary.clone(),
             ])
@@ -739,7 +739,7 @@ fn check_tui(args: &List<String>): i32 {
                 err48(&hooked),
             ).as_str(),
         )
-        let client_src: str = embed("programs/tui_client.txt")
+        let client_src: str = embed("programs/beet_client.txt")
         write_text(source.as_str(), client_src)
         let client_binary = format(
             "{}/client{}",
@@ -772,11 +772,11 @@ fn check_tui(args: &List<String>): i32 {
         if !posix && !console_flag {
             println("built clients; see TERMINAL.md for console checks")
         } else {
-            println("tui session cleanup passed")
+            println("beet session cleanup passed")
         }
     }
 
-    println("tui examples, fixtures and official pin passed")
+    println("beet examples, fixtures and official pin passed")
     if !checker.problems.is_empty() {
         for problem in checker.problems.iter() {
             println("  {}", problem)

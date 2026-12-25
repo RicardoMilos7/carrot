@@ -1,0 +1,13 @@
+╭Services──────────────────╮╭Status────────────────╮
+│  api-gateway             ││Region   eu-west-1    │
+│▸ worker-pool             ││Latency  4.2 ms       │
+│  search-index            ││Memory   18 MiB       │
+│                          ││                      │
+│                          ││  HEALTHY             │
+│                          ││                      │
+╰──────────────────────────╯╰──────────────────────╯
+ BEET  deploy                        ↓ Next  q Quit
+---METRICS---
+frames=2
+selected=1
+diff_rows=true

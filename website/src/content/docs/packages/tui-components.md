@@ -12,7 +12,7 @@ application loop at the end of this page.
 Keep the state, give it the input, and draw it.
 
 ```carrot
-use tui.{Buffer, Outcome, Rect, StatefulWidget, TextInput, TextState, key_script}
+use beet.{Buffer, Outcome, Rect, StatefulWidget, TextInput, TextState, key_script}
 
 fn main() {
     let mut name = TextState.line()
@@ -80,7 +80,7 @@ user can drag.
 `Form<T>` holds labeled fields and their checks. It works without a screen, so you can test the rules alone.
 
 ```carrot
-use tui.{Form, FormView, Buffer, Rect, StatefulWidget}
+use beet.{Form, FormView, Buffer, Rect, StatefulWidget}
 
 enum Field : Copy, Eq {
     Name,
@@ -147,7 +147,7 @@ your ticks, and tests can pass any time they like.
 `run_app` opens the terminal, draws, waits for events, and restores the terminal. Implement `App`:
 
 ```carrot
-use tui.{App, Event, Flow, Frame, Harness, Input, KeyCode, Line}
+use beet.{App, Event, Flow, Frame, Harness, Input, KeyCode, Line}
 
 struct Counter {
     count: i32,

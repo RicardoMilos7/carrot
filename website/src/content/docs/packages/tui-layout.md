@@ -14,7 +14,7 @@ The second pane starts at absolute column 7. Draw it last to replace cells
 in the shared column.
 
 ```carrot
-use tui.{Constraint, Layout, LayoutCache, Rect}
+use beet.{Constraint, Layout, LayoutCache, Rect}
 
 fn main() {
     let area = Rect.new(4, 2, 7, 3)

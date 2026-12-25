@@ -3,12 +3,12 @@ title: Terminal widgets
 description: Render rich text, lists, and tables with the tui package.
 ---
 
-The `tui` package renders widgets into a rectangular terminal buffer. Use
+The `beet` package renders widgets into a rectangular terminal buffer. Use
 `Frame.render_widget` when drawing to a terminal. For an example or a test, create a
 `Buffer` directly and inspect its contents with `plain()`.
 
 ```carrot
-use tui.{Block, Buffer, Paragraph, Rect, Widget}
+use beet.{Block, Buffer, Paragraph, Rect, Widget}
 
 fn main() {
     let area = Rect.new(0, 0, 20, 3)

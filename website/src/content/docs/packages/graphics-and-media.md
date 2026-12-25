@@ -54,7 +54,7 @@ For OpenGL, [`glfw`](/api/glfw/index.html) can request an explicit version and
 profile with `create_gl_window`. Query the actual context with `gl_version` and
 use `framebuffer_size` rather than the logical window size for the render target.
 
-For a text interface in a terminal, use [`tui`](/packages/tui/), not the windowing stack.
+For a text interface in a terminal, use [`beet`](/packages/beet/), not the windowing stack.
 
 ## Native libraries and SVG charts
 

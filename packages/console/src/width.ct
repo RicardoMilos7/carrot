@@ -1,7 +1,7 @@
 //! Terminal display width for Unicode text (issue #562; spec/console.md).
 //!
 //! The width tables are Unicode 17.0 character data; the notice is in `packages/console/README.md`. The column rules
-//! match the `tui` package's buffer so text measured here lines up in a terminal.
+//! match the `beet` package's buffer so text measured here lines up in a terminal.
 
 /// The number of terminal columns `text` occupies. Wide and fullwidth characters take two columns, combining marks
 /// and zero-width characters take none, and emoji sequences (joined pictographs, flags, skin tones, keycaps) take

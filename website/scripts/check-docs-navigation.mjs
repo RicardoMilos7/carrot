@@ -31,6 +31,9 @@ const packageContents = /<article\b[^>]*>([\s\S]*?)<\/article>/.exec(packages)?.
 assert.ok(packageContents, 'Packages is missing its article');
 assert.ok(links(packageContents).has(href('radish')), 'The package catalog must link out to the Radish site');
 assert.ok(links(packageContents).has(href('radish/docs')), 'The package catalog must link into the Radish handbook');
+assert.ok(links(packageContents).has(href('beet')), 'The package catalog must link out to the Beet site');
+assert.ok(links(packageContents).has(href('beet/docs')), 'The package catalog must link into the Beet documentation');
 assert.ok(links(page('packages/tui')).has(href('tui')), 'TUI articles must keep their terminal guide navigation');
 assert.ok(page('radish/docs').includes('aria-label="Radish documentation"'), 'Radish must preserve its own docs navigation');
+assert.ok(page('beet/docs').includes('aria-label="Beet documentation"'), 'Beet must preserve its own docs navigation');
 console.log('Docs navigation separates language, official package, terminal UI, and Radish guides.');

@@ -1,0 +1,104 @@
+//@ run
+//> images ok
+//> extras ok
+//> tree ok
+
+use beet.{
+    Badge,
+    BeetLogo,
+    Buffer,
+    ColorLevel,
+    CommandEntry,
+    CommandPalette,
+    CommandPaletteState,
+    ImageCapabilities,
+    ImageProtocol,
+    Input,
+    Key,
+    KeyCode,
+    KeyValueList,
+    Line,
+    Outcome,
+    Picture,
+    PictureFit,
+    PictureState,
+    PictureView,
+    Rect,
+    StatusBar,
+    Theme,
+    Tree,
+    TreeGuides,
+    TreeNode,
+    TreeState,
+}
+
+fn main() {
+    let pic = Picture.from_fn(4, 4, |_x: usize, y: usize|: (u8, u8, u8) {
+        if y < 2 {
+            (255, 0, 0)
+        } else {
+            (0, 255, 0)
+        }
+    })
+    let area = Rect.new(0, 0, 4, 2)
+    let mut buf = Buffer.empty(area)
+    let mut state = PictureState.new(5)
+    let kitty = ImageCapabilities.from_environment("xterm-kitty", "", "1", ColorLevel.TrueColor)
+    PictureView.new(&pic).protocol(ImageProtocol.Auto).capabilities(kitty).render_stateful(area, &mut buf, &mut state)
+    assert(state.placement().unwrap().sequence.contains("_Ga=T"))
+    assert(state.hide().contains("_Ga=d,d=i,i=5"))
+    let mut bbuf = Buffer.empty(Rect.new(0, 0, 2, 1))
+    PictureView
+        .new(&pic)
+        .fit(PictureFit.Stretch)
+        .protocol(ImageProtocol.Braille)
+        .render_stateful(
+            Rect.new(0, 0, 2, 1),
+            &mut bbuf,
+            &mut state,
+        )
+    assert(bbuf.plain().contains("⣿"))
+    println("images ok")
+
+    let mut sbuf = Buffer.empty(Rect.new(0, 0, 24, 1))
+    StatusBar.new().left(Line.raw("BEET")).right(Line.raw("OK")).render(Rect.new(0, 0, 24, 1), &mut sbuf)
+    assert(sbuf.plain().starts_with("BEET"))
+    assert(sbuf.plain().ends_with("OK"))
+
+    let mut lbuf = Buffer.empty(Rect.new(0, 0, 10, 3))
+    BeetLogo.new().render(Rect.new(0, 0, 10, 3), &mut lbuf)
+    assert(lbuf.plain().contains("Beet"))
+
+    let mut bdg = Buffer.empty(Rect.new(0, 0, 6, 1))
+    Badge.success("OK", &Theme.beet()).render(Rect.new(0, 0, 6, 1), &mut bdg)
+    assert_eq(bdg.plain().as_str(), " OK   ")
+
+    let mut kv = Buffer.empty(Rect.new(0, 0, 16, 1))
+    KeyValueList.new(List.from([(String.from("k"), String.from("v"))])).render(Rect.new(0, 0, 16, 1), &mut kv)
+    assert(kv.plain().contains("k  v"))
+
+    let mut pal = CommandPaletteState.new(List.from([
+            CommandEntry.new("Open", 1),
+            CommandEntry.new("Save", 2),
+        ]))
+    pal.open()
+    let mut pbuf = Buffer.empty(Rect.new(0, 0, 30, 8))
+    CommandPalette<i32>.new().theme(Theme.beet()).render_stateful(Rect.new(0, 0, 30, 8), &mut pbuf, &mut pal)
+    assert(pbuf.plain().contains("Open"))
+    let _ = pal.handle(&Input.Key(Key.new(KeyCode.Char('s'))))
+    let (out, act) = pal.handle(&Input.Key(Key.new(KeyCode.Enter)))
+    assert_eq(out, Outcome.Submitted)
+    assert_eq(act, Option.Some(2))
+    println("extras ok")
+
+    let nodes = List.from([
+        TreeNode.branch("root", Line.raw("root"), List.from([TreeNode.leaf("a", Line.raw("a"))])),
+    ])
+    let mut ts = TreeState<str>.new()
+    ts.expand("root")
+    assert_eq(ts.visible_count(nodes.as_slice()), 2)
+    let mut tbuf = Buffer.empty(Rect.new(0, 0, 16, 2))
+    Tree.new(nodes.as_slice()).guide_style(TreeGuides.Ascii).render_stateful(Rect.new(0, 0, 16, 2), &mut tbuf, &mut ts)
+    assert(tbuf.plain().contains("`-"))
+    println("tree ok")
+}
