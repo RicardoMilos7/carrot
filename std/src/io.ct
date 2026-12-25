@@ -385,7 +385,8 @@ priv fn output_error(path: str, code: i32): IoError {
 }
 
 Stdout : Write {
-    /// Appends bytes to the buffer shared with `print` and `println`. A full buffer can fail during the write;
+    /// Appends bytes to the 64 KiB buffer shared with `print` and `println`. Data at least that large is written
+    /// directly, after what is buffered. A full buffer or a direct write can fail during the call;
     /// otherwise `flush` reports a deferred error such as a closed pipe. A Windows console accepts UTF-8;
     /// redirected files and pipes receive the exact bytes on every platform.
     fn write(&mut self, data: [u8]): Result<usize, IoError> {
