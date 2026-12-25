@@ -157,7 +157,22 @@ struct Baseline {
 
 pub(crate) fn run(args: &Args) -> ExitCode {
     if let Some(ref bench_name) = args.bench_target {
-        let pkg_dir = &args.target;
+        let pkg_dir = match &args.scope {
+            crate::workspace::Scope::Members { members, .. } => {
+                let [member] = members.as_slice() else {
+                    let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+                    return crate::cli::usage_error(
+                        "bench",
+                        &format!(
+                            "`--bench` selects one benchmark target: select one package with `-p` (this selects {})",
+                            names.join(", ")
+                        ),
+                    );
+                };
+                &member.dir
+            }
+            crate::workspace::Scope::Standalone => &args.target,
+        };
         let target = match crate::targets::find_by_name(pkg_dir, crate::targets::TargetKind::Bench, bench_name) {
             Ok(t) => t,
             Err(msg) => {

@@ -19,6 +19,7 @@ use slice.{contains, sort}
 
 c {
     priv fn memcpy(dst: CPtr<u8>, src: CPtr<u8>, n: usize): CPtr<u8>
+    priv fn memset(dst: CPtr<u8>, value: i32, n: usize): CPtr<u8>
 }
 
 /// A growable, owned array. `A` is where its buffer comes from (`Global` unless it was made with `new_in`).
@@ -1257,11 +1258,45 @@ fn List<T>.resize(&mut self, new_len: usize, value: T) where T: Clone {
         self.truncate(new_len)
         return
     }
-    self.reserve(new_len - cur)
-    while self.len + 1 < new_len {
-        self.push(value.clone())
+    let add = new_len - cur
+    self.reserve(add)
+    // A primitive's clone is its bytes: fill with `memset` when every byte of `value` matches
+    // (all 1-byte types, plus uniform-byte values like 0 or -1 of wider types), and otherwise with
+    // a plain store loop that has no capacity check per element.
+    if T.kind == TypeKind.Int || T.kind == TypeKind.Float || T.kind == TypeKind.Bool || T.kind == TypeKind.Char {
+        unsafe {
+            let src = (&value as CPtr<T>) as CPtr<u8>
+            let first = __read(src)
+            let mut same = true
+            let mut b: usize = 1
+            while b < T.size() {
+                if __read(src + b) != first {
+                    same = false
+                    break
+                }
+                b = b + 1
+            }
+            if same {
+                let _ = memset((self.ptr + cur) as CPtr<u8>, first as i32, add * T.size())
+            } else {
+                let val_ptr = &value as CPtr<T>
+                let mut i = cur
+                while i < new_len {
+                    __write(self.ptr + i, __read(val_ptr))
+                    i = i + 1
+                }
+            }
+        }
+        self.len = new_len
+        return
     }
-    self.push(value)
+    while self.len + 1 < new_len {
+        let item = value.clone()
+        unsafe { __write(self.ptr + self.len, item) }
+        self.len = self.len + 1
+    }
+    unsafe { __write(self.ptr + self.len, value) }
+    self.len = self.len + 1
 }
 
 // Tests (issues #940, #1145). `carrot_test_driver check_source_tests` runs them; a test's helpers are `priv` so they never
@@ -2153,6 +2188,63 @@ test "list extend resize" {
             "1 2",
             "x y z",
         ]))?
+}
+
+test "list resize fast paths" {
+    // 1-byte primitive (`memset` path): zero and non-zero, extending non-empty buffer.
+    let mut bytes = List<u8>.with_capacity(64)
+    bytes.push(1)
+    bytes.resize(16, 0)
+    assert_eq(bytes.len(), 16)?
+    assert_eq(bytes[0], 1)?
+    assert_eq(bytes[1], 0)?
+    assert_eq(bytes[15], 0)?
+    bytes.resize(32, 0xAB)
+    assert_eq(bytes[15], 0)?
+    assert_eq(bytes[16], 0xAB)?
+    assert_eq(bytes[31], 0xAB)?
+
+    // Bool (1-byte primitive).
+    let mut flags = List<bool>.new()
+    flags.resize(8, true)
+    assert_eq(flags.len(), 8)?
+    assert(flags[0] && flags[7])?
+
+    // Wider integer: uniform bytes (0 and -1 -> `memset`) and non-uniform bytes (store loop).
+    let mut ints = List<i32>.new()
+    ints.resize(10, 0)
+    assert_eq(ints[0], 0)?
+    assert_eq(ints[9], 0)?
+    ints.resize(20, -1)
+    assert_eq(ints[9], 0)?
+    assert_eq(ints[10], -1)?
+    assert_eq(ints[19], -1)?
+    ints.resize(30, 0x12345678)
+    assert_eq(ints[19], -1)?
+    assert_eq(ints[20], 0x12345678)?
+    assert_eq(ints[29], 0x12345678)?
+
+    // Floats and chars.
+    let mut floats = List<f64>.new()
+    floats.resize(4, 0.0)
+    floats.resize(8, 3.5)
+    assert_eq(floats[3], 0.0)?
+    assert_eq(floats[4], 3.5)?
+    assert_eq(floats[7], 3.5)?
+
+    let mut chars = List<char>.new()
+    chars.resize(4, 'a')
+    assert_eq(chars[0], 'a')?
+    assert_eq(chars[3], 'a')?
+
+    // Non-primitive owned elements (clone path).
+    let mut words = List<String>.new()
+    words.push(String.from("first"))
+    words.resize(4, String.from("hi"))
+    assert_eq(words.len(), 4)?
+    assert_eq(words[0], String.from("first"))?
+    assert_eq(words[1], String.from("hi"))?
+    assert_eq(words[3], String.from("hi"))?
 }
 
 // A list is a valid `Map` key and `Set` element, because it has `==` and `Hash` when its elements have them

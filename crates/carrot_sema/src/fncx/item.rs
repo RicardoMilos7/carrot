@@ -338,8 +338,11 @@ fn check_function_pass(
         sema.sources,
         f.name.name.clone(),
     );
-    if sema.built_library == Some(globals.package_of(item.module)) {
-        // Only the tests of a library may call a helper, and the build does not check those.
+    if sema.built_library == Some(globals.package_of(item.module))
+        || matches!(sema.mode, crate::EntryMode::Bench | crate::EntryMode::Fuzz)
+    {
+        // Only the tests of a library (or a benched/fuzzed package, whose test items are stripped) may call a
+        // helper, and the build does not check those.
         cx.assertions = AssertionScope::Helper(None);
     } else if sema.mode == crate::EntryMode::Lint && !sema.test_functions.contains(&index) {
         let entry = &globals.modules[sema.entry];

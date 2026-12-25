@@ -48,16 +48,40 @@ enum ParBackend : Copy {
     Threads(usize),
 }
 
-priv fn grain_size(len: usize, workers: usize): usize {
-    let target = min(workers, CHUNK_MAX / CHUNKS_PER_WORKER) * CHUNKS_PER_WORKER
-    if len == 0 {
-        return CHUNK_MIN
-    }
-    max(CHUNK_MIN, 1 + (len - 1) / target)
+priv fn chunk_bounds(chunking: (usize, usize)): (usize, usize) {
+    let raw_min = chunking.0
+    let raw_max = chunking.1
+    let eff_min = if raw_min > 0 { raw_min } else if raw_max > 0 { 1 } else { CHUNK_MIN }
+    let eff_max = if raw_max > 0 { max(raw_max, eff_min) } else { usize.MAX }
+    (eff_min, eff_max)
 }
 
-priv fn should_split(len: usize, grain: usize): bool {
-    len > grain && len >= 2 * CHUNK_MIN
+priv fn grain_size(len: usize, workers: usize, chunking: (usize, usize) = (0, 0)): usize {
+    let bounds = chunk_bounds(chunking)
+    let eff_min = bounds.0
+    let eff_max = bounds.1
+    let target = min(workers, CHUNK_MAX / CHUNKS_PER_WORKER) * CHUNKS_PER_WORKER
+    if len == 0 {
+        return eff_min
+    }
+    min(eff_max, max(eff_min, 1 + (len - 1) / target))
+}
+
+priv fn should_split(len: usize, grain: usize, eff_min: usize = CHUNK_MIN): bool {
+    len > grain && len >= 2 * eff_min
+}
+
+priv fn producer_batch_size(chunking: (usize, usize)): usize {
+    let raw_min = chunking.0
+    let raw_max = chunking.1
+    let mut batch = CHUNK_MIN
+    if raw_max > 0 && raw_max < batch {
+        batch = raw_max
+    }
+    if raw_min > batch {
+        batch = raw_min
+    }
+    batch
 }
 
 priv fn ordered_parts<Out>(mut_parts: List<(usize, Out)>): List<Out> {
@@ -74,6 +98,7 @@ priv fn split_chunks<Out: Send, F: Fn(usize, usize): Out + Sync>(
     lo: usize,
     hi: usize,
     grain: usize,
+    eff_min: usize,
     f: &F,
     cutoff: &AtomicUsize,
     slots: &Mutex<List<(usize, Out)>>,
@@ -82,15 +107,15 @@ priv fn split_chunks<Out: Send, F: Fn(usize, usize): Out + Sync>(
         return
     }
     let len = hi - lo
-    if !should_split(len, grain) {
+    if !should_split(len, grain, eff_min) {
         let out = f(lo, hi)
         slots.lock(|parts| { parts.push((lo, out)) })
         return
     }
     let mid = lo + len / 2
     task.scope(|scope| {
-        scope.spawn(|| { split_chunks(mid, hi, grain, &*f, &*cutoff, &*slots) })
-        split_chunks(lo, mid, grain, &*f, &*cutoff, &*slots)
+        scope.spawn(|| { split_chunks(mid, hi, grain, eff_min, &*f, &*cutoff, &*slots) })
+        split_chunks(lo, mid, grain, eff_min, &*f, &*cutoff, &*slots)
     })
 }
 
@@ -99,33 +124,36 @@ priv fn chunks<Out: Send, F: Fn(usize, usize): Out + Sync>(
     len: usize,
     f: &F,
     backend: ParBackend = ParBackend.Tasks,
+    chunking: (usize, usize) = (0, 0),
 ): List<Out> {
     not_in_const()
     let cutoff = AtomicUsize.new(len)
-    chunks_until(len, &*f, backend, &cutoff)
+    chunks_until(len, &*f, backend, chunking, &cutoff)
 }
 
 priv fn chunks_until<Out: Send, F: Fn(usize, usize): Out + Sync>(
     len: usize,
     f: &F,
     backend: ParBackend,
+    chunking: (usize, usize),
     cutoff: &AtomicUsize,
 ): List<Out> {
     let parts = match backend {
         ParBackend.Tasks => {
             let workers = task.workers()
-            let grain = grain_size(len, workers)
-            if workers == 1 || !should_split(len, grain) {
+            let eff_min = chunk_bounds(chunking).0
+            let grain = grain_size(len, workers, chunking)
+            if workers == 1 || !should_split(len, grain, eff_min) {
                 let mut out = List<Out>.new()
                 out.push(f(0, len))
                 return out
             }
             let slots = Mutex.new(List<(usize, Out)>.new())
-            split_chunks(0, len, grain, &*f, &*cutoff, &slots)
+            split_chunks(0, len, grain, eff_min, &*f, &*cutoff, &slots)
             slots.into_inner()
         }
         ParBackend.Threads(workers) => {
-            let grain = grain_size(len, workers)
+            let grain = grain_size(len, workers, chunking)
             let count: usize = if len == 0 { 0 } else { 1 + (len - 1) / grain }
             let ticket = AtomicUsize.new(0)
             let slots = Mutex.new(List<(usize, Out)>.new())
@@ -200,6 +228,7 @@ priv fn scoped_workers<F: Fn() + Sync>(backend: ParBackend, workers: usize, f: &
 priv fn indexed_parts<A: Send, Init: Fn(): A + Sync, Visit: Fn(usize, &mut A): bool + Sync>(
     len: usize,
     backend: ParBackend,
+    chunking: (usize, usize),
     init: &Init,
     visit: &Visit,
 ): List<A> {
@@ -222,6 +251,7 @@ priv fn indexed_parts<A: Send, Init: Fn(): A + Sync, Visit: Fn(usize, &mut A): b
             }
         ),
         backend,
+        chunking,
         &cutoff,
     )
 }
@@ -250,12 +280,17 @@ interface ParallelIterator<T> requires Sync {
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, T): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A>
 
     fn __par_backend(&self): ParBackend {
         ParBackend.Tasks
+    }
+
+    fn __par_chunking(&self): (usize, usize) {
+        (0, 0)
     }
 
     /// Runs this pipeline on at most `workers` scoped OS threads. Use this for blocking work.
@@ -268,6 +303,36 @@ interface ParallelIterator<T> requires Sync {
             panic("parallel.on_threads: at least one worker is needed")
         }
         ParThreads { inner: self, workers: workers }
+    }
+
+    /// Sets the minimum number of items per chunk when splitting this pipeline.
+    ///
+    /// By default a pipeline keeps at least 32 items per chunk (so fewer than 64 items run on one task).
+    /// Pass a smaller value such as `1` when each item is expensive.
+    ///
+    /// ```
+    /// assert_eq(par_range(0, 12).with_min_len(1).count(), 12)
+    /// ```
+    fn with_min_len(self, min_len: usize): ParChunked<Self, T> {
+        if min_len == 0 {
+            panic("parallel.with_min_len: chunk length must be at least 1")
+        }
+        ParChunked { inner: self, min_len: min_len, max_len: 0 }
+    }
+
+    /// Sets the maximum number of items per chunk when splitting this pipeline.
+    ///
+    /// Overrides the default 32-item floor when smaller, so `with_max_len(1)` splits down to single items.
+    /// If both `with_min_len` and `with_max_len` are set, `min_len` takes precedence.
+    ///
+    /// ```
+    /// assert_eq(par_range(0, 12).with_max_len(1).count(), 12)
+    /// ```
+    fn with_max_len(self, max_len: usize): ParChunked<Self, T> {
+        if max_len == 0 {
+            panic("parallel.with_max_len: chunk length must be at least 1")
+        }
+        ParChunked { inner: self, min_len: 0, max_len: max_len }
     }
 
     /// Applies a function that explicitly returns a success or error to each item.
@@ -334,6 +399,7 @@ interface ParallelIterator<T> requires Sync {
     fn for_each<F: Fn(T) + Send + Sync>(&self, f: F) {
         let _ = self.__par_parts(
             self.__par_backend(),
+            self.__par_chunking(),
             &(|| ()),
             &(
                 |_: &mut (), item| {
@@ -352,6 +418,7 @@ interface ParallelIterator<T> requires Sync {
     fn count(&self): usize {
         let parts = self.__par_parts(
             self.__par_backend(),
+            self.__par_chunking(),
             &(|| 0 as usize),
             &(
                 |n: &mut usize, _| {
@@ -381,6 +448,7 @@ interface ParallelIterator<T> requires Sync {
     ): A {
         let parts = self.__par_parts(
             self.__par_backend(),
+            self.__par_chunking(),
             &(|| Option.Some(init.clone())),
             &(
                 |acc: &mut Option<A>, item| {
@@ -407,6 +475,7 @@ interface ParallelIterator<T> requires Sync {
         let found = AtomicBool.new(false)
         let _ = self.__par_parts(
             self.__par_backend(),
+            self.__par_chunking(),
             &(|| ()),
             &(
                 |_: &mut (), item| {
@@ -434,6 +503,7 @@ interface ParallelIterator<T> requires Sync {
         let failed = AtomicBool.new(false)
         let _ = self.__par_parts(
             self.__par_backend(),
+            self.__par_chunking(),
             &(|| ()),
             &(
                 |_: &mut (), item| {
@@ -460,6 +530,7 @@ interface ParallelIterator<T> requires Sync {
     fn try_for_each<E: Send, F: Fn(T): Result<(), E> + Send + Sync>(&self, f: F): Result<(), E> {
         let parts = self.__par_parts(
             self.__par_backend(),
+            self.__par_chunking(),
             &(|| Option<E>.None),
             &(
                 |err: &mut Option<E>, item| {
@@ -498,6 +569,7 @@ interface ParallelValues<T: Send> requires ParallelIterator<T> {
     fn reduce<I: Fn(): T + Send + Sync, F: Fn(T, T): T + Send + Sync>(&self, identity: I, op: F): T {
         let parts = self.__par_parts(
             self.__par_backend(),
+            self.__par_chunking(),
             &(|| Option.Some(identity())),
             &(
                 |acc: &mut Option<T>, item| {
@@ -522,6 +594,7 @@ interface ParallelValues<T: Send> requires ParallelIterator<T> {
     fn find<F: Fn(&T): bool + Send + Sync>(&self, f: F): Option<T> {
         let parts = self.__par_parts(
             self.__par_backend(),
+            self.__par_chunking(),
             &(|| Option<T>.None),
             &(
                 |found: &mut Option<T>, item| {
@@ -582,6 +655,7 @@ interface ParallelValues<T: Send> requires ParallelIterator<T> {
     fn __best<F: Fn(&T, &T): bool + Send + Sync>(&self, better: F): Option<T> {
         let parts = self.__par_parts(
             self.__par_backend(),
+            self.__par_chunking(),
             &(|| Option<T>.None),
             &(
                 |best: &mut Option<T>, item| {
@@ -609,6 +683,7 @@ interface ParallelValues<T: Send> requires ParallelIterator<T> {
     fn collect(&self): List<T> {
         let parts = self.__par_parts(
             self.__par_backend(),
+            self.__par_chunking(),
             &(|| List<T>.new()),
             &(
                 |items: &mut List<T>, item| {
@@ -644,6 +719,7 @@ interface ParallelValues<T: Send> requires ParallelIterator<T> {
     fn collect_into<C: ParallelCollection<T> + Send>(&self): C {
         let parts = self.__par_parts(
             self.__par_backend(),
+            self.__par_chunking(),
             &(|| C.__par_empty()),
             &(
                 |part: &mut C, item| {
@@ -685,6 +761,7 @@ priv fn keep_best<T, F: Fn(&T, &T): bool>(best: &mut Option<T>, item: T, better:
 fn try_collect<U: Send, E: Send, I: ParallelValues<Result<U, E>>>(pipeline: &I): Result<List<U>, E> {
     let parts = pipeline.__par_parts(
         pipeline.__par_backend(),
+        pipeline.__par_chunking(),
         &(|| (List<U>.new(), Option<E>.None)),
         &(
             |part: &mut (List<U>, Option<E>), item| {
@@ -768,6 +845,7 @@ interface IndexedParallelIterator<T> requires ParallelIterator<T> {
         skip: usize,
         limit: usize,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A>
@@ -822,14 +900,19 @@ where
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, U): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
-        self.inner.__par_parts(backend, &*init, &(|acc: &mut A, item| step(acc, self.f(item))))
+        self.inner.__par_parts(backend, chunking, &*init, &(|acc: &mut A, item| step(acc, self.f(item))))
     }
 
     fn __par_backend(&self): ParBackend {
         self.inner.__par_backend()
+    }
+
+    fn __par_chunking(&self): (usize, usize) {
+        self.inner.__par_chunking()
     }
 }
 
@@ -869,11 +952,13 @@ where
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, T): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
         self.inner.__par_parts(
             backend,
+            chunking,
             &*init,
             &(
                 |acc: &mut A, item| {
@@ -889,6 +974,10 @@ where
 
     fn __par_backend(&self): ParBackend {
         self.inner.__par_backend()
+    }
+
+    fn __par_chunking(&self): (usize, usize) {
+        self.inner.__par_chunking()
     }
 }
 
@@ -910,11 +999,13 @@ where
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, U): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
         self.inner.__par_parts(
             backend,
+            chunking,
             &*init,
             &(
                 |acc: &mut A, item| {
@@ -929,6 +1020,10 @@ where
 
     fn __par_backend(&self): ParBackend {
         self.inner.__par_backend()
+    }
+
+    fn __par_chunking(&self): (usize, usize) {
+        self.inner.__par_chunking()
     }
 }
 
@@ -951,11 +1046,13 @@ where
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, U): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
         self.inner.__par_parts(
             backend,
+            chunking,
             &*init,
             &(
                 |acc: &mut A, item| {
@@ -972,6 +1069,10 @@ where
 
     fn __par_backend(&self): ParBackend {
         self.inner.__par_backend()
+    }
+
+    fn __par_chunking(&self): (usize, usize) {
+        self.inner.__par_chunking()
     }
 }
 
@@ -996,6 +1097,7 @@ ParEnumerate<I, T> : ParallelIterator<(usize, T)> where I: IndexedParallelIterat
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, (usize, T)): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
@@ -1003,6 +1105,7 @@ ParEnumerate<I, T> : ParallelIterator<(usize, T)> where I: IndexedParallelIterat
             0,
             usize.MAX,
             backend,
+            chunking,
             &*init,
             &(|acc: &mut A, i, item| { step(acc, (i, item)) }),
         )
@@ -1010,6 +1113,10 @@ ParEnumerate<I, T> : ParallelIterator<(usize, T)> where I: IndexedParallelIterat
 
     fn __par_backend(&self): ParBackend {
         self.inner.__par_backend()
+    }
+
+    fn __par_chunking(&self): (usize, usize) {
+        self.inner.__par_chunking()
     }
 }
 
@@ -1068,15 +1175,27 @@ ParWindow<I, T> : ParallelIterator<T> where I: IndexedParallelIterator<T> {
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, T): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
         let limit = if self.limited { self.limit } else { usize.MAX }
-        self.inner.__par_indexed_parts(self.skip, limit, backend, &*init, &(|acc: &mut A, _, item| step(acc, item)))
+        self.inner.__par_indexed_parts(
+            self.skip,
+            limit,
+            backend,
+            chunking,
+            &*init,
+            &(|acc: &mut A, _, item| step(acc, item)),
+        )
     }
 
     fn __par_backend(&self): ParBackend {
         self.inner.__par_backend()
+    }
+
+    fn __par_chunking(&self): (usize, usize) {
+        self.inner.__par_chunking()
     }
 }
 
@@ -1094,14 +1213,19 @@ ParThreads<I, T> : ParallelIterator<T> where I: ParallelIterator<T> {
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, T): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
-        self.inner.__par_parts(backend, &*init, &*step)
+        self.inner.__par_parts(backend, chunking, &*init, &*step)
     }
 
     fn __par_backend(&self): ParBackend {
         ParBackend.Threads(self.workers)
+    }
+
+    fn __par_chunking(&self): (usize, usize) {
+        self.inner.__par_chunking()
     }
 }
 
@@ -1111,14 +1235,69 @@ ParThreads<I, T> : IndexedParallelIterator<T> where I: IndexedParallelIterator<T
         skip: usize,
         limit: usize,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
-        self.inner.__par_indexed_parts(skip, limit, backend, &*init, &*step)
+        self.inner.__par_indexed_parts(skip, limit, backend, chunking, &*init, &*step)
     }
 }
 
 ParThreads<I, T> : ParallelValues<T>
+where
+    I: ParallelValues<T>,
+    T: Send,
+{}
+
+/// A pipeline with explicit chunk-size bounds set by `with_min_len` or `with_max_len`.
+///
+/// ```
+/// assert_eq(par_range(0, 8).with_max_len(1).count(), 8)
+/// ```
+struct ParChunked<I, T> {
+    priv inner: I,
+    priv min_len: usize,
+    priv max_len: usize,
+}
+
+ParChunked<I, T> : ParallelIterator<T> where I: ParallelIterator<T> {
+    fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, T): bool + Sync>(
+        &self,
+        backend: ParBackend,
+        chunking: (usize, usize),
+        init: &Init,
+        step: &Step,
+    ): List<A> {
+        self.inner.__par_parts(backend, chunking, &*init, &*step)
+    }
+
+    fn __par_backend(&self): ParBackend {
+        self.inner.__par_backend()
+    }
+
+    fn __par_chunking(&self): (usize, usize) {
+        let base = self.inner.__par_chunking()
+        let min_len = if self.min_len > 0 { self.min_len } else { base.0 }
+        let max_len = if self.max_len > 0 { self.max_len } else { base.1 }
+        (min_len, max_len)
+    }
+}
+
+ParChunked<I, T> : IndexedParallelIterator<T> where I: IndexedParallelIterator<T> {
+    fn __par_indexed_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, usize, T): bool + Sync>(
+        &self,
+        skip: usize,
+        limit: usize,
+        backend: ParBackend,
+        chunking: (usize, usize),
+        init: &Init,
+        step: &Step,
+    ): List<A> {
+        self.inner.__par_indexed_parts(skip, limit, backend, chunking, &*init, &*step)
+    }
+}
+
+ParChunked<I, T> : ParallelValues<T>
 where
     I: ParallelValues<T>,
     T: Send,
@@ -1220,6 +1399,7 @@ where
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, T): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
@@ -1227,6 +1407,7 @@ where
         if self.active.swap(true) {
             panic("par_producer: overlapping consumers")
         }
+        let batch_size = producer_batch_size(chunking)
         let workers = match backend {
             ParBackend.Tasks => min(task.workers(), CHUNK_MAX),
             ParBackend.Threads(count) => count,
@@ -1242,7 +1423,7 @@ where
                             if state.done {
                                 return Option.None
                             }
-                            let batch = state.producer.next_batch(CHUNK_MIN)
+                            let batch = state.producer.next_batch(batch_size)
                             if batch.is_empty() {
                                 state.done = true
                                 return Option.None
@@ -1297,10 +1478,11 @@ ParSlice<[T]> : ParallelIterator<&T> where T: Sync {
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, &T): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
-        self.__par_indexed_parts(0, usize.MAX, backend, &*init, &(|acc: &mut A, _, item| step(acc, item)))
+        self.__par_indexed_parts(0, usize.MAX, backend, chunking, &*init, &(|acc: &mut A, _, item| step(acc, item)))
     }
 }
 
@@ -1310,12 +1492,14 @@ ParSlice<[T]> : IndexedParallelIterator<&T> where T: Sync {
         skip: usize,
         limit: usize,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
         indexed_parts(
             window_len(self.xs.len(), skip, limit),
             backend,
+            chunking,
             &*init,
             &(|i, acc: &mut A| { step(acc, i, &self.xs[skip + i]) }),
         )
@@ -1386,10 +1570,11 @@ ParList<T> : ParallelIterator<T> where T: Send {
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, T): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
-        self.__par_indexed_parts(0, usize.MAX, backend, &*init, &(|acc: &mut A, _, item| step(acc, item)))
+        self.__par_indexed_parts(0, usize.MAX, backend, chunking, &*init, &(|acc: &mut A, _, item| step(acc, item)))
     }
 }
 
@@ -1399,6 +1584,7 @@ ParList<T> : IndexedParallelIterator<T> where T: Send {
         skip: usize,
         limit: usize,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
@@ -1408,6 +1594,7 @@ ParList<T> : IndexedParallelIterator<T> where T: Send {
         let parts = indexed_parts(
             window_len(self.len, skip, limit),
             backend,
+            chunking,
             &*init,
             &(
                 |i, acc: &mut A| {
@@ -1458,6 +1645,7 @@ where
         skip: usize,
         limit: usize,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
@@ -1465,6 +1653,7 @@ where
             skip,
             limit,
             backend,
+            chunking,
             &*init,
             &(|acc: &mut A, i, item| { step(acc, i, self.f(item)) }),
         )
@@ -1499,6 +1688,7 @@ struct ParSliceMut<V> {
     priv xs: V,
     priv addr: usize,
     priv backend: ParBackend,
+    priv chunking: (usize, usize),
     priv active: AtomicBool,
 }
 
@@ -1514,7 +1704,53 @@ ParSliceMut<[T]> where T: Send {
         if workers == 0 {
             panic("parallel.on_threads: at least one worker is needed")
         }
-        ParSliceMut { xs: self.xs, addr: self.addr, backend: ParBackend.Threads(workers), active: self.active }
+        ParSliceMut {
+            xs: self.xs,
+            addr: self.addr,
+            backend: ParBackend.Threads(workers),
+            chunking: self.chunking,
+            active: self.active,
+        }
+    }
+
+    /// Sets the minimum number of items per chunk when splitting this mutable pipeline.
+    ///
+    /// ```
+    /// let mut xs = [1, 2, 3, 4].to_list()
+    /// xs.par_iter_mut().with_min_len(1).for_each(|x| *x = *x + 1)
+    /// assert_eq(xs, [2, 3, 4, 5].to_list())
+    /// ```
+    fn with_min_len(self, min_len: usize): ParSliceMut<[T]> {
+        if min_len == 0 {
+            panic("parallel.with_min_len: chunk length must be at least 1")
+        }
+        ParSliceMut {
+            xs: self.xs,
+            addr: self.addr,
+            backend: self.backend,
+            chunking: (min_len, self.chunking.1),
+            active: self.active,
+        }
+    }
+
+    /// Sets the maximum number of items per chunk when splitting this mutable pipeline.
+    ///
+    /// ```
+    /// let mut xs = [1, 2, 3, 4].to_list()
+    /// xs.par_iter_mut().with_max_len(1).for_each(|x| *x = *x * 3)
+    /// assert_eq(xs, [3, 6, 9, 12].to_list())
+    /// ```
+    fn with_max_len(self, max_len: usize): ParSliceMut<[T]> {
+        if max_len == 0 {
+            panic("parallel.with_max_len: chunk length must be at least 1")
+        }
+        ParSliceMut {
+            xs: self.xs,
+            addr: self.addr,
+            backend: self.backend,
+            chunking: (self.chunking.0, max_len),
+            active: self.active,
+        }
     }
 
     /// Calls `f` on every item, in no particular order.
@@ -1559,6 +1795,7 @@ ParSliceMut<[T]> where T: Send {
                 }
             ),
             self.backend,
+            self.chunking,
         )
         self.active.store(false)
     }
@@ -1578,7 +1815,7 @@ fn [T].par_iter_mut(&mut self): ParSliceMut<[T]> {
     if self.len() > 0 {
         addr = unsafe { (&self[0]) as CPtr<T> as usize }
     }
-    ParSliceMut { xs: *self, addr: addr, backend: ParBackend.Tasks, active: AtomicBool.new(false) }
+    ParSliceMut { xs: *self, addr: addr, backend: ParBackend.Tasks, chunking: (0, 0), active: AtomicBool.new(false) }
 }
 
 /// A pipeline over the items of a list, by exclusive reference.
@@ -1609,10 +1846,11 @@ ParRange : ParallelIterator<i64> {
     fn __par_parts<A: Send, Init: Fn(): A + Sync, Step: Fn(&mut A, i64): bool + Sync>(
         &self,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
-        self.__par_indexed_parts(0, usize.MAX, backend, &*init, &(|acc: &mut A, _, item| step(acc, item)))
+        self.__par_indexed_parts(0, usize.MAX, backend, chunking, &*init, &(|acc: &mut A, _, item| step(acc, item)))
     }
 }
 
@@ -1622,12 +1860,14 @@ ParRange : IndexedParallelIterator<i64> {
         skip: usize,
         limit: usize,
         backend: ParBackend,
+        chunking: (usize, usize),
         init: &Init,
         step: &Step,
     ): List<A> {
         indexed_parts(
             window_len(self.len, skip, limit),
             backend,
+            chunking,
             &*init,
             &(|i, acc: &mut A| { step(acc, i, self.start + (skip + i) as i64) }),
         )
@@ -1831,6 +2071,50 @@ test "adaptive chunking" {
         sum2 = sum2 + n
     }
     assert_eq(sum2, 2000)?
+}
+
+// Explicit chunk-size bounds (issue #2093, spec/parallel.md, PR4): `with_max_len` and `with_min_len` let small
+// pipelines split below the default 64-item threshold and cap or floor leaf sizes.
+
+test "custom chunk bounds" {
+    // Default keeps 12 items in one chunk; with_max_len(1) splits into 12 single-item chunks.
+    let single = chunks(12, &(|lo, hi| hi - lo), ParBackend.Tasks, (0, 1))
+    assert_eq(single.len(), 12)?
+    for n in single.into_iter() {
+        assert_eq(n, 1)?
+    }
+
+    // with_max_len(4) caps every chunk at 4 items even on a small pipeline.
+    let capped = chunks(12, &(|lo, hi| hi - lo), ParBackend.Tasks, (0, 4))
+    assert(capped.len() >= 3)?
+    let mut capped_sum: usize = 0
+    for n in capped.into_iter() {
+        assert(n <= 4)?
+        capped_sum = capped_sum + n
+    }
+    assert_eq(capped_sum, 12)?
+
+    // with_min_len(4) keeps at least 4 items per leaf; with_min_len(10).with_max_len(4) lets min_len win.
+    let floored = chunks(16, &(|lo, hi| hi - lo), ParBackend.Tasks, (4, 0))
+    for n in floored.into_iter() {
+        assert(n >= 4)?
+    }
+    let precedence = chunks(16, &(|lo, hi| hi - lo), ParBackend.Tasks, (10, 4))
+    assert_eq(precedence.len(), 1)?
+    assert_eq(precedence[0], 16)?
+
+    // Pipeline adapters and par_iter_mut accept with_min_len / with_max_len in any order with on_threads.
+    let mut xs = [1, 2, 3, 4, 5, 6, 7, 8].to_list()
+    xs.par_iter_mut().with_max_len(1).for_each(|x| *x = *x * 2)
+    assert_eq(xs, [2, 4, 6, 8, 10, 12, 14, 16].to_list())?
+
+    let doubled: List<i64> = par_range(0, 10).with_max_len(1).map(|x| x * 2).collect()
+    assert_eq(doubled.len(), 10)?
+    assert_eq(doubled[9], 18)?
+
+    let threaded: List<i64> = par_range(0, 8).with_min_len(1).with_max_len(2).on_threads(2).collect()
+    assert_eq(threaded.len(), 8)?
+    assert_eq(threaded[7], 7)?
 }
 
 // `par_into_iter` on empty, full, and partially-consumed lists of owned strings: no leaks and source order is

@@ -213,3 +213,109 @@ fn config_file_and_env_precedence_for_target_dir_and_registry() {
     assert_ok(&search_out, "search via config registry");
     assert!(String::from_utf8_lossy(&search_out.stdout).contains("mathlib"));
 }
+
+#[test]
+fn bench_accepts_test_only_helper_with_assert_eq_try() {
+    // Issue #2094: a test-only helper using `assert_eq(...)?` must compile under `carrot bench` too.
+    let tmp = TempDir::new("bench-test-helper");
+    let pkg = &tmp.path;
+    write(&pkg.join("carrot.toml"), "[package]\nname = \"helperpkg\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    write(
+        &pkg.join("src/lib.ct"),
+        "fn double(x: i32): i32 {\n    x * 2\n}\n\npriv fn check_double(x: i32, want: i32): Result<()> {\n    assert_eq(double(x), want)?\n    Result.Ok(())\n}\n\ntest \"double\" {\n    check_double(2, 4)?\n}\n\nbench \"double\" {\n    let _ = double(3)\n}\n",
+    );
+
+    let test_out = carrot().args(["test", &pkg.display().to_string()]).output().expect("carrot test");
+    assert_ok(&test_out, "carrot test");
+
+    let bench_out = carrot().args(["bench", &pkg.display().to_string(), "--list"]).output().expect("carrot bench");
+    assert_ok(&bench_out, "carrot bench --list");
+    assert!(String::from_utf8_lossy(&bench_out.stdout).contains("double"));
+}
+
+#[test]
+fn auxiliary_targets_see_package_dependencies_and_dev_dependencies() {
+    // Issue #2095: examples/, tests/, and benches/ see the package's `[dependencies]` and `[dev-dependencies]`.
+    let tmp = TempDir::new("aux-deps");
+    let dep = tmp.path.join("dep");
+    let devdep = tmp.path.join("devdep");
+    let pkg = tmp.path.join("br");
+
+    write(&dep.join("carrot.toml"), "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    write(&dep.join("src/lib.ct"), "fn one(): i32 {\n    1\n}\n");
+
+    write(&devdep.join("carrot.toml"), "[package]\nname = \"devdep\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    write(&devdep.join("src/lib.ct"), "fn ten(): i32 {\n    10\n}\n");
+
+    write(
+        &pkg.join("carrot.toml"),
+        "[package]\nname = \"br\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n\n[dev-dependencies]\ndevdep = { path = \"../devdep\" }\n",
+    );
+    write(&pkg.join("src/lib.ct"), "fn two(): i32 {\n    2\n}\n");
+    write(
+        &pkg.join("examples/sum.ct"),
+        "use br\nuse dep\nuse devdep\n\nfn main() {\n    println(\"{br.two() + dep.one() + devdep.ten()}\")\n}\n",
+    );
+    write(
+        &pkg.join("tests/one.ct"),
+        "use br\nuse dep\nuse devdep\n\ntest \"sums\" {\n    assert_eq(br.two() + dep.one() + devdep.ten(), 13)?\n}\n",
+    );
+    write(
+        &pkg.join("benches/one.ct"),
+        "use br\nuse dep\nuse devdep\n\nbench \"sums\" {\n    let _ = br.two() + dep.one() + devdep.ten()\n}\n",
+    );
+
+    let ex_out = carrot().args(["run", &pkg.display().to_string(), "--example", "sum"]).output().expect("run example");
+    assert_ok(&ex_out, "carrot run --example sum");
+    assert_eq!(String::from_utf8_lossy(&ex_out.stdout).trim(), "13");
+
+    let test_out =
+        carrot().args(["test", &pkg.display().to_string(), "--test", "one"]).output().expect("test --test one");
+    assert_ok(&test_out, "carrot test --test one");
+    assert!(String::from_utf8_lossy(&test_out.stdout).contains("1 passed"));
+
+    let bench_out = carrot()
+        .args(["bench", &pkg.display().to_string(), "--bench", "one", "--list"])
+        .output()
+        .expect("bench --bench one --list");
+    assert_ok(&bench_out, "carrot bench --bench one --list");
+    assert!(String::from_utf8_lossy(&bench_out.stdout).contains("sums"));
+}
+
+#[test]
+fn workspace_member_run_example_and_bench_and_test_targets() {
+    // Issue #2097: in a workspace, `run --example`, `bench -p <member> --bench`, and `test -p <member> --test`
+    // must locate the selected member's targets.
+    let tmp = TempDir::new("ws-aux-targets");
+    let ws = &tmp.path;
+    let a = ws.join("a");
+
+    write(&ws.join("carrot.toml"), "[workspace]\nmembers = [\"a\"]\n");
+    write(&a.join("carrot.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    write(&a.join("src/lib.ct"), "fn one(): i32 {\n    1\n}\n");
+    write(&a.join("examples/e.ct"), "use a\n\nfn main() {\n    println(\"{a.one()}\")\n}\n");
+    write(&a.join("benches/b.ct"), "use a\n\nbench \"b1\" {\n    let _ = a.one()\n}\n");
+    write(&a.join("tests/t.ct"), "use a\n\ntest \"t1\" {\n    assert_eq(a.one(), 1)?\n}\n");
+
+    let run_path = carrot().args(["run", "a", "--example", "e"]).current_dir(ws).output().expect("run a --example e");
+    assert_ok(&run_path, "carrot run a --example e");
+    assert_eq!(String::from_utf8_lossy(&run_path.stdout).trim(), "1");
+
+    let run_p =
+        carrot().args(["run", "-p", "a", "--example", "e"]).current_dir(ws).output().expect("run -p a --example e");
+    assert_ok(&run_p, "carrot run -p a --example e");
+    assert_eq!(String::from_utf8_lossy(&run_p.stdout).trim(), "1");
+
+    let bench_p = carrot()
+        .args(["bench", "-p", "a", "--bench", "b", "--list"])
+        .current_dir(ws)
+        .output()
+        .expect("bench -p a --bench b");
+    assert_ok(&bench_p, "carrot bench -p a --bench b --list");
+    assert!(String::from_utf8_lossy(&bench_p.stdout).contains("b1"));
+
+    let test_p =
+        carrot().args(["test", "-p", "a", "--test", "t"]).current_dir(ws).output().expect("test -p a --test t");
+    assert_ok(&test_p, "carrot test -p a --test t");
+    assert!(String::from_utf8_lossy(&test_p.stdout).contains("1 passed"));
+}

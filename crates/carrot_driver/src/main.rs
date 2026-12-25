@@ -1672,7 +1672,7 @@ fn run(args: &Args, options: &CompileOptions) -> ExitCode {
                 ),
             );
         };
-        if !member.dir.join("src").join("main.ct").is_file() {
+        if args.example.is_none() && args.bin_target.is_none() && !member.dir.join("src").join("main.ct").is_file() {
             eprintln!("error: `{}` has no src/main.ct to run", member.name);
             return ExitCode::from(1);
         }
