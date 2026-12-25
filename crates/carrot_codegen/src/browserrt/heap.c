@@ -210,6 +210,15 @@ Size strlen(const char *text) {
     return i;
 }
 
+void *calloc(Size count, Size size) {
+    U64 total = (U64)count * (U64)size;
+    if (total > (U64)HEAP_LIMIT) return (void *)0;
+    Size bytes = (Size)total;
+    void *ptr = malloc(bytes);
+    if (ptr != (void *)0 && bytes != 0) memset(ptr, 0, bytes);
+    return ptr;
+}
+
 void *realloc(void *ptr, Size bytes) {
     if (ptr == (void *)0) return malloc(bytes);
     Block *b = owned_header(ptr);
