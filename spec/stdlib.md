@@ -909,6 +909,7 @@ error enum DecodeError : Copy, Clone, Eq, Debug {
 fn str.to_utf8(self): List<u8>             fn String.to_utf8(self): List<u8>
 fn from_utf8(data: [u8]): Result<String, DecodeError>
 fn to_utf16(text: str): List<u16>              fn from_utf16(units: [u16]): Option<String>   // None: unpaired surrogate
+fn from_utf16_lossy(units: [u16]): String      // U+FFFD for each unpaired surrogate (issue #2075)
 
 fn hex_encode(data: [u8]): String              fn hex_encode_upper(data: [u8]): String
 fn hex_encode_to(data: [u8], out: &mut String) fn hex_encode_upper_to(data: [u8], out: &mut String)
@@ -1614,13 +1615,15 @@ struct Path: Clone, Eq {
     fn exists(self): bool                   // the only function that asks the operating system
 }
 Path: Display    Path: Debug                // `Path("a/b")`
+fn path.absolute(path: str): Result<Path, IoError>   // lexical; the path need not exist
 ```
 
 **Platform split.** There is one module. A `Path` carries the rules that read its text, so `Path.unix` and
 `Path.windows` work on every system and the tests exercise both; `Path.new` chooses the host's. Unix rules: `/` is the
 only separator and a path is absolute when it starts with one. Windows rules: `/` and `\` both separate; a drive
 (`C:`) is a prefix; a path is absolute only with a drive and a separator (`C:\x`) or as a share (`\\server\share`), so
-`\x` and `C:x` are relative; `join` writes `\`. Nothing but `exists` touches the file system, and none of this
+`\x` and `C:x` are relative; `join` writes `\`. Nothing but `exists` touches the file system (`path.absolute` asks for the
+working directory), and none of this
 resolves symbolic links.
 
 - `join`: an absolute `other` (on Windows also one with a drive) replaces the path; on Windows a rooted `other` such as
@@ -1638,6 +1641,12 @@ resolves symbolic links.
   rules; only a Windows drive letter ignores case. It allocates nothing.
 - `exists` is true when the system can see the path (the C library's `access`, or `_waccess` on Windows, with no mode bits). It is impure, so a
   compile-time evaluation that reaches it fails with E0224. Directory listing, metadata, and walking are the next section.
+
+- `path.absolute` puts the working directory in front of a relative path and follows no link (issue #2075), where
+  `fs.canonicalize` needs the path to exist. On Windows it is `GetFullPathNameW`: `/` becomes `\`, `.` and `..` are
+  resolved in the text, and a path that starts with `\\?\` stays as it is. On the other systems repeated separators and `.` go
+  away, while `..` and a separator at the end stay, since the name before `..` may be a link. An empty path or one with a NUL is
+  `IoErrorKind.InvalidInput`.
 
 **Cost (issue #1020).** Every operation reads the text's bytes in place: separators, the drive colon, and dots are
 ASCII, so no character is decoded and no `List<char>` is built. A method that returns a value allocates only that
@@ -1758,6 +1767,12 @@ in the error. `remove_dir_all` on a path that is not a directory has kind `NotAD
   and the result is the open file's final path (`GetFinalPathNameByHandleW`) without its `\\?\` prefix: `C:\dir`
   for a drive, `\\server\share\dir` for a share (issue #1289). So a link's target is the canonical path on every
   system, and `metadata(canonicalize(p)?)` describes what `p` points to, while `metadata(p)` describes `p` itself.
+- On Windows a path may be longer than the 260 units of `MAX_PATH` (issue #2074). Every function of `std.fs`, a file
+  handle, and `Path.exists` hand a path of 248 units or more to the system in its `\\?\` form (`\\?\UNC\` for a share),
+  made absolute by `GetFullPathNameW` first, because that form takes neither `/`, `.`, `..`, nor a relative path. 248 is
+  the limit of `CreateDirectoryW`. A shorter path is passed as it is, and so are one that starts with `\\?\` already and
+  a device path (`\\.\`). A long relative path counts with the working directory in front of it. Neither a returned path nor
+  an error has a prefix the caller did not write. No manifest or registry setting is needed. Tests: `m24_stdlib/fs_long_paths`.
 - `walk` returns every file and directory under `root`, recursively, as a path relative to `root` with the system's
   separator, sorted, without `root` itself. A symbolic link is listed but not followed. A directory that cannot be
   read makes the whole walk fail.
@@ -2404,6 +2419,7 @@ error enum IoError {
     Write { path: String, kind: IoErrorKind, os_code: Option<i32> }     "cannot write {path}: {kind}"
     Run { command: String, kind: IoErrorKind, os_code: Option<i32> }    "cannot run {command}: {kind}"
     Net { op: String, addr: String, kind: IoErrorKind, os_code: Option<i32> } "cannot {op} {addr}: {kind}"
+    Os { message: String, kind: IoErrorKind, os_code: Option<i32> }     "{message}"
     UnexpectedEof            "unexpected end of input"
     WriteZero                "the writer accepted no bytes"
     InvalidData              "the bytes are not valid text"
@@ -2414,6 +2430,8 @@ IoError {
     fn kind(self): IoErrorKind
     fn os_code(self): Option<i32>
 }
+fn io.last_os_error(): IoError        // IoError.Os, from GetLastError or errno
+fn io.os_message(code: i32): String   // the system's text for a code (errors.md, ERR10)
 
 error enum ParseIntError {
     Invalid  "invalid integer"
@@ -2728,7 +2746,10 @@ ChildStdout {
 ChildStderr { ... the same two readers ... }
 
 struct ExitStatus { fn code(self): Option<i32>   fn signal(self): Option<i32>   fn success(self): bool }
-struct Output { status: ExitStatus   stdout: String   stderr: String }
+struct Output {
+    status: ExitStatus   stdout: String   stderr: String
+    fn stdout_bytes(self): [u8]            fn stderr_bytes(self): [u8]
+}
 ```
 
 - **Starting.** `Command.new` names the program; `arg` and `args` add arguments, in order. `spawn` starts the child
@@ -2742,6 +2763,10 @@ struct Output { status: ExitStatus   stdout: String   stderr: String }
   `ChildStdin`/`ChildStdout`/`ChildStderr`), or `Stdio.Null` (the system's null device). `output` pipes standard
   output and standard error and gives the child a null standard input. `stdin`, `stdout`, and `stderr` on
   a `Child` hand out the piped handle once and return `Option.None` afterwards.
+- **Text and bytes (issue #2076).** A child may write any bytes, and many Windows console programs write the OEM code
+  page. `Output.stdout` and `stderr`, and what `ChildStdout` and `ChildStderr` read as text, are always valid UTF-8: each
+  maximal invalid sequence is U+FFFD, as in `String.from_utf8_lossy`. `stdout_bytes` and `stderr_bytes` are what the child
+  wrote; a second copy is kept only when it was not valid UTF-8. Tests: `m24_stdlib/process_output_not_utf8`.
 - **Environment.** The child inherits the parent's environment unless `env_clear` empties it. `env` sets an entry,
   replacing an earlier value for the name, and `env_remove` removes one. Windows compares names without regard to
   case; Unix compares them exactly. The entry is written `key=value`, and an embedded NUL in the program, an
@@ -2927,6 +2952,8 @@ whatever the parameter convention that produced the pointer. `c fn(...): R` is a
 `CString` owns its buffer, has `Drop`, and `clone` deep-copies the NUL-terminated buffer.
 `WideCString` is its UTF-16 counterpart for the Windows functions whose names end in `W`: `from(text: str)` converts and
 adds a NUL, `as_ptr(self): CPtr<u16>` is the address, and `len(self)` counts the code units without the NUL.
+`WideCString.from_path(path: str)` is `from` for a path: one too long for `MAX_PATH` becomes the `\\?\` form that
+`std.fs` uses (issue #2074), so a program's own Windows calls take the paths `std.fs` does.
 
 **`CStr` is an alias, not a view type (issue #83).** `CStr` is a `std` type alias for `CPtr<CChar>`: one type
 under two names, with no length, no origin, and no conversion rules of its own. A `CPtr<T>` is a plain

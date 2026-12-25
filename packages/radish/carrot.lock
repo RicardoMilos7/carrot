@@ -62,7 +62,7 @@ dependencies = ["window_handles"]
 name = "graphics"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:6ff8845da1e955c848f4374ab280a30c049e55295bf5af5082642dd47846fbf1"
+checksum = "sha256:a482bdfb49eda05bf7ce5468b072acfbfe44126ee8c5445575b8314d42223045"
 dependencies = ["images", "math", "xml"]
 
 [[package]]

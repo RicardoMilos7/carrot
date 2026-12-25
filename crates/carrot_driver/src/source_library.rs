@@ -79,6 +79,7 @@ pub(crate) fn build(
         debug: options.debug || options.profile.debug,
         jobs: options.jobs,
         units: env_codegen_units(),
+        forced_units: env_codegen_units().is_some(),
         ..Default::default()
     };
     if opts.can_link_library_code(&program)

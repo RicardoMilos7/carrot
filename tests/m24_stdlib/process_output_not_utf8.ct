@@ -1,0 +1,45 @@
+//@ run
+//> output true true
+//> bytes [97, 241, 98]
+//> stderr "" 0
+//> reader true
+//> line true
+
+// A child can write any bytes. The `String`s of `Output` and of the piped readers hold valid UTF-8, with U+FFFD for each
+// byte that is not, and `stdout_bytes` gives what the child wrote (issue #2076).
+
+use std.fs
+use std.process.Command
+use std.target.{Os, os}
+
+fn show(): Command {
+    let mut c = Command.new(if os == Os.Windows { "cmd" } else { "cat" })
+    if os == Os.Windows {
+        c.arg("/c")
+        c.arg("type")
+    }
+    c.arg("x.bin")
+    c
+}
+
+fn main() {
+    let bytes: [u8; 3] = [97, 241, 98]
+    fs.write("x.bin", bytes[0..3]).unwrap()
+
+    let out = show().output().unwrap()
+    println("output {out.stdout == "a\u{FFFD}b"} {String.from_utf8(out.stdout.to_utf8()).is_ok()}")
+    println("bytes {out.stdout_bytes().to_list():?}")
+    println("stderr {out.stderr:?} {out.stderr_bytes().len()}")
+
+    let mut all = show()
+    all.stdout(Stdio.Piped)
+    let mut child = all.spawn().unwrap()
+    println("reader {child.stdout().unwrap().read_to_string().unwrap() == "a\u{FFFD}b"}")
+    let _ = child.wait().unwrap()
+
+    let mut line = show()
+    line.stdout(Stdio.Piped)
+    let mut child = line.spawn().unwrap()
+    println("line {child.stdout().unwrap().read_line().unwrap() == Option.Some("a\u{FFFD}b".to_string())}")
+    let _ = child.wait().unwrap()
+}

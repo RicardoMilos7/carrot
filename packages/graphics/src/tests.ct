@@ -907,3 +907,46 @@ test "an icon with a currentColor stroke is drawn, black unless asked otherwise"
     assert_eq(render_svg_with_size(icon, 24, 24, color: theme)?.get_pixel(12, 12).unwrap(), theme)?
     assert_eq(render_svg_standalone_with_size(icon, 24, 24, color: theme)?.get_pixel(12, 12).unwrap(), theme)?
 }
+
+test "a partly covered pixel lies between the shape and what was there" {
+    let dark = Rgba.rgb(17, 24, 39)
+    let gold = Rgba.rgb(234, 179, 8)
+    let mut c = Canvas.new(24, 24)?
+    c.fill(&Path.rect(0.0, 0.0, 24.0, 24.0), &Paint.solid(dark))
+    c.fill(&Path.rounded_rect(2.0, 2.0, 20.0, 20.0, 6.0, 6.0), &Paint.solid(gold))
+    let mut mixed = 0
+    for y in 0..24 as u32 {
+        for x in 0..24 as u32 {
+            let p = c.pixel(x, y).unwrap()
+            assert(p.r >= dark.r && p.r <= gold.r && p.g >= dark.g && p.g <= gold.g)?
+            assert(p.b >= gold.b && p.b <= dark.b && p.a == 255)?
+            if p != dark && p != gold {
+                mixed = mixed + 1
+            }
+        }
+    }
+    assert(mixed > 8)?
+}
+
+// Half of pixel (0, 0) is covered.
+test "coverage mixes the blended color with the destination in every mode" {
+    let blue = Rgba.rgb(0, 0, 200)
+    let half = |mode: BlendMode, under: Rgba|: Rgba {
+        let mut c = Canvas.new(1, 1).unwrap()
+        c.clear(under)
+        c.fill_with(&Path.rect(0.0, 0.0, 0.5, 1.0), &Paint.rgb(200, 100, 0), FillRule.NonZero, mode)
+        c.pixel(0, 0).unwrap()
+    }
+    let mixed = Rgba.rgb(100, 50, 100)
+    assert_eq(half(BlendMode.SourceOver, blue), mixed)?
+    assert_eq(half(BlendMode.Copy, blue), mixed)?
+    assert_eq(half(BlendMode.SourceIn, blue), mixed)?
+    assert_eq(half(BlendMode.SourceAtop, blue), mixed)?
+    // The source covers an opaque pixel with nothing, or with the destination itself.
+    assert_eq(half(BlendMode.SourceOut, blue), Rgba.new(0, 0, 200, 128))?
+    assert_eq(half(BlendMode.Clear, blue), Rgba.new(0, 0, 200, 128))?
+    assert_eq(half(BlendMode.DestinationIn, blue), blue)?
+    assert_eq(half(BlendMode.DestinationAtop, blue), blue)?
+    // On a transparent canvas an edge has the shape's own color.
+    assert_eq(half(BlendMode.SourceOver, Rgba.transparent()), Rgba.new(200, 100, 0, 128))?
+}

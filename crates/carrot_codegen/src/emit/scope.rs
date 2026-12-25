@@ -22,7 +22,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     if *mode == tir::BindMode::View && is_lvalue(init) {
                         self.slots[local.0] = self.place_ptr(init)?;
                     } else {
-                        let v = self.expr_mode(init, Mode::Move)?;
+                        let v = match &init.kind {
+                            tir::ExprKind::Closure { closure, captures } if self.stays_local(*local, *closure) => {
+                                self.closure_value(*closure, captures, true)?
+                            }
+                            _ => self.expr_mode(init, Mode::Move)?,
+                        };
                         if let (Some(slot), Some(v)) = (self.slots[local.0], v) {
                             self.builder.build_store(slot, v).map_err(llvm_err)?;
                         }

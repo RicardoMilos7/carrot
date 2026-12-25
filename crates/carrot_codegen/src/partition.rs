@@ -41,6 +41,13 @@ const TENTH_INSTRUCTIONS_PER_EXPRESSION: usize = 25;
 /// A function of at most this many expressions owned by another unit is compiled into an optimized unit that calls
 /// it, for the inliner: about the 40 instructions of `split.rs`'s `IMPORT_INSTRUCTIONS`.
 const IMPORT_EXPRESSIONS: usize = 16;
+/// The same limit for a leaf that a loop calls, directly or through others: a function that itself calls nothing but
+/// small functions, so the call is a large part of its cost. A larger limit, or one that also takes functions that
+/// call more, made a release build of the test driver a third slower and gave a kernel's helpers nothing.
+const HOT_IMPORT_EXPRESSIONS: usize = 100;
+/// How many calls deep a loop makes functions hot. A kernel is a loop over a function that calls a helper that calls
+/// another; following every call would mark most of a program that has a main loop.
+const HOT_CALL_DEPTH: usize = 3;
 /// LLVM's passes recurse over the IR; a unit's thread gets the stack the compiler thread has.
 const UNIT_STACK: usize = 256 << 20;
 
@@ -55,7 +62,7 @@ pub(crate) struct Plan {
     /// The unit that defines each function of the program, by index: `None` for one no unit defines (nothing
     /// reaches it, or a library's archive has it).
     pub(crate) owner: Vec<Option<usize>>,
-    /// The functions small enough to copy into an optimized unit that calls them.
+    /// The functions small enough to copy into an optimized unit that calls them; a hot one may be larger.
     pub(crate) small: Vec<bool>,
     /// The functions with a name of the build's own: a library's function the program compiles itself, which the
     /// one-module build gives internal linkage (`spec/ctlib.md`, CL14).
@@ -126,6 +133,68 @@ fn expressions(body: &tir::Block, limit: usize) -> usize {
     let mut count = Count(0, limit);
     count.block(body);
     count.0
+}
+
+/// The functions `body` calls directly: the ones inside a loop, and the others. A closure's body is not part of it.
+fn calls(body: &tir::Block) -> (Vec<usize>, Vec<usize>) {
+    use tir::ExprKind as K;
+    use tir::visit::{Visit, walk_expr};
+    #[derive(Default)]
+    struct Calls {
+        loops: usize,
+        looped: Vec<usize>,
+        once: Vec<usize>,
+    }
+    impl Visit for Calls {
+        fn expr(&mut self, e: &tir::Expr) {
+            let repeats = matches!(
+                e.kind,
+                K::While(..)
+                    | K::Loop(_)
+                    | K::ForRange { .. }
+                    | K::ForRangeValue { .. }
+                    | K::ForArray { .. }
+                    | K::ForSlice { .. }
+                    | K::ForMap { .. }
+            );
+            if let K::Call(f, ..) = &e.kind {
+                if self.loops > 0 { &mut self.looped } else { &mut self.once }.push(f.0);
+            }
+            self.loops += usize::from(repeats);
+            walk_expr(self, e);
+            self.loops -= usize::from(repeats);
+        }
+    }
+    let mut calls = Calls::default();
+    calls.block(body);
+    (calls.looped, calls.once)
+}
+
+/// The leaves that run once per iteration of a loop in `defined`, or in a closure `reach` reaches: of the functions a
+/// loop calls, and the ones those call, `HOT_CALL_DEPTH` calls deep, those that call only `small` functions.
+fn hot_leaves(program: &Program, defined: &[usize], reach: &Reach, small: &[bool]) -> Vec<usize> {
+    let mut hot = vec![false; program.functions.len()];
+    let mut all: Vec<Vec<usize>> = vec![Vec::new(); hot.len()];
+    let mut next = Vec::new();
+    for &i in defined {
+        let (looped, mut once) = calls(&program.functions[i].body);
+        next.extend_from_slice(&looped);
+        once.extend(looped);
+        all[i] = once;
+    }
+    for (c, clos) in program.closures.iter().enumerate() {
+        if reach.closures[c] {
+            next.extend(calls(&clos.func.body).0);
+        }
+    }
+    for _ in 0..HOT_CALL_DEPTH {
+        for i in std::mem::take(&mut next) {
+            if !std::mem::replace(&mut hot[i], true) {
+                next.extend_from_slice(&all[i]);
+            }
+        }
+    }
+    defined.iter().copied().filter(|&i| hot[i] && all[i].iter().all(|&f| small[f])).collect()
 }
 
 /// A diagnostic path that cannot successfully return. Allow preparation (e.g. formatting a
@@ -244,6 +313,7 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     let reach = selection.reachable();
     let count = program.functions.len();
     let mut small = vec![false; count];
+    let mut warm = vec![false; count];
     let mut local = vec![false; count];
     let mut defined = Vec::new();
     let mut size = 0;
@@ -259,6 +329,7 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
         let exprs = expressions(&f.body, usize::MAX);
         size += exprs;
         small[i] = exprs <= IMPORT_EXPRESSIONS;
+        warm[i] = exprs <= HOT_IMPORT_EXPRESSIONS;
         local[i] = !f.exported
             && match opts.library_code {
                 LibraryCode::Link => program.precompiled.as_ref().is_some_and(|p| p.owner(i).is_some()),
@@ -282,6 +353,12 @@ pub(crate) fn plan(program: &Program, sources: &SourceMap, module: &str, opts: &
     };
     if units < 2 {
         return None;
+    }
+    // An archive's units keep the narrow rule: the program that links it imports again.
+    if !archive && matches!(opts.opt_level, crate::OptLevel::O2 | crate::OptLevel::O3) {
+        for i in hot_leaves(program, &defined, &reach, &small) {
+            small[i] |= warm[i];
+        }
     }
     let mut plan = Plan {
         units,
@@ -800,6 +877,16 @@ mod tests {
         let (mut reversed, rev_levels) = owners_by_tier(&rev_names, &rev_cold, 8, crate::OptLevel::O3);
         reversed.reverse();
         assert_eq!((map, levels), (reversed, rev_levels));
+    }
+
+    #[test]
+    fn a_call_in_a_loop_is_told_from_a_call_that_runs_once() {
+        let call = |f: usize| expr(ExprKind::Call(tir::FuncId(f), vec![], vec![]));
+        let mut body = block(expr(ExprKind::While(Box::new(call(1)), block(call(2)))));
+        body.stmts.push(tir::Stmt::Expr(call(3)));
+        assert_eq!(calls(&body), (vec![1, 2], vec![3]));
+        let nested = block(expr(ExprKind::Loop(block(expr(ExprKind::Loop(block(call(4))))))));
+        assert_eq!(calls(&nested), (vec![4], vec![]));
     }
 
     #[test]

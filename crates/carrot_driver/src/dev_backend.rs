@@ -48,7 +48,11 @@ fn development_target(path: &std::path::Path) -> bool {
 
 #[cfg(feature = "cranelift")]
 fn needs_native_build(loaded: &crate::package::Workspace) -> bool {
-    loaded.packages.iter().any(|p| !p.link_libs.is_empty() || !p.rust.crates.is_empty() || crate::build::has_script(p))
+    crate::windows_exe::applies(loaded)
+        || loaded
+            .packages
+            .iter()
+            .any(|p| !p.link_libs.is_empty() || !p.rust.crates.is_empty() || crate::build::has_script(p))
 }
 
 /// Whether the caller may try default AOT selection. Keep the scripts and their existing cache on LLVM;
@@ -421,7 +425,7 @@ fn execute(args: &Args, options: &CompileOptions) -> Result<ExitCode, ExitCode> 
     if needs_native_build(&opened.loaded) {
         return Err(cli::usage_error(
             &args.command,
-            "this backend cannot link build scripts, native libraries or Rust interop",
+            "this backend cannot link build scripts, native libraries, Rust interop, or a Windows program's resources",
         ));
     }
     let crate::FrontEnd { sources, mut program, diags, loaded, files, parsed, script_inputs, rust_libs, .. } =

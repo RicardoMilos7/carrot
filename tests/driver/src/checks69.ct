@@ -30,7 +30,7 @@ struct Work69 {
 }
 
 fn report69(out: &ProcOut): String {
-    let text = format("exit {:?}\n{}\n{}", out.code, out.stdout, out.stderr)
+    let text = format("exit {:?}, signal {:?}\n{}\n{}", out.code, out.signal, out.stdout, out.stderr)
     elapsed_masked61(strip_cr(text.as_str()).as_str())
 }
 
@@ -52,10 +52,22 @@ fn first_difference69(libraries: str, source: str): String {
 fn run_job69(carrot: str, root: str, job: &Job69): Option<String> {
     let none = List<String>.new()
     let source = run_command(carrot, &job.args, root, &from_source69(), "", 1800)
+    if source.timed_out {
+        return Option.Some(format("{} from source exceeded the 1800-second command deadline", job.label))
+    }
+    if !source.spawn_error.is_empty() {
+        return Option.Some(format("{} from source could not complete: {}", job.label, source.spawn_error))
+    }
     if !job.exact && succeeded(&source) {
         return Option.None
     }
     let libraries = run_command(carrot, &job.args, root, &none, "", 1800)
+    if libraries.timed_out {
+        return Option.Some(format("{} with libraries exceeded the 1800-second command deadline", job.label))
+    }
+    if !libraries.spawn_error.is_empty() {
+        return Option.Some(format("{} with libraries could not complete: {}", job.label, libraries.spawn_error))
+    }
     let (with, without) = (report69(&libraries), report69(&source))
     if !job.exact && succeeded(&libraries) {
         // The first line says only that the tests failed; the end says which.
@@ -169,6 +181,17 @@ fn check_ctlib(_args: &List<String>): i32 {
                 // is enough beside the package's own tests.
                 let runs = if name.as_str() == "turnip" {
                     ["test --lib".to_string(), "test --doc --shard 1/16".to_string()].to_list()
+                } else if name.as_str() == "radish" {
+                    // Radish's source-only build and hundreds of doc examples can exceed the
+                    // per-command deadline on a busy runner. The round-robin shards cover
+                    // the complete ordinary selection (library, integration and doc tests).
+                    // Bound each subprocess's parallelism because the driver already runs
+                    // several package checks in parallel.
+                    let mut shards = List<String>.new()
+                    for part in 1..=4 {
+                        shards.push(format("test --shard {}/4 -j2", part))
+                    }
+                    shards
                 } else {
                     ["test".to_string()].to_list()
                 }

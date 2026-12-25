@@ -169,8 +169,10 @@ of them and their number, with small costs so that a debug build stays fast.
 `blake3_keyed(key, data)` the MAC, and `blake3_derive_key(context, material, out_len)` a derived key. The incremental
 `Blake3` (`new`, `keyed`, `derive_key`, `update`, `finish`, `finish_xof`) gives the same results however the input is
 split. `finish` does not consume or change the hasher: it can be read, updated, and read again. Any output length works,
-0 included. A key that is not 32 bytes long is `InvalidKeyLength`. The code is portable and runs on one thread; it uses
-no SIMD instructions. Witnessed by the tests of `packages/crypto/src/blake3.ct`, whose vectors come from the reference
+0 included. A key that is not 32 bytes long is `InvalidKeyLength`. The code runs on one
+thread. Input longer than a few chunks is hashed four chunks at a time, and so are their parents, with the `simd`
+package's `Simd<u32, 4>` (`spec/simd.md`), which every target has; it needs no CPU detection and gives the digest of the
+one-chunk code. Witnessed by the tests of `packages/crypto/src/blake3.ct`, whose vectors come from the reference
 implementation.
 
 ## Tests
@@ -179,6 +181,6 @@ implementation.
 | --- | --- |
 | CR1-CR14 | `tests/crypto/` (about 500 known-answer vectors and the error scenarios), run by `carrot_test_driver check_crypto` through `tests/crypto/runner`; CI runs the check |
 | CR15-CR19 | the `test` items of `blake2b.ct`, `argon2.ct`, `scrypt.ct`, `password.ct`, and `password_vectors.ct` |
-| CR20 | the `test` items of `blake3.ct`: hash, MAC, derived key, and extended output at 23 lengths around the block, chunk, and subtree edges, split updates, and key lengths |
+| CR20 | the `test` items of `blake3.ct`: hash, MAC, derived key, and extended output at 23 lengths around the block, chunk, and subtree edges, split updates, groups of chunks against single chunks for 1 to 70 chunks, and key lengths |
 | CR2-CR11 | the `test` items of `packages/crypto/src/`, run by `carrot_test_driver check_source_tests` |
 | provenance | `carrot_test_driver regen_crypto`: published vectors asserted against OpenSSL before any fixture is written |

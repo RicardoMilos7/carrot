@@ -193,6 +193,8 @@ fn main(): Outcome {
 ## I/O error kinds
 
 `std.io.IoError.kind()` classifies operating-system failures, and `os_code()` preserves the original code.
+`std.io.last_os_error()` makes an `IoError` of the last failed C call, and
+`std.io.os_message(code)` gives the system's text for a code.
 On Windows, socket access denied (`WSAEACCES`, code 10013) is `IoErrorKind.PermissionDenied`. This can occur
 when binding a socket to a port reserved by the system, even when that port is free for another protocol.
 

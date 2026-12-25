@@ -7,9 +7,70 @@
 use super::{Codegen, GenResult, Mode, llvm_err, undef};
 use carrot_tir::{self as tir, CaptureMode, FnKind, LocalKind, Ty};
 use inkwell::AddressSpace;
+use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::module::Linkage;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, StructType};
 use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, StructValue};
+use std::collections::{HashMap, HashSet};
+
+/// The locals of `body` bound to a closure expression by a `let`, with the closure, and then used only as the callee of an `Fn` or
+/// `FnMut` call, there or in a closure that borrows them. Any other mention (an argument, a return, an owning capture,
+/// a borrow, an assignment) could keep the value.
+fn called_only(closures: &[tir::Closure], body: &tir::Block) -> HashMap<tir::LocalId, usize> {
+    use tir::ExprKind as K;
+    use tir::visit::{Visit, walk_block, walk_expr};
+    struct Uses<'p> {
+        closures: &'p [tir::Closure],
+        bound: HashMap<tir::LocalId, usize>,
+        kept: HashSet<tir::LocalId>,
+    }
+    impl Visit for Uses<'_> {
+        fn block(&mut self, b: &tir::Block) {
+            for s in &b.stmts {
+                if let tir::Stmt::Let(tir::Pat::Binding(local, _), init, None) = s
+                    && let K::Closure { closure, .. } = &init.kind
+                {
+                    self.bound.insert(*local, *closure);
+                }
+            }
+            walk_block(self, b);
+        }
+        fn expr(&mut self, e: &tir::Expr) {
+            match &e.kind {
+                K::Local(local) => {
+                    self.kept.insert(*local);
+                }
+                K::Closure { closure, captures } => {
+                    let closure = &self.closures[*closure];
+                    // A borrowed closure outlives the one that borrows it, so it is enough that the body only calls it.
+                    let calls = captures.iter().any(|c| !c.mode.owns() && matches!(c.ty, Ty::Fn { .. }));
+                    let inner = calls.then(|| uses_of(self.closures, &closure.func.body).kept);
+                    for (outer, local) in captures.iter().zip(closure.captures.iter().map(|c| c.local)) {
+                        let only_called =
+                            !outer.mode.owns() && inner.as_ref().is_some_and(|kept| !kept.contains(&local));
+                        if !only_called {
+                            self.kept.insert(outer.local);
+                        }
+                    }
+                }
+                K::ClosureCall { callee, args, kind }
+                    if *kind != FnKind::FnOnce && matches!(callee.kind, K::Local(_)) =>
+                {
+                    args.iter().for_each(|a| self.expr(a));
+                }
+                _ => walk_expr(self, e),
+            }
+        }
+    }
+    fn uses_of<'p>(closures: &'p [tir::Closure], body: &tir::Block) -> Uses<'p> {
+        let mut uses = Uses { closures, bound: HashMap::new(), kept: HashSet::new() };
+        uses.block(body);
+        uses
+    }
+    let mut uses = uses_of(closures, body);
+    uses.bound.retain(|local, _| !uses.kept.contains(local));
+    uses.bound
+}
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
     /// The capture record's LLVM type: a pointer for each borrowed capture, the value itself for each moved one.
@@ -106,7 +167,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             self.builder.unset_current_debug_location();
         }
         self.function = Some(value);
+        self.closure_index = Some(index);
         self.locals = &clos.func.locals;
+        self.body = Some(&clos.func.body);
+        self.local_closures = None;
         self.ret = &clos.func.ret;
         self.return_cleanup.clear();
         self.return_slot = None;
@@ -219,20 +283,55 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(())
     }
 
-    /// Builds a closure value: allocates its capture record, fills it, and pairs it with the body and its
-    /// destructor.
+    /// Whether the closure `index`, bound to `local`, can keep its capture record in the function's frame: the
+    /// function only calls it, so no copy of the value outlives the frame, and no call or capture takes the record.
+    pub(super) fn stays_local(&mut self, local: tir::LocalId, index: usize) -> bool {
+        let program = self.program;
+        let clos = &program.closures[index];
+        if clos.kind == FnKind::FnOnce || clos.captures.iter().any(|c| c.mode.owns() && self.needs_drop(&c.ty)) {
+            return false;
+        }
+        let Some(body) = self.body else { return false };
+        self.local_closures.get_or_insert_with(|| called_only(&program.closures, body)).contains_key(&local)
+    }
+
+    /// The destructor of a capture record in a function's frame: there is nothing to drop and nothing to free.
+    fn frame_record_drop(&mut self) -> GenResult<FunctionValue<'ctx>> {
+        const NAME: &str = "carrot.closure.keep";
+        if let Some(f) = self.module.get_function(NAME) {
+            return Ok(f);
+        }
+        let ptr = self.cx.ptr_type(AddressSpace::default());
+        let f =
+            self.module.add_function(NAME, self.cx.void_type().fn_type(&[ptr.into()], false), Some(Linkage::Internal));
+        let builder = self.cx.create_builder();
+        builder.position_at_end(self.cx.append_basic_block(f, "entry"));
+        builder.build_return(None).map_err(llvm_err)?;
+        Ok(f)
+    }
+
+    /// Builds a closure value: makes its capture record, fills it, and pairs it with the body and its destructor.
+    /// The record is allocated, or, with `in_frame` ([`Codegen::stays_local`]), a slot of the function's frame.
+    /// The optimizer then sees the captures and the called body, and inlines it like any other local function.
     pub(super) fn closure_value(
         &mut self,
         index: usize,
         captures: &[tir::Capture],
-        span: carrot_diag::Span,
+        in_frame: bool,
     ) -> GenResult<Option<BasicValueEnum<'ctx>>> {
         let program = self.program;
         let clos = &program.closures[index];
         let env_ty = self.closure_env_ty(clos);
         let size = self.target_data.get_abi_size(&env_ty).max(1);
         let size = self.usize_ty.const_int(size, false);
-        let env = self.global_alloc(size, None)?;
+        let env = if in_frame {
+            // Its callers are all in this function, so its body is worth more of the inliner's budget.
+            let hint = self.cx.create_enum_attribute(Attribute::get_named_enum_kind_id("inlinehint"), 0);
+            self.closure_funcs[index].add_attribute(AttributeLoc::Function, hint);
+            self.alloca(env_ty.into(), "closure.record")?
+        } else {
+            self.global_alloc(size, None)?
+        };
         let ptr_ty = self.cx.ptr_type(AddressSpace::default());
         for (i, c) in captures.iter().enumerate() {
             let field = self.builder.build_struct_gep(env_ty, env, i as u32, "").map_err(llvm_err)?;
@@ -240,6 +339,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 CaptureMode::Borrow | CaptureMode::BorrowMut => {
                     let ptr = self.slots[c.local.0].unwrap_or_else(|| ptr_ty.const_null());
                     self.builder.build_store(field, ptr).map_err(llvm_err)?;
+                    if let Some(&known) = self.local_closures.as_ref().and_then(|locals| locals.get(&c.local)) {
+                        self.captured_closures.insert((index, clos.captures[i].local), known);
+                    }
                 }
                 CaptureMode::Move | CaptureMode::MoveMut => {
                     if let Some(t) = self.llvm_ty(&c.ty) {
@@ -258,11 +360,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         let mut value = undef(self.closure_ty.into()).into_struct_value();
         let code = self.closure_funcs[index].as_global_value().as_pointer_value();
-        let drop = self.closure_drops[index].as_global_value().as_pointer_value();
+        let drop = if in_frame { self.frame_record_drop()? } else { self.closure_drops[index] };
+        let drop = drop.as_global_value().as_pointer_value();
         value = self.builder.build_insert_value(value, code, 0, "").map_err(llvm_err)?.into_struct_value();
         value = self.builder.build_insert_value(value, env, 1, "").map_err(llvm_err)?.into_struct_value();
         value = self.builder.build_insert_value(value, drop, 2, "").map_err(llvm_err)?.into_struct_value();
-        let _ = span;
         Ok(Some(value.into()))
     }
 
@@ -294,7 +396,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         } else {
             None
         };
-        let callee_v = self.need(callee_v, &callee.ty).into_struct_value();
+        let mut callee_v = self.need(callee_v, &callee.ty).into_struct_value();
+        // The optimizer sees which closure a local of this function is, but not which one a capture is.
+        if let tir::ExprKind::Local(local) = callee.kind
+            && let Some(known) = self.closure_index.and_then(|c| self.captured_closures.get(&(c, local)))
+        {
+            let code = self.closure_funcs[*known].as_global_value().as_pointer_value();
+            let known = self.builder.build_insert_value(callee_v, code, 0, "").map_err(llvm_err)?;
+            callee_v = known.into_struct_value();
+        }
         let mut values = Vec::new();
         let parts: Vec<&'a tir::Expr> = args.iter().collect();
         for (a, v) in args.iter().zip(self.move_parts(&parts)?) {

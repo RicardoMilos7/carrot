@@ -13,8 +13,8 @@ dependencies = []
 name = "crypto"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b7c1413d967e92462379f252ae2cbcc82d673d297c2f9bb2cb9ca498368f0b1a"
-dependencies = []
+checksum = "sha256:db59eaaa2e25edcbc8768552944ea3997362f5fa12ed2ec06d63e692672fe7ef"
+dependencies = ["simd"]
 
 [[package]]
 name = "db"
@@ -49,6 +49,13 @@ name = "macos"
 version = "0.1.0"
 source = "official"
 checksum = "sha256:aa6baea991b3ee5ae243ba1761ccc0e2053b8e75096cc39a7bd1555f20b6cf04"
+dependencies = []
+
+[[package]]
+name = "simd"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:b655e12a437864c57fa59d898205899e3fa734519bcd52c2cbf63bf854e22c66"
 dependencies = []
 
 [[package]]

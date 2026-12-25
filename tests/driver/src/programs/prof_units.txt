@@ -1,0 +1,15 @@
+fn double(n: i32): i32 {
+    n + n
+}
+
+fn triple(n: i32): i32 {
+    n + n + n
+}
+
+fn square(n: i32): i32 {
+    n * n
+}
+
+fn main() {
+    println("{double(2) + triple(3) + square(4)}")
+}

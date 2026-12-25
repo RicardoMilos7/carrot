@@ -207,6 +207,7 @@ error enum IoError {
     Write { path: String, kind: IoErrorKind, os_code: Option<i32> }     "cannot write {path}: {kind}"
     Run { command: String, kind: IoErrorKind, os_code: Option<i32> }    "cannot run {command}: {kind}"
     Net { op: String, addr: String, kind: IoErrorKind, os_code: Option<i32> } "cannot {op} {addr}: {kind}"
+    Os { message: String, kind: IoErrorKind, os_code: Option<i32> }     "{message}"
     UnexpectedEof             "unexpected end of input"
     WriteZero                 "the writer accepted no bytes"
     InvalidData               "the bytes are not valid text"
@@ -246,7 +247,15 @@ cannot be changed (`stdlib.md`, "Environment variables and the working directory
 program name; reading a piped child stream reports `<stdout>`, `<stderr>`, or `<child>`, and writing the child's
 standard input reports `<stdin>` (`stdlib.md`, "Child processes").
 
-The message ends with the kind's text, so a missing file prints `cannot read missing.txt: not found`. `kind()` is
+`io.last_os_error(): IoError` is the error the last C call of the thread left (`GetLastError` on Windows, `errno`
+elsewhere), for a program with its own C declarations (issue #2075). It is `IoError.Os`, with the kind of ERR11 and the
+code; its message is the system's text and the code, `No such file or directory (os error 2)`. It has to be called
+before anything else can replace the code. `io.os_message(code: i32): String` is the text alone: `FormatMessageW` in the
+user's language on Windows, without its line end, and the POSIX `strerror_r` elsewhere; a code the system has no text for
+gives `unknown error <code>`. Neither text is stable between systems, so a test compares `kind()` or `os_code()`. In a
+browser there is no operating system: `last_os_error` has the code 0. Tests: `m24_stdlib/os_error_message`.
+
+The message of the other variants ends with the kind's text, so a missing file prints `cannot read missing.txt: not found`. `kind()` is
 the portable classification of ERR11, and `os_code()` is the operating system's own code when a system call reported
 the failure. The unit variants (`UnexpectedEof`, `WriteZero`, `InvalidData`, `Seek`, and `InvalidInput`) are failures
 `std` observed itself: they carry no path and no code, so `os_code()` is `Option.None` and `kind()` maps them onto the

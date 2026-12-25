@@ -259,6 +259,15 @@ pub(crate) struct Codegen<'ctx, 'a> {
     /// `(loop index, collection)` pairs where the index is known to be in `0..collection.len()`: indexing that
     /// collection with that local needs no bounds check (issue #428).
     bounds_facts: Vec<(tir::LocalId, tir::LocalId)>,
+    /// The body being generated, and the closures bound in it that never leave it, found when first asked for
+    /// (`closure.rs`, [`called_only`]).
+    body: Option<&'a tir::Block>,
+    local_closures: Option<HashMap<tir::LocalId, usize>>,
+    /// The closure whose body is being generated.
+    closure_index: Option<usize>,
+    /// The closure that a capture borrows, by the capturing closure and its local for the capture, when it is one of
+    /// the `local_closures` of the function that made both.
+    captured_closures: HashMap<(usize, tir::LocalId), usize>,
     /// The cleanup and return block of each distinct set of locals in scope at a `return` with no live
     /// temporaries, keyed by the locals in declaration order. Every `return` with that same scope snapshot drops
     /// the same locals in the same order, so it stores its value and branches to the shared block instead of
@@ -430,6 +439,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             debug_entry: None,
             dead_locals: HashSet::new(),
             bounds_facts: Vec::new(),
+            body: None,
+            local_closures: None,
+            closure_index: None,
+            captured_closures: HashMap::new(),
             return_cleanup: HashMap::new(),
             return_slot: None,
             return_env: None,

@@ -41,7 +41,10 @@ C's `const` constraint; the caller must still honor it. Use a bodyless
 
 The Windows functions whose names end in `W` take UTF-16: pass
 `WideCString.from(text).as_ptr()`, a `CPtr<u16>`, and read a result back with
-`std.encoding.from_utf16`.
+`std.encoding.from_utf16`, or `from_utf16_lossy` when it may hold an unpaired
+surrogate. For a path use `WideCString.from_path(path)`, which also works
+beyond 260 characters. After a call fails, `std.io.last_os_error()` is an
+`IoError` with the system's own message and code.
 
 ## Link your own C library
 

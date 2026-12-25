@@ -218,6 +218,7 @@ pub(crate) fn attempt(
             &Libraries { checked: &checked, parsed: &parsed },
             &sources,
             &opened.rust_libs,
+            &opened.loaded,
         )
     });
     if let Some(staged) = linked {
@@ -307,6 +308,7 @@ fn link_again(
     libraries: &Libraries<'_>,
     sources: &SourceMap,
     rust_libs: &[String],
+    loaded: &crate::package::Workspace,
 ) -> Option<PathBuf> {
     // The linker reads copies: another build of the package may replace the recorded objects meanwhile.
     let dir = TempDir::new().ok()?;
@@ -340,7 +342,8 @@ fn link_again(
     let staged = plan.staging().ok()?;
     let libs: Vec<String> = options.link_libs.iter().chain(rust_libs).cloned().collect();
     let started = std::time::Instant::now();
-    let link_options = LinkOptions { drop_unused: true, version_script, ..LinkOptions::program(options) };
+    let windows_exe = crate::windows_exe::link(loaded, &dir.path, options.profile.debug_assertions).ok()?;
+    let link_options = LinkOptions { drop_unused: true, version_script, windows_exe, ..LinkOptions::program(options) };
     if let Err(message) = crate::link(&objects, &staged, &libs, &link_options) {
         if options.verbose {
             eprintln!("phase link: the last build's objects do not link again: {message}");
