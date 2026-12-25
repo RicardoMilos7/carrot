@@ -13,9 +13,10 @@ priv use tree.{Align, Element, column, column_of, row, row_of, text}
 ///
 /// ```
 /// # use radish.PropertyState
-/// assert_eq(PropertyState<i32>.aggregate([]), PropertyState.Unavailable)
-/// assert_eq(PropertyState<i32>.aggregate([40, 40]), PropertyState.Uniform(40))
-/// assert_eq(PropertyState<i32>.aggregate([40, 75]), PropertyState.Mixed)
+/// let empty: List<i32> = List.new()
+/// assert_eq(PropertyState<i32>.aggregate(empty.as_slice()), PropertyState.Unavailable)
+/// assert_eq(PropertyState<i32>.aggregate(List.from([40, 40]).as_slice()), PropertyState.Uniform(40))
+/// assert_eq(PropertyState<i32>.aggregate(List.from([40, 75]).as_slice()), PropertyState.Mixed)
 /// ```
 enum PropertyState<T> : Copy, Clone, Eq, Debug {
     /// No selected object provides this property.
@@ -32,11 +33,12 @@ PropertyState<T> where T: Copy + Eq {
     ///
     /// ```
     /// # use radish.PropertyState
-    /// let uniform = PropertyState<i32>.aggregate([12, 12, 12])
+    /// let uniform = PropertyState<i32>.aggregate(List.from([12, 12, 12]).as_slice())
     /// assert_eq(uniform, PropertyState.Uniform(12))
-    /// let mixed = PropertyState<i32>.aggregate([12, 16])
+    /// let mixed = PropertyState<i32>.aggregate(List.from([12, 16]).as_slice())
     /// assert_eq(mixed, PropertyState.Mixed)
-    /// let empty = PropertyState<i32>.aggregate([])
+    /// let none: List<i32> = List.new()
+    /// let empty = PropertyState<i32>.aggregate(none.as_slice())
     /// assert_eq(empty, PropertyState.Unavailable)
     /// ```
     fn aggregate(values: [T]): PropertyState<T> {
@@ -147,7 +149,7 @@ PropertyState<T> where T: Copy + Eq {
 ///
 /// ```
 /// # use radish.{PropertyDescriptor, PropertyState}
-/// let desc = PropertyDescriptor<i32>.from_values("width", "Width", [40, 75], |v| "{v}")
+/// let desc = PropertyDescriptor<i32>.from_values("width", "Width", List.from([40, 75]).as_slice(), |v| "{v}")
 /// assert_eq(desc.state, PropertyState.Mixed)
 /// assert_eq(desc.summary.as_str(), "Width: mixed")
 /// assert(desc.is_editable())
@@ -193,7 +195,8 @@ PropertyDescriptor<T> where T: Copy + Eq {
     ///
     /// ```
     /// # use radish.{PropertyDescriptor, PropertyState}
-    /// let empty = PropertyDescriptor<i32>.from_values("width", "Width", [], |v| "{v}")
+    /// let none: List<i32> = List.new()
+    /// let empty = PropertyDescriptor<i32>.from_values("width", "Width", none.as_slice(), |v| "{v}")
     /// assert(!empty.is_editable())
     /// assert_eq(empty.state, PropertyState.Unavailable)
     /// ```

@@ -427,6 +427,71 @@ impl<'t> Sema<'t> {
         );
     }
 
+    fn is_checked_package(&self, package: usize) -> bool {
+        if self.library {
+            package == self.globals.packages.len() - 1
+        } else if let Some(built) = self.built_library {
+            package == built
+        } else {
+            self.globals.packages[package].is_root
+        }
+    }
+
+    fn is_checked_span(&self, span: Span) -> bool {
+        self.globals.modules.iter().find(|m| m.file == span.file).is_some_and(|m| self.is_checked_package(m.package))
+    }
+
+    fn ty_mentions_checked_package(&self, ty: &Ty) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.ty_mentions_checked_package_with(ty, &mut seen)
+    }
+
+    fn ty_mentions_checked_package_with(&self, ty: &Ty, seen: &mut std::collections::HashSet<(bool, usize)>) -> bool {
+        match ty {
+            Ty::Struct(r) => {
+                if self.is_checked_package(self.globals.struct_pkg[r.id]) {
+                    return true;
+                }
+                if !seen.insert((false, r.id)) {
+                    return false;
+                }
+                self.globals
+                    .adt_origin
+                    .get(&(false, r.id))
+                    .is_some_and(|(_, args)| args.iter().any(|a| self.ty_mentions_checked_package_with(a, seen)))
+            }
+            Ty::Enum(r) => {
+                if self.is_checked_package(self.globals.enum_pkg[r.id]) {
+                    return true;
+                }
+                if !seen.insert((true, r.id)) {
+                    return false;
+                }
+                self.globals
+                    .adt_origin
+                    .get(&(true, r.id))
+                    .is_some_and(|(_, args)| args.iter().any(|a| self.ty_mentions_checked_package_with(a, seen)))
+            }
+            Ty::Ref { inner, .. } | Ty::Slice(inner) | Ty::Array(inner, _) | Ty::CPtr(inner) | Ty::Heap(inner, _) => {
+                self.ty_mentions_checked_package_with(inner, seen)
+            }
+            Ty::Tuple(ts) => ts.iter().any(|t| self.ty_mentions_checked_package_with(t, seen)),
+            Ty::Fn { sig, .. } => {
+                sig.params.iter().any(|t| self.ty_mentions_checked_package_with(t, seen))
+                    || self.ty_mentions_checked_package_with(&sig.ret, seen)
+            }
+            Ty::Any(a) => a.args.iter().any(|t| self.ty_mentions_checked_package_with(t, seen)),
+            Ty::Projection { self_ty, args, .. } => {
+                self.ty_mentions_checked_package_with(self_ty, seen)
+                    || args.iter().any(|t| self.ty_mentions_checked_package_with(t, seen))
+            }
+            Ty::TryFromError { self_ty: a, source: b } | Ty::FieldOf { base: a, name: b } => {
+                self.ty_mentions_checked_package_with(a, seen) || self.ty_mentions_checked_package_with(b, seen)
+            }
+            _ => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_monomorph_budget(
         &mut self,
@@ -451,6 +516,14 @@ impl<'t> Sema<'t> {
                 self.globals.report_depth_limit(diags, call_span, what, name, decl_span, &all, depth);
             }
             return false;
+        }
+        // Only charge instantiations driven by the checked package(s) to the per-item expanding budget so
+        // precompiled library builds and from-source builds account identically (check_ctlib).
+        let in_checked = self.is_checked_span(decl_span)
+            || call_span.is_some_and(|s| self.is_checked_span(s))
+            || args.iter().chain(extra).any(|t| self.ty_mentions_checked_package(t));
+        if !in_checked {
+            return true;
         }
         let is_root = call_span.is_some_and(|s| self.globals.is_root_span(s));
         let budget = self
