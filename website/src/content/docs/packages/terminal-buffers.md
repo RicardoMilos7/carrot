@@ -1,6 +1,6 @@
 ---
 title: Terminal buffers
-description: Draw styled text and update changed terminal cells with the tui package.
+description: Draw styled text and update changed terminal cells with the beet package.
 ---
 
 Use the `beet` package's `Buffer` when you need to draw into terminal cells,
@@ -11,7 +11,7 @@ of the cell where it starts.
 
 `set_string` clips a line to the buffer. Use `set_stringn` to impose a second
 limit in terminal columns. For example, `界` occupies two columns, while
-`e` with a combining acute accent occupies one. Use `tui.width` to measure
+`e` with a combining acute accent occupies one. Use `beet.width` to measure
 the same columns that the buffer uses. To assert what a widget drew, compare
 `buffer.plain()` against the expected rows including spaces.
 
