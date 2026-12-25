@@ -117,6 +117,33 @@ fn main() {
     build_env = {**os.environ, "CARROT_PACKAGES": str(ROOT / "packages")}
     subprocess.run([str(compiler), "build", str(source), "-o", str(bridge)], cwd=ROOT, env=build_env, check=True)
 
+    # `link_accesskit` takes the archive into the executable (issue #2100). The probe above calls no `link_accesskit`,
+    # and linking it without a library shows that such a program needs none.
+    mock_object, archive = root / "mock_provider.o", root / "libaccesskit.a"
+    subprocess.run(
+        cc + flags + ["-DCARROT_TEST_ACCESSKIT_PROVIDER", "-c", str(mock_source),
+                      "-I", str(ROOT / "packages/radish/native"), "-o", str(mock_object)],
+        check=True,
+    )
+    subprocess.run(["ar", "rcs", str(archive), str(mock_object)], check=True)
+    linked_source = root / "linked_probe.ct"
+    linked_source.write_text(
+        source.read_text(encoding="utf-8")
+        .replace("use radish.{AccessProviderState,", "use radish.{AccessProviderState, link_accesskit,")
+        .replace("fn main() {\n", "fn main() {\n    link_accesskit<24>()\n")
+        .replace('"symbol set loaded"', '"linked into this program"'),
+        encoding="utf-8",
+    )
+    linked = root / "linked"
+    subprocess.run(
+        [str(compiler), "build", str(linked_source), "-o", str(linked), "--link-lib", str(archive), "--link-lib", "m"],
+        cwd=ROOT, env=build_env, check=True,
+    )
+    # A library the loader could find is not looked for: the override names a missing file.
+    subprocess.run([str(linked)], cwd=root,
+                   env={**os.environ, "CARROT_ACCESSKIT_LIBRARY": str(root / "absent.so")}, check=True)
+    print("Linked mock provider: Carrot probe and native bridge lease smoke passed")
+
     application = root / "app.json"
     application.write_text(json.dumps({
         "name": "AccessFixture", "identifier": "org.example.accessfixture", "version": "0.1.0",

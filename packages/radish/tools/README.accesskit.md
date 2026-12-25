@@ -6,6 +6,10 @@ license, and emits the existing `stage.py` `file/version/license` entry. It neve
 downloads, installs a system package, builds code, loads a native library or opens
 a window. Missing accessibility remains optional and does not disable rendering.
 
+This is for the dynamic library. To ship one executable instead, link the static
+library of the same release with `link_accesskit<24>()`; see "Ship AccessKit
+inside the executable" in the Radish desktop guide.
+
 ## Obtain the matching input deliberately
 
 The C ABI is pinned to [AccessKit C 0.24.0, commit

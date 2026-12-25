@@ -9,7 +9,7 @@ priv use driver.{Driver, DriverOptions, prepare_driver}
 priv use events.{Input, Key, Modifiers, PointerButton}
 priv use host_lifecycle.HostLifecycleEvent
 priv use layout_spacing.Insets
-priv use platform_access.{AccessAction, AccessNode, Role, access_action, available}
+priv use platform_access.{AccessAction, AccessNode, Role, access_action, available, platform_accessibility}
 priv use render_style.Theme
 priv use retained.Tree
 
@@ -163,6 +163,7 @@ priv fn aria_role(role: Role): str {
         Role.SpinButton => "spinbutton",
         Role.MenuItemCheckbox => "menuitemcheckbox",
         Role.MenuItemRadio => "menuitemradio",
+        Role.Status => "status",
     }
 }
 
@@ -598,7 +599,7 @@ where
             let tree = &self.driver.program.tree
             let editor = current_editor(tree)
             let editing = editor.is_some()
-            let view = self.driver.semantics()
+            let (view, _) = platform_accessibility(&self.driver.program.tree)
             let limit = view.nodes.len().min(SEMANTIC_NODES)
             let mut nodes = List<MobileAccessNode>.with_capacity(limit)
             for i in 0..limit {

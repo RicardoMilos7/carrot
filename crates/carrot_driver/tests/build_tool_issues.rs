@@ -732,3 +732,61 @@ fn windows_command_line_keeps_wide_arguments_and_replaces_isolated_surrogates() 
     assert_eq!(lines.collect::<Vec<_>>(), ["A�B�C", "", "é日本 🥕", r#"a \"b\"\\"#]);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Issue #2102: a baseline of a `benches/` target belongs to its package, survives the next run, and is shared with a
+/// run of the whole package.
+#[test]
+fn issue_2102_a_bench_target_baseline_survives_the_next_run() {
+    let dir = temp_dir("bench-baseline");
+    let home = temp_dir("bench-baseline-home");
+    let package = |root: &Path, name: &str| {
+        write_file(&root.join("carrot.toml"), &format!("[package]\nname = \"{name}\"\nedition = \"2027\"\n"));
+        write_file(&root.join("src/lib.ct"), "fn one(): i32 {\n    1\n}\n");
+        for target in ["a", "b"] {
+            write_file(
+                &root.join(format!("benches/{target}.ct")),
+                &format!("use {name}\n\nbench \"one\" {{\n    {name}.one()\n}}\n"),
+            );
+        }
+    };
+    let quick = ["--warmup", "1", "--sample-count", "2", "--sample-time", "1"];
+    let bench = |target: &str, options: &[&str]| {
+        let args: Vec<&str> = ["bench", target].iter().chain(&quick).chain(options).copied().collect();
+        carrot(&args, &dir, &home)
+    };
+    let ok = |out: &Output| assert!(out.status.success(), "{}{}", stdout(out), stderr(out));
+
+    let app = dir.join("app");
+    package(&app, "app");
+    ok(&bench("app", &["--bench", "a", "--save-baseline", "x"]));
+    let file = app.join("target/carrot/bench/x.json");
+    assert!(file.is_file(), "the baseline is not in the package's target directory");
+    // The second target has a bench of the same name, and does not take the place of the first.
+    ok(&bench("app", &["--bench", "b", "--save-baseline", "x"]));
+    let text = std::fs::read_to_string(&file).unwrap();
+    for key in ["\"app::benches::a::one\"", "\"app::benches::b::one\""] {
+        assert!(text.contains(key), "{key} is missing: {text}");
+    }
+    for options in [&["--bench", "a", "--baseline", "x"][..], &["--baseline", "x"][..]] {
+        let out = bench("app", options);
+        ok(&out);
+        let text = stdout(&out);
+        assert!(text.contains("baseline x:") && !text.contains("new (not in the baseline)"), "{text}");
+    }
+    let missing = bench("app", &["--bench", "a", "--baseline", "y"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(stderr(&missing).contains("no baseline named `y`"), "{}", stderr(&missing));
+
+    // A member's baseline is in the workspace's target directory.
+    let root = dir.join("ws");
+    write_file(&root.join("carrot.toml"), "[workspace]\nmembers = [\"packages/*\"]\n");
+    package(&root.join("packages/lib"), "lib");
+    ok(&bench("ws/packages/lib", &["--bench", "a", "--save-baseline", "x"]));
+    assert!(root.join("target/carrot/bench/x.json").is_file());
+    let out = bench("ws/packages/lib", &["--bench", "a", "--baseline", "x"]);
+    ok(&out);
+    assert!(!stdout(&out).contains("new (not in the baseline)"), "{}", stdout(&out));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}

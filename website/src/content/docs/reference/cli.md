@@ -495,6 +495,8 @@ indirect calls and platform runtime routines are not analyzed. Spills without ba
 
 To guard a hot path without relying on wall-clock timing, run `carrot test --max-heap-allocs 0`, or
 `carrot bench --metrics --save-baseline main` followed by `carrot bench --baseline main --fail-on-regression 5`.
+A baseline is saved in the package's `target/carrot/bench/<name>.json`, or the workspace root's for a member.
+Saving with `--bench <target>` updates that target's entries and keeps the others.
 An allocation budget is per test or bench invocation, not the sum of the suite. `--max-heap-bytes` limits
 requested bytes and `--max-buffer-copies` limits nonempty copy operations. For benches, counters come from
 one invocation of a separate executable; they never include warmup or change the timed binary.

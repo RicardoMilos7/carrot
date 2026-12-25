@@ -478,6 +478,44 @@ adapter attachment or screen-reader behavior was verified. For a live window,
 `NativeRunner.accessibility_diagnostics()` reports the native-runner equivalent.
 Verify naming, actions, focus and announcements on each target desktop.
 
+### Ship AccessKit inside the executable
+
+To ship a single file, link AccessKit's static library into your program. Get
+the static library of AccessKit C 0.24.0 for your target, put it in your
+package, and name it in `carrot.toml`:
+
+```toml
+[target.windows.link]
+libs = ["native/accesskit.lib"]
+
+[target.linux.link]
+libs = ["native/libaccesskit.a"]
+
+[target.macos.link]
+libs = ["native/libaccesskit.a", "AppKit.framework", "objc"]
+```
+
+A relative path starts in the directory where you run `carrot`. Then call
+`link_accesskit` before you open the first window:
+
+```carrot no-run
+use radish.{link_accesskit, probe_accesskit_provider}
+
+fn main() {
+    link_accesskit<24>()
+    println(probe_accesskit_provider().detail)
+    // Open your window here.
+}
+```
+
+The number is the minor version of the library you link. The compiler rejects
+a version this Radish doesn't support. A program that doesn't call
+`link_accesskit` needs no library, and looks for the dynamic one when it runs.
+
+Linking the real library has been checked on Windows. On Linux a mock library
+is linked in CI, and the macOS list hasn't been tried yet. Test with a screen
+reader on each system you ship to.
+
 ## Native text providers
 
 Desktop windows request native system typography through HarfBuzz and FreeType.

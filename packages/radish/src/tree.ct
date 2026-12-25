@@ -7,6 +7,7 @@ priv use element_extra.ElementExtra
 priv use events.{EventHandler, Key, Modifiers}
 priv use menu_mark.MenuMark
 priv use paragraph.ParagraphOptions
+priv use platform_access.Role
 priv use popover.Popover
 priv use render_canvas.WidgetSemantics
 priv use render_list.DisplayList
@@ -37,6 +38,8 @@ enum Semantic : Copy, Clone, Eq, Debug {
     MarkedComboOption(bool, MenuMark),
     /// Explicit semantic metadata supplied by a custom widget.
     Custom(WidgetSemantics),
+    /// A role with optional checked and selected states. Prefer Element.role.
+    Role(Role, Option<bool>, Option<bool>),
 }
 
 Element<M> {
@@ -49,6 +52,31 @@ Element<M> {
             out.semantic_hint = hint
         }
         out
+    }
+
+    /// Say what an element that paints its own control is, for example a row
+    /// with `on_press` that acts as a switch. Works on every kind, containers
+    /// included. A state left as None keeps the element's own.
+    ///
+    /// Only the announced role and state change. The element keeps its value,
+    /// actions, focus and layout, so make a control `focusable` and give it a
+    /// name and a message as well. A password field always stays a password
+    /// field, and a SliderRange keeps its numeric role. `Role.Dialog` names a
+    /// panel; use `dialog` for one that is modal.
+    ///
+    /// ```
+    /// # use radish.{Role, Tree, accessibility, row, text}
+    /// let mut tree = Tree<i32>.new(120.0, 40.0)
+    /// tree.rebuild(row([text<i32>("Wi-Fi")]).named("Wi-Fi").on_press(1).role(Role.Switch, checked: Option.Some(true)))
+    /// let snapshot = accessibility(&tree)
+    /// assert_eq((snapshot.nodes[0].role, snapshot.nodes[0].checked), (Role.Switch, Option.Some(true)))
+    /// ```
+    fn role(self, role: Role, checked: Option<bool> = Option.None, selected: Option<bool> = Option.None): Element<M> {
+        // A custom widget keeps the range and actions its WidgetInfo declared.
+        if let Option.Some(info) = self.widget_semantics() {
+            return self.semantic(Semantic.Custom(info.with_role(role, checked, selected)))
+        }
+        self.semantic(Semantic.Role(role, checked, selected))
     }
 
     priv fn command_mark(&self): Option<MenuMark> {
@@ -452,7 +480,8 @@ Element<M> {
         out
     }
 
-    /// Describe a widget for a tooltip or accessibility hint.
+    /// Describe a widget in a visible tooltip and to assistive technology. Use
+    /// `described` for a description that is only announced.
     ///
     /// ```
     /// # use radish

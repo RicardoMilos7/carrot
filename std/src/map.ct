@@ -1867,3 +1867,33 @@ test "map views allocator" {
     testout.line(format("{}", m.len()))
     assert_eq(testout.taken(), testout.lines(["3 3", "true", "2"]))?
 }
+
+// A clone of a map with no slots has no table either. The clone glue allocated one byte for it, which `into_iter` and
+// a growing `insert` never freed, so the checking allocator reported a one-byte leak (issue #2099).
+test "a clone of an empty map owns no table" {
+    let empty = Map<String, u64>.new()
+    let mut copy = empty.clone()
+    assert(unsafe { copy.ptr.is_null() } && copy.cap == 0)?
+    copy.insert("a".to_string(), 1)
+    assert_eq((copy.len(), empty.len()), (1, 0))?
+    let mut seen = 0
+    for (_, _) in empty.clone().into_iter() {
+        seen = seen + 1
+    }
+    assert_eq(seen, 0)?
+    drop(empty.clone())
+    assert(empty.is_empty())?
+}
+
+test "a clone of a map with slots copies its entries" {
+    let mut words = Map<String, String>.new()
+    words.insert("a".to_string(), "x".to_string())
+    let mut copy = words.clone()
+    copy.insert("b".to_string(), "y".to_string())
+    assert_eq((words.len(), copy.len()), (1, 2))?
+    assert_eq(copy.remove(&"a".to_string()), Option.Some("x".to_string()))?
+    assert_eq(words.len(), 1)?
+    words.clear()
+    assert_eq(words.clone().into_iter().count(), 0)?
+    assert(words.is_empty())?
+}

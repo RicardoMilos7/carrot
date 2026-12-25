@@ -1,0 +1,142 @@
+//! AccessKit C linked into the program. Only `link_accesskit` reaches these
+//! symbols, so a program that does not call it needs no library to link. Keep
+//! everything here private: a public function would put them in every link.
+priv use std.target.{Os, os}
+
+// Only the addresses are used: native_bridge.ct casts each one to its pinned
+// signature, the same as for a symbol of the dynamic library.
+c {
+    priv fn accesskit_node_new()
+    priv fn accesskit_node_free()
+    priv fn accesskit_node_push_child()
+    priv fn accesskit_node_set_label()
+    priv fn accesskit_node_set_description()
+    priv fn accesskit_node_set_value()
+    priv fn accesskit_node_set_disabled()
+    priv fn accesskit_node_set_selected()
+    priv fn accesskit_node_set_expanded()
+    priv fn accesskit_node_set_level()
+    priv fn accesskit_node_set_modal()
+    priv fn accesskit_node_set_toggled()
+    priv fn accesskit_node_set_scroll_x()
+    priv fn accesskit_node_set_scroll_y()
+    priv fn accesskit_node_set_scroll_x_min()
+    priv fn accesskit_node_set_scroll_y_min()
+    priv fn accesskit_node_set_scroll_x_max()
+    priv fn accesskit_node_set_scroll_y_max()
+    priv fn accesskit_node_set_numeric_value()
+    priv fn accesskit_node_set_min_numeric_value()
+    priv fn accesskit_node_set_max_numeric_value()
+    priv fn accesskit_node_set_numeric_value_step()
+    priv fn accesskit_node_set_live()
+    priv fn accesskit_node_set_bounds()
+    priv fn accesskit_node_set_invalid()
+    priv fn accesskit_node_add_action()
+    priv fn accesskit_tree_info_new()
+    priv fn accesskit_tree_update_with_capacity_and_focus()
+    priv fn accesskit_tree_update_set_tree_info()
+    priv fn accesskit_tree_update_push_node()
+    priv fn accesskit_tree_update_free()
+    priv fn accesskit_action_request_free()
+    priv fn accesskit_windows_subclassing_adapter_new()
+    priv fn accesskit_windows_subclassing_adapter_free()
+    priv fn accesskit_windows_subclassing_adapter_update_if_active()
+    priv fn accesskit_windows_queued_events_raise()
+    priv fn accesskit_macos_add_focus_forwarder_to_window_class()
+    priv fn accesskit_macos_subclassing_adapter_for_window()
+    priv fn accesskit_macos_subclassing_adapter_free()
+    priv fn accesskit_macos_subclassing_adapter_update_if_active()
+    priv fn accesskit_macos_subclassing_adapter_update_view_focus_state()
+    priv fn accesskit_macos_queued_events_raise()
+    priv fn accesskit_unix_adapter_new()
+    priv fn accesskit_unix_adapter_free()
+    priv fn accesskit_unix_adapter_update_if_active()
+    priv fn accesskit_unix_adapter_update_window_focus_state()
+    priv fn accesskit_unix_adapter_set_root_window_bounds()
+}
+
+// The address of an AccessKit function, or null for a name this platform lacks.
+priv unsafe fn linked_accesskit_symbol(name: str): CPtr<CVoid> {
+    match name {
+        "accesskit_node_new" => accesskit_node_new as CPtr<CVoid>,
+        "accesskit_node_free" => accesskit_node_free as CPtr<CVoid>,
+        "accesskit_node_push_child" => accesskit_node_push_child as CPtr<CVoid>,
+        "accesskit_node_set_label" => accesskit_node_set_label as CPtr<CVoid>,
+        "accesskit_node_set_description" => accesskit_node_set_description as CPtr<CVoid>,
+        "accesskit_node_set_value" => accesskit_node_set_value as CPtr<CVoid>,
+        "accesskit_node_set_disabled" => accesskit_node_set_disabled as CPtr<CVoid>,
+        "accesskit_node_set_selected" => accesskit_node_set_selected as CPtr<CVoid>,
+        "accesskit_node_set_expanded" => accesskit_node_set_expanded as CPtr<CVoid>,
+        "accesskit_node_set_level" => accesskit_node_set_level as CPtr<CVoid>,
+        "accesskit_node_set_modal" => accesskit_node_set_modal as CPtr<CVoid>,
+        "accesskit_node_set_toggled" => accesskit_node_set_toggled as CPtr<CVoid>,
+        "accesskit_node_set_scroll_x" => accesskit_node_set_scroll_x as CPtr<CVoid>,
+        "accesskit_node_set_scroll_y" => accesskit_node_set_scroll_y as CPtr<CVoid>,
+        "accesskit_node_set_scroll_x_min" => accesskit_node_set_scroll_x_min as CPtr<CVoid>,
+        "accesskit_node_set_scroll_y_min" => accesskit_node_set_scroll_y_min as CPtr<CVoid>,
+        "accesskit_node_set_scroll_x_max" => accesskit_node_set_scroll_x_max as CPtr<CVoid>,
+        "accesskit_node_set_scroll_y_max" => accesskit_node_set_scroll_y_max as CPtr<CVoid>,
+        "accesskit_node_set_numeric_value" => accesskit_node_set_numeric_value as CPtr<CVoid>,
+        "accesskit_node_set_min_numeric_value" => accesskit_node_set_min_numeric_value as CPtr<CVoid>,
+        "accesskit_node_set_max_numeric_value" => accesskit_node_set_max_numeric_value as CPtr<CVoid>,
+        "accesskit_node_set_numeric_value_step" => accesskit_node_set_numeric_value_step as CPtr<CVoid>,
+        "accesskit_node_set_live" => accesskit_node_set_live as CPtr<CVoid>,
+        "accesskit_node_set_bounds" => accesskit_node_set_bounds as CPtr<CVoid>,
+        "accesskit_node_set_invalid" => accesskit_node_set_invalid as CPtr<CVoid>,
+        "accesskit_node_add_action" => accesskit_node_add_action as CPtr<CVoid>,
+        "accesskit_tree_info_new" => accesskit_tree_info_new as CPtr<CVoid>,
+        "accesskit_tree_update_with_capacity_and_focus" => accesskit_tree_update_with_capacity_and_focus as CPtr<CVoid>,
+        "accesskit_tree_update_set_tree_info" => accesskit_tree_update_set_tree_info as CPtr<CVoid>,
+        "accesskit_tree_update_push_node" => accesskit_tree_update_push_node as CPtr<CVoid>,
+        "accesskit_tree_update_free" => accesskit_tree_update_free as CPtr<CVoid>,
+        "accesskit_action_request_free" => accesskit_action_request_free as CPtr<CVoid>,
+        _ => linked_adapter_symbol(name),
+    }
+}
+
+priv unsafe fn linked_adapter_symbol(name: str): CPtr<CVoid> {
+    if os == Os.Windows {
+        match name {
+            "accesskit_windows_subclassing_adapter_new" => accesskit_windows_subclassing_adapter_new as CPtr<CVoid>,
+            "accesskit_windows_subclassing_adapter_free" => accesskit_windows_subclassing_adapter_free as CPtr<CVoid>,
+            "accesskit_windows_subclassing_adapter_update_if_active" => accesskit_windows_subclassing_adapter_update_if_active as CPtr<
+                CVoid,
+            >,
+            "accesskit_windows_queued_events_raise" => accesskit_windows_queued_events_raise as CPtr<CVoid>,
+            _ => CPtr.null(),
+        }
+    } else if os == Os.MacOs {
+        match name {
+            "accesskit_macos_add_focus_forwarder_to_window_class" => accesskit_macos_add_focus_forwarder_to_window_class as CPtr<
+                CVoid,
+            >,
+            "accesskit_macos_subclassing_adapter_for_window" => accesskit_macos_subclassing_adapter_for_window as CPtr<
+                CVoid,
+            >,
+            "accesskit_macos_subclassing_adapter_free" => accesskit_macos_subclassing_adapter_free as CPtr<CVoid>,
+            "accesskit_macos_subclassing_adapter_update_if_active" => accesskit_macos_subclassing_adapter_update_if_active as CPtr<
+                CVoid,
+            >,
+            "accesskit_macos_subclassing_adapter_update_view_focus_state" => accesskit_macos_subclassing_adapter_update_view_focus_state as CPtr<
+                CVoid,
+            >,
+            "accesskit_macos_queued_events_raise" => accesskit_macos_queued_events_raise as CPtr<CVoid>,
+            _ => CPtr.null(),
+        }
+    } else if os == Os.Linux {
+        match name {
+            "accesskit_unix_adapter_new" => accesskit_unix_adapter_new as CPtr<CVoid>,
+            "accesskit_unix_adapter_free" => accesskit_unix_adapter_free as CPtr<CVoid>,
+            "accesskit_unix_adapter_update_if_active" => accesskit_unix_adapter_update_if_active as CPtr<CVoid>,
+            "accesskit_unix_adapter_update_window_focus_state" => accesskit_unix_adapter_update_window_focus_state as CPtr<
+                CVoid,
+            >,
+            "accesskit_unix_adapter_set_root_window_bounds" => accesskit_unix_adapter_set_root_window_bounds as CPtr<
+                CVoid,
+            >,
+            _ => CPtr.null(),
+        }
+    } else {
+        CPtr.null()
+    }
+}

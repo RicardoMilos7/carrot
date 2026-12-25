@@ -98,6 +98,20 @@ WidgetSemantics {
         }
     }
 
+    // Replace the role and any given state, keeping the range and actions.
+    priv fn with_role(self, role: Role, checked: Option<bool>, selected: Option<bool>): WidgetSemantics {
+        let mut next = self
+        next.role = role
+        if let Option.Some(on) = checked {
+            next.flags = (next.flags & (255 ^ CHECKED_VALUE)) | CHECKED_PRESENT | (if on { CHECKED_VALUE } else { 0 })
+        }
+        if let Option.Some(on) = selected {
+            next.flags =
+                (next.flags & (255 ^ SELECTED_VALUE)) | SELECTED_PRESENT | (if on { SELECTED_VALUE } else { 0 })
+        }
+        next
+    }
+
     priv fn can_activate(&self): bool {
         self.has(ACTIVATE)
     }
