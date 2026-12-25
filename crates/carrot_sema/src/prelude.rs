@@ -55,7 +55,10 @@ impl Sema<'_> {
             self.collect_prelude(std_id, &std_modules);
         }
         self.add_prelude(std_id);
-        if self.mode.includes_tests() || self.built_library.is_some() {
+        if self.mode.includes_tests()
+            || self.built_library.is_some()
+            || matches!(self.mode, crate::EntryMode::Bench | crate::EntryMode::Fuzz)
+        {
             let func = |name: &str| match std_value(&self.globals, &std_modules, name) {
                 Some(Global::Func(f)) => Some(f),
                 _ => None,

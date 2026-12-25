@@ -292,7 +292,9 @@ $ man carrot-build
 ## Examples, integration tests, and benches
 
 A package can place auxiliary targets under `examples/`, `tests/`, and `benches/` (`<name>.ct` or `<name>/main.ct`).
-When the package has `src/lib.ct`, each target imports the package's public library API with `use <package>.<item>`:
+When the package has `src/lib.ct`, each target imports the package's public library API with `use <package>.<item>`,
+and all auxiliary targets can import the package's `[dependencies]` and `[dev-dependencies]`. In a workspace, select
+a member by path or with `-p <member>` alongside `--example`, `--test`, or `--bench`:
 
 - `carrot build --example <name>` (or `--examples` for all) builds example executables into `target/carrot/<profile>/examples/`.
 - `carrot run --example <name> [-- <args>...]` builds and runs the named example.

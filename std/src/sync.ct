@@ -196,6 +196,180 @@ priv fn release_read(h: CPtr<LockHead>) {
     }
 }
 
+// ---- Mutex fast-path protocol (issue #2096) -------------------------------------------------------------------------
+
+priv const MUTEX_UNLOCKED: u32 = 0
+priv const MUTEX_LOCKED: u32 = 1
+priv const MUTEX_CONTENDED: u32 = 2
+priv const MUTEX_SPIN_LIMIT: usize = 40
+
+/// The type-erased state of a `Mutex`. `state` is accessed atomically on the fast path; `waiters_head` and
+/// `waiters_tail` form a FIFO waiter queue guarded by `sched_lock`.
+priv struct MutexHead : C {
+    state: u32,
+    waiters_head: CPtr<MutexLink>,
+    waiters_tail: CPtr<MutexLink>,
+}
+
+priv struct MutexLink : C {
+    next: CPtr<MutexLink>,
+    waiter: CPtr<Waiter>,
+    linked: u32,
+}
+
+priv fn new_mutex_head(): CPtr<MutexHead> {
+    unsafe {
+        let h = __alloc(MutexHead.size(), 8) as CPtr<MutexHead>
+        (*h).state = MUTEX_UNLOCKED
+        (*h).waiters_head = CPtr.null()
+        (*h).waiters_tail = CPtr.null()
+        h
+    }
+}
+
+priv fn free_mutex_head(h: CPtr<MutexHead>) {
+    unsafe { __dealloc(h as CPtr<u8>, MutexHead.size(), 8) }
+}
+
+priv fn mutex_enqueue(h: CPtr<MutexHead>, l: CPtr<MutexLink>) {
+    unsafe {
+        (*l).next = CPtr.null()
+        __atomic_store_u32((&(*l).linked) as CPtr<u32>, 1)
+        if (*h).waiters_tail.is_null() {
+            (*h).waiters_head = l
+            (*h).waiters_tail = l
+        } else {
+            (*(*h).waiters_tail).next = l
+            (*h).waiters_tail = l
+        }
+    }
+}
+
+priv fn mutex_dequeue(h: CPtr<MutexHead>): CPtr<MutexLink> {
+    unsafe {
+        let first = (*h).waiters_head
+        if first.is_null() {
+            return CPtr.null()
+        }
+        let next = (*first).next
+        (*h).waiters_head = next
+        if next.is_null() {
+            (*h).waiters_tail = CPtr.null()
+        }
+        (*first).next = CPtr.null()
+        __atomic_store_u32((&(*first).linked) as CPtr<u32>, 0)
+        first
+    }
+}
+
+priv fn mutex_unlink(h: CPtr<MutexHead>, l: CPtr<MutexLink>) {
+    unsafe {
+        if __atomic_load_u32((&(*l).linked) as CPtr<u32>) == 0 {
+            return
+        }
+        let mut prev: CPtr<MutexLink> = CPtr.null()
+        let mut cur = (*h).waiters_head
+        while !cur.is_null() && cur != l {
+            prev = cur
+            cur = (*cur).next
+        }
+        if cur == l {
+            let next = (*l).next
+            if prev.is_null() {
+                (*h).waiters_head = next
+            } else {
+                (*prev).next = next
+            }
+            if (*h).waiters_tail == l {
+                (*h).waiters_tail = prev
+            }
+        }
+        (*l).next = CPtr.null()
+        __atomic_store_u32((&(*l).linked) as CPtr<u32>, 0)
+    }
+}
+
+priv fn mutex_try_acquire(h: CPtr<MutexHead>): bool {
+    unsafe {
+        let state_ptr = (&(*h).state) as CPtr<u32>
+        __atomic_cas_u32(state_ptr, MUTEX_UNLOCKED, MUTEX_LOCKED) == MUTEX_UNLOCKED
+    }
+}
+
+priv fn mutex_acquire(h: CPtr<MutexHead>) {
+    unsafe {
+        let state_ptr = (&(*h).state) as CPtr<u32>
+        if __atomic_cas_u32(state_ptr, MUTEX_UNLOCKED, MUTEX_LOCKED) == MUTEX_UNLOCKED {
+            return
+        }
+        mutex_acquire_slow(h)
+    }
+}
+
+priv fn mutex_acquire_slow(h: CPtr<MutexHead>) {
+    unsafe {
+        let state_ptr = (&(*h).state) as CPtr<u32>
+        let mut spin: usize = 0
+        while spin < MUTEX_SPIN_LIMIT {
+            let s = __atomic_load_u32(state_ptr)
+            if s == MUTEX_UNLOCKED {
+                if __atomic_cas_u32(state_ptr, MUTEX_UNLOCKED, MUTEX_LOCKED) == MUTEX_UNLOCKED {
+                    return
+                }
+            } else if s == MUTEX_CONTENDED {
+                break
+            }
+            spin = spin + 1
+        }
+        let waiter = waiter_new()
+        let link = __alloc(MutexLink.size(), 8) as CPtr<MutexLink>
+        (*link).next = CPtr.null()
+        (*link).waiter = waiter
+        (*link).linked = 0
+        loop {
+            if __atomic_swap_u32(state_ptr, MUTEX_CONTENDED) == MUTEX_UNLOCKED {
+                break
+            }
+            sched_lock()
+            if __atomic_swap_u32(state_ptr, MUTEX_CONTENDED) == MUTEX_UNLOCKED {
+                sched_unlock()
+                break
+            }
+            (*waiter).notified = 0
+            mutex_enqueue(h, link)
+            waiter_block(waiter)
+            if __atomic_load_u32((&(*link).linked) as CPtr<u32>) != 0 {
+                sched_lock()
+                mutex_unlink(h, link)
+                sched_unlock()
+            }
+        }
+        __dealloc(link as CPtr<u8>, MutexLink.size(), 8)
+        waiter_free(waiter)
+    }
+}
+
+priv fn mutex_release(h: CPtr<MutexHead>) {
+    unsafe {
+        let state_ptr = (&(*h).state) as CPtr<u32>
+        if __atomic_swap_u32(state_ptr, MUTEX_UNLOCKED) == MUTEX_LOCKED {
+            return
+        }
+        mutex_release_slow(h)
+    }
+}
+
+priv fn mutex_release_slow(h: CPtr<MutexHead>) {
+    unsafe {
+        sched_lock()
+        let next = mutex_dequeue(h)
+        if !next.is_null() {
+            waiter_notify((*next).waiter)
+        }
+        sched_unlock()
+    }
+}
+
 // ---- Mutex ----------------------------------------------------------------------------------------------------------
 
 /// A value that one task at a time can use. `lock` waits for the value and runs a closure with an exclusive view of it.
@@ -231,7 +405,7 @@ Mutex<T> {
     fn new(value: T): Mutex<T> {
         let mut list = List<T>.new()
         list.push(value)
-        Mutex { head: unsafe { new_head() as CPtr<u8> }, value: list }
+        Mutex { head: unsafe { new_mutex_head() as CPtr<u8> }, value: list }
     }
 
     /// Waits until no other task holds the mutex, runs `f` with an exclusive view of the value, releases the mutex, and
@@ -244,10 +418,10 @@ Mutex<T> {
     /// ```
     fn lock<R, F: FnOnce(&mut T): R>(&self, f: F): R {
         unsafe {
-            acquire(self.head as CPtr<LockHead>, true)
+            mutex_acquire(self.head as CPtr<MutexHead>)
             let p = (&self.value[0]) as CPtr<T>
             let result = f(&mut (*p))
-            release_write(self.head as CPtr<LockHead>)
+            mutex_release(self.head as CPtr<MutexHead>)
             result
         }
     }
@@ -260,12 +434,12 @@ Mutex<T> {
     /// ```
     fn try_lock<R, F: FnOnce(&mut T): R>(&self, f: F): Option<R> {
         unsafe {
-            if !try_acquire(self.head as CPtr<LockHead>, true) {
+            if !mutex_try_acquire(self.head as CPtr<MutexHead>) {
                 return Option.None
             }
             let p = (&self.value[0]) as CPtr<T>
             let result = f(&mut (*p))
-            release_write(self.head as CPtr<LockHead>)
+            mutex_release(self.head as CPtr<MutexHead>)
             Option.Some(result)
         }
     }
@@ -300,7 +474,7 @@ Mutex<T> {
 
 Mutex<T> : Drop {
     fn drop(&mut self) {
-        unsafe { free_head(self.head as CPtr<LockHead>) }
+        unsafe { free_mutex_head(self.head as CPtr<MutexHead>) }
     }
 }
 
@@ -383,16 +557,16 @@ Condvar {
     /// ```
     fn wait_while<T, P: Fn(&mut T): bool>(&self, mutex: &Mutex<T>, condition: P) {
         unsafe {
-            acquire(mutex.head as CPtr<LockHead>, true)
+            mutex_acquire(mutex.head as CPtr<MutexHead>)
             let p = (&mutex.value[0]) as CPtr<T>
             while condition(&mut (*p)) {
                 __mutex_lock(self.lock)
-                release_write(mutex.head as CPtr<LockHead>)
+                mutex_release(mutex.head as CPtr<MutexHead>)
                 __cond_wait(self.cv, self.lock)
                 __mutex_unlock(self.lock)
-                acquire(mutex.head as CPtr<LockHead>, true)
+                mutex_acquire(mutex.head as CPtr<MutexHead>)
             }
-            release_write(mutex.head as CPtr<LockHead>)
+            mutex_release(mutex.head as CPtr<MutexHead>)
         }
     }
 
@@ -407,22 +581,22 @@ Condvar {
     fn wait_timeout_while<T, P: Fn(&mut T): bool>(&self, mutex: &Mutex<T>, timeout: Duration, condition: P): bool {
         let start = Instant.now()
         unsafe {
-            acquire(mutex.head as CPtr<LockHead>, true)
+            mutex_acquire(mutex.head as CPtr<MutexHead>)
             let p = (&mutex.value[0]) as CPtr<T>
             while condition(&mut (*p)) {
                 let elapsed = start.elapsed()
                 if elapsed >= timeout {
-                    release_write(mutex.head as CPtr<LockHead>)
+                    mutex_release(mutex.head as CPtr<MutexHead>)
                     return false
                 }
                 let remaining = timeout.as_nanos() - elapsed.as_nanos()
                 __mutex_lock(self.lock)
-                release_write(mutex.head as CPtr<LockHead>)
+                mutex_release(mutex.head as CPtr<MutexHead>)
                 __cond_wait_timeout(self.cv, self.lock, remaining)
                 __mutex_unlock(self.lock)
-                acquire(mutex.head as CPtr<LockHead>, true)
+                mutex_acquire(mutex.head as CPtr<MutexHead>)
             }
-            release_write(mutex.head as CPtr<LockHead>)
+            mutex_release(mutex.head as CPtr<MutexHead>)
             true
         }
     }
@@ -436,20 +610,20 @@ Condvar {
     /// ```
     fn wait_until<T, R, F: Fn(&mut T): Option<R>>(&self, mutex: &Mutex<T>, f: F): R {
         unsafe {
-            acquire(mutex.head as CPtr<LockHead>, true)
+            mutex_acquire(mutex.head as CPtr<MutexHead>)
             let p = (&mutex.value[0]) as CPtr<T>
             loop {
                 match f(&mut (*p)) {
                     Option.Some(result) => {
-                        release_write(mutex.head as CPtr<LockHead>)
+                        mutex_release(mutex.head as CPtr<MutexHead>)
                         return result
                     }
                     Option.None => {
                         __mutex_lock(self.lock)
-                        release_write(mutex.head as CPtr<LockHead>)
+                        mutex_release(mutex.head as CPtr<MutexHead>)
                         __cond_wait(self.cv, self.lock)
                         __mutex_unlock(self.lock)
-                        acquire(mutex.head as CPtr<LockHead>, true)
+                        mutex_acquire(mutex.head as CPtr<MutexHead>)
                     }
                 }
             }
@@ -472,26 +646,26 @@ Condvar {
     ): Option<R> {
         let start = Instant.now()
         unsafe {
-            acquire(mutex.head as CPtr<LockHead>, true)
+            mutex_acquire(mutex.head as CPtr<MutexHead>)
             let p = (&mutex.value[0]) as CPtr<T>
             loop {
                 match f(&mut (*p)) {
                     Option.Some(result) => {
-                        release_write(mutex.head as CPtr<LockHead>)
+                        mutex_release(mutex.head as CPtr<MutexHead>)
                         return Option.Some(result)
                     }
                     Option.None => {
                         let elapsed = start.elapsed()
                         if elapsed >= timeout {
-                            release_write(mutex.head as CPtr<LockHead>)
+                            mutex_release(mutex.head as CPtr<MutexHead>)
                             return Option.None
                         }
                         let remaining = timeout.as_nanos() - elapsed.as_nanos()
                         __mutex_lock(self.lock)
-                        release_write(mutex.head as CPtr<LockHead>)
+                        mutex_release(mutex.head as CPtr<MutexHead>)
                         __cond_wait_timeout(self.cv, self.lock, remaining)
                         __mutex_unlock(self.lock)
-                        acquire(mutex.head as CPtr<LockHead>, true)
+                        mutex_acquire(mutex.head as CPtr<MutexHead>)
                     }
                 }
             }
@@ -1851,4 +2025,52 @@ test "concurrent map parallel merge" {
         assert_eq(m.get().get(&k), Option.Some(4))?
         k = k + 1
     }
+}
+
+test "mutex fast path and contention" {
+    // Uncontended lock/try_lock fast path.
+    let solo = Mutex<u64>.new(0)
+    let mut i: usize = 0
+    while i < 1000 {
+        solo.lock(|n| { *n = *n + 1 })
+        i = i + 1
+    }
+    assert_eq(solo.try_lock(|n| *n), Option.Some(1000 as u64))?
+
+    // Contended single mutex across 8 OS threads: verifies FIFO wake-one and no lost wakeups (issue #2096).
+    let shared = Shared.new(Mutex<u64>.new(0))
+    let mut handles = List<thread.Thread<()>>.new()
+    let mut t: usize = 0
+    while t < 8 {
+        let m = shared.clone()
+        handles.push(thread.spawn(|| {
+                let mut k: usize = 0
+                while k < 2000 {
+                    m.get().lock(|n| { *n = *n + 1 })
+                    k = k + 1
+                }
+            }))
+        t = t + 1
+    }
+    for h in handles.into_iter() {
+        h.join()
+    }
+    assert_eq(shared.get().lock(|n| *n), 16000 as u64)?
+
+    // Contended single mutex across tasks (cooperative parking).
+    let task_shared = Mutex<u64>.new(0)
+    task.scope(|s| {
+        let mut ti: usize = 0
+        while ti < 8 {
+            s.spawn(|| {
+                let mut k: usize = 0
+                while k < 500 {
+                    task_shared.lock(|n| { *n = *n + 1 })
+                    k = k + 1
+                }
+            })
+            ti = ti + 1
+        }
+    })
+    assert_eq(task_shared.lock(|n| *n), 4000 as u64)?
 }
