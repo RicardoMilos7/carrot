@@ -169,7 +169,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let Some(_t) = self.llvm_ty(&place.ty) else { return Ok(()) };
         let root = self.place_path(place);
         let crossing = !is_tracked_place(&self.defs(), place);
-        if self.needs_drop(&place.ty) {
+        // Only the static initializer stores a value with a destructor in a static: an atomic (`spec/globals.md`,
+        // GL2). Nothing was there before it, and its cell lasts as long as the process.
+        let first_store = matches!(place.kind, tir::ExprKind::Static(_)) && self.needs_drop(&place.ty);
+        if !first_store && self.needs_drop(&place.ty) {
             match (&root, crossing) {
                 (_, true) | (None, false) => self.drop_value(ptr, &place.ty)?,
                 (Some((id, path)), false) => self.drop_at(*id, path, &place.ty)?,
@@ -179,6 +182,46 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.builder.build_store(ptr, v).map_err(llvm_err)?.set_alignment(1).map_err(|e| e.to_string())?;
         if !crossing && let Some((id, path)) = &root {
             self.set_initialized(*id, path);
+        }
+        if first_store {
+            self.untrack_atomics(ptr, &place.ty)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the cells of the atomics in the static at `ptr` off the list the leak check of a test build reads.
+    fn untrack_atomics(&mut self, ptr: PointerValue<'ctx>, ty: &Ty) -> GenResult<()> {
+        let (Some(untrack), Some(t), true) = (self.rt.untrack, self.llvm_ty(ty), self.needs_drop(ty)) else {
+            return Ok(());
+        };
+        match ty {
+            Ty::Struct(a) if self.program.structs[a.id].is_atomic_scalar() => {
+                let at = self.c_field_ptr(t, ptr, ty, 0)?;
+                let cell = self.builder.build_load(self.ptr_ty(), at, "cell").map_err(llvm_err)?;
+                self.builder.build_call(untrack, &[cell.into()], "").map_err(llvm_err)?;
+            }
+            Ty::Struct(a) => {
+                let fields: Vec<Ty> = self.program.structs[a.id].fields.iter().map(|f| f.ty.clone()).collect();
+                for (i, field) in fields.iter().enumerate() {
+                    let at = self.c_field_ptr(t, ptr, ty, i)?;
+                    self.untrack_atomics(at, field)?;
+                }
+            }
+            Ty::Tuple(fields) => {
+                for (i, field) in fields.iter().enumerate() {
+                    let at = self.c_field_ptr(t, ptr, ty, i)?;
+                    self.untrack_atomics(at, field)?;
+                }
+            }
+            Ty::Array(element, len) => {
+                for i in 0..*len {
+                    let index = [self.usize_ty.const_zero(), self.usize_ty.const_int(i, false)];
+                    // SAFETY (LLVM): `i` is below the array's length.
+                    let at = unsafe { self.builder.build_in_bounds_gep(t, ptr, &index, "").map_err(llvm_err)? };
+                    self.untrack_atomics(at, element)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }

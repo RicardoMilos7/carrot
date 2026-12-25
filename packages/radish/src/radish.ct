@@ -72,6 +72,7 @@ use design_tokens.{
 }
 use desktop_capabilities.{CapabilityReason, DesktopCapabilities, DesktopFeature, FeatureStatus}
 use desktop_keys.IntoShortcutKey
+use desktop_shell.{ShellError, move_to_trash, open_path, open_url, reveal_path}
 use dev_checkpoint.{DevCheckpoint, DevCheckpointError, DevRestore}
 use dev_diagnostic.{DevDiagnostic, DevDiagnosticAction, DevDiagnosticError, dev_diagnostic_overlay}
 use diagnostics.{DiagnosticHost, DiagnosticJournal, DiagnosticPhase, RunDiagnostic, RunDiagnostics}
@@ -97,7 +98,7 @@ use editor.{Editor, Revision}
 use editor_view.{EditorLine, EditorView}
 use editor_widget.{text_area, text_input}
 use effect_trace.{EffectKind, EffectRecord, EffectStage, EffectTrace}
-use events.{Input, Key, Modifiers, Pointer}
+use events.{Input, Key, Modifiers, Pointer, PointerButton}
 use font_picker.{FontApply, FontChoice, FontPicker, FontPickerEvent, font_choices, font_sample}
 use frame_gif.FrameGifError
 use frame_recording.{FrameRecordError, FrameRecorder, RecordedFrame, RecordedFrames}
@@ -232,6 +233,7 @@ use rich_clipboard.{ClipboardFlavor, RichClipboard, RichClipboardError}
 use scenario.{ScenarioStep, ScenarioTarget, test_scenario}
 use scene_2d.{Scene2D, SceneError, SceneQuery, SceneShape, SceneViewport}
 use scoped_actions.ScopedAction
+use single_instance.{ForwardedLaunch, InstanceError, InstanceRole, PrimaryInstance, single_instance}
 use slider_range.{SliderRange, SliderRangeError}
 use spatial_focus.Direction
 use spin_box.{SpinBox, SpinError, SpinEvent}

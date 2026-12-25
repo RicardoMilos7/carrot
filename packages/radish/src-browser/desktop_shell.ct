@@ -1,0 +1,32 @@
+//! A page cannot open programs or reach files of the desktop.
+
+/// Why the system shell did not do what was asked.
+error enum ShellError : Copy, Clone, Eq, Debug {
+    InvalidTarget "the path or address is empty, malformed or not allowed here",
+    NotFound "the file or folder does not exist",
+    NoHandler "no program is set up to open this",
+    PermissionDenied "the system refused access",
+    Cancelled "the user cancelled the request",
+    Unsupported "this desktop has no such service",
+    Failed "the system shell reported a failure",
+}
+
+/// Browser targets always return `ShellError.Unsupported`.
+fn open_path(_path: str): Result<(), ShellError> {
+    Result.Err(ShellError.Unsupported)
+}
+
+/// Browser targets always return `ShellError.Unsupported`.
+fn open_url(_url: str): Result<(), ShellError> {
+    Result.Err(ShellError.Unsupported)
+}
+
+/// Browser targets always return `ShellError.Unsupported`.
+fn reveal_path(_path: str): Result<(), ShellError> {
+    Result.Err(ShellError.Unsupported)
+}
+
+/// Browser targets always return `ShellError.Unsupported`.
+fn move_to_trash(_path: str): Result<(), ShellError> {
+    Result.Err(ShellError.Unsupported)
+}

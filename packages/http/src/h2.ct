@@ -532,8 +532,23 @@ priv fn transport_write_frame(stream: &mut Transport, frame: &H2Frame): Result<(
     }
 }
 
+// The `User-Agent` a request does not set itself: `user_agent`, unless it is empty (HC6).
+priv fn default_agent(request: &Request, user_agent: str): Option<str> {
+    if user_agent.is_empty() || request.headers.contains("User-Agent") {
+        Option.None
+    } else {
+        Option.Some(user_agent)
+    }
+}
+
 /// Executes a single HTTP/2 request/response round-trip over an open `Transport` (TLS ALPN `"h2"` or `h2c`).
-fn h2_roundtrip_transport(stream: &mut Transport, request: &Request, max_body: usize): Result<Response, HttpError> {
+/// `user_agent` is sent when the request has no `User-Agent` of its own; an empty one sends no such field.
+fn h2_roundtrip_transport(
+    stream: &mut Transport,
+    request: &Request,
+    max_body: usize,
+    user_agent: str = "",
+): Result<Response, HttpError> {
     match stream.write_all(CONNECTION_PREFACE.as_bytes()) {
         Result.Ok(_) => {}
         Result.Err(e) => return Result.Err(HttpError.Io { op: "writing HTTP/2 preface".to_string(), reason: "{e}" }),
@@ -558,6 +573,9 @@ fn h2_roundtrip_transport(stream: &mut Transport, request: &Request, max_body: u
         if !connection_header(name.as_str()) {
             hdrs.push(HpackHeader.new(name.as_str(), h.value.as_str()))
         }
+    }
+    if let Option.Some(agent) = default_agent(request, user_agent) {
+        hdrs.push(HpackHeader.new("user-agent", agent))
     }
     let block = conn.encoder.encode(hdrs.as_slice())
     let body_len = request.body.len()
@@ -636,7 +654,13 @@ fn h2_roundtrip_transport(stream: &mut Transport, request: &Request, max_body: u
 }
 
 /// Executes a single HTTP/3 request/response round-trip over QUIC (`quic.H3Client`).
-fn h3_roundtrip(addr: str, request: &Request, max_body: usize): Result<Response, HttpError> {
+/// `user_agent` is sent when the request has no `User-Agent` of its own; an empty one sends no such field.
+fn h3_roundtrip(
+    addr: str,
+    request: &Request,
+    max_body: usize,
+    user_agent: str = "",
+): Result<Response, HttpError> {
     let mut client = match H3Client.connect(addr) {
         Result.Ok(c) => c,
         Result.Err(e) => return Result.Err(HttpError.Connect { addr: addr.to_string(), reason: "{e}" }),
@@ -644,6 +668,9 @@ fn h3_roundtrip(addr: str, request: &Request, max_body: usize): Result<Response,
     let mut extra = List<QpackHeader>.new()
     for h in request.headers.as_slice().iter() {
         extra.push(QpackHeader.new(h.name.to_lowercase().as_str(), h.value.as_str()))
+    }
+    if let Option.Some(agent) = default_agent(request, user_agent) {
+        extra.push(QpackHeader.new("user-agent", agent))
     }
     let path_str = match request.url.query.clone() {
         Option.Some(q) => "{request.url.path}?{q}",

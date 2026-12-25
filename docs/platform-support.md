@@ -191,8 +191,10 @@ Assumptions that only those implementations back:
   pthread implementation is untested. Windows uses `AddVectoredExceptionHandler` and `SetThreadStackGuarantee`
   instead: the system's default guarantee leaves the filter only a few kilobytes once the exception dispatcher has
   run, so the guard reserves 64 KiB for its own flush and write before it installs the filter.
-- **File paths go through `fopen` as bytes.** On Windows that is the CRT's ANSI path API, so a non-ASCII path
-  depends on the active code page; UTF-8 paths are not guaranteed to work and are not tested.
+- **File paths are UTF-8.** Unix takes the bytes as they are. On Windows every path is converted to UTF-16 for the
+  wide system calls, and directory listings are read as UTF-16 and given as UTF-8, so non-ASCII names do not depend
+  on the active code page. A Windows name with an unpaired surrogate has no UTF-8 form: listing its directory fails
+  with `InvalidData` (OS code 1113) instead of returning a changed name.
 - **Output and arguments are bytes.** UTF-8 output is written with `write`/`_write`, and `env.args()` returns the
   CRT's narrow `argv`. A Windows console decodes the output in its active code page, and a non-ASCII argument
   depends on the same code page; neither is tested, because CI redirects output and passes ASCII arguments.

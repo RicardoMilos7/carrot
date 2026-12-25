@@ -1,5 +1,7 @@
 //! Rarely used layout and navigation settings. They share one optional
 //! allocation, so an ordinary element carries a single empty field.
+priv use window.CursorIcon
+
 priv use spatial_focus.Direction
 priv use tree.Element
 
@@ -11,6 +13,7 @@ priv struct ElementExtra<M> {
     neighbors: List<(Direction, String)>,
     thresholds: List<f64>,
     branches: Option<Fn(usize): Element<M>>,
+    cursor: Option<CursorIcon>,
 }
 
 ElementExtra<M> {
@@ -22,6 +25,7 @@ ElementExtra<M> {
             neighbors: List<(Direction, String)>.new(),
             thresholds: List<f64>.new(),
             branches: Option.None,
+            cursor: Option.None,
         }
     }
 }

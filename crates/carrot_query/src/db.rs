@@ -174,6 +174,8 @@ struct Layout {
     packages: Vec<LayoutPackage>,
     entry_package: usize,
     entry_module: usize,
+    /// The entry package's `[package] version`, empty when it has none.
+    version: String,
 }
 
 impl Layout {
@@ -275,7 +277,16 @@ impl Db {
             files: Vec::new(),
             by_path: HashMap::new(),
             sources: SourceMap::default(),
-            layout: Layout { packages: Vec::new(), entry_package: workspace.entry_package, entry_module: 0 },
+            layout: Layout {
+                packages: Vec::new(),
+                entry_package: workspace.entry_package,
+                entry_module: 0,
+                version: workspace
+                    .packages
+                    .get(workspace.entry_package)
+                    .and_then(|p| p.version.clone())
+                    .unwrap_or_default(),
+            },
             check_cache,
             memory: crate::memory::MemoryCache::default(),
             derives: Default::default(),
@@ -852,6 +863,7 @@ impl Db {
 
     fn analyze_inner(&mut self) -> Result<Analysis, Cancelled> {
         self.poll()?;
+        carrot_tir::package::set_version(&self.layout.version);
         // Move what the cache remembers to the new texts first, so it is consistent whatever happens next.
         let edits = self.pending_edits();
         self.check_cache.apply_edits(&edits, &self.sources);

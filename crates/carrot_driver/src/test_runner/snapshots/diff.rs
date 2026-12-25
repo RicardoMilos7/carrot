@@ -41,6 +41,7 @@ impl PackageRenderer {
             .collect();
         workspace.packages.push(PackageFiles {
             name: "diff".to_owned(),
+            version: None,
             dir: None,
             modules,
             deps: vec![("std".to_string(), std)],

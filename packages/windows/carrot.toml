@@ -3,6 +3,9 @@ name = "windows"
 version = "0.1.0"
 edition = "2027"
 
+[target.windows.link]
+libs = ["ole32", "shell32"]
+
 [lint]
 non_pascal_case = "allow"
 non_snake_case = "allow"

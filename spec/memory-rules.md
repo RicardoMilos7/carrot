@@ -201,7 +201,10 @@ Tests: `m06_conventions/unit/src/string_str_conversion`, `m06_conventions/unit/s
 **EX1** For each call (including the receiver as the first argument), if an argument is passed as `mut P`, then no other
 argument expression of that call may mention a place that overlaps `P`, whether it reads, borrows, or moves it. Violation: E0110,
 reported at the call. This includes reads nested inside other argument expressions (`add_to(mut c, c.n)`) and the same value in
-two `mut` arguments.
+two `mut` arguments. An integer index in `P` is evaluated before the call and only its value is used, so the places it
+reads are not part of `P`: `lists[i].push(i)` and `lists[i % 1].push(Row { at: i })` are allowed. They still count as
+mentioned by that argument, so `both(&mut xs[i], &mut i)` is E0110. A key of another type, and the arguments of a
+user-defined `IndexMut`, belong to `P`.
 
 **EX2** Overlap uses the place definition above, so different fields of one local or parameter do not overlap
 (`swap_vals(mut p.a, mut p.b)` is allowed, also through nested fields and a parameter), while a whole value and one of its fields do,
@@ -217,8 +220,10 @@ to compute it: `Label.new("row {i}").key("{i}")` may read `i` twice. Those reads
 argument of the method, as in `Label.new(i).swap(&mut i)`.
 Tests (allowed): `m06_conventions/unit/src/exclusivity_ok`, `m06_conventions/unit/src/disjoint_field_borrows`.
 Test (temporary receiver): `m06_conventions/unit/src/exclusivity_temporary_receiver`.
+Test (integer index): `m06_conventions/unit/src/exclusivity_index_read`.
 Tests (E0110): `exclusivity_same_twice`, `exclusivity_arg_reads_value`, `exclusivity_mut_and_read`, `exclusivity_same_field`,
-`exclusivity_struct_and_field`, `exclusivity_through_index`, `exclusivity_through_heap`, `exclusivity_receiver_alias`
+`exclusivity_struct_and_field`, `exclusivity_through_index`, `exclusivity_through_heap`, `exclusivity_receiver_alias`,
+`exclusivity_index_local`
 (all in `m06_conventions`).
 
 ## 5. References and borrows (RF)

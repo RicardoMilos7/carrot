@@ -2,7 +2,7 @@
 
 The cryptography package (stage 3, issue #266; `packages/crypto`). It is an ordinary official package
 (`spec/packages.md`, PKG15-PKG18) written entirely in Carrot, so this page says which algorithms it provides, what each
-function accepts and reports, and which tests witness each rule. The rule IDs are CR1-CR19. The package documentation,
+function accepts and reports, and which tests witness each rule. The rule IDs are CR1-CR20. The package documentation,
 `packages/crypto/README.md`, repeats the decisions for users.
 
 **This is an experiment, not a security claim.** The package is checked against published vectors and against OpenSSL.
@@ -163,11 +163,22 @@ by the tests of `packages/crypto/src/password.ct` and CR19.
 `tests/crypto/password/generate.py` with argon2-cffi, bcrypt, and Python's `hashlib`; `password_vectors.ct` checks all
 of them and their number, with small costs so that a debug build stays fast.
 
+## CR20. BLAKE3
+
+`blake3(data)` is the 32-byte hash, `blake3_xof(data, out_len)` the first `out_len` bytes of the output,
+`blake3_keyed(key, data)` the MAC, and `blake3_derive_key(context, material, out_len)` a derived key. The incremental
+`Blake3` (`new`, `keyed`, `derive_key`, `update`, `finish`, `finish_xof`) gives the same results however the input is
+split. `finish` does not consume or change the hasher: it can be read, updated, and read again. Any output length works,
+0 included. A key that is not 32 bytes long is `InvalidKeyLength`. The code is portable and runs on one thread; it uses
+no SIMD instructions. Witnessed by the tests of `packages/crypto/src/blake3.ct`, whose vectors come from the reference
+implementation.
+
 ## Tests
 
 | Rule | Tests |
 | --- | --- |
 | CR1-CR14 | `tests/crypto/` (about 500 known-answer vectors and the error scenarios), run by `carrot_test_driver check_crypto` through `tests/crypto/runner`; CI runs the check |
 | CR15-CR19 | the `test` items of `blake2b.ct`, `argon2.ct`, `scrypt.ct`, `password.ct`, and `password_vectors.ct` |
+| CR20 | the `test` items of `blake3.ct`: hash, MAC, derived key, and extended output at 23 lengths around the block, chunk, and subtree edges, split updates, and key lengths |
 | CR2-CR11 | the `test` items of `packages/crypto/src/`, run by `carrot_test_driver check_source_tests` |
 | provenance | `carrot_test_driver regen_crypto`: published vectors asserted against OpenSSL before any fixture is written |

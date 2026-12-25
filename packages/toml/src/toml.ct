@@ -2922,8 +2922,8 @@ test "toml" {
     }
     let text2 = to_string(&without).unwrap()
     testout.text(format("{}", text2))
-    let missed: Result<Config, DeError> = from_str(text2.as_str())
-    testout.line(format("{}", missed.unwrap_err().to_string()))
+    let omitted: Result<Config, DeError> = from_str(text2.as_str())
+    testout.line(format("backup is none: {}", omitted.unwrap().backup.is_none()))
 
     let wrong: Result<Config, DeError> = from_str(
         "name = 1\nnote = 'x'\nprotocol = 'Http'\nservers = []\nweights = {{}}\nbackup = {{ host = 'b', port = 1, tls = true }}\n",
@@ -2988,7 +2988,7 @@ test "toml" {
             "tls = false",
             "",
             "[weights]",
-            "missing field 'backup'",
+            "backup is none: true",
             "line 1, column 8: expected a string, found an integer at name",
             "unknown variant 'Ftp' of Protocol at protocol",
             "line 3, column 12: expected a variant: a string or a table with one key at protocol",

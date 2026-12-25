@@ -4,6 +4,7 @@ priv use std.time.{Duration, Instant, sleep}
 priv use gpu.{AdapterInfo, Backend, Device, FrameStatus, Surface, Texture}
 priv use window.{
     BackendKind,
+    CursorIcon,
     FullscreenMode,
     NativeDesktopPosition,
     NativeDialogKind,
@@ -173,6 +174,7 @@ struct NativeRunner<A: App<M>, M: Clone> {
     priv close_guard: Option<Fn(&A): CloseGuard>,
     priv close_message: Option<Fn(CloseEvent): M>,
     priv close_serial: u64,
+    priv cursor: CursorIcon,
 }
 
 NativeRunner<A, M> : Drop {
@@ -247,6 +249,7 @@ where
         app.tree.resize((metrics.size.width as f64) / metrics.scale, (metrics.size.height as f64) / metrics.scale)
         let renderer = native_renderer(app.model.initial_assets())
         Result.Ok(NativeRunner<A, M> {
+            cursor: CursorIcon.Default,
             program: app,
             renderer,
             presentation: Option.None,
@@ -968,6 +971,19 @@ where
         self.model_close()?
         if self.closed {
             return Result.Ok(false)
+        }
+        let icon = self.program.tree.cursor()
+        if self.cursor != icon {
+            self.cursor = icon
+            let _ = self.host.set_cursor(self.window, icon)
+        }
+        if self.program.take_raise_request() {
+            // Restoring would also undo maximized, so only a hidden or
+            // minimized window is restored.
+            if !self.metrics.visible || self.metrics.size.width == 0 {
+                let _ = self.host.restore_window(self.window)
+            }
+            let _ = self.host.focus_window(self.window)
         }
         if changed || accessibility_action || self.access.pending() {
             let _ = self.access.update(&self.program.tree, self.metrics.scale)

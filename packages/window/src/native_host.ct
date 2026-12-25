@@ -31,6 +31,7 @@ priv use native_cocoa.{
     cocoa_title,
     cocoa_tray,
     cocoa_visible,
+    cocoa_wait,
 }
 priv use native_common.{
     CW_CLOSE,
@@ -182,6 +183,7 @@ priv use native_win32.{
     win32_title,
     win32_tray,
     win32_visible,
+    win32_wait,
 }
 priv use native_x11.{
     x11_capabilities,
@@ -212,6 +214,7 @@ priv use native_x11.{
     x11_title,
     x11_tray,
     x11_visible,
+    x11_wait,
 }
 
 c {
@@ -1832,6 +1835,17 @@ c fn carrot_window_wait(token: u64, timeout_ms: i32): i32 {
         if os == Os.Linux {
             if (*lp).kind == 3 {
                 return wayland_wait((*lp).state, timeout)
+            }
+            if (*lp).kind == 4 {
+                return x11_wait((*lp).state, timeout)
+            }
+        } else if os == Os.Windows {
+            if (*lp).kind == 1 {
+                return win32_wait((*lp).state, timeout)
+            }
+        } else if os == Os.MacOs {
+            if (*lp).kind == 2 {
+                return cocoa_wait((*lp).state, timeout)
             }
         }
         0

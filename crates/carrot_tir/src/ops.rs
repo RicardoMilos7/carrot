@@ -314,6 +314,8 @@ pub enum Builtin {
     DebugAssertions,
     /// `build.profile`'s primitive: the name of the profile the program is compiled with (`crate::profile`).
     BuildProfile,
+    /// `build.package_version`'s primitive: the version of the entry package (`crate::package`).
+    PackageVersion,
     /// `f64.from_bits(bits)` and `f32.from_bits(bits)`: the value with those bits (`spec/stdlib.md`, "Float
     /// functions").
     FloatFromBits(FloatTy),

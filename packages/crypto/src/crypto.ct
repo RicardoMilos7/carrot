@@ -9,6 +9,8 @@ use bcrypt
 use bcrypt.bcrypt
 use blake2b
 use blake2b.{Blake2b, blake2b}
+use blake3
+use blake3.{Blake3, blake3, blake3_derive_key, blake3_keyed, blake3_xof}
 use chacha
 use chacha.{
     Poly1305,

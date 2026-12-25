@@ -1,0 +1,129 @@
+// The raw shell32 bindings (issue #2052), written in the shape `carrot bindgen` gives the other modules.
+// lint: allow-file(dead_code, non_pascal_case, non_snake_case, non_screaming_case)
+
+priv use std.target.pointer_width
+
+/// Platform constant `SW_HIDE` from `winuser.h`.
+const SW_HIDE: i32 = 0
+/// Platform constant `SW_SHOWNORMAL` from `winuser.h`.
+const SW_SHOWNORMAL: i32 = 1
+/// Platform constant `SE_ERR_FNF` from `shellapi.h`: the file was not found.
+const SE_ERR_FNF: i32 = 2
+/// Platform constant `SE_ERR_PNF` from `shellapi.h`: the path was not found.
+const SE_ERR_PNF: i32 = 3
+/// Platform constant `SE_ERR_ACCESSDENIED` from `shellapi.h`.
+const SE_ERR_ACCESSDENIED: i32 = 5
+/// Platform constant `SE_ERR_ASSOCINCOMPLETE` from `shellapi.h`: the file association is incomplete.
+const SE_ERR_ASSOCINCOMPLETE: i32 = 27
+/// Platform constant `SE_ERR_NOASSOC` from `shellapi.h`: no program is associated with the file type.
+const SE_ERR_NOASSOC: i32 = 31
+/// Platform constant `SEE_MASK_NOCLOSEPROCESS` from `shellapi.h`.
+const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40
+/// Platform constant `SEE_MASK_NOASYNC` from `shellapi.h`.
+const SEE_MASK_NOASYNC: u32 = 0x100
+/// Platform constant `SEE_MASK_FLAG_NO_UI` from `shellapi.h`.
+const SEE_MASK_FLAG_NO_UI: u32 = 0x400
+/// Platform constant `FO_MOVE` from `shellapi.h`.
+const FO_MOVE: u32 = 1
+/// Platform constant `FO_COPY` from `shellapi.h`.
+const FO_COPY: u32 = 2
+/// Platform constant `FO_DELETE` from `shellapi.h`.
+const FO_DELETE: u32 = 3
+/// Platform constant `FO_RENAME` from `shellapi.h`.
+const FO_RENAME: u32 = 4
+/// Platform constant `FOF_SILENT` from `shellapi.h`.
+const FOF_SILENT: u16 = 0x4
+/// Platform constant `FOF_NOCONFIRMATION` from `shellapi.h`.
+const FOF_NOCONFIRMATION: u16 = 0x10
+/// Platform constant `FOF_ALLOWUNDO` from `shellapi.h`: a deletion goes to the Recycle Bin when it can.
+const FOF_ALLOWUNDO: u16 = 0x40
+/// Platform constant `FOF_NOERRORUI` from `shellapi.h`.
+const FOF_NOERRORUI: u16 = 0x400
+/// Platform constant `FOF_WANTNUKEWARNING` from `shellapi.h`: ask before an item is deleted for good.
+const FOF_WANTNUKEWARNING: u16 = 0x4000
+/// C ABI struct `SHFILEOPSTRUCTW` from `shellapi.h`. `pFrom` and `pTo` are lists that end with two NULs.
+///
+/// ```carrot
+/// use windows.shell.SHFILEOPSTRUCTW
+/// assert(SHFILEOPSTRUCTW.size() == 56)
+/// ```
+struct SHFILEOPSTRUCTW : C, Copy {
+    hwnd: CPtr<CVoid>,
+    wFunc: u32,
+    pFrom: CPtr<u16>,
+    pTo: CPtr<u16>,
+    fFlags: u16,
+    fAnyOperationsAborted: i32,
+    hNameMappings: CPtr<CVoid>,
+    lpszProgressTitle: CPtr<u16>,
+}
+// The layouts are those of 64-bit Windows. A browser build has 32-bit pointers and never calls these.
+priv const SHFILEOPSTRUCTW_SIZE_CHECK: () = if pointer_width != 64 || SHFILEOPSTRUCTW.size() == 56 {} else {
+    panic("`SHFILEOPSTRUCTW` must have size 56, as in the C header")
+}
+priv const SHFILEOPSTRUCTW_ALIGN_CHECK: () = if pointer_width != 64 || SHFILEOPSTRUCTW.align() == 8 {} else {
+    panic("`SHFILEOPSTRUCTW` must have alignment 8, as in the C header")
+}
+/// C ABI struct `SHELLEXECUTEINFOW` from `shellapi.h`. Set `cbSize` to `SHELLEXECUTEINFOW.size()`.
+///
+/// ```carrot
+/// use windows.shell.SHELLEXECUTEINFOW
+/// assert(SHELLEXECUTEINFOW.size() == 112)
+/// ```
+struct SHELLEXECUTEINFOW : C, Copy {
+    cbSize: u32,
+    fMask: u32,
+    hwnd: CPtr<CVoid>,
+    lpVerb: CPtr<u16>,
+    lpFile: CPtr<u16>,
+    lpParameters: CPtr<u16>,
+    lpDirectory: CPtr<u16>,
+    nShow: i32,
+    hInstApp: CPtr<CVoid>,
+    lpIDList: CPtr<CVoid>,
+    lpClass: CPtr<u16>,
+    hkeyClass: CPtr<CVoid>,
+    dwHotKey: u32,
+    hIcon: CPtr<CVoid>,
+    hProcess: CPtr<CVoid>,
+}
+priv const SHELLEXECUTEINFOW_SIZE_CHECK: () = if pointer_width != 64 || SHELLEXECUTEINFOW.size() == 112 {} else {
+    panic("`SHELLEXECUTEINFOW` must have size 112, as in the C header")
+}
+priv const SHELLEXECUTEINFOW_ALIGN_CHECK: () = if pointer_width != 64 || SHELLEXECUTEINFOW.align() == 8 {} else {
+    panic("`SHELLEXECUTEINFOW` must have alignment 8, as in the C header")
+}
+c {
+    /// Raw C binding to `ShellExecuteW`. A result above 32 is success; the others are the `SE_ERR_*` codes.
+    fn ShellExecuteW(
+        hwnd: CPtr<CVoid>,
+        lpOperation: CPtr<u16>,
+        lpFile: CPtr<u16>,
+        lpParameters: CPtr<u16>,
+        lpDirectory: CPtr<u16>,
+        nShowCmd: i32,
+    ): isize
+    /// Raw C binding to `ShellExecuteExW`.
+    fn ShellExecuteExW(pExecInfo: CPtr<SHELLEXECUTEINFOW>): i32
+    /// Raw C binding to `SHFileOperationW`. Zero is success, unless `fAnyOperationsAborted` was set.
+    fn SHFileOperationW(lpFileOp: CPtr<SHFILEOPSTRUCTW>): i32
+    /// Raw C binding to `SHParseDisplayName`. Free the item list with `ILFree`.
+    fn SHParseDisplayName(
+        pszName: CPtr<u16>,
+        pbc: CPtr<CVoid>,
+        ppidl: CPtr<CPtr<CVoid>>,
+        sfgaoIn: u32,
+        psfgaoOut: CPtr<u32>,
+    ): i32
+    /// Raw C binding to `SHOpenFolderAndSelectItems`.
+    fn SHOpenFolderAndSelectItems(
+        pidlFolder: CPtr<CVoid>,
+        cidl: u32,
+        apidl: CPtr<CPtr<CVoid>>,
+        dwFlags: u32,
+    ): i32
+    /// Raw C binding to `ILFree`.
+    fn ILFree(pidl: CPtr<CVoid>)
+    /// Raw C binding to `SetCurrentProcessExplicitAppUserModelID`.
+    fn SetCurrentProcessExplicitAppUserModelID(AppID: CPtr<u16>): i32
+}

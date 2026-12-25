@@ -68,7 +68,7 @@ const MAGIC: u64 = 0x4255_5244_4e41_4c4c;
 /// a leak report does not mention it.
 const UNTRACKED_MAGIC: u64 = MAGIC + 1;
 
-/// The Windows `WIN32_FIND_DATAA` layout: `dwFileAttributes` first and `cFileName` after the fixed fields.
+/// The Windows `WIN32_FIND_DATAW` layout: `dwFileAttributes` first and `cFileName` after the fixed fields.
 const FIND_DATA_FILE_NAME_OFFSET: u64 = 44;
 /// `sockaddr_in` is 16 bytes on every supported platform. The address bytes start at offset 4; the family's
 /// offset differs because Darwin's structure begins with `sin_len`.
@@ -91,11 +91,13 @@ const SO_NOSIGPIPE_OPTION: i32 = 0x1022;
 /// `ioctlsocket`'s "set non-blocking" request. Only Windows uses it; the value is defined everywhere so the
 /// same function body can name it.
 const FIONBIO: i32 = 0x8004_667e_u32 as i32;
-/// `WIN32_FIND_DATAA` is 320 bytes with its 4-byte alignment.
-const FIND_DATA_WORDS: u32 = 40;
+/// `WIN32_FIND_DATAW` is 592 bytes with its 4-byte alignment.
+const FIND_DATA_WORDS: u32 = 74;
+/// The most bytes `cFileName` can take in UTF-8, with its NUL: 259 code units of three bytes each, and one.
+const FIND_NAME_BYTES: u32 = 778;
 /// `FILE_ATTRIBUTE_REPARSE_POINT`, the bit that marks a link or junction on Windows.
 const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x400;
-/// `FILE_ATTRIBUTE_DIRECTORY`, the bit that marks a directory in `WIN32_FIND_DATAA.dwFileAttributes`.
+/// `FILE_ATTRIBUTE_DIRECTORY`, the bit that marks a directory in `WIN32_FIND_DATAW.dwFileAttributes`.
 const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x10;
 /// The `d_type` values of `struct dirent`, the same on Linux and macOS.
 const DT_UNKNOWN: u64 = 0;
@@ -115,7 +117,7 @@ const MOVEFILE_REPLACE_EXISTING: u64 = 1;
 /// `ERROR_GEN_FAILURE`: what the runtime reports when a failing Windows call sets neither `_doserrno` nor
 /// `GetLastError`.
 const ERROR_GEN_FAILURE: u32 = 31;
-/// `ERROR_NO_MORE_FILES`: `FindNextFileA`'s normal end of a listing, not a failure.
+/// `ERROR_NO_MORE_FILES`: `FindNextFileW`'s normal end of a listing, not a failure.
 const ERROR_NO_MORE_FILES: u32 = 18;
 /// `ERROR_INVALID_NAME`: what `canonicalize` reports on Windows for a path that is not valid UTF-8.
 const ERROR_INVALID_NAME: u32 = 123;
@@ -5971,7 +5973,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         Ok(())
     }
 
-    /// The Windows half of `read_dir`: `FindFirstFileA` over `path\*`, with `WIN32_FIND_DATAA`'s layout.
+    /// The Windows half of `read_dir`: `FindFirstFileW` over `path\*`, with `WIN32_FIND_DATAW`'s layout.
     fn read_dir_windows(
         &mut self,
         f: FunctionValue<'ctx>,
@@ -5981,17 +5983,12 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         h: &Helpers<'ctx>,
     ) -> GenResult<()> {
         let (usize_ty, ptr_ty, i32_ty) = (self.usize_ty, self.ptr_ty, self.i32());
-        let strlen = platform::strlen(self.cx, self.module, usize_ty);
-        let find_first = libc(self.module, "FindFirstFileA", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-        let find_next = libc(self.module, "FindNextFileA", i32_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let find_next = libc(self.module, "FindNextFileW", i32_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         let find_close = libc(self.module, "FindClose", i32_ty.fn_type(&[ptr_ty.into()], false));
-        let pattern = self.find_pattern(path)?;
-
         let data = self.b.build_alloca(self.i64().array_type(FIND_DATA_WORDS), "find.data").map_err(llvm_err)?;
-        let handle = self
-            .call(find_first, &[pattern.into(), data.into()])?
-            .expect("FindFirstFileA returns a handle")
-            .into_pointer_value();
+        let name = self.b.build_alloca(self.i8().array_type(FIND_NAME_BYTES), "find.name").map_err(llvm_err)?;
+        let (handle, open_code) = self.find_first(f, path, data)?;
+        self.call(free, &[path.into()])?;
         let handle_int = self.b.build_ptr_to_int(handle, usize_ty, "find.handle").map_err(llvm_err)?;
         let invalid =
             self.b.build_int_compare(IntPredicate::EQ, handle_int, usize_ty.const_all_ones(), "").map_err(llvm_err)?;
@@ -5999,13 +5996,12 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let fail = self.block(f, "read_dir.fail");
         self.b.build_conditional_branch(invalid, fail, open).map_err(llvm_err)?;
         self.b.position_at_end(fail);
-        let code = self.last_error(false)?;
-        self.call_rt_free(pattern)?;
-        self.call(free, &[path.into()])?;
-        self.b.build_return(Some(&code)).map_err(llvm_err)?;
+        self.b.build_return(Some(&open_code)).map_err(llvm_err)?;
 
         self.b.position_at_end(open);
         let entry = self.block(f, "read_dir.entry");
+        let named = self.block(f, "read_dir.named");
+        let bad_name = self.block(f, "read_dir.bad_name");
         let append = self.block(f, "read_dir.append");
         let next = self.block(f, "read_dir.next");
         let next_end = self.block(f, "read_dir.next_end");
@@ -6014,8 +6010,12 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_unconditional_branch(entry).map_err(llvm_err)?;
 
         self.b.position_at_end(entry);
-        let name = self.offset(data, usize_ty.const_int(FIND_DATA_FILE_NAME_OFFSET, false))?;
-        let nlen = self.call(strlen, &[name.into()])?.expect("strlen returns a size").into_int_value();
+        let nlen = self.find_name(data, name, named, bad_name)?;
+        self.b.position_at_end(bad_name);
+        let code = self.last_win32_error()?;
+        self.call(find_close, &[handle.into()])?;
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
+        self.b.position_at_end(named);
         let skip = self.is_dot_or_dotdot(name, nlen)?;
         self.b.build_conditional_branch(skip, next, append).map_err(llvm_err)?;
 
@@ -6026,7 +6026,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.position_at_end(next);
         let more = self
             .call(find_next, &[handle.into(), data.into()])?
-            .expect("FindNextFileA returns a flag")
+            .expect("FindNextFileW returns a flag")
             .into_int_value();
         let has_more = self.b.build_int_compare(IntPredicate::NE, more, i32_ty.const_zero(), "").map_err(llvm_err)?;
         self.b.build_conditional_branch(has_more, entry, next_end).map_err(llvm_err)?;
@@ -6047,19 +6047,107 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
         self.b.position_at_end(next_fail);
         self.call(find_close, &[handle.into()])?;
-        self.call_rt_free(pattern)?;
-        self.call(free, &[path.into()])?;
         self.b.build_return(Some(&code)).map_err(llvm_err)?;
 
         self.b.position_at_end(done);
         self.call(find_close, &[handle.into()])?;
-        self.call_rt_free(pattern)?;
-        self.call(free, &[path.into()])?;
         self.b.build_return(Some(&i32_ty.const_zero())).map_err(llvm_err)?;
         Ok(())
     }
 
-    /// The `FindFirstFileA` pattern for the NUL-terminated directory `path`: `path` + (`\` unless it already ends
+    /// Starts a Windows listing of the NUL-terminated UTF-8 directory `path`: `FindFirstFileW` over `path\*` into
+    /// `data`. Returns the search handle, `INVALID_HANDLE_VALUE` on failure, and the code that explains a failure.
+    fn find_first(
+        &mut self,
+        f: FunctionValue<'ctx>,
+        path: PointerValue<'ctx>,
+        data: PointerValue<'ctx>,
+    ) -> GenResult<(PointerValue<'ctx>, IntValue<'ctx>)> {
+        let (usize_ty, ptr_ty, i32_ty) = (self.usize_ty, self.ptr_ty, self.i32());
+        let free = libc(self.module, "free", self.cx.void_type().fn_type(&[ptr_ty.into()], false));
+        let strlen = platform::strlen(self.cx, self.module, usize_ty);
+        let find = libc(self.module, "FindFirstFileW", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let handle_slot = self.b.build_alloca(usize_ty, "find.handle").map_err(llvm_err)?;
+        let code_slot = self.b.build_alloca(i32_ty, "find.code").map_err(llvm_err)?;
+        let units = self.b.build_alloca(usize_ty, "find.units").map_err(llvm_err)?;
+        self.b.build_store(handle_slot, usize_ty.const_all_ones()).map_err(llvm_err)?;
+        let pattern = self.find_pattern(path)?;
+        let len = self.call(strlen, &[pattern.into()])?.expect("strlen returns a size").into_int_value();
+        let wide = self.utf8_to_wide_status(pattern, len, units, Some(code_slot))?;
+        self.call_rt_free(pattern)?;
+        let search = self.block(f, "find.search");
+        let done = self.block(f, "find.done");
+        let bad_path = self.b.build_is_null(wide, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(bad_path, done, search).map_err(llvm_err)?;
+
+        self.b.position_at_end(search);
+        let handle = self
+            .call(find, &[wide.into(), data.into()])?
+            .expect("FindFirstFileW returns a handle")
+            .into_pointer_value();
+        // The code is read before the free, which may change it.
+        let code = self.last_error(false)?;
+        self.b.build_store(code_slot, code).map_err(llvm_err)?;
+        let handle = self.b.build_ptr_to_int(handle, usize_ty, "").map_err(llvm_err)?;
+        self.b.build_store(handle_slot, handle).map_err(llvm_err)?;
+        self.call(free, &[wide.into()])?;
+        self.b.build_unconditional_branch(done).map_err(llvm_err)?;
+
+        self.b.position_at_end(done);
+        let handle = self.b.build_load(usize_ty, handle_slot, "").map_err(llvm_err)?.into_int_value();
+        let handle = self.b.build_int_to_ptr(handle, ptr_ty, "find.handle").map_err(llvm_err)?;
+        let code = self.b.build_load(i32_ty, code_slot, "find.code").map_err(llvm_err)?.into_int_value();
+        Ok((handle, code))
+    }
+
+    /// Writes the entry name in the `WIN32_FIND_DATAW` at `data` to `out` (`FIND_NAME_BYTES` long) as UTF-8, and
+    /// branches to `named` with the returned byte count, or to `bad_name` when the name has an unpaired surrogate:
+    /// it has no UTF-8 form, and a replacement character could name another file.
+    fn find_name(
+        &mut self,
+        data: PointerValue<'ctx>,
+        out: PointerValue<'ctx>,
+        named: BasicBlock<'ctx>,
+        bad_name: BasicBlock<'ctx>,
+    ) -> GenResult<IntValue<'ctx>> {
+        let (usize_ty, ptr_ty, i32_ty) = (self.usize_ty, self.ptr_ty, self.i32());
+        let params = [
+            i32_ty.into(),
+            i32_ty.into(),
+            ptr_ty.into(),
+            i32_ty.into(),
+            ptr_ty.into(),
+            i32_ty.into(),
+            ptr_ty.into(),
+            ptr_ty.into(),
+        ];
+        let convert = libc(self.module, "WideCharToMultiByte", i32_ty.fn_type(&params, false));
+        let wide = self.offset(data, usize_ty.const_int(FIND_DATA_FILE_NAME_OFFSET, false))?;
+        // CP_UTF8 with WC_ERR_INVALID_CHARS; the length -1 converts up to and including the NUL.
+        let written = self
+            .call(
+                convert,
+                &[
+                    i32_ty.const_int(65001, false).into(),
+                    i32_ty.const_int(0x80, false).into(),
+                    wide.into(),
+                    i32_ty.const_all_ones().into(),
+                    out.into(),
+                    i32_ty.const_int(u64::from(FIND_NAME_BYTES), false).into(),
+                    ptr_ty.const_null().into(),
+                    ptr_ty.const_null().into(),
+                ],
+            )?
+            .expect("WideCharToMultiByte returns a count")
+            .into_int_value();
+        let len = self.b.build_int_sub(written, i32_ty.const_int(1, false), "").map_err(llvm_err)?;
+        let len = self.b.build_int_z_extend(len, usize_ty, "name.len").map_err(llvm_err)?;
+        let bad = self.b.build_int_compare(IntPredicate::EQ, written, i32_ty.const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(bad, bad_name, named).map_err(llvm_err)?;
+        Ok(len)
+    }
+
+    /// The UTF-8 form of the `FindFirstFileW` pattern for the NUL-terminated directory `path`: `path` + (`\` unless it already ends
     /// in a separator) + `*` + NUL, in a runtime block the caller frees.
     fn find_pattern(&mut self, path: PointerValue<'ctx>) -> GenResult<PointerValue<'ctx>> {
         let usize_ty = self.usize_ty;
@@ -6117,7 +6205,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
     /// `dir_open(path, path_len, out: *u64) -> i32`: opens a directory for `dir_next`; 0, or the OS error code
     /// (issue #1021). On Unix the handle is the `DIR *`. On Windows it is a `malloc` block of `[HANDLE, pending:
-    /// i64, WIN32_FIND_DATAA]`, where `pending` says the entry `FindFirstFileA` found has not been returned yet.
+    /// i64, WIN32_FIND_DATAW]`, where `pending` says the entry `FindFirstFileW` found has not been returned yet.
     fn dir_open(&mut self) -> GenResult<FunctionValue<'ctx>> {
         let (usize_ty, ptr_ty, i32_ty, i64_ty) = (self.usize_ty, self.ptr_ty, self.i32(), self.i64());
         let malloc = libc(self.module, "malloc", ptr_ty.fn_type(&[usize_ty.into()], false));
@@ -6129,28 +6217,19 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let open = self.block(f, "dir_open.open");
         let fail = self.block(f, "dir_open.fail");
         if self.windows {
-            let find_first =
-                libc(self.module, "FindFirstFileA", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-            let pattern = self.find_pattern(cpath)?;
             let size = 16 + u64::from(FIND_DATA_WORDS) * 8;
             let state = self
                 .call(malloc, &[usize_ty.const_int(size, false).into()])?
                 .expect("malloc returns a pointer")
                 .into_pointer_value();
             let data = self.offset(state, usize_ty.const_int(16, false))?;
-            let handle = self
-                .call(find_first, &[pattern.into(), data.into()])?
-                .expect("FindFirstFileA returns a handle")
-                .into_pointer_value();
+            let (handle, code) = self.find_first(f, cpath, data)?;
+            self.call(free, &[cpath.into()])?;
             let handle_int = self.b.build_ptr_to_int(handle, usize_ty, "find.handle").map_err(llvm_err)?;
             let invalid = self
                 .b
                 .build_int_compare(IntPredicate::EQ, handle_int, usize_ty.const_all_ones(), "")
                 .map_err(llvm_err)?;
-            // The code is read before the frees, which may change it.
-            let code = self.last_error(false)?;
-            self.call_rt_free(pattern)?;
-            self.call(free, &[cpath.into()])?;
             self.b.build_conditional_branch(invalid, fail, open).map_err(llvm_err)?;
             self.b.position_at_end(fail);
             self.call(free, &[state.into()])?;
@@ -6196,10 +6275,11 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let entry = self.block(f, "dir_next.entry");
         let set = self.block(f, "dir_next.set");
         if self.windows {
-            let find_next = libc(self.module, "FindNextFileA", i32_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            let find_next = libc(self.module, "FindNextFileW", i32_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
             let state = self.b.build_int_to_ptr(handle, ptr_ty, "dir.state").map_err(llvm_err)?;
             let pending_at = self.offset(state, usize_ty.const_int(8, false))?;
             let data = self.offset(state, usize_ty.const_int(16, false))?;
+            let name = self.b.build_alloca(self.i8().array_type(FIND_NAME_BYTES), "find.name").map_err(llvm_err)?;
             let first = self.block(f, "dir_next.first");
             let advance = self.block(f, "dir_next.advance");
             let no_more = self.block(f, "dir_next.no_more");
@@ -6216,7 +6296,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             let find = self.b.build_load(ptr_ty, state, "find.handle").map_err(llvm_err)?;
             let more = self
                 .call(find_next, &[find.into(), data.into()])?
-                .expect("FindNextFileA returns a flag")
+                .expect("FindNextFileW returns a flag")
                 .into_int_value();
             let has_more =
                 self.b.build_int_compare(IntPredicate::NE, more, i32_ty.const_zero(), "").map_err(llvm_err)?;
@@ -6231,8 +6311,13 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             self.b.build_return(Some(&status)).map_err(llvm_err)?;
 
             self.b.position_at_end(entry);
-            let name = self.offset(data, usize_ty.const_int(FIND_DATA_FILE_NAME_OFFSET, false))?;
-            let nlen = self.call(strlen, &[name.into()])?.expect("strlen returns a size").into_int_value();
+            let named = self.block(f, "dir_next.named");
+            let bad_name = self.block(f, "dir_next.bad_name");
+            let nlen = self.find_name(data, name, named, bad_name)?;
+            self.b.position_at_end(bad_name);
+            let code = self.last_win32_error()?;
+            self.b.build_return(Some(&code)).map_err(llvm_err)?;
+            self.b.position_at_end(named);
             let skip = self.is_dot_or_dotdot(name, nlen)?;
             self.b.build_conditional_branch(skip, advance, set).map_err(llvm_err)?;
             self.b.position_at_end(set);
@@ -8699,6 +8784,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             .build_select(redirect, i32_ty.const_int(0x80400, false), i32_ty.const_int(0x400, false), "")
             .map_err(llvm_err)?
             .into_int_value();
+        // Without a prepared startup info, `session` holds the flags of `Command.creation_flags`.
+        let ordinary_flags = self.b.build_or(ordinary_flags, session, "").map_err(llvm_err)?;
         let flags =
             self.b.build_select(extended, extended_flags, ordinary_flags, "").map_err(llvm_err)?.into_int_value();
         let block = self.b.build_load(ptr_ty, env_block, "").map_err(llvm_err)?.into_pointer_value();

@@ -34,7 +34,7 @@ dependencies = ["datetime"]
 name = "crypto"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:6ecfe5274a66e6e8423b55e65a312650ed8fcbabedf105dc617a5314d4f6aa57"
+checksum = "sha256:b7c1413d967e92462379f252ae2cbcc82d673d297c2f9bb2cb9ca498368f0b1a"
 dependencies = []
 
 [[package]]
@@ -90,7 +90,7 @@ dependencies = []
 name = "http"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:5ae18cb33ac20811fcf6c29de4c12c501ee1cea168dd22e41adcb58228c0fb48"
+checksum = "sha256:98460cd14c5a76b83f1e3f5d3b312887c174f639ae52283eb3961604e251ddf7"
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
@@ -116,7 +116,7 @@ dependencies = ["turnip"]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:e08c0f121c65516e9e91ce279e3d651affed08d1cdc117e8b0d8a94e019bca68"
+checksum = "sha256:df5c736f1fbbc80a9a90df276f99547a46bfca99d2aee393421651352abde388"
 dependencies = []
 
 [[package]]
@@ -247,7 +247,7 @@ dependencies = ["openssl_link"]
 name = "toml"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a269b19d96163cc3246df715e4c541f5d0af69d2a0be33d793da8096036fe203"
+checksum = "sha256:521999c065f45cd491afb6fb84c63b220ea3d1234b98c9e5a4b9b7955479db95"
 dependencies = []
 
 [[package]]
@@ -289,7 +289,7 @@ dependencies = ["crypto", "http", "tls", "url"]
 name = "windows"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:b6c69298185ff7940027d32f442333df25fe87be8e7f4e6b2e3dbbe46f393eee"
+checksum = "sha256:247ab354b9ea65123b21aa65df26a8caee9a49862e4e53283b66005a5006d94f"
 dependencies = []
 
 [[package]]

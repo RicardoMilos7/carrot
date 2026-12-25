@@ -292,6 +292,45 @@ fn main() {
 }
 ```
 
+A plain press arrives as `Input.Down`, a Shift press as `Input.ShiftDown`, and a
+right click as `Input.ContextMenu`. Every other press arrives as
+`Input.PointerDown(button, x, y, modifiers)`: the middle, back and forward
+buttons, or any button with Control, Alt or Meta held. `Input.PointerUp` reports
+the release of a button other than the primary one, to the same element.
+
+```carrot
+use radish.{DisplayList, Input, Modifiers, PointerButton, Rect, Tree, canvas}
+
+enum Pick : Copy, Clone, Eq, Debug {
+    One,
+    Toggle,
+    Paste,
+}
+
+fn main() {
+    let cells = canvas<Pick>(120.0, 80.0, |frame: &mut DisplayList, area: Rect| {
+        frame.rect(0.0, 0.0, area.width, area.height, 0.0, 0xf3f4f6ff)
+    }).named("Cells").on_local_event(|input, _area| match input {
+        Input.Down(_, _) => Option.Some(Pick.One),
+        Input.PointerDown(PointerButton.Primary, _, _, mods) if mods.ctrl || mods.meta => Option.Some(Pick.Toggle),
+        Input.PointerDown(PointerButton.Middle, _, _, _) => Option.Some(Pick.Paste),
+        _ => Option.None,
+    })
+    let mut tree = Tree<Pick>.new(120.0, 80.0)
+    tree.rebuild(cells)
+    let mut control = Modifiers.none()
+    control.ctrl = true
+    let press = Input.press(PointerButton.Primary, 10.0, 10.0, control)
+    assert_eq(tree.dispatch(press), Option.Some(Pick.Toggle))
+}
+```
+
+If nothing handles a Control press, it continues as `Down`, so ordinary buttons
+still work. An unhandled right press continues as `ContextMenu` in the same way.
+Shift, Control, Alt and Meta also report their own `KeyDown` and `KeyUp` as
+`Key.Shift`, `Key.Control`, `Key.Alt` and `Key.Meta`. A shortcut can't be made of
+one of them alone. In a browser, the back and forward buttons may still navigate.
+
 For reusable widgets choose `custom_local(widget, limits)` and implement
 `Widget.event_local(input, area)`; its default calls `event` with local input.
 Returning `None` bubbles the original event, translated independently for each

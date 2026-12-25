@@ -136,8 +136,8 @@ See [closures and iterators](/guide/closures-and-iterators/).
 
 - **`Heap<T>`.** A single owned value on the heap.
 - **Allocators.** Fallible allocation, `Arena`, and allocator parameters for containers.
-- **Memory helpers.** Helpers and assertions for memory, and an optimizer barrier for benchmarks. The `mem` module adds no
-  `size_of` or `align_of`.
+- **Memory helpers.** Helpers and assertions for memory, and an optimizer barrier for benchmarks. `mem.size_of<T>()` and
+  `mem.align_of<T>()` are `T.size()` and `T.align()`, and a `const` can use them to pin a layout.
 
 ## Time, randomness, and the environment
 
@@ -148,9 +148,13 @@ See [closures and iterators](/guide/closures-and-iterators/).
   names one at a time, or `read_dir_entries` for `DirEntry` values that carry each entry's kind without a
   `metadata` call; both iterators refill in batches under one `offload` and offer `next_batch(max)`), walking
   (`walk`, `walk_glob`, and `walk_with`, which runs your visitor — returning `WalkAction.Continue`, `.Skip` to
-  prune a directory, or `.Stop` — inside the single offload, with no per-entry path allocation), metadata, and
-  file handles that read and write text and bytes.
-- **Environment and processes.** `env.get`, `env.set`, and the working directory, `process.exit`, and child processes.
+  prune a directory, or `.Stop` — inside the single offload, with no per-entry path allocation), metadata,
+  hard links (`hard_link`), and file handles that read and write text and bytes and can set the modification time
+  (`File.set_modified`). `Path.starts_with` compares whole names. Paths and listed names are UTF-8 on every system;
+  a Windows name with an unpaired surrogate is reported as `InvalidData`.
+- **Environment and processes.** `env.get`, `env.set`, the working directory, and the running program's path
+  (`env.current_exe`), `process.exit`, and child processes: `Child.try_wait` checks without waiting, `Child.kill`
+  ends one, and `Command.creation_flags(process.CREATE_NO_WINDOW)` keeps a console window from opening on Windows.
 
 ### Glob patterns and recursive walks
 

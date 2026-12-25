@@ -1,0 +1,67 @@
+//@ run
+//> eager true
+//> iterator true
+//> entries true
+//> used 5
+//> left []
+
+// Every listing gives a name as the UTF-8 it was created with, and the listed name opens, describes, renames, and
+// removes its file (issue #2060). Windows listed the names in the active ANSI code page before.
+
+use std.fs
+
+fn main() {
+    let dir = "名前-é"
+    // Composed characters only: macOS keeps the form a name was created with.
+    let mut expected = List<String>.new()
+    for name in ["plain.txt", "größe é.txt", "植木.txt", "🥕🥕.txt", "aé植🥕"] {
+        expected.push(name.to_string())
+    }
+    expected.sort()
+    create_dir(dir).unwrap()
+    for name in expected.iter() {
+        write_file(format("{dir}/{name}"), name).unwrap()
+    }
+
+    let mut eager = fs.read_dir(dir).unwrap()
+    eager.sort()
+    println("eager {}", eager == expected && all_utf8(&eager))
+
+    let mut lazy = List<String>.new()
+    for name in fs.read_dir_iter(dir).unwrap() {
+        lazy.push(name.unwrap())
+    }
+    lazy.sort()
+    println("iterator {}", lazy == expected && all_utf8(&lazy))
+
+    let mut entries = List<String>.new()
+    for entry in fs.read_dir_entries(dir).unwrap() {
+        let entry = entry.unwrap()
+        assert(entry.is_file())
+        assert_eq(entry.metadata().unwrap().size, entry.name.len() as u64)
+        entries.push(entry.name.clone())
+    }
+    entries.sort()
+    println("entries {}", entries == expected)
+
+    let mut used = 0
+    for name in eager.iter() {
+        let path = format("{dir}/{name}")
+        let moved = format("{dir}/moved-{name}")
+        assert_eq(read_to_string(path).unwrap(), name.clone())
+        assert(fs.metadata(path).unwrap().is_file())
+        assert(fs.exists(path))
+        fs.set_permissions(path, 0o644).unwrap()
+        fs.rename(path, moved).unwrap()
+        assert(!fs.exists(path))
+        fs.remove_file(moved).unwrap()
+        used = used + 1
+    }
+    println("used {used}")
+    println("left {:?}", fs.read_dir(dir).unwrap())
+    fs.remove_dir(dir).unwrap()
+}
+
+fn all_utf8(names: &List<String>): bool {
+    names.iter().all(|name| String.from_utf8(name.as_bytes().to_list()).is_ok())
+}

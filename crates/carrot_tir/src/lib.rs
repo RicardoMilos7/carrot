@@ -8,6 +8,7 @@ pub mod fx;
 pub mod ioerror;
 pub mod lazy;
 pub mod ops;
+pub mod package;
 pub mod place;
 pub mod profile;
 pub mod program;

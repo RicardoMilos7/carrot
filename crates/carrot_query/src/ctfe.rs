@@ -10,7 +10,7 @@ use carrot_tir::{Expr, ExprKind as K, Program, Ty};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type Hash = [u8; 32];
-type Context = ((String, String), u64, bool, bool, bool);
+type Context = ((String, String, String), u64, bool, bool, bool);
 const MAX_ENTRIES: usize = 512;
 const MAX_INPUTS: usize = 256;
 
@@ -41,7 +41,11 @@ pub(crate) struct Revision<'a> {
 impl Cache {
     pub fn revision(&mut self, shape: u128, opts: carrot_interp::Options, limit: usize) -> Revision<'_> {
         let context = (
-            (carrot_tir::target::current().triple().to_owned(), carrot_tir::profile::name()),
+            (
+                carrot_tir::target::current().triple().to_owned(),
+                carrot_tir::profile::name(),
+                carrot_tir::package::version(),
+            ),
             opts.steps,
             opts.overflow_checks,
             opts.debug_assertions,

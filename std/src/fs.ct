@@ -7,10 +7,11 @@
 // are impure: a constant evaluation that reaches one fails with E0224.
 
 use anyerror.Error
-use cstring.CString
+use cstring.{CString, WideCString}
 use encoding.{from_utf8, to_utf8}
 use fmt.{Debug, Display, Formatter}
 use glob.{Glob, GlobCase, GlobError, compile_ignore}
+use int.{div_euclid, rem_euclid}
 use io.{IoError, IoErrorKind, read_to_string, write_file}
 use iter.Iterator
 use list.reverse
@@ -22,6 +23,7 @@ use sync.Shared
 use target.{Os, os}
 use task.{JoinHandle, spawn}
 use text.{contains, ends_with, is_empty, lines, replace, strip_prefix, truncate}
+use time.SystemTime
 
 /// The kind of entry a path names.
 ///
@@ -268,6 +270,46 @@ fn rename(from: str, to: str): Result<(), IoError> {
             os_code: Option.Some(code),
         }),
     }
+}
+
+/// Gives the file `original` a second name, `link`. Both names are then the same file: a write through one shows
+/// through the other, and the contents stay until the last name is removed. The two paths must be on one file system,
+/// `link` must not exist, and a directory cannot be linked. The error names `link`.
+///
+/// ```
+/// write("carrot-doc-link-from.txt", "same".as_bytes()).unwrap()
+/// hard_link("carrot-doc-link-from.txt", "carrot-doc-link-to.txt").unwrap()
+/// remove_file("carrot-doc-link-from.txt").unwrap()
+/// assert_eq(read_to_string("carrot-doc-link-to.txt").unwrap(), String.from("same"))
+/// remove_file("carrot-doc-link-to.txt").unwrap()
+/// ```
+fn hard_link(original: str, link: str): Result<(), IoError> {
+    let code: i32 = offload(|| {
+        if os == Os.Windows {
+            let from = WideCString.from(original)
+            let to = WideCString.from(link)
+            if unsafe { CreateHardLinkW(to.as_ptr(), from.as_ptr(), 0) } != 0 {
+                0
+            } else {
+                unsafe { GetLastError() as i32 }
+            }
+        } else {
+            let from = CString.from(original)
+            let to = CString.from(link)
+            // `AT_FDCWD`: relative paths start at the working directory. Without a flag, a symbolic link is itself
+            // linked, not followed.
+            let here = if os == Os.MacOs { -2 } else { -100 }
+            if unsafe { linkat(here, from.as_ptr(), here, to.as_ptr(), 0) } == 0 {
+                0
+            } else {
+                __file_error()
+            }
+        }
+    })
+    if code == 0 {
+        return Result.Ok(())
+    }
+    Result.Err(IoError.Write { path: link.to_string(), kind: io_error_kind(code), os_code: io_error_code(code) })
 }
 
 /// What the system reports about `path`. The entry itself is read (`lstat` on Unix), so a symbolic link reports
@@ -2071,6 +2113,46 @@ File {
         }
     }
 
+    /// Sets the time of the file's last modification and leaves the access time alone. The file must be open for
+    /// writing. A file system keeps what it can: NTFS steps of 100 nanoseconds, and FAT ones of two seconds. A later
+    /// write through the handle sets the time again.
+    ///
+    /// ```
+    /// let f = File.create("carrot-doc-set-modified.txt").unwrap()
+    /// f.set_modified(SystemTime.from_unix_secs(1000000000)).unwrap()
+    /// f.close().unwrap()
+    /// assert_eq(metadata("carrot-doc-set-modified.txt").unwrap().modified, 1000000000)
+    /// remove_file("carrot-doc-set-modified.txt").unwrap()
+    /// ```
+    fn set_modified(&self, time: SystemTime): Result<(), IoError> {
+        let fd = self.fd
+        let nanos = time.unix_nanos()
+        let code: i32 = offload(|| {
+            if os == Os.Windows {
+                // 100 ns steps, from 1601 instead of 1970.
+                let ticks = nanos.div_euclid(100) + 116444736000000000
+                if unsafe { SetFileTime(_get_osfhandle(fd), 0, 0, (&ticks) as CPtr<i64>) } != 0 {
+                    0
+                } else {
+                    unsafe { GetLastError() as i32 }
+                }
+            } else {
+                // `UTIME_OMIT` in the nanoseconds of the access time leaves it alone.
+                let omit: i64 = if os == Os.MacOs { -2 } else { 0x3FFFFFFE }
+                let times: [i64; 4] = [0, omit, nanos.div_euclid(1000000000), nanos.rem_euclid(1000000000)]
+                if unsafe { futimens(fd, (&times[0]) as CPtr<i64>) } == 0 {
+                    0
+                } else {
+                    __file_error()
+                }
+            }
+        })
+        if code == 0 {
+            return Result.Ok(())
+        }
+        Result.Err(IoError.Write { path: self.path.clone(), kind: io_error_kind(code), os_code: io_error_code(code) })
+    }
+
     /// Copies up to `length` bytes between non-overlapping ranges on exclusive
     /// handles without moving either cursor. Open the destination without
     /// append mode. The count is short at EOF; errors can leave partial output.
@@ -2359,7 +2441,7 @@ fn copy_file(from: str, to: str): Result<u64, IoError> {
 }
 
 /// Sets the permission bits of `path`. On Unix this calls `chmod(path, mode & 0o7777)`. On Windows this maps the
-/// owner-write bit (`0o200`) to the CRT's `_chmod` read-only attribute.
+/// owner-write bit (`0o200`) to the CRT's `_wchmod` read-only attribute.
 ///
 /// ```
 /// write("carrot-doc-chmod.txt", "x".as_bytes()).unwrap()
@@ -2367,12 +2449,13 @@ fn copy_file(from: str, to: str): Result<u64, IoError> {
 /// remove_file("carrot-doc-chmod.txt").unwrap()
 /// ```
 fn set_permissions(path: str, mode: u32): Result<(), IoError> {
-    let cpath = CString.from(path)
     let code: i32 = offload(|| {
         let status = if os == Os.Windows {
             let win_mode: i32 = if (mode & 0o200) != 0 { 0x0180 } else { 0x0100 }
-            unsafe { _chmod(cpath.as_ptr(), win_mode) }
+            let wide = WideCString.from(path)
+            unsafe { _wchmod(wide.as_ptr(), win_mode) }
         } else {
+            let cpath = CString.from(path)
             unsafe { chmod(cpath.as_ptr(), mode & 0o7777) }
         }
         if status == 0 {
@@ -2424,7 +2507,19 @@ c {
     /// Unix: sets the mode bits of a path. Returns 0 or -1.
     priv fn chmod(path: CPtr<CChar>, mode: u32): i32
     /// Windows CRT: sets the read/write mode of a path. Returns 0 or -1.
-    priv fn _chmod(path: CPtr<CChar>, mode: i32): i32
+    priv fn _wchmod(path: CPtr<u16>, mode: i32): i32
+    /// Unix: gives an existing file a second name. Returns 0 or -1.
+    priv fn linkat(from_dir: i32, from: CPtr<CChar>, to_dir: i32, to: CPtr<CChar>, flags: i32): i32
+    /// Windows: gives an existing file a second name. Returns 0 on failure.
+    priv fn CreateHardLinkW(link: CPtr<u16>, original: CPtr<u16>, security: usize): i32
+    /// Unix: sets the access and the modification time, two pairs of seconds and nanoseconds. Returns 0 or -1.
+    priv fn futimens(fd: i32, times: CPtr<i64>): i32
+    /// Windows: sets the times whose pointer is not null, in 100 ns steps since 1601. Returns 0 on failure.
+    priv fn SetFileTime(file: isize, created: usize, accessed: usize, modified: CPtr<i64>): i32
+    /// Windows CRT: the system handle of a descriptor.
+    priv fn _get_osfhandle(fd: i32): isize
+    /// Windows: the code of the last failure on this thread.
+    priv fn GetLastError(): u32
     /// Linux: copies up to `len` bytes between descriptors in the kernel, advancing both offsets when the offset
     /// pointers are null. Returns the count, 0 at the end, or -1.
     priv fn copy_file_range(

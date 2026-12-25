@@ -1,0 +1,54 @@
+//@ run
+//> None true
+//> Some(8080) false
+//> Some(1)
+//> missing field 'name'
+//> missing field 'custom'
+//> None Some(2)
+
+// SER6: a field written `Option<T>` that never appears reads as `Option.None`, except when it has a default or its
+// own reader.
+use std.serialize.{DeError, Deserialize, Deserializer, Serialize, default, deserialize_with, from_text}
+
+fn one(): Option<u16> {
+    Option.Some(1)
+}
+
+fn read_custom<D: Deserializer>(d: &mut D): Result<Option<u16>, DeError> {
+    Result.Ok(Option.Some(d.deserialize_u16()?))
+}
+
+struct Server : Serialize, Deserialize {
+    name: String,
+    port: Option<u16>,
+    tags: Option<List<String>>,
+}
+
+struct WithDefault : Deserialize {
+    #[default("one")] port: Option<u16>,
+}
+
+struct WithReader : Deserialize {
+    #[deserialize_with("read_custom")] custom: Option<u16>,
+}
+
+struct Pair<T> : Deserialize {
+    left: Option<T>,
+    right: Option<T>,
+}
+
+fn main() {
+    let bare = from_text<Server>(r#"Server { name: "a" }"#).unwrap()
+    println("{bare.port:?} {bare.tags.is_none()}")
+    let full = from_text<Server>(r#"Server { name: "a", port: Option.Some(8080), tags: Option.Some(["x"]) }"#).unwrap()
+    println("{full.port:?} {full.tags.is_none()}")
+    println("{from_text<WithDefault>("WithDefault {{}}").unwrap().port:?}")
+    if let Result.Err(e) = from_text<Server>("Server {{}}") {
+        println("{e}")
+    }
+    if let Result.Err(e) = from_text<WithReader>("WithReader {{}}") {
+        println("{e}")
+    }
+    let pair = from_text<Pair<i32>>("Pair {{ right: Option.Some(2) }}").unwrap()
+    println("{pair.left:?} {pair.right:?}")
+}

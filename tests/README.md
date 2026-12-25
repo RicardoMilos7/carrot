@@ -892,11 +892,13 @@ These extend the list above; they are settled in `spec/` and witnessed by the st
 36. **Globals.** Carrot has global variables, declared at module scope with `static` (immutable) and `static mut`
     (writable, only in `unsafe` code), with the rules of `spec/globals.md` GL1-GL8 (issue #485). A static's value is
     computed at compile time and stored before `main` runs; its type is plain data (no memory owned, no destructor),
-    so it is never dropped; a `static mut` may not be borrowed (E0304). A `static` in a function body is E0302. A
+    so it is never dropped; an immutable one may also hold the scalar atomics of `std` (issue #2056). A `static mut` may
+    not be borrowed (E0304). A `static` in a function body is E0302. A
     `const` remains the value copied into each use. Tests: `m20_const/static_values`, `static_mut`,
     `static_view`, `static_in_block`, `static_string`, `static_drop`, `static_assign`, `static_move`,
     `static_mut_safe`, `static_mut_borrow`, `static_in_const`, `static_const_init`, `static_array_len`,
-    `const_global`, and `s2_tasks/unit/src/static_in_task`. A lazily initialized process-wide cell (`Once`, `Lazy`) is not
+    `const_global`, `static_atomic`, `static_atomic_invalid`, `static_atomic_impure`, `static_atomic_move`, and
+    `s2_tasks/unit/src/static_in_task` and `static_atomic`. A lazily initialized process-wide cell (`Once`, `Lazy`) is not
     part of this decision; it is a later issue.
 37. **Rest patterns.** `..` in a tuple or tuple-variant pattern stands for the elements it does not name, anywhere in
     the list, at most once; in a struct pattern it is last and stands for the fields it does not name. The parts it

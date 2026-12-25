@@ -92,7 +92,29 @@ frame, not before `App.init_effect` or initial view construction. An earlier
 close or quit request is preserved and prevents the mapper from running.
 This opt-in does not read process arguments, open links/files, log data,
 register associations, forward launches, select a window or activate it.
-OS delivery and single-instance IPC are separate work.
+OS delivery is separate work; see below for later copies of the app.
+
+### System shell and one running copy (#2052)
+
+`open_path`, `open_url`, `reveal_path` and `move_to_trash` ask the desktop shell: `ShellExecuteW`,
+`SHOpenFolderAndSelectItems` and `SHFileOperationW` on Windows; `open` and `NSFileManager` on macOS; `xdg-open`, the
+`org.freedesktop.FileManager1` D-Bus service, the freedesktop.org home trash and `gio trash` for another disk on Linux.
+Paths are made absolute and must exist, so no launcher reads one as an option. No command line goes through a shell.
+`open_url` refuses `file:`, `data:` and script schemes, one-letter schemes, spaces, quotes and control characters. Trash
+refuses wildcards, `.`, `..` and roots, and Windows asks before it deletes something it cannot recycle. A launcher that
+is still running after 1.5 s counts as success. Browsers and phones return `Unsupported`. A browser build leaves out the
+native calls: `src-browser/` has its `desktop_shell` and `single_instance`, which returns `InstanceError.Storage`.
+
+`single_instance(app_id, arguments, timeout_ms)` returns `Primary` or `Forwarded`. The claim is an exclusive file lock
+in the app's per-user data directory. The holder listens on a loopback port and writes the port and a random 128-bit
+secret to an owner-only file beside the lock. A later copy sends the secret, a launch id, its directory and at most 64
+arguments of 32 KiB together, and leaves only after an acknowledgement. A repeated id is acknowledged and delivered once.
+A connection without the secret gets no answer and is dropped after a second. Up to 16 launches wait; a full queue
+refuses the next. `PrimaryInstance.launches` is a `Source`; `Effect.raise_window` restores and raises the window, subject
+to the desktop's focus policy.
+
+`Source.poll_every_ms` (16 by default) limits how long an idle window sleeps while the source is live. The instance
+source returns 100. Tests: `desktop_shell.ct`, `single_instance.ct`, `effects_tests.ct`.
 
 ## Window-management contract (#1658)
 

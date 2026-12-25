@@ -200,7 +200,7 @@ TableCellAlignment {
     }
 }
 
-// A custom view decorates a cell; the outer table cell remains the only
+// Unless `interactive_cells` is on, a custom view decorates a cell; the outer table cell remains the only
 // pointer/focus/shortcut owner. Eager labels/icons/canvas children still paint.
 priv fn presentation_only<M>(item: &mut Element<M>) {
     item.focusable = false
@@ -539,6 +539,12 @@ priv fn filter_includes(predicate: &Shared<Fn(&TableRow): bool>, row: &TableRow)
 struct DataTable {
     /// Override the selected cell's colors for the current theme.
     selection_style: Style,
+    /// Keep the handlers, focus and pointer shapes of custom cell views, such
+    /// as a button, a link or a canvas with its own right-click menu. Input a
+    /// view does not handle continues to the cell, which still selects, edits
+    /// and navigates. Off by default: a custom view then only decorates its
+    /// cell, and pointer input goes straight to the cell.
+    interactive_cells: bool,
     priv columns: List<TableColumn>,
     priv rows: List<TableRow>,
     priv ids: TableIds,
@@ -568,6 +574,7 @@ DataTable {
     fn new(columns: List<TableColumn>, viewport_height: f64, row_height: f64 = 28.0): DataTable {
         DataTable {
             selection_style: Style.new().background(0x2858cfff).foreground(0xffffffff),
+            interactive_cells: false,
             columns,
             rows: List<TableRow>.new(),
             ids: TableIds.new(),
@@ -1950,7 +1957,9 @@ DataTable {
         }
         let label = if let Option.Some(draw) = *render {
             let mut custom = draw(&self.rows[source], self.ids.slots[source], column, selected)
-            presentation_only(&mut custom)
+            if !self.interactive_cells {
+                presentation_only(&mut custom)
+            }
             row([custom]).justify(align.justify()).padding(4.0)
         } else if align != TableCellAlignment.Start {
             let mut item = text<M>(visible)

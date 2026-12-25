@@ -1,0 +1,19 @@
+//@ compile-fail
+
+// Only an immutable `static` may hold an atomic: a `const` is copied into each use, and a `static mut` could replace the
+// value and lose its cell (spec/globals.md, GL2; spec/const-eval.md, CE3). An atomic may not be inside an enum, and
+// `AtomicPtr` and `Mutex` own other memory.
+
+use std.atomic.{AtomicI32, AtomicPtr}
+
+const COPIED: AtomicI32 = AtomicI32.new(1) //~ E0221
+
+static mut REPLACED: AtomicI32 = AtomicI32.new(1) //~ E0221
+
+static MAYBE: Option<AtomicI32> = Option.Some(AtomicI32.new(1)) //~ E0221
+
+static POINTER: AtomicPtr<i32> = AtomicPtr<i32>.null() //~ E0221
+
+static LOCKED: Mutex<i32> = Mutex.new(1) //~ E0221
+
+fn main() {}

@@ -1,0 +1,58 @@
+//! Pointer shapes declared by elements. The tree resolves the shape from its
+//! own hover and capture state; each host applies it when it changes.
+priv use window.CursorIcon
+
+priv use element_extra.ElementExtra
+priv use retained.Tree
+priv use tree.Element
+
+Element<M> {
+    /// Show this pointer shape over the element and its descendants. The
+    /// nearest declared shape wins, and a drag keeps the shape it began with.
+    /// Over disabled elements, scroll bars and everything that declares
+    /// nothing the shape is `CursorIcon.Default`.
+    ///
+    /// `Runner`, `WindowSet`, `NativeRunner` and the browser runner apply the
+    /// shape. They only touch the window's cursor when the shape changes, so
+    /// an app that declares none keeps what it set through `Desktop.set_cursor`.
+    ///
+    /// ```
+    /// # use radish.{CursorIcon, Input, Tree, column, text}
+    /// let mut tree = Tree<i32>.new(200.0, 80.0)
+    /// tree.rebuild(column([text<i32>("carrot-lang.org").key("link").on_press(1).cursor(CursorIcon.Pointer)]))
+    /// let link = tree.nodes[tree.find_key("link").unwrap()].bounds
+    /// let _ = tree.dispatch(Input.Move(link.x + 2.0, link.y + 2.0))
+    /// assert_eq(tree.cursor(), CursorIcon.Pointer)
+    /// ```
+    fn cursor(self, icon: CursorIcon): Element<M> {
+        self.edit_extra(|extra: &mut ElementExtra<M>| { extra.cursor = Option.Some(icon) })
+    }
+
+    priv fn declared_cursor(&self): Option<CursorIcon> {
+        if let Option.Some(extra) = self.extra {
+            return (*extra).cursor
+        }
+        Option.None
+    }
+}
+
+Tree<M> {
+    /// The pointer shape the element under the pointer asks for, or the one
+    /// that holds the pointer during a drag. A custom host applies it after
+    /// each frame; see `Element.cursor`.
+    fn cursor(&self): CursorIcon {
+        let modal = self.modal()
+        let mut i =
+            self.index_of(self.capture_id) orelse (self.index_of(self.hover_id) orelse return CursorIcon.Default)
+        loop {
+            if let Option.Some(icon) = self.nodes[i].element.declared_cursor() {
+                return icon
+            }
+            // A popover is painted apart from the element it is anchored to.
+            if i == 0 || i == modal || self.nodes[i].element.popover.is_some() {
+                return CursorIcon.Default
+            }
+            i = self.nodes[i].parent
+        }
+    }
+}

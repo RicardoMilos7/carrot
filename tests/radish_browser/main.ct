@@ -2,16 +2,23 @@
 use radish.{
     App,
     BrowserOptions,
+    CursorIcon,
     DesktopConfig,
     Effect,
     Element,
     RunOptions,
+    ShellError,
     button,
     checkbox,
     column,
+    move_to_trash,
+    open_path,
+    open_url,
     radish_app,
+    reveal_path,
     row,
     scroll,
+    single_instance,
     text,
     text_input,
 }
@@ -39,7 +46,7 @@ Model : App<Message> {
         column([
             text<Message>(format("Count: {}", self.count).as_str()).live_region(),
             row([
-                button("Increment").on_press(Message.Increment).key("increment"),
+                button("Increment").on_press(Message.Increment).key("increment").cursor(CursorIcon.Pointer),
                 checkbox("Enabled", self.checked).on_press(Message.Toggle).key("checked"),
                 button("Focus name").on_press(Message.FocusName).key("focus-name"),
             ]).spacing(10.0),
@@ -109,10 +116,20 @@ Model : App<Message> {
                 self.submitted += 1
                 self.last_submitted = value
             }
-            Message.Timer => { self.timer_fired = true }
+            Message.Timer => { self.timer_fired = desktop_calls_are_refused() }
         }
         Effect<Message>.none()
     }
+}
+
+// A page can compile and call them, and gets an error instead of access (#2052).
+fn desktop_calls_are_refused(): bool {
+    let refused = |result: Result<(), ShellError>|: bool { result.err() == Option.Some(ShellError.Unsupported) }
+    refused(open_path("a"))
+        && refused(open_url("https://example.com"))
+        && refused(reveal_path("a"))
+        && refused(move_to_trash("a"))
+        && single_instance("org.example.fixture", List<String>.new().as_slice()).is_err()
 }
 
 fn configure_browser(): BrowserOptions {

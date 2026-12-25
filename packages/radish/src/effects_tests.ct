@@ -439,6 +439,36 @@ test "general Source stream effects deliver multiple replies independently of on
     assert(p.subscriptions.is_empty())?
 }
 
+priv struct RareStream {
+    every: u64,
+}
+
+RareStream : Source<i32> {
+    fn poll(&mut self): Poll<i32> {
+        Poll.Pending
+    }
+
+    fn poll_every_ms(&self): u64 {
+        self.every
+    }
+}
+
+test "a source of rare events lets an idle window sleep, and the most eager one decides" {
+    let mut p = Program<StreamApp, i32>.new(
+        StreamApp { initial: Option.None, values: List<i32>.new() },
+        180.0,
+        60.0,
+    )
+    let _ = p.frame()
+    assert_eq(p.next_delay_ms(250), 250)?
+    let steps: [(str, u64, u64); 3] = [("rare", 100, 100), ("rarer", 5000, 100), ("eager", 0, 1)]
+    for (key, every, expected) in steps {
+        let source: any Source<i32> = RareStream { every }
+        p.submit(Effect<i32>.stream(key, source).map(key, |n: i32| n + 1))
+        assert_eq(p.next_delay_ms(250), expected)?
+    }
+}
+
 priv use platform_events.DesktopAction
 priv use render_run.{RenderMode, Runner}
 

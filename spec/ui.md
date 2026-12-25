@@ -145,6 +145,14 @@ new tooltip delay starts at that transition. A wheel at the scroll limit,
 a model-consumed wheel, keyboard reveal and assistive scrolling do not
 synthesize pointer transitions. See `wheel_hover_tests.ct`.
 
+When a new view, a resize or a scale change puts another control under a pointer
+that has not moved, the hover follows it in the same way: Leave goes to the old
+control (if it is still mounted and enabled), then Enter to the new one, and the
+tooltip, the scrollbar highlight and the cursor follow. The last position the
+pointer reported is used, until it leaves the window. Nothing happens while a
+press or a scrollbar drag holds the pointer, or when the target is unchanged,
+and no move or click is synthesized. See `still_pointer_hover_tests.ct`.
+
 `on_event` can consume a signal with `Option.Some(message)`; `Option.None` allows
 normal bubbling and defaults. `on_local_event` instead receives pointer positions
 relative to the current node bounds plus a zero-origin allocation rectangle;
@@ -421,6 +429,22 @@ remain alive during unmount callbacks; resources are released on return.
   trees and platforms that report nothing use the fallback of 400 ms and four
   logical pixels to each side. `Tree.set_pointer_settings` overrides both and
   keeps the override; `Tree.pointer_settings` reads the values in use.
+- **Buttons and modifiers (#2050).** An unmodified primary press is `Down`, with
+  Shift alone `ShiftDown`, and an unmodified secondary press `ContextMenu`.
+  Every other press is `PointerDown(button, x, y, modifiers)`. It goes to the
+  target under the pointer. Unhandled, a primary one continues as `ShiftDown`
+  (with Shift) and then `Down`, and a secondary one as `ContextMenu`; the others
+  end there. A primary release is `Up`; any other is `PointerUp`, sent to the
+  element that handled the press or else to the one under the pointer. Buttons
+  other than the primary one do not capture, focus or activate. Shift, Control,
+  Alt and Meta are keys of their own that never form a shortcut or interrupt a
+  chord (`pointer_button_tests.ct`).
+- **Pointer shapes (#2051).** `Element.cursor(icon)` declares the shape over an
+  element and its descendants. The capturing element decides during a drag, else
+  the hovered one; the nearest declaration wins, up to the modal root or a
+  popover. `Runner`, `WindowSet`, `NativeRunner` and the browser runner apply
+  `Tree.cursor()` when it changes and otherwise leave the window's cursor alone
+  (`cursor_tests.ct`).
 - **Escape order (#1799).** One Escape press goes to the first owner in this
   order and never to two: IME composition, an open editor menu, the active
   modal or popover (through its dismissal policy), a visible tooltip, and

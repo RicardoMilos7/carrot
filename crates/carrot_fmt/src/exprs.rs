@@ -448,7 +448,7 @@ impl Fmt<'_> {
         let after = if self.at(&TokenKind::Comma) { self.dropped() } else { Doc::Nil };
         let entry = Elem { doc: concat(vec![dot, name, colon, space(), value.doc]), after };
         let close = self.close(&TokenKind::RBrace)?;
-        let body = self.inline_braces_doc(open, vec![entry], false, close);
+        let body = self.inline_braces_doc(open, vec![entry], false, true, close);
         Ok(concat(vec![kw, space(), var, space(), in_kw, space(), iter.doc, space(), body]))
     }
 
@@ -458,6 +458,7 @@ impl Fmt<'_> {
         let open = self.open(&TokenKind::LBrace, true)?;
         let mut elems = Vec::new();
         let mut trailing_comma = false;
+        let mut has_base = false;
         while !self.at(&TokenKind::RBrace) {
             if self.at_eof() {
                 return Err(self.error("expected `}`"));
@@ -467,6 +468,7 @@ impl Fmt<'_> {
                 let base = self.expr()?;
                 elems.push(Elem { doc: concat(vec![dots, base.doc]), after: Doc::Nil });
                 trailing_comma = false;
+                has_base = true;
                 continue;
             }
             let mut doc = if self.at(&TokenKind::For) { self.each_field()? } else { self.ident()? };
@@ -489,7 +491,7 @@ impl Fmt<'_> {
         }
         let keep_broken = trailing_comma && self.tok().nl_before;
         let close = self.close(&TokenKind::RBrace)?;
-        Ok(self.inline_braces_doc(open, elems, keep_broken, close))
+        Ok(self.inline_braces_doc(open, elems, keep_broken, !has_base, close))
     }
 
     fn primary(&mut self, r: Restriction) -> R<Ex> {

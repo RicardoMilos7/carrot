@@ -175,7 +175,8 @@ impl FnCx<'_> {
         // mutable as the place it borrows.
         let mutable = if move_captures { true } else { mutable };
         // The capture is a compiler-made copy of the enclosing local, so it has no span of its own.
-        let id = self.declare(name, ty.clone(), mutable, kind, Span::new(span.file, span.lo, span.lo));
+        // It belongs to the whole body: a later block may use it too, and a local of the body still shadows it.
+        let id = self.declare_in(0, name, ty.clone(), mutable, kind, Span::new(span.file, span.lo, span.lo));
         self.locals[id.0].by_ref = !move_captures;
         let ctx = self.capture.as_mut().expect("a capture context is open");
         ctx.parents.push(parent);
@@ -296,7 +297,10 @@ impl FnCx<'_> {
         // through this closure's record (CL1). In a top-level function there is no capture context and the
         // child's snapshot of the visible locals is enough.
         for (name, use_span) in free_names(body, params) {
-            self.capture_name(&name, use_span);
+            // The nested closure sees a local of this body before a variable of the enclosing function.
+            if self.lookup(&name).is_none() {
+                self.capture_name(&name, use_span);
+            }
         }
 
         // The body is its own function: a fresh set of locals, its own return type and loops, and the

@@ -1,0 +1,43 @@
+//@ run
+//@ skip-platform: linux macos
+//> eager InvalidData Some(1113)
+//> iterator InvalidData Some(1113)
+//> after the file is gone ["plain.txt"]
+
+// A Windows name with an unpaired surrogate has no UTF-8 form. The listing reports it; it never returns a name that
+// is not the file's (issue #2060).
+
+use std.fs
+
+c fn CreateFileW(
+    name: CPtr<u16>,
+    access: u32,
+    share: u32,
+    security: CPtr<u8>,
+    disposition: u32,
+    flags: u32,
+    template: isize,
+): isize
+c fn CloseHandle(handle: isize): i32
+c fn DeleteFileW(name: CPtr<u16>): i32
+
+fn main() {
+    fs.create_dir("d").unwrap()
+    fs.write("d/plain.txt", "x".as_bytes()).unwrap()
+    // `d\a<D800>`, NUL-terminated.
+    let name: [u16; 5] = [0x64, 0x5c, 0x61, 0xd800, 0]
+    let at = unsafe { (&name) as CPtr<u16> }
+    let handle = unsafe { CreateFileW(at, 0x40000000, 0, CPtr<u8>.null(), 1, 0, 0) }
+    assert(handle != -1)
+    unsafe { CloseHandle(handle) }
+
+    let eager = fs.read_dir("d").unwrap_err()
+    println("eager {eager.kind():?} {eager.os_code():?}")
+    for item in fs.read_dir_iter("d").unwrap() {
+        if let Result.Err(e) = item {
+            println("iterator {e.kind():?} {e.os_code():?}")
+        }
+    }
+    assert(unsafe { DeleteFileW(at) } != 0)
+    println("after the file is gone {fs.read_dir("d").unwrap():?}")
+}

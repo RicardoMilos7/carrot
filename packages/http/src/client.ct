@@ -508,7 +508,12 @@ Client {
         }
         let proxied = selected.is_some()
         if !proxied && self.version == HttpVersion.Http3 {
-            return match h3_roundtrip(request.url.address().as_str(), request, self.max_body) {
+            return match h3_roundtrip(
+                request.url.address().as_str(),
+                request,
+                self.max_body,
+                self.user_agent.as_str(),
+            ) {
                 Result.Ok(r) => Result.Ok(r),
                 Result.Err(e) => Result.Err(Failure { cause: e, reused: false, received: false }),
             }
@@ -523,7 +528,7 @@ Client {
                 })
             match cached_h3 {
                 Option.Some(h3_addr) => {
-                    match h3_roundtrip(h3_addr.as_str(), request, self.max_body) {
+                    match h3_roundtrip(h3_addr.as_str(), request, self.max_body, self.user_agent.as_str()) {
                         Result.Ok(r) => return Result.Ok(r),
                         Result.Err(_) => {}
                     }
@@ -736,7 +741,7 @@ Client {
         if use_h2 {
             conn.stream.set_write_timeout(budget.limit(self.read_timeout))
             conn.stream.set_read_timeout(budget.limit(self.read_timeout))
-            return match h2_roundtrip_transport(&mut conn.stream, request, self.max_body) {
+            return match h2_roundtrip_transport(&mut conn.stream, request, self.max_body, self.user_agent.as_str()) {
                 Result.Ok(r) => Result.Ok(r),
                 Result.Err(e) => Result.Err(Failure { cause: e, reused: reused, received: false }),
             }

@@ -88,7 +88,11 @@ method is `POST`, `PUT`, or `PATCH`, and `Connection: close` when the client's p
 `Connection`; then a blank line. `Content-Length` and `Transfer-Encoding` the caller set are replaced, never sent twice.
 The body follows in the same write.
 
-Tests: `tests/http/request/wire.txt`; the `sent:` lines of `basics.ct`.
+Over HTTP/2 and HTTP/3 the client sends the same `User-Agent`, as the field `user-agent`: the request's own, else
+`user_agent`.
+
+Tests: `tests/http/request/wire.txt`; the `sent:` lines of `basics.ct`; for HTTP/2 and HTTP/3 `h2_server_tests.ct` and
+`h2_tests.ct` in `packages/http/src`.
 
 ## HC7. The response head
 

@@ -1,0 +1,61 @@
+// An integer index of an exclusive argument is evaluated before the call, so the other arguments may read the same
+// local (spec/memory-rules.md, EX1).
+
+struct Row {
+    at: usize,
+    values: List<usize>,
+}
+
+fn set(slot: &mut usize, value: usize) {
+    *slot = value
+}
+
+fn next(i: &mut usize): usize {
+    *i = *i + 1
+    *i
+}
+
+test "a method on an indexed receiver may take the index" {
+    let mut lists: List<List<usize>> = .new()
+    for _ in 0..3 {
+        lists.push(List<usize>.new())
+    }
+    for i in 0 as usize..3 {
+        lists[i].push(i)
+        lists[i % 2].push(i + 10)
+    }
+    assert_eq(lists[0].len(), 3)?
+    assert_eq(lists[0][1], 10)?
+    assert_eq(lists[0][2], 12)?
+    assert_eq(lists[1][1], 11)?
+    assert_eq(lists[2][0], 2)?
+}
+
+test "the index may be part of a larger argument or place" {
+    let mut rows: List<List<Row>> = .new()
+    rows.push(List<Row>.new())
+    let i: usize = 0
+    rows[i % 1].push(Row { at: i, values: .new() })
+    rows[i][i].values.push(i + 5)
+    assert_eq(rows[0][0].at, 0)?
+    assert_eq(rows[0][0].values[0], 5)?
+}
+
+test "an indexed argument may sit beside the index" {
+    let mut slots: [usize; 3] = [0, 0, 0]
+    for i in 0 as usize..3 {
+        set(&mut slots[i], i * 2)
+    }
+    assert_eq(slots[1], 2)?
+    assert_eq(slots[2], 4)?
+}
+
+test "the index is evaluated before the arguments" {
+    let mut lists: List<List<usize>> = .new()
+    lists.push(List<usize>.new())
+    lists.push(List<usize>.new())
+    let mut i: usize = 0
+    lists[next(&mut i)].push(i)
+    assert_eq(lists[0].len(), 0)?
+    assert_eq(lists[1][0], 1)?
+}

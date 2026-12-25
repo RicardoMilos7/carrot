@@ -62,6 +62,19 @@ pub struct StructDef {
     pub lang: Option<LangItem>,
 }
 
+impl StructDef {
+    /// Whether this is one of `std.atomic`'s scalar types, which an immutable `static` may hold (`spec/globals.md`,
+    /// GL2). `AtomicPtr<T>` is not: it owns a `Shared<T>`.
+    pub fn is_atomic_scalar(&self) -> bool {
+        self.name.strip_prefix("std.atomic.").is_some_and(is_atomic_scalar_name)
+    }
+}
+
+/// Whether `name` is a scalar type of `std.atomic`.
+pub fn is_atomic_scalar_name(name: &str) -> bool {
+    matches!(name, "AtomicBool" | "AtomicI32" | "AtomicU32" | "AtomicI64" | "AtomicU64" | "AtomicIsize" | "AtomicUsize")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VariantShape {
     Unit,

@@ -180,6 +180,7 @@ crate::codec_enum!(Builtin {
     119 => Sha256Blocks,
     120 => Crc32Blocks,
     121 => Crc32cBlocks,
+    122 => PackageVersion,
 });
 crate::codec_enum!(BrowserOp {
     0 => Call,

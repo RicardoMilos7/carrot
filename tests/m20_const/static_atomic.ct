@@ -1,0 +1,51 @@
+//@ run
+//> 7 8 8 true
+//> 2 all 9 2 true false
+//> 4007
+
+// An immutable `static` may hold the atomics of `std`, alone or in a struct, tuple, or array (spec/globals.md, GL2, GL3;
+// issue #2056). It is one cell for the whole program: a write through any view of it is seen by every other.
+
+use std.atomic.{AtomicBool, AtomicI64, AtomicUsize}
+
+priv static ACTIVE: atomic.AtomicUsize = atomic.AtomicUsize.new(START)
+
+const START: usize = 3 + 4
+
+static READY: AtomicBool = AtomicBool.new(true)
+
+struct Counters {
+    hits: AtomicI64,
+    name: str,
+    pair: (AtomicUsize, i32),
+    lanes: [AtomicBool; 2],
+}
+
+static ALL: Counters = Counters {
+    hits: AtomicI64.new(-3),
+    name: "all",
+    pair: (AtomicUsize.new(1), 2),
+    lanes: [AtomicBool.new(true), AtomicBool.new(false)],
+}
+
+fn counter(): &AtomicUsize {
+    &ACTIVE
+}
+
+fn main() {
+    println("{ACTIVE.fetch_add(1)} {ACTIVE.load()} {counter().load()} {READY.load()}")
+    let _ = ALL.hits.fetch_add(5)
+    ALL.pair.0.store(9)
+    println("{ALL.hits.load()} {ALL.name} {ALL.pair.0.load()} {ALL.pair.1} {ALL.lanes[0].load()} {ALL.lanes[1].load()}")
+    ACTIVE.store(7)
+    task.scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..1000 {
+                    let _ = ACTIVE.fetch_add(1)
+                }
+            })
+        }
+    })
+    println("{ACTIVE.load()}")
+}

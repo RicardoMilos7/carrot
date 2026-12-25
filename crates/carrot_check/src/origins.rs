@@ -1297,7 +1297,10 @@ impl<'a> Analyzer<'a> {
                     tir::Builtin::RawRead => Origin::default(),
                     tir::Builtin::HeapNew | tir::Builtin::HeapNewIn => origins.pop().unwrap_or_default(),
                     // The names of the target and the profile are static strings, like a literal.
-                    tir::Builtin::TargetOs | tir::Builtin::TargetArch | tir::Builtin::BuildProfile => Origin::default(),
+                    tir::Builtin::TargetOs
+                    | tir::Builtin::TargetArch
+                    | tir::Builtin::BuildProfile
+                    | tir::Builtin::PackageVersion => Origin::default(),
                     tir::Builtin::ListNew | tir::Builtin::MapNew | tir::Builtin::ListNewIn | tir::Builtin::MapNewIn => {
                         Origin::default()
                     }

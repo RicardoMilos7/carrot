@@ -19,6 +19,8 @@ Tests under `packages/radish/src/`:
 
 - `wheel_hover_tests.ct`: boundary remainders in both directions and axes,
   fractional orthogonal movement, explicit propagation stops, hover and event ownership.
+- `platform_events.ct`: the native wheel record keeps its sign from the window
+  to `Input.Scroll`, in lines and in pixels.
 - `modal_wheel_tests.ct`: multiple ancestors in one gesture and modal isolation.
 - `disabled_wheel_tests.ct`: disabled routing and popup boundaries.
 - `scrollbar_tests.ct`, `caret_refocus_tests.ct`: scrollbar and editor behavior.

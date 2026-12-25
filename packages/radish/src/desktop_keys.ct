@@ -123,6 +123,10 @@ fn desktop_key_label(key: Key): String {
         Key.F24 => "F24".to_string(),
         Key.KeypadComma => "Num ,".to_string(),
         Key.KeypadClear => "Num Clear".to_string(),
+        Key.Shift => "Shift".to_string(),
+        Key.Control => "Ctrl".to_string(),
+        Key.Alt => "Alt".to_string(),
+        Key.Meta => "Meta".to_string(),
         Key.Other => "Unknown".to_string(),
     }
 }
@@ -196,7 +200,7 @@ fn shortcut_wire(key: Key): u32 {
         Key.F24 => 0x40000000 | 115,
         Key.KeypadComma => 0x40000000 | 133,
         Key.KeypadClear => 0x40000000 | 216,
-        Key.Other => 0,
+        Key.Shift | Key.Control | Key.Alt | Key.Meta | Key.Other => 0,
     }
 }
 

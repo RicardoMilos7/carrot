@@ -101,6 +101,11 @@ event records the selection seen at view construction. If an earlier key in the 
 selection, a repeated arrow continues from the new position. A newly selected mounted item requests focus
 on the transition only; subsequent frames do not steal focus back from another control.
 
+**DW5a. Row menus and live cells (#2051).** `TreeView.view_with_menu` calls its mapper with the row's key and a
+window position for `ContextMenu`, the Menu key and Shift+F10 (below the row for a key). `None` leaves the input to
+bubble. The selection does not change. `DataTable.interactive_cells`, off by default, keeps the handlers, focus and
+pointer shapes of custom cell views; what such a view does not handle continues to its cell.
+
 **DW9. Opt-in Find.** `TreeFind` owns a `TreeView` and its search state.
 The ordinary tree has no search index or buffer. A named real editor sends
 committed text; IME preedit stays in the editor. The finder checks the first

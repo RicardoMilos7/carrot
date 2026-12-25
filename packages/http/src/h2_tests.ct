@@ -204,14 +204,23 @@ test "http client auto alt-svc and http3 integration" {
     let mut server = H3Server.bind("127.0.0.1:0")?
     let addr = server.local_addr()?
     let handle = thread.spawn(|| {
-        let _ = server.serve_one(|req: &H3Request|: H3Response { H3Response.ok("via-h3:{req.path}") })
+        let _ = server.serve_one(|req: &H3Request|: H3Response {
+            let mut agent = String.new()
+            for field in req.headers.iter() {
+                if field.name == "user-agent" {
+                    agent.push_str(field.value.as_str())
+                }
+            }
+            H3Response.ok("via-h3:{req.path} {agent}")
+        })
     })
 
     let mut client = Client.new()
     client.version = HttpVersion.Http3
+    client.user_agent = "seen/1.0".to_string()
     let mut resp = client.get("http://{addr}/auto")?
     assert_eq(resp.status, 200)?
     assert_eq(resp.minor, 3)?
-    assert_eq(resp.text()?, String.from("via-h3:/auto"))?
+    assert_eq(resp.text()?, String.from("via-h3:/auto seen/1.0"))?
     let _ = handle.join()
 }

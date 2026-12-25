@@ -23,7 +23,7 @@ dependencies = ["gltf", "graphics", "images"]
 name = "graphics"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:ccf6d32f867941530ca4cbe111bc224b28ae6d1ed01b7645a40c570e7f7c0217"
+checksum = "sha256:6ff8845da1e955c848f4374ab280a30c049e55295bf5af5082642dd47846fbf1"
 dependencies = ["images", "math", "xml"]
 
 [[package]]
@@ -37,7 +37,7 @@ dependencies = ["compress"]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:e08c0f121c65516e9e91ce279e3d651affed08d1cdc117e8b0d8a94e019bca68"
+checksum = "sha256:df5c736f1fbbc80a9a90df276f99547a46bfca99d2aee393421651352abde388"
 dependencies = []
 
 [[package]]

@@ -299,7 +299,9 @@ program uses is in it, and adding the others to the program's packages gives the
 it does not use are added from their libraries, texts and syntax trees included, so nothing is parsed or checked. No
 package of the program reaches them, so they are *dormant*: their exported functions are not compiled, their constants
 are not evaluated, their statics are not initialized, and their archives are not linked. An archive takes only from the
-archives of the libraries its package depends on. A program that does not fit (one that edits an official package, or
+archives of the libraries its package depends on. A dormant package can also implement an interface for a type of `std`,
+such as `Shared<T>`; the methods that gives the instances of the program's own libraries are not compiled either, so
+those libraries never need the native libraries of a package the program does not use (issue #2057). A program that does not fit (one that edits an official package, or
 whose packages are not the bundle's) gets its own chain, made on first use as before. A check repeated from source in
 one round (CL11, CL18) leaves the dormant packages out.
 

@@ -238,6 +238,11 @@ impl Globals {
                 continue;
             }
             for bound in bounds {
+                // `Program<S, M>` inside symbolic code: `A: App<M>` cannot be decided while `M` is open, even though
+                // the argument itself is known.
+                if self.bound_has_param(&self.subst_bound(bound, &subst), &subst) {
+                    continue;
+                }
                 if !self.satisfies_with(arg, bound, &[], &subst) {
                     let (code, message) = self.bound_unmet(arg, bound, &[], &format!("`{pname}` of `{}`", info.name));
                     diags.error(code, span, message);
@@ -441,6 +446,25 @@ impl Globals {
                 None => false,
             },
             _ => false,
+        }
+    }
+
+    /// Whether a bound whose parameters are replaced by `subst` still mentions a type parameter, so only symbolic code
+    /// can decide it.
+    fn bound_has_param(&self, bound: &Bound, subst: &[(String, Ty)]) -> bool {
+        match bound {
+            Bound::User(_, args) => args.iter().any(|t| self.ty_has_param(t)),
+            Bound::From(t) | Bound::TryFrom(t) => self.ty_has_param(t),
+            Bound::Fn(i, _) => {
+                let sig = self.bound_fn_sig(*i, subst);
+                sig.params.iter().any(|t| self.ty_has_param(t)) || self.ty_has_param(&sig.ret)
+            }
+            Bound::Projected(projection, inner) => {
+                self.ty_has_param(&self.subst_ty(projection, subst)) || self.bound_has_param(inner, subst)
+            }
+            Bound::Copy | Bound::Clone | Bound::Eq | Bound::Ord | Bound::Hash | Bound::Default | Bound::ConstOf(_) => {
+                false
+            }
         }
     }
 

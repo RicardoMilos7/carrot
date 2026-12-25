@@ -103,7 +103,8 @@ argument (`error: invalid value 'many' for --jobs: invalid integer`).
 - Unit enum fields and `choices: "a,b"` restrict values, match them case-insensitively, and suggest the nearest one for
   a typo.
 - Subcommands nest to any depth. A command has either positional arguments or subcommands, not both.
-- `-h`/`--help` and `-V`/`--version` (when `version` is set) are added to every command.
+- `-h`/`--help` and `-V`/`--version` (when `version` is set) are added to every command. `#[Command(package_version:
+  true)]` takes the version from the program's `carrot.toml` instead, so it is written once.
 - A misspelt option, subcommand, or choice gets a "did you mean" suggestion.
 
 ## Non-exiting parsing

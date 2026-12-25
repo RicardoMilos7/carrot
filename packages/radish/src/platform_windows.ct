@@ -184,6 +184,13 @@ Pane<M> where M: Clone {
         if let Option.Some(metrics) = refreshed {
             self.apply_metrics(metrics)
         }
+        let icon = self.tree.cursor()
+        if let Option.Some(output) = self.output.first_mut() {
+            output.show_cursor(icon)
+            if self.work.take_raise_request() {
+                output.desktop().bring_forward()
+            }
+        }
         let m = self.metrics
         let mut draw = false
         if let Option.Some(output) = self.output.first() {

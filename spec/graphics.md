@@ -73,7 +73,8 @@ point. Path data that does not begin with `M` or `m`, a command without argument
 an unknown command, or a close with no subpath is an `InvalidPath` error that names the byte offset. An empty string
 parses to an empty path.
 
-**GR9. Minimal SVG renderer.** `render_svg(text)` and `render_svg_with_size(text, width, height)` parse an SVG
+**GR9. Minimal SVG renderer.** `render_svg(text)` and `render_svg_with_size(text, width, height)`, each with an
+optional last argument `color: Rgba` (black), parse an SVG
 document with `xml` and render it to an RGBA `images.Image`. The root must be `<svg>`; malformed XML or a wrong root
 is `InvalidSvg`. The output size comes from explicit arguments, else the root `width`/`height`, else the `viewBox`,
 else 300x150. A `viewBox` maps into the output with `preserveAspectRatio`: default `xMidYMid meet`, every
@@ -89,10 +90,14 @@ outside references are ignored. Presentation attributes, inline `style`, and `<s
 class, id, compound, comma-grouped, and descendant selectors support `fill`, `stroke`, `fill-opacity`,
 `stroke-opacity`, `opacity`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`,
 `stroke-dasharray`, `stroke-dashoffset`, `fill-rule`, `font-size`, `text-anchor`, `transform` (`matrix`, `translate`,
-`scale`, `rotate`, `skewX`, `skewY`), `clip-path`, `mask`, and `display`. Opacity on an element or group composites
+`scale`, `rotate`, `skewX`, `skewY`), `clip-path`, `mask`, `color`, and `display`. `currentColor`, in any case, is
+the `color` property of the element that paints with it; `color` is inherited and starts as the `color` argument. A
+gradient stop takes it from the stop, its gradient, or else the root element, and pattern and mask contents start from
+the root element's. Opacity on an element or group composites
 the whole element or group offscreen, so overlapping children do not double-blend. Gradients support
 `gradientUnits` `objectBoundingBox` (default) and `userSpaceOnUse`, and percentages. Colors accept `#rgb`, `#rgba`,
-`#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `none`, `transparent`, and common CSS names. A bad transform, path, or
+`#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `currentColor`, `none`, `transparent`, and common CSS names. A bad
+transform, path, or
 size is a `GraphicsError` and an undecodable image is a `Decode` error; `width`/`height` zero is rejected.
 **GR10. Image comparison.** `compare_images(actual, expected, tolerance)` compares two `images.Image` values pixel by
 pixel. Images of different dimensions report `same_size = false`, `max_channel_difference = 255`, and never match.

@@ -1,0 +1,4 @@
+// The version is the program's, not this package's.
+fn program_version(): str {
+    build.package_version
+}

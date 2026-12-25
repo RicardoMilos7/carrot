@@ -41,6 +41,8 @@ pub struct ModuleFile {
 pub struct PackageFiles {
     /// The name in the package's own `[package]` section.
     pub name: String,
+    /// `[package] version`, when the manifest gives one.
+    pub version: Option<String>,
     /// The package directory, for a package on disk. `None` for a one-file target and for the embedded standard
     /// library, which have no manifest to load as a workspace member.
     pub dir: Option<PathBuf>,
@@ -108,6 +110,7 @@ impl Workspace {
         self.entry_package = self.packages.len();
         self.entry_module = 0;
         self.packages.push(PackageFiles {
+            version: None,
             // No package has a name with a space, and the chain of libraries needs distinct names.
             name: format!("{name} library"),
             dir: None,
@@ -636,6 +639,7 @@ fn std_package() -> PackageFiles {
     let root_module = modules.iter().position(|m| m.path == ["std"]);
     PackageFiles {
         name: "std".to_string(),
+        version: None,
         dir: None,
         modules,
         deps: Vec::new(),
@@ -1446,6 +1450,7 @@ impl Loader {
             }
             packages.push(PackageFiles {
                 name: manifest.name.clone(),
+                version: manifest.version.clone(),
                 dir: if is_script { None } else { Some(node.dir.clone()) },
                 modules,
                 deps: node.edges.clone(),
