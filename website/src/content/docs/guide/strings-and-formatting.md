@@ -206,6 +206,10 @@ A Windows console displays UTF-8 text without changing its code page. Redirectio
 a file or pipe preserves the original bytes, including NUL and non-UTF-8 binary data.
 Standard error follows the same console/redirection rule but is unbuffered.
 
+Standard output collects small writes in a 64 KiB buffer. Data at least that large is not copied:
+the buffered bytes go out first, then the data in one write. There is no need to wrap `stdout()` in
+a `BufWriter` for speed.
+
 ## Inspecting strings in a Windows debug build
 
 Build with `carrot build -g` on MSVC. In Visual Studio or WinDbg, the embedded Natvis formatter

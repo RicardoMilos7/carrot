@@ -2,8 +2,9 @@
 //! allocation and conversions, `Heap` allocation, and the panic path. It calls libc directly: `write`, `malloc`,
 //! `realloc`, `free`, and `abort`, and on Windows the CRT's `_write`, `_setmode`, and `_set_abort_behavior`.
 //!
-//! **Output.** Standard output is block buffered in an 8 KiB buffer (`carrot_rt_out_write`), and flushed through the
-//! last newline of a write when fd 1 is a terminal (line buffering, `isatty`). Standard error stays unbuffered. The
+//! **Output.** Standard output is block buffered in a 64 KiB buffer (`carrot_rt_out_write`), and flushed through the
+//! last newline of a write when fd 1 is a terminal (line buffering, `isatty`). A write at least as large as the buffer
+//! goes to the system directly, after what is buffered. Standard error stays unbuffered. The
 //! buffer is flushed by `carrot_rt_flush`, which is registered with `atexit`, called by `process.exit` through it,
 //! and called by the panic path, the stack-overflow handler, and `carrot_rt_die` before the process ends. The
 //! `stdout`/`stderr` handles of `std/io.ct` call `carrot_rt_print` too, so they share these rules.
@@ -43,8 +44,9 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, Int
 use inkwell::{AddressSpace, AtomicOrdering, IntPredicate};
 
 /// The standard-output buffer size. A terminal is line buffered, so the size only matters for pipes and files,
-/// where larger writes are what make printing a lot of output cheap.
-const OUT_BUF: u32 = 8192;
+/// where larger writes are what make printing a lot of output cheap: a small write to a Windows pipe waits for the
+/// reader (issue #2087).
+const OUT_BUF: u32 = 64 * 1024;
 /// The standard-input buffer size. Reads take whole blocks, so a program that reads line by line does not call
 /// the operating system once per line.
 const IN_BUF: u32 = 4096;
@@ -1925,7 +1927,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.function("carrot_rt_flush_locked", self.cx.void_type().fn_type(&[], false));
         self.call(checked, &[])?;
         self.b.build_return(None).map_err(llvm_err)?;
-        let out_write = self.out_write(flush_prefix, globals)?;
+        let out_write = self.out_write(progress, flush_prefix, globals)?;
         let write_ty = self.i64().fn_type(&[self.i32().into(), self.ptr_ty.into(), self.usize_ty.into()], false);
         let write = self.function("carrot_rt_stream_write", write_ty);
         let fd = Self::int_param(write, 0);
@@ -2276,9 +2278,11 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         Ok(f)
     }
 
-    /// `out_write(ptr, len: usize)`: appends to the standard-output buffer, flushing it when it is full.
+    /// `out_write(ptr, len: usize)`: appends to the standard-output buffer, flushing it when it is full. Data at least
+    /// as large as the buffer is written from where it is, once the buffered bytes before it are out.
     fn out_write(
         &mut self,
+        write_all: FunctionValue<'ctx>,
         flush: FunctionValue<'ctx>,
         globals: (PointerValue<'ctx>, PointerValue<'ctx>, PointerValue<'ctx>),
     ) -> GenResult<FunctionValue<'ctx>> {
@@ -2287,8 +2291,15 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let ty = self.i64().fn_type(&[ptr_ty.into(), usize_ty.into()], false);
         let f = self.function("carrot_rt_out_write", ty);
         let entry = self.b.get_insert_block().expect("positioned");
+        let consumed_slot = self.b.build_alloca(usize_ty, "consumed").map_err(llvm_err)?;
+        let capacity = usize_ty.const_int(u64::from(OUT_BUF), false);
         let lp = self.block(f, "loop");
         let check = self.block(f, "check");
+        let small = self.block(f, "small");
+        let large = self.block(f, "large");
+        let drain = self.block(f, "drain");
+        let drained = self.block(f, "drained");
+        let direct = self.block(f, "direct");
         let copy = self.block(f, "copy");
         let full = self.block(f, "full");
         let done = self.block(f, "done");
@@ -2304,24 +2315,72 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
 
         self.b.position_at_end(check);
         let old = self.b.build_load(usize_ty, len_global, "old_len").map_err(llvm_err)?.into_int_value();
-        let space = self.b.build_int_sub(usize_ty.const_int(u64::from(OUT_BUF), false), old, "").map_err(llvm_err)?;
-        let is_full = self.b.build_int_compare(IntPredicate::EQ, space, usize_ty.const_zero(), "").map_err(llvm_err)?;
+        let is_large = self.b.build_int_compare(IntPredicate::UGE, len_v, capacity, "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(is_large, large, small).map_err(llvm_err)?;
+
+        self.b.position_at_end(small);
+        let is_full = self.b.build_int_compare(IntPredicate::EQ, old, capacity, "").map_err(llvm_err)?;
         self.b.build_conditional_branch(is_full, full, copy).map_err(llvm_err)?;
 
-        self.b.position_at_end(full);
-        let code =
-            self.call(flush, &[self.cx.bool_type().const_all_ones().into()])?.expect("flush status").into_int_value();
-        let ok = self.b.build_int_compare(IntPredicate::EQ, code, self.i32().const_zero(), "").map_err(llvm_err)?;
+        // The code of a failed physical write, and how much of `len` was not accepted.
         let failed = self.block(f, "failed");
-        self.b.build_conditional_branch(ok, lp, failed).map_err(llvm_err)?;
         self.b.position_at_end(failed);
-        let accepted = self.b.build_int_sub(Self::int_param(f, 1), len_v, "accepted").map_err(llvm_err)?;
-        let result = self.stream_result(accepted, code)?;
+        let code_phi = self.b.build_phi(self.i32(), "code").map_err(llvm_err)?;
+        let left_phi = self.b.build_phi(usize_ty, "left").map_err(llvm_err)?;
+        let left = left_phi.as_basic_value().into_int_value();
+        let accepted = self.b.build_int_sub(Self::int_param(f, 1), left, "accepted").map_err(llvm_err)?;
+        let result = self.stream_result(accepted, code_phi.as_basic_value().into_int_value())?;
         self.b.build_return(Some(&result)).map_err(llvm_err)?;
+
+        self.b.position_at_end(full);
+        let keep_partial = self.cx.bool_type().const_all_ones();
+        let code = self.call(flush, &[keep_partial.into()])?.expect("flush status").into_int_value();
+        let ok = self.b.build_int_compare(IntPredicate::EQ, code, self.i32().const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(ok, lp, failed).map_err(llvm_err)?;
+        code_phi.add_incoming(&[(&code, full)]);
+        left_phi.add_incoming(&[(&len_v, full)]);
+
+        self.b.position_at_end(large);
+        let is_empty = self.b.build_int_compare(IntPredicate::EQ, old, usize_ty.const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(is_empty, direct, drain).map_err(llvm_err)?;
+
+        self.b.position_at_end(drain);
+        let code = self.call(flush, &[keep_partial.into()])?.expect("flush status").into_int_value();
+        let ok = self.b.build_int_compare(IntPredicate::EQ, code, self.i32().const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(ok, drained, failed).map_err(llvm_err)?;
+        code_phi.add_incoming(&[(&code, drain)]);
+        left_phi.add_incoming(&[(&len_v, drain)]);
+
+        // On Windows the flush keeps the first bytes of a cut UTF-8 scalar. The data completes it in the buffer.
+        self.b.position_at_end(drained);
+        let kept = self.b.build_load(usize_ty, len_global, "kept").map_err(llvm_err)?.into_int_value();
+        let is_empty = self.b.build_int_compare(IntPredicate::EQ, kept, usize_ty.const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(is_empty, direct, copy).map_err(llvm_err)?;
+
+        // For the same reason a scalar cut at the end of the data is left for the buffer.
+        self.b.position_at_end(direct);
+        let whole = if self.windows {
+            let prefix = self.module.get_function("carrot_rt_utf8_prefix").expect("Windows output backend");
+            self.call(prefix, &[ptr_v.into(), len_v.into()])?.expect("UTF-8 prefix length").into_int_value()
+        } else {
+            len_v
+        };
+        let stdout = self.i32().const_int(1, false);
+        let code = self
+            .call(write_all, &[stdout.into(), ptr_v.into(), whole.into(), consumed_slot.into()])?
+            .expect("write status")
+            .into_int_value();
+        let consumed = self.b.build_load(usize_ty, consumed_slot, "consumed").map_err(llvm_err)?.into_int_value();
+        let direct_ptr = self.offset(ptr_v, consumed)?;
+        let direct_len = self.b.build_int_sub(len_v, consumed, "").map_err(llvm_err)?;
+        let ok = self.b.build_int_compare(IntPredicate::EQ, code, self.i32().const_zero(), "").map_err(llvm_err)?;
+        self.b.build_conditional_branch(ok, lp, failed).map_err(llvm_err)?;
+        code_phi.add_incoming(&[(&code, direct)]);
+        left_phi.add_incoming(&[(&direct_len, direct)]);
 
         self.b.position_at_end(copy);
         let old = self.b.build_load(usize_ty, len_global, "old_len").map_err(llvm_err)?.into_int_value();
-        let space = self.b.build_int_sub(usize_ty.const_int(u64::from(OUT_BUF), false), old, "").map_err(llvm_err)?;
+        let space = self.b.build_int_sub(capacity, old, "").map_err(llvm_err)?;
         let take_less = self.b.build_int_compare(IntPredicate::ULT, space, len_v, "").map_err(llvm_err)?;
         let space_bv: BasicValueEnum<'ctx> = space.into();
         let len_bv: BasicValueEnum<'ctx> = len_v.into();
@@ -2333,8 +2392,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         let next_ptr = self.offset(ptr_v, take)?;
         let next_len = self.b.build_int_sub(len_v, take, "").map_err(llvm_err)?;
         self.b.build_unconditional_branch(lp).map_err(llvm_err)?;
-        ptr.add_incoming(&[(&Self::ptr_param(f, 0), entry), (&next_ptr, copy), (&ptr_v, full)]);
-        len.add_incoming(&[(&Self::int_param(f, 1), entry), (&next_len, copy), (&len_v, full)]);
+        ptr.add_incoming(&[(&Self::ptr_param(f, 0), entry), (&next_ptr, copy), (&ptr_v, full), (&direct_ptr, direct)]);
+        len.add_incoming(&[(&Self::int_param(f, 1), entry), (&next_len, copy), (&len_v, full), (&direct_len, direct)]);
 
         self.b.position_at_end(done);
         let count =

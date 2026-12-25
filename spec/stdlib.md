@@ -135,7 +135,7 @@ Each takes a string literal, with or without `{...}` placeholders, followed by t
 (`format.md`, FM1 and FM6). The output functions write the text to stdout or stderr; `println`/`eprintln` add one `\n`,
 and `format` returns the `String`. A call with one argument takes no format string, so `println(text)`
 still writes any `str` value, and a `String` argument is converted by IC1.
-Standard output is buffered and standard error is not; the buffer is flushed when it fills, after a line when
+Standard output is buffered (64 KiB) and standard error is not; the buffer is flushed when it fills, after a line when
 stdout is a terminal, and before the process ends through a normal return, `process.exit`, a panic, or the
 stack-overflow guard. The `stdout` handle below writes into the same buffer, and its `flush` is the same flush; a
 program that does not use the handles sees no difference. The flush points are what keep the order of stdout and
@@ -163,7 +163,8 @@ Stdin  { fn is_terminal(self): bool }
 ```
 
 - `Stdout.write` appends all of `data` to the buffer `print` and `println` use, so the bytes of the handle and of
-  `print` stay in the order the program wrote them. `write_text` and `write_line` come from `Write`; on a terminal the
+  `print` stay in the order the program wrote them. Data at least as large as the buffer is not copied: the buffered
+  bytes are written first, then the data goes to the operating system in one write where it takes it whole. `write_text` and `write_line` come from `Write`; on a terminal the
   buffer is flushed after a line, as for `println`. `flush` writes the buffered bytes now, including what `print`
   wrote. The other flush points are the ones in "Output" above.
 - `Stderr.write` is unbuffered: the bytes reach the operating system during the call, so they are already out when a
