@@ -2,7 +2,7 @@ priv use std.fs
 
 priv use images.{ColorType, Image, Rgba}
 
-priv use encoder.{AudioSettings, VideoSettings}
+priv use encoder.{AudioSettings, Encoder, VideoSettings}
 priv use filter.{FilterGraph, FilterInput, PacketFilter}
 priv use frame.Frame
 priv use hardware.Hardware
@@ -703,5 +703,21 @@ test "the graphics card decodes and encodes if there is one" {
             count += 1
         }
         assert_eq(count, 25)?
+    }
+}
+
+#[pass_env("CARROT_FFMPEG_DIR"), pass_env("PATH"), pass_env("LD_LIBRARY_PATH")]
+test "a kind of device that cannot open is an error and not the end of the program" {
+    if !is_available() {
+        skip("no FFmpeg")
+        return Result.Ok(())
+    }
+    // Which of these open depends on the machine. Each must answer.
+    let settings = VideoSettings.new(320, 240, Rational.new(25, 1))
+    for kind in registry.hardware(false)? {
+        let _ = Encoder.video_on("h264", &settings, Hardware.Named(kind.clone())).is_ok()
+    }
+    for name in ["h264_qsv", "h264_vaapi", "hevc_qsv"] {
+        let _ = Encoder.video(name, &settings).is_ok()
     }
 }

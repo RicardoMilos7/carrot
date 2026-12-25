@@ -159,6 +159,7 @@ Decoder {
             }
             let found = hardware.for_decoder(codec, &wanted)?
             let chosen = if found.is_none() && options.decoder.is_none() { software } else { codec }
+            hardware.check_codec(text((*chosen).name))?
             let mut decoder = Decoder {
                 raw: allocated(raw.avcodec_alloc_context3(chosen), "allocate a decoder")?,
                 kind: parameters.kind(),

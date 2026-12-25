@@ -3,7 +3,7 @@ priv use std.cstring.CString
 
 priv use errors.{END, VideoError}
 priv use frame.Frame
-priv use hardware.Hardware
+priv use hardware.{Hardware, check_codec}
 priv use input.Parameters
 priv use library
 priv use memory.{again, allocated, at, c_text, check, text}
@@ -366,6 +366,7 @@ Encoder {
             if (*codec).type_ != MediaKind.Video.to_raw() {
                 return errors.invalid("{name} does not encode video")
             }
+            check_codec(name)?
             let formats: List<i32> = supported(codec, raw.AV_CODEC_CONFIG_PIX_FORMAT)
             let format = match settings.format {
                 Option.Some(format) => {

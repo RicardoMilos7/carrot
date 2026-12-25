@@ -2,7 +2,9 @@
 priv use std.target.{Os, os}
 
 priv use errors.VideoError
+priv use library
 priv use memory.{at, c_text, check, text}
+priv use options.{Dictionary, Options}
 priv use raw
 
 /// Whether a graphics card may do the work.
@@ -34,6 +36,38 @@ priv fn preferred(): [str; 6] {
     }
 }
 
+// The first of the system's libraries that a kind of device needs and that is not there. Portable builds of FFmpeg for
+// Linux look for these when they first call them, and end the program if one is missing.
+priv fn missing_library(kind: str): Option<str> {
+    if os == Os.Linux {
+        let needed: [str; 5] = match kind {
+            "drm" => ["libdrm.so.2", "", "", "", ""],
+            "vaapi" => ["libva.so.2", "libva-drm.so.2", "libdrm.so.2", "", ""],
+            "qsv" => ["libva.so.2", "libva-drm.so.2", "libdrm.so.2", "libva-x11.so.2", "libX11.so.6"],
+            "vdpau" => ["libX11.so.6", "", "", "", ""],
+            _ => ["", "", "", "", ""],
+        }
+        for file in needed {
+            if !file.is_empty() && !library.is_installed(file) {
+                return Option.Some(file)
+            }
+        }
+    }
+    Option.None
+}
+
+// An error if the codec of that name opens a device itself and cannot.
+priv fn check_codec(name: str): Result<(), VideoError> {
+    for kind in ["qsv", "vaapi"] {
+        if name.ends_with("_{kind}") {
+            if let Option.Some(file) = missing_library(kind) {
+                return errors.unsupported("{name} without {file}")
+            }
+        }
+    }
+    Result.Ok(())
+}
+
 // An open device, which the codecs that use it share.
 priv struct Device {
     raw: CPtr<raw.AVBufferRef>,
@@ -52,7 +86,18 @@ Device {
     fn open(kind: i32): Result<Device, VideoError> {
         unsafe {
             let mut device = Device { raw: CPtr.null(), name: text(raw.av_hwdevice_get_type_name(kind)) }
-            let code = raw.av_hwdevice_ctx_create(at(&mut device.raw), kind, CPtr.null(), CPtr.null(), 0)
+            if let Option.Some(file) = missing_library(device.name) {
+                return errors.unsupported("the {device.name} device without {file}")
+            }
+            let mut settings = Options.new()
+            if os == Os.Linux && device.name == "vaapi" {
+                // Without a card to open, FFmpeg would go on to X11.
+                if !library.is_installed("libX11.so.6") || !library.is_installed("libva-x11.so.2") {
+                    settings.set("connection_type", "drm")
+                }
+            }
+            let dictionary = Dictionary.from(&settings)?
+            let code = raw.av_hwdevice_ctx_create(at(&mut device.raw), kind, CPtr.null(), dictionary.pointer, 0)
             let _ = check(code, "open the {device.name} device")?
             Result.Ok(device)
         }

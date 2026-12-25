@@ -36,7 +36,9 @@ limited range, unless `VideoSettings.color` says otherwise.
 
 **VI7. Hardware.** `Cpu` never uses a graphics card. `Gpu` and `Named` fail where none can do the work. `Auto` decodes on
 a card from 1920x1080 up, and AV1 only without a software decoder; it encodes on the first card whose encoder opens; and
-it falls back to the processor. Frames come to main memory unless `DecoderOptions.keep_on_gpu` is set.
+it falls back to the processor. Frames come to main memory unless `DecoderOptions.keep_on_gpu` is set. On Linux, a kind
+of device whose system libraries are missing (`libva`, `libva-drm`, `libdrm`, `libva-x11`, or `libX11`) cannot be opened:
+the error names the library, and FFmpeg is not asked, because portable builds end the program there.
 
 **VI8. Codecs by name.** An encoder is named by codec (`h264`) or by implementation (`libx264`, `h264_nvenc`). For a
 codec, the package's order of preference is tried, then FFmpeg's own; an encoder that FFmpeg calls experimental is taken

@@ -233,6 +233,14 @@ void *realloc(void *ptr, Size bytes) {
     return new_ptr;
 }
 
+/* LLVM turns an allocation that is then filled with zeros into this call. */
+void *calloc(Size count, Size size) {
+    U64 bytes = (U64)count * size;
+    if (bytes > HEAP_LIMIT) return (void *)0;
+    void *ptr = malloc((Size)bytes);
+    return ptr == (void *)0 ? ptr : memset(ptr, 0, (Size)bytes);
+}
+
 /* Parse only the internal browser test protocol's decimal index. */
 int atoi(const char *text) {
     const Byte *p = (const Byte *)text;

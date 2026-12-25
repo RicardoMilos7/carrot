@@ -132,6 +132,16 @@ priv fn load(): Result<(), VideoError> {
     }
 }
 
+// True if the system's loader finds a library. It stays loaded, as whoever asks is about to use it.
+priv fn is_installed(file: str): bool {
+    if os == Os.Linux {
+        let name = CString.from(file)
+        unsafe { !dlopen(name.as_ptr(), 2).is_null() }
+    } else {
+        false
+    }
+}
+
 priv fn file_name(library: str, major: u32): String {
     if os == Os.Windows {
         "{library}-{major}.dll"

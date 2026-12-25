@@ -830,6 +830,29 @@ define hidden ptr @realloc(ptr noundef %0, i32 noundef %1) local_unnamed_addr #0
   ret ptr %66
 }
 
+; Function Attrs: nofree norecurse nosync nounwind
+define hidden ptr @calloc(i32 noundef %0, i32 noundef %1) local_unnamed_addr #0 {
+  %3 = zext i32 %0 to i64
+  %4 = zext i32 %1 to i64
+  %5 = mul nuw i64 %4, %3
+  %6 = icmp ugt i64 %5, 2147418112
+  br i1 %6, label %12, label %7
+
+7:                                                ; preds = %2
+  %8 = trunc nuw nsw i64 %5 to i32
+  %9 = tail call ptr @malloc(i32 noundef %8) #16
+  %10 = icmp eq ptr %9, null
+  br i1 %10, label %12, label %11
+
+11:                                               ; preds = %7
+  tail call void @llvm.memset.p0.i32(ptr nonnull align 1 %9, i8 0, i32 %8, i1 false)
+  br label %12
+
+12:                                               ; preds = %11, %7, %2
+  %13 = phi ptr [ null, %2 ], [ %9, %11 ], [ null, %7 ]
+  ret ptr %13
+}
+
 ; Function Attrs: nofree norecurse nosync nounwind memory(argmem: read)
 define hidden i32 @atoi(ptr nofree noundef readonly captures(none) %0) local_unnamed_addr #6 {
   %2 = load i8, ptr %0, align 1, !tbaa !14

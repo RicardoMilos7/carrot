@@ -2,7 +2,7 @@ import {readFile} from 'node:fs/promises';
 import assert from 'node:assert/strict';
 const wasm = await WebAssembly.compile(await readFile(process.argv[2]));
 assert.deepEqual(WebAssembly.Module.imports(wasm), []);
-const { memory, carrot_alloc: alloc, carrot_free: free, realloc, memcpy, memmove, memset } = (await WebAssembly.instantiate(wasm)).exports;
+const { memory, carrot_alloc: alloc, carrot_free: free, calloc, realloc, memcpy, memmove, memset } = (await WebAssembly.instantiate(wasm)).exports;
 const view = (p, n) => new Uint8Array(memory.buffer, p, n);
 const p = alloc(240); const q = alloc(80000); const r = alloc(300);
 assert(p > 0 && q > 0 && r > 0);
@@ -31,6 +31,13 @@ assert.equal(memcpy(0, 0, 0), 0);
 assert.equal(memmove(0, 0, 0), 0);
 assert.equal(memset(0, 0, 0), 0);
 free(s);
+const dirty = alloc(4000); view(dirty, 4000).fill(0xff); free(dirty);
+const zeroed = calloc(500, 8);
+assert.equal(zeroed, dirty);
+assert(view(zeroed, 4000).every(x=>x===0));
+free(zeroed);
+for (const [n, size] of [[0x10000, 0x10000], [0x80000001, 2], [1, 0x7ffffff0]]) assert.equal(calloc(n, size), 0);
+const empty = calloc(0, 8); assert(empty > 0); free(empty);
 let seed=12345678, active=[];
 function rand(m) {seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed%m;}
 for(let k=0;k<20000;k++){
