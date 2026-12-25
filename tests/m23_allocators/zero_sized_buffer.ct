@@ -1,4 +1,4 @@
-//@ carrot-test passed=4 failed=0
+//@ carrot-test passed=5 failed=0
 
 // AL2: capacity counts elements, not allocations. A reserved list of zero-sized
 // elements owns exactly one byte; every allocator call must describe that same layout.
@@ -98,4 +98,31 @@ test "zero-size slice copies preserve the logical length without payload storage
     let owned = dst.to_list()
     assert_eq(owned.len(), 19)?
     assert_eq(owned.capacity(), 19)?
+}
+
+static mut DROPS: usize = 0
+
+struct Ticket : Clone {}
+
+Ticket : Drop {
+    fn drop(&mut self) {
+        unsafe { DROPS = DROPS + 1 }
+    }
+}
+
+test "zero-sized owners drop each logical value once" {
+    let mut tickets = List<Ticket, OneByte>.new_in(OneByte { alignment: Ticket.align() })
+    for _ in 0..5 {
+        tickets.push(Ticket {})
+    }
+    let copy = tickets.clone()
+    assert_eq(unsafe { DROPS }, 0)?
+    drop(copy)
+    assert_eq(unsafe { DROPS }, 5)?
+    let mut it = tickets.into_iter()
+    let first = it.next().unwrap()
+    drop(it)
+    assert_eq(unsafe { DROPS }, 9)?
+    drop(first)
+    assert_eq(unsafe { DROPS }, 10)?
 }

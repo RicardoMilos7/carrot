@@ -654,6 +654,9 @@ jobs:
       - name: Check the oauth package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_oauth
+      - name: Check Unicode console output, byte redirection and broken pipes
+        if: matrix.part == 'tools-pkg-net'
+        run: python tests/check_standard_streams.py
       - name: Check JSON-RPC over real stdio pipes
         if: matrix.part == 'tools-pkg-net'
         run: python tests/check_jsonrpc_stdio.py
@@ -1626,6 +1629,9 @@ jobs:
       - name: Check the oauth package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_oauth
+      - name: Check Unicode console output, byte redirection and broken pipes
+        if: matrix.part == 'tools-pkg-net'
+        run: python tests/check_standard_streams.py
       - name: Check JSON-RPC over real stdio pipes
         if: matrix.part == 'tools-pkg-net'
         run: python tests/check_jsonrpc_stdio.py
@@ -2581,6 +2587,9 @@ jobs:
       - name: Check the oauth package
         if: matrix.part == 'tools-pkg-net'
         run: target/carrot_test_driver check_oauth
+      - name: Check Unicode console output, byte redirection and broken pipes
+        if: matrix.part == 'tools-pkg-net'
+        run: python tests/check_standard_streams.py
       - name: Check JSON-RPC over real stdio pipes
         if: matrix.part == 'tools-pkg-net'
         run: python tests/check_jsonrpc_stdio.py

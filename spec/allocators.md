@@ -171,7 +171,7 @@ as handed out. A new block comes from the C heap and is 16-aligned, so it never 
 
 `reallocate` allocates a fresh block and copies the smaller of the two sizes; the old memory stays part of its
 block. `deallocate` does nothing: arena memory is released in blocks, not individually. `reset` frees the
-current block and every full block, clears the list, and leaves the arena usable and empty. `Arena: Drop` calls
+current block and every full block with their original allocation sizes (including oversized requests), clears the list, and leaves the arena usable and empty. `Arena: Drop` calls
 `reset`, so dropping the last container that stores an arena frees everything the arena handed out.
 
 An arena is a first-class ordinary value, not a second-class type: it can be created, moved, stored in a

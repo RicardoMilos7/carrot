@@ -1,0 +1,51 @@
+fn main() {
+    let a = env.args()
+    if a[1] == "console" {
+        let mut line = String.new()
+        for _ in 0..8191 {
+            line.push_str("\r")
+        }
+        line.push_str("éΩ")
+        print(line)
+        stdout().flush().unwrap()
+        let mut msg = String.new()
+        for _ in 0..1023 {
+            msg.push_str("\r")
+        }
+        msg.push_str("ßñ")
+        stderr().write(msg.as_bytes()).unwrap()
+        return
+    }
+    if a[1] == "raw" {
+        print("é日本🦀")
+        let bytes: List<u8> = [0 as u8, 255 as u8, 10 as u8].into_iter().collect<List<u8>>()
+        stdout().write_all(bytes.as_slice()).unwrap()
+        stdout().flush().unwrap()
+        eprint("Ω")
+        stderr().write_all(bytes.as_slice()).unwrap()
+        return
+    }
+    if a[1] == "flush" {
+        stdout().write("buffer".as_bytes()).unwrap()
+        let r = stdout().flush()
+        if r.unwrap_err().kind() != IoErrorKind.BrokenPipe {
+            process.exit(41)
+        }
+        print("ignore this error")
+    } else if a[1] == "full" {
+        let mut line = String.new()
+        for _ in 0..20000 {
+            line.push_str("x")
+        }
+        let r = stdout().write_all(line.as_bytes())
+        if r.unwrap_err().kind() != IoErrorKind.BrokenPipe {
+            process.exit(43)
+        }
+    } else {
+        let r = stderr().write("pipe".as_bytes())
+        if r.unwrap_err().kind() != IoErrorKind.BrokenPipe {
+            process.exit(42)
+        }
+        eprintln("ignore this error")
+    }
+}

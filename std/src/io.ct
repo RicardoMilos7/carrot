@@ -379,19 +379,29 @@ Stdout {
     }
 }
 
+// A checked handle reports the failure of its own physical writes, unlike the best-effort print APIs.
+priv fn output_error(path: str, code: i32): IoError {
+    IoError.Write { path: path.to_string(), kind: __io_kind(code), os_code: Option.Some(code) }
+}
+
 Stdout : Write {
-    /// Appends `data` to the standard-output buffer, which `print` and `println` share, so the bytes stay in the
-    /// order the program wrote them. They reach the operating system when the buffer fills (or, on a terminal,
-    /// after a line), at `flush`, or at a flush point of `print`. All of `data` is taken, and a write error is
-    /// ignored, as `print` ignores one.
+    /// Appends bytes to the buffer shared with `print` and `println`. A full buffer can fail during the write;
+    /// otherwise `flush` reports a deferred error such as a closed pipe. A Windows console accepts UTF-8;
+    /// redirected files and pipes receive the exact bytes on every platform.
     fn write(&mut self, data: [u8]): Result<usize, IoError> {
-        __stdout_write_bytes(data)
+        let code = __stdout_write_bytes(data)
+        if code != 0 {
+            return Result.Err(output_error("<stdout>", code))
+        }
         Result.Ok(data.len())
     }
 
-    /// Writes everything the buffer holds now, including what `print` and `println` wrote.
+    /// Writes all buffered bytes now, including what `print` and `println` wrote, and reports any OS error.
     fn flush(&mut self): Result<(), IoError> {
-        __stdout_flush()
+        let code = __stdout_flush()
+        if code != 0 {
+            return Result.Err(output_error("<stdout>", code))
+        }
         Result.Ok(())
     }
 }
@@ -409,9 +419,12 @@ Stderr {
 
 Stderr : Write {
     /// Writes `data` unbuffered: the bytes reach the operating system during the call and appear before a later
-    /// panic message. All of `data` is taken, and a write error is ignored.
+    /// panic message. Returns the OS error on failure. As for stdout, a Windows console takes UTF-8.
     fn write(&mut self, data: [u8]): Result<usize, IoError> {
-        __stderr_write_bytes(data)
+        let code = __stderr_write_bytes(data)
+        if code != 0 {
+            return Result.Err(output_error("<stderr>", code))
+        }
         Result.Ok(data.len())
     }
 

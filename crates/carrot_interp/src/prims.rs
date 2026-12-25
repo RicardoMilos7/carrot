@@ -32,10 +32,9 @@ fn internal(msg: impl Into<String>, span: Span) -> crate::interp::Unwind {
     Fault::Internal(msg.into(), span).into()
 }
 
-/// Writes `bytes` to the process's standard output or error, with a trailing newline when `newline`. This is the
-/// one side effect a REPL session may perform (`spec/repl.md`, RP3); a failure to write is a panic, as it is in
-/// the compiled program's runtime.
-fn write_stream(bytes: &[u8], newline: bool, err: bool, span: Span) -> R<()> {
+/// REPL output uses the host's Unicode-aware standard streams. Print is best effort;
+/// explicit stream operations surface a real OS error code to the Carrot wrapper.
+fn write_stream(bytes: &[u8], newline: bool, err: bool) -> std::io::Result<()> {
     let written = |stream: &mut dyn std::io::Write| -> std::io::Result<()> {
         stream.write_all(bytes)?;
         if newline {
@@ -43,12 +42,13 @@ fn write_stream(bytes: &[u8], newline: bool, err: bool, span: Span) -> R<()> {
         }
         Ok(())
     };
-    let target = if err { "standard error" } else { "standard output" };
-    let ok = if err { written(&mut std::io::stderr()) } else { written(&mut std::io::stdout()) };
-    match ok {
-        Ok(()) => Ok(()),
-        Err(e) => Err(panic(format!("cannot write to {target}: {e}"), span)),
-    }
+    if err { written(&mut std::io::stderr()) } else { written(&mut std::io::stdout()) }
+}
+
+fn stream_status(result: std::io::Result<()>) -> Value {
+    // Invalid UTF-8 on the Rust Windows console is sometimes a synthetic io::Error.
+    let code = result.err().map_or(0, |e| e.raw_os_error().unwrap_or(if cfg!(windows) { 29 } else { 5 }));
+    Value::Int(i128::from(code))
 }
 
 /// `v` reduced to the range of `ty`, two's complement.
@@ -602,7 +602,7 @@ impl<'p> Interp<'p, '_> {
             return Ok(Value::Unit);
         }
         let text = self.peek(e, |v| v.bytes().to_vec())?;
-        write_stream(&text, newline, err, span)?;
+        let _ = write_stream(&text, newline, err);
         Ok(Value::Unit)
     }
 
@@ -617,7 +617,7 @@ impl<'p> Interp<'p, '_> {
             return Ok(Value::Unit);
         }
         let text = self.peek(e, |v| v.bytes().to_vec())?;
-        write_stream(&text, newline, err, span)?;
+        let _ = write_stream(&text, newline, err);
         Ok(Value::Unit)
     }
 
@@ -628,12 +628,11 @@ impl<'p> Interp<'p, '_> {
             return Err(impure(what, span));
         }
         if self.out == Output::Swallow {
-            return Ok(Value::Unit);
+            return Ok(Value::Int(0));
         }
         let bytes =
             self.peek(e, |v| v.elems().iter().map(|x| u8::try_from(x.int()).unwrap_or(0)).collect::<Vec<u8>>())?;
-        write_stream(&bytes, false, err, span)?;
-        Ok(Value::Unit)
+        Ok(stream_status(write_stream(&bytes, false, err)))
     }
 
     pub(crate) fn builtin(&mut self, b: Builtin, args: &'p [Expr], ty: &Ty, span: Span) -> R<Value> {
@@ -652,13 +651,10 @@ impl<'p> Interp<'p, '_> {
             Builtin::StdoutWriteBytes => return self.write_bytes_value(&args[0], false, span),
             Builtin::StdoutFlush => {
                 if self.out == Output::Swallow {
-                    return Ok(Value::Unit);
+                    return Ok(Value::Int(0));
                 }
                 if self.out == Output::Live {
-                    if let Err(e) = std::io::stdout().flush() {
-                        return Err(panic(format!("cannot flush standard output: {e}"), span));
-                    }
-                    return Ok(Value::Unit);
+                    return Ok(stream_status(std::io::stdout().flush()));
                 }
                 return Err(impure("flushing standard output", span));
             }

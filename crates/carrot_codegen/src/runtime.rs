@@ -210,6 +210,7 @@ pub(crate) struct Runtime<'ctx> {
     /// `(fd: i32, ptr, len: usize, newline: i32)`
     pub print: FunctionValue<'ctx>,
     /// `()`: writes the standard-output buffer to fd 1 and empties it.
+    pub stream_write: FunctionValue<'ctx>,
     pub flush: FunctionValue<'ctx>,
     /// `(fd: i32) -> i1`: whether the descriptor is a terminal.
     pub is_terminal: FunctionValue<'ctx>,
@@ -1747,7 +1748,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         }
         Ok(Runtime {
             print: self.print(&h0)?,
-            flush: self.module.get_function("carrot_rt_flush_locked").expect("the locked flush exists"),
+            stream_write: self.module.get_function("carrot_rt_stream_write").expect("checked stream write exists"),
+            flush: self.module.get_function("carrot_rt_flush_checked").expect("checked flush exists"),
             is_terminal: self.is_terminal()?,
             in_read_line: self.in_read_line(string_push_str, in_fill)?,
             in_read_to_string: self.in_read_to_string(string_push_str, in_fill)?,
@@ -1891,16 +1893,38 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     fn base_helpers(&mut self, walk_stack: bool) -> GenResult<BaseHelpers<'ctx>> {
         let write_all = self.write_all()?;
         let globals = self.output_globals();
-        let flush = self.flush(write_all, globals)?;
-        // The flush the program itself calls (`stdout.flush()` and the exit hook) takes the output lock; the
-        // panic and signal paths call the plain one, because the thread that panicked may hold the lock.
-        let locked = self.function("carrot_rt_flush_locked", self.cx.void_type().fn_type(&[], false));
+        let flush_prefix = self.flush(write_all, globals)?;
+        let flush = self.function("carrot_rt_flush", self.i32().fn_type(&[], false));
+        let code = self.call(flush_prefix, &[self.cx.bool_type().const_zero().into()])?.expect("flush status");
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
+        // A panic may interrupt a writer holding the lock, so it calls the unlocked flush.
+        let checked = self.function("carrot_rt_flush_checked", self.i32().fn_type(&[], false));
         self.lock_global("carrot_rt_out_lock")?;
-        self.call(flush, &[])?;
+        let code = self.call(flush, &[])?.expect("flush status");
         self.unlock_global("carrot_rt_out_lock")?;
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
+        // atexit requires an actual void(void) callback, not a cast of the checked API.
+        self.function("carrot_rt_flush_locked", self.cx.void_type().fn_type(&[], false));
+        self.call(checked, &[])?;
         self.b.build_return(None).map_err(llvm_err)?;
-        let _ = locked;
-        let _out_write = self.out_write(flush, globals)?;
+        let out_write = self.out_write(flush_prefix, globals)?;
+        let write_ty = self.i32().fn_type(&[self.i32().into(), self.ptr_ty.into(), self.usize_ty.into()], false);
+        let write = self.function("carrot_rt_stream_write", write_ty);
+        let fd = Self::int_param(write, 0);
+        let args = [Self::ptr_param(write, 1).into(), Self::int_param(write, 2).into()];
+        let is_out =
+            self.b.build_int_compare(IntPredicate::EQ, fd, self.i32().const_int(1, false), "").map_err(llvm_err)?;
+        let out = self.block(write, "stdout");
+        let err = self.block(write, "stderr");
+        self.b.build_conditional_branch(is_out, out, err).map_err(llvm_err)?;
+        self.b.position_at_end(out);
+        self.lock_global("carrot_rt_out_lock")?;
+        let status = self.call(out_write, &args)?.expect("write status");
+        self.unlock_global("carrot_rt_out_lock")?;
+        self.b.build_return(Some(&status)).map_err(llvm_err)?;
+        self.b.position_at_end(err);
+        let status = self.call(write_all, &[fd.into(), args[0], args[1]])?.expect("write status");
+        self.b.build_return(Some(&status)).map_err(llvm_err)?;
         let die = self.die(flush)?;
         let panic_begin = self.panic_begin()?;
         if !self.single_threaded_wasm() {
@@ -2126,10 +2150,12 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     /// `write_all(fd: i32, ptr, len: usize)`: writes all bytes, in chunks of at most 1 GiB; stops on an error.
     fn write_all(&mut self) -> GenResult<FunctionValue<'ctx>> {
         let (i32_ty, usize_ty, ptr_ty) = (self.i32(), self.usize_ty, self.ptr_ty);
+        if !self.single_threaded_wasm() {
+            return platform::native_stream_writer(self.cx, self.module, self.windows, self.darwin, self.android);
+        }
         let write = platform::write(self.cx, self.module, usize_ty, self.windows)?;
-        let void = self.cx.void_type();
-        let f =
-            self.function("carrot_rt_write_all", void.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false));
+        let f = self
+            .function("carrot_rt_write_all", i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into(), usize_ty.into()], false));
         let (fd, ptr0, len0) = (Self::int_param(f, 0), Self::ptr_param(f, 1), Self::int_param(f, 2));
         let entry = self.b.get_insert_block().expect("positioned");
         let lp = self.block(f, "loop");
@@ -2156,7 +2182,8 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
             .into_int_value();
         let failed =
             self.b.build_int_compare(IntPredicate::SLE, written, usize_ty.const_zero(), "").map_err(llvm_err)?;
-        self.b.build_conditional_branch(failed, done, next).map_err(llvm_err)?;
+        let error = self.block(f, "error");
+        self.b.build_conditional_branch(failed, error, next).map_err(llvm_err)?;
 
         self.b.position_at_end(next);
         let ptr2 = self.offset(ptr_v, written)?;
@@ -2165,8 +2192,11 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         ptr.add_incoming(&[(&ptr0, entry), (&ptr2, next)]);
         len.add_incoming(&[(&len0, entry), (&len2, next)]);
 
+        self.b.position_at_end(error);
+        let code = if self.browser { i32_ty.const_int(5, false) } else { self.last_error(true)? };
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
         self.b.position_at_end(done);
-        self.b.build_return(None).map_err(llvm_err)?;
+        self.b.build_return(Some(&i32_ty.const_zero())).map_err(llvm_err)?;
         Ok(f)
     }
 
@@ -2179,19 +2209,33 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     ) -> GenResult<FunctionValue<'ctx>> {
         let (buf, len_global, _line) = globals;
         let (i32_ty, usize_ty) = (self.i32(), self.usize_ty);
-        let void = self.cx.void_type();
-        let f = self.function("carrot_rt_flush", void.fn_type(&[], false));
-        let empty = self.block(f, "flush.empty");
-        let write = self.block(f, "flush.write");
+        // A capacity-triggered flush can cut the UTF-8 bytes of one Unicode scalar.
+        // On Windows retain its trailing bytes until the next chunk supplies the rest.
+        // A user flush is final and must not hide an invalid/incomplete console write.
+        let f = self.function("carrot_rt_flush_prefix", i32_ty.fn_type(&[self.cx.bool_type().into()], false));
         let len = self.b.build_load(usize_ty, len_global, "len").map_err(llvm_err)?.into_int_value();
-        let none = self.b.build_int_compare(IntPredicate::EQ, len, usize_ty.const_zero(), "").map_err(llvm_err)?;
-        self.b.build_conditional_branch(none, empty, write).map_err(llvm_err)?;
-        self.b.position_at_end(write);
-        self.call(write_all, &[i32_ty.const_int(1, false).into(), buf.into(), len.into()])?;
-        self.b.build_store(len_global, usize_ty.const_zero()).map_err(llvm_err)?;
-        self.b.build_unconditional_branch(empty).map_err(llvm_err)?;
-        self.b.position_at_end(empty);
-        self.b.build_return(None).map_err(llvm_err)?;
+        let to_write = if self.windows {
+            let prefix = self.module.get_function("carrot_rt_utf8_prefix").expect("Windows output backend");
+            let cut = self.call(prefix, &[buf.into(), len.into()])?.expect("UTF-8 prefix length");
+            self.b.build_select(Self::int_param(f, 0), cut, len.into(), "prefix").map_err(llvm_err)?.into_int_value()
+        } else {
+            len
+        };
+        let code = self
+            .call(write_all, &[i32_ty.const_int(1, false).into(), buf.into(), to_write.into()])?
+            .expect("write status")
+            .into_int_value();
+        if self.windows {
+            let tail = self.b.build_int_sub(len, to_write, "tail").map_err(llvm_err)?;
+            let ok = self.b.build_int_compare(IntPredicate::EQ, code, i32_ty.const_zero(), "").map_err(llvm_err)?;
+            let keep = self.b.build_select(ok, tail, usize_ty.const_zero(), "keep").map_err(llvm_err)?.into_int_value();
+            let src = self.offset(buf, to_write)?;
+            self.b.build_memmove(buf, 1, src, 1, keep).map_err(llvm_err)?;
+            self.b.build_store(len_global, keep).map_err(llvm_err)?;
+        } else {
+            self.b.build_store(len_global, usize_ty.const_zero()).map_err(llvm_err)?;
+        }
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
         Ok(f)
     }
 
@@ -2203,8 +2247,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
     ) -> GenResult<FunctionValue<'ctx>> {
         let (buf, len_global, _line) = globals;
         let (usize_ty, ptr_ty) = (self.usize_ty, self.ptr_ty);
-        let void = self.cx.void_type();
-        let ty = void.fn_type(&[ptr_ty.into(), usize_ty.into()], false);
+        let ty = self.i32().fn_type(&[ptr_ty.into(), usize_ty.into()], false);
         let f = self.function("carrot_rt_out_write", ty);
         let entry = self.b.get_insert_block().expect("positioned");
         let lp = self.block(f, "loop");
@@ -2229,8 +2272,13 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         self.b.build_conditional_branch(is_full, full, copy).map_err(llvm_err)?;
 
         self.b.position_at_end(full);
-        self.call(flush, &[])?;
-        self.b.build_unconditional_branch(lp).map_err(llvm_err)?;
+        let code =
+            self.call(flush, &[self.cx.bool_type().const_all_ones().into()])?.expect("flush status").into_int_value();
+        let ok = self.b.build_int_compare(IntPredicate::EQ, code, self.i32().const_zero(), "").map_err(llvm_err)?;
+        let failed = self.block(f, "failed");
+        self.b.build_conditional_branch(ok, lp, failed).map_err(llvm_err)?;
+        self.b.position_at_end(failed);
+        self.b.build_return(Some(&code)).map_err(llvm_err)?;
 
         self.b.position_at_end(copy);
         let old = self.b.build_load(usize_ty, len_global, "old_len").map_err(llvm_err)?.into_int_value();
@@ -2250,7 +2298,7 @@ impl<'ctx, 'a> Gen<'ctx, 'a> {
         len.add_incoming(&[(&Self::int_param(f, 1), entry), (&next_len, copy), (&len_v, full)]);
 
         self.b.position_at_end(done);
-        self.b.build_return(None).map_err(llvm_err)?;
+        self.b.build_return(Some(&self.i32().const_zero())).map_err(llvm_err)?;
         Ok(f)
     }
 
