@@ -4,7 +4,7 @@ description: Build command-line applications, layer configuration, observe servi
 ---
 
 Start a CLI with [`args`](/api/args/index.html) and add [`console`](/api/console/index.html) if you only
-need styled terminal output. Choose [`beet`](/api/tui/index.html) when the application owns a full screen and needs
+need styled terminal output. Choose [`beet`](/api/beet/index.html) when the application owns a full screen and needs
 layout, focus, and input handling. For application settings, use [`config`](/api/config/index.html) to combine
 sources instead of writing separate precedence rules in each executable.
 
@@ -40,7 +40,7 @@ from your program's. Try `carrot run greet.ct -- --help` to see the generated he
   or man pages from the same command definition.
 - [`console`](/api/console/index.html) — use color, style, progress indicators, and terminal helpers without taking over
   the screen.
-- [`beet`](/api/tui/index.html) — draw interactive terminal interfaces with layouts, styled text, widgets, charts, and
+- [`beet`](/api/beet/index.html) — draw interactive terminal interfaces with layouts, styled text, widgets, charts, and
   an event loop. The [TUI guide](/packages/beet/) covers terminal setup and headless rendering.
 - [`config`](/api/config/index.html) - layer defaults, files, environment variables, and CLI flags into typed
   settings. It can report which source supplied a bad value.
