@@ -1,0 +1,101 @@
+//@ carrot-test passed=4 failed=0
+
+// AL2: capacity counts elements, not allocations. A reserved list of zero-sized
+// elements owns exactly one byte; every allocator call must describe that same layout.
+use std.alloc.Allocator
+use std.mem.drop
+
+struct OneByte : Clone {
+    alignment: usize,
+}
+
+OneByte {
+    fn check(&self, size: usize, align: usize) {
+        if size != 1 || align != self.alignment {
+            panic("expected one byte aligned to {self.alignment}, got {size} aligned to {align}")
+        }
+    }
+}
+
+OneByte : Allocator {
+    fn allocate(&mut self, size: usize, align: usize): CPtr<u8> {
+        self.check(size, align)
+        unsafe { __alloc(size, align) }
+    }
+
+    fn reallocate(&mut self, ptr: CPtr<u8>, old_size: usize, new_size: usize, align: usize): CPtr<u8> {
+        self.check(old_size, align)
+        self.check(new_size, align)
+        unsafe { __realloc(ptr, old_size, new_size, align) }
+    }
+
+    fn deallocate(&mut self, ptr: CPtr<u8>, size: usize, align: usize) {
+        self.check(size, align)
+        unsafe {
+            if ptr.is_null() {
+                panic("empty list has no allocation to release")
+            }
+            __dealloc(ptr, size, align)
+        }
+    }
+}
+
+struct Marker : Copy, Clone {}
+
+test "unit growth, shrinking, cloning and drop agree on a single byte" {
+    let mut xs = List<(), OneByte>.new_in(OneByte { alignment: 1 })
+    xs.reserve_exact(7)
+    for _ in 0..21 {
+        xs.push(())
+    }
+    xs.reserve(100)
+    xs.shrink_to_fit()
+    let copy = xs.clone()
+    assert_eq(copy.len(), 21)?
+    assert_eq(copy.capacity(), xs.capacity())?
+    drop(copy)
+    drop(xs)
+}
+
+test "empty record and aligned zero-length array keep their real layout" {
+    let mut a = List<Marker, OneByte>.with_capacity_in(17, OneByte { alignment: Marker.align() })
+    a.push(Marker {})
+    a.push(Marker {})
+    drop(a.clone())
+    let mut it = a.into_iter()
+    assert(it.next().is_some())?
+    drop(it)
+
+    let row: [u64; 0] = []
+    let mut b = List<[u64; 0], OneByte>.with_capacity_in(12, OneByte { alignment: u64.align() })
+    b.push(row)
+    drop(b.clone())
+    drop(b)
+}
+
+test "empty lists and exhausted owning iterators release only owned blocks" {
+    let empty = List<(), OneByte>.new_in(OneByte { alignment: 1 })
+    drop(empty.clone())
+    drop(empty.into_iter())
+    let mut reserved = List<(), OneByte>.with_capacity_in(13, OneByte { alignment: 1 })
+    reserved.push(())
+    let mut it = reserved.into_iter()
+    assert(it.next().is_some())?
+    assert(it.next().is_none())?
+    drop(it)
+    let mut shrunk = List<(), OneByte>.with_capacity_in(10, OneByte { alignment: 1 })
+    shrunk.shrink_to_fit()
+    assert_eq(shrunk.capacity(), 0)?
+    drop(shrunk)
+}
+
+test "zero-size slice copies preserve the logical length without payload storage" {
+    let src = [Marker {}; 19]
+    let mut other = [Marker {}; 19]
+    let mut dst = other[0..19]
+    dst.copy_from_slice(src[0..19])
+    dst.swap(0, 18)
+    let owned = dst.to_list()
+    assert_eq(owned.len(), 19)?
+    assert_eq(owned.capacity(), 19)?
+}

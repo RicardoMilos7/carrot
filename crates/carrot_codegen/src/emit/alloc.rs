@@ -226,7 +226,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Alloc::Global => self.global_dealloc(ptr, size),
             Alloc::Value(ty) => {
                 let addr = addr.ok_or_else(|| "a stored allocator has no address".to_string())?;
-                self.stored_dealloc(ty, addr, ptr, size, align)
+                // Unlike free(NULL), a user allocator only accepts its own live allocations (AL2).
+                let present = self.builder.build_is_not_null(ptr, "has.allocation").map_err(llvm_err)?;
+                self.if_then(present, "release", |cg| cg.stored_dealloc(ty, addr, ptr, size, align))
             }
         }
     }
@@ -244,8 +246,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     /// from 1 to [`MAX_ALIGN`]. `i128` and `u128` (and anything that holds one) are 16-aligned (`spec/int128.md`,
     /// I128-1), so the cap is 16, not one machine word (`spec/allocators.md`, AL2; issue #917).
     pub(super) fn value_align(&self, ty: &Ty) -> u64 {
-        let align = self.llvm_ty(ty).map(|t| u64::from(self.target_data.get_abi_alignment(&t)));
-        clamp_align(align.unwrap_or(8))
+        clamp_align(self.layout_size(ty, true))
     }
 }
 
